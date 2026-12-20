@@ -3,6 +3,7 @@
 #include <thread>
 #include "base64.hpp"
 #include "server-chat.h"
+#include "server-checkpoint-policy.h"
 #include "server-common.h"
 #include "server-decision.h"
 #include "server-http.h"
@@ -3196,7 +3197,22 @@ private:
 
     // n_tokens_cur: the number of tokens added to the batch for the current slot
     void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
+        if (params_base.n_ctx_checkpoints <= 0) {
+            return;
+        }
+
         const int id_task = slot.task->id;
+        const int64_t n_tokens_new = slot.prompt.n_tokens() - n_tokens_cur;
+
+        // replace an existing checkpoint at the same n_tokens instead of appending a duplicate
+        for (auto it = slot.prompt.checkpoints.begin(); it != slot.prompt.checkpoints.end(); ) {
+            if ((*it)->n_tokens == n_tokens_new) {
+                SLT_TRC(slot, "superseding context checkpoint at n_tokens = %" PRId64 "\n", (*it)->n_tokens);
+                it = slot.prompt.checkpoints.erase(it);
+            } else {
+                ++it;
+            }
+        }
 
         // evict checkpoints within min-step of a previous checkpoint, unless they were
         // created by the current task
@@ -3206,7 +3222,7 @@ private:
                 slot.prompt.checkpoints.size() + 1 >= (size_t) params_base.n_ctx_checkpoints &&
                 it != slot.prompt.checkpoints.end(); ) {
             const auto & cur = **it;
-            if (cur.id_task != id_task && last >= 0 && cur.n_tokens <= last + params_base.checkpoint_min_step) {
+            if (cur.id_task != id_task && last >= 0 && cur.n_tokens < last + params_base.checkpoint_min_step) {
                 SLT_TRC(slot, "erasing context checkpoint too close to an earlier one (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
                         cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
 
@@ -3219,26 +3235,20 @@ private:
         }
 
         while (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints) {
-            // make room for the new checkpoint, if needed
-            const auto & cur = *slot.prompt.checkpoints.front();
+            // make room for the new checkpoint while protecting the earliest prefix anchor (index 0)
+            // and thinning the densest interior gap
+            const size_t evict_idx = server_checkpoint_policy::choose_checkpoint_eviction_index(
+                    slot.prompt.checkpoints, n_tokens_new);
+            GGML_ASSERT(evict_idx < slot.prompt.checkpoints.size());
 
-            SLT_WRN(slot, "erasing old context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
-                    cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
+            auto it_evict = slot.prompt.checkpoints.begin();
+            std::advance(it_evict, evict_idx);
+            const auto & cur = **it_evict;
 
-            slot.prompt.checkpoints.erase(slot.prompt.checkpoints.begin());
-        }
+            SLT_WRN(slot, "erasing old context checkpoint (index = %zu, pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
+                    evict_idx, cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
 
-        // replace an existing checkpoint at the same n_tokens instead of appending a duplicate
-        {
-            const int64_t n_tokens_new = slot.prompt.n_tokens() - n_tokens_cur;
-            for (auto it = slot.prompt.checkpoints.begin(); it != slot.prompt.checkpoints.end(); ) {
-                if ((*it)->n_tokens == n_tokens_new) {
-                    SLT_TRC(slot, "superseding context checkpoint at n_tokens = %" PRId64 "\n", (*it)->n_tokens);
-                    it = slot.prompt.checkpoints.erase(it);
-                } else {
-                    ++it;
-                }
-            }
+            slot.prompt.checkpoints.erase(it_evict);
         }
 
         auto ckpt = std::make_shared<common_prompt_checkpoint>();
@@ -5014,6 +5024,9 @@ private:
                         alora_disabled_id = enabled_loras[0];
                     }
 
+                    const bool is_hybrid_or_recurrent = model_tgt != nullptr &&
+                            (llama_model_is_recurrent(model_tgt) || llama_model_is_hybrid(model_tgt));
+
                     bool do_checkpoint = params_base.n_ctx_checkpoints > 0;
 
                     // make checkpoints only for completion tasks
@@ -5027,7 +5040,8 @@ private:
                     do_checkpoint = do_checkpoint && (
                             ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
                             ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS ||
-                            n_swa > 0);
+                            n_swa > 0 ||
+                            is_hybrid_or_recurrent);
 
                     // TODO: do the same for all models, then remove process_mtmd_chunk()
                     if (use_mixed_batch() && !slot.can_split() && input_tokens.has_mtmd) {
@@ -5086,6 +5100,37 @@ private:
 
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 
+                    static const bool short_tail_checkpoint = [] {
+                        const char * flag = sandrune_getenv_with_legacy("SANDRUNE_SHORT_TAIL_CHECKPOINT", "QWEN4OP_SHORT_TAIL_CHECKPOINT");
+                        return flag && flag[0] == '1' && flag[1] == '\0';
+                    }();
+                    const int tail_ubatch = short_tail_checkpoint ? std::min(n_ubatch, 64) : n_ubatch;
+                    const int tail_guard_tokens = std::min(n_batch, 4 + tail_ubatch);
+
+                    const int64_t n_tokens_batch_start = slot.prompt.n_tokens();
+                    const int64_t last_ckpt_before_batch = slot.prompt.checkpoints.empty()
+                            ? -1
+                            : slot.prompt.checkpoints.back()->n_tokens;
+                    const auto mem_pos_min_before_batch = do_checkpoint
+                            ? llama_memory_seq_pos_min(llama_get_memory(slot.ctx_tgt), slot.id)
+                            : -1;
+                    const bool batch_start_will_ckpt = server_checkpoint_policy::should_checkpoint_batch_start(
+                            do_checkpoint,
+                            is_hybrid_or_recurrent,
+                            params_base.n_ctx_checkpoints,
+                            params_base.checkpoint_min_step,
+                            has_mtmd,
+                            /* is_done_prompt       = */ false,
+                            /* is_user_start        = */ spans.is_user_start(n_tokens_batch_start),
+                            /* is_last_user_message = */ n_tokens_batch_start == last_user_pos,
+                            /* near_prompt_end      = */ false,
+                            mem_pos_min_before_batch,
+                            n_tokens_batch_start,
+                            last_ckpt_before_batch);
+                    const int64_t effective_last_ckpt_in_batch = batch_start_will_ckpt
+                            ? n_tokens_batch_start
+                            : last_ckpt_before_batch;
+
                     // add prompt tokens for processing in the current batch
                     while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
                         // get next token to process
@@ -5139,11 +5184,6 @@ private:
                         //  - 4
                         // ref: https://github.com/ggml-org/llama.cpp/pull/20288
                         if (do_checkpoint) {
-                            static const bool short_tail_checkpoint = [] {
-                                const char * flag = sandrune_getenv_with_legacy("SANDRUNE_SHORT_TAIL_CHECKPOINT", "QWEN4OP_SHORT_TAIL_CHECKPOINT");
-                                return flag && flag[0] == '1' && flag[1] == '\0';
-                            }();
-                            const int tail_ubatch = short_tail_checkpoint ? std::min(n_ubatch, 64) : n_ubatch;
                             const int checkpoint_offsets[] = {4 + tail_ubatch, 4};
 
                             bool should_break = false;
@@ -5158,6 +5198,20 @@ private:
                                 break;
                             }
                         }
+
+                        // break at periodic state-anchor boundaries for hybrid/recurrent models
+                        if (server_checkpoint_policy::should_break_for_periodic_anchor(
+                                do_checkpoint,
+                                is_hybrid_or_recurrent,
+                                params_base.n_ctx_checkpoints,
+                                params_base.checkpoint_min_step,
+                                has_mtmd,
+                                slot.prompt.n_tokens(),
+                                slot.task->n_tokens(),
+                                tail_guard_tokens,
+                                effective_last_ckpt_in_batch)) {
+                            break;
+                        }
                     }
 
                     // the number of tokens added to the batch for the current slot
@@ -5169,9 +5223,10 @@ private:
 
                     const bool is_user_start = spans.is_user_start(n_tokens_start);
                     const bool is_last_user_message = n_tokens_start == last_user_pos;
+                    const bool is_done_prompt = slot.prompt.n_tokens() == slot.task->n_tokens();
 
                     // entire prompt has been processed
-                    if (slot.prompt.n_tokens() == slot.task->n_tokens()) {
+                    if (is_done_prompt) {
                         slot.state = SLOT_STATE_DONE_PROMPT;
 
                         GGML_ASSERT(batch.size() > 0);
@@ -5188,31 +5243,28 @@ private:
                         slot.i_batch     = batch.size() - 1;
 
                         slot.init_sampler();
-                    } else {
-                        // skip ordinary mid-prompt checkpoints, unless the batch starts a user
-                        // message or we are near the end of the prompt
-                        if (!is_user_start && !near_prompt_end) {
-                            do_checkpoint = false;
-                        }
                     }
 
                     const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(slot.ctx_tgt), slot.id);
                     const auto pos_max = llama_memory_seq_pos_max(llama_get_memory(slot.ctx_tgt), slot.id);
 
-                    // nothing to checkpoint yet
-                    // TODO: is this check needed?
-                    if (do_checkpoint && pos_min < 0) {
-                        do_checkpoint = false;
-                    }
+                    const int64_t last_ckpt_n_tokens = slot.prompt.checkpoints.empty()
+                            ? -1
+                            : slot.prompt.checkpoints.back()->n_tokens;
 
-                    // do not checkpoint after mtmd chunks
-                    do_checkpoint = do_checkpoint && !has_mtmd;
-
-                    // no need to create checkpoints that are too close together, unless it's the last user message
-                    do_checkpoint = do_checkpoint && (
-                            slot.prompt.checkpoints.empty() ||
-                            is_last_user_message || near_prompt_end ||
-                            n_tokens_start > slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step);
+                    do_checkpoint = server_checkpoint_policy::should_checkpoint_batch_start(
+                            do_checkpoint,
+                            is_hybrid_or_recurrent && n_tokens_cur > 0,
+                            params_base.n_ctx_checkpoints,
+                            params_base.checkpoint_min_step,
+                            has_mtmd,
+                            is_done_prompt,
+                            is_user_start,
+                            is_last_user_message,
+                            near_prompt_end,
+                            pos_min,
+                            n_tokens_start,
+                            last_ckpt_n_tokens);
                     SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d\n", do_checkpoint ? "yes" : "no", pos_min, pos_max);
 
                     // note: we create the checkpoint before calling llama_decode(), so the current batch is not

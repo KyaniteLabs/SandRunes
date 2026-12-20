@@ -198,6 +198,9 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-server-component.cpp  LABEL behavior)
     target_include_directories(test-server-component PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-server-component PRIVATE server-context)
+    llama_build_and_test(test-server-prefix-cache.cpp LABEL behavior ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-llama-bpe.gguf)
+    target_include_directories(test-server-prefix-cache PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+    target_link_libraries(test-server-prefix-cache PRIVATE server-context)
     llama_build_and_test(test-json-schema-to-grammar.cpp  LABEL behavior)
 
     if (NOT GGML_BACKEND_DL)
@@ -282,6 +285,8 @@ set_tests_properties(
 llama_build_and_test(test-speculative-rejection-sampling.cpp ARGS
     -m "${SPEC_TARGET_DIR}/llama-dense.gguf")
 set_tests_properties(test-speculative-rejection-sampling PROPERTIES FIXTURES_REQUIRED speculative-model)
+
+llama_build_and_test(test-speculative-policy.cpp LABEL behavior)
 
 # Test context state handling across all architectures, using the generated dummy models
 llama_test(
@@ -388,6 +393,10 @@ if (BUILD_SHARED_LIBS)
 else()
     llama_build_and_test(test-llama-mmap.cpp LABEL behavior)
 endif()
+
+# host-side MoE expert-cache admission/eviction policy, extracted into an
+# internal header so it can be exercised without a backend
+llama_build_and_test(test-moe-cache-policy.cpp LABEL "main behavior" LINK ggml)
 
 llama_build_and_test(test-tiled-mulmat.cpp  LABEL "main behavior backend"  LINK ggml)
 llama_build_and_test(test-model-load-cancel.cpp LABEL "model behavior")

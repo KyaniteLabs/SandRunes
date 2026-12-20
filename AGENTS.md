@@ -33,15 +33,16 @@ sandrune doctor --coopmat && sandrune-tui --once
 | `src/llama-model-loader.cpp` | Zero-Bounce UMA `posix_fadvise(POSIX_FADV_DONTNEED)` across both `mmap` and `read()` paths |
 | `src/models/kyanite_engram_v2.hpp` | Zero-VRAM CPU-resident `.keng` Engram v2 lookup runtime (`KYANITE_ENGRAM_PATH`) |
 | `src/models/lfm2moe.cpp`, `src/models/minicpm5-moe.cpp` & `src/models/models.h` | `.kloop` v2 recurrent loop state (`LFM2_LOOP_ADAPTER`, `LFM2_LOOP_PASSES`, `MINICPM5_LOOP_ADAPTER`), per-layer MoE `k(l)` schedule (`MINICPM5_LAYER_K_SCHEDULE`), and GPU-native cross-pass expert repulsion (`MINICPM5_LOOP_REPULSION_BETA`) |
-| `tools/sandrune/sandrune` | Multi-GPU cross-platform control-plane CLI (`code`, `chat`, `mcp`, `doctor`, `models`, `recommend`, `advise`, `recipes`, `ceiling`, `waybar`, `bench` with `--abba`, `prof`, `serve` with `--device`, `--recipe`, `--cors-origins`, `--kv-policy`, `--draft-model`, `--moe-k-schedule`, `--loop-repulsion-beta`, live VRAM/GTT guard, `preload`; alias: `tools/sandrune/sandrunes`) |
-| `tools/sandrune/serve_recipes.py` | Receipt-backed per-model/per-device serve recipe registry (`sandrune recipes`, `sandrune serve --recipe off\|auto\|<id>`) |
-| `tools/sandrune/roofline_ceiling.py` | Coupled W/K/A roofline ceiling, speculative verify-token cost, `QUALITY_GATE_REGISTRY` KLD/PPL/NIAH gates, persistent ABBA receipt ledger, and the SKVP serve KV dtype auto-policy planner (`--kv-policy`, `SANDRUNE_KV_POLICY`) |
-| `tools/sandrune/mcp_bridge.py` | Host-mediated MCP bridge for Code Mode (local stdio + DNS-pinned SSRF-safe HTTP/SSE, `0600` config, bearer redaction, process-group teardown) |
-| `tools/sandrune/test_server_security.py` | Offline live `llama-server` guard test (loopback DNS-rebinding `403`, CSRF `403`, same-origin allowed, `/health` public, `/v1/models` API-key gated) |
-| `tools/sandrune/test_nemotron_ne0_pad.py` | Nemotron-H `--pad-moe-ne0-256` MoE expert zero-pad unit tests |
-| `tools/sandrune/test_inference_levers.py` | Serve-lever, serve-recipe, SKVP planner, quality-gate, and ABBA-ledger unit tests |
-| `tools/sandrune/code_mode.py` | Pi-style sandboxed Python Code Mode runtime (POSIX RLIMITs + Linux x86_64/aarch64 seccomp BPF + AST/builtin allowlist + JSON-RPC typed `sr` SDK + local `llama-server` agent loop) |
-| `tools/sandrune/sandrune-tui` | Zero-dependency Python `curses` TUI with live Recommend summary + interactive `c`-key Code Mode overlay (`--once` headless mode supported; alias: `tools/sandrune/sandrunes-tui`) |
+| `tools/sandrune/sandrune` | Control-plane CLI (`code`, `chat`, `mcp`, `node`, `router`, `rpc`, `split`, `peers`, `doctor`, `models`, `recommend`, `advise`, `recipes`, `ceiling`, `waybar`, `bench`, `prof`, `serve`, `ui`, `preload`; alias: `sandrunes`) |
+| `tools/sandrune/mesh.py`, `mesh_node.py`, `mesh_router.py`, `mesh_split.py` | Tailnet/LAN role discovery + keep-alive pool, `_sandrune-node._tcp` beacon daemon, prefix-affinity/failover SSE router, and `ggml-rpc` split planner (`test_mesh_fleet.py`) |
+| `tools/sandrune/serve_recipes.py` | Receipt-backed serve recipe registry (`sandrune recipes`, `serve --recipe`) |
+| `tools/sandrune/roofline_ceiling.py` | Coupled W/K/A ceiling, `QUALITY_GATE_REGISTRY`, ABBA ledger, and SKVP KV planner (`SANDRUNE_KV_POLICY`) |
+| `tools/sandrune/mcp_bridge.py` | Host-mediated MCP bridge (stdio + DNS-pinned HTTP/SSE, `0600` config, redaction) |
+| `tools/sandrune/test_server_security.py` | Offline live `llama-server` DNS-rebinding/CSRF/API-key guard tests |
+| `tools/sandrune/test_nemotron_ne0_pad.py` | Nemotron-H `--pad-moe-ne0-256` MoE expert zero-pad tests |
+| `tools/sandrune/test_inference_levers.py` | Serve-lever, recipe, SKVP, quality-gate, and ABBA-ledger tests |
+| `tools/sandrune/code_mode.py` | Sandboxed Python Code Mode (RLIMITs + seccomp BPF + `sr`/`mcp` SDK including `mesh_topology`, `mesh_split`, auto routing) |
+| `tools/sandrune/sandrune-tui` | Zero-dep `curses` TUI with Recommend line, `Mesh` view (`--view mesh`), and `c`-key Code Mode overlay (`--once`) |
 | `tools/sandrune/verify_formal.py` | 4-method formal verification suite (Z3 SMT, BFS model checker, SymPy, Hypothesis) |
 | `tools/sandrune/preflight_check.py` | Deterministic pre-PR guardrail (`verify_formal.py`, `pyflakes`, `PKGBUILD`, dash/ASCII/version/doc sync) |
 | `docs/sandrune/REVIEW-CHECKLIST.md` | Reviewer checklist for custom Vulkan storage layouts, graph fusions, two-sided FP16 bounds, and multi-seat reviews |
@@ -82,7 +83,7 @@ VK_DRIVER_FILES="$SANDRUNE_COOPMAT_ICD" HK_ENABLE_COOPMAT=1 \
   ./build-sandrune/bin/test-backend-ops test -b Vulkan0 -o FLASH_ATTN_EXT
 ```
 
-### Run Formal Verification Suite (`14 / 14` Checks)
+### Run Formal Verification Suite (`17 / 17` Checks)
 
 ```bash
 uv run --no-project --with z3-solver --with hypothesis --with sympy python3 tools/sandrune/verify_formal.py
@@ -217,6 +218,6 @@ Run every applicable gate and report exact pass counts:
 
 1. **Vulkan backend / shader change:** Run `test-backend-ops test -b Vulkan0` (both stock and `HK_ENABLE_COOPMAT=1` if touching matmul/MoE/FlashAttention) and confirm `0` failures (`25,721 / 25,721` on both backends).
 2. **Performance change:** Run `sandrune bench --coopmat --compare-stock` or `test-backend-ops perf` and report exact `us`, `GFLOPS`/`TFLOPS`, or `t/s` deltas. Check `SANDRUNE_PROF=1` for `0` register spills on AGX.
-3. **Pre-PR / formal / CLI / docs change:** Run `python3 tools/sandrune/preflight_check.py` (`verify_formal.py` `14 / 14` PASS, `pyflakes` 0, `PKGBUILD` OK, dash/ASCII/version/doc sync) and check `docs/sandrune/REVIEW-CHECKLIST.md` when reviewing Vulkan storage layouts, graph fusions, or FP16 scaling.
+3. **Pre-PR / formal / CLI / docs change:** Run `python3 tools/sandrune/preflight_check.py` (`verify_formal.py` `17 / 17` PASS, `pyflakes` 0, `PKGBUILD` OK, dash/ASCII/version/doc sync) and check `docs/sandrune/REVIEW-CHECKLIST.md` when reviewing Vulkan storage layouts, graph fusions, or FP16 scaling.
 4. **Model loader / UMA change:** Verify `0` duplicate page-cache pages with `mincore()` on a GGUF load.
 5. **Server / E2E change:** Verify `llama-server` HTTP + SSE + mid-stream cancel + `SIGTERM`, `/v1/embeddings` (`norm=1.0000`), and hostile `VkPipelineCache` recovery.

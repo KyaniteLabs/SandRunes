@@ -346,8 +346,9 @@ struct common_params_speculative_draft {
     int32_t n_max = 3; // maximum number of tokens to draft during speculative decoding
     int32_t n_min = 0; // minimum number of draft tokens to use for speculative decoding
 
-    float p_split = 0.1f; // speculative decoding split probability
-    float p_min   = 0.0f; // minimum speculative decoding probability (greedy)
+    float p_split   = 0.1f; // speculative decoding split probability
+    float p_min     = 0.0f; // minimum speculative decoding probability (greedy)
+    float p_cum_min = 0.0f; // minimum cumulative draft top-1 probability (0.0f = disabled)
 
     bool backend_sampling = true; // offload draft sampling to the backend (default: on)
 
@@ -406,6 +407,12 @@ struct common_params_speculative {
     common_params_speculative_ngram_map ngram_map_k4v;
 
     common_params_speculative_ngram_cache ngram_cache;
+
+    // opt-in speculative policy controls (safe defaults preserve 100% legacy behavior)
+    bool    hybrid_arbitration  = false; // arbitrate lookup (ngram-*) vs model (draft-*) drafters
+    int32_t hybrid_min_copy_len = 4;     // min lookup length to preempt model drafter directly
+    int32_t hybrid_copy_max_len = 0;     // optional extended cap for verbatim copy streaks (0 = uncapped)
+    int32_t max_verify_rows     = 0;     // per-step verify-row cap across active sequences (0 = uncapped)
 
     bool has_dft() const {
         return !draft.mparams.empty();

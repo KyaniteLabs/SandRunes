@@ -76,6 +76,101 @@ def warn_or_fail(errors: list[str], strict: bool, msg: str) -> None:
         print(f"[WARN] {msg}")
 
 
+def _non_doc_body(fn: ast.FunctionDef) -> list[ast.stmt]:
+    body = fn.body
+    if (
+        body
+        and isinstance(body[0], ast.Expr)
+        and isinstance(body[0].value, ast.Constant)
+        and isinstance(body[0].value.value, str)
+    ):
+        return body[1:]
+    return body
+
+
+def _has_name_or_attr(node: ast.AST, targets: set[str]) -> bool:
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Name) and sub.id in targets:
+            return True
+        if isinstance(sub, ast.Attribute) and sub.attr in targets:
+            return True
+    return False
+
+
+def _body_exits(stmts: list[ast.stmt]) -> bool:
+    return bool(stmts) and isinstance(stmts[-1], (ast.Return, ast.Raise))
+
+
+def _is_negated_target(expr: ast.expr, targets: set[str]) -> bool:
+    if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.Not):
+        return _has_name_or_attr(expr.operand, targets)
+    return False
+
+
+def _is_ineq_target(expr: ast.expr, targets: set[str]) -> bool:
+    for sub in ast.walk(expr):
+        if isinstance(sub, ast.Compare) and _has_name_or_attr(sub.left, targets):
+            if any(isinstance(op, ast.NotEq) for op in sub.ops):
+                return True
+    return False
+
+
+def _has_entry_guard(
+    fn: ast.FunctionDef | None,
+    max_stmt_idx: int,
+    targets: set[str],
+    allow_raise_only: bool = False,
+    require_negated: bool = False,
+    require_neq: bool = False,
+) -> bool:
+    if fn is None:
+        return False
+    for stmt in _non_doc_body(fn)[:max_stmt_idx]:
+        if isinstance(stmt, ast.If):
+            if require_negated:
+                matched = _is_negated_target(stmt.test, targets)
+            elif require_neq:
+                matched = _is_ineq_target(stmt.test, targets)
+            else:
+                matched = _has_name_or_attr(stmt.test, targets)
+            if not matched:
+                continue
+            if allow_raise_only:
+                if stmt.body and isinstance(stmt.body[-1], ast.Raise):
+                    return True
+            elif _body_exits(stmt.body):
+                return True
+    return False
+
+
+def _class_method(tree: ast.AST, class_name: str, method_name: str) -> ast.FunctionDef | None:
+    """Look up a method inside ONE named class so do_GET/do_POST of different handlers never collide."""
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef) and node.name == class_name:
+            for item in node.body:
+                if isinstance(item, ast.FunctionDef) and item.name == method_name:
+                    return item
+    return None
+
+
+def _has_assigned_result_guard(fn: ast.FunctionDef | None, max_stmt_idx: int, source_targets: set[str]) -> bool:
+    """`x = <source_targets>(...)` followed early by `if x ...:` whose body returns/raises."""
+    if fn is None:
+        return False
+    assigned: set[str] = set()
+    for stmt in _non_doc_body(fn)[:max_stmt_idx]:
+        if isinstance(stmt, ast.Assign) and _has_name_or_attr(stmt.value, source_targets):
+            assigned.update(t.id for t in stmt.targets if isinstance(t, ast.Name))
+        elif (
+            isinstance(stmt, ast.If)
+            and assigned
+            and _has_name_or_attr(stmt.test, assigned)
+            and _body_exits(stmt.body)
+        ):
+            return True
+    return False
+
+
 def check_python_syntax_and_lint(errors: list[str], require_tools: bool = False, strict: bool = False) -> None:
     for p in PY_FILES:
         try:
@@ -252,6 +347,26 @@ def check_doc_sync(errors: list[str], pkg_ver: str | None, formal_count: int | N
             fail(errors, f"Internal label or fleet ref '{m.group(0)}' leaked in {p.relative_to(REPO)}")
     ok("No internal sprint labels or fleet refs in public docs")
 
+    # Internal sprint-label leak scan over the shipped mesh control-plane sources themselves. Wave-N ONLY:
+    # these files legitimately reference `tailscale status`, so the broader fleet-ref pattern is not applied.
+    wave_pat = re.compile(r"\bWave\s+[0-9]+[A-Z]?\b")
+    for rel in (
+        "tools/sandrune/mesh.py",
+        "tools/sandrune/mesh_node.py",
+        "tools/sandrune/mesh_router.py",
+        "tools/sandrune/mesh_split.py",
+        "tools/sandrune/ui_mesh_bridge.py",
+        "tools/sandrune/sandrune",
+        "tools/sandrune/sandrune-tui",
+    ):
+        src = REPO / rel
+        if not src.is_file():
+            continue
+        m = wave_pat.search(src.read_text(encoding="utf-8"))
+        if m:
+            fail(errors, f"Internal sprint label '{m.group(0)}' leaked in {rel}")
+    ok("No internal sprint labels in mesh control-plane sources")
+
 
 def check_structural_invariants(errors: list[str], pkg_ver: str | None) -> None:
     # 1. Verify mobile/ios/App/project.yml MARKETING_VERSION matches PKGBUILD pkgver
@@ -276,8 +391,12 @@ def check_structural_invariants(errors: list[str], pkg_ver: str | None) -> None:
         "tools/sandrune/model_recommender.py",
         "tools/sandrune/code_mode.py",
         "tools/sandrune/mesh.py",
+        "tools/sandrune/mesh_node.py",
+        "tools/sandrune/mesh_router.py",
+        "tools/sandrune/mesh_split.py",
         "tools/sandrune/mcp_bridge.py",
         "tools/sandrune/ui_server.py",
+        "tools/sandrune/ui_mesh_bridge.py",
         "tools/sandrune/ui_assets/index.html",
         "tools/sandrune/local_stt.py",
         "tools/sandrune/bench_matrix.py",
@@ -316,78 +435,35 @@ def check_structural_invariants(errors: list[str], pkg_ver: str | None) -> None:
             node.name: node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)
         }
 
-        def _non_doc_body(fn: ast.FunctionDef) -> list[ast.stmt]:
-            body = fn.body
-            if (
-                body
-                and isinstance(body[0], ast.Expr)
-                and isinstance(body[0].value, ast.Constant)
-                and isinstance(body[0].value.value, str)
-            ):
-                return body[1:]
-            return body
-
-        def _has_name_or_attr(node: ast.AST, targets: set[str]) -> bool:
-            for sub in ast.walk(node):
-                if isinstance(sub, ast.Name) and sub.id in targets:
-                    return True
-                if isinstance(sub, ast.Attribute) and sub.attr in targets:
-                    return True
-            return False
-
-        def _body_exits(stmts: list[ast.stmt]) -> bool:
-            return bool(stmts) and isinstance(stmts[-1], (ast.Return, ast.Raise))
-
-        def _is_negated_target(expr: ast.expr, targets: set[str]) -> bool:
-            if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.Not):
-                return _has_name_or_attr(expr.operand, targets)
-            return False
-
-        def _is_ineq_target(expr: ast.expr, targets: set[str]) -> bool:
-            for sub in ast.walk(expr):
-                if isinstance(sub, ast.Compare) and _has_name_or_attr(sub.left, targets):
-                    if any(isinstance(op, ast.NotEq) for op in sub.ops):
-                        return True
-            return False
-
-        def _has_entry_guard(
-            fn: ast.FunctionDef | None,
-            max_stmt_idx: int,
-            targets: set[str],
-            allow_raise_only: bool = False,
-            require_negated: bool = False,
-            require_neq: bool = False,
-        ) -> bool:
-            if fn is None:
-                return False
-            for stmt in _non_doc_body(fn)[:max_stmt_idx]:
-                if isinstance(stmt, ast.If):
-                    if require_negated:
-                        matched = _is_negated_target(stmt.test, targets)
-                    elif require_neq:
-                        matched = _is_ineq_target(stmt.test, targets)
-                    else:
-                        matched = _has_name_or_attr(stmt.test, targets)
-                    if not matched:
-                        continue
-                    if allow_raise_only:
-                        if stmt.body and isinstance(stmt.body[-1], ast.Raise):
-                            return True
-                    elif _body_exits(stmt.body):
-                        return True
-            return False
-
         ui_issues: list[str] = []
         if not _has_entry_guard(
-            fn_nodes.get("create_ui_server"), 4, {"_is_loopback_bind_host"},
+            fn_nodes.get("create_ui_server"), 6, {"_is_loopback_bind_host"},
             allow_raise_only=True, require_negated=True,
         ):
             ui_issues.append("create_ui_server missing early 'if not _is_loopback_bind_host' raise guard")
-        for handler in ("_handle_read", "_handle_code_post", "_handle_chat_stream", "_handle_peers_post"):
-            if not _has_entry_guard(
-                fn_nodes.get(handler), 1, {"_is_loopback_peer"}, require_negated=True,
-            ):
-                ui_issues.append(f"{handler} missing first-statement 'if not _is_loopback_peer' return guard")
+        if not _has_entry_guard(
+            fn_nodes.get("_peer_allowed"), 5, {"_is_loopback_peer"}, require_negated=False,
+        ) or not _has_entry_guard(
+            fn_nodes.get("_peer_allowed"), 5, {"allow_tailnet"}, require_negated=True,
+        ):
+            ui_issues.append("_peer_allowed missing early '_is_loopback_peer' / 'if not allow_tailnet' fail-closed guards")
+        for handler in (
+            "_handle_read",
+            "_handle_code_post",
+            "_handle_chat_stream",
+            "_handle_peers_post",
+            "_handle_mesh_control_post",
+            "_handle_auth_login",
+            "_handle_auth_logout",
+            "_handle_mcp_post",
+        ):
+            # Code Mode and the MCP bridge are loopback-ONLY: the tailnet-aware _peer_allowed fallback
+            # must never substitute for the strict _is_loopback_peer gate on these two handlers.
+            loopback_only = handler in ("_handle_code_post", "_handle_mcp_post")
+            targets = {"_is_loopback_peer"} if loopback_only else {"_is_loopback_peer", "_peer_allowed"}
+            label = "_is_loopback_peer" if loopback_only else "_is_loopback_peer/_peer_allowed"
+            if not _has_entry_guard(fn_nodes.get(handler), 1, targets, require_negated=True):
+                ui_issues.append(f"{handler} missing first-statement 'if not {label}' return guard")
         if not _has_entry_guard(
             fn_nodes.get("_handle_stt"), 3, {"client_address"}, require_neq=True,
         ):
@@ -395,9 +471,40 @@ def check_structural_invariants(errors: list[str], pkg_ver: str | None) -> None:
         if ui_issues:
             fail(errors, "ui_server.py loopback entry-guard check failed: " + "; ".join(ui_issues))
         else:
-            ok("ui_server.py loopback bind & peer entry-guard invariants verified by AST")
+            ok("ui_server.py loopback/tailnet bind & peer entry-guard invariants verified by AST")
 
-    # 5. Keep AGENTS.md under 25 KB so harness context loading never truncates verification gates
+    # 5. AST-verify fail-closed ENTRY guards on the Node beacon and router HTTP handlers.
+    #    Methods are looked up inside their named class so do_GET/do_POST of different handlers never collide.
+    entry_issues: list[str] = []
+    node_srv = REPO / "tools/sandrune/mesh_node.py"
+    if node_srv.is_file():
+        node_tree = ast.parse(node_srv.read_text(encoding="utf-8"), filename=str(node_srv))
+        for verb in ("do_GET", "do_POST"):
+            handler_fn = _class_method(node_tree, "_NodeRequestHandler", verb)
+            for guard_name in ("_client_allowed", "_host_header_allowed"):
+                if not _has_entry_guard(handler_fn, 3, {guard_name}, require_negated=True):
+                    entry_issues.append(
+                        f"mesh_node.py _NodeRequestHandler.{verb} missing early 'if not {guard_name}' return guard"
+                    )
+    router_srv = REPO / "tools/sandrune/mesh_router.py"
+    if router_srv.is_file():
+        router_tree = ast.parse(router_srv.read_text(encoding="utf-8"), filename=str(router_srv))
+        for verb, window in (("do_GET", 8), ("do_POST", 6)):
+            handler_fn = _class_method(router_tree, "_RouterRequestHandler", verb)
+            if not _has_entry_guard(handler_fn, window, {"_authorized"}, require_negated=True):
+                entry_issues.append(
+                    f"mesh_router.py _RouterRequestHandler.{verb} missing early 'if not _authorized' return guard"
+                )
+            if not _has_assigned_result_guard(handler_fn, window, {"_check_request_origin"}):
+                entry_issues.append(
+                    f"mesh_router.py _RouterRequestHandler.{verb} missing early '_check_request_origin' result return guard"
+                )
+    if entry_issues:
+        fail(errors, "mesh_node.py/mesh_router.py entry-guard check failed: " + "; ".join(entry_issues))
+    else:
+        ok("mesh_node.py & mesh_router.py request-handler entry-guard invariants verified by AST")
+
+    # 6. Keep AGENTS.md under 25 KB so harness context loading never truncates verification gates
     agents_md = REPO / "AGENTS.md"
     if agents_md.is_file():
         sz = agents_md.stat().st_size

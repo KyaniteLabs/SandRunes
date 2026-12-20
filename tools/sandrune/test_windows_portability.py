@@ -323,11 +323,21 @@ class TestWindowsPortability(unittest.TestCase):
                 serve_args.foreground = True
                 seen_cmds: list[list[str]] = []
 
-                def fake_fg_run(cmd, **kwargs):
-                    seen_cmds.append(list(cmd))
-                    return subprocess.CompletedProcess(cmd, 0)
+                class _FakePopen:
+                    def __init__(self, cmd, **kwargs):
+                        seen_cmds.append(list(cmd))
+                        self.returncode = 0
 
-                with mock.patch.object(sandrune_cli.subprocess, "run", side_effect=fake_fg_run):
+                    def wait(self, timeout=None):
+                        return 0
+
+                    def terminate(self):
+                        pass
+
+                    def kill(self):
+                        pass
+
+                with mock.patch.object(sandrune_cli.subprocess, "Popen", _FakePopen):
                     fg_out = io.StringIO()
                     with redirect_stdout(fg_out):
                         sandrune_cli.cmd_serve(serve_args)

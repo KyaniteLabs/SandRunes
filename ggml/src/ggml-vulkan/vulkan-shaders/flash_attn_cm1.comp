@@ -23,6 +23,13 @@
 #include "flash_attn_dequant.glsl"
 #endif
 
+// Scores in base-2 units: the softmax scale and log2(e) fold into Q, so the
+// per-score exponential becomes a single exp2. Not used together with logit
+// softcap or the PROKV basis correction, which add scores in natural units.
+const bool USE_EXP2 = !LOGIT_SOFTCAP && !USE_PROKV;
+const float LOG2E = 1.4426950408889634f;
+const float LN2 = 0.6931471805599453f;
+
 // These need to be supported N,M values for a MatBc x MatBr x 16 coopmatmuladd
 const uint32_t MatBr = 16;
 const uint32_t MatBc = 16;
@@ -124,6 +131,7 @@ void main() {
     const uint32_t d_tiles = HSK_pad / 16;
 
     uint32_t q_offset = gqa_iq1*p.nb01 + (iq2*p.nb02+iq3*p.nb03) / 4;
+    const float q_scale = USE_EXP2 ? (p.scale * LOG2E) : p.scale;
 
     coopmat<FLOAT_TYPE, gl_ScopeSubgroup, 16, MatBr, gl_MatrixUseB> Qreg[Q_IN_REGS ? (d_tiles * q_tiles) : 1];
 
@@ -136,7 +144,7 @@ void main() {
                     uint32_t d = dbase * 4 + dvec;
                     FLOAT_TYPEV4 val = FLOAT_TYPEV4(0);
                     if (d < HSK / 4 && i * Br + r < N) {
-                        val = FLOAT_TYPEV4(data_qv4[q_offset / 4 + (i * Br + r) * q_stride / 4 + d] * p.scale);
+                        val = FLOAT_TYPEV4(data_qv4[q_offset / 4 + (i * Br + r) * q_stride / 4 + d] * q_scale);
                     }
                     Psh[r * qchunk_stride + dvec] = val;
                 }
@@ -167,10 +175,10 @@ void main() {
                 i * Br + r < N) {
                 if (GQA_TOK > 1) {
                     if (row_valid(r)) {
-                        Qf[r * qstride + d] = FLOAT_TYPEV4(data_qv4[(row_tok(r) * p.nb01 + (row_head(r) * p.nb02 + iq3 * p.nb03) / 4) / 4 + d] * p.scale);
+                        Qf[r * qstride + d] = FLOAT_TYPEV4(data_qv4[(row_tok(r) * p.nb01 + (row_head(r) * p.nb02 + iq3 * p.nb03) / 4) / 4 + d] * q_scale);
                     }
                 } else {
-                    Qf[r * qstride + d] = FLOAT_TYPEV4(data_qv4[q_offset / 4 + (i * Br + r) * q_stride / 4 + d] * p.scale);
+                    Qf[r * qstride + d] = FLOAT_TYPEV4(data_qv4[q_offset / 4 + (i * Br + r) * q_stride / 4 + d] * q_scale);
                 }
             }
         }
@@ -212,11 +220,14 @@ void main() {
         if (tid < Br) {
             uint r = tid;
             slope[r] = perElemOpComputeSlope(r, col_tid, ACC_TYPE(0), iq2);
+            if (USE_EXP2) {
+                slope[r] *= ACC_TYPE(LOG2E);
+            }
         }
     } else {
         if (tid < Br) {
             uint r = tid;
-            slope[r] = ACC_TYPE(1.0);
+            slope[r] = USE_EXP2 ? ACC_TYPE(LOG2E) : ACC_TYPE(1.0);
         }
     }
 
@@ -566,7 +577,7 @@ void main() {
                 }
                 rowmaxf = max(rowmaxf, float(sfsh[r_vec + (c * cols_per_iter + col_tid) * sfshstride][r_comp]));
             }
-            rowmaxf += FATTN_KQ_MAX_OFFSET;
+            rowmaxf += USE_EXP2 ? (FATTN_KQ_MAX_OFFSET * LOG2E) : FATTN_KQ_MAX_OFFSET;
             float Moldf = Mf[r];
 
             // Compute max across the row
@@ -576,15 +587,23 @@ void main() {
             // P = e^(S - M)
             // eM = e^(Mold - M)
             Mf[r] = max(rowmaxf, Moldf);
-            eMf[r] = exp(Moldf - Mf[r]);
+            eMf[r] = USE_EXP2 ? exp2(Moldf - Mf[r]) : exp(Moldf - Mf[r]);
 
             Lf[r] = eMf[r]*Lf[r];
         }
 
-        [[unroll]] for (uint32_t d0 = 0; d0 < HSV / 4; d0 += threads_per_rowgroup) {
-            const uint d_local = d0 / threads_per_rowgroup;
-            [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
-                Of[r][d_local] = O_TYPE(eMf[r]) * Of[r][d_local];
+        // O only needs rescaling when a row max actually grew: eM == 1.0 for every
+        // other row, and 1.0 * x is exact, so a warp-uniform skip changes no bits.
+        bool any_rescale = false;
+        [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
+            any_rescale = any_rescale || (eMf[r] != 1.0f);
+        }
+        if (subgroupAny(any_rescale)) {
+            [[unroll]] for (uint32_t d0 = 0; d0 < HSV / 4; d0 += threads_per_rowgroup) {
+                const uint d_local = d0 / threads_per_rowgroup;
+                [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
+                    Of[r][d_local] = O_TYPE(eMf[r]) * Of[r][d_local];
+                }
             }
         }
 
@@ -598,7 +617,7 @@ void main() {
                     Psh[col * psh_stride + row / 4] = FLOAT_TYPEV4(0.0f);
                 } else {
                     const vec4 mfvec = vec4(Mf[r], Mf[r + 1], Mf[r + 2], Mf[r + 3]);
-                    const FLOAT_TYPEV4 Pf = FLOAT_TYPEV4(exp(vec4(sfsh[row / 4 + col * sfshstride]) - mfvec));
+                    const FLOAT_TYPEV4 Pf = FLOAT_TYPEV4(USE_EXP2 ? exp2(vec4(sfsh[row / 4 + col * sfshstride]) - mfvec) : exp(vec4(sfsh[row / 4 + col * sfshstride]) - mfvec));
                     [[unroll]] for (uint32_t vec_idx = 0; vec_idx < 4; ++vec_idx) {
                         Lf[r + vec_idx] += Pf[vec_idx];
                     }
@@ -787,7 +806,7 @@ void main() {
             [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
                 if (tile_row(r) < N) {
                     perElemOpStoreCol0(tile_row(r), 0u, ACC_TYPE(Lf[r]), o_offset, iq2, N);
-                    perElemOpStoreCol0(tile_row(r), 0u, ACC_TYPE(Mf[r]), o_offset + p.ne1, iq2, N);
+                    perElemOpStoreCol0(tile_row(r), 0u, ACC_TYPE(USE_EXP2 ? Mf[r] * LN2 : Mf[r]), o_offset + p.ne1, iq2, N);
                 }
             }
         } else {
@@ -810,7 +829,7 @@ void main() {
                 if (row_ok && col_tid == 0) {
                     uint32_t lm_offset = HSV * p.ne1 * p.k_num * p.ne2 * p.ne3 + p.ne1 * 2 * (split_k_index + p.k_num * (global_row + p.ne2 * iq3));
                     data_o[lm_offset + head] = D_TYPE(Lf[r]);
-                    data_o[lm_offset + p.ne1 + head] = D_TYPE(Mf[r]);
+                    data_o[lm_offset + p.ne1 + head] = D_TYPE(USE_EXP2 ? Mf[r] * LN2 : Mf[r]);
                 }
             }
         }
@@ -821,19 +840,22 @@ void main() {
     if ((p.mask_n_head_log2 & SINK_ENABLE_BIT) != 0) {
         [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
             float sink = perElemOpGetSink(tile_row(r), 0u, ACC_TYPE(0), iq2);
+            if (USE_EXP2) {
+                sink *= LOG2E;
+            }
 
             float ms = 1.0f;
             float vs = 1.0f;
 
             if (sink > Mf[r]) {
-                ms = exp(Mf[r] - sink);
+                ms = USE_EXP2 ? exp2(Mf[r] - sink) : exp(Mf[r] - sink);
 
                 [[unroll]] for (uint32_t d0 = 0; d0 < HSV / 4; d0 += threads_per_rowgroup) {
                     const uint d_local = d0 / threads_per_rowgroup;
                     Of[r][d_local] *= O_TYPE(ms);
                 }
             } else {
-                vs = exp(sink - Mf[r]);
+                vs = USE_EXP2 ? exp2(sink - Mf[r]) : exp(sink - Mf[r]);
             }
 
             Lf[r] = Lf[r]*ms + vs;

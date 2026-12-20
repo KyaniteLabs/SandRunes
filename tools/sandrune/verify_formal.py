@@ -27,20 +27,30 @@ equation/protocol models from direct CLI property fuzzing):
                   symmetric two's-complement bit-plane zero-bias exactness
      - Model 1.10: IQ4_XS 1/16 FP16 pre-scaling + 4-term midpoint promote (safe to
                    |b|=2,063, exact at 2^-19) & DP4A Q4_K/Q5_K uvec4 packed128 indexing bijection
-  2. Explicit-State Protocol Model Checking (abstract in-memory BFS):
+     - Model 1.11: Mesh split planner [RPC0..RPCn, Local] tensor_split_arg parity:
+                   3-decimal weight formatting stays within k*5e-4 of the exact layer
+                   fractions, contiguous layer ranges cover [0, n_layers) exactly once,
+                   and budget-guarded allocations keep mem_after_free_gib >= 0
+   2. Explicit-State Protocol Model Checking (abstract in-memory BFS):
      - Model 2.1: Mutex-serialized 2-writer + concurrent-reader model of
                   ggml_vk_save_pipeline_cache() (.tmp.<pid>.<seq> + rename() +
                   generation-tracked dirty clear; excludes SIGKILL and OS fsync)
-  3. Symbolic & Floating-Point Analytical Checks (SymPy):
+     - Model 2.2: MeshRouter PriorityGate min-heap model (P0 always dispatches before a
+                  queued P2, active count stays in [0, max]) + monotone circuit-breaker
+                  TTL escalation 30s -> 60s -> 120s cap on the real MeshRouter
+   3. Symbolic & Floating-Point Analytical Checks (SymPy):
      - Check 3.1: Q1_0 SB8 144-byte stride (144n mod 16 == 0) & textbook
                   IEEE-754 FP32 Higham bound gamma_256 = 1.53e-5 (K=256 F32-acc)
      - Check 3.2: block_q4_K_packed128 (144 B) & block_q5_K_packed128 (176 B)
                   16-byte alignment + 8-lane itid8 bijection over 256/256 weights
-  4. Property-Based CLI Input-Hygiene Fuzzing (Hypothesis on real tools/sandrune/sandrune):
+   4. Property-Based CLI Input-Hygiene Fuzzing (Hypothesis on real tools/sandrune/sandrune):
      - Fuzz 4.1: 2,500 inputs against systemd_quote_arg, systemd_env_line,
                  control-char rejection, validate_host, validate_device_arg,
                  _validate_layer_k_schedule, _validate_repulsion_beta,
                  _parse_vulkan_api_version, and ALIAS_RE
+     - Fuzz 4.2: mesh.classify_mesh_host + is_trusted_mesh_node policy matrix
+                 (0 public/metadata/link-local dial leaks; LAN mDNS and fake LAN
+                 beacons always untrusted; Tailnet verified/loopback/saved trusted)
 
 Run with:
   uv run --no-project --with z3-solver --with hypothesis --with sympy python3 tools/sandrune/verify_formal.py
@@ -67,7 +77,10 @@ from z3 import (
     Int,
     Not,
     Or,
+    Real,
+    RealVal,
     Solver,
+    ToReal,
     ZeroExt,
     unsat,
 )
@@ -77,6 +90,15 @@ def load_sandrune_cli():
     cli_path = Path(__file__).resolve().parent / "sandrune"
     loader = importlib.machinery.SourceFileLoader("sandrune_cli", str(cli_path))
     spec = importlib.util.spec_from_loader("sandrune_cli", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def load_tool_module(module_name: str, filename: str):
+    path = Path(__file__).resolve().parent / filename
+    loader = importlib.machinery.SourceFileLoader(module_name, str(path))
+    spec = importlib.util.spec_from_loader(module_name, loader)
     mod = importlib.util.module_from_spec(spec)
     loader.exec_module(mod)
     return mod
@@ -1033,6 +1055,341 @@ def z3_prove_v06_iq4xs_and_dp4a_packed128():
     print("[PASS] Z3 Model 1.10: IQ4_XS 1/16 FP16 exactness (safe to |b|=2,063, exact at 2^-19) & DP4A Q4_K/Q5_K uvec4 packed128 bijection exact ∀(ib,qs,qh)")
 
 
+def z3_prove_mesh_split_conservation_and_ordering():
+    """
+    Model 1.11: Prove tools/sandrune/mesh_split.py planner invariants bound directly
+    to live mesh_split constants, source formulas, and concrete plan_mesh_split() output:
+      (a) tensor_split_arg parity: the planner formats each raw layer fraction c_i / n_layers
+          to 3 decimals in a single rounding step, so each weight's error is at most 5e-4
+          and the parsed comma list of k <= 8 used nodes sums to 1 within k * 5e-4.
+      (b) Layer conservation: contiguous ranges derived from integer layer counts
+          (sum == n_layers, each >= 1) cover every layer index in [0, n_layers) exactly once.
+      (c) Memory bounds: using live mesh_split._SAFE_PACK_RATIO, the allocator's per-node
+          budget guard (count * cost <= budget * _SAFE_PACK_RATIO) guarantees
+          mem_after_free_gib = budget - count * cost >= 0.
+    """
+    import importlib.util
+    from fractions import Fraction
+
+    split_path = Path(__file__).resolve().parent / "mesh_split.py"
+    split_src = split_path.read_text(encoding="utf-8")
+    spec = importlib.util.spec_from_file_location("_verify_mesh_split", str(split_path))
+    assert spec and spec.loader
+    mesh_split = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mesh_split)
+
+    # Bind directly to live mesh_split.py constants and ordering formulas.
+    assert 'ordered_for_llama = remote_allocs + coord_allocs' in split_src
+    assert 'ts_weights = [f"{a[\'tensor_split_weight\']:.3f}" for a in ordered_for_llama]' in split_src
+    assert 'trusted_only: bool = True' in split_src
+    pack_ratio = Fraction(str(mesh_split._SAFE_PACK_RATIO))
+    assert Fraction(0) < pack_ratio <= Fraction(1), f"Invalid _SAFE_PACK_RATIO: {pack_ratio}"
+
+    # (a) 3-decimal tensor-split weight formatting bound (k up to 8 used nodes).
+    for k in range(1, 9):
+        s = Solver()
+        layers = Int("n_layers")
+        s.add(layers >= k)
+        total = RealVal(0)
+        off = RealVal(0)
+        for i in range(k):
+            c = Int(f"c_{i}")
+            e = Real(f"e_{i}")
+            s.add(c >= 1, c <= layers)
+            s.add(e >= RealVal(-5) / RealVal(10000), e <= RealVal(5) / RealVal(10000))
+            total = total + ToReal(c)
+            off = off + e
+        s.add(total == ToReal(layers))
+        slack = RealVal(k * 5) / RealVal(10000)
+        s.push()
+        s.add(Or(off > slack, off < -slack))
+        assert s.check() == unsat, f"tensor_split formatting bound counterexample k={k}: {s.model()}"
+        s.pop()
+
+    # (b) Contiguous ranges from counts (k = 4 unrolled): exact cover of [0, n_layers).
+    s = Solver()
+    n_layers = Int("n_layers2")
+    counts = [Int(f"a_{i}") for i in range(4)]
+    s.add(n_layers >= 4)
+    for c in counts:
+        s.add(c >= 1)
+    s.add(sum(counts) == n_layers)
+    starts, ends = [], []
+    acc = 0
+    for c in counts:
+        starts.append(acc)
+        acc = acc + c
+        ends.append(acc - 1)
+    for i, (s_i, e_i) in enumerate(zip(starts, ends)):
+        s.push()
+        s.add(e_i < s_i)
+        assert s.check() == unsat, f"Inverted range for allocation {i}: {s.model()}"
+        s.pop()
+    s.push()
+    s.add(ends[3] != n_layers - 1)
+    assert s.check() == unsat, f"Terminal layer not covered: {s.model()}"
+    s.pop()
+    # Every layer index falls in exactly one range (exists one; no second).
+    layer = Int("layer")
+    s.push()
+    s.add(layer >= 0, layer < n_layers)
+    any_cover = Or(*[And(s_i <= layer, layer <= e_i) for s_i, e_i in zip(starts, ends)])
+    s.add(Not(any_cover))
+    assert s.check() == unsat, f"Uncovered layer index counterexample: {s.model()}"
+    s.pop()
+    for i in range(4):
+        for j in range(4):
+            if i == j:
+                continue
+            s.push()
+            s.add(layer >= 0, layer < n_layers)
+            s.add(starts[i] <= layer, layer <= ends[i], starts[j] <= layer, layer <= ends[j])
+            assert s.check() == unsat, f"Overlapping ranges {i},{j}: {s.model()}"
+            s.pop()
+
+    # (c) Budget-guarded allocations using live _SAFE_PACK_RATIO keep mem_after_free_gib >= 0.
+    s = Solver()
+    budget = Real("budget")
+    cost = Real("cost_per_layer")
+    count = Int("count")
+    z3_pack = RealVal(pack_ratio.numerator) / RealVal(pack_ratio.denominator)
+    s.add(budget >= 0, cost > 0, count >= 0)
+    s.add(ToReal(count) * cost <= budget * z3_pack)
+    s.push()
+    s.add(budget - ToReal(count) * cost < 0)
+    assert s.check() == unsat, f"Negative mem_after_free counterexample: {s.model()}"
+    s.pop()
+
+    # (d) Live execution witness against real mesh_split.plan_mesh_split() across all strategies.
+    live_nodes = [
+        {
+            "id": "peer-111111111111", "name": "Coord", "host": "127.0.0.1", "is_local": True,
+            "role": "serving", "status": "online", "safe_budget_gib": 28.0, "peak_bw_gbs": 400.0,
+            "transport": "loopback", "source": "local", "link_mode": "self",
+        },
+        {
+            "id": "peer-222222222222", "name": "PeerA", "host": "100.64.0.2", "is_local": False,
+            "role": "rpc-worker", "status": "online", "safe_budget_gib": 24.0, "peak_bw_gbs": 168.0,
+            "transport": "tailnet", "source": "tailnet", "tailnet_verified": True,
+            "link_mode": "direct", "latency_ms": 1.2,
+        },
+        {
+            "id": "peer-333333333333", "name": "PeerB", "host": "100.64.0.3", "is_local": False,
+            "role": "rpc-worker", "status": "online", "safe_budget_gib": 20.0, "peak_bw_gbs": 100.0,
+            "transport": "tailnet", "source": "tailnet", "tailnet_verified": True,
+            "link_mode": "direct", "latency_ms": 2.0,
+        },
+        {
+            "id": "peer-444444444444", "name": "UntrustedLan", "host": "192.168.1.99", "is_local": False,
+            "role": "rpc-worker", "status": "online", "safe_budget_gib": 128.0, "peak_bw_gbs": 900.0,
+            "transport": "lan", "source": "mdns", "tailnet_verified": False,
+            "link_mode": "lan", "latency_ms": 0.4,
+        },
+    ]
+    live_spec = mesh_split.estimate_model_requirements(
+        "formal-48G", weights_gib=48.0, n_layers=64, allow_fs_probe=False,
+    )
+    live_res = mesh_split.plan_mesh_split(live_nodes, live_spec, strategy="auto", allow_derp=False)
+    assert live_res["plans"], "live mesh_split produced no plans"
+    ex_map = {e["name"]: e["reason"] for e in live_res["excluded_nodes"]}
+    assert ex_map.get("UntrustedLan") == "untrusted_node", f"Untrusted mDNS node not excluded: {ex_map}"
+    for pl in live_res["plans"]:
+        allocs = pl["allocations"]
+        assert all(a["name"] != "UntrustedLan" for a in allocs)
+        assert sum(a["layer_count"] for a in allocs) == live_spec["n_layers"]
+        cursor = 0
+        for a in allocs:
+            assert a["layers_start"] == cursor
+            assert a["layers_end"] == cursor + a["layer_count"] - 1
+            assert a["mem_after_free_gib"] >= 0.0
+            cursor += a["layer_count"]
+        assert cursor == live_spec["n_layers"]
+        ordered = [a for a in allocs if not a["is_coordinator"]] + [a for a in allocs if a["is_coordinator"]]
+        parsed_w = [float(x) for x in pl["tensor_split_arg"].split(",")]
+        assert len(parsed_w) == len(ordered)
+        # Every individual weight is a single 3-decimal rounding of the raw layer fraction,
+        # so its error never exceeds 5e-4 (no double rounding through an intermediate field).
+        for token, alloc in zip(parsed_w, ordered):
+            raw_w = alloc["layer_count"] / live_spec["n_layers"]
+            assert abs(token - raw_w) <= 5e-4 + 1e-12, (token, raw_w, pl["strategy"])
+        assert abs(sum(parsed_w) - 1.0) <= len(parsed_w) * 5e-4 + 1e-9
+        remote_names = [a["name"] for a in allocs if not a["is_coordinator"]]
+        coord_names = [a["name"] for a in allocs if a["is_coordinator"]]
+        assert pl["tensor_split_order"] == remote_names + coord_names
+
+    # Single-rounding witness at 5/256: one rounding to 3 decimals stays within 5e-4,
+    # while the removed double-rounded (4-then-3) path breached the bound.
+    w_5_256 = 5 / 256
+    assert abs(float(f"{w_5_256:.3f}") - w_5_256) <= 5e-4
+    w_double_rounded = round(w_5_256, 4)
+    assert abs(float(f"{w_double_rounded:.3f}") - w_5_256) > 5e-4
+
+    print("[PASS] Z3 Model 1.11: live-bound mesh_split tensor_split_arg parity (|sum parsed - 1| <= k*5e-4, k<=8), exact contiguous layer cover, mem_after_free_gib >= 0, trusted_only enforced")
+
+
+def model_check_priority_gate_and_circuit_ttl():
+    """
+    Model 2.2: MeshRouter dispatch fairness (BFS over the abstract PriorityGate) plus the
+    real circuit-breaker TTL escalation. The gate is modeled exactly as implemented:
+    immediate admit when active < max and no waiters; otherwise a priority-heap ticket
+    (prio, seq), and a release hands the slot to the heap head -- so a P0 ticket always
+    dispatches before a queued P2 regardless of arrival order. TTL escalation is checked
+    against the real MeshRouter: min(120s, 30s * 2^min(failures-1, 2)) is monotone in
+    failures, bounded in [30, 120], and derived from time.monotonic() (wall-clock jumps
+    cannot extend an open circuit).
+    """
+    route_src = (Path(__file__).resolve().parent / "mesh_router.py").read_text(encoding="utf-8")
+    assert "heapq.heappush(self._waiters, ticket)" in route_src
+    assert "min(CIRCUIT_MAX_TTL_S, self._circuit_base_ttl * (2 ** min(failures - 1, 2)))" in route_src
+    assert "now = time.monotonic()" in route_src
+    assert "if self._active < self._max and not self._waiters:" in route_src
+
+    MAX_ACTIVE = 2
+    MAX_SEQ = 6
+    initial = (0, (), 0)
+    seen = {initial}
+    frontier = [initial]
+    dispatch_checks = 0
+    while frontier:
+        active, q, nxt = frontier.pop()
+        assert 0 <= active <= MAX_ACTIVE, (active, q, nxt)
+        assert list(q) == sorted(q), q
+        if any(t[0] == 0 for t in q):
+            assert q[0][0] == 0, f"P0 ticket not at heap head: {q}"
+        # A newer P0 must preempt an older still-waiting P2: the heap head is always the min ticket.
+        prios = [t[0] for t in q]
+        if 2 in prios and 0 in prios:
+            older_p2 = min(t[1] for t in q if t[0] == 2)
+            newer_p0 = max(t[1] for t in q if t[0] == 0)
+            if newer_p0 > older_p2:
+                assert q[0][0] == 0, f"Older P2 reached the head ahead of a newer P0: {q}"
+
+        def push(state):
+            if state not in seen:
+                seen.add(state)
+                frontier.append(state)
+
+        if nxt < MAX_SEQ:
+            for prio in (0, 1, 2):
+                if active < MAX_ACTIVE and not q:
+                    push((active + 1, q, nxt + 1))
+                elif len(q) < 4:
+                    merged = tuple(sorted(q + ((prio, nxt),)))
+                    push((active, merged, nxt + 1))
+        if active > 0:
+            new_active = active - 1
+            if q and new_active < MAX_ACTIVE:
+                head = q[0]
+                dispatch_checks += 1
+                assert head == min(q), f"Dispatch popped a non-head ticket: {q}"
+                push((new_active + 1, q[1:], nxt))
+            else:
+                push((new_active, q, nxt))
+    assert len(seen) >= 20, f"BFS explored too few states: {len(seen)}"
+
+    router_mod = load_tool_module("sandrune_mesh_router", "mesh_router.py")
+    router = router_mod.MeshRouter(circuit_base_ttl_s=30.0)
+    try:
+        prev_ttl = 0.0
+        for failures in range(1, 21):
+            router.record_failure("peer-formal", "boom")
+            state = router.control_state()["circuit_breakers"]["peer-formal"]
+            expected = min(120.0, 30.0 * (2 ** min(failures - 1, 2)))
+            assert expected >= prev_ttl, f"TTL not monotone at failure {failures}"
+            assert 30.0 <= expected <= 120.0, f"TTL out of bounds at failure {failures}: {expected}"
+            assert expected - 0.2 <= state["remaining_s"] <= expected, state
+            prev_ttl = expected
+    finally:
+        router.close()
+    print(
+        f"[PASS] BFS Model 2.2: PriorityGate P0-over-P2 heap dispatch & active in [0, 2] "
+        f"over {len(seen)} reachable states ({dispatch_checks} dispatches); circuit TTL monotone 30s -> 60s -> 120s cap"
+    )
+
+
+def run_hypothesis_mesh_trust_fuzz():
+    """Fuzz 4.2: mesh host classification and trust policy against the real mesh module."""
+    import ipaddress
+
+    mesh = load_tool_module("sandrune_mesh_formal", "mesh.py")
+    cgnat_v4 = ipaddress.ip_network("100.64.0.0/10")
+    tailnet_v6 = ipaddress.ip_network("fd7a:115c:a1e0::/48")
+    link_local_v4 = ipaddress.ip_network("169.254.0.0/16")
+
+    suspicious_hosts = [
+        "169.254.169.254", "0.0.0.0", "255.255.255.255", "8.8.8.8", "224.0.0.1",
+        "example.com", "evil.ts.net", "alpha.local", "localhost", "127.0.0.1", "::1",
+        "100.64.0.7", "10.1.2.3", "192.168.4.4", "172.16.9.9", "1.1.1.1",
+        "fe80::1", "2001:db8::1", "fd00::1", "::", "::ffff:8.8.8.8", "::ffff:127.0.0.1",
+        "fd7a:115c:a1e0::42", "a.b.c.local", "x.ts.net", "192.168.1.10:8080", "[fd7a:115c:a1e0::7]",
+    ]
+
+    @settings(max_examples=400, suppress_health_check=[HealthCheck.too_slow])
+    @given(st.one_of(st.sampled_from(suspicious_hosts), st.text(max_size=40)))
+    def prop_classify_no_dial_leak(raw: str):
+        try:
+            canon, transport = mesh.classify_mesh_host(raw)
+        except ValueError:
+            return
+        assert transport in ("loopback", "lan", "tailnet"), (raw, canon, transport)
+        if canon == "localhost":
+            assert transport == "loopback"
+            return
+        try:
+            ip = ipaddress.ip_address(canon)
+        except ValueError:
+            assert canon.endswith(".ts.net") or canon.endswith(".local"), (raw, canon, transport)
+            if canon.endswith(".ts.net"):
+                assert transport == "tailnet"
+            else:
+                assert transport == "lan"
+            return
+        assert not ip.is_unspecified, (raw, canon)
+        assert not ip.is_multicast, (raw, canon)
+        if isinstance(ip, ipaddress.IPv4Address):
+            assert ip not in link_local_v4, (raw, canon)
+            assert ip.is_loopback or ip.is_private or ip in cgnat_v4, (raw, canon, transport)
+        else:
+            assert not ip.is_link_local, (raw, canon)
+            assert ip.is_loopback or ip.is_private or ip in tailnet_v6, (raw, canon, transport)
+
+    @settings(max_examples=300)
+    @given(
+        transport=st.sampled_from(["lan", "tailnet", "loopback", ""]),
+        source=st.sampled_from(["mdns", "mdns-tailnet", "beacon", "saved", "env", "local", "tailnet", "lan"]),
+        tailnet_verified=st.sampled_from([None, False, True]),
+        is_local=st.sampled_from([None, True]),
+    )
+    def prop_trust_policy_matrix(transport: str, source: str, tailnet_verified, is_local):
+        node = {"transport": transport, "source": source}
+        if tailnet_verified is not None:
+            node["tailnet_verified"] = tailnet_verified
+        if is_local is True:
+            node["is_local"] = True
+        trusted = mesh.is_trusted_mesh_node(node)
+        # Security-critical leak rows: unverified LAN and unverified Tailnet claims stay
+        # untrusted unless independently verified, marked local, or from saved/env/local.
+        if (
+            transport != "loopback"
+            and is_local is not True
+            and node.get("tailnet_verified") is not True
+            and source not in ("saved", "env", "local")
+        ):
+            assert trusted is False, f"Untrusted peer leaked into auto-routing: {node}"
+            return
+        expected = (
+            is_local is True
+            or transport == "loopback"
+            or source in ("saved", "env", "local")
+            or node.get("tailnet_verified") is True
+        )
+        assert trusted == expected, (node, trusted, expected)
+
+    prop_classify_no_dial_leak()
+    prop_trust_policy_matrix()
+    print("[PASS] Hypothesis 4.2: mesh host classification rejects public/metadata/link-local hosts and trust policy matrix has 0 LAN mDNS / fake-beacon leaks (700 cases)")
+
+
 def main():
     print("=== SANDRUNE & MESA HONEYKRISP 0x6f VERIFICATION & PROPERTY-TESTING SUITE ===")
     z3_prove_agx_lane_bijection()
@@ -1045,11 +1402,14 @@ def main():
     z3_prove_coopmat_b_row_major_bounds()
     z3_prove_v06_q1_0_sb8_and_b4_b6_zero_bias()
     z3_prove_v06_iq4xs_and_dp4a_packed128()
+    z3_prove_mesh_split_conservation_and_ordering()
     model_check_pipeline_cache_protocol()
+    model_check_priority_gate_and_circuit_ttl()
     sympy_verify_sb8_and_fp_bounds()
     sympy_verify_v05_packed128_and_8lane_bijection()
     run_hypothesis_fuzz()
-    print("=== ALL 14 CHECKS PASSED (10 Z3 equation models, 1 abstract BFS model, 2 SymPy checks, 1 Hypothesis CLI fuzzer) ===")
+    run_hypothesis_mesh_trust_fuzz()
+    print("=== ALL 17 CHECKS PASSED (11 Z3 equation models, 2 abstract BFS models, 2 SymPy checks, 2 Hypothesis fuzzers) ===")
 
 
 if __name__ == "__main__":

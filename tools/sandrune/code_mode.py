@@ -6,6 +6,7 @@ not a public or multi-tenant Python execution service.
 
 from __future__ import annotations
 
+import atexit
 import ast
 import contextvars
 import functools
@@ -18,6 +19,7 @@ import os
 from pathlib import Path
 import re
 import sys
+import threading
 import time
 from types import SimpleNamespace
 from typing import Callable
@@ -31,12 +33,14 @@ sr.recommend(task="general", ctx=8192, min_tps=15.0, kv_type="auto", mem_gib=Non
 sr.advise(model_path=None, task="general", ctx=8192, min_tps=15.0) -> dict
 sr.fleet() -> dict  # machines
 sr.peers(include_mdns=True, include_tailnet=True, include_local=True, timeout_s=1.2) -> dict  # discovered LAN/Tailnet mesh peers
+sr.mesh_topology(include_mdns=True, include_tailnet=True, include_local=True, timeout_s=1.2) -> dict  # full LAN/Tailnet roles (serving, standby, rpc-worker, client-only, tailnet-peer) and link quality
+sr.mesh_split(model=None, weights_gib=None, ctx=8192, kv_type="q8_0", strategy="auto", allow_derp=False, max_nodes=4) -> dict  # preview heterogeneous ggml-rpc layer split plans
 sr.evolve() -> dict  # local telemetry if available
 sr.doctor() -> dict  # health checks and warnings
 sr.serve_cmd(model, ctx=8192, kv_type="auto", host="127.0.0.1", port=8080, cpu_only=False, draft_model=None, spec_type=None) -> dict
     # cmd (argv), command (shell text). Preview only. Use a .gguf path.
 sr.help() -> str
-sr.chat(prompt, model=None, max_tokens=256, temperature=0.2, peer_id=None) -> str  # opt-in, localhost or verified mesh peer_id
+sr.chat(prompt, model=None, max_tokens=256, temperature=0.2, peer_id=None) -> str  # opt-in, localhost, verified mesh peer_id, or "auto"/"__auto__" smart routing via MeshRouter
 Host-Mediated MCP Bridge (mcp is already available; progressive discovery, zero prompt bloat)
 mcp.servers() -> list[dict]  # configured MCP servers (name, transport, description)
 mcp.tools(server, query=None) -> list[dict]  # discover tool names and schemas on demand
@@ -71,6 +75,8 @@ def get_sdk_manifest() -> dict:
         ("mcp", "Discover MCP tools", "List configured MCP servers and search tools on demand.",
          'servers = mcp.servers()\nprint("MCP servers:", [s["name"] for s in servers])\n'
          'if servers:\n    print(mcp.tools(servers[0]["name"]))'),
+        ("mesh", "Inspect mesh roles", "Summarize discovered LAN/Tailnet node roles and link modes.",
+         't = sr.mesh_topology(include_mdns=False, include_tailnet=False, timeout_s=0.6)\nprint("Mesh roles:", t["counts"])'),
     ]
     return {"version": "1", "sdk_spec": CODE_MODE_SDK_SPEC, "capabilities": list(_ALL_CAPABILITIES),
             "mcp_capabilities": _MCP_CAPABILITIES.copy(),
@@ -257,6 +263,131 @@ def _mesh_module():
 
 
 @functools.lru_cache(maxsize=1)
+def _mesh_split_module():
+    root = Path(__file__).resolve().parent
+    path = root / "mesh_split.py"
+    if not path.is_file():
+        return None
+    key = "_code_mode_mesh_split"
+    spec = importlib.util.spec_from_file_location(key, str(path))
+    if spec is None or spec.loader is None:
+        return None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[key] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+@functools.lru_cache(maxsize=1)
+def _mesh_router_module():
+    root = Path(__file__).resolve().parent
+    path = root / "mesh_router.py"
+    if not path.is_file():
+        return None
+    key = "_code_mode_mesh_router"
+    spec = importlib.util.spec_from_file_location(key, str(path))
+    if spec is None or spec.loader is None:
+        return None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[key] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+_SHARED_MESH_ROUTER_LOCK = threading.Lock()
+_SHARED_MESH_ROUTER = None
+
+
+def _get_shared_mesh_router(router_mod):
+    """Return one process-wide MeshRouter so circuit/prefix-affinity state survives across calls."""
+    global _SHARED_MESH_ROUTER
+    with _SHARED_MESH_ROUTER_LOCK:
+        if _SHARED_MESH_ROUTER is None:
+            ctrl_path = Path.home() / ".config" / "sandrune" / "mesh_control.json"
+            router = router_mod.MeshRouter(control_state_path=ctrl_path)
+            atexit.register(router.close)
+            _SHARED_MESH_ROUTER = router
+        return _SHARED_MESH_ROUTER
+
+
+def _strip_secrets(data):
+    if isinstance(data, dict):
+        return {k: _strip_secrets(v) for k, v in data.items() if k not in ("token", "control_token")}
+    if isinstance(data, list):
+        return [_strip_secrets(v) for v in data]
+    if isinstance(data, tuple):
+        return tuple(_strip_secrets(v) for v in data)
+    return data
+
+
+def _complete_auto_routed(messages, model, max_tokens, temperature, timeout_val, *, server_url=None):
+    import http.client
+
+    mesh_mod = _mesh_module()
+    router_mod = _mesh_router_module()
+    if mesh_mod is None or router_mod is None:
+        if server_url:
+            return _complete(server_url, messages, model, max_tokens, temperature, timeout_val)
+        raise RuntimeError("SandRunes mesh routing modules unavailable")
+    topo = mesh_mod.discover_mesh_topology(
+        include_mdns=True,
+        include_tailnet=True,
+        include_local=True,
+        timeout_s=min(2.0, timeout_val),
+        mdns_timeout_s=0.35,
+    )
+    router = _get_shared_mesh_router(router_mod)
+    candidates = router.select_candidates(
+        [n for n in (topo.get("nodes") or []) if mesh_mod.is_trusted_mesh_node(n)],
+        messages=messages,
+        requested_model=model or "",
+        route="auto",
+    )
+    if not candidates:
+        if server_url:
+            return _complete(server_url, messages, model, max_tokens, temperature, timeout_val)
+        raise RuntimeError("no healthy serving mesh nodes available")
+    saved_by_id = {sp["id"]: sp for sp in mesh_mod.load_saved_peers()}
+    last_err = ""
+    for cand in candidates:
+        nid = str(cand.get("id") or "")
+        nname = str(cand.get("name") or cand.get("host") or nid)
+        try:
+            pinned = mesh_mod.resolve_and_pin_mesh_host(
+                str(cand["host"]),
+                int(cand["port"]),
+                scheme=str(cand.get("scheme", "http")),
+            )
+            token = None
+            sp = saved_by_id.get(nid)
+            if sp and sp.get("token"):
+                token, quarantined = mesh_mod._token_allowed_for_pinned(sp, pinned)
+                if quarantined:
+                    raise ValueError("saved bearer token quarantined due to IP/scheme mismatch")
+            req_model = model if (model and model not in ("auto", "default")) else (cand.get("active_model") or None)
+            result = _complete(
+                cand.get("base_url") or "",
+                messages,
+                req_model,
+                max_tokens,
+                temperature,
+                timeout_val,
+                allow_private_peer=True,
+                bearer_token=token,
+                pinned_peer=pinned,
+            )
+            router.record_success(
+                nid, prefix_hash=router_mod.compute_prefix_hash(messages), model=req_model or "",
+            )
+            return result
+        except (OSError, ValueError, RuntimeError, http.client.HTTPException) as exc:
+            last_err = f"{nname}: {_error(exc)}"
+            router.record_failure(nid, last_err)
+            continue
+    raise RuntimeError(f"all serving mesh nodes failed ({last_err})")
+
+
+@functools.lru_cache(maxsize=1)
 def _mcp_bridge_module():
     root = Path(__file__).resolve().parent
     path = root / "mcp_bridge.py"
@@ -327,7 +458,7 @@ def build_default_host_handlers(*, server_url: str | None = None, allow_chat: bo
             rem = eff_dl - time.monotonic()
             if rem <= 0.0:
                 raise TimeoutError("Code Mode deadline exceeded")
-            return min(base, max(0.05, rem))
+            return min(base, rem)
         return base
 
     def status():
@@ -408,14 +539,103 @@ def build_default_host_handlers(*, server_url: str | None = None, allow_chat: bo
         mesh_mod = _mesh_module()
         if mesh_mod is None:
             return {"peers": [], "count": 0}
+        eff_timeout = _remaining_timeout(float(timeout_s))
         discovered = mesh_mod.discover_mesh_peers(
             include_mdns=include_mdns,
             include_tailnet=include_tailnet,
             include_local=include_local,
-            timeout_s=float(timeout_s),
+            timeout_s=eff_timeout,
+            mdns_timeout_s=min(0.6, eff_timeout),
         )
         safe = [{k: v for k, v in p.items() if k != "token"} for p in discovered]
         return _clean({"peers": safe, "count": len(safe)})
+
+    def mesh_topology(include_mdns=True, include_tailnet=True, include_local=True, timeout_s=1.2):
+        for flag_name, flag_val in (("include_mdns", include_mdns),
+                                    ("include_tailnet", include_tailnet),
+                                    ("include_local", include_local)):
+            if type(flag_val) is not bool:
+                raise ValueError(f"{flag_name} must be a bool")
+        _number("timeout_s", timeout_s, 10.0)
+        mesh_mod = _mesh_module()
+        if mesh_mod is None:
+            return {
+                "tailscale": {"available": False, "online_count": 0, "total_count": 0},
+                "counts": {"serving": 0, "standby": 0, "rpc_worker": 0, "client_only": 0,
+                           "tailnet_other": 0, "offline": 0, "sandrune_total": 0, "total": 0},
+                "nodes": [],
+            }
+        eff_timeout = _remaining_timeout(float(timeout_s))
+        topo = mesh_mod.discover_mesh_topology(
+            include_mdns=include_mdns,
+            include_tailnet=include_tailnet,
+            include_local=include_local,
+            timeout_s=eff_timeout,
+            mdns_timeout_s=min(0.6, eff_timeout),
+        )
+        return _clean(_strip_secrets(topo))
+
+    def mesh_split(model=None, weights_gib=None, ctx=8192, kv_type="q8_0", strategy="auto",
+                   allow_derp=False, max_nodes=4):
+        _integer("ctx", ctx, 1, rec.MAX_CTX_TOKENS)
+        _integer("max_nodes", max_nodes, 1, 16)
+        if type(allow_derp) is not bool:
+            raise ValueError("allow_derp must be a bool")
+        clean_strat = _label("strategy", strategy, 32).strip().lower()
+        if clean_strat not in ("auto", "min-latency", "balanced-pipeline", "memory-weighted"):
+            raise ValueError("invalid strategy")
+        clean_kv = _label("kv_type", kv_type, 32).strip().lower()
+        if clean_kv not in cli.KV_TYPES_VALID | {"auto"}:
+            raise ValueError("invalid kv_type")
+        clean_model = None
+        if model is not None:
+            clean_model = _label("model", model, 256).strip()
+        w_gib = None
+        if weights_gib is not None:
+            _number("weights_gib", weights_gib, 4096.0)
+            w_gib = float(weights_gib)
+        smod = _mesh_split_module()
+        if smod is None:
+            raise RuntimeError("SandRunes mesh split module unavailable")
+        mesh_mod = _mesh_module()
+        if mesh_mod is not None:
+            eff_probe = _remaining_timeout(2.0)
+            topo = mesh_mod.discover_mesh_topology(
+                include_mdns=True,
+                include_tailnet=True,
+                include_local=True,
+                timeout_s=min(1.5, eff_probe),
+                mdns_timeout_s=min(0.35, eff_probe),
+            )
+            nodes = topo.get("nodes") or []
+        else:
+            nodes = []
+        if clean_model and w_gib is None:
+            try:
+                for entry in models():
+                    if entry.get("name") == clean_model or entry.get("display_name") == clean_model:
+                        w_gib = float(entry.get("size_gib") or 0.0) or None
+                        break
+            except (OSError, ValueError, RuntimeError) as exc:
+                print(f"sandrune code-mode: local model lookup skipped ({type(exc).__name__})", file=sys.stderr)
+        if not clean_model and w_gib is None:
+            clean_model = "example-20GiB-model"
+            w_gib = 20.0
+        spec = smod.estimate_model_requirements(
+            clean_model,
+            weights_gib=w_gib,
+            n_ctx=ctx,
+            kv_type=clean_kv,
+            model_name=clean_model,
+            allow_fs_probe=False,
+        )
+        return _clean(_strip_secrets(smod.plan_mesh_split(
+            nodes,
+            spec,
+            strategy=clean_strat,
+            allow_derp=allow_derp,
+            max_nodes=max_nodes,
+        )))
 
     def evolve():
         tui = _script("sandrune-tui")
@@ -467,6 +687,12 @@ def build_default_host_handlers(*, server_url: str | None = None, allow_chat: bo
         timeout_val = _remaining_timeout(60.0)
         if peer_id is not None:
             clean_peer_id = _label("peer_id", peer_id, 64)
+            if clean_peer_id in ("auto", "__auto__"):
+                return _complete_auto_routed(
+                    [{"role": "user", "content": prompt}],
+                    model, max_tokens, temperature, timeout_val,
+                    server_url=server_url,
+                )
             mesh_mod = _mesh_module()
             if mesh_mod is None:
                 raise RuntimeError("SandRunes mesh module unavailable")
@@ -535,7 +761,8 @@ def build_default_host_handlers(*, server_url: str | None = None, allow_chat: bo
         ), keep_whitespace=True)
 
     handlers = dict(status=status, models=models, recommend=recommend, advise=advise, fleet=fleet,
-                    peers=peers, evolve=evolve, doctor=doctor, serve_cmd=serve_cmd,
+                    peers=peers, mesh_topology=mesh_topology, mesh_split=mesh_split,
+                    evolve=evolve, doctor=doctor, serve_cmd=serve_cmd,
                     help=lambda: CODE_MODE_SDK_SPEC)
     if allow_mcp:
         handlers["mcp.servers"] = mcp_servers
@@ -1287,21 +1514,25 @@ def run_unified_chat_turn(prompt: str, *, history: list[dict] | None = None,
         raise ValueError("prompt must contain 1 to 32768 characters")
     clean_history = validate_chat_history(history)
     resolved_peer = None
+    auto_route = False
     target_url = server_url or _DEFAULT_URL
     if completion_fn is None:
         if peer_id is not None:
             clean_peer_id = _label("peer_id", peer_id, 64)
-            mesh_mod = _mesh_module()
-            if mesh_mod is None:
-                raise RuntimeError("SandRunes mesh module unavailable")
-            if not mesh_mod.is_valid_peer_id(clean_peer_id):
-                raise ValueError("invalid peer_id format")
-            discovered = mesh_mod.discover_mesh_peers(
-                include_mdns=True, include_tailnet=True, include_local=True,
-                timeout_s=min(2.0, float(timeout_s)),
-            )
-            resolved_peer = mesh_mod.resolve_peer_for_chat(clean_peer_id, discovered, trusted_only=True)
-            target_url = resolved_peer["base_url"]
+            if clean_peer_id in ("auto", "__auto__"):
+                auto_route = True
+            else:
+                mesh_mod = _mesh_module()
+                if mesh_mod is None:
+                    raise RuntimeError("SandRunes mesh module unavailable")
+                if not mesh_mod.is_valid_peer_id(clean_peer_id):
+                    raise ValueError("invalid peer_id format")
+                discovered = mesh_mod.discover_mesh_peers(
+                    include_mdns=True, include_tailnet=True, include_local=True,
+                    timeout_s=min(2.0, float(timeout_s)),
+                )
+                resolved_peer = mesh_mod.resolve_peer_for_chat(clean_peer_id, discovered, trusted_only=True)
+                target_url = resolved_peer["base_url"]
         else:
             _endpoint(target_url)
     elif allow_chat and server_url is not None:
@@ -1313,6 +1544,11 @@ def run_unified_chat_turn(prompt: str, *, history: list[dict] | None = None,
     def _call_model(msgs: list[dict[str, str]]) -> str:
         if completion_fn is not None:
             return completion_fn([m.copy() for m in msgs])
+        if auto_route:
+            return _complete_auto_routed(
+                msgs, model, 1536, 0.2, llm_timeout,
+                server_url=server_url,
+            )
         if resolved_peer is not None:
             return _complete(
                 resolved_peer["base_url"], msgs, model, 1536, 0.2, llm_timeout,
