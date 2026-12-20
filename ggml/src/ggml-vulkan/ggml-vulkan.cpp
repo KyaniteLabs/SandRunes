@@ -8327,6 +8327,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     }
 
     ggml_vk_create_pipeline(device, device->pipeline_add_id_f32, "add_id_f32", add_id_f32_len, add_id_f32_data, "main", 4, sizeof(vk_op_add_id_push_constants), {1, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_moe_reduce_f32, "moe_reduce_f32", moe_reduce_f32_len, moe_reduce_f32_data, "main", 3, sizeof(vk_op_moe_reduce_push_constants), {1, 1, 1}, {}, 1);
 
     ggml_vk_create_pipeline(device, device->pipeline_acc_f32, "acc_f32", acc_f32_len, acc_f32_data, "main", 3, sizeof(vk_op_binary_push_constants), {512, 1, 1}, {0, 1}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_set_f32, "set_f32", acc_f32_len, acc_f32_data, "main", 3, sizeof(vk_op_binary_push_constants), {512, 1, 1}, {0, 0}, 1);
@@ -10606,6 +10607,8 @@ vk_device ggml_vk_get_device(size_t idx) {
         device->serialize_submissions = getenv("GGML_VK_SERIALIZE_SUBMISSIONS") != nullptr;
 
         device->disable_fusion = getenv("GGML_VK_DISABLE_FUSION") != nullptr;
+        const char * env_dmoe = getenv("GGML_VK_DISABLE_FUSE_MOE_REDUCE");
+        device->disable_moe_reduce_fusion = env_dmoe != nullptr && env_dmoe[0] != '\0' && strcmp(env_dmoe, "0") != 0;
         const char * env_dfm = getenv("GGML_VK_DISABLE_FWHT_MUL_FUSION");
         device->disable_fwht_mul_fusion = env_dfm != nullptr && env_dfm[0] != '\0' && strcmp(env_dfm, "0") != 0;
         const char * env_dfv = getenv("GGML_VK_DISABLE_FWHT_VEC");
@@ -20931,6 +20934,31 @@ void ggml_vk_snake_dispatch_fused(ggml_backend_vk_context * ctx, vk_context& sub
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { x_buf, a_buf, inv_b_buf, dst_buf }, pc, ggml_vk_nrows_elements(pc.ne));
 }
 
+// Fused MoE weighted expert reduction; see ggml_vk_can_fuse_moe_reduce.
+void ggml_vk_moe_reduce(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx) {
+    const ggml_tensor * mul = cgraph->nodes[node_idx];
+    const ggml_tensor * experts = mul->src[0];
+    const ggml_tensor * weights = mul->src[1];
+    const ggml_tensor * dst = cgraph->nodes[node_idx + ctx->num_additional_fused_ops];
+
+    vk_pipeline pipeline = ctx->device->pipeline_moe_reduce_f32;
+    GGML_ASSERT(pipeline != nullptr);
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+
+    vk_subbuffer experts_buf = ggml_vk_tensor_subbuffer(ctx, experts);
+    vk_subbuffer weights_buf = ggml_vk_tensor_subbuffer(ctx, weights);
+    vk_subbuffer dst_buf     = ggml_vk_tensor_subbuffer(ctx, dst);
+
+    vk_op_moe_reduce_push_constants pc {};
+    pc.ne0 = (uint32_t) experts->ne[0];
+    pc.ne2 = (uint32_t) experts->ne[2];
+    pc.n_expert_used = (uint32_t) experts->ne[1];
+
+    const uint32_t n_col_tiles = CEIL_DIV(pc.ne0, 64u);
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { experts_buf, weights_buf, dst_buf }, pc,
+        { pc.ne2, n_col_tiles, 1 });
+}
+
 void ggml_vk_pool_1d(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst) {
     uint32_t op = static_cast<uint32_t>(dst->op_params[0]);
     const int32_t k0 = dst->op_params[1];
@@ -21472,6 +21500,8 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
             const ggml_tensor * x   = (mul->src[0] == s) ? mul->src[1] : mul->src[0];
             ggml_tensor *       dst = cgraph->nodes[node_idx + ctx->num_additional_fused_ops];
             ggml_vk_fwht_scale(ctx, compute_ctx, x, s, dst, dst->ne[0], true);
+        } else if (ctx->fused_moe_reduce) {
+            ggml_vk_moe_reduce(ctx, compute_ctx, cgraph, node_idx);
         } else if (ctx->num_additional_fused_ops) {
             ggml_vk_snake_dispatch_fused(ctx, compute_ctx, cgraph, node_idx);
         } else {
@@ -24324,6 +24354,122 @@ bool ggml_vk_can_fuse(const ggml_backend_vk_context * ctx, const struct ggml_cgr
     return true;
 }
 
+#define GGML_VK_MOE_REDUCE_MAX_EXPERTS 8
+
+// Mirrors Metal's ops_moe_reduce: MUL(experts, weights) followed by one VIEW per
+// expert and one ADD per additional expert. Collapses the weighted expert sum
+// dst[row, col] = sum_e experts[row, e, col] * weights[row, e] into one dispatch.
+static bool ggml_vk_can_fuse_moe_reduce(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph,
+                                        int node_idx, int & n_expert_used_out) {
+    if (ctx->device->disable_moe_reduce_fusion) {
+        return false;
+    }
+
+    if (node_idx < 0 || node_idx >= cgraph->n_nodes) {
+        return false;
+    }
+
+    const ggml_tensor * mul = cgraph->nodes[node_idx];
+    if (mul->op != GGML_OP_MUL || mul->type != GGML_TYPE_F32 ||
+        mul->src[0] == nullptr || mul->src[1] == nullptr) {
+        return false;
+    }
+
+    const ggml_tensor * experts = mul->src[0];
+    const ggml_tensor * weights = mul->src[1];
+    if (experts->type != GGML_TYPE_F32 || weights->type != GGML_TYPE_F32) {
+        return false;
+    }
+
+    // MUL, then one VIEW per expert, then one ADD per additional expert
+    int n_views = 0;
+    while (node_idx + 1 + n_views < cgraph->n_nodes &&
+           cgraph->nodes[node_idx + 1 + n_views]->op == GGML_OP_VIEW) {
+        n_views++;
+    }
+
+    const int n_expert_used = n_views;
+    if (n_expert_used < 2 || n_expert_used > GGML_VK_MOE_REDUCE_MAX_EXPERTS) {
+        return false;
+    }
+
+    const int raw_count = 2 * n_expert_used;
+    if (node_idx + raw_count > cgraph->n_nodes) {
+        return false;
+    }
+
+    for (int i = n_expert_used + 1; i < raw_count; ++i) {
+        if (cgraph->nodes[node_idx + i]->op != GGML_OP_ADD) {
+            return false;
+        }
+    }
+
+    const ggml_tensor * dst = cgraph->nodes[node_idx + raw_count - 1];
+    if (dst->type != GGML_TYPE_F32) {
+        return false;
+    }
+
+    const int64_t n_embd   = experts->ne[0];
+    const int64_t n_tokens = experts->ne[2];
+
+    if (n_embd <= 0 || n_tokens <= 0 ||
+        experts->ne[1] != n_expert_used || experts->ne[3] != 1 ||
+        weights->ne[0] != 1 || weights->ne[1] != n_expert_used ||
+        weights->ne[2] != n_tokens || weights->ne[3] != 1 ||
+        dst->ne[0] != n_embd || dst->ne[1] != n_tokens || dst->ne[2] != 1 || dst->ne[3] != 1) {
+        return false;
+    }
+
+    if (!ggml_is_contiguous(experts) || !ggml_is_contiguous(weights) || !ggml_is_contiguous(dst)) {
+        return false;
+    }
+
+    // the fused kernel reads experts and weights while writing dst, so dst must not overlap either input
+    if (ggml_vk_tensors_overlap(experts, dst, false) || ggml_vk_tensors_overlap(weights, dst, false)) {
+        return false;
+    }
+
+    if (get_misalign_bytes(ctx, experts) != 0 || get_misalign_bytes(ctx, weights) != 0 ||
+        get_misalign_bytes(ctx, dst) != 0) {
+        return false;
+    }
+
+    for (int i = 0; i < n_expert_used; ++i) {
+        const ggml_tensor * view = cgraph->nodes[node_idx + 1 + i];
+        if (view->view_src != mul || view->src[0] != mul ||
+            view->view_offs != (size_t) i * mul->nb[1] ||
+            view->ne[0] != n_embd || view->ne[1] != n_tokens ||
+            view->nb[1] != mul->nb[2]) {
+            return false;
+        }
+    }
+
+    const ggml_tensor * prev_add = nullptr;
+    for (int j = 1; j < n_expert_used; ++j) {
+        const ggml_tensor * add = cgraph->nodes[node_idx + n_expert_used + j];
+        const ggml_tensor * rhs = cgraph->nodes[node_idx + j + 1];
+        const ggml_tensor * lhs = (j == 1) ? cgraph->nodes[node_idx + 1] : prev_add;
+        if (add->src[0] != lhs || add->src[1] != rhs) {
+            return false;
+        }
+        prev_add = add;
+    }
+
+    int idxs[2 * GGML_VK_MOE_REDUCE_MAX_EXPERTS];
+    enum ggml_op ops[2 * GGML_VK_MOE_REDUCE_MAX_EXPERTS];
+    for (int i = 0; i < raw_count; ++i) {
+        idxs[i] = node_idx + i;
+        ops[i] = (i == 0) ? GGML_OP_MUL : (i <= n_expert_used ? GGML_OP_VIEW : GGML_OP_ADD);
+    }
+    const int outputs[1] = { node_idx + raw_count - 1 };
+    if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, raw_count, ops, outputs, 1)) {
+        return false;
+    }
+
+    n_expert_used_out = n_expert_used;
+    return true;
+}
+
 static bool ggml_vk_can_fuse_ssm_conv_mul(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph,
                                    int node_idx) {
     if (!ggml_can_fuse(cgraph, node_idx, { GGML_OP_SSM_CONV, GGML_OP_MUL })) {
@@ -26197,7 +26343,9 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         // the fused result in an elementwise-way. This affects whether the memory for
         // the src is allowed to overlap the memory for the destination.
         // The array is sized to handle the largest fusion (asserted later).
-        bool op_srcs_fused_elementwise[13];
+        // The MoE expert reduction (GGML_VK_MOE_REDUCE_MAX_EXPERTS == 8) is the widest:
+        // MUL + 8 VIEW + 7 ADD == 16 nodes, i.e. 15 additional fused ops.
+        bool op_srcs_fused_elementwise[16];
 
         ctx->fused_topk_moe_mode = TOPK_MOE_COUNT;
         ctx->fused_topk_moe_scale = false;
@@ -26205,6 +26353,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         ctx->fused_hc_post_gate = false;
         ctx->fused_scale_silu = false;
         ctx->fused_relu_sqr = false;
+        ctx->fused_moe_reduce = false;
         ctx->fused_ssm_conv_gate = false;
         ctx->fused_ssm_conv_state_mode = SSM_CONV_STATE_NONE;
         ctx->fused_gdn_prologue = false;
@@ -26217,6 +26366,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         ctx->fused_mmv_gate_idx = 0;
         ctx->fused_mmv_up_idx = 0;
         const char *fusion_string {};
+        int moe_reduce_n_expert_used = 0;
         if (!ctx->device->disable_fusion) {
             uint32_t num_adds = ggml_vk_fuse_multi_add(ctx, cgraph, i);
             if (num_adds) {
@@ -26250,6 +26400,11 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 fusion_string = "MUL_MAT_ID_MUL";
                 op_srcs_fused_elementwise[0] = false;
                 op_srcs_fused_elementwise[1] = true;
+            } else if (ggml_vk_can_fuse_moe_reduce(ctx, cgraph, i, moe_reduce_n_expert_used)) {
+                ctx->num_additional_fused_ops = 2 * moe_reduce_n_expert_used - 1;
+                ctx->fused_moe_reduce = true;
+                fusion_string = "MOE_REDUCE";
+                std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, false);
             } else if (ggml_vk_can_fuse_swiglu_mmv(ctx, cgraph, i, ctx->num_additional_fused_ops, ctx->fused_mmv_gate_idx, ctx->fused_mmv_up_idx)) {
                 ctx->fused_mul_mat_vec_mode = FUSED_MMV_SWIGLU;
                 fusion_string = "SWIGLU_MMV";
@@ -26573,6 +26728,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->fused_hc_post_gate = false;
                 ctx->fused_scale_silu = false;
                 ctx->fused_relu_sqr = false;
+                ctx->fused_moe_reduce = false;
                 ctx->fused_ssm_conv_gate = false;
                 ctx->fused_ssm_conv_state_mode = SSM_CONV_STATE_NONE;
                 ctx->fused_gdn_prologue = false;

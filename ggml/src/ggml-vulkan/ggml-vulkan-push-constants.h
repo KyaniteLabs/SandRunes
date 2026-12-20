@@ -646,6 +646,12 @@ struct vk_op_add_id_push_constants {
     uint32_t s21;
 };
 
+struct vk_op_moe_reduce_push_constants {
+    uint32_t ne0;           // n_embd (dst row length, experts->ne[0])
+    uint32_t ne2;           // n_tokens (experts->ne[2])
+    uint32_t n_expert_used; // experts->ne[1]
+};
+
 struct vk_op_rope_push_constants {
     uint32_t rope_mode;
     uint32_t nrows;
