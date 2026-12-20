@@ -1,7 +1,9 @@
 #include "ggml-backend-impl.h"
 #include "gguf.h"
 #include "llama-context.h"
+#include "llama-io.h"
 #include "llama-kv-cache.h"
+#include "llama-memory-recurrent.h"
 #include "llama-model.h"
 
 #include <cstdio>
@@ -541,6 +543,147 @@ int main() {
         llama_log_set(nullptr, nullptr);
         std::remove(tmp_path.c_str());
         delete mctx_wrap;
+    }
+
+    // Recurrent state dtype (--state-type f32|bf16|f16): validation, 2x size halving, and state round-trip
+    {
+        struct vec_writer : llama_io_write_i {
+            std::vector<uint8_t> buf;
+            void write(const void * src, size_t size) override {
+                const uint8_t * p = static_cast<const uint8_t *>(src);
+                buf.insert(buf.end(), p, p + size);
+            }
+            void write_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
+                std::vector<uint8_t> tmp(size);
+                ggml_backend_tensor_get(tensor, tmp.data(), offset, size);
+                buf.insert(buf.end(), tmp.begin(), tmp.end());
+            }
+            size_t n_bytes() override { return buf.size(); }
+        };
+        struct vec_reader : llama_io_read_i {
+            const std::vector<uint8_t> & buf;
+            size_t pos = 0;
+            explicit vec_reader(const std::vector<uint8_t> & b) : buf(b) {}
+            void read(void * dst, size_t size) override {
+                GGML_ASSERT(pos + size <= buf.size());
+                std::memcpy(dst, buf.data() + pos, size);
+                pos += size;
+            }
+            void read_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
+                GGML_ASSERT(pos + size <= buf.size());
+                ggml_backend_tensor_set(tensor, buf.data() + pos, offset, size);
+                pos += size;
+            }
+            size_t n_bytes() override { return pos; }
+        };
+
+        std::string logs;
+        llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
+            if (level == GGML_LOG_LEVEL_ERROR || level == GGML_LOG_LEVEL_WARN) {
+                *static_cast<std::string *>(user_data) += text;
+            }
+        }, &logs);
+
+        // 1. Strict dtype rejection for invalid type_r / type_s
+        for (ggml_type bad_type : { GGML_TYPE_Q4_0, GGML_TYPE_I32 }) {
+            std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_QWEN4EXP, llama_model_default_params()));
+            init_model(*model, 1);
+
+            auto params = llama_context_default_params();
+            GGML_ASSERT(params.type_r == GGML_TYPE_F32);
+            GGML_ASSERT(params.type_s == GGML_TYPE_F32);
+            params.type_r = bad_type;
+            logs.clear();
+            GGML_ASSERT(llama_init_from_model(model.get(), params) == nullptr);
+            GGML_ASSERT(logs.find("unsupported recurrent state type") != std::string::npos);
+
+            params.type_r = GGML_TYPE_F32;
+            params.type_s = bad_type;
+            logs.clear();
+            GGML_ASSERT(llama_init_from_model(model.get(), params) == nullptr);
+            GGML_ASSERT(logs.find("unsupported recurrent state type") != std::string::npos);
+        }
+
+        // 2. Direct ssm_scan arch emits warning and falls back S to f32
+        {
+            std::unique_ptr<llama_model> mamba(llama_model_create(LLM_ARCH_MAMBA2, llama_model_default_params()));
+            init_model(*mamba, 1);
+            auto params = llama_context_default_params();
+            params.offload_kqv = false;
+            params.type_s = GGML_TYPE_BF16;
+            logs.clear();
+            llama_context * ctx = llama_init_from_model(mamba.get(), params);
+            GGML_ASSERT(logs.find("uses direct ssm_scan cache reads") != std::string::npos);
+            if (ctx) {
+                llama_free(ctx);
+            }
+        }
+
+        // 3. Exact 2x size halving + state_write/state_read round-trip for BF16 and F16
+        {
+            std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_QWEN4EXP, llama_model_default_params()));
+            init_model(*model, 1);
+            model->hparams.ssm_d_conv  = 4;
+            model->hparams.ssm_d_state = 8;
+            model->hparams.ssm_d_inner = 16;
+            model->hparams.ssm_n_group = 1;
+
+            llama_memory_recurrent mem_f32(*model, false, GGML_TYPE_F32,  GGML_TYPE_F32,  false, 2, 2, 0, false, nullptr);
+            llama_memory_recurrent mem_bf16(*model, false, GGML_TYPE_BF16, GGML_TYPE_BF16, false, 2, 2, 0, false, nullptr);
+            llama_memory_recurrent mem_f16(*model, false, GGML_TYPE_F16,  GGML_TYPE_F16,  false, 2, 2, 0, false, nullptr);
+
+            GGML_ASSERT(mem_f32.r_l[0]->type  == GGML_TYPE_F32  && mem_f32.s_l[0]->type  == GGML_TYPE_F32);
+            GGML_ASSERT(mem_bf16.r_l[0]->type == GGML_TYPE_BF16 && mem_bf16.s_l[0]->type == GGML_TYPE_BF16);
+            GGML_ASSERT(mem_f16.r_l[0]->type  == GGML_TYPE_F16  && mem_f16.s_l[0]->type  == GGML_TYPE_F16);
+
+            GGML_ASSERT(ggml_nbytes(mem_bf16.r_l[0]) * 2 == ggml_nbytes(mem_f32.r_l[0]));
+            GGML_ASSERT(ggml_nbytes(mem_bf16.s_l[0]) * 2 == ggml_nbytes(mem_f32.s_l[0]));
+            GGML_ASSERT(ggml_nbytes(mem_f16.r_l[0])  * 2 == ggml_nbytes(mem_f32.r_l[0]));
+            GGML_ASSERT(ggml_nbytes(mem_f16.s_l[0])  * 2 == ggml_nbytes(mem_f32.s_l[0]));
+
+            auto sum_breakdown = [](const llama_memory_recurrent & mem) {
+                size_t total = 0;
+                for (const auto & kv : mem.memory_breakdown()) {
+                    total += kv.second;
+                }
+                return total;
+            };
+            GGML_ASSERT(sum_breakdown(mem_bf16) * 2 == sum_breakdown(mem_f32));
+            GGML_ASSERT(sum_breakdown(mem_f16)  * 2 == sum_breakdown(mem_f32));
+
+            // Round-trip BF16 and F16 state buffers verbatim
+            auto check_roundtrip = [](llama_memory_recurrent & mem) {
+                mem.cells[0].pos = 0;
+                mem.cells[0].seq_id.insert(0);
+                mem.used = 1;
+
+                const size_t r_row = ggml_row_size(mem.r_l[0]->type, mem.r_l[0]->ne[0]);
+                const size_t s_row = ggml_row_size(mem.s_l[0]->type, mem.s_l[0]->ne[0]);
+                std::vector<uint8_t> r_pat(r_row, 0x3C);
+                std::vector<uint8_t> s_pat(s_row, 0x5A);
+                ggml_backend_tensor_set(mem.r_l[0], r_pat.data(), 0, r_row);
+                ggml_backend_tensor_set(mem.s_l[0], s_pat.data(), 0, s_row);
+
+                vec_writer w;
+                mem.state_write(w, 0);
+                mem.clear(true);
+
+                vec_reader r(w.buf);
+                mem.state_read(r, 0);
+                GGML_ASSERT(r.pos == w.buf.size());
+
+                std::vector<uint8_t> r_got(r_row, 0);
+                std::vector<uint8_t> s_got(s_row, 0);
+                ggml_backend_tensor_get(mem.r_l[0], r_got.data(), 0, r_row);
+                ggml_backend_tensor_get(mem.s_l[0], s_got.data(), 0, s_row);
+                GGML_ASSERT(r_got == r_pat);
+                GGML_ASSERT(s_got == s_pat);
+            };
+            check_roundtrip(mem_bf16);
+            check_roundtrip(mem_f16);
+        }
+
+        llama_log_set(nullptr, nullptr);
     }
 
     llama_backend_free();

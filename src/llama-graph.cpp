@@ -4649,6 +4649,12 @@ ggml_tensor * llm_graph_context::build_rs(
     // Clear a single state which will then be copied to the other cleared states.
     // Note that this is a no-op when the view is zero-sized.
     ggml_tensor * state_zero = ggml_view_1d(ctx0, states, state_size*(rs_zero >= 0), rs_zero*states->nb[1]*(rs_zero >= 0));
+    if (states->type == GGML_TYPE_BF16) {
+        // ggml_fill_impl, CPU, Metal, and Vulkan only support F32/F16 GGML_OP_FILL.
+        // IEEE +0.0 is all-zero bits (0x0000) in both 16-bit F16 and BF16 formats.
+        GGML_ASSERT(ggml_type_size(GGML_TYPE_BF16) == ggml_type_size(GGML_TYPE_F16));
+        state_zero->type = GGML_TYPE_F16;
+    }
     ggml_build_forward_expand(gf, ggml_fill_inplace(ctx0, state_zero, 0.0f));
 
     // copy states
@@ -4760,7 +4766,9 @@ ggml_tensor * llm_graph_context::build_rs(
     const bool in_place = inp->rs_in_place && !get_state_rows && !gathered;
 
     // the snapshot mode is fixed per context, so the graph shape is stable
-    const bool from_cache = !gathered && !kv_state->get_rs_snapshots();
+    // non-F32 recurrent caches (bf16/f16) always gather through ggml_get_rows into F32
+    // so downstream kernels (gated_delta_net, ssm_conv, rwkv) never receive non-F32 state
+    const bool from_cache = !gathered && !kv_state->get_rs_snapshots() && s->type == GGML_TYPE_F32;
     GGML_ASSERT(get_state_rows || !from_cache || s->type == GGML_TYPE_F32); // the states are read from the cache, the gather is F32
 
     // a custom getter reads the states of the ubatch straight from the cache, so the gather skips the first

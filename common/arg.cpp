@@ -320,6 +320,29 @@ static std::string get_all_kv_cache_types() {
     return msg.str();
 }
 
+static const std::vector<ggml_type> recurrent_state_types = {
+    GGML_TYPE_F32,
+    GGML_TYPE_BF16,
+    GGML_TYPE_F16,
+};
+
+static ggml_type recurrent_state_type_from_str(const std::string & s) {
+    for (const auto & type : recurrent_state_types) {
+        if (ggml_type_name(type) == s) {
+            return type;
+        }
+    }
+    throw std::runtime_error("Unsupported recurrent state type: " + s + " (allowed: f32, bf16, f16)");
+}
+
+static std::string get_all_recurrent_state_types() {
+    std::ostringstream msg;
+    for (const auto & type : recurrent_state_types) {
+        msg << ggml_type_name(type) << (&type == &recurrent_state_types.back() ? "" : ", ");
+    }
+    return msg.str();
+}
+
 static bool parse_bool_value(const std::string & value) {
     if (is_truthy(value)) {
         return true;
@@ -2467,6 +2490,21 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.cache_type_v = kv_cache_type_from_str(value);
         }
     ).set_env("LLAMA_ARG_CACHE_TYPE_V"));
+    add_opt(common_arg(
+        {"--state-type", "--state-format"}, "TYPE",
+        string_format(
+            "recurrent/hybrid-recurrent state cache data type (conv R and state S)\n"
+            "allowed values: %s\n"
+            "(default: %s)",
+            get_all_recurrent_state_types().c_str(),
+            ggml_type_name(params.cache_type_s)
+        ),
+        [](common_params & params, const std::string & value) {
+            const ggml_type type = recurrent_state_type_from_str(value);
+            params.cache_type_r = type;
+            params.cache_type_s = type;
+        }
+    ).set_env("SANDRUNE_STATE_TYPE"));
     add_opt(common_arg(
         {"--hellaswag"},
         "compute HellaSwag score over random tasks from datafile supplied with -f",

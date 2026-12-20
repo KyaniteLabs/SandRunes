@@ -631,6 +631,8 @@ llama_context::llama_context(
         params_mem = {
             /*.type_k    =*/ (cparams.kloop_v3_role == 1u) ? GGML_TYPE_F32 : params.type_k,
             /*.type_v    =*/ (cparams.kloop_v3_role == 1u) ? GGML_TYPE_F32 : params.type_v,
+            /*.type_r    =*/ (cparams.kloop_v3_role == 1u) ? GGML_TYPE_F32 : params.type_r,
+            /*.type_s    =*/ (cparams.kloop_v3_role == 1u) ? GGML_TYPE_F32 : params.type_s,
             /*.swa_full  =*/ params.swa_full,
             /*.ctx_type  =*/ cparams.ctx_type,
             /*.mem_other =*/ llama_get_memory(cparams.ctx_other),
@@ -5280,9 +5282,76 @@ llama_context_params llama_context_default_params() {
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,
         /*.kv_policy_path              =*/ nullptr,
+        /*.type_r                      =*/ GGML_TYPE_F32,
+        /*.type_s                      =*/ GGML_TYPE_F32,
     };
 
     return result;
+}
+
+static bool llama_is_valid_recurrent_state_type(ggml_type type) {
+    return type == GGML_TYPE_F32 || type == GGML_TYPE_BF16 || type == GGML_TYPE_F16;
+}
+
+static bool llama_arch_uses_direct_ssm_scan(llm_arch arch) {
+    switch (arch) {
+        case LLM_ARCH_MAMBA:
+        case LLM_ARCH_MAMBA2:
+        case LLM_ARCH_JAMBA:
+        case LLM_ARCH_FALCON_H1:
+        case LLM_ARCH_GRANITE_HYBRID:
+        case LLM_ARCH_METIS16:
+        case LLM_ARCH_NEMOTRON_H:
+        case LLM_ARCH_NEMOTRON_H_MOE:
+        case LLM_ARCH_PLAMO2:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static bool llama_devices_support_recurrent_type(const llama_model & model, ggml_type type, const char * * failing_dev) {
+    if (type == GGML_TYPE_F32) {
+        return true;
+    }
+
+    ggml_init_params init_params = {
+        /*.mem_size   =*/ 16u * ggml_tensor_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr ctx(ggml_init(init_params));
+    if (!ctx) {
+        return false;
+    }
+
+    ggml_tensor * src     = ggml_new_tensor_2d(ctx.get(), type, 4, 2);
+    ggml_tensor * idx     = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, 1);
+    ggml_tensor * get_op  = ggml_get_rows(ctx.get(), src, idx);
+    ggml_tensor * src_f32 = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 4, 1);
+    ggml_tensor * dst     = ggml_new_tensor_2d(ctx.get(), type, 4, 1);
+    ggml_tensor * cpy_op  = ggml_cpy(ctx.get(), src_f32, dst);
+    ggml_tensor * set_op  = ggml_set_rows(ctx.get(), src, src_f32, idx);
+    ggml_tensor * dst_f16 = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F16, 4);
+    ggml_tensor * fill_op = ggml_fill_inplace(ctx.get(), dst_f16, 0.0f);
+
+    for (const auto & entry : model.devices) {
+        ggml_backend_dev_t dev = entry.dev;
+        if (!dev || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+            continue;
+        }
+        if (!ggml_backend_dev_supports_op(dev, get_op) ||
+            !ggml_backend_dev_supports_op(dev, cpy_op) ||
+            !ggml_backend_dev_supports_op(dev, set_op) ||
+            !ggml_backend_dev_supports_op(dev, fill_op)) {
+            if (failing_dev) {
+                *failing_dev = ggml_backend_dev_name(dev);
+            }
+            return false;
+        }
+    }
+
+    return true;
 }
 
 static llama_context * llama_init_from_model_impl(
@@ -5321,6 +5390,37 @@ static llama_context * llama_init_from_model_impl(
         }
         if (model->get_split_state_ud.n_devices == 1) {
             LLAMA_LOG_WARN("%s: SPLIT_MODE_TENSOR being used for a single device is not recommended\n", __func__);
+        }
+    }
+
+    if (!llama_is_valid_recurrent_state_type(params.type_r) || !llama_is_valid_recurrent_state_type(params.type_s)) {
+        LLAMA_LOG_ERROR("%s: unsupported recurrent state type (type_r=%s, type_s=%s; allowed: f32, bf16, f16)\n",
+                __func__, ggml_type_name(params.type_r), ggml_type_name(params.type_s));
+        return nullptr;
+    }
+
+    if (llm_arch_is_recurrent(model->arch) || llm_arch_is_hybrid(model->arch)) {
+        if (llama_arch_uses_direct_ssm_scan(model->arch) && params.type_s != GGML_TYPE_F32) {
+            LLAMA_LOG_WARN("%s: architecture '%s' uses direct ssm_scan cache reads; falling back recurrent state S from %s to f32\n",
+                    __func__, llm_arch_name(model->arch), ggml_type_name(params.type_s));
+            params.type_s = GGML_TYPE_F32;
+        }
+
+        if (params.offload_kqv) {
+            const char * failing_dev = nullptr;
+            if (params.type_r != GGML_TYPE_F32 &&
+                !llama_devices_support_recurrent_type(*model, params.type_r, &failing_dev)) {
+                LLAMA_LOG_WARN("%s: device '%s' lacks %s support for recurrent conv state R (GET_ROWS/CPY/SET_ROWS/FILL_F16); falling back to f32\n",
+                        __func__, failing_dev ? failing_dev : "unknown", ggml_type_name(params.type_r));
+                params.type_r = GGML_TYPE_F32;
+            }
+            failing_dev = nullptr;
+            if (params.type_s != GGML_TYPE_F32 &&
+                !llama_devices_support_recurrent_type(*model, params.type_s, &failing_dev)) {
+                LLAMA_LOG_WARN("%s: device '%s' lacks %s support for recurrent state S (GET_ROWS/CPY/SET_ROWS/FILL_F16); falling back to f32\n",
+                        __func__, failing_dev ? failing_dev : "unknown", ggml_type_name(params.type_s));
+                params.type_s = GGML_TYPE_F32;
+            }
         }
     }
 
@@ -5475,6 +5575,8 @@ llama_context * llama_init_from_model_for_loop_probe(
     // quantized production KV flags (e.g. -fa on -ctv q8_0) never break probe admission.
     params.type_k          = GGML_TYPE_F32;
     params.type_v          = GGML_TYPE_F32;
+    params.type_r          = GGML_TYPE_F32;
+    params.type_s          = GGML_TYPE_F32;
     params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
     return llama_init_from_model_impl(model, params, 0, 1u);
 }

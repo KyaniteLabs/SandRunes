@@ -448,6 +448,10 @@ extern "C" {
 
         // optional explicit KV policy path replacing SANDRUNE_KV_POLICY env var (NULL = fallback to env)
         const char * kv_policy_path;
+
+        // data type for recurrent/hybrid-recurrent state caches (default: GGML_TYPE_F32; allowed: F32, BF16, F16)
+        enum ggml_type type_r; // conv state (R)
+        enum ggml_type type_s; // recurrent state (S)
     };
 
     struct llama_model_tensor_override {
