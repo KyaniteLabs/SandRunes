@@ -80,6 +80,14 @@ struct server_prompt_cache_state {
     server_prompt prompt;
     server_prompt_data data;
 
+    // protected-LRU-prefix-cache-segment: a 2-segment SLRU keeps the shared prefixes
+    // (e.g. a common system prompt) that several requests reuse from being evicted by
+    // a stream of one-off prompt endings.
+    // hit_count:      number of times a request reused this entry (see server_prompt_cache::note_hit)
+    // is_protected:   the entry lives in the protected segment (promoted once hit_count >= 2)
+    uint32_t hit_count    = 0;
+    bool     is_protected = false;
+
     size_t size() const {
         size_t res = data.size();
 
@@ -121,7 +129,24 @@ struct server_prompt_cache {
     // restore the result of find_better into the slot `id_slot`
     bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot);
 
+    // protected-LRU-prefix-cache-segment: record that a request reused the entry `it`
+    // (increment hit_count, promote to the protected segment after >= 2 hits) and refresh
+    // its recency by moving it to the MRU back of `states`. The entry stays in the cache.
+    void note_hit(std::list<server_prompt_cache_state>::iterator it);
+
     void update();
+
+private:
+    // protected-LRU-prefix-cache-segment: demote the oldest protected entries until their
+    // combined cost fits `protected_cap`. by_tokens selects token count vs retained bytes.
+    void enforce_protected_cap(bool by_tokens, size_t protected_cap);
+
+    // protected-LRU-prefix-cache-segment: erase one entry under the SLRU policy and return
+    // false when the cache is empty. The oldest probationary entry is evicted first; the
+    // protected segment is capped at 50% of the enforced budget (a protected entry is
+    // demoted before it can be evicted). by_tokens selects the accounting unit: token
+    // count when true, retained bytes when false.
+    bool evict_one(bool by_tokens, size_t protected_cap);
 };
 
 // what the scheduler needs to know about a slot

@@ -18,10 +18,12 @@
 #include <cstdio>
 #include <filesystem>
 #include <functional>
+#include <list>
 #include <mutex>
 #include <thread>
 #include <queue>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 using json = common_json;
@@ -384,6 +386,79 @@ server_tokens tokenize_input_subprompt(
                                         bool add_special,
                                         bool parse_special,
                                         const mtmd_helper_init_opt & init_opt);
+
+//
+// chat-prompt-token-cache: a bounded exact-match LRU for rendered prompt tokenization
+//
+// SAFETY INVARIANT (BPE merge-boundary correctness):
+//   The cache key is the EXACT tuple (vocab pointer, add_special, parse_special, text).
+//   An entry is only ever returned for a byte-identical request with identical flags and
+//   the same vocab, so the returned ids are bit-identical to a fresh
+//   common_tokenize(vocab, text, add_special, parse_special) call. common_tokenize() is a
+//   deterministic pure function of (vocab, text, add_special, parse_special): the same
+//   bytes always produce the same ids.
+//
+//   This cache performs NO piece/prefix/suffix splitting. A partial (per-piece) reuse could
+//   let a BPE merge cross a piece boundary and diverge from full-string tokenization, so it
+//   is deliberately not done here; only provably bit-identical exact lookups are cached.
+//
+// Bounds: at most max_entries entries and max_bytes retained bytes (text bytes + 4 bytes per
+//   cached id). A single entry larger than max_entry_bytes is not retained, so one huge
+//   piece cannot flush the rest of the cache.
+struct server_token_cache {
+    server_token_cache(
+            size_t max_entries     = 256,
+            size_t max_bytes       = 64ull * 1024ull * 1024ull,
+            size_t max_entry_bytes = 0)
+        : max_entries(max_entries)
+        , max_bytes(max_bytes)
+        , max_entry_bytes(max_entry_bytes != 0 ? max_entry_bytes : std::max<size_t>(1, max_bytes / 8))
+    {}
+
+    // look up the ids of an exact (vocab, add_special, parse_special, text); returns false on a miss
+    // a hit refreshes the recency of the entry (MRU)
+    bool find(const llama_vocab * vocab, bool add_special, bool parse_special, const std::string & text, std::vector<llama_token> & out);
+
+    // insert (or replace) the ids of an exact key; a too-large entry is dropped and not retained
+    void insert(const llama_vocab * vocab, bool add_special, bool parse_special, const std::string & text, const std::vector<llama_token> & tokens);
+
+    void clear();
+
+    size_t n_entries() const;
+    size_t n_bytes()   const;
+
+    const size_t max_entries;
+    const size_t max_bytes;
+    const size_t max_entry_bytes;
+
+private:
+    struct entry {
+        std::string              key;    // composite (vocab, flags, text), kept so the map entry can be erased on eviction
+        std::vector<llama_token> tokens;
+        size_t                   bytes;
+    };
+
+    static std::string make_key(const llama_vocab * vocab, bool add_special, bool parse_special, const std::string & text);
+
+    std::list<entry> order;                                     // front = LRU, back = MRU
+    std::unordered_map<std::string, std::list<entry>::iterator> index;
+
+    size_t cur_bytes = 0;
+
+    mutable std::mutex mutex;
+};
+
+// the process-wide default cache used by the server tokenization path
+server_token_cache & server_token_cache_default();
+
+// common_tokenize() with the exact-match LRU in front of it; bit-identical to
+// common_tokenize(vocab, text, add_special, parse_special) on a miss and on every hit
+std::vector<llama_token> common_tokenize_cached(
+                                        server_token_cache & cache,
+                                        const llama_vocab * vocab,
+                                        const std::string & text,
+                                        bool add_special,
+                                        bool parse_special);
 
 //
 // OAI utils
