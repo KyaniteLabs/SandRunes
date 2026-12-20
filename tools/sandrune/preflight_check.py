@@ -12,6 +12,7 @@ Catches mechanical regressions before code review:
   7. IQ4_XS prescale constant sync between mul_mat_vec_iq4_xs.comp and docs
   8. Internal sprint-label leak check across public docs
   9. git diff --check and ASCII-only check on added C/C++/GLSL lines
+ 10. CI ASan/UBSan step builds AND runs all fast C++ unit tests (no false-green coverage)
 
 Usage:
   python3 tools/sandrune/preflight_check.py [--skip-formal] [--base main]
@@ -54,6 +55,21 @@ PUBLIC_DOCS = [
     REPO / "docs/sandrune/llms.txt",
     REPO / "docs/sandrune/REVIEW-CHECKLIST.md",
 ]
+
+# Fast CPU-only C++ unit test targets that the ASan/UBSan CI step must both build
+# (cmake --build --target) and execute (./build-asan/bin/<name>). Keep in sync with
+# .github/workflows/sandrune-ci.yml ("Build & run targeted C++ tests with ASan/UBSan").
+CI_ASAN_STEP_NAME = "Build & run targeted C++ tests with ASan/UBSan"
+CI_ASAN_WORKFLOW = REPO / ".github/workflows/sandrune-ci.yml"
+CI_ASAN_UNIT_TESTS: tuple[str, ...] = (
+    "test-minicpm5-compounding-loop",
+    "test-kv-cache",
+    "test-server-component",
+    "test-llama-mmap",
+    "test-server-prefix-cache",
+    "test-speculative-policy",
+    "test-moe-cache-policy",
+)
 
 
 def run(cmd: list[str], cwd: Path = REPO) -> subprocess.CompletedProcess[str]:
@@ -738,6 +754,69 @@ def check_cross_layer_invariants(errors: list[str], strict_invariants: bool = Fa
             ok("tools/server/server-models-sched.cpp uses bounded wait_for()/wait_until()")
 
 
+def check_ci_unit_coverage(errors: list[str]) -> None:
+    """Deterministically enforce that the ASan/UBSan CI step builds AND runs all fast
+    C++ unit tests, so a test can never silently drop out of sanitizer coverage (false green)."""
+    if not CI_ASAN_WORKFLOW.is_file():
+        fail(errors, f"CI workflow not found: {CI_ASAN_WORKFLOW.relative_to(REPO)}")
+        return
+
+    lines = CI_ASAN_WORKFLOW.read_text(encoding="utf-8").splitlines()
+    start = None
+    for i, line in enumerate(lines):
+        if line.strip() == f"- name: {CI_ASAN_STEP_NAME}":
+            start = i
+            break
+    if start is None:
+        fail(errors, f"CI step '{CI_ASAN_STEP_NAME}' not found in {CI_ASAN_WORKFLOW.relative_to(REPO)}")
+        return
+
+    # Collect the step's YAML block up to the next step at the same list indentation.
+    indent = len(lines[start]) - len(lines[start].lstrip())
+    block_lines = [lines[start]]
+    for line in lines[start + 1 :]:
+        lstripped = line.strip()
+        if lstripped.startswith("- ") and (len(line) - len(line.lstrip())) <= indent:
+            break
+        block_lines.append(line)
+
+    # Reassemble backslash-continued shell commands into single logical lines.
+    logical: list[str] = []
+    pending = ""
+    for raw in block_lines:
+        stripped = raw.rstrip()
+        if stripped.endswith("\\"):
+            pending += stripped[:-1] + " "
+        else:
+            logical.append(pending + stripped)
+            pending = ""
+    if pending:
+        logical.append(pending)
+
+    built: set[str] = set()
+    for logical_line in logical:
+        if "cmake --build" in logical_line and "--target" in logical_line:
+            _, _, targets = logical_line.partition("--target")
+            built.update(targets.split())
+
+    block = "\n".join(block_lines)
+    not_built = [name for name in CI_ASAN_UNIT_TESTS if name not in built]
+    not_run = [
+        name
+        for name in CI_ASAN_UNIT_TESTS
+        if not re.search(r"\./build-asan/bin/" + re.escape(name) + r"(?![A-Za-z0-9._-])", block)
+    ]
+    if not_built or not_run:
+        detail: list[str] = []
+        if not_built:
+            detail.append("not in --target: " + ", ".join(not_built))
+        if not_run:
+            detail.append("not executed: " + ", ".join(not_run))
+        fail(errors, f"CI ASan/UBSan step does not cover all fast C++ unit tests: {'; '.join(detail)}")
+    else:
+        ok(f"CI ASan/UBSan step builds and runs all {len(CI_ASAN_UNIT_TESTS)} fast C++ unit tests")
+
+
 def check_git_diff_and_ascii(errors: list[str], base: str) -> None:
     ref_res = run(["git", "rev-parse", "--verify", "--quiet", f"{base}^{{commit}}"])
     if ref_res.returncode != 0:
@@ -803,6 +882,7 @@ def main() -> int:
     check_doc_sync(errors, pkg_ver, formal_count)
     check_structural_invariants(errors, pkg_ver)
     check_cross_layer_invariants(errors, strict_invariants=args.strict_invariants)
+    check_ci_unit_coverage(errors)
     check_git_diff_and_ascii(errors, args.base)
 
     if errors:
