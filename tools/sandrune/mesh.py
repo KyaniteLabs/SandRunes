@@ -28,6 +28,7 @@ from pathlib import Path
 import platform
 import re
 import secrets
+import select
 import shutil
 import socket
 import ssl
@@ -1361,7 +1362,7 @@ class PinnedConnectionPool:
     def __init__(
         self,
         *,
-        idle_ttl_s: float = 30.0,
+        idle_ttl_s: float = 4.0,
         max_per_key: int = 4,
         max_keys: int = 64,
     ) -> None:
@@ -1380,7 +1381,22 @@ class PinnedConnectionPool:
             str(pinned["host_header"]),
         )
 
-    def acquire(self, pinned: dict[str, Any], *, timeout_s: float = 30.0) -> http.client.HTTPConnection:
+    @staticmethod
+    def _idle_socket_readable(conn: http.client.HTTPConnection) -> bool:
+        """True when a pooled idle socket has pending data or was peer-closed (FIN/RST)."""
+        sock = conn.sock
+        if sock is None:
+            return True
+        try:
+            readable, _, _ = select.select([sock], [], [], 0.0)
+        except (OSError, ValueError):
+            return True
+        return bool(readable)
+
+    def acquire_ex(
+        self, pinned: dict[str, Any], *, timeout_s: float = 30.0
+    ) -> tuple[http.client.HTTPConnection, bool]:
+        """Return (connection, from_pool). Pooled sockets are probe-checked before reuse."""
         key = self._key(pinned)
         now = time.monotonic()
         stale: list[http.client.HTTPConnection] = []
@@ -1390,6 +1406,9 @@ class PinnedConnectionPool:
             while bucket:
                 conn, ts = bucket.pop()
                 if (now - ts) > self._idle_ttl_s or conn.sock is None:
+                    stale.append(conn)
+                    continue
+                if self._idle_socket_readable(conn):
                     stale.append(conn)
                     continue
                 chosen = conn
@@ -1405,9 +1424,12 @@ class PinnedConnectionPool:
                     chosen.sock.settimeout(timeout_s)
             except OSError:
                 self.discard(chosen)
-                return open_connection_for_pinned(pinned, timeout_s=timeout_s)
-            return chosen
-        return open_connection_for_pinned(pinned, timeout_s=timeout_s)
+                return open_connection_for_pinned(pinned, timeout_s=timeout_s), False
+            return chosen, True
+        return open_connection_for_pinned(pinned, timeout_s=timeout_s), False
+
+    def acquire(self, pinned: dict[str, Any], *, timeout_s: float = 30.0) -> http.client.HTTPConnection:
+        return self.acquire_ex(pinned, timeout_s=timeout_s)[0]
 
     def release(self, pinned: dict[str, Any], conn: http.client.HTTPConnection) -> None:
         last_resp = getattr(conn, "_HTTPConnection__response", None)
@@ -1803,6 +1825,7 @@ def _merge_host_entry(
     beacon_port: int | None = None,
     serve_port: int | None = None,
     saved_entry: dict[str, Any] | None = None,
+    tailnet_verified: bool = False,
 ) -> dict[str, Any]:
     key = host.lower()
     cur = hosts.get(key)
@@ -1824,6 +1847,7 @@ def _merge_host_entry(
             "serve_ports": [],
             "saved_entries": [],
             "mdns_meta": {},
+            "tailnet_verified": bool(tailnet_verified),
         }
         hosts[key] = cur
     else:
@@ -1852,6 +1876,8 @@ def _merge_host_entry(
             cur["beacon_port"] = beacon_port
         if source in ("saved", "mdns"):
             cur["source"] = source
+        if tailnet_verified:
+            cur["tailnet_verified"] = True
     if serve_port is not None and serve_port not in cur["serve_ports"]:
         cur["serve_ports"].append(serve_port)
     if saved_entry is not None:
@@ -1901,6 +1927,7 @@ def discover_mesh_topology(
                 last_seen=tp["last_seen"],
                 tx_bytes=tp["tx_bytes"],
                 rx_bytes=tp["rx_bytes"],
+                tailnet_verified=True,
             )
 
     if include_local:
@@ -2036,8 +2063,10 @@ def discover_mesh_topology(
                 "transport": "loopback" if is_local else h["transport"],
                 "is_local": is_local,
                 "source": "saved" if is_saved else ("local" if is_local else "beacon"),
+                "tailnet_verified": bool(h.get("tailnet_verified")),
                 "discovery_mode": "beacon",
                 "role": role,
+                "role_mode": beacon.get("role_mode", "auto"),
                 "sandrune_installed": True,
                 "sandrune_version": beacon.get("sandrune_version", ""),
                 "engine": (primary_srv.get("engine") if primary_srv else None) or beacon.get("engine") or "SandRunes",
@@ -2093,6 +2122,7 @@ def discover_mesh_topology(
                 "transport": "loopback" if is_local else h["transport"],
                 "is_local": is_local,
                 "source": h["source"],
+                "tailnet_verified": bool(h.get("tailnet_verified")),
                 "discovery_mode": "tailnet",
                 "role": "tailnet-peer",
                 "sandrune_installed": False,
@@ -2189,6 +2219,7 @@ def discover_mesh_topology(
                 "transport": "loopback" if is_local else best_res["transport"],
                 "is_local": is_local,
                 "source": best_res["source"],
+                "tailnet_verified": bool(h.get("tailnet_verified")),
                 "discovery_mode": "agentless",
                 "role": "serving",
                 "sandrune_installed": sr_detected,
@@ -2240,6 +2271,7 @@ def discover_mesh_topology(
             "transport": "loopback" if is_local else h["transport"],
             "is_local": is_local,
             "source": h["source"],
+            "tailnet_verified": bool(h.get("tailnet_verified")),
             "discovery_mode": "tailnet" if h["source"] == "tailnet" else "agentless",
             "role": "tailnet-peer",
             "sandrune_installed": False,
@@ -2293,14 +2325,30 @@ def discover_mesh_topology(
     if self_ts_ip and any(n["host"].lower() == self_ts_ip for n in nodes):
         ts_self = next(n for n in nodes if n["host"].lower() == self_ts_ip)
         loc_node = next((n for n in nodes if n["host"] == "127.0.0.1"), None)
+
+        def _absorb_self_tailnet_fields(loc: dict[str, Any], ts: dict[str, Any]) -> None:
+            """Carry Tailnet-derived metadata onto the surviving loopback row."""
+            if not loc.get("dns_name") and ts.get("dns_name"):
+                loc["dns_name"] = ts["dns_name"]
+            if not loc.get("tx_bytes") and ts.get("tx_bytes"):
+                loc["tx_bytes"] = ts["tx_bytes"]
+            if not loc.get("rx_bytes") and ts.get("rx_bytes"):
+                loc["rx_bytes"] = ts["rx_bytes"]
+            if not loc.get("last_seen") and ts.get("last_seen"):
+                loc["last_seen"] = ts["last_seen"]
+            if ts.get("tailnet_verified"):
+                loc["tailnet_verified"] = True
+
         if loc_node is not None:
             if loc_node["role"] == "serving" and ts_self["role"] != "serving":
+                _absorb_self_tailnet_fields(loc_node, ts_self)
                 nodes = [n for n in nodes if n["host"].lower() != self_ts_ip]
             elif ts_self["role"] == "serving" and loc_node["role"] != "serving":
                 nodes = [n for n in nodes if n["host"] != "127.0.0.1"]
             elif ts_self["discovery_mode"] == "beacon" and loc_node["discovery_mode"] != "beacon":
                 nodes = [n for n in nodes if n["host"] != "127.0.0.1"]
             elif loc_node["discovery_mode"] == "beacon" and ts_self["discovery_mode"] != "beacon":
+                _absorb_self_tailnet_fields(loc_node, ts_self)
                 nodes = [n for n in nodes if n["host"].lower() != self_ts_ip]
             else:
                 nodes = [n for n in nodes if n["host"] != "127.0.0.1"]
@@ -2455,12 +2503,22 @@ def detect_self_tailnet_dns() -> str | None:
 
 
 def is_trusted_mesh_node(node: dict[str, Any]) -> bool:
-    """Return True for loopback, local, env, or explicitly saved peers (excludes unverified mDNS)."""
+    """Return True for loopback, local, env, or saved peers, and verified Tailnet peers.
+
+    Fake LAN beacons (transport == "lan", source == "beacon") and LAN mDNS peers
+    (source in ("mdns", "mdns-tailnet")) MUST stay untrusted.
+    """
     if node.get("is_local") is True:
         return True
-    if str(node.get("transport") or "").lower() == "loopback":
+    transport = str(node.get("transport") or "").lower()
+    if transport == "loopback":
         return True
-    return str(node.get("source") or "").lower() in ("saved", "env", "local")
+    source = str(node.get("source") or "").lower()
+    if source in ("saved", "env", "local"):
+        return True
+    if node.get("tailnet_verified") is True:
+        return True
+    return transport == "tailnet" and source in ("tailnet", "beacon")
 
 
 def resolve_peer_for_chat(

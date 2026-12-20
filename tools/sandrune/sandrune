@@ -35,6 +35,7 @@ import os
 import random
 import re
 import shutil
+import signal
 import statistics
 import struct
 import subprocess
@@ -2728,12 +2729,6 @@ def cmd_serve(args):
     model_gb = total_model_size_bytes(model_path)[0] / (1024.0 ** 3)
     if draft_path:
         model_gb += total_model_size_bytes(draft_path)[0] / (1024.0 ** 3)
-    if vram_guard["free_gib"] is not None and model_gb > vram_guard["free_gib"]:
-        print(
-            f"WARN: model ({model_gb:.2f} GiB) > live free GPU memory ({vram_guard['free_gib']:.2f} GiB via {vram_guard['backend']}); "
-            f"co-resident LLMs: {vram_guard['active_llm_units'] or vram_guard['active_llm_pids']}",
-            file=sys.stderr,
-        )
 
     threads = 6 if profile == "ac" else 4
     batch = 512 if profile == "ac" else 256
@@ -2765,6 +2760,105 @@ def cmd_serve(args):
             if not (256 <= draft_vocab_limit <= 1048576):
                 raise SystemExit(f"ERROR: invalid --draft-vocab-limit {draft_vocab_limit} (must be 256..1048576)")
         levers = _validate_serve_levers(args, ctx=args.ctx, has_draft=draft_path is not None, default_batch=batch)
+    # Distributed ggml-rpc layer splitting (--mesh-split / --rpc-nodes): resolve the
+    # split endpoints and the coordinator's local tensor-split share BEFORE the
+    # single-host memory guards below, because once weights are split across RPC
+    # workers only the coordinator's share of the weights is resident locally.
+    mesh_split_flag = bool(getattr(args, "mesh_split", False))
+    raw_rpc_nodes = getattr(args, "rpc_nodes", None)
+    allow_derp_split = bool(getattr(args, "allow_derp", False))
+    split_strategy = str(getattr(args, "split_strategy", "auto") or "auto")
+    rpc_list: list[str] = []
+    rpc_split_args: list[str] = []
+    coord_share = 1.0
+    if mesh_split_flag or raw_rpc_nodes:
+        mesh_mod_s = _load_mesh_module()
+        if raw_rpc_nodes:
+            for item in str(raw_rpc_nodes).split(","):
+                s = item.strip()
+                if not s:
+                    continue
+                ep = mesh_mod_s.parse_mesh_target(s, default_port=50052)
+                fmt_h = f"[{ep['host']}]" if ":" in ep["host"] else ep["host"]
+                rpc_list.append(f"{fmt_h}:{ep['port']}")
+            if not rpc_list:
+                raise SystemExit("ERROR: --rpc-nodes did not contain any valid LAN/Tailnet endpoints")
+            rpc_split_args.extend(["--rpc", ",".join(rpc_list), "--split-mode", "layer"])
+            raw_ts = getattr(args, "tensor_split", None)
+            ts_parts: list[str] = []
+            ts_vals: list[float] = []
+            if raw_ts:
+                reject_control_chars(str(raw_ts), "--tensor-split")
+                ts_parts = [p.strip() for p in str(raw_ts).split(",") if p.strip()]
+                if not ts_parts:
+                    raise SystemExit("ERROR: invalid --tensor-split (expected comma-separated positive numbers)")
+                for p in ts_parts:
+                    try:
+                        val = float(p)
+                    except ValueError:
+                        raise SystemExit(f"ERROR: invalid --tensor-split entry {p!r} (expected positive finite number)")
+                    if not (math.isfinite(val) and val > 0.0):
+                        raise SystemExit(f"ERROR: invalid --tensor-split entry {p!r} (expected positive finite number)")
+                    ts_vals.append(val)
+                rpc_split_args.extend(["--tensor-split", ",".join(ts_parts)])
+            # src/llama.cpp:276-285 parity: llama_prepare_model_devices() registers
+            # [RPC_0..RPC_N, local_GPU], so the LAST --tensor-split weight is the
+            # coordinator's local share.
+            if raw_ts and len(ts_vals) == len(rpc_list) + 1:
+                coord_share = ts_vals[-1] / sum(ts_vals)
+            else:
+                coord_share = 1.0 / (len(rpc_list) + 1)
+        else:
+            smod = _load_mesh_split_module()
+            topo = mesh_mod_s.discover_mesh_topology(timeout_s=0.8, mdns_timeout_s=0.35)
+            spec = smod.estimate_model_requirements(
+                model_path,
+                n_ctx=int(args.ctx),
+                kv_type=args.kv_type,
+                model_name=model_path.name,
+            )
+            plan_res = smod.plan_mesh_split(
+                topo.get("nodes") or [],
+                spec,
+                strategy=split_strategy,
+                allow_derp=allow_derp_split,
+            )
+            rec = plan_res.get("recommended_plan")
+            if rec is None:
+                msg = "ERROR: --mesh-split found no feasible placement across discovered nodes"
+                if plan_res.get("derp_blocked_count"):
+                    msg += " (DERP-relayed nodes were blocked; pass --allow-derp to override)"
+                raise SystemExit(msg)
+            if rec.get("is_split") and rec.get("rpc_arg"):
+                rpc_split_args.extend([
+                    "--rpc", str(rec["rpc_arg"]),
+                    "--tensor-split", str(rec["tensor_split_arg"]),
+                    "--split-mode", "layer",
+                ])
+                rpc_list = [p.strip() for p in str(rec["rpc_arg"]).split(",") if p.strip()]
+                rec_ts = [p.strip() for p in str(rec.get("tensor_split_arg", "")).split(",") if p.strip()]
+                if rec_ts:
+                    try:
+                        coord_share = float(rec_ts[-1])
+                    except ValueError:
+                        coord_share = 1.0 / (len(rpc_list) + 1)
+                print(
+                    f"Mesh split ({rec['strategy']}): {rec['node_count']} nodes, est {rec['est_tg_tps']} t/s, --rpc {rec['rpc_arg']}",
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    f"Mesh split short-circuit: model fits on single node ({rec['allocations'][0]['name']}); skipping --rpc overhead.",
+                    file=sys.stderr,
+                )
+    coord_share = min(1.0, max(0.01, float(coord_share)))
+    local_model_gb = model_gb * coord_share
+    if vram_guard["free_gib"] is not None and local_model_gb > vram_guard["free_gib"]:
+        print(
+            f"WARN: local weights ({local_model_gb:.2f} GiB of {model_gb:.2f} GiB) > live free GPU memory ({vram_guard['free_gib']:.2f} GiB via {vram_guard['backend']}); "
+            f"co-resident LLMs: {vram_guard['active_llm_units'] or vram_guard['active_llm_pids']}",
+            file=sys.stderr,
+        )
     est_kv_gib = None
     kv_extra: dict = {}
     if levers["ubatch_explicit"]:
@@ -2773,11 +2867,11 @@ def cmd_serve(args):
         kv_extra["n_seq"] = levers["parallel"]
     if _roof is not None:
         effective_kv_type, est_kv_gib, _kv_reason = _roof.recommend_serve_kv_type(
-            meta, model_gb, args.ctx, safe_serve_budget, requested_kv=args.kv_type, **kv_extra,
+            meta, local_model_gb, args.ctx, safe_serve_budget, requested_kv=args.kv_type, **kv_extra,
         )
         iogpu = _roof.get_macos_iogpu_wired_limit(total) if sys.platform == "darwin" else None
         if iogpu is not None:
-            est_needed = model_gb + est_kv_gib + max(0.35, min(1.5, model_gb * 0.05))
+            est_needed = local_model_gb + est_kv_gib + max(0.35, min(1.5, local_model_gb * 0.05))
             if est_needed > iogpu["effective_gib"] and iogpu["recommended_max_mb"] > 0:
                 print(
                     f"WARN: estimated Metal footprint ({est_needed:.2f} GiB) exceeds macOS iogpu.wired_limit_mb "
@@ -2823,15 +2917,15 @@ def cmd_serve(args):
         cache_ram_mib, cache_reason = 0, "roof_unavailable"
     else:
         if (levers["parallel"] > 1 or levers["ubatch_explicit"]) and est_kv_gib is not None:
-            need = model_gb + est_kv_gib + _roof.serve_overhead_gib(model_gb)
+            need = local_model_gb + est_kv_gib + _roof.serve_overhead_gib(local_model_gb)
             if not nvidia_vram and need > safe_serve_budget:
                 raise SystemExit(
                     f"ERROR: --parallel {levers['parallel']} / --ubatch-size {levers['ubatch']} need ~{need:.2f} GiB "
-                    f"(weights {model_gb:.2f} + KV {est_kv_gib:.2f} + overhead) > safe budget {safe_serve_budget:.2f} GiB; "
+                    f"(weights {local_model_gb:.2f} + KV {est_kv_gib:.2f} + overhead) > safe budget {safe_serve_budget:.2f} GiB; "
                     "lower --ctx/--parallel/--ubatch-size or use a smaller --kv-type"
                 )
         headroom = _roof.serve_headroom_gib(
-            model_gb, est_kv_gib or 0.0, float(mem_high) if nvidia_vram else safe_serve_budget,
+            local_model_gb, est_kv_gib or 0.0, float(mem_high) if nvidia_vram else safe_serve_budget,
             host_only_budget=nvidia_vram,
         )
         try:
@@ -2853,7 +2947,13 @@ def cmd_serve(args):
         str(bdir / _exe_name("llama-server")),
         "-m", str(model_path),
     ]
-    if dev_sel != "auto":
+    if rpc_list:
+        # src/llama.cpp:160 parity: an explicit -dev drops --rpc, so with RPC workers
+        # only name the RPC devices (plus an explicit local selector when given);
+        # dev_sel == "auto" must stay -dev-free so llama.cpp auto-registers RPC.
+        if dev_sel not in ("auto", "CPU", "BLAS"):
+            exec_args.extend(["-dev", ",".join([f"RPC0[{ep}]" for ep in rpc_list] + [dev_sel])])
+    elif dev_sel != "auto":
         exec_args.extend(["-dev", dev_sel])
     elif len(vk.get("all_devices", [])) > 1 and vk.get("selected_id"):
         exec_args.extend(["-dev", vk["selected_id"]])
@@ -2901,75 +3001,9 @@ def cmd_serve(args):
         exec_args.extend(["--moe-cache-mib", str(levers["moe_cache_mib"])])
     if levers["moe_cache_cpu_share"] is not None:
         exec_args.extend(["--moe-cache-cpu-share", repr(float(levers["moe_cache_cpu_share"]))])
-    # Distributed ggml-rpc layer splitting (--mesh-split / --rpc-nodes).
-    mesh_split_flag = bool(getattr(args, "mesh_split", False))
-    raw_rpc_nodes = getattr(args, "rpc_nodes", None)
-    allow_derp_split = bool(getattr(args, "allow_derp", False))
-    split_strategy = str(getattr(args, "split_strategy", "auto") or "auto")
-    if mesh_split_flag or raw_rpc_nodes:
-        mesh_mod_s = _load_mesh_module()
-        if raw_rpc_nodes:
-            rpc_list: list[str] = []
-            for item in str(raw_rpc_nodes).split(","):
-                s = item.strip()
-                if not s:
-                    continue
-                ep = mesh_mod_s.parse_mesh_target(s, default_port=50052)
-                fmt_h = f"[{ep['host']}]" if ":" in ep["host"] else ep["host"]
-                rpc_list.append(f"{fmt_h}:{ep['port']}")
-            if not rpc_list:
-                raise SystemExit("ERROR: --rpc-nodes did not contain any valid LAN/Tailnet endpoints")
-            exec_args.extend(["--rpc", ",".join(rpc_list), "--split-mode", "layer"])
-            raw_ts = getattr(args, "tensor_split", None)
-            if raw_ts:
-                reject_control_chars(str(raw_ts), "--tensor-split")
-                ts_parts = [p.strip() for p in str(raw_ts).split(",") if p.strip()]
-                if not ts_parts:
-                    raise SystemExit("ERROR: invalid --tensor-split (expected comma-separated positive numbers)")
-                for p in ts_parts:
-                    try:
-                        val = float(p)
-                    except ValueError:
-                        raise SystemExit(f"ERROR: invalid --tensor-split entry {p!r} (expected positive finite number)")
-                    if not (math.isfinite(val) and val > 0.0):
-                        raise SystemExit(f"ERROR: invalid --tensor-split entry {p!r} (expected positive finite number)")
-                exec_args.extend(["--tensor-split", ",".join(ts_parts)])
-        else:
-            smod = _load_mesh_split_module()
-            topo = mesh_mod_s.discover_mesh_topology(timeout_s=0.8, mdns_timeout_s=0.35)
-            spec = smod.estimate_model_requirements(
-                model_path,
-                n_ctx=int(args.ctx),
-                kv_type=effective_kv_type,
-                model_name=model_path.name,
-            )
-            plan_res = smod.plan_mesh_split(
-                topo.get("nodes") or [],
-                spec,
-                strategy=split_strategy,
-                allow_derp=allow_derp_split,
-            )
-            rec = plan_res.get("recommended_plan")
-            if rec is None:
-                msg = "ERROR: --mesh-split found no feasible placement across discovered nodes"
-                if plan_res.get("derp_blocked_count"):
-                    msg += " (DERP-relayed nodes were blocked; pass --allow-derp to override)"
-                raise SystemExit(msg)
-            if rec.get("is_split") and rec.get("rpc_arg"):
-                exec_args.extend([
-                    "--rpc", str(rec["rpc_arg"]),
-                    "--tensor-split", str(rec["tensor_split_arg"]),
-                    "--split-mode", "layer",
-                ])
-                print(
-                    f"Mesh split ({rec['strategy']}): {rec['node_count']} nodes, est {rec['est_tg_tps']} t/s, --rpc {rec['rpc_arg']}",
-                    file=sys.stderr,
-                )
-            else:
-                print(
-                    f"Mesh split short-circuit: model fits on single node ({rec['allocations'][0]['name']}); skipping --rpc overhead.",
-                    file=sys.stderr,
-                )
+    if rpc_split_args:
+        # Split endpoints and coordinator share were resolved before the memory guards.
+        exec_args.extend(rpc_split_args)
     for spec_flag, spec_val in levers["spec"].items():
         exec_args.extend([spec_flag, spec_val])
     sampling_mode = getattr(args, "sampling", "auto")
@@ -3082,13 +3116,38 @@ def cmd_serve(args):
                 file=sys.stderr,
             )
         print(f"Starting llama-server in foreground on {format_host_port(host, args.port)}...")
+        child = subprocess.Popen(exec_args, env=fg_env)
+        prev_sigterm = signal.getsignal(signal.SIGTERM)
+
+        def _forward_sigterm(_signum, _frame) -> None:
+            # Forward SIGTERM to the runner, escalating to SIGKILL after 5s. The
+            # escalation runs on a timer thread: child.wait()/poll() in this
+            # handler would contend with the main thread's blocking wait().
+            try:
+                child.terminate()
+            except OSError:
+                return
+
+            def _escalate() -> None:
+                try:
+                    if child.returncode is None:
+                        child.kill()
+                except OSError:
+                    pass
+
+            timer = threading.Timer(5.0, _escalate)
+            timer.daemon = True
+            timer.start()
+
+        signal.signal(signal.SIGTERM, _forward_sigterm)
         try:
-            proc = subprocess.run(exec_args, env=fg_env)
+            rc = child.wait()
         finally:
+            signal.signal(signal.SIGTERM, prev_sigterm)
             if advertiser is not None:
                 advertiser.stop()
-        if proc.returncode != 0:
-            raise SystemExit(proc.returncode if proc.returncode > 0 else 1)
+        if rc != 0:
+            raise SystemExit(rc if rc > 0 else 1)
         return
 
     if sys.platform == "win32":

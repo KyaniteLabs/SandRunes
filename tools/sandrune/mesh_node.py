@@ -28,6 +28,7 @@ from pathlib import Path
 import platform
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -466,8 +467,34 @@ def _tcp_port_open(host: str, port: int, timeout_s: float = 0.25) -> bool:
         return False
 
 
-def _probe_local_llama_server(port: int, *, managed: bool = False, timeout_s: float = 0.45) -> dict[str, Any] | None:
-    pinned = mesh.resolve_and_pin_mesh_host("127.0.0.1", int(port), scheme="http")
+def _probe_local_llama_server(
+    port: int,
+    *,
+    managed: bool = False,
+    timeout_s: float = 0.45,
+    hosts: tuple[str, ...] = ("127.0.0.1",),
+) -> dict[str, Any] | None:
+    """Probe local llama-server on each candidate host until one answers.
+
+    Non-loopback binds are not reachable via 127.0.0.1 (and vice versa), so the
+    caller passes every plausible local address; hosts are deduplicated.
+    """
+    seen: set[str] = set()
+    for host in hosts:
+        clean = str(host or "").strip()
+        if not clean or clean in seen:
+            continue
+        seen.add(clean)
+        info = _probe_local_llama_server_on_host(clean, int(port), managed=managed, timeout_s=timeout_s)
+        if info is not None:
+            return info
+    return None
+
+
+def _probe_local_llama_server_on_host(
+    host: str, port: int, *, managed: bool, timeout_s: float
+) -> dict[str, Any] | None:
+    pinned = mesh.resolve_and_pin_mesh_host(host, int(port), scheme="http")
     try:
         h_code, h_body = mesh._http_get_json_pinned(pinned, "/health", token=None, timeout_s=timeout_s)
     except (OSError, http.client.HTTPException, ValueError):
@@ -546,6 +573,30 @@ def _find_rpc_server_bin() -> str | None:
 def _terminate_pid_proc(proc: subprocess.Popen[Any], timeout_s: float = 5.0) -> None:
     if proc.poll() is not None:
         return
+    if os.name == "posix":
+        # Children are spawned with start_new_session=True, so signalling the
+        # process group also stops grandchildren (sandrune -> llama-server).
+        try:
+            pgid = os.getpgid(proc.pid)
+        except (OSError, ProcessLookupError):
+            pgid = None
+        if pgid is not None:
+            try:
+                os.killpg(pgid, signal.SIGTERM)
+                proc.wait(timeout=timeout_s)
+                return
+            except ProcessLookupError:
+                return
+            except (OSError, subprocess.SubprocessError):
+                try:
+                    os.killpg(pgid, signal.SIGKILL)
+                except (OSError, ProcessLookupError):
+                    pass
+                try:
+                    proc.wait(timeout=2.0)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+                return
     try:
         proc.terminate()
         proc.wait(timeout=timeout_s)
@@ -649,6 +700,7 @@ class NodeModelManager:
                 stderr=subprocess.DEVNULL,
                 env=env,
                 shell=False,
+                start_new_session=(os.name == "posix"),
             )
             self._procs[port] = {
                 "proc": proc,
@@ -656,6 +708,14 @@ class NodeModelManager:
                 "alias": clean_alias,
                 "started_at": time.time(),
             }
+            # A CLI that dies immediately (bad flags, missing binary deps) must
+            # surface as an error instead of a "started" response.
+            time.sleep(0.15)
+            if proc.poll() is not None:
+                self._procs.pop(port, None)
+                raise RuntimeError(
+                    f"managed model exited immediately on port {port} (code {proc.returncode})"
+                )
         return {
             "ok": True,
             "action": "model_start",
@@ -745,8 +805,12 @@ class NodeRpcManager:
             port = self._port
             cache_en = self._cache_enabled
             dev = self._device
-        if not alive:
-            alive = _tcp_port_open("127.0.0.1", port, timeout_s=0.15)
+        if not alive and port > 0:
+            # A non-loopback bind is invisible on 127.0.0.1 and vice versa.
+            for probe_host in dict.fromkeys([h for h in (str(self._default_bind_host), "127.0.0.1") if h]):
+                if _tcp_port_open(probe_host, port, timeout_s=0.15):
+                    alive = True
+                    break
         return {
             "active": alive,
             "port": port,
@@ -794,6 +858,7 @@ class NodeRpcManager:
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 shell=False,
+                start_new_session=(os.name == "posix"),
             )
             self._proc = proc
             self._port = target_port
@@ -867,6 +932,7 @@ class NodeState:
         has_rdma, ifaces = detect_local_interconnects()
         free_gib, tot_gib = _probe_vram_info()
         models, _allow = _scan_models_sanitized(self.models_dirs, safe_budget)
+        cfg = self.get_config_copy()
         hw = {
             "gpu": gpu,
             "backend": backend,
@@ -877,8 +943,8 @@ class NodeState:
             "mem_available_gib": mem_avail,
             "safe_budget_gib": safe_budget,
             "thermal_c": thermal_c,
-            "thermal_reject_c": float(self.config.get("thermal_reject_c", 85.0)),
-            "thermal_abort_c": float(self.config.get("thermal_abort_c", 95.0)),
+            "thermal_reject_c": float(cfg.get("thermal_reject_c", 85.0)),
+            "thermal_abort_c": float(cfg.get("thermal_abort_c", 95.0)),
             "peak_bw_gbs": peak_bw,
         }
         bundle = {
@@ -908,7 +974,9 @@ class NodeState:
                 ports.append(int(p))
         servers: list[dict[str, Any]] = []
         for p in ports[:8]:
-            info = _probe_local_llama_server(p, managed=(p in managed))
+            info = _probe_local_llama_server(
+                p, managed=(p in managed), hosts=(str(self.bind_host), "127.0.0.1")
+            )
             if info is not None:
                 servers.append(info)
         rpc_st = self.rpc_manager.status()
@@ -971,7 +1039,23 @@ class SandruneNodeServer(http.server.ThreadingHTTPServer):
         self.node_state = node_state
         self.tailnet_only = bool(tailnet_only)
         self.tailnet_dns_name: str | None = mesh.detect_self_tailnet_dns() if self.tailnet_only else None
+        self._dns_lock = threading.Lock()
+        self._dns_probe_at = 0.0
         super().__init__(server_address, _NodeRequestHandler)
+
+    def get_tailnet_dns_name(self) -> str | None:
+        """Lazy-refresh the self Tailnet MagicDNS name (retry at most every 60s)."""
+        if not self.tailnet_only:
+            return None
+        with self._dns_lock:
+            if self.tailnet_dns_name is None:
+                now = time.monotonic()
+                if (now - self._dns_probe_at) >= 60.0:
+                    self._dns_probe_at = now
+                    name = mesh.detect_self_tailnet_dns()
+                    if name:
+                        self.tailnet_dns_name = name
+            return self.tailnet_dns_name
 
 
 class _NodeRequestHandler(http.server.BaseHTTPRequestHandler):
@@ -1030,8 +1114,10 @@ class _NodeRequestHandler(http.server.BaseHTTPRequestHandler):
             return False
         bound_host = str(srv.server_address[0]).strip().lower().strip("[]")
         allowed_hosts = {bound_host, "127.0.0.1", "::1", "localhost"} if bound_host in ("127.0.0.1", "::1", "localhost") else {bound_host}
-        if srv.tailnet_only and srv.tailnet_dns_name:
-            allowed_hosts.add(srv.tailnet_dns_name)
+        if srv.tailnet_only:
+            dns_name = srv.get_tailnet_dns_name()
+            if dns_name:
+                allowed_hosts.add(dns_name)
         return h in allowed_hosts
 
     @staticmethod
@@ -1117,6 +1203,21 @@ class _NodeRequestHandler(http.server.BaseHTTPRequestHandler):
             return
         if not self._host_header_allowed():
             self._send_json(403, {"error": "forbidden_host"})
+            return
+        origin = (self.headers.get("Origin") or "").strip().lower()
+        if origin:
+            host_hdr = (self.headers.get("Host") or "").strip().lower()
+            norm_host = host_hdr[:-3] if host_hdr.endswith(":80") else host_hdr
+            if origin not in {f"http://{host_hdr}", f"http://{norm_host}"}:
+                self._send_json(403, {"error": "forbidden_origin"})
+                return
+        sec_fetch = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if sec_fetch and sec_fetch not in ("same-origin", "none"):
+            self._send_json(403, {"error": "forbidden_cross_site"})
+            return
+        ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        if ctype != "application/json":
+            self._send_json(415, {"error": "unsupported_media_type"})
             return
         auth_err = self._require_control_auth()
         if auth_err is not None:
@@ -1236,16 +1337,24 @@ def render_systemd_unit(
     if node_name:
         parts.extend(["--name", _sanitize_text(node_name, 48)])
     exec_line = " ".join(f'"{_systemd_escape(p)}"' for p in parts)
+    service_body = [
+        f"ExecStart={exec_line}\n",
+        "Restart=on-failure\n",
+        "RestartSec=3\n",
+    ]
+    # Model/RPC control needs room beyond the 128M beacon-only budget: keep the
+    # whole cgroup reachable for clean teardown instead of capping and killing it.
+    if allow_control:
+        service_body.append("KillMode=control-group\n")
+    else:
+        service_body.append("MemoryMax=128M\n")
     return (
         "[Unit]\n"
         "Description=SandRunes Mesh Node Beacon\n"
         "After=network-online.target\n\n"
         "[Service]\n"
-        f"ExecStart={exec_line}\n"
-        "Restart=on-failure\n"
-        "RestartSec=3\n"
-        "MemoryMax=128M\n\n"
-        "[Install]\n"
+        + "".join(service_body)
+        + "\n[Install]\n"
         "WantedBy=default.target\n"
     )
 
@@ -1341,8 +1450,9 @@ def serve_node(
     cfg["port"] = int(port)
     if node_name:
         cfg["node_name"] = _sanitize_text(node_name, 48) or cfg["node_name"]
-    if allow_control:
-        cfg["allow_control"] = True
+    # Sticky: an explicit --allow-control state wins over the saved config so a
+    # later `sandrune node` without the flag turns control back off.
+    cfg["allow_control"] = bool(allow_control)
     if control_token == "auto":
         cfg["control_token"] = mesh.generate_share_token()
         print(f"Generated SandRunes node control token: {cfg['control_token']}", file=sys.stderr)

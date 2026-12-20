@@ -51,8 +51,13 @@ def estimate_model_requirements(
     n_ctx: int = 8192,
     kv_type: str = "q8_0",
     model_name: str | None = None,
+    allow_fs_probe: bool = True,
 ) -> dict[str, Any]:
-    """Estimate memory footprint and layer count for a GGUF path, name, or GiB size."""
+    """Estimate memory footprint and layer count for a GGUF path, name, or GiB size.
+
+    allow_fs_probe=False skips is_file()/stat() filesystem access entirely
+    (for read-only or credential-free planning contexts).
+    """
     clean_ctx = max(512, min(int(n_ctx), 1048576))
     kv_clean = str(kv_type or "q8_0").strip().lower()
     if kv_clean not in _KV_BYTES_MULT:
@@ -77,7 +82,7 @@ def estimate_model_requirements(
                 name = f"model-{w_gib:.1f}GiB"
         else:
             p = Path(raw).expanduser()
-            if w_gib is None and p.is_file():
+            if allow_fs_probe and w_gib is None and p.is_file():
                 try:
                     w_gib = p.stat().st_size / (1024.0 ** 3)
                 except OSError:
@@ -334,7 +339,13 @@ def _evaluate_plan(
     fits = (cursor == n_layers) and all(a["mem_delta_gib"] <= a["mem_before_free_gib"] + 0.05 for a in allocations)
 
     rpc_endpoints = [a["rpc_endpoint"] for a in allocations if not a["is_coordinator"]]
-    ts_weights = [f"{a['tensor_split_weight']:.3f}" for a in allocations]
+    # src/llama.cpp:276-285 parity: llama_prepare_model_devices() registers
+    # [RPC_0, RPC_1, ..., local_GPU], so remote RPC allocations (in rpc_endpoints
+    # order) come first and the coordinator's local allocation goes last.
+    remote_allocs = [a for a in allocations if not a["is_coordinator"]]
+    coord_allocs = [a for a in allocations if a["is_coordinator"]]
+    ordered_for_llama = remote_allocs + coord_allocs
+    ts_weights = [f"{a['tensor_split_weight']:.3f}" for a in ordered_for_llama]
     rpc_arg = ",".join(rpc_endpoints)
     tensor_split_arg = ",".join(ts_weights)
     is_split = len(allocations) > 1
@@ -362,6 +373,7 @@ def _evaluate_plan(
         "allocations": allocations,
         "rpc_arg": rpc_arg,
         "tensor_split_arg": tensor_split_arg,
+        "tensor_split_order": [a["name"] for a in ordered_for_llama],
         "split_mode": "layer",
         "serve_cmd": serve_cmd,
         "warnings": list(dict.fromkeys(warnings)),

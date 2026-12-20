@@ -27,6 +27,7 @@ import http.server
 import itertools
 import json
 import math
+import os
 from pathlib import Path
 import queue
 import socket
@@ -49,6 +50,14 @@ PREFIX_CACHE_TTL_S = 900.0
 CIRCUIT_BASE_TTL_S = 30.0
 CIRCUIT_MAX_TTL_S = 120.0
 PRIORITY_MAP = {"P0": 0, "P1": 1, "P2": 2}
+TOPOLOGY_CACHE_TTL_S = 5.0
+MAX_SSE_SUBSCRIBERS = 32
+
+
+def _normalize_affinity_model(model: str) -> str:
+    """Map placeholder model names to the generic KV-affinity bucket."""
+    low = str(model or "").strip().lower()
+    return "" if low in ("", "auto", "local", "default") else low
 
 
 def _sanitize_text(value: Any, max_len: int = 160) -> str:
@@ -141,9 +150,11 @@ class MeshTelemetryHub:
         self._subscribers: set[queue.Queue[tuple[str, dict[str, Any]]]] = set()
         self._ewma_tps: dict[str, float] = {}
 
-    def subscribe(self) -> queue.Queue[tuple[str, dict[str, Any]]]:
+    def subscribe(self, max_subscribers: int = MAX_SSE_SUBSCRIBERS) -> queue.Queue[tuple[str, dict[str, Any]]]:
         q: queue.Queue[tuple[str, dict[str, Any]]] = queue.Queue(maxsize=64)
         with self._lock:
+            if len(self._subscribers) >= max(1, int(max_subscribers)):
+                raise RuntimeError("too_many_sse_subscribers")
             self._subscribers.add(q)
         return q
 
@@ -334,9 +345,10 @@ class MeshRouter:
         hub: MeshTelemetryHub | None = None,
         circuit_base_ttl_s: float = CIRCUIT_BASE_TTL_S,
         max_concurrent: int = 8,
+        control_state_path: Path | None = None,
     ) -> None:
         self.hub = hub if hub is not None else MeshTelemetryHub()
-        self.pool = mesh.PinnedConnectionPool(idle_ttl_s=30.0, max_per_key=4, max_keys=64)
+        self.pool = mesh.PinnedConnectionPool(idle_ttl_s=4.0, max_per_key=4, max_keys=64)
         self.gate = PriorityGate(max_concurrent=max_concurrent)
         self._lock = threading.Lock()
         self._circuit_base_ttl = max(1.0, float(circuit_base_ttl_s))
@@ -344,9 +356,53 @@ class MeshRouter:
         self.circuit_breakers: dict[str, dict[str, Any]] = {}
         self.route_overrides: dict[str, str] = {}
         self._prefix_affinity: OrderedDict[tuple[str, str], tuple[str, float]] = OrderedDict()
+        self._control_state_path = Path(control_state_path) if control_state_path is not None else None
+        if self._control_state_path is not None:
+            self._load_control_state()
+
+    def _load_control_state(self) -> None:
+        path = self._control_state_path
+        if path is None:
+            return
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                saved = json.load(fh)
+        except (OSError, ValueError):
+            return  # missing or corrupt state starts clean; never crash on boot
+        if not isinstance(saved, dict):
+            return
+        dn = saved.get("disabled_nodes")
+        if isinstance(dn, list):
+            self.disabled_nodes = {str(x) for x in dn if isinstance(x, str) and x}
+        ro = saved.get("route_overrides")
+        if isinstance(ro, dict):
+            self.route_overrides = {
+                str(k): str(v) for k, v in ro.items() if isinstance(v, str) and v
+            }
+
+    def _persist_control_state(self) -> None:
+        path = self._control_state_path
+        if path is None:
+            return
+        with self._lock:
+            payload = {
+                "disabled_nodes": sorted(self.disabled_nodes),
+                "route_overrides": dict(self.route_overrides),
+            }
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(f"{path.name}.tmp.{os.getpid()}")
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh, sort_keys=True)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, path)
+        except OSError as exc:
+            print(f"WARN: could not persist mesh control state to {path}: {exc}", file=sys.stderr)
 
     def control_state(self) -> dict[str, Any]:
-        now = time.time()
+        now = time.monotonic()
         with self._lock:
             cb_out: dict[str, dict[str, Any]] = {}
             for nid, cb in self.circuit_breakers.items():
@@ -365,7 +421,7 @@ class MeshRouter:
     def record_failure(self, node_id: str, error: str) -> None:
         if not node_id:
             return
-        now = time.time()
+        now = time.monotonic()
         with self._lock:
             prev = self.circuit_breakers.get(node_id)
             failures = (int(prev["failures"]) + 1) if prev else 1
@@ -380,15 +436,21 @@ class MeshRouter:
 
     def record_success(self, node_id: str, prefix_hash: str = "", model: str = "") -> None:
         changed = False
-        now = time.time()
+        now = time.monotonic()
         with self._lock:
             if node_id in self.circuit_breakers:
                 self.circuit_breakers.pop(node_id, None)
                 changed = True
             if prefix_hash:
-                key = (prefix_hash, model.lower())
-                self._prefix_affinity[key] = (node_id, now)
-                self._prefix_affinity.move_to_end(key)
+                # Store the exact-model key and the generic bucket so
+                # "auto"/"local"/"" lookups also hit nodes warmed for this prefix.
+                model_key = _normalize_affinity_model(model)
+                keys = [(prefix_hash, model_key)]
+                if model_key:
+                    keys.append((prefix_hash, ""))
+                for key in keys:
+                    self._prefix_affinity[key] = (node_id, now)
+                    self._prefix_affinity.move_to_end(key)
                 while len(self._prefix_affinity) > PREFIX_CACHE_MAX:
                     self._prefix_affinity.popitem(last=False)
         if changed:
@@ -397,18 +459,23 @@ class MeshRouter:
     def lookup_prefix_node(self, prefix_hash: str, model: str = "") -> str | None:
         if not prefix_hash:
             return None
-        key = (prefix_hash, model.lower())
-        now = time.time()
+        model_key = _normalize_affinity_model(model)
+        keys = [(prefix_hash, model_key)]
+        if model_key:
+            keys.append((prefix_hash, ""))
+        now = time.monotonic()
         with self._lock:
-            entry = self._prefix_affinity.get(key)
-            if entry is None:
-                return None
-            nid, ts = entry
-            if (now - ts) > PREFIX_CACHE_TTL_S:
-                self._prefix_affinity.pop(key, None)
-                return None
-            self._prefix_affinity.move_to_end(key)
-            return nid
+            for key in keys:
+                entry = self._prefix_affinity.get(key)
+                if entry is None:
+                    continue
+                nid, ts = entry
+                if (now - ts) > PREFIX_CACHE_TTL_S:
+                    self._prefix_affinity.pop(key, None)
+                    continue
+                self._prefix_affinity.move_to_end(key)
+                return nid
+            return None
 
     def apply_control(self, payload: dict[str, Any]) -> dict[str, Any]:
         action = str(payload.get("action") or "").strip().lower()
@@ -442,6 +509,7 @@ class MeshRouter:
                 self.route_overrides.clear()
             else:
                 raise ValueError(f"unknown router control action: {action!r}")
+        self._persist_control_state()
         state = self.control_state()
         self.hub.publish("control", state)
         return {"ok": True, "action": action, "control": state}
@@ -459,18 +527,23 @@ class MeshRouter:
         (client-only, standby, rpc-worker, tailnet-peer, offline, drained,
         thermally aborted, or open circuit).
         """
-        ts = time.time() if now is None else now
+        ts = time.monotonic() if now is None else now
         if str(node.get("role") or "") != "serving":
             return None
         if node.get("status") != "online" or not node.get("online"):
             return None
         nid = str(node.get("id") or node.get("node_id") or "")
+        alt_nid = str(node.get("node_id") or "")
+        # Manifests and beacons may key the same node by either id; match both.
+        ids = list(dict.fromkeys(i for i in (nid, alt_nid) if i))
         with self._lock:
-            if nid in self.disabled_nodes:
+            if any(i in self.disabled_nodes for i in ids):
                 return None
-            cb = self.circuit_breakers.get(nid)
             half_open = False
-            if cb is not None:
+            for i in ids:
+                cb = self.circuit_breakers.get(i)
+                if cb is None:
+                    continue
                 if ts < float(cb.get("until", 0.0)):
                     return None
                 half_open = True
@@ -507,7 +580,7 @@ class MeshRouter:
             score -= 30.0
             is_warm_hot = True
 
-        if prefix_node_id and nid == prefix_node_id and has_free_slot and not is_warm_hot:
+        if prefix_node_id and prefix_node_id in ids and has_free_slot and not is_warm_hot:
             score += 35.0
 
         ewma = self.hub.get_ewma_tps(nid)
@@ -539,7 +612,7 @@ class MeshRouter:
     ) -> list[dict[str, Any]]:
         prefix_hash = compute_prefix_hash(messages)
         prefix_nid = self.lookup_prefix_node(prefix_hash, requested_model)
-        now = time.time()
+        now = time.monotonic()
         scored: list[tuple[float, dict[str, Any]]] = []
         with self._lock:
             override_target = self.route_overrides.get(route.lower()) or self.route_overrides.get("default")
@@ -552,8 +625,10 @@ class MeshRouter:
             )
             if sc is None:
                 continue
-            nid = str(node.get("id") or node.get("node_id") or "")
-            if override_target and (nid == override_target or str(node.get("name") or "") == override_target):
+            ids = {str(v) for v in (node.get("id"), node.get("node_id")) if v}
+            if override_target and (
+                override_target in ids or str(node.get("name") or "") == override_target
+            ):
                 sc += 1000.0
             scored.append((sc, node))
         scored.sort(key=lambda pair: -pair[0])
@@ -629,6 +704,7 @@ class MeshRouter:
                 conn: http.client.HTTPConnection | None = None
                 pinned: dict[str, Any] | None = None
                 reusable = False
+                from_pool = False
                 try:
                     pinned = mesh.resolve_and_pin_mesh_host(
                         str(cand["host"]),
@@ -641,7 +717,7 @@ class MeshRouter:
                         token, quarantined = mesh._token_allowed_for_pinned(sp, pinned)
                         if quarantined:
                             raise ValueError("saved bearer token quarantined due to IP/scheme mismatch")
-                    conn = self.pool.acquire(pinned, timeout_s=timeout_s)
+                    conn, from_pool = self.pool.acquire_ex(pinned, timeout_s=timeout_s)
                     out_body = {**body, "model": model_use, "stream": True}
                     raw_payload = json.dumps(out_body, ensure_ascii=True).encode("utf-8")
                     headers = {
@@ -654,14 +730,37 @@ class MeshRouter:
                         headers["Host"] = pinned["host_header"]
                     if token:
                         headers["Authorization"] = f"Bearer {token}"
-                    conn.request("POST", "/v1/chat/completions", body=raw_payload, headers=headers)
-                    resp = conn.getresponse()
+                    try:
+                        conn.request("POST", "/v1/chat/completions", body=raw_payload, headers=headers)
+                        resp = conn.getresponse()
+                    except (OSError, http.client.HTTPException):
+                        if not from_pool:
+                            raise
+                        # A pooled keep-alive socket may have been closed by the peer
+                        # (stale FIN) before we wrote; retry ONCE on a fresh socket.
+                        self.pool.discard(conn)
+                        conn = mesh.open_connection_for_pinned(pinned, timeout_s=timeout_s)
+                        from_pool = False
+                        conn.request("POST", "/v1/chat/completions", body=raw_payload, headers=headers)
+                        resp = conn.getresponse()
                     if resp.status >= 500:
-                        resp.read(4096)
+                        # An unread 5xx without Content-Length can hang resp.read();
+                        # close immediately and fail over to the next candidate.
                         resp.close()
                         raise OSError(f"upstream HTTP {resp.status}")
                     if resp.status >= 400:
-                        err_txt = resp.read(4096).decode("utf-8", "replace")
+                        err_txt = ""
+                        has_body = bool(resp.chunked) or (resp.length is not None and resp.length > 0)
+                        if has_body:
+                            try:
+                                if conn.sock is not None:
+                                    conn.sock.settimeout(1.0)
+                            except OSError:
+                                pass
+                            try:
+                                err_txt = resp.read(4096).decode("utf-8", "replace")
+                            except (OSError, http.client.HTTPException):
+                                err_txt = ""
                         resp.close()
                         self.hub.finish_call(call_id, status=resp.status, error=err_txt[:120])
                         raise RuntimeError(f"mesh peer {nname} returned HTTP {resp.status}")
@@ -782,8 +881,48 @@ class SandruneRouterHTTPServer(http.server.ThreadingHTTPServer):
         self.auth_token = auth_token
         self.tailnet_only = bool(tailnet_only)
         self.tailnet_dns_name: str | None = mesh.detect_self_tailnet_dns() if self.tailnet_only else None
+        self._dns_lock = threading.Lock()
+        self._dns_probe_at = 0.0
+        self._topology_lock = threading.Lock()
+        self._topology_cache: dict[str, Any] | None = None
+        self._topology_cache_at = 0.0
         self._shutdown_event = threading.Event()
         super().__init__(server_address, _RouterRequestHandler)
+
+    def get_topology(self, refresh: bool = False) -> dict[str, Any]:
+        """Return a short-lived cached mesh topology (5s) to de-storm discovery."""
+        now = time.monotonic()
+        with self._topology_lock:
+            if (
+                not refresh
+                and self._topology_cache is not None
+                and (now - self._topology_cache_at) < TOPOLOGY_CACHE_TTL_S
+            ):
+                return self._topology_cache
+        topo = mesh.discover_mesh_topology()
+        with self._topology_lock:
+            self._topology_cache = topo
+            self._topology_cache_at = time.monotonic()
+        return topo
+
+    def invalidate_topology(self) -> None:
+        with self._topology_lock:
+            self._topology_cache = None
+            self._topology_cache_at = 0.0
+
+    def get_tailnet_dns_name(self) -> str | None:
+        """Lazy-refresh the self Tailnet MagicDNS name (retry at most every 60s)."""
+        if not self.tailnet_only:
+            return None
+        with self._dns_lock:
+            if self.tailnet_dns_name is None:
+                now = time.monotonic()
+                if (now - self._dns_probe_at) >= 60.0:
+                    self._dns_probe_at = now
+                    name = mesh.detect_self_tailnet_dns()
+                    if name:
+                        self.tailnet_dns_name = name
+            return self.tailnet_dns_name
 
     def shutdown(self) -> None:
         self._shutdown_event.set()
@@ -854,8 +993,10 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
             return 403, "forbidden_host"
         bound_host = str(srv.server_address[0]).strip().lower().strip("[]")
         allowed_hosts = {bound_host, "127.0.0.1", "::1", "localhost"} if bound_host in ("127.0.0.1", "::1", "localhost") else {bound_host}
-        if srv.tailnet_only and srv.tailnet_dns_name:
-            allowed_hosts.add(srv.tailnet_dns_name)
+        if srv.tailnet_only:
+            dns_name = srv.get_tailnet_dns_name()
+            if dns_name:
+                allowed_hosts.add(dns_name)
         if h not in allowed_hosts:
             return 403, "forbidden_host"
         origin = (self.headers.get("Origin") or "").strip().lower()
@@ -886,7 +1027,7 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(origin_err[0], {"error": origin_err[1]})
             return
         if path == "/v1/mesh/topology":
-            topo = mesh.discover_mesh_topology()
+            topo = dict(srv.get_topology())
             topo["control"] = srv.router.control_state()
             topo["kpi"] = srv.router.hub.kpi_summary()
             self._send_json(200, topo)
@@ -897,7 +1038,7 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(200, snap)
             return
         if path == "/v1/models":
-            topo = mesh.discover_mesh_topology()
+            topo = srv.get_topology()
             ids: list[str] = []
             for n in topo["nodes"]:
                 if n["role"] == "serving" and n["online"]:
@@ -907,13 +1048,17 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(200, {"object": "list", "data": [{"id": mid, "object": "model"} for mid in ids]})
             return
         if path == "/v1/mesh/stream":
+            try:
+                sub = srv.router.hub.subscribe()
+            except RuntimeError:
+                self._send_json(503, {"error": "too_many_sse_subscribers"})
+                return
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Accel-Buffering", "no")
             self.send_header("Connection", "close")
             self.end_headers()
-            sub = srv.router.hub.subscribe()
             try:
                 snap = srv.router.hub.snapshot_payload()
                 snap["control"] = srv.router.control_state()
@@ -921,7 +1066,7 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
                 self.wfile.flush()
                 while not srv._shutdown_event.is_set():
                     try:
-                        ev_type, payload = sub.get(timeout=1.0)
+                        ev_type, payload = sub.get(timeout=5.0)
                         frame = f"event: {ev_type}\ndata: {json.dumps(payload, ensure_ascii=True)}\n\n".encode("ascii")
                         self.wfile.write(frame)
                         self.wfile.flush()
@@ -963,24 +1108,36 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
             return
         if path == "/v1/mesh/control":
             try:
-                self._send_json(200, srv.router.apply_control(body))
+                res = srv.router.apply_control(body)
             except ValueError as exc:
                 self._send_json(400, {"error": _sanitize_text(exc, 120)})
+                return
+            srv.invalidate_topology()
+            self._send_json(200, res)
             return
         if path == "/v1/chat/completions":
-            topo = mesh.discover_mesh_topology()
+            topo = srv.get_topology()
             route = self.headers.get("X-Mesh-Route") or "auto"
             prio = self.headers.get("X-Mesh-Priority") or "P1"
             client = self.headers.get("X-Mesh-Client") or "api"
             want_stream = bool(body.get("stream", False))
             if want_stream:
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream")
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("Connection", "close")
-                self.end_headers()
+                # Defer the 200 until the first real chunk so a pre-first-byte
+                # failure can still answer with an honest HTTP 503 JSON body.
+                stream_state = {"sent": False}
+
+                def _ensure_sse_headers() -> None:
+                    if stream_state["sent"]:
+                        return
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    stream_state["sent"] = True
 
                 def _emit(delta: dict[str, Any]) -> None:
+                    _ensure_sse_headers()
                     chunk = {"choices": [{"index": 0, "delta": delta}]}
                     self.wfile.write(b"data: " + json.dumps(chunk).encode("utf-8") + b"\n\n")
                     self.wfile.flush()
@@ -994,14 +1151,23 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
                         client=client,
                         on_event=_emit,
                     )
-                    self.wfile.write(b"data: [DONE]\n\n")
-                    self.wfile.flush()
-                except (OSError, RuntimeError) as exc:
+                except RuntimeError as exc:
+                    if not stream_state["sent"]:
+                        self._send_json(503, {"error": _sanitize_text(exc, 160)})
+                        return
                     try:
                         self.wfile.write(b"data: " + json.dumps({"error": _sanitize_text(exc, 120)}).encode("utf-8") + b"\n\n")
                         self.wfile.flush()
                     except OSError:
                         pass
+                    return
+                except OSError:
+                    if not stream_state["sent"]:
+                        self._send_json(503, {"error": "stream_failed"})
+                    return
+                _ensure_sse_headers()
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
                 return
             try:
                 res = srv.router.stream_chat_routed(
@@ -1050,7 +1216,7 @@ def serve_router(
     if tailnet_only and not tok:
         tok = mesh.generate_share_token()
         print(f"Generated SandRunes router bearer token: {tok}", file=sys.stderr)
-    router = MeshRouter()
+    router = MeshRouter(control_state_path=Path.home() / ".config" / "sandrune" / "mesh_control.json")
     httpd = SandruneRouterHTTPServer((canon_host, int(port)), router, auth_token=tok, tailnet_only=tailnet_only)
     bound_h, bound_p = httpd.server_address[:2]
     print(f"SandRunes Smart Fleet Router listening on {bound_h}:{bound_p} (tailnet_only={tailnet_only})")
