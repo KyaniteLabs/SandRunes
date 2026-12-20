@@ -24398,18 +24398,21 @@ static bool ggml_vk_can_fuse_moe_reduce(const ggml_backend_vk_context * ctx, con
         return false;
     }
 
-    for (int i = 0; i < n_expert_used - 1; ++i) {
-        if (cgraph->nodes[node_idx + n_expert_used + i]->op != GGML_OP_ADD) {
+    for (int i = n_expert_used + 1; i < raw_count; ++i) {
+        if (cgraph->nodes[node_idx + i]->op != GGML_OP_ADD) {
             return false;
         }
     }
 
     const ggml_tensor * dst = cgraph->nodes[node_idx + raw_count - 1];
+    if (dst->type != GGML_TYPE_F32) {
+        return false;
+    }
 
     const int64_t n_embd   = experts->ne[0];
     const int64_t n_tokens = experts->ne[2];
 
-    if (n_embd <= 0 ||
+    if (n_embd <= 0 || n_tokens <= 0 ||
         experts->ne[1] != n_expert_used || experts->ne[3] != 1 ||
         weights->ne[0] != 1 || weights->ne[1] != n_expert_used ||
         weights->ne[2] != n_tokens || weights->ne[3] != 1 ||
