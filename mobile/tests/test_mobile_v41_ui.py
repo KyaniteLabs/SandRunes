@@ -805,11 +805,39 @@ class TestBridgePreservationProjectRefsAndHygiene(unittest.TestCase):
         self.assertIn("withTaskCancellationHandler", ios_mesh)
         self.assertIn("PinnedHTTPSRequestController", ios_mesh)
 
-        # Android excludes a trailing CR from the SSE line cap and fences stale manifest probes
-        # with a monotonic discovery generation so post-teardown completions are dropped.
-        self.assertIn("sb.length >= maxChars && ch != '\\r'.code", android_mesh)
-        self.assertIn("discoveryGeneration", android_mesh)
-        self.assertIn("if (discoveryGeneration.get() != gen) return@execute", android_mesh)
+        # Android readBoundedLine exempts AT MOST one trailing CR immediately before LF, so repeated
+        # CR cannot bypass maxChars and an unterminated trailing CR at EOF fails closed.
+        bounded_body = android_mesh.split("private fun readBoundedLine(", 1)[1].split("fun startLanDiscovery(", 1)[0]
+        self.assertEqual(bounded_body.count('throw IllegalStateException("SSE line exceeded safety cap")'), 3)
+        self.assertIn(
+            "if (sb.length > maxChars + 1 || (sb.length == maxChars + 1 && ch != '\\r'.code)) {",
+            bounded_body,
+        )
+        self.assertNotIn("sb.length >= maxChars", bounded_body)
+        # EOF guard -> LF guard -> append guard, in that order.
+        self.assertLess(bounded_body.index("if (ch < 0)"), bounded_body.index("if (ch == '\\n'.code)"))
+        self.assertLess(bounded_body.index("if (ch == '\\n'.code)"), bounded_body.index("sb.append(ch.toChar())"))
+        eof_branch = bounded_body.split("if (ch < 0) {", 1)[1].split("sawAny = true", 1)[0]
+        self.assertIn("if (sb.length > maxChars) {", eof_branch)
+
+        # Android startLanDiscovery captures ONE generation and fences both NSD browsers against it,
+        # and no late failure from a superseded session may cancel the newer one.
+        lan_body = android_mesh.split("fun startLanDiscovery(", 1)[1].split("fun stopLanDiscovery(", 1)[0]
+        self.assertEqual(lan_body.count("val sessionGen = discoveryGeneration.incrementAndGet()"), 1)
+        self.assertNotIn("val gen = discoveryGeneration.get()", lan_body)
+        self.assertNotIn("discoveryGeneration.get() != gen", lan_body)
+        self.assertGreaterEqual(lan_body.count("discoveryGeneration.get() != sessionGen"), 7)
+        self.assertEqual(lan_body.count("if (discoveryGeneration.get() == sessionGen) stopLanDiscovery()"), 4)
+
+        # iOS PinnedHTTPSRequestController uses explicit self in the send completion, and the
+        # URLSession EOF flush rejects an over-cap unterminated line before it is parsed.
+        pinned = ios_mesh.split("PinnedHTTPSRequestController", 1)[1]
+        send_block = pinned.split(
+            "conn.send(content: request, completion: .contentProcessed {", 1
+        )[1].split("})", 1)[0]
+        self.assertIn("self.finishLocked(.failure(err))", send_block)
+        self.assertIn("self.receiveMoreLocked()", send_block)
+        self.assertIn("if !done && lineBuffer.count > Self.maxSSELineBytes {", ios_mesh)
 
 
 if __name__ == "__main__":

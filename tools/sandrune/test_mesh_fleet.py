@@ -2939,6 +2939,114 @@ class TestMeshCommandDeckPolish(unittest.TestCase):
         self.assertLessEqual(abs(float(f"{w:.3f}") - w), 5e-4)
         self.assertGreater(abs(float(f"{round(w, 4):.3f}") - w), 5e-4)
 
+    def test_discover_mdns_peers_honors_tight_timeout_without_inflation(self):
+        clock = {"t": 0.0}
+        step = 0.004
+        timeouts: list[float] = []
+
+        class _FakeSock:
+            def setsockopt(self, *args):
+                return None
+
+            def settimeout(self, value):
+                timeouts.append(float(value))
+
+            def sendto(self, *args):
+                return None
+
+            def recvfrom(self, _n):
+                clock["t"] += step
+                raise socket.timeout()
+
+            def close(self):
+                return None
+
+        fake_time = mock.Mock()
+        fake_time.monotonic = lambda: clock["t"]
+        with mock.patch.object(mesh, "time", fake_time), \
+                mock.patch.object(mesh.socket, "socket", lambda *a, **k: _FakeSock()):
+            peers = mesh.discover_mdns_peers(timeout_s=0.01)
+
+        self.assertEqual(peers, [])
+        self.assertTrue(timeouts, "expected settimeout to be exercised")
+        # The single monotonic deadline is start + 0.01: no timeout may be inflated to 0.05/0.1.
+        self.assertLessEqual(max(timeouts), 0.01 + 1e-9, timeouts)
+        # The loop stops once the fake clock crosses the 0.01 deadline (at most one step past it),
+        # never running out to the removed 0.1 floor.
+        self.assertLessEqual(clock["t"], 0.01 + step + 1e-9, clock["t"])
+        self.assertGreater(clock["t"], 0.0)
+
+    def test_discover_mdns_peers_nonpositive_timeout_skips_socket(self):
+        calls: list = []
+
+        def _factory(*args, **kwargs):
+            calls.append((args, kwargs))
+            raise AssertionError("socket must not be created for a non-positive timeout")
+
+        with mock.patch.object(mesh.socket, "socket", _factory):
+            self.assertEqual(mesh.discover_mdns_peers(timeout_s=0.0), [])
+            self.assertEqual(mesh.discover_mdns_peers(timeout_s=-1.0), [])
+        self.assertEqual(calls, [])
+
+    def test_discover_mesh_topology_shares_one_mdns_deadline(self):
+        clock = {"t": 0.0}
+        calls: list[float] = []
+
+        def fake_nodes(*, timeout_s):
+            calls.append(float(timeout_s))
+            clock["t"] += float(timeout_s)
+            return []
+
+        def fake_peers(*, timeout_s, service=None):
+            calls.append(float(timeout_s))
+            clock["t"] += float(timeout_s)
+            return []
+
+        fake_time = mock.Mock()
+        fake_time.monotonic = lambda: clock["t"]
+        with mock.patch.object(mesh, "time", fake_time), \
+                mock.patch.object(mesh, "discover_mdns_nodes", fake_nodes), \
+                mock.patch.object(mesh, "discover_mdns_peers", fake_peers), \
+                mock.patch.object(mesh, "load_saved_peers", lambda *a, **k: []), \
+                mock.patch.object(mesh, "parse_env_peers", lambda *a, **k: []):
+            mesh.discover_mesh_topology(
+                include_tailnet=False, include_local=False, mdns_timeout_s=0.01,
+            )
+
+        self.assertEqual(len(calls), 2, calls)
+        # Both sequential mDNS queries draw on ONE shared deadline, never 0.1/0.2.
+        self.assertLessEqual(sum(calls), 0.0101, calls)
+        self.assertLessEqual(clock["t"], 0.0101, clock["t"])
+
+    def test_code_mode_remaining_timeout_does_not_floor_rem(self):
+        captured: dict[str, dict] = {}
+
+        class _StubMesh:
+            @staticmethod
+            def discover_mesh_peers(**kwargs):
+                captured["peers"] = kwargs
+                return []
+
+            @staticmethod
+            def discover_mesh_topology(**kwargs):
+                captured["topology"] = kwargs
+                return {"nodes": [], "counts": {}, "tailscale": {"available": False}}
+
+        with mock.patch.object(code_mode, "_mesh_module", return_value=_StubMesh):
+            handlers = code_mode.build_default_host_handlers(
+                deadline_fn=lambda: time.monotonic() + 0.01,
+                chat_timeout_s=5.0,
+            )
+            handlers["peers"]()
+            handlers["mesh_topology"]()
+
+        for name in ("peers", "topology"):
+            self.assertIn(name, captured)
+            mdns = captured[name]["mdns_timeout_s"]
+            self.assertGreater(mdns, 0.0, name)
+            self.assertLess(mdns, 0.05, name)
+            self.assertLessEqual(mdns, 0.0101, name)
+
 
 if __name__ == "__main__":
     unittest.main()

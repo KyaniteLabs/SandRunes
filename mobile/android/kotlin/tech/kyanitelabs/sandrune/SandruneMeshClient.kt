@@ -438,6 +438,9 @@ class SandruneMeshClient(context: Context? = null) {
         while (true) {
             val ch = reader.read()
             if (ch < 0) {
+                if (sb.length > maxChars) {
+                    throw IllegalStateException("SSE line exceeded safety cap")
+                }
                 return if (sawAny) sb.toString() else null
             }
             sawAny = true
@@ -445,26 +448,31 @@ class SandruneMeshClient(context: Context? = null) {
                 if (sb.isNotEmpty() && sb[sb.length - 1] == '\r') {
                     sb.setLength(sb.length - 1)
                 }
+                if (sb.length > maxChars) {
+                    throw IllegalStateException("SSE line exceeded safety cap")
+                }
                 return sb.toString()
             }
-            if (sb.length >= maxChars && ch != '\r'.code) {
+            sb.append(ch.toChar())
+            if (sb.length > maxChars + 1 || (sb.length == maxChars + 1 && ch != '\r'.code)) {
                 throw IllegalStateException("SSE line exceeded safety cap")
             }
-            sb.append(ch.toChar())
         }
     }
 
     fun startLanDiscovery(onPeer: (MeshPeer) -> Unit) {
         val mgr = nsdManager ?: return
         stopLanDiscovery()
-        discoveryGeneration.incrementAndGet()
+        val sessionGen = discoveryGeneration.incrementAndGet()
         val listener = object : NsdManager.DiscoveryListener {
             override fun onDiscoveryStarted(regType: String) {}
             override fun onServiceFound(serviceInfo: NsdServiceInfo) {
+                if (discoveryGeneration.get() != sessionGen) return
                 @Suppress("DEPRECATION")
                 mgr.resolveService(serviceInfo, object : NsdManager.ResolveListener {
                     override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) {}
                     override fun onServiceResolved(info: NsdServiceInfo) {
+                        if (discoveryGeneration.get() != sessionGen) return
                         val addr = info.host?.hostAddress?.substringBefore('%') ?: return
                         val port = info.port
                         if (port !in 1..65535) return
@@ -476,6 +484,7 @@ class SandruneMeshClient(context: Context? = null) {
                         fun attr(k: String): String =
                             SandruneMeshValidator.sanitizeTxtField(attrs[k]?.toString(StandardCharsets.UTF_8))
                         val node = attr("node").ifEmpty { SandruneMeshValidator.sanitizeTxtField(info.serviceName) }
+                        if (discoveryGeneration.get() != sessionGen) return
                         onPeer(
                             MeshPeer(
                                 id = SandruneMeshValidator.peerId(canonHost, port),
@@ -495,8 +504,12 @@ class SandruneMeshClient(context: Context? = null) {
             }
             override fun onServiceLost(serviceInfo: NsdServiceInfo) {}
             override fun onDiscoveryStopped(serviceType: String) {}
-            override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) { stopLanDiscovery() }
-            override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) { stopLanDiscovery() }
+            override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
+                if (discoveryGeneration.get() == sessionGen) stopLanDiscovery()
+            }
+            override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {
+                if (discoveryGeneration.get() == sessionGen) stopLanDiscovery()
+            }
         }
         activeListener = listener
         mgr.discoverServices(SandruneMeshValidator.SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, listener)
@@ -505,10 +518,12 @@ class SandruneMeshClient(context: Context? = null) {
         val nodeListener = object : NsdManager.DiscoveryListener {
             override fun onDiscoveryStarted(regType: String) {}
             override fun onServiceFound(serviceInfo: NsdServiceInfo) {
+                if (discoveryGeneration.get() != sessionGen) return
                 @Suppress("DEPRECATION")
                 mgr.resolveService(serviceInfo, object : NsdManager.ResolveListener {
                     override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) {}
                     override fun onServiceResolved(info: NsdServiceInfo) {
+                        if (discoveryGeneration.get() != sessionGen) return
                         val addr = info.host?.hostAddress?.substringBefore('%') ?: return
                         val beaconPort = info.port
                         if (beaconPort !in 1..65535) return
@@ -519,11 +534,10 @@ class SandruneMeshClient(context: Context? = null) {
                         val attrs = info.attributes
                         val model = SandruneMeshValidator.sanitizeTxtField(attrs["model"]?.toString(StandardCharsets.UTF_8))
                         val fallbackName = SandruneMeshValidator.sanitizeTxtField(info.serviceName)
-                        val gen = discoveryGeneration.get()
                         probeExecutor.execute {
-                            if (discoveryGeneration.get() != gen) return@execute
+                            if (discoveryGeneration.get() != sessionGen) return@execute
                             val manifest = probeNodeManifest(host = canonHost, port = beaconPort) ?: return@execute
-                            if (discoveryGeneration.get() != gen) return@execute
+                            if (discoveryGeneration.get() != sessionGen) return@execute
                             onPeer(
                                 MeshPeer(
                                     id = SandruneMeshValidator.peerId(canonHost, SandruneMeshValidator.DEFAULT_INFERENCE_PORT),
@@ -549,8 +563,12 @@ class SandruneMeshClient(context: Context? = null) {
             }
             override fun onServiceLost(serviceInfo: NsdServiceInfo) {}
             override fun onDiscoveryStopped(serviceType: String) {}
-            override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) { stopLanDiscovery() }
-            override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) { stopLanDiscovery() }
+            override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
+                if (discoveryGeneration.get() == sessionGen) stopLanDiscovery()
+            }
+            override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {
+                if (discoveryGeneration.get() == sessionGen) stopLanDiscovery()
+            }
         }
         activeNodeListener = nodeListener
         mgr.discoverServices(SandruneMeshValidator.NODE_SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, nodeListener)

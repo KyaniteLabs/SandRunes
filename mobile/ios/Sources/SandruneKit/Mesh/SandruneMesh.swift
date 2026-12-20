@@ -1062,9 +1062,9 @@ public final class SandruneRemoteChatClient: NSObject, URLSessionTaskDelegate, @
                     case .ready:
                         conn.send(content: request, completion: .contentProcessed { err in
                             if let err = err {
-                                finishLocked(.failure(err))
+                                self.finishLocked(.failure(err))
                             } else {
-                                receiveMoreLocked()
+                                self.receiveMoreLocked()
                             }
                         })
                     case .waiting(let err):
@@ -1372,6 +1372,9 @@ public final class SandruneRemoteChatClient: NSObject, URLSessionTaskDelegate, @
                     throw SandruneMeshError.invalidResponse("SSE line exceeded 64 KiB safety cap")
                 }
             }
+        }
+        if !done && lineBuffer.count > Self.maxSSELineBytes {
+            throw SandruneMeshError.invalidResponse("SSE line exceeded 64 KiB safety cap")
         }
         if !done && !lineBuffer.isEmpty, let delta = parseLineBuffer(lineBuffer), !delta.isDone {
             if let ct = delta.completionTokens {

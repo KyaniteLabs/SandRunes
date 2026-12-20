@@ -943,6 +943,9 @@ def discover_mdns_peers(
     service: str = MESH_MDNS_SERVICE,
 ) -> list[dict[str, Any]]:
     """Query LAN mDNS multicast (224.0.0.251:5353) for SandRunes DNS-SD peers."""
+    eff_timeout = min(float(timeout_s), 3.0)
+    if eff_timeout <= 0.0:
+        return []
     found: dict[str, dict[str, Any]] = {}
     sock: socket.socket | None = None
     try:
@@ -954,11 +957,15 @@ def discover_mdns_peers(
             except OSError:
                 pass
         sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 255)
-        sock.settimeout(min(0.25, max(0.05, timeout_s)))
+        sock.settimeout(min(0.25, eff_timeout))
         query = build_mdns_ptr_query(service)
         sock.sendto(query, (MESH_MDNS_GROUP, MESH_MDNS_PORT))
-        deadline = time.monotonic() + max(0.1, min(timeout_s, 3.0))
-        while time.monotonic() < deadline:
+        deadline = time.monotonic() + eff_timeout
+        while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                break
+            sock.settimeout(min(0.25, rem))
             try:
                 data, _addr = sock.recvfrom(4096)
             except socket.timeout:
@@ -2153,7 +2160,11 @@ def discover_mesh_topology(
         )
 
     if include_mdns:
-        for bn in discover_mdns_nodes(timeout_s=mdns_timeout_s):
+        mdns_budget = max(0.0, min(float(mdns_timeout_s), 3.0))
+        mdns_deadline = time.monotonic() + mdns_budget
+        nodes_budget = min(mdns_budget * 0.5, max(0.0, mdns_deadline - time.monotonic()))
+        nodes = discover_mdns_nodes(timeout_s=nodes_budget) if nodes_budget > 0.0 else []
+        for bn in nodes:
             target_h = bn["host"]
             ts_ip = bn.get("tailnet_ip")
             if ts_ip and ts_ip.lower() in hosts:
@@ -2176,7 +2187,9 @@ def discover_mesh_topology(
                     "role": bn.get("role", ""),
                     "version": bn.get("version", ""),
                 }
-        for mp in discover_mdns_peers(timeout_s=mdns_timeout_s):
+        peers_budget = max(0.0, mdns_deadline - time.monotonic())
+        peers = discover_mdns_peers(timeout_s=peers_budget) if peers_budget > 0.0 else []
+        for mp in peers:
             target_h = mp["host"]
             ts_ip = mp.get("tailnet_ip")
             if ts_ip and ts_ip.lower() in hosts:

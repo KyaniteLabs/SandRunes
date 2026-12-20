@@ -458,7 +458,7 @@ def build_default_host_handlers(*, server_url: str | None = None, allow_chat: bo
             rem = eff_dl - time.monotonic()
             if rem <= 0.0:
                 raise TimeoutError("Code Mode deadline exceeded")
-            return min(base, max(0.05, rem))
+            return min(base, rem)
         return base
 
     def status():
