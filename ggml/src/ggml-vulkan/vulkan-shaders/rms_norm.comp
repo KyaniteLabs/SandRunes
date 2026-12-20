@@ -59,6 +59,10 @@ layout (binding = 5) readonly buffer W1 {float data_w1[];};
 
 layout (binding = 3) readonly buffer I {uvec2 data_i[];};
 
+#elif RMS_NORM_SCALE_FUSION
+
+// A=src0, D=dst; the scalar scale factor is passed in p.param2
+
 #endif
 
 layout (constant_id = 1) const bool do_multiply = false;
@@ -232,6 +236,13 @@ void rms_norm(uint num_iters) {
                     continue;
                 }
                 data_d[d_offset + col] = scale2 * data_r[d_offset + col] * data_w1[col];
+            }
+#elif RMS_NORM_SCALE_FUSION
+            [[unroll]] for (uint col = tid, idx = 0; idx < num_iters; col += BLOCK_SIZE, ++idx) {
+                if (col >= ncols) {
+                    continue;
+                }
+                data_d[d_offset + col] = FLOAT_TO_D(scale * FLOAT_TYPE(A_TO_FLOAT(data_a[a_offset + col])) * FLOAT_TYPE(p.param2));
             }
 #else
             if (do_multiply) {

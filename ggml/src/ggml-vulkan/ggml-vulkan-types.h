@@ -673,6 +673,10 @@ static constexpr std::initializer_list<ggml_op> rms_norm_mul_add_mul_pattern { G
 
 static constexpr std::initializer_list<ggml_op> rms_norm_mul_add_pattern     { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD };
 
+static constexpr std::initializer_list<ggml_op> norm_mul_pattern             { GGML_OP_NORM, GGML_OP_MUL };
+static constexpr std::initializer_list<ggml_op> norm_mul_add_pattern         { GGML_OP_NORM, GGML_OP_MUL, GGML_OP_ADD };
+static constexpr std::initializer_list<ggml_op> rms_norm_scale_pattern       { GGML_OP_RMS_NORM, GGML_OP_SCALE };
+
 static constexpr std::initializer_list<ggml_op> rms_norm_mul_rope_view_set_rows_pattern { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE, GGML_OP_VIEW, GGML_OP_SET_ROWS };
 
 static constexpr std::initializer_list<ggml_op> rms_norm_view_set_rows_pattern { GGML_OP_RMS_NORM, GGML_OP_VIEW, GGML_OP_SET_ROWS };
@@ -778,7 +782,15 @@ enum rms_norm_mode {
     RMS_NORM_MUL_ROPE,
     RMS_NORM_MUL_ROPE_VIEW_SET_ROWS,
     RMS_NORM_VIEW_SET_ROWS,
+    RMS_NORM_SCALE,
     RMS_NORM_COUNT,
+};
+
+enum norm_fusion_mode {
+    NORM_FUSION_NONE = 0,
+    NORM_FUSION_MUL,
+    NORM_FUSION_MUL_ADD,
+    NORM_FUSION_COUNT,
 };
 
 enum fwht_scale_mode {
@@ -980,6 +992,7 @@ struct vk_device_tunables {
     bool     disable_conv2d_split_k       = false;
     bool     disable_conv_halo            = false;
     bool     disable_gdn_fusion           = false;
+    bool     disable_norm_fusion          = false;
     bool     disable_graph_replay         = false;
     int8_t   mm_wide_p16_override         = -1; // -1 unset, 0 disable, 1 force
     int8_t   l2_norm_subgroup_override    = -1;
@@ -1349,6 +1362,8 @@ struct vk_device_struct {
     vk_pipeline pipeline_set_rows_i32[2][GGML_TYPE_COUNT];
     vk_pipeline pipeline_set_rows_i64[2][GGML_TYPE_COUNT];
     vk_pipeline pipeline_norm_f32;
+    vk_pipeline pipeline_norm_mul_f32;
+    vk_pipeline pipeline_norm_mul_add_f32;
     vk_pipeline pipeline_group_norm_f32;
     // [src/dst 0=fp32,1=bf16][mul]
     std::array<vk_pipeline, 3> pipeline_rms_norm[2][2];
@@ -1356,6 +1371,7 @@ struct vk_device_struct {
     std::array<vk_pipeline, 3> pipeline_rms_norm_mul_add[2][2][2];
     std::array<vk_pipeline, 3> pipeline_rms_norm_pre_add_f32;
     std::array<vk_pipeline, 3> pipeline_rms_norm_sandwich_f32;
+    std::array<vk_pipeline, 3> pipeline_rms_norm_scale_f32;
     vk_pipeline pipeline_rms_norm_mul_add_partials_f32;
     vk_pipeline pipeline_rms_norm_mul_add_mul_partials_f32;
     vk_pipeline pipeline_rms_norm_set_rows_f32_f32;
@@ -1964,6 +1980,7 @@ struct ggml_backend_vk_context {
     bool fused_gdn_prologue {};
     bool fused_mul_fwht {};
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
+    norm_fusion_mode fused_norm_mode {NORM_FUSION_NONE};
     fwht_scale_mode fused_fwht_scale_mode {FWHT_SCALE_NONE};
     const ggml_tensor * fused_fwht_scale_tensor {nullptr};
     fused_mmv_mode fused_mul_mat_vec_mode {FUSED_MMV_NONE};

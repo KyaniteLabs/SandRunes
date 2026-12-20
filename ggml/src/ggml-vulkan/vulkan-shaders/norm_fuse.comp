@@ -1,0 +1,66 @@
+#version 450
+
+#include "types.glsl"
+#include "generic_binary_head.glsl"
+
+#extension GL_EXT_control_flow_attributes : enable
+#define BLOCK_SIZE 512
+
+layout(local_size_x = BLOCK_SIZE, local_size_y = 1, local_size_z = 1) in;
+
+#if NORM_FUSE_ADD
+layout (binding = 3) readonly buffer C {float data_c[];};
+#endif
+
+shared vec2 sum[BLOCK_SIZE];
+
+#if NORM_FUSE_ADD
+uint bias_idx(uint i00, uint i01, uint i02, uint i03) {
+    return fastmod(i03, p.ne23) * p.nb23 + fastmod(i02, p.ne22) * p.nb22 +
+           fastmod(i01, p.ne21) * p.nb21 + fastmod(i00, p.ne20) * p.nb20;
+}
+#endif
+
+void main() {
+    const uint row = gl_WorkGroupID.z * 262144 + gl_WorkGroupID.y * 512 + gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationID.x;
+
+    if (row >= p.ne01 * p.ne02 * p.ne03) { return; }
+
+    const uint ncols = p.ne00;
+    const uint i01 = row % p.ne01;
+    const uint row2 = row / p.ne01;
+    const uint i02 = row2 % p.ne02;
+    const uint i03 = row2 / p.ne02;
+
+    sum[tid] = vec2(0.0f, 0.0f);
+
+    [[unroll]] for (uint i0 = tid; i0 < ncols; i0 += BLOCK_SIZE) {
+        const float xi = float(data_a[get_aoffset() + src0_idx(i0, i01, i02, i03)]);
+        sum[tid].x += xi;
+        sum[tid].y += xi * xi;
+    }
+
+    barrier();
+    [[unroll]] for (int s = BLOCK_SIZE / 2; s > 0; s >>= 1) {
+        if (tid < s) {
+            sum[tid] += sum[tid + s];
+        }
+        barrier();
+    }
+
+    const float mean = sum[0].x / float(ncols);
+    const float var = sum[0].y / float(ncols) - mean * mean;
+    const float inv_std = inversesqrt(var + p.param1);
+
+    const uint d_base = get_doffset() + row * ncols;
+    [[unroll]] for (uint i0 = tid; i0 < ncols; i0 += BLOCK_SIZE) {
+        const float xi = float(data_a[get_aoffset() + src0_idx(i0, i01, i02, i03)]);
+        float y = (xi - mean) * inv_std;
+        y *= float(data_b[get_boffset() + src1_idx(i0, i01, i02, i03)]);
+#if NORM_FUSE_ADD
+        y += float(data_c[bias_idx(i0, i01, i02, i03)]);
+#endif
+        data_d[d_base + i0] = D_TYPE(y);
+    }
+}
