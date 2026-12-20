@@ -405,6 +405,10 @@ endif()
 # internal header so it can be exercised without a backend
 llama_build_and_test(test-moe-cache-policy.cpp LABEL "main behavior" LINK ggml)
 
+# header-only cache-aware slot and peer scheduler policy (SV-02)
+llama_build_and_test(test-server-cache-sched.cpp LABEL "main behavior" LINK ggml)
+target_include_directories(test-server-cache-sched PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+
 llama_build_and_test(test-tiled-mulmat.cpp  LABEL "main behavior backend"  LINK ggml)
 llama_build_and_test(test-model-load-cancel.cpp LABEL "model behavior")
 llama_build_and_test(test-autorelease.cpp       LABEL "model behavior")
