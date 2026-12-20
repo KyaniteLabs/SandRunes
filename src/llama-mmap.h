@@ -39,6 +39,13 @@ struct llama_file {
 
     size_t read_alignment() const;
     bool has_direct_io() const;
+
+    // Non-destructive probe: can this file issue an O_DIRECT read of `len` bytes
+    // starting at `ptr` without failing with EFAULT? Device-mapped host buffers
+    // (e.g. a Vulkan VkDeviceMemory VMA, VM_IO | VM_PFNMAP) cannot. Must not
+    // mutate file state: it neither closes the fd, nor changes the alignment,
+    // nor moves the lseek() offset.
+    bool supports_direct_io_buffer(void * ptr, size_t len) const;
 private:
     struct impl;
     std::unique_ptr<impl> pimpl;

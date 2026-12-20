@@ -20,6 +20,11 @@
 #include <malloc.h>
 #endif
 
+#if defined(__linux__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
 static constexpr size_t test_file_size = LLAMA_DIRECT_IO_BUFFER_SIZE + 3*1024*1024 + 1;
 static constexpr size_t test_io_size   = 1024*1024;
 
@@ -202,6 +207,63 @@ static void check_direct_io_fallback(testing & t, const std::filesystem::path & 
     t.assert_equal(offset + 2 * alignment, file.tell());
 }
 
+// supports_direct_io_buffer() probes whether an O_DIRECT read can target a host
+// buffer without EFAULT (device-mapped VM_PFNMAP host memory cannot). The probe
+// must be non-destructive: it never closes the fd, changes the alignment, or
+// moves the lseek()/tell() offset.
+static void check_supports_direct_io_buffer(testing & t, const std::filesystem::path & path) {
+    llama_file file(path.string().c_str(), "rb", true);
+    if (!file.has_direct_io()) {
+        t.skip("direct I/O is unavailable for the test file");
+        return;
+    }
+    const size_t alignment = file.read_alignment();
+    t.assert_true("direct I/O enabled before probe", file.has_direct_io());
+
+    aligned_buffer buffer(alignment, alignment * 4);
+    if (!t.assert_true("allocate aligned buffer", buffer.data != nullptr)) {
+        return;
+    }
+
+    const size_t tell_before = file.tell();
+
+    t.assert_true("aligned buffer is pinnable", file.supports_direct_io_buffer(buffer.data, alignment * 4));
+    t.assert_true("probe keeps direct I/O enabled", file.has_direct_io());
+    t.assert_equal("probe does not move the file offset", tell_before, file.tell());
+
+    t.assert_true("null pointer is not pinnable", !file.supports_direct_io_buffer(nullptr, alignment * 4));
+    t.assert_true("null probe keeps direct I/O enabled", file.has_direct_io());
+    t.assert_equal("null probe does not move the file offset", tell_before, file.tell());
+
+    t.assert_true("buffer shorter than alignment is not pinnable", !file.supports_direct_io_buffer(buffer.data, alignment - 1));
+
+    auto * unaligned = static_cast<uint8_t *>(buffer.data) + 1;
+    t.assert_true("unaligned buffer without room is not pinnable", !file.supports_direct_io_buffer(unaligned, alignment));
+    t.assert_true("unaligned buffer with room is pinnable", file.supports_direct_io_buffer(unaligned, alignment * 3));
+    t.assert_equal("probe leaves the file offset untouched", tell_before, file.tell());
+
+#if defined(__linux__)
+    const long page_size = sysconf(_SC_PAGESIZE);
+    if (page_size <= 0) {
+        t.skip("page size unavailable");
+        return;
+    }
+    const size_t page = static_cast<size_t>(page_size);
+    size_t map_size = std::max(alignment, page);
+    map_size = ((map_size + page - 1) / page) * page;
+    void * region = mmap(nullptr, map_size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (region == MAP_FAILED) {
+        t.skip("mmap(PROT_NONE) unavailable");
+    } else {
+        const size_t before = file.tell();
+        t.assert_true("PROT_NONE page is not pinnable", !file.supports_direct_io_buffer(region, map_size));
+        t.assert_true("EFAULT probe keeps direct I/O enabled", file.has_direct_io());
+        t.assert_equal("EFAULT probe does not move the file offset", before, file.tell());
+        munmap(region, map_size);
+    }
+#endif
+}
+
 static void check_mmap(testing & t, const std::filesystem::path & path) {
     if (!llama_mmap::SUPPORTED) {
         return;
@@ -266,6 +328,7 @@ int main() {
     t.test("llama_file.buffered", [&] (testing & t) { check_file(t, test_file.path, false); });
     t.test("llama_file.direct", [&] (testing & t) { check_file(t, test_file.path, true); });
     t.test("llama_file.direct_fallback", [&] (testing & t) { check_direct_io_fallback(t, test_file.path); });
+    t.test("llama_file.supports_direct_io_buffer", [&] (testing & t) { check_supports_direct_io_buffer(t, test_file.path); });
     t.test("llama_mmap", [&] (testing & t) { check_mmap(t, test_file.path); });
     t.test("llama_mmap.evict_range", [&] (testing & t) { check_mmap_evict(t, test_file.path); });
     return t.summary();
