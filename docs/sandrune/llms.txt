@@ -8,6 +8,7 @@
 - [Changelog](../../CHANGELOG.md): Release history and `v0.9.0` engineering summary.
 - [SandRunes-Evolve Engine](../../tools/sandrune/evolve/README.md): Closed-loop evolutionary kernel optimizer (`GF(2)` layout search, constrained MAP-Elites, persistent ABBA/BAAB `vk_runner.cpp`, 5-fold CV Online Ridge surrogate, Kill Gate verification, native CPU Evolve, and idempotent patch export).
 - [Bare-Metal UEFI Mode](../../baremetal/README.md) & [Steam Deck Bare-Metal Guide](../../baremetal/docs/STEAMDECK-BAREMETAL.md): Freestanding `BOOTX64.EFI` and `BOOTAA64.EFI` OS-less LLM engines with SMP, strict W^X paging, and PCIe ECAM/GPU probe.
+- [Compute Multipliers Inventory](COMPUTE-MULTIPLIERS.md): Exhaustive inventory of 96 addable compute multipliers across speculative decoding, KV/attention, MoE, quantization, kernels, serving, tooling and drivers, plus shipped baseline and falsified exclusions.
 - [Apple Silicon Parity Blueprint](MAC-PARITY-BLUEPRINT.md): Apple Silicon (`M1`-`M4`) block inventory, optimization levers, model compatibility matrix, and live M1 Pro hardware receipts.
 - [Apple M4 Qwen4-35B-A3B Vulkan Receipt](receipts/APPLE-M4-QWEN4-35B-PR58-RECEIPT.md): Live Apple M4 MacBook Air MoltenVK & KosmicKrisp ABBA receipts and `1,004/1,004` targeted parity (PR #58).
 - [Mesa Honeykrisp `VK_KHR_cooperative_matrix` RFC](MESA-HONEYKRISP-COOPMAT-RFC.md): AGX `0x6f` lane bijection, 13-file (`+543/-5` lines) Mesa patch breakdown, separate-prefix build recipe, and `drm/asahi` Zero-Bounce UMA analysis.

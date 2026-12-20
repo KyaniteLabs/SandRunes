@@ -2373,7 +2373,7 @@ private enum VoiceListeningKey: EnvironmentKey {
 }
 
 private enum DictationKey: EnvironmentKey {
-    static let defaultValue: ((Binding<String>) -> Void)? = nil
+    static let defaultValue: (@MainActor (Binding<String>) -> Void)? = nil
 }
 
 private enum StreamKey: EnvironmentKey {
@@ -2382,7 +2382,7 @@ private enum StreamKey: EnvironmentKey {
 
 public extension EnvironmentValues {
     /// The host owns local speech capture and can update the draft without sending it.
-    var sandruneDictation: ((Binding<String>) -> Void)? {
+    var sandruneDictation: (@MainActor (Binding<String>) -> Void)? {
         get { self[DictationKey.self] }
         set { self[DictationKey.self] = newValue }
     }
