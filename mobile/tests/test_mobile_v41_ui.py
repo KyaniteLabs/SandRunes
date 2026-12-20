@@ -755,6 +755,90 @@ class TestBridgePreservationProjectRefsAndHygiene(unittest.TestCase):
         self.assertIn(".silicaAsciiFrame(", android_app)
         self.assertIn("containerColor = Color.Transparent", android_app)
 
+    def test_mobile_mesh_security_contracts(self) -> None:
+        ios_mesh = (IOS_DIR / "Sources/SandruneKit/Mesh/SandruneMesh.swift").read_text(encoding="ascii")
+        android_mesh = (ANDROID_DIR / "kotlin/tech/kyanitelabs/sandrune/SandruneMeshClient.kt").read_text(encoding="ascii")
+
+        # Mobile parity: transport parity on DNS pinning + LAN-only mDNS/NSD discovery.
+        self.assertIn('canon.hasSuffix(".ts.net") && checked.transport != .tailnet', ios_mesh)
+        self.assertIn('canon.hasSuffix(".local") && checked.transport != .lan', ios_mesh)
+        self.assertIn("classified.transport == .lan", ios_mesh)
+        self.assertIn("vTransport == MeshTransport.TAILNET", android_mesh)
+        self.assertIn("vTransport == MeshTransport.LAN", android_mesh)
+        self.assertIn("if (transport != MeshTransport.LAN) return", android_mesh)
+
+        # Bounded SSE line + total caps on iOS and Android; no unbounded bytes.lines/session.data/BufferedReader.readLine.
+        non_comment_ios = "\n".join(ln for ln in ios_mesh.splitlines() if not ln.strip().startswith("//"))
+        self.assertNotIn("bytes.lines", non_comment_ios)
+        self.assertNotIn("session.data(for:", non_comment_ios)
+        self.assertIn("maxSSELineBytes = 65_536", ios_mesh)
+        self.assertIn("maxSSETotalBytes = 4 * 1024 * 1024", ios_mesh)
+        self.assertIn("maxProbeBytes = 262_144", ios_mesh)
+        self.assertNotIn("BufferedReader", android_mesh)
+        self.assertIn("class BoundedInputStream", android_mesh)
+        self.assertIn("fun readBoundedLine(", android_mesh)
+
+        # iOS pinned HTTPS: timeout + .waiting/.cancelled handling + TXT control-char/length sanitization.
+        self.assertIn("DispatchWorkItem", ios_mesh)
+        self.assertIn("case .waiting(let err):", ios_mesh)
+        self.assertIn("case .cancelled:", ios_mesh)
+        self.assertIn(".prefix(128)", ios_mesh)
+
+        # Android NSD node beacon probe offloaded to bounded background executor.
+        self.assertIn("ThreadPoolExecutor(", android_mesh)
+        self.assertIn("probeExecutor.execute", android_mesh)
+
+        # iOS fail-closed unknown role decode, httpShouldSetCookies = false, URLRequest token sanitization.
+        self.assertIn("DecodingError.dataCorruptedError", ios_mesh)
+        self.assertIn("cfg.httpShouldSetCookies = false", ios_mesh)
+        self.assertIn("sanitizeBearerToken(", ios_mesh)
+
+        # iOS parses pinned-HTTPS SSE on raw UTF-8 bytes (0x0A) and strips 0x0D per line, so
+        # CRLF-framed events are never merged by String's "\r\n" grapheme clustering; a trailing
+        # CR is excluded from both the pinned and URLSession 64 KiB line caps.
+        self.assertIn("for byte in respBody", ios_mesh)
+        self.assertIn("(sseLine.last == 0x0D) ? sseLine.dropLast() : sseLine", ios_mesh)
+        self.assertIn("(sseLine.last == 0x0D) ? sseLine.count - 1 : sseLine.count", ios_mesh)
+        self.assertIn("(lineBuffer.last == 0x0D) ? lineBuffer.count - 1 : lineBuffer.count", ios_mesh)
+
+        # iOS cancels the pinned-TLS connection and timeout work item when the Swift Task is cancelled.
+        self.assertIn("withTaskCancellationHandler", ios_mesh)
+        self.assertIn("PinnedHTTPSRequestController", ios_mesh)
+
+        # Android readBoundedLine exempts AT MOST one trailing CR immediately before LF, so repeated
+        # CR cannot bypass maxChars and an unterminated trailing CR at EOF fails closed.
+        bounded_body = android_mesh.split("private fun readBoundedLine(", 1)[1].split("fun startLanDiscovery(", 1)[0]
+        self.assertEqual(bounded_body.count('throw IllegalStateException("SSE line exceeded safety cap")'), 3)
+        self.assertIn(
+            "if (sb.length > maxChars + 1 || (sb.length == maxChars + 1 && ch != '\\r'.code)) {",
+            bounded_body,
+        )
+        self.assertNotIn("sb.length >= maxChars", bounded_body)
+        # EOF guard -> LF guard -> append guard, in that order.
+        self.assertLess(bounded_body.index("if (ch < 0)"), bounded_body.index("if (ch == '\\n'.code)"))
+        self.assertLess(bounded_body.index("if (ch == '\\n'.code)"), bounded_body.index("sb.append(ch.toChar())"))
+        eof_branch = bounded_body.split("if (ch < 0) {", 1)[1].split("sawAny = true", 1)[0]
+        self.assertIn("if (sb.length > maxChars) {", eof_branch)
+
+        # Android startLanDiscovery captures ONE generation and fences both NSD browsers against it,
+        # and no late failure from a superseded session may cancel the newer one.
+        lan_body = android_mesh.split("fun startLanDiscovery(", 1)[1].split("fun stopLanDiscovery(", 1)[0]
+        self.assertEqual(lan_body.count("val sessionGen = discoveryGeneration.incrementAndGet()"), 1)
+        self.assertNotIn("val gen = discoveryGeneration.get()", lan_body)
+        self.assertNotIn("discoveryGeneration.get() != gen", lan_body)
+        self.assertGreaterEqual(lan_body.count("discoveryGeneration.get() != sessionGen"), 7)
+        self.assertEqual(lan_body.count("if (discoveryGeneration.get() == sessionGen) stopLanDiscovery()"), 4)
+
+        # iOS PinnedHTTPSRequestController uses explicit self in the send completion, and the
+        # URLSession EOF flush rejects an over-cap unterminated line before it is parsed.
+        pinned = ios_mesh.split("PinnedHTTPSRequestController", 1)[1]
+        send_block = pinned.split(
+            "conn.send(content: request, completion: .contentProcessed {", 1
+        )[1].split("})", 1)[0]
+        self.assertIn("self.finishLocked(.failure(err))", send_block)
+        self.assertIn("self.receiveMoreLocked()", send_block)
+        self.assertIn("if !done && lineBuffer.count > Self.maxSSELineBytes {", ios_mesh)
+
 
 if __name__ == "__main__":
     os.environ.setdefault("PYTHONDONTWRITEBYTECODE", "1")

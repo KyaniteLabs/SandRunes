@@ -5,7 +5,8 @@ import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.BufferedReader
+import java.io.FilterInputStream
+import java.io.InputStream
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.Inet4Address
@@ -15,6 +16,11 @@ import java.net.Proxy
 import java.net.URL
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import javax.net.ssl.HostnameVerifier
 import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SNIHostName
@@ -33,17 +39,44 @@ enum class MeshTransport(val badge: String) {
     LOOPBACK("LOCAL")
 }
 
+enum class NodeRole(val wire: String) {
+    SERVING("serving"),
+    STANDBY("standby"),
+    RPC_WORKER("rpc-worker"),
+    CLIENT_ONLY("client-only"),
+    TAILNET_PEER("tailnet-peer")
+}
+
+data class NodeManifest(
+    val nodeName: String,
+    val role: NodeRole,
+    val sandruneVersion: String,
+    val gpu: String,
+    val thermalC: Double?,
+    val rpcActive: Boolean,
+    val rdmaCapable: Boolean
+)
+
 data class MeshPeer(
     val id: String,
     val name: String,
     val host: String,
-    val port: Int = 8080,
+    val port: Int = SandruneMeshValidator.DEFAULT_INFERENCE_PORT,
     val scheme: String = "http",
     val transport: MeshTransport,
     val gpu: String = "",
     val activeModel: String = "",
     val authRequired: Boolean = false,
-    val pinnedIp: String? = null
+    val pinnedIp: String? = null,
+    val role: NodeRole = NodeRole.SERVING,
+    val linkMode: String = "unknown",
+    val sandruneInstalled: Boolean = true,
+    val thermalC: Double? = null,
+    val slotsBusy: Int = 0,
+    val slotsTotal: Int = 0,
+    val beaconPort: Int? = null,
+    val rpcActive: Boolean = false,
+    val rdmaCapable: Boolean = false
 ) {
     val baseUrl: String
         get() = "$scheme://${if (host.contains(':')) "[$host]" else host}:$port"
@@ -60,6 +93,10 @@ data class PinnedMeshEndpoint(
 
 object SandruneMeshValidator {
     const val SERVICE_TYPE = "_sandrune._tcp."
+    const val NODE_SERVICE_TYPE = "_sandrune-node._tcp."
+    const val DEFAULT_BEACON_PORT = 7331
+    const val DEFAULT_INFERENCE_PORT = 8080
+    val LOCAL_DEVICE_ROLE = NodeRole.CLIENT_ONLY
     const val MAX_TXT_FIELD_LEN = 128
     const val MAX_SSE_TOTAL_BYTES = 4 * 1024 * 1024
     const val MAX_SSE_LINE_CHARS = 65536
@@ -210,8 +247,17 @@ object SandruneMeshValidator {
                 val validated = mutableListOf<String>()
                 for (a in addrs) {
                     val rawIp = (a.hostAddress ?: continue).substringBefore('%')
-                    val (vIp, _) = classifyHost(rawIp)
+                    val (vIp, vTransport) = classifyHost(rawIp)
                     require(isIpLiteral(vIp)) { "Mesh host resolved to non-IP: $vIp" }
+                    if (canon.endsWith(".ts.net")) {
+                        require(vTransport == MeshTransport.TAILNET) {
+                            "Tailnet host $canon resolved to non-tailnet IP $vIp ($vTransport)"
+                        }
+                    } else if (canon.endsWith(".local")) {
+                        require(vTransport == MeshTransport.LAN) {
+                            "LAN host $canon resolved to non-lan IP $vIp ($vTransport)"
+                        }
+                    }
                     if (vIp !in validated) validated.add(vIp)
                 }
                 require(validated.isNotEmpty()) { "Mesh host resolved to no usable addresses: $canon" }
@@ -339,30 +385,106 @@ private class PinnedSniSSLSocketFactory(
         configureSni(delegate.createSocket(address, port, localAddress, localPort))
 }
 
+private class BoundedInputStream(
+    input: InputStream,
+    private val maxBytes: Long
+) : FilterInputStream(input) {
+    private var bytesRead: Long = 0L
+
+    override fun read(): Int {
+        val b = super.read()
+        if (b >= 0) {
+            bytesRead += 1L
+            if (bytesRead > maxBytes) {
+                throw IllegalStateException("SSE stream exceeded safety byte cap")
+            }
+        }
+        return b
+    }
+
+    override fun read(b: ByteArray, off: Int, len: Int): Int {
+        val n = super.read(b, off, len)
+        if (n > 0) {
+            bytesRead += n.toLong()
+            if (bytesRead > maxBytes) {
+                throw IllegalStateException("SSE stream exceeded safety byte cap")
+            }
+        }
+        return n
+    }
+}
+
 class SandruneMeshClient(context: Context? = null) {
     private val nsdManager: NsdManager? = context?.getSystemService(Context.NSD_SERVICE) as? NsdManager
     private var activeListener: NsdManager.DiscoveryListener? = null
+    private var activeNodeListener: NsdManager.DiscoveryListener? = null
+    // Monotonic generation fence: bumped on every start/stop so a manifest probe that
+    // resolves after discovery was torn down (or restarted) is dropped on completion.
+    private val discoveryGeneration = AtomicLong(0L)
+    private val probeExecutor: ExecutorService = ThreadPoolExecutor(
+        2,
+        4,
+        30L,
+        TimeUnit.SECONDS,
+        LinkedBlockingQueue(32),
+        ThreadPoolExecutor.DiscardPolicy()
+    ).apply {
+        allowCoreThreadTimeOut(true)
+    }
+
+    private fun readBoundedLine(reader: InputStreamReader, maxChars: Int): String? {
+        val sb = StringBuilder()
+        var sawAny = false
+        while (true) {
+            val ch = reader.read()
+            if (ch < 0) {
+                if (sb.length > maxChars) {
+                    throw IllegalStateException("SSE line exceeded safety cap")
+                }
+                return if (sawAny) sb.toString() else null
+            }
+            sawAny = true
+            if (ch == '\n'.code) {
+                if (sb.isNotEmpty() && sb[sb.length - 1] == '\r') {
+                    sb.setLength(sb.length - 1)
+                }
+                if (sb.length > maxChars) {
+                    throw IllegalStateException("SSE line exceeded safety cap")
+                }
+                return sb.toString()
+            }
+            sb.append(ch.toChar())
+            if (sb.length > maxChars + 1 || (sb.length == maxChars + 1 && ch != '\r'.code)) {
+                throw IllegalStateException("SSE line exceeded safety cap")
+            }
+        }
+    }
 
     fun startLanDiscovery(onPeer: (MeshPeer) -> Unit) {
         val mgr = nsdManager ?: return
         stopLanDiscovery()
+        val sessionGen = discoveryGeneration.incrementAndGet()
         val listener = object : NsdManager.DiscoveryListener {
             override fun onDiscoveryStarted(regType: String) {}
             override fun onServiceFound(serviceInfo: NsdServiceInfo) {
+                if (discoveryGeneration.get() != sessionGen) return
                 @Suppress("DEPRECATION")
                 mgr.resolveService(serviceInfo, object : NsdManager.ResolveListener {
                     override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) {}
                     override fun onServiceResolved(info: NsdServiceInfo) {
+                        if (discoveryGeneration.get() != sessionGen) return
                         val addr = info.host?.hostAddress?.substringBefore('%') ?: return
                         val port = info.port
                         if (port !in 1..65535) return
                         val (canonHost, transport) = runCatching {
                             SandruneMeshValidator.classifyHost(addr)
                         }.getOrNull() ?: return
+                        if (transport != MeshTransport.LAN) return
                         val attrs = info.attributes
                         fun attr(k: String): String =
                             SandruneMeshValidator.sanitizeTxtField(attrs[k]?.toString(StandardCharsets.UTF_8))
                         val node = attr("node").ifEmpty { SandruneMeshValidator.sanitizeTxtField(info.serviceName) }
+                        if (discoveryGeneration.get() != sessionGen) return
                         onPeer(
                             MeshPeer(
                                 id = SandruneMeshValidator.peerId(canonHost, port),
@@ -382,18 +504,162 @@ class SandruneMeshClient(context: Context? = null) {
             }
             override fun onServiceLost(serviceInfo: NsdServiceInfo) {}
             override fun onDiscoveryStopped(serviceType: String) {}
-            override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) { stopLanDiscovery() }
-            override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) { stopLanDiscovery() }
+            override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
+                if (discoveryGeneration.get() == sessionGen) stopLanDiscovery()
+            }
+            override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {
+                if (discoveryGeneration.get() == sessionGen) stopLanDiscovery()
+            }
         }
         activeListener = listener
         mgr.discoverServices(SandruneMeshValidator.SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, listener)
+        // Second browser for SandRunes Node Beacons (_sandrune-node._tcp.): resolve -> classifyHost ->
+        // /v1/node/manifest, then emit a peer on the default inference port carrying the manifest deck fields.
+        val nodeListener = object : NsdManager.DiscoveryListener {
+            override fun onDiscoveryStarted(regType: String) {}
+            override fun onServiceFound(serviceInfo: NsdServiceInfo) {
+                if (discoveryGeneration.get() != sessionGen) return
+                @Suppress("DEPRECATION")
+                mgr.resolveService(serviceInfo, object : NsdManager.ResolveListener {
+                    override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) {}
+                    override fun onServiceResolved(info: NsdServiceInfo) {
+                        if (discoveryGeneration.get() != sessionGen) return
+                        val addr = info.host?.hostAddress?.substringBefore('%') ?: return
+                        val beaconPort = info.port
+                        if (beaconPort !in 1..65535) return
+                        val (canonHost, transport) = runCatching {
+                            SandruneMeshValidator.classifyHost(addr)
+                        }.getOrNull() ?: return
+                        if (transport != MeshTransport.LAN) return
+                        val attrs = info.attributes
+                        val model = SandruneMeshValidator.sanitizeTxtField(attrs["model"]?.toString(StandardCharsets.UTF_8))
+                        val fallbackName = SandruneMeshValidator.sanitizeTxtField(info.serviceName)
+                        probeExecutor.execute {
+                            if (discoveryGeneration.get() != sessionGen) return@execute
+                            val manifest = probeNodeManifest(host = canonHost, port = beaconPort) ?: return@execute
+                            if (discoveryGeneration.get() != sessionGen) return@execute
+                            onPeer(
+                                MeshPeer(
+                                    id = SandruneMeshValidator.peerId(canonHost, SandruneMeshValidator.DEFAULT_INFERENCE_PORT),
+                                    name = manifest.nodeName.ifEmpty { fallbackName }.ifEmpty { canonHost },
+                                    host = canonHost,
+                                    port = SandruneMeshValidator.DEFAULT_INFERENCE_PORT,
+                                    scheme = "http",
+                                    transport = transport,
+                                    gpu = manifest.gpu,
+                                    activeModel = model,
+                                    pinnedIp = canonHost,
+                                    role = manifest.role,
+                                    sandruneInstalled = true,
+                                    thermalC = manifest.thermalC,
+                                    beaconPort = beaconPort,
+                                    rpcActive = manifest.rpcActive,
+                                    rdmaCapable = manifest.rdmaCapable
+                                )
+                            )
+                        }
+                    }
+                })
+            }
+            override fun onServiceLost(serviceInfo: NsdServiceInfo) {}
+            override fun onDiscoveryStopped(serviceType: String) {}
+            override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
+                if (discoveryGeneration.get() == sessionGen) stopLanDiscovery()
+            }
+            override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {
+                if (discoveryGeneration.get() == sessionGen) stopLanDiscovery()
+            }
+        }
+        activeNodeListener = nodeListener
+        mgr.discoverServices(SandruneMeshValidator.NODE_SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, nodeListener)
     }
 
     fun stopLanDiscovery() {
+        discoveryGeneration.incrementAndGet()
         val mgr = nsdManager ?: return
-        val listener = activeListener ?: return
+        val listener = activeListener
+        val nodeListener = activeNodeListener
         activeListener = null
-        runCatching { mgr.stopServiceDiscovery(listener) }
+        activeNodeListener = null
+        listener?.let { runCatching { mgr.stopServiceDiscovery(it) } }
+        nodeListener?.let { runCatching { mgr.stopServiceDiscovery(it) } }
+    }
+
+    /**
+     * Probe a SandRunes Node Beacon (/v1/node/manifest) using single-lookup
+     * DNS pinning, Proxy.NO_PROXY isolation, and redirects disabled.
+     */
+    fun probeNodeManifest(
+        host: String,
+        port: Int = SandruneMeshValidator.DEFAULT_BEACON_PORT,
+        scheme: String = "http",
+        timeoutMs: Int = 2000
+    ): NodeManifest? {
+        val pinned = runCatching {
+            SandruneMeshValidator.resolveAndPinEndpoint(host = host, port = port, scheme = scheme)
+        }.getOrNull() ?: return null
+        val ipUrlHost = if (pinned.pinnedIp.contains(':')) "[${pinned.pinnedIp}]" else pinned.pinnedIp
+        val targetUrl = URL("${pinned.scheme}://$ipUrlHost:${pinned.port}/v1/node/manifest")
+        val conn = (targetUrl.openConnection(Proxy.NO_PROXY) as HttpURLConnection).apply {
+            instanceFollowRedirects = false
+            requestMethod = "GET"
+            connectTimeout = timeoutMs
+            readTimeout = timeoutMs
+            setRequestProperty("Accept", "application/json")
+            if (pinned.pinnedIp != pinned.canonicalHost) {
+                setRequestProperty("Host", pinned.hostHeader)
+            }
+            if (this is HttpsURLConnection && pinned.pinnedIp != pinned.canonicalHost) {
+                val baseFactory = sslSocketFactory ?: (SSLSocketFactory.getDefault() as SSLSocketFactory)
+                sslSocketFactory = PinnedSniSSLSocketFactory(baseFactory, pinned.canonicalHost)
+                val defaultVerifier = HttpsURLConnection.getDefaultHostnameVerifier()
+                hostnameVerifier = HostnameVerifier { _, session ->
+                    defaultVerifier.verify(pinned.canonicalHost, session)
+                }
+            }
+        }
+        return try {
+            if (conn.responseCode != 200) return null
+            val rawBytes = conn.inputStream.use { stream ->
+                val out = java.io.ByteArrayOutputStream()
+                val buf = ByteArray(4096)
+                var total = 0
+                while (true) {
+                    val n = stream.read(buf)
+                    if (n < 0) break
+                    total += n
+                    if (total > 262144) return null
+                    out.write(buf, 0, n)
+                }
+                out.toByteArray()
+            }
+            val raw = String(rawBytes, StandardCharsets.UTF_8)
+            val obj = JSONObject(raw)
+            if (obj.optString("service") != "sandrune-node") return null
+            val wireRole = obj.optString("role", "standby")
+            val role = NodeRole.values().firstOrNull { it.wire == wireRole } ?: NodeRole.STANDBY
+            val hw = obj.optJSONObject("hardware")
+            val rpc = obj.optJSONObject("rpc")
+            val thermalVal = if (hw != null && hw.has("thermal_c") && !hw.isNull("thermal_c")) {
+                // optDouble returns NaN for non-numeric JSON; never surface Double.NaN as a temperature.
+                hw.optDouble("thermal_c").takeIf { it.isFinite() }
+            } else {
+                null
+            }
+            NodeManifest(
+                nodeName = SandruneMeshValidator.sanitizeTxtField(obj.optString("node_name", pinned.canonicalHost)),
+                role = role,
+                sandruneVersion = SandruneMeshValidator.sanitizeTxtField(obj.optString("sandrune_version", "")),
+                gpu = SandruneMeshValidator.sanitizeTxtField(hw?.optString("gpu", "")),
+                thermalC = thermalVal,
+                rpcActive = rpc?.optBoolean("active", false) ?: false,
+                rdmaCapable = rpc?.optBoolean("rdma", false) ?: false
+            )
+        } catch (_: Exception) {
+            null
+        } finally {
+            conn.disconnect()
+        }
     }
 
     /**
@@ -408,6 +674,8 @@ class SandruneMeshClient(context: Context? = null) {
         maxTokens: Int = 512,
         onDelta: (String) -> Unit
     ): String {
+        // Fail closed: a client-only node has no inference server, so never open a chat stream to it.
+        require(peer.role != NodeRole.CLIENT_ONLY) { "Cannot send chat to client-only node: ${peer.name}" }
         require(maxTokens in 1..32768) { "Invalid maxTokens: $maxTokens" }
         val cleanToken = SandruneMeshValidator.validateToken(token)
         val pinned = SandruneMeshValidator.resolveAndPinEndpoint(
@@ -454,21 +722,17 @@ class SandruneMeshClient(context: Context? = null) {
         }
         val payload = bodyObj.toString()
         val full = StringBuilder()
-        var totalBytes = 0
         try {
             conn.outputStream.use { it.write(payload.toByteArray(StandardCharsets.UTF_8)) }
             val code = conn.responseCode
             check(code == 200) { "Mesh peer returned HTTP $code" }
-            BufferedReader(InputStreamReader(conn.inputStream, StandardCharsets.UTF_8)).use { reader ->
+            val bounded = BoundedInputStream(
+                conn.inputStream,
+                SandruneMeshValidator.MAX_SSE_TOTAL_BYTES.toLong()
+            )
+            InputStreamReader(bounded, StandardCharsets.UTF_8).use { reader ->
                 while (true) {
-                    val line = reader.readLine() ?: break
-                    if (line.length > SandruneMeshValidator.MAX_SSE_LINE_CHARS) {
-                        throw IllegalStateException("SSE line exceeded safety cap")
-                    }
-                    totalBytes += line.length + 1
-                    if (totalBytes > SandruneMeshValidator.MAX_SSE_TOTAL_BYTES) {
-                        throw IllegalStateException("SSE stream exceeded safety byte cap")
-                    }
+                    val line = readBoundedLine(reader, SandruneMeshValidator.MAX_SSE_LINE_CHARS) ?: break
                     if (!line.startsWith("data:")) continue
                     val data = line.substring(5).trim()
                     if (data == "[DONE]") break
