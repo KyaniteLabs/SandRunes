@@ -157,7 +157,7 @@ def check_call_sites() -> None:
         "(hparams.f_final_logit_softcapping || model.d2t) ? 0 : draft_vocab_cap(output->ne[1])" in dspark,
         f"{DSPARK_CPP} keeps softcapped heads full-vocab (the +1000 shift would saturate tanh)",
     )
-    require("build_lora_mm(output, cur)" not in dspark, f"{DSPARK_CPP} leaves no uncapped LM-head matmul")
+    require("build_lora_mm(output, cur)" not in dspark, DSPARK_CPP + " leaves no uncapped LM-head matmul")
 
     qwen = read(QWEN4EXP_CPP)
     require(
