@@ -446,13 +446,13 @@ static void test_tokenize_cached_exact(testing & t, const llama_vocab * vocab) {
         "a\n\nb",
         "....",
         "1234567890",
-        "Hello, y'all! How are you 😁 ?我想在apple工作1314151天～",
+        "Hello, y'all! How are you \xf0\x9f\x98\x81 ?\xe6\x88\x91\xe6\x83\xb3\xe5\x9c\xa8" "apple\xe5\xb7\xa5\xe4\xbd\x9c" "1314151\xe5\xa4\xa9\xef\xbd\x9e",
         "<|begin_of_text|>",
         "<|begin_of_text|>Hello",
         "<|start_header_id|>user<|end_header_id|>\n\nHi<|eot_id|>",
         "foo<|end_of_text|>bar",
-        "café",
-        "日本語",
+        "caf\xc3\xa9",
+        "\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e",
         std::string("a\0b", 3),
     };
 
