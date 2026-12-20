@@ -55,7 +55,6 @@ layout(push_constant) uniform Parameters {
     uint dst_off;
     uint dt_off;
     uint a_off;
-    uint state_out_off;
 };
 
 layout(binding = 0, std430) readonly  buffer QBuf     { float data_q[];     };
@@ -67,8 +66,6 @@ layout(binding = 5, std430) readonly  buffer StateBuf { float data_state[]; };
 layout(binding = 6, std430) writeonly buffer DstBuf   { float data_dst[];   };
 layout(binding = 7, std430) readonly  buffer DtBuf    { float data_dt[];    };
 layout(binding = 8, std430) readonly  buffer ABuf     { float data_a[];     };
-// state snapshots: the dst tail, or the recurrent cache view when fused with the trailing cpy
-layout(binding = 9, std430)           buffer StateOutBuf { float data_state_out[]; };
 
 #if !USE_SUBGROUP_ADD
 shared float temp[SUBGROUP_SIZE];
@@ -195,6 +192,6 @@ void main() {
     }
 
     [[unroll]] for (uint r = 0u; r < ROWS_PER_LANE; ++r) {
-        data_state_out[state_out_off + state_base + col * S_V + row_index(r, lane)] = s_shard[r];
+        data_dst[dst_off + s_off + state_base + col * S_V + row_index(r, lane)] = s_shard[r];
     }
 }

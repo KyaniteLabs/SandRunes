@@ -285,7 +285,6 @@ def check_formal(errors: list[str], skip_formal: bool) -> int | None:
         "tools/sandrune/verify_vk_fusion.py",
         "tools/sandrune/verify_norm_fusion_parity.py",
         "tools/sandrune/verify_moe_reduce_fusion.py",
-        "tools/sandrune/verify_gdn_cache_fusion.py",
         "tools/sandrune/verify_qwen4_1m_wins.py",
         "tools/sandrune/verify_chunked_soa_upload.py",
         "tools/sandrune/verify_dio_upload_bounds.py",

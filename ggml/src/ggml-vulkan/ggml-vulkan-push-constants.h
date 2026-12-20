@@ -945,7 +945,6 @@ struct vk_op_gated_delta_net_prologue_push_constants {
     uint32_t dst_off;
     uint32_t dt_off;
     uint32_t a_off;
-    uint32_t state_out_off; // misalign of the state_out binding (snapshot tail, or the fused cache view)
 };
 static_assert(sizeof(vk_op_gated_delta_net_prologue_push_constants) <= 128, "gdn prologue push constants exceed 128B Vulkan limit");
 

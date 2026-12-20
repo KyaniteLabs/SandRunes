@@ -6328,91 +6328,6 @@ struct test_gated_delta_net : public test_case {
     }
 };
 
-// GGML_OP_GATED_DELTA_NET + VIEW + CPY into the recurrent cache. Vulkan fuses this into the gdn
-// dispatch (GDN_CACHE, mirrors Metal's GGML_METAL_FUSION_GDN_CACHE): the snapshots are written
-// straight into the cache view and the cpy is elided. Both the cache and the attn output are checked.
-struct test_gdn_cache_fusion : public test_case {
-    const int64_t head_count;
-    const int64_t head_size;
-    const int64_t n_seq_tokens;
-    const int64_t n_seqs;
-    const int     n_snapshot; // K
-    const bool    alias_s0;   // the cache view is the same storage as the input state (in-place update)
-    const int     out_mode;   // 0: cache contents, 1: attn output (cpy stays in the graph as a side effect)
-
-    test_gdn_cache_fusion(int64_t head_count = 4, int64_t head_size = 64, int64_t n_seq_tokens = 1, int64_t n_seqs = 1,
-                          int n_snapshot = 1, bool alias_s0 = true, int out_mode = 0) :
-        head_count(head_count), head_size(head_size), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs),
-        n_snapshot(n_snapshot), alias_s0(alias_s0), out_mode(out_mode) {}
-
-    std::string vars() override {
-        return VARS_TO_STR7(head_count, head_size, n_seq_tokens, n_seqs, n_snapshot, alias_s0, out_mode);
-    }
-
-    std::string op_desc(ggml_tensor * t) override {
-        GGML_UNUSED(t);
-        return "GDN_CACHE";
-    }
-
-    bool run_whole_graph() override { return true; }
-
-    ggml_tensor * build_graph(ggml_context * ctx) override {
-        const int64_t S_v = head_size;
-        const int64_t H   = head_count;
-        const int64_t D   = S_v * S_v * H;
-
-        ggml_tensor * q    = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S_v, H, n_seq_tokens, n_seqs);
-        ggml_tensor * k    = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S_v, H, n_seq_tokens, n_seqs);
-        ggml_tensor * v    = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S_v, H, n_seq_tokens, n_seqs);
-        ggml_tensor * g    = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, H, n_seq_tokens, n_seqs);
-        ggml_tensor * beta = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, H, n_seq_tokens, n_seqs);
-        ggml_set_name(q, "q");
-        ggml_set_name(k, "k");
-        ggml_set_name(v, "v");
-        ggml_set_name(g, "g");
-        ggml_set_name(beta, "beta");
-
-        // the recurrent cache: n_written D-sized F32 row blocks per seq, written in place on the real graphs
-        const int64_t n_written = std::min(n_seq_tokens, int64_t(n_snapshot));
-        ggml_tensor * ssm_states = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, D, n_seqs, n_written);
-        ggml_set_name(ssm_states, "ssm_states");
-        ggml_tensor * state = alias_s0
-            ? ggml_view_4d(ctx, ssm_states, S_v, S_v, H, n_seqs,
-                           S_v * sizeof(float), S_v * S_v * sizeof(float), S_v * S_v * H * sizeof(float), 0)
-            : ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S_v, S_v, H, n_seqs);
-        ggml_set_name(state, "state");
-        ggml_tensor * cache = ggml_view_3d(ctx, ssm_states, D, n_seqs, n_written,
-                                           D * sizeof(float), D * n_seqs * sizeof(float), 0);
-
-        ggml_tensor * result = ggml_gated_delta_net(ctx, q, k, v, g, beta, state, n_snapshot);
-        // the snapshot tail: n_written slots of [D, n_seqs] (one row block per seq)
-        ggml_tensor * new_state = ggml_view_3d(ctx, result, D, n_seqs, n_written,
-            D * sizeof(float), D * n_seqs * sizeof(float), S_v * H * n_seq_tokens * n_seqs * sizeof(float));
-        ggml_tensor * attn = ggml_view_4d(ctx, result, S_v, H, n_seq_tokens, n_seqs,
-            S_v * sizeof(float), S_v * H * sizeof(float), S_v * H * n_seq_tokens * sizeof(float), 0);
-        ggml_build_forward_expand(gf, ggml_cpy(ctx, new_state, cache));
-
-        if (out_mode == 0) {
-            // expose the cache through a second view so the cpy itself is not the graph output
-            return ggml_view_1d(ctx, ssm_states, 0, D * n_seqs * n_written);
-        }
-        return attn;
-    }
-
-    void initialize_tensors(ggml_context * ctx) override {
-        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
-            if (ggml_is_view_op(t->op)) { continue; }
-            if (strcmp(t->name, "g") == 0) {
-                init_tensor_uniform(t, -5.0f, -1e-4f);
-            } else if (strcmp(t->name, "beta") == 0) {
-                init_tensor_uniform(t, 0.5f, 1.0f);
-            } else {
-                init_tensor_uniform(t);
-            }
-        }
-    }
-};
-
 // GGML_OP_GATED_DELTA_NET with a replay of pending tokens (ggml_gated_delta_net_replay)
 struct test_gated_delta_net_replay : public test_case {
     const int64_t head_count; // k heads
@@ -17764,13 +17679,6 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 16, 1, 1));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 16, 1, 1, 1, true, true));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 16, 1, 1, 1, false, true));
-    // GDN_CACHE: gdn + view + cpy into the recurrent cache, fused on Vulkan (decode, prefill, K > 1, in-place s0)
-    test_cases.emplace_back(new test_gdn_cache_fusion(4, 64, 1, 1, 1, true, 0));
-    test_cases.emplace_back(new test_gdn_cache_fusion(4, 64, 1, 1, 1, true, 1));
-    test_cases.emplace_back(new test_gdn_cache_fusion(4, 32, 1, 2, 1, false, 0));
-    test_cases.emplace_back(new test_gdn_cache_fusion(2, 16, 3, 1, 2, false, 0));
-    test_cases.emplace_back(new test_gdn_cache_fusion(4, 128, 128, 2, 1, false, 0));
-    test_cases.emplace_back(new test_gdn_cache_fusion(4, 128, 128, 2, 1, false, 1));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 64, 1, 2));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64, 4, 1));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64, 4, 2));

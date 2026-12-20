@@ -26,16 +26,6 @@ layout(binding = 4) readonly  buffer BetaBuf  { float data_beta[];  };
 layout(binding = 5) readonly  buffer StateBuf { float data_state[]; };
 layout(binding = 6)           buffer DstBuf   { float data_dst[];   };
 
-#ifndef GDN_REPLAY
-// state snapshots: the dst tail, or the recurrent cache view when fused with the trailing cpy
-// (ggml_vk_can_fuse_gdn_cache). The replay variants keep the snapshots in the dst tail.
-#ifdef GMEM_MIRROR
-layout(binding = 8) buffer StateOutBuf { float data_state_out[]; }; // binding 7 is the gmem state mirror
-#else
-layout(binding = 7) buffer StateOutBuf { float data_state_out[]; };
-#endif
-#endif
-
 #ifdef GDN_REPLAY
 layout(binding = 7)  readonly buffer PKBuf   { float data_pk[];    };
 layout(binding = 8)  readonly buffer PVBuf   { float data_pv[];    };

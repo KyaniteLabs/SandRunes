@@ -164,11 +164,7 @@ float StoreOut(const in uint32_t r, const in uint32_t c, const in float elem,
 
 float StoreState(const in uint32_t r, const in uint32_t c, const in float elem,
                  const in uint32_t base) {
-#ifdef GDN_REPLAY
-    data_dst[p.s_off + base + c * D + r] = elem;
-#else
-    data_state_out[base + c * D + r] = elem;
-#endif
+    data_dst[base + c * D + r] = elem;
     return elem;
 }
 
@@ -483,6 +479,6 @@ void main() {
     [[unroll]] for (uint j = 0; j < PER_WARP; j++) {
         const uint ti = sg + j * NSUB;
         coopMatPerElementEXT(state[j], state[j], StoreState,
-                            state_base + (v0 + TILE_C(ti)) * D + TILE_R(ti));
+                            p.s_off + state_base + (v0 + TILE_C(ti)) * D + TILE_R(ti));
     }
 }
