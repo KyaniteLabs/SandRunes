@@ -896,7 +896,6 @@ int main() {
         llama_model_params mp = llama_model_default_params();
         mp.n_gpu_layers       = 99;
         mp.load_mode          = LLAMA_LOAD_MODE_MMAP;
-        mp.use_mmap           = true;
         mp.lazy_mode          = LLAMA_LAZY_MODE_AUTO;
         mp.ple_memory_bytes   = 64ULL * 1024ULL * 1024ULL;
 
