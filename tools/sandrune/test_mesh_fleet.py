@@ -3784,5 +3784,83 @@ class TestMeshCommandDeckPolish(unittest.TestCase):
             self.assertLessEqual(mdns, 0.0101, name)
 
 
+class TestMeshRouterStatusEndpoint(unittest.TestCase):
+    """Focused regression: authenticated GET /v1/mesh/status payload shape and guard wiring."""
+
+    def test_authenticated_status_payload_shape(self) -> None:
+        tok = "sr_router_secret_token_0123456789"
+        router = mesh_router.MeshRouter()
+        self.addCleanup(router.close)
+        srv = mesh_router.SandruneRouterHTTPServer(("127.0.0.1", 0), router, auth_token=tok)
+        self.addCleanup(srv.shutdown)
+        self.addCleanup(srv.server_close)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+        healthy = {
+            "nodes": [
+                {"id": "peer-aaaaaaaaaaaa", "node_id": "peer-aaaaaaaaaaaa", "name": "Beacon", "host": "127.0.0.1",
+                 "port": 8080, "scheme": "http", "role": "serving", "status": "online", "online": True,
+                 "is_local": True, "link_mode": "self", "active_model": "qwen-test"},
+            ],
+            "counts": {"serving": 1, "total": 1},
+            "tailscale": {"available": False},
+            "generated_at": 1700000000.0,
+        }
+        conn = http.client.HTTPConnection("127.0.0.1", srv.server_port, timeout=5)
+        with mock.patch.object(mesh_router.mesh, "discover_mesh_topology", return_value=healthy):
+            conn.request("GET", "/v1/mesh/status", headers={"Authorization": f"Bearer {tok}"})
+            r = conn.getresponse()
+            self.assertEqual(r.status, 200)
+            payload = json.loads(r.read().decode("utf-8"))
+            self.assertEqual(payload["status"], "ok")
+            self.assertEqual(payload["serving_online"], True)
+            self.assertEqual(len(payload["nodes"]), 1)
+            self.assertEqual(payload["default_model"], "qwen-test")
+            self.assertIn("ts", payload)
+            conn.close()
+
+    def test_unauthorized_status_returns_401(self) -> None:
+        tok = "sr_router_secret_token_0123456789"
+        router = mesh_router.MeshRouter()
+        self.addCleanup(router.close)
+        srv = mesh_router.SandruneRouterHTTPServer(("127.0.0.1", 0), router, auth_token=tok)
+        self.addCleanup(srv.shutdown)
+        self.addCleanup(srv.server_close)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+        conn = http.client.HTTPConnection("127.0.0.1", srv.server_port, timeout=5)
+        conn.request("GET", "/v1/mesh/status", headers={"Authorization": "Bearer bad-tok"})
+        r = conn.getresponse()
+        self.assertEqual(r.status, 401)
+        conn.close()
+
+    def test_empty_topology_status(self) -> None:
+        router = mesh_router.MeshRouter()
+        self.addCleanup(router.close)
+        srv = mesh_router.SandruneRouterHTTPServer(("127.0.0.1", 0), router, auth_token=None)
+        self.addCleanup(srv.shutdown)
+        self.addCleanup(srv.server_close)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+        empty = {
+            "nodes": [],
+            "counts": {},
+            "tailscale": {"available": False},
+            "generated_at": 1700000001.0,
+        }
+        conn = http.client.HTTPConnection("127.0.0.1", srv.server_port, timeout=5)
+        with mock.patch.object(mesh_router.mesh, "discover_mesh_topology", return_value=empty):
+            conn.request("GET", "/v1/mesh/status")
+            r = conn.getresponse()
+            self.assertEqual(r.status, 200)
+            payload = json.loads(r.read().decode("utf-8"))
+            self.assertEqual(payload["status"], "ok")
+            self.assertEqual(payload["serving_online"], False)
+            self.assertEqual(payload["nodes"], [])
+            self.assertEqual(payload["default_model"], None)
+            self.assertIn("ts", payload)
+            conn.close()
+
+
 if __name__ == "__main__":
     unittest.main()
