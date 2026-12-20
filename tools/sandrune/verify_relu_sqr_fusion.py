@@ -117,11 +117,11 @@ def verify_runtime(vk: str) -> None:
     can = _extract_brace_block(vk, r"static\s+bool\s+ggml_vk_can_fuse_relu_sqr\s*\([^)]*\)", "ggml_vk_can_fuse_relu_sqr")
     for pattern, msg in (
         (r"if\s*\(\s*ggml_vk_disable_fuse_relu_sqr\(\s*\)\s*\)\s*\{\s*return\s+false\s*;\s*\}", "disable guard"),
-        (r"\{\s*GGML_OP_UNARY\s*,\s*GGML_OP_UNARY\s*\}", "2-op UNARY,UNARY pattern"),
+        (r"\{\s*GGML_OP_UNARY\s*,\s*GGML_OP_SQR\s*\}", "2-op UNARY,SQR pattern"),
         (r"outputs\[\]\s*=\s*\{\s*node_idx\s*\+\s*1\s*\}", "single output = node_idx + 1"),
         (r"ggml_can_fuse_subgraph\(\s*cgraph\s*,\s*node_idx\s*,\s*2\s*,\s*ops\s*,\s*outputs\s*,\s*1\s*\)", "ggml_can_fuse_subgraph gate"),
         (r"ggml_get_unary_op\(\s*relu\s*\)\s*!=\s*GGML_UNARY_OP_RELU", "RELU unary match"),
-        (r"ggml_get_unary_op\(\s*sqr\s*\)\s*!=\s*GGML_UNARY_OP_SQR", "SQR unary match"),
+        (r"sqr->op\s*!=\s*GGML_OP_SQR", "SQR op match"),
         (r"sqr->src\[0\]\s*!=\s*relu", "sqr input is the relu node"),
         (r"relu->type\s*!=\s*sqr->type", "matching dtype"),
         (r"ggml_are_same_shape\(\s*relu\s*,\s*sqr\s*\)", "matching shape"),
@@ -160,7 +160,7 @@ def run_negative_mutation_self_tests(sources: dict[str, str]) -> int:
         ("shader", "return y * y;", "return x * x;", "sqr_raw_input_drops_relu"),
         ("shader", "const float y = max(x, 0.0f);", "const float y = min(x, 0.0f);", "relu_inverted_to_min"),
         ("ggml_vulkan", "ggml_get_unary_op(relu) != GGML_UNARY_OP_RELU", "false", "relu_op_check_removed"),
-        ("ggml_vulkan", "ggml_get_unary_op(sqr)  != GGML_UNARY_OP_SQR", "false", "sqr_op_check_removed"),
+        ("ggml_vulkan", "sqr->op != GGML_OP_SQR", "false", "sqr_op_check_removed"),
         ("ggml_vulkan", "ctx->fused_relu_sqr = true;", "ctx->fused_relu_sqr = false;", "flag_never_set"),
         ("types", "bool fused_relu_sqr {};", "", "flag_field_removed"),
         ("codegen", '"relu_sqr"', '"relu_sqr_disabled"', "generator_variant_removed"),

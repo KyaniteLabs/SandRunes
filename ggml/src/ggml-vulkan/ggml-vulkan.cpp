@@ -23962,13 +23962,14 @@ static bool ggml_vk_disable_fuse_relu_sqr() {
 }
 
 // Fuse the LLM_FFN_RELU_SQR activation pair: relu(x) followed by sqr(relu).
-// Both nodes are GGML_OP_UNARY over the same shape; sqr is the single output.
+// relu is GGML_OP_UNARY (GGML_UNARY_OP_RELU), sqr is GGML_OP_SQR (ggml_sqr),
+// over the same shape; sqr is the single output.
 static bool ggml_vk_can_fuse_relu_sqr(const struct ggml_cgraph * cgraph, int node_idx) {
     if (ggml_vk_disable_fuse_relu_sqr()) {
         return false;
     }
 
-    const enum ggml_op ops[]     = { GGML_OP_UNARY, GGML_OP_UNARY };
+    const enum ggml_op ops[]     = { GGML_OP_UNARY, GGML_OP_SQR };
     const int           outputs[] = { node_idx + 1 };
     if (!ggml_can_fuse_subgraph(cgraph, node_idx, 2, ops, outputs, 1)) {
         return false;
@@ -23978,7 +23979,7 @@ static bool ggml_vk_can_fuse_relu_sqr(const struct ggml_cgraph * cgraph, int nod
     const ggml_tensor * sqr  = cgraph->nodes[node_idx + 1];
 
     if (ggml_get_unary_op(relu) != GGML_UNARY_OP_RELU ||
-        ggml_get_unary_op(sqr)  != GGML_UNARY_OP_SQR) {
+        sqr->op != GGML_OP_SQR) {
         return false;
     }
     if (sqr->src[0] != relu) {
@@ -27139,7 +27140,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                     is_src_of(graph->nodes[j], graph->nodes[c]) &&
                     !(c == current_set.back() && graph->nodes[c]->op == GGML_OP_RMS_NORM && graph->nodes[j]->op == GGML_OP_MUL && empty_or_scheduled_between(c+1, j)) &&
                     !(c == current_set.back() && graph->nodes[c]->op == GGML_OP_UNARY && graph->nodes[j]->op == GGML_OP_MUL && empty_or_scheduled_between(c+1, j)) &&
-                    !(c == current_set.back() && graph->nodes[c]->op == GGML_OP_UNARY && graph->nodes[j]->op == GGML_OP_UNARY && empty_or_scheduled_between(c+1, j)) &&
+                    !(c == current_set.back() && graph->nodes[c]->op == GGML_OP_UNARY && graph->nodes[j]->op == GGML_OP_SQR && empty_or_scheduled_between(c+1, j)) &&
                     !(j == c+1 && c == current_set.back() && graph->nodes[c]->op == GGML_OP_MUL_MAT && graph->nodes[j]->op == GGML_OP_ADD) &&
                     !(j == c+1 && c == current_set.back() && graph->nodes[c]->op == GGML_OP_MUL_MAT_ID && graph->nodes[j]->op == GGML_OP_ADD_ID) &&
                     !(j == c+1 && c == current_set.back() && graph->nodes[c]->op == GGML_OP_MUL_MAT_ID && graph->nodes[j]->op == GGML_OP_MUL) &&
