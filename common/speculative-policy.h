@@ -408,3 +408,143 @@ inline int64_t common_speculative_effective_verify_rows(int32_t n_active_seqs, i
     const int64_t draft = draft_len_per_seq > 0 ? static_cast<int64_t>(draft_len_per_seq) : 0;
     return static_cast<int64_t>(n_active_seqs) * (1 + draft);
 }
+
+// -----------------------------------------------------------------------------
+// Mechanism 4: Bounded longest-suffix retrieval drafter (SP-04)
+// -----------------------------------------------------------------------------
+//
+// Longest-suffix retrieval complements ngram-simple/ngram-mod for code-rewrite and
+// agent-edit workloads (repeated blocks, rename sweeps, refactors) where the useful
+// continuation is "what followed the last time this exact tail appeared".
+//
+// Bounds and determinism:
+//   - Only the most recent `max_history` tokens form the search window; older history
+//     is never scanned.
+//   - A candidate match length is capped by both `max_match` and the non-overlap bound
+//     (the previous occurrence must end strictly before the current suffix starts), so
+//     a match is never the suffix itself and its continuation is never empty.
+//   - The scan is a single descending-distance sweep: for each gap d in [1, max_history)
+//     at most min(d, max_match) tokens are compared plus one failing comparison, so total
+//     comparisons are bounded by max_history * (max_match + 1) (a function of the caps
+//     alone, never of total history length). No quadratic blowup, no per-candidate heap
+//     allocation.
+//   - Ties (equal match length) resolve to the most recent occurrence.
+//
+// All fields have safe defaults; a degenerate configuration (short history, no match,
+// max_match <= 0, n_draft <= 0) returns an empty draft.
+
+struct common_speculative_suffix_config {
+    int32_t max_history = 1024; // strictly bounded recent-token scan window
+    int32_t max_match   = 64;   // maximum suffix length considered
+    int32_t min_match   = 4;    // minimum suffix length worth drafting (>= 1)
+    int32_t n_draft     = 16;   // maximum number of continuation tokens (>= 0)
+};
+
+inline common_speculative_suffix_config common_speculative_suffix_config_normalize(
+        const common_speculative_suffix_config & cfg) {
+    common_speculative_suffix_config out = cfg;
+    if (out.max_history < 0) {
+        out.max_history = 0;
+    }
+    if (out.max_match < 0) {
+        out.max_match = 0;
+    }
+    if (out.min_match < 1) {
+        out.min_match = 1;
+    }
+    if (out.n_draft < 0) {
+        out.n_draft = 0;
+    }
+    return out;
+}
+
+// Longest-suffix retrieval draft.
+//   context     : token history with the most recent token LAST (callers append the
+//                 just-sampled token before calling).
+//   cfg         : bounds; normalized internally.
+//   out_match_len : optional; set to the accepted match length (0 when empty).
+//   out_scan_cost : optional; number of token comparisons performed (<= max_history * (max_match + 1)).
+// Returns the tokens that followed the most recent, longest non-overlapping occurrence of
+// the current suffix, clipped to cfg.n_draft. Empty when nothing qualifies.
+template <typename Token>
+inline std::vector<Token> common_speculative_suffix_draft(
+        const std::vector<Token> & context,
+        const common_speculative_suffix_config & cfg,
+        size_t * out_match_len = nullptr,
+        int64_t * out_scan_cost = nullptr) {
+    if (out_match_len) {
+        *out_match_len = 0;
+    }
+    if (out_scan_cost) {
+        *out_scan_cost = 0;
+    }
+
+    const common_speculative_suffix_config c = common_speculative_suffix_config_normalize(cfg);
+
+    const int64_t n = static_cast<int64_t>(context.size());
+    if (n < 2 || c.max_history <= 0 || c.max_match <= 0 || c.min_match > c.max_match || c.n_draft <= 0) {
+        return {};
+    }
+
+    const int64_t lo = (n - static_cast<int64_t>(c.max_history)) > 0
+                     ? (n - static_cast<int64_t>(c.max_history)) : 0;
+
+    // widest gap between the current suffix end and an earlier occurrence end: bounded
+    // by the window (occurrence start >= lo) and by the history itself.
+    int64_t max_gap = static_cast<int64_t>(c.max_history) - 1;
+    if (max_gap > n - 1) {
+        max_gap = n - 1;
+    }
+
+    int64_t best_len    = 0;
+    int64_t best_start  = -1;
+    int64_t scan_cost   = 0;
+
+    for (int64_t d = 1; d <= max_gap; ++d) {
+        const int64_t e = n - 1 - d;         // earlier occurrence end
+        // non-overlap: occurrence [e - l + 1, e] must end before the suffix start
+        // (suffix start is n - L for match length L), so the cap is l < d.
+        const int64_t l_cap = d < static_cast<int64_t>(c.max_match) ? d : static_cast<int64_t>(c.max_match);
+
+        int64_t l = 0;
+        while (l < l_cap && (e - l) >= lo && context[static_cast<size_t>(e - l)] == context[static_cast<size_t>(n - 1 - l)]) {
+            ++l;
+            ++scan_cost;
+        }
+        // count the failing comparison too, keeping the analytic budget exact
+        if (l < l_cap && (e - l) >= lo) {
+            ++scan_cost;
+        }
+
+        if (l > best_len) {
+            best_len   = l;
+            best_start = e - l + 1;
+        }
+    }
+
+    if (out_scan_cost) {
+        *out_scan_cost = scan_cost;
+    }
+
+    if (best_len < static_cast<int64_t>(c.min_match) || best_start < 0) {
+        return {};
+    }
+
+    // continuation is the tokens after the earlier occurrence; non-empty because the
+    // occurrence ends at e <= n - 2 (d >= 1).
+    const int64_t cont_start = best_start + best_len;
+    int64_t cont_end = cont_start + static_cast<int64_t>(c.n_draft);
+    if (cont_end > n) {
+        cont_end = n;
+    }
+    if (cont_end <= cont_start) {
+        return {};
+    }
+
+    if (out_match_len) {
+        *out_match_len = static_cast<size_t>(best_len);
+    }
+
+    return std::vector<Token>(context.begin() + static_cast<std::ptrdiff_t>(cont_start),
+                              context.begin() + static_cast<std::ptrdiff_t>(cont_end));
+}
