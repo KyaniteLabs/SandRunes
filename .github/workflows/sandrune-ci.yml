@@ -9,7 +9,37 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      cpp: ${{ steps.f.outputs.cpp }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+      - name: Is any C/C++ or build input changed?
+        id: f
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            git diff --name-only "origin/${{ github.event.pull_request.base.ref }}...HEAD" > /tmp/changed.txt
+          else
+            git diff --name-only "HEAD~1...HEAD" > /tmp/changed.txt || : > /tmp/changed.txt
+          fi
+          # Docs and pure-Python/JSON/shell tooling skip the ASan C++ build, except the two
+          # live llama-server tests executed at the end of cpp-sanitizers.
+          if grep -E '^tools/sandrune/(test_kloop_v3_server|test_server_security)\.py$' /tmp/changed.txt | grep -q . || \
+             grep -v -E '^(docs/|[^/]+\.md$|tools/sandrune/(sandrune|sandrune-tui)$|tools/sandrune/.*\.(py|md|json|txt|sh)$|\.gitignore$)' /tmp/changed.txt | grep -q .; then
+            echo "cpp=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "cpp=false" >> "$GITHUB_OUTPUT"
+          fi
+          cat /tmp/changed.txt
+
   verify:
     runs-on: ubuntu-latest
     steps:
@@ -133,6 +163,8 @@ jobs:
           EOF
 
   cpp-sanitizers:
+    needs: changes
+    if: github.event_name == 'push' || needs.changes.outputs.cpp == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -142,7 +174,20 @@ jobs:
       - name: Install C++ build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake ninja-build libcurl4-openssl-dev
+          sudo apt-get install -y cmake ninja-build libcurl4-openssl-dev ccache
+          ccache --set-config cache_dir="$HOME/.cache/ccache"
+          ccache --set-config max_size=2G
+          ccache --set-config compiler_check=content
+
+      - name: Restore ccache
+        uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-asan-${{ runner.os }}-${{ github.sha }}
+          restore-keys: ccache-asan-${{ runner.os }}-
+
+      - name: Show ccache stats (before)
+        run: ccache -s || true
 
       - name: Run standalone Engram v2 & ThermalGate sanitizers (ASan/UBSan + TSan)
         run: |
@@ -169,11 +214,13 @@ jobs:
             -DLLAMA_BUILD_SERVER=ON \
             -DLLAMA_BUILD_EXAMPLES=OFF \
             -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
-            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build build-asan -j "$(nproc)" --target \
             test-minicpm5-compounding-loop test-kv-cache test-server-component \
             test-llama-mmap test-server-prefix-cache test-speculative-policy \
             test-moe-cache-policy llama-server
+
           ./build-asan/bin/test-kv-cache
           ./build-asan/bin/test-server-component
           ./build-asan/bin/test-minicpm5-compounding-loop
@@ -181,6 +228,9 @@ jobs:
           ./build-asan/bin/test-server-prefix-cache models/ggml-vocab-llama-bpe.gguf
           ./build-asan/bin/test-speculative-policy
           ./build-asan/bin/test-moe-cache-policy
+      - name: Show ccache stats (after)
+        run: ccache -s || true
+
 
       - name: Live llama-server security & .kloop v3 regression (fail-closed)
         # Runs the offline, local-synthetic-GGUF live server tests against the freshly built

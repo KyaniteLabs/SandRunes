@@ -291,7 +291,8 @@ llama_model_eagle3::graph<false>::graph(const llm_graph_params & params) : llm_g
         GGML_ASSERT(model_other->output != nullptr && "EAGLE3 decoder requires an output projection (own or from target model)");
         output = model_other->output;
     }
-    cur = build_lora_mm(output, cur);
+    // SP-09: a d2t head is already reduced; the cap only applies to a full-vocab LM head.
+    cur = build_draft_lm_head(output, cur, model.d2t ? 0 : draft_vocab_cap(output->ne[1]));
 
     if (model.d2t) {
         const int64_t n_draft_vocab = cur->ne[0];
