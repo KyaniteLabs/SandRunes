@@ -5,8 +5,12 @@
 #include "log.h"
 
 #include <algorithm>
-#include <cstddef>
+#include <cctype>
+#include <cerrno>
+#include <climits>
 #include <cmath>
+#include <cstddef>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <utility>
@@ -102,6 +106,63 @@ static std::vector<int32_t> get_num_transfer_tokens(int32_t mask_count, int32_t 
     return num_transfer_tokens;
 }
 
+struct diffusion_conf_unmask_cfg {
+    bool    enabled     = false;
+    float   conf_thresh = 0.0f;
+    int32_t min_unmask  = 1;
+};
+
+// Parse opt-in parallel confidence unmasking env vars with fail-closed validation.
+static bool load_diffusion_conf_unmask_cfg(diffusion_conf_unmask_cfg & cfg) {
+    cfg = diffusion_conf_unmask_cfg{};
+
+    const char * raw_thresh = std::getenv("SANDRUNE_DIFFUSION_CONF_THRESH");
+    if (raw_thresh != nullptr && raw_thresh[0] != '\0') {
+        if (std::isspace(static_cast<unsigned char>(raw_thresh[0]))) {
+            LOG_ERR("%s: invalid SANDRUNE_DIFFUSION_CONF_THRESH='%s' (leading whitespace)\n",
+                    __func__, raw_thresh);
+            return false;
+        }
+        if (std::strpbrk(raw_thresh, "xX") != nullptr) {
+            LOG_ERR("%s: invalid SANDRUNE_DIFFUSION_CONF_THRESH='%s' (hex float rejected)\n",
+                    __func__, raw_thresh);
+            return false;
+        }
+        errno = 0;
+        char * end = nullptr;
+        const double val = std::strtod(raw_thresh, &end);
+        if (errno != 0 || end == raw_thresh || end == nullptr || *end != '\0' ||
+            !std::isfinite(val) || val <= 0.0 || val > 1.0) {
+            LOG_ERR("%s: invalid SANDRUNE_DIFFUSION_CONF_THRESH='%s' (expected float in (0.0, 1.0])\n",
+                    __func__, raw_thresh);
+            return false;
+        }
+        cfg.enabled     = true;
+        cfg.conf_thresh = static_cast<float>(val);
+    }
+
+    const char * raw_min = std::getenv("SANDRUNE_DIFFUSION_MIN_UNMASK");
+    if (raw_min != nullptr && raw_min[0] != '\0') {
+        if (!std::isdigit(static_cast<unsigned char>(raw_min[0]))) {
+            LOG_ERR("%s: invalid SANDRUNE_DIFFUSION_MIN_UNMASK='%s' (expected integer >= 1)\n",
+                    __func__, raw_min);
+            return false;
+        }
+        errno = 0;
+        char * end = nullptr;
+        const long val = std::strtol(raw_min, &end, 10);
+        if (errno != 0 || end == raw_min || end == nullptr || *end != '\0' ||
+            val < 1 || val > INT32_MAX) {
+            LOG_ERR("%s: invalid SANDRUNE_DIFFUSION_MIN_UNMASK='%s' (expected integer in [1, %d])\n",
+                    __func__, raw_min, INT32_MAX);
+            return false;
+        }
+        cfg.min_unmask = static_cast<int32_t>(val);
+    }
+
+    return true;
+}
+
 void diffusion_generate(llama_context *          ctx,
                         const llama_token *      input_tokens,
                         llama_token *            output_tokens,
@@ -114,6 +175,11 @@ void diffusion_generate(llama_context *          ctx,
     }
 
     const llama_model * model = llama_get_model(ctx);
+
+    diffusion_conf_unmask_cfg conf_unmask_cfg;
+    if (!load_diffusion_conf_unmask_cfg(conf_unmask_cfg)) {
+        return;
+    }
 
     // Initialize with input and pad with mask tokens
     std::copy(input_tokens, input_tokens + n_input, output_tokens);
@@ -174,6 +240,7 @@ void diffusion_generate(llama_context *          ctx,
     int64_t total_sampling_time = 0;
     int64_t total_time          = 0;
     int64_t time_start          = ggml_time_us();
+    int32_t steps_executed      = 0;
 
     for (int block_num = 0; block_num < num_blocks; block_num++) {
         int32_t block_start = (params.schedule == DIFFUSION_TRANSFER_SCHEDULE_BLOCK_BASED) ? n_input + block_num * params.block_length : 0;
@@ -195,12 +262,26 @@ void diffusion_generate(llama_context *          ctx,
         for (int32_t step = 0; step < steps_per_block; step++) {
             int32_t global_step = block_num * steps_per_block + step;
 
+            if (conf_unmask_cfg.enabled) {
+                bool any_masked = false;
+                for (int32_t i = block_start; i < block_end; i++) {
+                    if (output_tokens[i] == params.mask_token_id) {
+                        any_masked = true;
+                        break;
+                    }
+                }
+                if (!any_masked) {
+                    break;
+                }
+            }
+
             if (params.step_callback) {
                 if (!params.step_callback(
                         global_step, params.steps, output_tokens, params.max_length, params.step_callback_user_data)) {
                     break;
                 }
             }
+            steps_executed++;
 
             // Setup batch
             batch.clear();
@@ -341,10 +422,24 @@ void diffusion_generate(llama_context *          ctx,
                 int32_t transfer_count = calculate_transfer_count(
                     step, steps_per_block, mask_positions.size(), params.schedule, params.eps, num_transfer_tokens);
 
+                // MO-13 opt-in confidence-ranked parallel unmasking for scored algorithms.
+                const int32_t remaining_count = static_cast<int32_t>(confidences.size());
+                int32_t above_thresh_count = 0;
+                if (conf_unmask_cfg.enabled) {
+                    for (const auto & entry : confidences) {
+                        if (std::isfinite(entry.first) && entry.first >= conf_unmask_cfg.conf_thresh) {
+                            above_thresh_count++;
+                        }
+                    }
+                    const int32_t floor_count = std::max(transfer_count, conf_unmask_cfg.min_unmask);
+                    transfer_count = std::min(remaining_count, std::max(above_thresh_count, floor_count));
+                }
+
                 if (transfer_count > 0) {
+                    const int32_t n_to_unmask = std::min(transfer_count, remaining_count);
                     if (params.alg_temp == 0.0f) {
                         std::partial_sort(confidences.begin(),
-                                          confidences.begin() + std::min(transfer_count, (int32_t) confidences.size()),
+                                          confidences.begin() + n_to_unmask,
                                           confidences.end(),
                                           [](const std::pair<float, int32_t> & a, const std::pair<float, int32_t> & b) {
                                               if (a.first != b.first) {
@@ -353,34 +448,54 @@ void diffusion_generate(llama_context *          ctx,
                                               return a.second < b.second;
                                           });
 
-                        for (int32_t i = 0; i < std::min(transfer_count, (int32_t) confidences.size()); i++) {
+                        for (int32_t i = 0; i < n_to_unmask; i++) {
                             int32_t mask_idx   = confidences[i].second;
                             int32_t pos        = mask_positions[mask_idx];
                             output_tokens[pos] = sampled_tokens[mask_idx];
                         }
                     } else {
-                        conf_candidates.clear();
-                        for (size_t i = 0; i < confidences.size(); i++) {
-                            float conf_logit = confidences[i].first / params.alg_temp;
-                            conf_candidates.emplace_back(llama_token_data{ (int32_t) i, conf_logit, 0.0f });
+                        int32_t already_unmasked = 0;
+                        std::vector<uint8_t> unmasked_flags(confidences.size(), 0);
+                        if (conf_unmask_cfg.enabled && above_thresh_count > 0) {
+                            for (size_t i = 0; i < confidences.size(); i++) {
+                                if (std::isfinite(confidences[i].first) &&
+                                    confidences[i].first >= conf_unmask_cfg.conf_thresh) {
+                                    int32_t pos = mask_positions[i];
+                                    output_tokens[pos] = sampled_tokens[i];
+                                    unmasked_flags[i] = 1;
+                                    already_unmasked++;
+                                }
+                            }
                         }
 
-                        llama_token_data_array conf_array = {
-                            conf_candidates.data(),
-                            conf_candidates.size(),
-                            -1,
-                            false,
-                        };
+                        const int32_t sample_remaining = n_to_unmask - already_unmasked;
+                        if (sample_remaining > 0) {
+                            conf_candidates.clear();
+                            for (size_t i = 0; i < confidences.size(); i++) {
+                                if (unmasked_flags[i]) {
+                                    continue;
+                                }
+                                float conf_logit = confidences[i].first / params.alg_temp;
+                                conf_candidates.emplace_back(llama_token_data{ (int32_t) i, conf_logit, 0.0f });
+                            }
 
-                        for (int32_t i = 0; i < std::min(transfer_count, (int32_t) confidences.size()); i++) {
-                            llama_sampler_apply(dist_sampler, &conf_array);
-                            int32_t selected_idx = conf_array.selected;
-                            int32_t mask_idx     = selected_idx;
-                            int32_t pos          = mask_positions[mask_idx];
-                            output_tokens[pos]   = sampled_tokens[mask_idx];
+                            llama_token_data_array conf_array = {
+                                conf_candidates.data(),
+                                conf_candidates.size(),
+                                -1,
+                                false,
+                            };
 
-                            conf_candidates[selected_idx].p = 0.0f;
-                            conf_array.selected             = -1;
+                            for (int32_t i = 0; i < sample_remaining && i < (int32_t) conf_candidates.size(); i++) {
+                                llama_sampler_apply(dist_sampler, &conf_array);
+                                int32_t selected_idx = conf_array.selected;
+                                int32_t mask_idx     = conf_candidates[selected_idx].id;
+                                int32_t pos          = mask_positions[mask_idx];
+                                output_tokens[pos]   = sampled_tokens[mask_idx];
+
+                                conf_candidates[selected_idx].p = 0.0f;
+                                conf_array.selected             = -1;
+                            }
                         }
                     }
                 }
@@ -393,6 +508,14 @@ void diffusion_generate(llama_context *          ctx,
 
     int64_t time_end = ggml_time_us();
     total_time += time_end - time_start;
+
+    if (conf_unmask_cfg.enabled) {
+        LOG_INF("confidence-ranked parallel unmasking: thresh=%.4f min_unmask=%d steps_executed=%d/%d\n",
+                conf_unmask_cfg.conf_thresh,
+                conf_unmask_cfg.min_unmask,
+                steps_executed,
+                params.steps);
+    }
 
     LOG_INF("\ntotal time: %0.2fms, time per step: %0.2fms, sampling time per step: %0.2fms\n",
             total_time / 1000.0,
