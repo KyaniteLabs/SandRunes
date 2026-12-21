@@ -109,6 +109,24 @@ class SandRunesClient:
     def optimize_status(self) -> dict[str, Any]:
         return self._request_json("GET", "/v1/sandrune/optimize/status")
 
+    def constrained_plan(self, spec: dict[str, Any] | None = None) -> dict[str, Any]:
+        if spec is None:
+            return self._request_json("GET", "/v1/sandrune/constrained-plan")
+        return self._request_json("POST", "/v1/sandrune/constrained-plan", spec)
+
+    def fleet_plan(self, spec: dict[str, Any] | None = None) -> dict[str, Any]:
+        if spec is None:
+            return self._request_json("GET", "/v1/sandrune/fleet/plan")
+        return self._request_json("POST", "/v1/sandrune/fleet/plan", spec)
+
+    def fleet_failover_drill(self, drop_peer_id: str, *, nodes: list[dict[str, Any]] | None = None, model: dict[str, Any] | None = None, mode: str = "auto") -> dict[str, Any]:
+        body: dict[str, Any] = {"drop_peer_id": drop_peer_id, "mode": mode}
+        if nodes is not None:
+            body["nodes"] = nodes
+        if model is not None:
+            body["model"] = model
+        return self._request_json("POST", "/v1/sandrune/fleet/failover-drill", body)
+
     def chat(
         self,
         messages: list[dict[str, Any]],

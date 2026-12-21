@@ -5050,7 +5050,53 @@ def cmd_optimize(args):
 
 
 def cmd_prove(args):
-    """Bet #2: Emit a reproducible, leak-scrubbed Silicon Receipt JSON + shareable Pale Silica PNG card."""
+    """Bet #2 & Bet #4: Emit reproducible Silicon Receipt or Constrained-Hardware Proof JSON + PNG card."""
+    if getattr(args, "constrained", False) or getattr(args, "matrix", False):
+        cp_mod = _load_planner_module("constrained_proof")
+        cp_argv: list[str] = []
+        if getattr(args, "verify", None):
+            cp_argv.extend(["--verify", args.verify])
+        else:
+            if args.model:
+                reject_control_chars(args.model, "model")
+                cp_argv.append(args.model)
+            if getattr(args, "tier", None):
+                cp_argv.extend(["--tier", args.tier])
+            if getattr(args, "params_b", None) is not None:
+                cp_argv.extend(["--params-b", str(args.params_b)])
+            if getattr(args, "active_params_b", None) is not None:
+                cp_argv.extend(["--active-params-b", str(args.active_params_b)])
+            if getattr(args, "quant", None):
+                cp_argv.extend(["--quant", args.quant])
+            if getattr(args, "ram_gib", None) is not None:
+                cp_argv.extend(["--ram-gib", str(args.ram_gib)])
+            if getattr(args, "vram_gib", None) is not None:
+                cp_argv.extend(["--vram-gib", str(args.vram_gib)])
+            if getattr(args, "discrete", False):
+                cp_argv.append("--discrete")
+            if getattr(args, "ctx", None) is not None:
+                cp_argv.extend(["--ctx", str(args.ctx)])
+            if getattr(args, "kv_type", None):
+                cp_argv.extend(["--kv-type", args.kv_type])
+            if getattr(args, "server_url", None):
+                cp_argv.extend(["--server-url", args.server_url])
+            if getattr(args, "baseline_url", None):
+                cp_argv.extend(["--baseline-url", args.baseline_url])
+            if getattr(args, "baseline_model", None):
+                cp_argv.extend(["--baseline-model", args.baseline_model])
+            if getattr(args, "matrix", False):
+                cp_argv.append("--matrix")
+            if args.out_json:
+                cp_argv.extend(["--out-json", args.out_json])
+            if args.out_card:
+                cp_argv.extend(["--out-card", args.out_card])
+            if args.json:
+                cp_argv.append("--json")
+        rc = cp_mod.main(cp_argv)
+        if rc != 0:
+            raise SystemExit(rc)
+        return
+
     prove_mod = _load_planner_module("prove")
     if getattr(args, "verify", None):
         rc = prove_mod.main(["--verify", args.verify])
@@ -5102,6 +5148,26 @@ def cmd_prove(args):
         print(json.dumps(receipt, sort_keys=True))
     else:
         print(json.dumps(receipt, indent=2, sort_keys=True))
+
+
+def cmd_fleet(args):
+    """Bet #5: Heterogeneous fleet execution planner (route/split/tensor_parallel) & unplug failover drill."""
+    fo_mod = _load_planner_module("fleet_orchestrator")
+    fo_argv: list[str] = [args.fleet_action]
+    if getattr(args, "spec", None):
+        fo_argv.extend(["--spec", args.spec])
+    if getattr(args, "mode", None):
+        fo_argv.extend(["--mode", args.mode])
+    if getattr(args, "weights_gib", None) is not None:
+        fo_argv.extend(["--weights-gib", str(args.weights_gib)])
+    if args.fleet_action == "drill":
+        reject_control_chars(args.drop, "drop")
+        fo_argv.extend(["--drop", args.drop])
+    if args.json:
+        fo_argv.append("--json")
+    rc = fo_mod.main(fo_argv)
+    if rc != 0:
+        raise SystemExit(rc)
 
 
 def cmd_ps(args):
@@ -6071,19 +6137,49 @@ def main():
     popt.add_argument("--json", action="store_true", help="Compact JSON output")
     popt.set_defaults(fn=cmd_optimize)
 
-    pprove = sub.add_parser("prove", help="Generate a reproducible, leak-scrubbed Silicon Receipt JSON + shareable PNG card")
+    pprove = sub.add_parser("prove", help="Generate a reproducible, leak-scrubbed Silicon Receipt or Constrained-Hardware Proof JSON + PNG card")
     pprove.add_argument("model", nargs="?", default=None, help="Local GGUF path or discovered model tag")
     pprove.add_argument("--pp", type=int, default=512, help="Prompt-eval tokens (default: 512)")
     pprove.add_argument("--tg", type=int, default=64, help="Token-generation tokens (default: 64)")
     pprove.add_argument("--reps", type=int, default=3, help="Benchmark repetitions (default: 3)")
     pprove.add_argument("--compare-stock", action="store_true", help="Also run matched stock baseline for A/B delta")
     pprove.add_argument("--coopmat", action="store_true", help="Enable Mesa Honeykrisp AGX 0x6f matrix cores")
+    pprove.add_argument("--constrained", action="store_true", help="Run universal constrained-hardware memory/swap/task proof suite")
+    pprove.add_argument("--matrix", action="store_true", help="Emit universal constrained quant/scale fit matrix for this host/tier")
+    pprove.add_argument("--tier", default=None, help="Constrained hardware preset (rpi5-4g, phone-6g, ipad-8g, laptop-16g, steam-deck-16g, laptop-8g-dgpu)")
+    pprove.add_argument("--params-b", type=float, default=27.0, help="Model total parameters in billions (constrained mode)")
+    pprove.add_argument("--active-params-b", type=float, default=None, help="Active parameters in billions for MoE models")
+    pprove.add_argument("--quant", default="Q1_0_SB8", help="Quantization format for constrained mode (Q1_0_SB8, TQ1_0, IQ2_XS, Q4_K_M, ...)")
+    pprove.add_argument("--ram-gib", type=float, default=None, help="Override host RAM GiB for constrained mode")
+    pprove.add_argument("--vram-gib", type=float, default=None, help="Override GPU VRAM GiB for constrained mode")
+    pprove.add_argument("--discrete", action="store_true", help="Treat VRAM as discrete (non-UMA) in constrained mode")
+    pprove.add_argument("--ctx", type=int, default=8192, help="Target context window in constrained mode")
+    pprove.add_argument("--kv-type", default="q8_0", help="KV cache dtype in constrained mode (q4_0, q8_0, f16)")
+    pprove.add_argument("--server-url", default=None, help="Loopback OpenAI server URL for live constrained task suite")
+    pprove.add_argument("--baseline-url", default=None, help="Optional loopback OpenAI server URL for Q4 baseline comparison")
+    pprove.add_argument("--baseline-model", default=None, help="Baseline model label for constrained comparison")
     pprove.add_argument("--out-json", default=None, metavar="PATH", help="Write sanitized prove receipt JSON")
     pprove.add_argument("--out-card", default=None, metavar="PATH", help="Render Pale Silica PNG receipt card")
     pprove.add_argument("--verify", default=None, metavar="PATH", help="Verify an existing prove receipt JSON (fail-closed)")
     pprove.add_argument("--dry-run", action="store_true", help="Generate dry-run receipt/card without executing llama-bench")
     pprove.add_argument("--json", action="store_true", help="Compact JSON output")
     pprove.set_defaults(fn=cmd_prove)
+
+    pfleet = sub.add_parser("fleet", help="Heterogeneous multi-device fleet planner (route/split/tensor_parallel) and unplug failover drill")
+    pfleet_sub = pfleet.add_subparsers(dest="fleet_action", required=True)
+    pf_plan = pfleet_sub.add_parser("plan", help="Plan execution across route, split, or tensor_parallel")
+    pf_plan.add_argument("--spec", default=None, help="Optional cluster+model JSON spec")
+    pf_plan.add_argument("--mode", choices=("auto", "route", "split", "tensor_parallel"), default="auto")
+    pf_plan.add_argument("--weights-gib", type=float, default=None)
+    pf_plan.add_argument("--json", action="store_true")
+    pf_plan.set_defaults(fn=cmd_fleet)
+    pf_drill = pfleet_sub.add_parser("drill", help="Run deterministic unplug/failover drill with sealed recovery receipt")
+    pf_drill.add_argument("--spec", default=None, help="Optional cluster+model JSON spec")
+    pf_drill.add_argument("--drop", required=True, help="peer_id to unplug during the failover drill")
+    pf_drill.add_argument("--mode", choices=("auto", "route", "split", "tensor_parallel"), default="auto")
+    pf_drill.add_argument("--weights-gib", type=float, default=None)
+    pf_drill.add_argument("--json", action="store_true")
+    pf_drill.set_defaults(fn=cmd_fleet)
 
     pps = sub.add_parser("ps", help="List loaded models on a running local SandRunes server")
     pps.add_argument("--url", default="http://127.0.0.1:8080", help="Loopback server URL (default: http://127.0.0.1:8080)")
