@@ -1621,7 +1621,7 @@ def _run_split_preview_text(snap: Snapshot) -> str:
                     smod = importlib.util.module_from_spec(spec)
                     spec.loader.exec_module(smod)
                     break
-            except Exception:
+            except (ImportError, OSError, SyntaxError, ValueError, RuntimeError):
                 smod = None
     if smod is None:
         return "mesh_split.py unavailable."
@@ -1645,6 +1645,189 @@ def _run_split_preview_text(snap: Snapshot) -> str:
     for ex in res.get("excluded_nodes") or []:
         out.append(f"  pruned: {ex['name']} ({ex['reason']})")
     return "\n".join(out)
+
+
+def _load_tui_helper_module(filename: str, mod_name: str) -> Any | None:
+    for d in _code_mode_search_dirs():
+        cand = d / filename
+        if cand.is_file():
+            try:
+                d_str = str(d)
+                if d_str not in sys.path:
+                    sys.path.insert(0, d_str)
+                spec = importlib.util.spec_from_file_location(mod_name, str(cand))
+                if spec and spec.loader:
+                    mod = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(mod)
+                    return mod
+            except (ImportError, OSError, SyntaxError, ValueError, RuntimeError):
+                return None
+    return None
+
+
+def _run_zero_swap_matrix_text(snap: Snapshot) -> str:
+    cp = _load_tui_helper_module("constrained_proof.py", "_sandrune_tui_constrained")
+    if cp is None:
+        return "constrained_proof.py unavailable."
+    acfg = _load_tui_helper_module("autoconfig_serve.py", "_sandrune_tui_autoconfig")
+    is_uma = _is_apple_device(snap.vulkan.device, snap.vulkan.driver)
+    hw_label = snap.vulkan.device or "local-host"
+    ram_gib = snap.mem.total_gib if snap.mem.total_gib > 0 else 16.0
+    if acfg is not None:
+        try:
+            hw = acfg.probe_host_profile()
+            is_uma = bool(hw.is_uma)
+            hw_label = str(hw.label or hw_label)
+            if getattr(hw, "total_ram_gib", 0):
+                ram_gib = float(hw.total_ram_gib)
+        except (OSError, ValueError, TypeError, RuntimeError):
+            pass
+    try:
+        mat = cp.recommend_constrained_matrix(
+            ram_gib=ram_gib,
+            is_uma=is_uma,
+            n_ctx=8192,
+            kv_type="q8_0",
+            hardware_label=hw_label,
+        )
+    except (ValueError, TypeError, RuntimeError) as exc:
+        return f"Zero-Swap matrix error: {_sanitize_text(str(exc))}"
+    entries = list(mat.get("entries") or [])
+    out = [
+        f"Host: {mat.get('hardware_label', hw_label)}  ({ram_gib:.1f} GiB, {'UMA' if is_uma else 'dGPU'})",
+        f"Zero-Swap Fits: {mat.get('fitting_count', 0)}/{mat.get('total_count', len(entries))} @ ctx={mat.get('n_ctx', 8192)} KV=q8_0",
+        "",
+        f"{'MODEL':24s} {'QUANT':10s} {'TOTAL':7s} VERDICT",
+        "-" * 68,
+    ]
+    for e in entries[:10]:
+        mdl = e.get("model") or {}
+        env = e.get("envelope") or {}
+        m_name = str(mdl.get("name") or e.get("model_name") or "")
+        m_quant = str(mdl.get("quant") or e.get("quant") or "")
+        tot = float(env.get("total_footprint_gib") or env.get("total_gib") or 0.0)
+        verdict = str(e.get("verdict") or "")
+        short_v = (
+            verdict.replace("FITS_IN_VRAM_ZERO_SWAP", "VRAM ZERO-SWAP")
+            .replace("FITS_HYBRID_OFFLOAD_ZERO_SWAP", "HYBRID ZERO-SWAP")
+            .replace("REJECTED_SWAP_THRASH_RISK", "SWAP RISK")
+            .replace("REJECTED_OOM_UNSAFE", "OOM UNSAFE")
+        )
+        out.append(f"{m_name[:24]:24s} {m_quant[:10]:10s} {tot:5.2f}G  {short_v}")
+    out.append("")
+    out.append("Proof card CLI: sandrunes prove --matrix --tier laptop-16g")
+    return "\n".join(out)
+
+
+def _tui_fleet_nodes(snap: Snapshot, fo: Any) -> tuple[list[Any], bool]:
+    raw_nodes = list((snap.mesh or {}).get("nodes") or [])
+    norm: list[dict[str, Any]] = []
+    for n in raw_nodes:
+        if not isinstance(n, dict) or str(n.get("role") or "") not in ("serving", "rpc-worker", "standby"):
+            continue
+        bud = n.get("safe_budget_gib") or n.get("mem_available_gib") or n.get("ram_gib")
+        if bud is None:
+            continue
+        try:
+            bud_f = float(bud)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(bud_f) or bud_f <= 0.0:
+            continue
+        rtt_raw = n.get("link_rtt_ms") if n.get("link_rtt_ms") is not None else n.get("latency_ms")
+        try:
+            rtt_f = float(rtt_raw) if rtt_raw is not None else 1.5
+        except (TypeError, ValueError):
+            rtt_f = 1.5
+        norm.append({
+            "id": str(n.get("id") or n.get("node_id") or n.get("name") or "node"),
+            "name": str(n.get("name") or n.get("id") or "node"),
+            "safe_budget_gib": bud_f,
+            "mem_bw_gbps": float(n.get("mem_bw_gbps") or n.get("peak_bw_gbs") or 40.0),
+            "link_bw_gbps": float(n.get("link_bw_gbps") or 1.0),
+            "link_rtt_ms": max(0.0, rtt_f) if math.isfinite(rtt_f) else 1.5,
+            "online": bool(n.get("online", True)) and not bool(n.get("drained", False)),
+        })
+    if not norm:
+        demo_nodes, _dm = fo._default_demo_cluster()
+        return list(demo_nodes), True
+    return norm, False
+
+
+def _run_fleet_plan_text(snap: Snapshot) -> str:
+    fo = _load_tui_helper_module("fleet_orchestrator.py", "_sandrune_tui_fleet_orch")
+    if fo is None:
+        return "fleet_orchestrator.py unavailable."
+    nodes, demo = _tui_fleet_nodes(snap, fo)
+    if demo:
+        w_gib = 18.0
+    else:
+        w_gib = round(max(1.0, snap.models[0].size_gib), 1) if snap.models else 18.0
+        tot_bud = sum(float(n.get("safe_budget_gib", 0.0)) for n in nodes if isinstance(n, dict) and n.get("online"))
+        if tot_bud > 0.0 and w_gib > tot_bud * 0.85:
+            w_gib = round(max(1.0, tot_bud * 0.70), 1)
+    try:
+        plan = fo.plan_fleet_execution(nodes, {"weights_gib": w_gib}, requested_mode="auto")
+    except (ValueError, TypeError, RuntimeError) as exc:
+        return f"Fleet plan rejected (fail-closed): {_sanitize_text(str(exc))}"
+    tp = plan.get("tensor_parallel_gate") or {}
+    tel = plan.get("telemetry") or {}
+    fr = plan.get("failover_readiness") or {}
+    fr_ok = sum(1 for v in fr.values() if isinstance(v, dict) and v.get("feasible")) if isinstance(fr, dict) else 0
+    fr_tot = len(fr) if isinstance(fr, dict) else 0
+    out = [
+        f"Cluster : {'DEMO CLUSTER (no live compute nodes)' if demo else f'{len(nodes)} live compute node(s)'}",
+        f"Model   : {w_gib:.1f} GiB weights | Mode: {plan.get('execution_mode')} | TP >=40G: {'OK' if tp.get('allowed') else 'BLOCKED'}",
+        f"Transfer: {float(tel.get('activation_transfer_ms_per_tok') or 0.0):.2f} ms/tok | N-1 Ready: {fr_ok}/{fr_tot}",
+        "",
+        "Placements:",
+    ]
+    for p in plan.get("placements") or []:
+        pname = str(p.get("peer_id") or p.get("node_name") or p.get("node_id") or "")
+        out.append(
+            f"  {pname[:20]:20s} "
+            f"L{p.get('layers_start')}-{p.get('layers_end')}  ({float(p.get('memory_pressure_pct') or 0.0):.0f}% mem)"
+        )
+    return "\n".join(out)
+
+
+def _run_failover_drill_text(snap: Snapshot, selected_node: dict[str, Any] | None = None) -> str:
+    fo = _load_tui_helper_module("fleet_orchestrator.py", "_sandrune_tui_fleet_orch")
+    if fo is None:
+        return "fleet_orchestrator.py unavailable."
+    nodes, demo = _tui_fleet_nodes(snap, fo)
+    drop_id = ""
+    if not demo and isinstance(selected_node, dict):
+        cand_id = str(selected_node.get("id") or selected_node.get("node_id") or "")
+        if any(isinstance(n, dict) and n.get("id") == cand_id for n in nodes):
+            drop_id = cand_id
+    if not drop_id and nodes:
+        first = nodes[0]
+        drop_id = str(
+            getattr(first, "peer_id", None)
+            or (first.get("peer_id") or first.get("id") or first.get("name") if isinstance(first, dict) else "")
+        )
+    if demo:
+        w_gib = 18.0
+    else:
+        w_gib = round(max(1.0, snap.models[0].size_gib), 1) if snap.models else 18.0
+        tot_bud = sum(float(n.get("safe_budget_gib", 0.0)) for n in nodes if isinstance(n, dict) and n.get("online"))
+        if tot_bud > 0.0 and w_gib > tot_bud * 0.85:
+            w_gib = round(max(1.0, tot_bud * 0.70), 1)
+    try:
+        rec = fo.run_deterministic_failover_drill(nodes, {"weights_gib": w_gib}, drop_peer_id=drop_id, requested_mode="auto")
+    except (ValueError, TypeError, RuntimeError) as exc:
+        return f"Failover drill error: {_sanitize_text(str(exc))}"
+    fsm = " -> ".join(str(t.get("to") if isinstance(t, dict) else t) for t in (rec.get("fsm_transitions") or []))
+    digest = str(rec.get("receipt_sha256") or rec.get("sha256") or "")
+    return "\n".join([
+        f"Outcome : {rec.get('outcome')}  ({'DEMO' if demo else 'LIVE'})",
+        f"Dropped : {drop_id}  |  Weights: {w_gib:.1f} GiB",
+        f"Mode    : {rec.get('execution_mode_before') or 'none'} -> {rec.get('execution_mode_after') or 'none'}",
+        f"Recovery: {float(rec.get('recovery_ms') or 0.0):.1f} ms  |  Duplicate replies: {rec.get('duplicate_replies', 0)}",
+        f"FSM     : {fsm}",
+        f"SHA-256 : {digest[:32]}",
+    ])
 
 
 def collect_snapshot(
@@ -3043,7 +3226,7 @@ def draw_dashboard(
 
         mod_y = body_top + bud_h
         mod_h = max(4, body_bot - mod_y)
-        draw_box(stdscr, mod_y, 0, mod_h, w, title=f"Model Inventory ({len(snap.models)})", border_attr=dim, title_attr=accent_b)
+        draw_box(stdscr, mod_y, 0, mod_h, w, title=f"Model Inventory ({len(snap.models)}) [z] zero-swap", border_attr=dim, title_attr=accent_b)
         fit_col = "UMA FIT" if is_apple else "MEM FIT"
         safe_addstr(stdscr, mod_y + 1, 3, _clip_line(f"{'SIZE':>10s}  {fit_col:<12s}  MODEL", w - 5), curses.A_BOLD | dim)
         row_y0 = mod_y + 2
@@ -3231,7 +3414,7 @@ def draw_dashboard(
 
         det_y = body_top + list_h
         det_h = max(3, body_bot - det_y)
-        draw_box(stdscr, det_y, 0, det_h, w, title="Node Detail ([Enter] chat [f] filter [s] split [x] drain)", border_attr=dim, title_attr=accent_b)
+        draw_box(stdscr, det_y, 0, det_h, w, title="Node Detail ([Enter] chat [f] filter [s] split [l] plan [u] drill [x] drain)", border_attr=dim, title_attr=accent_b)
         if nodes:
             cur = nodes[sel_m]
             lat_s = f"{cur['latency_ms']:.1f}ms" if cur.get("latency_ms") is not None else "--"
@@ -3259,7 +3442,8 @@ def draw_dashboard(
 HELP_TEXT = """SandRunes TUI Keybindings (Pale Silica Dunes & Kyanite Photolithography v6.2)
 
   1/2/3/4/5       Switch view: Overview, Models, Fleet, Evolve, Mesh
-  f / s / x / Ent In Mesh: filter role, split preview, drain, chat with node
+  z               In Models: Zero-Swap Fit Matrix (Q1_0_SB8 / IQ2_XS / MoE)
+  f/s/l/u/x/Ent   In Mesh: filter, split, fleet plan, unplug drill, drain, chat
   p               Pause or resume all artwork
   v / Ctrl-V      Local Vosk mic. Enter stops, Esc cancels. Review before sending.
   /               In Code Mode, chat with local llama-server on port 8080
@@ -3489,9 +3673,23 @@ def _run_dashboard(stdscr, models_dir, interval, initial_view, theme, cm):
             selected = 0
             list_offset = 0
             status_msg = f"filter: {mesh_filter}"
+        elif view == "models" and ch in (ord("z"), ord("Z")):
+            popup_title = "02C // Zero-Swap Fit Matrix (Bet #4)"
+            popup_body = _run_zero_swap_matrix_text(snap)
+            popup_scroll = 0
         elif view == "mesh" and ch in (ord("s"), ord("S")):
             popup_title = "Distributed Layer Split Preview (ggml-rpc)"
             popup_body = _run_split_preview_text(snap)
+            popup_scroll = 0
+        elif view == "mesh" and ch in (ord("l"), ord("L")):
+            popup_title = "03B // Fleet Execution Plan (Bet #5)"
+            popup_body = _run_fleet_plan_text(snap)
+            popup_scroll = 0
+        elif view == "mesh" and ch in (ord("u"), ord("U")):
+            mnodes = _filter_mesh_nodes(snap.mesh, mesh_filter)
+            cur_n = mnodes[min(selected, len(mnodes) - 1)] if mnodes else None
+            popup_title = "03B // Unplug Failover Drill (Bet #5)"
+            popup_body = _run_failover_drill_text(snap, cur_n)
             popup_scroll = 0
         elif view == "mesh" and ch in (ord("x"), ord("X")):
             mnodes = _filter_mesh_nodes(snap.mesh, mesh_filter)
