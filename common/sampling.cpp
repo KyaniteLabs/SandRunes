@@ -306,7 +306,7 @@ struct common_sampler * common_sampler_init(
     // Feed generation prompt tokens to the grammar sampler so it advances past
     // tokens the template already placed in the prompt.
     // Only applies to output-format and tool-call grammars; user-supplied grammars must not be prefilled.
-    if (grmr && !params.grammar_lazy && common_grammar_needs_prefill(params.grammar)) {
+    if (grmr && !params.grammar_lazy && grammar_str.compare(0, 11, "%llguidance") != 0 && common_grammar_needs_prefill(params.grammar)) {
         try {
             for (const auto & token : prefill_tokens) {
                 llama_sampler_accept(grmr, token);
@@ -466,8 +466,8 @@ void common_sampler_free(struct common_sampler * gsmpl) {
     delete gsmpl;
 }
 
-static bool grammar_should_apply(struct common_sampler * gsmpl) {
-    if (!gsmpl->grmr) {
+static bool grammar_should_apply(const struct common_sampler * gsmpl) {
+    if (!gsmpl || !gsmpl->grmr) {
         return false;
     }
     if (!gsmpl->rbudget) {
@@ -479,6 +479,10 @@ static bool grammar_should_apply(struct common_sampler * gsmpl) {
         return state == REASONING_BUDGET_IDLE || state == REASONING_BUDGET_DONE;
     }
     return true;
+}
+
+const struct llama_sampler * common_sampler_get_active_grammar(const struct common_sampler * gsmpl) {
+    return grammar_should_apply(gsmpl) ? gsmpl->grmr : nullptr;
 }
 
 void common_sampler_accept(struct common_sampler * gsmpl, llama_token token, bool is_generated) {

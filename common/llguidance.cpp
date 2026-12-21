@@ -4,7 +4,10 @@
 #ifdef LLAMA_USE_LLGUIDANCE
 
 #    include "llguidance.h"
+#    include <algorithm>
 #    include <cmath>
+#    include <cstring>
+#    include <vector>
 
 struct llama_sampler_llg {
     const llama_vocab * vocab;
@@ -250,11 +253,52 @@ llama_sampler * llama_sampler_init_llg(const llama_vocab * vocab, const char * g
         /* .ctx   = */ ctx);
 }
 
+int32_t common_sampler_llg_compute_ff_tokens(llama_sampler * grmr, llama_token * out_tokens, size_t max_tokens) {
+    if (!grmr || !out_tokens || max_tokens == 0 || strcmp(llama_sampler_name(grmr), "llguidance") != 0) {
+        return 0;
+    }
+    auto * ctx = (llama_sampler_llg *) grmr->ctx;
+    if (!ctx || !ctx->grammar || llg_matcher_is_stopped(ctx->grammar)) {
+        return 0;
+    }
+    std::vector<uint32_t> tmp(max_tokens);
+    const int32_t n = llg_matcher_compute_ff_tokens(ctx->grammar, tmp.data(), max_tokens);
+    if (n <= 0) {
+        return 0;
+    }
+    const int32_t count = std::min<int32_t>(n, (int32_t) max_tokens);
+    for (int32_t i = 0; i < count; ++i) {
+        out_tokens[i] = (llama_token) tmp[i];
+    }
+    return count;
+}
+
+int32_t common_sampler_llg_validate_token(llama_sampler * grmr, llama_token token) {
+    if (!grmr || strcmp(llama_sampler_name(grmr), "llguidance") != 0) {
+        return -1;
+    }
+    auto * ctx = (llama_sampler_llg *) grmr->ctx;
+    if (!ctx || !ctx->grammar || token < 0) {
+        return 0;
+    }
+    const uint32_t tok = (uint32_t) token;
+    const int32_t  ok  = llg_matcher_validate_tokens(ctx->grammar, &tok, 1);
+    return ok == 1 ? 1 : 0;
+}
+
 #else
 
 llama_sampler * llama_sampler_init_llg(const llama_vocab *, const char *, const char *) {
     LOG_WRN("llguidance (cmake -DLLAMA_LLGUIDANCE=ON) is not enabled");
     return nullptr;
+}
+
+int32_t common_sampler_llg_compute_ff_tokens(llama_sampler *, llama_token *, size_t) {
+    return 0;
+}
+
+int32_t common_sampler_llg_validate_token(llama_sampler *, llama_token) {
+    return -1;
 }
 
 #endif  // LLAMA_USE_LLGUIDANCE

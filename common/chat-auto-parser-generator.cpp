@@ -88,9 +88,36 @@ common_chat_params peg_generator::generate_parser(const common_chat_template &  
 
     if (include_grammar) {
         data.grammar_lazy = !has_response_format && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_AUTO;
-        data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
-            data.parser.build_grammar(builder, data.grammar_lazy);
-        });
+#ifdef LLAMA_USE_LLGUIDANCE
+        auto llg_json_disabled = []() -> bool {
+            const char * v1 = getenv("SANDRUNE_DISABLE_LLG_JSON");
+            if (v1 && v1[0] != '\0' && v1[0] != '0') {
+                return true;
+            }
+            const char * v2 = getenv("SANDRUNES_DISABLE_LLG_JSON");
+            if (v2 && v2[0] != '\0' && v2[0] != '0') {
+                return true;
+            }
+            return false;
+        };
+        const bool extra_disables_thinking = inputs.extra_context.is_object() &&
+            inputs.extra_context.contains("enable_thinking") &&
+            inputs.extra_context["enable_thinking"].is_boolean() &&
+            !inputs.extra_context["enable_thinking"].get<bool>();
+        const bool thinking_inactive = autoparser.reasoning.mode == reasoning_mode::NONE ||
+            !inputs.enable_thinking ||
+            extra_disables_thinking ||
+            inputs.reasoning_format == COMMON_REASONING_FORMAT_NONE;
+        if (has_response_format && !has_tools && !data.grammar_lazy &&
+            thinking_inactive && !inputs.has_continuation() && !llg_json_disabled()) {
+            data.grammar = json_schema_to_grammar(inputs.json_schema, /* force_gbnf = */ false);
+        } else
+#endif // LLAMA_USE_LLGUIDANCE
+        {
+            data.grammar = build_grammar([&](const common_grammar_builder & builder) {
+                data.parser.build_grammar(builder, data.grammar_lazy);
+            });
+        }
 
         // Set grammar triggers based on tool section markers (fall back to per-call markers)
         if (data.grammar_lazy) {
