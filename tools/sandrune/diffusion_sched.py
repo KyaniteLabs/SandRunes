@@ -2,10 +2,12 @@
 """MO-13 Diffusion LM adaptive unmask + KV-reuse decode scheduler.
 
 Plans per-step parallel token unmasking for diffusion LMs: positions whose
-confidence clears ``confidence_threshold`` are unmasked together (deterministic
-descending-confidence order), ``min_unmask`` guarantees forward progress even
-when no token clears the threshold, and KV blocks whose positions were fully
-unmasked before the current step are flagged as reusable (no recompute).
+confidence clears ``confidence_threshold`` are selected together (ranked by
+descending confidence, ties broken by lower index first, capped by
+``max_unmask``) and returned in ascending index order as ``unmask_indices``.
+``min_unmask`` guarantees forward progress even when no token clears the
+threshold, and KV blocks whose positions were fully unmasked before the
+current step are flagged as reusable (no recompute).
 
 Pure Python stdlib only. Zero external dependencies, zero GPU usage.
 
@@ -25,6 +27,7 @@ SCHEMA = "sandrune.diffusion_sched_mo13.v1"
 
 DEFAULT_CONFIDENCE_THRESHOLD = 0.85
 DEFAULT_KV_BLOCK_SIZE = 16
+MAX_INT64 = (1 << 63) - 1
 
 
 def _check_finite_float(value: Any, name: str) -> float:
@@ -52,6 +55,8 @@ def _check_positive_int(value: Any, name: str) -> int:
         raise ValueError(f"{name} must be an integer, got {type(value).__name__}")
     if value < 1:
         raise ValueError(f"{name} must be >= 1, got {value!r}")
+    if value > MAX_INT64:
+        raise ValueError(f"{name} must be <= {MAX_INT64}, got {value!r}")
     return value
 
 
@@ -98,23 +103,21 @@ def plan_denoise_step(
     """
     mask, conf = _validated_inputs(mask_state, confidences)
     threshold = _check_probability(confidence_threshold, "confidence_threshold")
-    if min_unmask < 1:
-        raise ValueError(f"min_unmask must be >= 1, got {min_unmask!r}")
-    if max_unmask is not None and (
-        isinstance(max_unmask, bool) or not isinstance(max_unmask, int)
-    ):
-        raise ValueError(f"max_unmask must be an int or None, got {type(max_unmask).__name__}")
-    if kv_block_size < 1:
-        raise ValueError(f"kv_block_size must be >= 1, got {kv_block_size!r}")
+    min_unmask = _check_positive_int(min_unmask, "min_unmask")
+    if max_unmask is not None:
+        max_unmask = _check_positive_int(max_unmask, "max_unmask")
+        if min_unmask > max_unmask:
+            raise ValueError("min_unmask must be <= max_unmask")
+    kv_block_size = _check_positive_int(kv_block_size, "kv_block_size")
 
     masked_indices = [i for i, is_masked in enumerate(mask) if is_masked]
     total = len(mask)
 
-    # Parallel unmask: all masked positions clearing the threshold, in
-    # deterministic descending-confidence order (ties -> lower index first).
+    # Parallel unmask: all masked positions clearing the threshold, ranked by
+    # descending confidence (ties -> lower index first).
     passing = [i for i in masked_indices if conf[i] >= threshold]
     passing.sort(key=lambda i: (-conf[i], i))
-    if max_unmask is not None and max_unmask >= 0:
+    if max_unmask is not None:
         passing = passing[:max_unmask]
 
     # Progress guarantee: if too few tokens clear the threshold and masked
@@ -162,8 +165,7 @@ def simulate_diffusion_decode(
     seq_len = _check_positive_int(seq_len, "seq_len")
     max_steps = _check_positive_int(max_steps, "max_steps")
     threshold = _check_probability(confidence_threshold, "confidence_threshold")
-    if kv_block_size < 1:
-        raise ValueError(f"kv_block_size must be >= 1, got {kv_block_size!r}")
+    kv_block_size = _check_positive_int(kv_block_size, "kv_block_size")
     if not isinstance(step_confidences, (list, tuple)) or len(step_confidences) == 0:
         raise ValueError("step_confidences must be a non-empty list of confidence vectors")
 
@@ -171,7 +173,7 @@ def simulate_diffusion_decode(
     ratios: list[float] = []
     steps_run = 0
     early_exit = False
-    for step in step_confidences:
+    for step in step_confidences[:max_steps]:
         if not isinstance(step, (list, tuple)):
             raise ValueError("each step_confidences entry must be a list of floats")
         if len(step) != seq_len:
@@ -196,7 +198,7 @@ def simulate_diffusion_decode(
         "schema": SCHEMA,
         "steps_run": steps_run,
         "max_steps": max_steps,
-        "step_speedup": max_steps / steps_run,
+        "step_speedup": (max_steps / steps_run) if early_exit else 1.0,
         "mean_kv_reuse_ratio": sum(ratios) / len(ratios),
         "all_unmasked": early_exit,
     }
@@ -223,6 +225,22 @@ def _reject_json_constant(token: str) -> Any:
     raise ValueError(f"non-finite JSON constant {token} is not allowed")
 
 
+def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, val in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate JSON key {key!r} is not allowed")
+        obj[key] = val
+    return obj
+
+
+def _parse_finite_float(token: str) -> float:
+    val = float(token)
+    if not math.isfinite(val):
+        raise ValueError(f"non-finite JSON float {token!r} is not allowed")
+    return val
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         prog="diffusion_sched",
@@ -233,8 +251,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     try:
-        raw = open(args.in_path, encoding="utf-8").read()
-        payload = json.loads(raw, parse_constant=_reject_json_constant)
+        with open(args.in_path, encoding="utf-8") as fh:
+            raw = fh.read()
+        payload = json.loads(
+            raw,
+            object_pairs_hook=_reject_duplicate_keys,
+            parse_float=_parse_finite_float,
+            parse_constant=_reject_json_constant,
+        )
         plan = _plan_from_payload(payload)
         if args.json:
             print(json.dumps(plan, indent=2, sort_keys=True, allow_nan=False))

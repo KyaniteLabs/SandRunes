@@ -59,6 +59,28 @@ class TestParallelUnmask(unittest.TestCase):
         self.assertEqual(plan["unmask_indices"], [1, 3])
         self.assertEqual(plan["remaining_masked"], 4)
 
+    def test_tie_breaking_truncation_under_max_and_min_unmask(self):
+        # All masked positions tie at 0.95; max_unmask=2 picks lowest indices [0, 2]
+        # (index 1 is already unmasked).
+        plan = ds.plan_denoise_step(
+            [True, False, True, True, True],
+            [0.95, 0.99, 0.95, 0.95, 0.95],
+            confidence_threshold=0.85,
+            max_unmask=2,
+        )
+        self.assertEqual(plan["unmask_indices"], [0, 2])
+        self.assertEqual(plan["remaining_masked"], 2)
+
+        # All masked positions tie below threshold; min_unmask=2 picks lowest indices [1, 2].
+        plan_min = ds.plan_denoise_step(
+            [False, True, True, True, True],
+            [0.99, 0.4, 0.4, 0.4, 0.4],
+            confidence_threshold=0.85,
+            min_unmask=2,
+        )
+        self.assertEqual(plan_min["unmask_indices"], [1, 2])
+        self.assertEqual(plan_min["remaining_masked"], 2)
+
     def test_all_below_threshold_falls_back_to_min_unmask(self):
         plan = ds.plan_denoise_step(
             [True] * 5,
@@ -182,10 +204,40 @@ class TestFailClosed(unittest.TestCase):
             ds.plan_denoise_step([True], [0.5], confidence_threshold=-0.5)
 
     def test_invalid_min_unmask_and_kv_block_size(self):
+        bad_vals = (
+            0,
+            -1,
+            True,
+            False,
+            1.5,
+            float("nan"),
+            float("inf"),
+            "2",
+            ds.MAX_INT64 + 1,
+        )
+        for bad in bad_vals:
+            with self.subTest(field="min_unmask", bad=bad):
+                with self.assertRaises(ValueError):
+                    ds.plan_denoise_step([True], [0.5], min_unmask=bad)
+            with self.subTest(field="kv_block_size", bad=bad):
+                with self.assertRaises(ValueError):
+                    ds.plan_denoise_step([True], [0.5], kv_block_size=bad)
+            with self.subTest(field="max_unmask", bad=bad):
+                with self.assertRaises(ValueError):
+                    ds.plan_denoise_step([True], [0.5], max_unmask=bad)
+            with self.subTest(field="sim_kv_block_size", bad=bad):
+                with self.assertRaises(ValueError):
+                    ds.simulate_diffusion_decode(1, [[0.5]], max_steps=1, kv_block_size=bad)
+
+    def test_min_unmask_greater_than_max_unmask_rejected(self):
         with self.assertRaises(ValueError):
-            ds.plan_denoise_step([True], [0.5], min_unmask=0)
+            ds.plan_denoise_step([True] * 4, [0.9] * 4, min_unmask=3, max_unmask=2)
+
+    def test_oversized_seq_len_and_max_steps_rejected(self):
         with self.assertRaises(ValueError):
-            ds.plan_denoise_step([True], [0.5], kv_block_size=0)
+            ds.simulate_diffusion_decode(ds.MAX_INT64 + 1, [[0.5]], max_steps=1)
+        with self.assertRaises(ValueError):
+            ds.simulate_diffusion_decode(1, [[0.5]], max_steps=ds.MAX_INT64 + 1)
 
 
 class TestSimulate(unittest.TestCase):
@@ -213,6 +265,28 @@ class TestSimulate(unittest.TestCase):
             max_steps=3,
         )
         self.assertEqual(receipt["steps_run"], 3)
+        self.assertEqual(receipt["step_speedup"], 1.0)
+        self.assertFalse(receipt["all_unmasked"])
+
+    def test_simulate_caps_steps_at_max_steps(self):
+        receipt = ds.simulate_diffusion_decode(
+            5,
+            [[0.1, 0.1, 0.1, 0.1, 0.1]] * 6,
+            max_steps=2,
+        )
+        self.assertEqual(receipt["steps_run"], 2)
+        self.assertEqual(receipt["max_steps"], 2)
+        self.assertEqual(receipt["step_speedup"], 1.0)
+        self.assertFalse(receipt["all_unmasked"])
+
+    def test_simulate_short_trace_without_early_exit_speedup_is_one(self):
+        receipt = ds.simulate_diffusion_decode(
+            5,
+            [[0.1, 0.1, 0.1, 0.1, 0.1]] * 2,
+            max_steps=5,
+        )
+        self.assertEqual(receipt["steps_run"], 2)
+        self.assertEqual(receipt["max_steps"], 5)
         self.assertEqual(receipt["step_speedup"], 1.0)
         self.assertFalse(receipt["all_unmasked"])
 
@@ -299,6 +373,19 @@ class TestCLI(unittest.TestCase):
         proc = run_cli("{not json")
         self.assertEqual(proc.returncode, 2)
         self.assertIn("ERROR:", proc.stderr)
+
+    def test_cli_exit_2_on_duplicate_json_keys(self):
+        proc = run_cli('{"mask_state": [true], "confidences": [0.9], "confidences": [0.1]}')
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("duplicate JSON key", proc.stderr)
+
+    def test_cli_exit_2_on_float_overflow_1e400(self):
+        proc = run_cli('{"mask_state": [true], "confidences": [1e400]}')
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("non-finite JSON float", proc.stderr)
+        proc2 = run_cli('{"mask_state": [true], "confidences": [0.5], "kv_block_size": 1e400}')
+        self.assertEqual(proc2.returncode, 2)
+        self.assertIn("non-finite JSON float", proc2.stderr)
 
 
 if __name__ == "__main__":
