@@ -414,6 +414,9 @@ class TestPlanLoraMergeExport(unittest.TestCase):
             "models/../base.gguf",
             "-base.gguf",
             "models/-base.gguf",
+            "/tmp/x/.",
+            "/tmp/x/./",
+            ".",
             "models/bad\nname.gguf",
             "models/bad\x00.gguf",
             "models/bad\x7f.gguf",
@@ -435,12 +438,29 @@ class TestPlanLoraMergeExport(unittest.TestCase):
             ("models/a.gguf", "models/b.gguf", "./models/a.gguf"),
             ("models/a.gguf", "models/b.gguf", "models/b.gguf"),
             ("models/a.gguf", "models/a.gguf", "models/c.gguf"),
+            ("m.Q4_K_M.gguf", "l.bin", "m.gguf"),
+            ("models/m.Q4_K_M.gguf", "models/l.bin", "./models/m.gguf"),
+            ("models/base.gguf", "models/m.Q4_K_M.gguf", "models/m.gguf"),
+            ("models/base.gguf", "./models/m.Q4_K_M.gguf", "models/m.gguf"),
         )
         for base, lora, out in combos:
             with self.subTest(base=base, lora=lora, out=out):
                 with self.assertRaises(dr.DistillRecipeError) as ctx:
                     dr.plan_lora_merge_export(base_gguf=base, lora_path=lora, out_gguf=out)
                 self.assertEqual(ctx.exception.code, dr.ERROR_INVALID_PATH)
+
+    def test_rejects_quantized_out_symlink_collision(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = os.path.join(tmp, "base.gguf")
+            lora = os.path.join(tmp, "lora.bin")
+            out = os.path.join(tmp, "m.gguf")
+            quant_link = os.path.join(tmp, "m.Q4_K_M.gguf")
+            Path(base).write_bytes(b"GGUF")
+            Path(lora).write_bytes(b"LORA")
+            os.symlink(base, quant_link)
+            with self.assertRaises(dr.DistillRecipeError) as ctx:
+                dr.plan_lora_merge_export(base_gguf=base, lora_path=lora, out_gguf=out)
+            self.assertEqual(ctx.exception.code, dr.ERROR_INVALID_PATH)
 
     def test_rejects_symlink_file_and_symlink_parent_dir(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -500,6 +520,8 @@ class TestHardeningAndStrictJson(unittest.TestCase):
             {"vram_gib": float("-inf")},
             {"teacher_params_b": 10**400},
             {"student_params_b": 1e6 + 1.0},
+            {"student_params_b": 5e-324},
+            {"student_params_b": 9e-7},
             {"vram_gib": 1e6 + 1.0},
             {"temperature": 1e6 + 1.0},
             {"temperature": 0.0},
@@ -515,8 +537,22 @@ class TestHardeningAndStrictJson(unittest.TestCase):
         )
         for patch in bad_params:
             with self.subTest(patch=patch):
-                with self.assertRaises(dr.DistillRecipeError):
+                with self.assertRaises(dr.DistillRecipeError) as ctx:
                     dr.build_distillation_recipe("logit_kd", **_base_recipe_kwargs(**patch))
+                self.assertEqual(ctx.exception.code, dr.ERROR_INVALID_INPUT)
+
+    def test_subnormal_student_params_b_raises_invalid_input(self) -> None:
+        with self.assertRaises(dr.DistillRecipeError) as ctx:
+            dr.build_distillation_recipe(
+                "logit_kd", **_base_recipe_kwargs(student_params_b=5e-324)
+            )
+        self.assertEqual(ctx.exception.code, dr.ERROR_INVALID_INPUT)
+
+        ok = dr.build_distillation_recipe(
+            "logit_kd", **_base_recipe_kwargs(student_params_b=1e-6)
+        )
+        self.assertGreater(ok["compression_ratio"], 0.0)
+        self.assertTrue(math.isfinite(ok["compression_ratio"]))
 
     def test_strict_json_rejects_duplicate_keys_1e400_constants_recursion_bom(self) -> None:
         with self.assertRaises(dr.DistillRecipeError):
@@ -629,6 +665,13 @@ class TestCliAndSourceHygiene(unittest.TestCase):
             ],
             ["merge", "--base-gguf", "a.gguf", "--lora-path", "b.gguf", "--out-gguf", "a.gguf"],
             ["merge", "--base-gguf", "../a.gguf", "--lora-path", "b.gguf", "--out-gguf", "c.gguf"],
+            ["merge", "--base-gguf", "m.Q4_K_M.gguf", "--lora-path", "l.bin", "--out-gguf", "m.gguf"],
+            ["merge", "--base-gguf", "b.gguf", "--lora-path", "m.Q4_K_M.gguf", "--out-gguf", "m.gguf"],
+            ["merge", "--base-gguf", "b.gguf", "--lora-path", "l.bin", "--out-gguf", "/tmp/x/."],
+            [
+                "recipe", "--family", "logit_kd", "--teacher-id", "t", "--student-id", "s",
+                "--teacher-params-b", "8", "--student-params-b", "5e-324", "--vram-gib", "32", "--json",
+            ],
         )
         for argv in cases:
             with self.subTest(argv=argv):

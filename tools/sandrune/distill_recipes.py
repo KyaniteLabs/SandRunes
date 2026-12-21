@@ -133,6 +133,7 @@ FAMILY_SPECS: dict[str, dict[str, Any]] = {
 }
 
 GIB_BYTES = float(1024 * 1024 * 1024)
+MIN_PARAMS_B = 1e-6  # 1,000 parameters
 MAX_PARAMS_B = 1e6
 MAX_VRAM_GIB = 1e6
 MAX_TEMPERATURE = 1e6
@@ -330,7 +331,13 @@ def _validate_safe_path(
             ERROR_INVALID_PATH,
             f"{name} must not contain path traversal '..'",
         )
-    stripped_parts = [part for part in raw_parts if part and part != "."]
+    non_empty_parts = [part for part in raw_parts if part]
+    if not non_empty_parts or non_empty_parts[-1] in (".", ".."):
+        raise DistillRecipeError(
+            ERROR_INVALID_PATH,
+            f"{name} must not end with '.' or '..'",
+        )
+    stripped_parts = [part for part in non_empty_parts if part != "."]
     if not stripped_parts:
         raise DistillRecipeError(
             ERROR_INVALID_PATH,
@@ -797,7 +804,7 @@ def build_distillation_recipe(
         teacher_params_b, "teacher_params_b", exclusive_min=0.0, max_value=MAX_PARAMS_B
     )
     s_params = _require_bool_free_number(
-        student_params_b, "student_params_b", exclusive_min=0.0, max_value=MAX_PARAMS_B
+        student_params_b, "student_params_b", min_value=MIN_PARAMS_B, max_value=MAX_PARAMS_B
     )
     vram_budget = _require_bool_free_number(
         vram_gib, "vram_gib", exclusive_min=0.0, max_value=MAX_VRAM_GIB
@@ -861,6 +868,19 @@ def build_distillation_recipe(
         uses_offline_cache=bool(vram_plan["offline_teacher_logit_cache"]),
     )
 
+    try:
+        raw_compression_ratio = t_params / s_params
+    except (OverflowError, ZeroDivisionError) as exc:
+        raise DistillRecipeError(
+            ERROR_INVALID_INPUT,
+            "compression_ratio must be finite",
+        ) from exc
+    if not math.isfinite(raw_compression_ratio):
+        raise DistillRecipeError(
+            ERROR_INVALID_INPUT,
+            "compression_ratio must be finite",
+        )
+
     return {
         "schema": SCHEMA,
         "family": family,
@@ -870,7 +890,7 @@ def build_distillation_recipe(
         "student_id": safe_student,
         "teacher_params_b": t_params,
         "student_params_b": s_params,
-        "compression_ratio": round(t_params / s_params, 4),
+        "compression_ratio": round(raw_compression_ratio, 4),
         "output_dir": safe_out_dir,
         "export_format": spec["export_format"],
         "vram_budget": vram_plan,
@@ -1144,14 +1164,22 @@ def plan_lora_merge_export(
 
     quant_type = "Q4_K_M"
     quant_out = _derive_quantized_path(safe_out, quant_type)
-    quant_argv = ["llama-quantize", safe_out, quant_out, quant_type]
+    safe_quant = _validate_safe_path(quant_out, "quantized_out_gguf", reject_symlink=True)
+    quant_key = _canonical_path_key(safe_quant)
+    quant_real = os.path.realpath(safe_quant)
+    if quant_key in (base_key, lora_key) or quant_real in (base_real, lora_real):
+        raise DistillRecipeError(
+            ERROR_INVALID_PATH,
+            "quantized_out_gguf must not overwrite base_gguf or lora_path",
+        )
+    quant_argv = ["llama-quantize", safe_out, safe_quant, quant_type]
 
     return {
         "schema": SCHEMA,
         "base_gguf": safe_base,
         "lora_path": safe_lora,
         "out_gguf": safe_out,
-        "quantized_out_gguf": quant_out,
+        "quantized_out_gguf": safe_quant,
         "quant_type": quant_type,
         "scale": valid_scale,
         "steps": [
