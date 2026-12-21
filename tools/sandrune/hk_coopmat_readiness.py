@@ -86,16 +86,29 @@ def _validate_json_value(value: Any, name: str = "json") -> Any:
     raise ValueError(f"{name} contains unsupported type: {type(value).__name__}")
 
 
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        obj[key] = value
+    return obj
+
+
 def _strict_json_loads(raw: str, name: str = "json") -> Any:
     if not isinstance(raw, str):
         raise ValueError(f"{name} must be a string")
     if "\x00" in raw:
         raise ValueError(f"{name} contains NUL byte")
     try:
-        parsed = json.loads(raw, parse_constant=_reject_json_constant)
-    except json.JSONDecodeError as exc:
+        parsed = json.loads(
+            raw,
+            parse_constant=_reject_json_constant,
+            object_pairs_hook=_reject_duplicate_json_keys,
+        )
+        return _validate_json_value(parsed, name)
+    except (json.JSONDecodeError, RecursionError) as exc:
         raise ValueError(f"invalid {name}: {exc}") from exc
-    return _validate_json_value(parsed, name)
 
 
 def _dump_json(payload: dict[str, Any]) -> str:
@@ -161,10 +174,24 @@ def _ranges_overlap(start_a: int, count_a: int, start_b: int, count_b: int) -> b
 
 
 def _is_under_system_prefix(norm_path: str) -> bool:
+    if norm_path == "/":
+        return True
     for prefix in SYSTEM_PREFIXES:
         if norm_path == prefix or norm_path.startswith(prefix + "/"):
             return True
     return False
+
+
+def _path_ancestors(norm_path: str) -> list[str]:
+    ancestors: list[str] = []
+    cur = norm_path
+    while cur and cur != "/":
+        ancestors.append(cur)
+        parent = posixpath.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    return ancestors
 
 
 def _validate_manifest_path(
@@ -174,6 +201,7 @@ def _validate_manifest_path(
     require_abs: bool = True,
     reject_system: bool = True,
     check_symlink_on_disk: bool = True,
+    min_components: int = 0,
 ) -> str:
     text = _reject_control_chars(path_str, name)
     if not text or text != text.strip():
@@ -190,9 +218,20 @@ def _validate_manifest_path(
         raise ValueError(f"{name} must normalize to an absolute path")
     if reject_system and norm.startswith("/") and _is_under_system_prefix(norm):
         raise ValueError(f"{name} must not target system prefix: {norm}")
+    if min_components > 0 and norm.startswith("/"):
+        comps = [c for c in norm.strip("/").split("/") if c]
+        if len(comps) < min_components:
+            raise ValueError(
+                f"{name} must have at least {min_components} path components below root: {norm}"
+            )
     if check_symlink_on_disk and norm.startswith("/"):
-        if os.path.islink(norm):
-            raise ValueError(f"{name} must not be a symlink: {norm}")
+        for ancestor in _path_ancestors(norm):
+            if os.path.islink(ancestor):
+                raise ValueError(f"{name} must not traverse a symlink: {ancestor}")
+        if reject_system:
+            resolved = os.path.realpath(norm)
+            if _is_under_system_prefix(resolved):
+                raise ValueError(f"{name} resolves into system prefix: {resolved}")
     return norm
 
 
@@ -544,6 +583,7 @@ def audit_preview_icd_manifest(icd_json: dict[str, Any], prefix_path: str) -> di
         require_abs=True,
         reject_system=True,
         check_symlink_on_disk=True,
+        min_components=2,
     )
 
     ffv = _reject_control_chars(icd_json.get("file_format_version"), "file_format_version")
@@ -569,6 +609,7 @@ def audit_preview_icd_manifest(icd_json: dict[str, Any], prefix_path: str) -> di
             require_abs=True,
             reject_system=True,
             check_symlink_on_disk=True,
+            min_components=2,
         )
         if not (norm_lib == norm_prefix or norm_lib.startswith(norm_prefix + "/")):
             raise ValueError(
@@ -578,6 +619,15 @@ def audit_preview_icd_manifest(icd_json: dict[str, Any], prefix_path: str) -> di
         norm_lib = posixpath.normpath(raw_lib)
         if norm_lib in (".", "..") or norm_lib.startswith("../"):
             raise ValueError(f"ICD.library_path traversal rejected: {raw_lib!r}")
+        joined_lib = posixpath.normpath(posixpath.join(norm_prefix, norm_lib))
+        _validate_manifest_path(
+            joined_lib,
+            "ICD.library_path",
+            require_abs=True,
+            reject_system=True,
+            check_symlink_on_disk=True,
+            min_components=2,
+        )
 
     api_version = _reject_control_chars(icd_obj.get("api_version"), "ICD.api_version")
     if not _API_VERSION_RE.fullmatch(api_version):

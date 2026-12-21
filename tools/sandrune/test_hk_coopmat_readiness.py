@@ -248,7 +248,7 @@ class TestICDAudit(unittest.TestCase):
             "file_format_version": "1.0.0",
             "ICD": {"library_path": "libvulkan_asahi.so", "api_version": "1.4.0"},
         }
-        for bad_prefix in ("/usr", "/usr/local", "/lib", "/lib64"):
+        for bad_prefix in ("/", "//", "/share", "/opt", "/usr", "/usr/local", "/lib", "/lib64", "/bin", "/sbin"):
             with self.assertRaises(ValueError):
                 mod.audit_preview_icd_manifest(manifest, bad_prefix)
 
@@ -281,6 +281,31 @@ class TestICDAudit(unittest.TestCase):
             with self.assertRaises(ValueError):
                 mod.audit_preview_icd_manifest(manifest, str(link_dir))
 
+            sys_link = Path(tmp) / "to-usr"
+            os.symlink("/usr", sys_link)
+            with self.assertRaises(ValueError):
+                mod.audit_preview_icd_manifest(manifest, str(sys_link / "local" / "mesa"))
+
+            abs_lib_manifest = {
+                "file_format_version": "1.0.0",
+                "ICD": {"library_path": str(sys_link / "lib" / "libvulkan_asahi.so"), "api_version": "1.4.0"},
+            }
+            with self.assertRaises(ValueError):
+                mod.audit_preview_icd_manifest(abs_lib_manifest, str(sys_link))
+
+            rel_lib_manifest = {
+                "file_format_version": "1.0.0",
+                "ICD": {"library_path": "sub/libvulkan_asahi.so", "api_version": "1.4.0"},
+            }
+            sub_link = real_dir / "sub"
+            os.symlink("/usr/lib", sub_link)
+            with self.assertRaises(ValueError):
+                mod.audit_preview_icd_manifest(rel_lib_manifest, str(real_dir))
+
+            nested_under_link = link_dir / "nested" / "deep"
+            with self.assertRaises(ValueError):
+                mod.audit_preview_icd_manifest(manifest, str(nested_under_link))
+
 
 class TestPatchAndCLI(unittest.TestCase):
     def test_inspect_real_rfc_patch(self) -> None:
@@ -311,6 +336,10 @@ class TestPatchAndCLI(unittest.TestCase):
             mod._strict_json_loads('{"x": -Infinity}')
         with self.assertRaises(ValueError):
             mod._strict_json_loads('{"x": 1e9999}')
+        with self.assertRaises(ValueError):
+            mod._strict_json_loads('{"x": 1, "x": 2}')
+        with self.assertRaises(ValueError):
+            mod._strict_json_loads("[" * 5000 + "]" * 5000)
 
     def test_cli_json_roundtrips_and_exit2(self) -> None:
         buf_out = io.StringIO()
@@ -374,6 +403,12 @@ class TestPatchAndCLI(unittest.TestCase):
                 rc_icd = mod.main(["icd", "--manifest", str(icd_file), "--prefix", "/opt/hk", "--json"])
             self.assertEqual(rc_icd, 0)
             self.assertEqual(json.loads(out_icd.getvalue())["activation_env"]["HK_ENABLE_COOPMAT"], "1")
+
+            err_root = io.StringIO()
+            with contextlib.redirect_stderr(err_root):
+                rc_root = mod.main(["icd", "--manifest", str(icd_file), "--prefix", "/", "--json"])
+            self.assertEqual(rc_root, 2)
+            self.assertTrue(err_root.getvalue().startswith("ERROR: "))
 
             err_bad = io.StringIO()
             with contextlib.redirect_stderr(err_bad):
