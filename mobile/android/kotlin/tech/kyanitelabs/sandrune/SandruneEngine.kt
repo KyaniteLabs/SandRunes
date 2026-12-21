@@ -21,6 +21,24 @@ class SandruneEngine private constructor(handle: Long) : Closeable {
 
     fun getMemoryInfo(): String = nativeGetMemoryInfo()
 
+    fun getTuneSummary(): String {
+        val h = handleRef.get()
+        return if (h > 0L) nativeGetTuneSummary(h) else ""
+    }
+
+    fun formatChat(userMessage: String): String {
+        val h = handleRef.get()
+        check(h > 0L) { "SandruneEngine handle is closed" }
+        return nativeFormatChat(h, userMessage)
+    }
+
+    fun resetHistory() {
+        val h = handleRef.get()
+        if (h > 0L) {
+            nativeResetHistory(h)
+        }
+    }
+
     override fun close() {
         val h = handleRef.getAndSet(0L)
         if (h > 0L) {
@@ -43,11 +61,41 @@ class SandruneEngine private constructor(handle: Long) : Closeable {
 
     private external fun nativeGetMemoryInfo(): String
 
+    private external fun nativeSetTuneOverrides(
+        kvMode: Int,
+        requestedCtx: Int,
+        requestedBatch: Int,
+        requestedThreads: Int,
+        reuseHistoryMode: Int
+    )
+
+    private external fun nativeGetTuneSummary(handle: Long): String
+
+    private external fun nativeFormatChat(handle: Long, userMessage: String): String
+
+    private external fun nativeResetHistory(handle: Long)
+
     private external fun nativeFree(handle: Long)
 
     companion object {
         init {
             System.loadLibrary("sandrune_jni")
+        }
+
+        fun setRuntimeTuneOverrides(
+            kvMode: Int = 0,
+            requestedCtx: Int = 0,
+            requestedBatch: Int = 0,
+            requestedThreads: Int = 0,
+            reuseHistoryMode: Int = -1
+        ) {
+            SandruneEngine(0L).nativeSetTuneOverrides(
+                kvMode,
+                requestedCtx,
+                requestedBatch,
+                requestedThreads,
+                reuseHistoryMode
+            )
         }
 
         fun open(

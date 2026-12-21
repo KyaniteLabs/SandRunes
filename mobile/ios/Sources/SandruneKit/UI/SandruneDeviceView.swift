@@ -20,8 +20,19 @@ import SwiftUI
                 id: "local", kernelName: "Metal", bandwidthGBs: nil, roofPercent: nil
             )]
         )
-        model.contextSize = 8192
-        model.kvBytesPerToken = 32_768 // q4_0 KV + FlashAttention: saves ~768 MiB on 8 GB iPad M2
+        let defaults = UserDefaults.standard
+        let kvOverride = Int32(defaults.integer(forKey: "sandrune.tune.kvMode"))
+        let ctxOverride = UInt32(max(0, defaults.integer(forKey: "sandrune.tune.contextSize")))
+        let esOverride: Int32 = defaults.object(forKey: "sandrune.tune.earlySubmit") == nil
+            ? -1
+            : Int32(defaults.integer(forKey: "sandrune.tune.earlySubmit"))
+        SandruneEngine.applyRuntimeTuneOverrides(
+            kvMode: kvOverride,
+            requestedCtx: ctxOverride,
+            earlySubmitMode: esOverride
+        )
+        model.contextSize = ctxOverride > 0 ? ctxOverride : 8192
+        model.kvBytesPerToken = (kvOverride == 1) ? 131_072 : ((kvOverride == 2) ? 69_632 : 32_768)
         model.maxTokens = 512
         model.temperature = 0
         model.topP = 1
