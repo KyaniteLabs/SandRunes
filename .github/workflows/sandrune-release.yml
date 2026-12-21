@@ -385,16 +385,22 @@ jobs:
           printf 'Package: *\nPin: release o=repo.radeon.com\nPin-Priority: 600\n' | sudo tee /etc/apt/preferences.d/rocm-pin-600 >/dev/null
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            rocm-llvm hip-dev hipblas-dev rocblas-dev rocm-cmake cmake ninja-build pkg-config libssl-dev
+            rocm-core rocm-device-libs rocm-llvm hip-dev hipblas-dev rocblas-dev rocm-cmake cmake ninja-build pkg-config libssl-dev
 
       - name: Configure and build ROCm/HIP release (RDNA2/RDNA3/Strix Halo)
         shell: bash
         run: |
           set -euo pipefail
+          ROCM_ROOT="$(ls -d /opt/rocm /opt/rocm-6.* 2>/dev/null | head -n 1)"
+          test -d "${ROCM_ROOT}"
+          HIP_CLANG="$(find "${ROCM_ROOT}" -path '*/llvm/bin/clang++' | head -n 1)"
+          test -x "${HIP_CLANG}"
+          export ROCM_PATH="${ROCM_ROOT}"
+          export HIP_PATH="${ROCM_ROOT}"
           cmake -B build-rocm -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ \
-            -DROCM_PATH=/opt/rocm \
-            -DCMAKE_PREFIX_PATH=/opt/rocm \
+            -DCMAKE_HIP_COMPILER="${HIP_CLANG}" \
+            -DROCM_PATH="${ROCM_ROOT}" \
+            -DCMAKE_PREFIX_PATH="${ROCM_ROOT}" \
             -DGGML_HIP=ON -DGGML_VULKAN=OFF -DGGML_RPC=ON -DBUILD_SHARED_LIBS=ON \
             -DAMDGPU_TARGETS="gfx1030;gfx1100;gfx1101;gfx1102;gfx1151" \
             -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF

@@ -49,6 +49,19 @@ if (SANDRUNE_ANDROID_BUILD_JNI)
         endforeach()
     endif()
 
+    # Android NDK ships C vulkan/vulkan.h without C++ vulkan/vulkan.hpp; stage a matched
+    # architecture-independent vulkan/+vk_video/ header pair without exposing host /usr/include.
+    if (ANDROID AND EXISTS "/usr/include/vulkan/vulkan.hpp")
+        set(_sandrune_vk_inc "${CMAKE_BINARY_DIR}/sandrune-vk-headers")
+        if (NOT EXISTS "${_sandrune_vk_inc}/vulkan/vulkan.hpp")
+            file(COPY "/usr/include/vulkan" DESTINATION "${_sandrune_vk_inc}")
+            if (EXISTS "/usr/include/vk_video")
+                file(COPY "/usr/include/vk_video" DESTINATION "${_sandrune_vk_inc}")
+            endif()
+        endif()
+        include_directories(BEFORE SYSTEM "${_sandrune_vk_inc}")
+    endif()
+
     add_subdirectory("${SANDRUNE_ROOT}" "${CMAKE_BINARY_DIR}/sandrune-core" EXCLUDE_FROM_ALL)
 
     add_library(sandrune_jni SHARED
