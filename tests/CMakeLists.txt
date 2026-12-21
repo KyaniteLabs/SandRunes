@@ -294,6 +294,8 @@ llama_build_and_test(test-speculative-rejection-sampling.cpp ARGS
 set_tests_properties(test-speculative-rejection-sampling PROPERTIES FIXTURES_REQUIRED speculative-model)
 
 llama_build_and_test(test-speculative-policy.cpp LABEL behavior)
+llama_build_and_test(test-server-spec-sched.cpp LABEL behavior LINK Threads::Threads)
+target_include_directories(test-server-spec-sched PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
 
 # Test context state handling across all architectures, using the generated dummy models
 llama_test(
