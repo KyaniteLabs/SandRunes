@@ -26,10 +26,12 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
 SCHEMA = "sandrune.cascade_router_sv09.v1"
+REQUIRED_TIER_KEYS = frozenset({"name", "model", "cost_per_tok", "max_ctx"})
 
 DEFAULT_THRESHOLDS = {
     "code": 0.78,
@@ -61,39 +63,85 @@ class CascadeDecision:
 
 
 def _reject_bad_number(value: object, label: str) -> float:
-    """Fail closed on bool, non-finite, or negative numeric inputs."""
+    """Fail closed on bool, overflow, or non-finite numeric inputs."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{label} must be a real number, got {value!r}")
-    value = float(value)
-    if not math.isfinite(value):
+    try:
+        num = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{label} overflows float: {value!r}") from exc
+    if not math.isfinite(num):
         raise ValueError(f"{label} must be finite, got {value!r}")
+    return 0.0 if num == 0.0 else num
+
+
+def _check_tier_label(value: object, label: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{label} must be a string, got {value!r}")
+    if not value.strip():
+        raise ValueError(f"{label} must be non-empty")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise ValueError(f"{label} must not contain control characters")
     return value
+
+
+def _check_task_class(task_class: object) -> str:
+    if not isinstance(task_class, str) or task_class.strip() == "":
+        raise ValueError(
+            f"task_class must be a non-empty string, got {task_class!r}"
+        )
+    return task_class
 
 
 def _check_tiers(tiers: list[CascadeTier]) -> None:
     if not tiers:
         raise ValueError("cascade requires at least one tier")
+    seen_names: set[str] = set()
     for tier in tiers:
-        if not tier.name:
-            raise ValueError("tier name must be non-empty")
-        _reject_bad_number(tier.cost_per_tok, f"tier {tier.name!r} cost_per_tok")
-        if tier.cost_per_tok < 0:
+        _check_tier_label(tier.name, "tier name")
+        if tier.name in seen_names:
+            raise ValueError(f"duplicate tier name {tier.name!r}")
+        seen_names.add(tier.name)
+        _check_tier_label(tier.model, f"tier {tier.name!r} model")
+        cost = _reject_bad_number(
+            tier.cost_per_tok, f"tier {tier.name!r} cost_per_tok"
+        )
+        if cost < 0.0:
             raise ValueError(f"tier {tier.name!r} cost_per_tok must be >= 0")
         if isinstance(tier.max_ctx, bool) or not isinstance(tier.max_ctx, int):
             raise ValueError(f"tier {tier.name!r} max_ctx must be an int")
-        if tier.max_ctx < 0:
-            raise ValueError(f"tier {tier.name!r} max_ctx must be >= 0")
+        if tier.max_ctx <= 0:
+            raise ValueError(f"tier {tier.name!r} max_ctx must be > 0")
 
 
 def _threshold_for(task_class: str, thresholds: dict | None) -> float:
-    source = DEFAULT_THRESHOLDS if thresholds is None else thresholds
+    _check_task_class(task_class)
+    if thresholds is None:
+        source = DEFAULT_THRESHOLDS
+    else:
+        if not isinstance(thresholds, dict):
+            raise ValueError(
+                f"thresholds must be a dict, got {thresholds!r}"
+            )
+        source = {}
+        for key, value in thresholds.items():
+            if not isinstance(key, str) or not key.strip():
+                raise ValueError(
+                    f"threshold key must be a non-empty string, got {key!r}"
+                )
+            num = _reject_bad_number(value, f"threshold {key!r}")
+            if num < 0.0 or num > 1.0:
+                raise ValueError(
+                    f"threshold {key!r} must be in [0.0, 1.0], got {num!r}"
+                )
+            source[key] = num
     if task_class in source:
-        return float(source[task_class])
-    return float(source.get("default", DEFAULT_THRESHOLDS["default"]))
+        return source[task_class]
+    return source.get("default", DEFAULT_THRESHOLDS["default"])
 
 
 def _sorted_ascending(tiers: list[CascadeTier]) -> list[CascadeTier]:
-    return sorted(tiers, key=lambda t: (t.cost_per_tok, t.name))
+    return sorted(tiers, key=lambda t: (t.cost_per_tok, t.max_ctx, t.name))
 
 
 def route_initial(
@@ -109,6 +157,9 @@ def route_initial(
     when no tier context window fits the prompt.
     """
     _check_tiers(tiers)
+    _check_task_class(task_class)
+    if not isinstance(force_heavy, bool):
+        raise ValueError(f"force_heavy must be a bool, got {force_heavy!r}")
     if isinstance(prompt_tokens, bool) or not isinstance(prompt_tokens, int):
         raise ValueError(f"prompt_tokens must be an int, got {prompt_tokens!r}")
     if prompt_tokens < 0:
@@ -139,8 +190,15 @@ def route_initial(
 
     cheapest = ordered[0]
     heaviest = ordered[-1]
-    if heaviest.cost_per_tok > 0:
-        saved = 1.0 - cheapest.cost_per_tok / heaviest.cost_per_tok
+    cheapest_cost = _reject_bad_number(
+        cheapest.cost_per_tok, f"tier {cheapest.name!r} cost_per_tok"
+    )
+    heaviest_cost = _reject_bad_number(
+        heaviest.cost_per_tok, f"tier {heaviest.name!r} cost_per_tok"
+    )
+    if heaviest_cost > 0.0:
+        saved = 1.0 - cheapest_cost / heaviest_cost
+        saved = 0.0 if saved == 0.0 else saved
     else:
         saved = 0.0
     return CascadeDecision(
@@ -172,13 +230,16 @@ def evaluate_escalation(
     an unknown current tier.
     """
     _check_tiers(tiers)
+    _check_task_class(task_class)
     confidence = _reject_bad_number(confidence, "confidence")
     if confidence < 0.0 or confidence > 1.0:
         raise ValueError(f"confidence must be in [0.0, 1.0], got {confidence!r}")
+    if not isinstance(finish_reason, str):
+        raise ValueError(f"finish_reason must be a str, got {finish_reason!r}")
     if not isinstance(schema_valid, bool):
         raise ValueError(f"schema_valid must be a bool, got {schema_valid!r}")
     by_name = {t.name: t for t in tiers}
-    if current_tier not in by_name:
+    if not isinstance(current_tier, str) or current_tier not in by_name:
         raise ValueError(
             f"unknown current_tier {current_tier!r} "
             f"(known: {sorted(by_name)})"
@@ -192,7 +253,10 @@ def evaluate_escalation(
     threshold = _threshold_for(task_class, thresholds)
 
     escalate_needed = (
-        not schema_valid or finish_reason == "length" or confidence < threshold
+        not schema_valid
+        or finish_reason == "length"
+        or confidence < threshold
+        or current.max_ctx < prompt_tokens
     )
     if not escalate_needed:
         return CascadeDecision(
@@ -207,7 +271,7 @@ def evaluate_escalation(
         )
 
     ordered = _sorted_ascending(tiers)
-    higher = [t for t in ordered if t.cost_per_tok > current.cost_per_tok]
+    higher = ordered[ordered.index(current) + 1 :]
     eligible_higher = [
         t for t in higher if t.max_ctx >= prompt_tokens
     ]
@@ -236,24 +300,46 @@ def evaluate_escalation(
     )
 
 
+def _reject_json_constant(token: str) -> object:
+    raise ValueError(f"invalid JSON constant: {token!r}")
+
+
 def load_tiers(path: str | Path) -> list[CascadeTier]:
-    raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    raw = json.loads(
+        Path(path).read_text(encoding="utf-8"),
+        parse_constant=_reject_json_constant,
+    )
     if not isinstance(raw, list):
         raise ValueError("tiers-json must be a JSON list of tier objects")
     tiers = []
-    for entry in raw:
+    for idx, entry in enumerate(raw):
         if not isinstance(entry, dict):
-            raise ValueError(f"tier entry must be an object, got {entry!r}")
+            raise ValueError(f"tier entry {idx} must be an object, got {entry!r}")
+        missing = sorted(REQUIRED_TIER_KEYS - entry.keys())
+        if missing:
+            raise ValueError(
+                f"tier entry {idx} missing required keys: {', '.join(missing)}"
+            )
         tiers.append(
             CascadeTier(
-                name=str(entry["name"]),
-                model=str(entry["model"]),
-                cost_per_tok=float(entry["cost_per_tok"]),
-                max_ctx=int(entry["max_ctx"]),
+                name=entry["name"],
+                model=entry["model"],
+                cost_per_tok=entry["cost_per_tok"],
+                max_ctx=entry["max_ctx"],
             )
         )
     _check_tiers(tiers)
-    return tiers
+    return [
+        CascadeTier(
+            name=tier.name,
+            model=tier.model,
+            cost_per_tok=_reject_bad_number(
+                tier.cost_per_tok, f"tier {tier.name!r} cost_per_tok"
+            ),
+            max_ctx=tier.max_ctx,
+        )
+        for tier in tiers
+    ]
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -265,31 +351,35 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--json", action="store_true", dest="as_json")
     args = parser.parse_args(argv)
 
-    tiers = load_tiers(args.tiers_json)
-    initial = route_initial(
-        tiers,
-        prompt_tokens=args.prompt_tokens,
-        task_class=args.task_class,
-    )
-    payload = {"schema": SCHEMA, "initial": asdict(initial)}
-    if args.confidence is not None:
-        escalation = evaluate_escalation(
+    try:
+        tiers = load_tiers(args.tiers_json)
+        initial = route_initial(
             tiers,
-            current_tier=initial.selected_tier,
-            confidence=args.confidence,
-            task_class=args.task_class,
             prompt_tokens=args.prompt_tokens,
+            task_class=args.task_class,
         )
-        payload["escalation"] = asdict(escalation)
+        payload = {"schema": SCHEMA, "initial": asdict(initial)}
+        if args.confidence is not None:
+            escalation = evaluate_escalation(
+                tiers,
+                current_tier=initial.selected_tier,
+                confidence=args.confidence,
+                task_class=args.task_class,
+                prompt_tokens=args.prompt_tokens,
+            )
+            payload["escalation"] = asdict(escalation)
 
-    if args.as_json:
-        print(json.dumps(payload, indent=2, sort_keys=True))
-    else:
-        print(f"initial: {initial.selected_tier} ({initial.reason})")
-        if "escalation" in payload:
-            esc = payload["escalation"]
-            action = "escalate -> " + esc["selected_tier"] if esc["escalated"] else "stay"
-            print(f"escalation: {action} (confidence {esc['confidence']:.3f})")
+        if args.as_json:
+            print(json.dumps(payload, indent=2, sort_keys=True, allow_nan=False))
+        else:
+            print(f"initial: {initial.selected_tier} ({initial.reason})")
+            if "escalation" in payload:
+                esc = payload["escalation"]
+                action = "escalate -> " + esc["selected_tier"] if esc["escalated"] else "stay"
+                print(f"escalation: {action} (confidence {esc['confidence']:.3f})")
+    except (ValueError, OSError, UnicodeDecodeError, OverflowError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
     return 0
 
 
