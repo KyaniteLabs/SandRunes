@@ -868,7 +868,7 @@ class SandruneMeshClient(context: Context? = null) {
         peer: MeshPeer,
         prompt: String,
         token: String? = null,
-        maxTokens: Int = 512,
+        maxTokens: Int = 2048,
         onDelta: (String) -> Unit
     ): String {
         // Fail closed: a client-only node has no inference server, so never open a chat stream to it.
@@ -927,6 +927,8 @@ class SandruneMeshClient(context: Context? = null) {
                 conn.inputStream,
                 SandruneMeshValidator.MAX_SSE_TOTAL_BYTES.toLong()
             )
+            val fullReasoning = StringBuilder()
+            var hitLengthLimit = false
             InputStreamReader(bounded, StandardCharsets.UTF_8).use { reader ->
                 while (true) {
                     val line = readBoundedLine(reader, SandruneMeshValidator.MAX_SSE_LINE_CHARS) ?: break
@@ -936,13 +938,27 @@ class SandruneMeshClient(context: Context? = null) {
                     val obj = runCatching { JSONObject(data) }.getOrNull() ?: continue
                     val choices = obj.optJSONArray("choices") ?: continue
                     if (choices.length() == 0) continue
-                    val delta = choices.optJSONObject(0)?.optJSONObject("delta") ?: continue
+                    val choice = choices.optJSONObject(0) ?: continue
+                    if (choice.optString("finish_reason", "") == "length") {
+                        hitLengthLimit = true
+                    }
+                    val delta = choice.optJSONObject("delta") ?: continue
+                    val reasoningChunk = delta.optString("reasoning_content", "")
+                    if (reasoningChunk.isNotEmpty()) {
+                        fullReasoning.append(reasoningChunk)
+                    }
                     val chunk = delta.optString("content", "")
                     if (chunk.isNotEmpty()) {
                         full.append(chunk)
                         onDelta(chunk)
                     }
                 }
+            }
+            if (full.isEmpty() && fullReasoning.isNotEmpty()) {
+                val trace = "<think>\n${fullReasoning.toString().trim()}\n</think>" +
+                    if (hitLengthLimit) "\n[Reached max token limit while thinking - raise Max Tokens in Settings]" else ""
+                full.append(trace)
+                onDelta(trace)
             }
         } finally {
             conn.disconnect()
