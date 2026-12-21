@@ -7,7 +7,7 @@
 #endif
 
 #include "sandrune_ios.h"
-#include "sandrune_mobile_autotune.h"
+#include "../../common/sandrune_mobile_autotune.h"
 #include "llama.h"
 #include "llama-ext.h"
 #include "ThermalGate.hpp"

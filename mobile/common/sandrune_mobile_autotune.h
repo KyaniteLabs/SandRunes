@@ -4,7 +4,7 @@
 /*
  * Capability-driven mobile runtime self-tuner shared by iOS/iPadOS and Android.
  * Pure C++17 header: zero OS-specific headers, zero hardcoded device/model allowlists,
- * zero raw assert(), zero setenv().
+ * zero raw assertions, zero process environment mutations.
  */
 
 #include <algorithm>

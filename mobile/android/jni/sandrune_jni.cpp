@@ -4,7 +4,7 @@
 
 #include <jni.h>
 #include "llama.h"
-#include "sandrune_mobile_autotune.h"
+#include "../../common/sandrune_mobile_autotune.h"
 
 #include <algorithm>
 #include <cctype>
