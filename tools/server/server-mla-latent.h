@@ -461,7 +461,8 @@ inline mla_kv_plan plan_mla_kv_savings(
     plan.f16_compression_ratio   = static_cast<double>(mha_total) / static_cast<double>(mla_f16_total);
     plan.q8_compression_ratio    = static_cast<double>(mha_total) / static_cast<double>(mla_q8_total);
     plan.compression_ratio       = static_cast<double>(mha_total) / static_cast<double>(selected);
-    plan.savings_fraction        = 1.0 - (static_cast<double>(selected) / static_cast<double>(mha_total));
+    plan.savings_fraction        = std::max(
+        0.0, 1.0 - (static_cast<double>(selected) / static_cast<double>(mha_total)));
     return plan;
 }
 
@@ -719,12 +720,13 @@ inline mla_absorbed_result<T> mla_absorb_q_and_score(
                 acc += static_cast<double>(q_nope[q_off + k]) *
                        static_cast<double>(w_uk[w_off + k * C + c]);
             }
-            if (!std::isfinite(acc)) {
+            const T val = static_cast<T>(acc);
+            if (!std::isfinite(acc) || !std::isfinite(static_cast<double>(val))) {
                 res = mla_absorbed_result<T>{};
                 res.error = "non-finite value in q_absorbed";
                 return res;
             }
-            res.q_absorbed[a_off + c] = static_cast<T>(acc);
+            res.q_absorbed[a_off + c] = val;
         }
     }
 
@@ -747,12 +749,13 @@ inline mla_absorbed_result<T> mla_absorb_q_and_score(
                        static_cast<double>(k_rope[kr_off + r]);
             }
             const double scaled = acc * sz.scale;
-            if (!std::isfinite(scaled)) {
+            const T val = static_cast<T>(scaled);
+            if (!std::isfinite(scaled) || !std::isfinite(static_cast<double>(val))) {
                 res = mla_absorbed_result<T>{};
                 res.error = "non-finite attention score";
                 return res;
             }
-            res.scores[s_off + t] = static_cast<T>(scaled);
+            res.scores[s_off + t] = val;
         }
     }
 
@@ -775,12 +778,13 @@ inline mla_absorbed_result<T> mla_absorb_q_and_score(
                 acc += static_cast<double>(res.probs[p_off + t]) *
                        static_cast<double>(c_kv[t * C + c]);
             }
-            if (!std::isfinite(acc)) {
+            const T val = static_cast<T>(acc);
+            if (!std::isfinite(acc) || !std::isfinite(static_cast<double>(val))) {
                 res = mla_absorbed_result<T>{};
                 res.error = "non-finite value in attn_latent";
                 return res;
             }
-            res.attn_latent[l_off + c] = static_cast<T>(acc);
+            res.attn_latent[l_off + c] = val;
         }
     }
 
@@ -796,12 +800,13 @@ inline mla_absorbed_result<T> mla_absorb_q_and_score(
                 acc += static_cast<double>(w_uv[w_off + v * C + c]) *
                        static_cast<double>(res.attn_latent[l_off + c]);
             }
-            if (!std::isfinite(acc)) {
+            const T val = static_cast<T>(acc);
+            if (!std::isfinite(acc) || !std::isfinite(static_cast<double>(val))) {
                 res = mla_absorbed_result<T>{};
                 res.error = "non-finite value in MLA output";
                 return res;
             }
-            res.output[o_off + v] = static_cast<T>(acc);
+            res.output[o_off + v] = val;
         }
     }
 
@@ -914,11 +919,12 @@ inline mla_equivalence_report<T> verify_mla_absorption_equivalence(
                           static_cast<double>(k_rope[kr_off + r]);
             }
             const double scaled = dot_qk * sz.scale;
-            if (!std::isfinite(scaled)) {
+            const T val = static_cast<T>(scaled);
+            if (!std::isfinite(scaled) || !std::isfinite(static_cast<double>(val))) {
                 report.error = "non-finite materialized attention score";
                 return report;
             }
-            scores_mat[s_off + t] = static_cast<T>(scaled);
+            scores_mat[s_off + t] = val;
         }
     }
 
@@ -944,11 +950,12 @@ inline mla_equivalence_report<T> verify_mla_absorption_equivalence(
                 }
                 acc += static_cast<double>(probs_mat[p_off + t]) * vt;
             }
-            if (!std::isfinite(acc)) {
+            const T val = static_cast<T>(acc);
+            if (!std::isfinite(acc) || !std::isfinite(static_cast<double>(val))) {
                 report.error = "non-finite materialized MLA output";
                 return report;
             }
-            out_mat[o_off + v] = static_cast<T>(acc);
+            out_mat[o_off + v] = val;
         }
     }
 

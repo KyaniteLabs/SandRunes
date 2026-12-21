@@ -339,6 +339,59 @@ void test_fail_closed_validation() {
     CHECK(server_mla_latent::pack_mla_latent_cache_q8(cf, rf, 2, 32, 8, cache, false, &err));
     cache.k_rope_f16[0] = 0x7E00u;
     CHECK(!server_mla_latent::unpack_mla_latent_cache_q8(cache, uc, ur, &err));
+
+    // savings_fraction must stay clamped >= 0.0 when Q8 overhead exceeds F16 MHA (e.g. d_c == 1).
+    const auto plan_overhead = server_mla_latent::plan_mla_kv_savings(1, 1, 1, 1, 0, 16, 8);
+    CHECK(plan_overhead.valid);
+    CHECK(plan_overhead.bytes_saved == 0u);
+    CHECK(plan_overhead.savings_fraction >= 0.0);
+
+    // Float cast overflow: double accumulator is finite (1e60), float cast overflows to Inf.
+    {
+        server_mla_latent::mla_dims ovf_dims{ 1, 1, 1, 1, 0, 1 };
+        const std::vector<float> q1    = { 1.0f };
+        const std::vector<float> w_uk1 = { 1.0f };
+        const std::vector<float> c1    = { 1e30f };
+        const std::vector<float> w_uv1 = { 1e30f };
+        const std::vector<float> empty;
+        const auto f32_ovf = server_mla_latent::mla_absorb_q_and_score<float>(
+            q1, w_uk1, c1, w_uv1, empty, empty, ovf_dims);
+        CHECK(!f32_ovf.valid);
+        CHECK(!f32_ovf.error.empty());
+
+        // Intermediate q_absorbed float overflow.
+        const auto qabs_ovf = server_mla_latent::mla_absorb_q_and_score<float>(
+            { 1e30f }, { 1e30f }, { 1.0f }, { 1.0f }, empty, empty, ovf_dims);
+        CHECK(!qabs_ovf.valid);
+        CHECK(!qabs_ovf.error.empty());
+
+        // Intermediate scores float overflow.
+        const auto score_ovf = server_mla_latent::mla_absorb_q_and_score<float>(
+            { 1e20f }, { 1.0f }, { 1e20f }, { 1.0f }, empty, empty, ovf_dims);
+        CHECK(!score_ovf.valid);
+        CHECK(!score_ovf.error.empty());
+
+        // Q8 path float overflow on output (c_kv fits in FP16 scale, w_uv * attn_latent overflows float).
+        server_mla_latent::mla_quantized_kv_cache q8_ovf_cache;
+        const std::vector<float> c1_q8 = { 60000.0f };
+        CHECK(server_mla_latent::pack_mla_latent_cache_q8(
+            c1_q8, empty, 1, 1, 0, q8_ovf_cache, false, &err));
+        const auto q8_ovf = server_mla_latent::mla_absorb_q_and_score_q8<float>(
+            q1, w_uk1, q8_ovf_cache, { 1e35f }, empty, ovf_dims);
+        CHECK(!q8_ovf.valid);
+        CHECK(!q8_ovf.error.empty());
+
+        // Q8 packing rejects c_kv = {1e30f} (fp16 scale overflow).
+        server_mla_latent::mla_quantized_kv_cache q8_pack_ovf;
+        CHECK(!server_mla_latent::pack_mla_latent_cache_q8(
+            c1, empty, 1, 1, 0, q8_pack_ovf, false, &err));
+
+        // Materialized reference float overflow check in verify_mla_absorption_equivalence.
+        const auto eq_ovf = server_mla_latent::verify_mla_absorption_equivalence<float>(
+            q1, w_uk1, c1, w_uv1, empty, empty, ovf_dims);
+        CHECK(!eq_ovf.valid);
+        CHECK(!eq_ovf.error.empty());
+    }
 }
 
 } // namespace
