@@ -56,6 +56,10 @@ import SwiftUI
             .onChange(of: phase) { phase in
                 if phase == .background || (phase == .inactive && voice.state == .listening) {
                     voice.cancel()
+                } else if phase == .active {
+                    Task {
+                        await model.loadPersistedModels()
+                    }
                 }
             }
             .onDisappear {

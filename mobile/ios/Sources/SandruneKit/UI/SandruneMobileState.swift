@@ -70,6 +70,7 @@ public struct SandruneModelItem: Identifiable, Equatable, Sendable {
     public let quantFormat: String
     public let sizeGiB: Double
     public let fileURL: URL?
+    public let engramURL: URL?
 
     public init(
         id: String,
@@ -77,7 +78,8 @@ public struct SandruneModelItem: Identifiable, Equatable, Sendable {
         parameterScale: String,
         quantFormat: String,
         sizeGiB: Double,
-        fileURL: URL? = nil
+        fileURL: URL? = nil,
+        engramURL: URL? = nil
     ) {
         self.id = id
         self.name = name
@@ -85,6 +87,7 @@ public struct SandruneModelItem: Identifiable, Equatable, Sendable {
         self.quantFormat = quantFormat
         self.sizeGiB = sizeGiB
         self.fileURL = fileURL
+        self.engramURL = engramURL
     }
 
     public var estimatedBytes: UInt64 {
@@ -150,6 +153,52 @@ public struct SandruneModelItem: Identifiable, Equatable, Sendable {
         return appSupport
             .appendingPathComponent("SandRunes", isDirectory: true)
             .appendingPathComponent("Models", isDirectory: true)
+    }
+
+    public static func userDocumentsDirectory(fileManager: FileManager = .default) -> URL? {
+        try? fileManager.url(
+            for: .documentDirectory,
+            in: .userDomainMask,
+            appropriateFor: nil,
+            create: false
+        )
+    }
+
+    /// Resolves a non-symlink sibling `.keng` Engram v2 table alongside `modelURL` (matching stem first,
+    /// or a unique `.keng` file in the same directory).
+    public static func resolveSiblingEngram(
+        for modelURL: URL,
+        fileManager: FileManager = .default
+    ) -> URL? {
+        let dir = modelURL.deletingLastPathComponent()
+        let stem = modelURL.deletingPathExtension().lastPathComponent
+        let exact = dir.appendingPathComponent("\(stem).keng", isDirectory: false)
+        if isRegularNonSymlinkEngram(exact, fileManager: fileManager) {
+            return exact
+        }
+        guard let entries = try? fileManager.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return nil
+        }
+        let kengFiles = entries
+            .filter { $0.pathExtension.lowercased() == "keng" && isRegularNonSymlinkEngram($0, fileManager: fileManager) }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        if let ciMatch = kengFiles.first(where: {
+            $0.deletingPathExtension().lastPathComponent.caseInsensitiveCompare(stem) == .orderedSame
+        }) {
+            return ciMatch
+        }
+        return kengFiles.count == 1 ? kengFiles.first : nil
+    }
+
+    private static func isRegularNonSymlinkEngram(_ url: URL, fileManager: FileManager) -> Bool {
+        guard fileManager.fileExists(atPath: url.path) else { return false }
+        let vals = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+        guard vals?.isRegularFile == true, vals?.isSymbolicLink != true else { return false }
+        return (vals?.fileSize ?? 0) > 0
     }
 
     public static func stageImportedModel(
@@ -233,28 +282,43 @@ public struct SandruneModelItem: Identifiable, Equatable, Sendable {
         in directory: URL? = nil,
         fileManager: FileManager = .default
     ) -> [SandruneModelItem] {
-        let modelsDir: URL
+        var directories: [URL] = []
         if let customDir = directory {
-            modelsDir = customDir
-        } else if let defaultDir = try? defaultModelsDirectory(fileManager: fileManager) {
-            modelsDir = defaultDir
+            directories.append(customDir)
         } else {
-            return []
-        }
-        guard let entries = try? fileManager.contentsOfDirectory(
-            at: modelsDir,
-            includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
-            options: [.skipsHiddenFiles]
-        ) else {
-            return []
+            if let defaultDir = try? defaultModelsDirectory(fileManager: fileManager) {
+                directories.append(defaultDir)
+            }
+            if let docsDir = userDocumentsDirectory(fileManager: fileManager) {
+                directories.append(docsDir)
+                let docsModels = docsDir.appendingPathComponent("Models", isDirectory: true)
+                if fileManager.fileExists(atPath: docsModels.path) {
+                    directories.append(docsModels)
+                }
+            }
         }
         var discovered: [SandruneModelItem] = []
-        for entry in entries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
-            let vals = try? entry.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
-            guard vals?.isRegularFile == true, vals?.isSymbolicLink != true else { continue }
-            guard let cleanName = try? sanitizeImportedFilename(entry.lastPathComponent) else { continue }
-            guard let header = try? readGGUFMagicHeader(from: entry), validateGGUFMagic(header) else { continue }
-            discovered.append(importedItem(from: entry, sanitizedFilename: cleanName, fileManager: fileManager))
+        var seenPaths = Set<String>()
+        var seenIDs = Set<String>()
+        for dir in directories {
+            guard let entries = try? fileManager.contentsOfDirectory(
+                at: dir,
+                includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
+                options: [.skipsHiddenFiles]
+            ) else {
+                continue
+            }
+            for entry in entries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+                let vals = try? entry.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+                guard vals?.isRegularFile == true, vals?.isSymbolicLink != true else { continue }
+                guard let cleanName = try? sanitizeImportedFilename(entry.lastPathComponent) else { continue }
+                let canonPath = entry.resolvingSymlinksInPath().standardizedFileURL.path
+                guard seenPaths.insert(canonPath).inserted else { continue }
+                guard let header = try? readGGUFMagicHeader(from: entry), validateGGUFMagic(header) else { continue }
+                let item = importedItem(from: entry, sanitizedFilename: cleanName, fileManager: fileManager)
+                guard seenIDs.insert(item.id).inserted else { continue }
+                discovered.append(item)
+            }
         }
         return discovered
     }
@@ -269,13 +333,15 @@ public struct SandruneModelItem: Identifiable, Equatable, Sendable {
             : sanitizedFilename
         let byteCount = (try? fileManager.attributesOfItem(atPath: stagedURL.path)[.size] as? NSNumber)?.uint64Value ?? 0
         let sizeGiB = Double(byteCount) / (1024.0 * 1024.0 * 1024.0)
+        let siblingEngram = resolveSiblingEngram(for: stagedURL, fileManager: fileManager)
         return SandruneModelItem(
             id: "local-\(sanitizedFilename.lowercased())",
             name: stem,
             parameterScale: "Local",
             quantFormat: "GGUF",
             sizeGiB: sizeGiB,
-            fileURL: stagedURL
+            fileURL: stagedURL,
+            engramURL: siblingEngram
         )
     }
 
@@ -480,15 +546,26 @@ public final class SandruneMobileViewModel: ObservableObject {
         let discovered = await Task.detached(priority: .utility) {
             SandruneModelItem.discoverStagedModels(in: dir)
         }.value
-        guard !discovered.isEmpty else { return }
+        let discoveredIDs = Set(discovered.map { $0.id })
+        // Remove stale non-loaded local items that were deleted from Documents or App Support.
+        models.removeAll { item in
+            item.id.hasPrefix("local-") && item.id != loadedModelID && !discoveredIDs.contains(item.id)
+        }
         for item in discovered.reversed() {
-            if !models.contains(where: { $0.id == item.id }) {
+            if let existingIdx = models.firstIndex(where: { $0.id == item.id }) {
+                models[existingIdx] = item
+            } else {
                 models.insert(item, at: 0)
             }
         }
         if selectedModelID == nil || selectedModel?.fileURL == nil {
             selectedModelID = discovered.first?.id
         }
+    }
+
+    public func refreshModels() async {
+        await loadPersistedModels()
+        await refreshTelemetry()
     }
 
     public var activeKernelRecord: SiliconKernelRecord {
@@ -802,10 +879,11 @@ public final class SandruneMobileViewModel: ObservableObject {
         defer { isLoadingModel = false }
 
         do {
+            let resolvedEngram = engramURL ?? item.engramURL ?? SandruneModelItem.resolveSiblingEngram(for: url)
             let budget = try await engine.load(
                 modelURL: url,
                 contextSize: contextSize,
-                engramURL: engramURL,
+                engramURL: resolvedEngram,
                 kvBytesPerToken: kvBytesPerToken
             )
             lastMemoryBudget = budget

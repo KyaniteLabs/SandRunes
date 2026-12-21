@@ -269,13 +269,13 @@ public struct SiliconRoofGaugeView: View {
             }
 
             if theme.isDark {
-                drawDune(baseFrac: 0.62, amp: h * 0.11, freq: 2.1, ph: 0.35, fill: theme.surfaceHi.opacity(0.75), crest: theme.sandGold.opacity(0.36))
-                drawDune(baseFrac: 0.76, amp: h * 0.09, freq: 2.6, ph: 1.95, fill: theme.borderHairline.opacity(0.82), crest: theme.accentCopper.opacity(0.56))
-                drawDune(baseFrac: 0.89, amp: h * 0.06, freq: 3.0, ph: 3.70, fill: theme.lineStrong.opacity(0.68), crest: theme.duneCream.opacity(0.76))
+                drawDune(baseFrac: 0.62, amp: h * 0.11, freq: 2.1, ph: 0.35, fill: theme.duneUmber.opacity(0.65), crest: theme.euvCyan.opacity(0.24))
+                drawDune(baseFrac: 0.76, amp: h * 0.09, freq: 2.6, ph: 1.95, fill: theme.surface.opacity(0.78), crest: theme.euvCyan.opacity(0.28))
+                drawDune(baseFrac: 0.89, amp: h * 0.06, freq: 3.0, ph: 3.70, fill: theme.surfaceHi.opacity(0.86), crest: theme.accentCopper.opacity(0.36))
             } else {
-                drawDune(baseFrac: 0.62, amp: h * 0.11, freq: 2.1, ph: 0.35, fill: theme.surfaceWell.opacity(0.78), crest: theme.surface.opacity(0.92))
-                drawDune(baseFrac: 0.76, amp: h * 0.09, freq: 2.6, ph: 1.95, fill: theme.surfaceHi.opacity(0.78), crest: theme.euvCyan.opacity(0.42))
-                drawDune(baseFrac: 0.89, amp: h * 0.06, freq: 3.0, ph: 3.70, fill: theme.borderHairline.opacity(0.62), crest: theme.roofVerified.opacity(0.48))
+                drawDune(baseFrac: 0.62, amp: h * 0.11, freq: 2.1, ph: 0.35, fill: theme.surfaceWell.opacity(0.65), crest: theme.surface.opacity(0.85))
+                drawDune(baseFrac: 0.76, amp: h * 0.09, freq: 2.6, ph: 1.95, fill: theme.surfaceWell.opacity(0.78), crest: theme.euvCyan.opacity(0.24))
+                drawDune(baseFrac: 0.89, amp: h * 0.06, freq: 3.0, ph: 3.70, fill: theme.surfaceHi.opacity(0.86), crest: theme.roofVerified.opacity(0.28))
             }
 
             // 12 chamfered 45-degree Manhattan PCB interconnect buses flush-docked from HUD right edge to Chladni plate left edge.
@@ -358,7 +358,7 @@ public struct SiliconRoofGaugeView: View {
                         }
                         if metrics.clampedFullFraction > 0 {
                             RoofArcShape(fraction: metrics.clampedFullFraction)
-                                .stroke(theme.accentCopper, style: StrokeStyle(lineWidth: max(4, dialHeight * 0.045), lineCap: .round))
+                                .stroke(theme.euvCyan, style: StrokeStyle(lineWidth: max(4, dialHeight * 0.045), lineCap: .round))
                                 .animation(reduceMotion ? nil : .spring(response: 0.45, dampingFraction: 0.82), value: metrics.clampedFullFraction)
                         }
                         VStack(spacing: 1) {
@@ -379,7 +379,7 @@ public struct SiliconRoofGaugeView: View {
                         VStack(alignment: .leading, spacing: 5) {
                             Text(metrics.kernelName)
                                 .font(SilicaTypography.cardTitle.monospaced())
-                                .foregroundColor(theme.accentCopper)
+                                .foregroundColor(theme.euvCyan)
                                 .lineLimit(1)
                             Text(metrics.verdict.rawValue)
                                 .font(SilicaTypography.captionMono)
@@ -424,7 +424,7 @@ public struct SiliconRoofGaugeView: View {
             .overlay(alignment: .top) {
                 // Thin-film SiO2 diffraction beam top edge.
                 LinearGradient(
-                    colors: [theme.accentCopper, theme.sandGold, theme.euvCyan],
+                    colors: [theme.euvCyan, theme.roofVerified, theme.duneOchre],
                     startPoint: .leading,
                     endPoint: .trailing
                 )
@@ -463,7 +463,7 @@ public struct SiliconRoofGaugeView: View {
                     RoundedRectangle(cornerRadius: 2, style: .continuous)
                         .fill(
                             LinearGradient(
-                                colors: [theme.accentCopper, theme.roofVerified, theme.euvCyan],
+                                colors: [theme.euvCyan, theme.roofVerified, theme.duneOchre],
                                 startPoint: .leading,
                                 endPoint: .trailing
                             )
@@ -605,10 +605,10 @@ private struct RoofArcShape: Shape {
 }
 
 private struct VernierRulerCanvas: View, Animatable {
-    var fraction: Double
+    nonisolated var fraction: Double
     @Environment(\.colorScheme) private var colorScheme
 
-    var animatableData: Double {
+    nonisolated var animatableData: Double {
         get { fraction }
         set { fraction = newValue }
     }
@@ -655,7 +655,7 @@ private struct VernierRulerCanvas: View, Animatable {
             let clamped = max(0.0, min(1.0, fraction))
             let markX = width * clamped
             let needleRect = CGRect(x: markX - 1.0, y: 0, width: 2.0, height: size.height)
-            context.fill(Path(needleRect), with: .color(theme.accentCopper))
+            context.fill(Path(needleRect), with: .color(theme.euvCyan))
 
             if clamped > 0.005 && clamped < 0.995 {
                 let cx = max(5.0, min(width - 5.0, markX))
@@ -664,7 +664,7 @@ private struct VernierRulerCanvas: View, Animatable {
                 chevron.addLine(to: CGPoint(x: cx + 4.5, y: 0))
                 chevron.addLine(to: CGPoint(x: cx, y: 5.5))
                 chevron.closeSubpath()
-                context.fill(chevron, with: .color(theme.accentCopper))
+                context.fill(chevron, with: .color(theme.euvCyan))
             }
         }
     }

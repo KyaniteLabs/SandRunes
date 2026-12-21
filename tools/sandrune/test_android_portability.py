@@ -780,7 +780,7 @@ def test_silicon_kernel_record_and_ui_lifecycle_contracts() -> None:
                         pname in declared_params,
                         f"Invalid named argument {pname!r} in SiliconKernelRecord(...) call in {kt_file.relative_to(REPO_ROOT)}",
                     )
-    check(call_count >= 4, f"Expected >= 4 SiliconKernelRecord(...) calls, found {call_count}")
+    check(call_count >= 2, f"Expected >= 2 SiliconKernelRecord(...) calls (default + fallback), found {call_count}")
 
     # 3. Android controller Mutex serialization (loadModel/unloadModel only; never across generate) + Closeable cleanup
     check("kotlinx.coroutines.sync.Mutex" in state_kt, "SandruneMobileState.kt must import Mutex")

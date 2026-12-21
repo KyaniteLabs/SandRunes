@@ -832,6 +832,77 @@ def check_ci_unit_coverage(errors: list[str]) -> None:
         ok(f"CI ASan/UBSan step builds and runs all {len(CI_ASAN_UNIT_TESTS)} fast C++ unit tests")
 
 
+def check_ui_v62_semantic_parity(errors: list[str]) -> None:
+    """Shift-left guardrail (#286/#287): enforce v6.2 Pale Silica semantic roles,
+    static substrate, themed modals, mobile Documents/Engram wiring, and Web GUI endpoints."""
+    ios_ui = REPO / "mobile/ios/Sources/SandruneKit/UI"
+    and_ui = REPO / "mobile/android/kotlin/tech/kyanitelabs/sandrune/ui"
+
+    ios_app = (ios_ui / "SandruneMobileAppView.swift").read_text(encoding="utf-8")
+    ios_theme = (ios_ui / "SilicaTheme.swift").read_text(encoding="utf-8")
+    ios_gauge = (ios_ui / "SiliconRoofGaugeView.swift").read_text(encoding="utf-8")
+    ios_state = (ios_ui / "SandruneMobileState.swift").read_text(encoding="utf-8")
+    ios_dev = (ios_ui / "SandruneDeviceView.swift").read_text(encoding="utf-8")
+
+    and_app = (and_ui / "SandruneMobileApp.kt").read_text(encoding="utf-8")
+    and_theme = (and_ui / "SilicaTheme.kt").read_text(encoding="utf-8")
+    and_gauge = (and_ui / "SiliconRoofGauge.kt").read_text(encoding="utf-8")
+    and_state = (and_ui / "SandruneMobileState.kt").read_text(encoding="utf-8")
+
+    web_html = (REPO / "tools/sandrune/ui_assets/index.html").read_text(encoding="utf-8")
+    ui_srv = (REPO / "tools/sandrune/ui_server.py").read_text(encoding="utf-8")
+    tui_src = (REPO / "tools/sandrune/sandrune-tui").read_text(encoding="utf-8")
+    waybar_css = (REPO / "tools/sandrune/omarchy/waybar-sandrune.css").read_text(encoding="utf-8")
+
+    issues: list[str] = []
+    # 1. Cross-surface semantic token & shell regression guard (#287)
+    if ".tint(theme.accentCopper)" in ios_app or ".tint(theme.euvCyan)" not in ios_app:
+        issues.append("iOS app root .tint must bind to theme.euvCyan (petrol), never accentCopper (cream)")
+    if "Silica Reticle v6.0" in ios_app or "Silica Reticle v6.0" in and_app:
+        issues.append("Legacy v6.0 shell banner found in mobile UI")
+    if "Form {" in ios_app or ".foregroundColor(.red)" in ios_app or ".foregroundColor(.secondary)" in ios_app:
+        issues.append("Unthemed stock SwiftUI Form/.red/.secondary found in SandruneMobileAppView.swift")
+    if "TimelineView(" in ios_theme:
+        issues.append("Animated TimelineView loop regressed into iOS SilicaAsciiBackground")
+    if "while (true)" in and_theme:
+        issues.append("Infinite animation loop regressed into Android SilicaAsciiBackground")
+    if "primary = silicaColors.accentCopper" in and_theme or "primary = silicaColors.euvCyan" not in and_theme:
+        issues.append("Android Material colorScheme.primary must bind to silicaColors.euvCyan, never accentCopper")
+    if "theme.duneOchre.opacity(0.45)" in ios_gauge or "colors.duneOchre.copy(alpha = 0.45f)" in and_gauge:
+        issues.append("Neon chartreuse dune fill regressed into mobile SiliconRoofGauge")
+    if "--accent:var(--euv-cyan)" not in web_html or "#asciiBg" in web_html:
+        issues.append("Web GUI must bind --accent to --euv-cyan and omit legacy #asciiBg gutter")
+    if "color: @sr_warn_ink" not in waybar_css:
+        issues.append("Waybar .warn must use theme-safe @sr_warn_ink")
+    if "(24, 24, 24, 24, 24" in tui_src or "(223, 187, 80, 79," in tui_src:
+        issues.append("sandrune-tui palette regressed to monochrome light or beige/green-error dark slots")
+
+    # 2. Mobile storage & sibling .keng Engram v2 wiring (#286)
+    if "userDocumentsDirectory" not in ios_state or "resolveSiblingEngram" not in ios_state or "engramURL: resolvedEngram" not in ios_state:
+        issues.append("iOS SandruneMobileState missing Documents/ scan or sibling .keng engramURL load wiring")
+    if "phase == .active" not in ios_dev or ".refreshable" not in ios_app:
+        issues.append("iOS missing foreground active rescan or pull-to-refresh in Models")
+    if "DIRECTORY_DOWNLOADS" not in and_state or "resolveSiblingEngram" not in and_state or "engramPath = resolvedEngram" not in and_app:
+        issues.append("Android missing Downloads/Documents scan or sibling .keng engramPath load wiring")
+    if "Lifecycle.Event.ON_RESUME" not in and_app:
+        issues.append("Android missing ON_RESUME model rescan hook")
+
+    # 3. Web GUI live-endpoint contract check
+    mesh_router_src = (REPO / "tools/sandrune/mesh_router.py").read_text(encoding="utf-8") if (REPO / "tools/sandrune/mesh_router.py").is_file() else ""
+    router_known = {"/models", "/models/load", "/models/unload", "/v1/models", "/v1/chat/completions"}
+    for ep in sorted(set(re.findall(r"['\"](/(?:api|v1|models)(?:/[a-zA-Z0-9_{}.-]+)*)['\"]", web_html))):
+        clean_ep = ep.split("?")[0]
+        if clean_ep in router_known or clean_ep.startswith("/api/stt/"):
+            continue
+        if clean_ep not in ui_srv and clean_ep not in mesh_router_src:
+            issues.append(f"Web GUI references unknown endpoint {clean_ep}")
+
+    if issues:
+        fail(errors, "UI v6.2 / mobile storage / endpoint contract failed:\n  " + "\n  ".join(issues))
+    else:
+        ok("UI v6.2 semantic parity, mobile Documents+Engram wiring, and Web GUI endpoint contracts verified")
+
+
 def check_git_diff_and_ascii(errors: list[str], base: str) -> None:
     ref_res = run(["git", "rev-parse", "--verify", "--quiet", f"{base}^{{commit}}"])
     if ref_res.returncode != 0:
@@ -1085,6 +1156,7 @@ def main() -> int:
     check_doc_sync(errors, pkg_ver, formal_count)
     check_structural_invariants(errors, pkg_ver)
     check_cross_layer_invariants(errors, strict_invariants=args.strict_invariants)
+    check_ui_v62_semantic_parity(errors)
     check_ci_unit_coverage(errors)
     check_shift_left_v1_guardrails(errors)
     check_git_diff_and_ascii(errors, args.base)

@@ -171,9 +171,11 @@ fun ChladniWaveCanvas(
     androidx.compose.runtime.key(activeMode, paused, isInteractive) {
         LaunchedEffect(reduceMotion, isInteractive) {
             if (reduceMotion || paused || !isInteractive) return@LaunchedEffect
-            while (true) {
+            // Finite 6.0s damped settling (150 ticks x 40ms) -> 0% idle battery drain once settled.
+            repeat(150) { stepIdx ->
                 delay(40)
-                grains.step(activeMode)
+                val damp = max(0f, 1f - stepIdx / 150f)
+                grains.step(activeMode, damp)
                 frame++
             }
         }
@@ -261,7 +263,7 @@ private class SandPlate(mode: ChladniMode) {
 
     init { repeat(14) { step(mode) } }
 
-    fun step(mode: ChladniMode) {
+    fun step(mode: ChladniMode, damping: Float = 1f) {
         val m = PI.toFloat() * mode.m
         val n = PI.toFloat() * mode.n
         for (i in x.indices) {
@@ -272,10 +274,10 @@ private class SandPlate(mode: ChladniMode) {
             val gv = -n*cos(m*u)*sin(n*v) + m*cos(n*u)*sin(m*v)
             // Orthogonal projection regularized at stationary points.
             val drift = -0.42f * z / (gu*gu + gv*gv + 0.55f)
-            val kick = 0.044f * abs(z) + 0.002f
+            val kick = (0.044f * abs(z) + 0.002f) * damping
             x[i] = reflect(u + gu*drift + noise()*kick)
             y[i] = reflect(v + gv*drift + noise()*kick)
-            energy[i] = abs(z)
+            energy[i] = abs(z) * damping
         }
     }
 

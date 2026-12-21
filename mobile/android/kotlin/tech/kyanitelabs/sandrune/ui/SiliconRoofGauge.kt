@@ -261,13 +261,13 @@ fun SiliconRoofGauge(
                 }
 
                 if (colors.isDark) {
-                    drawDune(0.62f, h * 0.11f, 2.1f, 0.35f, colors.surfaceHi.copy(alpha = 0.75f), colors.sandGold.copy(alpha = 0.36f))
-                    drawDune(0.76f, h * 0.09f, 2.6f, 1.95f, colors.borderHairline.copy(alpha = 0.82f), colors.accentCopper.copy(alpha = 0.56f))
-                    drawDune(0.89f, h * 0.06f, 3.0f, 3.70f, colors.lineStrong.copy(alpha = 0.68f), colors.duneCream.copy(alpha = 0.76f))
+                    drawDune(0.62f, h * 0.11f, 2.1f, 0.35f, colors.duneUmber.copy(alpha = 0.65f), colors.euvCyan.copy(alpha = 0.24f))
+                    drawDune(0.76f, h * 0.09f, 2.6f, 1.95f, colors.surface.copy(alpha = 0.78f), colors.euvCyan.copy(alpha = 0.28f))
+                    drawDune(0.89f, h * 0.06f, 3.0f, 3.70f, colors.surfaceHi.copy(alpha = 0.86f), colors.accentCopper.copy(alpha = 0.36f))
                 } else {
-                    drawDune(0.62f, h * 0.11f, 2.1f, 0.35f, colors.surfaceWell.copy(alpha = 0.78f), colors.surface.copy(alpha = 0.92f))
-                    drawDune(0.76f, h * 0.09f, 2.6f, 1.95f, colors.surfaceHi.copy(alpha = 0.78f), colors.euvCyan.copy(alpha = 0.42f))
-                    drawDune(0.89f, h * 0.06f, 3.0f, 3.70f, colors.borderHairline.copy(alpha = 0.62f), colors.roofVerified.copy(alpha = 0.48f))
+                    drawDune(0.62f, h * 0.11f, 2.1f, 0.35f, colors.surfaceWell.copy(alpha = 0.65f), colors.surface.copy(alpha = 0.85f))
+                    drawDune(0.76f, h * 0.09f, 2.6f, 1.95f, colors.surfaceWell.copy(alpha = 0.78f), colors.euvCyan.copy(alpha = 0.24f))
+                    drawDune(0.89f, h * 0.06f, 3.0f, 3.70f, colors.surfaceHi.copy(alpha = 0.86f), colors.roofVerified.copy(alpha = 0.28f))
                 }
 
                 val padPx = hPadDp.toPx()
@@ -333,7 +333,7 @@ fun SiliconRoofGauge(
                             .height(2.dp)
                             .background(
                                 Brush.horizontalGradient(
-                                    listOf(colors.accentCopper, colors.sandGold, colors.euvCyan)
+                                    listOf(colors.euvCyan, colors.roofVerified, colors.duneOchre)
                                 )
                             )
                     )
@@ -385,7 +385,7 @@ fun SiliconRoofGauge(
                                     val stroke = Stroke(r * 0.115f)
                                     drawArc(colors.dieTrackFill, 135f, 270f, false, origin, arc, style = stroke)
                                     drawArc(
-                                        colors.accentCopper,
+                                        colors.euvCyan,
                                         135f,
                                         270f * animatedFullFraction,
                                         false,
@@ -423,7 +423,7 @@ fun SiliconRoofGauge(
                                     Text(
                                         text = metrics.kernelName,
                                         style = SilicaTextStyles.telemetryMono.copy(fontWeight = FontWeight.SemiBold),
-                                        color = colors.accentCopper,
+                                        color = colors.euvCyan,
                                         maxLines = 1
                                     )
                                     Text(
@@ -524,7 +524,7 @@ private fun DualScaleFooter(
                 drawRoundRect(color = colors.dieTrackFill, cornerRadius = r)
                 drawRoundRect(
                     brush = Brush.horizontalGradient(
-                        listOf(colors.duneOchre, colors.accentCopper, colors.sandGold)
+                        listOf(colors.euvCyan, colors.roofVerified, colors.duneOchre)
                     ),
                     size = Size(size.width * fullFraction, size.height),
                     cornerRadius = r
@@ -680,7 +680,7 @@ private fun VernierRulerCanvas(
         val clamped = max(0f, min(1f, fraction))
         val markX = w * clamped
         drawLine(
-            color = colors.accentCopper,
+            color = colors.euvCyan,
             start = Offset(markX, 0f),
             end = Offset(markX, size.height),
             strokeWidth = 2.dp.toPx()
@@ -697,7 +697,7 @@ private fun VernierRulerCanvas(
                 lineTo(cx, tipY)
                 close()
             }
-            drawPath(path = chevron, color = colors.accentCopper)
+            drawPath(path = chevron, color = colors.euvCyan)
         }
     }
 }
