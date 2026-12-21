@@ -1166,7 +1166,8 @@ def validate_tile_genome(
                 score=0.0,
                 genome_id=gid,
             )
-        assert dp is not None
+        if dp is None:
+            raise VendorMatrixProfileError("internal: device profile unresolved")
         if not dp.coopmat_support:
             reasons.append(
                 f"Falsified regime: device {dp.name!r} ({dp.arch}) lacks cooperative-matrix support"
