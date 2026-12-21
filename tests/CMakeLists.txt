@@ -419,6 +419,7 @@ endif()
 # host-side MoE expert-cache admission/eviction policy, extracted into an
 # internal header so it can be exercised without a backend
 llama_build_and_test(test-moe-cache-policy.cpp LABEL "main behavior" LINK ggml)
+llama_build_and_test(test-vk-fp8-guard.cpp LABEL "main behavior" LINK ggml)
 
 # header-only cache-aware slot and peer scheduler policy (SV-02)
 llama_build_and_test(test-server-cache-sched.cpp LABEL "main behavior" LINK ggml)
@@ -493,7 +494,9 @@ if (TARGET gguf-model-data)
 endif()
 
 llama_build(test-kv-state-policy.cpp)
+llama_build_and_test(test-server-block-sparse-attn.cpp LABEL behavior)
 llama_build_and_test(test-qwen4-1m-remediation.cpp LABEL behavior)
+llama_build_and_test(test-server-mla-latent.cpp LABEL behavior)
 if (NOT LLAMA_USE_SYSTEM_GGML AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
     llama_build_and_test(test-lazy-cpu-mmap.cpp LABEL "behavior backend" LINK llama ggml)
     target_include_directories(test-lazy-cpu-mmap PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/ggml/src)
@@ -515,3 +518,9 @@ else()
     )
     target_include_directories(test-minicpm5-compounding-loop PRIVATE ${PROJECT_SOURCE_DIR}/src/models)
 endif()
+llama_build_and_test(test-vk-tensor-core-select.cpp LABEL behavior)
+
+# Tier 2 standalone behavior tests
+llama_build_and_test(test-speculative-tree.cpp LABEL behavior)
+llama_build_and_test(test-vocab-shortlist.cpp LABEL behavior)
+llama_build_and_test(test-self-spec-draft.cpp LABEL behavior)
