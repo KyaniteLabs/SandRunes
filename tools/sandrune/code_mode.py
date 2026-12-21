@@ -35,6 +35,12 @@ sr.fleet() -> dict  # machines
 sr.peers(include_mdns=True, include_tailnet=True, include_local=True, timeout_s=1.2) -> dict  # discovered LAN/Tailnet mesh peers
 sr.mesh_topology(include_mdns=True, include_tailnet=True, include_local=True, timeout_s=1.2) -> dict  # full LAN/Tailnet roles (serving, standby, rpc-worker, client-only, tailnet-peer) and link quality
 sr.mesh_split(model=None, weights_gib=None, ctx=8192, kv_type="q8_0", strategy="auto", allow_derp=False, max_nodes=4) -> dict  # preview heterogeneous ggml-rpc layer split plans
+sr.compact_context(messages, budget_tokens=4096, keep_recent=4) -> dict  # SV-08 prefix-preserving compaction -> {"messages": [...], "compaction": {stats}}; leading system messages stay byte-identical for KV cache hits
+sr.cascade_route(prompt, tiers, *, confidence=None, task_class="general", thresholds=None) -> dict  # SV-09 cheap-first cascade decision (tier, model, escalated, cost_saved_ratio); read-only
+sr.disagg_plan(nodes, request, *, transfer_kv_dtype="q8_0") -> dict  # SV-03 prefill/decode disaggregation receipt; read-only planner, never contacts nodes
+sr.mesh_parallel_plan(nodes, model, *, strategy="auto") -> dict  # SV-04 pipeline/expert/tensor-parallel plan; read-only planner
+sr.drafter_catalog(target_family=None, *, target_model=None, task_class="code") -> dict  # SP-08 drafter catalog entries plus optional best-fit lookup; read-only
+sr.kloop_plan(task_class="general", prompt_tokens=512, has_code_or_math=False) -> dict  # MO-08 adaptive .kloop plan tier and MINICPM5_LOOP_* env pins; read-only
 sr.evolve() -> dict  # local telemetry if available
 sr.doctor() -> dict  # health checks and warnings
 sr.serve_cmd(model, ctx=8192, kv_type="auto", host="127.0.0.1", port=8080, cpu_only=False, draft_model=None, spec_type=None) -> dict
@@ -55,6 +61,12 @@ _DEFAULT_URL = "http://127.0.0.1:8080"
 _FRAME_LIMIT = 4 * 1024 * 1024
 _STATE_LIMIT = 65536
 _ACTIVE_DEADLINE: contextvars.ContextVar[float | None] = contextvars.ContextVar("_active_deadline", default=None)
+_CHARS_PER_TOKEN = 4
+_MIN_CONTEXT_BUDGET_TOKENS = 256
+_CONTEXT_BUDGET_ENV = "SANDRUNE_CONTEXT_BUDGET_TOKENS"
+_PLANNER_MODULES = frozenset({"context_compactor", "cascade_router", "disagg_pd", "mesh_parallel",
+                              "drafter_catalog", "kloop_adaptive"})
+_MAX_PLANNER_OBJECTS = 16
 
 
 def get_sdk_manifest() -> dict:
@@ -77,6 +89,12 @@ def get_sdk_manifest() -> dict:
          'if servers:\n    print(mcp.tools(servers[0]["name"]))'),
         ("mesh", "Inspect mesh roles", "Summarize discovered LAN/Tailnet node roles and link modes.",
          't = sr.mesh_topology(include_mdns=False, include_tailnet=False, timeout_s=0.6)\nprint("Mesh roles:", t["counts"])'),
+        ("fleet", "Plan fleet routing offline", "Pick a cheap-first cascade tier and an adaptive loop plan; no node is contacted.",
+         'tiers = [{"name": "small", "model": "qwen3-4b-q4_0", "cost_per_tok": 1.0, "max_ctx": 4096}, '
+         '{"name": "large", "model": "qwen3-32b-q4_0", "cost_per_tok": 6.0, "max_ctx": 32768}]\n'
+         'route = sr.cascade_route("fix the failing unit test", tiers, confidence=0.9, task_class="code")\n'
+         'print(route["tier"], route["model"], route["escalated"], route["cost_saved_ratio"])\n'
+         'print(sr.kloop_plan(task_class="code", prompt_tokens=2048, has_code_or_math=True)["plan_name"])'),
     ]
     return {"version": "1", "sdk_spec": CODE_MODE_SDK_SPEC, "capabilities": list(_ALL_CAPABILITIES),
             "mcp_capabilities": _MCP_CAPABILITIES.copy(),
@@ -98,6 +116,128 @@ def _label(name, value, limit=4096):
     if not isinstance(value, str) or not value.strip() or len(value) > limit or not value.isprintable():
         raise ValueError(f"invalid {name}")
     return value
+
+
+def _check_text(name, value, limit):
+    """Free-form text (prompts, message content): printable plus newline/tab only, bounded length."""
+    if not isinstance(value, str) or not value.strip() or len(value) > limit:
+        raise ValueError(f"invalid {name}")
+    if any((ord(ch) < 32 and ch not in ("\n", "\r", "\t")) or ord(ch) == 127 for ch in value):
+        raise ValueError(f"{name} contains invalid control characters")
+    return value
+
+
+def _check_task_class(value):
+    return _label("task_class", value, 64).strip().lower()
+
+
+def _check_object(name, value, allowed, required):
+    """Strict JSON object check: unknown keys and missing required keys both fail closed."""
+    if not isinstance(value, dict):
+        raise ValueError(f"{name} must be a JSON object")
+    unknown = sorted(str(k) for k in value if k not in allowed)
+    if unknown:
+        raise ValueError(f"{name} has unknown keys: {', '.join(unknown)}")
+    missing = sorted(k for k in required if k not in value)
+    if missing:
+        raise ValueError(f"{name} is missing required keys: {', '.join(missing)}")
+    return value
+
+
+def _check_object_list(name, value, allowed, required):
+    if not isinstance(value, list) or not value:
+        raise ValueError(f"{name} must be a non-empty list of JSON objects")
+    if len(value) > _MAX_PLANNER_OBJECTS:
+        raise ValueError(f"{name} exceeds the maximum of {_MAX_PLANNER_OBJECTS} entries")
+    return [_check_object(f"{name}[{idx}]", item, allowed, required) for idx, item in enumerate(value)]
+
+
+_MESSAGE_KEYS = frozenset({"role", "content", "name", "tool_call_id", "tool_calls"})
+
+
+def _check_message_list(messages):
+    if not isinstance(messages, list) or not messages:
+        raise ValueError("messages must be a non-empty list of message objects")
+    if len(messages) > 256:
+        raise ValueError("messages exceeds the maximum of 256 items")
+    for idx, msg in enumerate(messages):
+        _check_object(f"messages[{idx}]", msg, _MESSAGE_KEYS, frozenset({"role"}))
+        role = msg.get("role")
+        if not isinstance(role, str) or not role or len(role) > 32 or not role.isprintable():
+            raise ValueError(f"messages[{idx}].role must be a short printable string")
+        content = msg.get("content")
+        if content is None:
+            continue
+        if isinstance(content, str):
+            if len(content) > 65536:
+                raise ValueError(f"messages[{idx}].content exceeds 65536 characters")
+        elif isinstance(content, list):
+            try:
+                if len(_json(content)) > 65536:
+                    raise ValueError(f"messages[{idx}].content exceeds 65536 characters")
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"messages[{idx}].content must be JSON data") from exc
+        else:
+            raise ValueError(f"messages[{idx}].content must be a string, null, or a list of content parts")
+        for key in ("name", "tool_call_id"):
+            if key in msg:
+                _label(f"messages[{idx}].{key}", msg[key], 256)
+        if "tool_calls" in msg and not isinstance(msg["tool_calls"], list):
+            raise ValueError(f"messages[{idx}].tool_calls must be a list")
+    return messages
+
+
+def _estimate_tokens(text):
+    """Heuristic token estimate (no tokenizer in the sandbox); deterministic and conservative."""
+    return max(1, -(-len(text) // _CHARS_PER_TOKEN))
+
+
+def _resolve_context_budget_tokens(value):
+    """Return a validated context budget in tokens, or None when unset. Fail closed on anything else."""
+    if value is None:
+        raw = os.environ.get(_CONTEXT_BUDGET_ENV)
+        if raw is None or not raw.strip():
+            return None
+        text = raw.strip()
+        if not (text.isascii() and text.isdigit()):
+            raise ValueError(f"{_CONTEXT_BUDGET_ENV} must be an integer >= {_MIN_CONTEXT_BUDGET_TOKENS}")
+        value = int(text)
+    if type(value) is not int or value < _MIN_CONTEXT_BUDGET_TOKENS:
+        raise ValueError(f"context_budget_tokens must be an integer >= {_MIN_CONTEXT_BUDGET_TOKENS}")
+    return value
+
+
+@functools.lru_cache(maxsize=len(_PLANNER_MODULES))
+def _planner_module(name):
+    """Load one sibling read-only planner module by allowlisted name (never a caller-supplied path)."""
+    if name not in _PLANNER_MODULES:
+        raise RuntimeError("unknown SandRunes planner module")
+    root = Path(__file__).resolve().parent
+    path = root / f"{name}.py"
+    if not path.is_file():
+        return None
+    key = "_code_mode_" + name
+    spec = importlib.util.spec_from_file_location(key, str(path))
+    if spec is None or spec.loader is None:
+        return None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[key] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _compact_context_for_budget(messages, budget_tokens):
+    """Compact the wire view of ``messages`` under ``budget_tokens`` (heuristic chars per token).
+
+    The leading system prefix is pinned byte-identical so KV prefix cache hits survive compaction.
+    Returns ``(compacted_messages, metadata)``; the caller's history is never mutated.
+    """
+    compactor = _planner_module("context_compactor")
+    if compactor is None:
+        raise RuntimeError("SandRunes context_compactor module unavailable")
+    max_chars = budget_tokens * _CHARS_PER_TOKEN
+    compacted, report = compactor.compact_messages(messages, max_chars=max_chars, keep_recent_turns=4, pin_system=True)
+    return compacted, dict(report, budget_tokens=budget_tokens, max_chars=max_chars, keep_recent=4)
 
 
 def _clean(data, *, keep_whitespace=False):
@@ -637,6 +777,140 @@ def build_default_host_handlers(*, server_url: str | None = None, allow_chat: bo
             max_nodes=max_nodes,
         )))
 
+    def _planner(name):
+        module = _planner_module(name)
+        if module is None:
+            raise RuntimeError(f"SandRunes {name} module unavailable")
+        return module
+
+    def compact_context(messages, budget_tokens=4096, keep_recent=4):
+        """SV-08: compact a message list under a token budget; pins the leading system prefix."""
+        _integer("budget_tokens", budget_tokens, 1, 1_000_000)
+        _integer("keep_recent", keep_recent, 0, 256)
+        _check_message_list(messages)
+        compactor = _planner("context_compactor")
+        max_chars = budget_tokens * _CHARS_PER_TOKEN
+        compacted, report = compactor.compact_messages(
+            messages, max_chars=max_chars, keep_recent_turns=keep_recent, pin_system=True,
+        )
+        meta = dict(report, budget_tokens=budget_tokens, max_chars=max_chars, keep_recent=keep_recent)
+        # Message content must keep its newlines verbatim (prefix stays byte-identical for KV hits).
+        return _clean(_strip_secrets({"messages": compacted, "compaction": meta}), keep_whitespace=True)
+
+    def cascade_route(prompt, tiers, *, confidence=None, task_class="general", thresholds=None):
+        """SV-09: cheap-first cascade tier decision for one prompt (pure planner, no network)."""
+        _check_text("prompt", prompt, 32768)
+        clean_task = _check_task_class(task_class)
+        if confidence is not None and (type(confidence) not in (int, float) or not math.isfinite(confidence)
+                                       or not 0.0 <= confidence <= 1.0):
+            raise ValueError("confidence must be a number in [0, 1]")
+        if thresholds is not None and not isinstance(thresholds, dict):
+            raise ValueError("thresholds must be a dict or None")
+        clean_tiers = _check_object_list(
+            "tiers", tiers, ("name", "model", "cost_per_tok", "max_ctx"),
+            ("name", "model", "cost_per_tok", "max_ctx"),
+        )
+        router = _planner("cascade_router")
+        built = [router.CascadeTier(name=t["name"], model=t["model"], cost_per_tok=t["cost_per_tok"], max_ctx=t["max_ctx"])
+                 for t in clean_tiers]
+        prompt_tokens = _estimate_tokens(prompt)
+        initial = router.route_initial(built, prompt_tokens=prompt_tokens, task_class=clean_task)
+        decision = initial
+        if confidence is not None:
+            decision = router.evaluate_escalation(
+                built, current_tier=initial.selected_tier, confidence=float(confidence),
+                task_class=clean_task, prompt_tokens=prompt_tokens, thresholds=thresholds,
+            )
+        return _clean({
+            "schema": router.SCHEMA,
+            "tier": decision.selected_tier,
+            "model": decision.model,
+            "escalated": decision.escalated,
+            "cost_saved_ratio": 0.0 if decision.escalated else initial.est_compute_saved_ratio,
+            "reason": decision.reason,
+            "confidence": decision.confidence,
+            "threshold": decision.threshold,
+            "task_class": decision.task_class,
+            "prompt_tokens": prompt_tokens,
+            "initial_tier": initial.selected_tier,
+        })
+
+    def disagg_plan(nodes, request, *, transfer_kv_dtype="q8_0"):
+        """SV-03: colocated vs disaggregated prefill/decode placement receipt (pure planner)."""
+        dtype = _label("transfer_kv_dtype", transfer_kv_dtype, 32).strip().lower()
+        node_keys = ("node_id", "prefill_tps", "decode_tps", "free_vram_bytes", "net_bw_gbps", "rtt_ms", "kv_dtypes_supported")
+        req_keys = ("prompt_tokens", "expected_gen_tokens", "kv_bytes_per_token_f16", "preferred_kv_dtype")
+        clean_nodes = _check_object_list("nodes", nodes, node_keys, node_keys[:-1])
+        req = _check_object("request", request, req_keys, req_keys[:-1])
+        planner = _planner("disagg_pd")
+        built_nodes = []
+        for idx, node in enumerate(clean_nodes):
+            dtypes = node.get("kv_dtypes_supported", planner.DEFAULT_KV_DTYPES)
+            if (not isinstance(dtypes, list) and not isinstance(dtypes, tuple)) or not dtypes \
+                    or any(not isinstance(d, str) or not d for d in dtypes):
+                raise ValueError(f"nodes[{idx}].kv_dtypes_supported must be a non-empty list of strings")
+            built_nodes.append(planner.ComputeNode(
+                node_id=node["node_id"], prefill_tps=node["prefill_tps"], decode_tps=node["decode_tps"],
+                free_vram_bytes=node["free_vram_bytes"], net_bw_gbps=node["net_bw_gbps"], rtt_ms=node["rtt_ms"],
+                kv_dtypes_supported=tuple(dtypes),
+            ))
+        built_req = planner.PrefillDecodeRequest(
+            prompt_tokens=req["prompt_tokens"], expected_gen_tokens=req["expected_gen_tokens"],
+            kv_bytes_per_token_f16=req["kv_bytes_per_token_f16"],
+            preferred_kv_dtype=req.get("preferred_kv_dtype", "f16"),
+        )
+        return _clean(planner.plan_prefill_decode_split(built_nodes, built_req, transfer_kv_dtype=dtype))
+
+    def mesh_parallel_plan(nodes, model, *, strategy="auto"):
+        """SV-04: mesh-parallel (pipeline/expert/tensor) placement plan (pure planner)."""
+        planner = _planner("mesh_parallel")
+        clean_strategy = _label("strategy", strategy, 32).strip().lower()
+        if clean_strategy not in planner.VALID_MODES:
+            raise ValueError(f"strategy must be one of {', '.join(planner.VALID_MODES)}")
+        peer_keys = ("peer_id", "free_vram_bytes", "mem_bw_gbps", "link_bw_gbps", "link_rtt_ms", "healthy")
+        model_keys = ("n_layers", "layer_bytes", "non_layer_bytes", "kv_bytes_per_layer", "hidden_bytes_per_token",
+                      "is_moe", "n_experts", "active_experts")
+        clean_nodes = _check_object_list("nodes", nodes, peer_keys, peer_keys[:-1])
+        clean_model = _check_object("model", model, model_keys, model_keys[:5])
+        peers = [planner.MeshPeer.from_dict(n) for n in clean_nodes]
+        spec = planner.ModelSpec.from_dict(clean_model)
+        return _clean(planner.plan_mesh_parallel(peers, spec, mode=clean_strategy).to_dict())
+
+    def drafter_catalog(target_family=None, *, target_model=None, task_class="code"):
+        """SP-08: list catalog drafter entries (optionally one family) plus an optional best-fit lookup."""
+        catalog = _planner("drafter_catalog")
+        clean_family = None
+        if target_family is not None:
+            clean_family = _label("target_family", target_family, 64).strip()
+        clean_target = None
+        if target_model is not None:
+            clean_target = _label("target_model", target_model, 128).strip()
+        clean_task = _label("task_class", task_class, 32).strip().lower()
+        entries = catalog.entries_for_family(clean_family)
+        payload = {
+            "schema": catalog.SCHEMA,
+            "families": list(catalog.DRAFTER_FAMILIES),
+            "task_classes": list(catalog.TASK_CLASSES),
+            "count": len(entries),
+            "entries": [entry.to_dict() for entry in entries],
+        }
+        if clean_target is not None:
+            payload["best_fit"] = catalog.best_entry_for(clean_target, clean_task).to_dict()
+        return _clean(payload)
+
+    def kloop_plan(task_class="general", prompt_tokens=512, has_code_or_math=False):
+        """MO-08: pick a .kloop adaptive plan tier and its MINICPM5_LOOP_* env pins (pure planner)."""
+        adaptive = _planner("kloop_adaptive")
+        clean_task = _check_task_class(task_class)
+        _integer("prompt_tokens", prompt_tokens, 0, adaptive.MAX_PROMPT_TOKENS)
+        if type(has_code_or_math) is not bool:
+            raise ValueError("has_code_or_math must be a bool")
+        plan = adaptive.select_kloop_plan(
+            {"task_class": clean_task, "prompt_tokens": prompt_tokens, "has_code_or_math": has_code_or_math},
+            plans=3,
+        )
+        return _clean(plan.to_dict())
+
     def evolve():
         tui = _script("sandrune-tui")
         if tui is None:
@@ -762,6 +1036,9 @@ def build_default_host_handlers(*, server_url: str | None = None, allow_chat: bo
 
     handlers = dict(status=status, models=models, recommend=recommend, advise=advise, fleet=fleet,
                     peers=peers, mesh_topology=mesh_topology, mesh_split=mesh_split,
+                    compact_context=compact_context, cascade_route=cascade_route,
+                    disagg_plan=disagg_plan, mesh_parallel_plan=mesh_parallel_plan,
+                    drafter_catalog=drafter_catalog, kloop_plan=kloop_plan,
                     evolve=evolve, doctor=doctor, serve_cmd=serve_cmd,
                     help=lambda: CODE_MODE_SDK_SPEC)
     if allow_mcp:
@@ -1317,12 +1594,18 @@ def run_agent_loop(goal: str, *, server_url: str, model: str | None = None,
                    allow_mcp_call: bool | None = None,
                    mcp_config_path: str | Path | None = None,
                    session_id: str | None = None,
-                   completion_fn: Callable | None = None) -> dict:
-    """completion_fn(messages) may supply text in place of a local server."""
+                   completion_fn: Callable | None = None,
+                   context_budget_tokens: int | None = None) -> dict:
+    """completion_fn(messages) may supply text in place of a local server.
+
+    context_budget_tokens (or SANDRUNE_CONTEXT_BUDGET_TOKENS, int >= 256) enables SV-08
+    compaction of the wire view before every model call; the local history is never mutated.
+    """
     import secrets
 
     start = time.monotonic()
     _validate_common(timeout_s, session_id, allow_chat)
+    budget_tokens = _resolve_context_budget_tokens(context_budget_tokens)
     if type(allow_mcp) is not bool:
         raise ValueError("invalid allow_mcp")
     if allow_mcp_call is not None and type(allow_mcp_call) is not bool:
@@ -1344,16 +1627,21 @@ def run_agent_loop(goal: str, *, server_url: str, model: str | None = None,
     messages = [dict(role="system", content=system), dict(role="user", content=goal)]
     turns = []
     answer, error, total = "", "maximum turns reached", 0
+    compaction = None
     llm_timeout = float(completion_timeout_s) if completion_timeout_s is not None else float(timeout_s)
     try:
         for turn_idx in range(1, max_turns + 1):
+            model_messages = messages
+            if budget_tokens is not None:
+                model_messages, compaction = _compact_context_for_budget(messages, budget_tokens)
             if completion_fn is None:
-                text = _complete(server_url, messages, model, 1024, 0.2, llm_timeout)
+                text = _complete(server_url, model_messages, model, 1024, 0.2, llm_timeout)
             else:
-                text = completion_fn([m.copy() for m in messages])
+                text = completion_fn([m.copy() for m in model_messages])
             if not isinstance(text, str) or not text.strip() or len(text) > 65536:
                 raise ValueError("expected a non-empty completion of at most 65536 characters")
-            turn = {"turn": turn_idx, "assistant": text, "assistant_text": text, "code": None, "execution": None}
+            turn = {"turn": turn_idx, "assistant": text, "assistant_text": text, "code": None,
+                    "execution": None, "compaction": compaction}
             turns.append(turn)
             blocks = extract_python_blocks(text)
             if not blocks:
@@ -1378,7 +1666,7 @@ def run_agent_loop(goal: str, *, server_url: str, model: str | None = None,
                 _sessions.pop(session, None)
     return dict(ok=error is None, goal=goal, answer=answer, turns=turns,
                 total_calls=total, duration_ms=_elapsed(start), error=error,
-                session_id=session_id)
+                session_id=session_id, compaction=compaction)
 
 
 def clear_session(session_id: str) -> bool:
@@ -1494,12 +1782,18 @@ def run_unified_chat_turn(prompt: str, *, history: list[dict] | None = None,
                           allow_mcp_call: bool | None = None,
                           mcp_config_path: str | Path | None = None,
                           session_id: str | None = None,
-                          completion_fn: Callable | None = None) -> dict:
-    """Unified Main Chat turn: answers directly, or auto-enters Code Mode on sr.*/mcp.* blocks."""
+                          completion_fn: Callable | None = None,
+                          context_budget_tokens: int | None = None) -> dict:
+    """Unified Main Chat turn: answers directly, or auto-enters Code Mode on sr.*/mcp.* blocks.
+
+    context_budget_tokens (or SANDRUNE_CONTEXT_BUDGET_TOKENS, int >= 256) enables SV-08
+    compaction of the wire view before every model call; the local history is never mutated.
+    """
     import secrets
 
     start = time.monotonic()
     _validate_common(timeout_s, session_id, allow_chat)
+    budget_tokens = _resolve_context_budget_tokens(context_budget_tokens)
     if type(auto_code) is not bool:
         raise ValueError("invalid auto_code")
     if type(allow_mcp) is not bool:
@@ -1587,10 +1881,14 @@ def run_unified_chat_turn(prompt: str, *, history: list[dict] | None = None,
 
     steps: list[dict] = []
     answer, error, total = "", "maximum turns reached", 0
+    compaction = None
     turns_limit = max_turns if auto_code else 1
     try:
         for turn_idx in range(1, turns_limit + 1):
-            text = _call_model(messages)
+            model_messages: list[dict[str, str]] = messages
+            if budget_tokens is not None:
+                model_messages, compaction = _compact_context_for_budget(messages, budget_tokens)
+            text = _call_model(model_messages)
             if not isinstance(text, str) or not text.strip() or len(text) > 65536:
                 raise ValueError("expected a non-empty completion of at most 65536 characters")
             if not auto_code:
@@ -1618,6 +1916,7 @@ def run_unified_chat_turn(prompt: str, *, history: list[dict] | None = None,
                 "assistant": text,
                 "code": code,
                 "execution": report,
+                "compaction": compaction,
             })
             messages.extend([
                 {"role": "assistant", "content": text},
@@ -1639,6 +1938,7 @@ def run_unified_chat_turn(prompt: str, *, history: list[dict] | None = None,
         duration_ms=_elapsed(start),
         error=error,
         session_id=session_id,
+        compaction=compaction,
     )
 
 

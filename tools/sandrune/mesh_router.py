@@ -24,9 +24,11 @@ import heapq
 import hmac
 import http.client
 import http.server
+import importlib.util
 import itertools
 import json
 import math
+import os
 from pathlib import Path
 import queue
 import socket
@@ -47,6 +49,22 @@ MAX_RECENT_CALLS = 500
 SPARK_LEN = 32
 PREFIX_CACHE_MAX = 256
 PREFIX_CACHE_TTL_S = 900.0
+# SV-02 cache-aware peer scoring: a prefix key becomes "hot" after this many reuses and is
+# skipped (within a bounded LRU scan window) when the affinity cache must evict.
+HOT_PREFIX_MIN_HITS = 3
+PREFIX_EVICT_SCAN_WINDOW = 16
+PREFIX_REUSE_WEIGHT = 12.0
+PREFIX_REUSE_MIN_SAMPLES = 3
+_CHARS_PER_TOKEN = 4
+CASCADE_TASK_CLASS_DEFAULT = "default"
+_CASCADE_MAX_TIERS = 16
+_CASCADE_REFUSAL_PREFIXES = (
+    "i'm sorry", "i am sorry", "i cannot", "i can't", "i'm unable", "i am unable",
+    "i'm not able", "i am not able", "as an ai", "sorry, i can", "sorry, i cannot",
+)
+_CASCADE_MODULE_KEY = "_sandrune_mesh_router_cascade"
+_CASCADE_ENV = "SANDRUNE_CASCADE_CONFIG"
+_CASCADE_BODY_KEYS = frozenset({"prompt", "tiers", "prompt_tokens", "confidence", "task_class", "thresholds"})
 CIRCUIT_BASE_TTL_S = 30.0
 CIRCUIT_MAX_TTL_S = 120.0
 PRIORITY_MAP = {"P0": 0, "P1": 1, "P2": 2}
@@ -106,6 +124,81 @@ def _reject_json_constant(name: str) -> Any:
     raise ValueError(f"non-finite JSON constant {name} is not allowed")
 
 
+def _check_prompt_text(name: str, value: Any, limit: int) -> str:
+    if not isinstance(value, str) or not value.strip() or len(value) > limit:
+        raise ValueError(f"{name} must contain 1 to {limit} characters")
+    if any((ord(ch) < 32 and ch not in ("\n", "\r", "\t")) or ord(ch) == 127 for ch in value):
+        raise ValueError(f"{name} contains invalid control characters")
+    return value
+
+
+def estimate_prompt_tokens(text: str) -> int:
+    """Deterministic heuristic token estimate (no tokenizer): ~4 chars per token, at least 1."""
+    return max(1, -(-len(text) // _CHARS_PER_TOKEN))
+
+
+def _estimate_messages_tokens(messages: list[dict[str, Any]]) -> int:
+    total = 0
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        content = msg.get("content")
+        if isinstance(content, str):
+            total += len(content)
+        elif content is not None:
+            try:
+                total += len(json.dumps(content, ensure_ascii=True, default=str))
+            except (TypeError, ValueError):
+                pass
+    return max(1, -(-total // _CHARS_PER_TOKEN))
+
+
+def _cascade_module():
+    """Lazily load the sibling cascade_router.py; never a hard import dependency of the router."""
+    module = sys.modules.get(_CASCADE_MODULE_KEY)
+    if module is not None:
+        return module
+    path = _HERE / "cascade_router.py"
+    if not path.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location(_CASCADE_MODULE_KEY, str(path))
+    if spec is None or spec.loader is None:
+        return None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[_CASCADE_MODULE_KEY] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _cascade_tiers_from_list(mod: Any, raw: Any) -> list[Any]:
+    """Build CascadeTier objects from a JSON list (same shape as cascade_router.load_tiers)."""
+    if not isinstance(raw, list) or not raw:
+        raise ValueError("tiers must be a non-empty JSON list of tier objects")
+    if len(raw) > _CASCADE_MAX_TIERS:
+        raise ValueError(f"tiers exceeds the maximum of {_CASCADE_MAX_TIERS} entries")
+    tiers = []
+    for idx, entry in enumerate(raw):
+        if not isinstance(entry, dict):
+            raise ValueError(f"tiers[{idx}] must be a JSON object")
+        missing = sorted(mod.REQUIRED_TIER_KEYS - entry.keys())
+        if missing:
+            raise ValueError(f"tiers[{idx}] is missing required keys: {', '.join(missing)}")
+        tiers.append(mod.CascadeTier(
+            name=entry["name"], model=entry["model"],
+            cost_per_tok=entry["cost_per_tok"], max_ctx=entry["max_ctx"],
+        ))
+    # route_initial/evaluate_escalation re-validate every tier field fail-closed.
+    return tiers
+
+
+def _cascade_refusal(text: str) -> bool:
+    """Heuristic refusal signal from the cheap tier: a short answer that opens with a decline."""
+    stripped = text.strip().lower()
+    if not stripped or len(stripped) > 1024:
+        return False
+    return stripped.startswith(_CASCADE_REFUSAL_PREFIXES)
+
+
 def _normalize_affinity_model(model: str) -> str:
     """Map placeholder model names to the generic KV-affinity bucket."""
     low = str(model or "").strip().lower()
@@ -130,6 +223,39 @@ def _sanitize_text(value: Any, max_len: int = 160) -> str:
         return ""
     cleaned = "".join(ch if 32 <= ord(ch) < 127 else " " for ch in str(value)).strip()
     return cleaned[:max_len]
+
+
+_CASCADE_RECORD_KEYS = ("tier", "model", "escalated", "cost_saved_ratio", "reason", "attempts")
+
+
+def _sanitize_cascade(cascade: dict[str, Any]) -> dict[str, Any]:
+    """Bound a cascade telemetry record to plain, finite, sanitised fields (strict JSON safe)."""
+    out: dict[str, Any] = {}
+    for key in _CASCADE_RECORD_KEYS:
+        if key not in cascade:
+            continue
+        val = cascade[key]
+        if key in ("tier", "reason"):
+            out[key] = _sanitize_text(val, 64)
+        elif key == "model":
+            out[key] = _sanitize_text(val, 96)
+        elif key == "escalated":
+            out[key] = bool(val)
+        elif key == "cost_saved_ratio":
+            num = float(val) if isinstance(val, (int, float)) and not isinstance(val, bool) else 0.0
+            out[key] = round(num, 6) if math.isfinite(num) else 0.0
+        elif key == "attempts" and isinstance(val, list):
+            out[key] = [
+                {
+                    "tier": _sanitize_text(a.get("tier"), 64),
+                    "model": _sanitize_text(a.get("model"), 96),
+                    "node": _sanitize_text(a.get("node"), 64),
+                    "reason": _sanitize_text(a.get("reason"), 64),
+                    "escalated": bool(a.get("escalated")),
+                }
+                for a in val[:_CASCADE_MAX_TIERS] if isinstance(a, dict)
+            ]
+    return out
 
 
 def _utc_iso(ts: float | None = None) -> str:
@@ -406,6 +532,7 @@ class MeshTelemetryHub:
         completion_tokens: int = 0,
         cached_tokens: int = 0,
         error: str = "",
+        cascade: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         with self._lock:
             rec = self.active_calls.pop(call_id, None)
@@ -424,6 +551,8 @@ class MeshTelemetryHub:
                 rec["link_mode"] = _sanitize_text(link_mode, 24)
             if failover is not None:
                 rec["failover"] = _sanitize_text(failover, 96)
+            if isinstance(cascade, dict):
+                rec["cascade"] = _sanitize_cascade(cascade)
             rec["ttft_ms"] = round(float(ttft_ms), 1) if ttft_ms is not None and math.isfinite(float(ttft_ms)) else None
             rec["latency_ms"] = round(float(latency_ms) if latency_ms is not None else elapsed_ms, 1)
             tps = float(tok_per_sec) if tok_per_sec is not None and math.isfinite(float(tok_per_sec)) and float(tok_per_sec) >= 0 else None
@@ -444,6 +573,22 @@ class MeshTelemetryHub:
         with self._lock:
             val = self._ewma_tps.get(node_id)
             return round(val, 2) if val is not None else None
+
+    def cascade_summary(self) -> dict[str, Any]:
+        """SV-09 cascade telemetry over the recent-call window (calls, escalations, saved cost)."""
+        with self._lock:
+            recent = [c["cascade"] for c in self.recent_calls if isinstance(c.get("cascade"), dict)]
+        escalations = sum(1 for c in recent if c.get("escalated"))
+        saved = [
+            float(c["cost_saved_ratio"]) for c in recent
+            if not c.get("escalated") and isinstance(c.get("cost_saved_ratio"), (int, float))
+            and math.isfinite(float(c["cost_saved_ratio"]))
+        ]
+        return {
+            "calls": len(recent),
+            "escalations": escalations,
+            "avg_cost_saved_ratio": round(sum(saved) / len(saved), 4) if saved else 0.0,
+        }
 
     def kpi_summary(self) -> dict[str, Any]:
         with self._lock:
@@ -513,6 +658,7 @@ class MeshRouter:
         circuit_base_ttl_s: float = CIRCUIT_BASE_TTL_S,
         max_concurrent: int = 8,
         control_state_path: Path | None = None,
+        cascade_config_path: str | Path | None = None,
     ) -> None:
         self.hub = hub if hub is not None else MeshTelemetryHub()
         self.pool = mesh.PinnedConnectionPool(idle_ttl_s=4.0, max_per_key=4, max_keys=64)
@@ -524,9 +670,45 @@ class MeshRouter:
         self.circuit_breakers: dict[str, dict[str, Any]] = {}
         self.route_overrides: dict[str, str] = {}
         self._prefix_affinity: OrderedDict[tuple[str, str], tuple[str, float]] = OrderedDict()
+        # SV-02: per-key reuse counts (hot-prefix eviction protection) and per-node prefix-hit stats.
+        self._prefix_key_hits: dict[tuple[str, str], int] = {}
+        self._prefix_node_stats: OrderedDict[str, dict[str, int]] = OrderedDict()
         self._control_state_path = Path(control_state_path) if control_state_path is not None else None
+        # SV-09: optional cheap-first cascade tiers; fail closed on a missing/symlink/corrupt config.
+        self.cascade_tiers: tuple[Any, ...] | None = None
+        self.cascade_config_path: Path | None = self._load_cascade_tiers(cascade_config_path)
         if self._control_state_path is not None:
             self._load_control_state()
+
+    def _load_cascade_tiers(self, cascade_config_path: str | Path | None) -> Path | None:
+        """Resolve and load cascade tiers (explicit path, else SANDRUNE_CASCADE_CONFIG); None when unset.
+
+        Fail closed: a configured path that is missing, a symlink, unreadable, or not a valid
+        tiers JSON raises ValueError before the router ever serves a request.
+        """
+        raw: Any = cascade_config_path
+        if raw is None:
+            env = os.environ.get(_CASCADE_ENV)
+            if env is not None and env.strip():
+                raw = env.strip()
+        if raw is None:
+            return None
+        if not isinstance(raw, (str, os.PathLike)) or not str(raw).strip():
+            raise ValueError("cascade_config_path must be a non-empty path")
+        path = Path(str(raw))
+        if path.is_symlink():
+            raise ValueError(f"cascade config must not be a symlink: {path}")
+        if not path.is_file():
+            raise ValueError(f"cascade config not found: {path}")
+        mod = _cascade_module()
+        if mod is None:
+            raise RuntimeError("SandRunes cascade router module unavailable")
+        try:
+            tiers = mod.load_tiers(path)
+        except (ValueError, OSError) as exc:
+            raise ValueError(f"invalid cascade config {path}: {exc}") from exc
+        self.cascade_tiers = tuple(tiers)
+        return path
 
     def _load_control_state(self) -> None:
         path = self._control_state_path
@@ -585,6 +767,7 @@ class MeshRouter:
 
     def control_state(self) -> dict[str, Any]:
         now = time.monotonic()
+        prefix_cache = self.prefix_cache_state()  # takes self._lock (non-reentrant): read before the main lock
         with self._lock:
             cb_out: dict[str, dict[str, Any]] = {}
             for nid, cb in self.circuit_breakers.items():
@@ -598,6 +781,12 @@ class MeshRouter:
                 "circuit_breakers": cb_out,
                 "route_overrides": dict(self.route_overrides),
                 "circuit_ttl_s": self._circuit_base_ttl,
+                "prefix_cache": prefix_cache,
+                "cascade": {
+                    "configured": self.cascade_tiers is not None,
+                    "config_path": str(self.cascade_config_path) if self.cascade_config_path else None,
+                    "tiers": [t.name for t in self.cascade_tiers] if self.cascade_tiers else [],
+                },
             }
 
     def record_failure(self, node_id: str, error: str) -> None:
@@ -616,7 +805,48 @@ class MeshRouter:
             }
         self.hub.publish("control", self.control_state())
 
-    def record_success(self, node_id: str, prefix_hash: str = "", model: str = "") -> None:
+    def _evict_prefix_entries_locked(self) -> None:
+        """Keep the prefix affinity LRU bounded while protecting hot (reused) prefixes.
+
+        Scan only the oldest PREFIX_EVICT_SCAN_WINDOW entries and drop the first cold one
+        (reuse count < HOT_PREFIX_MIN_HITS); if that whole window is hot, fall back to pure LRU.
+        Caller must hold self._lock.
+        """
+        while len(self._prefix_affinity) > PREFIX_CACHE_MAX:
+            victim: tuple[str, str] | None = None
+            for idx, key in enumerate(self._prefix_affinity):
+                if idx >= PREFIX_EVICT_SCAN_WINDOW:
+                    break
+                if self._prefix_key_hits.get(key, 0) < HOT_PREFIX_MIN_HITS:
+                    victim = key
+                    break
+            if victim is None:
+                victim = next(iter(self._prefix_affinity))
+            self._prefix_affinity.pop(victim, None)
+            self._prefix_key_hits.pop(victim, None)
+
+    def _record_prefix_node_stats_locked(self, node_id: str, prefix_hit: bool) -> None:
+        if not node_id:
+            return
+        stats = self._prefix_node_stats.get(node_id)
+        if stats is None:
+            stats = {"hits": 0, "routes": 0}
+            self._prefix_node_stats[node_id] = stats
+        self._prefix_node_stats.move_to_end(node_id)
+        stats["routes"] = min(2**31 - 1, stats["routes"] + 1)
+        if prefix_hit:
+            stats["hits"] = min(2**31 - 1, stats["hits"] + 1)
+        while len(self._prefix_node_stats) > MAX_CONTROL_ENTRIES:
+            self._prefix_node_stats.popitem(last=False)
+
+    def record_success(self, node_id: str, prefix_hash: str = "", model: str = "", prefix_hit: bool = False) -> None:
+        """Clear the circuit for node_id and warm prefix affinity.
+
+        prefix_hit=True marks that node_id was chosen because it already held this prefix
+        (SV-02 cache-aware scoring input); repeated (prefix, model) keys count as hot reuses.
+        """
+        if type(prefix_hit) is not bool:
+            raise ValueError("prefix_hit must be a bool")
         changed = False
         now = time.monotonic()
         with self._lock:
@@ -631,10 +861,11 @@ class MeshRouter:
                 if model_key:
                     keys.append((prefix_hash, ""))
                 for key in keys:
+                    self._prefix_key_hits[key] = min(255, self._prefix_key_hits.get(key, 0) + 1)
                     self._prefix_affinity[key] = (node_id, now)
                     self._prefix_affinity.move_to_end(key)
-                while len(self._prefix_affinity) > PREFIX_CACHE_MAX:
-                    self._prefix_affinity.popitem(last=False)
+                self._evict_prefix_entries_locked()
+            self._record_prefix_node_stats_locked(node_id, prefix_hit)
         if changed:
             self.hub.publish("control", self.control_state())
 
@@ -652,10 +883,32 @@ class MeshRouter:
                 nid, ts = entry
                 if (now - ts) > PREFIX_CACHE_TTL_S:
                     self._prefix_affinity.pop(key, None)
+                    self._prefix_key_hits.pop(key, None)
                     continue
                 self._prefix_affinity.move_to_end(key)
                 return nid
             return None
+
+    def prefix_cache_state(self) -> dict[str, Any]:
+        """SV-02: bounded snapshot of prefix-affinity reuse for operators and tests."""
+        with self._lock:
+            hits = dict(self._prefix_key_hits)
+            entries = len(self._prefix_affinity)
+            per_node = {nid: dict(stats) for nid, stats in self._prefix_node_stats.items()}
+        return {
+            "entries": entries,
+            "max_entries": PREFIX_CACHE_MAX,
+            "hot_entries": sum(1 for n in hits.values() if n >= HOT_PREFIX_MIN_HITS),
+            "hot_min_hits": HOT_PREFIX_MIN_HITS,
+            "per_node": per_node,
+        }
+
+    def _prefix_reuse_ratio_locked(self, node_id: str) -> float | None:
+        """SV-02: share of a node's successful routes that were prefix-affinity hits (None = too few samples)."""
+        stats = self._prefix_node_stats.get(node_id)
+        if not stats or stats["routes"] < PREFIX_REUSE_MIN_SAMPLES:
+            return None
+        return stats["hits"] / stats["routes"]
 
     def apply_control(self, payload: dict[str, Any]) -> dict[str, Any]:
         action = str(payload.get("action") or "").strip().lower()
@@ -770,6 +1023,12 @@ class MeshRouter:
         if ewma is not None and ewma > 0:
             score += min(20.0, ewma / 4.0)
 
+        # SV-02 cache-aware scoring: favour nodes with a proven prefix-reuse track record.
+        with self._lock:
+            reuse = self._prefix_reuse_ratio_locked(nid)
+        if reuse is not None and reuse > 0:
+            score += PREFIX_REUSE_WEIGHT * reuse
+
         transport = str(node.get("transport") or "lan").lower()
         link_mode = str(node.get("link_mode") or "unknown").lower()
         if transport == "loopback" or node.get("is_local"):
@@ -831,6 +1090,153 @@ class MeshRouter:
         scored.sort(key=lambda pair: -pair[0])
         return [n for _, n in scored]
 
+    # ------------------------------------------------------------------ SV-09 cascade
+
+    def _cascade_begin(
+        self,
+        req_model: str,
+        messages: list[dict[str, Any]],
+        *,
+        escalate: bool = False,
+        confidence: float | None = None,
+    ) -> dict[str, Any] | None:
+        """Return the initial cascade context for this request, or None when cascade routing is off.
+
+        Active only when tiers are configured and the request asks for "cascade" (or "auto").
+        Asking for "cascade" without configured tiers fails closed.
+        """
+        tiers = self.cascade_tiers
+        low = str(req_model or "").strip().lower()
+        if tiers is None:
+            if low == "cascade":
+                raise RuntimeError("cascade routing requested but no cascade tiers are configured")
+            return None
+        if low not in ("cascade", "auto"):
+            return None
+        if type(escalate) is not bool:
+            raise ValueError("escalate must be a bool")
+        if confidence is not None and (
+            isinstance(confidence, bool) or not isinstance(confidence, (int, float))
+            or not math.isfinite(float(confidence)) or not 0.0 <= float(confidence) <= 1.0
+        ):
+            raise ValueError("confidence must be a number in [0, 1]")
+        mod = _cascade_module()
+        if mod is None:
+            raise RuntimeError("SandRunes cascade router module unavailable")
+        prompt_tokens = _estimate_messages_tokens(messages)
+        initial = mod.route_initial(
+            tiers,
+            prompt_tokens=prompt_tokens,
+            task_class=CASCADE_TASK_CLASS_DEFAULT,
+            force_heavy=escalate,
+        )
+        return {
+            "module": mod,
+            "prompt_tokens": prompt_tokens,
+            "confidence": None if confidence is None else float(confidence),
+            "tier": initial.selected_tier,
+            "model": initial.model,
+            "initial": initial,
+            "escalated": False,
+            "attempts": [],
+        }
+
+    def _cascade_evaluate(
+        self,
+        ctx: dict[str, Any],
+        *,
+        content: str,
+        reasoning: str,
+        finish_reason: str,
+    ) -> Any:
+        """Judge one cheap-tier answer: escalate on empty/refusal/length-cap/low-confidence signals."""
+        mod = ctx["module"]
+        text = (content or "").strip()
+        schema_valid = bool(text or (reasoning or "").strip()) and not _cascade_refusal(text)
+        confidence = ctx["confidence"] if ctx["confidence"] is not None else 1.0
+        return mod.evaluate_escalation(
+            self.cascade_tiers,
+            current_tier=ctx["tier"],
+            confidence=confidence,
+            task_class=CASCADE_TASK_CLASS_DEFAULT,
+            prompt_tokens=ctx["prompt_tokens"],
+            finish_reason=finish_reason or "stop",
+            schema_valid=schema_valid,
+        )
+
+    def plan_cascade(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Pure planning decision for POST /v1/cascade/plan (no node is contacted).
+
+        tiers come from the request body or, when omitted, from the configured cascade file.
+        Raises ValueError for any invalid input (fail closed) and RuntimeError when the
+        cascade module is unavailable.
+        """
+        mod = _cascade_module()
+        if mod is None:
+            raise RuntimeError("SandRunes cascade router module unavailable")
+        if not isinstance(body, dict):
+            raise ValueError("body must be a JSON object")
+        unknown = sorted(str(k) for k in body if k not in _CASCADE_BODY_KEYS)
+        if unknown:
+            raise ValueError(f"body has unknown keys: {', '.join(unknown)}")
+        prompt = _check_prompt_text("prompt", body.get("prompt"), 32768)
+        tiers_raw = body.get("tiers")
+        if tiers_raw is None:
+            tiers = self.cascade_tiers
+            if tiers is None:
+                raise ValueError(
+                    f"cascade_not_configured: supply 'tiers' or set {_CASCADE_ENV} on the router"
+                )
+            source = "config"
+        else:
+            tiers = tuple(_cascade_tiers_from_list(mod, tiers_raw))
+            source = "request"
+        prompt_tokens = body.get("prompt_tokens")
+        if prompt_tokens is None:
+            prompt_tokens = estimate_prompt_tokens(prompt)
+        elif isinstance(prompt_tokens, bool) or not isinstance(prompt_tokens, int) or not 0 <= prompt_tokens <= 10**9:
+            raise ValueError("prompt_tokens must be an integer in [0, 1000000000]")
+        confidence = body.get("confidence")
+        if confidence is not None and (
+            isinstance(confidence, bool) or not isinstance(confidence, (int, float))
+            or not math.isfinite(float(confidence)) or not 0.0 <= float(confidence) <= 1.0
+        ):
+            raise ValueError("confidence must be a number in [0, 1]")
+        task_class = body.get("task_class")
+        if task_class is None:
+            task_class = CASCADE_TASK_CLASS_DEFAULT
+        if not isinstance(task_class, str) or not task_class.strip() or len(task_class) > 64 \
+                or any(ord(ch) < 32 or ord(ch) == 127 for ch in task_class):
+            raise ValueError("task_class must be a short printable string")
+        thresholds = body.get("thresholds")
+        if thresholds is not None and not isinstance(thresholds, dict):
+            raise ValueError("thresholds must be a JSON object or null")
+        initial = mod.route_initial(tiers, prompt_tokens=prompt_tokens, task_class=task_class)
+        decision = initial
+        if confidence is not None:
+            decision = mod.evaluate_escalation(
+                tiers,
+                current_tier=initial.selected_tier,
+                confidence=float(confidence),
+                task_class=task_class,
+                prompt_tokens=prompt_tokens,
+                thresholds=thresholds,
+            )
+        return {
+            "schema": mod.SCHEMA,
+            "tier": decision.selected_tier,
+            "model": decision.model,
+            "escalated": decision.escalated,
+            "cost_saved_ratio": 0.0 if decision.escalated else initial.est_compute_saved_ratio,
+            "reason": decision.reason,
+            "confidence": decision.confidence,
+            "threshold": decision.threshold,
+            "task_class": decision.task_class,
+            "prompt_tokens": prompt_tokens,
+            "initial_tier": initial.selected_tier,
+            "tiers_source": source,
+        }
+
     def stream_chat_routed(
         self,
         *,
@@ -845,11 +1251,19 @@ class MeshRouter:
         trusted_only: bool = True,
         max_stream_bytes: int = MAX_STREAM_BYTES,
         stream_deadline_s: float = STREAM_DEADLINE_S,
+        escalate: bool = False,
+        confidence: float | None = None,
     ) -> dict[str, Any]:
         """
         Execute an OpenAI-compatible chat completion across ranked mesh candidates
         with priority gating, keep-alive pooling, automatic pre-first-byte failover,
         and live telemetry hub recording.
+
+        When cascade tiers are configured and body["model"] is "cascade" (or "auto"),
+        SV-09 routes cheap-first: the cheapest fitting tier's model is requested first
+        and the request escalates to the next tier only on an empty/refusal/length-cap/
+        low-confidence signal or an explicit escalate=True (X-Mesh-Escalate). Deltas are
+        buffered until that judgement so nothing cheap is streamed before a possible retry.
         """
         messages = body.get("messages") if isinstance(body.get("messages"), list) else []
         req_model = str(body.get("model") or "")
@@ -859,10 +1273,14 @@ class MeshRouter:
                 prompt_preview = str(msg.get("content") or "")[:96]
                 break
         prefix_hash = compute_prefix_hash(messages)
+        cascade = self._cascade_begin(req_model, messages, escalate=escalate, confidence=confidence)
+        current_model = cascade["model"] if cascade is not None else req_model
+        trusted_nodes = [n for n in nodes if mesh.is_trusted_mesh_node(n)] if trusted_only else nodes
+        prefix_nid = self.lookup_prefix_node(prefix_hash, current_model)
         candidates = self.select_candidates(
-            [n for n in nodes if mesh.is_trusted_mesh_node(n)] if trusted_only else nodes,
+            trusted_nodes,
             messages=messages,
-            requested_model=req_model,
+            requested_model=current_model,
             route=route,
         )
         if not candidates:
@@ -879,7 +1297,7 @@ class MeshRouter:
                 nid = str(cand.get("id") or "")
                 nname = str(cand.get("name") or cand.get("host") or "")
                 link_mode = str(cand.get("link_mode") or "unknown")
-                model_use = req_model if req_model and req_model != "auto" else (cand.get("active_model") or "local")
+                model_use = current_model if current_model and current_model != "auto" else (cand.get("active_model") or "local")
                 failover_tag = f"{primary_name}->{nname}" if idx > 0 else ""
                 call_id = self.hub.start_call(
                     route=route,
@@ -899,6 +1317,9 @@ class MeshRouter:
                 first_tok_ms: float | None = None
                 content_parts: list[str] = []
                 reasoning_parts: list[str] = []
+                # SV-09: hold deltas back until the cascade judgement so an escalation never leaks cheap output.
+                forward_events = on_event if cascade is None else None
+                pending_deltas: list[dict[str, Any]] = []
                 upstream_finish = ""
                 stream_chunks = 0
                 stream_bytes = 0
@@ -1029,17 +1450,19 @@ class MeshRouter:
                                     reasoning_parts.append(th_txt)
                                     has_tok = True
                                 if delta.get("content"):
-                                    if on_event is None:
+                                    if forward_events is None:
                                         content_parts.append(str(delta["content"]))
                                     has_tok = True
                                     emitted_any = True
                                 if has_tok:
                                     stream_chunks += 1
-                                if on_event is not None:
+                                if forward_events is not None:
                                     try:
-                                        on_event(delta)
+                                        forward_events(delta)
                                     except OSError as exc:
                                         raise _ClientDisconnected(str(exc)) from exc
+                                elif has_tok and cascade is not None:
+                                    pending_deltas.append(dict(delta))
                     mesh.drain_and_release_pooled_conn(
                         self.pool,
                         pinned,
@@ -1052,7 +1475,75 @@ class MeshRouter:
                     lat_ms = (time.monotonic() - t0) * 1000.0
                     eff_toks = comp_toks if comp_toks > 0 else stream_chunks
                     tps = (eff_toks / max(0.001, (lat_ms - (first_tok_ms or 0.0)) / 1000.0)) if eff_toks > 0 else None
-                    self.record_success(nid, prefix_hash=prefix_hash, model=model_use)
+                    self.record_success(nid, prefix_hash=prefix_hash, model=model_use, prefix_hit=(prefix_nid == nid))
+                    cascade_rec: dict[str, Any] | None = None
+                    if cascade is not None:
+                        decision = self._cascade_evaluate(
+                            cascade,
+                            content="".join(content_parts),
+                            reasoning="".join(reasoning_parts),
+                            finish_reason=upstream_finish,
+                        )
+                        next_candidates: list[dict[str, Any]] = []
+                        if decision.escalated:
+                            # An escalation is only real on a node that advertises the heavier model;
+                            # otherwise stay on the cheap answer (honest escalation_unavailable).
+                            next_model = str(decision.model or "").strip().lower()
+                            next_candidates = [
+                                n for n in self.select_candidates(
+                                    trusted_nodes,
+                                    messages=messages,
+                                    requested_model=decision.model,
+                                    route=route,
+                                )
+                                if _node_model_match_rank(n, next_model) > 0
+                            ]
+                        escalated_now = decision.escalated and bool(next_candidates)
+                        stay_reason = decision.reason if (not decision.escalated or escalated_now) else "escalation_unavailable"
+                        cascade["attempts"].append({
+                            "tier": cascade["tier"],
+                            "model": model_use,
+                            "node": nname,
+                            "reason": stay_reason,
+                            "escalated": escalated_now,
+                        })
+                        if escalated_now:
+                            cascade["escalated"] = True
+                            cascade_rec = {
+                                "tier": cascade["tier"], "model": model_use, "escalated": True,
+                                "cost_saved_ratio": 0.0, "reason": stay_reason,
+                                "attempts": list(cascade["attempts"]),
+                            }
+                            self.hub.publish("cascade", {"call_id": call_id, "node": nname, **_sanitize_cascade(cascade_rec)})
+                            self.hub.finish_call(
+                                call_id, status=200, ttft_ms=first_tok_ms, latency_ms=lat_ms, tok_per_sec=tps,
+                                prompt_tokens=prompt_toks, completion_tokens=eff_toks, cached_tokens=cached_toks,
+                                cascade=cascade_rec,
+                            )
+                            # Discard the cheap answer and retry on the next tier (bounded by the tier count:
+                            # evaluate_escalation reports at_top_tier instead of escalating past the heaviest tier).
+                            cascade["tier"] = decision.selected_tier
+                            current_model = decision.model
+                            cascade["model"] = current_model
+                            prefix_nid = self.lookup_prefix_node(prefix_hash, current_model)
+                            candidates.extend(next_candidates)
+                            continue
+                        # Final record describes the whole request: escalated iff any attempt was promoted,
+                        # and the cheap-tier saving only counts when the request stayed cheap.
+                        request_escalated = bool(cascade.get("escalated"))
+                        cascade_rec = {
+                            "tier": cascade["tier"], "model": model_use, "escalated": request_escalated,
+                            "cost_saved_ratio": 0.0 if request_escalated else cascade["initial"].est_compute_saved_ratio,
+                            "reason": stay_reason, "attempts": list(cascade["attempts"]),
+                        }
+                        self.hub.publish("cascade", {"call_id": call_id, "node": nname, **_sanitize_cascade(cascade_rec)})
+                    # SV-09: nothing was streamed before the judgement; replay the buffered deltas now.
+                    if forward_events is None and on_event is not None:
+                        for delta in pending_deltas:
+                            try:
+                                on_event(delta)
+                            except OSError as exc:
+                                raise _ClientDisconnected(str(exc)) from exc
                     finished = self.hub.finish_call(
                         call_id,
                         status=200,
@@ -1062,8 +1553,9 @@ class MeshRouter:
                         prompt_tokens=prompt_toks,
                         completion_tokens=eff_toks,
                         cached_tokens=cached_toks,
+                        cascade=cascade_rec,
                     )
-                    return {
+                    result: dict[str, Any] = {
                         "ok": True,
                         "call_id": call_id,
                         "node_id": nid,
@@ -1081,6 +1573,9 @@ class MeshRouter:
                         },
                         "telemetry": finished,
                     }
+                    if cascade_rec is not None:
+                        result["cascade"] = _sanitize_cascade(cascade_rec)
+                    return result
                 except _ClientDisconnected:
                     lat_ms = (time.monotonic() - t0) * 1000.0
                     eff_toks = comp_toks if comp_toks > 0 else stream_chunks
@@ -1773,6 +2268,23 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
                 return 415, "unsupported_media_type"
         return None
 
+    def _cascade_headers(self) -> tuple[bool, float | None]:
+        """Parse X-Mesh-Escalate / X-Mesh-Confidence (SV-09); fail closed on malformed values."""
+        raw_escalate = (self.headers.get("X-Mesh-Escalate") or "").strip().lower()
+        if raw_escalate not in ("", "0", "1", "true", "false", "yes", "no"):
+            raise ValueError("X-Mesh-Escalate must be a boolean flag")
+        escalate = raw_escalate in ("1", "true", "yes")
+        raw_conf = (self.headers.get("X-Mesh-Confidence") or "").strip()
+        confidence: float | None = None
+        if raw_conf:
+            try:
+                confidence = float(raw_conf)
+            except ValueError as exc:
+                raise ValueError("X-Mesh-Confidence must be a number in [0, 1]") from exc
+            if not math.isfinite(confidence) or not 0.0 <= confidence <= 1.0:
+                raise ValueError("X-Mesh-Confidence must be a number in [0, 1]")
+        return escalate, confidence
+
     def do_GET(self) -> None:
         srv: SandruneRouterHTTPServer = self.server  # type: ignore[assignment]
         path = self.path.split("?", 1)[0]
@@ -1906,12 +2418,30 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
             srv.invalidate_topology()
             self._send_json(200, res)
             return
+        if path == "/v1/cascade/plan":
+            # SV-09 pure planning endpoint: same auth/origin/body guards as every other POST above;
+            # never contacts a node. Invalid input answers 400 (never 429, never swallowed).
+            try:
+                plan = srv.router.plan_cascade(body)
+            except ValueError as exc:
+                self._send_json(400, {"error": _sanitize_text(exc, 160)})
+                return
+            except RuntimeError as exc:
+                self._send_json(503, {"error": _sanitize_text(exc, 160)})
+                return
+            self._send_json(200, plan)
+            return
         if path == "/v1/chat/completions":
             topo = srv.get_topology()
             route = self.headers.get("X-Mesh-Route") or "auto"
             prio = self.headers.get("X-Mesh-Priority") or "P1"
             client = self.headers.get("X-Mesh-Client") or "api"
             want_stream = bool(body.get("stream", False))
+            try:
+                escalate, confidence = self._cascade_headers()
+            except ValueError as exc:
+                self._send_json(400, {"error": _sanitize_text(exc, 120)})
+                return
             if want_stream:
                 # Defer the 200 until the first real chunk so a pre-first-byte
                 # failure can still answer with an honest HTTP 503 JSON body.
@@ -1941,6 +2471,8 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
                         priority=prio,
                         client=client,
                         on_event=_emit,
+                        escalate=escalate,
+                        confidence=confidence,
                     )
                 except RuntimeError as exc:
                     if not stream_state["sent"]:
@@ -1972,6 +2504,8 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
                     route=route,
                     priority=prio,
                     client=client,
+                    escalate=escalate,
+                    confidence=confidence,
                 )
             except RuntimeError as exc:
                 self._send_json(503, {"error": _sanitize_text(exc, 160)})
@@ -1983,6 +2517,10 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
             }
             if res.get("failover"):
                 extra["X-Sandrune-Failover"] = _sanitize_text(res["failover"], 96)
+            cascade_info = res.get("cascade")
+            if isinstance(cascade_info, dict):
+                extra["X-Sandrune-Cascade"] = _sanitize_text(cascade_info.get("tier"), 64)
+                extra["X-Sandrune-Escalated"] = "true" if cascade_info.get("escalated") else "false"
             msg: dict[str, Any] = {"role": "assistant", "content": res["content"]}
             if res.get("reasoning_content"):
                 msg["reasoning_content"] = res["reasoning_content"]
