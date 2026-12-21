@@ -21,6 +21,7 @@ import SwiftUI
             )]
         )
         model.contextSize = 8192
+        model.kvBytesPerToken = 32_768 // q4_0 KV + FlashAttention: saves ~768 MiB on 8 GB iPad M2
         model.maxTokens = 512
         model.temperature = 0
         model.topP = 1

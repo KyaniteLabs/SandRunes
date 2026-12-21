@@ -180,6 +180,13 @@ build_slice() {
         -DLLAMA_SUBPROCESS=OFF
     )
 
+    if [[ "${slice_name}" == "OS64" ]]; then
+        cmake_args+=(
+            "-DCMAKE_C_FLAGS=-march=armv8.4-a+fp16+dotprod"
+            "-DCMAKE_CXX_FLAGS=-march=armv8.4-a+fp16+dotprod"
+        )
+    fi
+
     run_cmd cmake "${cmake_args[@]}"
     run_cmd cmake --build "${slice_build}" --config Release --target llama --parallel "${JOBS}"
 
