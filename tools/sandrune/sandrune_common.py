@@ -6,7 +6,34 @@ import json
 import os
 import tempfile
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping, MutableMapping
+
+
+def get_sandrunes_env(
+    suffix: str,
+    default: str = "",
+    environ: Mapping[str, str] | None = None,
+) -> str:
+    """Read SANDRUNES_<suffix> with backwards-compatible fallback to SANDRUNE_<suffix>."""
+    env = os.environ if environ is None else environ
+    key = suffix.lstrip("_")
+    plural = env.get(f"SANDRUNES_{key}")
+    if plural is not None and plural != "":
+        return plural
+    singular = env.get(f"SANDRUNE_{key}")
+    if singular is not None and singular != "":
+        return singular
+    return default
+
+
+def normalize_sandrunes_env(env: MutableMapping[str, str]) -> MutableMapping[str, str]:
+    """Mirror SANDRUNES_<KEY> vars to SANDRUNE_<KEY> for native binaries without overwriting explicit SANDRUNE_<KEY>."""
+    for key, value in list(env.items()):
+        if key.startswith("SANDRUNES_") and len(key) > len("SANDRUNES_"):
+            legacy_key = "SANDRUNE_" + key[len("SANDRUNES_"):]
+            if not env.get(legacy_key):
+                env[legacy_key] = value
+    return env
 
 
 def atomic_write_bytes(

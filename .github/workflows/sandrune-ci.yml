@@ -1,4 +1,4 @@
-name: Sandrune CI
+name: SandRunes CI
 
 on:
   push:

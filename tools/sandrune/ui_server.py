@@ -4,8 +4,8 @@ Opt-in local Web GUI manager and read-only HTTP API server for SandRunes.
 
 Default installs ship CLI + TUI only (0 GUI files installed).
 Users explicitly opt in with:
-  sandrune ui install
-  sandrune ui serve
+  sandrunes ui install
+  sandrunes ui serve
 
 Pure Python 3 standard library -- zero third-party dependencies, zero Electron.
 All GET routes are read-only. Chat streaming, Code Mode and offline dictation (/api/stt/*) accept bounded
@@ -636,7 +636,7 @@ def ui_status(prefix: str | None = None) -> dict[str, Any]:
             "status": "not_installed",
             "install_dir": sanitize_path_display(ui_dir),
             "install_dir_abs": str(ui_dir),
-            "hint": "Run 'sandrune ui install' to install the opt-in web GUI (< 280 KB, zero Electron).",
+            "hint": "Run 'sandrunes ui install' to install the opt-in web GUI (< 280 KB, zero Electron).",
         }
     if idx_p.is_symlink() or man_p.is_symlink():
         return {
@@ -645,7 +645,7 @@ def ui_status(prefix: str | None = None) -> dict[str, Any]:
             "status": "corrupt",
             "install_dir": sanitize_path_display(ui_dir),
             "install_dir_abs": str(ui_dir),
-            "error": "Refusing symlinked UI asset or manifest. Remove the symlink or run 'sandrune ui uninstall' before 'sandrune ui install'.",
+            "error": "Refusing symlinked UI asset or manifest. Remove the symlink or run 'sandrunes ui uninstall' before 'sandrunes ui install'.",
         }
     if not idx_p.is_file() or not man_p.is_file():
         return {
@@ -654,7 +654,7 @@ def ui_status(prefix: str | None = None) -> dict[str, Any]:
             "status": "corrupt",
             "install_dir": sanitize_path_display(ui_dir),
             "install_dir_abs": str(ui_dir),
-            "error": "Incomplete installation (missing index.html or manifest.json). Run 'sandrune ui install' to repair.",
+            "error": "Incomplete installation (missing index.html or manifest.json). Run 'sandrunes ui install' to repair.",
         }
     try:
         raw_html = _read_regular_file_nofollow(idx_p, max_bytes=UI_MAX_BUNDLE_BYTES + 1)
@@ -687,7 +687,7 @@ def ui_status(prefix: str | None = None) -> dict[str, Any]:
     if not size_ok:
         out["error"] = f"Bundle size {len(raw_html)} bytes violates limit (< {UI_MAX_BUNDLE_BYTES} bytes)"
     elif not sha_ok:
-        out["error"] = "SHA-256 verification failed; run 'sandrune ui install' to reinstall cleanly."
+        out["error"] = "SHA-256 verification failed; run 'sandrunes ui install' to reinstall cleanly."
     return out
 
 
@@ -967,8 +967,8 @@ class LiveProbeProvider:
                 "size_gib": round(m.size_gib, 3),
                 "tag": sanitize_text(m.tag),
                 "shards_note": sanitize_text(m.shards_note),
-                "advise_cmd": f"sandrune advise {_quote_display_path(disp_path)}",
-                "serve_cmd": f"sandrune serve {_quote_display_path(disp_path)} --alias {alias} --port 8080 --foreground",
+                "advise_cmd": f"sandrunes advise {_quote_display_path(disp_path)}",
+                "serve_cmd": f"sandrunes serve {_quote_display_path(disp_path)} --alias {alias} --port 8080 --foreground",
             })
         return {
             "memory": {
@@ -1151,7 +1151,7 @@ class LiveProbeProvider:
                     f"Reference DRAM bandwidth is {local_bw:.1f} GB/s. "
                     + (f"Latest evolution receipt reports {local_pct:.1f}% of roof." if local_pct is not None else "Run a local memory-roof probe to measure roof percentage.")
                     if local_bw is not None
-                    else "Live local telemetry active. Run 'sandrune doctor' or 'sandrune bench' to measure local memory bandwidth."
+                    else "Live local telemetry active. Run 'sandrunes doctor' or 'sandrunes bench' to measure local memory bandwidth."
                 ),
                 "summary": f"Local \u00b7 {local_dev}" + (f" \u00b7 DRAM ref {local_bw:.1f} GB/s" if local_bw else ""),
             })
@@ -1416,7 +1416,7 @@ class LiveProbeProvider:
         if quarantined:
             return 403, {"error": "token_quarantined", "detail": "Saved control token quarantined (IP/scheme mismatch)"}
         if not ctrl_token:
-            return 401, {"error": "control_token_required", "detail": "Save node --control-token with `sandrune peers --add` first"}
+            return 401, {"error": "control_token_required", "detail": "Save node --control-token with `sandrunes peers --add` first"}
 
         fwd: dict[str, Any] = {}
         if action in ("model_start", "model_swap"):
@@ -2449,7 +2449,7 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
                     raise _RequestError(
                         403,
                         "stdio_cli_only",
-                        "Registering stdio MCP servers is CLI-only for security (run 'sandrune mcp add <name> --transport stdio --cmd ...').",
+                        "Registering stdio MCP servers is CLI-only for security (run 'sandrunes mcp add <name> --transport stdio --cmd ...').",
                     )
                 if t_norm != "http":
                     raise ValueError("Web GUI MCP registration only supports 'http' transport")
@@ -3153,12 +3153,12 @@ def create_ui_server(
     if not st.get("installed"):
         raise RuntimeError(
             "SandRunes opt-in web GUI is not installed "
-            f"(checked {st['install_dir']}). Run 'sandrune ui install' first."
+            f"(checked {st['install_dir']}). Run 'sandrunes ui install' first."
         )
     if not st.get("verified"):
         raise RuntimeError(
             f"SandRunes web GUI integrity check failed: {st.get('error', 'corrupt installation')}. "
-            "Run 'sandrune ui install' to reinstall cleanly."
+            "Run 'sandrunes ui install' to reinstall cleanly."
         )
 
     idx_path = Path(st["install_dir_abs"]) / INDEX_FILENAME
@@ -3167,7 +3167,7 @@ def create_ui_server(
     if not (0 < len(html_bytes) < UI_MAX_BUNDLE_BYTES) or sha256_bytes(html_bytes) != expected_sha:
         raise RuntimeError(
             "SandRunes web GUI bundle changed during load (SHA-256 mismatch). "
-            "Run 'sandrune ui install' to reinstall cleanly."
+            "Run 'sandrunes ui install' to reinstall cleanly."
         )
     provider = LiveProbeProvider(
         ui_meta=st,

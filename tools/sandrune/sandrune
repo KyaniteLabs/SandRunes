@@ -2,23 +2,23 @@
 """
 SandRunes CLI -- Apple Silicon Linux (Omarchy / Asahi / Mesa Honeykrisp) Inference Control Plane.
 
-Subcommands (aliases: sandrune, sandrunes):
-  sandrune doctor [--coopmat]         Hardware, Honeykrisp Vulkan, UMA, thermal & cache diagnostics
-  sandrune models [dir]               Inventory local GGUF/kloop/keng/mmproj models with UMA fit verdict
-  sandrune recommend [opts]           Recommend the best latest fast model for this machine's hardware
-  sandrune advise [model]             Inspect GGUF metadata + Mac UMA/BW (or recommend if model omitted)
-  sandrune ceiling <model> [opts]     Exact GGUF tensor-level decode & speculative roofline ceiling
-  sandrune code [opts]                Run restricted Python with the SandRunes SDK
-  sandrune waybar                     Emit Omarchy-native Waybar JSON HUD (0x6f, active server, UMA, watts)
-  sandrune bench <model> [opts]       Run llama-bench with live macsmc_hwmon watts + DRAM BW efficiency
-  sandrune prof  <model> [opts]       Run SANDRUNE_PROF=1 (concurrent GPU timestamps + AGX reg/spill stats)
-  sandrune serve <model> [opts]       Generate/start cgroup-safe systemd user unit (AC/battery + MoE k/loop)
-  sandrune recipes [opts]             List receipt-backed per-model/per-device serve recipes (--recipe)
-  sandrune plan {list|<name>} [args]  Unified registry and dispatcher for Tier 1-3 planners (25 total)
-  sandrune preload [--coopmat] -- cmd Run any GGML app (whisper.cpp, sd.cpp, etc.) on SandRunes
-  sandrune evolve [opts]              Discover a compute backend and run native kernel search
-  sandrune bootstrap [opts]           Zero-knowledge unseen-chip probe + CPU NEON/AVX2 arbitration
-  sandrune ui {status|install|uninstall|serve}  Opt-in local Web GUI (< 280 KB, zero Electron)
+Subcommands (canonical: sandrunes; alias: sandrune):
+  sandrunes doctor [--coopmat]         Hardware, Honeykrisp Vulkan, UMA, thermal & cache diagnostics
+  sandrunes models [dir]               Inventory local GGUF/kloop/keng/mmproj models with UMA fit verdict
+  sandrunes recommend [opts]           Recommend the best latest fast model for this machine's hardware
+  sandrunes advise [model]             Inspect GGUF metadata + Mac UMA/BW (or recommend if model omitted)
+  sandrunes ceiling <model> [opts]     Exact GGUF tensor-level decode & speculative roofline ceiling
+  sandrunes code [opts]                Run restricted Python with the SandRunes SDK
+  sandrunes waybar                     Emit Omarchy-native Waybar JSON HUD (0x6f, active server, UMA, watts)
+  sandrunes bench <model> [opts]       Run llama-bench with live macsmc_hwmon watts + DRAM BW efficiency
+  sandrunes prof  <model> [opts]       Run SANDRUNES_PROF=1 (concurrent GPU timestamps + AGX reg/spill stats)
+  sandrunes serve <model> [opts]       Generate/start cgroup-safe systemd user unit (AC/battery + MoE k/loop)
+  sandrunes recipes [opts]             List receipt-backed per-model/per-device serve recipes (--recipe)
+  sandrunes plan {list|<name>} [args]  Unified registry and dispatcher for Tier 1-3 planners (25 total)
+  sandrunes preload [--coopmat] -- cmd Run any GGML app (whisper.cpp, sd.cpp, etc.) on SandRunes
+  sandrunes evolve [opts]              Discover a compute backend and run native kernel search
+  sandrunes bootstrap [opts]           Zero-knowledge unseen-chip probe + CPU NEON/AVX2 arbitration
+  sandrunes ui {status|install|uninstall|serve}  Opt-in local Web GUI (< 280 KB, zero Electron)
 """
 
 import argparse
@@ -49,7 +49,7 @@ from pathlib import Path
 _REPO_ROOT = Path(__file__).resolve().parents[2] if len(Path(__file__).resolve().parents) >= 3 else Path.cwd()
 _TOOL_DIR = Path(__file__).resolve().parent
 _MOD_SEARCH_DIRS = [str(_TOOL_DIR)]
-_env_pydir = os.environ.get("SANDRUNE_PYTHON_DIR", "").strip()
+_env_pydir = (os.environ.get("SANDRUNES_PYTHON_DIR") or os.environ.get("SANDRUNE_PYTHON_DIR") or "").strip()
 if _env_pydir:
     _MOD_SEARCH_DIRS.extend([str(Path(_env_pydir) / "tools/sandrune"), _env_pydir])
 _MOD_SEARCH_DIRS.extend([
@@ -62,6 +62,26 @@ for _d in reversed(_MOD_SEARCH_DIRS):
         if _d in sys.path:
             sys.path.remove(_d)
         sys.path.insert(0, _d)
+
+try:
+    from sandrune_common import get_sandrunes_env as _get_sr_env, normalize_sandrunes_env as _normalize_sr_env  # noqa: E402
+except ModuleNotFoundError:
+    def _get_sr_env(suffix: str, default: str = "", environ=None) -> str:
+        env = os.environ if environ is None else environ
+        key = suffix.lstrip("_")
+        v = env.get(f"SANDRUNES_{key}")
+        if v:
+            return v
+        v = env.get(f"SANDRUNE_{key}")
+        return v if v else default
+
+    def _normalize_sr_env(env):
+        for k, v in list(env.items()):
+            if k.startswith("SANDRUNES_") and len(k) > len("SANDRUNES_"):
+                legacy = "SANDRUNE_" + k[len("SANDRUNES_"):]
+                if not env.get(legacy):
+                    env[legacy] = v
+        return env
 
 try:
     import model_recommender as _model_rec  # noqa: E402
@@ -122,6 +142,7 @@ KOSMICKRISP_ICD_CANDIDATES = [
 
 KV_TYPES_VALID = {"f32", "f16", "bf16", "q8_0", "q4_0", "q4_1", "iq4_nl", "q5_0", "q5_1", "sph3_kv", "sph2_kv"}
 SANDRUNE_DISABLE_PREFIXES = ("GGML_VK_DISABLE_", "SANDRUNE_DISABLE_")
+SANDRUNES_DISABLE_PREFIXES = ("SANDRUNES_DISABLE_",)
 SANDRUNE_OVERRIDE_VARS = (
     "SANDRUNE_PROF",
     "SANDRUNE_PROF_FILTER",
@@ -383,7 +404,7 @@ def format_host_port(host: str, port: int) -> str:
 
 
 def find_default_coopmat_icd() -> Path | None:
-    explicit = os.environ.get("SANDRUNE_COOPMAT_ICD", "").strip()
+    explicit = _get_sr_env("COOPMAT_ICD").strip()
     if explicit:
         p = Path(explicit).expanduser()
         return p if p.is_file() else None
@@ -395,9 +416,9 @@ def find_default_coopmat_icd() -> Path | None:
 
 
 def find_kosmickrisp_icd() -> Path | None:
-    explicit = os.environ.get("SANDRUNE_KOSMICKRISP_ICD", "").strip()
+    explicit = _get_sr_env("KOSMICKRISP_ICD").strip()
     if explicit:
-        reject_control_chars(explicit, "SANDRUNE_KOSMICKRISP_ICD")
+        reject_control_chars(explicit, "SANDRUNES_KOSMICKRISP_ICD")
         p = Path(explicit).expanduser()
         return p if p.is_file() else None
     vk_sdk = os.environ.get("VULKAN_SDK", "").strip()
@@ -452,7 +473,7 @@ def _append_darwin_vulkan_lib_dirs(env: dict) -> None:
 
 
 def resolve_coopmat_icd(flag: bool, allow_env: bool = True) -> Path | None:
-    env_flag = os.environ.get("SANDRUNE_COOPMAT", "").lower() in ("1", "true", "yes")
+    env_flag = _get_sr_env("COOPMAT").lower() in ("1", "true", "yes")
     if not (flag or (allow_env and env_flag)):
         return None
     if sys.platform == "darwin":
@@ -460,43 +481,43 @@ def resolve_coopmat_icd(flag: bool, allow_env: bool = True) -> Path | None:
         if kk is None:
             raise SystemExit(
                 "ERROR: --coopmat requested on macOS but libkosmickrisp_icd.json / kosmickrisp_icd.json was not found "
-                "(install the LunarG macOS Vulkan SDK >= 1.4 or set SANDRUNE_KOSMICKRISP_ICD)"
+                "(install the LunarG macOS Vulkan SDK >= 1.4 or set SANDRUNES_KOSMICKRISP_ICD)"
             )
-        reject_control_chars(str(kk), "SANDRUNE_KOSMICKRISP_ICD")
+        reject_control_chars(str(kk), "SANDRUNES_KOSMICKRISP_ICD")
         return kk
-    explicit = os.environ.get("SANDRUNE_COOPMAT_ICD", "").strip()
+    explicit = _get_sr_env("COOPMAT_ICD").strip()
     if explicit:
-        reject_control_chars(explicit, "SANDRUNE_COOPMAT_ICD")
+        reject_control_chars(explicit, "SANDRUNES_COOPMAT_ICD")
         icd = Path(explicit).expanduser()
         if not icd.is_file():
-            raise SystemExit(f"ERROR: --coopmat requested but SANDRUNE_COOPMAT_ICD not found at {icd}")
+            raise SystemExit(f"ERROR: --coopmat requested but SANDRUNES_COOPMAT_ICD not found at {icd}")
         return icd.resolve()
     icd = find_default_coopmat_icd()
     if icd is None:
         raise SystemExit(
             "ERROR: --coopmat requested but no Honeykrisp 0x6f ICD found "
-            f"(checked {', '.join(COOPMAT_ICD_CANDIDATES[:3])}; override with SANDRUNE_COOPMAT_ICD)"
+            f"(checked {', '.join(COOPMAT_ICD_CANDIDATES[:3])}; override with SANDRUNES_COOPMAT_ICD)"
         )
-    reject_control_chars(str(icd), "SANDRUNE_COOPMAT_ICD")
+    reject_control_chars(str(icd), "SANDRUNES_COOPMAT_ICD")
     return icd.resolve()
 
 
 def find_sandrune_bin(binary: str = "llama-bench") -> Path:
     exe_binary = _exe_name(binary)
-    explicit = os.environ.get("SANDRUNE_BIN_DIR", "").strip()
+    explicit = _get_sr_env("BIN_DIR").strip()
     if explicit:
-        reject_control_chars(explicit, "SANDRUNE_BIN_DIR")
+        reject_control_chars(explicit, "SANDRUNES_BIN_DIR")
         p = Path(explicit).expanduser()
         target = p / exe_binary
         if target.is_file() and os.access(target, os.X_OK):
             return p.resolve()
-        raise SystemExit(f"ERROR: SANDRUNE_BIN_DIR={explicit!r} does not contain executable {exe_binary}")
+        raise SystemExit(f"ERROR: SANDRUNES_BIN_DIR={explicit!r} does not contain executable {exe_binary}")
     for c in _sandrune_bin_fallbacks():
         p = Path(c)
         target = p / exe_binary
         if target.is_file() and os.access(target, os.X_OK):
             return p.resolve()
-    raise SystemExit(f"ERROR: SandRunes executable '{exe_binary}' not found. Set SANDRUNE_BIN_DIR or build SandRunes.")
+    raise SystemExit(f"ERROR: SandRunes executable '{exe_binary}' not found. Set SANDRUNES_BIN_DIR or build SandRunes.")
 
 
 def read_text(path: str) -> str:
@@ -1095,7 +1116,7 @@ def _configure_vulkan_driver_env(
                 env.pop("SANDRUNE_COOPMAT", None)
                 env.pop("HK_ENABLE_COOPMAT", None)
                 env.pop("GGML_VK_KOSMICKRISP_AGX_TUNING", None)
-            kk_pref = os.environ.get("SANDRUNE_KOSMICKRISP", "1").strip().lower() not in ("0", "false", "no")
+            kk_pref = _get_sr_env("KOSMICKRISP", "1").strip().lower() not in ("0", "false", "no")
             if kk_pref and not env.get("VK_DRIVER_FILES") and not env.get("VK_ICD_FILENAMES"):
                 kk = find_kosmickrisp_icd()
                 if kk is not None:
@@ -1127,9 +1148,11 @@ def sandrune_env(
 ) -> dict:
     env = os.environ.copy()
     if clean_sandrune_flags:
+        plural_overrides = {"SANDRUNES_" + v[len("SANDRUNE_"):] for v in SANDRUNE_OVERRIDE_VARS if v.startswith("SANDRUNE_")}
         for k in list(env.keys()):
-            if k.startswith(SANDRUNE_DISABLE_PREFIXES) or k in SANDRUNE_OVERRIDE_VARS:
+            if k.startswith(SANDRUNE_DISABLE_PREFIXES) or k.startswith(SANDRUNES_DISABLE_PREFIXES) or k in SANDRUNE_OVERRIDE_VARS or k in plural_overrides:
                 env.pop(k, None)
+    _normalize_sr_env(env)
 
     lib_dir = bin_dir.parent / "lib"
     if sys.platform == "win32":
@@ -1386,7 +1409,7 @@ def cmd_doctor(args):
     print(f"  VK_KHR_shader_integer_dot_product    : {'YES (DP4A MMVQ active)' if vk['int_dot'] else 'NO'}")
     if vk["int_dot"] is False and any(v in vk["device"] for v in ("NVIDIA", "RTX", "GTX", "AMD", "RADV", "Radeon")):
         print("    HINT: DP4A-capable GPU built with int_dot=0! Rebuild with glslc >= 1.3.280 (Vulkan 1.4 SDK) for +13%..+58% MMVQ speed.")
-    print(f"  VK_KHR_calibrated_timestamps         : {'YES (sandrune prof)' if vk['calibrated_timestamps'] else 'NO'}")
+    print(f"  VK_KHR_calibrated_timestamps         : {'YES (sandrunes prof)' if vk['calibrated_timestamps'] else 'NO'}")
     print(f"  VK_KHR_pipeline_executable_properties: {'YES (shader reg stats)' if vk['pipeline_exec_props'] else 'NO'}")
     default_icd = find_default_coopmat_icd()
     if sys.platform == "darwin" and is_apple:
@@ -1427,7 +1450,7 @@ def cmd_doctor(args):
             print(
                 f"Recommended Model: {rec_top['name']} ({rec_top['quant']}, KV={rec_top['kv_type']}) "
                 f"-- ~{rec_top['est_tg_tps']:.0f} t/s est, {rec_top['total_footprint_gib']:.1f} GiB total "
-                "(run `sandrune recommend` for details)"
+                "(run `sandrunes recommend` for details)"
             )
         else:
             reason = (rec_res.get("constraints") or {}).get("no_fit_reason") or "no fitting model in live memory budget"
@@ -1498,7 +1521,7 @@ def cmd_models(args):
         dirs = [p]
     else:
         raw_dirs: list[str] = []
-        env_dir = os.environ.get("SANDRUNE_MODELS_DIR", "").strip()
+        env_dir = _get_sr_env("MODELS_DIR").strip()
         if env_dir:
             sep = ";" if sys.platform == "win32" else ":"
             raw_dirs.extend(part for part in env_dir.split(sep) if part.strip())
@@ -1727,7 +1750,7 @@ def _discover_local_model_entries(models_dir: str | Path | None = None) -> list[
     if models_dir is not None and str(models_dir).strip():
         raw_dirs.append(str(models_dir).strip())
     else:
-        env_dir = os.environ.get("SANDRUNE_MODELS_DIR", "").strip()
+        env_dir = _get_sr_env("MODELS_DIR").strip()
         if env_dir:
             sep = ";" if sys.platform == "win32" else ":"
             raw_dirs.extend(part for part in env_dir.split(sep) if part.strip())
@@ -1989,7 +2012,7 @@ def cmd_advise(args):
         else:
             print(f"  [QUANT] Model ({model_gb:.1f} GiB) exceeds safe budget ({safe_budget:.1f} GiB) -> drop to IQ2_XXS / Q2_0 / Q1_0 (1-bit popcount) or UD-IQ1_M.")
     elif fit == "TIGHT_CGROUP":
-        print(f"  [KV]    Tight memory fit -> use {kv_flag_s} (or q4_0) + --load-mode dio + cgroup MemoryMax via `sandrune serve`.")
+        print(f"  [KV]    Tight memory fit -> use {kv_flag_s} (or q4_0) + --load-mode dio + cgroup MemoryMax via `sandrunes serve`.")
     elif is_1bit:
         print(f"  [KV]    Clean memory fit -> use {kv_flag_s} -fa on (Q1_0 popcount decode runs natively across Apple/AMD/NVIDIA/Intel Vulkan).")
     elif is_apple_linux:
@@ -2020,7 +2043,7 @@ def _load_planner_module(module_name: str):
 
     rel_py = Path("tools/sandrune") / (module_name.replace(".", "/") + ".py")
     candidates: list[Path] = []
-    env_py_dir = os.environ.get("SANDRUNE_PYTHON_DIR", "").strip()
+    env_py_dir = _get_sr_env("PYTHON_DIR").strip()
     if env_py_dir:
         env_p = Path(env_py_dir).expanduser()
         if env_p.is_dir():
@@ -2943,7 +2966,7 @@ def cmd_prof(args):
     try:
         p = subprocess.run(cmd, env=env, timeout=args.timeout)
     except subprocess.TimeoutExpired as exc:
-        raise SystemExit(f"ERROR: sandrune prof timed out after {args.timeout}s") from exc
+        raise SystemExit(f"ERROR: sandrunes prof timed out after {args.timeout}s") from exc
     if p.returncode != 0:
         sys.exit(p.returncode if p.returncode > 0 else 1)
 
@@ -2963,7 +2986,7 @@ SERVE_SPEC_DRAFT_CPU_MAX_MIB = 1024
 def _spec_draft_place_arg(args) -> str | None:
     raw = getattr(args, "spec_draft_place", None)
     if raw is None:
-        raw = os.environ.get("SANDRUNE_SPEC_DRAFT_PLACE", "").strip() or None
+        raw = _get_sr_env("SPEC_DRAFT_PLACE").strip() or None
     if raw is None:
         return None
     place = str(raw).strip().lower()
@@ -3169,7 +3192,7 @@ def _apply_serve_recipe(args, *, recipe_mode: str, explicit: set[str], model_pat
             if "coopmat" not in explicit:
                 merged.coopmat = False
                 if recipe.coopmat:
-                    if os.environ.get("SANDRUNE_COOPMAT_ICD", "").strip() or find_default_coopmat_icd() is not None:
+                    if _get_sr_env("COOPMAT_ICD").strip() or find_default_coopmat_icd() is not None:
                         merged.coopmat = True
                     else:
                         print(
@@ -3987,9 +4010,10 @@ def cmd_preload(args):
     if cmd and cmd[0] == "--":
         cmd = cmd[1:]
     if not cmd or not cmd[0]:
-        raise SystemExit("Usage: sandrune preload [--coopmat] -- <command> [args...]")
+        raise SystemExit("Usage: sandrunes preload [--coopmat] -- <command> [args...]")
     bdir = None
-    candidates = ([os.environ["SANDRUNE_BIN_DIR"]] if os.environ.get("SANDRUNE_BIN_DIR", "").strip() else []) + _sandrune_bin_fallbacks()
+    explicit_bin = _get_sr_env("BIN_DIR").strip()
+    candidates = ([explicit_bin] if explicit_bin else []) + _sandrune_bin_fallbacks()
     if sys.platform == "win32":
         for d in candidates:
             dp = Path(d).expanduser()
@@ -4024,7 +4048,7 @@ def cmd_preload(args):
 
 def _load_evolve_bootstrap():
     candidates = []
-    env_py_dir = os.environ.get("SANDRUNE_PYTHON_DIR", "").strip()
+    env_py_dir = _get_sr_env("PYTHON_DIR").strip()
     if env_py_dir:
         env_p = Path(env_py_dir).expanduser()
         if env_p.is_dir():
@@ -4218,7 +4242,7 @@ def _load_python_tool_module(mod_name: str, filename: str):
 
     here = Path(__file__).resolve().parent
     candidates = [here / filename]
-    env_py_dir = os.environ.get("SANDRUNE_PYTHON_DIR", "").strip()
+    env_py_dir = _get_sr_env("PYTHON_DIR").strip()
     if env_py_dir:
         candidates.append(Path(env_py_dir).expanduser() / "tools" / "sandrune" / filename)
     candidates.extend([
@@ -4626,8 +4650,8 @@ def cmd_peers(args):
         return
     if not peers:
         print("No SandRunes mesh peers found on LAN or Tailnet.")
-        print("Share a node with: sandrune serve <model.gguf> --alias <name> --foreground --share")
-        print("Or save a Tailnet/LAN peer: sandrune peers --add <100.x.y.z:8080> --name <label>")
+        print("Share a node with: sandrunes serve <model.gguf> --alias <name> --foreground --share")
+        print("Or save a Tailnet/LAN peer: sandrunes peers --add <100.x.y.z:8080> --name <label>")
         return
     print(f"{'NAME':20s} {'TRANSPORT':9s} {'STATUS':13s} {'LATENCY':8s} {'ADDRESS':24s} {'MODEL'}")
     for p in peers:
@@ -4645,7 +4669,7 @@ def _load_ui_server():
 
     here = Path(__file__).resolve().parent
     candidates = [here / "ui_server.py"]
-    env_py_dir = os.environ.get("SANDRUNE_PYTHON_DIR", "").strip()
+    env_py_dir = _get_sr_env("PYTHON_DIR").strip()
     if env_py_dir:
         candidates.append(Path(env_py_dir).expanduser() / "tools" / "sandrune" / "ui_server.py")
     candidates.extend([
@@ -4690,7 +4714,7 @@ def cmd_ui(args):
             return
         if not st.get("installed"):
             print(f"SandRunes Web GUI: not installed ({st['install_dir']})")
-            print(st.get("hint", "Run 'sandrune ui install' to install the opt-in web GUI."))
+            print(st.get("hint", "Run 'sandrunes ui install' to install the opt-in web GUI."))
             return
         if st.get("verified"):
             print(f"SandRunes Web GUI: installed (v{st.get('version')})")
@@ -4706,7 +4730,7 @@ def cmd_ui(args):
         try:
             st = ui_mod.ui_install(prefix=args.prefix)
         except (OSError, ValueError, RuntimeError, FileNotFoundError) as exc:
-            raise SystemExit(f"ERROR: sandrune ui install failed: {exc}")
+            raise SystemExit(f"ERROR: sandrunes ui install failed: {exc}")
         if as_json:
             pub = {k: v for k, v in st.items() if k != "install_dir_abs"}
             print(json.dumps(pub, indent=2, sort_keys=True, ensure_ascii=True, allow_nan=False))
@@ -4714,14 +4738,14 @@ def cmd_ui(args):
         print(f"Installed SandRunes opt-in Web GUI v{st.get('version')} to {st['install_dir']}")
         print(f"  Size   : {st['bundle_bytes']} bytes (< 280 KB, zero Electron)")
         print(f"  SHA256 : {st['sha256']} (verified)")
-        print("  Start  : sandrune ui serve")
+        print("  Start  : sandrunes ui serve")
         return
 
     if args.ui_cmd == "uninstall":
         try:
             res = ui_mod.ui_uninstall(prefix=args.prefix)
         except (OSError, ValueError) as exc:
-            raise SystemExit(f"ERROR: sandrune ui uninstall failed: {exc}")
+            raise SystemExit(f"ERROR: sandrunes ui uninstall failed: {exc}")
         if as_json:
             pub = {k: v for k, v in res.items() if k != "install_dir_abs"}
             print(json.dumps(pub, indent=2, sort_keys=True, ensure_ascii=True, allow_nan=False))
@@ -4869,7 +4893,7 @@ def _load_mcp_bridge_module():
 
     root = Path(__file__).resolve().parent
     candidates = [root / "mcp_bridge.py"]
-    env_dir = os.environ.get("SANDRUNE_PYTHON_DIR", "").strip()
+    env_dir = _get_sr_env("PYTHON_DIR").strip()
     if env_dir:
         base = Path(env_dir).expanduser()
         candidates.extend([base / "tools" / "sandrune" / "mcp_bridge.py", base / "mcp_bridge.py"])
@@ -4908,7 +4932,7 @@ def cmd_mcp(args):
                 print(json.dumps({"ok": True, "servers": servers, "count": len(servers)}, allow_nan=False))
                 return
             if not servers:
-                print("No MCP servers configured. Add one with: sandrune mcp add <name> --transport stdio --cmd '...'")
+                print("No MCP servers configured. Add one with: sandrunes mcp add <name> --transport stdio --cmd '...'")
                 return
             for s in servers:
                 target = s.get("url") or str(s.get("command") or "").strip()
@@ -5149,7 +5173,7 @@ def _plan_registry_public() -> list[dict]:
 
 def _print_plan_help() -> None:
     print(
-        "usage: sandrune plan {list|<name>} [args...]\n\n"
+        "usage: sandrunes plan {list|<name>} [args...]\n\n"
         "Unified registry and dispatcher for SandRunes Tier 1-3 planners (25 total).\n\n"
         "commands:\n"
         "  list [--json]            List all 25 Tier 1-3 planners\n"
@@ -5166,7 +5190,7 @@ def _dispatch_plan_argv(argv: list[str]) -> int:
         print("ERROR: planner name contains disallowed control characters", file=sys.stderr)
         return 2
     if target == "list":
-        lp = argparse.ArgumentParser(prog="sandrune plan list", description="List all 25 Tier 1-3 planners")
+        lp = argparse.ArgumentParser(prog="sandrunes plan list", description="List all 25 Tier 1-3 planners")
         lp.add_argument("--json", action="store_true", help="Emit strict RFC-8259 JSON")
         largs = lp.parse_args(argv[1:])
         entries = _plan_registry_public()
@@ -5183,7 +5207,7 @@ def _dispatch_plan_argv(argv: list[str]) -> int:
     entry = PLAN_REGISTRY_BY_NAME.get(target)
     if entry is None:
         print(
-            f"ERROR: unknown planner {target!r} (run 'sandrune plan list' to see all {len(PLAN_REGISTRY)} planners)",
+            f"ERROR: unknown planner {target!r} (run 'sandrunes plan list' to see all {len(PLAN_REGISTRY)} planners)",
             file=sys.stderr,
         )
         return 2
@@ -5213,11 +5237,11 @@ def main():
         cmd_evolve()
     if sys.argv[1:2] == ["plan"]:
         raise SystemExit(_dispatch_plan_argv(sys.argv[2:]))
-    invoked = Path(sys.argv[0]).name if sys.argv else "sandrune"
-    prog_name = invoked if invoked in ("sandrune", "sandrunes") else "sandrune"
+    invoked = Path(sys.argv[0]).name if sys.argv else "sandrunes"
+    prog_name = invoked if invoked in ("sandrunes", "sandrune") else "sandrunes"
     ap = argparse.ArgumentParser(
         prog=prog_name,
-        description="SandRunes - Apple Silicon Linux (Omarchy / Asahi / Mesa Honeykrisp) Inference Control Plane (CLI: sandrune / sandrunes)",
+        description="SandRunes - Multi-Vendor Local AI Inference Control Plane (CLI: sandrunes; alias: sandrune)",
     )
     sub = ap.add_subparsers(dest="subcmd", required=True)
     sub.add_parser("evolve", help="Discover a compute backend and run native kernel search").set_defaults(fn=cmd_evolve)
@@ -5461,7 +5485,7 @@ def main():
     ps.add_argument("--coopmat", action="store_true", help="Enable SandRunes Mesa Honeykrisp AGX 0x6f matrix cores")
     ps.add_argument(
         "--recipe", default="off",
-        help="Opt-in receipt-backed recipe auto-config (TP-05/SV-13): off (default), auto (look up this model on this device), or a recipe id; explicit flags win; see `sandrune recipes`",
+        help="Opt-in receipt-backed recipe auto-config (TP-05/SV-13): off (default), auto (look up this model on this device), or a recipe id; explicit flags win; see `sandrunes recipes`",
     )
     ps.add_argument("--force", action="store_true", help="Overwrite existing unit/launcher without creating .bak")
     ps.add_argument("--dry-run", action="store_true")

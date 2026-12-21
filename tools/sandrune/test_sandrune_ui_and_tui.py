@@ -501,11 +501,11 @@ class TestOptInWebGUI(unittest.TestCase):
             self.assertFalse(st["installed"])
             self.assertFalse(st["verified"])
             self.assertEqual(st["status"], "not_installed")
-            self.assertIn("sandrune ui install", st["hint"])
+            self.assertIn("sandrunes ui install", st["hint"])
 
             with self.assertRaises(RuntimeError) as ctx:
                 ui_server.create_ui_server(host="127.0.0.1", port=0, prefix=prefix, allow_ephemeral_port=True)
-            self.assertIn("sandrune ui install", str(ctx.exception))
+            self.assertIn("sandrunes ui install", str(ctx.exception))
 
     def test_atomic_install_verify_tamper_detect_and_uninstall(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -620,7 +620,7 @@ class TestOptInWebGUI(unittest.TestCase):
                     md_json = json.loads(resp.read().decode("utf-8"))
                     self.assertEqual(len(md_json["models"]), 1)
                     self.assertEqual(md_json["models"][0]["display_name"], "TinyTest-Q4_K_M.gguf")
-                    self.assertIn("sandrune serve", md_json["models"][0]["serve_cmd"])
+                    self.assertIn("sandrunes serve", md_json["models"][0]["serve_cmd"])
 
                 # 5. GET /api/fleet
                 with urllib.request.urlopen(f"{base}/api/fleet", timeout=5) as resp:
@@ -775,7 +775,7 @@ class TestOptInWebGUI(unittest.TestCase):
             )
             self.assertEqual(p1.returncode, 0)
             self.assertIn("not installed", p1.stdout)
-            self.assertIn("sandrune ui install", p1.stdout)
+            self.assertIn("sandrunes ui install", p1.stdout)
 
             # Serve fails closed before install
             p_fail = subprocess.run(
@@ -783,7 +783,7 @@ class TestOptInWebGUI(unittest.TestCase):
                 capture_output=True, text=True, timeout=10,
             )
             self.assertNotEqual(p_fail.returncode, 0)
-            self.assertIn("sandrune ui install", p_fail.stderr)
+            self.assertIn("sandrunes ui install", p_fail.stderr)
 
             # Install
             p2 = subprocess.run(

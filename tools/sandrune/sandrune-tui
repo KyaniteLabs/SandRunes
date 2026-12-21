@@ -15,8 +15,8 @@ Keybindings:
   p              Pause / resume artwork
   v / Ctrl-V     Dictate locally with Vosk, then review before sending
   j / k / Up/Dn  Move selection (or adjust Evolve candidate)
-  a              Show `sandrune advise` popup for selected model
-  d              Show `sandrune doctor` popup
+  a              Show `sandrunes advise` popup for selected model
+  d              Show `sandrunes doctor` popup
   c              Toggle Code Mode overlay (typed sr SDK recipes, run in sandbox)
   r              Refresh hardware, Vulkan, services, models, and receipts
   ?              Toggle help overlay
@@ -376,8 +376,8 @@ class ChatStream:
                 self.answer = (self.answer + _sanitize_text(content))[-512:]
 
     def _open_conn(self):
-        raw_url = os.environ.get("SANDRUNE_SERVER_URL", "").strip()
-        raw_mesh_peer = os.environ.get("SANDRUNE_MESH_PEER", "").strip()
+        raw_url = (os.environ.get("SANDRUNES_SERVER_URL") or os.environ.get("SANDRUNE_SERVER_URL") or "").strip()
+        raw_mesh_peer = (os.environ.get("SANDRUNES_MESH_PEER") or os.environ.get("SANDRUNE_MESH_PEER") or "").strip()
         scheme, host, port = "http", "127.0.0.1", 8080
         req_headers = {"Content-Type": "application/json"}
         model_name: str | None = None
@@ -438,7 +438,7 @@ class ChatStream:
         return transport(host, port, timeout=30), req_headers, model_name
 
     def request(self, prompt):
-        env_auto = os.environ.get("SANDRUNE_TUI_AUTO_CODE", "1").strip().lower() not in ("0", "false", "no")
+        env_auto = (os.environ.get("SANDRUNES_TUI_AUTO_CODE") or os.environ.get("SANDRUNE_TUI_AUTO_CODE") or "1").strip().lower() not in ("0", "false", "no")
         use_auto = bool(self.auto_code and env_auto)
         # Never let an untrusted LAN mDNS peer drive automatic Code Mode.
         if use_auto and self.target_peer:
@@ -706,7 +706,7 @@ def find_sandrune_cli() -> Path | None:
 
 def default_coopmat_icd_candidates() -> list[Path]:
     candidates: list[Path] = []
-    env_icd = os.environ.get("SANDRUNE_COOPMAT_ICD", "").strip()
+    env_icd = (os.environ.get("SANDRUNES_COOPMAT_ICD") or os.environ.get("SANDRUNE_COOPMAT_ICD") or "").strip()
     if env_icd:
         candidates.append(Path(env_icd).expanduser())
     xdg_data = os.environ.get("XDG_DATA_HOME", "").strip()
@@ -721,7 +721,7 @@ def default_coopmat_icd_candidates() -> list[Path]:
 
 
 def detect_coopmat_icd() -> Path | None:
-    env_icd = os.environ.get("SANDRUNE_COOPMAT_ICD", "").strip()
+    env_icd = (os.environ.get("SANDRUNES_COOPMAT_ICD") or os.environ.get("SANDRUNE_COOPMAT_ICD") or "").strip()
     if env_icd:
         p = Path(env_icd).expanduser()
         return p if p.is_file() else None
@@ -981,7 +981,7 @@ def get_vulkan_info() -> VulkanInfo:
 
     if vk.device == "unknown":
         cli_path = find_sandrune_cli()
-        env_bin = os.environ.get("SANDRUNE_BIN_DIR", "").strip()
+        env_bin = (os.environ.get("SANDRUNES_BIN_DIR") or os.environ.get("SANDRUNE_BIN_DIR") or "").strip()
         lb_name = _exe_name("llama-bench")
         cand_bins: list[Path] = []
         if env_bin:
@@ -1103,7 +1103,7 @@ def resolve_model_dirs(explicit_dir: str | None) -> list[Path]:
         return [p] if p.is_dir() else []
 
     candidates: list[Path] = []
-    env_dirs = os.environ.get("SANDRUNE_MODELS_DIR", "").strip()
+    env_dirs = (os.environ.get("SANDRUNES_MODELS_DIR") or os.environ.get("SANDRUNE_MODELS_DIR") or "").strip()
     if env_dirs:
         for item in env_dirs.split(os.pathsep):
             if item.strip():
@@ -1525,7 +1525,7 @@ def _sync_drain_remote(node_id: str, disabled: bool) -> list[str]:
     body = json.dumps({"action": "drain", "node_id": node_id, "disabled": bool(disabled)}).encode("utf-8")
     headers = {"Content-Type": "application/json"}
     targets = [
-        ("router", os.environ.get("SANDRUNE_ROUTER_URL") or "http://127.0.0.1:8088", "/v1/mesh/control"),
+        ("router", os.environ.get("SANDRUNES_ROUTER_URL") or os.environ.get("SANDRUNE_ROUTER_URL") or "http://127.0.0.1:8088", "/v1/mesh/control"),
         ("ui", "http://127.0.0.1:8090", "/api/mesh/control"),
     ]
     synced: list[str] = []
@@ -1676,7 +1676,7 @@ def run_sandrune_subcmd(cli: Path | None, subcmd: list[str], timeout_s: int = 15
     if cli is None:
         return (
             "SandRunes CLI ('sandrune' / 'sandrunes') not found in PATH or ~/.local/bin/sandrune.\n"
-            "Install sandrune or add its directory to PATH to run `sandrune "
+            "Install sandrunes or add its directory to PATH to run `sandrunes "
             + " ".join(subcmd)
             + "`."
         )
@@ -1701,7 +1701,7 @@ def run_sandrune_subcmd(cli: Path | None, subcmd: list[str], timeout_s: int = 15
             return f"{out}\n\n--- stderr ---\n{err}"
         return out or err or f"(exit {proc.returncode}, no output)"
     except subprocess.TimeoutExpired:
-        return f"Timed out after {timeout_s}s running: sandrune {' '.join(subcmd)}"
+        return f"Timed out after {timeout_s}s running: sandrunes {' '.join(subcmd)}"
     except OSError as exc:
         return f"Failed to execute {cli}: {exc}"
 
@@ -1714,7 +1714,7 @@ def _code_mode_search_dirs() -> list[Path]:
     """Candidate directories containing SandRunes Python modules (repo, relative share, env, system)."""
     here = Path(__file__).resolve().parent
     dirs: list[Path] = [here, here.parent / "share" / "sandrune" / "python" / "tools" / "sandrune"]
-    env_dir = os.environ.get("SANDRUNE_PYTHON_DIR", "").strip()
+    env_dir = (os.environ.get("SANDRUNES_PYTHON_DIR") or os.environ.get("SANDRUNE_PYTHON_DIR") or "").strip()
     if env_dir:
         base = Path(env_dir).expanduser()
         dirs.extend([base / "tools" / "sandrune", base])
@@ -2548,7 +2548,7 @@ def render_once(
                 lines.append(f"  {m.size_gib:6.2f} GiB  {m.tag:<12s}  {m.display_name}{shard}")
         else:
             lines.append("  No .gguf / .kloop / .keng models found.")
-            lines.append("  Set SANDRUNE_MODELS_DIR or pass --models-dir DIR.")
+            lines.append("  Set SANDRUNES_MODELS_DIR or pass --models-dir DIR.")
 
     elif view_norm == "fleet":
         lines.append(ansi("33;1", f"Fleet  Memory Bandwidth ({len(snap.fleet)} machines)"))
@@ -2641,7 +2641,7 @@ def render_once(
                 det = str(n.get("active_model") or n.get("gpu") or n.get("os") or "--")
                 lines.append(f"  {rt:<4s} {str(n.get('name',''))[:14]:<14s} {lt:<4s} {st:<8s} {det}")
         else:
-            lines.append("  No mesh nodes discovered yet. Start `sandrune node`.")
+            lines.append("  No mesh nodes discovered yet. Start `sandrunes node`.")
         lines.append("\u2500" * w)
         lines.append("  Keys: [f] filter [Enter] chat [s] split [x] drain")
 
@@ -3072,7 +3072,7 @@ def draw_dashboard(
                     safe_addstr(stdscr, y_pos, 15, tag_col, tag_attr(m.tag))
                     safe_addstr(stdscr, y_pos, 29, _clip_line(name_col, max(1, w - 31)), curses.A_NORMAL)
         else:
-            safe_addstr(stdscr, row_y0, 2, _clip_line("No .gguf / .kloop / .keng files found (set SANDRUNE_MODELS_DIR)", w - 4), dim)
+            safe_addstr(stdscr, row_y0, 2, _clip_line("No .gguf / .kloop / .keng files found (set SANDRUNES_MODELS_DIR)", w - 4), dim)
 
     elif view_norm == "fleet":
         fleet = snap.fleet
@@ -3263,8 +3263,8 @@ HELP_TEXT = """SandRunes TUI Keybindings (Lithographic Cymatics v6.0)
                   THINK counts reasoning deltas until the server reports tokens
   j / k / Up / Dn Move row selection (or nudge Evolve candidate +/-0.1%)
   g / G           Jump to top / bottom of list
-  a               Run `sandrune advise` for selected model
-  d               Run `sandrune doctor` hardware diagnostics
+  a               Run `sandrunes advise` for selected model
+  d               Run `sandrunes doctor` hardware diagnostics
   c               Toggle Code Mode overlay (typed sr SDK):
                     1..9 or Enter runs a read-only recipe in the sandbox;
                     j/k or arrows move the selection; Esc/q closes
@@ -3274,7 +3274,7 @@ HELP_TEXT = """SandRunes TUI Keybindings (Lithographic Cymatics v6.0)
 
 Default install is CLI + TUI only (stdlib curses, zero extra deps).
 To install the optional web GUI (< 150 KB):
-  sandrune ui install && sandrune ui serve
+  sandrunes ui install && sandrunes ui serve
 """
 
 
@@ -3586,26 +3586,26 @@ def _run_dashboard(stdscr, models_dir, interval, initial_view, theme, cm):
             else:
                 idx = min(selected, len(snap.models) - 1)
                 model = snap.models[idx]
-                status_msg = f"running sandrune advise {model.display_name}..."
+                status_msg = f"running sandrunes advise {model.display_name}..."
                 draw_dashboard(stdscr, snap, selected, list_offset, status_msg, view=view, wave_mode=wave_mode, phase=phase, candidate_pct=candidate_pct, paused=wave_paused, previous=previous, blend=min(1.0, (phase - changed) / 1.5), mesh_filter=mesh_filter, drained_ids=drained_ids)
                 stdscr.refresh()
-                popup_title = f"sandrune advise -- {model.display_name}"
+                popup_title = f"sandrunes advise -- {model.display_name}"
                 popup_body = run_sandrune_subcmd(snap.sandrune_cli, ["advise", str(model.path)])
                 popup_scroll = 0
                 status_msg = ""
         elif ch in (ord("d"), ord("D")):
-            status_msg = "running sandrune doctor..."
+            status_msg = "running sandrunes doctor..."
             draw_dashboard(stdscr, snap, selected, list_offset, status_msg, view=view, wave_mode=wave_mode, phase=phase, candidate_pct=candidate_pct, paused=wave_paused, previous=previous, blend=min(1.0, (phase - changed) / 1.5), mesh_filter=mesh_filter, drained_ids=drained_ids)
             stdscr.refresh()
-            popup_title = "sandrune doctor"
+            popup_title = "sandrunes doctor"
             popup_body = run_sandrune_subcmd(snap.sandrune_cli, ["doctor"])
             popup_scroll = 0
             status_msg = ""
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
-    invoked = Path(sys.argv[0]).name if sys.argv else "sandrune-tui"
-    prog_name = invoked if invoked in ("sandrune-tui", "sandrunes-tui") else "sandrune-tui"
+    invoked = Path(sys.argv[0]).name if sys.argv else "sandrunes-tui"
+    prog_name = invoked if invoked in ("sandrunes-tui", "sandrune-tui") else "sandrunes-tui"
     ap = argparse.ArgumentParser(
         prog=prog_name,
         description="Zero-dependency Lithographic Cymatics terminal UI for SandRunes (CLI: sandrune-tui / sandrunes-tui)",
@@ -3630,7 +3630,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     ap.add_argument(
         "--models-dir",
         default=None,
-        help="Override local model inventory directory (default: $SANDRUNE_MODELS_DIR, ~/models, $XDG_DATA_HOME/sandrune/models)",
+        help="Override local model inventory directory (default: $SANDRUNES_MODELS_DIR, ~/models, $XDG_DATA_HOME/sandrune/models)",
     )
     ap.add_argument(
         "--interval",
@@ -3644,7 +3644,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="Disable ANSI color escapes in --once output",
     )
     ap.add_argument("--theme", choices=("auto", "dark", "light"),
-                    default=os.getenv("SANDRUNE_THEME", "auto"), help="Terminal palette (default: SANDRUNE_THEME or auto)")
+                    default=(os.getenv("SANDRUNES_THEME") or os.getenv("SANDRUNE_THEME") or "auto"), help="Terminal palette (default: SANDRUNES_THEME or auto)")
     return ap.parse_args(argv)
 
 
