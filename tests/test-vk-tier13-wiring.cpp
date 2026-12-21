@@ -32,13 +32,7 @@ void check_impl(test_state & st, bool cond, const char * expr, int line) {
 
 #define CHECK(cond) check_impl(st, (cond), #cond, __LINE__)
 
-struct mock_tile_cfg {
-    uint32_t wg_m  = 0u;
-    uint32_t wg_n  = 0u;
-    uint32_t align = 0u;
-};
-
-// Mirrors ggml_vk_tier13_apply_autotune_tile safety rules on pure structs.
+// Exercises the shared production ggml_vk_autotune::select_dispatch_override helper.
 uint32_t apply_autotune_hint_sim(
         const ggml_vk_autotune::ggml_vk_autotune_db & db,
         bool is_honeykrisp,
@@ -50,32 +44,27 @@ uint32_t apply_autotune_hint_sim(
         int64_t m,
         int64_t n,
         int64_t k,
-        const std::vector<mock_tile_cfg> & configs,
-        uint32_t default_idx) {
-    if (!db.is_loaded() || configs.empty()) {
-        return default_idx;
-    }
-    const auto * hit = db.lookup_exact(
+        const std::vector<ggml_vk_autotune::tile_candidate> & configs,
+        uint32_t default_idx,
+        ggml_vk_autotune::dispatch_counters * counters = nullptr) {
+    const auto res = ggml_vk_autotune::select_dispatch_override(
+        db,
         ggml_vk_autotune::vk_vendor_slug(vendor_id, is_honeykrisp),
         ggml_vk_autotune::format_vk_device_id_hex(device_id),
         ggml_vk_autotune::format_vk_driver_version(vendor_id, raw_driver_ver, false),
         op,
+        nullptr,
         quant,
         "none",
-        m, n, k);
-    if (hit == nullptr || !hit->config.has_tile_bm || !hit->config.has_tile_bn) {
-        return default_idx;
-    }
-    for (uint32_t i = 0u; i < static_cast<uint32_t>(configs.size()); ++i) {
-        if (is_honeykrisp && std::strcmp(quant, "bf16") == 0 &&
-            configs[i].wg_m >= 128u && configs[i].wg_n >= 128u) {
-            continue;
-        }
-        if (ggml_vk_autotune::entry_matches_tile_dims(hit->config, configs[i].wg_m, configs[i].wg_n)) {
-            return i;
-        }
-    }
-    return default_idx;
+        m, n, k,
+        is_honeykrisp,
+        configs.data(),
+        static_cast<uint32_t>(configs.size()),
+        default_idx,
+        8u,
+        counters,
+        true);
+    return res.tile_idx;
 }
 
 std::string make_canonical_db_json(
@@ -232,15 +221,20 @@ void test_autotune_valid_and_isolation(test_state & st) {
     CHECK(db.lookup_exact("nvidia", "0x1f11", "550.120", "mul_mm_cm1", "q4_K", "none", 4096, 511, 14336) == nullptr);
     CHECK(db.lookup_exact("nvidia", "0x1f11", "550.120", "mul_mm_cm1", "q4_K", "none", 4096, 512, 14335) == nullptr);
 
-    // Tile selection simulation honors verified hit.
-    const std::vector<mock_tile_cfg> tiles = {
-        { 32u, 32u, 16u },
-        { 64u, 64u, 32u },
-        { 128u, 128u, 64u },
+    // Tile selection honors verified hit via shared production helper.
+    const std::vector<ggml_vk_autotune::tile_candidate> tiles = {
+        { 32u, 32u, 16u, 0u, true },
+        { 64u, 64u, 32u, 0u, true },
+        { 128u, 128u, 64u, 0u, true },
     };
     const uint32_t nv_raw = (550u << 22) | (120u << 14);
-    CHECK(apply_autotune_hint_sim(db, false, 0x10deu, 0x1f11u, nv_raw, "mul_mm_cm1", "q4_K", 4096, 512, 14336, tiles, 1u) == 2u);
-    CHECK(apply_autotune_hint_sim(db, false, 0x10deu, 0x1f11u, nv_raw, "mul_mm_cm1", "q4_K", 2048, 512, 14336, tiles, 1u) == 1u);
+    ggml_vk_autotune::dispatch_counters counters;
+    CHECK(apply_autotune_hint_sim(db, false, 0x10deu, 0x1f11u, nv_raw, "mul_mm_cm1", "q4_K", 4096, 512, 14336, tiles, 1u, &counters) == 2u);
+    CHECK(counters.autotune_hits.load() == 1u);
+    CHECK(counters.autotune_applied.load() == 1u);
+    CHECK(apply_autotune_hint_sim(db, false, 0x10deu, 0x1f11u, nv_raw, "mul_mm_cm1", "q4_K", 2048, 512, 14336, tiles, 1u, &counters) == 1u);
+    CHECK(counters.autotune_hits.load() == 1u);
+    CHECK(counters.autotune_applied.load() == 1u);
 
     // Honeykrisp AGX BF16 128x128 ban overrides even a valid DB entry.
     const std::string hk_bf16_json = make_canonical_db_json(
@@ -250,6 +244,177 @@ void test_autotune_valid_and_isolation(test_state & st) {
     CHECK(hk_db.load_from_json(hk_bf16_json, err));
     const uint32_t hk_raw = (27u << 22);
     CHECK(apply_autotune_hint_sim(hk_db, true, 0x0000u, 0x0001u, hk_raw, "mul_mm_cm1", "bf16", 4096, 512, 4096, tiles, 1u) == 1u);
+}
+
+void test_live_dispatch_overrides(test_state & st) {
+    const std::vector<ggml_vk_autotune::tile_candidate> tiles = {
+        { 32u,  32u,  16u, 0u,  true }, // 0: s
+        { 64u,  64u,  32u, 0u,  true }, // 1: m
+        { 128u, 128u, 64u, 0u,  true }, // 2: l
+        { 64u,  16u,  16u, 16u, true }, // 3: narrow
+        { 128u, 64u,  32u, 0u,  false }, // 4: missing/null pipeline
+    };
+
+    // Default OFF (unloaded DB) returns baseline index and split_k untouched.
+    ggml_vk_autotune::ggml_vk_autotune_db empty_db;
+    ggml_vk_autotune::dispatch_counters c0;
+    const auto off_res = ggml_vk_autotune::select_dispatch_override(
+        empty_db, "apple", "0x0001", "27.0.0", "mul_mm_cm1", "MUL_MAT",
+        "q4_K", "none", 4096, 512, 4096, true,
+        tiles.data(), static_cast<uint32_t>(tiles.size()), 1u, 8u, &c0, true);
+    CHECK(!off_res.hit && !off_res.tile_overridden && off_res.tile_idx == 1u);
+    CHECK(c0.autotune_hits.load() == 0u && c0.autotune_applied.load() == 0u);
+    bool sk_applied = false;
+    CHECK(ggml_vk_autotune::select_split_k_override(
+        empty_db, "apple", "0x0001", "27.0.0", "mul_mm_cm1", "MUL_MAT",
+        "q4_K", "none", 4096, 512, 4096, 1u, 8u, &c0, &sk_applied) == 1u);
+    CHECK(!sk_applied);
+
+    // Valid KE-05 WIN DB with MUL_MAT fallback op overrides tile (m -> l) and split_k (1 -> 4).
+    std::string err;
+    const std::string tile_sk_json = make_canonical_db_json(
+        "apple", "0x0001", "27.0.0", "MUL_MAT", "q4_K", "none",
+        4096, 512, 4096, "{\"tile_bm\":128,\"tile_bn\":128,\"split_k\":4}");
+    ggml_vk_autotune::ggml_vk_autotune_db db;
+    CHECK(db.load_from_json(tile_sk_json, err));
+    ggml_vk_autotune::dispatch_counters c1;
+    const auto hit_res = ggml_vk_autotune::select_dispatch_override(
+        db, "apple", "0x0001", "27.0.0", "mul_mm_cm1", "MUL_MAT",
+        "q4_K", "none", 4096, 512, 4096, true,
+        tiles.data(), static_cast<uint32_t>(tiles.size()), 1u, 8u, &c1, true);
+    CHECK(hit_res.hit && hit_res.tile_matched && hit_res.tile_overridden && hit_res.tile_idx == 2u);
+    CHECK(hit_res.has_split_k && hit_res.split_k_valid && hit_res.split_k == 4u);
+    CHECK(std::strcmp(hit_res.matched_op, "MUL_MAT") == 0);
+    CHECK(c1.autotune_hits.load() == 1u && c1.autotune_applied.load() == 1u);
+
+    // Applying split_k advances autotune_applied without double-counting autotune_hits.
+    const uint32_t sk = ggml_vk_autotune::select_split_k_override(
+        db, "apple", "0x0001", "27.0.0", "mul_mm_cm1", "MUL_MAT",
+        "q4_K", "none", 4096, 512, 4096, 1u, 8u, &c1, &sk_applied);
+    CHECK(sk == 4u && sk_applied);
+    CHECK(c1.autotune_hits.load() == 1u && c1.autotune_applied.load() == 2u);
+
+    // Missing/null pipeline fails closed to baseline index.
+    const std::string null_pipe_json = make_canonical_db_json(
+        "apple", "0x0001", "27.0.0", "MUL_MAT_ID", "q4_K", "none",
+        4096, 64, 4096, "{\"tile_bm\":128,\"tile_bn\":64}");
+    ggml_vk_autotune::ggml_vk_autotune_db db_null;
+    CHECK(db_null.load_from_json(null_pipe_json, err));
+    const auto null_res = ggml_vk_autotune::select_dispatch_override(
+        db_null, "apple", "0x0001", "27.0.0", "mul_mat_id", "MUL_MAT_ID",
+        "q4_K", "none", 4096, 64, 4096, true,
+        tiles.data(), static_cast<uint32_t>(tiles.size()), 1u, 8u);
+    CHECK(null_res.hit && !null_res.tile_matched && !null_res.tile_overridden && null_res.tile_idx == 1u);
+
+    // Narrow tile rejected when n > narrow_n_max.
+    const std::string narrow_bad_json = make_canonical_db_json(
+        "apple", "0x0001", "27.0.0", "MUL_MAT", "q4_K", "none",
+        4096, 64, 4096, "{\"tile_bm\":64,\"tile_bn\":16}");
+    ggml_vk_autotune::ggml_vk_autotune_db db_narrow;
+    CHECK(db_narrow.load_from_json(narrow_bad_json, err));
+    const auto narrow_bad = ggml_vk_autotune::select_dispatch_override(
+        db_narrow, "apple", "0x0001", "27.0.0", "mul_mm_cm1", "MUL_MAT",
+        "q4_K", "none", 4096, 64, 4096, true,
+        tiles.data(), static_cast<uint32_t>(tiles.size()), 1u, 8u);
+    CHECK(narrow_bad.hit && !narrow_bad.tile_matched && narrow_bad.tile_idx == 1u);
+
+    // Split-K boundary checks: invalid max, empty last 256-aligned split rejected.
+    CHECK(!ggml_vk_autotune::is_valid_split_k_override(0u, 4096, 8u));
+    CHECK(!ggml_vk_autotune::is_valid_split_k_override(9u, 4096, 8u));
+    CHECK(!ggml_vk_autotune::is_valid_split_k_override(2u, 256, 8u));
+    CHECK(ggml_vk_autotune::is_valid_split_k_override(2u, 512, 8u));
+    CHECK(ggml_vk_autotune::is_valid_split_k_override(1u, 128, 8u));
+
+    // Split-K-only entry counts its own autotune_hits once and rejects invalid split_k.
+    const std::string bad_sk_json = make_canonical_db_json(
+        "nvidia", "0x1f11", "550.120", "MUL_MAT", "q4_K", "none",
+        4096, 32, 256, "{\"split_k\":2}");
+    ggml_vk_autotune::ggml_vk_autotune_db db_bad_sk;
+    CHECK(db_bad_sk.load_from_json(bad_sk_json, err));
+    ggml_vk_autotune::dispatch_counters c_sk;
+    CHECK(ggml_vk_autotune::select_split_k_override(
+        db_bad_sk, "nvidia", "0x1f11", "550.120", "mul_mm_cm1", "MUL_MAT",
+        "q4_K", "none", 4096, 32, 256, 1u, 8u, &c_sk, &sk_applied) == 1u);
+    CHECK(!sk_applied && c_sk.autotune_hits.load() == 1u && c_sk.autotune_applied.load() == 0u);
+
+    // TP-08 live pipeline tier selection across AGX, NVIDIA, AMD, and Intel.
+    const std::vector<ggml_vk_tc::tc_tile_candidate> tc_tiles = {
+        { 32u,  32u,  16u, 0u, true }, // 0: s
+        { 64u,  64u,  32u, 0u, true }, // 1: m
+        { 128u, 128u, 64u, 0u, true }, // 2: l
+    };
+    const std::vector<ggml_vk_tc::tc_tile_candidate> tc_moe_tiles = {
+        { 128u, 16u,  32u, 0u, true }, // 0: moe_s
+        { 128u, 32u,  32u, 0u, true }, // 1: moe_m
+        { 128u, 64u,  32u, 0u, true }, // 2: moe_l
+    };
+
+    // AGX 0x6f dense selects 128x128 (idx 2); MoE selects 128x64 (idx 2); BF16 rejects idx 2 and falls back to idx 1 (64x64).
+    ggml_vk_tc::tc_device_caps agx {};
+    agx.vendor                  = ggml_vk_tc::tc_vendor::APPLE_AGX;
+    agx.arch                    = ggml_vk_tc::tc_arch_gen::AGX_G13_G14;
+    agx.has_khr_coopmat         = true;
+    agx.has_bf16_coopmat        = true;
+    agx.subgroup_size           = 32u;
+    agx.max_shmem_bytes         = 32768u;
+    agx.hk_enable_coopmat_optin = true;
+
+    const ggml_vk_tc::tc_matmul_shape sh_dense { 4096, 512, 4096, ggml_vk_tc::tc_op_dtype::Q4_K, ggml_vk_tc::tc_op_dtype::F16, false, false };
+    const auto tc_agx = ggml_vk_tc::select_pipeline_tier_from_plan(agx, sh_dense, tc_tiles.data(), 3u, 1u);
+    CHECK(tc_agx.status == ggml_vk_tc::tc_status::OK && tc_agx.overridden && tc_agx.idx == 2u && !tc_agx.enforce_fallback);
+
+    const ggml_vk_tc::tc_matmul_shape sh_moe { 4096, 64, 4096, ggml_vk_tc::tc_op_dtype::Q4_K, ggml_vk_tc::tc_op_dtype::F16, false, true };
+    const auto tc_agx_moe = ggml_vk_tc::select_pipeline_tier_from_plan(agx, sh_moe, tc_moe_tiles.data(), 3u, 0u);
+    CHECK(tc_agx_moe.status == ggml_vk_tc::tc_status::OK && tc_agx_moe.overridden && tc_agx_moe.idx == 2u);
+
+    const ggml_vk_tc::tc_matmul_shape sh_bf16 { 4096, 512, 4096, ggml_vk_tc::tc_op_dtype::BF16, ggml_vk_tc::tc_op_dtype::BF16, true, false };
+    const auto tc_agx_bf16 = ggml_vk_tc::select_pipeline_tier_from_plan(agx, sh_bf16, tc_tiles.data(), 3u, 2u);
+    CHECK(tc_agx_bf16.status == ggml_vk_tc::tc_status::FALSIFIED_GUARD_REJECTED);
+    CHECK(tc_agx_bf16.enforce_fallback && tc_agx_bf16.overridden && tc_agx_bf16.idx == 1u);
+
+    // NVIDIA Ada selects 128x128 (idx 2).
+    ggml_vk_tc::tc_device_caps nv {};
+    nv.vendor          = ggml_vk_tc::tc_vendor::NVIDIA;
+    nv.arch            = ggml_vk_tc::tc_arch_gen::NV_ADA;
+    nv.has_khr_coopmat = true;
+    nv.has_nv_coopmat2 = true;
+    nv.subgroup_size   = 32u;
+    nv.max_shmem_bytes = 49152u;
+    const auto tc_nv = ggml_vk_tc::select_pipeline_tier_from_plan(nv, sh_dense, tc_tiles.data(), 3u, 0u);
+    CHECK(tc_nv.status == ggml_vk_tc::tc_status::OK && tc_nv.overridden && tc_nv.idx == 2u);
+
+    // AMD RDNA2 enforces scalar fallback (keeps idx untouched, enforce_fallback=true); RDNA3 selects 128x128.
+    ggml_vk_tc::tc_device_caps amd2 {};
+    amd2.vendor          = ggml_vk_tc::tc_vendor::AMD;
+    amd2.arch            = ggml_vk_tc::tc_arch_gen::AMD_RDNA2;
+    amd2.subgroup_size   = 32u;
+    amd2.max_shmem_bytes = 32768u;
+    const auto tc_amd2 = ggml_vk_tc::select_pipeline_tier_from_plan(amd2, sh_dense, tc_tiles.data(), 3u, 1u);
+    CHECK(tc_amd2.status == ggml_vk_tc::tc_status::OK && tc_amd2.enforce_fallback && !tc_amd2.overridden && tc_amd2.idx == 1u);
+
+    ggml_vk_tc::tc_device_caps amd3 = amd2;
+    amd3.arch            = ggml_vk_tc::tc_arch_gen::AMD_RDNA3;
+    amd3.has_khr_coopmat = true;
+    amd3.max_shmem_bytes = 65536u;
+    const auto tc_amd3 = ggml_vk_tc::select_pipeline_tier_from_plan(amd3, sh_dense, tc_tiles.data(), 3u, 0u);
+    CHECK(tc_amd3.status == ggml_vk_tc::tc_status::OK && tc_amd3.overridden && tc_amd3.idx == 2u);
+
+    // Intel Xe-HPG sg16 selects 64x64 (idx 1); missing pipeline fails closed to default.
+    ggml_vk_tc::tc_device_caps intel {};
+    intel.vendor          = ggml_vk_tc::tc_vendor::INTEL;
+    intel.arch            = ggml_vk_tc::tc_arch_gen::INTEL_XE_HPG;
+    intel.has_khr_coopmat = true;
+    intel.subgroup_size   = 16u;
+    intel.max_shmem_bytes = 32768u;
+    const auto tc_intel = ggml_vk_tc::select_pipeline_tier_from_plan(intel, sh_dense, tc_tiles.data(), 3u, 0u);
+    CHECK(tc_intel.status == ggml_vk_tc::tc_status::OK && tc_intel.overridden && tc_intel.idx == 1u);
+
+    const std::vector<ggml_vk_tc::tc_tile_candidate> tc_missing = {
+        { 32u,  32u,  16u, 0u, true },
+        { 64u,  64u,  32u, 0u, false },
+    };
+    const auto tc_intel_miss = ggml_vk_tc::select_pipeline_tier_from_plan(intel, sh_dense, tc_missing.data(), 2u, 0u);
+    CHECK(!tc_intel_miss.overridden && tc_intel_miss.idx == 0u);
 }
 
 void test_autotune_fail_closed_json(test_state & st) {
@@ -490,6 +655,7 @@ int main(int argc, char ** argv) {
     test_state st {};
     test_helpers_and_identity(st);
     test_autotune_valid_and_isolation(st);
+    test_live_dispatch_overrides(st);
     test_autotune_fail_closed_json(st);
 #if !defined(_WIN32)
     test_autotune_fail_closed_files(st);

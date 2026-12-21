@@ -11,6 +11,7 @@
 // - Default off unless SANDRUNE_AUTOTUNE_DB is explicitly set by the caller.
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cerrno>
 #include <charconv>
@@ -142,6 +143,77 @@ inline std::string format_vk_driver_version(
 
 inline bool entry_matches_tile_dims(const config_hint & cfg, uint32_t wg_m, uint32_t wg_n) noexcept {
     return cfg.has_tile_bm && cfg.has_tile_bn && cfg.tile_bm == wg_m && cfg.tile_bn == wg_n;
+}
+
+struct tile_candidate {
+    uint32_t wg_m         = 0u;
+    uint32_t wg_n         = 0u;
+    uint32_t align        = 0u;
+    uint32_t narrow_n_max = 0u;
+    bool     has_pipeline = false;
+};
+
+struct dispatch_counters {
+    std::atomic<uint64_t> autotune_hits    { 0u };
+    std::atomic<uint64_t> autotune_applied { 0u };
+};
+
+struct dispatch_override_result {
+    uint32_t tile_idx          = 0u;
+    bool     hit               = false;
+    bool     tile_matched      = false;
+    bool     tile_overridden   = false;
+    bool     has_split_k       = false;
+    bool     split_k_valid     = false;
+    uint32_t split_k           = 0u;
+    double   speedup_pct       = 0.0;
+    const char * matched_op    = "";
+};
+
+inline bool is_safe_tile_candidate(
+    const tile_candidate & c,
+    int64_t n,
+    bool is_honeykrisp,
+    const char * quant) noexcept {
+    if (!c.has_pipeline || c.wg_m == 0u || c.wg_n == 0u) {
+        return false;
+    }
+    if (c.narrow_n_max != 0u && n > static_cast<int64_t>(c.narrow_n_max)) {
+        return false;
+    }
+    // AGX 0x6f BF16 128x128 (mul_mat_l) spills registers and is banned even on DB hits.
+    if (is_honeykrisp && quant != nullptr && std::strcmp(quant, "bf16") == 0 &&
+        c.wg_m >= 128u && c.wg_n >= 128u) {
+        return false;
+    }
+    return true;
+}
+
+inline bool is_valid_split_k_override(
+    uint32_t split_k,
+    int64_t k,
+    uint32_t max_split_k) noexcept {
+    if (split_k < 1u || split_k > max_split_k || k <= 0) {
+        return false;
+    }
+    if (split_k == 1u) {
+        return true;
+    }
+    const uint64_t ku = static_cast<uint64_t>(k);
+    const uint64_t sk = static_cast<uint64_t>(split_k);
+    const uint64_t per_split = (ku + sk - 1u) / sk;
+    if (per_split > std::numeric_limits<uint64_t>::max() - 255u) {
+        return false;
+    }
+    const uint64_t k_split = (per_split + 255u) & ~uint64_t(255u);
+    if (k_split == 0u || k_split >= ku) {
+        return false;
+    }
+    // Keep the final 256-value-aligned split non-empty without uint64 overflow.
+    if (k_split > ku / (sk - 1u)) {
+        return false;
+    }
+    return k_split * (sk - 1u) < ku;
 }
 
 namespace detail {
@@ -1354,10 +1426,163 @@ public:
         return lookup_exact(q);
     }
 
+    const db_entry * lookup_with_op_fallback(
+        const std::string & gpu_vendor,
+        const std::string & device_id,
+        const std::string & driver_version,
+        const std::string & primary_op,
+        const char *        fallback_op,
+        const char *        quant,
+        const char *        kv_type,
+        int64_t             m,
+        int64_t             n,
+        int64_t             k,
+        const char **       matched_op_out = nullptr) const {
+        if (!loaded_ || quant == nullptr || kv_type == nullptr) {
+            return nullptr;
+        }
+        const db_entry * hit = lookup_exact(
+            gpu_vendor, device_id, driver_version, primary_op, quant, kv_type, m, n, k);
+        if (hit != nullptr) {
+            if (matched_op_out != nullptr) {
+                *matched_op_out = primary_op.c_str();
+            }
+            return hit;
+        }
+        if (fallback_op != nullptr && fallback_op[0] != '\0' && primary_op != fallback_op) {
+            hit = lookup_exact(
+                gpu_vendor, device_id, driver_version, fallback_op, quant, kv_type, m, n, k);
+            if (hit != nullptr) {
+                if (matched_op_out != nullptr) {
+                    *matched_op_out = fallback_op;
+                }
+                return hit;
+            }
+        }
+        return nullptr;
+    }
+
 private:
     bool                                    loaded_ = false;
     std::vector<db_entry>                   entries_;
     std::unordered_map<std::string, size_t> index_;
 };
+
+// Fail-closed matmul dispatch override selector shared by ggml-vulkan.cpp and unit tests.
+inline dispatch_override_result select_dispatch_override(
+    const ggml_vk_autotune_db & db,
+    const std::string &         vendor_slug,
+    const std::string &         device_id_hex,
+    const std::string &         driver_version_str,
+    const std::string &         primary_op,
+    const char *                fallback_op,
+    const char *                quant,
+    const char *                kv_type,
+    int64_t                     m,
+    int64_t                     n,
+    int64_t                     k,
+    bool                        is_honeykrisp,
+    const tile_candidate *      candidates,
+    uint32_t                    candidate_count,
+    uint32_t                    default_idx,
+    uint32_t                    max_split_k = 8u,
+    dispatch_counters *         counters    = nullptr,
+    bool                        count_hit   = true) {
+    dispatch_override_result res {};
+    if (candidate_count > 0u && default_idx >= candidate_count) {
+        default_idx = candidate_count - 1u;
+    }
+    res.tile_idx = default_idx;
+
+    if (!db.is_loaded() || quant == nullptr || kv_type == nullptr) {
+        return res;
+    }
+    const char * matched_op = "";
+    const db_entry * hit = db.lookup_with_op_fallback(
+        vendor_slug, device_id_hex, driver_version_str,
+        primary_op, fallback_op, quant, kv_type, m, n, k, &matched_op);
+    if (hit == nullptr) {
+        return res;
+    }
+
+    res.hit         = true;
+    res.speedup_pct = hit->speedup_pct;
+    res.matched_op  = matched_op;
+    if (counters != nullptr && count_hit) {
+        counters->autotune_hits.fetch_add(1u, std::memory_order_relaxed);
+    }
+
+    if (candidates != nullptr && candidate_count > 0u &&
+        hit->config.has_tile_bm && hit->config.has_tile_bn) {
+        for (uint32_t i = 0u; i < candidate_count; ++i) {
+            if (!is_safe_tile_candidate(candidates[i], n, is_honeykrisp, quant)) {
+                continue;
+            }
+            if (entry_matches_tile_dims(hit->config, candidates[i].wg_m, candidates[i].wg_n)) {
+                res.tile_matched    = true;
+                res.tile_idx        = i;
+                res.tile_overridden = (i != default_idx);
+                if (counters != nullptr && count_hit && res.tile_overridden) {
+                    counters->autotune_applied.fetch_add(1u, std::memory_order_relaxed);
+                }
+                break;
+            }
+        }
+    }
+
+    if (hit->config.has_split_k) {
+        res.has_split_k = true;
+        if (is_valid_split_k_override(hit->config.split_k, k, max_split_k)) {
+            res.split_k_valid = true;
+            res.split_k       = hit->config.split_k;
+        }
+    }
+    return res;
+}
+
+inline uint32_t select_split_k_override(
+    const ggml_vk_autotune_db & db,
+    const std::string &         vendor_slug,
+    const std::string &         device_id_hex,
+    const std::string &         driver_version_str,
+    const std::string &         primary_op,
+    const char *                fallback_op,
+    const char *                quant,
+    const char *                kv_type,
+    int64_t                     m,
+    int64_t                     n,
+    int64_t                     k,
+    uint32_t                    default_split_k,
+    uint32_t                    max_split_k = 8u,
+    dispatch_counters *         counters    = nullptr,
+    bool *                      applied_out = nullptr) {
+    if (applied_out != nullptr) {
+        *applied_out = false;
+    }
+    if (!db.is_loaded() || quant == nullptr || kv_type == nullptr || max_split_k < 1u) {
+        return default_split_k;
+    }
+    const db_entry * hit = db.lookup_with_op_fallback(
+        vendor_slug, device_id_hex, driver_version_str,
+        primary_op, fallback_op, quant, kv_type, m, n, k);
+    if (hit == nullptr || !hit->config.has_split_k) {
+        return default_split_k;
+    }
+    if (counters != nullptr && !(hit->config.has_tile_bm && hit->config.has_tile_bn)) {
+        counters->autotune_hits.fetch_add(1u, std::memory_order_relaxed);
+    }
+    if (!is_valid_split_k_override(hit->config.split_k, k, max_split_k)) {
+        return default_split_k;
+    }
+    if (hit->config.split_k != default_split_k) {
+        if (counters != nullptr) {
+            counters->autotune_applied.fetch_add(1u, std::memory_order_relaxed);
+        }
+        if (applied_out != nullptr) {
+            *applied_out = true;
+        }
+    }
+    return hit->config.split_k;
+}
 
 } // namespace ggml_vk_autotune

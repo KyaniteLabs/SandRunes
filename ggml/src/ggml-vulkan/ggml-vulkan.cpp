@@ -9383,6 +9383,13 @@ static std::string ggml_vk_drm_kernel_driver(int64_t major, int64_t minor) {
     return "";
 }
 
+struct ggml_vk_tier13_stats {
+    uint64_t autotune_hits    = 0u;
+    uint64_t autotune_applied = 0u;
+    uint64_t tc_overrides     = 0u;
+    uint64_t tc_fallbacks     = 0u;
+};
+
 struct ggml_vk_tier13_device_state {
     bool tc_select_enabled = false;
     bool fp8_guard_enabled = false;
@@ -9394,6 +9401,9 @@ struct ggml_vk_tier13_device_state {
     std::string driver_version_str;
     std::string mm_op_name;
     ggml_vk_autotune::ggml_vk_autotune_db autotune_db;
+    ggml_vk_autotune::dispatch_counters autotune_counters;
+    std::atomic<uint64_t> tc_overrides { 0u };
+    std::atomic<uint64_t> tc_fallbacks { 0u };
     std::mutex log_mtx;
     std::unordered_set<std::string> logged_events;
 };
@@ -9536,7 +9546,12 @@ static void ggml_vk_tier13_init_device(
         const vk_device & device,
         bool has_shader_float8_cm,
         bool has_mxfp8_block32) {
-    const bool tc_optin  = (ggml_vk_parse_bool_env("SANDRUNE_VK_TC_SELECT") == 1);
+    const int8_t tc_sandrune = ggml_vk_parse_bool_env("SANDRUNE_VK_TC_SELECT");
+    const int8_t tc_ggml     = ggml_vk_parse_bool_env("GGML_VK_ENABLE_TENSOR_CORE_SELECT");
+    if ((tc_sandrune == 1 && tc_ggml == 0) || (tc_sandrune == 0 && tc_ggml == 1)) {
+        GGML_LOG_WARN("ggml_vulkan: conflicting SANDRUNE_VK_TC_SELECT and GGML_VK_ENABLE_TENSOR_CORE_SELECT; disable wins\n");
+    }
+    const bool tc_optin  = (tc_sandrune == 1 || tc_ggml == 1) && tc_sandrune != 0 && tc_ggml != 0;
     const bool fp8_optin = (ggml_vk_parse_bool_env("SANDRUNE_VK_FP8_GUARD") == 1);
     const char * db_env  = std::getenv("SANDRUNE_AUTOTUNE_DB");
     const bool db_optin  = (db_env != nullptr && db_env[0] != '\0');
@@ -9644,6 +9659,19 @@ static void ggml_vk_tier13_init_device(
     }
 }
 
+[[maybe_unused]] static ggml_vk_tier13_stats ggml_vk_tier13_get_stats(size_t idx) {
+    ggml_vk_tier13_stats out {};
+    const auto state = ggml_vk_tier13_get_state(idx);
+    if (!state) {
+        return out;
+    }
+    out.autotune_hits    = state->autotune_counters.autotune_hits.load(std::memory_order_relaxed);
+    out.autotune_applied = state->autotune_counters.autotune_applied.load(std::memory_order_relaxed);
+    out.tc_overrides     = state->tc_overrides.load(std::memory_order_relaxed);
+    out.tc_fallbacks     = state->tc_fallbacks.load(std::memory_order_relaxed);
+    return out;
+}
+
 static bool ggml_vk_tier13_check_mul_mm(
         const vk_device & device,
         ggml_type src0_type,
@@ -9652,7 +9680,8 @@ static bool ggml_vk_tier13_check_mul_mm(
         int64_t n,
         int64_t k,
         bool f16acc,
-        bool is_moe_id) {
+        bool is_moe_id,
+        bool allow_fp8_fallback = true) {
     const auto state = ggml_vk_tier13_get_state(device->idx);
     if (!state) {
         return false;
@@ -9694,7 +9723,7 @@ static bool ggml_vk_tier13_check_mul_mm(
         }
     }
 
-    if (state->fp8_guard_enabled && (src0_type == GGML_TYPE_F8_E4M3 || b_type == GGML_TYPE_F8_E4M3)) {
+    if (allow_fp8_fallback && state->fp8_guard_enabled && (src0_type == GGML_TYPE_F8_E4M3 || b_type == GGML_TYPE_F8_E4M3)) {
         ggml_vk_fp8::config_t cfg {};
         cfg.enabled              = true;
         cfg.requested_mode       = ggml_vk_fp8::gemm_mode_t::FP8_E4M3;
@@ -9728,7 +9757,7 @@ static bool ggml_vk_tier13_check_mul_mm(
     return false;
 }
 
-static uint32_t ggml_vk_tier13_apply_autotune_tile(
+static uint32_t ggml_vk_tier13_apply_dispatch_overrides(
         const vk_device & device,
         const std::vector<vk_matmul_pipeline_pair> & configs,
         uint32_t default_idx,
@@ -9736,48 +9765,183 @@ static uint32_t ggml_vk_tier13_apply_autotune_tile(
         uint32_t n,
         uint32_t k,
         bool mul_mat_id,
-        ggml_type src0_type) {
+        ggml_type src0_type,
+        ggml_type b_type,
+        bool f16acc,
+        bool count_stats) {
     const auto state = ggml_vk_tier13_get_state(device->idx);
-    if (!state || !state->autotune_loaded || configs.empty()) {
+    if (!state || (!state->autotune_loaded && !state->tc_select_enabled) || configs.empty()) {
         return default_idx;
     }
-    const std::string op = mul_mat_id ? "mul_mat_id" : state->mm_op_name;
-    const ggml_vk_autotune::db_entry * hit = state->autotune_db.lookup_exact(
+    const bool is_hk = ggml_vk_is_honeykrisp(device->driver_id);
+    const uint32_t count = static_cast<uint32_t>(configs.size());
+    uint32_t idx = default_idx < count ? default_idx : (count - 1u);
+
+    bool autotune_claimed_tile = false;
+    if (state->autotune_loaded) {
+        ggml_vk_autotune::tile_candidate stack_cands[16];
+        std::vector<ggml_vk_autotune::tile_candidate> heap_cands;
+        ggml_vk_autotune::tile_candidate * cands = stack_cands;
+        if (count > 16u) {
+            heap_cands.resize(count);
+            cands = heap_cands.data();
+        }
+        for (uint32_t i = 0u; i < count; ++i) {
+            const vk_pipeline & p = configs[i].unaligned;
+            cands[i].has_pipeline = (p != nullptr && p->wg_denoms[0] > 0u && p->wg_denoms[1] > 0u);
+            cands[i].wg_m         = p ? p->wg_denoms[0] : 0u;
+            cands[i].wg_n         = p ? p->wg_denoms[1] : 0u;
+            cands[i].align        = configs[i].align;
+            cands[i].narrow_n_max = configs[i].narrow_n_max;
+        }
+        const std::string op = mul_mat_id ? "mul_mat_id" : state->mm_op_name;
+        const char * fallback_op = mul_mat_id ? "MUL_MAT_ID" : "MUL_MAT";
+        const ggml_vk_autotune::dispatch_override_result res =
+            ggml_vk_autotune::select_dispatch_override(
+                state->autotune_db,
+                state->vendor_slug,
+                state->device_id_hex,
+                state->driver_version_str,
+                op,
+                fallback_op,
+                ggml_type_name(src0_type),
+                "none",
+                static_cast<int64_t>(m),
+                static_cast<int64_t>(n),
+                static_cast<int64_t>(k),
+                is_hk,
+                cands,
+                count,
+                idx,
+                8u,
+                &state->autotune_counters,
+                count_stats);
+        if (res.tile_matched) {
+            autotune_claimed_tile = true;
+            if (res.tile_overridden) {
+                idx = res.tile_idx;
+                const std::string key = "at:" + std::string(res.matched_op) + ":" +
+                                        std::string(ggml_type_name(src0_type)) + ":" +
+                                        std::to_string(m) + "x" + std::to_string(n) + "x" + std::to_string(k);
+                if (ggml_vk_tier13_log_once(state, key)) {
+                    GGML_LOG_INFO("ggml_vulkan: SANDRUNE_AUTOTUNE_DB apply op=%s quant=%s shape=%ux%ux%u tile=%ux%u idx=%u->%u speedup=%.2f%%\n",
+                        res.matched_op, ggml_type_name(src0_type), m, n, k,
+                        cands[idx].wg_m, cands[idx].wg_n, default_idx, idx, res.speedup_pct);
+                }
+            }
+        }
+    }
+
+    if (state->tc_select_enabled && !autotune_claimed_tile) {
+        ggml_vk_tc::tc_op_dtype ad {};
+        ggml_vk_tc::tc_op_dtype bd {};
+        if (ggml_vk_map_tc_dtype(src0_type, ad) && ggml_vk_map_tc_dtype(b_type, bd)) {
+            ggml_vk_tc::tc_tile_candidate stack_tc[16];
+            std::vector<ggml_vk_tc::tc_tile_candidate> heap_tc;
+            ggml_vk_tc::tc_tile_candidate * tc_cands = stack_tc;
+            if (count > 16u) {
+                heap_tc.resize(count);
+                tc_cands = heap_tc.data();
+            }
+            for (uint32_t i = 0u; i < count; ++i) {
+                const vk_pipeline & p = configs[i].unaligned;
+                tc_cands[i].has_pipeline = (p != nullptr && p->wg_denoms[0] > 0u && p->wg_denoms[1] > 0u);
+                tc_cands[i].wg_m         = p ? p->wg_denoms[0] : 0u;
+                tc_cands[i].wg_n         = p ? p->wg_denoms[1] : 0u;
+                tc_cands[i].align        = configs[i].align;
+                tc_cands[i].narrow_n_max = configs[i].narrow_n_max;
+            }
+            ggml_vk_tc::tc_matmul_shape shape {};
+            shape.m         = static_cast<int64_t>(m);
+            shape.n         = static_cast<int64_t>(n);
+            shape.k         = static_cast<int64_t>(k);
+            shape.a_dtype   = ad;
+            shape.b_dtype   = bd;
+            shape.acc_f32   = !f16acc;
+            shape.is_moe_id = mul_mat_id;
+            const ggml_vk_tc::tc_tile_override_result tc_res =
+                ggml_vk_tc::select_pipeline_tier_from_plan(
+                    state->tc_caps, shape, tc_cands, count, idx);
+            if (tc_res.enforce_fallback) {
+                if (count_stats) {
+                    state->tc_fallbacks.fetch_add(1u, std::memory_order_relaxed);
+                }
+                idx = tc_res.idx;
+                const std::string key = "tcfb:" + std::string(ggml_type_name(src0_type)) + ":" +
+                                        std::to_string(static_cast<unsigned>(tc_res.status)) + ":" +
+                                        std::to_string(default_idx) + "->" + std::to_string(idx);
+                if (ggml_vk_tier13_log_once(state, key)) {
+                    GGML_LOG_WARN("ggml_vulkan: TP-08 fallback quant=%s status=%u idx=%u->%u reason=%s\n",
+                        ggml_type_name(src0_type), static_cast<unsigned>(tc_res.status),
+                        default_idx, idx, tc_res.reason);
+                }
+            } else if (tc_res.overridden) {
+                idx = tc_res.idx;
+                if (count_stats) {
+                    state->tc_overrides.fetch_add(1u, std::memory_order_relaxed);
+                }
+                const std::string key = "tcov:" + std::string(ggml_type_name(src0_type)) + ":" +
+                                        std::to_string(tc_res.plan_bm) + "x" + std::to_string(tc_res.plan_bn) + ":" +
+                                        std::to_string(default_idx) + "->" + std::to_string(idx);
+                if (ggml_vk_tier13_log_once(state, key)) {
+                    GGML_LOG_INFO("ggml_vulkan: TP-08 apply quant=%s path=%s tile=%ux%ux%u idx=%u->%u reason=%s\n",
+                        ggml_type_name(src0_type), ggml_vk_tc_path_name(tc_res.path),
+                        tc_res.plan_bm, tc_res.plan_bn, tc_res.plan_bk,
+                        default_idx, idx, tc_res.reason);
+                }
+            }
+        }
+    }
+
+    return idx;
+}
+
+static uint32_t ggml_vk_tier13_apply_autotune_split_k(
+        const vk_device & device,
+        uint32_t default_split_k,
+        uint32_t m,
+        uint32_t n,
+        uint32_t k,
+        ggml_type src0_type,
+        uint32_t max_split_k,
+        uint32_t wg_m,
+        uint32_t max_wg_x) {
+    const auto state = ggml_vk_tier13_get_state(device->idx);
+    if (!state || !state->autotune_loaded || max_split_k < 1u) {
+        return default_split_k;
+    }
+    bool applied = false;
+    const uint32_t sk = ggml_vk_autotune::select_split_k_override(
+        state->autotune_db,
         state->vendor_slug,
         state->device_id_hex,
         state->driver_version_str,
-        op,
+        state->mm_op_name,
+        "MUL_MAT",
         ggml_type_name(src0_type),
         "none",
         static_cast<int64_t>(m),
         static_cast<int64_t>(n),
-        static_cast<int64_t>(k));
-    if (hit == nullptr) {
-        return default_idx;
-    }
-    const bool is_hk = ggml_vk_is_honeykrisp(device->driver_id);
-    if (hit->config.has_tile_bm && hit->config.has_tile_bn) {
-        for (uint32_t i = 0u; i < static_cast<uint32_t>(configs.size()); ++i) {
-            const vk_pipeline & p = configs[i].unaligned;
-            if (!p) {
-                continue;
-            }
-            if (is_hk && src0_type == GGML_TYPE_BF16 && p->wg_denoms[0] >= 128u && p->wg_denoms[1] >= 128u) {
-                continue;
-            }
-            if (ggml_vk_autotune::entry_matches_tile_dims(hit->config, p->wg_denoms[0], p->wg_denoms[1])) {
-                const std::string key = "at:" + op + ":" + std::string(ggml_type_name(src0_type)) + ":" +
-                                        std::to_string(m) + "x" + std::to_string(n) + "x" + std::to_string(k);
-                if (ggml_vk_tier13_log_once(state, key)) {
-                    GGML_LOG_INFO("ggml_vulkan: SANDRUNE_AUTOTUNE_DB hit op=%s quant=%s shape=%ux%ux%u tile=%ux%u speedup=%.2f%%\n",
-                        op.c_str(), ggml_type_name(src0_type), m, n, k,
-                        p->wg_denoms[0], p->wg_denoms[1], hit->speedup_pct);
-                }
-                return i;
-            }
+        static_cast<int64_t>(k),
+        default_split_k,
+        max_split_k,
+        &state->autotune_counters,
+        &applied);
+    if (sk > 1u) {
+        if (wg_m == 0u || uint64_t(CEIL_DIV(m, wg_m)) * uint64_t(sk) > uint64_t(max_wg_x)) {
+            return default_split_k;
         }
     }
-    return default_idx;
+    if (applied) {
+        const std::string key = "atsk:" + std::string(ggml_type_name(src0_type)) + ":" +
+                                std::to_string(m) + "x" + std::to_string(n) + "x" + std::to_string(k) +
+                                ":" + std::to_string(sk);
+        if (ggml_vk_tier13_log_once(state, key)) {
+            GGML_LOG_INFO("ggml_vulkan: SANDRUNE_AUTOTUNE_DB apply split_k=%u->%u quant=%s shape=%ux%ux%u\n",
+                default_split_k, sk, ggml_type_name(src0_type), m, n, k);
+        }
+    }
+    return sk;
 }
 
 static void ggml_vk_tier13_query_mmv(
@@ -9802,6 +9966,7 @@ static void ggml_vk_tier13_query_mmv(
     if (hit == nullptr) {
         return;
     }
+    state->autotune_counters.autotune_hits.fetch_add(1u, std::memory_order_relaxed);
     const std::string key = "at:mmv:" + std::string(ggml_type_name(src0_type)) + ":" +
                             std::to_string(m) + "x" + std::to_string(n) + "x" + std::to_string(k);
     if (ggml_vk_tier13_log_once(state, key)) {
@@ -12657,12 +12822,16 @@ static uint32_t ggml_vk_select_matmul_cfg_idx(
         ggml_backend_vk_context * ctx,
         const std::vector<vk_matmul_pipeline_pair>& configs,
         uint32_t m, uint32_t n, bool mul_mat_id, uint32_t k,
-        ggml_type src0_type = GGML_TYPE_COUNT) {
+        ggml_type src0_type = GGML_TYPE_COUNT,
+        ggml_type b_type = GGML_TYPE_F16,
+        bool f16acc = true,
+        bool count_stats = false) {
     auto& selector = mul_mat_id ? ctx->device->matmul_id_tile_selector : ctx->device->matmul_tile_selector;
     uint32_t idx = selector(m, n, k, ctx->device->shader_core_count, configs);
     if (idx >= configs.size()) idx = (uint32_t)configs.size() - 1;
     if (g_vk_tier13_any_enabled.load(std::memory_order_relaxed) && src0_type != GGML_TYPE_COUNT) {
-        idx = ggml_vk_tier13_apply_autotune_tile(ctx->device, configs, idx, m, n, k, mul_mat_id, src0_type);
+        idx = ggml_vk_tier13_apply_dispatch_overrides(
+            ctx->device, configs, idx, m, n, k, mul_mat_id, src0_type, b_type, f16acc, count_stats);
     }
     return idx;
 }
@@ -12670,16 +12839,24 @@ static uint32_t ggml_vk_select_matmul_cfg_idx(
 static vk_pipeline ggml_vk_guess_matmul_pipeline_map(ggml_backend_vk_context * ctx,
         const std::vector<vk_matmul_pipeline_pair>& configs,
         uint32_t m, uint32_t n, bool aligned, bool mul_mat_id, uint32_t k = 0,
-        ggml_type src0_type = GGML_TYPE_COUNT) {
-    const uint32_t idx = ggml_vk_select_matmul_cfg_idx(ctx, configs, m, n, mul_mat_id, k, src0_type);
+        ggml_type src0_type = GGML_TYPE_COUNT,
+        ggml_type b_type = GGML_TYPE_F16,
+        bool f16acc = true,
+        bool count_stats = false) {
+    const uint32_t idx = ggml_vk_select_matmul_cfg_idx(
+        ctx, configs, m, n, mul_mat_id, k, src0_type, b_type, f16acc, count_stats);
     return (aligned && configs[idx].aligned) ? configs[idx].aligned : configs[idx].unaligned;
 }
 
 static uint32_t ggml_vk_guess_matmul_pipeline_align_map(ggml_backend_vk_context * ctx,
         const std::vector<vk_matmul_pipeline_pair>& configs,
         uint32_t m, uint32_t n, bool mul_mat_id, uint32_t k = 0,
-        ggml_type src0_type = GGML_TYPE_COUNT) {
-    const uint32_t idx = ggml_vk_select_matmul_cfg_idx(ctx, configs, m, n, mul_mat_id, k, src0_type);
+        ggml_type src0_type = GGML_TYPE_COUNT,
+        ggml_type b_type = GGML_TYPE_F16,
+        bool f16acc = true,
+        bool count_stats = false) {
+    const uint32_t idx = ggml_vk_select_matmul_cfg_idx(
+        ctx, configs, m, n, mul_mat_id, k, src0_type, b_type, f16acc, count_stats);
     return configs[idx].align;
 }
 
@@ -13331,7 +13508,8 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
         }
     }
 
-    const uint32_t kpad = quantize_y ? 0 : ggml_vk_align_size(ne10, ggml_vk_guess_matmul_pipeline_align_map(ctx, *mmp_map, ne01, ne11, false, ne10, mmp_type_a));
+    const bool mmp_f16acc = ggml_vk_get_mul_mat_mat_f16acc(ctx, mmp_type_a, mmp_type_b, ggml_prec_get_acc(dst));
+    const uint32_t kpad = quantize_y ? 0 : ggml_vk_align_size(ne10, ggml_vk_guess_matmul_pipeline_align_map(ctx, *mmp_map, ne01, ne11, false, ne10, mmp_type_a, mmp_type_b, mmp_f16acc, false));
     const bool batch_aligned_a = qx_needs_dequant || (ne02 * ne03 <= 1) || (ggml_vk_batch_stride(src0) % 8) == 0;
     const bool batch_aligned_b = qy_needs_dequant || (ne12 * ne13 <= 1) || (ggml_vk_batch_stride(src1) % 8) == 0;
     const bool aligned = !quantize_y && ne10 == kpad && ne01 > 8 && ne11 > 8 && batch_aligned_a && batch_aligned_b;
@@ -13341,13 +13519,43 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
         use_stream_k = false;
     }
 
-    vk_pipeline pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, *mmp_map, ne01, ne11, aligned, false, ne10, mmp_type_a);
+    vk_pipeline pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, *mmp_map, ne01, ne11, aligned, false, ne10, mmp_type_a, mmp_type_b, mmp_f16acc, true);
 
     const bool narrow_n = mmp_map->back().narrow_n_max != 0 && ne11 <= mmp_map->back().narrow_n_max;
-    const uint32_t split_k = ggml_vk_guess_split_k(ctx, ne01, ne11, ne10, disable_split_k, pipeline, narrow_n, src0->type);
+    uint32_t split_k = ggml_vk_guess_split_k(ctx, ne01, ne11, ne10, disable_split_k, pipeline, narrow_n, src0->type);
+    const uint64_t d_ne_for_sk = ggml_nelements(dst);
+    const uint64_t d_sz_for_sk = sizeof(float) * d_ne_for_sk;
+    const bool can_split_k = !disable_split_k &&
+                             uint64_t(stride_batch_d) == ne01 * ne11 &&
+                             ctx->device->pipeline_matmul_split_k_reduce != nullptr &&
+                             d_sz_for_sk > 0u;
+    if (can_split_k && g_vk_tier13_any_enabled.load(std::memory_order_relaxed)) {
+        const uint32_t max_sk = static_cast<uint32_t>(
+            std::min<uint64_t>(8u, ctx->device->properties.limits.maxStorageBufferRange / d_sz_for_sk));
+        if (max_sk >= 1u) {
+            const uint32_t sk_override = ggml_vk_tier13_apply_autotune_split_k(
+                ctx->device, split_k, static_cast<uint32_t>(ne01), static_cast<uint32_t>(ne11), static_cast<uint32_t>(ne10),
+                mmp_type_a, max_sk, pipeline ? pipeline->wg_denoms[0] : 0u,
+                ctx->device->properties.limits.maxComputeWorkGroupCount[0]);
+            if (sk_override != split_k) {
+                const uint32_t prev_split_k = split_k;
+                split_k = sk_override;
+                if (use_stream_k) {
+                    mmp_map = regular_mmp_map;
+                    use_stream_k = false;
+                    pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, *mmp_map, ne01, ne11, aligned, false, ne10, mmp_type_a, mmp_type_b, mmp_f16acc, false);
+                    if (split_k > 1u && (!pipeline || pipeline->wg_denoms[0] == 0u ||
+                        uint64_t(CEIL_DIV(ne01, pipeline->wg_denoms[0])) * uint64_t(split_k) >
+                        uint64_t(ctx->device->properties.limits.maxComputeWorkGroupCount[0]))) {
+                        split_k = prev_split_k;
+                    }
+                }
+            }
+        }
+    }
     const uint32_t stream_k_groups = use_stream_k ? ggml_vk_guess_stream_k_groups(ctx, pipeline, ne01, ne11, ne10, stride_d, ne12 * ne13, split_k, disable_split_k) : 0;
     if (use_stream_k && stream_k_groups == 0) {
-        pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, *regular_mmp_map, ne01, ne11, aligned, false, ne10, mmp_type_a);
+        pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, *regular_mmp_map, ne01, ne11, aligned, false, ne10, mmp_type_a, mmp_type_b, mmp_f16acc, false);
     }
 
     if (needs_64b_indexing) {
@@ -15444,12 +15652,20 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
     const uint32_t tile_n_eff = (!disable_moe_tpe_tile && n_as > 0)
         ? (uint32_t)std::max<uint64_t>(1, CEIL_DIV(nei0 * nei1, n_as))
         : (uint32_t)nei1;
-    const uint32_t kpad = quantize_y ? 0 : ggml_vk_align_size(ne10, ggml_vk_guess_matmul_pipeline_align_map(ctx, *mmp_map, ne01, tile_n_eff, true, (uint32_t)ne10, src0->type));
+    const ggml_type mmp_type_a = qx_needs_dequant ? f16_type : src0->type;
+    const bool mmp_f16acc = ggml_vk_get_mul_mat_mat_f16acc(ctx, mmp_type_a, y_kernel_type, ggml_prec_get_acc(dst));
+    if (g_vk_tier13_any_enabled.load(std::memory_order_relaxed)) {
+        (void)ggml_vk_tier13_check_mul_mm(
+            ctx->device, src0->type, y_kernel_type,
+            static_cast<int64_t>(ne01), static_cast<int64_t>(tile_n_eff), static_cast<int64_t>(ne10),
+            mmp_f16acc, true, false);
+    }
+    const uint32_t kpad = quantize_y ? 0 : ggml_vk_align_size(ne10, ggml_vk_guess_matmul_pipeline_align_map(ctx, *mmp_map, ne01, tile_n_eff, true, (uint32_t)ne10, mmp_type_a, y_kernel_type, mmp_f16acc, false));
     const bool batch_aligned_a = qx_needs_dequant || (n_as <= 1) || (ggml_vk_batch_stride(src0) % 8) == 0;
     const bool batch_aligned_b = qy_needs_dequant || (ne12 * ne13 <= 1) || (ggml_vk_batch_stride(src1) % 8) == 0;
     const bool aligned = !quantize_y && ne10 == kpad && ne01 > 8 && nei1 > 8 && batch_aligned_a && batch_aligned_b;
 
-    vk_pipeline pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, *mmp_map, ne01, tile_n_eff, aligned, true, (uint32_t)ne10, src0->type);
+    vk_pipeline pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, *mmp_map, ne01, tile_n_eff, aligned, true, (uint32_t)ne10, mmp_type_a, y_kernel_type, mmp_f16acc, true);
 
     const uint32_t bn = pipeline->wg_denoms[1];
     const uint64_t max_tiles = ggml_vk_mul_mat_id_max_tiles(n_as, nei0 * nei1, bn);
