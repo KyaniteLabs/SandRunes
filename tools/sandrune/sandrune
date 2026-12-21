@@ -141,7 +141,8 @@ KOSMICKRISP_ICD_CANDIDATES = [
 ]
 
 KV_TYPES_VALID = {"f32", "f16", "bf16", "q8_0", "q4_0", "q4_1", "iq4_nl", "q5_0", "q5_1", "sph3_kv", "sph2_kv"}
-SANDRUNE_DISABLE_PREFIXES = ("GGML_VK_DISABLE_", "SANDRUNE_DISABLE_", "SANDRUNES_DISABLE_")
+SANDRUNE_DISABLE_PREFIXES = ("GGML_VK_DISABLE_", "SANDRUNE_DISABLE_")
+SANDRUNES_DISABLE_PREFIXES = ("SANDRUNES_DISABLE_",)
 SANDRUNE_OVERRIDE_VARS = (
     "SANDRUNE_PROF",
     "SANDRUNE_PROF_FILTER",
@@ -1149,7 +1150,7 @@ def sandrune_env(
     if clean_sandrune_flags:
         plural_overrides = {"SANDRUNES_" + v[len("SANDRUNE_"):] for v in SANDRUNE_OVERRIDE_VARS if v.startswith("SANDRUNE_")}
         for k in list(env.keys()):
-            if k.startswith(SANDRUNE_DISABLE_PREFIXES) or k in SANDRUNE_OVERRIDE_VARS or k in plural_overrides:
+            if k.startswith(SANDRUNE_DISABLE_PREFIXES) or k.startswith(SANDRUNES_DISABLE_PREFIXES) or k in SANDRUNE_OVERRIDE_VARS or k in plural_overrides:
                 env.pop(k, None)
     _normalize_sr_env(env)
 
