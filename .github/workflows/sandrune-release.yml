@@ -391,10 +391,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          ROCM_ROOT="$(ls -d /opt/rocm /opt/rocm-6.* 2>/dev/null | head -n 1)"
+          ROCM_ROOT="$(find /opt -maxdepth 1 \( -type d -o -type l \) -name 'rocm*' | sort -V | tail -n 1)"
           test -d "${ROCM_ROOT}"
-          HIP_CLANG="$(find "${ROCM_ROOT}" -path '*/llvm/bin/clang++' | head -n 1)"
+          HIP_CLANG="$(find -L "${ROCM_ROOT}" -path '*/llvm/bin/clang++' -print -quit)"
           test -x "${HIP_CLANG}"
+          echo "Using ROCM_ROOT=${ROCM_ROOT} HIP_CLANG=${HIP_CLANG}"
           export ROCM_PATH="${ROCM_ROOT}"
           export HIP_PATH="${ROCM_ROOT}"
           cmake -B build-rocm -G Ninja -DCMAKE_BUILD_TYPE=Release \
