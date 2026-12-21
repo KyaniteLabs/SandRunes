@@ -4441,13 +4441,15 @@ def cmd_router(args):
         print(f"Generated SandRunes router bearer token: {tok}", file=sys.stderr)
     else:
         _warn_weak_token("--auth-token", tok)
-    rc = rmod.serve_router(
-        host=bind_host,
-        port=args.port,
-        auth_token=tok,
-        tailnet_only=bool(args.tailnet),
-        advertise_mdns=not bool(getattr(args, "no_mdns", False)),
-    )
+    router_kwargs = {
+        "host": bind_host,
+        "port": args.port,
+        "auth_token": tok,
+        "tailnet_only": bool(args.tailnet),
+    }
+    if bool(getattr(args, "no_mdns", False)):
+        router_kwargs["advertise_mdns"] = False
+    rc = rmod.serve_router(**router_kwargs)
     if rc != 0:
         raise SystemExit(rc)
 
