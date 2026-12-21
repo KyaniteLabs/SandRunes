@@ -1,0 +1,37 @@
+# SandRunes
+
+> General-purpose local LLM inference engine for any GGUF model across Apple Silicon (Metal & Asahi Linux Honeykrisp `0x6f`), AMD RDNA (`RADV`), NVIDIA (CUDA / Vulkan), and Intel GPUs (`ANV`). Built on `llama.cpp` with zero telemetry, zero cloud fallbacks, and MIT licensing.
+
+## Install
+
+- macOS (Homebrew): `brew install kyanitelabs/tap/sandrunes`
+- Linux / Asahi Linux: `curl -fsSL https://sandrunes.kyanitelabs.tech/install.sh | sh`
+- Arch / Omarchy: `yay -S sandrunes-bin`
+- Windows (PowerShell): `irm https://sandrunes.kyanitelabs.tech/install.ps1 | iex`
+- Install scripts enforce mandatory SHA-256 checksum verification, require zero `sudo` / admin elevation, and never modify `/usr`.
+
+## Core Capabilities
+
+- **Multi-Vendor Silicon Kernels**: Tuned Vulkan, Metal, and CUDA kernels for Apple M1-M4 (Metal & Asahi `0x6f` cooperative matrix), AMD RDNA, NVIDIA Turing+ / Jetson Orin, and Intel Gen9+.
+- **High-Throughput Serving & KV Caching**: OpenAI-compatible `llama-server` with radix prefix sharing, persistent prompt-cache index, quantized/SKVP KV cache policies, and speculative decoding with lossless draft vocab caps.
+- **Fleet Mesh & Agent Runtime**: LAN/Tailnet smart router with prefix affinity and failover, cheap-first cascade routing, heterogeneous `ggml-rpc` layer splitting, context compaction, host-mediated MCP bridge, and seccomp-sandboxed Python Code Mode.
+- **Verification & Safety**: KLD-gated quantization checks, zero-bounce UMA loading, `17/17` core formal/property checks (Z3 SMT, BFS model checking, SymPy, Hypothesis), and fail-closed loopback CORS, DNS-rebinding, CSRF, and SSRF guards.
+
+## Quick Start
+
+1. `sandrune doctor` — verify GPU backend, cooperative matrix status, memory budget, and thermals.
+2. `sandrune advise <model.gguf>` — inspect memory fit, KV budget, and recommended flags for a local GGUF.
+3. `sandrune serve <model.gguf> --alias local` — launch a loopback-pinned OpenAI-compatible server with official sampling defaults.
+
+## Links
+
+- [Product Website](https://sandrunes.kyanitelabs.tech/)
+- [Benchmark Dataset (JSON)](https://sandrunes.kyanitelabs.tech/benchmarks.json)
+- [Install Script (POSIX/Bash)](https://sandrunes.kyanitelabs.tech/install.sh)
+- [Install Script (PowerShell)](https://sandrunes.kyanitelabs.tech/install.ps1)
+- [GitHub Repository](https://github.com/KyaniteLabs/SandRunes)
+- [Engineering Docs Hub](https://github.com/KyaniteLabs/SandRunes/blob/main/docs/sandrune/INDEX.md)
+- [Verified Benchmarks](https://github.com/KyaniteLabs/SandRunes/blob/main/BENCHMARKS.md)
+- [Changelog](https://github.com/KyaniteLabs/SandRunes/blob/main/CHANGELOG.md)
+- [Security Policy](https://github.com/KyaniteLabs/SandRunes/blob/main/SECURITY.md)
+- [KyaniteLabs](https://kyanitelabs.tech/)
