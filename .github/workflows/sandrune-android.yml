@@ -1,4 +1,4 @@
-name: Sandrune Android NDK CI
+name: SandRunes Android NDK CI
 
 on:
   push:

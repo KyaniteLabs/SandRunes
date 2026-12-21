@@ -1,4 +1,4 @@
-name: Sandrune Windows CI
+name: SandRunes Windows CI
 
 on:
   push:

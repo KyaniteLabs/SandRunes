@@ -1,4 +1,4 @@
-name: Sandrune iOS CI
+name: SandRunes iOS CI
 
 permissions:
   contents: read

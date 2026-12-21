@@ -1,4 +1,4 @@
-name: Sandrune Bare-Metal CI
+name: SandRunes Bare-Metal CI
 
 permissions:
   contents: read

@@ -4,7 +4,7 @@ pkgver=0.9.0.r0.g0000000
 pkgrel=1
 pkgdesc='SandRunes: Multi-vendor Vulkan local AI stack for Apple Silicon (Honeykrisp AGX 0x6f), AMD RADV, NVIDIA & Intel ANV'
 arch=('aarch64' 'x86_64')
-url='https://github.com/KyaniteLabs/sandrune'
+url='https://github.com/KyaniteLabs/SandRunes'
 license=('MIT')
 depends=(
   'glibc'
@@ -32,12 +32,12 @@ optdepends=(
   'vulkan-headers: compile native Vulkan Evolve probes'
   'cuda: compile native NVIDIA Evolve probes'
   'waybar: live SandRunes status HUD module'
-  'hyprland: floating sandrune-tui windowrule and Super+Shift+I binding'
-  'xdg-terminal-exec: default Omarchy terminal launcher for sandrune-tui'
+  'hyprland: floating sandrunes-tui windowrule and Super+Shift+I binding'
+  'xdg-terminal-exec: default Omarchy terminal launcher for sandrunes-tui'
 )
-provides=('sandrune')
-conflicts=('sandrune')
-source=("${pkgname}::git+https://github.com/KyaniteLabs/sandrune.git")
+provides=('sandrunes' 'sandrune')
+conflicts=('sandrunes' 'sandrune')
+source=("${pkgname}::git+https://github.com/KyaniteLabs/SandRunes.git")
 sha256sums=('SKIP')
 
 pkgver() {

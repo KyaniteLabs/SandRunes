@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="#quick-start">Quick start</a> ·
-  <a href="#the-sandrune-cli">CLI</a> ·
+  <a href="#the-sandrunes-cli">CLI</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
   <a href="docs/sandrune/INDEX.md">Docs</a> ·
   <a href="https://github.com/KyaniteLabs/SandRunes/releases/tag/v0.9.0">v0.9.0</a> ·
@@ -28,8 +28,8 @@ git clone https://github.com/KyaniteLabs/SandRunes.git
 cd SandRunes
 cmake -S . -B build-sandrune -DCMAKE_BUILD_TYPE=Release -DGGML_VULKAN=ON -DBUILD_SHARED_LIBS=ON
 cmake --build build-sandrune --parallel 3 --target llama-cli llama-bench llama-server
-export SANDRUNE_BIN_DIR="$PWD/build-sandrune/bin"
-"$SANDRUNE_BIN_DIR/llama-bench" --list-devices
+export SANDRUNES_BIN_DIR="$PWD/build-sandrune/bin"
+"$SANDRUNES_BIN_DIR/llama-bench" --list-devices
 ```
 
 Pick a device from the list and a GGUF chat model that fits in memory. Set both in the same shell, then run it:
@@ -37,7 +37,7 @@ Pick a device from the list and a GGUF chat model that fits in memory. Set both 
 ```bash
 GPU=Vulkan0
 MODEL="$HOME/models/your-model.gguf"
-"$SANDRUNE_BIN_DIR/llama-cli" -m "$MODEL" -dev "$GPU" -ngl 99 -c 2048 -n 64 -st \
+"$SANDRUNES_BIN_DIR/llama-cli" -m "$MODEL" -dev "$GPU" -ngl 99 -c 2048 -n 64 -st \
   -p "Why do GPUs need so much memory bandwidth?"
 ```
 
@@ -46,21 +46,21 @@ MODEL="$HOME/models/your-model.gguf"
 Run the same model twice with one command using Python 3.11 or newer:
 
 ```bash
-python3 tools/sandrune/sandrune bench "$MODEL" --device "$GPU" --pp 512 --tg 64 --reps 3 --compare-stock
+python3 tools/sandrune/sandrunes bench "$MODEL" --device "$GPU" --pp 512 --tg 64 --reps 3 --compare-stock
 ```
 
-`pp512` is prompt processing (a 512-token prompt) and `tg64` is generation (a 64-token answer), both in tokens per second. `--compare-stock` disables the SandRunes tuning in the same binary so the two columns differ only by the tuning. To compare against a different build, pass `--baseline-bin` with the directory that holds its `llama-bench`. If your GPU does not appear in the list, `python3 tools/sandrune/sandrune doctor` reports which driver, ICD, or loader setting is missing.
+`pp512` is prompt processing (a 512-token prompt) and `tg64` is generation (a 64-token answer), both in tokens per second. `--compare-stock` disables the SandRunes tuning in the same binary so the two columns differ only by the tuning. To compare against a different build, pass `--baseline-bin` with the directory that holds its `llama-bench`. If your GPU does not appear in the list, `python3 tools/sandrune/sandrunes doctor` reports which driver, ICD, or loader setting is missing.
 
-## The `sandrune` CLI
+## The `sandrunes` CLI
 
-The [CLI setup guide](docs/sandrune/HARDWARE.md#additional-setup) installs the `sandrune` command (alias `sandrunes`). It wraps the engine with the checks that keep a local server fast, within memory, and bound to loopback.
+The [CLI setup guide](docs/sandrune/HARDWARE.md#additional-setup) installs the `sandrunes` command (backwards-compatible alias `sandrune`; both `SANDRUNES_*` and `SANDRUNE_*` environment variables work). It wraps the engine with the checks that keep a local server fast, within memory, and bound to loopback.
 
-- **Serve.** `sandrune serve <model.gguf>` launches `llama-server` with a 16 GiB UMA fit guard, `--cors-origins localhost` on loopback binds (so the DNS-rebinding and CSRF guards stay on), and fit-checked `--parallel`, `--batch-size`, `--ubatch-size`, `--cache-ram auto`, and `--ctx-overflow` levers. `--recipe auto` applies a receipt-backed per-model, per-device recipe (explicit flags always win) and `sandrune recipes` lists them. `--sampling auto` applies the manufacturer's sampling settings for recognized models. `--kv-policy <file>` loads a SHA-verified per-layer KV dtype policy, and `SANDRUNE_KV_AUTO_POLICY` plans one per request behind a KLD gate.
+- **Serve.** `sandrunes serve <model.gguf>` launches `llama-server` with a 16 GiB UMA fit guard, `--cors-origins localhost` on loopback binds (so the DNS-rebinding and CSRF guards stay on), and fit-checked `--parallel`, `--batch-size`, `--ubatch-size`, `--cache-ram auto`, and `--ctx-overflow` levers. `--recipe auto` applies a receipt-backed per-model, per-device recipe (explicit flags always win) and `sandrunes recipes` lists them. `--sampling auto` applies the manufacturer's sampling settings for recognized models. `--kv-policy <file>` loads a SHA-verified per-layer KV dtype policy, and `SANDRUNES_KV_AUTO_POLICY` plans one per request behind a KLD gate.
 - **Speculative decoding.** `--draft-model`, `--spec-type`, `--spec-draft-place auto|second-gpu|cpu`, and `--spec-draft-adapt` add a drafter, place it on a spare GPU or the CPU, and adapt its draft length to the live acceptance rate. `--draft-vocab-limit` caps the drafter's vocabulary without touching target verification. `python3 -m tools.sandrune.drafter_catalog match` tells you which drafter families are verified for your target model and prints the serve flags.
-- **Diagnose and plan.** `sandrune doctor` checks Vulkan, UMA, cache, and thermal health. `sandrune advise <model.gguf>` recommends a quant, KV type, and context that fit. `sandrune ceiling <model.gguf>` prints the exact tensor-level decode and speculative roofline ceiling on your device. `sandrune recommend` estimates which models fit your hardware.
-- **Quantize with a quality gate.** `sandrune quantize <in.gguf> <out.gguf> --type Q4_K_M --imatrix-from <calibration.txt> --kld-gate` runs `llama-imatrix` calibration and `llama-quantize`, then measures the KLD against the base model; a failed gate exits non-zero and deletes the output. `python3 -m tools.sandrune.quant_planner` turns a size budget into per-tensor `--tensor-type` flags.
-- **Chat, Code Mode, and MCP.** `sandrune chat` is a unified local chat that routes tool calls into [Code Mode](tools/sandrune/code_mode.py), a restricted Python sandbox (RLIMITs plus seccomp-BPF, fail-closed) exposing `sr.peers()`, `sr.mesh_topology()`, and `sr.mesh_split()`; `sandrune code` and `sandrune mcp` run it directly and bridge local stdio or DNS-pinned HTTP MCP servers with a `0600` config and secret redaction. [Local speech-to-text](tools/sandrune/local_stt.py) works on Android, in the web UI, and in the terminal UI, processing audio in memory without cloud calls or saved recordings.
-- **Fleet Mesh.** `sandrune node` advertises this machine over LAN or Tailnet with a role (`serving`, `standby`, `rpc-worker`, `client-only`, `tailnet-peer`); `sandrune peers --topology` lists what it can see. `sandrune router` serves one OpenAI- and Anthropic-compatible endpoint (`/v1/chat/completions`, `/v1/messages`, `GET /v1/mesh/status`) with KV-prefix affinity routing, thermal and link scoring, and failover before the first byte. `sandrune split 20G` plans a `ggml-rpc` layer split across heterogeneous devices and `sandrune serve --mesh-split` runs it. `sandrune ui serve --tailnet` (web) and `sandrune-tui --view mesh` (terminal) show the topology and live telemetry.
+- **Diagnose and plan.** `sandrunes doctor` checks Vulkan, UMA, cache, and thermal health. `sandrunes advise <model.gguf>` recommends a quant, KV type, and context that fit. `sandrunes ceiling <model.gguf>` prints the exact tensor-level decode and speculative roofline ceiling on your device. `sandrunes recommend` estimates which models fit your hardware.
+- **Quantize with a quality gate.** `sandrunes quantize <in.gguf> <out.gguf> --type Q4_K_M --imatrix-from <calibration.txt> --kld-gate` runs `llama-imatrix` calibration and `llama-quantize`, then measures the KLD against the base model; a failed gate exits non-zero and deletes the output. `python3 -m tools.sandrune.quant_planner` turns a size budget into per-tensor `--tensor-type` flags.
+- **Chat, Code Mode, and MCP.** `sandrunes chat` is a unified local chat that routes tool calls into [Code Mode](tools/sandrune/code_mode.py), a restricted Python sandbox (RLIMITs plus seccomp-BPF, fail-closed) exposing `sr.peers()`, `sr.mesh_topology()`, and `sr.mesh_split()`; `sandrunes code` and `sandrunes mcp` run it directly and bridge local stdio or DNS-pinned HTTP MCP servers with a `0600` config and secret redaction. [Local speech-to-text](tools/sandrune/local_stt.py) works on Android, in the web UI, and in the terminal UI, processing audio in memory without cloud calls or saved recordings.
+- **Fleet Mesh.** `sandrunes node` advertises this machine over LAN or Tailnet with a role (`serving`, `standby`, `rpc-worker`, `client-only`, `tailnet-peer`); `sandrunes peers --topology` lists what it can see. `sandrunes router` serves one OpenAI- and Anthropic-compatible endpoint (`/v1/chat/completions`, `/v1/messages`, `GET /v1/mesh/status`) with KV-prefix affinity routing, thermal and link scoring, and failover before the first byte. `sandrunes split 20G` plans a `ggml-rpc` layer split across heterogeneous devices and `sandrunes serve --mesh-split` runs it. `sandrunes ui serve --tailnet` (web) and `sandrunes-tui --view mesh` (terminal) show the topology and live telemetry.
 
 ## Benchmarks
 

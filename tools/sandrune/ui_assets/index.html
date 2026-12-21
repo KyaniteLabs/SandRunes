@@ -376,8 +376,8 @@ th,td{text-align:left;padding:8px;border-bottom:1px solid var(--rule)}
 <div id="stage"></div>
 <footer>
 <div class="aRail" aria-hidden="true"><span class="aCorner">+</span><span>--</span><span class="aTag">[ RUNTIME SPEC ]</span><span class="aFill"></span><span class="aRightWrap"><span class="aTag aCyan">[ LOCAL ONLY ]</span><span>--</span></span><span class="aCorner">+</span></div>
-<div class="fRow"><b>Default install</b><section><strong>CLI + TUI only</strong> &#183; 0 GUI files by default<br><code>sandrune</code> + <code>sandrune-tui</code> &#183; Python stdlib curses &#183; 0 extra dependencies</section></div>
-<div class="fRow"><b>Opt-in web GUI</b><section><code>sandrune ui install</code> &#183; <code>sandrune ui serve</code> &#183; &lt;150 KB &#183; No Electron<br>Read-only localhost API (<code>127.0.0.1</code>) backed by live hardware probes &#183; Chat, offline dictation and Code Mode POST routes are same-origin only</section></div>
+<div class="fRow"><b>Default install</b><section><strong>CLI + TUI only</strong> &#183; 0 GUI files by default<br><code>sandrunes</code> + <code>sandrunes-tui</code> &#183; Python stdlib curses &#183; 0 extra dependencies</section></div>
+<div class="fRow"><b>Opt-in web GUI</b><section><code>sandrunes ui install</code> &#183; <code>sandrunes ui serve</code> &#183; &lt;150 KB &#183; No Electron<br>Read-only localhost API (<code>127.0.0.1</code>) backed by live hardware probes &#183; Chat, offline dictation and Code Mode POST routes are same-origin only</section></div>
 </footer>
 </main>
 <script>
@@ -1246,7 +1246,7 @@ function marginsHtml(){
 function liveHostStrip(){
  const st=state.status
  if(!st){
-  return `<div class="emptyBox"><b>Offline / disconnected from local API</b>Start the opt-in server with <code>sandrune ui serve</code> to stream live Vulkan, memory, thermal, model, and evolution telemetry.</div>`
+  return `<div class="emptyBox"><b>Offline / disconnected from local API</b>Start the opt-in server with <code>sandrunes ui serve</code> to stream live Vulkan, memory, thermal, model, and evolution telemetry.</div>`
  }
  const vk=st.vulkan||{},mem=st.memory||{},th=st.thermal||{},units=st.units||[]
  const runUnits=units.filter(u=>u.sub==='running').length
@@ -1273,7 +1273,7 @@ function overviewView(){
   [h.title||'Hardware telemetry',h.text||'Inspect live host hardware, memory budget, and fleet bandwidth measurements.'],
   ['What counts as the roof?',p!=null?`The roof is the reference DRAM bandwidth for this device. At ${p.toFixed(1)}%, this kernel is ${(100-p).toFixed(1)} percentage points below reference. Acceptance floor is 99.0% and goal is 99.9%.`:'Divide sustained bandwidth by a matching hardware DRAM reference. System-level cache (*SLC) can lift effective throughput above DRAM without raising the DRAM ceiling.'],
   ['Cache-assisted (*SLC) vs DRAM','Entries marked *SLC include system-level cache hits. Always compare *SLC effective bandwidth separately from cold DRAM bandwidth.'],
-  ['Local diagnostics','Run `sandrune doctor` for live Vulkan 1.4, subgroup, cooperative matrix, UMA/VRAM, and thermal receipts.']
+  ['Local diagnostics','Run `sandrunes doctor` for live Vulkan 1.4, subgroup, cooperative matrix, UMA/VRAM, and thermal receipts.']
  ]
  const curNote=notes[state.reportIdx%notes.length]
  return `<div class="panel">${displayHtml()}</div>
@@ -1288,7 +1288,7 @@ function overviewView(){
    ${pickHtml('host',fleetMachines().map(d=>d.name),state.activeHost,'Machine')}
    ${pickHtml('kernel',(h.records||[]).map(x=>x.kernel),state.activeKernel,'Kernel')}
    <div class="push"></div>
-   <button data-focus-id="copy-doctor" class="ghostBtn" data-copy="sandrune doctor">${icon('copy',14)}<span>Copy doctor</span></button>
+   <button data-focus-id="copy-doctor" class="ghostBtn" data-copy="sandrunes doctor">${icon('copy',14)}<span>Copy doctor</span></button>
    <button data-focus-id="fleet-shortcut" class="cta" data-ws="fleet">Fleet ${icon('go',15)}</button>
   </div>`
 }
@@ -1305,7 +1305,7 @@ function aliasOf(id){
 }
 function launchCmd(r){
  const flags=Array.isArray(r.flags)?r.flags.map(shq).join(' '):''
- return (`sandrune serve <path-to-gguf> --alias ${aliasOf(r.model_id||r.name)} ${flags}`).trim()
+ return (`sandrunes serve <path-to-gguf> --alias ${aliasOf(r.model_id||r.name)} ${flags}`).trim()
 }
 function pickCard(r,label,cls,launch,note){
  const fitCls=r.fit==='FITS_CLEAN'?'ok':(r.fit?'warn':'')
@@ -1325,7 +1325,7 @@ function pickCard(r,label,cls,launch,note){
  </div>`
 }
 function localBestCard(lb){
- const cmd=`sandrune serve ${shq(lb.path)} --alias ${aliasOf(lb.name)}`
+ const cmd=`sandrunes serve ${shq(lb.path)} --alias ${aliasOf(lb.name)}`
  return `<div class="recCard">
   <div class="recHead"><span class="badge ok">ALREADY ON DISK</span><b>${esc(lb.name)}</b><span class="badge">${esc(lb.quant||'?')}</span>${lb.meets_speed_floor?'<span class="badge ok">MEETS FLOOR</span>':'<span class="badge warn">BELOW FLOOR</span>'}</div>
   <div class="recStats"><span>est <b>${Number(lb.est_tg_tps||0).toFixed(1)} t/s</b></span><span><b>${Number(lb.size_gib||0).toFixed(2)} GiB</b> weights</span><span>KV <b>${esc(lb.kv_type||'?')}</b></span>${lb.is_moe?'<span>MoE</span>':''}</div>
@@ -1345,7 +1345,7 @@ function recommendPanel(){
  if(state.recLoading&&!d){
   body='<div class="emptyBox"><b>Recommendation loading</b>Querying the live hardware profile against the latest model catalog.</div>'
  }else if(state.recError){
-  body=`<div class="emptyBox"><b>Recommendation unavailable</b>${esc(state.recError)}<br>Run <code>sandrune recommend</code> in a terminal, or press Refresh to retry.</div>`
+  body=`<div class="emptyBox"><b>Recommendation unavailable</b>${esc(state.recError)}<br>Run <code>sandrunes recommend</code> in a terminal, or press Refresh to retry.</div>`
  }else if(d){
   const hw=d.hardware||{},c=d.constraints||{},best=d.best
   const badge=`<div class="metaStrip" style="margin-top:0" aria-label="Hardware profile">
@@ -1476,7 +1476,7 @@ function meshTopoSvg(nodes,activeSet,ctrl){
  return `<div class="mTopo"><svg viewBox="0 0 720 ${H}" role="img" aria-label="Live SandRunes mesh topology">${g}</svg><div class="caption" style="margin-top:6px">${esc(otLbl)}</div></div>`
 }
 function uiUnlockView(){
- return `<div class="sheet"><div class="emptyBox"><b>Tailnet UI locked</b>Enter the bearer token printed by <code>sandrune ui serve --tailnet</code>.<div class="runnerHead" style="margin-top:10px"><input data-focus-id="ui-auth-tok" class="fieldInp" type="password" data-ui-auth="tok" value="${esc(state.uiAuthTok)}" placeholder="sr_ui_..." aria-label="UI unlock token" style="min-height:44px;flex:1"><button data-focus-id="action-ui-unlock" class="cta" data-action="ui-unlock">Unlock</button></div>${state.uiAuthMsg?`<p>${esc(state.uiAuthMsg)}</p>`:''}</div></div>`
+ return `<div class="sheet"><div class="emptyBox"><b>Tailnet UI locked</b>Enter the bearer token printed by <code>sandrunes ui serve --tailnet</code>.<div class="runnerHead" style="margin-top:10px"><input data-focus-id="ui-auth-tok" class="fieldInp" type="password" data-ui-auth="tok" value="${esc(state.uiAuthTok)}" placeholder="sr_ui_..." aria-label="UI unlock token" style="min-height:44px;flex:1"><button data-focus-id="action-ui-unlock" class="cta" data-action="ui-unlock">Unlock</button></div>${state.uiAuthMsg?`<p>${esc(state.uiAuthMsg)}</p>`:''}</div></div>`
 }
 function meshView(){
  const nodes=meshNodes(),t=state.meshTopo||{},c=t.counts||{},ts=t.tailscale||{},ctrl=state.meshCtrl||{}
@@ -1527,7 +1527,7 @@ function meshView(){
      ${sel.control_enabled?`<button data-focus-id="m-role" class="ghostBtn" data-action="mesh-role" data-nid="${esc(sel.id)}" data-rmode="${selRoleNext}">Set ${selRoleNext}</button><button data-focus-id="m-rpc" class="ghostBtn" data-action="${sel.rpc&&sel.rpc.active?'mesh-rpc-stop':'mesh-rpc-start'}" data-nid="${esc(sel.id)}">${sel.rpc&&sel.rpc.active?'Stop RPC':'Start RPC'}</button>`:''}
     </div>
     ${sel.control_enabled&&sel.role!=='client-only'?`<div class="runnerHead" style="margin-top:8px"><select data-focus-id="m-mdl-sel" class="recSel" data-mesh="modelSel" aria-label="Model to start or swap">${selAv.map(m=>`<option value="${esc(m.name)}" ${state.meshModelSel===m.name?'selected':''}>${esc(m.name)} (${m.size_gib}G)</option>`).join('')}</select><button data-focus-id="m-mdl-swap" class="ghostBtn" data-action="mesh-swap" data-nid="${esc(sel.id)}">Start/Swap</button><button data-focus-id="m-mdl-stop" class="ghostBtn" data-action="mesh-stop" data-nid="${esc(sel.id)}">Stop</button></div>`:''}
-    ${state.meshMsg?`<div class="caption" style="margin-top:6px">${esc(state.meshMsg)}</div>`:''}`:'<div class="caption">No nodes discovered yet. Start <code>sandrune node</code> or click Refresh.</div>'}
+    ${state.meshMsg?`<div class="caption" style="margin-top:6px">${esc(state.meshMsg)}</div>`:''}`:'<div class="caption">No nodes discovered yet. Start <code>sandrunes node</code> or click Refresh.</div>'}
    </div>
    <div class="aBox" style="padding:12px">
     <div class="asideHead">[ SPLIT PREVIEW // ggml-rpc ]</div>
@@ -1636,7 +1636,7 @@ function autoServing(){
 function cmHead(){
  const serveCmd=state.modelsData&&Array.isArray(state.modelsData.models)&&state.modelsData.models.length
   ?state.modelsData.models[0].serve_cmd
-  :'sandrune serve ~/models/model.gguf --alias local-model --port 8080 --foreground --share'
+  :'sandrunes serve ~/models/model.gguf --alias local-model --port 8080 --foreground --share'
  const needsServer=state.cmMode!=='exec'
  const isAuto=state.selectedPeerId==='__auto__'
  const peer=activeMeshPeer()
@@ -1662,7 +1662,7 @@ function cmHead(){
    <button data-focus-id="action-probe-runner" class="ghostBtn" data-action="probe-runner">${icon('refresh',14)}<span>${fleet?'Refresh mesh':'Check endpoint'}</span></button>
   </div>
   ${state.cmMode==='prompt'?`<details class="sdkDrawer"><summary data-focus-id="mesh-add-summary"><span>+ Add Tailnet / LAN peer</span><span class="badge">${state.meshPeers.filter(p=>!p.is_local&&p.online).length} online</span></summary><div class="runnerHead" style="padding:10px 0 4px"><input data-focus-id="mesh-addr" class="fieldInp" data-mesh-in="addr" value="${esc(state.peerAddAddr)}" placeholder="100.x.y.z:8080 or box.ts.net:8080" aria-label="Tailnet or LAN peer address" style="min-height:44px;flex:1;min-width:180px"><input data-focus-id="mesh-name" class="fieldInp" data-mesh-in="name" value="${esc(state.peerAddName)}" placeholder="Label (e.g. M4 Air)" aria-label="Peer label" style="min-height:44px;width:150px"><button data-focus-id="action-mesh-add" class="ghostBtn" data-action="mesh-add">Save peer</button></div>${state.peerAddMsg?`<div class="caption">${esc(state.peerAddMsg)}</div>`:''}</details>
-  <details class="sdkDrawer"><summary data-focus-id="mcp-summary"><span>MCP Bridge (host-mediated via Code Mode)</span><span class="badge">${state.mcpServers.length} configured</span></summary><div style="padding:10px 12px 12px">${state.mcpServers.length?state.mcpServers.map((s,i)=>`<div class="runnerHead" style="padding:6px 0;border-bottom:1px dashed var(--rule)"><span><strong>${esc(s.name)}</strong> <span class="badge">${esc(s.transport)}</span>${s.read_only?' <span class="badge">read-only</span>':''}${s.description?` <span class="caption">${esc(s.description)}</span>`:''}</span><button data-focus-id="mcp-rm-${i}" class="ghostBtn" data-action="mcp-remove" data-mcp-name="${esc(s.name)}">Remove</button></div>`).join(''):'<div class="caption">No MCP servers configured. Tools are discovered on demand via mcp.tools() with zero prompt bloat.</div>'}<div class="runnerHead" style="padding-top:10px"><input data-focus-id="mcp-name" class="fieldInp" data-mcp-in="name" value="${esc(state.mcpAddName)}" placeholder="HTTP server name" aria-label="MCP server name" style="min-height:44px;width:150px"><input data-focus-id="mcp-url" class="fieldInp" data-mcp-in="url" value="${esc(state.mcpAddUrl)}" placeholder="http://127.0.0.1:3000/mcp" aria-label="MCP HTTP endpoint" style="min-height:44px;flex:1;min-width:200px"><button data-focus-id="action-mcp-add" class="ghostBtn" data-action="mcp-add">Save HTTP MCP</button></div><div class="caption" style="margin-top:6px">Stdio MCP servers are CLI-only for security: <code>sandrune mcp add &lt;name&gt; --transport stdio --cmd '...'</code></div>${state.mcpMsg?`<div class="caption" style="margin-top:6px">${esc(state.mcpMsg)}</div>`:''}</div></details>`:''}
+  <details class="sdkDrawer"><summary data-focus-id="mcp-summary"><span>MCP Bridge (host-mediated via Code Mode)</span><span class="badge">${state.mcpServers.length} configured</span></summary><div style="padding:10px 12px 12px">${state.mcpServers.length?state.mcpServers.map((s,i)=>`<div class="runnerHead" style="padding:6px 0;border-bottom:1px dashed var(--rule)"><span><strong>${esc(s.name)}</strong> <span class="badge">${esc(s.transport)}</span>${s.read_only?' <span class="badge">read-only</span>':''}${s.description?` <span class="caption">${esc(s.description)}</span>`:''}</span><button data-focus-id="mcp-rm-${i}" class="ghostBtn" data-action="mcp-remove" data-mcp-name="${esc(s.name)}">Remove</button></div>`).join(''):'<div class="caption">No MCP servers configured. Tools are discovered on demand via mcp.tools() with zero prompt bloat.</div>'}<div class="runnerHead" style="padding-top:10px"><input data-focus-id="mcp-name" class="fieldInp" data-mcp-in="name" value="${esc(state.mcpAddName)}" placeholder="HTTP server name" aria-label="MCP server name" style="min-height:44px;width:150px"><input data-focus-id="mcp-url" class="fieldInp" data-mcp-in="url" value="${esc(state.mcpAddUrl)}" placeholder="http://127.0.0.1:3000/mcp" aria-label="MCP HTTP endpoint" style="min-height:44px;flex:1;min-width:200px"><button data-focus-id="action-mcp-add" class="ghostBtn" data-action="mcp-add">Save HTTP MCP</button></div><div class="caption" style="margin-top:6px">Stdio MCP servers are CLI-only for security: <code>sandrunes mcp add &lt;name&gt; --transport stdio --cmd '...'</code></div>${state.mcpMsg?`<div class="caption" style="margin-top:6px">${esc(state.mcpMsg)}</div>`:''}</div></details>`:''}
   ${needsServer&&!peerReady?`<div class="emptyBox"><b>${peer?('Mesh peer '+esc(peer.name)+' is unreachable'):(isAuto?'Smart Fleet Router \xb7 no serving nodes online':('No local llama-server detected at '+esc(state.runnerUrl)))}</b>Start a local or shared fleet server, then click <strong>${fleet?'Refresh mesh':'Check endpoint'}</strong>:<div class="cmdRow"><code>${esc(serveCmd)}</code><button data-focus-id="copy-endpoint" class="copyBtn" data-copy="${esc(serveCmd)}">${icon('copy',13)}<span>Copy serve</span></button></div></div>`:''}`
 }
 function sdkDrawer(){

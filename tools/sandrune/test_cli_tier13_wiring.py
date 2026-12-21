@@ -226,7 +226,7 @@ class TestPlanRegistry(unittest.TestCase):
     def test_plan_help(self) -> None:
         proc = _run_cli(["plan", "--help"])
         self.assertEqual(proc.returncode, 0, msg=proc.stderr)
-        self.assertIn("sandrune plan", proc.stdout)
+        self.assertIn("sandrunes plan", proc.stdout)
         self.assertIn("list [--json]", proc.stdout)
 
 
