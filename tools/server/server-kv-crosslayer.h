@@ -248,17 +248,17 @@ inline kv_plan_status checked_row_bytes(
         err = "unknown KV cache dtype";
         return kv_plan_status::ERR_INVALID_DTYPE;
     }
-    uint64_t n_elems = 0;
-    if (!checked_mul_u64(static_cast<uint64_t>(n_kv_heads), static_cast<uint64_t>(head_dim), n_elems)) {
-        err = "overflow computing KV row element count";
-        return kv_plan_status::ERR_OVERFLOW;
-    }
-    if ((n_elems % info.block_size) != 0) {
-        err = "KV row element count is not aligned to dtype block size";
+    if ((static_cast<uint64_t>(head_dim) % info.block_size) != 0) {
+        err = "head_dim is not aligned to dtype block size";
         return kv_plan_status::ERR_UNALIGNED_QUANT_DIM;
     }
-    const uint64_t n_blocks = n_elems / info.block_size;
-    if (!checked_mul_u64(n_blocks, info.block_bytes, out)) {
+    const uint64_t n_blocks = static_cast<uint64_t>(head_dim) / info.block_size;
+    uint64_t head_bytes = 0;
+    if (!checked_mul_u64(n_blocks, info.block_bytes, head_bytes)) {
+        err = "overflow computing KV head byte size";
+        return kv_plan_status::ERR_OVERFLOW;
+    }
+    if (!checked_mul_u64(head_bytes, static_cast<uint64_t>(n_kv_heads), out)) {
         err = "overflow computing KV row byte size";
         return kv_plan_status::ERR_OVERFLOW;
     }
@@ -686,7 +686,7 @@ inline uint64_t checkpoint_total_bytes(const kv_crosslayer_plan & plan) {
     uint64_t total = 0;
     for (uint64_t bytes : plan.slot_kv_bytes) {
         if (!detail::checked_add_u64(total, bytes, total)) {
-            return 0;
+            return std::numeric_limits<uint64_t>::max();
         }
     }
     return total;

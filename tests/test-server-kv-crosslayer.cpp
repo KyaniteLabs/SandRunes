@@ -220,9 +220,15 @@ void test_quantized_kv_byte_math() {
     CHECK(p_asym.slot_kv_bytes[0] == 1024ULL * (k_row + v_row));
     CHECK(p_asym.shared_kv_bytes == 2ULL * 1024ULL * (k_row + v_row));
 
-    // Unaligned quantized element count rejected.
+    // Unaligned quantized head_dim rejected even when n_kv_heads * head_dim is aligned.
     const kv_layer_spec unaligned{ 1, 30, 30, kv_cache_dtype::Q4_0, false, 0 };
     CHECK(build_cla_kv_plan(4, 2, unaligned, 256).status == kv_plan_status::ERR_UNALIGNED_QUANT_DIM);
+    const kv_layer_spec unaligned_per_head{ 2, 48, 48, kv_cache_dtype::Q8_0, false, 0 };
+    CHECK(build_cla_kv_plan(4, 2, unaligned_per_head, 256).status == kv_plan_status::ERR_UNALIGNED_QUANT_DIM);
+    const kv_layer_spec unaligned_k_only{ 2, 48, 64, kv_cache_dtype::Q8_0, false, 0 };
+    CHECK(build_cla_kv_plan(4, 2, unaligned_k_only, 256).status == kv_plan_status::ERR_UNALIGNED_QUANT_DIM);
+    const kv_layer_spec unaligned_v_only{ 2, 64, 48, kv_cache_dtype::Q8_0, false, 0 };
+    CHECK(build_cla_kv_plan(4, 2, unaligned_v_only, 256).status == kv_plan_status::ERR_UNALIGNED_QUANT_DIM);
 
     // Invalid dtype enum cast rejected.
     const kv_layer_spec bad_dtype{ 4, 128, 128, static_cast<kv_cache_dtype>(200), false, 0 };
@@ -353,6 +359,16 @@ void test_fail_closed_validation() {
         CHECK(checkpoint_total_bytes(bad) == 0);
         CHECK(!is_producer_layer(bad, 0));
         CHECK(resolve_checkpoint_slot(bad, 0) == -1);
+    }
+    // checkpoint_total_bytes returns UINT64_MAX sentinel on uint64_t overflow.
+    {
+        kv_crosslayer_plan overflow_plan;
+        overflow_plan.valid = true;
+        overflow_plan.slot_kv_bytes = {
+            std::numeric_limits<uint64_t>::max() - 10,
+            20,
+        };
+        CHECK(checkpoint_total_bytes(overflow_plan) == std::numeric_limits<uint64_t>::max());
     }
 }
 
