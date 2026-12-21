@@ -83,6 +83,10 @@ struct llama_moe_cache::impl {
         size_t host_bytes = 0;
         int32_t n_slots = 0;
         moe_cache_lru lru;
+        // MO-03 opt-in cross-layer routing predictor (only initialized when SANDRUNE_MOE_PREFETCH=1)
+        moe_cache_predictor predictor;
+        int32_t prev_layer = -1;
+        std::vector<int32_t> prev_ids;
     };
 
     struct layer {
@@ -131,6 +135,12 @@ struct llama_moe_cache::impl {
     std::vector<int32_t> ids;
     std::vector<moe_cache_lru::fill> fills;
     std::vector<moe_cache_lru::fill> cpu;
+    std::vector<int32_t> prefetch_cands;
+    std::vector<moe_cache_lru::fill> prefetch_fills;
+
+    bool   prefetch_enabled  = false;
+    size_t prefetch_admitted = 0;
+    size_t prefetch_bytes    = 0;
 
     float    cpu_share = 0.0f;
     uint32_t cpu_share_q = 0; // cpu_share in 1/65536, integer so that a simulator can reproduce the rounding
@@ -267,6 +277,9 @@ struct llama_moe_cache::impl {
 
         // within a device the budget is split by the size of the experts, so each group caches the same fraction of its experts
         cpu_share_q = (uint32_t) std::lround(cpu_share*65536.0f);
+        if (const char * v = std::getenv("SANDRUNE_MOE_PREFETCH"); v != nullptr && std::strcmp(v, "1") == 0) {
+            prefetch_enabled = true;
+        }
         if (const char * path = getenv("LLAMA_MOE_CACHE_TRACE"); path != nullptr && *path != '\0') {
             trace = fopen(path, "wb");
             if (trace == nullptr) {
@@ -290,6 +303,9 @@ struct llama_moe_cache::impl {
                 continue;
             }
             g.lru.init(model.layers.size(), n_expert, g.n_slots);
+            if (prefetch_enabled) {
+                g.predictor.init((int32_t) model.layers.size(), n_expert);
+            }
             size_t n_scales = 0;
             for (const auto & rows : g.scale_rows) {
                 n_scales += std::count_if(rows.begin(), rows.end(), [](int64_t r) { return r > 0; });
@@ -698,27 +714,57 @@ struct llama_moe_cache::impl {
         }
 
         // upload the missing experts, consecutive experts going to consecutive slots are uploaded together
-        size_t bytes = 0;
-        for (size_t ip = 0; ip < l.experts.size(); ++ip) {
-            const ggml_tensor * w    = l.experts[ip];
-            ggml_tensor       * bank = g.banks[ip];
-            const size_t expert_size = w->nb[2];
-            for (size_t i = 0; i < fills.size();) {
-                size_t n = 1;
-                while (i + n < fills.size() && fills[i + n].expert == fills[i].expert + (int32_t) n && fills[i + n].slot == fills[i].slot + (int32_t) n) {
-                    n++;
+        auto upload_fills = [&](const layer & target_l, const std::vector<moe_cache_lru::fill> & target_fills) -> size_t {
+            size_t uploaded = 0;
+            for (size_t ip = 0; ip < target_l.experts.size(); ++ip) {
+                const ggml_tensor * w    = target_l.experts[ip];
+                ggml_tensor       * bank = g.banks[ip];
+                const size_t expert_size = w->nb[2];
+                for (size_t i = 0; i < target_fills.size();) {
+                    size_t n = 1;
+                    while (i + n < target_fills.size() && target_fills[i + n].expert == target_fills[i].expert + (int32_t) n && target_fills[i + n].slot == target_fills[i].slot + (int32_t) n) {
+                        n++;
+                    }
+                    ggml_backend_tensor_set_async(backend, bank, (const uint8_t *) w->data + target_fills[i].expert*expert_size, target_fills[i].slot*expert_size, n*expert_size);
+                    uploaded += n*expert_size;
+                    for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
+                        if (ggml_tensor * scale_bank = g.scale_banks[ip][k]) {
+                            const int64_t rows = g.scale_rows[ip][k];
+                            const size_t scale_size = rows*sizeof(float);
+                            ggml_backend_tensor_set_async(backend, scale_bank, target_l.scales[ip][k].data() + target_fills[i].expert*rows, target_fills[i].slot*scale_size, n*scale_size);
+                            uploaded += n*scale_size;
+                        }
+                    }
+                    i += n;
                 }
-                ggml_backend_tensor_set_async(backend, bank, (const uint8_t *) w->data + fills[i].expert*expert_size, fills[i].slot*expert_size, n*expert_size);
-                bytes += n*expert_size;
-                for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
-                    if (ggml_tensor * scale_bank = g.scale_banks[ip][k]) {
-                        const int64_t rows = g.scale_rows[ip][k];
-                        const size_t scale_size = rows*sizeof(float);
-                        ggml_backend_tensor_set_async(backend, scale_bank, l.scales[ip][k].data() + fills[i].expert*rows, fills[i].slot*scale_size, n*scale_size);
-                        bytes += n*scale_size;
+            }
+            return uploaded;
+        };
+        const size_t bytes = upload_fills(l, fills);
+
+        // MO-03 opt-in cross-layer predictive prefetch (strictly behind SANDRUNE_MOE_PREFETCH=1)
+        if (prefetch_enabled) {
+            if (n_tokens >= moe_cache_lru::wide_prefill_min_tokens) {
+                g.prev_layer = -1;
+                g.prev_ids.clear();
+            } else {
+                if (g.prev_layer >= 0 && g.prev_layer + 1 == il && !g.prev_ids.empty()) {
+                    for (int32_t src_e : g.prev_ids) {
+                        g.predictor.observe(g.prev_layer, src_e, g.lru.uniq);
                     }
                 }
-                i += n;
+                g.prev_layer = il;
+                g.prev_ids   = g.lru.uniq;
+
+                const int32_t next_il = il + 1;
+                if (next_il < (int32_t) layers.size() && layers[next_il].ig == l.ig && g.lru.slot_map[next_il] != nullptr) {
+                    const size_t max_prefetch = (size_t) std::min<int32_t>(n_used, std::max<int32_t>(1, g.n_slots / 4));
+                    g.predictor.predict_next_layer(il, g.lru.uniq, max_prefetch, prefetch_cands);
+                    if (!prefetch_cands.empty() && g.lru.plan_prefetch(next_il, prefetch_cands, il, prefetch_fills) && !prefetch_fills.empty()) {
+                        prefetch_bytes    += upload_fills(layers[next_il], prefetch_fills);
+                        prefetch_admitted += prefetch_fills.size();
+                    }
+                }
             }
         }
 
@@ -747,6 +793,9 @@ struct llama_moe_cache::impl {
         log("ubatch  > 8", stats_large);
         if (stats_copy.hits > 0) {
             LLAMA_LOG_INFO("llama_moe_cache: large batches: %zu experts copied from the cache, %.2f MiB\n", stats_copy.hits, stats_copy.bytes/1024.0/1024.0);
+        }
+        if (prefetch_enabled && prefetch_admitted > 0) {
+            LLAMA_LOG_INFO("llama_moe_cache: prefetch: %zu experts prefetched, %.2f MiB\n", prefetch_admitted, prefetch_bytes/1024.0/1024.0);
         }
     }
 };
