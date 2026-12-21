@@ -38,6 +38,33 @@ if (SANDRUNE_ANDROID_BUILD_JNI)
     set(LLAMA_OPENSSL OFF CACHE BOOL "Disable OpenSSL in Android JNI build" FORCE)
     set(LLAMA_SUBPROCESS OFF CACHE BOOL "Disable subprocess in Android JNI build" FORCE)
 
+    if (ANDROID AND NOT DEFINED SPIRV-Headers_DIR)
+        foreach(_spirv_dir "/usr/share/cmake/SPIRV-Headers" "/usr/lib/cmake/SPIRV-Headers")
+            if (EXISTS "${_spirv_dir}/SPIRV-HeadersConfig.cmake")
+                set(SPIRV-Headers_DIR "${_spirv_dir}" CACHE PATH "Host header-only SPIRV-Headers CMake dir" FORCE)
+                get_filename_component(_spirv_root "${_spirv_dir}/../.." ABSOLUTE)
+                list(APPEND CMAKE_FIND_ROOT_PATH "${_spirv_root}")
+                break()
+            endif()
+        endforeach()
+    endif()
+
+    # Android NDK ships C vulkan/vulkan.h without C++ vulkan/vulkan.hpp or spirv headers;
+    # stage matched architecture-independent vulkan/ + vk_video/ + spirv/ headers without exposing /usr/include.
+    if (ANDROID AND EXISTS "/usr/include/vulkan/vulkan.hpp")
+        set(_sandrune_vk_inc "${CMAKE_BINARY_DIR}/sandrune-vk-headers")
+        if (NOT EXISTS "${_sandrune_vk_inc}/vulkan/vulkan.hpp")
+            file(COPY "/usr/include/vulkan" DESTINATION "${_sandrune_vk_inc}")
+        endif()
+        if (EXISTS "/usr/include/vk_video" AND NOT EXISTS "${_sandrune_vk_inc}/vk_video")
+            file(COPY "/usr/include/vk_video" DESTINATION "${_sandrune_vk_inc}")
+        endif()
+        if (EXISTS "/usr/include/spirv" AND NOT EXISTS "${_sandrune_vk_inc}/spirv")
+            file(COPY "/usr/include/spirv" DESTINATION "${_sandrune_vk_inc}")
+        endif()
+        include_directories(BEFORE SYSTEM "${_sandrune_vk_inc}")
+    endif()
+
     add_subdirectory("${SANDRUNE_ROOT}" "${CMAKE_BINARY_DIR}/sandrune-core" EXCLUDE_FROM_ALL)
 
     add_library(sandrune_jni SHARED

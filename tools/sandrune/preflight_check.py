@@ -458,6 +458,21 @@ def check_structural_invariants(errors: list[str], pkg_ver: str | None) -> None:
                     parsed_wf = _yaml.safe_load(txt)
                     if not isinstance(parsed_wf, dict):
                         wf_issues.append(f"{wf.name}: YAML root is not a mapping")
+                    else:
+                        # Shift-left check: container jobs default to POSIX sh (dash), which rejects `set -o pipefail`.
+                        for jname, jdef in (parsed_wf.get("jobs") or {}).items():
+                            if not isinstance(jdef, dict) or not jdef.get("container"):
+                                continue
+                            job_shell = ((jdef.get("defaults") or {}).get("run") or {}).get("shell")
+                            for s_idx, step in enumerate(jdef.get("steps") or [], 1):
+                                if not isinstance(step, dict):
+                                    continue
+                                run_txt = str(step.get("run") or "")
+                                step_shell = step.get("shell") or job_shell
+                                if "pipefail" in run_txt and step_shell != "bash":
+                                    wf_issues.append(
+                                        f"{wf.name}: container job '{jname}' step {s_idx} uses pipefail without shell: bash"
+                                    )
                 except _yaml.YAMLError as exc:
                     wf_issues.append(f"{wf.name}: YAML syntax error: {exc}")
             # Pure-stdlib shift-left check: forbid unindented heredoc delimiters inside run: | blocks

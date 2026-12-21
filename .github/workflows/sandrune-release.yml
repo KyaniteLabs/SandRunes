@@ -29,31 +29,57 @@ jobs:
         include:
           - target: macos-arm64-metal
             runner: macos-15
+            needs_vulkan: false
+            verify_no_vulkan: false
             cmake_args: -DGGML_METAL=ON -DGGML_VULKAN=OFF -DGGML_RPC=ON -DBUILD_SHARED_LIBS=ON -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF
             ext: tar.gz
           - target: linux-x86_64-vulkan
             runner: ubuntu-24.04
+            needs_vulkan: true
+            verify_no_vulkan: false
             cmake_args: -DGGML_VULKAN=ON -DGGML_RPC=ON -DBUILD_SHARED_LIBS=ON -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF
             ext: tar.gz
           - target: linux-arm64-vulkan
             runner: ubuntu-24.04-arm
+            needs_vulkan: true
+            verify_no_vulkan: false
             cmake_args: -DGGML_VULKAN=ON -DGGML_RPC=ON -DBUILD_SHARED_LIBS=ON -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF
+            ext: tar.gz
+          - target: linux-x86_64-cpu
+            runner: ubuntu-24.04
+            needs_vulkan: false
+            verify_no_vulkan: true
+            cmake_args: -DGGML_VULKAN=OFF -DGGML_RPC=ON -DBUILD_SHARED_LIBS=ON -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF
+            ext: tar.gz
+          - target: linux-arm64-cpu
+            runner: ubuntu-24.04-arm
+            needs_vulkan: false
+            verify_no_vulkan: true
+            cmake_args: -DGGML_VULKAN=OFF -DGGML_RPC=ON -DBUILD_SHARED_LIBS=ON -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF
             ext: tar.gz
           - target: windows-x64-vulkan
             runner: windows-2022
+            needs_vulkan: true
+            verify_no_vulkan: false
             cmake_args: -DGGML_VULKAN=ON -DGGML_RPC=ON -DBUILD_SHARED_LIBS=ON -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF
+            ext: zip
+          - target: windows-arm64-cpu
+            runner: windows-11-arm
+            needs_vulkan: false
+            verify_no_vulkan: false
+            cmake_args: -DGGML_VULKAN=OFF -DGGML_RPC=ON -DBUILD_SHARED_LIBS=ON -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF
             ext: zip
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install Linux Vulkan dependencies
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && matrix.needs_vulkan == true
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libvulkan-dev glslc glslang-tools spirv-headers vulkan-tools
 
       - name: Install Windows Vulkan SDK (verified SHA-256)
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && matrix.needs_vulkan == true
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -161,6 +187,13 @@ jobs:
           test -f "${STAGE}/tools/sandrune/ui_assets/index.html"
           test -f "${STAGE}/tools/sandrune/design_space/roof_device_anchors.json"
           test -f "${STAGE}/tools/sandrune/evolve/seeded_autotune_db.json"
+          if [ "${{ matrix.verify_no_vulkan }}" = "true" ]; then
+            echo "Verifying zero libvulkan dynamic linkage for CPU-only build..."
+            if ldd "${STAGE_BIN}/llama-server" "${STAGE_BIN}/llama-cli" | grep -i libvulkan; then
+              echo "ERROR: CPU-only release binary unexpectedly links libvulkan!" >&2
+              exit 1
+            fi
+          fi
           LD_LIBRARY_PATH="${STAGE_BIN}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" "${STAGE_BIN}/llama-cli" --version >/dev/null
           LD_LIBRARY_PATH="${STAGE_BIN}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" "${STAGE_BIN}/llama-server" --version >/dev/null
           SANDRUNES_BIN_DIR="${STAGE_BIN}" python3 "${STAGE}/tools/sandrune/sandrune" --help >/dev/null
@@ -195,6 +228,23 @@ jobs:
           else
             (cd dist && 7z a "sandrunes-${TAG}-${{ matrix.target }}.zip" "sandrunes-${TAG}-${{ matrix.target }}")
             (cd dist && sha256sum "sandrunes-${TAG}-${{ matrix.target }}.zip" > "sandrunes-${TAG}-${{ matrix.target }}.zip.sha256")
+            EXTRACTED="$(mktemp -d)"
+            7z x "dist/sandrunes-${TAG}-${{ matrix.target }}.zip" "-o${EXTRACTED}" >/dev/null
+            EXT_ROOT="${EXTRACTED}/sandrunes-${TAG}-${{ matrix.target }}"
+            if find "${EXT_ROOT}/tools/sandrune" -type f -name 'test_*.py' | grep -q .; then
+              echo "ERROR: extracted Windows release zip contains test_*.py" >&2
+              exit 1
+            fi
+            for req in \
+              "bin/sandrune.cmd" "bin/sandrunes.cmd" "bin/llama-server.exe" "bin/llama-cli.exe" \
+              "bin/llama-quantize.exe" "bin/ggml-rpc-server.exe" "bin/llama-mtmd-cli.exe" \
+              "tools/sandrune/ui_assets/index.html" \
+              "tools/sandrune/design_space/roof_device_anchors.json" \
+              "tools/sandrune/evolve/seeded_autotune_db.json" \
+              "tools/sandrune/recipes/README.md"; do
+              test -e "${EXT_ROOT}/${req}" || { echo "ERROR: missing ${req} in extracted Windows archive" >&2; exit 1; }
+            done
+            rm -rf "${EXTRACTED}"
           fi
           ls -lh dist/
 
@@ -219,25 +269,34 @@ jobs:
     runs-on: ubuntu-24.04
     container:
       image: nvidia/cuda:12.6.3-devel-ubuntu24.04
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install build dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends cmake build-essential python3 git ca-certificates curl
+          apt-get install -y --no-install-recommends cmake build-essential pkg-config libssl-dev python3 git ca-certificates curl
 
-      - name: Configure and build CUDA release (sm_75/80/86/87/89/90)
+      - name: Configure and build CUDA release (sm_75/80/86/89/90)
         run: |
           set -euo pipefail
+          # Expose libcuda.so.1 stub for link-time resolution only (rpath-link is NOT embedded in RUNPATH)
+          ln -sf /usr/local/cuda/lib64/stubs/libcuda.so /usr/local/cuda/lib64/stubs/libcuda.so.1
           cmake -B build-cuda -DCMAKE_BUILD_TYPE=Release \
             -DGGML_CUDA=ON -DGGML_RPC=ON -DBUILD_SHARED_LIBS=ON \
             -DCMAKE_CUDA_ARCHITECTURES="75;80;86;89;90" \
+            -DCMAKE_EXE_LINKER_FLAGS="-Wl,-rpath-link,/usr/local/cuda/lib64/stubs" \
+            -DCMAKE_SHARED_LINKER_FLAGS="-Wl,-rpath-link,/usr/local/cuda/lib64/stubs" \
             -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF
           cmake --build build-cuda -j 4 \
             --target llama-server llama-bench llama-cli llama-quantize ggml-rpc-server llama-perplexity llama-mtmd-cli
 
-      - name: Package CUDA release archive & SHA-256
+      - name: Package CUDA release archive, smoke-test & SHA-256
         run: |
           set -euo pipefail
           TAG="${{ inputs.tag || github.ref_name }}"
@@ -268,6 +327,29 @@ jobs:
           fi
           tar -czf "dist/sandrunes-${TAG}-linux-x86_64-cuda.tar.gz" -C dist "sandrunes-${TAG}-linux-x86_64-cuda"
           (cd dist && sha256sum "sandrunes-${TAG}-linux-x86_64-cuda.tar.gz" > "sandrunes-${TAG}-linux-x86_64-cuda.tar.gz.sha256")
+          EXTRACTED="$(mktemp -d)"
+          tar -xzf "dist/sandrunes-${TAG}-linux-x86_64-cuda.tar.gz" -C "${EXTRACTED}"
+          EXT_ROOT="${EXTRACTED}/sandrunes-${TAG}-linux-x86_64-cuda"
+          if find "${EXT_ROOT}/tools/sandrune" -type f -name 'test_*.py' | grep -q .; then
+            echo "ERROR: extracted CUDA tarball contains test_*.py" >&2
+            exit 1
+          fi
+          for req in \
+            "bin/sandrune" "bin/sandrunes" "bin/llama-server" "bin/llama-cli" \
+            "bin/llama-quantize" "bin/ggml-rpc-server" "bin/llama-mtmd-cli" \
+            "tools/sandrune/ui_assets/index.html" \
+            "tools/sandrune/design_space/roof_device_anchors.json" \
+            "tools/sandrune/evolve/seeded_autotune_db.json" \
+            "tools/sandrune/recipes/README.md"; do
+            test -e "${EXT_ROOT}/${req}" || { echo "ERROR: missing ${req} in extracted CUDA archive" >&2; exit 1; }
+          done
+          "${EXT_ROOT}/bin/sandrunes" --help >/dev/null
+          "${EXT_ROOT}/bin/sandrunes" ui --help >/dev/null
+          "${EXT_ROOT}/bin/sandrunes" recipes --json >/dev/null
+          "${EXT_ROOT}/bin/sandrunes" pull qwen3:4b --dry-run --json >/dev/null
+          "${EXT_ROOT}/bin/sandrunes" launch claude --json >/dev/null
+          "${EXT_ROOT}/bin/sandrunes" receipt --json >/dev/null
+          rm -rf "${EXTRACTED}"
           ls -lh dist/
 
       - name: Attach CUDA release asset on tag push
@@ -285,3 +367,298 @@ jobs:
             gh release create "${TAG}" --title "SandRunes ${TAG}" --generate-notes || true
           fi
           gh release upload "${TAG}" "dist/sandrunes-${TAG}-linux-x86_64-cuda.tar.gz" "dist/sandrunes-${TAG}-linux-x86_64-cuda.tar.gz.sha256" --clobber
+
+  build-linux-rocm:
+    name: Build (linux-x86_64-rocm)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install AMD ROCm 6.4.1 HIP toolchain (slim APT packages)
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          set -euo pipefail
+          sudo mkdir -p /etc/apt/keyrings
+          curl -fsSL https://repo.radeon.com/rocm/rocm.gpg.key | gpg --dearmor | sudo tee /etc/apt/keyrings/rocm.gpg >/dev/null
+          printf 'deb [arch=amd64 signed-by=/etc/apt/keyrings/rocm.gpg] https://repo.radeon.com/rocm/apt/6.4.1 noble main\n' | sudo tee /etc/apt/sources.list.d/rocm.list >/dev/null
+          printf 'Package: *\nPin: release o=repo.radeon.com\nPin-Priority: 600\n' | sudo tee /etc/apt/preferences.d/rocm-pin-600 >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            rocm-core rocm-device-libs rocm-llvm hip-dev hipblas-dev rocblas-dev rocm-cmake cmake ninja-build pkg-config libssl-dev
+
+      - name: Configure and build ROCm/HIP release (RDNA2/RDNA3/Strix Halo)
+        shell: bash
+        run: |
+          set -euo pipefail
+          ROCM_ROOT="$(find /opt -maxdepth 1 \( -type d -o -type l \) -name 'rocm*' | sort -V | tail -n 1)"
+          test -d "${ROCM_ROOT}"
+          HIP_CLANG="$(find -L "${ROCM_ROOT}" -path '*/llvm/bin/clang++' -print -quit)"
+          test -x "${HIP_CLANG}"
+          echo "Using ROCM_ROOT=${ROCM_ROOT} HIP_CLANG=${HIP_CLANG}"
+          export ROCM_PATH="${ROCM_ROOT}"
+          export HIP_PATH="${ROCM_ROOT}"
+          cmake -B build-rocm -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_HIP_COMPILER="${HIP_CLANG}" \
+            -DROCM_PATH="${ROCM_ROOT}" \
+            -DCMAKE_PREFIX_PATH="${ROCM_ROOT}" \
+            -DGGML_HIP=ON -DGGML_VULKAN=OFF -DGGML_RPC=ON -DBUILD_SHARED_LIBS=ON \
+            -DAMDGPU_TARGETS="gfx1030;gfx1100;gfx1101;gfx1102;gfx1151" \
+            -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF
+          cmake --build build-rocm -j 4 \
+            --target llama-server llama-bench llama-cli llama-quantize ggml-rpc-server llama-perplexity llama-mtmd-cli
+
+      - name: Package ROCm release archive, smoke-test & SHA-256
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ inputs.tag || github.ref_name }}"
+          STAGE="dist/sandrunes-${TAG}-linux-x86_64-rocm"
+          mkdir -p "${STAGE}/bin" "${STAGE}/tools/sandrune"
+          cp -a build-rocm/bin/. "${STAGE}/bin/"
+          find tools/sandrune -maxdepth 1 \( -name '*.py' -o -name '*.json' \) ! -name 'test_*.py' -exec cp -a {} "${STAGE}/tools/sandrune/" \;
+          cp -a tools/sandrune/sandrune tools/sandrune/sandrunes \
+            tools/sandrune/sandrune-tui tools/sandrune/sandrunes-tui \
+            "${STAGE}/tools/sandrune/"
+          for sub in evolve design_space recipes ui_assets packaging; do
+            if [ -d "tools/sandrune/${sub}" ]; then
+              cp -a "tools/sandrune/${sub}" "${STAGE}/tools/sandrune/"
+              find "${STAGE}/tools/sandrune/${sub}" -type f -name 'test_*.py' -delete
+            fi
+          done
+          printf '%s\n' \
+            '#!/usr/bin/env bash' \
+            'SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"' \
+            'export SANDRUNES_BIN_DIR="${SELF_DIR}"' \
+            'exec python3 "${SELF_DIR}/../tools/sandrune/sandrune" "$@"' \
+            > "${STAGE}/bin/sandrunes"
+          chmod 0755 "${STAGE}/bin/sandrunes"
+          ln -sf "sandrunes" "${STAGE}/bin/sandrune"
+          tar -czf "dist/sandrunes-${TAG}-linux-x86_64-rocm.tar.gz" -C dist "sandrunes-${TAG}-linux-x86_64-rocm"
+          (cd dist && sha256sum "sandrunes-${TAG}-linux-x86_64-rocm.tar.gz" > "sandrunes-${TAG}-linux-x86_64-rocm.tar.gz.sha256")
+          EXTRACTED="$(mktemp -d)"
+          tar -xzf "dist/sandrunes-${TAG}-linux-x86_64-rocm.tar.gz" -C "${EXTRACTED}"
+          EXT_ROOT="${EXTRACTED}/sandrunes-${TAG}-linux-x86_64-rocm"
+          if find "${EXT_ROOT}/tools/sandrune" -type f -name 'test_*.py' | grep -q .; then
+            echo "ERROR: extracted ROCm tarball contains test_*.py" >&2
+            exit 1
+          fi
+          for req in \
+            "bin/sandrune" "bin/sandrunes" "bin/llama-server" "bin/llama-cli" \
+            "bin/llama-quantize" "bin/ggml-rpc-server" "bin/llama-mtmd-cli" \
+            "tools/sandrune/ui_assets/index.html" \
+            "tools/sandrune/design_space/roof_device_anchors.json" \
+            "tools/sandrune/evolve/seeded_autotune_db.json" \
+            "tools/sandrune/recipes/README.md"; do
+            test -e "${EXT_ROOT}/${req}" || { echo "ERROR: missing ${req} in extracted ROCm archive" >&2; exit 1; }
+          done
+          "${EXT_ROOT}/bin/sandrunes" --help >/dev/null
+          "${EXT_ROOT}/bin/sandrunes" recipes --json >/dev/null
+          rm -rf "${EXTRACTED}"
+          ls -lh dist/
+
+      - name: Attach ROCm release asset on tag push
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.attach_release == true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          if [ -n "${{ inputs.tag }}" ]; then
+            TAG="${{ inputs.tag }}"
+          fi
+          if ! gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release create "${TAG}" --title "SandRunes ${TAG}" --generate-notes || true
+          fi
+          gh release upload "${TAG}" "dist/sandrunes-${TAG}-linux-x86_64-rocm.tar.gz" "dist/sandrunes-${TAG}-linux-x86_64-rocm.tar.gz.sha256" --clobber
+
+  build-android-arm64:
+    name: Build (android-arm64)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00 # v4.7.1
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@017a9effdb900e5b5b2fddfb590a105619dca3c3 # v4.4.2
+        with:
+          gradle-version: "8.9"
+
+      - name: Install host Vulkan shader compiler for Android cross-compile
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends glslc glslang-tools spirv-headers libvulkan-dev
+
+      - name: Build Android arm64-v8a native libs, probes & APK, smoke-test & SHA-256
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ inputs.tag || github.ref_name }}"
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          NDK_ROOT="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          test -d "${SDK_ROOT}" && test -d "${NDK_ROOT}"
+          export ANDROID_HOME="${SDK_ROOT}"
+          export ANDROID_SDK_ROOT="${SDK_ROOT}"
+          export ANDROID_NDK_HOME="${NDK_ROOT}"
+          if [[ ! -d "${SDK_ROOT}/platforms/android-34" ]] && [[ -x "${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" ]]; then
+            yes | "${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+            "${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34" "build-tools;34.0.0" "cmake;3.22.1"
+          fi
+
+          # 1. Build standalone arm64-v8a native Vulkan libs & probes
+          mobile/android/build_android.sh \
+            --ndk "${NDK_ROOT}" \
+            --abi arm64-v8a \
+            --platform android-28 \
+            --build-type Release \
+            --build-dir mobile/android/build-arm64-v8a \
+            --jobs 4
+
+          STAGE="dist/sandrunes-${TAG}-android-arm64-native"
+          mkdir -p "${STAGE}/lib/arm64-v8a" "${STAGE}/bin"
+          find mobile/android/build-arm64-v8a -name '*.so' -exec cp -a {} "${STAGE}/lib/arm64-v8a/" \;
+          cp -a mobile/android/build-arm64-v8a/bin/vk_runner mobile/android/build-arm64-v8a/bin/vk_roof_probe "${STAGE}/bin/"
+          for elf in "${STAGE}/lib/arm64-v8a/libsandrune_jni.so" "${STAGE}/bin/vk_runner" "${STAGE}/bin/vk_roof_probe"; do
+            test -f "${elf}"
+            HDR="$(readelf -h "${elf}")"
+            echo "${HDR}" | grep -q "ELF64"
+            echo "${HDR}" | grep -q "AArch64"
+          done
+          tar -czf "dist/sandrunes-${TAG}-android-arm64-native.tar.gz" -C dist "sandrunes-${TAG}-android-arm64-native"
+          (cd dist && sha256sum "sandrunes-${TAG}-android-arm64-native.tar.gz" > "sandrunes-${TAG}-android-arm64-native.tar.gz.sha256")
+
+          # 2. Build installable Android arm64 APK bundling native Vulkan libraries
+          gradle -p mobile/android --no-daemon --stacktrace :app:assembleDebug
+          APK_SRC="mobile/android/app/build/outputs/apk/debug/app-debug.apk"
+          test -f "${APK_SRC}"
+          unzip -l "${APK_SRC}" | grep -q "lib/arm64-v8a/libsandrune_jni.so"
+          cp -a "${APK_SRC}" "dist/sandrunes-${TAG}-android-arm64.apk"
+          (cd dist && sha256sum "sandrunes-${TAG}-android-arm64.apk" > "sandrunes-${TAG}-android-arm64.apk.sha256")
+          ls -lh dist/
+
+      - name: Attach Android release assets on tag push
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.attach_release == true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          if [ -n "${{ inputs.tag }}" ]; then
+            TAG="${{ inputs.tag }}"
+          fi
+          if ! gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release create "${TAG}" --title "SandRunes ${TAG}" --generate-notes || true
+          fi
+          gh release upload "${TAG}" \
+            "dist/sandrunes-${TAG}-android-arm64.apk" "dist/sandrunes-${TAG}-android-arm64.apk.sha256" \
+            "dist/sandrunes-${TAG}-android-arm64-native.tar.gz" "dist/sandrunes-${TAG}-android-arm64-native.tar.gz.sha256" --clobber
+
+  build-ios-xcframework:
+    name: Build (ios-xcframework)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Build Sandrune.xcframework, verify slices/ABI & SHA-256
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ inputs.tag || github.ref_name }}"
+          mobile/ios/build_xcframework.sh \
+            --deployment-target 16.0 \
+            --build-dir mobile/ios/build \
+            --output mobile/ios/build/Sandrune.xcframework
+          XCF="mobile/ios/build/Sandrune.xcframework"
+          OS64_LIB="${XCF}/ios-arm64/libsandrune.a"
+          SIM_LIB="${XCF}/ios-arm64-simulator/libsandrune.a"
+          test -f "${XCF}/Info.plist"
+          test -f "${OS64_LIB}"
+          test -f "${SIM_LIB}"
+          [[ "$(lipo -info "${OS64_LIB}")" == *"arm64"* ]]
+          [[ "$(lipo -info "${SIM_LIB}")" == *"arm64"* ]]
+          for sym in _sandrune_ios_default_config _sandrune_ios_default_sampler_config _sandrune_ios_init _sandrune_ios_generate _sandrune_ios_free; do
+            nm -gU "${OS64_LIB}" | grep -F "${sym}" >/dev/null
+            nm -gU "${SIM_LIB}" | grep -F "${sym}" >/dev/null
+          done
+          mkdir -p dist
+          ditto -c -k --sequesterRsrc --keepParent "${XCF}" "dist/sandrunes-${TAG}-ios-xcframework.zip"
+          (cd dist && shasum -a 256 "sandrunes-${TAG}-ios-xcframework.zip" > "sandrunes-${TAG}-ios-xcframework.zip.sha256")
+          ls -lh dist/
+
+      - name: Attach iOS XCFramework release asset on tag push
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.attach_release == true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          if [ -n "${{ inputs.tag }}" ]; then
+            TAG="${{ inputs.tag }}"
+          fi
+          if ! gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release create "${TAG}" --title "SandRunes ${TAG}" --generate-notes || true
+          fi
+          gh release upload "${TAG}" "dist/sandrunes-${TAG}-ios-xcframework.zip" "dist/sandrunes-${TAG}-ios-xcframework.zip.sha256" --clobber
+
+  build-baremetal-uefi:
+    name: Build (baremetal-uefi)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install bare-metal UEFI toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ca-certificates clang lld llvm make cmake ninja-build g++ python3 mtools dosfstools gdisk
+
+      - name: Build UEFI PE32+ binaries (x86_64, steamdeck, aarch64), smoke-test & SHA-256
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ inputs.tag || github.ref_name }}"
+          BUILD_TMP="${RUNNER_TEMP}/bm-uefi"
+          STAGE="dist/sandrunes-${TAG}-baremetal-uefi"
+          mkdir -p "${BUILD_TMP}/x86_64" "${BUILD_TMP}/steamdeck" "${BUILD_TMP}/aarch64" \
+            "${STAGE}/x86_64" "${STAGE}/steamdeck" "${STAGE}/aarch64"
+          python3 tools/sandrune/sandrune baremetal build --arch x86_64 --out "${BUILD_TMP}/x86_64"
+          python3 tools/sandrune/sandrune baremetal build --target steamdeck --out "${BUILD_TMP}/steamdeck"
+          python3 tools/sandrune/sandrune baremetal build --arch aarch64 --out "${BUILD_TMP}/aarch64"
+          for sub in x86_64 steamdeck aarch64; do
+            find "${BUILD_TMP}/${sub}" -path '*-prod-*' -type f -iname '*.efi' -size +0c -exec cp -a {} "${STAGE}/${sub}/" \;
+            if ! find "${STAGE}/${sub}" -type f -iname '*.efi' -size +0c | grep -q .; then
+              echo "ERROR: missing non-empty .efi image in ${STAGE}/${sub}" >&2
+              exit 1
+            fi
+          done
+          tar -czf "dist/sandrunes-${TAG}-baremetal-uefi.tar.gz" -C dist "sandrunes-${TAG}-baremetal-uefi"
+          (cd dist && sha256sum "sandrunes-${TAG}-baremetal-uefi.tar.gz" > "sandrunes-${TAG}-baremetal-uefi.tar.gz.sha256")
+          EXTRACTED="$(mktemp -d)"
+          tar -xzf "dist/sandrunes-${TAG}-baremetal-uefi.tar.gz" -C "${EXTRACTED}"
+          test "$(find "${EXTRACTED}/sandrunes-${TAG}-baremetal-uefi" -type f -iname '*.efi' | wc -l)" -ge 3
+          rm -rf "${EXTRACTED}"
+          ls -lh dist/
+
+      - name: Attach Bare-Metal UEFI release asset on tag push
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.attach_release == true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          if [ -n "${{ inputs.tag }}" ]; then
+            TAG="${{ inputs.tag }}"
+          fi
+          if ! gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release create "${TAG}" --title "SandRunes ${TAG}" --generate-notes || true
+          fi
+          gh release upload "${TAG}" "dist/sandrunes-${TAG}-baremetal-uefi.tar.gz" "dist/sandrunes-${TAG}-baremetal-uefi.tar.gz.sha256" --clobber
