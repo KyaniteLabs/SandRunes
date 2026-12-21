@@ -20,20 +20,10 @@ SCHEMA = "sandrune.arm_simd_planner_tp10.v1"
 
 ARCHS = ("aarch64", "x86_64")
 
-KNOWN_FEATURES = (
-    "neon",
-    "fp16",
-    "dotprod",
-    "i8mm",
-    "sve",
-    "sve2",
-    "sme",
-    "sme2",
-    "avx2",
-    "avx512",
-    "avx512_vnni",
-    "amx",
-)
+ARM_FEATURES = frozenset({"neon", "fp16", "dotprod", "i8mm", "sve", "sve2", "sme", "sme2"})
+X86_FEATURES = frozenset({"avx2", "avx512", "avx512_vnni", "amx"})
+
+KNOWN_FEATURES = tuple(sorted(ARM_FEATURES | X86_FEATURES))
 
 FEATURE_ALIASES = {
     "asimd": "neon",
@@ -137,11 +127,14 @@ def _check_pos_float(value: Any, label: str) -> float:
     if isinstance(value, bool):
         raise PlanError("%s must be a float, got bool" % label)
     if isinstance(value, int):
-        value = float(value)
+        try:
+            value = float(value)
+        except OverflowError:
+            raise PlanError("%s overflowed converting to float" % label)
     if not isinstance(value, float):
         raise PlanError("%s must be a float, got %r" % (label, type(value).__name__))
     try:
-        if math.isnan(value) or math.isinf(value):
+        if not math.isfinite(value):
             raise PlanError("%s must be finite" % label)
     except OverflowError:
         raise PlanError("%s overflowed while checking finiteness" % label)
@@ -219,15 +212,22 @@ class ArmCpuProfile:
             raise PlanError("profile.mem_bw_gbps overflowed")
         self.features = _canonical_features(features, "profile.features")
 
+        allowed_features = ARM_FEATURES if self.arch == "aarch64" else X86_FEATURES
+        disallowed = [f for f in self.features if f not in allowed_features]
+        if disallowed:
+            raise PlanError(
+                "%s profile cannot declare features: %s"
+                % (self.arch, ", ".join(disallowed))
+            )
+
         needs_sve = "sve" in self.features or "sve2" in self.features
         needs_sme = "sme" in self.features or "sme2" in self.features
-        if self.arch == "x86_64":
-            if needs_sve or needs_sme:
-                raise PlanError("x86_64 profile cannot declare SVE/SME features")
-            if sve_vl_bits or sme_svl_bits:
-                raise PlanError("x86_64 profile cannot set sve_vl_bits/sme_svl_bits")
         self.sve_vl_bits = _check_vl(sve_vl_bits, "profile.sve_vl_bits", needs_sve)
         self.sme_svl_bits = _check_vl(sme_svl_bits, "profile.sme_svl_bits", needs_sme)
+        if not needs_sve and self.sve_vl_bits != 0:
+            raise PlanError("profile.sve_vl_bits cannot be set without sve feature")
+        if not needs_sme and self.sme_svl_bits != 0:
+            raise PlanError("profile.sme_svl_bits cannot be set without sme feature")
         if "sve2" in self.features and "sve" not in self.features:
             raise PlanError("sve2 requires sve")
         if "sme2" in self.features and "sme" not in self.features:
@@ -325,12 +325,12 @@ def detect_features_from_cpuinfo(text: str) -> Tuple[str, ...]:
     found = set()
     for line in text.splitlines():
         stripped = line.strip()
-        if stripped.startswith("Features") and ":" in stripped:
-            tokens = stripped.split(":", 1)[1].split()
-        elif stripped.startswith("flags") and ":" in stripped:
-            tokens = stripped.split(":", 1)[1].split()
-        else:
+        if ":" not in stripped:
             continue
+        key, rest = stripped.split(":", 1)
+        if key.strip() not in ("Features", "flags"):
+            continue
+        tokens = rest.split()
         for token in tokens:
             canonical = FEATURE_ALIASES.get(token)
             if canonical is not None:
@@ -340,15 +340,15 @@ def detect_features_from_cpuinfo(text: str) -> Tuple[str, ...]:
 
 def _tier_supported(profile: ArmCpuProfile, tier: str) -> bool:
     if tier == "sme2":
-        return "sme2" in profile.features and profile.sme_svl_bits >= 128
+        return profile.arch == "aarch64" and "sme2" in profile.features and profile.sme_svl_bits >= 128
     if tier == "sme":
-        return "sme" in profile.features and profile.sme_svl_bits >= 128
+        return profile.arch == "aarch64" and "sme" in profile.features and profile.sme_svl_bits >= 128
     if tier == "sve2":
-        return "sve2" in profile.features and profile.sve_vl_bits >= 128
+        return profile.arch == "aarch64" and "sve2" in profile.features and profile.sve_vl_bits >= 128
     if tier == "i8mm":
-        return "i8mm" in profile.features
+        return profile.arch == "aarch64" and "i8mm" in profile.features
     if tier == "dotprod":
-        return "dotprod" in profile.features
+        return profile.arch == "aarch64" and "dotprod" in profile.features
     if tier == "neon_fp16":
         return profile.arch == "aarch64" and "neon" in profile.features and "fp16" in profile.features
     if tier == "neon":
@@ -426,7 +426,11 @@ def _cmake_flags(profile: ArmCpuProfile, tier: str) -> List[str]:
     flags = ["-DGGML_NATIVE=OFF"]
     if profile.arch == "aarch64":
         flags.append("-DGGML_CPU_KLEIDIAI=ON")
-        march = "armv8.2-a+dotprod+fp16"
+        march = "armv8.2-a"
+        if "dotprod" in profile.features:
+            march += "+dotprod"
+        if "fp16" in profile.features:
+            march += "+fp16"
         if "i8mm" in profile.features:
             march += "+i8mm"
         if "sve" in profile.features:
@@ -443,7 +447,8 @@ def _cmake_flags(profile: ArmCpuProfile, tier: str) -> List[str]:
             flags.append("-DGGML_AVX512_VNNI=ON")
         if "avx512" in profile.features:
             flags.append("-DGGML_AVX512=ON")
-        flags.append("-DGGML_AVX2=ON")
+        if "avx2" in profile.features:
+            flags.append("-DGGML_AVX2=ON")
         if "amx" in profile.features:
             flags.append("-DGGML_AMX=ON")
     return flags
@@ -466,21 +471,37 @@ def select_simd_kernel(profile: ArmCpuProfile, workload: WorkloadSpec) -> Dict[s
 
     est_mult = TIER_SPEEDUP[tier]
     speedup_vs_baseline = est_mult / baseline_mult if baseline_mult else est_mult
+    if not math.isfinite(speedup_vs_baseline):
+        raise PlanError("non-finite speedup_vs_baseline")
 
     macs = _macs(workload)
+    if not math.isfinite(macs):
+        raise PlanError("non-finite workload MAC count")
     # Deterministic throughput model: peak = tier_mult * mem_bw as a stand-in
     # for int8 MACs/s, capped by bandwidth-feasible streams.
     try:
-        est_gmacs = est_mult * profile.mem_bw_gbps
+        peak_gmacs = est_mult * profile.mem_bw_gbps
         bytes_per_stream = _stream_bytes(workload.quant, workload.k)
+        if not math.isfinite(bytes_per_stream) or bytes_per_stream <= 0.0:
+            raise PlanError("non-finite or non-positive bytes_per_stream")
         bw_gbps = profile.mem_bw_gbps
         streams_per_sec = bw_gbps * 1e9 / bytes_per_stream
         bw_bound_gmacs = streams_per_sec * macs / 1e9
-        est_gmacs = min(est_gmacs, bw_bound_gmacs)
+        if not (
+            math.isfinite(peak_gmacs)
+            and math.isfinite(streams_per_sec)
+            and math.isfinite(bw_bound_gmacs)
+        ):
+            raise PlanError("non-finite throughput calculation")
+        est_gmacs = min(peak_gmacs, bw_bound_gmacs)
     except OverflowError:
         raise PlanError("overflow while estimating throughput")
+    if not math.isfinite(est_gmacs):
+        raise PlanError("non-finite estimated throughput")
 
     parity_ratio = est_mult / X86_PARITY_SPEEDUP
+    if not math.isfinite(parity_ratio):
+        raise PlanError("non-finite parity_ratio")
 
     return {
         "schema": SCHEMA,
@@ -665,8 +686,27 @@ def _load_json(text: str, label: str) -> Any:
     def _reject_constant(name: str) -> float:
         raise PlanError("%s contains non-standard JSON constant %s" % (label, name))
 
+    def _reject_duplicate_keys(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+        obj: Dict[str, Any] = {}
+        for key, val in pairs:
+            if key in obj:
+                raise PlanError("%s contains duplicate JSON key %r" % (label, key))
+            obj[key] = val
+        return obj
+
+    def _parse_finite_float(token: str) -> float:
+        val = float(token)
+        if not math.isfinite(val):
+            raise PlanError("%s contains non-finite JSON float %r" % (label, token))
+        return val
+
     try:
-        return json.loads(text, parse_constant=_reject_constant)
+        return json.loads(
+            text,
+            object_pairs_hook=_reject_duplicate_keys,
+            parse_float=_parse_finite_float,
+            parse_constant=_reject_constant,
+        )
     except json.JSONDecodeError as exc:
         raise PlanError("%s is not valid JSON: %s" % (label, exc))
 
@@ -734,10 +774,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                 workload = WorkloadSpec(
                     kind=args.kind,
                     quant=args.quant,
-                    m=args.m if args.m else 1,
-                    n=args.n if args.n else 128,
-                    k=args.k if args.k else 4096,
-                    threads=args.threads if args.threads else 4,
+                    m=args.m if args.m is not None else 1,
+                    n=args.n if args.n is not None else 128,
+                    k=args.k if args.k is not None else 4096,
+                    threads=args.threads if args.threads is not None else 4,
                 )
             else:
                 raise PlanError("select requires --workload-json or --kind/--quant")

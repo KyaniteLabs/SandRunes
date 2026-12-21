@@ -12,11 +12,16 @@ import unittest
 sys.path.insert(0, ".")
 
 from tools.sandrune.arm_simd_planner import (  # noqa: E402
+    ARM_FEATURES,
     CPU_PRESETS,
     SCHEMA,
+    X86_FEATURES,
     ArmCpuProfile,
     PlanError,
     WorkloadSpec,
+    _dump_json,
+    _load_json,
+    _tier_supported,
     audit_bare_metal_parity,
     detect_features_from_cpuinfo,
     main,
@@ -93,6 +98,14 @@ class CpuInfoParsingTests(unittest.TestCase):
         self.assertEqual(detect_features_from_cpuinfo(""), ())
         self.assertEqual(detect_features_from_cpuinfo("hello world\n"), ())
 
+    def test_exact_key_match_only(self):
+        text = (
+            "Features_extra : neon asimddp\n"
+            "myflags : avx2 avx512f\n"
+            "Features\t: asimd\n"
+        )
+        self.assertEqual(detect_features_from_cpuinfo(text), ("neon",))
+
 
 class KernelSelectionTests(unittest.TestCase):
     def test_sme2_selected_m4_prefill(self):
@@ -134,14 +147,25 @@ class KernelSelectionTests(unittest.TestCase):
         self.assertEqual(plan["selected_kernel"], "avx512_vnni")
 
     def test_scalar_when_nothing_matches(self):
-        p = ArmCpuProfile("bare", "aarch64", 1, 10.0, ("neon",))
+        p = ArmCpuProfile("bare", "aarch64", 1, 10.0, ())
         plan = select_simd_kernel(p, _wl(quant="f16", n=1))
-        self.assertEqual(plan["selected_kernel"], "neon")
+        self.assertEqual(plan["selected_kernel"], "scalar")
 
     def test_cmake_flags_kleidiai_on_arm(self):
         plan = select_simd_kernel(_m4(), _wl())
         self.assertIn("-DGGML_CPU_KLEIDIAI=ON", plan["cmake_flags"])
         self.assertIn("+i8mm", plan["march_hint"])
+
+    def test_cmake_flags_gated_on_features(self):
+        arm_bare = ArmCpuProfile("bare_arm", "aarch64", 4, 50.0, ("neon",))
+        plan_arm = select_simd_kernel(arm_bare, _wl())
+        march_flag = [f for f in plan_arm["cmake_flags"] if f.startswith("-DCMAKE_C_FLAGS=")][0]
+        self.assertNotIn("+dotprod", march_flag)
+        self.assertNotIn("+fp16", march_flag)
+
+        x86_no_avx2 = ArmCpuProfile("x86_bare", "x86_64", 4, 50.0, ())
+        plan_x86 = select_simd_kernel(x86_no_avx2, _wl())
+        self.assertNotIn("-DGGML_AVX2=ON", plan_x86["cmake_flags"])
 
     def test_coverage_gaps_on_m1(self):
         plan = select_simd_kernel(_m1(), _wl(n=64, kind="prefill_gemm", m=512))
@@ -229,6 +253,40 @@ class FailClosedTests(unittest.TestCase):
             ArmCpuProfile("bad", "aarch64", 4, 1.0, ("sve",))  # missing vl
         with self.assertRaises(PlanError):
             ArmCpuProfile("bad", "x86_64", 4, 1.0, ("sve",), sve_vl_bits=128)
+        with self.assertRaises(PlanError):
+            ArmCpuProfile("bad", "aarch64", 4, 1.0, ("neon",), sve_vl_bits=128)
+        with self.assertRaises(PlanError):
+            ArmCpuProfile("bad", "aarch64", 4, 1.0, ("neon",), sme_svl_bits=256)
+
+    def test_reject_cross_arch_features(self):
+        self.assertTrue(ARM_FEATURES.isdisjoint(X86_FEATURES))
+        for feat in sorted(ARM_FEATURES):
+            with self.subTest(arch="x86_64", feat=feat):
+                with self.assertRaises(PlanError):
+                    ArmCpuProfile("bad", "x86_64", 4, 100.0, (feat,))
+        for feat in sorted(X86_FEATURES):
+            with self.subTest(arch="aarch64", feat=feat):
+                with self.assertRaises(PlanError):
+                    ArmCpuProfile("bad", "aarch64", 4, 100.0, (feat,))
+
+    def test_tier_supported_guards_arm_tiers_by_arch(self):
+        # Defense-in-depth check even if an object is mutated post-construction.
+        p = ArmCpuProfile("x", "x86_64", 4, 100.0, ("avx2",))
+        p.features = ("i8mm", "dotprod", "sve2", "sme", "sme2")
+        p.sve_vl_bits = 256
+        p.sme_svl_bits = 512
+        for tier in ("i8mm", "dotprod", "sve2", "sme", "sme2"):
+            with self.subTest(tier=tier):
+                self.assertFalse(_tier_supported(p, tier))
+
+    def test_reject_non_finite_throughput_overflow(self):
+        p = ArmCpuProfile("huge_bw", "aarch64", 4, 1e308, ("neon", "dotprod"))
+        with self.assertRaises(PlanError):
+            select_simd_kernel(p, _wl())
+
+    def test_reject_huge_int_bw_overflow(self):
+        with self.assertRaises(PlanError):
+            ArmCpuProfile("huge_int_bw", "aarch64", 4, 10**400, ("neon",))
 
     def test_reject_control_chars_and_blank(self):
         with self.assertRaises(PlanError):
@@ -280,12 +338,29 @@ class CliTests(unittest.TestCase):
 
     def test_json_dump_rejects_nan(self):
         with self.assertRaises(ValueError):
-            json.dumps({"x": float("nan")}, allow_nan=False)
+            _dump_json({"x": float("nan")})
 
     def test_load_json_rejects_nan_constant(self):
-        from tools.sandrune.arm_simd_planner import _load_json  # noqa: E402
-        with self.assertRaises(ValueError):
+        with self.assertRaises(PlanError):
             _load_json('{"mem_bw_gbps": NaN}', "profile")
+
+    def test_load_json_rejects_duplicate_keys(self):
+        with self.assertRaises(PlanError):
+            _load_json('{"cores": 4, "cores": 8}', "profile")
+
+    def test_load_json_rejects_float_overflow_1e400(self):
+        with self.assertRaises(PlanError):
+            _load_json('{"mem_bw_gbps": 1e400}', "profile")
+
+    def test_cli_select_rejects_zero_dimensions_and_threads(self):
+        for flag in ("--m", "--n", "--k", "--threads"):
+            with self.subTest(flag=flag):
+                code, _, err = self._run(
+                    ["select", "--preset", "apple_m1", "--kind", "quant_gemv",
+                     "--quant", "q4_k", flag, "0", "--json"]
+                )
+                self.assertEqual(code, 2, f"{flag} 0 should fail with exit 2")
+                self.assertTrue(err.startswith("ERROR: "))
 
 
 if __name__ == "__main__":
