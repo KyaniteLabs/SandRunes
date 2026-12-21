@@ -1,32 +1,58 @@
-/* GTK3 uses Omarchy's foreground/background for legible text in either theme.
- * Accent inlays follow the host palette.
+/* SandRunes v6.2 Pale Silica Dunes & Kyanite Photolithography Waybar HUD.
+ * GTK3 uses Omarchy's @foreground/@background so dark & light bars stay >= 4.5:1 AA.
  */
-@define-color sr_silica mix(@foreground, #EADBB8, 0.65);
-@define-color sr_celadon mix(@foreground, #56D6B4, 0.65);
-@define-color sr_cyan mix(@foreground, #4BC2D6, 0.65);
+@define-color sr_silica mix(@foreground, #EADBB8, 0.58);
+@define-color sr_celadon mix(@foreground, #56D6B4, 0.58);
+@define-color sr_cyan mix(@foreground, #4BC2D6, 0.62);
+@define-color sr_warn_ink mix(@foreground, #B4233C, 0.25);
 
 #custom-sandrune {
   color: @foreground;
   background-color: mix(@background, @foreground, 0.05);
   margin: 2px 4px;
   padding: 0 10px;
-  border: 1px solid alpha(@foreground, 0.22);
+  border: 1px solid alpha(@foreground, 0.18);
   border-radius: 10px;
   border-left-color: @sr_silica;
   border-right-color: @sr_cyan;
-  box-shadow: inset 0 1px alpha(@foreground, 0.08), inset 0 -1px alpha(@background, 0.8);
+  box-shadow: inset 0 1px alpha(@foreground, 0.06);
   font-family: "JetBrains Mono", monospace;
   font-weight: 600;
   transition: background-color 140ms ease, border-color 140ms ease;
 }
 
-#custom-sandrune.idle { background-color: @background; }
-#custom-sandrune.active { border-bottom-color: @sr_cyan; }
+#custom-sandrune.idle {
+  background-color: @background;
+  color: alpha(@foreground, 0.82);
+}
+
+#custom-sandrune.active {
+  border-color: @sr_cyan;
+  border-bottom-color: @sr_celadon;
+}
+
+#custom-sandrune.coopmat {
+  border-color: @sr_celadon;
+  background-color: mix(@background, #56D6B4, 0.12);
+}
+
+#custom-sandrune.mesh {
+  border-color: @sr_cyan;
+  background-color: mix(@background, #4BC2D6, 0.12);
+}
+
 #custom-sandrune.warn {
-  color: #CBE84E;
-  background-color: mix(@background, #F26B7A, 0.14);
+  color: @sr_warn_ink;
+  background-color: mix(@background, #F26B7A, 0.16);
   border-color: #F26B7A;
   font-weight: 700;
 }
-#custom-sandrune:hover { background-color: mix(@background, @foreground, 0.12); }
-#custom-sandrune.warn:hover { background-color: mix(@background, #F26B7A, 0.24); }
+
+#custom-sandrune:hover {
+  background-color: mix(@background, @foreground, 0.12);
+  border-color: @sr_cyan;
+}
+
+#custom-sandrune.warn:hover {
+  background-color: mix(@background, #F26B7A, 0.26);
+}

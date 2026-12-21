@@ -2643,8 +2643,30 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
                 frozenset({
                     "server_url", "peer_id", "route", "model", "system", "prompt",
                     "auto_code", "history", "session_id", "max_turns", "timeout_s", "allow_chat", "allow_mcp",
+                    "temperature", "top_p", "max_tokens",
                 }),
             )
+            raw_temp = body.get("temperature")
+            if raw_temp is None:
+                req_temp = 0.2
+            elif isinstance(raw_temp, bool) or not isinstance(raw_temp, (int, float)) or not math.isfinite(float(raw_temp)) or not 0.0 <= float(raw_temp) <= 2.0:
+                raise ValueError("temperature must be a finite number within 0.0..2.0")
+            else:
+                req_temp = float(raw_temp)
+            raw_top_p = body.get("top_p")
+            if raw_top_p is None:
+                req_top_p: float | None = None
+            elif isinstance(raw_top_p, bool) or not isinstance(raw_top_p, (int, float)) or not math.isfinite(float(raw_top_p)) or not 0.01 <= float(raw_top_p) <= 1.0:
+                raise ValueError("top_p must be a finite number within 0.01..1.0")
+            else:
+                req_top_p = float(raw_top_p)
+            raw_max_tok = body.get("max_tokens")
+            if raw_max_tok is None:
+                req_max_tokens: int | None = None
+            elif isinstance(raw_max_tok, bool) or not isinstance(raw_max_tok, int) or not 1 <= raw_max_tok <= 32768:
+                raise ValueError("max_tokens must be an integer within 1..32768")
+            else:
+                req_max_tokens = raw_max_tok
             auto_code = _validate_code_bool(body.get("auto_code"), "auto_code")
             allow_chat = _validate_code_bool(body.get("allow_chat"), "allow_chat")
             allow_mcp = _validate_code_bool(body.get("allow_mcp"), "allow_mcp")
@@ -2820,11 +2842,18 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
                 last_fail_msg = "Expected llama-server SSE"
                 for c_idx, cand in enumerate(cand_plan):
                     c_pinned = cand.pinned or None
-                    payload = json.dumps({
+                    req_body: dict[str, Any] = {
                         "model": cand.model,
-                        "messages": messages, "temperature": 0.2, "stream": True,
+                        "messages": messages,
+                        "temperature": req_temp,
+                        "stream": True,
                         "stream_options": {"include_usage": True},
-                    })
+                    }
+                    if req_top_p is not None:
+                        req_body["top_p"] = req_top_p
+                    if req_max_tokens is not None:
+                        req_body["max_tokens"] = req_max_tokens
+                    payload = json.dumps(req_body)
                     c_conn: http.client.HTTPConnection | None = None
                     c_resp: http.client.HTTPResponse | None = None
                     c_pool: Any = None
@@ -3066,8 +3095,10 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
             if ephemeral_session and code_mod is not None and session_key is not None:
                 try:
                     code_mod.clear_session(session_key)
-                except Exception:
-                    pass
+                except (OSError, KeyError, RuntimeError, ValueError) as exc:
+                    sys.stderr.write(
+                        f"sandrune-ui: clear_session cleanup failed: {type(exc).__name__}\n"
+                    )
 
     def do_POST(self) -> None:
         route = urllib.parse.urlsplit(self.path).path

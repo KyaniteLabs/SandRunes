@@ -33,7 +33,7 @@ public struct SilicaViewportClass: Equatable, Sendable {
     }
 }
 
-/// Flagship Silica Reticle v6.0 native iOS/iPadOS SwiftUI entry point (adaptive portrait/landscape Command Deck).
+/// Flagship Pale Silica Dunes & Kyanite Photolithography v6.2 native iOS/iPadOS SwiftUI entry point.
 public struct SandruneMobileAppView: View {
     @State private var auxiliary: Int?
     @State private var isShowingFileImporter: Bool = false
@@ -91,7 +91,7 @@ public struct SandruneMobileAppView: View {
         }
         .background { SilicaAsciiBackground() }
         .foregroundColor(theme.textPrimary)
-        .tint(theme.accentCopper)
+        .tint(theme.euvCyan)
         .preferredColorScheme(viewModel.appearance.colorScheme)
         #if canImport(UniformTypeIdentifiers)
         .fileImporter(
@@ -120,60 +120,119 @@ public struct SandruneMobileAppView: View {
             viewModel.startMeshDiscovery()
         }
         .sheet(isPresented: $isShowingAddPeerSheet) {
-            NavigationStack {
-                Form {
-                    Section("Tailnet or LAN SandRunes Server") {
-                        TextField("100.x.y.z:8080 or host.ts.net:8080", text: $newPeerAddress)
-                            #if os(iOS)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled(true)
-                            .keyboardType(.URL)
-                            #endif
-                        TextField("Display label (e.g. M4 Air)", text: $newPeerName)
-                        SecureField("Bearer token (optional)", text: $newPeerToken)
-                    }
-                    if let err = newPeerError {
-                        Section {
-                            Text(err)
-                                .foregroundColor(.red)
-                                .font(.footnote)
+            ZStack {
+                theme.background.ignoresSafeArea()
+                VStack(alignment: .leading, spacing: 16) {
+                    HStack {
+                        SandruneBrandMark(theme: theme)
+                            .frame(width: 24, height: 24)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("03 // ADD FLEET PEER")
+                                .font(SilicaTypography.microMono.weight(.bold))
+                                .tracking(0.8)
+                                .foregroundColor(theme.euvCyan)
+                            Text("Tailnet or LAN SandRunes Server")
+                                .font(SilicaTypography.cardTitle)
+                                .foregroundColor(theme.textPrimary)
                         }
-                    }
-                    Section {
-                        Text("Only RFC1918 LAN, Tailnet (100.64.0.0/10, *.ts.net), *.local, or loopback endpoints are permitted.")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    }
-                }
-                .navigationTitle("Add Fleet Peer")
-                .toolbar {
-                    ToolbarItem(placement: .cancellationAction) {
+                        Spacer()
                         Button("Cancel") {
                             newPeerError = nil
                             isShowingAddPeerSheet = false
                         }
+                        .font(SilicaTypography.captionMono.weight(.semibold))
+                        .foregroundColor(theme.textMuted)
+                        .frame(minWidth: 44, minHeight: 44)
                     }
-                    ToolbarItem(placement: .confirmationAction) {
-                        Button("Save") {
-                            do {
-                                _ = try viewModel.addManualMeshPeer(
-                                    address: newPeerAddress,
-                                    name: newPeerName,
-                                    token: newPeerToken
-                                )
-                                newPeerAddress = ""
-                                newPeerName = ""
-                                newPeerToken = ""
-                                newPeerError = nil
-                                isShowingAddPeerSheet = false
-                            } catch {
-                                newPeerError = error.localizedDescription
-                            }
+
+                    Rectangle().fill(theme.borderHairline).frame(height: 1)
+
+                    VStack(alignment: .leading, spacing: 12) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("ENDPOINT ADDRESS")
+                                .font(SilicaTypography.microMono.weight(.semibold))
+                                .foregroundColor(theme.textMuted)
+                            TextField("100.x.y.z:8080 or host.ts.net:8080", text: $newPeerAddress)
+                                #if os(iOS)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled(true)
+                                .keyboardType(.URL)
+                                #endif
+                                .font(SilicaTypography.telemetryMono)
+                                .foregroundColor(theme.textPrimary)
+                                .padding(12)
+                                .silicaInstrumentWell(cornerRadius: 6)
                         }
-                        .disabled(newPeerAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("DISPLAY LABEL")
+                                .font(SilicaTypography.microMono.weight(.semibold))
+                                .foregroundColor(theme.textMuted)
+                            TextField("Display label (e.g. M4 Air)", text: $newPeerName)
+                                .font(SilicaTypography.body)
+                                .foregroundColor(theme.textPrimary)
+                                .padding(12)
+                                .silicaInstrumentWell(cornerRadius: 6)
+                        }
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("BEARER TOKEN (OPTIONAL)")
+                                .font(SilicaTypography.microMono.weight(.semibold))
+                                .foregroundColor(theme.textMuted)
+                            SecureField("Bearer token (optional)", text: $newPeerToken)
+                                .font(SilicaTypography.telemetryMono)
+                                .foregroundColor(theme.textPrimary)
+                                .padding(12)
+                                .silicaInstrumentWell(cornerRadius: 6)
+                        }
                     }
+
+                    if let err = newPeerError {
+                        Text(err)
+                            .font(SilicaTypography.captionMono)
+                            .foregroundColor(theme.criticalRed)
+                            .padding(10)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(theme.faultSoft))
+                            .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(theme.criticalRed.opacity(0.45), lineWidth: 1))
+                    }
+
+                    Text("Only RFC1918 LAN, Tailnet (100.64.0.0/10, *.ts.net), *.local, or loopback endpoints are permitted.")
+                        .font(SilicaTypography.caption)
+                        .foregroundColor(theme.textMuted)
+
+                    Spacer()
+
+                    Button {
+                        do {
+                            _ = try viewModel.addManualMeshPeer(
+                                address: newPeerAddress,
+                                name: newPeerName,
+                                token: newPeerToken
+                            )
+                            newPeerAddress = ""
+                            newPeerName = ""
+                            newPeerToken = ""
+                            newPeerError = nil
+                            isShowingAddPeerSheet = false
+                        } catch {
+                            newPeerError = error.localizedDescription
+                        }
+                    } label: {
+                        Text("Save Fleet Peer")
+                            .font(SilicaTypography.captionMono.weight(.bold))
+                            .foregroundColor(theme.onAccent)
+                            .frame(maxWidth: .infinity, minHeight: 48)
+                            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(theme.euvCyan))
+                    }
+                    .disabled(newPeerAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .opacity(newPeerAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0.45 : 1.0)
                 }
+                .padding(20)
             }
+            .foregroundColor(theme.textPrimary)
+            .tint(theme.euvCyan)
+            .preferredColorScheme(viewModel.appearance.colorScheme)
         }
     }
 
@@ -275,25 +334,25 @@ public struct SandruneMobileAppView: View {
                 if !compactHeight {
                     VStack(spacing: 4) {
                         ZStack {
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .fill(theme.copperSoft)
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(theme.surfaceWell)
                                 .overlay(
-                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                        .strokeBorder(theme.accentCopper.opacity(0.45), lineWidth: 1)
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .strokeBorder(theme.borderHairline, lineWidth: 1)
                                 )
-                            WaferRune(index: 2)
-                                .stroke(theme.accentCopper, lineWidth: 1.6)
-                                .frame(width: 20, height: 20)
+                            SandruneBrandMark(theme: theme)
+                                .frame(width: 24, height: 24)
                         }
                         .frame(width: 40, height: 40)
-                        Text("MTL")
-                            .font(SilicaTypography.microMono.weight(.semibold))
-                            .foregroundColor(theme.textMuted)
+                        Text("SR")
+                            .font(SilicaTypography.microMono.weight(.bold))
+                            .tracking(0.8)
+                            .foregroundColor(theme.euvCyan)
                     }
                     .padding(.top, 12)
                     .padding(.bottom, 4)
                     .accessibilityElement(children: .ignore)
-                    .accessibilityLabel("SandRunes Metal workstation")
+                    .accessibilityLabel("SandRunes by KyaniteLabs")
 
                     Rectangle()
                         .fill(theme.borderHairline)
@@ -307,7 +366,7 @@ public struct SandruneMobileAppView: View {
                     } label: {
                         HStack(spacing: 0) {
                             RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                                .fill(isSelected ? theme.accentCopper : Color.clear)
+                                .fill(isSelected ? theme.euvCyan : Color.clear)
                                 .frame(width: 3, height: compactHeight ? 24 : 32)
                             VStack(spacing: compactHeight ? 2 : 4) {
                                 WaferRune(index: i)
@@ -321,15 +380,15 @@ public struct SandruneMobileAppView: View {
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, compactHeight ? 5 : 8)
                             .background(
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .fill(isSelected ? theme.copperSoft : Color.clear)
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .fill(isSelected ? theme.euvCyanSoft : Color.clear)
                                     .padding(.horizontal, 5)
                             )
                         }
                         .frame(minHeight: compactHeight ? 44 : 54)
                         .contentShape(Rectangle())
                     }
-                    .foregroundColor(isSelected ? theme.accentCopper : theme.textMuted)
+                    .foregroundColor(isSelected ? theme.euvCyan : theme.textMuted)
                     .accessibilityLabel(dockLabels[i])
                     .accessibilityAddTraits(isSelected ? .isSelected : [])
                 }
@@ -386,7 +445,7 @@ public struct SandruneMobileAppView: View {
 
     private func wideCommandHeader(active: Int, compactHeight: Bool, theme: SilicaTheme) -> some View {
         let metrics = viewModel.roofMetrics
-        let titles = ["SILICON ROOF", "WORKBENCH CHAT", "LOCAL MODELS", "ROOF RECEIPTS", "EVOLVE LEDGER"]
+        let titles = ["01 // SILICON ROOF", "02 // WORKBENCH CHAT", "03 // LOCAL MODELS", "04 // ROOF RECEIPTS", "05 // EVOLVE LEDGER"]
         let sectionTitle = titles[max(0, min(active, titles.count - 1))]
         let budget = viewModel.lastMemoryBudget
         let totalGiB = Double(budget?.estimatedTotalBytes ?? 0) / 1073741824.0
@@ -395,18 +454,18 @@ public struct SandruneMobileAppView: View {
         return HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 1) {
                 Text(sectionTitle)
-                    .font(SilicaTypography.captionMono.weight(.semibold))
+                    .font(SilicaTypography.captionMono.weight(.bold))
                     .tracking(0.8)
-                    .foregroundColor(theme.textPrimary)
+                    .foregroundColor(theme.euvCyan)
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)
-                Text("\(metrics.deviceName) \u{00B7} \(metrics.backendLabel)")
+                Text("SANDRUNES by KyaniteLabs \u{00B7} \(metrics.deviceName)")
                     .font(SilicaTypography.microMono)
                     .foregroundColor(theme.textMuted)
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)
             }
-            .frame(maxWidth: 210, alignment: .leading)
+            .frame(maxWidth: 230, alignment: .leading)
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
@@ -477,7 +536,7 @@ public struct SandruneMobileAppView: View {
 
                     HStack(spacing: 6) {
                         Text(metrics.roofPercent.map { String(format: "%.1f%%", $0) } ?? "--%")
-                            .foregroundColor(theme.accentCopper)
+                            .foregroundColor(theme.euvCyan)
                         Text(metrics.bandwidthGBs.map { String(format: "%.1f GB/s", $0) } ?? "-- GB/s")
                             .foregroundColor(theme.textSecondary)
                         Text(metrics.memoryPathBadge)
@@ -521,7 +580,7 @@ public struct SandruneMobileAppView: View {
                     viewModel.clearConversation()
                 }
                 .font(SilicaTypography.captionMono.weight(.semibold))
-                .foregroundColor(theme.accentCopper)
+                .foregroundColor(theme.euvCyan)
                 .frame(minWidth: 44, minHeight: 44)
                 .disabled(viewModel.isGenerating || viewModel.isLoadingModel)
                 .accessibilityLabel("Clear conversation")
@@ -545,15 +604,60 @@ public struct SandruneMobileAppView: View {
                             .font(SilicaTypography.microMono)
                             .lineLimit(1)
                             .minimumScaleFactor(0.75)
-                        Rectangle().fill(active == i ? theme.accentCopper : Color.clear).frame(width: 32, height: 3)
+                        Rectangle().fill(active == i ? theme.euvCyan : Color.clear).frame(width: 32, height: 3)
                     }
                     .padding(.top, 8).frame(maxWidth: .infinity).contentShape(Rectangle())
                 }
-                .foregroundColor(active == i ? theme.accentCopper : theme.textMuted)
+                .foregroundColor(active == i ? theme.euvCyan : theme.textMuted)
                 .accessibilityAddTraits(active == i ? .isSelected : [])
             }
         }
         .background(theme.surface)
+    }
+}
+
+/// Custom S-rune reticle brand mark matching sandrunes-site SVG (petrol brackets + chartreuse S-trace + quartz/celadon vias).
+private struct SandruneBrandMark: View {
+    let theme: SilicaTheme
+
+    var body: some View {
+        Canvas { ctx, size in
+            let u = min(size.width, size.height) / 24.0
+            let ox = (size.width - u * 24.0) * 0.5
+            let oy = (size.height - u * 24.0) * 0.5
+            func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: ox + x * u, y: oy + y * u) }
+
+            var brackets = Path()
+            brackets.move(to: pt(2, 7)); brackets.addLine(to: pt(2, 2)); brackets.addLine(to: pt(7, 2))
+            brackets.move(to: pt(17, 2)); brackets.addLine(to: pt(22, 2)); brackets.addLine(to: pt(22, 7))
+            brackets.move(to: pt(22, 17)); brackets.addLine(to: pt(22, 22)); brackets.addLine(to: pt(17, 22))
+            brackets.move(to: pt(7, 22)); brackets.addLine(to: pt(2, 22)); brackets.addLine(to: pt(2, 17))
+            ctx.stroke(brackets, with: .color(theme.euvCyan), lineWidth: max(1.3, 1.6 * u))
+
+            var sTrace = Path()
+            sTrace.move(to: pt(18, 6))
+            sTrace.addLine(to: pt(8, 6))
+            sTrace.addLine(to: pt(6, 8))
+            sTrace.addLine(to: pt(6, 11))
+            sTrace.addLine(to: pt(8, 12))
+            sTrace.addLine(to: pt(16, 12))
+            sTrace.addLine(to: pt(18, 13))
+            sTrace.addLine(to: pt(18, 16))
+            sTrace.addLine(to: pt(16, 18))
+            sTrace.addLine(to: pt(6, 18))
+            ctx.stroke(
+                sTrace,
+                with: .color(theme.duneOchre),
+                style: StrokeStyle(lineWidth: max(1.6, 2.0 * u), lineCap: .square, lineJoin: .miter)
+            )
+
+            let r = max(1.3, 1.6 * u)
+            let p1 = pt(18, 6)
+            let p2 = pt(6, 18)
+            ctx.fill(Path(ellipseIn: CGRect(x: p1.x - r, y: p1.y - r, width: r * 2, height: r * 2)), with: .color(theme.accentCopper))
+            ctx.fill(Path(ellipseIn: CGRect(x: p2.x - r, y: p2.y - r, width: r * 2, height: r * 2)), with: .color(theme.roofVerified))
+        }
+        .accessibilityHidden(true)
     }
 }
 
@@ -784,7 +888,7 @@ public struct ChatTabView: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("\(item.name) \u{00B7} \(item.parameterScale)")
                                 .font(SilicaTypography.captionMono.weight(.semibold))
-                                .foregroundColor(isLoaded ? theme.accentCopper : theme.textPrimary)
+                                .foregroundColor(isLoaded ? theme.euvCyan : theme.textPrimary)
                                 .lineLimit(1)
                             Text(String(format: "%@ \u{00B7} %.1f GiB", item.quantFormat, item.sizeGiB))
                                 .font(SilicaTypography.microMono)
@@ -805,7 +909,7 @@ public struct ChatTabView: View {
                                 .foregroundColor(isLoaded ? theme.textPrimary : theme.onAccent)
                                 .padding(.horizontal, 12)
                                 .frame(minHeight: 44)
-                                .background(isLoaded ? theme.surfaceWell : theme.accentCopper)
+                                .background(isLoaded ? theme.surfaceWell : theme.euvCyan)
                                 .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
                         }
                         .disabled(viewModel.isLoadingModel || viewModel.isGenerating)
@@ -944,7 +1048,7 @@ public struct ChatTabView: View {
                         .foregroundColor(theme.onAccent)
                         .padding(.horizontal, 14)
                         .frame(minHeight: 44)
-                        .background(theme.accentCopper)
+                        .background(theme.euvCyan)
                         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
                 .padding(.top, 2)
@@ -1009,12 +1113,12 @@ public struct ChatTabView: View {
                     }
                 }
                 .padding(12)
-                .background(msg.role == .user ? theme.accentCopper.opacity(0.18) : theme.surface)
+                .background(msg.role == .user ? theme.euvCyanSoft : theme.surface)
                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
                         .strokeBorder(
-                            msg.role == .user ? theme.accentCopper.opacity(0.45) : theme.borderHairline,
+                            msg.role == .user ? theme.euvCyan.opacity(0.45) : theme.borderHairline,
                             lineWidth: 1
                         )
                 )
@@ -1059,7 +1163,7 @@ public struct ChatTabView: View {
                         .frame(width: 44, height: 44)
                 }
             }
-            .background(theme.accentCopper)
+            .background(theme.euvCyan)
             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             .disabled(viewModel.isGenerating || viewModel.isLoadingModel || viewModel.promptDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             .accessibilityLabel("Send prompt")
@@ -1273,7 +1377,7 @@ public struct SiliconTelemetryTabView: View {
                         HStack(spacing: 12) {
                             Text(verbatim: "sr.roof(\"\(rec.kernelName)\")")
                                 .font(SilicaTypography.captionMono.weight(isSelected ? .semibold : .regular))
-                                .foregroundColor(isSelected ? theme.accentCopper : theme.textPrimary)
+                                .foregroundColor(isSelected ? theme.euvCyan : theme.textPrimary)
                             Spacer()
                             Text(rec.bandwidthGBs.map { String(format: "%.1f GB/s", $0) } ?? "-- GB/s")
                                 .font(SilicaTypography.captionMono)
@@ -1286,11 +1390,11 @@ public struct SiliconTelemetryTabView: View {
                         .padding(.horizontal, 12)
                         .padding(.vertical, 10)
                         .frame(minHeight: 44)
-                        .background(isSelected ? theme.copperSoft : theme.surfaceWell)
+                        .background(isSelected ? theme.euvCyanSoft : theme.surfaceWell)
                         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                         .overlay(
                             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .strokeBorder(isSelected ? theme.accentCopper.opacity(0.6) : theme.borderHairline, lineWidth: 1)
+                                .strokeBorder(isSelected ? theme.euvCyan.opacity(0.6) : theme.borderHairline, lineWidth: 1)
                         )
                     }
                     .accessibilityLabel("Kernel \(rec.kernelName), \(bwDesc), \(pctDesc)")
@@ -1761,6 +1865,9 @@ public struct ModelsSettingsTabView: View {
                                 }
                                 .padding(.vertical, 16)
                             }
+                            .refreshable {
+                                await viewModel.refreshModels()
+                            }
                             .frame(maxWidth: .infinity)
 
                             ScrollView {
@@ -1803,6 +1910,9 @@ public struct ModelsSettingsTabView: View {
                             settingsCard(theme: theme)
                         }
                         .padding(16)
+                    }
+                    .refreshable {
+                        await viewModel.refreshModels()
                     }
                     .background { SilicaAsciiBackground() }
                 }
@@ -1882,7 +1992,7 @@ public struct ModelsSettingsTabView: View {
                         .fill(theme.borderHairline)
                         .frame(height: 8)
                     RoundedRectangle(cornerRadius: 4, style: .continuous)
-                        .fill(fits ? theme.accentCopper : theme.criticalRed)
+                        .fill(fits ? theme.euvCyan : theme.criticalRed)
                         .frame(width: geo.size.width * fraction, height: 8)
                 }
             }
@@ -1898,12 +2008,24 @@ public struct ModelsSettingsTabView: View {
         let limitGiB = rawLimitBytes > 0 ? Double(rawLimitBytes) / (1024.0 * 1024.0 * 1024.0) : 4.0
 
         return VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("LOCAL GGUF LIBRARY")
-                    .font(SilicaTypography.microMono.weight(.semibold))
-                    .tracking(1.0)
-                    .foregroundColor(theme.textMuted)
+            HStack(spacing: 8) {
+                Text("03 // LOCAL GGUF LIBRARY")
+                    .font(SilicaTypography.microMono.weight(.bold))
+                    .tracking(0.8)
+                    .foregroundColor(theme.euvCyan)
                 Spacer()
+                Button {
+                    Task { await viewModel.refreshModels() }
+                    SilicaHaptics.lightImpact()
+                } label: {
+                    Label("Refresh", systemImage: "arrow.clockwise")
+                        .font(SilicaTypography.captionMono.weight(.semibold))
+                        .foregroundColor(theme.textSecondary)
+                        .frame(minHeight: 44)
+                }
+                .disabled(viewModel.isLoadingModel || viewModel.isGenerating)
+                .accessibilityLabel("Refresh local GGUF models from Files and Documents")
+
                 #if canImport(UniformTypeIdentifiers)
                 Button {
                     if let trigger = onRequestImport {
@@ -1915,7 +2037,7 @@ public struct ModelsSettingsTabView: View {
                 } label: {
                     Label("Import GGUF", systemImage: "folder.badge.plus")
                         .font(SilicaTypography.captionMono.weight(.semibold))
-                        .foregroundColor(theme.accentCopper)
+                        .foregroundColor(theme.euvCyan)
                         .frame(minHeight: 44)
                 }
                 .disabled(viewModel.isLoadingModel || viewModel.isGenerating)
@@ -1925,7 +2047,7 @@ public struct ModelsSettingsTabView: View {
             }
 
             if viewModel.models.isEmpty {
-                Text("No models in library. Tap Import GGUF to add a local model file.")
+                Text("No models in library. Drop .gguf files into Files -> SandRunes (Documents) and tap Refresh, or tap Import GGUF.")
                     .font(SilicaTypography.caption)
                     .foregroundColor(theme.textSecondary)
             } else {
@@ -1939,7 +2061,7 @@ public struct ModelsSettingsTabView: View {
                             HStack(spacing: 8) {
                                 Text("\(item.name) \u{00B7} \(item.parameterScale)")
                                     .font(SilicaTypography.cardTitle)
-                                    .foregroundColor(isSelected ? theme.accentCopper : theme.textPrimary)
+                                    .foregroundColor(isSelected ? theme.euvCyan : theme.textPrimary)
                                 Text(item.quantFormat)
                                     .font(SilicaTypography.microMono.weight(.semibold))
                                     .foregroundColor(theme.euvCyan)
@@ -1947,8 +2069,17 @@ public struct ModelsSettingsTabView: View {
                                     .padding(.vertical, 2)
                                     .background(theme.euvCyanSoft)
                                     .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                if item.engramURL != nil {
+                                    Text("ENGRAM")
+                                        .font(SilicaTypography.microMono.weight(.semibold))
+                                        .foregroundColor(theme.roofVerified)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(theme.roofOkSoft)
+                                        .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                }
                             }
-                            Text(item.fileURL != nil ? "Staged local file" : (fitsLimit ? "Fits device headroom" : "Exceeds current Jetsam limit"))
+                            Text(item.fileURL != nil ? (item.engramURL != nil ? "Staged local file + sibling .keng" : "Staged local file") : (fitsLimit ? "Fits device headroom" : "Exceeds current Jetsam limit"))
                                 .font(SilicaTypography.microMono)
                                 .foregroundColor(fitsLimit ? theme.textMuted : theme.criticalRed)
                         }
@@ -1973,8 +2104,8 @@ public struct ModelsSettingsTabView: View {
                                 .foregroundColor(isLoaded ? theme.textPrimary : theme.onAccent)
                                 .padding(.horizontal, 12)
                                 .frame(minHeight: 44)
-                                .background(isLoaded ? theme.surfaceWell : theme.accentCopper)
-                                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                .background(isLoaded ? theme.surfaceWell : theme.euvCyan)
+                                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                         }
                         .disabled(viewModel.isLoadingModel || viewModel.isGenerating)
                         .accessibilityLabel("\(isLoaded ? "Unload" : "Load") \(item.name) \(item.parameterScale)")
@@ -1999,11 +2130,13 @@ public struct ModelsSettingsTabView: View {
     }
 
     private func settingsCard(theme: SilicaTheme) -> some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("APPEARANCE & RUNTIME")
-                .font(SilicaTypography.microMono.weight(.semibold))
-                .tracking(1.0)
-                .foregroundColor(theme.textMuted)
+        let ctxOptions: [UInt32] = [2048, 4096, 8192, 16384]
+        let maxTokOptions: [Int32] = [256, 512, 1024, 2048]
+        return VStack(alignment: .leading, spacing: 14) {
+            Text("04 // APPEARANCE & RUNTIME")
+                .font(SilicaTypography.microMono.weight(.bold))
+                .tracking(0.8)
+                .foregroundColor(theme.euvCyan)
 
             Picker("Appearance", selection: $viewModel.appearance) {
                 ForEach(SilicaAppearance.allCases) { mode in
@@ -2013,24 +2146,72 @@ public struct ModelsSettingsTabView: View {
             .pickerStyle(.segmented)
             .accessibilityLabel("Theme appearance")
 
-            HStack {
-                Text("Context window")
-                    .font(SilicaTypography.body)
-                    .foregroundColor(theme.textSecondary)
-                Spacer()
-                Text("\(viewModel.contextSize) tokens")
-                    .font(SilicaTypography.telemetryMono)
-                    .foregroundColor(theme.textPrimary)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("Context window")
+                        .font(SilicaTypography.body)
+                        .foregroundColor(theme.textSecondary)
+                    Spacer()
+                    Text("\(viewModel.contextSize) tokens")
+                        .font(SilicaTypography.telemetryMono)
+                        .foregroundColor(theme.euvCyan)
+                }
+                HStack(spacing: 6) {
+                    ForEach(ctxOptions, id: \.self) { ctx in
+                        let selected = viewModel.contextSize == ctx
+                        Button("\(ctx / 1024)k") {
+                            viewModel.contextSize = ctx
+                            Task { await viewModel.refreshTelemetry() }
+                            SilicaHaptics.selectionChanged()
+                        }
+                        .font(SilicaTypography.captionMono.weight(.semibold))
+                        .foregroundColor(selected ? theme.onAccent : theme.textSecondary)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(selected ? theme.euvCyan : theme.surfaceWell))
+                        .disabled(viewModel.isGenerating || viewModel.isLoadingModel)
+                    }
+                }
             }
 
-            HStack {
-                Text("Max generation")
-                    .font(SilicaTypography.body)
-                    .foregroundColor(theme.textSecondary)
-                Spacer()
-                Text("\(viewModel.maxTokens) tokens")
-                    .font(SilicaTypography.telemetryMono)
-                    .foregroundColor(theme.textPrimary)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("Max generation")
+                        .font(SilicaTypography.body)
+                        .foregroundColor(theme.textSecondary)
+                    Spacer()
+                    Text("\(viewModel.maxTokens) tokens")
+                        .font(SilicaTypography.telemetryMono)
+                        .foregroundColor(theme.euvCyan)
+                }
+                HStack(spacing: 6) {
+                    ForEach(maxTokOptions, id: \.self) { tok in
+                        let selected = viewModel.maxTokens == tok
+                        Button("\(tok)") {
+                            viewModel.maxTokens = tok
+                            SilicaHaptics.selectionChanged()
+                        }
+                        .font(SilicaTypography.captionMono.weight(.semibold))
+                        .foregroundColor(selected ? theme.onAccent : theme.textSecondary)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(selected ? theme.euvCyan : theme.surfaceWell))
+                        .disabled(viewModel.isGenerating)
+                    }
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("Temperature")
+                        .font(SilicaTypography.body)
+                        .foregroundColor(theme.textSecondary)
+                    Spacer()
+                    Text(String(format: "%.2f", viewModel.temperature))
+                        .font(SilicaTypography.telemetryMono)
+                        .foregroundColor(theme.euvCyan)
+                }
+                Slider(value: $viewModel.temperature, in: 0.0...1.5, step: 0.05)
+                    .tint(theme.euvCyan)
+                    .accessibilityLabel("Sampling temperature")
             }
         }
         .padding(16)
@@ -2132,7 +2313,7 @@ private struct CodeReceiptsWorkspaceView: View {
                         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                         .overlay(
                             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .strokeBorder(isSelected ? theme.accentCopper : theme.borderHairline, lineWidth: isSelected ? 1.5 : 1)
+                                .strokeBorder(isSelected ? theme.euvCyan : theme.borderHairline, lineWidth: isSelected ? 1.5 : 1)
                         )
                     }
                     .accessibilityLabel("Roof receipt \(rec.kernelName), \(bwSpoken), \(pctSpoken)")
@@ -2268,7 +2449,7 @@ private struct EvolveLedgerWorkspaceView: View {
                             .foregroundColor(theme.onAccent)
                             .padding(.horizontal, 14)
                             .frame(minHeight: 44)
-                            .background(theme.accentCopper)
+                            .background(theme.euvCyan)
                             .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
                     }
                 }

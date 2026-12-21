@@ -839,6 +839,52 @@ class TestBridgePreservationProjectRefsAndHygiene(unittest.TestCase):
         self.assertIn("self.receiveMoreLocked()", send_block)
         self.assertIn("if !done && lineBuffer.count > Self.maxSSELineBytes {", ios_mesh)
 
+    def test_mobile_v62_semantic_roles_and_documents_engram_contract(self) -> None:
+        ios_theme = (IOS_UI_DIR / "SilicaTheme.swift").read_text(encoding="ascii")
+        ios_app = (IOS_UI_DIR / "SandruneMobileAppView.swift").read_text(encoding="ascii")
+        ios_state = (IOS_UI_DIR / "SandruneMobileState.swift").read_text(encoding="ascii")
+        ios_gauge = (IOS_UI_DIR / "SiliconRoofGaugeView.swift").read_text(encoding="ascii")
+        ios_wave = (IOS_UI_DIR / "ChladniWaveView.swift").read_text(encoding="ascii")
+        ios_dev = (IOS_UI_DIR / "SandruneDeviceView.swift").read_text(encoding="ascii")
+
+        and_theme = (ANDROID_UI_DIR / "SilicaTheme.kt").read_text(encoding="ascii")
+        and_app = (ANDROID_UI_DIR / "SandruneMobileApp.kt").read_text(encoding="ascii")
+        and_state = (ANDROID_UI_DIR / "SandruneMobileState.kt").read_text(encoding="ascii")
+        and_gauge = (ANDROID_UI_DIR / "SiliconRoofGauge.kt").read_text(encoding="ascii")
+        and_wave = (ANDROID_UI_DIR / "ChladniWaveCanvas.kt").read_text(encoding="ascii")
+
+        # Shift-left #287: petrol interactive chrome, static substrate, finite Chladni, themed modals, no v6.0 shell.
+        self.assertIn(".tint(theme.euvCyan)", ios_app)
+        self.assertNotIn(".tint(theme.accentCopper)", ios_app)
+        self.assertNotIn("Silica Reticle v6.0", ios_app)
+        self.assertNotIn("Silica Reticle v6.0", and_app)
+        self.assertNotIn("Form {", ios_app)
+        self.assertNotIn(".foregroundColor(.red)", ios_app)
+        self.assertNotIn(".foregroundColor(.secondary)", ios_app)
+        self.assertNotIn("TimelineView(", ios_theme)
+        self.assertNotIn("while (true)", and_theme)
+        self.assertNotIn("while !Task.isCancelled", ios_wave)
+        self.assertNotIn("while (true)", and_wave)
+        self.assertIn("primary = silicaColors.euvCyan", and_theme)
+        self.assertNotIn("primary = silicaColors.accentCopper", and_theme)
+        self.assertNotIn("theme.duneOchre.opacity(0.45)", ios_gauge)
+        self.assertNotIn("colors.duneOchre.copy(alpha = 0.45f)", and_gauge)
+        self.assertIn("SandruneBrandMark", ios_app)
+
+        # Shift-left #286: user-visible Documents/Downloads scanning + foreground refresh + sibling .keng Engram wiring.
+        self.assertIn("userDocumentsDirectory", ios_state)
+        self.assertIn("resolveSiblingEngram", ios_state)
+        self.assertIn("engramURL: resolvedEngram", ios_state)
+        self.assertIn("phase == .active", ios_dev)
+        self.assertIn(".refreshable", ios_app)
+        self.assertIn("refreshModels()", ios_app)
+
+        self.assertIn("DIRECTORY_DOWNLOADS", and_state)
+        self.assertIn("DIRECTORY_DOCUMENTS", and_state)
+        self.assertIn("resolveSiblingEngram", and_state)
+        self.assertIn("engramPath = resolvedEngram", and_app)
+        self.assertIn("Lifecycle.Event.ON_RESUME", and_app)
+
 
 if __name__ == "__main__":
     os.environ.setdefault("PYTHONDONTWRITEBYTECODE", "1")

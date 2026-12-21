@@ -896,18 +896,18 @@ class TestSpeechComposer(unittest.TestCase):
         self.assertNotIn("new SpeechRecognition", source)
         self.assertIn("esc(speechStatus)", source)
         functions = source[source.index("function plateMode"):source.index("function updatePlateMode")]
-        functions += source[source.index("let speechGeneration"):source.index("function agentPane")]
+        functions += source[source.index("let speechGeneration"):source.index("function execPane")]
         functions += source[source.index("async function sendPrompt"):source.index("studio.addEventListener('change'")]
         functions += source[source.index("studio.addEventListener('keydown'"):source.index("\nmotion.addEventListener")]
         script = r"""
 const assert=require('node:assert/strict')
 const origin=process.argv[1], location=new URL(origin)
-const state={cmMode:'prompt',runnerPrompt:'draft  ',runnerUrl:process.argv[2]}
+const state={cmMode:'prompt',runnerPrompt:'draft  ',runnerUrl:process.argv[2],attachments:[],chatMessages:[],runnerTemp:0.2,runnerTopP:0.95,runnerMaxTok:2048}
 const events={}, listeners={addEventListener:(k,f)=>events[k]=f}, document=listeners, window=listeners
 const field={value:state.runnerPrompt,selectionStart:2,selectionEnd:3,dataset:{runner:'prompt'},
  matches:()=>true,setSelectionRange(a,b){this.selectionStart=a;this.selectionEnd=b}}
 const $=s=>s==='#studio'?listeners:s==='[data-speech]'?null:field
-const paint=()=>{},esc=x=>x,motion={matches:false},paused=false
+const paint=()=>{},esc=x=>x,F=id=>`data-focus-id="${id}"`,renderMarkdown=x=>x,saveThreads=()=>{},motion={matches:false},paused=false
 let burstEnergy=0,elapsed=6,wakes=0
 const wakePlate=()=>wakes++, updatePlateMode=()=>false
 class HTMLTextAreaElement {}
