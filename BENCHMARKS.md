@@ -83,6 +83,22 @@ Correctness: `1,372 / 1,372` `MUL_MAT_ID` PASS (`08f1c76`, `Vulkan0` Intel UHD C
 
 ---
 
+## Measured Fleet Receipts (2026-12-20, `main` @ `1efa11b` with `MO-05` `#187`)
+
+Symmetric ABBA, `-ngl 99 -fa 1`, 64K ctx, `--reps` paired; greedy output bit-exact with `MO-05` enabled vs disabled on both models (`EXACT_MATCH`). `MOE_REDUCE` logs `0` dispatches on these `tg64` runs because the mat-vec path (`n_tokens <= 8`, `max_tpe=2` on RDNA2) fuses on `MUL_MAT_ID_MUL` first; `MOE_REDUCE` is the batched/prefill complement (`pp512`, `tpe > 2`, BF16 or scaled experts).
+
+| Hardware | Model | Quant | Metric | `MO-05` off (stock) | `MO-05` on | Delta |
+| :--- | :--- | :--- | :--- | ---: | ---: | :--- |
+| **Steam Deck** (16 GB, Arch `RADV`) | `Cascade-3-30B-A3B` | `XS-IQ4NL/IQ2XS` | `pp512` | 168.91 | 169.05 | flat (noise) |
+| **Steam Deck** (16 GB, Arch `RADV`) | `Cascade-3-30B-A3B` | `XS-IQ4NL/IQ2XS` | `tg64` | 25.87 | 25.84 | flat (noise) |
+| **Steam Deck** (16 GB, Arch `RADV`) | `MiniCPM5-15B-A2.5B` | `IQ4_XS` | `pp512` | 295.55 | 295.58 | flat (noise) |
+| **Steam Deck** (16 GB, Arch `RADV`) | `MiniCPM5-15B-A2.5B` | `IQ4_XS` | `tg64` | 35.92 | 35.69 | flat (noise) |
+| **OmarchyMBP** (M1 Pro 16 GB, Honeykrisp `0x6f`) | `Cascade-3-30B-A3B` | `XS-IQ4NL/IQ2XS` | `tg64` | ~26-28 | ~26-28 | production target; no net gain |
+| **OmarchyMBP** (M1 Pro 16 GB, Honeykrisp `0x6f`) | `Inkling-2-Mini` + `DSpark` / `Pi LoRA` | - | `tg64` | - | - | `Pi` adapter: no speed benefit; `DSpark`: slightly faster editing, slower coding (no numbers) |
+| **M4 MBA** (16 GB, Metal) | `Qwen4-35B-A3B` | `IQ3_XXS` | `JSON_EXTRACT` / `FRESH_CODE` / `EDIT_REFACTOR` | `draft-mtp n=2 q8_0 KV`: 45.22 / 39.91 / 36.59 | **`draft-dflash2 n=3 q4_0 KV`: 46.66 / 40.88 / 36.60** (locked) | `n=7` worse: 43.94 / 34.72 / 32.20 |
+
+Conclusion: `MO-05` is correctness-neutral and performance-neutral on decode (where it does not fire); its value is on batched MoE prefill, which still needs a `pp512` `SANDRUNE_PROF` receipt showing non-zero `MOE_REDUCE` dispatches.
+
 ## Earlier Mid-December 2026 Multi-Driver Matrix (`e3b5c8f` Reference)
 
 | Machine (RAM / Driver) | Real-World Model | Size | KV / Depth | Prompt (`pp512`) | Generation (`tg64`) | Notes |
