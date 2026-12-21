@@ -70,9 +70,46 @@ typedef struct sandrune_ios_timing {
     int32_t skipped;
 } sandrune_ios_timing_t;
 
+/* Runtime self-tuning overrides persisted by the host app (all zero/negative = auto). */
+typedef struct sandrune_ios_tune_overrides {
+    int32_t  kv_mode;            /* 0=auto, 1=f16, 2=q8_0, 3=q4_0 */
+    uint32_t requested_ctx;      /* 0=auto-fit */
+    uint32_t requested_batch;    /* 0=auto */
+    uint32_t requested_threads;  /* 0=auto */
+    int32_t  early_submit_mode;  /* -1=auto, 0=off, 1=on */
+    int32_t  reuse_history_mode; /* -1=auto, 0=off, 1=on */
+} sandrune_ios_tune_overrides_t;
+
+typedef struct sandrune_ios_chat_message {
+    const char * role;    /* "system", "user", or "assistant" */
+    const char * content; /* UTF-8 message body */
+} sandrune_ios_chat_message_t;
+
 SANDRUNE_IOS_API sandrune_ios_timing_t sandrune_ios_last_timing(sandrune_ios_ctx_t * ctx);
 SANDRUNE_IOS_API void sandrune_ios_reset_history(sandrune_ios_ctx_t * ctx);
 SANDRUNE_IOS_API int32_t sandrune_ios_lfm_chat(const sandrune_ios_ctx_t * ctx);
+
+/* Configure process-local runtime self-tuning overrides (zero reinstalls needed). */
+SANDRUNE_IOS_API void sandrune_ios_set_runtime_overrides(const sandrune_ios_tune_overrides_t * overrides);
+
+/* Copy the last auto-tuned runtime plan summary into out_buffer (NUL-terminated). */
+SANDRUNE_IOS_API size_t sandrune_ios_last_tune_summary(
+    const sandrune_ios_ctx_t * ctx,
+    char                     * out_buffer,
+    size_t                     out_buffer_size);
+
+/*
+ * Format a conversation using the loaded GGUF's native llama_model_chat_template()
+ * with ChatML fallback. Works for every GGUF (MiniCPM5, Qwen, Gemma, Llama, Lira).
+ */
+SANDRUNE_IOS_API sandrune_ios_status_t sandrune_ios_format_chat(
+    const sandrune_ios_ctx_t          * ctx,
+    const sandrune_ios_chat_message_t * messages,
+    size_t                              n_messages,
+    int32_t                             add_assistant_prefix,
+    char                              * out_buffer,
+    size_t                              out_buffer_size,
+    size_t                            * out_bytes_written);
 
 /* Negative while hot, positive seconds during cooldown, zero when ready. */
 SANDRUNE_IOS_API int32_t sandrune_ios_heat_wait(void);

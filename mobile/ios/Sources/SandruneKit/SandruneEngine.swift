@@ -164,14 +164,73 @@ public protocol SandruneNativeBackend: Sendable {
 // that advertise these capabilities can receive template or cache operations.
 protocol ChatSessionBackend: SandruneNativeBackend {
     func usesLFMChat(_ handle: OpaquePointer) -> Bool
+    func formatChat(_ handle: OpaquePointer, draft: String, history: [SandruneChatMessage]) -> String?
+    func lastTuneSummary(_ handle: OpaquePointer) -> String?
     func resetHistory(_ handle: OpaquePointer)
     func lastTiming(_ handle: OpaquePointer) -> SandruneReplyTiming?
+}
+
+extension ChatSessionBackend {
+    func formatChat(_ handle: OpaquePointer, draft: String, history: [SandruneChatMessage]) -> String? { nil }
+    func lastTuneSummary(_ handle: OpaquePointer) -> String? { nil }
 }
 
 #if canImport(Sandrune)
 private struct LiveSandruneBackend: ChatSessionBackend {
     func usesLFMChat(_ handle: OpaquePointer) -> Bool {
         sandrune_ios_lfm_chat(handle) != 0
+    }
+
+    func lastTuneSummary(_ handle: OpaquePointer) -> String? {
+        var buf = [CChar](repeating: 0, count: 256)
+        let n = sandrune_ios_last_tune_summary(handle, &buf, buf.count)
+        guard n > 0 else { return nil }
+        return String(cString: buf)
+    }
+
+    func formatChat(_ handle: OpaquePointer, draft: String, history: [SandruneChatMessage]) -> String? {
+        var roles: [String] = []
+        var bodies: [String] = []
+        for msg in history {
+            switch msg.role {
+            case .system: roles.append("system")
+            case .user: roles.append("user")
+            case .assistant: roles.append("assistant")
+            }
+            bodies.append(msg.content)
+        }
+        roles.append("user")
+        bodies.append(draft)
+
+        var cRoles = roles.map { strdup($0) }
+        var cBodies = bodies.map { strdup($0) }
+        defer {
+            for p in cRoles { free(p) }
+            for p in cBodies { free(p) }
+        }
+        var cMsgs: [sandrune_ios_chat_message_t] = []
+        cMsgs.reserveCapacity(roles.count)
+        for i in 0..<roles.count {
+            cMsgs.append(sandrune_ios_chat_message_t(role: cRoles[i], content: cBodies[i]))
+        }
+
+        var capacity = max(4096, bodies.reduce(0) { $0 + $1.utf8.count } * 2 + 512)
+        for _ in 0..<2 {
+            var outBuf = [CChar](repeating: 0, count: capacity)
+            var written: Int = 0
+            let status = cMsgs.withUnsafeBufferPointer { ptr in
+                sandrune_ios_format_chat(handle, ptr.baseAddress, ptr.count, 1, &outBuf, capacity, &written)
+            }
+            if status == SANDRUNE_IOS_OK {
+                return String(cString: outBuf)
+            }
+            if status == SANDRUNE_IOS_ERR_BUFFER_TOO_SMALL, written > capacity {
+                capacity = written + 64
+                continue
+            }
+            return nil
+        }
+        return nil
     }
 
     func resetHistory(_ handle: OpaquePointer) {
@@ -546,9 +605,15 @@ public actor SandruneEngine {
         }
         let session = backend as? ChatSessionBackend
         if history.isEmpty { session?.resetHistory(handle) }
-        let prompt = session?.usesLFMChat(handle) == true
-            ? Self.lfmPrompt(draft, history: history)
-            : draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedDraft = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prompt: String
+        if let formatted = session?.formatChat(handle, draft: trimmedDraft, history: history), !formatted.isEmpty {
+            prompt = formatted
+        } else if session?.usesLFMChat(handle) == true {
+            prompt = Self.lfmPrompt(trimmedDraft, history: history)
+        } else {
+            prompt = trimmedDraft
+        }
         let text = try backend.generateText(
             handle: handle, prompt: prompt, maxTokens: maxTokens,
             temperature: temperature, topP: topP
@@ -598,6 +663,35 @@ public actor SandruneEngine {
             safetyHeadroomBytes: safetyHeadroomBytes,
             kvBytesPerToken: kvBytesPerToken
         )
+    }
+
+    public static func applyRuntimeTuneOverrides(
+        kvMode: Int32 = 0,
+        requestedCtx: UInt32 = 0,
+        requestedBatch: UInt32 = 0,
+        requestedThreads: UInt32 = 0,
+        earlySubmitMode: Int32 = -1,
+        reuseHistoryMode: Int32 = -1
+    ) {
+        #if canImport(Sandrune)
+        var ov = sandrune_ios_tune_overrides_t(
+            kv_mode: kvMode,
+            requested_ctx: requestedCtx,
+            requested_batch: requestedBatch,
+            requested_threads: requestedThreads,
+            early_submit_mode: earlySubmitMode,
+            reuse_history_mode: reuseHistoryMode
+        )
+        sandrune_ios_set_runtime_overrides(&ov)
+        #endif
+    }
+
+    public func lastTuneSummary() -> String? {
+        guard let handle = contextBox?.pointer,
+              let session = backend as? ChatSessionBackend else {
+            return nil
+        }
+        return session.lastTuneSummary(handle)
     }
 
     public func unload() {

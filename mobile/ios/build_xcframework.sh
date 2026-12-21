@@ -203,6 +203,7 @@ build_slice() {
         -I"${REPO_ROOT}/src" \
         -I"${REPO_ROOT}/include" \
         -I"${REPO_ROOT}/ggml/include" \
+        -I"${REPO_ROOT}/mobile/common" \
         -I"${SCRIPT_DIR}/include" \
         -c "${SCRIPT_DIR}/src/sandrune_ios.mm" \
         -o "${bridge_obj}"

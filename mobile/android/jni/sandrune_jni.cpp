@@ -4,6 +4,7 @@
 
 #include <jni.h>
 #include "llama.h"
+#include "sandrune_mobile_autotune.h"
 
 #include <algorithm>
 #include <cctype>
@@ -20,6 +21,8 @@
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <sys/stat.h>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -349,9 +352,44 @@ struct SandruneSession {
     std::unique_ptr<llama_context, LlamaContextDeleter> ctx;
     std::unique_ptr<llama_sampler, LlamaSamplerDeleter> sampler;
     std::unique_ptr<llama_batch_ext, LlamaBatchDeleter> batch;
+    std::vector<llama_token> committed;
+    sandrune_mobile_tune_plan_t tune_plan{};
+    std::string tune_summary;
+    bool reuse_history = true;
     int32_t n_ctx = 0;
     int32_t n_batch = 0;
 };
+
+std::mutex& android_overrides_mutex() {
+    static std::mutex mu;
+    return mu;
+}
+
+sandrune_mobile_tune_overrides_t& android_overrides_store() {
+    static sandrune_mobile_tune_overrides_t ov{};
+    return ov;
+}
+
+sandrune_mobile_tune_overrides_t snapshot_android_overrides() {
+    std::lock_guard<std::mutex> lock(android_overrides_mutex());
+    return android_overrides_store();
+}
+
+ggml_type map_android_kv_type(int32_t kv_mode) {
+    switch (kv_mode) {
+        case SANDRUNE_MOBILE_KV_Q4_0: return GGML_TYPE_Q4_0;
+        case SANDRUNE_MOBILE_KV_Q8_0: return GGML_TYPE_Q8_0;
+        default:                      return GGML_TYPE_F16;
+    }
+}
+
+uint64_t stat_model_file_bytes(const std::string& path) {
+    struct stat st{};
+    if (stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
+        return 0ULL;
+    }
+    return static_cast<uint64_t>(st.st_size);
+}
 
 struct SessionRegistry {
     std::mutex mu;
@@ -493,10 +531,59 @@ Java_tech_kyanitelabs_sandrune_SandruneEngine_nativeInit(
                 return 0;
             }
 
+            const uint64_t model_bytes = stat_model_file_bytes(model_path);
+            const int32_t n_layer   = llama_model_n_layer(session->model.get());
+            const int32_t n_head    = llama_model_n_head(session->model.get());
+            const int32_t n_head_kv = llama_model_n_head_kv(session->model.get());
+            const int32_t n_embd    = llama_model_n_embd(session->model.get());
+            const int32_t head_dim  = (n_head > 0 && n_embd > 0) ? (n_embd / n_head) : 128;
+
+            sandrune_mobile_hw_probe_t probe{};
+            probe.physical_mem_bytes     = mem.ok ? (mem.mem_total_kib * 1024ULL) : 0ULL;
+            probe.effective_mem_limit_bytes = mem.ok ? (mem.mem_available_kib * 1024ULL) : 0ULL;
+            probe.safety_headroom_bytes  = min_headroom * 1024ULL * 1024ULL;
+            probe.cpu_cores              = std::max<uint32_t>(1U, std::thread::hardware_concurrency());
+            probe.has_gpu_offload        = (mparams.n_gpu_layers > 0);
+            probe.model_file_bytes       = model_bytes;
+            probe.model_n_layer          = (n_layer > 0) ? static_cast<uint32_t>(n_layer) : 0U;
+            probe.model_n_head_kv        = (n_head_kv > 0) ? static_cast<uint32_t>(n_head_kv) : 0U;
+            probe.model_head_dim_k       = (head_dim > 0) ? static_cast<uint32_t>(head_dim) : 128U;
+            probe.model_head_dim_v       = probe.model_head_dim_k;
+            probe.model_n_ctx_train      = (llama_model_n_ctx_train(session->model.get()) > 0)
+                ? static_cast<uint32_t>(llama_model_n_ctx_train(session->model.get()))
+                : 0U;
+            probe.model_n_swa            = (llama_model_n_swa(session->model.get()) > 0)
+                ? static_cast<uint32_t>(llama_model_n_swa(session->model.get()))
+                : 0U;
+            probe.is_recurrent_or_hybrid = llama_model_is_recurrent(session->model.get()) ||
+                                           llama_model_is_hybrid(session->model.get());
+
+            sandrune_mobile_tune_overrides_t ov = snapshot_android_overrides();
+            if (ov.requested_ctx == 0U && nCtx > 0) {
+                ov.requested_ctx = static_cast<uint32_t>(nCtx);
+            }
+            const sandrune_mobile_tune_plan_t plan = sandrune_mobile_autotune(probe, ov);
+            char summary_buf[256];
+            sandrune_mobile_format_plan_summary(plan, summary_buf, sizeof(summary_buf));
+            session->tune_plan     = plan;
+            session->tune_summary  = summary_buf;
+            session->reuse_history = plan.reuse_history;
+
             llama_context_params cparams = llama_context_default_params();
-            cparams.n_ctx = static_cast<uint32_t>(nCtx);
-            cparams.n_batch = std::min<uint32_t>(static_cast<uint32_t>(nCtx), 512u);
-            cparams.no_perf = true;
+            cparams.n_ctx                = plan.n_ctx;
+            cparams.n_batch              = plan.n_batch;
+            cparams.n_ubatch             = plan.n_ubatch;
+            cparams.n_threads            = static_cast<int32_t>(plan.n_threads);
+            cparams.n_threads_batch      = static_cast<int32_t>(plan.n_threads);
+            cparams.offload_kqv          = (mparams.n_gpu_layers > 0);
+            cparams.flash_attn_type      = plan.flash_attn
+                ? LLAMA_FLASH_ATTN_TYPE_ENABLED
+                : LLAMA_FLASH_ATTN_TYPE_DISABLED;
+            cparams.type_k               = map_android_kv_type(plan.kv_type_k);
+            cparams.type_v               = map_android_kv_type(plan.kv_type_v);
+            cparams.swa_full             = plan.swa_full;
+            cparams.n_outputs_max        = plan.n_outputs_max;
+            cparams.no_perf              = true;
 
             session->ctx.reset(llama_init_from_model(session->model.get(), cparams));
             if (!session->ctx) {
@@ -622,7 +709,13 @@ Java_tech_kyanitelabs_sandrune_SandruneEngine_nativeGenerate(
             return nullptr;
         }
 
-        llama_memory_clear(llama_get_memory(ctx), true);
+        llama_memory_t mem = llama_get_memory(ctx);
+        std::vector<llama_token> previous;
+        previous.swap(session->committed);
+        const bool reuse = session->reuse_history && (mem != nullptr);
+        if (!reuse && mem != nullptr) {
+            llama_memory_clear(mem, true);
+        }
 
         const int32_t prompt_len_i32 = static_cast<int32_t>(prompt.size());
         const int32_t n_prompt_raw = llama_tokenize(vocab, prompt.c_str(), prompt_len_i32, nullptr, 0, true, true);
@@ -659,6 +752,15 @@ Java_tech_kyanitelabs_sandrune_SandruneEngine_nativeGenerate(
 
         int32_t n_pos = 0;
         const int32_t total_prompt = static_cast<int32_t>(prompt_tokens.size());
+        if (reuse) {
+            if (!previous.empty() && previous.size() < prompt_tokens.size() &&
+                std::equal(previous.begin(), previous.end(), prompt_tokens.begin()) &&
+                llama_memory_seq_pos_max(mem, 0) == static_cast<llama_pos>(previous.size() - 1)) {
+                n_pos = static_cast<int32_t>(previous.size());
+            } else {
+                llama_memory_clear(mem, true);
+            }
+        }
         while (n_pos < total_prompt) {
             const int32_t chunk = std::min<int32_t>(session->n_batch, total_prompt - n_pos);
             const bool is_last_chunk = (n_pos + chunk == total_prompt);
@@ -708,7 +810,13 @@ Java_tech_kyanitelabs_sandrune_SandruneEngine_nativeGenerate(
                 throw_java_exception(env, "java/lang/RuntimeException", "Token decode failed");
                 return nullptr;
             }
+            if (reuse) {
+                prompt_tokens.push_back(tok);
+            }
             ++n_pos;
+        }
+        if (reuse) {
+            session->committed.swap(prompt_tokens);
         }
 
         return make_jstring_from_utf8(env, generated);
@@ -757,6 +865,131 @@ Java_tech_kyanitelabs_sandrune_SandruneEngine_nativeGetMemoryInfo(
         log_error("nativeGetMemoryInfo: unknown C++ exception");
         throw_java_exception(env, "java/lang/RuntimeException", "Unknown native exception in nativeGetMemoryInfo");
         return nullptr;
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_tech_kyanitelabs_sandrune_SandruneEngine_nativeSetTuneOverrides(
+    JNIEnv* /*env*/,
+    jobject /*thiz*/,
+    jint kvMode,
+    jint requestedCtx,
+    jint requestedBatch,
+    jint requestedThreads,
+    jint reuseHistoryMode) {
+    try {
+        std::lock_guard<std::mutex> lock(android_overrides_mutex());
+        sandrune_mobile_tune_overrides_t ov{};
+        ov.kv_mode            = static_cast<int32_t>(kvMode);
+        ov.requested_ctx      = (requestedCtx > 0) ? static_cast<uint32_t>(requestedCtx) : 0U;
+        ov.requested_batch    = (requestedBatch > 0) ? static_cast<uint32_t>(requestedBatch) : 0U;
+        ov.requested_threads  = (requestedThreads > 0) ? static_cast<uint32_t>(requestedThreads) : 0U;
+        ov.reuse_history_mode = static_cast<int32_t>(reuseHistoryMode);
+        android_overrides_store() = ov;
+    } catch (...) {
+    }
+}
+
+JNIEXPORT jstring JNICALL
+Java_tech_kyanitelabs_sandrune_SandruneEngine_nativeGetTuneSummary(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jlong handle) {
+    if (!env || handle <= 0) {
+        return env ? make_jstring_from_utf8(env, std::string()) : nullptr;
+    }
+    try {
+        std::shared_ptr<SandruneSession> session;
+        {
+            auto& reg = session_registry();
+            std::lock_guard<std::mutex> lock(reg.mu);
+            auto it = reg.sessions.find(handle);
+            if (it != reg.sessions.end()) {
+                session = it->second;
+            }
+        }
+        return make_jstring_from_utf8(env, session ? session->tune_summary : std::string());
+    } catch (...) {
+        return make_jstring_from_utf8(env, std::string());
+    }
+}
+
+JNIEXPORT jstring JNICALL
+Java_tech_kyanitelabs_sandrune_SandruneEngine_nativeFormatChat(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jlong handle,
+    jstring jUserMessage) {
+    if (!env || handle <= 0 || !jUserMessage) {
+        return env ? make_jstring_from_utf8(env, std::string()) : nullptr;
+    }
+    try {
+        std::shared_ptr<SandruneSession> session;
+        {
+            auto& reg = session_registry();
+            std::lock_guard<std::mutex> lock(reg.mu);
+            auto it = reg.sessions.find(handle);
+            if (it != reg.sessions.end()) {
+                session = it->second;
+            }
+        }
+        if (!session || !session->model) {
+            return make_jstring_from_utf8(env, std::string());
+        }
+        ScopedJniUtfChars msg_utf(env, jUserMessage);
+        if (!msg_utf.valid()) {
+            return make_jstring_from_utf8(env, std::string());
+        }
+        const std::string body = msg_utf.str();
+        llama_chat_message msg{};
+        msg.role = "user";
+        msg.content = body.c_str();
+
+        std::string formatted;
+        const char* tmpl = llama_model_chat_template(session->model.get(), nullptr);
+        if (tmpl != nullptr && tmpl[0] != '\0') {
+            const int32_t need = llama_chat_apply_template(tmpl, &msg, 1, true, nullptr, 0);
+            if (need > 0 && need < 4 * 1024 * 1024) {
+                std::vector<char> buf(static_cast<size_t>(need) + 1U, '\0');
+                const int32_t got = llama_chat_apply_template(
+                    tmpl, &msg, 1, true, buf.data(), static_cast<int32_t>(buf.size()));
+                if (got > 0 && static_cast<size_t>(got) <= buf.size()) {
+                    formatted.assign(buf.data(), static_cast<size_t>(got));
+                }
+            }
+        }
+        if (formatted.empty()) {
+            formatted = "<|im_start|>user\n" + body + "<|im_end|>\n<|im_start|>assistant\n";
+        }
+        return make_jstring_from_utf8(env, formatted);
+    } catch (...) {
+        return make_jstring_from_utf8(env, std::string());
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_tech_kyanitelabs_sandrune_SandruneEngine_nativeResetHistory(
+    JNIEnv* /*env*/,
+    jobject /*thiz*/,
+    jlong handle) {
+    if (handle <= 0) {
+        return;
+    }
+    try {
+        std::shared_ptr<SandruneSession> session;
+        {
+            auto& reg = session_registry();
+            std::lock_guard<std::mutex> lock(reg.mu);
+            auto it = reg.sessions.find(handle);
+            if (it != reg.sessions.end()) {
+                session = it->second;
+            }
+        }
+        if (session) {
+            std::lock_guard<std::mutex> slock(session->mu);
+            session->committed.clear();
+        }
+    } catch (...) {
     }
 }
 

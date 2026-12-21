@@ -37,10 +37,14 @@ if (SANDRUNE_ANDROID_BUILD_JNI)
     target_include_directories(sandrune_jni PRIVATE
         "${SANDRUNE_ROOT}/include"
         "${SANDRUNE_ROOT}/ggml/include"
+        "${SANDRUNE_ROOT}/mobile/common"
         "${SANDRUNE_ROOT}/src/models"
     )
     target_compile_features(sandrune_jni PRIVATE cxx_std_17)
     target_compile_options(sandrune_jni PRIVATE -Wall -Wextra -Wpedantic -Wshadow)
+    if (ANDROID AND ANDROID_ABI STREQUAL "arm64-v8a")
+        target_compile_options(sandrune_jni PRIVATE -march=armv8.2-a+fp16+dotprod)
+    endif()
     target_link_libraries(sandrune_jni PRIVATE llama ggml)
     if (ANDROID)
         find_library(ANDROID_LOG_LIB log REQUIRED)
