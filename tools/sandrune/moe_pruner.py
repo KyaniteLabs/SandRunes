@@ -118,6 +118,10 @@ def _require_int(
     return value
 
 
+def _normalize_zero(value: float) -> float:
+    return 0.0 if value == 0.0 else value
+
+
 def _require_finite_float(value: object, name: str) -> float:
     """Validate that value is a finite, bounded real number (not bool, not 10**400)."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -130,7 +134,7 @@ def _require_finite_float(value: object, name: str) -> float:
         raise ValueError(f"{name} must be finite (got {result!r})")
     if abs(result) > MAX_FINITE_FLOAT:
         raise ValueError(f"{name} must be within +/- {MAX_FINITE_FLOAT:g} (got {result!r})")
-    return result
+    return _normalize_zero(result)
 
 
 def _require_unit_interval(value: object, name: str, *, allow_zero: bool = False) -> float:
@@ -367,14 +371,14 @@ def _cosine(
         raise ValueError(f"{ctx}: numeric overflow computing cosine similarity") from exc
     if not math.isfinite(cos):
         raise ValueError(f"{ctx}: non-finite cosine similarity")
-    return round(max(-1.0, min(1.0, cos)), COSINE_DECIMALS)
+    return _normalize_zero(round(max(-1.0, min(1.0, cos)), COSINE_DECIMALS))
 
 
 def _best_partner(
     e: int,
     *,
     n_experts: int,
-    absorbed: set[int],
+    excluded: set[int],
     sigs: tuple[tuple[float, ...], ...],
     norms: list[float],
     acc: list[int],
@@ -382,10 +386,12 @@ def _best_partner(
     ctx: str,
 ) -> int | None:
     """Most similar merge partner for e, or None. Ties: higher cosine, higher weight, lower id."""
+    if norms[e] <= 0.0:
+        return None
     best_id: int | None = None
     best_key = (-2.0, -1, 0)
     for p in range(n_experts):
-        if p == e or p in absorbed:
+        if p == e or p in excluded or norms[p] <= 0.0:
             continue
         cos = _cosine(sigs[e], sigs[p], norms[e], norms[p], f"{ctx} experts {e}/{p}")
         if cos < threshold:
@@ -419,6 +425,7 @@ def _plan_layer(
     acc = list(hits)
     absorbed: set[int] = set()
     pruned: list[int] = []
+    pruned_set: set[int] = set()
     merges: list[dict[str, Any]] = []
     norms = _signature_norms(li.sigs, f"{ctx}.expert_sigs") if li.sigs is not None else None
 
@@ -426,12 +433,14 @@ def _plan_layer(
         if e in absorbed:
             continue
         if li.sigs is None or norms is None:
-            pruned.append(e)
+            if e not in members:
+                pruned.append(e)
+                pruned_set.add(e)
             continue
         partner = _best_partner(
             e,
             n_experts=n,
-            absorbed=absorbed,
+            excluded=absorbed | pruned_set,
             sigs=li.sigs,
             norms=norms,
             acc=acc,
@@ -439,7 +448,9 @@ def _plan_layer(
             ctx=ctx,
         )
         if partner is None:
-            pruned.append(e)
+            if e not in members:
+                pruned.append(e)
+                pruned_set.add(e)
             continue
         cos = _cosine(li.sigs[e], li.sigs[partner], norms[e], norms[partner], f"{ctx} experts {e}/{partner}")
         survivor, other = (partner, e) if (acc[partner], -partner) >= (acc[e], -e) else (e, partner)
@@ -454,6 +465,8 @@ def _plan_layer(
     new_id = {s: i for i, s in enumerate(survivors)}
     owner = {m: s for s in survivors for m in members[s] if m != s}
     survivor_set = set(survivors)
+    for m in merges:
+        m["survivor"] = owner[m["absorbed"]]
 
     merge_groups: list[dict[str, Any]] = []
     for s in survivors:
@@ -695,6 +708,8 @@ def _validate_gguf_path(value: object, name: str) -> str:
         raise ValueError(f"{name} must use '/' path separators only (got {raw!r})")
     if raw.startswith("-"):
         raise ValueError(f"{name} must not start with '-' (got {raw!r})")
+    if raw.endswith("/"):
+        raise ValueError(f"{name} must not end with '/' (got {raw!r})")
     if ".." in raw.split("/"):
         raise ValueError(f"{name} must not contain '..' path traversal (got {raw!r})")
     abs_path = os.path.abspath(raw)
@@ -717,14 +732,36 @@ def _reject_path_collision(base_abs: str, out_abs: str, backup_abs: str, interme
         raise ValueError("out_gguf_path collides with the automatic backup path of base_gguf_path")
     if intermediate_abs == base_abs:
         raise ValueError("intermediate export path collides with base_gguf_path")
-    try:
-        if os.path.samefile(base_abs, out_abs):
-            raise ValueError("out_gguf_path must not overwrite base_gguf_path (same file)")
-    except OSError:
-        pass
-    for label, path in (("base_gguf_path", base_abs), ("out_gguf_path", out_abs)):
+    if intermediate_abs == backup_abs:
+        raise ValueError("intermediate export path collides with the automatic backup path of base_gguf_path")
+    labeled_paths = (
+        ("base_gguf_path", base_abs),
+        ("out_gguf_path", out_abs),
+        ("backup_gguf_path", backup_abs),
+        ("intermediate_gguf_path", intermediate_abs),
+    )
+    for label, path in labeled_paths:
+        try:
+            if Path(path).is_symlink():
+                raise ValueError(f"{label} must not be a symlink (got {path!r})")
+        except OSError as exc:
+            raise ValueError(f"{label} cannot be inspected for symlinks: {exc}") from exc
         if os.path.isdir(path):
             raise ValueError(f"{label} must be a file path, not a directory (got {path!r})")
+    samefile_pairs = (
+        (base_abs, out_abs, "out_gguf_path must not overwrite base_gguf_path (same file)"),
+        (base_abs, backup_abs, "backup_gguf_path collides with base_gguf_path (same file)"),
+        (out_abs, backup_abs, "out_gguf_path collides with backup_gguf_path (same file)"),
+        (intermediate_abs, base_abs, "intermediate_gguf_path collides with base_gguf_path (same file)"),
+        (intermediate_abs, out_abs, "intermediate_gguf_path collides with out_gguf_path (same file)"),
+        (intermediate_abs, backup_abs, "intermediate_gguf_path collides with backup_gguf_path (same file)"),
+    )
+    for path_a, path_b, message in samefile_pairs:
+        try:
+            if os.path.samefile(path_a, path_b):
+                raise ValueError(message)
+        except OSError:
+            pass
 
 
 def _validate_plan_document(prune_plan: object) -> tuple[list[Mapping[str, Any]], dict[str, Any], dict[str, Any]]:
@@ -735,28 +772,82 @@ def _validate_plan_document(prune_plan: object) -> tuple[list[Mapping[str, Any]]
     layers = _require_field(prune_plan, "layers", "prune_plan")
     if isinstance(layers, (str, bytes, bytearray)) or not isinstance(layers, Sequence) or len(layers) == 0:
         raise ValueError("prune_plan.layers must be a non-empty list")
+    seen_layers: set[int] = set()
     for idx, entry in enumerate(layers):
         ctx = f"prune_plan.layers[{idx}]"
         if not isinstance(entry, Mapping):
             raise ValueError(f"{ctx} must be a JSON object (got {type(entry).__name__})")
-        _require_int(_require_field(entry, "layer", ctx), f"{ctx}.layer", min_value=0, max_value=MAX_INT64)
+        layer_id = _require_int(_require_field(entry, "layer", ctx), f"{ctx}.layer", min_value=0, max_value=MAX_INT64)
+        if layer_id in seen_layers:
+            raise ValueError(f"duplicate layer index {layer_id} in prune_plan.layers")
+        seen_layers.add(layer_id)
         remap = _require_field(entry, "router_remap", ctx)
         if isinstance(remap, (str, bytes, bytearray)) or not isinstance(remap, Sequence) or len(remap) == 0:
             raise ValueError(f"{ctx}.router_remap must be a non-empty list")
         groups = _require_field(entry, "merge_groups", ctx)
         if isinstance(groups, (str, bytes, bytearray)) or not isinstance(groups, Sequence):
             raise ValueError(f"{ctx}.merge_groups must be a list")
-    gate = _require_field(prune_plan, "quality_gate", "prune_plan")
-    if not isinstance(gate, Mapping):
+        renorm = _require_field(entry, "router_renormalization", ctx)
+        if not isinstance(renorm, Mapping):
+            raise ValueError(f"{ctx}.router_renormalization must be a JSON object")
+        if "compression_ratio" in entry:
+            lay_comp = _require_finite_float(entry["compression_ratio"], f"{ctx}.compression_ratio")
+            if lay_comp <= 0.0:
+                raise ValueError(f"{ctx}.compression_ratio must be > 0 (got {lay_comp!r})")
+    gate_raw = _require_field(prune_plan, "quality_gate", "prune_plan")
+    if not isinstance(gate_raw, Mapping):
         raise ValueError("prune_plan.quality_gate must be a JSON object")
-    if gate.get("verdict") not in VERDICTS:
-        raise ValueError(f"prune_plan.quality_gate.verdict must be one of {', '.join(VERDICTS)} (got {gate.get('verdict')!r})")
+    gate = dict(gate_raw)
+    verdict = _require_field(gate, "verdict", "prune_plan.quality_gate")
+    if verdict not in VERDICTS:
+        raise ValueError(f"prune_plan.quality_gate.verdict must be one of {', '.join(VERDICTS)} (got {verdict!r})")
+    kld_max = _require_finite_float(_require_field(gate, "kld_max", "prune_plan.quality_gate"), "prune_plan.quality_gate.kld_max")
+    if kld_max <= 0.0:
+        raise ValueError(f"prune_plan.quality_gate.kld_max must be > 0 (got {kld_max!r})")
+    raw_kld = _require_field(gate, "kld_measured", "prune_plan.quality_gate")
+    if raw_kld is None:
+        kld_measured: float | None = None
+    else:
+        kld_measured = _require_finite_float(raw_kld, "prune_plan.quality_gate.kld_measured")
+        if kld_measured < 0.0:
+            raise ValueError(f"prune_plan.quality_gate.kld_measured must be >= 0 (got {kld_measured!r})")
+    if kld_measured is None:
+        expected_verdict = VERDICT_HOLD
+    elif kld_measured <= kld_max:
+        expected_verdict = VERDICT_PASS
+    else:
+        expected_verdict = VERDICT_FAIL_KLD
+    if verdict != expected_verdict:
+        raise ValueError(
+            f"prune_plan.quality_gate.verdict {verdict!r} does not match "
+            f"kld_measured={kld_measured!r} and kld_max={kld_max!r} (expected {expected_verdict!r})"
+        )
+    if "promotable" in gate:
+        promotable_flag = gate["promotable"]
+        if not isinstance(promotable_flag, bool):
+            raise ValueError(
+                f"prune_plan.quality_gate.promotable must be a bool (got {type(promotable_flag).__name__})"
+            )
+        if promotable_flag != (expected_verdict == VERDICT_PASS):
+            raise ValueError(
+                f"prune_plan.quality_gate.promotable={promotable_flag!r} contradicts verdict {expected_verdict!r}"
+            )
+    gate["kld_max"] = kld_max
+    gate["kld_measured"] = kld_measured
     totals = _require_field(prune_plan, "totals", "prune_plan")
     if not isinstance(totals, Mapping):
         raise ValueError("prune_plan.totals must be a JSON object")
-    if gate.get("verdict") == VERDICT_FAIL_KLD:
+    compression = totals.get("compression_ratio")
+    if not isinstance(compression, Mapping) or "vram" not in compression:
+        raise ValueError("prune_plan.totals.compression_ratio must be an object with a 'vram' entry")
+    for axis in ("ram", "vram"):
+        if axis in compression:
+            axis_val = _require_finite_float(compression[axis], f"prune_plan.totals.compression_ratio.{axis}")
+            if axis_val <= 0.0:
+                raise ValueError(f"prune_plan.totals.compression_ratio.{axis} must be > 0 (got {axis_val!r})")
+    if expected_verdict == VERDICT_FAIL_KLD:
         raise ValueError("refusing to build an export plan: quality gate is FAIL_KLD_EXCEEDED (measured KLD exceeds kld_max)")
-    return list(layers), dict(gate), dict(totals)
+    return list(layers), gate, dict(totals)
 
 
 def _export_step(step: int, sid: str, argv: list[str] | None, checklist: str, *, manual: bool, required: bool) -> dict[str, Any]:
@@ -785,10 +876,10 @@ def build_healing_export_plan(prune_plan: object, *, base_gguf_path: object, out
         "experts_merged": _require_int(_require_field(totals, "experts_merged", "prune_plan.totals"), "prune_plan.totals.experts_merged", min_value=0),
         "bytes_saved": _require_int(_require_field(totals, "bytes_saved", "prune_plan.totals"), "prune_plan.totals.bytes_saved", min_value=0),
     }
-    compression = totals.get("compression_ratio")
-    if not isinstance(compression, Mapping) or "vram" not in compression:
-        raise ValueError("prune_plan.totals.compression_ratio must be an object with a 'vram' entry")
-    summary["compression_ratio"] = round(_require_finite_float(compression["vram"], "prune_plan.totals.compression_ratio.vram"), RATIO_DECIMALS)
+    compression = totals["compression_ratio"]
+    summary["compression_ratio"] = _normalize_zero(
+        round(_require_finite_float(compression["vram"], "prune_plan.totals.compression_ratio.vram"), RATIO_DECIMALS)
+    )
 
     verdict = str(gate["verdict"])
     promotable = verdict == VERDICT_PASS

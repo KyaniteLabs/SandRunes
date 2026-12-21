@@ -11,8 +11,10 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import math
 import os
 from pathlib import Path
+import random
 import re
 import subprocess
 import sys
@@ -263,6 +265,192 @@ class TestExpertMerging(unittest.TestCase):
         lay = _plan([lay_in], target_keep_ratio=0.5)["layers"][0]
         self.assertEqual(lay["merged"][0]["cosine"], 1.0)
         self.assertEqual(lay["merged"][0]["survivor"], 0)
+
+    def test_five_expert_at_risk_survivor_not_double_pruned(self) -> None:
+        # Experts 3 and 4 are at risk and match only each other; expert 4 runs first
+        # and merges into 3, so 3 becomes a survivor and must never also be pruned.
+        lay_in = _layer(
+            [100, 90, 80, 2, 1],
+            top_k=1,
+            sigs=[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.5, 0.5, 0.5], [0.5, 0.5, 0.5]],
+        )
+        lay = _plan([lay_in], target_keep_ratio=0.6)["layers"][0]
+        self.assertEqual(lay["experts_kept"], 4)
+        self.assertEqual(lay["experts_pruned"], 0)
+        self.assertEqual(lay["experts_merged"], 1)
+        self.assertEqual(lay["experts_kept"] + lay["experts_pruned"] + lay["experts_merged"], 5)
+        self.assertEqual(lay["pruned"], [])
+        self.assertEqual(lay["merged"], [{"survivor": 3, "absorbed": 4, "cosine": 1.0}])
+        renorm = lay["router_renormalization"]
+        self.assertEqual(renorm["dropped_logit_ids"], [])
+        self.assertEqual(renorm["pruned_hits"], 0)
+        self.assertEqual(renorm["retained_hits"], 273)
+        remap = {e["old_id"]: e for e in lay["router_remap"]}
+        self.assertEqual(remap[3]["action"], mp.ACTION_KEPT)
+        self.assertEqual(remap[3]["absorbs"], [4])
+        self.assertEqual(remap[4]["action"], mp.ACTION_MERGED)
+        self.assertEqual(remap[4]["merged_into"], 3)
+
+    def test_merge_chain_records_final_survivor(self) -> None:
+        # Chain into at-risk survivor: 4 merges into 3 (acc[3]=5), then 3 merges into 2
+        # (acc[2]=5 ties acc[3]=5, lower id 2 wins). Final survivor for both is 2.
+        lay_in = _layer(
+            [100, 90, 5, 4, 1],
+            top_k=1,
+            sigs=[
+                [0.0, 0.0, 1.0],
+                [0.0, 0.0, -1.0],
+                [1.0, 0.0, 0.0],
+                [math.cos(0.3), math.sin(0.3), 0.0],
+                [math.cos(0.6), math.sin(0.6), 0.0],
+            ],
+        )
+        lay = _plan([lay_in], target_keep_ratio=0.4, merge_sim_threshold=0.92)["layers"][0]
+        self.assertEqual(lay["experts_kept"], 3)
+        self.assertEqual(lay["experts_pruned"], 0)
+        self.assertEqual(lay["experts_merged"], 2)
+        self.assertEqual(lay["pruned"], [])
+        self.assertEqual([(m["absorbed"], m["survivor"]) for m in lay["merged"]], [(3, 2), (4, 2)])
+        remap = {e["old_id"]: e for e in lay["router_remap"]}
+        self.assertEqual(remap[2]["action"], mp.ACTION_KEPT)
+        self.assertEqual(remap[2]["absorbs"], [3, 4])
+        self.assertEqual(remap[3]["merged_into"], 2)
+        self.assertEqual(remap[4]["merged_into"], 2)
+
+        # Chain into hot survivor: 4 -> 3 -> 0.
+        hot_chain = _layer(
+            [100, 90, 5, 1],
+            top_k=1,
+            sigs=[
+                [1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0],
+                [math.cos(0.3), math.sin(0.3), 0.0],
+                [math.cos(0.6), math.sin(0.6), 0.0],
+            ],
+        )
+        lay_h = _plan([hot_chain], target_keep_ratio=0.5, merge_sim_threshold=0.92)["layers"][0]
+        self.assertEqual(lay_h["experts_kept"], 2)
+        self.assertEqual(lay_h["experts_pruned"], 0)
+        self.assertEqual(lay_h["experts_merged"], 2)
+        self.assertEqual([(m["absorbed"], m["survivor"]) for m in lay_h["merged"]], [(2, 0), (3, 0)])
+
+    def test_zero_vector_skipped_at_zero_threshold(self) -> None:
+        lay_in = _layer(
+            [10, 9, 8, 1],
+            top_k=1,
+            sigs=[[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [0.0, 0.0]],
+        )
+        lay = _plan([lay_in], target_keep_ratio=0.5, merge_sim_threshold=0.0)["layers"][0]
+        # Zero-vector experts (0 and 3) must never be paired as high_cosine candidates;
+        # orthogonal non-zero experts (1 and 2) have real cosine 0.0 and still match.
+        self.assertEqual(lay["merged"], [{"survivor": 1, "absorbed": 2, "cosine": 0.0}])
+        self.assertEqual(lay["pruned"], [3])
+        remap = {e["old_id"]: e for e in lay["router_remap"]}
+        self.assertEqual(remap[0]["absorbs"], [])
+        self.assertEqual(remap[3]["action"], mp.ACTION_PRUNED)
+        self.assertEqual(remap[2]["action"], mp.ACTION_MERGED)
+        self.assertEqual(remap[2]["merged_into"], 1)
+
+        # Non-zero at-risk expert must not merge into a zero-vector hot expert either.
+        lay_in2 = _layer(
+            [10, 1],
+            top_k=1,
+            sigs=[[0.0, 0.0], [1.0, 0.0]],
+        )
+        lay2 = _plan([lay_in2], target_keep_ratio=0.5, merge_sim_threshold=0.0)["layers"][0]
+        self.assertEqual(lay2["merged"], [])
+        self.assertEqual(lay2["pruned"], [1])
+
+    def test_negative_zero_normalized_to_positive_zero(self) -> None:
+        # Very small negative dot product rounds to 0.0, never -0.0.
+        cos_val = mp._cosine((1.0, -1e-16), (1e-16, 1.0), 1.0, 1.0, "negzero")
+        self.assertEqual(cos_val, 0.0)
+        self.assertGreater(math.copysign(1.0, cos_val), 0.0)
+
+        doc = _plan(
+            [_layer([10, 5], top_k=1, sigs=[[1.0, 0.0], [1.0, 0.0]])],
+            target_keep_ratio=0.5,
+            merge_sim_threshold=-0.0,
+            kld_measured=-0.0,
+        )
+        self.assertGreater(math.copysign(1.0, doc["params"]["merge_sim_threshold"]), 0.0)
+        self.assertGreater(math.copysign(1.0, doc["quality_gate"]["kld_measured"]), 0.0)
+        dumped = json.dumps(doc, sort_keys=True, allow_nan=False)
+        self.assertIsNone(re.search(r"(?<![0-9])-0\.0(?![0-9])", dumped))
+
+    def test_randomized_partition_invariants_500_trials(self) -> None:
+        rng = random.Random(20261220)
+        for trial in range(500):
+            n = rng.randint(1, 14)
+            top_k = rng.randint(1, n)
+            hit_mode = trial % 4
+            if hit_mode == 0:
+                hits = [0] * n
+            elif hit_mode == 1:
+                hits = [rng.choice((0, 0, 1, 2, 5)) for _ in range(n)]
+            else:
+                hits = [rng.randint(0, 100) for _ in range(n)]
+            use_sigs = rng.random() < 0.85
+            sigs: list[list[float]] | None = None
+            if use_sigs:
+                dim = rng.randint(1, 4)
+                sigs = []
+                for _ in range(n):
+                    if rng.random() < 0.15:
+                        sigs.append([0.0] * dim)
+                    else:
+                        sigs.append([rng.uniform(-1.0, 1.0) for _ in range(dim)])
+            target_keep_ratio = rng.choice((0.1, 0.25, 0.4, 0.5, 0.6, 0.75, 0.9, 1.0))
+            min_experts = None if rng.random() < 0.5 else rng.randint(1, n)
+            threshold = rng.choice((0.0, 0.1, 0.5, 0.8, 0.92, 0.99, 1.0))
+
+            doc = _plan(
+                [_layer(hits, top_k=top_k, expert_bytes=64, shared_bytes=16, sigs=sigs)],
+                target_keep_ratio=target_keep_ratio,
+                min_experts_per_layer=min_experts,
+                merge_sim_threshold=threshold,
+            )
+            lay = doc["layers"][0]
+            remap = {r["old_id"]: r for r in lay["router_remap"]}
+            kept_ids = {eid for eid, r in remap.items() if r["action"] == mp.ACTION_KEPT}
+            merged_ids = {eid for eid, r in remap.items() if r["action"] == mp.ACTION_MERGED}
+            pruned_ids = {eid for eid, r in remap.items() if r["action"] == mp.ACTION_PRUNED}
+            ctx = f"trial={trial} n={n} top_k={top_k} ratio={target_keep_ratio} thr={threshold}"
+
+            self.assertEqual(kept_ids & merged_ids, set(), msg=ctx)
+            self.assertEqual(kept_ids & pruned_ids, set(), msg=ctx)
+            self.assertEqual(merged_ids & pruned_ids, set(), msg=ctx)
+            self.assertEqual(kept_ids | merged_ids | pruned_ids, set(range(n)), msg=ctx)
+            self.assertEqual(lay["experts_kept"], len(kept_ids), msg=ctx)
+            self.assertEqual(lay["experts_merged"], len(merged_ids), msg=ctx)
+            self.assertEqual(lay["experts_pruned"], len(pruned_ids), msg=ctx)
+            self.assertEqual(lay["experts_kept"] + lay["experts_pruned"] + lay["experts_merged"], n, msg=ctx)
+            self.assertGreaterEqual(lay["experts_kept"], top_k, msg=ctx)
+            self.assertEqual(set(lay["pruned"]), pruned_ids, msg=ctx)
+            self.assertEqual(len(lay["pruned"]), len(pruned_ids), msg=ctx)
+            self.assertEqual(sorted(e["new_id"] for e in remap.values() if e["action"] == mp.ACTION_KEPT), list(range(len(kept_ids))), msg=ctx)
+
+            renorm = lay["router_renormalization"]
+            self.assertEqual(set(renorm["dropped_logit_ids"]), pruned_ids, msg=ctx)
+            self.assertEqual(renorm["pruned_hits"], sum(hits[e] for e in pruned_ids), msg=ctx)
+            self.assertEqual(renorm["retained_hits"], sum(hits[e] for e in kept_ids | merged_ids), msg=ctx)
+            self.assertEqual(renorm["retained_hits"] + renorm["pruned_hits"], sum(hits), msg=ctx)
+
+            seen_absorbed: set[int] = set()
+            for m in lay["merged"]:
+                self.assertNotIn(m["absorbed"], seen_absorbed, msg=ctx)
+                seen_absorbed.add(m["absorbed"])
+                self.assertIn(m["survivor"], kept_ids, msg=ctx)
+                self.assertIn(m["absorbed"], merged_ids, msg=ctx)
+                self.assertEqual(m["survivor"], remap[m["absorbed"]]["merged_into"], msg=ctx)
+                self.assertGreaterEqual(m["cosine"], threshold, msg=ctx)
+                if sigs is not None:
+                    self.assertGreater(sum(x * x for x in sigs[m["absorbed"]]), 0.0, msg=ctx)
+                    self.assertGreater(sum(x * x for x in sigs[m["survivor"]]), 0.0, msg=ctx)
+            self.assertEqual(seen_absorbed, merged_ids, msg=ctx)
+            self.assertEqual({pair[0]: pair[1] for pair in renorm["redirected_logits"]}, {eid: remap[eid]["merged_into"] for eid in merged_ids}, msg=ctx)
+            dumped = json.dumps(doc, sort_keys=True, allow_nan=False)
+            self.assertIsNone(re.search(r"(?<![0-9])-0\.0(?![0-9])", dumped), msg=ctx)
 
 
 class TestRouterRemapAndTotals(unittest.TestCase):
@@ -640,7 +828,7 @@ class TestHealingExportPlan(unittest.TestCase):
 
     def test_export_traversal_dash_and_control_chars_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            for bad in ("../x.gguf", "a/../b.gguf", "..", "-x.gguf", "x\x01.gguf", "x\n.gguf", " x.gguf", "x.gguf ", "a\\b.gguf", "", "out.gguf\x7f"):
+            for bad in ("../x.gguf", "a/../b.gguf", "..", "-x.gguf", "x\x01.gguf", "x\n.gguf", " x.gguf", "x.gguf ", "a\\b.gguf", "", "out.gguf\x7f", "out.gguf/", "/"):
                 with self.subTest(out=bad):
                     with self.assertRaises(ValueError):
                         self._export(tmp, out=bad, raw=True)
@@ -665,22 +853,110 @@ class TestHealingExportPlan(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self._export(tmp, base="dangling.gguf")
 
+    def test_export_derived_paths_checked_for_symlink_dir_and_samefile(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "base.gguf"
+            out = Path(tmp) / "out.gguf"
+            bak = Path(tmp) / "base.gguf.mo02.bak"
+            part = Path(tmp) / "out.gguf.mo02.partial"
+            base.write_bytes(b"base")
+            target = Path(tmp) / "target.gguf"
+            target.write_bytes(b"target")
+
+            os.symlink(target, bak)
+            with self.assertRaises(ValueError):
+                self._export(tmp)
+            bak.unlink()
+
+            os.symlink(target, part)
+            with self.assertRaises(ValueError):
+                self._export(tmp)
+            part.unlink()
+
+            bak.mkdir()
+            with self.assertRaises(ValueError):
+                self._export(tmp)
+            bak.rmdir()
+
+            part.mkdir()
+            with self.assertRaises(ValueError):
+                self._export(tmp)
+            part.rmdir()
+
+            os.link(base, bak)
+            with self.assertRaises(ValueError):
+                self._export(tmp)
+            bak.unlink()
+
+            os.link(base, part)
+            with self.assertRaises(ValueError):
+                self._export(tmp)
+            part.unlink()
+
+            out.write_bytes(b"out")
+            os.link(out, part)
+            with self.assertRaises(ValueError):
+                self._export(tmp)
+            part.unlink()
+
+            bak.write_bytes(b"bak")
+            os.link(bak, part)
+            with self.assertRaises(ValueError):
+                self._export(tmp)
+            part.unlink()
+            bak.unlink()
+
+            os.link(out, bak)
+            with self.assertRaises(ValueError):
+                self._export(tmp)
+
     def test_export_rejects_malformed_plan_documents(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
+            base_plan = self._plan_doc()
+            missing_renorm_layer = {k: v for k, v in base_plan["layers"][0].items() if k != "router_renormalization"}  # type: ignore[index]
+            dup_layer = [base_plan["layers"][0], dict(base_plan["layers"][0])]  # type: ignore[index]
+            neg_layer_comp = dict(base_plan["layers"][0], compression_ratio=-1.0)  # type: ignore[index]
+            zero_layer_comp = dict(base_plan["layers"][0], compression_ratio=0.0)  # type: ignore[index]
             for bad in (
                 [],
                 "plan",
                 {"schema": "other", "layers": []},
-                {**self._plan_doc(), "layers": []},
-                {**self._plan_doc(), "layers": [{"layer": 0}]},
-                {**self._plan_doc(), "quality_gate": {"verdict": "MAYBE"}},
-                {**self._plan_doc(), "totals": {"experts": -1}},
-                {k: v for k, v in self._plan_doc().items() if k != "totals"},
-                {**self._plan_doc(), "totals": {**self._plan_doc()["totals"], "compression_ratio": {}}},  # type: ignore[arg-type]
+                {**base_plan, "layers": []},
+                {**base_plan, "layers": [{"layer": 0}]},
+                {**base_plan, "layers": [missing_renorm_layer]},
+                {**base_plan, "layers": [dict(missing_renorm_layer, router_renormalization=[])]},
+                {**base_plan, "layers": dup_layer},
+                {**base_plan, "layers": [neg_layer_comp]},
+                {**base_plan, "layers": [zero_layer_comp]},
+                {**base_plan, "quality_gate": {"verdict": "MAYBE"}},
+                {**base_plan, "quality_gate": {"verdict": "PASS"}},
+                {**base_plan, "quality_gate": {"verdict": "PASS", "kld_measured": 0.9, "kld_max": 0.05, "promotable": True}},
+                {**base_plan, "quality_gate": {"verdict": "PASS", "kld_measured": None, "kld_max": 0.05, "promotable": True}},
+                {**base_plan, "quality_gate": {"verdict": "HOLD_UNVERIFIED", "kld_measured": 0.01, "kld_max": 0.05, "promotable": False}},
+                {**base_plan, "quality_gate": {"verdict": "HOLD_UNVERIFIED", "kld_measured": 0.9, "kld_max": 0.05, "promotable": False}},
+                {**base_plan, "quality_gate": {"verdict": "HOLD_UNVERIFIED", "kld_measured": None, "kld_max": 0.05, "promotable": True}},
+                {**base_plan, "quality_gate": {"verdict": "PASS", "kld_measured": 0.01, "kld_max": 0.05, "promotable": False}},
+                {**base_plan, "quality_gate": {"verdict": "PASS", "kld_measured": 0.01, "kld_max": 0.05, "promotable": "yes"}},
+                {**base_plan, "quality_gate": {"verdict": "PASS", "kld_measured": 0.0, "kld_max": 0.0, "promotable": True}},
+                {**base_plan, "quality_gate": {"verdict": "PASS", "kld_measured": -0.01, "kld_max": 0.05, "promotable": True}},
+                {**base_plan, "quality_gate": {"verdict": "PASS", "kld_measured": float("nan"), "kld_max": 0.05, "promotable": True}},
+                {**base_plan, "quality_gate": {"verdict": "PASS", "kld_measured": 0.01, "kld_max": float("inf"), "promotable": True}},
+                {**base_plan, "totals": {"experts": -1}},
+                {k: v for k, v in base_plan.items() if k != "totals"},
+                {**base_plan, "totals": {**base_plan["totals"], "compression_ratio": {}}},  # type: ignore[arg-type]
+                {**base_plan, "totals": {**base_plan["totals"], "compression_ratio": {"ram": 0.0, "vram": 0.0}}},  # type: ignore[arg-type]
+                {**base_plan, "totals": {**base_plan["totals"], "compression_ratio": {"ram": -1.5, "vram": -1.5}}},  # type: ignore[arg-type]
+                {**base_plan, "totals": {**base_plan["totals"], "compression_ratio": {"ram": -1.0, "vram": 1.2}}},  # type: ignore[arg-type]
             ):
                 with self.subTest(bad=bad):
                     with self.assertRaises(ValueError):
                         self._export(tmp, plan=bad)
+
+            # Valid PASS gate with omitted promotable is recomputed cleanly.
+            valid_no_prom = {**base_plan, "quality_gate": {"verdict": "PASS", "kld_measured": -0.0, "kld_max": 0.05}}
+            doc = self._export(tmp, plan=valid_no_prom)
+            self.assertTrue(doc["promotable"])
+            self.assertGreater(math.copysign(1.0, doc["quality_gate"]["kld_measured"]), 0.0)
 
     def test_export_plan_from_json_roundtrip(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -792,6 +1068,28 @@ class TestCli(unittest.TestCase):
             proc = _run_cli("export", "--plan", str(hold_path), "--base-gguf", "a.gguf", "--out-gguf", "b.gguf", "--json")
             self.assertEqual(proc.returncode, 0, msg=proc.stderr)
             self.assertFalse(json.loads(proc.stdout)["promotable"])
+
+    def test_cli_export_missing_renorm_and_forged_gate_exit_2(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            trace = _write(tmp, "trace.json", {"layers": [_dead_layer()]})
+            plan = _run_cli("plan", "--trace", str(trace), "--kld-measured", "0.01", "--json")
+            self.assertEqual(plan.returncode, 0, msg=plan.stderr)
+            valid = json.loads(plan.stdout)
+
+            missing_renorm = json.loads(plan.stdout)
+            del missing_renorm["layers"][0]["router_renormalization"]
+            forged_gate = json.loads(plan.stdout)
+            forged_gate["quality_gate"]["kld_measured"] = 0.9
+
+            for name, payload in (("missing_renorm.json", missing_renorm), ("forged_gate.json", forged_gate)):
+                with self.subTest(name=name):
+                    path = _write(tmp, name, payload)
+                    proc = _run_cli("export", "--plan", str(path), "--base-gguf", "a.gguf", "--out-gguf", "b.gguf", "--json")
+                    self.assertEqual(proc.returncode, 2, msg=proc.stderr)
+                    self.assertEqual(proc.stdout, "")
+                    self.assertTrue(proc.stderr.startswith("ERROR: "), msg=proc.stderr)
+                    self.assertNotIn("Traceback", proc.stderr)
+            self.assertEqual(valid["quality_gate"]["verdict"], mp.VERDICT_PASS)
 
     def test_cli_script_path_entrypoint_and_in_process_main(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
