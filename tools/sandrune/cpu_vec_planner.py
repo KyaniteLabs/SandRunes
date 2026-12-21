@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import sys
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence, Tuple
@@ -371,7 +372,7 @@ def _strict_int(value: Any, name: str, *, min_value: int, max_value: int = _MAX_
     return value
 
 
-def _strict_positive_float(value: Any, name: str) -> float:
+def _strict_positive_float(value: Any, name: str, *, max_value: float = 1e12) -> float:
     if type(value) not in (int, float):
         raise CpuVecPlannerError(f"{name} must be int or float, got {type(value).__name__}")
     try:
@@ -382,6 +383,8 @@ def _strict_positive_float(value: Any, name: str) -> float:
         raise CpuVecPlannerError(f"{name} must be finite, got {value!r}")
     if fval <= 0.0:
         raise CpuVecPlannerError(f"{name} must be > 0, got {fval!r}")
+    if fval > max_value:
+        raise CpuVecPlannerError(f"{name} exceeds maximum bound {max_value:g}, got {fval!r}")
     return fval
 
 
@@ -467,7 +470,7 @@ def _validate_topology_fields(mapping: Mapping[str, Any], *, require_all: bool) 
     float_specs = ("l2_kib_per_core", "l3_mib", "dram_bw_gbps")
     for field in float_specs:
         if field in mapping:
-            out[field] = _strict_positive_float(mapping[field], field)
+            out[field] = _strict_positive_float(mapping[field], field, max_value=1e9)
         elif require_all:
             raise CpuVecPlannerError(f"missing required topology field {field!r}")
         else:
@@ -911,7 +914,10 @@ def _load_spec_json(spec_arg: str) -> Mapping[str, Any]:
         path = Path(path_str)
         if not path.is_file():
             raise CpuVecPlannerError(f"spec file not found: {path_str}")
-        raw_bytes = path.read_bytes()
+        if os.stat(path).st_size > _MAX_SPEC_BYTES:
+            raise CpuVecPlannerError(f"spec exceeds {_MAX_SPEC_BYTES} byte limit")
+        with path.open("rb") as fh:
+            raw_bytes = fh.read(_MAX_SPEC_BYTES + 1)
     if len(raw_bytes) > _MAX_SPEC_BYTES:
         raise CpuVecPlannerError(f"spec exceeds {_MAX_SPEC_BYTES} byte limit")
     try:
@@ -920,7 +926,7 @@ def _load_spec_json(spec_arg: str) -> Mapping[str, Any]:
         raise CpuVecPlannerError(f"spec must be valid UTF-8: {exc}") from exc
     try:
         data = json.loads(text, parse_constant=_reject_json_constant)
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, RecursionError) as exc:
         raise CpuVecPlannerError(f"invalid JSON spec: {exc}") from exc
     return _strict_mapping(data, "spec")
 

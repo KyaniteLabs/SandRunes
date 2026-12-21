@@ -340,6 +340,24 @@ class TestCpuVecPlanner(unittest.TestCase):
         with self.assertRaises(ke11.CpuVecPlannerError):
             ke11.plan_cpu_threadpool(bad_p)
 
+    def test_reject_extreme_cache_and_bw_floats_at_library_api(self) -> None:
+        for field, bad_val in (
+            ("l2_kib_per_core", 1e308),
+            ("l3_mib", 1e305),
+            ("dram_bw_gbps", 1e308),
+            ("l2_kib_per_core", 1e9 + 1.0),
+            ("l3_mib", 1e9 + 1.0),
+            ("dram_bw_gbps", 1e9 + 1.0),
+        ):
+            bad = dict(APPLE_M4_TOPO)
+            bad[field] = bad_val
+            with self.assertRaises(ke11.CpuVecPlannerError):
+                ke11.plan_cpu_threadpool(bad)
+            with self.assertRaises(ke11.CpuVecPlannerError):
+                ke11.select_cpu_quant_kernel(bad, "q4_0", op="mul_mat")
+        with self.assertRaises(ke11.CpuVecPlannerError):
+            ke11._strict_positive_float(1e12 + 1.0, "default_bound")
+
     def test_reject_non_positive_cores_cache_bw_and_numa_gt_pcores(self) -> None:
         for field, bad_val in (
             ("p_cores", 0),
@@ -424,6 +442,20 @@ class TestCpuVecPlanner(unittest.TestCase):
             missing = _run_cli("--spec", str(Path(td) / "does_not_exist.json"), "--json")
             self.assertEqual(missing.returncode, 2)
             self.assertTrue(missing.stderr.startswith("ERROR:"))
+
+            nested = Path(td) / "nested.json"
+            nested.write_text("[" * 5000 + "]" * 5000, encoding="utf-8")
+            with self.assertRaises(ke11.CpuVecPlannerError):
+                ke11._load_spec_json(str(nested))
+            nested_proc = _run_cli("--spec", str(nested), "--json")
+            self.assertEqual(nested_proc.returncode, 2, nested_proc.stderr)
+            self.assertTrue(nested_proc.stderr.startswith("ERROR:"), nested_proc.stderr)
+            self.assertNotIn("Traceback", nested_proc.stderr)
+
+            oversized = Path(td) / "oversized.json"
+            oversized.write_bytes(b" " * (ke11._MAX_SPEC_BYTES + 1))
+            with self.assertRaises(ke11.CpuVecPlannerError):
+                ke11._load_spec_json(str(oversized))
 
     def test_plan_cpu_backend_summary_and_coverage_audit(self) -> None:
         plan = ke11.plan_cpu_backend({"topology": ARM_SERVER_TOPO, "op": "mul_mat_vec", "workload": "moe_offload"})
