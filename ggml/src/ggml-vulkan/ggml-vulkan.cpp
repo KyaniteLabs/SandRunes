@@ -1,4 +1,5 @@
 #include "ggml-vulkan-common.h"
+#include "ggml-vulkan-prefill-fusion.h"
 #include "ggml-qsa.h"
 #include <charconv>
 #include <cinttypes>
@@ -10646,6 +10647,11 @@ vk_device ggml_vk_get_device(size_t idx) {
             // opt-out via GGML_VK_FUSE_QKV_MMV=0 or GGML_VK_DISABLE_FUSION=1.
             device->fuse_qkv_mmv = true;
         }
+        // KE-03: strictly opt-in prefill QKV/gate-up sibling fusion planner and guards (default off).
+        device->enable_prefill_qkv_gateup =
+            ggml_vk_parse_bool_env("GGML_VK_ENABLE_PREFILL_QKV_GATEUP") == 1;
+        device->enable_prefill_qkv_turing =
+            ggml_vk_parse_bool_env("GGML_VK_ENABLE_PREFILL_QKV_TURING") == 1;
         device->disable_stream_k = (device->tunables.stream_k_override == 0);
         device->force_stream_k   = (device->tunables.stream_k_override == 1);
 
@@ -27550,6 +27556,140 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                     }
                     keep_pattern({ GGML_OP_MUL_MAT, GGML_OP_UNARY, GGML_OP_MUL_MAT, GGML_OP_MUL });
                     continue;
+                }
+            }
+        }
+
+        // KE-03: opt-in prefill QKV (3-way) and gate-up (2-way) sibling grouping.
+        // Strictly disabled unless GGML_VK_ENABLE_PREFILL_QKV_GATEUP=1.
+        if (ctx->device->enable_prefill_qkv_gateup && !ctx->device->disable_fusion) {
+            auto pf_view_root = [](const ggml_tensor * t) -> const ggml_tensor * {
+                while (t && t->view_src) {
+                    t = t->view_src;
+                }
+                return t;
+            };
+            auto pf_describe = [&](const ggml_tensor * node) -> ggml_vk_prefill_node_desc {
+                ggml_vk_prefill_node_desc d{};
+                if (!node) {
+                    return d;
+                }
+                d.node_id = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(node));
+                d.op      = static_cast<int32_t>(node->op);
+                d.type_d  = static_cast<int32_t>(node->type);
+                const ggml_tensor * s0 = node->src[0];
+                const ggml_tensor * s1 = node->src[1];
+                const ggml_tensor * s2 = node->src[2];
+                d.src0_id = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(s0));
+                d.src1_id = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(s1));
+                d.src2_id = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(s2));
+                if (s0) {
+                    d.type_a = static_cast<int32_t>(s0->type);
+                    d.ne00   = s0->ne[0];
+                    d.ne01   = s0->ne[1];
+                    d.ne02   = s0->ne[2];
+                    d.ne03   = s0->ne[3];
+                    const auto add_off_sat = [](uint64_t a, uint64_t b) -> uint64_t {
+                        return (b > std::numeric_limits<uint64_t>::max() - a)
+                            ? std::numeric_limits<uint64_t>::max()
+                            : (a + b);
+                    };
+                    const ggml_tensor * r0 = pf_view_root(s0);
+                    d.src0_buf_id = s0->buffer
+                        ? static_cast<uint64_t>(reinterpret_cast<uintptr_t>(s0->buffer))
+                        : static_cast<uint64_t>(reinterpret_cast<uintptr_t>(r0));
+                    d.src0_offset = add_off_sat(
+                        static_cast<uint64_t>(s0->buffer ? vk_tensor_offset(s0) : 0u),
+                        static_cast<uint64_t>(s0->view_offs));
+                    d.src0_size   = static_cast<uint64_t>(ggml_nbytes(s0));
+                }
+                if (s1) {
+                    d.type_b = static_cast<int32_t>(s1->type);
+                    d.ne10   = s1->ne[0];
+                    d.ne11   = s1->ne[1];
+                    d.ne12   = s1->ne[2];
+                    d.ne13   = s1->ne[3];
+                    const auto add_off_sat = [](uint64_t a, uint64_t b) -> uint64_t {
+                        return (b > std::numeric_limits<uint64_t>::max() - a)
+                            ? std::numeric_limits<uint64_t>::max()
+                            : (a + b);
+                    };
+                    const ggml_tensor * r1 = pf_view_root(s1);
+                    d.src1_buf_id = s1->buffer
+                        ? static_cast<uint64_t>(reinterpret_cast<uintptr_t>(s1->buffer))
+                        : static_cast<uint64_t>(reinterpret_cast<uintptr_t>(r1));
+                    d.src1_offset = add_off_sat(
+                        static_cast<uint64_t>(s1->buffer ? vk_tensor_offset(s1) : 0u),
+                        static_cast<uint64_t>(s1->view_offs));
+                    d.src1_size   = static_cast<uint64_t>(ggml_nbytes(s1));
+                }
+                const ggml_tensor * rd = pf_view_root(node);
+                d.dst_buf_id = node->buffer
+                    ? static_cast<uint64_t>(reinterpret_cast<uintptr_t>(node->buffer))
+                    : static_cast<uint64_t>(reinterpret_cast<uintptr_t>(rd));
+                const uint64_t dst_base = static_cast<uint64_t>(node->buffer ? vk_tensor_offset(node) : 0u);
+                const uint64_t dst_vo   = static_cast<uint64_t>(node->view_offs);
+                d.dst_offset = (dst_vo > std::numeric_limits<uint64_t>::max() - dst_base)
+                    ? std::numeric_limits<uint64_t>::max()
+                    : (dst_base + dst_vo);
+                d.dst_size   = static_cast<uint64_t>(ggml_nbytes(node));
+                d.contiguous = s0 && s1 && ggml_is_contiguous(s0) && ggml_is_contiguous(s1) && ggml_is_contiguous(node);
+                d.has_hadamard_hint = (ggml_get_op_params_i32(node, 1) == GGML_HINT_SRC0_IS_HADAMARD);
+                return d;
+            };
+            ggml_vk_prefill_policy pf_policy{};
+            pf_policy.enabled                  = ctx->device->enable_prefill_qkv_gateup;
+            pf_policy.disable_fusion           = ctx->device->disable_fusion;
+            pf_policy.allow_turing_qkv_optin   = ctx->device->enable_prefill_qkv_turing;
+            pf_policy.vendor_id                = ctx->device->vendor_id;
+            pf_policy.is_turing                = (ctx->device->architecture == vk_device_architecture::NVIDIA_TURING);
+            pf_policy.is_honeykrisp            = ggml_vk_is_honeykrisp(ctx->device->driver_id);
+            pf_policy.is_agx                   = ggml_vk_is_apple_agx_tuned(ctx->device->driver_id);
+            pf_policy.request_phased_b_split   = false;
+            pf_policy.request_mmid_batch       = false;
+            pf_policy.min_prefill_n            = GGML_VK_PREFILL_FUSION_DEFAULT_MIN_N;
+            pf_policy.max_shmem_bytes          = ctx->device->properties.limits.maxComputeSharedMemorySize;
+            pf_policy.max_storage_buffer_slots = ctx->device->properties.limits.maxPerStageDescriptorStorageBuffers;
+            pf_policy.tile_m                   = 32u;
+            pf_policy.tile_n                   = 16u;
+            pf_policy.tile_k                   = 32u;
+            pf_policy.max_combined_m_tile      = 128u;
+            pf_policy.elem_bytes_a             = 2u;
+            pf_policy.elem_bytes_b             = 2u;
+            pf_policy.acc_bytes                = 2u;
+            pf_policy.prefer_qkv_over_gateup   = true;
+
+            size_t avail = 0u;
+            ggml_vk_prefill_node_desc pf_win[GGML_VK_PREFILL_FUSION_MAX_SIBLINGS];
+            while (avail < GGML_VK_PREFILL_FUSION_MAX_SIBLINGS &&
+                   first_unused + static_cast<int>(avail) < graph->n_nodes &&
+                   !used[first_unused + static_cast<int>(avail)]) {
+                pf_win[avail] = pf_describe(graph->nodes[first_unused + static_cast<int>(avail)]);
+                ++avail;
+            }
+            if (avail >= 2u) {
+                const auto pf_groups = ggml_vk_plan_prefill_fusion_groups(pf_win, avail, pf_policy);
+                if (!pf_groups.empty() && pf_groups[0].start == 0u) {
+                    const size_t pf_count = pf_groups[0].count;
+                    if (pf_count == 3u && match_pattern({ GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT }, first_unused)) {
+                        if (params && params->add_alloc_dep) {
+                            add_pattern_alloc_deps({ GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT }, first_unused + 2);
+                            params->add_alloc_dep(params->user_data, graph->nodes[first_unused + 0], graph->nodes[first_unused + 1]);
+                            params->add_alloc_dep(params->user_data, graph->nodes[first_unused + 0], graph->nodes[first_unused + 2]);
+                            params->add_alloc_dep(params->user_data, graph->nodes[first_unused + 1], graph->nodes[first_unused + 2]);
+                        }
+                        if (keep_pattern({ GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT })) {
+                            continue;
+                        }
+                    } else if (pf_count == 2u && match_pattern({ GGML_OP_MUL_MAT, GGML_OP_MUL_MAT }, first_unused)) {
+                        if (params && params->add_alloc_dep) {
+                            add_pattern_alloc_deps({ GGML_OP_MUL_MAT, GGML_OP_MUL_MAT }, first_unused + 1);
+                            params->add_alloc_dep(params->user_data, graph->nodes[first_unused + 0], graph->nodes[first_unused + 1]);
+                        }
+                        if (keep_pattern({ GGML_OP_MUL_MAT, GGML_OP_MUL_MAT })) {
+                            continue;
+                        }
+                    }
                 }
             }
         }

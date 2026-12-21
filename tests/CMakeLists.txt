@@ -201,6 +201,17 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-server-prefix-cache.cpp LABEL behavior ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-llama-bpe.gguf)
     target_include_directories(test-server-prefix-cache PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-server-prefix-cache PRIVATE server-context)
+    llama_build_and_test(
+        test-server-prefix-index.cpp
+        ${PROJECT_SOURCE_DIR}/tools/server/server-prefix-index.cpp
+        LABEL behavior
+        LINK Threads::Threads
+    )
+    target_include_directories(test-server-prefix-index PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+    llama_build_and_test(test-server-radix-tree.cpp LABEL behavior LINK Threads::Threads)
+    target_include_directories(test-server-radix-tree PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+    llama_build_and_test(test-server-prefix-snapshot.cpp LABEL behavior LINK Threads::Threads)
+    target_include_directories(test-server-prefix-snapshot PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     llama_build_and_test(test-json-schema-to-grammar.cpp  LABEL behavior)
 
     if (NOT GGML_BACKEND_DL)
@@ -287,6 +298,8 @@ llama_build_and_test(test-speculative-rejection-sampling.cpp ARGS
 set_tests_properties(test-speculative-rejection-sampling PROPERTIES FIXTURES_REQUIRED speculative-model)
 
 llama_build_and_test(test-speculative-policy.cpp LABEL behavior)
+llama_build_and_test(test-server-spec-sched.cpp LABEL behavior LINK Threads::Threads)
+target_include_directories(test-server-spec-sched PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
 
 # Test context state handling across all architectures, using the generated dummy models
 llama_test(
@@ -381,6 +394,8 @@ llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
 if (GGML_VULKAN)
     llama_build_and_test(test-vk-soa-integrity.cpp LABEL "behavior backend" LINK ggml)
     llama_build_and_test(test-vk-fusion.cpp        LABEL "behavior backend" LINK ggml)
+    llama_build_and_test(test-vk-prefill-fusion.cpp LABEL "behavior backend" LINK ggml)
+    target_include_directories(test-vk-prefill-fusion PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-vulkan)
 endif()
 
 llama_build_and_test(test-backend-tensor.cpp LINK ggml)
@@ -404,6 +419,10 @@ endif()
 # host-side MoE expert-cache admission/eviction policy, extracted into an
 # internal header so it can be exercised without a backend
 llama_build_and_test(test-moe-cache-policy.cpp LABEL "main behavior" LINK ggml)
+
+# header-only cache-aware slot and peer scheduler policy (SV-02)
+llama_build_and_test(test-server-cache-sched.cpp LABEL "main behavior" LINK ggml)
+target_include_directories(test-server-cache-sched PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
 
 llama_build_and_test(test-tiled-mulmat.cpp  LABEL "main behavior backend"  LINK ggml)
 llama_build_and_test(test-model-load-cancel.cpp LABEL "model behavior")

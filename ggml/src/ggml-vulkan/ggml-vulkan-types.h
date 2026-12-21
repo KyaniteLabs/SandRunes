@@ -1566,6 +1566,8 @@ struct vk_device_struct {
     bool fuse_swiglu_mmv = false;
     bool fuse_qkv_mmv_explicit = false;
     bool fuse_swiglu_mmv_explicit = false;
+    bool enable_prefill_qkv_gateup = false;
+    bool enable_prefill_qkv_turing = false;
     std::atomic<bool> fusion_stats_enabled {false};
     std::mutex fusion_mutex;
     std::map<std::string, uint64_t> fusion_counts;
