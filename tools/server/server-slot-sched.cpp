@@ -5,6 +5,8 @@
 #include "log.h"
 
 #include <algorithm>
+#include <cstdint>
+#include <cstring>
 
 //
 // server_prompt
@@ -440,6 +442,139 @@ std::vector<int> server_slot_sched::get_free_slots(const std::vector<server_slot
     return res;
 }
 
+static void hash_append_u32(std::string & buf, uint32_t v) {
+    char tmp[4];
+    std::memcpy(tmp, &v, sizeof(tmp));
+    buf.append(tmp, sizeof(tmp));
+}
+
+static void hash_append_u64(std::string & buf, uint64_t v) {
+    char tmp[8];
+    std::memcpy(tmp, &v, sizeof(tmp));
+    buf.append(tmp, sizeof(tmp));
+}
+
+static void hash_append_str(std::string & buf, const std::string & s) {
+    hash_append_u64(buf, static_cast<uint64_t>(s.size()));
+    buf.append(s.data(), s.size());
+}
+
+std::string server_slot_sched::compute_policy_fingerprint(
+        const std::vector<common_adapter_lora_info> & lora,
+        int32_t                                       kloop_plan_index,
+        const std::array<uint8_t, 32> &               kloop_plan_digest) const {
+    std::string material;
+    material.reserve(128 + lora.size() * 16);
+    hash_append_str(material, model_fingerprint);
+    hash_append_str(material, kv_policy_fingerprint);
+    hash_append_str(material, rope_fingerprint);
+    hash_append_u32(material, static_cast<uint32_t>(kloop_plan_index));
+    if (kloop_plan_index >= 0) {
+        material.append(reinterpret_cast<const char *>(kloop_plan_digest.data()), kloop_plan_digest.size());
+    }
+    hash_append_u64(material, static_cast<uint64_t>(lora.size()));
+    for (const auto & item : lora) {
+        const uint64_t ptr_val = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(item.ptr));
+        hash_append_u64(material, ptr_val);
+        float norm_scale = item.scale == 0.0f ? 0.0f : item.scale;
+        uint32_t scale_bits = 0;
+        std::memcpy(&scale_bits, &norm_scale, sizeof(scale_bits));
+        hash_append_u32(material, scale_bits);
+    }
+    return server_prefix_index::hash_to_hex(server_prefix_index::hash_string(material));
+}
+
+server_prefix_fingerprints server_slot_sched::make_snapshot_fingerprints(
+        const std::vector<common_adapter_lora_info> & lora,
+        int32_t                                       kloop_plan_index,
+        const std::array<uint8_t, 32> &               kloop_plan_digest) const {
+    std::string kv_fp = kv_policy_fingerprint;
+    kv_fp.push_back('|');
+    kv_fp += compute_policy_fingerprint(lora, kloop_plan_index, kloop_plan_digest);
+
+    server_prefix_fingerprints fps;
+    fps.model_fingerprint     = model_fingerprint.empty() ? "default-model" : model_fingerprint;
+    fps.kv_policy_fingerprint = std::move(kv_fp);
+    fps.rope_fingerprint      = rope_fingerprint.empty() ? "default-rope" : rope_fingerprint;
+    return fps;
+}
+
+void server_slot_sched::record_cached_prefix(const server_prompt & prompt, size_t state_bytes) const {
+    if (!enable_radix_prefix && !enable_prefix_snapshots) {
+        return;
+    }
+    if (prompt.tokens.empty() || prompt.tokens.has_mtmd) {
+        return;
+    }
+
+    const auto & toks = prompt.tokens.get_tokens();
+    const std::string policy_fp = compute_policy_fingerprint(
+            prompt.lora, prompt.kloop_plan_index, prompt.kloop_plan_digest);
+
+    std::vector<server_radix_tree::kv_block_id_t> radix_block_ids;
+    if (enable_radix_prefix && radix_tree.is_valid()) {
+        const size_t blk_size = radix_tree.block_size();
+        const size_t n_blocks = toks.size() / blk_size;
+        if (n_blocks > 0) {
+            const auto existing = radix_tree.peek_prefix(toks, policy_fp);
+            const size_t reused = std::min(existing.matched_blocks(), n_blocks);
+            radix_block_ids.reserve(n_blocks);
+            for (size_t i = 0; i < reused; ++i) {
+                radix_block_ids.push_back(existing.kv_block_ids[i]);
+            }
+            for (size_t i = reused; i < n_blocks; ++i) {
+                radix_block_ids.push_back(next_radix_block_id++);
+            }
+            const auto ins = radix_tree.insert(toks, radix_block_ids, policy_fp);
+            if (ins.ok && radix_tree.total_blocks() > radix_tree.max_blocks()) {
+                radix_tree.evict_to_budget();
+            }
+        }
+    }
+
+    if (enable_prefix_snapshots) {
+        const uint64_t tok_hash = server_prefix_snapshot_store::compute_token_hash(toks);
+        const std::string snap_key = policy_fp + ":" + std::to_string(tok_hash) + ":" + std::to_string(toks.size());
+        const auto existing_it = snapshot_index.find(snap_key);
+        if (existing_it != snapshot_index.end()) {
+            const auto * snap = snapshot_store.find_snapshot(existing_it->second);
+            if (snap != nullptr && snap->tokens == toks) {
+                return;
+            }
+        }
+
+        const auto fps = make_snapshot_fingerprints(
+                prompt.lora, prompt.kloop_plan_index, prompt.kloop_plan_digest);
+        std::vector<int64_t> snap_blocks = radix_block_ids;
+        if (snap_blocks.empty()) {
+            const size_t n_blk = std::max<size_t>(1, (toks.size() + 15) / 16);
+            snap_blocks.reserve(n_blk);
+            for (size_t i = 0; i < n_blk; ++i) {
+                snap_blocks.push_back(next_snapshot_block_id++);
+            }
+        }
+        const uint64_t sid = snapshot_store.create_snapshot(
+                0, toks, snap_blocks, fps, recurrent_state_tag, state_bytes);
+        if (sid != 0) {
+            snapshot_index[snap_key] = sid;
+        }
+    }
+}
+
+void server_slot_sched::reset_prefix_state() const {
+    const int32_t blk_size = radix_tree.block_size() > 0 ? static_cast<int32_t>(radix_tree.block_size()) : 16;
+    const size_t  max_blks = radix_tree.max_blocks() > 0 ? radix_tree.max_blocks() : 4096;
+    radix_tree = server_radix_tree(blk_size, max_blks);
+    snapshot_store = server_prefix_snapshot_store(snapshot_store.max_bytes());
+    snapshot_index.clear();
+    radix_hits             = 0;
+    radix_matched_blocks   = 0;
+    cache_sched_hits       = 0;
+    snapshot_hits          = 0;
+    next_radix_block_id    = 0;
+    next_snapshot_block_id = 0;
+}
+
 server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> & slots, const server_task & task, const std::vector<common_adapter_lora_info> & lora, const server_prompt_cache * prompt_cache) const {
     const server_slot_info * ret = nullptr;
 
@@ -450,6 +585,33 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
     for (const auto & slot : slots) {
         if (slot.is_paused && (task.kloop_plan_index < 0 || slot.kloop_plan_index == task.kloop_plan_index)) {
             return {};
+        }
+    }
+
+    // opt-in KV-01 radix prefix lookup and KV-08 snapshot lookup tracking
+    const bool has_text_tokens = !task.tokens.empty() && !task.tokens.has_mtmd;
+    std::string req_policy_fp;
+    if ((enable_radix_prefix || enable_cache_sched || enable_prefix_snapshots) && has_text_tokens) {
+        req_policy_fp = compute_policy_fingerprint(lora, task.kloop_plan_index, task.kloop_plan_digest);
+    }
+    if (enable_radix_prefix && has_text_tokens && radix_tree.is_valid()) {
+        const auto match = radix_tree.match_prefix(task.tokens.get_tokens(), req_policy_fp);
+        if (match.matched_tokens > 0) {
+            radix_hits++;
+            radix_matched_blocks += match.matched_blocks();
+        }
+    }
+    if (enable_prefix_snapshots && has_text_tokens && !snapshot_index.empty()) {
+        const auto & req_toks = task.tokens.get_tokens();
+        const uint64_t tok_hash = server_prefix_snapshot_store::compute_token_hash(req_toks);
+        const std::string snap_key = req_policy_fp + ":" + std::to_string(tok_hash) + ":" + std::to_string(req_toks.size());
+        const auto snap_it = snapshot_index.find(snap_key);
+        if (snap_it != snapshot_index.end()) {
+            const auto fps = make_snapshot_fingerprints(lora, task.kloop_plan_index, task.kloop_plan_digest);
+            const auto rplan = snapshot_store.restore_plan(snap_it->second, req_toks, fps);
+            if (rplan.ok && rplan.matched_tokens > 0) {
+                snapshot_hits++;
+            }
         }
     }
 
@@ -481,8 +643,86 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
         }
     }
 
+    // opt-in SV-02 cache-aware slot scoring (falls back to existing logic if unavailable)
+    if (ret == nullptr && enable_cache_sched && has_text_tokens) {
+        server_cache_sched_config eff_cfg = cache_sched_config;
+        eff_cfg.allow_busy_slot_wait = false;
+
+        std::string cfg_err;
+        if (server_cache_aware_scheduler::validate_config(eff_cfg, cfg_err)) {
+            server_cache_request creq;
+            creq.prompt_tokens      = task.tokens.get_tokens();
+            creq.policy_fingerprint = req_policy_fp;
+            creq.priority           = 0;
+
+            std::vector<server_cache_slot_candidate> candidates;
+            candidates.reserve(slots.size());
+            for (const auto & slot : slots) {
+                if (slot.is_processing || slot.prompt == nullptr) {
+                    continue;
+                }
+                if (task.kloop_plan_index >= 0 && slot.kloop_plan_index != task.kloop_plan_index) {
+                    continue;
+                }
+
+                server_cache_slot_candidate cand;
+                cand.slot_id       = slot.id;
+                cand.is_busy       = false;
+                cand.last_used_seq = slot.t_last_used;
+
+                const bool lora_ok = !lora_should_clear_cache(slot.prompt->lora, lora);
+                const bool kloop_ok = (slot.prompt->kloop_plan_index == task.kloop_plan_index) &&
+                                      (task.kloop_plan_index < 0 || slot.prompt->kloop_plan_digest == task.kloop_plan_digest);
+                const bool text_ok = !slot.prompt->tokens.has_mtmd;
+
+                if (lora_ok && kloop_ok && text_ok && !slot.prompt->tokens.empty()) {
+                    cand.cached_tokens      = slot.prompt->tokens.get_tokens();
+                    cand.policy_fingerprint = req_policy_fp;
+                } else {
+                    if (text_ok && !slot.prompt->tokens.empty()) {
+                        cand.cached_tokens = slot.prompt->tokens.get_tokens();
+                    }
+                    // force 0 saved tokens on LoRA or .kloop v3 mismatch while keeping eviction cost
+                    cand.policy_fingerprint = compute_policy_fingerprint(
+                            slot.prompt->lora, slot.prompt->kloop_plan_index, slot.prompt->kloop_plan_digest);
+                    if (cand.policy_fingerprint == req_policy_fp) {
+                        cand.policy_fingerprint.append(":isolated");
+                    }
+                }
+                candidates.push_back(std::move(cand));
+            }
+
+            if (!candidates.empty()) {
+                server_cache_aware_scheduler sched(eff_cfg);
+                const auto decision = sched.choose_slot(creq, candidates);
+                if (decision.status == server_cache_sched_status::ok &&
+                    decision.action == server_cache_dispatch_action::dispatch_now) {
+                    for (const auto & slot : slots) {
+                        if (slot.id == decision.slot_id) {
+                            ret = &slot;
+                            break;
+                        }
+                    }
+                    if (ret != nullptr) {
+                        if (decision.score.prefill_tokens_saved > 0) {
+                            cache_sched_hits++;
+                        }
+                        const float f_keep = ret->prompt->tokens.size() > 0
+                                ? static_cast<float>(decision.score.prefill_tokens_saved) / ret->prompt->tokens.size()
+                                : 0.0f;
+                        if (decision.score.prefill_tokens_saved == 0 || f_keep < 0.5f) {
+                            update_cache = true;
+                        }
+                        SLT_INF(*ret, "selected slot by cache-sched, saved = %" PRId64 ", total_cost = %.4f\n",
+                                decision.score.prefill_tokens_saved, decision.score.total_cost);
+                    }
+                }
+            }
+        }
+    }
+
     // find the slot that has at least n% prompt similarity
-    if (slot_prompt_similarity != 0.0f) {
+    if (ret == nullptr && slot_prompt_similarity != 0.0f) {
         float f_sim_best = 0;
 
         for (const auto & slot : slots) {

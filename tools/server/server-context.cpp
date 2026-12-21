@@ -11,7 +11,14 @@
 #include "server-queue.h"
 #include "server-realtime.h"
 #include "server-schema.h"
+#include "server-block-sparse-attn.h"
+#include "server-kv-crosslayer.h"
+#include "server-kv-evict.h"
+#include "server-kv-head-alloc.h"
+#include "server-mla-latent.h"
+#include "server-prefix-index.h"
 #include "server-slot-sched.h"
+#include "server-spec-sched.h"
 #include "server-stream.h"
 
 #include "build-info.h"
@@ -71,6 +78,113 @@ static common_speculative_output_limits server_output_limits(const common_params
     result.total   = std::max<int32_t>(1, result.total);
     result.per_seq = std::max<int32_t>(1, result.per_seq);
     return result;
+}
+
+static bool sandrune_has_control_chars(const std::string & s) {
+    for (unsigned char c : s) {
+        if (c < 0x20u || c == 0x7fu) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool sandrune_parse_strict_bool01_env(const char * name, bool & out, std::string & err) {
+    out = false;
+    const char * raw = std::getenv(name);
+    if (raw == nullptr || raw[0] == '\0') {
+        return true;
+    }
+    const std::string s(raw);
+    if (sandrune_has_control_chars(s)) {
+        err = std::string(name) + " contains control characters";
+        return false;
+    }
+    if (s == "0") {
+        out = false;
+        return true;
+    }
+    if (s == "1") {
+        out = true;
+        return true;
+    }
+    err = std::string("invalid ") + name + "='" + s + "' (expected '0' or '1')";
+    return false;
+}
+
+static bool sandrune_parse_prefix_index_dir_env(std::string & out_dir, std::string & err) {
+    out_dir.clear();
+    const char * raw = std::getenv("SANDRUNE_PREFIX_INDEX_DIR");
+    if (raw == nullptr || raw[0] == '\0') {
+        return true;
+    }
+    const std::string s(raw);
+    if (sandrune_has_control_chars(s)) {
+        err = "SANDRUNE_PREFIX_INDEX_DIR contains control characters";
+        return false;
+    }
+    if (s.find("..") != std::string::npos) {
+        err = "SANDRUNE_PREFIX_INDEX_DIR must not contain '..'";
+        return false;
+    }
+    std::error_code ec;
+    const std::filesystem::path dir_path(s);
+    const auto st = std::filesystem::symlink_status(dir_path, ec);
+    if (ec) {
+        err = "SANDRUNE_PREFIX_INDEX_DIR cannot be inspected: " + ec.message();
+        return false;
+    }
+    if (std::filesystem::is_symlink(st)) {
+        err = "SANDRUNE_PREFIX_INDEX_DIR must not be a symlink";
+        return false;
+    }
+    if (!std::filesystem::is_directory(st)) {
+        err = "SANDRUNE_PREFIX_INDEX_DIR must be an existing directory";
+        return false;
+    }
+    const std::filesystem::path idx_path = dir_path / "prefix-index.bin";
+    const auto idx_st = std::filesystem::symlink_status(idx_path, ec);
+    if (!ec) {
+        if (std::filesystem::is_symlink(idx_st)) {
+            err = "SANDRUNE_PREFIX_INDEX_DIR/prefix-index.bin must not be a symlink";
+            return false;
+        }
+        if (!std::filesystem::is_regular_file(idx_st)) {
+            err = "SANDRUNE_PREFIX_INDEX_DIR/prefix-index.bin must be a regular file";
+            return false;
+        }
+    }
+    out_dir = s;
+    return true;
+}
+
+static bool sandrune_read_model_meta_i32(const llama_model * model, const std::string & key, int32_t & out) {
+    char buf[64] = {};
+    const int32_t len = llama_model_meta_val_str(model, key.c_str(), buf, sizeof(buf));
+    if (len <= 0) {
+        return false;
+    }
+    try {
+        out = kyanite::io::parse_strict_i32(buf, 0, std::numeric_limits<int32_t>::max(), key.c_str());
+        return true;
+    } catch (const std::exception &) {
+        return false;
+    }
+}
+
+static bool sandrune_map_ggml_kv_dtype(enum ggml_type t, server_kv_crosslayer::kv_cache_dtype & out) {
+    switch (t) {
+        case GGML_TYPE_F32:    out = server_kv_crosslayer::kv_cache_dtype::F32;    return true;
+        case GGML_TYPE_F16:    out = server_kv_crosslayer::kv_cache_dtype::F16;    return true;
+        case GGML_TYPE_BF16:   out = server_kv_crosslayer::kv_cache_dtype::BF16;   return true;
+        case GGML_TYPE_Q8_0:   out = server_kv_crosslayer::kv_cache_dtype::Q8_0;   return true;
+        case GGML_TYPE_Q4_0:   out = server_kv_crosslayer::kv_cache_dtype::Q4_0;   return true;
+        case GGML_TYPE_Q4_1:   out = server_kv_crosslayer::kv_cache_dtype::Q4_1;   return true;
+        case GGML_TYPE_Q5_0:   out = server_kv_crosslayer::kv_cache_dtype::Q5_0;   return true;
+        case GGML_TYPE_Q5_1:   out = server_kv_crosslayer::kv_cache_dtype::Q5_1;   return true;
+        case GGML_TYPE_IQ4_NL: out = server_kv_crosslayer::kv_cache_dtype::IQ4_NL; return true;
+        default:               return false;
+    }
 }
 
 // a checkpoint restore dropped tokens the target had accepted - re-accept them rather than verify again
@@ -1166,6 +1280,10 @@ public:
         metrics.reset_bucket();
     }
 
+    json get_sandrune_multipliers() const {
+        return sandrune_build_multipliers_json();
+    }
+
 private:
     // note: accessing these fields outside of this class is not thread-safe
     // use server_context methods instead
@@ -1237,6 +1355,503 @@ private:
 
     server_slot_sched slot_sched;
 
+    // opt-in Tier 1-3 server wiring state (all default off; zero behavior change when unset)
+    bool sandrune_opt_radix_prefix     = false;
+    bool sandrune_opt_cache_sched      = false;
+    bool sandrune_opt_prefix_snapshots = false;
+    bool sandrune_opt_spec_sched       = false;
+    bool sandrune_opt_kv_head_alloc    = false;
+    bool sandrune_opt_kv_evict         = false;
+    bool sandrune_opt_block_sparse     = false;
+    bool sandrune_opt_mla_latent       = false;
+    bool sandrune_opt_kv_crosslayer    = false;
+
+    std::string                          sandrune_prefix_index_dir;
+    std::filesystem::path                sandrune_prefix_index_path;
+    std::unique_ptr<server_prefix_index> sandrune_prefix_index;
+    server_prefix_index::fingerprint     sandrune_base_fp;
+    uint64_t                             sandrune_prefix_index_hits = 0;
+
+    bool                                        sandrune_spec_sched_active = false;
+    server_spec_batch_scheduler                 sandrune_spec_sched;
+    uint64_t                                    sandrune_spec_sched_batches       = 0;
+    uint64_t                                    sandrune_spec_sched_verify_groups = 0;
+    uint64_t                                    sandrune_spec_sched_clamped_slots = 0;
+
+    bool                                             sandrune_kv_head_alloc_active  = false;
+    server_kv_head_alloc::online_kv_stats_tracker    sandrune_kv_head_tracker;
+    server_kv_head_alloc::head_kv_alloc_config       sandrune_kv_head_cfg;
+    bool                                             sandrune_kv_head_aligned       = false;
+    std::string                                      sandrune_kv_head_status        = "disabled";
+
+    bool                                   sandrune_kv_evict_active = false;
+    server_kv_evict::kv_eviction_planner   sandrune_kv_evict_planner;
+
+    bool                                           sandrune_block_sparse_active = false;
+    server_block_sparse_attn::sparse_attn_config   sandrune_block_sparse_cfg;
+
+    bool                             sandrune_mla_latent_active = false;
+    int32_t                          sandrune_mla_kv_lora_rank  = 0;
+    server_mla_latent::mla_kv_plan   sandrune_mla_plan;
+
+    bool                                     sandrune_kv_crosslayer_active = false;
+    server_kv_crosslayer::kv_crosslayer_plan sandrune_kv_crosslayer_plan;
+
+    void sandrune_reset_wiring() {
+        slot_sched.reset_prefix_state();
+        slot_sched.enable_radix_prefix     = false;
+        slot_sched.enable_cache_sched      = false;
+        slot_sched.enable_prefix_snapshots = false;
+        slot_sched.prefix_index_dir.clear();
+
+        sandrune_opt_radix_prefix     = false;
+        sandrune_opt_cache_sched      = false;
+        sandrune_opt_prefix_snapshots = false;
+        sandrune_opt_spec_sched       = false;
+        sandrune_opt_kv_head_alloc    = false;
+        sandrune_opt_kv_evict         = false;
+        sandrune_opt_block_sparse     = false;
+        sandrune_opt_mla_latent       = false;
+        sandrune_opt_kv_crosslayer    = false;
+
+        sandrune_prefix_index_dir.clear();
+        sandrune_prefix_index_path.clear();
+        sandrune_prefix_index.reset();
+        sandrune_base_fp = {};
+        sandrune_prefix_index_hits = 0;
+
+        sandrune_spec_sched_active        = false;
+        sandrune_spec_sched_batches       = 0;
+        sandrune_spec_sched_verify_groups = 0;
+        sandrune_spec_sched_clamped_slots = 0;
+
+        sandrune_kv_head_alloc_active = false;
+        sandrune_kv_head_tracker      = {};
+        sandrune_kv_head_cfg          = {};
+        sandrune_kv_head_aligned      = false;
+        sandrune_kv_head_status       = "disabled";
+
+        sandrune_kv_evict_active  = false;
+        sandrune_kv_evict_planner = {};
+
+        sandrune_block_sparse_active = false;
+        sandrune_block_sparse_cfg    = {};
+
+        sandrune_mla_latent_active = false;
+        sandrune_mla_kv_lora_rank  = 0;
+        sandrune_mla_plan          = {};
+
+        sandrune_kv_crosslayer_active = false;
+        sandrune_kv_crosslayer_plan   = {};
+    }
+
+    server_prefix_index::fingerprint sandrune_slot_index_fp(
+            const std::vector<common_adapter_lora_info> & lora,
+            int32_t                                       kloop_plan_index,
+            const std::array<uint8_t, 32> &               kloop_plan_digest) const {
+        server_prefix_index::fingerprint fp = sandrune_base_fp;
+        std::string policy_ext = server_prefix_index::hash_to_hex(sandrune_base_fp.kv_policy);
+        policy_ext.push_back('|');
+        policy_ext += slot_sched.compute_policy_fingerprint(lora, kloop_plan_index, kloop_plan_digest);
+        fp.kv_policy = server_prefix_index::hash_string(policy_ext);
+        return fp;
+    }
+
+    bool sandrune_init_wiring(int32_t n_total_slots) {
+        sandrune_reset_wiring();
+
+        std::string err;
+        if (!sandrune_parse_strict_bool01_env("SANDRUNE_RADIX_PREFIX", sandrune_opt_radix_prefix, err) ||
+            !sandrune_parse_strict_bool01_env("SANDRUNE_CACHE_SCHED", sandrune_opt_cache_sched, err) ||
+            !sandrune_parse_strict_bool01_env("SANDRUNE_PREFIX_SNAPSHOTS", sandrune_opt_prefix_snapshots, err) ||
+            !sandrune_parse_prefix_index_dir_env(sandrune_prefix_index_dir, err) ||
+            !sandrune_parse_strict_bool01_env("SANDRUNE_SPEC_SCHED", sandrune_opt_spec_sched, err) ||
+            !sandrune_parse_strict_bool01_env("SANDRUNE_KV_HEAD_ALLOC", sandrune_opt_kv_head_alloc, err) ||
+            !sandrune_parse_strict_bool01_env("SANDRUNE_KV_EVICT", sandrune_opt_kv_evict, err) ||
+            !sandrune_parse_strict_bool01_env("SANDRUNE_BLOCK_SPARSE_ATTN", sandrune_opt_block_sparse, err) ||
+            !sandrune_parse_strict_bool01_env("SANDRUNE_MLA_LATENT", sandrune_opt_mla_latent, err) ||
+            !sandrune_parse_strict_bool01_env("SANDRUNE_KV_CROSSLAYER", sandrune_opt_kv_crosslayer, err)) {
+            SRV_ERR("sandrune wiring env validation failed: %s\n", err.c_str());
+            return false;
+        }
+
+        const bool any_enabled =
+            sandrune_opt_radix_prefix ||
+            sandrune_opt_cache_sched ||
+            sandrune_opt_prefix_snapshots ||
+            !sandrune_prefix_index_dir.empty() ||
+            sandrune_opt_spec_sched ||
+            sandrune_opt_kv_head_alloc ||
+            sandrune_opt_kv_evict ||
+            sandrune_opt_block_sparse ||
+            sandrune_opt_mla_latent ||
+            sandrune_opt_kv_crosslayer;
+
+        if (!any_enabled) {
+            return true;
+        }
+
+        // Read real model geometry from the loaded model and context.
+        char arch_buf[128] = {};
+        const int32_t arch_len = llama_model_meta_val_str(model_tgt, "general.architecture", arch_buf, sizeof(arch_buf));
+        const std::string arch = arch_len > 0 ? std::string(arch_buf) : std::string();
+
+        const int32_t n_layer   = llama_model_n_layer(model_tgt);
+        const int32_t n_head    = llama_model_n_head(model_tgt);
+        const int32_t n_head_kv = llama_model_n_head_kv(model_tgt);
+        const int32_t n_embd    = llama_model_n_embd(model_tgt);
+        const int32_t n_ctx_cur = static_cast<int32_t>(llama_n_ctx(ctx_tgt));
+        const int32_t n_swa_cur = llama_model_n_swa(model_tgt);
+
+        int32_t n_embd_head_k = 0;
+        int32_t n_embd_head_v = 0;
+        if (!arch.empty()) {
+            sandrune_read_model_meta_i32(model_tgt, arch + ".attention.key_length", n_embd_head_k);
+            sandrune_read_model_meta_i32(model_tgt, arch + ".attention.value_length", n_embd_head_v);
+        }
+        if (n_embd_head_k <= 0 && n_head > 0 && n_embd > 0) {
+            n_embd_head_k = n_embd / n_head;
+        }
+        if (n_embd_head_v <= 0) {
+            n_embd_head_v = n_embd_head_k;
+        }
+
+        // Build unified SHA-256 isolation fingerprints (model, KV policy, RoPE).
+        const std::string model_mat =
+            params_base.model.path + "|" +
+            std::to_string(llama_model_n_params(model_tgt)) + "|" +
+            std::to_string(n_layer) + "|" +
+            std::to_string(n_head) + "|" +
+            std::to_string(n_head_kv) + "|" +
+            std::to_string(n_embd_head_k) + "|" +
+            std::to_string(n_embd_head_v);
+        const std::string kv_mat =
+            std::string("k=") + ggml_type_name(params_base.cache_type_k) +
+            "|v=" + ggml_type_name(params_base.cache_type_v) +
+            "|swa=" + std::to_string(n_swa_cur) +
+            "|swa_full=" + (params_base.swa_full ? "1" : "0");
+        const std::string rope_mat =
+            std::to_string(static_cast<int>(llama_model_rope_type(model_tgt))) + "|" +
+            std::to_string(llama_model_rope_freq_scale_train(model_tgt)) + "|" +
+            std::to_string(params_base.rope_freq_base) + "|" +
+            std::to_string(params_base.rope_freq_scale) + "|" +
+            std::to_string(static_cast<int>(params_base.rope_scaling_type)) + "|" +
+            std::to_string(params_base.yarn_ext_factor) + "|" +
+            std::to_string(params_base.yarn_attn_factor);
+
+        sandrune_base_fp.model     = server_prefix_index::hash_string(model_mat);
+        sandrune_base_fp.kv_policy = server_prefix_index::hash_string(kv_mat);
+        sandrune_base_fp.rope      = server_prefix_index::hash_string(rope_mat);
+
+        // Configure server_slot_sched opt-in prefix/cache flags and fingerprints.
+        slot_sched.enable_radix_prefix     = sandrune_opt_radix_prefix;
+        slot_sched.enable_cache_sched      = sandrune_opt_cache_sched;
+        slot_sched.enable_prefix_snapshots = sandrune_opt_prefix_snapshots;
+        slot_sched.prefix_index_dir        = sandrune_prefix_index_dir;
+        slot_sched.model_fingerprint       = server_prefix_index::hash_to_hex(sandrune_base_fp.model);
+        slot_sched.kv_policy_fingerprint   = server_prefix_index::hash_to_hex(sandrune_base_fp.kv_policy);
+        slot_sched.rope_fingerprint        = server_prefix_index::hash_to_hex(sandrune_base_fp.rope);
+        if (llama_model_is_recurrent(model_tgt) || llama_model_is_hybrid(model_tgt)) {
+            slot_sched.recurrent_state_tag = arch.empty() ? "recurrent" : arch;
+        } else {
+            slot_sched.recurrent_state_tag.clear();
+        }
+
+        // SV-06: Disk-persisted content-addressed prefix index.
+        if (!sandrune_prefix_index_dir.empty()) {
+            sandrune_prefix_index_path = std::filesystem::path(sandrune_prefix_index_dir) / "prefix-index.bin";
+            sandrune_prefix_index = std::make_unique<server_prefix_index>(0);
+            std::error_code ec;
+            if (std::filesystem::exists(sandrune_prefix_index_path, ec)) {
+                const auto st = sandrune_prefix_index->load(sandrune_prefix_index_path);
+                if (st != server_prefix_index::status::ok) {
+                    SRV_ERR("failed to load server_prefix_index from '%s': %s\n",
+                            sandrune_prefix_index_path.string().c_str(),
+                            server_prefix_index::status_to_str(st));
+                    return false;
+                }
+            } else {
+                const auto st = sandrune_prefix_index->save(sandrune_prefix_index_path);
+                if (st != server_prefix_index::status::ok) {
+                    SRV_ERR("failed to create server_prefix_index at '%s': %s\n",
+                            sandrune_prefix_index_path.string().c_str(),
+                            server_prefix_index::status_to_str(st));
+                    return false;
+                }
+            }
+            SRV_INF("SV-06 server_prefix_index active at '%s' (%zu entries)\n",
+                    sandrune_prefix_index_path.string().c_str(),
+                    sandrune_prefix_index->size());
+        }
+
+        // SV-05: Speculative-aware continuous batching scheduler.
+        if (sandrune_opt_spec_sched) {
+            server_spec_sched_config scfg;
+            scfg.ubatch_budget       = std::max<int32_t>(1, static_cast<int32_t>(llama_n_ubatch(ctx_tgt)));
+            scfg.max_slots           = std::max<int32_t>(1, n_total_slots);
+            scfg.verify_bucket_width = 2;
+            scfg.aging_promote_ticks = 8;
+            scfg.max_prefill_chunk   = 0;
+            scfg.max_draft_len       = std::max<int32_t>(0, common_speculative_n_max(&params_base.speculative));
+            if (!server_spec_batch_scheduler::validate_config(scfg, err)) {
+                SRV_ERR("SANDRUNE_SPEC_SCHED invalid config: %s\n", err.c_str());
+                return false;
+            }
+            sandrune_spec_sched = server_spec_batch_scheduler(scfg);
+            sandrune_spec_sched_active = true;
+            SRV_INF("SV-05 server_spec_sched active (ubatch=%d max_slots=%d max_draft=%d)\n",
+                    scfg.ubatch_budget, scfg.max_slots, scfg.max_draft_len);
+        }
+
+        // KV-03: Online per-head KV cache dtype allocation tracker.
+        if (sandrune_opt_kv_head_alloc) {
+            if (n_head_kv <= 0 || n_embd_head_k <= 0 || n_embd_head_k != n_embd_head_v || n_ctx_cur <= 0) {
+                SRV_ERR("SANDRUNE_KV_HEAD_ALLOC incompatible model geometry (n_head_kv=%d head_k=%d head_v=%d n_ctx=%d)\n",
+                        n_head_kv, n_embd_head_k, n_embd_head_v, n_ctx_cur);
+                return false;
+            }
+            if (!sandrune_kv_head_tracker.init(n_head_kv, n_embd_head_k)) {
+                SRV_ERR("SANDRUNE_KV_HEAD_ALLOC tracker init failed (n_head_kv=%d head_dim=%d)\n",
+                        n_head_kv, n_embd_head_k);
+                return false;
+            }
+            sandrune_kv_head_cfg.n_heads       = n_head_kv;
+            sandrune_kv_head_cfg.head_dim      = n_embd_head_k;
+            sandrune_kv_head_cfg.budget_tokens = n_ctx_cur;
+            if (!server_kv_head_alloc::validate_config(sandrune_kv_head_cfg)) {
+                SRV_ERR("%s", "SANDRUNE_KV_HEAD_ALLOC invalid config for model geometry\n");
+                return false;
+            }
+            sandrune_kv_head_aligned = server_kv_head_alloc::dtype_is_compatible(
+                    server_kv_head_alloc::kv_head_dtype::Q8_0, n_embd_head_k);
+            sandrune_kv_head_status = sandrune_kv_head_aligned ? "ready" : "FALLBACK_UNALIGNED_HEAD_DIM";
+            sandrune_kv_head_alloc_active = true;
+            SRV_INF("KV-03 server_kv_head_alloc active (n_head_kv=%d head_dim=%d aligned=%d status=%s)\n",
+                    n_head_kv, n_embd_head_k, sandrune_kv_head_aligned ? 1 : 0, sandrune_kv_head_status.c_str());
+        }
+
+        // KV-04: Attention-aware block-level KV eviction planner.
+        if (sandrune_opt_kv_evict) {
+            if (n_layer <= 0 || n_head_kv <= 0 || n_ctx_cur < 16) {
+                SRV_ERR("SANDRUNE_KV_EVICT incompatible model geometry (n_layer=%d n_head_kv=%d n_ctx=%d)\n",
+                        n_layer, n_head_kv, n_ctx_cur);
+                return false;
+            }
+            server_kv_evict::kv_eviction_config ecfg;
+            ecfg.block_size              = 16;
+            ecfg.budget_blocks           = std::max<int64_t>(1, n_ctx_cur / ecfg.block_size);
+            ecfg.n_sink_blocks           = std::min<int64_t>(4, ecfg.budget_blocks);
+            ecfg.n_recent_blocks         = std::min<int64_t>(16, std::max<int64_t>(0, ecfg.budget_blocks - ecfg.n_sink_blocks));
+            ecfg.decay                   = 0.95;
+            ecfg.min_retained_mass_ratio = 0.85;
+            ecfg.allow_lossy             = false;
+            ecfg.allow_rope_shift        = true;
+            const auto est = sandrune_kv_evict_planner.configure(ecfg, &err);
+            if (est != server_kv_evict::status_code::OK) {
+                SRV_ERR("SANDRUNE_KV_EVICT invalid config: %s\n", err.c_str());
+                return false;
+            }
+            sandrune_kv_evict_active = true;
+            SRV_INF("KV-04 server_kv_evict active (block_size=%" PRId64 " budget_blocks=%" PRId64 ")\n",
+                    ecfg.block_size, ecfg.budget_blocks);
+        }
+
+        // KV-05: Quest-style block-sparse attention page selector config.
+        if (sandrune_opt_block_sparse) {
+            if (n_head_kv <= 0 || n_embd_head_k <= 0 || n_ctx_cur <= 0) {
+                SRV_ERR("SANDRUNE_BLOCK_SPARSE_ATTN incompatible model geometry (n_head_kv=%d head_dim=%d n_ctx=%d)\n",
+                        n_head_kv, n_embd_head_k, n_ctx_cur);
+                return false;
+            }
+            sandrune_block_sparse_cfg.sink_pages         = 2;
+            sandrune_block_sparse_cfg.local_window_pages = 4;
+            sandrune_block_sparse_cfg.top_k_middle       = 8;
+            sandrune_block_sparse_cfg.expected_head_dim  = static_cast<uint32_t>(n_embd_head_k);
+            sandrune_block_sparse_active = true;
+            SRV_INF("KV-05 server_block_sparse_attn active (head_dim=%u sink=%u local=%u top_k=%u)\n",
+                    sandrune_block_sparse_cfg.expected_head_dim,
+                    sandrune_block_sparse_cfg.sink_pages,
+                    sandrune_block_sparse_cfg.local_window_pages,
+                    sandrune_block_sparse_cfg.top_k_middle);
+        }
+
+        // KV-07: MLA latent KV cache planner (requires kv_lora_rank metadata).
+        if (sandrune_opt_mla_latent) {
+            int32_t kv_lora_rank = 0;
+            if (!arch.empty()) {
+                sandrune_read_model_meta_i32(model_tgt, arch + ".attention.kv_lora_rank", kv_lora_rank);
+            }
+            if (kv_lora_rank <= 0 || n_head <= 0 || n_embd_head_k <= 0 || n_embd_head_v <= 0 || n_ctx_cur <= 0) {
+                SRV_ERR("SANDRUNE_MLA_LATENT incompatible model geometry (arch='%s' kv_lora_rank=%d n_head=%d head_k=%d head_v=%d n_ctx=%d)\n",
+                        arch.c_str(), kv_lora_rank, n_head, n_embd_head_k, n_embd_head_v, n_ctx_cur);
+                return false;
+            }
+            int32_t d_r = 0;
+            if (!arch.empty()) {
+                sandrune_read_model_meta_i32(model_tgt, arch + ".attention.key_length_mla", d_r);
+            }
+            sandrune_mla_plan = server_mla_latent::plan_mla_kv_savings(
+                    static_cast<uint64_t>(n_head),
+                    static_cast<uint64_t>(n_embd_head_k),
+                    static_cast<uint64_t>(n_embd_head_v),
+                    static_cast<uint64_t>(kv_lora_rank),
+                    static_cast<uint64_t>(std::max<int32_t>(0, d_r)),
+                    static_cast<uint64_t>(n_ctx_cur),
+                    8);
+            if (!sandrune_mla_plan.valid) {
+                SRV_ERR("SANDRUNE_MLA_LATENT plan failed: %s\n", sandrune_mla_plan.error.c_str());
+                return false;
+            }
+            sandrune_mla_kv_lora_rank  = kv_lora_rank;
+            sandrune_mla_latent_active = true;
+            SRV_INF("KV-07 server_mla_latent active (kv_lora_rank=%d ratio=%.3f)\n",
+                    kv_lora_rank, sandrune_mla_plan.compression_ratio);
+        }
+
+        // KV-13: Cross-layer KV cache sharing planner.
+        if (sandrune_opt_kv_crosslayer) {
+            if (n_layer < 2 || n_head_kv <= 0 || n_embd_head_k <= 0 || n_embd_head_v <= 0 || n_ctx_cur <= 0) {
+                SRV_ERR("SANDRUNE_KV_CROSSLAYER incompatible model geometry (n_layer=%d n_head_kv=%d head_k=%d head_v=%d n_ctx=%d)\n",
+                        n_layer, n_head_kv, n_embd_head_k, n_embd_head_v, n_ctx_cur);
+                return false;
+            }
+            server_kv_crosslayer::kv_cache_dtype kv_dt = server_kv_crosslayer::kv_cache_dtype::F16;
+            if (params_base.cache_type_k != params_base.cache_type_v ||
+                !sandrune_map_ggml_kv_dtype(params_base.cache_type_k, kv_dt)) {
+                SRV_ERR("SANDRUNE_KV_CROSSLAYER unsupported or mismatched KV cache dtypes (k=%s v=%s)\n",
+                        ggml_type_name(params_base.cache_type_k), ggml_type_name(params_base.cache_type_v));
+                return false;
+            }
+            server_kv_crosslayer::kv_layer_spec spec;
+            spec.n_kv_heads = n_head_kv;
+            spec.head_dim_k = n_embd_head_k;
+            spec.head_dim_v = n_embd_head_v;
+            spec.kv_dtype   = kv_dt;
+            if (n_swa_cur > 0) {
+                sandrune_kv_crosslayer_plan = server_kv_crosslayer::build_hybrid_swa_plan(
+                        n_layer, 2, static_cast<uint64_t>(n_swa_cur), spec, static_cast<uint64_t>(n_ctx_cur));
+            } else {
+                sandrune_kv_crosslayer_plan = server_kv_crosslayer::build_yoco_kv_plan(
+                        n_layer, spec, static_cast<uint64_t>(n_ctx_cur));
+            }
+            if (!sandrune_kv_crosslayer_plan.valid) {
+                SRV_ERR("SANDRUNE_KV_CROSSLAYER plan failed: %s\n", sandrune_kv_crosslayer_plan.error.c_str());
+                return false;
+            }
+            sandrune_kv_crosslayer_active = true;
+            SRV_INF("KV-13 server_kv_crosslayer active (topology=%s layers=%d physical=%d ratio=%.3f)\n",
+                    server_kv_crosslayer::kv_topology_name(sandrune_kv_crosslayer_plan.topology),
+                    sandrune_kv_crosslayer_plan.n_layers,
+                    sandrune_kv_crosslayer_plan.physical_kv_layers,
+                    sandrune_kv_crosslayer_plan.kv_reduction_ratio);
+        }
+
+        return true;
+    }
+
+    json sandrune_build_multipliers_json() const {
+        json enabled_flags = {
+            { "radix_prefix",      sandrune_opt_radix_prefix },
+            { "cache_sched",       sandrune_opt_cache_sched },
+            { "prefix_snapshots",  sandrune_opt_prefix_snapshots },
+            { "prefix_index",      sandrune_prefix_index != nullptr },
+            { "spec_sched",        sandrune_opt_spec_sched },
+            { "kv_head_alloc",     sandrune_opt_kv_head_alloc },
+            { "kv_evict",          sandrune_opt_kv_evict },
+            { "block_sparse_attn", sandrune_opt_block_sparse },
+            { "mla_latent",        sandrune_opt_mla_latent },
+            { "kv_crosslayer",     sandrune_opt_kv_crosslayer },
+        };
+
+        json plans = json::object();
+        plans["kv_head_alloc"] = sandrune_kv_head_alloc_active ? json {
+            { "active",            true },
+            { "status",            sandrune_kv_head_status },
+            { "n_heads",           sandrune_kv_head_cfg.n_heads },
+            { "head_dim",          sandrune_kv_head_cfg.head_dim },
+            { "quantized_aligned", sandrune_kv_head_aligned },
+        } : json { { "active", false }, { "status", "disabled" } };
+
+        if (sandrune_kv_evict_active) {
+            const auto & ecfg = sandrune_kv_evict_planner.config();
+            plans["kv_evict"] = json {
+                { "active",          true },
+                { "status",          "ok" },
+                { "block_size",      ecfg.block_size },
+                { "budget_blocks",   ecfg.budget_blocks },
+                { "n_sink_blocks",   ecfg.n_sink_blocks },
+                { "n_recent_blocks", ecfg.n_recent_blocks },
+            };
+        } else {
+            plans["kv_evict"] = json { { "active", false }, { "status", "disabled" } };
+        }
+
+        plans["block_sparse_attn"] = sandrune_block_sparse_active ? json {
+            { "active",             true },
+            { "status",             "ok" },
+            { "expected_head_dim",  sandrune_block_sparse_cfg.expected_head_dim },
+            { "sink_pages",         sandrune_block_sparse_cfg.sink_pages },
+            { "local_window_pages", sandrune_block_sparse_cfg.local_window_pages },
+            { "top_k_middle",       sandrune_block_sparse_cfg.top_k_middle },
+        } : json { { "active", false }, { "status", "disabled" } };
+
+        plans["mla_latent"] = sandrune_mla_latent_active ? json {
+            { "active",            true },
+            { "status",            "ok" },
+            { "kv_lora_rank",      sandrune_mla_kv_lora_rank },
+            { "compression_ratio", sandrune_mla_plan.compression_ratio },
+            { "savings_fraction",  sandrune_mla_plan.savings_fraction },
+        } : json { { "active", false }, { "status", "disabled" } };
+
+        plans["kv_crosslayer"] = sandrune_kv_crosslayer_active ? json {
+            { "active",             true },
+            { "status",             "ok" },
+            { "topology",           server_kv_crosslayer::kv_topology_name(sandrune_kv_crosslayer_plan.topology) },
+            { "n_layers",           sandrune_kv_crosslayer_plan.n_layers },
+            { "physical_kv_layers", sandrune_kv_crosslayer_plan.physical_kv_layers },
+            { "saved_kv_bytes",     sandrune_kv_crosslayer_plan.saved_kv_bytes },
+            { "kv_reduction_ratio", sandrune_kv_crosslayer_plan.kv_reduction_ratio },
+        } : json { { "active", false }, { "status", "disabled" } };
+
+        plans["spec_sched"] = sandrune_spec_sched_active ? json {
+            { "active",              true },
+            { "status",              "ok" },
+            { "ubatch_budget",       sandrune_spec_sched.config.ubatch_budget },
+            { "max_slots",           sandrune_spec_sched.config.max_slots },
+            { "verify_bucket_width", sandrune_spec_sched.config.verify_bucket_width },
+            { "max_draft_len",       sandrune_spec_sched.config.max_draft_len },
+        } : json { { "active", false }, { "status", "disabled" } };
+
+        plans["prefix_index"] = sandrune_prefix_index != nullptr ? json {
+            { "active",       true },
+            { "status",       "ok" },
+            { "dir_set",      !sandrune_prefix_index_dir.empty() },
+            { "total_bytes",  sandrune_prefix_index->total_bytes() },
+            { "model_fp",     server_prefix_index::hash_to_hex(sandrune_base_fp.model) },
+            { "kv_policy_fp", server_prefix_index::hash_to_hex(sandrune_base_fp.kv_policy) },
+            { "rope_fp",      server_prefix_index::hash_to_hex(sandrune_base_fp.rope) },
+        } : json { { "active", false }, { "status", "disabled" } };
+
+        json counters = {
+            { "radix_hits",               slot_sched.radix_hits },
+            { "radix_matched_blocks",     slot_sched.radix_matched_blocks },
+            { "cache_sched_hits",         slot_sched.cache_sched_hits },
+            { "snapshot_count",           slot_sched.snapshot_store.snapshot_count() },
+            { "snapshot_hits",            slot_sched.snapshot_hits },
+            { "prefix_index_entries",     sandrune_prefix_index ? sandrune_prefix_index->size() : static_cast<size_t>(0) },
+            { "prefix_index_hits",        sandrune_prefix_index_hits },
+            { "spec_sched_batches",       sandrune_spec_sched_batches },
+            { "spec_sched_verify_groups", sandrune_spec_sched_verify_groups },
+            { "spec_sched_clamped_slots", sandrune_spec_sched_clamped_slots },
+        };
+
+        return json {
+            { "enabled_flags", enabled_flags },
+            { "plans",         plans },
+            { "counters",      counters },
+        };
+    }
+
     std::string model_name; // name of the loaded model, to be used by API
     std::set<std::string> model_aliases; // additional names for the model
     std::set<std::string> model_tags;    // informational tags
@@ -1292,6 +1907,8 @@ private:
         kloop_v3_auto_active = false;
         kloop_tier_cursor    = 0;
         kloop_n_probes       = 0;
+
+        sandrune_reset_wiring();
 
         llama_init.reset();
 
@@ -1482,6 +2099,8 @@ private:
         kloop_v3_auto_active = false;
         kloop_tier_cursor    = 0;
         kloop_n_probes       = 0;
+
+        sandrune_reset_wiring();
 
         if (has_minicpm5_loop_env) {
             // Load model once first so we can check whether opt-in .kloop v3 auto routing is active
@@ -2124,6 +2743,11 @@ private:
         model_aliases = params_base.model_alias;
         model_tags    = params_base.model_tags;
 
+        if (!sandrune_init_wiring(n_total_slots)) {
+            destroy();
+            return false;
+        }
+
         // propagate new defaults back to caller
         params = params_base;
 
@@ -2332,6 +2956,10 @@ private:
 
                 if (slot.prompt_save(*prompt_cache)) {
                     SLT_DBG(slot, "%s", "__TEST_TAG_CACHE_IDLE_SLOT__\n");
+                    if (slot_sched.enable_radix_prefix || slot_sched.enable_prefix_snapshots) {
+                        const size_t state_sz = llama_state_seq_get_size_ext(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
+                        slot_sched.record_cached_prefix(slot.prompt, state_sz);
+                    }
                     prompt_cache->update();
                 }
 
@@ -2349,7 +2977,12 @@ private:
 
         const int64_t t_start = ggml_time_us();
 
-        slot.prompt_save(*prompt_cache);
+        if (slot.prompt_save(*prompt_cache)) {
+            if (slot_sched.enable_radix_prefix || slot_sched.enable_prefix_snapshots) {
+                const size_t state_sz = llama_state_seq_get_size_ext(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
+                slot_sched.record_cached_prefix(slot.prompt, state_sz);
+            }
+        }
 
         const auto lora = get_task_lora(task);
 
@@ -3808,6 +4441,30 @@ private:
                         break;
                     }
 
+                    const size_t total_saved_bytes = nwrite + nwrite_ckpt + nwrite_dft;
+                    if (!slot->prompt.tokens.empty() && !slot->prompt.tokens.has_mtmd) {
+                        slot_sched.record_cached_prefix(slot->prompt, total_saved_bytes);
+                        if (sandrune_prefix_index && server_prefix_index::is_valid_slot_filename(filename)) {
+                            const auto & toks = slot->prompt.tokens.get_tokens();
+                            server_prefix_index::entry entry;
+                            entry.key_fp            = sandrune_slot_index_fp(
+                                    slot->prompt.lora, slot->prompt.kloop_plan_index, slot->prompt.kloop_plan_digest);
+                            entry.prefix_token_hash = server_prefix_index::hash_tokens(toks);
+                            entry.prefix_len        = static_cast<uint64_t>(toks.size());
+                            entry.slot_filename     = filename;
+                            entry.hit_count         = 0;
+                            entry.byte_size         = static_cast<uint64_t>(total_saved_bytes);
+                            const auto ins = sandrune_prefix_index->insert(entry);
+                            if (ins.code == server_prefix_index::status::ok) {
+                                const auto st = sandrune_prefix_index->save(sandrune_prefix_index_path);
+                                if (st != server_prefix_index::status::ok) {
+                                    SRV_WRN("SV-06 prefix index save failed after slot save: %s\n",
+                                            server_prefix_index::status_to_str(st));
+                                }
+                            }
+                        }
+                    }
+
                     const int64_t t_end = ggml_time_us();
                     const double t_save_ms = (t_end - t_start) / 1000.0;
 
@@ -3817,7 +4474,7 @@ private:
                     res->filename = filename;
                     res->is_save  = true;
                     res->n_tokens = slot->prompt.tokens.size();
-                    res->n_bytes  = nwrite + nwrite_ckpt + nwrite_dft;
+                    res->n_bytes  = total_saved_bytes;
                     res->t_ms     = t_save_ms;
                     queue_results.send(std::move(res));
                 } break;
@@ -3876,6 +4533,33 @@ private:
                     // nread is the end offset of the llama state payload within the file
                     const size_t nread_ckpt = load_slot_checkpoints(filepath, nread, *slot);
                     const size_t nread_dft  = load_slot_draft(filepath, nread + nread_ckpt, *slot);
+
+                    if (sandrune_prefix_index && !slot->prompt.tokens.empty() && !slot->prompt.tokens.has_mtmd) {
+                        const auto & toks = slot->prompt.tokens.get_tokens();
+                        const auto fp = sandrune_slot_index_fp(
+                                slot->prompt.lora, slot->prompt.kloop_plan_index, slot->prompt.kloop_plan_digest);
+                        const auto tok_hash = server_prefix_index::hash_tokens(toks);
+                        server_prefix_index::entry hit_entry;
+                        const auto verify_fn = [&](const server_prefix_index::entry & cand,
+                                                   const int32_t * query_tokens,
+                                                   size_t query_len) {
+                            if (cand.slot_filename != filename || query_len != cand.prefix_len || toks.size() != cand.prefix_len) {
+                                return false;
+                            }
+                            return std::equal(toks.begin(), toks.end(), query_tokens);
+                        };
+                        const auto st = sandrune_prefix_index->lookup_exact(
+                                fp, tok_hash, static_cast<uint64_t>(toks.size()),
+                                toks.data(), toks.size(), verify_fn, hit_entry);
+                        if (st == server_prefix_index::status::ok) {
+                            sandrune_prefix_index_hits++;
+                            const auto save_st = sandrune_prefix_index->save(sandrune_prefix_index_path);
+                            if (save_st != server_prefix_index::status::ok) {
+                                SRV_WRN("SV-06 prefix index save failed after slot restore hit: %s\n",
+                                        server_prefix_index::status_to_str(save_st));
+                            }
+                        }
+                    }
 
                     const int64_t t_end = ggml_time_us();
                     const double t_restore_ms = (t_end - t_start) / 1000.0;
@@ -4540,6 +5224,39 @@ private:
 
         // generate the actual drafts (if any)
         if (!drafting.empty()) {
+            // opt-in SV-05 speculative-aware continuous batching advisory and draft budget clamping
+            if (sandrune_spec_sched_active) {
+                std::vector<server_spec_slot> spec_slots;
+                spec_slots.reserve(drafting.size());
+                for (const server_slot * s : drafting) {
+                    if (s == nullptr || s->id < 0) {
+                        continue;
+                    }
+                    server_spec_slot ss;
+                    ss.slot_id     = s->id;
+                    ss.kind        = server_spec_slot_kind::SPEC_VERIFY;
+                    ss.priority    = server_spec_priority::INTERACTIVE;
+                    ss.draft_len   = std::max<int32_t>(0, common_speculative_get_draft_params(spec.get(), s->id).n_max);
+                    ss.wait_ticks  = 0;
+                    ss.is_ready    = true;
+                    ss.was_running = true;
+                    spec_slots.push_back(ss);
+                }
+                if (!spec_slots.empty()) {
+                    const auto splan = sandrune_spec_sched.schedule(spec_slots);
+                    if (splan.ok) {
+                        sandrune_spec_sched_batches++;
+                        sandrune_spec_sched_verify_groups += static_cast<uint64_t>(splan.verify_groups.size());
+                        sandrune_spec_sched_clamped_slots += static_cast<uint64_t>(splan.clamped_draft_slots.size());
+                        for (const auto & entry : splan.entries) {
+                            if (entry.clamped && entry.slot_id >= 0) {
+                                common_speculative_get_draft_params(spec.get(), entry.slot_id).n_max = entry.scheduled_draft;
+                            }
+                        }
+                    }
+                }
+            }
+
             // While yielding, the worker can inspect metrics and slots. Prompt
             // mutations resume only after the synchronous draft call returns.
             queue_tasks.yield_to_queue([&]() {
@@ -6704,7 +7421,9 @@ void server_routes::init_routes() {
             std::unique_lock<std::mutex> lock(mutex_cache);
             res->ok(cached_props);
         } else {
-            res->ok(get_res_props(*meta, params, false));
+            json props = get_res_props(*meta, params, false);
+            props["sandrune_multipliers"] = ctx_server.get_sandrune_multipliers();
+            res->ok(props);
         }
         return res;
     };
@@ -8102,6 +8821,7 @@ void server_routes::update_cached_responses(bool is_sleeping) {
     if (is_sleeping) {
         cached_models  = get_res_models(*meta);
         cached_props   = get_res_props(*meta, params, true);
+        cached_props["sandrune_multipliers"] = ctx_server.get_sandrune_multipliers();
         cached_metrics = ctx_server.get_metrics();
 
         should_reset_buckets = false;

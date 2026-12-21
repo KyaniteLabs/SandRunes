@@ -1,11 +1,17 @@
 #pragma once
 
 #include "server-common.h"
+#include "server-cache-sched.h"
+#include "server-prefix-index.h"
+#include "server-prefix-snapshot.h"
+#include "server-radix-tree.h"
 #include "server-task.h"
 
 #include <array>
 #include <list>
 #include <memory>
+#include <string>
+#include <unordered_map>
 #include <vector>
 
 // which prompt goes to which slot: slot prompt state, prompt cache and slot selection
@@ -183,6 +189,49 @@ struct server_slot_plan {
 // decides only, the caller applies the plan
 struct server_slot_sched {
     float slot_prompt_similarity = 0.0f;
+
+    // opt-in Tier 1-3 prefix/cache scheduling flags (all default off)
+    bool        enable_radix_prefix     = false; // SANDRUNE_RADIX_PREFIX=1 (KV-01)
+    bool        enable_cache_sched      = false; // SANDRUNE_CACHE_SCHED=1 (SV-02)
+    bool        enable_prefix_snapshots = false; // SANDRUNE_PREFIX_SNAPSHOTS=1 (KV-08)
+    std::string prefix_index_dir;                // SANDRUNE_PREFIX_INDEX_DIR=<dir> (SV-06)
+
+    // optional SV-02 cache-aware scheduler config and isolation fingerprints
+    server_cache_sched_config cache_sched_config;
+    std::string model_fingerprint     = "default-model";
+    std::string kv_policy_fingerprint = "default-kv";
+    std::string rope_fingerprint      = "default-rope";
+    std::string recurrent_state_tag;
+
+    // opt-in runtime tracking stores and counters (used only when flags are enabled)
+    mutable server_radix_tree                       radix_tree{16, 4096};
+    mutable server_prefix_snapshot_store            snapshot_store{0};
+    mutable std::unordered_map<std::string, uint64_t> snapshot_index;
+    mutable uint64_t                                radix_hits             = 0;
+    mutable uint64_t                                radix_matched_blocks   = 0;
+    mutable uint64_t                                cache_sched_hits       = 0;
+    mutable uint64_t                                snapshot_hits          = 0;
+    mutable int64_t                                 next_radix_block_id    = 0;
+    mutable int64_t                                 next_snapshot_block_id = 0;
+
+    // builds a deterministic SHA-256 policy fingerprint binding model, KV policy,
+    // RoPE config, LoRA adapters, and .kloop v3 plan index/digest
+    std::string compute_policy_fingerprint(
+            const std::vector<common_adapter_lora_info> & lora,
+            int32_t                                       kloop_plan_index,
+            const std::array<uint8_t, 32> &               kloop_plan_digest) const;
+
+    // builds KV-08 snapshot fingerprints isolated by policy fingerprint
+    server_prefix_fingerprints make_snapshot_fingerprints(
+            const std::vector<common_adapter_lora_info> & lora,
+            int32_t                                       kloop_plan_index,
+            const std::array<uint8_t, 32> &               kloop_plan_digest) const;
+
+    // mirrors a saved prompt prefix into the opt-in KV-01 radix tree and/or KV-08 snapshot store
+    void record_cached_prefix(const server_prompt & prompt, size_t state_bytes = 0) const;
+
+    // clears opt-in radix/snapshot tracking state while preserving configuration flags
+    void reset_prefix_state() const;
 
     // idle slots that lose the least by being reused: empty slots first, then the least recently used ones
     std::vector<int> get_free_slots(const std::vector<server_slot_info> & slots, size_t n_slots_needed, int exclude_id_slot) const;
