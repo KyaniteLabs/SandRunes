@@ -203,17 +203,26 @@ def _strict_bool(val: Any, name: str) -> bool:
     return val
 
 
+MAX_DEVICE_VRAM_GIB = 1e6
+MAX_DEVICE_FP16_TFLOPS = 1e5
+MAX_DEVICE_MEM_BW_GBPS = 1e5
+MAX_STRICT_INT = 2**31 - 1
+
+
 def _strict_int(
     val: Any,
     name: str,
     *,
     min_value: int = 1,
+    max_value: int = MAX_STRICT_INT,
     allowed: tuple[int, ...] | None = None,
 ) -> int:
     if type(val) is not int:
         raise ValueError(f"{name} must be an int (not bool), got {type(val).__name__}")
     if val < min_value:
         raise ValueError(f"{name} must be >= {min_value}, got {val}")
+    if val > max_value:
+        raise ValueError(f"{name} must be <= {max_value}, got {val}")
     if allowed is not None and val not in allowed:
         raise ValueError(f"{name} must be one of {allowed}, got {val}")
     return val
@@ -265,15 +274,39 @@ def _reject_json_constant(token: str) -> Any:
     raise ValueError(f"non-finite JSON constant rejected: {token}")
 
 
+def _strict_parse_float(token: str) -> float:
+    fval = float(token)
+    if not math.isfinite(fval):
+        raise ValueError(f"non-finite JSON float rejected: {token}")
+    return fval
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate JSON key rejected: {key!r}")
+        obj[key] = value
+    return obj
+
+
 def strict_json_loads(raw: str) -> Any:
-    """Parse JSON strictly, rejecting NaN, Infinity, -Infinity, and control chars."""
+    """Parse JSON strictly, rejecting NaN, Infinity, -Infinity, 1e400, dup keys, and control chars."""
     if type(raw) is not str:
         raise ValueError(f"JSON input must be a str, got {type(raw).__name__}")
     if _has_control_chars(raw.replace("\n", "").replace("\r", "").replace("\t", "")):
         raise ValueError("JSON input must not contain control characters")
     if not raw.isascii():
         raise ValueError("JSON input must be strictly ASCII")
-    return json.loads(raw, parse_constant=_reject_json_constant)
+    try:
+        return json.loads(
+            raw,
+            parse_constant=_reject_json_constant,
+            parse_float=_strict_parse_float,
+            object_pairs_hook=_reject_duplicate_json_keys,
+        )
+    except (json.JSONDecodeError, RecursionError) as exc:
+        raise ValueError(f"invalid JSON input: {exc}") from exc
 
 
 def strict_json_dumps(payload: Any, *, indent: int | None = 2) -> str:
@@ -307,9 +340,24 @@ def _validate_device(device: Any) -> DeviceVulkanProfile:
         )
     _strict_nonempty_str(device.name, "device.name")
     _strict_enum(device.vendor, "device.vendor", VALID_VENDORS)
-    _strict_positive_float(device.vram_gib, "device.vram_gib")
-    _strict_positive_float(device.fp16_tflops, "device.fp16_tflops")
-    _strict_positive_float(device.mem_bw_gbps, "device.mem_bw_gbps")
+    _strict_range_float(
+        _strict_positive_float(device.vram_gib, "device.vram_gib"),
+        "device.vram_gib",
+        0.0,
+        MAX_DEVICE_VRAM_GIB,
+    )
+    _strict_range_float(
+        _strict_positive_float(device.fp16_tflops, "device.fp16_tflops"),
+        "device.fp16_tflops",
+        0.0,
+        MAX_DEVICE_FP16_TFLOPS,
+    )
+    _strict_range_float(
+        _strict_positive_float(device.mem_bw_gbps, "device.mem_bw_gbps"),
+        "device.mem_bw_gbps",
+        0.0,
+        MAX_DEVICE_MEM_BW_GBPS,
+    )
     _strict_int(device.shmem_bytes, "device.shmem_bytes", min_value=MIN_SHMEM_BYTES)
     _strict_bool(device.has_coopmat, "device.has_coopmat")
     return device

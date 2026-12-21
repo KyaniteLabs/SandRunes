@@ -446,11 +446,30 @@ class TestFailClosedValidation(unittest.TestCase):
             with self.assertRaises(ValueError):
                 mp.VisionTilingRequest(448, 448, 14, 448, 4, 2, 1024, 12, 1, bad)
 
-        # Overflow on huge integer dimension during float conversion -> ValueError (not OverflowError)
-        dev = _nvidia_device()
-        huge_req = mp.VisionTilingRequest(10**400, 448, 14, 448, 4, 2, 1024, 12, 1, 0.0)
+        # Overflow/bound rejection on huge integer dimension -> ValueError (not OverflowError)
         with self.assertRaises(ValueError):
-            mp.plan_vit_tiling(huge_req, dev)
+            mp.VisionTilingRequest(10**400, 448, 14, 448, 4, 2, 1024, 12, 1, 0.0)
+        with self.assertRaises(ValueError):
+            mp._safe_float(10**400, "huge")
+
+    def test_rejects_extreme_device_profile_floats(self) -> None:
+        for bad_vram in (1e308, mp.MAX_DEVICE_VRAM_GIB + 1.0):
+            with self.assertRaises(ValueError):
+                mp.DeviceVulkanProfile("dev", "nvidia", bad_vram, 10.0, 100.0, 32768, True)
+        for bad_tflops in (1e308, mp.MAX_DEVICE_FP16_TFLOPS + 1.0):
+            with self.assertRaises(ValueError):
+                mp.DeviceVulkanProfile("dev", "nvidia", 8.0, bad_tflops, 100.0, 32768, True)
+        for bad_bw in (1e308, mp.MAX_DEVICE_MEM_BW_GBPS + 1.0):
+            with self.assertRaises(ValueError):
+                mp.DeviceVulkanProfile("dev", "nvidia", 8.0, 10.0, bad_bw, 32768, True)
+        dev = _nvidia_device()
+        object.__setattr__(dev, "vram_gib", 1e308)
+        with self.assertRaises(ValueError):
+            mp.plan_vit_tiling(mp.VisionTilingRequest(448, 448, 14, 448, 4, 2, 1024, 12, 1, 0.0), dev)
+        with self.assertRaises(ValueError):
+            mp.plan_conv_split_k(mp.ConvSplitKRequest(1, 32, 32, 8, 8, 1, 3, 3, 1, 1, 2), dev)
+        with self.assertRaises(ValueError):
+            mp.plan_group_norm_dispatch(mp.GroupNormRequest(1, 32, 8, 64), dev)
 
     def test_rejects_bad_dims_and_divisibility(self) -> None:
         with self.assertRaises(ValueError):
@@ -491,9 +510,20 @@ class TestFailClosedValidation(unittest.TestCase):
                 mp.DeviceVulkanProfile(bad_name, "nvidia", 8.0, 10.0, 100.0, 32768, True)
 
     def test_strict_json_rejects_non_finite_and_control(self) -> None:
-        for raw in ("NaN", '{"v": Infinity}', '{"v": -Infinity}', '{"v": "a\x00b"}', '{"v": "\u2603"}'):
+        for raw in (
+            "NaN",
+            '{"v": Infinity}',
+            '{"v": -Infinity}',
+            '{"a": 1e400}',
+            '{"a": 1, "a": 2}',
+            '{"v": "a\x00b"}',
+            '{"v": "\u2603"}',
+        ):
             with self.assertRaises(ValueError):
                 mp.strict_json_loads(raw)
+        with self.assertRaises(ValueError) as cm:
+            mp.strict_json_loads("[" * 20000 + "]" * 20000)
+        self.assertIn("recursion", str(cm.exception).lower())
         with self.assertRaises(ValueError):
             mp.strict_json_dumps({"bad": float("nan")})
         roundtrip = mp.strict_json_loads(mp.strict_json_dumps({"ok": 1, "arr": [2, 3]}))
