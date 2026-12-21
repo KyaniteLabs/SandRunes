@@ -4,10 +4,10 @@
 // shape-specialized autotune databases (schema: sandrune.autotune_db_ke05.v1).
 //
 // Matches tools/sandrune/evolve/autotune_db.py strictly:
-// - Fail closed on missing, symlink, non-regular, empty, oversized, corrupt,
+// - Fail closed on missing, leaf symlink, non-regular, empty, oversized, corrupt,
 //   duplicate-key, non-finite, schema-mismatched, or non-WIN payloads.
 // - Zero raw assert calls, zero atoi/stoi/stoul, zero setenv/unsetenv.
-// - Uses POSIX open(O_NOFOLLOW) + fstat + bounded read on non-Windows hosts.
+// - Uses POSIX open(O_NOFOLLOW | O_NONBLOCK) + fstat + bounded read on non-Windows hosts.
 // - Default off unless SANDRUNE_AUTOTUNE_DB is explicitly set by the caller.
 
 #include <algorithm>
@@ -727,6 +727,9 @@ inline bool read_file_no_symlink(const std::string & path, std::string & out, st
     int flags = O_RDONLY;
 #ifdef O_NOFOLLOW
     flags |= O_NOFOLLOW;
+#endif
+#ifdef O_NONBLOCK
+    flags |= O_NONBLOCK;
 #endif
     const int fd = ::open(path.c_str(), flags);
     if (fd < 0) {

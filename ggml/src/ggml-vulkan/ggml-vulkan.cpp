@@ -9693,7 +9693,12 @@ static bool ggml_vk_tier13_check_mul_mm(
                 ggml_vk_fp8::mode_name(dec.mode), ggml_vk_fp8::reason_name(dec.reason),
                 dec.use_quant_gemm ? 1 : 0);
         }
-        if (!dec.use_quant_gemm && src0_type == GGML_TYPE_F8_E4M3 &&
+        // Advisory log-only mode: do not force full F8->F16 dequant fallback on
+        // working shapes (e.g. DECODE_BATCH_TOO_SMALL, UNALIGNED_TILE,
+        // UNSUPPORTED_ARCH, UNSUPPORTED_VENDOR). Only force fallback on a
+        // parity-gate failure.
+        if (dec.reason == ggml_vk_fp8::fallback_reason_t::PARITY_GATE_FAILED &&
+            src0_type == GGML_TYPE_F8_E4M3 &&
             device->pipeline_dequant[GGML_TYPE_F8_E4M3] != nullptr) {
             return true;
         }

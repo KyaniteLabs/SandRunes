@@ -334,6 +334,7 @@ void test_autotune_fail_closed_files(test_state & st) {
     const std::string empty_path = base + "/empty.json";
     const std::string bad_path   = base + "/bad.json";
     const std::string big_path   = base + "/big.json";
+    const std::string fifo_path  = base + "/pipe.json";
 
     const std::string valid_json = make_canonical_db_json(
         "nvidia", "0x1f11", "550.120", "mul_mm_cm1", "q4_K", "none",
@@ -342,6 +343,7 @@ void test_autotune_fail_closed_files(test_state & st) {
     CHECK(::symlink(valid_path.c_str(), link_path.c_str()) == 0);
     CHECK(write_raw_file(empty_path, "", 0u));
     CHECK(write_raw_file(bad_path, "{corrupt", 8u));
+    CHECK(::mkfifo(fifo_path.c_str(), 0600) == 0);
 
     // Create oversized (> 16 MiB) sparse regular file.
     const int big_fd = ::open(big_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
@@ -384,10 +386,15 @@ void test_autotune_fail_closed_files(test_state & st) {
     CHECK(!db.load_from_file(big_path, err));
     CHECK(!db.is_loaded());
 
+    // FIFO fails closed immediately without hanging (requires O_NONBLOCK).
+    CHECK(!db.load_from_file(fifo_path, err));
+    CHECK(!db.is_loaded());
+
     // Control char in path fails closed.
     CHECK(!db.load_from_file(std::string("bad\npath.json"), err));
     CHECK(!db.is_loaded());
 
+    ::unlink(fifo_path.c_str());
     ::unlink(link_path.c_str());
     ::unlink(valid_path.c_str());
     ::unlink(empty_path.c_str());
