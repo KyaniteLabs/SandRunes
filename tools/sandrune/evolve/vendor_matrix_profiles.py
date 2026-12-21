@@ -1,0 +1,1665 @@
+"""QT-07 vendor matrix-core device profiles and tile genome space.
+
+Schema: ``sandrune.vendor_matrix_profiles_qt07.v1``.
+
+Covers modern matrix-core GPU architectures matching ``device_profiles.py`` and
+``kernel_space.py`` field conventions:
+  - ``nvidia_ada`` (sm_89): VK_KHR_cooperative_matrix, 16x16x16 F16/BF16/FP8,
+    16x16x32 INT8, warp=32, shmem=100 KiB, FP8 E4M3/E5M2.
+  - ``nvidia_blackwell`` (sm_100/sm_120): VK_NV_cooperative_matrix2,
+    FP8/FP4/MXFP4/F16/BF16/INT8, warp=32, shmem=228 KiB.
+  - ``amd_rdna3`` (gfx11): VK_KHR_cooperative_matrix WMMA 16x16x16
+    F16/BF16/INT8, wave=32, shmem=64 KiB (no native FP8/FP4).
+  - ``amd_rdna4`` (gfx12): VK_KHR_cooperative_matrix WMMA 16x16x16
+    F16/BF16/FP8/INT8, wave=32, shmem=64 KiB (no native FP4).
+  - ``intel_xe2`` (BMG/LNL): VK_KHR_cooperative_matrix XMX
+    8x16x16 / 16x16x16 F16/BF16/INT8, subgroup=16, shmem=128 KiB
+    (no native FP8/FP4).
+
+Falsified regimes (non-coopmat devices such as RDNA2, Intel UHD Gen9, CPU,
+Metal, AGX violations, and unsupported FP8/FP4 dtypes) fail closed.
+
+CLI:
+    python3 -m tools.sandrune.evolve.vendor_matrix_profiles list [--json]
+    python3 -m tools.sandrune.evolve.vendor_matrix_profiles generate \
+        --profile nvidia_ada --quant fp8 [--max-shmem-bytes N] [--json]
+    python3 -m tools.sandrune.evolve.vendor_matrix_profiles validate \
+        --profile nvidia_ada --genome '<json>' [--max-shmem-bytes N] [--json]
+"""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+import hashlib
+import json
+import math
+from pathlib import Path
+import sys
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+
+from .device_profiles import DEVICE_PROFILES, DeviceProfile, compute_occupancy
+from .kernel_space import QUANT_SPECS
+
+SCHEMA = "sandrune.vendor_matrix_profiles_qt07.v1"
+
+_MAX_SAFE_INT = 1 << 30
+_MAX_GENOME_FILE_BYTES = 1 << 20
+_MAX_STAGE_DEPTH = 4
+_VALID_ACC_DTYPES: Tuple[str, ...] = ("f16", "f32")
+_VALID_GENOME_KEYS: frozenset[str] = frozenset({
+    "profile_id",
+    "quant",
+    "bm",
+    "bn",
+    "bk",
+    "wm",
+    "wn",
+    "mma_m",
+    "mma_n",
+    "mma_k",
+    "n_warps",
+    "num_stages",
+    "stage_bytes",
+    "elem_bytes",
+    "acc_dtype",
+})
+_REQUIRED_GENOME_KEYS: Tuple[str, ...] = (
+    "profile_id",
+    "quant",
+    "bm",
+    "bn",
+    "bk",
+    "wm",
+    "wn",
+    "mma_m",
+    "mma_n",
+    "mma_k",
+    "n_warps",
+)
+
+
+class VendorMatrixProfileError(ValueError):
+    """Fail-closed error for invalid profiles, quants, genomes, or CLI inputs."""
+
+
+def _has_control_chars(value: str) -> bool:
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+
+
+def _strict_str(value: Any, name: str) -> str:
+    if type(value) is not str:
+        raise VendorMatrixProfileError(f"{name} must be a str, got {type(value).__name__}")
+    if _has_control_chars(value):
+        raise VendorMatrixProfileError(f"{name} must not contain control characters")
+    if not value or value != value.strip():
+        raise VendorMatrixProfileError(f"{name} must be a non-empty trimmed str")
+    return value
+
+
+def _strict_int(value: Any, name: str, *, min_value: int = 1, max_value: int = _MAX_SAFE_INT) -> int:
+    if isinstance(value, bool) or type(value) is not int:
+        raise VendorMatrixProfileError(f"{name} must be an int (not bool), got {type(value).__name__}")
+    if value < min_value:
+        raise VendorMatrixProfileError(f"{name} must be >= {min_value}, got {value}")
+    if value > max_value:
+        raise VendorMatrixProfileError(f"{name} exceeds safe limit {max_value}")
+    return value
+
+
+def _strict_positive_float(value: Any, name: str, *, max_value: float = 1e6) -> float:
+    if isinstance(value, bool) or type(value) not in (int, float):
+        raise VendorMatrixProfileError(
+            f"{name} must be int or float (not bool), got {type(value).__name__}"
+        )
+    if type(value) is int and abs(value) > _MAX_SAFE_INT:
+        raise VendorMatrixProfileError(f"{name} exceeds safe magnitude")
+    try:
+        fval = float(value)
+    except OverflowError as exc:
+        raise VendorMatrixProfileError(f"{name} overflows float") from exc
+    if not math.isfinite(fval):
+        raise VendorMatrixProfileError(f"{name} must be finite, got {value!r}")
+    if fval <= 0.0:
+        raise VendorMatrixProfileError(f"{name} must be > 0, got {fval!r}")
+    if fval > max_value:
+        raise VendorMatrixProfileError(f"{name} exceeds safe limit {max_value}")
+    return fval
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise VendorMatrixProfileError(f"Non-finite JSON constant rejected: {token!r}")
+
+
+def _reject_duplicate_keys(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for key, val in pairs:
+        if key in out:
+            raise VendorMatrixProfileError(f"Duplicate JSON object key rejected: {key!r}")
+        out[key] = val
+    return out
+
+
+def _strict_json_loads(raw_text: str, name: str = "JSON") -> Any:
+    if type(raw_text) is not str:
+        raise VendorMatrixProfileError(f"{name} input must be a str")
+    if "\x00" in raw_text:
+        raise VendorMatrixProfileError(f"{name} must not contain NUL bytes")
+    try:
+        return json.loads(
+            raw_text,
+            parse_constant=_reject_json_constant,
+            object_pairs_hook=_reject_duplicate_keys,
+        )
+    except VendorMatrixProfileError:
+        raise
+    except (json.JSONDecodeError, ValueError) as exc:
+        raise VendorMatrixProfileError(f"Invalid {name}: {exc}") from exc
+
+
+def _strict_json_dumps(payload: Any, *, indent: Optional[int] = None) -> str:
+    try:
+        return json.dumps(
+            payload,
+            sort_keys=True,
+            indent=indent,
+            allow_nan=False,
+            ensure_ascii=True,
+        )
+    except (TypeError, ValueError) as exc:
+        raise VendorMatrixProfileError(f"Failed to serialize strict JSON: {exc}") from exc
+
+
+def _parse_cli_int(raw: str, name: str, *, min_value: int = 1, max_value: int = _MAX_SAFE_INT) -> int:
+    _strict_str(raw, name)
+    if raw.startswith("+") or raw.startswith("-") or not raw.isascii() or not raw.isdigit():
+        raise VendorMatrixProfileError(f"{name} must be a base-10 non-negative integer")
+    if len(raw) > 12:
+        raise VendorMatrixProfileError(f"{name} exceeds safe magnitude")
+    return _strict_int(int(raw, 10), name, min_value=min_value, max_value=max_value)
+
+
+def _ceil_div(num: int, den: int) -> int:
+    return (num + den - 1) // den
+
+
+def _ab_bytes_exact(bm: int, bn: int, bk: int, elem_bits: int) -> int:
+    ab_bits = (bm * bk + bk * bn) * elem_bits
+    return _ceil_div(ab_bits, 8)
+
+
+@dataclass(frozen=True)
+class MmaShape:
+    """Hardware cooperative-matrix / WMMA / XMX tile shape (M x N x K)."""
+
+    m: int
+    n: int
+    k: int
+
+    def __post_init__(self) -> None:
+        _strict_int(self.m, "mma.m")
+        _strict_int(self.n, "mma.n")
+        _strict_int(self.k, "mma.k")
+
+    def as_tuple(self) -> Tuple[int, int, int]:
+        return (self.m, self.n, self.k)
+
+    def to_dict(self) -> Dict[str, int]:
+        return {"m": self.m, "n": self.n, "k": self.k}
+
+
+@dataclass(frozen=True)
+class QuantMatrixSpec:
+    """Matrix-core staging and capability specification for a quant/dtype."""
+
+    name: str
+    elem_bits: int
+    category: str
+    block_k: int
+    block_bytes: int
+    mma_dtype_key: str
+    requires_fp8: bool = False
+    requires_fp4: bool = False
+    requires_mxfp4: bool = False
+    requires_int: bool = False
+    stages_as_f16: bool = False
+    throughput_mult: float = 1.0
+    scale_bytes_per_block: int = 0
+
+    @property
+    def elem_bytes(self) -> float:
+        return self.elem_bits / 8.0
+
+    @property
+    def global_elem_bytes(self) -> float:
+        return self.block_bytes / float(self.block_k)
+
+
+_NATIVE_MATRIX_QUANTS: Dict[str, QuantMatrixSpec] = {
+    "f16": QuantMatrixSpec(
+        name="f16", elem_bits=16, category="fp16", block_k=1, block_bytes=2,
+        mma_dtype_key="f16", throughput_mult=1.0,
+    ),
+    "bf16": QuantMatrixSpec(
+        name="bf16", elem_bits=16, category="bf16", block_k=1, block_bytes=2,
+        mma_dtype_key="bf16", throughput_mult=1.0,
+    ),
+    "fp8": QuantMatrixSpec(
+        name="fp8", elem_bits=8, category="fp8", block_k=1, block_bytes=1,
+        mma_dtype_key="fp8", requires_fp8=True, throughput_mult=2.0,
+    ),
+    "fp8_e4m3": QuantMatrixSpec(
+        name="fp8_e4m3", elem_bits=8, category="fp8", block_k=1, block_bytes=1,
+        mma_dtype_key="fp8", requires_fp8=True, throughput_mult=2.0,
+    ),
+    "fp8_e5m2": QuantMatrixSpec(
+        name="fp8_e5m2", elem_bits=8, category="fp8", block_k=1, block_bytes=1,
+        mma_dtype_key="fp8", requires_fp8=True, throughput_mult=2.0,
+    ),
+    "int8": QuantMatrixSpec(
+        name="int8", elem_bits=8, category="int8", block_k=1, block_bytes=1,
+        mma_dtype_key="int8", requires_int=True, throughput_mult=2.0,
+    ),
+    "fp4": QuantMatrixSpec(
+        name="fp4", elem_bits=4, category="fp4", block_k=1, block_bytes=1,
+        mma_dtype_key="fp4", requires_fp4=True, throughput_mult=4.0,
+    ),
+    "mxfp4": QuantMatrixSpec(
+        name="mxfp4", elem_bits=4, category="mxfp4", block_k=32, block_bytes=17,
+        mma_dtype_key="fp4", requires_fp4=True, requires_mxfp4=True,
+        throughput_mult=4.0, scale_bytes_per_block=1,
+    ),
+    "nvfp4": QuantMatrixSpec(
+        name="nvfp4", elem_bits=4, category="fp4", block_k=16, block_bytes=9,
+        mma_dtype_key="fp4", requires_fp4=True, throughput_mult=4.0,
+        scale_bytes_per_block=1,
+    ),
+}
+
+
+def _build_quant_specs() -> Dict[str, QuantMatrixSpec]:
+    specs: Dict[str, QuantMatrixSpec] = dict(_NATIVE_MATRIX_QUANTS)
+    # Standard ggml quantized weights dequantize into FP16 shared-memory tiles
+    # before cooperative-matrix MMA.
+    for qname, qmeta in QUANT_SPECS.items():
+        if qname in specs or qname in ("f32", "q1_0"):
+            continue
+        specs[qname] = QuantMatrixSpec(
+            name=qname,
+            elem_bits=16,
+            category="dequant_f16",
+            block_k=qmeta["block_k"],
+            block_bytes=qmeta["block_bytes"],
+            mma_dtype_key="f16",
+            stages_as_f16=True,
+            throughput_mult=1.0,
+        )
+    return specs
+
+
+MATRIX_QUANT_SPECS: Dict[str, QuantMatrixSpec] = _build_quant_specs()
+
+_QUANT_ALIASES: Dict[str, str] = {
+    "F16": "f16",
+    "BF16": "bf16",
+    "FP8": "fp8",
+    "FP8_E4M3": "fp8_e4m3",
+    "FP8_E5M2": "fp8_e5m2",
+    "INT8": "int8",
+    "FP4": "fp4",
+    "MXFP4": "mxfp4",
+    "NVFP4": "nvfp4",
+}
+
+_ELEM_BITS_BY_FLOAT: Tuple[Tuple[float, int], ...] = (
+    (0.5, 4),
+    (1.0, 8),
+    (2.0, 16),
+)
+
+
+def normalize_quant(quant: Any) -> str:
+    """Validate and canonicalize a matrix-core quant/dtype token."""
+    token = _strict_str(quant, "quant")
+    canonical = _QUANT_ALIASES.get(token, token)
+    if canonical not in MATRIX_QUANT_SPECS:
+        valid = ", ".join(sorted(MATRIX_QUANT_SPECS))
+        raise VendorMatrixProfileError(f"Unknown quant {token!r}; expected one of: {valid}")
+    return canonical
+
+
+def _elem_bits_from_bytes(elem_bytes: Any, expected_bits: int) -> int:
+    fval = _strict_positive_float(elem_bytes, "elem_bytes", max_value=16.0)
+    for known_bytes, known_bits in _ELEM_BITS_BY_FLOAT:
+        if math.isclose(fval, known_bytes, rel_tol=0.0, abs_tol=1e-9):
+            if known_bits != expected_bits:
+                raise VendorMatrixProfileError(
+                    f"elem_bytes={fval} ({known_bits} bits) mismatches quant elem_bits={expected_bits}"
+                )
+            return known_bits
+    raise VendorMatrixProfileError(
+        f"Unsupported elem_bytes={fval}; expected one of 0.5, 1.0, 2.0"
+    )
+
+
+def _compute_scale_scratch_bytes(spec: QuantMatrixSpec, bm: int, bn: int, bk: int, num_stages: int) -> int:
+    if spec.scale_bytes_per_block <= 0:
+        return 0
+    k_blocks = _ceil_div(bk, spec.block_k)
+    return (bm + bn) * k_blocks * spec.scale_bytes_per_block * num_stages
+
+
+def _default_stage_bytes(spec: QuantMatrixSpec, bm: int, bn: int, bk: int, num_stages: int) -> int:
+    ab_bytes = _ab_bytes_exact(bm, bn, bk, spec.elem_bits)
+    return (num_stages - 1) * ab_bytes + _compute_scale_scratch_bytes(spec, bm, bn, bk, num_stages)
+
+
+@dataclass(frozen=True)
+class VendorMatrixProfile:
+    """Structured vendor matrix-core profile aligned with DeviceProfile fields."""
+
+    name: str
+    vendor: str
+    arch: str
+    supported_arches: Tuple[str, ...]
+    vulkan_vendor_id: int
+    driver_backend: str
+    coopmat_extension: str
+    coopmat_support: bool
+    coopmat_int_support: bool
+    coopmat_m: int
+    coopmat_n: int
+    coopmat_k: int
+    mma_shapes: Tuple[MmaShape, ...]
+    mma_shapes_by_dtype: Tuple[Tuple[str, Tuple[MmaShape, ...]], ...]
+    warp_size: int
+    min_subgroup_size: int
+    max_subgroup_size: int
+    max_workgroup_size: int
+    min_warps: int
+    max_warps: int
+    max_shmem_bytes: int
+    shmem_banks: int
+    shmem_bank_width_bytes: int
+    broadcast_tg_sram: bool
+    regs_per_sm: int
+    max_warps_per_sm: int
+    max_blocks_per_sm: int
+    reg_alloc_granularity: int
+    warp_alloc_granularity: int
+    max_regs_per_thread: int
+    sm_count: int
+    int_dot_product: bool
+    fp16_dot2: bool
+    fp16_support: bool
+    bf16_support: bool
+    supports_fp8: bool
+    supports_fp8_e4m3: bool
+    supports_fp8_e5m2: bool
+    supports_fp4: bool
+    supports_mxfp4: bool
+    peak_bw_gbs: float
+    peak_fp16_tflops: float
+    cache_line_bytes: int = 128
+    vram_guard_mib: float = 0.0
+    notes: str = ""
+
+    def identity_tuple(self) -> Tuple[str, str, str]:
+        """Return canonical (vendor, arch, driver_backend) identity."""
+        return (self.vendor, self.arch, self.driver_backend)
+
+    def to_device_profile(self) -> DeviceProfile:
+        """Convert to a DeviceProfile compatible with compute_occupancy()."""
+        return DeviceProfile(
+            name=self.name,
+            vendor=self.vendor,
+            arch=self.arch,
+            vulkan_vendor_id=self.vulkan_vendor_id,
+            warp_size=self.warp_size,
+            min_subgroup_size=self.min_subgroup_size,
+            max_subgroup_size=self.max_subgroup_size,
+            max_workgroup_size=self.max_workgroup_size,
+            max_shmem_bytes=self.max_shmem_bytes,
+            shmem_banks=self.shmem_banks,
+            shmem_bank_width_bytes=self.shmem_bank_width_bytes,
+            broadcast_tg_sram=self.broadcast_tg_sram,
+            regs_per_sm=self.regs_per_sm,
+            max_warps_per_sm=self.max_warps_per_sm,
+            max_blocks_per_sm=self.max_blocks_per_sm,
+            reg_alloc_granularity=self.reg_alloc_granularity,
+            warp_alloc_granularity=self.warp_alloc_granularity,
+            max_regs_per_thread=self.max_regs_per_thread,
+            sm_count=self.sm_count,
+            coopmat_support=self.coopmat_support,
+            coopmat_m=self.coopmat_m,
+            coopmat_n=self.coopmat_n,
+            coopmat_k=self.coopmat_k,
+            coopmat_int_support=self.coopmat_int_support,
+            int_dot_product=self.int_dot_product,
+            fp16_dot2=self.fp16_dot2,
+            fp16_support=self.fp16_support,
+            peak_bw_gbs=self.peak_bw_gbs,
+            peak_fp16_tflops=self.peak_fp16_tflops,
+            cache_line_bytes=self.cache_line_bytes,
+            vram_guard_mib=self.vram_guard_mib,
+            notes=self.notes,
+            driver_backend=self.driver_backend,
+        )
+
+    def mma_shapes_for_quant(self, quant: str) -> Tuple[MmaShape, ...]:
+        q = normalize_quant(quant)
+        spec = MATRIX_QUANT_SPECS[q]
+        for key, shapes in self.mma_shapes_by_dtype:
+            if key == spec.mma_dtype_key:
+                return shapes
+        return ()
+
+    def supports_quant(self, quant: str) -> Tuple[bool, str]:
+        q = normalize_quant(quant)
+        spec = MATRIX_QUANT_SPECS[q]
+        if not self.coopmat_support:
+            return (False, f"Profile {self.name!r} lacks cooperative-matrix support")
+        if spec.requires_fp8:
+            if not self.supports_fp8:
+                return (False, f"Profile {self.name!r} ({self.arch}) lacks native FP8 matrix support")
+            if q == "fp8_e4m3" and not self.supports_fp8_e4m3:
+                return (False, f"Profile {self.name!r} ({self.arch}) lacks FP8 E4M3 support")
+            if q == "fp8_e5m2" and not self.supports_fp8_e5m2:
+                return (False, f"Profile {self.name!r} ({self.arch}) lacks FP8 E5M2 support")
+        if spec.requires_fp4 and not self.supports_fp4:
+            return (False, f"Profile {self.name!r} ({self.arch}) lacks native FP4 matrix support")
+        if spec.requires_mxfp4 and not self.supports_mxfp4:
+            return (False, f"Profile {self.name!r} ({self.arch}) lacks native MXFP4 matrix support")
+        if spec.requires_int and not self.coopmat_int_support:
+            return (False, f"Profile {self.name!r} ({self.arch}) lacks INT8 cooperative-matrix support")
+        if q == "bf16" and not self.bf16_support:
+            return (False, f"Profile {self.name!r} ({self.arch}) lacks BF16 matrix support")
+        if (q == "f16" or spec.stages_as_f16) and not self.fp16_support:
+            return (False, f"Profile {self.name!r} ({self.arch}) lacks FP16 matrix support")
+        if not self.mma_shapes_for_quant(q):
+            return (False, f"Profile {self.name!r} ({self.arch}) defines no MMA shape for {q!r}")
+        return (True, "")
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "schema": SCHEMA,
+            "name": self.name,
+            "vendor": self.vendor,
+            "arch": self.arch,
+            "supported_arches": list(self.supported_arches),
+            "vulkan_vendor_id": self.vulkan_vendor_id,
+            "driver_backend": self.driver_backend,
+            "coopmat_extension": self.coopmat_extension,
+            "coopmat_support": self.coopmat_support,
+            "coopmat_int_support": self.coopmat_int_support,
+            "coopmat_m": self.coopmat_m,
+            "coopmat_n": self.coopmat_n,
+            "coopmat_k": self.coopmat_k,
+            "mma_shapes": [s.to_dict() for s in self.mma_shapes],
+            "mma_shapes_by_dtype": {
+                k: [s.to_dict() for s in shapes] for k, shapes in self.mma_shapes_by_dtype
+            },
+            "warp_size": self.warp_size,
+            "min_subgroup_size": self.min_subgroup_size,
+            "max_subgroup_size": self.max_subgroup_size,
+            "max_workgroup_size": self.max_workgroup_size,
+            "min_warps": self.min_warps,
+            "max_warps": self.max_warps,
+            "max_shmem_bytes": self.max_shmem_bytes,
+            "shmem_banks": self.shmem_banks,
+            "shmem_bank_width_bytes": self.shmem_bank_width_bytes,
+            "broadcast_tg_sram": self.broadcast_tg_sram,
+            "regs_per_sm": self.regs_per_sm,
+            "max_warps_per_sm": self.max_warps_per_sm,
+            "max_blocks_per_sm": self.max_blocks_per_sm,
+            "reg_alloc_granularity": self.reg_alloc_granularity,
+            "warp_alloc_granularity": self.warp_alloc_granularity,
+            "max_regs_per_thread": self.max_regs_per_thread,
+            "sm_count": self.sm_count,
+            "int_dot_product": self.int_dot_product,
+            "fp16_dot2": self.fp16_dot2,
+            "fp16_support": self.fp16_support,
+            "bf16_support": self.bf16_support,
+            "supports_fp8": self.supports_fp8,
+            "supports_fp8_e4m3": self.supports_fp8_e4m3,
+            "supports_fp8_e5m2": self.supports_fp8_e5m2,
+            "supports_fp4": self.supports_fp4,
+            "supports_mxfp4": self.supports_mxfp4,
+            "peak_bw_gbs": self.peak_bw_gbs,
+            "peak_fp16_tflops": self.peak_fp16_tflops,
+            "cache_line_bytes": self.cache_line_bytes,
+            "vram_guard_mib": self.vram_guard_mib,
+            "notes": self.notes,
+        }
+
+
+_RDNA3_BASE = DEVICE_PROFILES["amd_rdna3"]
+
+_MMA_16X16X16 = MmaShape(16, 16, 16)
+_MMA_16X16X32 = MmaShape(16, 16, 32)
+_MMA_16X16X64 = MmaShape(16, 16, 64)
+_MMA_8X16X16 = MmaShape(8, 16, 16)
+
+
+VENDOR_MATRIX_PROFILES: Dict[str, VendorMatrixProfile] = {
+    "nvidia_ada": VendorMatrixProfile(
+        name="nvidia_ada",
+        vendor="nvidia",
+        arch="sm_89",
+        supported_arches=("sm_89",),
+        vulkan_vendor_id=0x10DE,
+        driver_backend="nvidia_proprietary",
+        coopmat_extension="VK_KHR_cooperative_matrix",
+        coopmat_support=True,
+        coopmat_int_support=True,
+        coopmat_m=16,
+        coopmat_n=16,
+        coopmat_k=16,
+        mma_shapes=(_MMA_16X16X16, _MMA_16X16X32),
+        mma_shapes_by_dtype=(
+            ("f16", (_MMA_16X16X16,)),
+            ("bf16", (_MMA_16X16X16,)),
+            ("fp8", (_MMA_16X16X16,)),
+            ("int8", (_MMA_16X16X32,)),
+        ),
+        warp_size=32,
+        min_subgroup_size=32,
+        max_subgroup_size=32,
+        max_workgroup_size=1024,
+        min_warps=2,
+        max_warps=16,
+        max_shmem_bytes=100 * 1024,
+        shmem_banks=32,
+        shmem_bank_width_bytes=4,
+        broadcast_tg_sram=False,
+        regs_per_sm=65536,
+        max_warps_per_sm=48,
+        max_blocks_per_sm=24,
+        reg_alloc_granularity=256,
+        warp_alloc_granularity=4,
+        max_regs_per_thread=255,
+        sm_count=128,
+        int_dot_product=True,
+        fp16_dot2=False,
+        fp16_support=True,
+        bf16_support=True,
+        supports_fp8=True,
+        supports_fp8_e4m3=True,
+        supports_fp8_e5m2=True,
+        supports_fp4=False,
+        supports_mxfp4=False,
+        peak_bw_gbs=1008.0,
+        peak_fp16_tflops=165.2,
+        cache_line_bytes=128,
+        vram_guard_mib=256.0,
+        notes="NVIDIA Ada sm_89 reference; VK_KHR_cooperative_matrix, FP8 E4M3/E5M2, 100 KiB shmem/SM.",
+    ),
+    "nvidia_blackwell": VendorMatrixProfile(
+        name="nvidia_blackwell",
+        vendor="nvidia",
+        arch="sm_100",
+        supported_arches=("sm_100", "sm_120"),
+        vulkan_vendor_id=0x10DE,
+        driver_backend="nvidia_proprietary",
+        coopmat_extension="VK_NV_cooperative_matrix2",
+        coopmat_support=True,
+        coopmat_int_support=True,
+        coopmat_m=16,
+        coopmat_n=16,
+        coopmat_k=16,
+        mma_shapes=(_MMA_16X16X16, _MMA_16X16X32, _MMA_16X16X64),
+        mma_shapes_by_dtype=(
+            ("f16", (_MMA_16X16X16,)),
+            ("bf16", (_MMA_16X16X16,)),
+            ("fp8", (_MMA_16X16X32, _MMA_16X16X16)),
+            ("fp4", (_MMA_16X16X64, _MMA_16X16X32)),
+            ("int8", (_MMA_16X16X32,)),
+        ),
+        warp_size=32,
+        min_subgroup_size=32,
+        max_subgroup_size=32,
+        max_workgroup_size=1024,
+        min_warps=2,
+        max_warps=16,
+        max_shmem_bytes=228 * 1024,
+        shmem_banks=32,
+        shmem_bank_width_bytes=4,
+        broadcast_tg_sram=False,
+        regs_per_sm=65536,
+        max_warps_per_sm=64,
+        max_blocks_per_sm=32,
+        reg_alloc_granularity=256,
+        warp_alloc_granularity=4,
+        max_regs_per_thread=255,
+        sm_count=170,
+        int_dot_product=True,
+        fp16_dot2=False,
+        fp16_support=True,
+        bf16_support=True,
+        supports_fp8=True,
+        supports_fp8_e4m3=True,
+        supports_fp8_e5m2=True,
+        supports_fp4=True,
+        supports_mxfp4=True,
+        peak_bw_gbs=1792.0,
+        peak_fp16_tflops=209.5,
+        cache_line_bytes=128,
+        vram_guard_mib=256.0,
+        notes="NVIDIA Blackwell sm_100/sm_120 reference; VK_NV_cooperative_matrix2, FP8/FP4/MXFP4, 228 KiB shmem/SM.",
+    ),
+    "amd_rdna3": VendorMatrixProfile(
+        name="amd_rdna3",
+        vendor=_RDNA3_BASE.vendor,
+        arch="gfx11",
+        supported_arches=("gfx11",),
+        vulkan_vendor_id=_RDNA3_BASE.vulkan_vendor_id,
+        driver_backend=_RDNA3_BASE.driver_backend,
+        coopmat_extension="VK_KHR_cooperative_matrix",
+        coopmat_support=_RDNA3_BASE.coopmat_support,
+        coopmat_int_support=_RDNA3_BASE.coopmat_int_support,
+        coopmat_m=_RDNA3_BASE.coopmat_m,
+        coopmat_n=_RDNA3_BASE.coopmat_n,
+        coopmat_k=_RDNA3_BASE.coopmat_k,
+        mma_shapes=(_MMA_16X16X16,),
+        mma_shapes_by_dtype=(
+            ("f16", (_MMA_16X16X16,)),
+            ("bf16", (_MMA_16X16X16,)),
+            ("int8", (_MMA_16X16X16,)),
+        ),
+        warp_size=_RDNA3_BASE.warp_size,
+        min_subgroup_size=_RDNA3_BASE.min_subgroup_size,
+        max_subgroup_size=_RDNA3_BASE.max_subgroup_size,
+        max_workgroup_size=_RDNA3_BASE.max_workgroup_size,
+        min_warps=2,
+        max_warps=16,
+        max_shmem_bytes=64 * 1024,
+        shmem_banks=_RDNA3_BASE.shmem_banks,
+        shmem_bank_width_bytes=_RDNA3_BASE.shmem_bank_width_bytes,
+        broadcast_tg_sram=_RDNA3_BASE.broadcast_tg_sram,
+        regs_per_sm=_RDNA3_BASE.regs_per_sm,
+        max_warps_per_sm=_RDNA3_BASE.max_warps_per_sm,
+        max_blocks_per_sm=_RDNA3_BASE.max_blocks_per_sm,
+        reg_alloc_granularity=_RDNA3_BASE.reg_alloc_granularity,
+        warp_alloc_granularity=_RDNA3_BASE.warp_alloc_granularity,
+        max_regs_per_thread=_RDNA3_BASE.max_regs_per_thread,
+        sm_count=_RDNA3_BASE.sm_count,
+        int_dot_product=_RDNA3_BASE.int_dot_product,
+        fp16_dot2=_RDNA3_BASE.fp16_dot2,
+        fp16_support=_RDNA3_BASE.fp16_support,
+        bf16_support=True,
+        supports_fp8=False,
+        supports_fp8_e4m3=False,
+        supports_fp8_e5m2=False,
+        supports_fp4=False,
+        supports_mxfp4=False,
+        peak_bw_gbs=_RDNA3_BASE.peak_bw_gbs,
+        peak_fp16_tflops=_RDNA3_BASE.peak_fp16_tflops,
+        cache_line_bytes=_RDNA3_BASE.cache_line_bytes,
+        vram_guard_mib=_RDNA3_BASE.vram_guard_mib,
+        notes="AMD RDNA3 gfx11 WMMA 16x16x16 F16/BF16/INT8 wave32, 64 KiB LDS (no native FP8/FP4).",
+    ),
+    "amd_rdna4": VendorMatrixProfile(
+        name="amd_rdna4",
+        vendor="amd",
+        arch="gfx12",
+        supported_arches=("gfx12",),
+        vulkan_vendor_id=0x1002,
+        driver_backend="radv",
+        coopmat_extension="VK_KHR_cooperative_matrix",
+        coopmat_support=True,
+        coopmat_int_support=True,
+        coopmat_m=16,
+        coopmat_n=16,
+        coopmat_k=16,
+        mma_shapes=(_MMA_16X16X16,),
+        mma_shapes_by_dtype=(
+            ("f16", (_MMA_16X16X16,)),
+            ("bf16", (_MMA_16X16X16,)),
+            ("fp8", (_MMA_16X16X16,)),
+            ("int8", (_MMA_16X16X16,)),
+        ),
+        warp_size=32,
+        min_subgroup_size=32,
+        max_subgroup_size=64,
+        max_workgroup_size=1024,
+        min_warps=2,
+        max_warps=16,
+        max_shmem_bytes=64 * 1024,
+        shmem_banks=32,
+        shmem_bank_width_bytes=4,
+        broadcast_tg_sram=False,
+        regs_per_sm=98304,
+        max_warps_per_sm=32,
+        max_blocks_per_sm=16,
+        reg_alloc_granularity=256,
+        warp_alloc_granularity=2,
+        max_regs_per_thread=256,
+        sm_count=64,
+        int_dot_product=True,
+        fp16_dot2=True,
+        fp16_support=True,
+        bf16_support=True,
+        supports_fp8=True,
+        supports_fp8_e4m3=True,
+        supports_fp8_e5m2=True,
+        supports_fp4=False,
+        supports_mxfp4=False,
+        peak_bw_gbs=640.0,
+        peak_fp16_tflops=97.0,
+        cache_line_bytes=128,
+        vram_guard_mib=0.0,
+        notes="AMD RDNA4 gfx12 WMMA 16x16x16 F16/BF16/FP8/INT8 wave32, 64 KiB LDS (no native FP4).",
+    ),
+    "intel_xe2": VendorMatrixProfile(
+        name="intel_xe2",
+        vendor="intel",
+        arch="BMG",
+        supported_arches=("BMG", "LNL"),
+        vulkan_vendor_id=0x8086,
+        driver_backend="anv",
+        coopmat_extension="VK_KHR_cooperative_matrix",
+        coopmat_support=True,
+        coopmat_int_support=True,
+        coopmat_m=8,
+        coopmat_n=16,
+        coopmat_k=16,
+        mma_shapes=(_MMA_8X16X16, _MMA_16X16X16),
+        mma_shapes_by_dtype=(
+            ("f16", (_MMA_8X16X16, _MMA_16X16X16)),
+            ("bf16", (_MMA_8X16X16, _MMA_16X16X16)),
+            ("int8", (_MMA_8X16X16, _MMA_16X16X16)),
+        ),
+        warp_size=16,
+        min_subgroup_size=16,
+        max_subgroup_size=32,
+        max_workgroup_size=1024,
+        min_warps=2,
+        max_warps=16,
+        max_shmem_bytes=128 * 1024,
+        shmem_banks=32,
+        shmem_bank_width_bytes=4,
+        broadcast_tg_sram=False,
+        regs_per_sm=65536,
+        max_warps_per_sm=64,
+        max_blocks_per_sm=16,
+        reg_alloc_granularity=128,
+        warp_alloc_granularity=1,
+        max_regs_per_thread=256,
+        sm_count=160,
+        int_dot_product=True,
+        fp16_dot2=False,
+        fp16_support=True,
+        bf16_support=True,
+        supports_fp8=False,
+        supports_fp8_e4m3=False,
+        supports_fp8_e5m2=False,
+        supports_fp4=False,
+        supports_mxfp4=False,
+        peak_bw_gbs=456.0,
+        peak_fp16_tflops=116.0,
+        cache_line_bytes=64,
+        vram_guard_mib=0.0,
+        notes="Intel Xe2 BMG/LNL XMX 8x16x16 / 16x16x16 F16/BF16/INT8 subgroup16, 128 KiB SLM (no native FP8/FP4).",
+    ),
+}
+
+FALSIFIED_NON_COOPMAT_PROFILES: Dict[str, str] = {
+    "amd_rdna2": "AMD RDNA2 lacks VK_KHR_cooperative_matrix hardware WMMA support",
+    "intel_uhd_gen9": "Intel UHD Gen9 lacks VK_KHR_cooperative_matrix XMX hardware support",
+    "cpu_avx2_neon": "CPU AVX2/NEON SIMD profile is not a cooperative-matrix GPU backend",
+    "apple_a17_pro_metal": "Metal backend profile does not expose Vulkan cooperative-matrix genomes",
+    "apple_a18_pro_metal": "Metal backend profile does not expose Vulkan cooperative-matrix genomes",
+    "apple_m1_metal": "Metal backend profile does not expose Vulkan cooperative-matrix genomes",
+    "apple_m4_metal": "Metal backend profile does not expose Vulkan cooperative-matrix genomes",
+}
+
+
+def list_vendor_matrix_profiles() -> List[str]:
+    """Return sorted canonical profile IDs."""
+    return sorted(VENDOR_MATRIX_PROFILES)
+
+
+def get_vendor_matrix_profile(profile_id: str) -> VendorMatrixProfile:
+    """Resolve a QT-07 vendor matrix profile; fail closed on unknown or falsified IDs."""
+    pid = _strict_str(profile_id, "profile_id")
+    if pid in FALSIFIED_NON_COOPMAT_PROFILES:
+        raise VendorMatrixProfileError(
+            f"Falsified regime: {pid!r} is blocked from matrix-core profiles: "
+            f"{FALSIFIED_NON_COOPMAT_PROFILES[pid]}"
+        )
+    if pid not in VENDOR_MATRIX_PROFILES:
+        valid = ", ".join(list_vendor_matrix_profiles())
+        raise VendorMatrixProfileError(
+            f"Unknown vendor matrix profile {pid!r}; expected one of: {valid}"
+        )
+    return VENDOR_MATRIX_PROFILES[pid]
+
+
+def _resolve_profile_arg(
+    profile: Union[VendorMatrixProfile, DeviceProfile, str],
+) -> Tuple[Optional[VendorMatrixProfile], Optional[DeviceProfile], str]:
+    """Resolve profile argument; raises on invalid types or unknown string IDs."""
+    if isinstance(profile, VendorMatrixProfile):
+        return (profile, None, profile.name)
+    if isinstance(profile, DeviceProfile):
+        if not profile.coopmat_support:
+            return (None, profile, profile.name)
+        if profile.name in VENDOR_MATRIX_PROFILES:
+            return (VENDOR_MATRIX_PROFILES[profile.name], profile, profile.name)
+        return (None, profile, profile.name)
+    pid = _strict_str(profile, "profile")
+    if pid in FALSIFIED_NON_COOPMAT_PROFILES:
+        return (None, DEVICE_PROFILES.get(pid), pid)
+    if pid in VENDOR_MATRIX_PROFILES:
+        return (VENDOR_MATRIX_PROFILES[pid], None, pid)
+    if pid in DEVICE_PROFILES and not DEVICE_PROFILES[pid].coopmat_support:
+        return (None, DEVICE_PROFILES[pid], pid)
+    valid = ", ".join(list_vendor_matrix_profiles())
+    raise VendorMatrixProfileError(
+        f"Unknown vendor matrix profile {pid!r}; expected one of: {valid}"
+    )
+
+
+@dataclass(frozen=True)
+class TileGenome:
+    """Matrix-core tile genome parameterizing a cooperative-matrix GEMM CTA."""
+
+    profile_id: str
+    quant: str
+    bm: int
+    bn: int
+    bk: int
+    wm: int
+    wn: int
+    mma_m: int
+    mma_n: int
+    mma_k: int
+    n_warps: int
+    num_stages: int = 2
+    stage_bytes: int = 0
+    elem_bytes: float = 2.0
+    acc_dtype: str = "f32"
+
+    def __post_init__(self) -> None:
+        pid = _strict_str(self.profile_id, "profile_id")
+        q = normalize_quant(self.quant)
+        spec = MATRIX_QUANT_SPECS[q]
+        bm = _strict_int(self.bm, "bm")
+        bn = _strict_int(self.bn, "bn")
+        bk = _strict_int(self.bk, "bk")
+        wm = _strict_int(self.wm, "wm")
+        wn = _strict_int(self.wn, "wn")
+        mma_m = _strict_int(self.mma_m, "mma_m")
+        mma_n = _strict_int(self.mma_n, "mma_n")
+        mma_k = _strict_int(self.mma_k, "mma_k")
+        n_warps = _strict_int(self.n_warps, "n_warps")
+        num_stages = _strict_int(self.num_stages, "num_stages", min_value=1, max_value=_MAX_STAGE_DEPTH)
+        stage_bytes = _strict_int(self.stage_bytes, "stage_bytes", min_value=0)
+        _elem_bits_from_bytes(self.elem_bytes, spec.elem_bits)
+        acc = _strict_str(self.acc_dtype, "acc_dtype")
+        if acc not in _VALID_ACC_DTYPES:
+            raise VendorMatrixProfileError(
+                f"acc_dtype must be one of {_VALID_ACC_DTYPES}, got {acc!r}"
+            )
+        object.__setattr__(self, "profile_id", pid)
+        object.__setattr__(self, "quant", q)
+        object.__setattr__(self, "bm", bm)
+        object.__setattr__(self, "bn", bn)
+        object.__setattr__(self, "bk", bk)
+        object.__setattr__(self, "wm", wm)
+        object.__setattr__(self, "wn", wn)
+        object.__setattr__(self, "mma_m", mma_m)
+        object.__setattr__(self, "mma_n", mma_n)
+        object.__setattr__(self, "mma_k", mma_k)
+        object.__setattr__(self, "n_warps", n_warps)
+        object.__setattr__(self, "num_stages", num_stages)
+        object.__setattr__(self, "stage_bytes", stage_bytes)
+        object.__setattr__(self, "elem_bytes", spec.elem_bytes)
+        object.__setattr__(self, "acc_dtype", acc)
+
+    def elem_bits(self) -> int:
+        return MATRIX_QUANT_SPECS[self.quant].elem_bits
+
+    def total_shmem_bytes(self) -> int:
+        return _ab_bytes_exact(self.bm, self.bn, self.bk, self.elem_bits()) + self.stage_bytes
+
+    def canonical_dict(self) -> Dict[str, Any]:
+        return {
+            "profile_id": self.profile_id,
+            "quant": self.quant,
+            "bm": self.bm,
+            "bn": self.bn,
+            "bk": self.bk,
+            "wm": self.wm,
+            "wn": self.wn,
+            "mma_m": self.mma_m,
+            "mma_n": self.mma_n,
+            "mma_k": self.mma_k,
+            "n_warps": self.n_warps,
+            "num_stages": self.num_stages,
+            "stage_bytes": self.stage_bytes,
+            "elem_bytes": self.elem_bytes,
+            "acc_dtype": self.acc_dtype,
+        }
+
+    def genome_id(self) -> str:
+        raw = _strict_json_dumps(self.canonical_dict())
+        return hashlib.sha256(raw.encode("ascii")).hexdigest()[:16]
+
+    def to_dict(self) -> Dict[str, Any]:
+        out = self.canonical_dict()
+        out["genome_id"] = self.genome_id()
+        out["shmem_bytes"] = self.total_shmem_bytes()
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "TileGenome":
+        if not isinstance(data, Mapping):
+            raise VendorMatrixProfileError(f"genome must be a mapping, got {type(data).__name__}")
+        for key in data.keys():
+            if type(key) is not str:
+                raise VendorMatrixProfileError("genome keys must be strings")
+            if _has_control_chars(key):
+                raise VendorMatrixProfileError("genome keys must not contain control characters")
+        unknown = sorted(set(data.keys()) - _VALID_GENOME_KEYS)
+        if unknown:
+            raise VendorMatrixProfileError(f"Unknown genome fields: {', '.join(unknown)}")
+        missing = [k for k in _REQUIRED_GENOME_KEYS if k not in data]
+        if missing:
+            raise VendorMatrixProfileError(f"Missing required genome fields: {', '.join(missing)}")
+        q = normalize_quant(data["quant"])
+        spec = MATRIX_QUANT_SPECS[q]
+        return cls(
+            profile_id=data["profile_id"],
+            quant=q,
+            bm=data["bm"],
+            bn=data["bn"],
+            bk=data["bk"],
+            wm=data["wm"],
+            wn=data["wn"],
+            mma_m=data["mma_m"],
+            mma_n=data["mma_n"],
+            mma_k=data["mma_k"],
+            n_warps=data["n_warps"],
+            num_stages=data.get("num_stages", 2),
+            stage_bytes=data.get("stage_bytes", 0),
+            elem_bytes=data.get("elem_bytes", spec.elem_bytes),
+            acc_dtype=data.get("acc_dtype", "f32"),
+        )
+
+
+def _coerce_genome(genome: Union[TileGenome, Mapping[str, Any]]) -> TileGenome:
+    if isinstance(genome, TileGenome):
+        return genome
+    if isinstance(genome, Mapping):
+        return TileGenome.from_dict(genome)
+    raise VendorMatrixProfileError(
+        f"genome must be a TileGenome or mapping, got {type(genome).__name__}"
+    )
+
+
+def estimate_regs_per_thread(
+    genome: TileGenome,
+    warp_size: int,
+) -> int:
+    """Conservative register-pressure estimate per thread for a matrix-core tile."""
+    spec = MATRIX_QUANT_SPECS[genome.quant]
+    acc_bytes = 2 if genome.acc_dtype == "f16" else 4
+    acc_regs = _ceil_div(genome.wm * genome.wn * acc_bytes, 4 * warp_size)
+    frag_a_bits = genome.wm * genome.mma_k * spec.elem_bits
+    frag_b_bits = genome.mma_k * genome.wn * spec.elem_bits
+    frag_a_regs = _ceil_div(frag_a_bits, 32 * warp_size)
+    frag_b_regs = _ceil_div(frag_b_bits, 32 * warp_size)
+    frag_regs = max(2, frag_a_regs + frag_b_regs)
+    overhead_regs = 28 if spec.stages_as_f16 else 20
+    return acc_regs + frag_regs + overhead_regs
+
+
+def compute_operational_intensity(genome: TileGenome) -> float:
+    """Estimated FLOPs per global memory byte loaded for the CTA tile."""
+    spec = MATRIX_QUANT_SPECS[genome.quant]
+    ops = 2.0 * float(genome.bm) * float(genome.bn) * float(genome.bk)
+    loaded_bytes = (float(genome.bm) + float(genome.bn)) * float(genome.bk) * spec.global_elem_bytes
+    return ops / max(1e-9, loaded_bytes)
+
+
+def _rank_score(
+    oi: float,
+    occupancy: float,
+    peak_fp16_tflops: float,
+    peak_bw_gbs: float,
+    throughput_mult: float,
+) -> float:
+    eff_tflops = peak_fp16_tflops * throughput_mult
+    ridge_point = (eff_tflops * 1000.0) / max(1e-6, peak_bw_gbs)
+    oi_norm = oi / (oi + ridge_point)
+    return 0.65 * oi_norm + 0.35 * occupancy
+
+
+@dataclass(frozen=True)
+class TileValidationResult:
+    """Result of validating a TileGenome against a device/vendor profile."""
+
+    valid: bool
+    profile_id: str
+    quant: str
+    reasons: Tuple[str, ...]
+    shmem_bytes: int
+    shmem_limit: int
+    est_regs_per_thread: int
+    max_regs_per_thread: int
+    occupancy: float
+    active_warps_per_sm: int
+    max_warps_per_sm: int
+    limiting_factor: str
+    operational_intensity: float
+    score: float
+    genome_id: str
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "schema": SCHEMA,
+            "valid": self.valid,
+            "profile_id": self.profile_id,
+            "quant": self.quant,
+            "reasons": list(self.reasons),
+            "shmem_bytes": self.shmem_bytes,
+            "shmem_limit": self.shmem_limit,
+            "est_regs_per_thread": self.est_regs_per_thread,
+            "max_regs_per_thread": self.max_regs_per_thread,
+            "occupancy": round(self.occupancy, 6),
+            "active_warps_per_sm": self.active_warps_per_sm,
+            "max_warps_per_sm": self.max_warps_per_sm,
+            "limiting_factor": self.limiting_factor,
+            "operational_intensity": round(self.operational_intensity, 6),
+            "score": round(self.score, 6),
+            "genome_id": self.genome_id,
+        }
+
+
+@dataclass(frozen=True)
+class RankedTileGenome:
+    """A validated TileGenome paired with its deterministic ranking metrics."""
+
+    rank: int
+    genome: TileGenome
+    shmem_bytes: int
+    shmem_limit: int
+    est_regs_per_thread: int
+    occupancy: float
+    active_warps_per_sm: int
+    max_warps_per_sm: int
+    limiting_factor: str
+    operational_intensity: float
+    score: float
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "rank": self.rank,
+            "score": round(self.score, 6),
+            "operational_intensity": round(self.operational_intensity, 6),
+            "occupancy": round(self.occupancy, 6),
+            "active_warps_per_sm": self.active_warps_per_sm,
+            "max_warps_per_sm": self.max_warps_per_sm,
+            "limiting_factor": self.limiting_factor,
+            "est_regs_per_thread": self.est_regs_per_thread,
+            "shmem_bytes": self.shmem_bytes,
+            "shmem_limit": self.shmem_limit,
+            "genome": self.genome.to_dict(),
+        }
+
+
+def _resolve_shmem_limit(hw_limit: int, max_shmem_bytes: Optional[int]) -> int:
+    if max_shmem_bytes is None:
+        return hw_limit
+    cap = _strict_int(max_shmem_bytes, "max_shmem_bytes", min_value=1, max_value=_MAX_SAFE_INT)
+    if cap > hw_limit:
+        raise VendorMatrixProfileError(
+            f"max_shmem_bytes ({cap}) exceeds hardware limit ({hw_limit})"
+        )
+    return cap
+
+
+def validate_tile_genome(
+    profile: Union[VendorMatrixProfile, DeviceProfile, str],
+    genome: Union[TileGenome, Mapping[str, Any]],
+    *,
+    max_shmem_bytes: Optional[int] = None,
+) -> TileValidationResult:
+    """Validate a TileGenome against exact hardware invariants and falsified regimes.
+
+    Malformed inputs (bool, NaN, Inf, giant ints, control chars, unknown
+    profile/quant) raise ``VendorMatrixProfileError``. Hardware invariant
+    violations and falsified regimes return ``TileValidationResult(valid=False, ...)``.
+    """
+    vp, dp, pid = _resolve_profile_arg(profile)
+    g = _coerce_genome(genome)
+    spec = MATRIX_QUANT_SPECS[g.quant]
+    total_shmem = g.total_shmem_bytes()
+    oi = compute_operational_intensity(g)
+    gid = g.genome_id()
+
+    reasons: List[str] = []
+
+    if vp is None:
+        if pid in FALSIFIED_NON_COOPMAT_PROFILES:
+            reasons.append(
+                f"Falsified regime: {pid!r} blocked from matrix-core genomes: "
+                f"{FALSIFIED_NON_COOPMAT_PROFILES[pid]}"
+            )
+            shmem_limit = dp.max_shmem_bytes if dp is not None else 0
+            max_regs = dp.max_regs_per_thread if dp is not None else 0
+            return TileValidationResult(
+                valid=False,
+                profile_id=pid,
+                quant=g.quant,
+                reasons=tuple(reasons),
+                shmem_bytes=total_shmem,
+                shmem_limit=shmem_limit,
+                est_regs_per_thread=0,
+                max_regs_per_thread=max_regs,
+                occupancy=0.0,
+                active_warps_per_sm=0,
+                max_warps_per_sm=dp.max_warps_per_sm if dp is not None else 0,
+                limiting_factor="infeasible",
+                operational_intensity=oi,
+                score=0.0,
+                genome_id=gid,
+            )
+        if dp is None:
+            raise VendorMatrixProfileError("internal: device profile unresolved")
+        if not dp.coopmat_support:
+            reasons.append(
+                f"Falsified regime: device {dp.name!r} ({dp.arch}) lacks cooperative-matrix support"
+            )
+            return TileValidationResult(
+                valid=False,
+                profile_id=dp.name,
+                quant=g.quant,
+                reasons=tuple(reasons),
+                shmem_bytes=total_shmem,
+                shmem_limit=dp.max_shmem_bytes,
+                est_regs_per_thread=0,
+                max_regs_per_thread=dp.max_regs_per_thread,
+                occupancy=0.0,
+                active_warps_per_sm=0,
+                max_warps_per_sm=dp.max_warps_per_sm,
+                limiting_factor="infeasible",
+                operational_intensity=oi,
+                score=0.0,
+                genome_id=gid,
+            )
+        # Non-QT07 coopmat DeviceProfile (e.g. apple_agx_m1 or nvidia_turing)
+        shmem_limit = _resolve_shmem_limit(dp.max_shmem_bytes, max_shmem_bytes)
+        if g.profile_id != dp.name:
+            reasons.append(f"genome.profile_id {g.profile_id!r} != target profile {dp.name!r}")
+        if spec.requires_fp8:
+            reasons.append(f"Profile {dp.name!r} ({dp.arch}) does not advertise native FP8 support")
+        if spec.requires_fp4 or spec.requires_mxfp4:
+            reasons.append(f"Profile {dp.name!r} ({dp.arch}) does not advertise native FP4/MXFP4 support")
+        if spec.requires_int and not dp.coopmat_int_support:
+            reasons.append(f"Profile {dp.name!r} ({dp.arch}) lacks INT8 cooperative-matrix support")
+        if dp.is_agx:
+            if g.quant == "bf16" and g.bm == 128 and g.bn == 128:
+                reasons.append("AGX falsified regime: BF16 128x128 spills GPRs")
+            if g.bm == 128 and g.bn == 128 and g.n_warps == 4:
+                reasons.append("AGX falsified regime: 4-warp 128x128 spills GPRs")
+            if g.bm == 128 and g.bn == 32 and g.n_warps == 4:
+                reasons.append("AGX falsified regime: 4-warp 128x32 regressed 55%")
+            if g.mma_k == 16:
+                reasons.append("AGX falsified regime: 16x16x16 coopmat lost to native 8x8x8 0x6f tile")
+        if (g.mma_m, g.mma_n, g.mma_k) != (dp.coopmat_m, dp.coopmat_n, dp.coopmat_k):
+            reasons.append(
+                f"MMA shape {(g.mma_m, g.mma_n, g.mma_k)} unsupported on {dp.name!r} "
+                f"(expected {(dp.coopmat_m, dp.coopmat_n, dp.coopmat_k)})"
+            )
+        if g.bm % g.mma_m != 0:
+            reasons.append(f"bm ({g.bm}) not divisible by mma_m ({g.mma_m})")
+        if g.bn % g.mma_n != 0:
+            reasons.append(f"bn ({g.bn}) not divisible by mma_n ({g.mma_n})")
+        if g.bk % g.mma_k != 0:
+            reasons.append(f"bk ({g.bk}) not divisible by mma_k ({g.mma_k})")
+        if g.bm % g.wm != 0 or g.bn % g.wn != 0:
+            reasons.append(f"tile ({g.bm}x{g.bn}) not divisible by warp tile ({g.wm}x{g.wn})")
+        elif (g.bm // g.wm) * (g.bn // g.wn) != g.n_warps:
+            reasons.append(
+                f"warp grid {(g.bm // g.wm)}x{(g.bn // g.wn)} != n_warps ({g.n_warps})"
+            )
+        if g.wm % g.mma_m != 0 or g.wn % g.mma_n != 0:
+            reasons.append(f"warp tile ({g.wm}x{g.wn}) not divisible by MMA ({g.mma_m}x{g.mma_n})")
+        block_size = g.n_warps * dp.warp_size
+        if block_size > dp.max_workgroup_size:
+            reasons.append(f"block_size ({block_size}) exceeds max_workgroup_size ({dp.max_workgroup_size})")
+        if total_shmem > shmem_limit:
+            reasons.append(f"total shmem_bytes ({total_shmem}) exceeds shmem_limit ({shmem_limit})")
+        est_regs = estimate_regs_per_thread(g, dp.warp_size)
+        if est_regs > dp.max_regs_per_thread:
+            reasons.append(
+                f"estimated regs/thread ({est_regs}) exceeds max_regs_per_thread ({dp.max_regs_per_thread})"
+            )
+        occ = compute_occupancy(dp, block_size, est_regs, total_shmem, warp_size=dp.warp_size)
+        if occ.active_warps_per_sm <= 0:
+            reasons.append("occupancy is zero (infeasible launch configuration)")
+        score = 0.0 if reasons else _rank_score(
+            oi, occ.occupancy, dp.peak_fp16_tflops, dp.peak_bw_gbs, spec.throughput_mult
+        )
+        return TileValidationResult(
+            valid=(len(reasons) == 0),
+            profile_id=dp.name,
+            quant=g.quant,
+            reasons=tuple(reasons),
+            shmem_bytes=total_shmem,
+            shmem_limit=shmem_limit,
+            est_regs_per_thread=est_regs,
+            max_regs_per_thread=dp.max_regs_per_thread,
+            occupancy=occ.occupancy,
+            active_warps_per_sm=occ.active_warps_per_sm,
+            max_warps_per_sm=occ.max_warps_per_sm,
+            limiting_factor=occ.limiting_factor,
+            operational_intensity=oi,
+            score=score,
+            genome_id=gid,
+        )
+
+    # Canonical QT-07 VendorMatrixProfile path
+    shmem_limit = _resolve_shmem_limit(vp.max_shmem_bytes, max_shmem_bytes)
+    if g.profile_id != vp.name:
+        reasons.append(f"genome.profile_id {g.profile_id!r} != target profile {vp.name!r}")
+
+    ok_quant, quant_reason = vp.supports_quant(g.quant)
+    if not ok_quant:
+        reasons.append(quant_reason)
+
+    allowed_shapes = tuple(s.as_tuple() for s in vp.mma_shapes_for_quant(g.quant))
+    shape = (g.mma_m, g.mma_n, g.mma_k)
+    if ok_quant and shape not in allowed_shapes:
+        reasons.append(
+            f"MMA shape {shape} unsupported for {g.quant!r} on {vp.name!r}; allowed: {allowed_shapes}"
+        )
+
+    if g.bm % g.mma_m != 0:
+        reasons.append(f"bm ({g.bm}) not divisible by mma_m ({g.mma_m})")
+    if g.bn % g.mma_n != 0:
+        reasons.append(f"bn ({g.bn}) not divisible by mma_n ({g.mma_n})")
+    if g.bk % g.mma_k != 0:
+        reasons.append(f"bk ({g.bk}) not divisible by mma_k ({g.mma_k})")
+
+    if g.n_warps < vp.min_warps or g.n_warps > vp.max_warps:
+        reasons.append(
+            f"n_warps ({g.n_warps}) outside [{vp.min_warps}, {vp.max_warps}] for {vp.name!r}"
+        )
+    block_size = g.n_warps * vp.warp_size
+    if block_size > vp.max_workgroup_size:
+        reasons.append(
+            f"block_size ({block_size}) exceeds max_workgroup_size ({vp.max_workgroup_size})"
+        )
+
+    if g.bm % g.wm != 0 or g.bn % g.wn != 0:
+        reasons.append(f"tile ({g.bm}x{g.bn}) not divisible by warp tile ({g.wm}x{g.wn})")
+    else:
+        warp_grid = (g.bm // g.wm) * (g.bn // g.wn)
+        if warp_grid != g.n_warps:
+            reasons.append(
+                f"warp grid ({g.bm // g.wm}x{g.bn // g.wn}={warp_grid}) != n_warps ({g.n_warps})"
+            )
+    if g.wm % g.mma_m != 0 or g.wn % g.mma_n != 0:
+        reasons.append(
+            f"warp tile ({g.wm}x{g.wn}) not divisible by MMA ({g.mma_m}x{g.mma_n})"
+        )
+
+    if total_shmem > shmem_limit:
+        reasons.append(f"total shmem_bytes ({total_shmem}) exceeds shmem_limit ({shmem_limit})")
+
+    est_regs = estimate_regs_per_thread(g, vp.warp_size)
+    if est_regs > vp.max_regs_per_thread:
+        reasons.append(
+            f"estimated regs/thread ({est_regs}) exceeds max_regs_per_thread ({vp.max_regs_per_thread})"
+        )
+
+    occ = compute_occupancy(
+        vp.to_device_profile(), block_size, est_regs, total_shmem, warp_size=vp.warp_size
+    )
+    if occ.active_warps_per_sm <= 0:
+        reasons.append("occupancy is zero (infeasible launch configuration)")
+
+    score = 0.0 if reasons else _rank_score(
+        oi, occ.occupancy, vp.peak_fp16_tflops, vp.peak_bw_gbs, spec.throughput_mult
+    )
+    return TileValidationResult(
+        valid=(len(reasons) == 0),
+        profile_id=vp.name,
+        quant=g.quant,
+        reasons=tuple(reasons),
+        shmem_bytes=total_shmem,
+        shmem_limit=shmem_limit,
+        est_regs_per_thread=est_regs,
+        max_regs_per_thread=vp.max_regs_per_thread,
+        occupancy=occ.occupancy,
+        active_warps_per_sm=occ.active_warps_per_sm,
+        max_warps_per_sm=vp.max_warps_per_sm,
+        limiting_factor=occ.limiting_factor,
+        operational_intensity=oi,
+        score=score,
+        genome_id=gid,
+    )
+
+
+def generate_valid_tile_genomes(
+    profile_id: str,
+    quant: str,
+    *,
+    max_shmem_bytes: Optional[int] = None,
+    acc_dtype: str = "f32",
+    limit: Optional[int] = None,
+) -> List[RankedTileGenome]:
+    """Generate and deterministically rank valid matrix-core tile genomes."""
+    vp = get_vendor_matrix_profile(profile_id)
+    q = normalize_quant(quant)
+    spec = MATRIX_QUANT_SPECS[q]
+    ok_quant, quant_reason = vp.supports_quant(q)
+    if not ok_quant:
+        raise VendorMatrixProfileError(quant_reason)
+    acc = _strict_str(acc_dtype, "acc_dtype")
+    if acc not in _VALID_ACC_DTYPES:
+        raise VendorMatrixProfileError(
+            f"acc_dtype must be one of {_VALID_ACC_DTYPES}, got {acc!r}"
+        )
+    shmem_limit = _resolve_shmem_limit(vp.max_shmem_bytes, max_shmem_bytes)
+    cap: Optional[int] = None
+    if limit is not None:
+        cap = _strict_int(limit, "limit", min_value=1, max_value=10000)
+
+    shapes = vp.mma_shapes_for_quant(q)
+    bm_choices = (16, 32, 64, 128, 256)
+    bn_choices = (16, 32, 64, 128, 256)
+    bk_choices = (16, 32, 64, 128)
+    stage_choices = (2, 1)
+
+    ranked_rows: List[Tuple[Tuple[Any, ...], RankedTileGenome]] = []
+    seen_ids: set[str] = set()
+
+    for mma in shapes:
+        for bm in bm_choices:
+            if bm % mma.m != 0:
+                continue
+            for bn in bn_choices:
+                if bn % mma.n != 0:
+                    continue
+                for bk in bk_choices:
+                    if bk % mma.k != 0:
+                        continue
+                    for n_warps in range(vp.min_warps, vp.max_warps + 1):
+                        if n_warps not in (2, 4, 8, 16):
+                            continue
+                        if n_warps * vp.warp_size > vp.max_workgroup_size:
+                            continue
+                        for wr in (1, 2, 4, 8, 16):
+                            if n_warps % wr != 0:
+                                continue
+                            wc = n_warps // wr
+                            if bm % wr != 0 or bn % wc != 0:
+                                continue
+                            wm = bm // wr
+                            wn = bn // wc
+                            if wm > 128 or wn > 128:
+                                continue
+                            if wm % mma.m != 0 or wn % mma.n != 0:
+                                continue
+                            for num_stages in stage_choices:
+                                stage_bytes = _default_stage_bytes(spec, bm, bn, bk, num_stages)
+                                ab_bytes = _ab_bytes_exact(bm, bn, bk, spec.elem_bits)
+                                if ab_bytes + stage_bytes > shmem_limit:
+                                    continue
+                                genome = TileGenome(
+                                    profile_id=vp.name,
+                                    quant=q,
+                                    bm=bm,
+                                    bn=bn,
+                                    bk=bk,
+                                    wm=wm,
+                                    wn=wn,
+                                    mma_m=mma.m,
+                                    mma_n=mma.n,
+                                    mma_k=mma.k,
+                                    n_warps=n_warps,
+                                    num_stages=num_stages,
+                                    stage_bytes=stage_bytes,
+                                    elem_bytes=spec.elem_bytes,
+                                    acc_dtype=acc,
+                                )
+                                gid = genome.genome_id()
+                                if gid in seen_ids:
+                                    continue
+                                res = validate_tile_genome(vp, genome, max_shmem_bytes=shmem_limit)
+                                if not res.valid:
+                                    continue
+                                seen_ids.add(gid)
+                                sort_key = (
+                                    -round(res.score, 12),
+                                    -round(res.operational_intensity, 12),
+                                    -round(res.occupancy, 12),
+                                    res.shmem_bytes,
+                                    res.est_regs_per_thread,
+                                    -bm,
+                                    -bn,
+                                    -bk,
+                                    -num_stages,
+                                    n_warps,
+                                    wm,
+                                    wn,
+                                    mma.m,
+                                    mma.n,
+                                    mma.k,
+                                    gid,
+                                )
+                                ranked_rows.append((
+                                    sort_key,
+                                    RankedTileGenome(
+                                        rank=0,
+                                        genome=genome,
+                                        shmem_bytes=res.shmem_bytes,
+                                        shmem_limit=res.shmem_limit,
+                                        est_regs_per_thread=res.est_regs_per_thread,
+                                        occupancy=res.occupancy,
+                                        active_warps_per_sm=res.active_warps_per_sm,
+                                        max_warps_per_sm=res.max_warps_per_sm,
+                                        limiting_factor=res.limiting_factor,
+                                        operational_intensity=res.operational_intensity,
+                                        score=res.score,
+                                    ),
+                                ))
+
+    ranked_rows.sort(key=lambda item: item[0])
+    if cap is not None:
+        ranked_rows = ranked_rows[:cap]
+    out: List[RankedTileGenome] = []
+    for idx, (_, row) in enumerate(ranked_rows, start=1):
+        out.append(
+            RankedTileGenome(
+                rank=idx,
+                genome=row.genome,
+                shmem_bytes=row.shmem_bytes,
+                shmem_limit=row.shmem_limit,
+                est_regs_per_thread=row.est_regs_per_thread,
+                occupancy=row.occupancy,
+                active_warps_per_sm=row.active_warps_per_sm,
+                max_warps_per_sm=row.max_warps_per_sm,
+                limiting_factor=row.limiting_factor,
+                operational_intensity=row.operational_intensity,
+                score=row.score,
+            )
+        )
+    return out
+
+
+# --- CLI (list | generate | validate) -------------------------------------------
+
+
+def _load_genome_from_args(args: argparse.Namespace) -> Mapping[str, Any]:
+    if args.genome is not None:
+        raw = _strict_json_loads(args.genome, "genome JSON")
+    else:
+        path = Path(args.genome_file)
+        if path.is_symlink():
+            raise VendorMatrixProfileError(f"Refusing symlink genome file: {path}")
+        if not path.exists() or not path.is_file():
+            raise VendorMatrixProfileError(f"Genome file not found or not a regular file: {path}")
+        size = path.stat().st_size
+        if size > _MAX_GENOME_FILE_BYTES:
+            raise VendorMatrixProfileError(
+                f"Genome file exceeds {_MAX_GENOME_FILE_BYTES} bytes: {size}"
+            )
+        text = path.read_text(encoding="utf-8")
+        raw = _strict_json_loads(text, "genome JSON file")
+    if not isinstance(raw, dict):
+        raise VendorMatrixProfileError(f"genome JSON must be an object, got {type(raw).__name__}")
+    return raw
+
+
+def _cmd_list(args: argparse.Namespace) -> int:
+    profiles = [VENDOR_MATRIX_PROFILES[k].to_dict() for k in list_vendor_matrix_profiles()]
+    if args.json:
+        payload: Dict[str, Any] = {
+            "schema": SCHEMA,
+            "count": len(profiles),
+            "profiles": profiles,
+        }
+        if args.include_falsified:
+            payload["falsified_non_coopmat"] = dict(sorted(FALSIFIED_NON_COOPMAT_PROFILES.items()))
+        print(_strict_json_dumps(payload, indent=2))
+        return 0
+    for p in profiles:
+        print(
+            f"{p['name']:18s} arch={p['arch']:8s} ext={p['coopmat_extension']} "
+            f"warp={p['warp_size']} shmem={p['max_shmem_bytes'] // 1024}KiB "
+            f"fp8={p['supports_fp8']} fp4={p['supports_fp4']} mxfp4={p['supports_mxfp4']}"
+        )
+    if args.include_falsified:
+        for fid, reason in sorted(FALSIFIED_NON_COOPMAT_PROFILES.items()):
+            print(f"[BLOCKED] {fid}: {reason}")
+    return 0
+
+
+def _cmd_generate(args: argparse.Namespace) -> int:
+    max_shmem = (
+        _parse_cli_int(args.max_shmem_bytes, "max_shmem_bytes")
+        if args.max_shmem_bytes is not None
+        else None
+    )
+    limit = (
+        _parse_cli_int(args.limit, "limit", min_value=1, max_value=10000)
+        if args.limit is not None
+        else None
+    )
+    candidates = generate_valid_tile_genomes(
+        args.profile,
+        args.quant,
+        max_shmem_bytes=max_shmem,
+        acc_dtype=args.acc_dtype,
+        limit=limit,
+    )
+    if args.json:
+        payload = {
+            "schema": SCHEMA,
+            "profile_id": args.profile,
+            "quant": normalize_quant(args.quant),
+            "count": len(candidates),
+            "candidates": [c.to_dict() for c in candidates],
+        }
+        print(_strict_json_dumps(payload, indent=2))
+        return 0
+    for c in candidates:
+        g = c.genome
+        print(
+            f"#{c.rank:02d} {g.bm}x{g.bn}x{g.bk} w={g.n_warps} ({g.wm}x{g.wn}) "
+            f"mma={g.mma_m}x{g.mma_n}x{g.mma_k} st={g.num_stages} "
+            f"shmem={c.shmem_bytes}B regs={c.est_regs_per_thread} "
+            f"occ={c.occupancy:.3f} oi={c.operational_intensity:.2f} score={c.score:.4f}"
+        )
+    return 0
+
+
+def _cmd_validate(args: argparse.Namespace) -> int:
+    max_shmem = (
+        _parse_cli_int(args.max_shmem_bytes, "max_shmem_bytes")
+        if args.max_shmem_bytes is not None
+        else None
+    )
+    raw = _load_genome_from_args(args)
+    result = validate_tile_genome(args.profile, raw, max_shmem_bytes=max_shmem)
+    if args.json:
+        print(_strict_json_dumps(result.to_dict(), indent=2))
+    else:
+        status = "VALID" if result.valid else "INVALID"
+        print(
+            f"{status} profile={result.profile_id} quant={result.quant} "
+            f"shmem={result.shmem_bytes}/{result.shmem_limit}B "
+            f"regs={result.est_regs_per_thread}/{result.max_regs_per_thread} "
+            f"occ={result.occupancy:.3f} score={result.score:.4f}"
+        )
+        for reason in result.reasons:
+            print(f"  - {reason}", file=sys.stderr)
+    if not result.valid:
+        if args.json:
+            for reason in result.reasons:
+                print(f"ERROR: {reason}", file=sys.stderr)
+        return 2
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python3 -m tools.sandrune.evolve.vendor_matrix_profiles",
+        description="QT-07 vendor matrix-core device profiles and tile genomes",
+    )
+    sub = parser.add_subparsers(dest="subcommand", required=True)
+
+    sp_list = sub.add_parser("list", help="List supported vendor matrix-core profiles")
+    sp_list.add_argument("--json", action="store_true", help="Emit strict JSON output")
+    sp_list.add_argument(
+        "--include-falsified",
+        action="store_true",
+        help="Include blocked non-coopmat profiles",
+    )
+    sp_list.set_defaults(func=_cmd_list)
+
+    sp_gen = sub.add_parser("generate", help="Generate and rank valid tile genomes")
+    sp_gen.add_argument("--profile", required=True, help="Vendor matrix profile ID")
+    sp_gen.add_argument("--quant", required=True, help="Matrix dtype or quant format")
+    sp_gen.add_argument("--max-shmem-bytes", default=None, help="Optional shmem cap in bytes")
+    sp_gen.add_argument("--acc-dtype", default="f32", help="Accumulator dtype (f16 or f32)")
+    sp_gen.add_argument("--limit", default=None, help="Optional max number of ranked results")
+    sp_gen.add_argument("--json", action="store_true", help="Emit strict JSON output")
+    sp_gen.set_defaults(func=_cmd_generate)
+
+    sp_val = sub.add_parser("validate", help="Validate a single tile genome JSON")
+    sp_val.add_argument("--profile", required=True, help="Vendor matrix profile ID")
+    src = sp_val.add_mutually_exclusive_group(required=True)
+    src.add_argument("--genome", default=None, help="Inline tile genome JSON object")
+    src.add_argument("--genome-file", default=None, help="Path to tile genome JSON file")
+    sp_val.add_argument("--max-shmem-bytes", default=None, help="Optional shmem cap in bytes")
+    sp_val.add_argument("--json", action="store_true", help="Emit strict JSON output")
+    sp_val.set_defaults(func=_cmd_validate)
+
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    try:
+        args = build_parser().parse_args(argv)
+        return int(args.func(args))
+    except (
+        VendorMatrixProfileError,
+        ValueError,
+        KeyError,
+        TypeError,
+        OverflowError,
+        OSError,
+        json.JSONDecodeError,
+    ) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
