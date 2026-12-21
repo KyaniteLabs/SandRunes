@@ -1736,6 +1736,31 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
     void draft(common_speculative_draft_params_vec & dparams) override {
         auto & ctx_dft = params.ctx_dft;
 
+        auto dflash2_grammar_disabled = []() -> bool {
+            const char * v1 = getenv("SANDRUNE_DISABLE_DFLASH2_GRAMMAR");
+            if (v1 && v1[0] != '\0' && v1[0] != '0') {
+                return true;
+            }
+            const char * v2 = getenv("SANDRUNES_DISABLE_DFLASH2_GRAMMAR");
+            if (v2 && v2[0] != '\0' && v2[0] != '0') {
+                return true;
+            }
+            return false;
+        };
+        const bool grmr_enabled = !dflash2_grammar_disabled();
+
+        struct draft_grmr_vec_guard {
+            std::vector<llama_sampler *> items;
+            explicit draft_grmr_vec_guard(size_t n) : items(n, nullptr) {}
+            ~draft_grmr_vec_guard() {
+                for (llama_sampler * s : items) {
+                    if (s) {
+                        llama_sampler_free(s);
+                    }
+                }
+            }
+        } draft_grmrs(n_seq);
+
         batch.clear();
 
         // build one batch holding every drafting sequence's noise block into a single decode
@@ -1751,9 +1776,33 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
             common_sampler_reset(smpls[seq_id].get());
 
+            const int32_t n_draft = (dp.n_max > 0) ? std::min(params.n_max, dp.n_max) : params.n_max;
+
+            if (grmr_enabled && dp.grmr) {
+                draft_grmrs.items[seq_id] = llama_sampler_clone(dp.grmr);
+                if (draft_grmrs.items[seq_id] && n_draft > 0) {
+                    std::vector<llama_token> ff_toks((size_t) n_draft);
+                    const int32_t n_ff = common_sampler_llg_compute_ff_tokens(
+                            draft_grmrs.items[seq_id], ff_toks.data(), ff_toks.size());
+                    if (n_ff > 0 && (size_t) n_ff >= (size_t) params.n_min) {
+                        const bool sample = params.probabilistic && dp.result_q;
+                        auto & result = *dp.result;
+                        for (int32_t j = 0; j < n_ff; ++j) {
+                            result.push_back(ff_toks[j]);
+                            if (sample) {
+                                auto & q = dp.result_q->emplace_back();
+                                q.push_back({ ff_toks[j], 0.0f, 1.0f });
+                            }
+                        }
+                        // Deterministic grammar-forced tokens have 100% target acceptance;
+                        // skip the DFlash-2 GPU forward pass for this sequence on this step.
+                        continue;
+                    }
+                }
+            }
+
             const int32_t n = (int32_t) dp.pos0;
 
-            const int32_t n_draft = params.n_max;
             const int32_t n_block_tokens = n_draft + 1;
             i_block_beg[seq_id] = batch.size();
             n_block    [seq_id] = n_block_tokens;
@@ -1800,27 +1849,131 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 dflash2_rng[seq_id].seed(dp.seed == LLAMA_DEFAULT_SEED ? std::random_device{}() : dp.seed ^ 0x85ebca6bu);
             }
 
-            std::vector<float>   probs;
-            std::vector<int32_t> sorted_idx;
+            std::vector<float>            probs;
+            std::vector<int32_t>          sorted_idx;
+            std::vector<llama_token_data> grmr_cands;
+            std::vector<float>            masked_scores;
+            std::vector<llama_token>      ff_toks;
             common_speculative_confidence_tracker conf(params.p_min, params.p_cum_min);
+
+            llama_sampler * draft_grmr = draft_grmrs.items[seq_id];
 
             int32_t predecessor = 0;
             for (int32_t i = 1; i < n_block_tokens; ++i) {
+                if (draft_grmr && i > 1) {
+                    const int32_t rem = (n_block_tokens - 1) - (int32_t) result.size();
+                    if (rem > 0) {
+                        ff_toks.resize((size_t) rem);
+                        const int32_t n_ff = common_sampler_llg_compute_ff_tokens(
+                                draft_grmr, ff_toks.data(), ff_toks.size());
+                        if (n_ff > 0) {
+                            for (int32_t j = 0; j < n_ff; ++j) {
+                                result.push_back(ff_toks[j]);
+                                if (sample) {
+                                    auto & q = dp.result_q->emplace_back();
+                                    q.push_back({ ff_toks[j], 0.0f, 1.0f });
+                                }
+                                llama_sampler_accept(draft_grmr, ff_toks[j]);
+                            }
+                            break;
+                        }
+                    }
+                }
+
                 const float * row = lattice + (size_t) (beg + i) * row_stride;
                 const int32_t top_k = selector_top_k;
                 const float * scores = row + top_k + (size_t) predecessor * top_k;
+                const float * eff_scores = scores;
 
-                predecessor = (int32_t) std::distance(scores,
-                        std::max_element(scores, scores + top_k));
+                if (draft_grmr) {
+                    // Fast path for LLGuidance: validate only top_k candidates without building a full vocab bitmask.
+                    const int32_t probe = top_k > 0
+                        ? common_sampler_llg_validate_token(draft_grmr, (llama_token) row[0])
+                        : -1;
+                    if (probe >= 0) {
+                        if (!sample && !conf.enabled()) {
+                            sorted_idx.resize(top_k);
+                            for (int32_t k = 0; k < top_k; ++k) {
+                                sorted_idx[k] = k;
+                            }
+                            std::sort(sorted_idx.begin(), sorted_idx.end(),
+                                    [scores](int32_t a, int32_t b) { return scores[a] > scores[b]; });
+                            int32_t best_k = -1;
+                            for (const int32_t k : sorted_idx) {
+                                const int32_t ok = (k == 0)
+                                    ? probe
+                                    : common_sampler_llg_validate_token(draft_grmr, (llama_token) row[k]);
+                                if (ok == 1) {
+                                    best_k = k;
+                                    break;
+                                }
+                            }
+                            if (best_k < 0) {
+                                break;
+                            }
+                            predecessor = best_k;
+                        } else {
+                            masked_scores.resize(top_k);
+                            int32_t best_k = -1;
+                            float   best_s = -INFINITY;
+                            for (int32_t k = 0; k < top_k; ++k) {
+                                const int32_t ok = (k == 0)
+                                    ? probe
+                                    : common_sampler_llg_validate_token(draft_grmr, (llama_token) row[k]);
+                                const float s = (ok == 1) ? scores[k] : -INFINITY;
+                                masked_scores[k] = s;
+                                if (std::isfinite(s) && (best_k < 0 || s > best_s)) {
+                                    best_k = k;
+                                    best_s = s;
+                                }
+                            }
+                            if (best_k < 0) {
+                                break;
+                            }
+                            predecessor = best_k;
+                            eff_scores  = masked_scores.data();
+                        }
+                    } else {
+                        // Fallback for non-LLGuidance grammars (e.g. GBNF).
+                        grmr_cands.resize(top_k);
+                        masked_scores.resize(top_k);
+                        for (int32_t k = 0; k < top_k; ++k) {
+                            grmr_cands[k] = { (llama_token) row[k], scores[k], 0.0f };
+                        }
+                        llama_token_data_array grmr_arr = { grmr_cands.data(), grmr_cands.size(), -1, false };
+                        llama_sampler_apply(draft_grmr, &grmr_arr);
+                        int32_t best_k = -1;
+                        float   best_s = -INFINITY;
+                        for (int32_t k = 0; k < top_k; ++k) {
+                            const float s = grmr_cands[k].logit;
+                            masked_scores[k] = s;
+                            if (std::isfinite(s) && (best_k < 0 || s > best_s)) {
+                                best_k = k;
+                                best_s = s;
+                            }
+                        }
+                        if (best_k < 0) {
+                            break;
+                        }
+                        predecessor = best_k;
+                        eff_scores  = masked_scores.data();
+                    }
+                } else {
+                    predecessor = (int32_t) std::distance(scores,
+                            std::max_element(scores, scores + top_k));
+                }
+
                 if (conf.enabled() || sample) {
-                    // softmax(scores / temp) at the argmax, i.e. 1 / sum(exp((s_k - s_max) / temp))
+                    // softmax(eff_scores / temp) at the argmax, i.e. 1 / sum(exp((s_k - s_max) / temp))
                     probs.resize(top_k);
                     float sum = 0.0f;
                     for (int32_t k = 0; k < top_k; ++k) {
-                        probs[k] = std::exp((scores[k] - scores[predecessor]) / temp);
+                        probs[k] = std::isfinite(eff_scores[k])
+                            ? std::exp((eff_scores[k] - eff_scores[predecessor]) / temp)
+                            : 0.0f;
                         sum += probs[k];
                     }
-                    if (!conf.step(1.0f / sum)) {
+                    if (!(sum > 0.0f) || !conf.step(1.0f / sum)) {
                         break;
                     }
                     for (int32_t k = 0; k < top_k; ++k) {
@@ -1848,10 +2001,14 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                     auto & q = dp.result_q->emplace_back();
                     q.reserve(top_k);
                     for (int32_t k = 0; k < top_k; ++k) {
-                        q.push_back({ (llama_token) row[k], scores[k], probs[k] });
+                        q.push_back({ (llama_token) row[k], eff_scores[k], probs[k] });
                     }
                 }
-                result.push_back((llama_token) row[predecessor]);
+                const llama_token tok_draft = (llama_token) row[predecessor];
+                result.push_back(tok_draft);
+                if (draft_grmr) {
+                    llama_sampler_accept(draft_grmr, tok_draft);
+                }
             }
 
             if (result.size() < (size_t) params.n_min) {

@@ -7494,6 +7494,7 @@ private:
                             /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
                             /* .temp     = */ slot.task->params.sampling.temp,
                             /* .seed     = */ slot.task->params.sampling.seed,
+                            /* .grmr     = */ common_sampler_get_active_grammar(slot.smpl.get()),
                         };
 
                         drafting.push_back(&slot);
@@ -7564,6 +7565,7 @@ private:
                                 auto & dp = common_speculative_get_draft_params(spec.get(), s->id);
                                 dp.drafting = false;
                                 dp.prompt   = nullptr;
+                                dp.grmr     = nullptr;
                                 continue;
                             }
                             if (it != dec_map.end() && it->second.n_max_override > 0) {
@@ -7585,6 +7587,7 @@ private:
                     auto & dp = common_speculative_get_draft_params(spec.get(), s->id);
                     dp.drafting = false;
                     dp.prompt   = nullptr;
+                    dp.grmr     = nullptr;
                 }
             }
 
@@ -7600,7 +7603,9 @@ private:
                         slot->spec_draft.resize(static_cast<size_t>(slot->sandrune_spec_draft_cap));
                     }
                     slot->sandrune_spec_draft_cap = -1;
-                    common_speculative_get_draft_params(spec.get(), slot->id).prompt = nullptr;
+                    auto & dp = common_speculative_get_draft_params(spec.get(), slot->id);
+                    dp.prompt = nullptr;
+                    dp.grmr   = nullptr;
                 }
             }
         }

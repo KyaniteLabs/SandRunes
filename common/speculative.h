@@ -93,6 +93,10 @@ struct common_speculative_draft_params {
     // the target's temp and seed, read only when the drafter samples probabilistically
     float    temp = 1.0f;
     uint32_t seed = LLAMA_DEFAULT_SEED;
+
+    // optional non-owning active grammar sampler (LLGuidance or GBNF) cloned per draft round
+    // to mask grammar-illegal candidates inside DFlash-2's top-K lattice (100% lossless)
+    const struct llama_sampler * grmr = nullptr;
 };
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);

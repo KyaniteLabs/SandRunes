@@ -1778,6 +1778,32 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
     }
 
     if (auto result = common_chat_try_specialized_template(tmpl, params)) {
+#ifdef LLAMA_USE_LLGUIDANCE
+        auto llg_json_disabled = []() -> bool {
+            const char * v1 = getenv("SANDRUNE_DISABLE_LLG_JSON");
+            if (v1 && v1[0] != '\0' && v1[0] != '0') {
+                return true;
+            }
+            const char * v2 = getenv("SANDRUNES_DISABLE_LLG_JSON");
+            if (v2 && v2[0] != '\0' && v2[0] != '0') {
+                return true;
+            }
+            return false;
+        };
+        const bool has_tools = params.tools.is_array() && !params.tools.empty();
+        const bool has_schema = params.json_schema.is_object() && !params.json_schema.empty();
+        const bool extra_disables_thinking = params.extra_context.is_object() &&
+            params.extra_context.contains("enable_thinking") &&
+            params.extra_context["enable_thinking"].is_boolean() &&
+            !params.extra_context["enable_thinking"].get<bool>();
+        const bool thinking_inactive = !params.enable_thinking ||
+            extra_disables_thinking ||
+            params.reasoning_format == COMMON_REASONING_FORMAT_NONE;
+        if (has_schema && !has_tools && !result->grammar_lazy &&
+            thinking_inactive && !params.has_continuation() && !llg_json_disabled()) {
+            result->grammar = json_schema_to_grammar(params.json_schema, /* force_gbnf = */ false);
+        }
+#endif // LLAMA_USE_LLGUIDANCE
         return *result;
     }
 

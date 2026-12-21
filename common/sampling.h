@@ -96,6 +96,16 @@ uint32_t common_sampler_get_seed(const struct common_sampler * gsmpl);
 // force the reasoning budget sampler (if any) to begin forcing its end sequence now.
 bool common_sampler_reasoning_budget_force(struct common_sampler * gsmpl);
 
+// return a non-owning pointer to the active grammar sampler (LLGuidance or GBNF) when grammar
+// constraints should apply to the next generated token, or nullptr otherwise.
+const struct llama_sampler * common_sampler_get_active_grammar(const struct common_sampler * gsmpl);
+
+// LLGuidance fast-path helpers for lossless grammar-aware speculative drafting:
+// - compute_ff_tokens: writes deterministic forced tokens for the current state (does not consume).
+// - validate_token: returns 1 if valid, 0 if invalid, -1 if sampler is not llguidance.
+int32_t common_sampler_llg_compute_ff_tokens(struct llama_sampler * grmr, llama_token * out_tokens, size_t max_tokens);
+int32_t common_sampler_llg_validate_token(struct llama_sampler * grmr, llama_token token);
+
 // helpers
 
 // access the internal list of current candidate tokens
