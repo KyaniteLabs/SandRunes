@@ -3768,6 +3768,36 @@ def cmd_serve(args):
         if loop_path is not None and _inspect_kloop_v3_header(loop_path)[0]:
             raise SystemExit("ERROR: --kv-policy is forbidden with .kloop v3 (SANDRUNE_KV_POLICY is rejected by the runtime)")
         extra_serve_env["SANDRUNE_KV_POLICY"] = str(levers["kv_policy"])
+    if getattr(args, "autoconfig", True) and not getattr(args, "no_autoconfig", False) and not getattr(args, "recipe", None):
+        try:
+            _ac_mod = _load_planner_module("autoconfig_serve")
+            _ac_plan = _ac_mod.autoconfig_serve(
+                model_path,
+                ctx=args.ctx,
+                parallel=levers["parallel"],
+                kv_type=None if args.kv_type == "auto" else args.kv_type,
+            )
+            _ac_flags = list(_ac_plan.get("server_flags", []))
+            _existing_flags = set(exec_args)
+            _i = 0
+            while _i < len(_ac_flags):
+                _tok = _ac_flags[_i]
+                _has_val = (_i + 1 < len(_ac_flags)) and not _ac_flags[_i + 1].startswith("-")
+                # Never clobber explicit CLI flags or KV/cache flags already emitted by serve.
+                if _tok not in _existing_flags and _tok not in ("-ctk", "-ctv", "-cram", "--cache-ram", "-c", "--ctx-size"):
+                    exec_args.append(_tok)
+                    if _has_val:
+                        exec_args.append(_ac_flags[_i + 1])
+                _i += 2 if _has_val else 1
+            print(
+                f"INFO: SV-13 universal autoconfig ({_ac_plan.get('schema', 'sandrune.autoconfig_serve.v1')}): "
+                f"kv={_ac_plan.get('kv', {}).get('kv_type', effective_kv_type)} "
+                f"cram={_ac_plan.get('cache_ram_mib', 0)}MiB",
+                file=sys.stderr,
+            )
+        except Exception as exc:
+            if getattr(args, "autoconfig_explicit", False):
+                raise SystemExit(f"ERROR: --autoconfig failed: {exc}")
     if engram_path is not None:
         extra_serve_env["KYANITE_ENGRAM_PATH"] = str(engram_path)
     if draft_vocab_limit is not None:
@@ -3782,6 +3812,14 @@ def cmd_serve(args):
         extra_serve_env["SANDRUNE_AUTOTUNE_DB"] = _validate_safe_path(
             str(autotune_db_raw), "--autotune-db", reject_symlink=False
         )
+    elif os.environ.get("SANDRUNE_DISABLE_AUTOTUNE_DB") != "1":
+        try:
+            _sr_mod = _load_planner_module("silicon_receipt")
+            _default_db = _sr_mod.autotune_db_path()
+            if _default_db and Path(_default_db).is_file() and not Path(_default_db).is_symlink():
+                extra_serve_env["SANDRUNE_AUTOTUNE_DB"] = _default_db
+        except Exception:
+            pass
     for _flag, _dest, _env_var in SERVE_TIER13_BOOL_FLAGS:
         if getattr(args, _dest, False):
             extra_serve_env[_env_var] = "1"
@@ -4690,6 +4728,50 @@ def _load_ui_server():
     )
 
 
+def cmd_autotune(args):
+    """Run or preview local KE-05/QT-07 hardware autotuning into the default cache DB."""
+    vmp = _load_planner_module("evolve.vendor_matrix_profiles")
+    sr = _load_planner_module("silicon_receipt")
+    db_path = args.db or sr.autotune_db_path()
+    if args.commit and not args.dry_run:
+        if not args.probe_bin:
+            raise SystemExit("ERROR: --commit requires --probe-bin (test-backend-ops or llama-bench)")
+        result = vmp.run_abba_seed(
+            profile_name=args.profile,
+            probe_bin=args.probe_bin,
+            db_path=db_path,
+            backend=args.backend,
+            commit=True,
+        )
+    else:
+        entries = vmp.emit_autotune_seed_entries(args.profile)
+        result = {
+            "schema": "sandrune.autotune_preview.v1",
+            "profile": args.profile,
+            "db_path": db_path,
+            "dry_run": True,
+            "candidate_count": len(entries),
+            "candidates": entries,
+        }
+    if args.json:
+        print(json.dumps(result, sort_keys=True))
+    else:
+        print(json.dumps(result, indent=2, sort_keys=True))
+
+
+def cmd_receipt(args):
+    """Emit a leak-scrubbed Universal Silicon Capability Receipt JSON."""
+    sr = _load_planner_module("silicon_receipt")
+    argv: list[str] = []
+    if args.json:
+        argv.append("--json")
+    if args.out:
+        argv.extend(["--out", args.out])
+    rc = sr.main(argv)
+    if rc != 0:
+        raise SystemExit(rc)
+
+
 def cmd_ui(args):
     if getattr(args, "prefix", None) is not None:
         reject_control_chars(str(args.prefix), "--prefix")
@@ -5502,9 +5584,26 @@ def main():
     ps.add_argument("--allow-derp", action="store_true", help="Permit DERP-relayed nodes in --mesh-split (slow)")
     ps.add_argument("--prefix-index-dir", default=None, metavar="DIR", help="Persistent prefix index directory (SANDRUNE_PREFIX_INDEX_DIR)")
     ps.add_argument("--autotune-db", default=None, metavar="PATH", help="Autotune database path (SANDRUNE_AUTOTUNE_DB)")
+    ps.add_argument("--autoconfig", dest="autoconfig_explicit", action="store_true", help="Require live host & GGUF autoconfig (default: enabled automatically)")
+    ps.add_argument("--no-autoconfig", action="store_true", help="Disable automatic SV-13 host & GGUF self-tuning")
     for _flag, _dest, _env_var in SERVE_TIER13_BOOL_FLAGS:
         ps.add_argument(_flag, dest=_dest, action="store_true", help=f"Enable {_env_var}=1")
     ps.set_defaults(fn=cmd_serve)
+
+    pat = sub.add_parser("autotune", help="Run or preview local KE-05/QT-07 hardware autotune into default cache DB")
+    pat.add_argument("--profile", default="apple_agx_m1", help="Vendor seed profile (e.g. apple_agx_m1, amd_rdna2, nvidia_turing, intel_xe2)")
+    pat.add_argument("--db", default=None, metavar="PATH", help="Target autotune DB path (default: $XDG_CACHE_HOME/sandrune/autotune_db.json)")
+    pat.add_argument("--probe-bin", default=None, metavar="PATH", help="Path to test-backend-ops or llama-bench binary")
+    pat.add_argument("--backend", default="Vulkan0", help="Target backend name (default: Vulkan0)")
+    pat.add_argument("--commit", action="store_true", help="Run live ABBA micro-bench and commit verified WINs to DB")
+    pat.add_argument("--dry-run", action="store_true", help="Emit unverified seed candidates without mutating DB")
+    pat.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+    pat.set_defaults(fn=cmd_autotune)
+
+    prc = sub.add_parser("receipt", aliases=["silicon-receipt"], help="Emit a leak-scrubbed Universal Silicon Capability Receipt JSON")
+    prc.add_argument("--json", action="store_true", help="Emit compact single-line JSON")
+    prc.add_argument("--out", default=None, metavar="PATH", help="Write sanitized receipt JSON to file")
+    prc.set_defaults(fn=cmd_receipt)
 
     pnode = sub.add_parser("node", help="Run or inspect the lightweight SandRunes mesh node beacon")
     pnode.add_argument("--role", choices=["auto", "client-only"], default="auto", help="Node role mode (default: auto)")
