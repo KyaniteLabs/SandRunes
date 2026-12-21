@@ -2154,6 +2154,120 @@ ggml_tensor * llm_graph_context::build_draft_lm_head(
     return cur;
 }
 
+// MO-11: strict parser for SANDRUNE_EARLY_EXIT_LAYERS.
+// Accepts integer L with 1 <= L < n_layer; returns n_layer on unset/blank/invalid.
+int32_t llm_graph_context::parse_early_exit_layers(const char * raw, int32_t n_layer, bool * out_invalid) {
+    if (out_invalid != nullptr) {
+        *out_invalid = false;
+    }
+    if (raw == nullptr) {
+        return n_layer;
+    }
+    const char * begin = raw;
+    while (*begin != '\0' && std::isspace(static_cast<unsigned char>(*begin))) {
+        ++begin;
+    }
+    const char * end = begin + std::strlen(begin);
+    while (end > begin && std::isspace(static_cast<unsigned char>(*(end - 1)))) {
+        --end;
+    }
+    if (begin == end) {
+        return n_layer;
+    }
+    if (n_layer <= 1) {
+        if (out_invalid != nullptr) {
+            *out_invalid = true;
+        }
+        return n_layer;
+    }
+    for (const char * p = begin; p < end; ++p) {
+        if (!std::isdigit(static_cast<unsigned char>(*p))) {
+            if (out_invalid != nullptr) {
+                *out_invalid = true;
+            }
+            return n_layer;
+        }
+    }
+    const std::string tok(begin, static_cast<size_t>(end - begin));
+    char * endp = nullptr;
+    errno = 0;
+    const long long parsed = std::strtoll(tok.c_str(), &endp, 10);
+    if (endp == tok.c_str() || *endp != '\0' || errno != 0 ||
+            parsed < 1 || parsed >= static_cast<long long>(n_layer)) {
+        if (out_invalid != nullptr) {
+            *out_invalid = true;
+        }
+        return n_layer;
+    }
+    return static_cast<int32_t>(parsed);
+}
+
+int32_t llm_graph_context::dense_exit_layer_cap(int32_t n_layer_arg) const {
+    if (n_layer_arg <= 1) {
+        return n_layer_arg;
+    }
+    const char * env = std::getenv("SANDRUNE_EARLY_EXIT_LAYERS");
+    if (env == nullptr || env[0] == '\0') {
+        return n_layer_arg;
+    }
+    bool invalid = false;
+    const int32_t cap = parse_early_exit_layers(env, n_layer_arg, &invalid);
+    if (invalid) {
+        static std::atomic<bool> warned_invalid{false};
+        bool expected = false;
+        if (warned_invalid.compare_exchange_strong(expected, true, std::memory_order_relaxed)) {
+            LLAMA_LOG_WARN("%s: ignoring SANDRUNE_EARLY_EXIT_LAYERS '%s' (expected 1 <= L < %d); executing full depth\n",
+                    __func__, env, n_layer_arg);
+        }
+        return n_layer_arg;
+    }
+    if (cap == n_layer_arg) {
+        return n_layer_arg;
+    }
+
+    // Only eligible on pure dense causal decoders without embedding/layer extraction.
+    bool ineligible = cparams.embeddings ||
+            cparams.embeddings_layer_inp_dev ||
+            cparams.embeddings_nextn ||
+            n_expert > 0 ||
+            llm_arch_is_recurrent(model.arch) ||
+            llm_arch_is_hybrid(model.arch);
+    if (!ineligible) {
+        for (bool req : cparams.embeddings_layer_inp) {
+            if (req) {
+                ineligible = true;
+                break;
+            }
+        }
+    }
+    if (!ineligible) {
+        for (int32_t il = 0; il < n_layer_arg; ++il) {
+            if (hparams.is_recr(static_cast<uint32_t>(il))) {
+                ineligible = true;
+                break;
+            }
+        }
+    }
+    if (ineligible) {
+        static std::atomic<bool> warned_ineligible{false};
+        bool expected = false;
+        if (warned_ineligible.compare_exchange_strong(expected, true, std::memory_order_relaxed)) {
+            LLAMA_LOG_WARN("%s: SANDRUNE_EARLY_EXIT_LAYERS=%d ignored for ineligible context/arch; executing full depth (%d layers)\n",
+                    __func__, cap, n_layer_arg);
+        }
+        return n_layer_arg;
+    }
+
+    static std::atomic<bool> logged_active{false};
+    bool expected = false;
+    if (logged_active.compare_exchange_strong(expected, true, std::memory_order_relaxed)) {
+        const double pct_skipped = 100.0 * static_cast<double>(n_layer_arg - cap) / static_cast<double>(n_layer_arg);
+        LLAMA_LOG_INFO("MO-11 dense early-exit active: executing %d / %d layers (%.1f%% skipped)\n",
+                cap, n_layer_arg, pct_skipped);
+    }
+    return cap;
+}
+
 // KV-11: minimum allowed row count for SANDRUNE_TARGET_VOCAB_LIMIT.
 static constexpr int64_t kTargetVocabCapMin = 1024;
 

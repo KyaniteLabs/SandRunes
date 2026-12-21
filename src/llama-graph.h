@@ -1303,6 +1303,14 @@ struct llm_graph_context {
               ggml_tensor * cur,
               int64_t       vocab_cap) const;
 
+    // MO-11: opt-in dense early-exit layer cap (SANDRUNE_EARLY_EXIT_LAYERS, off unless set).
+    // Returns n_layer when unset, ineligible, or invalid; a valid cap is in [1, n_layer).
+    int32_t dense_exit_layer_cap(int32_t n_layer) const;
+
+    // Pure parser shared by dense_exit_layer_cap() and unit tests.
+    // Sets *out_invalid to true when raw is non-blank but malformed or out of [1, n_layer).
+    static int32_t parse_early_exit_layers(const char * raw, int32_t n_layer, bool * out_invalid = nullptr);
+
     // KV-11: opt-in target LM-head vocab row-shortlist / tail cap (SANDRUNE_TARGET_VOCAB_LIMIT, off unless set).
     // Returns 0 when unset or invalid; a valid cap is in [1024, n_vocab_full).
     static int64_t target_vocab_cap(int64_t n_vocab_full);

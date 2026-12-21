@@ -59,6 +59,12 @@ bool common_speculative_are_compatible(const llama_model * model_tgt, const llam
 
 common_speculative * common_speculative_init(common_params_speculative & params, uint32_t n_seq);
 
+// Deterministic variant accepting a custom getenv callback for unit tests.
+common_speculative * common_speculative_init_with_getenv(
+        common_params_speculative & params,
+        uint32_t n_seq,
+        const char * (*getenv_fn)(const char *));
+
 void common_speculative_free(common_speculative * spec);
 
 struct common_speculative_draft_params {
@@ -137,11 +143,12 @@ common_speculative_init_result_ptr common_speculative_init_from_params(common_pa
 //
 // All flags default to false when unset; existing common_speculative_* paths
 // are unchanged when disabled. When enabled, common_speculative_draft()
-// automatically builds/validates candidate verification trees (spec_tree) and
-// checks model-drafter candidates against the vocab shortlist planner
-// (vocab_shortlist) while keeping self_spec and dense_early_exit ready for
-// caller dispatch. Set env vars must be exact "0" or "1"; any other value fails
-// closed with an error message.
+// automatically builds/validates candidate verification trees (spec_tree),
+// plans/validates self-speculative drafts (self_spec), checks model-drafter
+// candidates against the vocab shortlist planner (vocab_shortlist), and
+// evaluates dense early-exit confidence when candidate distributions are
+// present (dense_early_exit). Set env vars must be exact "0" or "1"; any other
+// value fails closed with an error message.
 // -----------------------------------------------------------------------------
 
 struct common_speculative_tier23_config {
@@ -175,6 +182,8 @@ struct common_speculative_tier23_stats {
     uint64_t early_exit_calls       = 0;
     uint64_t early_exit_taken       = 0;
     uint64_t early_exit_forced_full = 0;
+    uint64_t dense_exit_decisions   = 0;
+    uint64_t dense_exit_accepted    = 0;
 };
 
 // Saturating addition helpers for Tier 2-3 telemetry counters.
@@ -292,6 +301,13 @@ bool common_speculative_draft_check_vocab_shortlist(
         int32_t                               drafted_token,
         const std::vector<llama_token_data> * candidates,
         common_speculative_tier23_stats *     stats_out = nullptr);
+
+// Retrieve the last validated self-speculative draft plan built during
+// common_speculative_draft() when SANDRUNE_SELF_SPEC=1.
+bool common_speculative_get_self_spec_plan(
+        const common_speculative * spec,
+        llama_seq_id               seq_id,
+        self_spec_draft_plan &     plan_out);
 
 // SP-02: Self-speculative draft planning and verified commit with KV watermark checks.
 self_spec_draft_plan common_speculative_plan_self_spec(

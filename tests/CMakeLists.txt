@@ -537,3 +537,7 @@ llama_build_and_test(test-self-spec-draft.cpp LABEL behavior)
 
 # Tier 3 standalone behavior tests
 llama_build_and_test(test-dense-early-exit.cpp LABEL behavior)
+if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
+    llama_build_and_test(test-layer-skip-runtime.cpp LABEL behavior LINK llama-common llama ggml)
+    target_include_directories(test-layer-skip-runtime PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/ggml/src)
+endif()
