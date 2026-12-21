@@ -1447,17 +1447,10 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
             // Fail closed on invalid QWEN4_MTP_VOCAB_IDS_PATH (or M == n_vocab): compute full vocab logits.
             cur = build_lora_mm(model.output, cur);
         }
-    } else if (mtp_vocab_limit > 0 && mtp_vocab_limit < n_vocab) {
-        ggml_tensor * out_view = ggml_view_2d(ctx0, model.output,
-                model.output->ne[0], mtp_vocab_limit,
-                model.output->nb[1], 0);
-        cur = build_lora_mm(out_view, cur);
-        // Shift active logits by +1000 so zero-padded tail has prob exp(-1000) == 0 while softmax is exact.
-        // Note: ggml_pad fills with 0.0f; without this bias (or -INFINITY masking), negative active logits
-        // would lose to the 0.0f tail in argmax/softmax, logits < -1000.0f can still underflow +1000.0f,
-        // and samplers checking logit == -INFINITY do not treat 0.0f as masked.
-        cur = ggml_scale_bias(ctx0, cur, 1.0f, 1000.0f);
-        cur = ggml_pad(ctx0, cur, (int)(n_vocab - mtp_vocab_limit), 0, 0, 0);
+    } else if (const int64_t vocab_cap = mtp_vocab_limit > 0 ? mtp_vocab_limit : draft_vocab_cap(n_vocab);
+               vocab_cap > 0 && vocab_cap < n_vocab) {
+        // SP-09: QWEN4_MTP_VOCAB_LIMIT keeps precedence; SANDRUNE_DRAFT_VOCAB_LIMIT is the drafter-wide cap.
+        cur = build_draft_lm_head(model.output, cur, vocab_cap);
     } else {
         cur = build_lora_mm(model.output, cur);
         if (model.d2t) {

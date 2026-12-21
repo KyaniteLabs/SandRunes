@@ -2050,6 +2050,48 @@ ggml_tensor * llm_graph_context::build_lora_mm(
     return res;
 }
 
+// SP-09: floor shared with the DFlash selector path so a cap never starves top-k drafting.
+static constexpr int64_t kDraftVocabCapMin = 256;
+
+int64_t llm_graph_context::draft_vocab_cap(int64_t n_vocab_full) {
+    const char * env = std::getenv("SANDRUNE_DRAFT_VOCAB_LIMIT");
+    if (env == nullptr || env[0] == '\0') {
+        return 0;
+    }
+    char * endp = nullptr;
+    errno = 0;
+    const long long parsed = std::strtoll(env, &endp, 10);
+    if (endp == env || *endp != '\0' || errno != 0 || parsed < kDraftVocabCapMin || parsed >= n_vocab_full) {
+        static bool warned = false;
+        if (!warned) {
+            warned = true;
+            LLAMA_LOG_WARN("%s: ignoring SANDRUNE_DRAFT_VOCAB_LIMIT '%s' (expected %lld <= cap < %lld); full draft vocab\n",
+                    __func__, env, (long long) kDraftVocabCapMin, (long long) n_vocab_full);
+        }
+        return 0;
+    }
+    return (int64_t) parsed;
+}
+
+ggml_tensor * llm_graph_context::build_draft_lm_head(
+          ggml_tensor * output,
+          ggml_tensor * cur,
+          int64_t       vocab_cap) const {
+    const int64_t n_vocab_full = output->ne[1];
+    if (vocab_cap <= 0 || vocab_cap >= n_vocab_full) {
+        return build_lora_mm(output, cur);
+    }
+
+    ggml_tensor * out_view = ggml_view_2d(ctx0, output, output->ne[0], vocab_cap, output->nb[1], 0);
+    cur = build_lora_mm(out_view, cur);
+    // Shift active logits by +1000 so the zero-padded tail has probability exp(-1000) == 0 while softmax over
+    // the active rows stays exact. ggml_pad fills with 0.0f: without the bias a negative active logit would lose
+    // to the tail in argmax/softmax, and samplers do not treat 0.0f as masked.
+    cur = ggml_scale_bias(ctx0, cur, 1.0f, 1000.0f);
+    cur = ggml_pad(ctx0, cur, (int)(n_vocab_full - vocab_cap), 0, 0, 0);
+    return cur;
+}
+
 llm_graph_amax_src1 llm_graph_context::build_amax_src1_f16(
           ggml_tensor * cur) const {
     llm_graph_amax_src1 result = {
