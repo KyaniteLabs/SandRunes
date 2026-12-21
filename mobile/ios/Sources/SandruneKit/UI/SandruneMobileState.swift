@@ -751,9 +751,14 @@ public final class SandruneMobileViewModel: ObservableObject {
     }
 
     private func loadSavedMeshPeers() {
-        guard let data = UserDefaults.standard.data(forKey: Self.savedPeersDefaultsKey),
-              let decoded = try? JSONDecoder().decode([SandruneMeshPeer].self, from: data)
-        else { return }
+        guard let data = UserDefaults.standard.data(forKey: Self.savedPeersDefaultsKey) else { return }
+        let decoded: [SandruneMeshPeer]
+        do {
+            decoded = try JSONDecoder().decode([SandruneMeshPeer].self, from: data)
+        } catch {
+            NSLog("[SandRunes] failed to decode saved mesh peers: %@", error.localizedDescription)
+            return
+        }
         for var p in decoded {
             let validScheme = (p.scheme == "http" || p.scheme == "https")
             let validPort = (1...65535).contains(p.port)
@@ -770,8 +775,11 @@ public final class SandruneMobileViewModel: ObservableObject {
 
     private func persistSavedMeshPeers() {
         let saved = meshPeers.filter { $0.isSaved }
-        if let encoded = try? JSONEncoder().encode(saved) {
+        do {
+            let encoded = try JSONEncoder().encode(saved)
             UserDefaults.standard.set(encoded, forKey: Self.savedPeersDefaultsKey)
+        } catch {
+            NSLog("[SandRunes] failed to persist saved mesh peers: %@", error.localizedDescription)
         }
     }
 
@@ -780,13 +788,15 @@ public final class SandruneMobileViewModel: ObservableObject {
         availableBytes = await engine.availableMemoryBytes()
         if let model = selectedModel {
             if let url = model.fileURL {
-                if let liveBudget = try? await engine.memoryBudget(
-                    forModelAt: url,
-                    contextSize: contextSize,
-                    kvBytesPerToken: kvBytesPerToken
-                ) {
-                    lastMemoryBudget = liveBudget
+                do {
+                    lastMemoryBudget = try await engine.memoryBudget(
+                        forModelAt: url,
+                        contextSize: contextSize,
+                        kvBytesPerToken: kvBytesPerToken
+                    )
                     return
+                } catch {
+                    NSLog("[SandRunes] live memoryBudget probe failed for %@: %@", model.name, error.localizedDescription)
                 }
             }
             let phys = ProcessInfo.processInfo.physicalMemory

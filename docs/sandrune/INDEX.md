@@ -24,6 +24,7 @@ Canonical documentation, driver RFC patches, `SandRunes-Evolve` kernel search, m
 | **How do I benchmark vs stock Vulkan or profile GPU registers/spills?** | [`tools/sandrune/sandrune`](../../tools/sandrune/sandrune) | `sandrune bench <model.gguf> --compare-stock` and `sandrune prof <model.gguf>` (`SANDRUNE_PROF=1`) |
 | **How do I accelerate `whisper.cpp` / `sd.cpp` with SandRunes?** | [`tools/sandrune/sandrune`](../../tools/sandrune/sandrune) | `sandrune preload [--coopmat] -- <command> [args...]` |
 | **How do I package SandRunes on Arch / Omarchy?** | [`tools/sandrune/omarchy/PKGBUILD`](../../tools/sandrune/omarchy/PKGBUILD) | `makepkg -si` inside [`tools/sandrune/omarchy/`](../../tools/sandrune/omarchy) |
+| **Where is the cross-platform design system (`v6.2`) & website?** | [`DESIGN-SYSTEM.md`](../../DESIGN-SYSTEM.md), [`DESIGN.md`](../../DESIGN.md) | Public site live at `https://sandrunes.dev` (separate repo) |
 | **Where is the SandRunes C++/GLSL Vulkan backend source?** | [`ggml-vulkan.cpp`](../../ggml/src/ggml-vulkan/ggml-vulkan.cpp) | Repo root (`v0.10.0`) |
 
 ---
@@ -40,6 +41,7 @@ Canonical documentation, driver RFC patches, `SandRunes-Evolve` kernel search, m
 - **[Apple Silicon Parity Blueprint (`MAC-PARITY-BLUEPRINT.md`)](MAC-PARITY-BLUEPRINT.md)**: Apple Silicon (`M1`-`M4`) block inventory, optimization levers, model matrix, and M1 Pro hardware receipts.
 - **[Apple M4 Qwen4-35B-A3B Vulkan Receipt (`APPLE-M4-QWEN4-35B-PR58-RECEIPT.md`)](receipts/APPLE-M4-QWEN4-35B-PR58-RECEIPT.md)**: Live Apple M4 MacBook Air (`24 GiB`, `120.0 GB/s` LPDDR5X) MoltenVK and KosmicKrisp ABBA receipts and `1,004/1,004` targeted parity (`43d211b` vs `ee95055`, merged `e62d5da`).
 - **[Mesa Honeykrisp `VK_KHR_cooperative_matrix` RFC (`MESA-HONEYKRISP-COOPMAT-RFC.md`)](MESA-HONEYKRISP-COOPMAT-RFC.md)** and **[13-file Patch (`mesa-honeykrisp-coopmat-rfc.patch`)](patches/mesa-honeykrisp-coopmat-rfc.patch)**: AGX `0x6f` hardware matrix architecture, Z3-proven 32-lane bijection, separate-prefix build guide, and `drm/asahi` Zero-Bounce UMA analysis.
+- **[Design System (`DESIGN-SYSTEM.md` / `DESIGN.md`)](../../DESIGN-SYSTEM.md)**: Canonical `v6.2` Pale Silica Dunes & Kyanite Photolithography contract across Web GUI, TUI, Waybar, Android, iOS/iPadOS, and `https://sandrunes.dev`.
 - **[Vulkan & Fusion Review Checklist (`REVIEW-CHECKLIST.md`)](REVIEW-CHECKLIST.md)**: Reviewer gates for custom Vulkan SoA storage layouts, graph fusions, and two-sided FP16 bounds.
 
 ---
