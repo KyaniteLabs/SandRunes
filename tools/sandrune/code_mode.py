@@ -35,7 +35,7 @@ sr.fleet() -> dict  # machines
 sr.peers(include_mdns=True, include_tailnet=True, include_local=True, timeout_s=1.2) -> dict  # discovered LAN/Tailnet mesh peers
 sr.mesh_topology(include_mdns=True, include_tailnet=True, include_local=True, timeout_s=1.2) -> dict  # full LAN/Tailnet roles (serving, standby, rpc-worker, client-only, tailnet-peer) and link quality
 sr.mesh_split(model=None, weights_gib=None, ctx=8192, kv_type="q8_0", strategy="auto", allow_derp=False, max_nodes=4) -> dict  # preview heterogeneous ggml-rpc layer split plans
-sr.compact_context(messages, budget_tokens=4096, keep_recent=4) -> dict  # SV-08 prefix-preserving compaction -> {"messages": [...], "compaction": {stats}}; leading system messages stay byte-identical for KV cache hits
+sr.compact_context(messages, budget_tokens=4096, keep_recent=4) -> dict  # SV-08 prefix-preserving compaction -> {"messages": [...], "compaction": {stats}}; leading system messages stay byte-identical for KV cache hits; secrets redacted
 sr.cascade_route(prompt, tiers, *, confidence=None, task_class="general", thresholds=None) -> dict  # SV-09 cheap-first cascade decision (tier, model, escalated, cost_saved_ratio); read-only
 sr.disagg_plan(nodes, request, *, transfer_kv_dtype="q8_0") -> dict  # SV-03 prefill/decode disaggregation receipt; read-only planner, never contacts nodes
 sr.mesh_parallel_plan(nodes, model, *, strategy="auto") -> dict  # SV-04 pipeline/expert/tensor-parallel plan; read-only planner
@@ -63,6 +63,7 @@ _STATE_LIMIT = 65536
 _ACTIVE_DEADLINE: contextvars.ContextVar[float | None] = contextvars.ContextVar("_active_deadline", default=None)
 _CHARS_PER_TOKEN = 4
 _MIN_CONTEXT_BUDGET_TOKENS = 256
+_MAX_CONTEXT_BUDGET_TOKENS = 1_000_000
 _CONTEXT_BUDGET_ENV = "SANDRUNE_CONTEXT_BUDGET_TOKENS"
 _PLANNER_MODULES = frozenset({"context_compactor", "cascade_router", "disagg_pd", "mesh_parallel",
                               "drafter_catalog", "kloop_adaptive"})
@@ -200,10 +201,18 @@ def _resolve_context_budget_tokens(value):
             return None
         text = raw.strip()
         if not (text.isascii() and text.isdigit()):
-            raise ValueError(f"{_CONTEXT_BUDGET_ENV} must be an integer >= {_MIN_CONTEXT_BUDGET_TOKENS}")
+            raise ValueError(
+                f"{_CONTEXT_BUDGET_ENV} must be an integer in [{_MIN_CONTEXT_BUDGET_TOKENS}, {_MAX_CONTEXT_BUDGET_TOKENS}]"
+            )
+        if len(text.lstrip("0")) > len(str(_MAX_CONTEXT_BUDGET_TOKENS)):
+            raise ValueError(
+                f"{_CONTEXT_BUDGET_ENV} must be an integer in [{_MIN_CONTEXT_BUDGET_TOKENS}, {_MAX_CONTEXT_BUDGET_TOKENS}]"
+            )
         value = int(text)
-    if type(value) is not int or value < _MIN_CONTEXT_BUDGET_TOKENS:
-        raise ValueError(f"context_budget_tokens must be an integer >= {_MIN_CONTEXT_BUDGET_TOKENS}")
+    if type(value) is not int or not (_MIN_CONTEXT_BUDGET_TOKENS <= value <= _MAX_CONTEXT_BUDGET_TOKENS):
+        raise ValueError(
+            f"context_budget_tokens must be an integer in [{_MIN_CONTEXT_BUDGET_TOKENS}, {_MAX_CONTEXT_BUDGET_TOKENS}]"
+        )
     return value
 
 
@@ -450,6 +459,12 @@ def _get_shared_mesh_router(router_mod):
         return _SHARED_MESH_ROUTER
 
 
+_SECRET_STRING_PATTERNS = (
+    (re.compile(r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{8,}"), "[REDACTED]"),
+    (re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._-]+"), "Bearer [REDACTED]"),
+)
+
+
 def _strip_secrets(data):
     if isinstance(data, dict):
         return {k: _strip_secrets(v) for k, v in data.items() if k not in ("token", "control_token")}
@@ -457,6 +472,11 @@ def _strip_secrets(data):
         return [_strip_secrets(v) for v in data]
     if isinstance(data, tuple):
         return tuple(_strip_secrets(v) for v in data)
+    if isinstance(data, str):
+        out = data
+        for pattern, repl in _SECRET_STRING_PATTERNS:
+            out = pattern.sub(repl, out)
+        return out
     return data
 
 
@@ -784,7 +804,11 @@ def build_default_host_handlers(*, server_url: str | None = None, allow_chat: bo
         return module
 
     def compact_context(messages, budget_tokens=4096, keep_recent=4):
-        """SV-08: compact a message list under a token budget; pins the leading system prefix."""
+        """SV-08: compact a message list under a token budget; pins the leading system prefix.
+
+        Secrets (token/control_token fields, sk-* API keys, and Bearer tokens) are redacted
+        from returned observations.
+        """
         _integer("budget_tokens", budget_tokens, 1, 1_000_000)
         _integer("keep_recent", keep_recent, 0, 256)
         _check_message_list(messages)
@@ -801,9 +825,16 @@ def build_default_host_handlers(*, server_url: str | None = None, allow_chat: bo
         """SV-09: cheap-first cascade tier decision for one prompt (pure planner, no network)."""
         _check_text("prompt", prompt, 32768)
         clean_task = _check_task_class(task_class)
-        if confidence is not None and (type(confidence) not in (int, float) or not math.isfinite(confidence)
-                                       or not 0.0 <= confidence <= 1.0):
-            raise ValueError("confidence must be a number in [0, 1]")
+        conf_val = None
+        if confidence is not None:
+            if type(confidence) not in (int, float):
+                raise ValueError("confidence must be a number in [0, 1]")
+            try:
+                conf_val = float(confidence)
+            except OverflowError as exc:
+                raise ValueError("confidence must be a number in [0, 1]") from exc
+            if not math.isfinite(conf_val) or not 0.0 <= conf_val <= 1.0:
+                raise ValueError("confidence must be a number in [0, 1]")
         if thresholds is not None and not isinstance(thresholds, dict):
             raise ValueError("thresholds must be a dict or None")
         clean_tiers = _check_object_list(
@@ -816,12 +847,12 @@ def build_default_host_handlers(*, server_url: str | None = None, allow_chat: bo
         prompt_tokens = _estimate_tokens(prompt)
         initial = router.route_initial(built, prompt_tokens=prompt_tokens, task_class=clean_task)
         decision = initial
-        if confidence is not None:
+        if conf_val is not None:
             decision = router.evaluate_escalation(
-                built, current_tier=initial.selected_tier, confidence=float(confidence),
+                built, current_tier=initial.selected_tier, confidence=conf_val,
                 task_class=clean_task, prompt_tokens=prompt_tokens, thresholds=thresholds,
             )
-        return _clean({
+        return _clean(_strip_secrets({
             "schema": router.SCHEMA,
             "tier": decision.selected_tier,
             "model": decision.model,
@@ -833,7 +864,7 @@ def build_default_host_handlers(*, server_url: str | None = None, allow_chat: bo
             "task_class": decision.task_class,
             "prompt_tokens": prompt_tokens,
             "initial_tier": initial.selected_tier,
-        })
+        }))
 
     def disagg_plan(nodes, request, *, transfer_kv_dtype="q8_0"):
         """SV-03: colocated vs disaggregated prefill/decode placement receipt (pure planner)."""

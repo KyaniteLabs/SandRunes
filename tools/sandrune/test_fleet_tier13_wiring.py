@@ -210,6 +210,7 @@ class TestCodeModePlannerSdk(unittest.TestCase):
             "sr.cascade_route('hi', [])",
             "sr.cascade_route('', %s)" % json.dumps(TIERS),
             "sr.cascade_route('hi', %s, confidence=1.5)" % json.dumps(TIERS),
+            "sr.cascade_route('hi', %s, confidence=10**400)" % json.dumps(TIERS),
             "sr.cascade_route('hi', %s, confidence=True)" % json.dumps(TIERS),
             "sr.cascade_route('hi', [{'name': 'a', 'model': 'm'}])",
             "sr.cascade_route('hi', %s, thresholds=[])" % json.dumps(TIERS),
@@ -249,6 +250,33 @@ class TestCodeModePlannerSdk(unittest.TestCase):
                               % (json.dumps(msgs), "STABLE PREFIX\nline two"))
         self.assertIsNone(report["error"], report)
         self.assertEqual(report["stdout"].strip(), "True True True False False tail")
+
+    def test_strip_secrets_redacts_api_keys_and_bearer_tokens(self):
+        msgs = [
+            {"role": "system", "content": "STABLE PREFIX"},
+            {"role": "user", "content": "key=sk-1234567890abcdef auth=Bearer eyJhbGciOi.payload.sig disk-1234567890"},
+            {"role": "assistant", "content": "ok"},
+        ]
+        tiers_with_secret = [
+            {"name": "tier-sk-1234567890abcdef", "model": "model-Bearer tok_abc.def", "cost_per_tok": 1.0, "max_ctx": 4096},
+        ]
+        report = self.execute(
+            "import json\n"
+            "c = sr.compact_context(%s, budget_tokens=512, keep_recent=2)\n"
+            "r = sr.cascade_route('hi', %s)\n"
+            "dc = json.dumps(c)\n"
+            "dr = json.dumps(r)\n"
+            "print('sk-1234567890abcdef' in dc, 'eyJhbGciOi' in dc, 'disk-1234567890' in dc, "
+            "'sk-1234567890abcdef' in dr, 'tok_abc.def' in dr, '[REDACTED]' in dc, '[REDACTED]' in dr)\n"
+            % (json.dumps(msgs), json.dumps(tiers_with_secret))
+        )
+        self.assertIsNone(report["error"], report)
+        self.assertEqual(report["stdout"].strip(), "False False True False False True True")
+        # Direct helper check: case-insensitive Bearer prefix and non-secret hyphenated words preserved.
+        redacted = cm._strip_secrets({"msg": "use bearer abc.def_123 and sk-ABCDEFGH1234, task-1234567890"})
+        self.assertNotIn("abc.def_123", redacted["msg"])
+        self.assertNotIn("sk-ABCDEFGH1234", redacted["msg"])
+        self.assertIn("task-1234567890", redacted["msg"])
 
     def test_worker_cannot_escape_to_filesystem_or_network_via_planners(self):
         for snippet in (
@@ -331,10 +359,13 @@ class TestUnifiedChatAutoCompaction(unittest.TestCase):
         with mock.patch.dict(os.environ, {cm._CONTEXT_BUDGET_ENV: "255"}):
             with self.assertRaises(ValueError):
                 cm.run_unified_chat_turn("q", history=history, server_url=url, auto_code=False)
-        for bad in (255, 0, -1, 1.5, True, "4096"):
+        for bad in (255, 0, -1, 1_000_001, 10**400, 1.5, True, "4096"):
             with self.assertRaises(ValueError):
                 cm.run_unified_chat_turn("q", history=history, server_url=url, auto_code=False,
                                          context_budget_tokens=bad)
+        with mock.patch.dict(os.environ, {cm._CONTEXT_BUDGET_ENV: str(10**400)}):
+            with self.assertRaises(ValueError):
+                cm.run_unified_chat_turn("q", history=history, server_url=url, auto_code=False)
         self.assertEqual(len(bodies), 1, "invalid budgets must fail before any model call")
 
     def test_unified_turn_without_budget_sends_history_verbatim(self):
@@ -472,8 +503,28 @@ class TestRouterCascadeLive(unittest.TestCase):
                 self.assertNotEqual(status, 429)
             status, _, raw = self._post(srv, "/v1/cascade/plan", b'{"prompt": "x", "confidence": NaN}')
             self.assertEqual(status, 400)
+            status, _, raw = self._post(srv, "/v1/cascade/plan", b'{"prompt": "x", "confidence": ' + str(10**400).encode("ascii") + b"}")
+            self.assertEqual(status, 400)
+            self.assertIn("error", _loads_strict(raw))
+            status, _, raw = self._post(srv, "/v1/cascade/plan", b'{"prompt": "a", "prompt": "b"}')
+            self.assertEqual(status, 400)
+            self.assertEqual(_loads_strict(raw)["error"], "invalid_json")
+            # Extra unknown keys and unbounded max_ctx > 10_000_000 must fail closed.
+            status, _, raw = self._post(srv, "/v1/cascade/plan", {
+                "prompt": "x",
+                "tiers": [{"name": "a", "model": "m", "cost_per_tok": 1, "max_ctx": 100, "extra": 1}],
+            })
+            self.assertEqual(status, 400)
+            status, _, raw = self._post(srv, "/v1/cascade/plan", {
+                "prompt": "x",
+                "tiers": [{"name": "a", "model": "m", "cost_per_tok": 1, "max_ctx": 10_000_001}],
+            })
+            self.assertEqual(status, 400)
             status, _, raw = self._post(srv, "/v1/cascade/plan", b"[1, 2]")
             self.assertEqual(status, 400)
+            # _cascade_begin also rejects 10**400 confidence with ValueError (never OverflowError).
+            with self.assertRaises(ValueError):
+                srv.router._cascade_begin("cascade", [{"role": "user", "content": "x"}], confidence=10**400)
             # The endpoint is POST-only and unknown paths stay 404.
             conn = http.client.HTTPConnection("127.0.0.1", srv.server_port, timeout=10)
             conn.request("GET", "/v1/cascade/plan")
@@ -542,6 +593,19 @@ class TestRouterCascadeLive(unittest.TestCase):
                 os.environ.pop("SANDRUNE_CASCADE_CONFIG", None)
                 self.assertIsNone(mesh_router.MeshRouter().cascade_tiers)
 
+            real_dir = td / "real_cfg"
+            real_dir.mkdir()
+            nested_good = self._tiers_file(real_dir)
+            sym_dir = td / "sym_cfg"
+            sym_dir.symlink_to(real_dir)
+            oversized = td / "huge.json"
+            oversized.write_text(" " * (mesh_router._CASCADE_CONFIG_MAX_BYTES + 1), encoding="utf-8")
+            dup_key = td / "dup_key.json"
+            dup_key.write_text('[{"name": "s", "name": "t", "model": "m", "cost_per_tok": 1, "max_ctx": 8}]', encoding="utf-8")
+            extra_key = td / "extra_key.json"
+            extra_key.write_text(json.dumps([dict(TIERS[0], extra=1)]), encoding="utf-8")
+            huge_ctx = td / "huge_ctx.json"
+            huge_ctx.write_text(json.dumps([dict(TIERS[0], max_ctx=10_000_001)]), encoding="utf-8")
             link = td / "link.json"
             link.symlink_to(good)
             corrupt = td / "corrupt.json"
@@ -552,10 +616,19 @@ class TestRouterCascadeLive(unittest.TestCase):
             nan_file.write_text('[{"name": "s", "model": "m", "cost_per_tok": NaN, "max_ctx": 8}]', encoding="utf-8")
             dup = td / "dup.json"
             dup.write_text(json.dumps([TIERS[0], TIERS[0]]), encoding="utf-8")
-            for label, path in (("missing", td / "nope.json"), ("symlink", link), ("corrupt", corrupt),
+            for label, path in (("missing", td / "nope.json"), ("symlink", link),
+                                ("symlink_ancestor", sym_dir / nested_good.name),
+                                ("directory", real_dir), ("oversized", oversized),
+                                ("dup_key", dup_key), ("extra_key", extra_key),
+                                ("huge_ctx", huge_ctx), ("corrupt", corrupt),
                                 ("shape", wrong_shape), ("nan", nan_file), ("dup", dup)):
                 with self.assertRaises(ValueError, msg=label):
                     mesh_router.MeshRouter(cascade_config_path=path)
+            if hasattr(os, "mkfifo"):
+                fifo = td / "tiers.fifo"
+                os.mkfifo(fifo)
+                with self.assertRaises(ValueError, msg="fifo"):
+                    mesh_router.MeshRouter(cascade_config_path=fifo)
             with self.assertRaises(ValueError):
                 mesh_router.MeshRouter(cascade_config_path=42)
             with mock.patch.dict(os.environ, {"SANDRUNE_CASCADE_CONFIG": str(corrupt)}):
@@ -664,6 +737,38 @@ class TestRouterCascadeLive(unittest.TestCase):
             srv.router.hub.unsubscribe(published)
             self.assertIn("cascade", events)
             self.assertIn("call_done", events)
+
+    def test_cascade_escalation_resets_candidate_queue_skipping_sibling_small_node(self):
+        with tempfile.TemporaryDirectory() as td:
+            srv = self._start_router(self._tiers_file(td))
+            small1, seen1 = _start_upstream("I'm sorry, I cannot help with that.")
+            small2, seen2 = _start_upstream("sibling small should never be called")
+            large, seen_large = _start_upstream("answer from large")
+            for up in (small1, small2, large):
+                self.addCleanup(up.server_close)
+                self.addCleanup(up.shutdown)
+            # Small1 has a free slot + higher score? Give Small1 slots_total=2, Small2 slots_total=1
+            # so Small1 is deterministically picked before Small2.
+            n1 = _serving_node("Small1", "peer-111111111111", small1.server_port, "small-q4")
+            n1["slots_total"] = 2
+            n2 = _serving_node("Small2", "peer-222222222222", small2.server_port, "small-q4")
+            n2["slots_total"] = 1
+            n3 = _serving_node("Large", "peer-333333333333", large.server_port, "large-q4")
+            topo = {"nodes": [n1, n2, n3], "counts": {}, "tailscale": {"available": False}}
+            body = {"model": "cascade", "messages": [{"role": "user", "content": "explain the mesh"}]}
+            with mock.patch.object(srv, "get_topology", return_value=topo):
+                status, headers, raw = self._post(srv, "/v1/chat/completions", body)
+            self.assertEqual(status, 200)
+            payload = _loads_strict(raw)
+            self.assertEqual(payload["model"], "large-q4")
+            self.assertEqual(payload["choices"][0]["message"]["content"], "answer from large")
+            self.assertEqual(headers["X-Sandrune-Node"], "Large")
+            self.assertEqual(headers["X-Sandrune-Cascade"], "large")
+            self.assertEqual(headers["X-Sandrune-Escalated"], "true")
+            self.assertNotIn("X-Sandrune-Failover", headers)
+            self.assertEqual(seen1, ["small-q4"])
+            self.assertEqual(seen2, [], "escalation must reset queue and never hit sibling Small2")
+            self.assertEqual(seen_large, ["large-q4"])
 
     def test_cascade_without_reachable_heavier_tier_stays_cheap(self):
         with tempfile.TemporaryDirectory() as td:

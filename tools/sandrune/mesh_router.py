@@ -32,6 +32,7 @@ import os
 from pathlib import Path
 import queue
 import socket
+import stat
 import sys
 import threading
 import time
@@ -56,8 +57,11 @@ PREFIX_EVICT_SCAN_WINDOW = 16
 PREFIX_REUSE_WEIGHT = 12.0
 PREFIX_REUSE_MIN_SAMPLES = 3
 _CHARS_PER_TOKEN = 4
-CASCADE_TASK_CLASS_DEFAULT = "default"
+_CASCADE_TASK_CLASS_DEFAULT = "default"
+CASCADE_TASK_CLASS_DEFAULT = _CASCADE_TASK_CLASS_DEFAULT
 _CASCADE_MAX_TIERS = 16
+_CASCADE_MAX_CTX = 10_000_000
+_CASCADE_CONFIG_MAX_BYTES = 1024 * 1024
 _CASCADE_REFUSAL_PREFIXES = (
     "i'm sorry", "i am sorry", "i cannot", "i can't", "i'm unable", "i am unable",
     "i'm not able", "i am not able", "as an ai", "sorry, i can", "sorry, i cannot",
@@ -124,6 +128,29 @@ def _reject_json_constant(name: str) -> Any:
     raise ValueError(f"non-finite JSON constant {name} is not allowed")
 
 
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        obj[key] = value
+    return obj
+
+
+def _check_confidence(value: Any) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError("confidence must be a number in [0, 1]")
+    try:
+        num = float(value)
+    except OverflowError as exc:
+        raise ValueError("confidence must be a number in [0, 1]") from exc
+    if not math.isfinite(num) or not 0.0 <= num <= 1.0:
+        raise ValueError("confidence must be a number in [0, 1]")
+    return num
+
+
 def _check_prompt_text(name: str, value: Any, limit: int) -> str:
     if not isinstance(value, str) or not value.strip() or len(value) > limit:
         raise ValueError(f"{name} must contain 1 to {limit} characters")
@@ -180,14 +207,21 @@ def _cascade_tiers_from_list(mod: Any, raw: Any) -> list[Any]:
     for idx, entry in enumerate(raw):
         if not isinstance(entry, dict):
             raise ValueError(f"tiers[{idx}] must be a JSON object")
+        unknown = sorted(str(k) for k in entry if k not in mod.REQUIRED_TIER_KEYS)
+        if unknown:
+            raise ValueError(f"tiers[{idx}] has unknown keys: {', '.join(unknown)}")
         missing = sorted(mod.REQUIRED_TIER_KEYS - entry.keys())
         if missing:
             raise ValueError(f"tiers[{idx}] is missing required keys: {', '.join(missing)}")
+        max_ctx = entry["max_ctx"]
+        if isinstance(max_ctx, bool) or not isinstance(max_ctx, int) or not 1 <= max_ctx <= _CASCADE_MAX_CTX:
+            raise ValueError(f"tiers[{idx}].max_ctx must be an integer in [1, {_CASCADE_MAX_CTX}]")
         tiers.append(mod.CascadeTier(
             name=entry["name"], model=entry["model"],
-            cost_per_tok=entry["cost_per_tok"], max_ctx=entry["max_ctx"],
+            cost_per_tok=entry["cost_per_tok"], max_ctx=max_ctx,
         ))
-    # route_initial/evaluate_escalation re-validate every tier field fail-closed.
+    # Fail closed on duplicate tier names, bad labels, or non-finite/negative/overflowing costs.
+    mod._check_tiers(tiers)
     return tiers
 
 
@@ -696,16 +730,45 @@ class MeshRouter:
         if not isinstance(raw, (str, os.PathLike)) or not str(raw).strip():
             raise ValueError("cascade_config_path must be a non-empty path")
         path = Path(str(raw))
-        if path.is_symlink():
-            raise ValueError(f"cascade config must not be a symlink: {path}")
-        if not path.is_file():
-            raise ValueError(f"cascade config not found: {path}")
+        abs_path = path.absolute()
+        # Walk every path component without following symlinks to reject symlinked ancestors or leaf.
+        cur = Path(abs_path.anchor)
+        for part in abs_path.parts[1:]:
+            cur = cur / part
+            if cur.is_symlink():
+                raise ValueError(f"cascade config must not traverse a symlink: {cur}")
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        try:
+            fd = os.open(str(abs_path), flags)
+        except OSError as exc:
+            raise ValueError(f"cascade config not found or unreadable ({path}): {exc}") from exc
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"cascade config must be a regular file: {path}")
+            if st.st_size > _CASCADE_CONFIG_MAX_BYTES:
+                raise ValueError(f"cascade config exceeds {_CASCADE_CONFIG_MAX_BYTES} bytes: {path}")
+            with os.fdopen(fd, "rb") as fh:
+                fd = -1
+                raw_bytes = fh.read(_CASCADE_CONFIG_MAX_BYTES + 1)
+        except OSError as exc:
+            raise ValueError(f"invalid cascade config {path}: {exc}") from exc
+        finally:
+            if fd >= 0:
+                os.close(fd)
+        if len(raw_bytes) > _CASCADE_CONFIG_MAX_BYTES:
+            raise ValueError(f"cascade config exceeds {_CASCADE_CONFIG_MAX_BYTES} bytes: {path}")
         mod = _cascade_module()
         if mod is None:
             raise RuntimeError("SandRunes cascade router module unavailable")
         try:
-            tiers = mod.load_tiers(path)
-        except (ValueError, OSError) as exc:
+            data = json.loads(
+                raw_bytes.decode("utf-8"),
+                parse_constant=_reject_json_constant,
+                object_pairs_hook=_reject_duplicate_json_keys,
+            )
+            tiers = _cascade_tiers_from_list(mod, data)
+        except (ValueError, UnicodeDecodeError) as exc:
             raise ValueError(f"invalid cascade config {path}: {exc}") from exc
         self.cascade_tiers = tuple(tiers)
         return path
@@ -1115,11 +1178,7 @@ class MeshRouter:
             return None
         if type(escalate) is not bool:
             raise ValueError("escalate must be a bool")
-        if confidence is not None and (
-            isinstance(confidence, bool) or not isinstance(confidence, (int, float))
-            or not math.isfinite(float(confidence)) or not 0.0 <= float(confidence) <= 1.0
-        ):
-            raise ValueError("confidence must be a number in [0, 1]")
+        conf_val = _check_confidence(confidence)
         mod = _cascade_module()
         if mod is None:
             raise RuntimeError("SandRunes cascade router module unavailable")
@@ -1133,7 +1192,7 @@ class MeshRouter:
         return {
             "module": mod,
             "prompt_tokens": prompt_tokens,
-            "confidence": None if confidence is None else float(confidence),
+            "confidence": conf_val,
             "tier": initial.selected_tier,
             "model": initial.model,
             "initial": initial,
@@ -1196,12 +1255,7 @@ class MeshRouter:
             prompt_tokens = estimate_prompt_tokens(prompt)
         elif isinstance(prompt_tokens, bool) or not isinstance(prompt_tokens, int) or not 0 <= prompt_tokens <= 10**9:
             raise ValueError("prompt_tokens must be an integer in [0, 1000000000]")
-        confidence = body.get("confidence")
-        if confidence is not None and (
-            isinstance(confidence, bool) or not isinstance(confidence, (int, float))
-            or not math.isfinite(float(confidence)) or not 0.0 <= float(confidence) <= 1.0
-        ):
-            raise ValueError("confidence must be a number in [0, 1]")
+        confidence = _check_confidence(body.get("confidence"))
         task_class = body.get("task_class")
         if task_class is None:
             task_class = CASCADE_TASK_CLASS_DEFAULT
@@ -1293,12 +1347,16 @@ class MeshRouter:
             saved_by_id = {sp["id"]: sp for sp in mesh.load_saved_peers(saved_path)}
             last_err = ""
             primary_name = str(candidates[0].get("name") or candidates[0].get("host") or "")
-            for idx, cand in enumerate(candidates):
+            idx = 0
+            while idx < len(candidates):
+                cur_idx = idx
+                cand = candidates[cur_idx]
+                idx += 1
                 nid = str(cand.get("id") or "")
                 nname = str(cand.get("name") or cand.get("host") or "")
                 link_mode = str(cand.get("link_mode") or "unknown")
                 model_use = current_model if current_model and current_model != "auto" else (cand.get("active_model") or "local")
-                failover_tag = f"{primary_name}->{nname}" if idx > 0 else ""
+                failover_tag = f"{primary_name}->{nname}" if cur_idx > 0 else ""
                 call_id = self.hub.start_call(
                     route=route,
                     node_id=nid,
@@ -1520,13 +1578,15 @@ class MeshRouter:
                                 prompt_tokens=prompt_toks, completion_tokens=eff_toks, cached_tokens=cached_toks,
                                 cascade=cascade_rec,
                             )
-                            # Discard the cheap answer and retry on the next tier (bounded by the tier count:
-                            # evaluate_escalation reports at_top_tier instead of escalating past the heaviest tier).
+                            # Discard the cheap answer and reset the candidate queue to the next tier
+                            # (bounded by tier count: evaluate_escalation reports at_top_tier at the top).
                             cascade["tier"] = decision.selected_tier
                             current_model = decision.model
                             cascade["model"] = current_model
                             prefix_nid = self.lookup_prefix_node(prefix_hash, current_model)
-                            candidates.extend(next_candidates)
+                            candidates = list(next_candidates)
+                            idx = 0
+                            primary_name = str(candidates[0].get("name") or candidates[0].get("host") or "")
                             continue
                         # Final record describes the whole request: escalated iff any attempt was promoted,
                         # and the cheap-tier saving only counts when the request stayed cheap.
@@ -2402,7 +2462,11 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
             if len(raw) != length:
                 self._send_json(400, {"error": "truncated_body"})
                 return
-            body = json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant)
+            body = json.loads(
+                raw.decode("utf-8"),
+                parse_constant=_reject_json_constant,
+                object_pairs_hook=_reject_duplicate_json_keys if path == "/v1/cascade/plan" else None,
+            )
         except (OSError, ValueError):
             self._send_json(400, {"error": "invalid_json"})
             return
