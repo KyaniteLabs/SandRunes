@@ -91,6 +91,7 @@ package() {
   install -dm755 "${pkgdir}/usr/share/sandrune/python/tools/sandrune/verify_spirv"
   install -Dm644 tools/sandrune/sandrune_common.py "${pkgdir}/usr/share/sandrune/python/tools/sandrune/sandrune_common.py"
   install -Dm644 tools/sandrune/model_recommender.py "${pkgdir}/usr/share/sandrune/python/tools/sandrune/model_recommender.py"
+  install -Dm644 tools/sandrune/model_catalog.json "${pkgdir}/usr/share/sandrune/python/tools/sandrune/model_catalog.json"
   install -Dm644 tools/sandrune/roofline_ceiling.py "${pkgdir}/usr/share/sandrune/python/tools/sandrune/roofline_ceiling.py"
   install -Dm644 tools/sandrune/serve_recipes.py "${pkgdir}/usr/share/sandrune/python/tools/sandrune/serve_recipes.py"
   install -Dm644 tools/sandrune/code_mode.py "${pkgdir}/usr/share/sandrune/python/tools/sandrune/code_mode.py"

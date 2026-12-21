@@ -1,0 +1,1188 @@
+{
+  "schema_version": 1,
+  "as_of": "2026-12-18",
+  "accelerator_classes": [
+    "apple_agx_m1",
+    "apple_agx_m4",
+    "amd_rdna2_steam_deck",
+    "nvidia_turing_plus",
+    "intel_gen9",
+    "cpu"
+  ],
+  "notes": "Curated SandRunes open-weights catalog: release_date and evidence (measured vs estimated); expected_decode_tps is per accelerator class; min_free_mem_gib is per quant (weights + runtime overhead).",
+  "models": [
+    {
+      "id": "muse-glimmer-1.5-30b",
+      "name": "Muse-Glimmer-1.5-30B",
+      "family": "MuseGlimmer",
+      "release_year": 2026,
+      "arch": "dense",
+      "total_params_b": 29.6,
+      "active_params_b": 27.8,
+      "n_layers": 52,
+      "full_attn_frac": 0.25,
+      "n_kv_heads": 2,
+      "head_dim": 128,
+      "tasks": [
+        "general",
+        "coding",
+        "reasoning"
+      ],
+      "base_quality": 97.0,
+      "hf_hint": "unsloth/Muse-Glimmer-1.5-30B-GGUF",
+      "summary": "Meta dense 27.8B+1.8B ViT agentic coder (16:1 GQA, 3:1 SWA-2048 tiny KV; prefer Unsloth UD-Q4_K_XL + Unsloth DFlash-2 drafter for 99.90%/99.92% QAT match)",
+      "quants": [
+        {
+          "quant": "Q8_0",
+          "size_gib": 27.58,
+          "active_gb": 27.58,
+          "quality_mult": 1.0,
+          "note": "near-lossless 8-bit",
+          "hf_hint": "unsloth/Muse-Glimmer-1.5-30B-GGUF"
+        },
+        {
+          "quant": "Q4_K_M",
+          "size_gib": 17.92,
+          "active_gb": 17.92,
+          "quality_mult": 0.97,
+          "note": "standard 4-bit",
+          "hf_hint": "ggml-org/Muse-Glimmer-1.5-30B-GGUF"
+        },
+        {
+          "quant": "UD-Q4_K_XL",
+          "size_gib": 14.61,
+          "active_gb": 14.61,
+          "quality_mult": 0.98,
+          "note": "Unsloth QAT-matched INT4 (99.90% QAT / 99.92% DFlash-2 match; 24 GiB fit)",
+          "hf_hint": "unsloth/Muse-Glimmer-1.5-30B-GGUF"
+        },
+        {
+          "quant": "INT4-Q4_K",
+          "size_gib": 14.61,
+          "active_gb": 14.61,
+          "quality_mult": 0.96,
+          "note": "Meta INT4 Q4_K (96.59% QAT / 77.57% DFlash-2 match; 24 GiB fit)",
+          "hf_hint": "meta-models/Muse-Glimmer-1.5-30B-GGUF"
+        },
+        {
+          "quant": "IQ3_S",
+          "size_gib": 11.82,
+          "active_gb": 11.82,
+          "quality_mult": 0.93,
+          "note": "compact 3-bit (16 GiB fit; pair with 1.48-1.75 GiB DFlash-2 drafter)",
+          "hf_hint": null
+        }
+      ],
+      "release_date": "2026-12-16",
+      "evidence": "estimated",
+      "swa_window": 2048,
+      "min_free_mem_gib": {
+        "Q8_0": 29.58,
+        "Q4_K_M": 19.92,
+        "UD-Q4_K_XL": 16.61,
+        "INT4-Q4_K": 16.61,
+        "IQ3_S": 13.82
+      },
+      "expected_decode_tps": {
+        "apple_agx_m1": 9.0,
+        "apple_agx_m4": 16.0,
+        "amd_rdna2_steam_deck": 6.0,
+        "nvidia_turing_plus": 20.0,
+        "intel_gen9": 4.0,
+        "cpu": 1.5
+      }
+    },
+    {
+      "id": "qwen4-35b-a3b",
+      "name": "Qwen4-35B-A3B",
+      "family": "Qwen4",
+      "release_year": 2026,
+      "arch": "moe",
+      "total_params_b": 35.0,
+      "active_params_b": 3.0,
+      "n_layers": 40,
+      "full_attn_frac": 0.25,
+      "n_kv_heads": 2,
+      "head_dim": 256,
+      "tasks": [
+        "general",
+        "coding",
+        "reasoning"
+      ],
+      "base_quality": 96.0,
+      "hf_hint": "unsloth/Qwen4-35B-A3B-GGUF",
+      "summary": "Frontier sparse MoE (35B total, 3B active): elite coding/reasoning at small-model speed",
+      "quants": [
+        {
+          "quant": "Q8_0",
+          "size_gib": 36.8,
+          "active_gb": 3.45,
+          "quality_mult": 1.0,
+          "note": "near-lossless 8-bit",
+          "hf_hint": null
+        },
+        {
+          "quant": "Q6_K",
+          "size_gib": 28.6,
+          "active_gb": 2.75,
+          "quality_mult": 0.99,
+          "note": "high precision 6-bit",
+          "hf_hint": null
+        },
+        {
+          "quant": "Q4_K_M",
+          "size_gib": 20.8,
+          "active_gb": 2.25,
+          "quality_mult": 0.96,
+          "note": "balanced 4-bit",
+          "hf_hint": null
+        },
+        {
+          "quant": "IQ4_XS",
+          "size_gib": 18.8,
+          "active_gb": 2.05,
+          "quality_mult": 0.95,
+          "note": "compact 4-bit imatrix",
+          "hf_hint": null
+        },
+        {
+          "quant": "IQ3_XXS",
+          "size_gib": 15.2,
+          "active_gb": 1.75,
+          "quality_mult": 0.9,
+          "note": "tight-memory 3-bit",
+          "hf_hint": null
+        },
+        {
+          "quant": "IQ2_XXS",
+          "size_gib": 10.27,
+          "active_gb": 1.3,
+          "quality_mult": 0.8,
+          "note": "16 GiB 192E pruned 2-bit (2 shards)",
+          "hf_hint": "Jakevin/Qwen4-35B-A3B-12GB-IQ2XXS-192E-GGUF"
+        }
+      ],
+      "release_date": "2026-12-12",
+      "evidence": "measured",
+      "min_free_mem_gib": {
+        "Q8_0": 38.8,
+        "Q6_K": 30.6,
+        "Q4_K_M": 22.8,
+        "IQ4_XS": 20.8,
+        "IQ3_XXS": 17.2,
+        "IQ2_XXS": 12.27
+      },
+      "expected_decode_tps": {
+        "apple_agx_m1": 20.0,
+        "apple_agx_m4": 22.0,
+        "amd_rdna2_steam_deck": 21.3,
+        "nvidia_turing_plus": 42.0,
+        "intel_gen9": 6.0,
+        "cpu": 2.5
+      }
+    },
+    {
+      "id": "qwen35-27b",
+      "name": "Qwen3.5-27B",
+      "family": "Qwen3.5",
+      "release_year": 2026,
+      "arch": "dense",
+      "total_params_b": 27.0,
+      "active_params_b": 27.0,
+      "n_layers": 64,
+      "full_attn_frac": 0.25,
+      "n_kv_heads": 4,
+      "head_dim": 256,
+      "tasks": [
+        "general",
+        "coding",
+        "reasoning"
+      ],
+      "base_quality": 95.0,
+      "hf_hint": "unsloth/Qwen3.5-27B-GGUF",
+      "summary": "Flagship 27B dense model for high-bandwidth GPUs (>= 340 GB/s)",
+      "quants": [
+        {
+          "quant": "Q8_0",
+          "size_gib": 28.5,
+          "active_gb": 28.5,
+          "quality_mult": 1.0,
+          "note": "near-lossless 8-bit",
+          "hf_hint": null
+        },
+        {
+          "quant": "Q6_K",
+          "size_gib": 22.1,
+          "active_gb": 22.1,
+          "quality_mult": 0.99,
+          "note": "high precision 6-bit",
+          "hf_hint": null
+        },
+        {
+          "quant": "Q4_K_M",
+          "size_gib": 16.5,
+          "active_gb": 16.5,
+          "quality_mult": 0.96,
+          "note": "balanced 4-bit",
+          "hf_hint": null
+        },
+        {
+          "quant": "IQ4_XS",
+          "size_gib": 14.8,
+          "active_gb": 14.8,
+          "quality_mult": 0.95,
+          "note": "compact 4-bit imatrix",
+          "hf_hint": null
+        }
+      ],
+      "release_date": "2026-12-05",
+      "evidence": "estimated",
+      "min_free_mem_gib": {
+        "Q8_0": 30.5,
+        "Q6_K": 24.1,
+        "Q4_K_M": 18.5,
+        "IQ4_XS": 16.8
+      },
+      "expected_decode_tps": {
+        "apple_agx_m1": 9.0,
+        "apple_agx_m4": 18.0,
+        "amd_rdna2_steam_deck": 7.0,
+        "nvidia_turing_plus": 30.0,
+        "intel_gen9": 4.0,
+        "cpu": 1.2
+      }
+    },
+    {
+      "id": "gemma4-31b",
+      "name": "Gemma4-31B",
+      "family": "Gemma4",
+      "release_year": 2026,
+      "arch": "dense",
+      "total_params_b": 31.0,
+      "active_params_b": 31.0,
+      "n_layers": 60,
+      "full_attn_frac": 0.2,
+      "n_kv_heads": 8,
+      "head_dim": 256,
+      "tasks": [
+        "general",
+        "reasoning",
+        "vision"
+      ],
+      "base_quality": 94.0,
+      "hf_hint": "unsloth/gemma-4-31B-it-GGUF",
+      "summary": "Flagship multimodal Gemma 4 dense 31B for high-bandwidth workstations",
+      "quants": [
+        {
+          "quant": "Q8_0",
+          "size_gib": 32.5,
+          "active_gb": 32.5,
+          "quality_mult": 1.0,
+          "note": "near-lossless 8-bit",
+          "hf_hint": null
+        },
+        {
+          "quant": "Q6_K",
+          "size_gib": 25.2,
+          "active_gb": 25.2,
+          "quality_mult": 0.99,
+          "note": "high precision 6-bit",
+          "hf_hint": null
+        },
+        {
+          "quant": "Q4_K_M",
+          "size_gib": 18.8,
+          "active_gb": 18.8,
+          "quality_mult": 0.96,
+          "note": "balanced 4-bit",
+          "hf_hint": null
+        },
+        {
+          "quant": "IQ4_XS",
+          "size_gib": 16.8,
+          "active_gb": 16.8,
+          "quality_mult": 0.95,
+          "note": "compact 4-bit imatrix",
+          "hf_hint": null
+        }
+      ],
+      "release_date": "2026-12-03",
+      "evidence": "estimated",
+      "swa_window": 1024,
+      "min_free_mem_gib": {
+        "Q8_0": 34.5,
+        "Q6_K": 27.2,
+        "Q4_K_M": 20.8,
+        "IQ4_XS": 18.8
+      },
+      "expected_decode_tps": {
+        "apple_agx_m1": 8.0,
+        "apple_agx_m4": 16.0,
+        "amd_rdna2_steam_deck": 6.0,
+        "nvidia_turing_plus": 27.0,
+        "intel_gen9": 3.5,
+        "cpu": 1.1
+      }
+    },
+    {
+      "id": "gemma4-26b-a4b",
+      "name": "Gemma4-26B-A4B",
+      "family": "Gemma4",
+      "release_year": 2026,
+      "arch": "moe",
+      "total_params_b": 26.0,
+      "active_params_b": 4.0,
+      "n_layers": 48,
+      "full_attn_frac": 0.2,
+      "n_kv_heads": 8,
+      "head_dim": 256,
+      "tasks": [
+        "general",
+        "reasoning",
+        "vision"
+      ],
+      "base_quality": 91.5,
+      "hf_hint": "unsloth/gemma-4-26B-A4B-it-GGUF",
+      "summary": "Fast multimodal Gemma 4 MoE (26B total, 4B active): ideal for 16-24 GiB machines",
+      "quants": [
+        {
+          "quant": "Q8_0",
+          "size_gib": 25.02,
+          "active_gb": 4.5,
+          "quality_mult": 1.0,
+          "note": "near-lossless 8-bit",
+          "hf_hint": null
+        },
+        {
+          "quant": "Q4_K_M",
+          "size_gib": 15.78,
+          "active_gb": 2.85,
+          "quality_mult": 0.96,
+          "note": "balanced 4-bit",
+          "hf_hint": null
+        },
+        {
+          "quant": "IQ4_XS",
+          "size_gib": 12.66,
+          "active_gb": 2.6,
+          "quality_mult": 0.95,
+          "note": "compact 4-bit imatrix",
+          "hf_hint": null
+        },
+        {
+          "quant": "IQ3_S",
+          "size_gib": 10.51,
+          "active_gb": 2.15,
+          "quality_mult": 0.9,
+          "note": "tight-memory 3-bit dynamic",
+          "hf_hint": null
+        },
+        {
+          "quant": "IQ2_XXS",
+          "size_gib": 9.24,
+          "active_gb": 1.85,
+          "quality_mult": 0.81,
+          "note": "ultra-compact 2-bit dynamic",
+          "hf_hint": null
+        }
+      ],
+      "release_date": "2026-12-01",
+      "evidence": "estimated",
+      "swa_window": 1024,
+      "min_free_mem_gib": {
+        "Q8_0": 27.02,
+        "Q4_K_M": 17.78,
+        "IQ4_XS": 14.66,
+        "IQ3_S": 12.51,
+        "IQ2_XXS": 11.24
+      },
+      "expected_decode_tps": {
+        "apple_agx_m1": 34.0,
+        "apple_agx_m4": 58.0,
+        "amd_rdna2_steam_deck": 21.0,
+        "nvidia_turing_plus": 68.0,
+        "intel_gen9": 11.0,
+        "cpu": 4.0
+      }
+    },
+    {
+      "id": "minicpm5-15b-a2.5b",
+      "name": "MiniCPM5-15B-A2.5B",
+      "family": "MiniCPM5",
+      "release_year": 2026,
+      "arch": "moe",
+      "total_params_b": 15.0,
+      "active_params_b": 2.5,
+      "n_layers": 28,
+      "full_attn_frac": 1.0,
+      "n_kv_heads": 2,
+      "head_dim": 128,
+      "tasks": [
+        "general",
+        "coding",
+        "reasoning"
+      ],
+      "base_quality": 88.0,
+      "hf_hint": "openbmb/MiniCPM5-15B-A2.5B-GGUF",
+      "summary": "High-efficiency 15B MoE (2.5B active): sweet spot for 12-16 GiB laptops & Steam Deck",
+      "quants": [
+        {
+          "quant": "Q8_0",
+          "size_gib": 15.8,
+          "active_gb": 2.85,
+          "quality_mult": 1.0,
+          "note": "near-lossless 8-bit",
+          "hf_hint": null
+        },
+        {
+          "quant": "Q4_K_M",
+          "size_gib": 9.1,
+          "active_gb": 2.0,
+          "quality_mult": 0.96,
+          "note": "balanced 4-bit",
+          "hf_hint": null
+        },
+        {
+          "quant": "IQ4_XS",
+          "size_gib": 8.03,
+          "active_gb": 1.85,
+          "quality_mult": 0.95,
+          "note": "compact 4-bit (~29 t/s on Steam Deck)",
+          "hf_hint": null
+        },
+        {
+          "quant": "IQ3_XXS",
+          "size_gib": 6.4,
+          "active_gb": 1.55,
+          "quality_mult": 0.9,
+          "note": "tight-memory 3-bit",
+          "hf_hint": null
+        }
+      ],
+      "release_date": "2026-11-25",
+      "evidence": "measured",
+      "min_free_mem_gib": {
+        "Q8_0": 17.8,
+        "Q4_K_M": 11.1,
+        "IQ4_XS": 10.03,
+        "IQ3_XXS": 8.4
+      },
+      "expected_decode_tps": {
+        "apple_agx_m1": 35.2,
+        "apple_agx_m4": 55.0,
+        "amd_rdna2_steam_deck": 33.8,
+        "nvidia_turing_plus": 90.0,
+        "intel_gen9": 10.0,
+        "cpu": 5.0
+      }
+    },
+    {
+      "id": "bonsai-27b-q1",
+      "name": "Bonsai-27B",
+      "family": "Bonsai",
+      "release_year": 2026,
+      "arch": "dense",
+      "total_params_b": 27.0,
+      "active_params_b": 27.0,
+      "n_layers": 64,
+      "full_attn_frac": 1.0,
+      "n_kv_heads": 8,
+      "head_dim": 128,
+      "tasks": [
+        "general",
+        "coding",
+        "reasoning"
+      ],
+      "base_quality": 85.5,
+      "hf_hint": "prism-ml/Bonsai-27B-gguf",
+      "summary": "Native 1-bit Q1_0 27B accelerated by SandRunes zero-pcw bit-plane popcount (3.54 GiB)",
+      "quants": [
+        {
+          "quant": "Q1_0",
+          "size_gib": 3.54,
+          "active_gb": 3.54,
+          "quality_mult": 0.96,
+          "note": "native 1-bit popcount (SB8)",
+          "hf_hint": null
+        }
+      ],
+      "release_date": "2026-11-20",
+      "evidence": "measured",
+      "min_free_mem_gib": {
+        "Q1_0": 5.54
+      },
+      "expected_decode_tps": {
+        "apple_agx_m1": 15.8,
+        "apple_agx_m4": 20.3,
+        "amd_rdna2_steam_deck": 13.0,
+        "nvidia_turing_plus": 30.0,
+        "intel_gen9": 3.6,
+        "cpu": 2.0
+      }
+    },
+    {
+      "id": "qwen35-9b",
+      "name": "Qwen3.5-9B",
+      "family": "Qwen3.5",
+      "release_year": 2026,
+      "arch": "dense",
+      "total_params_b": 9.0,
+      "active_params_b": 9.0,
+      "n_layers": 32,
+      "full_attn_frac": 0.25,
+      "n_kv_heads": 4,
+      "head_dim": 256,
+      "tasks": [
+        "general",
+        "coding",
+        "reasoning"
+      ],
+      "base_quality": 84.5,
+      "hf_hint": "unsloth/Qwen3.5-9B-GGUF",
+      "summary": "Strong 9B dense all-rounder with hybrid GDN attention and tiny KV footprint",
+      "quants": [
+        {
+          "quant": "Q8_0",
+          "size_gib": 9.6,
+          "active_gb": 9.6,
+          "quality_mult": 1.0,
+          "note": "near-lossless 8-bit",
+          "hf_hint": null
+        },
+        {
+          "quant": "Q4_K_M",
+          "size_gib": 5.29,
+          "active_gb": 5.29,
+          "quality_mult": 0.96,
+          "note": "balanced 4-bit",
+          "hf_hint": null
+        },
+        {
+          "quant": "IQ4_XS",
+          "size_gib": 4.81,
+          "active_gb": 4.81,
+          "quality_mult": 0.95,
+          "note": "compact 4-bit",
+          "hf_hint": null
+        }
+      ],
+      "release_date": "2026-11-12",
+      "evidence": "measured",
+      "min_free_mem_gib": {
+        "Q8_0": 11.6,
+        "Q4_K_M": 7.29,
+        "IQ4_XS": 6.81
+      },
+      "expected_decode_tps": {
+        "apple_agx_m1": 18.0,
+        "apple_agx_m4": 30.0,
+        "amd_rdna2_steam_deck": 14.5,
+        "nvidia_turing_plus": 46.0,
+        "intel_gen9": 4.2,
+        "cpu": 1.6
+      }
+    },
+    {
+      "id": "gemma4-e4b",
+      "name": "Gemma4-E4B",
+      "family": "Gemma4",
+      "release_year": 2026,
+      "arch": "dense",
+      "total_params_b": 4.5,
+      "active_params_b": 4.5,
+      "n_layers": 34,
+      "full_attn_frac": 0.2,
+      "n_kv_heads": 4,
+      "head_dim": 256,
+      "tasks": [
+        "general",
+        "vision",
+        "edge"
+      ],
+      "base_quality": 79.5,
+      "hf_hint": "unsloth/gemma-4-E4B-it-GGUF",
+      "summary": "Compact multimodal Gemma 4 E4B: crisp vision + text for 6-8 GiB GPUs & laptops",
+      "quants": [
+        {
+          "quant": "Q8_0",
+          "size_gib": 5.2,
+          "active_gb": 5.2,
+          "quality_mult": 1.0,
+          "note": "near-lossless 8-bit",
+          "hf_hint": null
+        },
+        {
+          "quant": "Q4_K_M",
+          "size_gib": 4.64,
+          "active_gb": 4.64,
+          "quality_mult": 0.96,
+          "note": "balanced 4-bit",
+          "hf_hint": null
+        },
+        {
+          "quant": "IQ4_XS",
+          "size_gib": 4.39,
+          "active_gb": 4.39,
+          "quality_mult": 0.95,
+          "note": "compact 4-bit",
+          "hf_hint": null
+        }
+      ],
+      "release_date": "2026-11-08",
+      "evidence": "measured",
+      "swa_window": 512,
+      "min_free_mem_gib": {
+        "Q8_0": 7.2,
+        "Q4_K_M": 6.64,
+        "IQ4_XS": 6.39
+      },
+      "expected_decode_tps": {
+        "apple_agx_m1": 25.0,
+        "apple_agx_m4": 44.0,
+        "amd_rdna2_steam_deck": 23.5,
+        "nvidia_turing_plus": 70.0,
+        "intel_gen9": 4.1,
+        "cpu": 2.5
+      }
+    },
+    {
+      "id": "qwen35-4b",
+      "name": "Qwen3.5-4B",
+      "family": "Qwen3.5",
+      "release_year": 2026,
+      "arch": "dense",
+      "total_params_b": 4.0,
+      "active_params_b": 4.0,
+      "n_layers": 32,
+      "full_attn_frac": 0.25,
+      "n_kv_heads": 4,
+      "head_dim": 256,
+      "tasks": [
+        "general",
+        "coding",
+        "edge"
+      ],
+      "base_quality": 78.5,
+      "hf_hint": "unsloth/Qwen3.5-4B-GGUF",
+      "summary": "Fast 4B dense coder & assistant for 6-8 GiB GPUs, ultrabooks, and edge nodes",
+      "quants": [
+        {
+          "quant": "Q8_0",
+          "size_gib": 4.3,
+          "active_gb": 4.3,
+          "quality_mult": 1.0,
+          "note": "near-lossless 8-bit",
+          "hf_hint": null
+        },
+        {
+          "quant": "Q4_K_M",
+          "size_gib": 2.55,
+          "active_gb": 2.55,
+          "quality_mult": 0.96,
+          "note": "balanced 4-bit",
+          "hf_hint": null
+        },
+        {
+          "quant": "IQ4_XS",
+          "size_gib": 2.31,
+          "active_gb": 2.31,
+          "quality_mult": 0.95,
+          "note": "compact 4-bit",
+          "hf_hint": null
+        }
+      ],
+      "release_date": "2026-11-05",
+      "evidence": "measured",
+      "min_free_mem_gib": {
+        "Q8_0": 6.3,
+        "Q4_K_M": 4.55,
+        "IQ4_XS": 4.31
+      },
+      "expected_decode_tps": {
+        "apple_agx_m1": 29.0,
+        "apple_agx_m4": 52.0,
+        "amd_rdna2_steam_deck": 24.3,
+        "nvidia_turing_plus": 80.0,
+        "intel_gen9": 4.1,
+        "cpu": 4.0
+      }
+    },
+    {
+      "id": "gemma4-e2b",
+      "name": "Gemma4-E2B",
+      "family": "Gemma4",
+      "release_year": 2026,
+      "arch": "dense",
+      "total_params_b": 2.3,
+      "active_params_b": 2.3,
+      "n_layers": 26,
+      "full_attn_frac": 0.2,
+      "n_kv_heads": 2,
+      "head_dim": 256,
+      "tasks": [
+        "general",
+        "vision",
+        "edge"
+      ],
+      "base_quality": 72.5,
+      "hf_hint": "unsloth/gemma-4-E2B-it-GGUF",
+      "summary": "Ultra-portable multimodal Gemma 4 E2B for 4 GiB devices and CPU laptops",
+      "quants": [
+        {
+          "quant": "Q8_0",
+          "size_gib": 2.7,
+          "active_gb": 2.7,
+          "quality_mult": 1.0,
+          "note": "near-lossless 8-bit",
+          "hf_hint": null
+        },
+        {
+          "quant": "Q4_K_M",
+          "size_gib": 1.7,
+          "active_gb": 1.7,
+          "quality_mult": 0.96,
+          "note": "balanced 4-bit",
+          "hf_hint": null
+        }
+      ],
+      "release_date": "2026-10-22",
+      "evidence": "estimated",
+      "swa_window": 512,
+      "min_free_mem_gib": {
+        "Q8_0": 4.7,
+        "Q4_K_M": 3.7
+      },
+      "expected_decode_tps": {
+        "apple_agx_m1": 48.0,
+        "apple_agx_m4": 86.0,
+        "amd_rdna2_steam_deck": 42.0,
+        "nvidia_turing_plus": 120.0,
+        "intel_gen9": 8.0,
+        "cpu": 7.0
+      }
+    },
+    {
+      "id": "qwen35-2b",
+      "name": "Qwen3.5-2B",
+      "family": "Qwen3.5",
+      "release_year": 2026,
+      "arch": "dense",
+      "total_params_b": 2.0,
+      "active_params_b": 2.0,
+      "n_layers": 24,
+      "full_attn_frac": 0.25,
+      "n_kv_heads": 2,
+      "head_dim": 256,
+      "tasks": [
+        "general",
+        "coding",
+        "edge"
+      ],
+      "base_quality": 70.5,
+      "hf_hint": "unsloth/Qwen3.5-2B-GGUF",
+      "summary": "Snappy 2B model with minimal KV footprint for low-RAM and CPU-only hosts",
+      "quants": [
+        {
+          "quant": "Q8_0",
+          "size_gib": 2.15,
+          "active_gb": 2.15,
+          "quality_mult": 1.0,
+          "note": "near-lossless 8-bit",
+          "hf_hint": null
+        },
+        {
+          "quant": "Q4_K_M",
+          "size_gib": 1.38,
+          "active_gb": 1.38,
+          "quality_mult": 0.96,
+          "note": "balanced 4-bit",
+          "hf_hint": null
+        }
+      ],
+      "release_date": "2026-10-15",
+      "evidence": "estimated",
+      "min_free_mem_gib": {
+        "Q8_0": 4.15,
+        "Q4_K_M": 3.38
+      },
+      "expected_decode_tps": {
+        "apple_agx_m1": 64.0,
+        "apple_agx_m4": 110.0,
+        "amd_rdna2_steam_deck": 58.0,
+        "nvidia_turing_plus": 155.0,
+        "intel_gen9": 10.0,
+        "cpu": 9.0
+      }
+    },
+    {
+      "id": "lfm3-1.7b",
+      "name": "LFM3-1.7B",
+      "family": "LFM3",
+      "release_year": 2026,
+      "arch": "hybrid",
+      "total_params_b": 1.7,
+      "active_params_b": 1.7,
+      "n_layers": 24,
+      "full_attn_frac": 0.33,
+      "n_kv_heads": 4,
+      "head_dim": 64,
+      "tasks": [
+        "general",
+        "edge"
+      ],
+      "base_quality": 69.5,
+      "hf_hint": "LiquidAI/LFM3-1.7B-GGUF",
+      "summary": "Ultra-fast hybrid conv+attention 1.7B for constrained SBCs, phones, and CPU fallback",
+      "quants": [
+        {
+          "quant": "Q8_0",
+          "size_gib": 1.85,
+          "active_gb": 1.85,
+          "quality_mult": 1.0,
+          "note": "near-lossless 8-bit",
+          "hf_hint": null
+        },
+        {
+          "quant": "Q4_K_M",
+          "size_gib": 1.12,
+          "active_gb": 1.12,
+          "quality_mult": 0.96,
+          "note": "balanced 4-bit",
+          "hf_hint": null
+        }
+      ],
+      "release_date": "2026-10-28",
+      "evidence": "measured",
+      "min_free_mem_gib": {
+        "Q8_0": 3.85,
+        "Q4_K_M": 3.12
+      },
+      "expected_decode_tps": {
+        "apple_agx_m1": 58.6,
+        "apple_agx_m4": 88.0,
+        "amd_rdna2_steam_deck": 55.0,
+        "nvidia_turing_plus": 138.0,
+        "intel_gen9": 10.8,
+        "cpu": 12.0
+      }
+    },
+    {
+      "id": "qwen35-0.8b",
+      "name": "Qwen3.5-0.8B",
+      "family": "Qwen3.5",
+      "release_year": 2026,
+      "arch": "dense",
+      "total_params_b": 0.8,
+      "active_params_b": 0.8,
+      "n_layers": 24,
+      "full_attn_frac": 0.25,
+      "n_kv_heads": 2,
+      "head_dim": 256,
+      "tasks": [
+        "general",
+        "edge"
+      ],
+      "base_quality": 58.0,
+      "hf_hint": "unsloth/Qwen3.5-0.8B-GGUF",
+      "summary": "Featherweight sub-1B model that runs smoothly on virtually any hardware",
+      "quants": [
+        {
+          "quant": "Q8_0",
+          "size_gib": 0.9,
+          "active_gb": 0.9,
+          "quality_mult": 1.0,
+          "note": "near-lossless 8-bit",
+          "hf_hint": null
+        },
+        {
+          "quant": "Q4_K_M",
+          "size_gib": 0.58,
+          "active_gb": 0.58,
+          "quality_mult": 0.96,
+          "note": "balanced 4-bit",
+          "hf_hint": null
+        }
+      ],
+      "release_date": "2026-10-08",
+      "evidence": "estimated",
+      "min_free_mem_gib": {
+        "Q8_0": 2.9,
+        "Q4_K_M": 2.58
+      },
+      "expected_decode_tps": {
+        "apple_agx_m1": 110.0,
+        "apple_agx_m4": 170.0,
+        "amd_rdna2_steam_deck": 95.0,
+        "nvidia_turing_plus": 240.0,
+        "intel_gen9": 20.0,
+        "cpu": 20.0
+      }
+    },
+    {
+      "id": "cascade-3-30b-a3b",
+      "name": "Cascade-3-30B-A3B",
+      "family": "Cascade3",
+      "release_year": 2026,
+      "arch": "moe",
+      "total_params_b": 30.0,
+      "active_params_b": 3.0,
+      "n_layers": 48,
+      "full_attn_frac": 0.25,
+      "n_kv_heads": 2,
+      "head_dim": 128,
+      "tasks": [
+        "general",
+        "coding",
+        "reasoning"
+      ],
+      "base_quality": 91.0,
+      "hf_hint": "nvidia/Nemotron-Labs-Cascade-3-30B-A3B-GGUF",
+      "summary": "NVIDIA Cascade-3 sparse MoE (30B total, 3B active): SWE/agentic coder at small-model decode cost",
+      "quants": [
+        {
+          "quant": "Q8_0",
+          "size_gib": 31.5,
+          "active_gb": 3.2,
+          "quality_mult": 1.0,
+          "note": "near-lossless 8-bit",
+          "hf_hint": null
+        },
+        {
+          "quant": "Q4_K_M",
+          "size_gib": 18.2,
+          "active_gb": 2.2,
+          "quality_mult": 0.96,
+          "note": "balanced 4-bit",
+          "hf_hint": null
+        },
+        {
+          "quant": "IQ4_NL",
+          "size_gib": 16.8,
+          "active_gb": 2.05,
+          "quality_mult": 0.95,
+          "note": "compact 4-bit non-linear",
+          "hf_hint": null
+        },
+        {
+          "quant": "IQ2_XS",
+          "size_gib": 10.8,
+          "active_gb": 1.35,
+          "quality_mult": 0.8,
+          "note": "tight-memory 2-bit",
+          "hf_hint": null
+        }
+      ],
+      "release_date": "2026-12-10",
+      "evidence": "estimated",
+      "min_free_mem_gib": {
+        "Q8_0": 33.5,
+        "Q4_K_M": 20.2,
+        "IQ4_NL": 18.8,
+        "IQ2_XS": 12.8
+      },
+      "expected_decode_tps": {
+        "apple_agx_m1": 32.0,
+        "apple_agx_m4": 55.0,
+        "amd_rdna2_steam_deck": 25.0,
+        "nvidia_turing_plus": 68.0,
+        "intel_gen9": 8.0,
+        "cpu": 3.5
+      }
+    },
+    {
+      "id": "qwen4-8b",
+      "name": "Qwen4-8B",
+      "family": "Qwen4",
+      "release_year": 2026,
+      "arch": "dense",
+      "total_params_b": 8.0,
+      "active_params_b": 8.0,
+      "n_layers": 36,
+      "full_attn_frac": 0.25,
+      "n_kv_heads": 4,
+      "head_dim": 128,
+      "tasks": [
+        "general",
+        "coding",
+        "reasoning"
+      ],
+      "base_quality": 88.0,
+      "hf_hint": "unsloth/Qwen4-8B-GGUF",
+      "summary": "Qwen4 8B dense sibling: strong coding/writing with a small KV footprint for 8-12 GiB GPUs",
+      "quants": [
+        {
+          "quant": "Q8_0",
+          "size_gib": 8.6,
+          "active_gb": 8.6,
+          "quality_mult": 1.0,
+          "note": "near-lossless 8-bit",
+          "hf_hint": null
+        },
+        {
+          "quant": "Q4_K_M",
+          "size_gib": 4.9,
+          "active_gb": 4.9,
+          "quality_mult": 0.96,
+          "note": "balanced 4-bit",
+          "hf_hint": null
+        },
+        {
+          "quant": "IQ4_XS",
+          "size_gib": 4.4,
+          "active_gb": 4.4,
+          "quality_mult": 0.95,
+          "note": "compact 4-bit imatrix",
+          "hf_hint": null
+        }
+      ],
+      "release_date": "2026-12-08",
+      "evidence": "estimated",
+      "min_free_mem_gib": {
+        "Q8_0": 10.6,
+        "Q4_K_M": 6.9,
+        "IQ4_XS": 6.4
+      },
+      "expected_decode_tps": {
+        "apple_agx_m1": 16.0,
+        "apple_agx_m4": 29.0,
+        "amd_rdna2_steam_deck": 12.0,
+        "nvidia_turing_plus": 49.0,
+        "intel_gen9": 4.0,
+        "cpu": 1.8
+      }
+    },
+    {
+      "id": "inkling-2-mini",
+      "name": "Inkling-2-Mini",
+      "family": "Inkling2",
+      "release_year": 2026,
+      "arch": "moe",
+      "total_params_b": 8.0,
+      "active_params_b": 1.2,
+      "n_layers": 40,
+      "full_attn_frac": 0.25,
+      "n_kv_heads": 4,
+      "head_dim": 128,
+      "tasks": [
+        "general",
+        "coding",
+        "reasoning"
+      ],
+      "base_quality": 80.0,
+      "hf_hint": "thinkingmachines/Inkling-2-Mini-GGUF",
+      "summary": "Thinking Machines Inkling-2 hybrid sparse MoE mini (8B total, 1.2B active) for 8-16 GiB machines",
+      "quants": [
+        {
+          "quant": "Q8_0",
+          "size_gib": 8.4,
+          "active_gb": 1.4,
+          "quality_mult": 1.0,
+          "note": "near-lossless 8-bit",
+          "hf_hint": null
+        },
+        {
+          "quant": "Q4_K_M",
+          "size_gib": 5.1,
+          "active_gb": 0.95,
+          "quality_mult": 0.96,
+          "note": "balanced 4-bit",
+          "hf_hint": null
+        },
+        {
+          "quant": "IQ4_XS",
+          "size_gib": 4.6,
+          "active_gb": 0.9,
+          "quality_mult": 0.95,
+          "note": "compact 4-bit imatrix",
+          "hf_hint": null
+        }
+      ],
+      "release_date": "2026-11-28",
+      "evidence": "estimated",
+      "min_free_mem_gib": {
+        "Q8_0": 10.4,
+        "Q4_K_M": 7.1,
+        "IQ4_XS": 6.6
+      },
+      "expected_decode_tps": {
+        "apple_agx_m1": 50.0,
+        "apple_agx_m4": 80.0,
+        "amd_rdna2_steam_deck": 40.0,
+        "nvidia_turing_plus": 100.0,
+        "intel_gen9": 8.0,
+        "cpu": 5.0
+      }
+    },
+    {
+      "id": "lfm2-moe-24b-a2b",
+      "name": "LFM2-MoE-24B-A2B",
+      "family": "LFM2",
+      "release_year": 2026,
+      "arch": "moe",
+      "total_params_b": 24.0,
+      "active_params_b": 2.0,
+      "n_layers": 32,
+      "full_attn_frac": 0.25,
+      "n_kv_heads": 4,
+      "head_dim": 64,
+      "tasks": [
+        "general",
+        "coding",
+        "edge"
+      ],
+      "base_quality": 81.0,
+      "hf_hint": "LiquidAI/LFM2-MoE-24B-A2B-GGUF",
+      "summary": "LiquidAI LFM2 sparse MoE (24B total, 2B active) hybrid conv+attention for 16-24 GiB laptops",
+      "quants": [
+        {
+          "quant": "Q8_0",
+          "size_gib": 24.8,
+          "active_gb": 2.3,
+          "quality_mult": 1.0,
+          "note": "near-lossless 8-bit",
+          "hf_hint": null
+        },
+        {
+          "quant": "Q4_K_M",
+          "size_gib": 14.5,
+          "active_gb": 1.6,
+          "quality_mult": 0.96,
+          "note": "balanced 4-bit",
+          "hf_hint": null
+        },
+        {
+          "quant": "IQ4_XS",
+          "size_gib": 13.1,
+          "active_gb": 1.45,
+          "quality_mult": 0.95,
+          "note": "compact 4-bit imatrix",
+          "hf_hint": null
+        },
+        {
+          "quant": "IQ3_XXS",
+          "size_gib": 10.6,
+          "active_gb": 1.25,
+          "quality_mult": 0.9,
+          "note": "tight-memory 3-bit",
+          "hf_hint": null
+        }
+      ],
+      "release_date": "2026-11-18",
+      "evidence": "estimated",
+      "min_free_mem_gib": {
+        "Q8_0": 26.8,
+        "Q4_K_M": 16.5,
+        "IQ4_XS": 15.1,
+        "IQ3_XXS": 12.6
+      },
+      "expected_decode_tps": {
+        "apple_agx_m1": 38.0,
+        "apple_agx_m4": 60.0,
+        "amd_rdna2_steam_deck": 28.0,
+        "nvidia_turing_plus": 80.0,
+        "intel_gen9": 7.0,
+        "cpu": 4.0
+      }
+    }
+  ]
+}

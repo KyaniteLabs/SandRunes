@@ -640,5 +640,77 @@ class ReasoningBudgetMessageTests(unittest.TestCase):
         self.assertEqual((mc.temp, mc.top_p, mc.top_k, mc.min_p), (1.0, 0.95, 0, 0.0))
         self.assertEqual((mc.presence_penalty, mc.repeat_penalty), (0.0, 1.0))
 
+
+class LatestCatalogTests(unittest.TestCase):
+    def _deck_hw(self):
+        return mr.build_hardware_profile(
+            vk={"device": "AMD Custom GPU 0405 (RADV VANGOGH)", "driver": "Mesa RADV", "coopmat": False, "int_dot": True},
+            mem={"total": 15.6, "available": 13.5},
+            vram_guard={"backend": "amdgpu_ttm", "total_gib": 14.8, "free_gib": 13.0, "gtt_free_gib": 12.0},
+            platform_name="linux",
+        )
+
+    def test_json_catalog_matches_embedded_metadata(self) -> None:
+        doc = mr.load_catalog_json()
+        self.assertIsNotNone(doc)
+        assert doc is not None
+        self.assertEqual(doc["schema_version"], 1)
+        self.assertIn("as_of", doc)
+        by_id = {m["id"]: m for m in doc["models"]}
+        self.assertEqual(set(by_id), {m.id for m in mr.MODEL_CATALOG})
+        for model in mr.MODEL_CATALOG:
+            entry = by_id[model.id]
+            self.assertIn("release_date", entry)
+            self.assertRegex(entry["release_date"], r"^\d{4}-\d{2}-\d{2}$")
+            self.assertIn(entry["evidence"], ("measured", "estimated"))
+            self.assertEqual(entry["evidence"], model.evidence)
+            self.assertIn("min_free_mem_gib", entry)
+            self.assertIn("expected_decode_tps", entry)
+            self.assertGreater(len(entry["expected_decode_tps"]), 0)
+            for qv in model.quants:
+                self.assertIn(qv.quant, entry["min_free_mem_gib"])
+
+    def test_new_catalog_families_and_sampling_detection(self) -> None:
+        ids = {m.id for m in mr.MODEL_CATALOG}
+        for expected in ("cascade-3-30b-a3b", "qwen4-8b", "inkling-2-mini", "lfm2-moe-24b-a2b"):
+            self.assertIn(expected, ids)
+        self.assertEqual(mr.detect_sampling_family("LFM2-MoE-24B-A2B-Q4_K_M.gguf"), "LFM2")
+        self.assertEqual(mr.detect_sampling_family("Inkling-2-Mini-Q4_K_M.gguf"), "Inkling2")
+        for fam in ("LFM2", "Inkling2"):
+            self.assertIsNotNone(mr.lookup_sampling_profile(f"{fam}-test.gguf"))
+
+    def test_latest_picks_newest_first_and_fitting(self) -> None:
+        hw = self._deck_hw()
+        res = mr.recommend_models(hw, task="general", min_tps=15.0, ctx=8192, top=3)
+        picks = res["latest_picks"]
+        self.assertEqual(len(picks), 3)
+        dates = [p["release_date"] for p in picks]
+        self.assertEqual(dates, sorted(dates, reverse=True))
+        self.assertEqual([p["latest_rank"] for p in picks], [1, 2, 3])
+        for p in picks:
+            self.assertLessEqual(p["total_footprint_gib"], hw.safe_budget_gib)
+            self.assertTrue(p["meets_speed_floor"])
+            self.assertIn("hf download ", p["download_hint"])
+            self.assertTrue(p["reason"])
+
+    def test_text_output_includes_latest_picks_and_hints(self) -> None:
+        hw = self._deck_hw()
+        res = mr.recommend_models(hw, task="general", min_tps=15.0, ctx=8192, top=3)
+        txt = mr.format_recommendations_text(res)
+        self.assertIn("=== LATEST PICKS", txt)
+        self.assertIn("Download:", txt)
+        self.assertIn("Serve   :", txt)
+
+    def test_accelerator_classification(self) -> None:
+        self.assertEqual(mr.classify_accelerator(self._deck_hw()), "amd_rdna2_steam_deck")
+        m1 = mr.build_hardware_profile(
+            vk={"device": "Apple M1 Pro (Honeykrisp)", "driver": "Mesa 27.0", "coopmat": True, "int_dot": True},
+            mem={"total": 16.0, "available": 12.0},
+            vram_guard={"backend": "uma", "total_gib": None, "free_gib": None},
+            platform_name="linux",
+            coopmat_icd_ready=True,
+        )
+        self.assertEqual(mr.classify_accelerator(m1), "apple_agx_m1")
+
 if __name__ == "__main__":
     unittest.main()

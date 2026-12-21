@@ -420,6 +420,7 @@ def check_structural_invariants(errors: list[str], pkg_ver: str | None) -> None:
     pkgbuild_txt = (REPO / "tools/sandrune/omarchy/PKGBUILD").read_text(encoding="utf-8")
     required_pkg_assets = (
         "tools/sandrune/model_recommender.py",
+        "tools/sandrune/model_catalog.json",
         "tools/sandrune/code_mode.py",
         "tools/sandrune/mesh.py",
         "tools/sandrune/mesh_node.py",

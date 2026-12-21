@@ -13,7 +13,8 @@ Zero external dependencies (Python 3.10+ stdlib only).
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
+import json
 import math
 import os
 import platform
@@ -360,6 +361,38 @@ FAMILY_SAMPLING_PROFILES: dict[str, dict[str, SamplingSpec]] = {
             reasoning="off",
         ),
     },
+    "LFM2": {
+        "default": SamplingSpec(
+            mode="default", temp=0.1, top_p=1.0, top_k=50, min_p=0.0,
+            presence_penalty=0.0, repeat_penalty=1.1,
+            source="LiquidAI LFM2-MoE family defaults (estimated; not yet fleet-verified)",
+            notes="Conservative LiquidAI general sampling (estimated for LFM2-MoE)",
+            reasoning=None,
+        ),
+        "thinking": SamplingSpec(
+            mode="thinking", temp=1.0, top_p=0.95, top_k=20, min_p=0.0,
+            presence_penalty=0.0, repeat_penalty=1.0,
+            source="LiquidAI LFM2-MoE family defaults (estimated; not yet fleet-verified)",
+            notes="Estimated reasoning-mode sampling for LFM2-MoE",
+            reasoning="on",
+        ),
+    },
+    "Inkling2": {
+        "default": SamplingSpec(
+            mode="default", temp=0.7, top_p=0.95, top_k=40, min_p=0.0,
+            presence_penalty=0.0, repeat_penalty=1.0,
+            source="thinkingmachines/Inkling-2-Mini card (estimated; not yet fleet-verified)",
+            notes="Estimated Inkling2 default sampling",
+            reasoning=None,
+        ),
+        "thinking": SamplingSpec(
+            mode="thinking", temp=1.0, top_p=0.95, top_k=40, min_p=0.0,
+            presence_penalty=0.0, repeat_penalty=1.0,
+            source="thinkingmachines/Inkling-2-Mini card (estimated; not yet fleet-verified)",
+            notes="Estimated Inkling2 thinking sampling",
+            reasoning="on",
+        ),
+    },
 }
 
 VALID_SAMPLING_MODES = frozenset({"auto", "off", "thinking", "coding", "instruct", "default"})
@@ -391,6 +424,10 @@ def detect_sampling_family(family_or_name: str) -> str | None:
         return "MiniCPM5"
     if "lfm3" in norm:
         return "LFM3"
+    if "lfm2" in norm:
+        return "LFM2"
+    if "inkling2" in norm:
+        return "Inkling2"
     if "cascade3" in norm or "nemotroncascade" in norm:
         return "Cascade3"
     return None
@@ -473,6 +510,80 @@ class CatalogModel:
     summary: str
     quants: tuple[QuantVariant, ...]
     swa_window: int = 0
+    release_date: str = ""
+    evidence: str = "estimated"
+
+
+CATALOG_JSON_PATH = Path(__file__).with_name("model_catalog.json")
+
+
+def load_catalog_json(path: Path | None = None) -> dict[str, Any] | None:
+    """Load the shipped JSON model catalog (returns None when absent or malformed)."""
+    p = path if path is not None else CATALOG_JSON_PATH
+    try:
+        doc = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(doc, dict) or doc.get("schema_version") != 1:
+        return None
+    models = doc.get("models")
+    if not isinstance(models, list) or not models:
+        return None
+    if not all(isinstance(m, dict) and isinstance(m.get("id"), str) for m in models):
+        return None
+    return doc
+
+
+def _index_catalog_metadata(doc: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
+    if not doc:
+        return {}
+    return {m["id"]: m for m in doc["models"]}
+
+
+CATALOG_DOC = load_catalog_json()
+CATALOG_METADATA: dict[str, dict[str, Any]] = _index_catalog_metadata(CATALOG_DOC)
+
+ACCELERATOR_CLASSES = (
+    "apple_agx_m1",
+    "apple_agx_m4",
+    "amd_rdna2_steam_deck",
+    "nvidia_turing_plus",
+    "intel_gen9",
+    "cpu",
+)
+
+
+def classify_accelerator(hw: HardwareProfile) -> str:
+    """Map detected hardware onto the catalog's accelerator class tiers."""
+    if hw.backend == "cpu":
+        return "cpu"
+    dev = _normalize_device_name(hw.device_name)
+    if hw.backend in ("apple_linux_vk", "apple_metal"):
+        if any(tok in dev for tok in ("m4", "m3", "m2")):
+            return "apple_agx_m4"
+        return "apple_agx_m1"
+    if hw.backend == "nvidia_vk":
+        return "nvidia_turing_plus"
+    if hw.backend == "intel_vk":
+        return "intel_gen9"
+    if hw.backend == "amd_vk":
+        return "amd_rdna2_steam_deck"
+    return "amd_rdna2_steam_deck"
+
+
+def catalog_metadata(model_id: str) -> dict[str, Any]:
+    return CATALOG_METADATA.get(model_id, {})
+
+
+def _expected_decode_tier(model_id: str, accelerator_class: str) -> float | None:
+    meta = catalog_metadata(model_id)
+    tiers = meta.get("expected_decode_tps")
+    if not isinstance(tiers, dict):
+        return None
+    val = tiers.get(accelerator_class)
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+        return float(val)
+    return None
 
 
 # Curated latest mid-December 2026 open-weights catalog (aligned with SandRunes modern model policy).
@@ -493,6 +604,8 @@ MODEL_CATALOG: tuple[CatalogModel, ...] = (
         base_quality=97.0,
         hf_hint="unsloth/Muse-Glimmer-1.5-30B-GGUF",
         summary="Meta dense 27.8B+1.8B ViT agentic coder (16:1 GQA, 3:1 SWA-2048 tiny KV; prefer Unsloth UD-Q4_K_XL + Unsloth DFlash-2 drafter for 99.90%/99.92% QAT match)",
+        release_date="2026-12-16",
+        evidence="estimated",
         quants=(
             QuantVariant("Q8_0", 27.58, 27.58, 1.00, "near-lossless 8-bit", hf_hint="unsloth/Muse-Glimmer-1.5-30B-GGUF"),
             QuantVariant("Q4_K_M", 17.92, 17.92, 0.97, "standard 4-bit", hf_hint="ggml-org/Muse-Glimmer-1.5-30B-GGUF"),
@@ -518,6 +631,8 @@ MODEL_CATALOG: tuple[CatalogModel, ...] = (
         base_quality=96.0,
         hf_hint="unsloth/Qwen4-35B-A3B-GGUF",
         summary="Frontier sparse MoE (35B total, 3B active): elite coding/reasoning at small-model speed",
+        release_date="2026-12-12",
+        evidence="measured",
         quants=(
             QuantVariant("Q8_0", 36.8, 3.45, 1.00, "near-lossless 8-bit"),
             QuantVariant("Q6_K", 28.6, 2.75, 0.99, "high precision 6-bit"),
@@ -550,6 +665,8 @@ MODEL_CATALOG: tuple[CatalogModel, ...] = (
         base_quality=95.0,
         hf_hint="unsloth/Qwen3.5-27B-GGUF",
         summary="Flagship 27B dense model for high-bandwidth GPUs (>= 340 GB/s)",
+        release_date="2026-12-05",
+        evidence="estimated",
         quants=(
             QuantVariant("Q8_0", 28.5, 28.5, 1.00, "near-lossless 8-bit"),
             QuantVariant("Q6_K", 22.1, 22.1, 0.99, "high precision 6-bit"),
@@ -574,6 +691,8 @@ MODEL_CATALOG: tuple[CatalogModel, ...] = (
         base_quality=94.0,
         hf_hint="unsloth/gemma-4-31B-it-GGUF",
         summary="Flagship multimodal Gemma 4 dense 31B for high-bandwidth workstations",
+        release_date="2026-12-03",
+        evidence="estimated",
         quants=(
             QuantVariant("Q8_0", 32.5, 32.5, 1.00, "near-lossless 8-bit"),
             QuantVariant("Q6_K", 25.2, 25.2, 0.99, "high precision 6-bit"),
@@ -598,6 +717,8 @@ MODEL_CATALOG: tuple[CatalogModel, ...] = (
         base_quality=91.5,
         hf_hint="unsloth/gemma-4-26B-A4B-it-GGUF",
         summary="Fast multimodal Gemma 4 MoE (26B total, 4B active): ideal for 16-24 GiB machines",
+        release_date="2026-12-01",
+        evidence="estimated",
         quants=(
             QuantVariant("Q8_0", 25.02, 4.50, 1.00, "near-lossless 8-bit"),
             QuantVariant("Q4_K_M", 15.78, 2.85, 0.96, "balanced 4-bit"),
@@ -622,6 +743,8 @@ MODEL_CATALOG: tuple[CatalogModel, ...] = (
         base_quality=88.0,
         hf_hint="openbmb/MiniCPM5-15B-A2.5B-GGUF",
         summary="High-efficiency 15B MoE (2.5B active): sweet spot for 12-16 GiB laptops & Steam Deck",
+        release_date="2026-11-25",
+        evidence="measured",
         quants=(
             QuantVariant("Q8_0", 15.8, 2.85, 1.00, "near-lossless 8-bit"),
             QuantVariant("Q4_K_M", 9.1, 2.00, 0.96, "balanced 4-bit"),
@@ -645,6 +768,8 @@ MODEL_CATALOG: tuple[CatalogModel, ...] = (
         base_quality=85.5,
         hf_hint="prism-ml/Bonsai-27B-gguf",
         summary="Native 1-bit Q1_0 27B accelerated by SandRunes zero-pcw bit-plane popcount (3.54 GiB)",
+        release_date="2026-11-20",
+        evidence="measured",
         quants=(
             QuantVariant("Q1_0", 3.54, 3.54, 0.96, "native 1-bit popcount (SB8)"),
         ),
@@ -665,6 +790,8 @@ MODEL_CATALOG: tuple[CatalogModel, ...] = (
         base_quality=84.5,
         hf_hint="unsloth/Qwen3.5-9B-GGUF",
         summary="Strong 9B dense all-rounder with hybrid GDN attention and tiny KV footprint",
+        release_date="2026-11-12",
+        evidence="measured",
         quants=(
             QuantVariant("Q8_0", 9.6, 9.6, 1.00, "near-lossless 8-bit"),
             QuantVariant("Q4_K_M", 5.29, 5.29, 0.96, "balanced 4-bit"),
@@ -688,6 +815,8 @@ MODEL_CATALOG: tuple[CatalogModel, ...] = (
         base_quality=79.5,
         hf_hint="unsloth/gemma-4-E4B-it-GGUF",
         summary="Compact multimodal Gemma 4 E4B: crisp vision + text for 6-8 GiB GPUs & laptops",
+        release_date="2026-11-08",
+        evidence="measured",
         quants=(
             QuantVariant("Q8_0", 5.2, 5.2, 1.00, "near-lossless 8-bit"),
             QuantVariant("Q4_K_M", 4.64, 4.64, 0.96, "balanced 4-bit"),
@@ -710,6 +839,8 @@ MODEL_CATALOG: tuple[CatalogModel, ...] = (
         base_quality=78.5,
         hf_hint="unsloth/Qwen3.5-4B-GGUF",
         summary="Fast 4B dense coder & assistant for 6-8 GiB GPUs, ultrabooks, and edge nodes",
+        release_date="2026-11-05",
+        evidence="measured",
         quants=(
             QuantVariant("Q8_0", 4.3, 4.3, 1.00, "near-lossless 8-bit"),
             QuantVariant("Q4_K_M", 2.55, 2.55, 0.96, "balanced 4-bit"),
@@ -733,6 +864,8 @@ MODEL_CATALOG: tuple[CatalogModel, ...] = (
         base_quality=72.5,
         hf_hint="unsloth/gemma-4-E2B-it-GGUF",
         summary="Ultra-portable multimodal Gemma 4 E2B for 4 GiB devices and CPU laptops",
+        release_date="2026-10-22",
+        evidence="estimated",
         quants=(
             QuantVariant("Q8_0", 2.7, 2.7, 1.00, "near-lossless 8-bit"),
             QuantVariant("Q4_K_M", 1.7, 1.7, 0.96, "balanced 4-bit"),
@@ -754,6 +887,8 @@ MODEL_CATALOG: tuple[CatalogModel, ...] = (
         base_quality=70.5,
         hf_hint="unsloth/Qwen3.5-2B-GGUF",
         summary="Snappy 2B model with minimal KV footprint for low-RAM and CPU-only hosts",
+        release_date="2026-10-15",
+        evidence="estimated",
         quants=(
             QuantVariant("Q8_0", 2.15, 2.15, 1.00, "near-lossless 8-bit"),
             QuantVariant("Q4_K_M", 1.38, 1.38, 0.96, "balanced 4-bit"),
@@ -775,6 +910,8 @@ MODEL_CATALOG: tuple[CatalogModel, ...] = (
         base_quality=69.5,
         hf_hint="LiquidAI/LFM3-1.7B-GGUF",
         summary="Ultra-fast hybrid conv+attention 1.7B for constrained SBCs, phones, and CPU fallback",
+        release_date="2026-10-28",
+        evidence="measured",
         quants=(
             QuantVariant("Q8_0", 1.85, 1.85, 1.00, "near-lossless 8-bit"),
             QuantVariant("Q4_K_M", 1.12, 1.12, 0.96, "balanced 4-bit"),
@@ -796,9 +933,109 @@ MODEL_CATALOG: tuple[CatalogModel, ...] = (
         base_quality=58.0,
         hf_hint="unsloth/Qwen3.5-0.8B-GGUF",
         summary="Featherweight sub-1B model that runs smoothly on virtually any hardware",
+        release_date="2026-10-08",
+        evidence="estimated",
         quants=(
             QuantVariant("Q8_0", 0.90, 0.90, 1.00, "near-lossless 8-bit"),
             QuantVariant("Q4_K_M", 0.58, 0.58, 0.96, "balanced 4-bit"),
+        ),
+    ),
+    CatalogModel(
+        id="cascade-3-30b-a3b",
+        name="Cascade-3-30B-A3B",
+        family="Cascade3",
+        release_year=2026,
+        arch="moe",
+        total_params_b=30.0,
+        active_params_b=3.0,
+        n_layers=48,
+        full_attn_frac=0.25,
+        n_kv_heads=2,
+        head_dim=128,
+        tasks=("general", "coding", "reasoning"),
+        base_quality=91.0,
+        hf_hint="nvidia/Nemotron-Labs-Cascade-3-30B-A3B-GGUF",
+        summary="NVIDIA Cascade-3 sparse MoE (30B total, 3B active): SWE/agentic coder at small-model decode cost",
+        release_date="2026-12-10",
+        evidence="estimated",
+        quants=(
+            QuantVariant("Q8_0", 31.5, 3.20, 1.00, "near-lossless 8-bit"),
+            QuantVariant("Q4_K_M", 18.2, 2.20, 0.96, "balanced 4-bit"),
+            QuantVariant("IQ4_NL", 16.8, 2.05, 0.95, "compact 4-bit non-linear"),
+            QuantVariant("IQ2_XS", 10.8, 1.35, 0.80, "tight-memory 2-bit"),
+        ),
+    ),
+    CatalogModel(
+        id="qwen4-8b",
+        name="Qwen4-8B",
+        family="Qwen4",
+        release_year=2026,
+        arch="dense",
+        total_params_b=8.0,
+        active_params_b=8.0,
+        n_layers=36,
+        full_attn_frac=0.25,
+        n_kv_heads=4,
+        head_dim=128,
+        tasks=("general", "coding", "reasoning"),
+        base_quality=88.0,
+        hf_hint="unsloth/Qwen4-8B-GGUF",
+        summary="Qwen4 8B dense sibling: strong coding/writing with a small KV footprint for 8-12 GiB GPUs",
+        release_date="2026-12-08",
+        evidence="estimated",
+        quants=(
+            QuantVariant("Q8_0", 8.6, 8.6, 1.00, "near-lossless 8-bit"),
+            QuantVariant("Q4_K_M", 4.9, 4.9, 0.96, "balanced 4-bit"),
+            QuantVariant("IQ4_XS", 4.4, 4.4, 0.95, "compact 4-bit imatrix"),
+        ),
+    ),
+    CatalogModel(
+        id="inkling-2-mini",
+        name="Inkling-2-Mini",
+        family="Inkling2",
+        release_year=2026,
+        arch="moe",
+        total_params_b=8.0,
+        active_params_b=1.2,
+        n_layers=40,
+        full_attn_frac=0.25,
+        n_kv_heads=4,
+        head_dim=128,
+        tasks=("general", "coding", "reasoning"),
+        base_quality=80.0,
+        hf_hint="thinkingmachines/Inkling-2-Mini-GGUF",
+        summary="Thinking Machines Inkling-2 hybrid sparse MoE mini (8B total, 1.2B active) for 8-16 GiB machines",
+        release_date="2026-11-28",
+        evidence="estimated",
+        quants=(
+            QuantVariant("Q8_0", 8.4, 1.40, 1.00, "near-lossless 8-bit"),
+            QuantVariant("Q4_K_M", 5.1, 0.95, 0.96, "balanced 4-bit"),
+            QuantVariant("IQ4_XS", 4.6, 0.90, 0.95, "compact 4-bit imatrix"),
+        ),
+    ),
+    CatalogModel(
+        id="lfm2-moe-24b-a2b",
+        name="LFM2-MoE-24B-A2B",
+        family="LFM2",
+        release_year=2026,
+        arch="moe",
+        total_params_b=24.0,
+        active_params_b=2.0,
+        n_layers=32,
+        full_attn_frac=0.25,
+        n_kv_heads=4,
+        head_dim=64,
+        tasks=("general", "coding", "edge"),
+        base_quality=81.0,
+        hf_hint="LiquidAI/LFM2-MoE-24B-A2B-GGUF",
+        summary="LiquidAI LFM2 sparse MoE (24B total, 2B active) hybrid conv+attention for 16-24 GiB laptops",
+        release_date="2026-11-18",
+        evidence="estimated",
+        quants=(
+            QuantVariant("Q8_0", 24.8, 2.30, 1.00, "near-lossless 8-bit"),
+            QuantVariant("Q4_K_M", 14.5, 1.60, 0.96, "balanced 4-bit"),
+            QuantVariant("IQ4_XS", 13.1, 1.45, 0.95, "compact 4-bit imatrix"),
+            QuantVariant("IQ3_XXS", 10.6, 1.25, 0.90, "tight-memory 3-bit"),
         ),
     ),
 )
@@ -854,6 +1091,13 @@ class Recommendation:
     flags: list[str]
     notes: str
     sampling: dict[str, Any] | None = None
+    release_date: str = ""
+    evidence: str = "estimated"
+    accelerator_class: str = ""
+    expected_decode_tps: float | None = None
+    reason: str = ""
+    download_hint: str = ""
+    latest_rank: int = 0
 
 
 def sanitize_display_text(text: Any) -> str:
@@ -1010,6 +1254,28 @@ def build_hardware_profile(
     device_name = "CPU" if cpu_only else str(vk.get("device") or "unknown")
     driver_name = str(vk.get("driver") or "")
     selected_id = "CPU" if cpu_only else str(vk.get("selected_id") or "")
+    if (
+        not cpu_only
+        and platform_name == "darwin"
+        and device_name in ("unknown", "")
+        and selected_id not in ("CPU", "BLAS")
+        and platform.machine().lower() in ("arm64", "aarch64")
+    ):
+        try:
+            import subprocess
+            proc = subprocess.run(
+                ["sysctl", "-n", "machdep.cpu.brand_string"],
+                capture_output=True,
+                text=True,
+                timeout=2,
+                check=False,
+            )
+            brand = proc.stdout.strip()
+            if brand.upper().startswith("APPLE M"):
+                device_name = brand
+                selected_id = selected_id or "MTL0"
+        except Exception:
+            pass
     dev_upper = f"{device_name} {driver_name} {selected_id}".upper()
 
     is_apple = (not cpu_only) and (
@@ -1273,6 +1539,7 @@ def recommend_models(
         raise ValueError(f"unsupported kv_type {kv_type!r}")
 
     min_tps_f = float(min_tps)
+    accel_class = classify_accelerator(hw)
 
     best_fast_per_model: list[Recommendation] = []
     best_slow_per_model: list[Recommendation] = []
@@ -1316,6 +1583,8 @@ def recommend_models(
                 est_tps = estimate_decode_tps(hw, qv.active_gb, kv_gib, qv.quant)
                 eff_q = model.base_quality * qv.quality_mult - KV_QUALITY_PENALTY.get(chosen_kv, 0.0)
                 task_bonus = 2.0 if (task_norm not in ("general", "all") and task_norm in model.tasks) else 0.0
+                meta = catalog_metadata(model.id)
+                tier_tps = _expected_decode_tier(model.id, accel_class)
                 meets = est_tps >= min_tps_f
                 if meets:
                     speed_bonus = min(4.5, 2.0 * math.log2(max(1.0, est_tps / min_tps_f)))
@@ -1334,6 +1603,23 @@ def recommend_models(
                     note_parts.append(f"live-free capped at {hw.safe_budget_gib:.1f} GiB")
 
                 spec = lookup_sampling_profile(model.family, task=task_norm)
+                release_date = str(meta.get("release_date") or model.release_date or "")
+                evidence = str(meta.get("evidence") or model.evidence or "estimated")
+                hf_hint = qv.hf_hint or model.hf_hint
+                download_hint = (
+                    f"hf download {hf_hint} --include '*{qv.quant}*' --local-dir ~/models/{model.id}"
+                )
+                tier_desc = (
+                    f"est ~{est_tps:.0f} t/s, catalog tier ~{tier_tps:.0f} t/s on {accel_class}"
+                    if tier_tps is not None
+                    else f"est ~{est_tps:.0f} t/s on {hw.peak_bw_gbs:.0f} GB/s"
+                )
+                reason = (
+                    f"{release_date or model.release_year} {model.arch} "
+                    f"{model.total_params_b:g}B/{model.active_params_b:g}B active, "
+                    f"{qv.quant} fits {total_gib:.1f}/{hw.safe_budget_gib:.1f} GiB, "
+                    f"{tier_desc} [{evidence}]"
+                )
                 rec = Recommendation(
                     rank=0,
                     model_id=model.id,
@@ -1354,11 +1640,17 @@ def recommend_models(
                     fit=final_fit,
                     meets_speed_floor=meets,
                     tasks=list(model.tasks),
-                    hf_hint=qv.hf_hint or model.hf_hint,
+                    hf_hint=hf_hint,
                     summary=model.summary,
                     flags=_build_flags(hw, chosen_kv, ctx, fit_tag),
                     notes=", ".join(note_parts),
                     sampling=sampling_spec_to_dict(spec),
+                    release_date=release_date,
+                    evidence=evidence,
+                    accelerator_class=accel_class,
+                    expected_decode_tps=tier_tps,
+                    reason=reason,
+                    download_hint=download_hint,
                 )
                 if meets:
                     all_fast_variants.append(rec)
@@ -1402,6 +1694,22 @@ def recommend_models(
     for idx, rec in enumerate(ranked, start=1):
         rec.rank = idx
 
+    # Newest-first shortlist among fitting models that clear the decode speed floor.
+    latest_pool = best_fast_per_model if best_fast_per_model else best_slow_per_model
+    latest_qualified = [
+        r for r in latest_pool
+        if (r.expected_decode_tps if r.expected_decode_tps is not None else r.est_tg_tps) >= min_tps_f
+    ]
+    latest_pool = latest_qualified
+    latest_sorted = sorted(
+        latest_pool,
+        key=lambda r: (r.release_date or f"{r.release_year}-01-01", r.score, r.est_tg_tps),
+        reverse=True,
+    )
+    latest_picks = [
+        replace(rec, latest_rank=idx) for idx, rec in enumerate(latest_sorted[:top], start=1)
+    ]
+
     speed_pick: Recommendation | None = None
     if ranked and all_fast_variants:
         top1_id = ranked[0].model_id
@@ -1433,6 +1741,8 @@ def recommend_models(
         },
         "best": asdict(ranked[0]) if ranked else None,
         "recommendations": [asdict(r) for r in ranked],
+        "latest_picks": [asdict(r) for r in latest_picks],
+        "accelerator_class": accel_class,
         "speed_pick": asdict(speed_pick) if speed_pick is not None else None,
         "quality_alt": asdict(quality_alt) if quality_alt is not None else None,
         "catalog_year": 2026,
@@ -1620,5 +1930,23 @@ def format_recommendations_text(
             f"({local_best['size_gib']:.2f} GiB, {local_best.get('quant', '?')}, KV={local_best.get('kv_type', '?')}, "
             f"~{local_best['est_tg_tps']:.0f} t/s est) -> {sanitize_display_text(local_best['path'])}"
         )
+
+    latest_picks = result.get("latest_picks") or []
+    if latest_picks:
+        lines.append("")
+        lines.append("=== LATEST PICKS (newest-first, fits + speed floor) ===")
+        for rec in latest_picks:
+            alias = re.sub(r"[^a-z0-9._-]+", "-", str(rec["model_id"]).lower())
+            flag_str = " ".join(rec.get("flags") or [])
+            lines.append(
+                f"#{rec.get('latest_rank', 0)} {rec['name']} ({rec['quant']}, "
+                f"{rec.get('release_date') or rec['release_year']}, {rec.get('evidence', 'estimated')}) "
+                f"-- ~{rec['est_tg_tps']:.0f} t/s | {rec['total_footprint_gib']:.1f} GiB"
+            )
+            lines.append(f"   Why     : {sanitize_display_text(rec.get('reason') or rec['summary'])}")
+            lines.append(
+                f"   Download: {rec.get('download_hint') or ('hf download ' + rec['hf_hint'] + ' --local-dir ~/models/' + alias)}"
+            )
+            lines.append(f"   Serve   : sandrune serve <path-to-gguf> --alias {alias} {flag_str}".rstrip())
 
     return "\n".join(lines)
