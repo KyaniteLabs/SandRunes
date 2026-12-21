@@ -19,6 +19,7 @@ Pure Python 3 standard library -- zero third-party dependencies.
 from __future__ import annotations
 
 from collections import OrderedDict, deque
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import heapq
 import hmac
@@ -93,6 +94,17 @@ _DISAGG_DEFAULT_KV_BYTES_PER_TOK_F16 = 65536.0
 _DISAGG_DEFAULT_GEN_TOKENS = 128
 _DISAGG_STAGE1_TIMEOUT_S = 30.0
 _DISAGG_SLOT_TIMEOUT_S = 10.0
+_RESULT_CACHE_ENV = "SANDRUNE_ROUTER_RESULT_CACHE"
+_RESULT_CACHE_MAX_ENV = "SANDRUNE_ROUTER_RESULT_CACHE_MAX"
+_RESULT_CACHE_TTL_ENV = "SANDRUNE_ROUTER_RESULT_CACHE_TTL_S"
+RESULT_CACHE_DEFAULT_MAX = 512
+RESULT_CACHE_DEFAULT_TTL_S = 300.0
+RESULT_CACHE_MAX_CAP = 16384
+RESULT_CACHE_MAX_TTL_S = 86400.0
+RESULT_CACHE_MAX_ENTRY_BYTES = 1024 * 1024
+_SHARED_PREFIX_N_ENV = "SANDRUNE_ROUTER_SHARED_PREFIX_N"
+SHARED_PREFIX_N_MIN = 2
+SHARED_PREFIX_N_MAX = 8
 CIRCUIT_BASE_TTL_S = 30.0
 CIRCUIT_MAX_TTL_S = 120.0
 PRIORITY_MAP = {"P0": 0, "P1": 1, "P2": 2}
@@ -262,6 +274,165 @@ def _parse_disagg_min_chars() -> int:
     if val < 1:
         raise ValueError(f"{_DISAGG_MIN_CHARS_ENV} must be >= 1")
     return val
+
+
+def _parse_positive_int_env(name: str, default: int, maximum: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    if not raw.isascii() or not raw.isdigit():
+        raise ValueError(f"{name} must be a positive integer")
+    val = int(raw, 10)
+    if val < 1:
+        raise ValueError(f"{name} must be >= 1")
+    return min(val, maximum)
+
+
+def _parse_positive_float_env(name: str, default: float, maximum: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be a positive number") from exc
+    if not math.isfinite(val) or val <= 0.0:
+        raise ValueError(f"{name} must be a finite positive number")
+    return min(val, maximum)
+
+
+def _is_zero_temperature(body: dict[str, Any]) -> bool:
+    temp = body.get("temperature")
+    if temp is None or isinstance(temp, bool) or not isinstance(temp, (int, float)):
+        return False
+    try:
+        fval = float(temp)
+    except OverflowError:
+        return False
+    return math.isfinite(fval) and fval == 0.0
+
+
+def is_result_cacheable(endpoint: str, body: dict[str, Any]) -> bool:
+    """SV-10: eligible iff non-streaming and deterministic (temp==0 or /v1/embeddings)."""
+    if not isinstance(body, dict) or bool(body.get("stream", False)):
+        return False
+    if endpoint == "/v1/embeddings":
+        return True
+    if endpoint in ("/v1/chat/completions", "/v1/completions"):
+        return _is_zero_temperature(body)
+    return False
+
+
+def compute_result_cache_key(endpoint: str, body: dict[str, Any]) -> str:
+    """SV-10: SHA-256 over canonicalized deterministic request parameters."""
+    raw_n = body.get("n")
+    n_norm = None if raw_n in (None, 1) else raw_n
+    canonical: dict[str, Any] = {
+        "endpoint": endpoint,
+        "model": body.get("model"),
+        "messages": body.get("messages"),
+        "prompt": body.get("prompt"),
+        "input": body.get("input"),
+        "max_tokens": body.get("max_tokens"),
+        "seed": body.get("seed"),
+        "tools": body.get("tools"),
+        "response_format": body.get("response_format"),
+        "stop": body.get("stop"),
+    }
+    if n_norm is not None:
+        canonical["n"] = n_norm
+    encoded = json.dumps(
+        canonical,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+        allow_nan=False,
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+class BoundedResultCache:
+    """SV-10: thread-safe bounded LRU cache storing immutable JSON response bytes."""
+
+    def __init__(
+        self,
+        *,
+        max_entries: int = RESULT_CACHE_DEFAULT_MAX,
+        ttl_s: float = RESULT_CACHE_DEFAULT_TTL_S,
+    ) -> None:
+        self._lock = threading.Lock()
+        self._max_entries = max(1, min(int(max_entries), RESULT_CACHE_MAX_CAP))
+        self._ttl_s = max(0.001, min(float(ttl_s), RESULT_CACHE_MAX_TTL_S))
+        self._entries: OrderedDict[str, tuple[bytes, float, str]] = OrderedDict()
+        self.hits = 0
+        self.misses = 0
+        self.stores = 0
+        self.evictions = 0
+
+    def configure(self, *, max_entries: int, ttl_s: float) -> None:
+        with self._lock:
+            self._max_entries = max(1, min(int(max_entries), RESULT_CACHE_MAX_CAP))
+            self._ttl_s = max(0.001, min(float(ttl_s), RESULT_CACHE_MAX_TTL_S))
+            while len(self._entries) > self._max_entries:
+                self._entries.popitem(last=False)
+                self.evictions += 1
+
+    def get(self, key: str, *, now: float | None = None) -> tuple[bytes, str] | None:
+        ts = time.monotonic() if now is None else float(now)
+        with self._lock:
+            item = self._entries.get(key)
+            if item is None:
+                self.misses += 1
+                return None
+            payload, stored_at, model = item
+            if (ts - stored_at) > self._ttl_s:
+                self._entries.pop(key, None)
+                self.misses += 1
+                return None
+            self._entries.move_to_end(key)
+            self.hits += 1
+            return payload, model
+
+    def put(self, key: str, payload: bytes, *, model: str = "", now: float | None = None) -> bool:
+        if len(payload) > RESULT_CACHE_MAX_ENTRY_BYTES:
+            return False
+        ts = time.monotonic() if now is None else float(now)
+        with self._lock:
+            if key in self._entries:
+                self._entries.move_to_end(key)
+            self._entries[key] = (bytes(payload), ts, _sanitize_text(model, 96))
+            self.stores += 1
+            while len(self._entries) > self._max_entries:
+                self._entries.popitem(last=False)
+                self.evictions += 1
+            return True
+
+    def stats(self, *, enabled: bool) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "enabled": bool(enabled),
+                "entries": len(self._entries),
+                "max_entries": self._max_entries,
+                "ttl_s": self._ttl_s,
+                "hits": int(self.hits),
+                "misses": int(self.misses),
+                "stores": int(self.stores),
+                "evictions": int(self.evictions),
+            }
+
+
+def _parse_shared_prefix_n(body: dict[str, Any]) -> int | None:
+    """SV-07: return validated n in [2, 8] for non-streaming Best-of-N, else None."""
+    if bool(body.get("stream", False)):
+        return None
+    raw_n = body.get("n")
+    if raw_n is None or raw_n == 1:
+        return None
+    if isinstance(raw_n, bool) or not isinstance(raw_n, int):
+        raise ValueError("n must be an integer")
+    if raw_n < SHARED_PREFIX_N_MIN or raw_n > SHARED_PREFIX_N_MAX:
+        raise ValueError(f"shared-prefix n must be in [{SHARED_PREFIX_N_MIN}, {SHARED_PREFIX_N_MAX}]")
+    return raw_n
 
 
 def _messages_to_prompt_text(messages: list[dict[str, Any]]) -> str:
@@ -943,6 +1114,10 @@ class MeshRouter:
         kloop_adaptive: bool | None = None,
         disagg_pd: bool | None = None,
         disagg_min_chars: int | None = None,
+        result_cache: bool | None = None,
+        result_cache_max: int | None = None,
+        result_cache_ttl_s: float | None = None,
+        shared_prefix_n: bool | None = None,
     ) -> None:
         self.hub = hub if hub is not None else MeshTelemetryHub()
         self.pool = mesh.PinnedConnectionPool(idle_ttl_s=4.0, max_per_key=4, max_keys=64)
@@ -973,6 +1148,21 @@ class MeshRouter:
             "colocated": 0,
             "fallbacks": 0,
         }
+        # SV-10 / SV-07: opt-in deterministic result cache and shared-prefix Best-of-N fan-out.
+        self._result_cache_override = result_cache
+        self._result_cache_max_override = result_cache_max
+        self._result_cache_ttl_override = result_cache_ttl_s
+        self._result_cache = BoundedResultCache(
+            max_entries=int(result_cache_max) if result_cache_max is not None else RESULT_CACHE_DEFAULT_MAX,
+            ttl_s=float(result_cache_ttl_s) if result_cache_ttl_s is not None else RESULT_CACHE_DEFAULT_TTL_S,
+        )
+        self._result_cache_errors = 0
+        self._shared_prefix_n_override = shared_prefix_n
+        self._shared_prefix_n_stats: dict[str, int] = {
+            "calls": 0,
+            "branches": 0,
+            "errors": 0,
+        }
         # SV-09: optional cheap-first cascade tiers; fail closed on a missing/symlink/corrupt config.
         self.cascade_tiers: tuple[Any, ...] | None = None
         self.cascade_config_path: Path | None = self._load_cascade_tiers(cascade_config_path)
@@ -988,6 +1178,79 @@ class MeshRouter:
         if self._disagg_override is not None:
             return bool(self._disagg_override)
         return _env_flag_enabled(_DISAGG_ENV)
+
+    def _result_cache_enabled(self) -> bool:
+        if self._result_cache_override is not None:
+            return bool(self._result_cache_override)
+        return _env_flag_enabled(_RESULT_CACHE_ENV)
+
+    def _shared_prefix_n_enabled(self) -> bool:
+        if self._shared_prefix_n_override is not None:
+            return bool(self._shared_prefix_n_override)
+        return _env_flag_enabled(_SHARED_PREFIX_N_ENV)
+
+    def _configure_result_cache_from_env(self) -> bool:
+        """Apply env/override bounds to the SV-10 cache; return False (fail closed) on invalid config."""
+        if not self._result_cache_enabled():
+            return False
+        try:
+            max_entries = (
+                _parse_positive_int_env(_RESULT_CACHE_MAX_ENV, RESULT_CACHE_DEFAULT_MAX, RESULT_CACHE_MAX_CAP)
+                if self._result_cache_max_override is None
+                else max(1, min(int(self._result_cache_max_override), RESULT_CACHE_MAX_CAP))
+            )
+            ttl_s = (
+                _parse_positive_float_env(_RESULT_CACHE_TTL_ENV, RESULT_CACHE_DEFAULT_TTL_S, RESULT_CACHE_MAX_TTL_S)
+                if self._result_cache_ttl_override is None
+                else max(0.001, min(float(self._result_cache_ttl_override), RESULT_CACHE_MAX_TTL_S))
+            )
+        except (ValueError, TypeError):
+            with self._lock:
+                self._result_cache_errors += 1
+            return False
+        self._result_cache.configure(max_entries=max_entries, ttl_s=ttl_s)
+        return True
+
+    def result_cache_stats(self) -> dict[str, Any]:
+        """SV-10: snapshot of bounded deterministic result cache counters."""
+        snap = self._result_cache.stats(enabled=self._result_cache_enabled())
+        with self._lock:
+            snap["errors"] = int(self._result_cache_errors)
+        return snap
+
+    def shared_prefix_n_stats(self) -> dict[str, Any]:
+        """SV-07: snapshot of shared-prefix Best-of-N counters."""
+        with self._lock:
+            return {
+                "enabled": self._shared_prefix_n_enabled(),
+                "calls": int(self._shared_prefix_n_stats["calls"]),
+                "branches": int(self._shared_prefix_n_stats["branches"]),
+                "errors": int(self._shared_prefix_n_stats["errors"]),
+            }
+
+    def result_cache_lookup(self, endpoint: str, body: dict[str, Any]) -> tuple[str | None, bytes | None]:
+        """SV-10: check cache for eligible request; returns (cache_key_or_None, hit_bytes_or_None)."""
+        if not self._configure_result_cache_from_env():
+            return None, None
+        if not is_result_cacheable(endpoint, body):
+            return None, None
+        try:
+            key = compute_result_cache_key(endpoint, body)
+        except (TypeError, ValueError):
+            with self._lock:
+                self._result_cache_errors += 1
+            return None, None
+        hit = self._result_cache.get(key)
+        if hit is None:
+            return key, None
+        payload, _model = hit
+        return key, payload
+
+    def result_cache_store(self, key: str | None, payload: bytes, *, model: str = "") -> None:
+        """SV-10: store immutable serialized JSON bytes for a previous cache miss."""
+        if not key or not self._result_cache_enabled():
+            return
+        self._result_cache.put(key, payload, model=model)
 
     def kloop_stats(self) -> dict[str, Any]:
         """MO-08: snapshot of adaptive .kloop tier classification counters."""
@@ -1435,6 +1698,8 @@ class MeshRouter:
         prefix_cache = self.prefix_cache_state()  # takes self._lock (non-reentrant): read before the main lock
         kloop = self.kloop_stats()
         disagg = self.disagg_stats()
+        rc = self.result_cache_stats()
+        spn = self.shared_prefix_n_stats()
         with self._lock:
             cb_out: dict[str, dict[str, Any]] = {}
             for nid, cb in self.circuit_breakers.items():
@@ -1451,6 +1716,12 @@ class MeshRouter:
                 "prefix_cache": prefix_cache,
                 "kloop_adaptive": kloop,
                 "disagg_pd": disagg,
+                "result_cache": rc,
+                "result_cache_hits": rc["hits"],
+                "result_cache_misses": rc["misses"],
+                "shared_prefix_n": spn,
+                "shared_prefix_n_calls": spn["calls"],
+                "shared_prefix_n_branches": spn["branches"],
                 "cascade": {
                     "configured": self.cascade_tiers is not None,
                     "config_path": str(self.cascade_config_path) if self.cascade_config_path else None,
@@ -3239,6 +3510,373 @@ class MeshRouter:
         finally:
             self.gate.release()
 
+    def _post_peer_json(
+        self,
+        *,
+        cand: dict[str, Any],
+        endpoint: str,
+        payload_obj: dict[str, Any],
+        saved_by_id: dict[str, Any],
+        timeout_s: float,
+        extra_headers: dict[str, str] | None = None,
+        max_bytes: int = MAX_STREAM_BYTES,
+    ) -> tuple[int, bytes, dict[str, Any] | None]:
+        """POST JSON to a pinned mesh peer via the keep-alive pool and return (status, raw_bytes, parsed_dict)."""
+        nid = str(cand.get("id") or cand.get("node_id") or "")
+        pinned = mesh.resolve_and_pin_mesh_host(
+            str(cand["host"]),
+            int(cand["port"]),
+            scheme=str(cand.get("scheme", "http")),
+        )
+        token = None
+        sp = saved_by_id.get(nid)
+        if sp and sp.get("token"):
+            token, quarantined = mesh._token_allowed_for_pinned(sp, pinned)
+            if quarantined:
+                raise ValueError("saved bearer token quarantined due to IP/scheme mismatch")
+        raw_payload = json.dumps(payload_obj, ensure_ascii=True, allow_nan=False).encode("utf-8")
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "Content-Length": str(len(raw_payload)),
+            "Connection": "keep-alive",
+        }
+        if extra_headers:
+            for k, v in extra_headers.items():
+                headers[_sanitize_text(k, 64)] = _sanitize_text(v, 160)
+        if pinned["pinned_ip"] != pinned["host"]:
+            headers["Host"] = pinned["host_header"]
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        conn: http.client.HTTPConnection | None = None
+        resp: http.client.HTTPResponse | None = None
+        from_pool = False
+        try:
+            conn, from_pool = self.pool.acquire_ex(pinned, timeout_s=timeout_s)
+            try:
+                conn.request("POST", endpoint, body=raw_payload, headers=headers)
+                resp = conn.getresponse()
+            except (OSError, http.client.HTTPException):
+                if not from_pool:
+                    raise
+                self.pool.discard(conn)
+                conn = mesh.open_connection_for_pinned(pinned, timeout_s=timeout_s)
+                from_pool = False
+                conn.request("POST", endpoint, body=raw_payload, headers=headers)
+                resp = conn.getresponse()
+            status_code = resp.status
+            if status_code >= 500:
+                resp.close()
+                resp = None
+                raise OSError(f"upstream HTTP {status_code}")
+            buf = bytearray()
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                if len(buf) > max_bytes:
+                    raise OSError("response byte limit exceeded")
+            mesh.drain_and_release_pooled_conn(
+                self.pool,
+                pinned,
+                conn,
+                resp,
+                reusable=(200 <= status_code < 400),
+            )
+            conn = None
+            resp = None
+            raw_out = bytes(buf)
+            parsed: dict[str, Any] | None = None
+            try:
+                obj = json.loads(raw_out.decode("utf-8"))
+                if isinstance(obj, dict):
+                    parsed = obj
+            except (UnicodeDecodeError, ValueError):
+                parsed = None
+            return status_code, raw_out, parsed
+        finally:
+            if resp is not None:
+                try:
+                    resp.close()
+                except OSError:
+                    pass
+            if conn is not None:
+                self.pool.discard(conn)
+
+    def shared_prefix_n_routed(
+        self,
+        *,
+        endpoint: str,
+        nodes: list[dict[str, Any]],
+        body: dict[str, Any],
+        n_branches: int,
+        route: str = "auto",
+        priority: str = "P1",
+        client: str = "router",
+        saved_path: Path | None = None,
+        timeout_s: float = 90.0,
+        trusted_only: bool = True,
+    ) -> dict[str, Any]:
+        """SV-07: warm shared prefix once (max_tokens=1, n=1), then fan out n parallel n=1 branches."""
+        if endpoint not in ("/v1/chat/completions", "/v1/completions"):
+            raise ValueError(f"unsupported endpoint for shared-prefix N: {endpoint}")
+        if isinstance(n_branches, bool) or not isinstance(n_branches, int) or not (SHARED_PREFIX_N_MIN <= n_branches <= SHARED_PREFIX_N_MAX):
+            raise ValueError(f"shared-prefix n must be in [{SHARED_PREFIX_N_MIN}, {SHARED_PREFIX_N_MAX}]")
+        req_model = str(body.get("model") or "")
+        messages = body.get("messages") if endpoint == "/v1/chat/completions" and isinstance(body.get("messages"), list) else None
+        prompt_text = _messages_to_prompt_text(messages) if messages is not None else _completions_prompt_text(body.get("prompt"))
+        prefix_hash = (
+            compute_prefix_hash(messages)
+            if messages is not None
+            else (compute_prefix_hash([{"role": "user", "content": prompt_text}]) if prompt_text else "")
+        )
+        trusted_nodes = [n for n in nodes if mesh.is_trusted_mesh_node(n)] if trusted_only else nodes
+        prefix_nid = self.lookup_prefix_node(prefix_hash, req_model)
+        candidates = self.select_candidates(
+            trusted_nodes,
+            messages=messages,
+            requested_model=req_model,
+            route=route,
+            prefix_hash=prefix_hash,
+        )
+        if not candidates:
+            raise RuntimeError("no healthy serving mesh nodes available")
+        if not self.gate.acquire(priority=priority, timeout_s=min(timeout_s, 30.0)):
+            raise RuntimeError("router concurrency queue timed out")
+        cand = candidates[0]
+        nid = str(cand.get("id") or cand.get("node_id") or "")
+        nname = str(cand.get("name") or cand.get("host") or "")
+        link_mode = str(cand.get("link_mode") or "unknown")
+        model_use = req_model if req_model and req_model != "auto" else str(cand.get("active_model") or "local")
+        call_id = self.hub.start_call(
+            route=route,
+            node_id=nid,
+            node_name=nname,
+            model=model_use,
+            priority=priority,
+            client=client,
+            stream=False,
+            link_mode=link_mode,
+            prompt_preview=prompt_text[:96],
+        )
+        t0 = time.monotonic()
+        try:
+            saved_by_id = {sp["id"]: sp for sp in mesh.load_saved_peers(saved_path)}
+            # Stage 1: warm shared prefix once on the chosen peer.
+            warm_body = {
+                **body,
+                "model": model_use,
+                "n": 1,
+                "max_tokens": 1,
+                "stream": False,
+                "cache_prompt": True,
+            }
+            w_status, _w_raw, w_parsed = self._post_peer_json(
+                cand=cand,
+                endpoint=endpoint,
+                payload_obj=warm_body,
+                saved_by_id=saved_by_id,
+                timeout_s=timeout_s,
+                extra_headers={"X-Sandrune-Shared-Prefix-Stage": "warm"},
+            )
+            if w_status >= 400 or w_parsed is None:
+                raise RuntimeError(f"shared-prefix warm failed on {nname}: HTTP {w_status}")
+
+            # Stage 2: fan out n parallel n=1 completions to the same warm peer.
+            def _run_branch(idx: int) -> tuple[int, dict[str, Any]]:
+                branch_body = {
+                    **body,
+                    "model": model_use,
+                    "n": 1,
+                    "stream": False,
+                    "cache_prompt": True,
+                }
+                b_status, _b_raw, b_parsed = self._post_peer_json(
+                    cand=cand,
+                    endpoint=endpoint,
+                    payload_obj=branch_body,
+                    saved_by_id=saved_by_id,
+                    timeout_s=timeout_s,
+                    extra_headers={
+                        "X-Sandrune-Shared-Prefix-Stage": "branch",
+                        "X-Sandrune-Shared-Prefix-Index": str(idx),
+                    },
+                )
+                if b_status >= 400 or b_parsed is None:
+                    raise RuntimeError(f"shared-prefix branch {idx} failed on {nname}: HTTP {b_status}")
+                choices = b_parsed.get("choices")
+                if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+                    raise RuntimeError(f"shared-prefix branch {idx} returned empty choices")
+                return idx, b_parsed
+
+            branch_results: list[tuple[int, dict[str, Any]]] = []
+            with ThreadPoolExecutor(max_workers=min(n_branches, SHARED_PREFIX_N_MAX)) as pool:
+                futures = [pool.submit(_run_branch, i) for i in range(n_branches)]
+                for fut in futures:
+                    branch_results.append(fut.result())
+            branch_results.sort(key=lambda item: item[0])
+
+            merged_choices: list[dict[str, Any]] = []
+            prompt_toks = 0
+            comp_toks = 0
+            cached_toks = 0
+            for idx, parsed in branch_results:
+                ch = dict(parsed["choices"][0])
+                ch["index"] = idx
+                merged_choices.append(ch)
+                usage = parsed.get("usage")
+                if isinstance(usage, dict):
+                    pt = usage.get("prompt_tokens")
+                    ct = usage.get("completion_tokens")
+                    if isinstance(pt, int) and not isinstance(pt, bool) and pt > 0:
+                        prompt_toks += pt
+                    if isinstance(ct, int) and not isinstance(ct, bool) and ct > 0:
+                        comp_toks += ct
+                    pd = usage.get("prompt_tokens_details")
+                    if isinstance(pd, dict):
+                        kt = pd.get("cached_tokens")
+                        if isinstance(kt, int) and not isinstance(kt, bool) and kt > 0:
+                            cached_toks += kt
+
+            lat_ms = (time.monotonic() - t0) * 1000.0
+            tps = (comp_toks / max(0.001, lat_ms / 1000.0)) if comp_toks > 0 else None
+            self.record_success(nid, prefix_hash=prefix_hash, model=model_use, prefix_hit=(prefix_nid == nid))
+            with self._lock:
+                self._shared_prefix_n_stats["calls"] += 1
+                self._shared_prefix_n_stats["branches"] += n_branches
+            self.hub.finish_call(
+                call_id,
+                status=200,
+                latency_ms=lat_ms,
+                tok_per_sec=tps,
+                prompt_tokens=prompt_toks,
+                completion_tokens=comp_toks,
+                cached_tokens=cached_toks,
+            )
+            merged_usage: dict[str, Any] = {
+                "prompt_tokens": prompt_toks,
+                "completion_tokens": comp_toks,
+                "total_tokens": prompt_toks + comp_toks,
+            }
+            if cached_toks > 0:
+                merged_usage["prompt_tokens_details"] = {"cached_tokens": cached_toks}
+            obj_kind = "chat.completion" if endpoint == "/v1/chat/completions" else "text_completion"
+            return {
+                "ok": True,
+                "call_id": call_id,
+                "node_id": nid,
+                "node": nname,
+                "model": model_use,
+                "link_mode": link_mode,
+                "n_branches": n_branches,
+                "response": {
+                    "id": call_id,
+                    "object": obj_kind,
+                    "model": model_use,
+                    "choices": merged_choices,
+                    "usage": merged_usage,
+                },
+            }
+        except (OSError, http.client.HTTPException, ValueError, RuntimeError) as exc:
+            err_msg = _sanitize_text(exc, 120)
+            with self._lock:
+                self._shared_prefix_n_stats["errors"] += 1
+            self.record_failure(nid, err_msg)
+            self.hub.finish_call(call_id, status=502, error=err_msg)
+            raise RuntimeError(f"shared-prefix Best-of-{n_branches} failed: {err_msg}") from exc
+        finally:
+            self.gate.release()
+
+    def embeddings_routed(
+        self,
+        *,
+        nodes: list[dict[str, Any]],
+        body: dict[str, Any],
+        route: str = "auto",
+        priority: str = "P1",
+        client: str = "router",
+        saved_path: Path | None = None,
+        timeout_s: float = 90.0,
+        trusted_only: bool = True,
+    ) -> dict[str, Any]:
+        """Forward a non-streaming /v1/embeddings request across ranked mesh candidates."""
+        req_model = str(body.get("model") or "")
+        trusted_nodes = [n for n in nodes if mesh.is_trusted_mesh_node(n)] if trusted_only else nodes
+        candidates = self.select_candidates(
+            trusted_nodes,
+            requested_model=req_model,
+            route=route,
+        )
+        if not candidates:
+            raise RuntimeError("no healthy serving mesh nodes available")
+        if not self.gate.acquire(priority=priority, timeout_s=min(timeout_s, 30.0)):
+            raise RuntimeError("router concurrency queue timed out")
+        try:
+            saved_by_id = {sp["id"]: sp for sp in mesh.load_saved_peers(saved_path)}
+            last_err = ""
+            primary_name = str(candidates[0].get("name") or candidates[0].get("host") or "")
+            for idx, cand in enumerate(candidates):
+                nid = str(cand.get("id") or cand.get("node_id") or "")
+                nname = str(cand.get("name") or cand.get("host") or "")
+                link_mode = str(cand.get("link_mode") or "unknown")
+                model_use = req_model if req_model and req_model != "auto" else str(cand.get("active_model") or "local")
+                failover_tag = f"{primary_name}->{nname}" if idx > 0 else ""
+                call_id = self.hub.start_call(
+                    route=route,
+                    node_id=nid,
+                    node_name=nname,
+                    model=model_use,
+                    priority=priority,
+                    client=client,
+                    stream=False,
+                    link_mode=link_mode,
+                    failover=failover_tag,
+                )
+                t0 = time.monotonic()
+                try:
+                    out_body = {**body, "model": model_use}
+                    status_code, raw_out, parsed = self._post_peer_json(
+                        cand=cand,
+                        endpoint="/v1/embeddings",
+                        payload_obj=out_body,
+                        saved_by_id=saved_by_id,
+                        timeout_s=timeout_s,
+                    )
+                    if status_code >= 400:
+                        self.hub.finish_call(call_id, status=status_code, error=f"HTTP {status_code}")
+                        raise RuntimeError(f"mesh peer {nname} returned HTTP {status_code}")
+                    lat_ms = (time.monotonic() - t0) * 1000.0
+                    prompt_toks = 0
+                    if isinstance(parsed, dict) and isinstance(parsed.get("usage"), dict):
+                        pt = parsed["usage"].get("prompt_tokens")
+                        if isinstance(pt, int) and not isinstance(pt, bool) and pt > 0:
+                            prompt_toks = pt
+                    self.record_success(nid, model=model_use)
+                    self.hub.finish_call(
+                        call_id,
+                        status=200,
+                        latency_ms=lat_ms,
+                        prompt_tokens=prompt_toks,
+                    )
+                    return {
+                        "ok": True,
+                        "call_id": call_id,
+                        "node_id": nid,
+                        "node": nname,
+                        "model": model_use,
+                        "link_mode": link_mode,
+                        "failover": failover_tag,
+                        "body": raw_out,
+                    }
+                except (OSError, http.client.HTTPException, ValueError) as exc:
+                    last_err = _sanitize_text(exc, 120)
+                    self.record_failure(nid, last_err)
+                    self.hub.finish_call(call_id, status=502, error=last_err)
+            raise RuntimeError(f"all mesh candidates failed: {last_err}")
+        finally:
+            self.gate.release()
+
     def close(self) -> None:
         self.pool.close_all()
 
@@ -3514,6 +4152,14 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
             topo["kpi"] = srv.router.hub.kpi_summary()
             topo["kloop_adaptive"] = srv.router.kloop_stats()
             topo["disagg_pd"] = srv.router.disagg_stats()
+            rc_stats = srv.router.result_cache_stats()
+            spn_stats = srv.router.shared_prefix_n_stats()
+            topo["result_cache"] = rc_stats
+            topo["result_cache_hits"] = rc_stats["hits"]
+            topo["result_cache_misses"] = rc_stats["misses"]
+            topo["shared_prefix_n"] = spn_stats
+            topo["shared_prefix_n_calls"] = spn_stats["calls"]
+            topo["shared_prefix_n_branches"] = spn_stats["branches"]
             self._send_json(200, topo)
             return
         if path == "/v1/mesh/calls":
@@ -3541,6 +4187,12 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
                 "prefix_cache": srv.router.prefix_cache_state(),
                 "kloop_adaptive": srv.router.kloop_stats(),
                 "disagg_pd": srv.router.disagg_stats(),
+                "result_cache": srv.router.result_cache_stats(),
+                "result_cache_hits": srv.router.result_cache_stats()["hits"],
+                "result_cache_misses": srv.router.result_cache_stats()["misses"],
+                "shared_prefix_n": srv.router.shared_prefix_n_stats(),
+                "shared_prefix_n_calls": srv.router.shared_prefix_n_stats()["calls"],
+                "shared_prefix_n_branches": srv.router.shared_prefix_n_stats()["branches"],
             })
             return
         if path == "/v1/models":
@@ -3602,7 +4254,7 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(400, {"error": "invalid_content_length"})
             return
         length = int(raw_len)
-        if path in ("/v1/messages", "/v1/chat/completions", "/v1/completions"):
+        if path in ("/v1/messages", "/v1/chat/completions", "/v1/completions", "/v1/embeddings"):
             body_limit = MAX_INFERENCE_BODY_BYTES
         elif path == "/v1/mesh/control":
             body_limit = MAX_CONTROL_BODY_BYTES
@@ -3648,6 +4300,42 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json(503, {"error": _sanitize_text(exc, 160)})
                 return
             self._send_json(200, plan)
+            return
+        if path == "/v1/embeddings":
+            cache_key, cached_bytes = srv.router.result_cache_lookup("/v1/embeddings", body)
+            if cached_bytes is not None:
+                self._send_bytes(
+                    200,
+                    cached_bytes,
+                    extra={"X-Sandrune-Result-Cache": "HIT"},
+                )
+                return
+            topo = srv.get_topology()
+            route = self.headers.get("X-Mesh-Route") or "auto"
+            prio = self.headers.get("X-Mesh-Priority") or "P1"
+            client = self.headers.get("X-Mesh-Client") or "api"
+            try:
+                res = srv.router.embeddings_routed(
+                    nodes=topo["nodes"],
+                    body=body,
+                    route=route,
+                    priority=prio,
+                    client=client,
+                )
+            except RuntimeError as exc:
+                self._send_json(503, {"error": _sanitize_text(exc, 160)})
+                return
+            extra = {
+                "X-Sandrune-Node": _sanitize_text(res["node"], 64),
+                "X-Sandrune-Call-Id": _sanitize_text(res["call_id"], 48),
+                "X-Sandrune-Link": _sanitize_text(res["link_mode"], 24),
+            }
+            if res.get("failover"):
+                extra["X-Sandrune-Failover"] = _sanitize_text(res["failover"], 96)
+            if cache_key is not None:
+                srv.router.result_cache_store(cache_key, res["body"], model=res["model"])
+                extra["X-Sandrune-Result-Cache"] = "MISS"
+            self._send_bytes(200, res["body"], extra=extra)
             return
         if path == "/v1/completions":
             topo = srv.get_topology()
@@ -3706,6 +4394,48 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
                 except OSError:
                     return
                 return
+            cache_key, cached_bytes = srv.router.result_cache_lookup("/v1/completions", body)
+            if cached_bytes is not None:
+                self._send_bytes(
+                    200,
+                    cached_bytes,
+                    extra={"X-Sandrune-Result-Cache": "HIT"},
+                )
+                return
+            if srv.router._shared_prefix_n_enabled():
+                try:
+                    n_branches = _parse_shared_prefix_n(body)
+                except ValueError as exc:
+                    self._send_json(400, {"error": _sanitize_text(exc, 120)})
+                    return
+                if n_branches is not None:
+                    try:
+                        spn_res = srv.router.shared_prefix_n_routed(
+                            endpoint="/v1/completions",
+                            nodes=topo["nodes"],
+                            body=body,
+                            n_branches=n_branches,
+                            route=route,
+                            priority=prio,
+                            client=client,
+                        )
+                    except RuntimeError as exc:
+                        self._send_json(503, {"error": _sanitize_text(exc, 160)})
+                        return
+                    extra = {
+                        "X-Sandrune-Node": _sanitize_text(spn_res["node"], 64),
+                        "X-Sandrune-Call-Id": _sanitize_text(spn_res["call_id"], 48),
+                        "X-Sandrune-Link": _sanitize_text(spn_res["link_mode"], 24),
+                        "X-Sandrune-Shared-Prefix-N": str(n_branches),
+                    }
+                    payload_bytes = json.dumps(
+                        spn_res["response"], sort_keys=True, ensure_ascii=True, allow_nan=False
+                    ).encode("utf-8")
+                    if cache_key is not None:
+                        srv.router.result_cache_store(cache_key, payload_bytes, model=spn_res["model"])
+                        extra["X-Sandrune-Result-Cache"] = "MISS"
+                    self._send_bytes(200, payload_bytes, extra=extra)
+                    return
             try:
                 res = srv.router.stream_completions_routed(
                     nodes=topo["nodes"],
@@ -3732,7 +4462,7 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
                 extra["X-Sandrune-Disagg-Mode"] = _sanitize_text(disagg_info.get("mode"), 32)
                 if disagg_info.get("prefill_node"):
                     extra["X-Sandrune-Prefill-Node"] = _sanitize_text(disagg_info.get("prefill_node"), 64)
-            self._send_json(200, {
+            resp_obj = {
                 "id": res["call_id"],
                 "object": "text_completion",
                 "model": res["model"],
@@ -3742,7 +4472,12 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
                     "finish_reason": res["finish_reason"] or "stop",
                 }],
                 "usage": res["usage"],
-            }, extra=extra)
+            }
+            payload_bytes = json.dumps(resp_obj, sort_keys=True, ensure_ascii=True, allow_nan=False).encode("utf-8")
+            if cache_key is not None:
+                srv.router.result_cache_store(cache_key, payload_bytes, model=res["model"])
+                extra["X-Sandrune-Result-Cache"] = "MISS"
+            self._send_bytes(200, payload_bytes, extra=extra)
             return
         if path == "/v1/chat/completions":
             topo = srv.get_topology()
@@ -3810,6 +4545,48 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
                 except OSError:
                     return
                 return
+            cache_key, cached_bytes = srv.router.result_cache_lookup("/v1/chat/completions", body)
+            if cached_bytes is not None:
+                self._send_bytes(
+                    200,
+                    cached_bytes,
+                    extra={"X-Sandrune-Result-Cache": "HIT"},
+                )
+                return
+            if srv.router._shared_prefix_n_enabled():
+                try:
+                    n_branches = _parse_shared_prefix_n(body)
+                except ValueError as exc:
+                    self._send_json(400, {"error": _sanitize_text(exc, 120)})
+                    return
+                if n_branches is not None:
+                    try:
+                        spn_res = srv.router.shared_prefix_n_routed(
+                            endpoint="/v1/chat/completions",
+                            nodes=topo["nodes"],
+                            body=body,
+                            n_branches=n_branches,
+                            route=route,
+                            priority=prio,
+                            client=client,
+                        )
+                    except RuntimeError as exc:
+                        self._send_json(503, {"error": _sanitize_text(exc, 160)})
+                        return
+                    extra = {
+                        "X-Sandrune-Node": _sanitize_text(spn_res["node"], 64),
+                        "X-Sandrune-Call-Id": _sanitize_text(spn_res["call_id"], 48),
+                        "X-Sandrune-Link": _sanitize_text(spn_res["link_mode"], 24),
+                        "X-Sandrune-Shared-Prefix-N": str(n_branches),
+                    }
+                    payload_bytes = json.dumps(
+                        spn_res["response"], sort_keys=True, ensure_ascii=True, allow_nan=False
+                    ).encode("utf-8")
+                    if cache_key is not None:
+                        srv.router.result_cache_store(cache_key, payload_bytes, model=spn_res["model"])
+                        extra["X-Sandrune-Result-Cache"] = "MISS"
+                    self._send_bytes(200, payload_bytes, extra=extra)
+                    return
             try:
                 res = srv.router.stream_chat_routed(
                     nodes=topo["nodes"],
@@ -3845,7 +4622,7 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
             msg: dict[str, Any] = {"role": "assistant", "content": res["content"]}
             if res.get("reasoning_content"):
                 msg["reasoning_content"] = res["reasoning_content"]
-            self._send_json(200, {
+            resp_obj = {
                 "id": res["call_id"],
                 "object": "chat.completion",
                 "model": res["model"],
@@ -3855,7 +4632,12 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
                     "finish_reason": res["finish_reason"] or "stop",
                 }],
                 "usage": res["usage"],
-            }, extra=extra)
+            }
+            payload_bytes = json.dumps(resp_obj, sort_keys=True, ensure_ascii=True, allow_nan=False).encode("utf-8")
+            if cache_key is not None:
+                srv.router.result_cache_store(cache_key, payload_bytes, model=res["model"])
+                extra["X-Sandrune-Result-Cache"] = "MISS"
+            self._send_bytes(200, payload_bytes, extra=extra)
             return
         if path == "/v1/messages":
             # Anthropic Messages API ingress: translate the request to the same
