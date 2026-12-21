@@ -27,7 +27,7 @@
 
 - [Product Website](https://sandrunes.kyanitelabs.tech/)
 - [Benchmark Dataset (JSON)](https://sandrunes.kyanitelabs.tech/benchmarks.json)
-- [Install Script (POSIX/Bash)](https://sandrunes.kyanitelabs.tech/install.sh)
+- [Install Script (POSIX sh)](https://sandrunes.kyanitelabs.tech/install.sh)
 - [Install Script (PowerShell)](https://sandrunes.kyanitelabs.tech/install.ps1)
 - [GitHub Repository](https://github.com/KyaniteLabs/SandRunes)
 - [Engineering Docs Hub](https://github.com/KyaniteLabs/SandRunes/blob/main/docs/sandrune/INDEX.md)

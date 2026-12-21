@@ -10,6 +10,7 @@
 3. **Omarchy Waybar HUD** (`tools/sandrune/omarchy/waybar-sandrune.css`, `tools/sandrune/sandrune`)
 4. **Android Native GUI** (`mobile/android/kotlin/tech/kyanitelabs/sandrune/ui/`)
 5. **iOS / iPadOS Native GUI** (`mobile/ios/Sources/SandruneKit/UI/`, iOS 16+)
+6. **Public Product Website** (`site/`, `sandrunes.kyanitelabs.tech` — implements `v6.2` Pale Silica + Kyanite Photolithography evolution in Section 7, queued for cross-surface port)
 
 ---
 
@@ -160,3 +161,35 @@ To keep all 5 surfaces locked at **S+++** as engineers and agents ship future PR
 | **D3** | **Chladni Animation Cadence (WCAG 2.2.2)** | Finite `6.0s` physical sand settling onto nodal crests + Pause/Resume button (`>= 44px`), re-excited on mode/telemetry change or live Voice STT RMS. | Continuous live loop with always-visible Pause/Resume button. |
 | **D4** | **Implementation Rollout Scope** | Ship all 5 platforms together (Web GUI + Waybar + TUI + Android Compose + iOS SwiftUI) + CI TasteCheck dampener on each pull request. | Ship Web/Waybar/TUI first, Android/iOS second. |
 | **D5** | **Streaming & Thinking Traces** | Live token-by-token streaming of BOTH collapsible `<thinking>` trace drawers (EUV cyan/verdigris rail, live tok + elapsed timer, strictly isolated from Code Mode execution) AND final answer tokens across Web GUI, TUI, Android, iOS, and Waybar phase pill (`aria-live="polite"`, live text with a static plate under reduced motion). | Show thinking traces collapsed by default until clicked. |
+| **D6** | **v6.2 Pale Silica + Kyanite Palette (Zero Brown/Orange)** | Replace copper/ochre/umber brown-orange tones (`#E38B48`, `#B8672B`, `#4D2A15`) with pale sunlit limestone-quartz sand (`#EADBB8`, `#DFC896`) against Obsidian Graphite (`#0B0E12`), Petrol-Cerulean (`#4BC2D6`), Celadon (`#56D6B4`), and Chartreuse (`#CBE84E`), with Sun-Bleached Silica Gypsum (`#F5F1E6`) + Prussian Kyanite (`#09586B`) in Light Mode. | Keep warm copper/ochre orange palette or over-correct into cold flat gray. |
+| **D7** | **Asymmetric BSP Photolithography Die + Volumetric Dunes** | Render a photographic asymmetric silicon die floorplan (dense vertical SRAM banks, central metallic bus spine, 4-level recursive BSP logic blocks, diffraction sheen) beneath tall (`H=0.084`) Lipschitz-marched 34° slip-face Chladni dunes with aeolian wind ripples and rolling twilight dunes around the wafer. | Uniform checkerboard grid or low-relief flat Chladni ripples. |
+| **D8** | **Two-Stage Cross-Surface Rollout** | Ship `v6.2` first on the public website (`site/`, PR `#260`) while keeping Section 3's v6.0 36-token contract green for existing `test_web_theme_contract` tests; port `v6.2` across Web GUI, TUI, Waybar, Android, and iOS in a dedicated parity PR. | Break existing 36-token CI tests mid-flight before porting mobile/desktop surfaces. |
+
+---
+
+## 7. Public Product Website (`site/`) & `v6.2` Visual Evolution (Approved 2026-12-21)
+
+The public website (`site/index.html`, `site/styles.css`, `site/app.js`, `site/benchmarks.json`, `site/install.sh`, `site/install.ps1`, `site/llms.txt`) introduces the CEO-approved **`v6.2` Pale Silica Dunes & Kyanite Photolithography** direction. Section 3 above remains the active parity contract for the shipped v6.0 local Web GUI / TUI / Waybar / Android / iOS clients until ported together in a follow-up parity PR (Decision **D8**).
+
+### 7.1 `v6.2` Palette Tokens (`site/styles.css`)
+
+| Role | Dark: Obsidian + Pale Silica Dunes | Light: Sun-Bleached Gypsum + Prussian Kyanite | Contrast / Rule |
+| :--- | :--- | :--- | :--- |
+| Canvas / Surface / Well | `#0B0E12` / `#11161D` / `#070A0D` | `#F5F1E6` / `#FAF8F1` / `#EAE4D4` | Zero black boxes in Light Mode; responds live to `prefers-color-scheme` and manual `[data-theme]` toggle |
+| Hairlines (`--line` / `--line-hi`) | `#212C38` / `#344659` | `#CFC6B2` / `#9C927E` | Architectural hairline rules (zero SaaS glow cards) |
+| Ink (`--ink` / `--ink-dim` / `--ink-faint`) | `#F4EFE2` / `#AAB6C2` / `#8E9CA9` | `#12171D` / `#3C4752` / `#4A5560` | Verified `>= 5.71:1` AA across all `1,025` light pairs and `>= 6.46:1` dark pairs |
+| Silica Sand (`--quartz` / `--sand`) | `#EADBB8` / `#DFC896` | `#26323D` / `#09586B` | Pale sunlit limestone-quartz in Dark; cool mineral ink in Light (zero brown/orange) |
+| Kyanite Accents (`--petrol` / `--celadon` / `--chartreuse`) | `#4BC2D6` / `#56D6B4` / `#CBE84E` | `#09586B` / `#08634B` / `#425900` | Cool petrol/verdigris shadows & diffraction highlights; `forced-colors: active` maps `.skip-link` and `.cta-primary` to `Canvas`/`LinkText` |
+
+### 7.2 3D Hero Shader, Fallback & Interactive Guarantees (`site/app.js`)
+
+- **Photographic EUV Silicon Die Floorplan:** Multi-zone asymmetric die modeled on optical microscope processor die photography — dense vertical-striped SRAM cache banks, central metallic bus spine, 4-level recursive BSP asymmetric logic cityscape, perimeter seal ring/bond pads, and angle-dependent thin-film diffraction iridescence.
+- **Volumetric Chladni Sand Dunes:** Tall `H = 0.084` 34° angle-of-repose slip-face ridges using a **Lipschitz-safe conservative heightfield raymarcher** (`gap / (|rd.y| + 2.95 * |rd.xz|)` + 7 binary refinement steps -> zero grazing crest serration down to `13°`), normal-space aeolian wind ripples, true 3D volumetric quartz grain (`hash13`/`vnoise3` -> zero vertical slope streaking), 14-step jittered IQ soft cast shadows, and low-relief rolling twilight dunes surrounding the chamfered wafer.
+- **Orbit & Non-WebGL Fallback:** Persistent inertia pointer drag (`0.0°` drift on hold-release, zero snap-back) + WCAG 2.1.1 keyboard orbit (`Arrow` keys + `R` reset) + `Pause/Resume` (`>= 44×44px`). When WebGL2 is unavailable, `draw3DCanvasFallback()` renders a directional-lit `68×68` 3D isometric wafer with etched die lines (never a flat 2D box).
+- **Terminal Parity Specimen:** Column-exact 76-col clean architectural ASCII wafer schematic (no noisy `@%#*+=` density backgrounds) paired with a live `2×4` Unicode Braille Chladni field.
+
+### 7.3 Public Surface Copy & Installer Standards
+
+- **Public copy hygiene:** Never expose internal agent/build constraints, PR numbers, `ABBA` / `receipts` internal governance jargon, or developer handoff notes in user-facing website copy (`site/index.html`, `site/app.js`, `site/benchmarks.json`).
+- **Hardened zero-privilege installers:** `site/install.sh` (pure POSIX `#!/bin/sh`, `shellcheck -s sh` clean, `umask 022`, absolute non-system path guard, pre-extract tar-slip + symlink/device check, HTTPS-only redirects, optional `--sha256` pin, atomic staging swap) and `site/install.ps1` (`Assert-SafePath`, `Assert-HttpsUrl`, TLS 1.2/1.3, `[System.IO.Compression.ZipFile]` pre-extract Zip-Slip guard, `-Sha256` pin, atomic staging swap).
+- **Verification gate:** `@kyanitelabs/tastecheck@2.0.1 audit --no-profile` EXIT `0` (`SHIP`, `0` FAIL, `0` WARN across dark/light, `320px`, `400%` zoom, `prefers-contrast: more`, and `forced-colors: active`) + `python3 tools/sandrune/preflight_check.py`.

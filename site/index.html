@@ -1,23 +1,23 @@
 <!doctype html>
-<html lang="en" data-theme="dark">
+<html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>SandRunes — Fast Local LLM Inference Across Any GPU</title>
-  <meta name="description" content="SandRunes is an open-source llama.cpp fork for fast local GGUF inference across Apple Silicon (Metal and Asahi Linux 0x6f), AMD RDNA, NVIDIA, and Intel GPUs. Zero telemetry, SHA-256 verified install, MIT licensed.">
+  <title>SandRunes — Fast Local LLM Inference Driven to the Silicon Roof</title>
+  <meta name="description" content="SandRunes is an open-source llama.cpp fork for fast local GGUF inference across Apple Silicon (Metal and Asahi Linux 0x6f), AMD RDNA2, NVIDIA, and Intel GPUs. Zero telemetry, SHA-256 verified install, MIT licensed.">
   <link rel="canonical" href="https://sandrunes.kyanitelabs.tech/">
-  <link rel="alternate" type="text/plain" title="llms.txt" href="/llms.txt">
-  <link rel="sitemap" type="application/xml" href="/sitemap.xml">
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%230D0B09'/%3E%3Cpath d='M24 6H8v10h16v10H8' stroke='%23E38B48' stroke-width='3' fill='none'/%3E%3C/svg%3E">
+  <link rel="alternate" type="text/plain" title="llms.txt" href="./llms.txt">
+  <link rel="sitemap" type="application/xml" href="./sitemap.xml">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%230B0E12'/%3E%3Cpath d='M5 10V5h5M22 5h5v5M27 22v5h-5M10 27H5v-5' stroke='%234BC2D6' stroke-width='2' fill='none'/%3E%3Cpath d='M23 9H11L9 11v4l2 1h10l2 1v4l-2 2H9' stroke='%23CBE84E' stroke-width='2.6' stroke-linecap='square' fill='none'/%3E%3C/svg%3E">
 
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="SandRunes">
   <meta property="og:title" content="SandRunes — Fast Local LLM Inference Across Any GPU">
-  <meta property="og:description" content="Tuned Vulkan, Metal, and CUDA kernels for any GGUF model. Zero telemetry, SHA-256 verified installs, and formal safety checks.">
+  <meta property="og:description" content="Tuned Vulkan 1.4, Metal, and CUDA kernels for any GGUF model. Zero telemetry, SHA-256 verified installs, and formal safety proofs.">
   <meta property="og:url" content="https://sandrunes.kyanitelabs.tech/">
   <meta name="twitter:card" content="summary">
   <meta name="twitter:title" content="SandRunes — Fast Local LLM Inference Across Any GPU">
-  <meta name="twitter:description" content="Run local GGUF models at near-hardware bandwidth on Apple Silicon, AMD RDNA, NVIDIA, and Intel GPUs.">
+  <meta name="twitter:description" content="Drive local GGUF models to the measured hardware roof on Apple Silicon, AMD RDNA2, NVIDIA, and Intel GPUs.">
 
   <script type="application/ld+json">
   {
@@ -50,348 +50,377 @@
         var saved = localStorage.getItem('sandrune_theme');
         if (saved === 'light' || saved === 'dark') {
           document.documentElement.setAttribute('data-theme', saved);
-          return;
         }
       } catch (_) {}
-      var prefersLight = window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches;
-      document.documentElement.setAttribute('data-theme', prefersLight ? 'light' : 'dark');
     })();
   </script>
   <link rel="stylesheet" href="./styles.css">
 </head>
 <body>
   <a class="skip-link" href="#main">Skip to content</a>
-  <canvas id="asciiBg" aria-hidden="true"></canvas>
 
-  <div class="shell">
-    <header class="topbar">
+  <header class="masthead">
+    <div class="wrap masthead-in">
       <a class="brand" href="#top" aria-label="SandRunes home">
-        <svg aria-hidden="true" width="26" height="26" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" fill="none">
-          <path d="M2 7V2H7M17 2H22V7M22 17V22H17M7 22H2V17" stroke="var(--euv-cyan)"/>
-          <path d="M7 5H17L15 8H9V10.5H17V16L14 19H7L9 16H14V13.5H7V5Z" fill="currentColor"/>
+        <svg width="26" height="26" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <path d="M2 7V2H7M17 2H22V7M22 17V22H17M7 22H2V17" stroke="var(--petrol)" stroke-width="1.6"/>
+          <path d="M18 6H8L6 8V11L8 12H16L18 13V16L16 18H6" stroke="var(--chartreuse)" stroke-width="2" stroke-linecap="square"/>
+          <circle cx="18" cy="6" r="1.6" fill="var(--quartz)"/>
+          <circle cx="6" cy="18" r="1.6" fill="var(--celadon)"/>
         </svg>
-        <span class="brand-name">SandRunes</span>
-        <span class="brand-sub">Local Inference Engine</span>
+        <span class="brand-text">
+          <span class="brand-name">SANDRUNES</span>
+          <span class="brand-sub">by KyaniteLabs</span>
+        </span>
       </a>
 
-      <nav class="top-nav" aria-label="Primary">
-        <a class="nav-link" href="#install">Install</a>
-        <a class="nav-link" href="#architecture">Architecture</a>
-        <a class="nav-link" href="#benchmarks">Benchmarks</a>
-        <a class="nav-link" href="#docs">Docs</a>
-        <a class="nav-link" href="https://github.com/KyaniteLabs/SandRunes">GitHub</a>
+      <nav class="site-nav" aria-label="Primary">
+        <a href="#craft">Craft</a>
+        <a href="#architecture">Architecture</a>
+        <a href="#benchmarks">Benchmarks</a>
+        <a href="#install">Install</a>
+        <a href="https://github.com/KyaniteLabs/SandRunes" rel="noopener noreferrer">GitHub</a>
       </nav>
 
-      <div class="top-controls">
-        <button id="btnPause" type="button" class="ctrl-btn pause-btn" aria-pressed="false" aria-label="Pause Chladni sand animation">Pause</button>
-        <button id="btnTheme" type="button" class="ctrl-btn icon-btn" aria-label="Switch to light theme" title="Switch dark or light theme">
-          <svg id="themeIcon" aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" fill="none">
-            <circle cx="12" cy="12" r="4.1"/><path d="M12 1v3m0 16v3M1 12h3m16 0h3M4 4l2.3 2.3m11.4 11.4L20 20M4 20l2.3-2.3M17.7 6.3 20 4"/>
-          </svg>
+      <div class="nav-actions">
+        <button type="button" class="ctrl-btn" id="btnPause" aria-pressed="false" aria-label="Pause cymatics wave animation">Pause</button>
+        <button type="button" class="ctrl-btn" id="btnTheme" aria-pressed="false" aria-label="Switch color theme">
+          <span id="lblTheme">Light</span>
         </button>
       </div>
-    </header>
+    </div>
+  </header>
 
-    <main id="main" class="wafer-frame">
-      <div class="rail" aria-hidden="true">
-        <span class="rail-corner">+</span><span>--</span>
-        <span class="rail-tag">[ SANDRUNES // SiO2 -&gt; Si ]</span>
-        <span class="rail-fill"></span>
-        <span class="rail-right"><span class="rail-tag cyan">[ MIT · LOCAL ONLY ]</span><span>--</span></span>
-        <span class="rail-corner">+</span>
+  <main id="main">
+    <!-- ACT I: FULL-BLEED 3D CHLADNI SILICA-ON-SILICON WAFER HERO -->
+    <section class="hero" id="top" aria-labelledby="hero-title">
+      <div class="hero-stage">
+        <canvas
+          id="cymaticsCanvas"
+          width="1280"
+          height="520"
+          tabindex="0"
+          role="img"
+          aria-label="Interactive 3D monocrystalline silicon wafer dusted with quartz sand forming physical Chladni standing waves. Drag or use arrow keys to orbit and hold any angle."
+        ></canvas>
+        <div class="hero-fade-top" aria-hidden="true"></div>
+        <div class="hero-fade-bot" aria-hidden="true"></div>
+
+        <div class="stage-overlay-top" aria-live="polite">
+          <div class="stage-tag">SILICA ON SILICON · RETICLE <em id="heroReticle">AGX-0x6F</em></div>
+          <div class="stage-tag">RESONANCE <b id="heroModeTag">(3,7)</b> · <em id="heroEngineTag">WEBGL2 3D</em></div>
+        </div>
+
+        <div class="stage-controls">
+          <div class="mode-group" role="group" aria-label="Chladni standing-wave harmonic">
+            <button type="button" class="mode-btn" data-mode="2,3" aria-pressed="false">(2,3)</button>
+            <button type="button" class="mode-btn" data-mode="3,5" aria-pressed="false">(3,5)</button>
+            <button type="button" class="mode-btn" data-mode="4,5" aria-pressed="false">(4,5)</button>
+            <button type="button" class="mode-btn" data-mode="3,7" aria-pressed="true">(3,7)</button>
+          </div>
+          <div class="orbit-hint">
+            <span id="orbitReadout">Drag or arrows to orbit · holds angle</span>
+            <button type="button" class="orbit-reset" id="btnResetOrbit" hidden>Reset</button>
+          </div>
+        </div>
       </div>
 
-      <!-- HERO + CHLADNI PLATE + OS-AWARE INSTALL SWITCHER -->
-      <section id="top" class="band" aria-labelledby="hero-title">
-        <p class="eyebrow">Open-source llama.cpp fork · Vulkan · Metal · CUDA</p>
-        <h1 id="hero-title">Fast local inference on the GPU you already own.</h1>
-        <p class="lead">Standard builds leave memory bandwidth unused on Apple Silicon, AMD RDNA, Intel integrated GPUs, and edge NVIDIA chips. SandRunes tunes the kernels for any GGUF model, verifies every release download with SHA-256, and never modifies your system drivers.</p>
-
-        <div class="hero-actions">
-          <a class="btn-primary" href="#install">Install SandRunes</a>
-          <a class="btn-secondary" href="#benchmarks">View Benchmarks</a>
+      <div class="wrap hero-copy">
+        <div class="hero-left">
+          <p class="kicker">Open-source llama.cpp fork · Vulkan 1.4 · Metal · CUDA</p>
+          <h1 id="hero-title" class="hero-h1">Fast local inference on the <em>GPU you already own</em>.</h1>
+          <div class="hero-cta-row">
+            <a class="cta-primary" href="#install">Install SandRunes</a>
+            <a class="cta-secondary" href="#benchmarks">View Benchmarks</a>
+          </div>
         </div>
 
-        <figure class="plate-box" style="margin:0 0 22px">
-          <canvas id="heroCanvas" width="760" height="248" role="img" aria-label="Height-mapped Chladni sand-on-wafer visualization showing resonant silica grains settling on a photolithography silicon die"></canvas>
-          <figcaption class="plate-meta">
-            <span class="plate-readout">
-              <strong>:: MODE (<span id="modeLabel">3,7</span>)</strong>
-              <span>9,000 silica grains</span>
-              <span>finite 6.0s damped settle</span>
-            </span>
-            <span id="plateState" class="plate-state">SETTLING</span>
-          </figcaption>
-        </figure>
+        <div class="hero-right">
+          <p class="hero-lead">
+            Standard builds leave memory bandwidth unused across Apple Silicon (Metal and Asahi Linux 0x6f), AMD RDNA2, NVIDIA, and Intel GPUs. SandRunes drives quantized GGUF weights to the measured hardware roof—zero telemetry, zero system-driver edits.
+          </p>
+          <div class="hero-install">
+            <code id="heroInstallCode"><span class="prompt-sig" aria-hidden="true">$</span>curl -fsSL https://sandrunes.kyanitelabs.tech/install.sh | sh</code>
+            <button type="button" class="btn-copy-solid" id="btnHeroCopy" data-copy="curl -fsSL https://sandrunes.kyanitelabs.tech/install.sh | sh" aria-label="Copy install command">Copy</button>
+          </div>
+          <div class="hero-meta">
+            <span><b>2.42x</b> M1 Pro 0x6f prefill</span>
+            <span><b>99.7%</b> Steam Deck DRAM roof</span>
+            <span><b>SHA-256</b> verified · MIT</span>
+          </div>
+        </div>
+      </div>
+    </section>
 
-        <div id="install" aria-labelledby="install-heading">
-          <h2 id="install-heading" class="sr-only">Install SandRunes</h2>
-          <div class="install-box">
-            <div class="tablist" role="tablist" aria-label="Install method by operating system" data-tabgroup="install">
-              <button type="button" class="tab-btn" role="tab" id="tab-macos" aria-selected="false" aria-controls="panel-macos" tabindex="-1" data-os="macos">macOS</button>
-              <button type="button" class="tab-btn" role="tab" id="tab-linux" aria-selected="true" aria-controls="panel-linux" tabindex="0" data-os="linux">Linux / Asahi</button>
-              <button type="button" class="tab-btn" role="tab" id="tab-arch" aria-selected="false" aria-controls="panel-arch" tabindex="-1" data-os="arch">Arch / Omarchy</button>
-              <button type="button" class="tab-btn" role="tab" id="tab-windows" aria-selected="false" aria-controls="panel-windows" tabindex="-1" data-os="windows">Windows</button>
-              <button type="button" class="tab-btn" role="tab" id="tab-source" aria-selected="false" aria-controls="panel-source" tabindex="-1" data-os="source">From Source</button>
+    <!-- ACT II: ARCHITECTURAL ASCII WAFER SCHEMATIC & LIVE 2x4 BRAILLE TUI PARITY -->
+    <section class="section" id="craft" aria-labelledby="craft-title">
+      <div class="wrap">
+        <div class="sec-head">
+          <div>
+            <span class="sec-num">01 // Sand to Silicon</span>
+            <h2 id="craft-title" class="sec-h2">One cymatic geometry from sculpted dunes to pure ASCII.</h2>
+          </div>
+          <p class="sec-intro">
+            Quartz sand is unrefined silicon. The same standing-wave geometry rising off the photolithography die above drives SandRunes' zero-dependency terminal UI (<code>sandrune-tui</code>) through architectural wafer schematics and 2×4 Unicode Braille—degrading cleanly over plain SSH.
+          </p>
+        </div>
+
+        <div class="ascii-monument">
+          <div class="ascii-monument-in">
+            <div class="ascii-bar">
+              <span>+--[ <b>SANDRUNES WAFER SCHEMATIC</b> · TERMINAL PARITY ]--+</span>
+              <span>MODE <em id="asciiModeLbl">(3,7)</em> · <em>ZERO EXTERNAL DEPS</em></span>
             </div>
-
-            <div class="tabpanel" role="tabpanel" id="panel-macos" aria-labelledby="tab-macos" hidden>
-              <div class="cmd-block">
-                <pre class="cmd-code"><code>brew install kyanitelabs/tap/sandrunes</code></pre>
-                <button type="button" class="copy-btn" data-copy="brew install kyanitelabs/tap/sandrunes" aria-label="Copy Homebrew install command">Copy</button>
-              </div>
-              <div class="cmd-block">
-                <pre class="cmd-code"><code>curl -fsSL https://sandrunes.kyanitelabs.tech/install.sh | sh</code></pre>
-                <button type="button" class="copy-btn" data-copy="curl -fsSL https://sandrunes.kyanitelabs.tech/install.sh | sh" aria-label="Copy macOS shell install command">Copy</button>
-              </div>
-              <p class="install-note"><strong>SHA-256 verified</strong> · Zero sudo · Installs into <code>~/.local/opt/sandrunes</code> and symlinks <code>~/.local/bin/sandrune</code> · Never touches <code>/usr</code>.</p>
+            <div class="ascii-canvas-wrap">
+              <pre class="ascii-art-pre" id="monumentalAscii" aria-label="Architectural ASCII wafer schematic depicting wind-sculpted sand dune contours feeding photolithography silicon bus traces into the SandRunes die wordmark"></pre>
             </div>
-
-            <div class="tabpanel" role="tabpanel" id="panel-linux" aria-labelledby="tab-linux">
-              <div class="cmd-block">
-                <pre class="cmd-code"><code>curl -fsSL https://sandrunes.kyanitelabs.tech/install.sh | sh</code></pre>
-                <button type="button" class="copy-btn" data-copy="curl -fsSL https://sandrunes.kyanitelabs.tech/install.sh | sh" aria-label="Copy Linux install command">Copy</button>
+            <div class="ascii-footer-strip">
+              <div class="ascii-sub-pane">
+                <div class="ascii-sub-label">Live 2×4 Unicode Braille Field (sandrune-tui)</div>
+                <pre class="braille-mini-pre" id="liveBraille" aria-label="Live 2x4 Unicode Braille Chladni standing-wave visualization"></pre>
               </div>
-              <p class="install-note"><strong>SHA-256 verified</strong> · Zero sudo · Installs into <code>~/.local/opt/sandrunes</code> and symlinks <code>~/.local/bin/sandrune</code> · Pass <code>--dry-run</code> or <code>--version &lt;tag&gt;</code> to inspect first.</p>
-            </div>
-
-            <div class="tabpanel" role="tabpanel" id="panel-arch" aria-labelledby="tab-arch" hidden>
-              <div class="cmd-block">
-                <pre class="cmd-code"><code>yay -S sandrunes-bin</code></pre>
-                <button type="button" class="copy-btn" data-copy="yay -S sandrunes-bin" aria-label="Copy Arch install command">Copy</button>
+              <div class="ascii-sub-pane">
+                <div class="ascii-sub-label">Terminal First, Optional Surfaces</div>
+                <div class="tui-spec-list">
+                  <div><strong>Built-in CLI &amp; TUI:</strong> <code>sandrune-tui</code> renders live GPU rooflines, 2×4 Braille standing waves, and 1/8th-block VRAM meters using pure Python stdlib curses.</div>
+                  <div><strong>Optional clients:</strong> Local loopback web UI (<code>sandrune ui serve</code>), Waybar status module, and native Android and iOS companion apps.</div>
+                </div>
               </div>
-              <p class="install-note"><strong>SHA-256 verified</strong> via AUR PKGBUILD · Optional Waybar HUD and Hyprland rules included in <code>tools/sandrune/omarchy/</code>.</p>
-            </div>
-
-            <div class="tabpanel" role="tabpanel" id="panel-windows" aria-labelledby="tab-windows" hidden>
-              <div class="cmd-block">
-                <pre class="cmd-code"><code>irm https://sandrunes.kyanitelabs.tech/install.ps1 | iex</code></pre>
-                <button type="button" class="copy-btn" data-copy="irm https://sandrunes.kyanitelabs.tech/install.ps1 | iex" aria-label="Copy Windows PowerShell install command">Copy</button>
-              </div>
-              <p class="install-note"><strong>SHA-256 verified</strong> · Zero admin elevation · User-local install under <code>%LOCALAPPDATA%\Programs\SandRunes</code> · Supports <code>-DryRun</code> and <code>-Version</code>.</p>
-            </div>
-
-            <div class="tabpanel" role="tabpanel" id="panel-source" aria-labelledby="tab-source" hidden>
-              <div class="cmd-block">
-                <pre class="cmd-code"><code>git clone https://github.com/KyaniteLabs/SandRunes.git &amp;&amp; cd SandRunes
-cmake -S . -B build-sandrune -DCMAKE_BUILD_TYPE=Release -DGGML_VULKAN=ON -DBUILD_SHARED_LIBS=ON
-cmake --build build-sandrune --parallel 4 --target llama-cli llama-bench llama-server</code></pre>
-                <button type="button" class="copy-btn" data-copy="git clone https://github.com/KyaniteLabs/SandRunes.git &amp;&amp; cd SandRunes&#10;cmake -S . -B build-sandrune -DCMAKE_BUILD_TYPE=Release -DGGML_VULKAN=ON -DBUILD_SHARED_LIBS=ON&#10;cmake --build build-sandrune --parallel 4 --target llama-cli llama-bench llama-server" aria-label="Copy CMake source build commands">Copy</button>
-              </div>
-              <p class="install-note">Replace <code>-DGGML_VULKAN=ON</code> with <code>-DGGML_METAL=ON</code> on macOS Metal or add <code>-DGGML_CUDA=ON</code> for CUDA. Relocatable <code>$ORIGIN</code> RPATH enabled by default.</p>
             </div>
           </div>
-          <span id="copyLive" class="sr-only" role="status" aria-live="polite"></span>
         </div>
-      </section>
+      </div>
+    </section>
 
-      <!-- CORE ARCHITECTURE: PHOTOLITHOGRAPHY RETICLE CONTACT SHEET -->
-      <section id="architecture" class="band" aria-labelledby="arch-title">
-        <p class="eyebrow">Architecture</p>
-        <h2 id="arch-title">Four layers tuned from silicon to serving</h2>
-        <p class="section-intro">Every optimization solves a concrete bottleneck between model weights in memory and tokens on screen. The reticle sheet below maps all four layers: hardware kernels, KV and serving pipelines, multi-device mesh execution, and formal verification.</p>
+    <!-- ACT III: FOUR-LAYER ARCHITECTURE INDEX (Hairline-Ruled, Zero SaaS Cards) -->
+    <section class="section" id="architecture" aria-labelledby="arch-title">
+      <div class="wrap">
+        <div class="sec-head">
+          <div>
+            <span class="sec-num">02 // Architecture</span>
+            <h2 id="arch-title" class="sec-h2">Four layers tuned from bare metal to serving.</h2>
+          </div>
+          <p class="sec-intro">
+            Every optimization targets a measured bottleneck between quantized weights in memory and tokens on screen—verified on physical GPUs and backed by formal safety checks.
+          </p>
+        </div>
 
-        <div class="contact-sheet">
-          <article class="reticle-cell">
-            <div class="cell-head">
-              <span class="rune-badge" aria-hidden="true">
-                <svg width="24" height="24" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" fill="none">
-                  <rect x="5" y="5" width="14" height="14" rx="2"/><path d="M9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3"/><rect x="9" y="9" width="6" height="6" rx="0.8"/>
-                </svg>
-              </span>
-              <div>
-                <span class="rune-id">R01 // Silicon</span>
-                <h3>Multi-Vendor Silicon Kernels</h3>
-              </div>
+        <div class="arch-list">
+          <article class="arch-item">
+            <svg class="arch-rune" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <path d="M4 8L8 4H16L20 8V16L16 20H8L4 16Z" stroke="currentColor" stroke-width="1.6"/>
+              <path d="M9 9H15V15H9Z" stroke="currentColor" stroke-width="1.5"/>
+              <circle cx="12" cy="12" r="1.6" fill="currentColor"/>
+            </svg>
+            <div class="arch-title-col">
+              <h3>Multi-Vendor Silicon Kernels</h3>
+              <span class="arch-tag">R01 // VULKAN 1.4 · METAL · CUDA</span>
             </div>
-            <p>SandRunes tunes quantized matmul, FlashAttention, and MoE shaders for Apple M1 through M4 Metal, Asahi Linux Honeykrisp 0x6f matrix cores, AMD RDNA (RADV), NVIDIA Turing+ and Jetson Orin, and Intel Gen9+ (ANV).</p>
-            <div class="spec-line">0 register spills on target tiles · isolated opt-in Mesa ICD</div>
+            <div class="arch-body-wrap">
+              <p class="arch-body">Hand-tuned quantized matmul, FlashAttention, 1-bit Q1_0 popcount, and MoE shaders for Apple M1 through M4 Metal, Asahi Linux Honeykrisp 0x6f matrix cores, AMD RDNA2 (RADV), NVIDIA Turing/Orin, and Intel UHD Gen9 (ANV).</p>
+              <span class="arch-proof">Zero register spills on target tiles · isolated opt-in Mesa ICD (never modifies /usr)</span>
+            </div>
           </article>
 
-          <article class="reticle-cell">
-            <div class="cell-head">
-              <span class="rune-badge" aria-hidden="true">
-                <svg width="24" height="24" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" fill="none">
-                  <path d="m2 7 10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5"/>
-                </svg>
-              </span>
-              <div>
-                <span class="rune-id">R02 // Serving</span>
-                <h3>High-Throughput Serving &amp; KV Caching</h3>
-              </div>
+          <article class="arch-item">
+            <svg class="arch-rune" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <path d="M5 18V8L9 4H15L19 8V18M5 12H19M12 4V20" stroke="currentColor" stroke-width="1.6"/>
+              <circle cx="12" cy="12" r="1.8" fill="currentColor"/>
+            </svg>
+            <div class="arch-title-col">
+              <h3>High-Throughput Serving &amp; Auto-Sampling</h3>
+              <span class="arch-tag">R02 // RADIX KV · RECIPES · AUTO-SAMPLING</span>
             </div>
-            <p>The OpenAI-compatible server shares KV prefixes via a radix tree, persists a prompt-cache index across restarts, plans quantized and geometry-verified SKVP KV caches, and accelerates decode with lossless speculative draft vocab caps.</p>
-            <div class="spec-line">Radix prefix sharing · SKVP policy · official sampling defaults</div>
+            <div class="arch-body-wrap">
+              <p class="arch-body">OpenAI-compatible server with radix KV prefix sharing, persistent prompt-cache indexing, hardware-matched serve recipes (<code>--recipe auto</code>), and model-verified sampling defaults (<code>--sampling auto</code>).</p>
+              <span class="arch-proof">Loopback-pinned CORS, DNS-rebinding (Host), and CSRF (Origin) guards on by default</span>
+            </div>
           </article>
 
-          <article class="reticle-cell">
-            <div class="cell-head">
-              <span class="rune-badge" aria-hidden="true">
-                <svg width="24" height="24" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" fill="none">
-                  <circle cx="5" cy="12" r="2.5"/><circle cx="19" cy="6" r="2.5"/><circle cx="19" cy="18" r="2.5"/><path d="M7.5 11l9-4M7.5 13l9 4M19 8.5v7"/>
-                </svg>
-              </span>
-              <div>
-                <span class="rune-id">R03 // Mesh</span>
-                <h3>Fleet Mesh &amp; Agent Runtime</h3>
-              </div>
+          <article class="arch-item">
+            <svg class="arch-rune" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <path d="M4 6H13L17 10V18M20 18H11L7 14V6" stroke="currentColor" stroke-width="1.7" stroke-linecap="square"/>
+              <circle cx="4" cy="6" r="1.6" fill="currentColor"/>
+              <circle cx="20" cy="18" r="1.6" fill="currentColor"/>
+            </svg>
+            <div class="arch-title-col">
+              <h3>LAN &amp; Tailnet Mesh Routing</h3>
+              <span class="arch-tag">R03 // DISCOVERY · FAILOVER · GGML-RPC</span>
             </div>
-            <p>Discover LAN and Tailnet peers by role, route requests through a prefix-affinity failover or cheap-first cascade router, split oversized models over ggml-rpc (blocking slow relays by default), compact long context, and run MCP-enabled Code Mode inside a seccomp sandbox.</p>
-            <div class="spec-line">LAN / Tailnet routing · ggml-rpc split · seccomp Code Mode + MCP</div>
+            <div class="arch-body-wrap">
+              <p class="arch-body">Auto-discover serving, standby, and RPC-worker peers across your LAN or Tailnet, route prompts with prefix affinity and automatic failover, and split large models across heterogeneous machines while blocking DERP relays by default.</p>
+              <span class="arch-proof">sandrune serve --share · sandrune router · sandrune split</span>
+            </div>
           </article>
 
-          <article class="reticle-cell">
-            <div class="cell-head">
-              <span class="rune-badge" aria-hidden="true">
-                <svg width="24" height="24" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" fill="none">
-                  <path d="M2 7V2H7M17 2H22V7M22 17V22H17M7 22H2V17" stroke="var(--euv-cyan)"/><path d="m7 12 3.5 3.5L17 9"/>
-                </svg>
-              </span>
-              <div>
-                <span class="rune-id">R04 // Safety</span>
-                <h3>Verification &amp; Safety</h3>
-              </div>
+          <article class="arch-item">
+            <svg class="arch-rune" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <path d="M6 4H18L20 8L12 20L4 8Z" stroke="currentColor" stroke-width="1.6"/>
+              <path d="M8 10H16" stroke="currentColor" stroke-width="1.6"/>
+              <circle cx="12" cy="14" r="1.6" fill="currentColor"/>
+            </svg>
+            <div class="arch-title-col">
+              <h3>Formal Verification &amp; Sandboxed Code Mode</h3>
+              <span class="arch-tag">R04 // Z3 SMT · SECCOMP · ZERO TELEMETRY</span>
             </div>
-            <p>Lossy quantization and KV paths fail closed without a passing KLD gate. Weight loading skips bounce buffers on unified memory, a 17/17 Z3/BFS/SymPy/Hypothesis suite verifies layout and cache invariants, and loopback binds enforce DNS-rebinding, CSRF, and SSRF guards.</p>
-            <div class="spec-line">17/17 formal checks · zero-bounce UMA · fail-closed loopback guards</div>
+            <div class="arch-body-wrap">
+              <p class="arch-body">Matrix register non-overlap, 1-bit popcount math, crash-atomic pipeline caching, and CLI path bounds are verified with Z3 SMT, model checking, SymPy, and Hypothesis—paired with seccomp-BPF Python Code Mode.</p>
+              <span class="arch-proof">17 / 17 formal checks · zero telemetry · zero cloud fallbacks</span>
+            </div>
           </article>
         </div>
+      </div>
+    </section>
 
-        <!-- Sand-to-Silicon Bayer 8x8 Pixel-Art & ASCII Specimen Strip -->
-        <div class="specimen-wrap">
-          <div class="rail" aria-hidden="true">
-            <span class="rail-corner">+</span><span>--</span>
-            <span class="rail-tag">[ SAND -&gt; SILICON // BAYER 8x8 &amp; ASCII ]</span>
-            <span class="rail-fill"></span>
-            <span class="rail-right"><span class="rail-tag cyan">[ 0x6F ]</span><span>--</span></span>
-            <span class="rail-corner">+</span>
+    <!-- ACT IV: VERIFIED HARDWARE BENCHMARKS (6-Machine Ledger + benchmarks.json Suite Comparison) -->
+    <section class="section" id="benchmarks" aria-labelledby="bench-title">
+      <div class="wrap">
+        <div class="sec-head">
+          <div>
+            <span class="sec-num">03 // Verified Benchmarks</span>
+            <h2 id="bench-title" class="sec-h2">Measured across six physical machines.</h2>
           </div>
-          <div class="specimen" aria-hidden="true">
-            <canvas id="dunePixel" width="180" height="76"></canvas>
-            <pre class="ascii-die">  |  |  |  |  |  |  
-+-+--+--+--+--+--+-+
-| +--------------+ | DRAM
-| |  0x6F  DIE   | | ROOF
-| |  SiO2 -&gt; Si  | | 128x
-| +--------------+ | EUV 
-+-+--+--+--+--+--+-+
-  |  |  |  |  |  |  </pre>
-            <div class="sprites">
-              <span class="sprite-item"><canvas id="sprAgx" width="32" height="32"></canvas>AGX 0x6F</span>
-              <span class="sprite-item"><canvas id="sprDune" width="32" height="32"></canvas>CHLADNI</span>
-              <span class="sprite-item"><canvas id="sprRune" width="32" height="32"></canvas>SR RUNE</span>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      <!-- BENCHMARKS: ZERO-BASELINE TUFTE-CLEAN BARS FROM benchmarks.json -->
-      <section id="benchmarks" class="band" aria-labelledby="bench-title">
-        <p class="eyebrow">Measured Receipts</p>
-        <h2 id="bench-title">Cross-vendor benchmarks, zero baseline</h2>
-        <p class="section-intro">Every bar starts at zero and comes directly from uncontended hardware runs recorded in <code>BENCHMARKS.md</code> (<code>llama-bench -ngl 99 -fa 1 -r 3</code>, engine commit <code>08f1c76</code>). Switch suites to compare prompt prefill, token decode, and isolated kernel throughput.</p>
-
-        <div class="bench-panel">
-          <div class="tablist" role="tablist" aria-label="Benchmark suite selector" data-tabgroup="bench" id="benchTabs">
-            <button type="button" class="tab-btn" role="tab" id="btab-pp512" aria-selected="true" aria-controls="benchViewport" tabindex="0" data-suite="pp512">Prefill (pp512)</button>
-            <button type="button" class="tab-btn" role="tab" id="btab-tg64" aria-selected="false" aria-controls="benchViewport" tabindex="-1" data-suite="tg64">Decode (tg64)</button>
-            <button type="button" class="tab-btn" role="tab" id="btab-kernels" aria-selected="false" aria-controls="benchViewport" tabindex="-1" data-suite="kernels">Kernel Roofline</button>
-          </div>
-
-          <div class="bench-legend">
-            <div class="legend-keys">
-              <span class="legend-swatch"><i class="swatch-base"></i> Baseline (Stock Mesa / v0.7.0)</span>
-              <span class="legend-swatch"><i class="swatch-sr"></i> SandRunes</span>
-            </div>
-            <span id="benchUnitNote">Unit: tokens/s (higher is better)</span>
-          </div>
-
-          <div id="benchViewport" class="chart-body" role="tabpanel" aria-labelledby="btab-pp512">
-            <p class="install-note">Loading verified benchmark dataset from <code>./benchmarks.json</code>...</p>
-          </div>
+          <p class="sec-intro">
+            Uncontended hardware measurements from <a class="inline-link" href="https://github.com/KyaniteLabs/SandRunes/blob/main/BENCHMARKS.md" rel="noopener noreferrer">BENCHMARKS.md</a> (<code>llama-bench -ngl 99 -fa 1 -r 3</code>). Inspect results by machine or switch to the cross-device comparison suites loaded from <a class="inline-link" href="./benchmarks.json">benchmarks.json</a>.
+          </p>
         </div>
 
-        <details class="table-drawer" id="benchTableDrawer">
-          <summary>Accessible data table (all plotted receipts &amp; provenance)</summary>
-          <div class="table-scroll" id="benchTableMount"></div>
-        </details>
+        <div class="bench-view-bar">
+          <div class="hw-strip" role="tablist" aria-label="Select measured hardware target" id="hwStrip"></div>
+        </div>
 
-        <p class="bench-provenance">
-          Provenance: <code>v0.8.0</code> (commit <code>08f1c76</code>, December 2026); RTX 2060 Max-Q rows retain verified <code>v0.7.0</code> kernel receipts. On Intel UHD Gen9, SandRunes also fixes a silent 20-second <code>i915</code> hangcheck cancellation during long prefills. Full raw tables live in <a href="https://github.com/KyaniteLabs/SandRunes/blob/main/BENCHMARKS.md">BENCHMARKS.md</a>; future release runs drop into <a href="./benchmarks.json">benchmarks.json</a> with one edit.
-        </p>
-      </section>
+        <div class="bench-ledger">
+          <div class="bench-ledger-head">
+            <span class="bench-ledger-title" id="ledgerTitle"></span>
+            <span class="bench-pass-pill" id="ledgerPass"></span>
+          </div>
+          <div class="bench-table-wrap">
+            <table class="bench-table">
+              <thead>
+                <tr>
+                  <th>Model / Workload</th>
+                  <th>Prefill (pp512)</th>
+                  <th>Decode (tg64)</th>
+                  <th>Measured Gain</th>
+                  <th class="col-bar-h">Roofline</th>
+                </tr>
+              </thead>
+              <tbody id="ledgerBody"></tbody>
+            </table>
+          </div>
+          <div class="bench-note" id="ledgerNote"></div>
+        </div>
 
-      <!-- 3-COMMAND QUICK START + DOCS LINKS -->
-      <section id="docs" class="band" aria-labelledby="qs-title">
-        <p class="eyebrow">Quick Start &amp; Docs</p>
-        <h2 id="qs-title">Three commands from install to serving</h2>
-        <p class="section-intro">Inspect your GPU first, measure how your GGUF fits in memory, then launch a loopback-pinned OpenAI-compatible server.</p>
-
-        <div class="qs-list">
-          <div class="qs-row">
-            <span class="qs-step" aria-hidden="true">01</span>
-            <div class="qs-body">
-              <code class="qs-cmd">sandrune doctor</code>
-              <span class="qs-desc">Checks Vulkan or Metal backend health, cooperative matrix availability, unified/VRAM memory headroom, and thermal sensors.</span>
+        <!-- Direct benchmarks.json zero-baseline suite comparison (drop-in ready for v0.10.0) -->
+        <div class="suite-block" aria-labelledby="suite-heading">
+          <div class="suite-head">
+            <div>
+              <h3 id="suite-heading" class="suite-title">Cross-Vendor Suite Comparison (<span id="benchReleaseTag">v0.8.0</span>)</h3>
+              <p class="suite-desc" id="suiteDesc">Zero-baseline comparison loaded directly from <code>benchmarks.json</code>.</p>
             </div>
-            <button type="button" class="copy-btn" data-copy="sandrune doctor" aria-label="Copy sandrune doctor command">Copy</button>
+            <div class="suite-tabs" role="tablist" aria-label="Benchmark suite" id="suiteTabs"></div>
           </div>
 
-          <div class="qs-row">
-            <span class="qs-step" aria-hidden="true">02</span>
-            <div class="qs-body">
-              <code class="qs-cmd">sandrune advise model.gguf</code>
-              <span class="qs-desc">Calculates tensor weight footprint, safe KV budget, and recommended flags before allocating GPU memory.</span>
+          <div class="suite-chart" id="suiteChart" aria-live="polite"></div>
+
+          <details class="table-drawer" id="benchTableDrawer">
+            <summary>Raw benchmark table &amp; hardware provenance</summary>
+            <div class="bench-table-wrap" id="benchTableMount"></div>
+          </details>
+        </div>
+      </div>
+    </section>
+
+    <!-- ACT V: OS-AWARE INSTALL & THREE-COMMAND QUICK START -->
+    <section class="section" id="install" aria-labelledby="install-title">
+      <div class="wrap">
+        <div class="sec-head">
+          <div>
+            <span class="sec-num">04 // Install &amp; Quick Start</span>
+            <h2 id="install-title" class="sec-h2">Three commands from install to local serving.</h2>
+          </div>
+          <p class="sec-intro">
+            Every release installer verifies SHA-256 checksums fail-closed and installs user-locally with zero elevated privileges—or build directly from source with CMake.
+          </p>
+        </div>
+
+        <div class="install-grid">
+          <div>
+            <div class="os-tabs" role="tablist" aria-label="Install method by operating system" id="osTabs"></div>
+            <div class="cmd-panel">
+              <div class="cmd-panel-top">
+                <span id="osPanelMeta">SHA-256 VERIFIED · ZERO SUDO</span>
+                <button type="button" class="ctrl-btn ctrl-compact" id="btnCopyOs" aria-label="Copy selected install command">Copy</button>
+              </div>
+              <pre id="osCmdPre"></pre>
             </div>
-            <button type="button" class="copy-btn" data-copy="sandrune advise model.gguf" aria-label="Copy sandrune advise command">Copy</button>
+            <p class="cmd-note" id="osCmdNote"></p>
           </div>
 
-          <div class="qs-row">
-            <span class="qs-step" aria-hidden="true">03</span>
-            <div class="qs-body">
-              <code class="qs-cmd">sandrune serve model.gguf --alias local</code>
-              <span class="qs-desc">Starts a loopback-pinned OpenAI-compatible API with official sampling defaults, DNS-rebinding guards, and CSRF protection enabled.</span>
+          <div class="qs-steps" id="docs">
+            <div class="qs-step">
+              <span class="qs-num" aria-hidden="true">01</span>
+              <div class="qs-body">
+                <div class="qs-cmd-row">
+                  <code>sandrune doctor --coopmat</code>
+                  <button type="button" class="mini-copy" data-copy="sandrune doctor --coopmat" aria-label="Copy sandrune doctor command">Copy</button>
+                </div>
+                <p>Checks Vulkan 1.4 or Metal backend health, cooperative matrix support, unified/VRAM headroom, and thermal sensors.</p>
+              </div>
             </div>
-            <button type="button" class="copy-btn" data-copy="sandrune serve model.gguf --alias local" aria-label="Copy sandrune serve command">Copy</button>
+
+            <div class="qs-step">
+              <span class="qs-num" aria-hidden="true">02</span>
+              <div class="qs-body">
+                <div class="qs-cmd-row">
+                  <code>sandrune advise model.gguf</code>
+                  <button type="button" class="mini-copy" data-copy="sandrune advise model.gguf" aria-label="Copy sandrune advise command">Copy</button>
+                </div>
+                <p>Calculates exact tensor weight footprint, safe KV cache budget, and hardware-matched launch flags before allocating GPU memory.</p>
+              </div>
+            </div>
+
+            <div class="qs-step">
+              <span class="qs-num" aria-hidden="true">03</span>
+              <div class="qs-body">
+                <div class="qs-cmd-row">
+                  <code>sandrune serve model.gguf --recipe auto --sampling auto</code>
+                  <button type="button" class="mini-copy" data-copy="sandrune serve model.gguf --recipe auto --sampling auto" aria-label="Copy sandrune serve command">Copy</button>
+                </div>
+                <p>Starts a loopback-pinned OpenAI-compatible API with model-matched sampling defaults, DNS-rebinding guards, and CSRF protection.</p>
+              </div>
+            </div>
           </div>
         </div>
 
         <nav class="docs-strip" aria-label="Documentation links">
-          <a class="doc-link" href="https://github.com/KyaniteLabs/SandRunes">GitHub Repository</a>
-          <a class="doc-link" href="https://github.com/KyaniteLabs/SandRunes/blob/main/docs/sandrune/INDEX.md">Docs Hub</a>
-          <a class="doc-link" href="https://github.com/KyaniteLabs/SandRunes/blob/main/BENCHMARKS.md">Benchmarks</a>
-          <a class="doc-link" href="https://github.com/KyaniteLabs/SandRunes/blob/main/CHANGELOG.md">Changelog</a>
-          <a class="doc-link" href="https://github.com/KyaniteLabs/SandRunes/blob/main/SECURITY.md">Security</a>
-          <a class="doc-link" href="https://kyanitelabs.tech/">KyaniteLabs</a>
+          <a class="doc-link" href="https://github.com/KyaniteLabs/SandRunes" rel="noopener noreferrer">GitHub Repository</a>
+          <a class="doc-link" href="https://github.com/KyaniteLabs/SandRunes/blob/main/docs/sandrune/INDEX.md" rel="noopener noreferrer">Docs Hub</a>
+          <a class="doc-link" href="https://github.com/KyaniteLabs/SandRunes/blob/main/BENCHMARKS.md" rel="noopener noreferrer">Benchmarks</a>
+          <a class="doc-link" href="https://github.com/KyaniteLabs/SandRunes/blob/main/CHANGELOG.md" rel="noopener noreferrer">Changelog</a>
+          <a class="doc-link" href="https://github.com/KyaniteLabs/SandRunes/blob/main/SECURITY.md" rel="noopener noreferrer">Security</a>
         </nav>
-      </section>
-
-      <div class="rail rail-bot" aria-hidden="true">
-        <span class="rail-corner">+</span><span>--</span>
-        <span class="rail-tag">[ ZERO TELEMETRY ]</span>
-        <span class="rail-fill"></span>
-        <span class="rail-right"><span class="rail-tag cyan">[ 127.0.0.1 // LOCAL ]</span><span>--</span></span>
-        <span class="rail-corner">+</span>
       </div>
-    </main>
+    </section>
+  </main>
 
-    <footer class="site-footer">
-      <div class="footer-grid">
-        <div>
-          <strong>SandRunes · by KyaniteLabs · MIT License</strong>
-          <span>Runs entirely on your own hardware. Zero telemetry, zero cloud fallbacks, zero external font CDNs or tracking scripts. Built on llama.cpp, Mesa, and Asahi Linux.</span>
-        </div>
-        <div class="footer-links" aria-label="Footer links">
-          <a href="https://github.com/KyaniteLabs/SandRunes">Source</a>
-          <a href="./benchmarks.json">benchmarks.json</a>
-          <a href="./llms.txt">llms.txt</a>
-          <a href="./sitemap.xml">sitemap.xml</a>
-          <a href="https://kyanitelabs.tech/">kyanitelabs.tech</a>
-        </div>
+  <footer class="site-footer">
+    <div class="wrap footer-in">
+      <div class="footer-copy">
+        <strong>SandRunes · by KyaniteLabs · MIT License</strong>
+        <span>Runs locally on your own hardware. Zero telemetry, zero cloud fallbacks. Built on llama.cpp, Mesa, and Asahi Linux.</span>
       </div>
-    </footer>
-  </div>
+      <div class="footer-links" aria-label="Site resources">
+        <a href="https://github.com/KyaniteLabs/SandRunes" rel="noopener noreferrer">Source</a>
+        <a href="./benchmarks.json">benchmarks.json</a>
+        <a href="./llms.txt">llms.txt</a>
+        <a href="./sitemap.xml">sitemap.xml</a>
+        <a href="https://kyanitelabs.tech/" rel="noopener noreferrer">kyanitelabs.tech</a>
+      </div>
+    </div>
+  </footer>
 
+  <span id="copyLive" class="sr-only" role="status" aria-live="polite"></span>
   <script src="./app.js" defer></script>
 </body>
 </html>

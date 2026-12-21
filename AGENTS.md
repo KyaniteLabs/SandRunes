@@ -45,6 +45,7 @@ sandrune doctor --coopmat && sandrune-tui --once
 | `tools/sandrune/sandrune-tui` | Zero-dep `curses` TUI with Recommend line, `Mesh` view (`--view mesh`), and `c`-key Code Mode overlay (`--once`) |
 | `tools/sandrune/verify_formal.py` | 4-method formal verification suite (Z3 SMT, BFS model checker, SymPy, Hypothesis) |
 | `tools/sandrune/preflight_check.py` | Deterministic pre-PR guardrail (`verify_formal.py`, `pyflakes`, `PKGBUILD`, dash/ASCII/version/doc sync) |
+| `site/` & `DESIGN-SYSTEM.md` | Public website (`sandrunes.kyanitelabs.tech`: WebGL2 BSP die + Chladni dunes, `benchmarks.json`, hardened `install.sh`/`install.ps1`) and v6.0/v6.2 design spec |
 | `docs/sandrune/REVIEW-CHECKLIST.md` | Reviewer checklist for custom Vulkan storage layouts, graph fusions, two-sided FP16 bounds, and multi-seat reviews |
 | `docs/sandrune/MAC-PARITY-BLUEPRINT.md` | Silicon block inventory, roadmap, and live hardware receipts |
 | `docs/sandrune/MESA-HONEYKRISP-COOPMAT-RFC.md` | AGX `0x6f` hardware ISA spec, `VK_KHR_cooperative_matrix` design, `drm/asahi` status |

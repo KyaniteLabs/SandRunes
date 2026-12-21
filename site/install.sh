@@ -1,27 +1,29 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # SandRunes installer (macOS & Linux / Asahi Linux)
-# Installs into ~/.local/opt/sandrunes and symlinks ~/.local/bin/sandrune.
-# Zero sudo required. Never modifies /usr. Verifies SHA-256 fail-closed.
+# Pure POSIX sh. Installs into ~/.local/opt/sandrunes and symlinks ~/.local/bin/sandrune.
+# Zero sudo required. Never modifies system directories. Verifies SHA-256 fail-closed.
 set -eu
-(set -o pipefail) 2>/dev/null && set -o pipefail
+umask 022
 
 REPO="KyaniteLabs/SandRunes"
 VERSION="latest"
 DRY_RUN=0
-PREFIX="${SANDRUNE_INSTALL_PREFIX:-${HOME}/.local/opt/sandrunes}"
-BIN_DIR="${SANDRUNE_BIN_DIR_INSTALL:-${HOME}/.local/bin}"
+PINNED_SHA256="${SANDRUNE_INSTALL_SHA256:-}"
+PREFIX="${SANDRUNE_INSTALL_PREFIX:-${HOME:-}/.local/opt/sandrunes}"
+BIN_DIR="${SANDRUNE_BIN_DIR_INSTALL:-${HOME:-}/.local/bin}"
 
 usage() {
   cat <<'EOF'
 SandRunes Installer
 
 Usage:
-  install.sh [--version <tag>] [--prefix <dir>] [--bin-dir <dir>] [--dry-run] [--help]
+  install.sh [--version <tag>] [--prefix <dir>] [--bin-dir <dir>] [--sha256 <hex>] [--dry-run] [--help]
 
 Options:
-  --version <tag>   Release tag to install (default: latest), e.g. v0.9.0
-  --prefix <dir>    Install directory (default: ~/.local/opt/sandrunes)
-  --bin-dir <dir>   Symlink directory (default: ~/.local/bin)
+  --version <tag>   Release tag to install (default: latest), e.g. v0.10.0
+  --prefix <dir>    Absolute user-local install directory (default: ~/.local/opt/sandrunes)
+  --bin-dir <dir>   Absolute user-local symlink directory (default: ~/.local/bin)
+  --sha256 <hex>    Optional pinned 64-hex SHA-256 digest (overrides SHA256SUMS lookup)
   --dry-run         Print planned download, verification, and symlink steps only
   --help            Show this help message
 EOF
@@ -36,23 +38,75 @@ validate_version() {
   case "$1" in
     latest) return 0 ;;
     *)
-      printf '%s\n' "$1" | grep -Eq '^v?[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$' \
+      printf '%s\n' "$1" | LC_ALL=C grep -Eq '^v?[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$' \
         || die "invalid version tag: $1"
       ;;
   esac
 }
 
+validate_sha256() {
+  printf '%s\n' "$1" | LC_ALL=C grep -Eq '^[0-9A-Fa-f]{64}$' \
+    || die "invalid SHA-256 digest (expected 64 hex chars): $1"
+}
+
 validate_path() {
+  raw="$1"
+  label="$2"
+  [ -n "$raw" ] || die "empty ${label} path"
+
+  # Reject control characters / newlines
+  if printf '%s' "$raw" | LC_ALL=C grep -q '[[:cntrl:]]'; then
+    die "control character in ${label} path"
+  fi
+
+  # Require absolute path so version/current symlinks remain valid
+  case "$raw" in
+    /*) ;;
+    *) die "${label} must be an absolute path: $raw" ;;
+  esac
+
+  # Reject parent-directory traversal segments
+  case "$raw" in
+    '..' | '../'* | *'/../'* | *'/..')
+      die "path traversal not allowed in ${label}: $raw"
+      ;;
+  esac
+
+  # Strip trailing slashes (except root) before system-directory check
+  norm="$raw"
+  while [ "$norm" != "/" ]; do
+    case "$norm" in
+      */) norm="${norm%/}" ;;
+      *) break ;;
+    esac
+  done
+
+  case "$norm" in
+    '/' \
+    | '/usr' | '/usr/'* \
+    | '/etc' | '/etc/'* \
+    | '/bin' | '/bin/'* \
+    | '/sbin' | '/sbin/'* \
+    | '/lib' | '/lib/'* \
+    | '/lib64' | '/lib64/'* \
+    | '/boot' | '/boot/'* \
+    | '/dev' | '/dev/'* \
+    | '/proc' | '/proc/'* \
+    | '/sys' | '/sys/'* \
+    | '/var' | '/var/'* \
+    | '/opt' | '/opt/'* \
+    | '/System' | '/System/'* \
+    | '/Library' | '/Library/'* \
+    | '/Applications' | '/Applications/'*)
+      die "refusing protected system path for ${label}: $raw"
+      ;;
+  esac
+}
+
+assert_https_url() {
   case "$1" in
-    ''|'/'|*'/../'*|*'..')
-      die "unsafe install path: $1"
-      ;;
-    *)
-      # Reject control characters / newlines
-      if printf '%s' "$1" | LC_ALL=C grep -q '[[:cntrl:]]'; then
-        die "control character in path"
-      fi
-      ;;
+    https://*) ;;
+    *) die "refusing non-HTTPS URL: $1" ;;
   esac
 }
 
@@ -85,6 +139,15 @@ while [ "$#" -gt 0 ]; do
       BIN_DIR="${1#*=}"
       shift
       ;;
+    --sha256)
+      [ "$#" -ge 2 ] || die "--sha256 requires an argument"
+      PINNED_SHA256="$2"
+      shift 2
+      ;;
+    --sha256=*)
+      PINNED_SHA256="${1#*=}"
+      shift
+      ;;
     --dry-run)
       DRY_RUN=1
       shift
@@ -100,8 +163,12 @@ while [ "$#" -gt 0 ]; do
 done
 
 validate_version "$VERSION"
-validate_path "$PREFIX"
-validate_path "$BIN_DIR"
+validate_path "$PREFIX" "--prefix"
+validate_path "$BIN_DIR" "--bin-dir"
+if [ -n "$PINNED_SHA256" ]; then
+  validate_sha256 "$PINNED_SHA256"
+  PINNED_SHA256="$(printf '%s' "$PINNED_SHA256" | tr '[:upper:]' '[:lower:]')"
+fi
 
 detect_platform() {
   os_raw="$(uname -s)"
@@ -124,10 +191,15 @@ detect_platform() {
 
 fetch_text() {
   url="$1"
+  assert_https_url "$url"
   if command -v curl >/dev/null 2>&1; then
-    curl --proto '=https' --tlsv1.2 -fsSL -H 'Accept: application/vnd.github+json' "$url"
+    curl --proto '=https' --proto-redir '=https' --tlsv1.2 \
+      --max-redirs 5 --connect-timeout 15 --max-time 60 \
+      -fsSL -H 'Accept: application/vnd.github+json' "$url"
   elif command -v wget >/dev/null 2>&1; then
-    wget --https-only -qO- --header='Accept: application/vnd.github+json' "$url"
+    wget --https-only --secure-protocol=TLSv1_2 \
+      --max-redirect=5 --timeout=30 --tries=2 \
+      -qO- --header='Accept: application/vnd.github+json' "$url"
   else
     die "neither curl nor wget found"
   fi
@@ -136,10 +208,15 @@ fetch_text() {
 fetch_file() {
   url="$1"
   out="$2"
+  assert_https_url "$url"
   if command -v curl >/dev/null 2>&1; then
-    curl --proto '=https' --tlsv1.2 -fsSL -o "$out" "$url"
+    curl --proto '=https' --proto-redir '=https' --tlsv1.2 \
+      --max-redirs 5 --connect-timeout 15 --max-time 300 \
+      -fsSL -o "$out" "$url"
   elif command -v wget >/dev/null 2>&1; then
-    wget --https-only -qO "$out" "$url"
+    wget --https-only --secure-protocol=TLSv1_2 \
+      --max-redirect=5 --timeout=30 --tries=2 \
+      -qO "$out" "$url"
   else
     die "neither curl nor wget found"
   fi
@@ -165,6 +242,45 @@ resolve_latest_tag() {
   printf '%s' "$tag"
 }
 
+verify_tar_entries_safe() {
+  archive="$1"
+  list_file="$2"
+  tar -tzf "$archive" >"$list_file" || die "failed to inspect tar archive entries"
+  [ -s "$list_file" ] || die "tar archive is empty"
+
+  while IFS= read -r member; do
+    [ -n "$member" ] || continue
+    if printf '%s' "$member" | LC_ALL=C grep -q '[[:cntrl:]]'; then
+      die "unsafe control character in archive entry"
+    fi
+    case "$member" in
+      /* | '..' | '../'* | *'/../'* | *'/..')
+        die "unsafe archive entry (tar-slip blocked): $member"
+        ;;
+    esac
+  done <"$list_file"
+}
+
+verify_extracted_tree_safe() {
+  root="$1"
+  links_file="$2"
+  # Reject special device files or FIFOs
+  if [ -n "$(find "$root" \( -type b -o -type c -o -type p \) -print 2>/dev/null)" ]; then
+    die "archive contains special device or FIFO entries; aborting"
+  fi
+  # Reject escaping symlinks (absolute targets or .. traversal)
+  find "$root" -type l -print >"$links_file" || die "failed to scan extracted symlinks"
+  while IFS= read -r link_path; do
+    [ -n "$link_path" ] || continue
+    target="$(readlink "$link_path" || true)"
+    case "$target" in
+      '' | /* | '..' | '../'* | *'/../'* | *'/..')
+        die "unsafe symlink target in archive: ${link_path} -> ${target}"
+        ;;
+    esac
+  done <"$links_file"
+}
+
 PLATFORM="$(detect_platform)"
 
 if [ "$VERSION" = "latest" ]; then
@@ -185,46 +301,67 @@ if [ "$DRY_RUN" -eq 1 ]; then
   printf '  platform:     %s\n' "$PLATFORM"
   printf '  version:      %s\n' "$VERSION"
   printf '  archive:      %s\n' "$ARCHIVE_URL"
-  printf '  checksums:    %s\n' "$SUMS_URL"
+  if [ -n "$PINNED_SHA256" ]; then
+    printf '  checksum:     pinned %s\n' "$PINNED_SHA256"
+  else
+    printf '  checksums:    %s\n' "$SUMS_URL"
+  fi
   printf '  install dir:  %s/versions/%s\n' "$PREFIX" "$VERSION"
   printf '  active link:  %s/current\n' "$PREFIX"
   printf '  bin symlink:  %s/sandrune -> %s/current/bin/sandrune\n' "$BIN_DIR" "$PREFIX"
-  printf '  verification: mandatory SHA-256 match (fail-closed)\n'
-  printf '  privileges:   user-local only (zero sudo, never modifies /usr)\n'
+  printf '  verification: mandatory SHA-256 + pre-extract tar-slip guard (fail-closed)\n'
+  printf '  privileges:   user-local only (zero sudo, protected system paths blocked)\n'
   exit 0
 fi
 
 command -v tar >/dev/null 2>&1 || die "tar is required"
 
 TMPDIR_WORK="$(mktemp -d)"
+STAGE_DIR=""
 cleanup() {
+  if [ -n "$STAGE_DIR" ] && [ -e "$STAGE_DIR" ]; then
+    rm -rf "$STAGE_DIR"
+  fi
   rm -rf "$TMPDIR_WORK"
 }
 trap cleanup EXIT INT TERM
 
 ARCHIVE_PATH="${TMPDIR_WORK}/${ASSET}"
 SUMS_PATH="${TMPDIR_WORK}/SHA256SUMS"
+LIST_PATH="${TMPDIR_WORK}/tar.list"
+LINKS_PATH="${TMPDIR_WORK}/links.list"
 EXTRACT_DIR="${TMPDIR_WORK}/extract"
 
 printf 'Downloading %s ...\n' "$ARCHIVE_URL"
 fetch_file "$ARCHIVE_URL" "$ARCHIVE_PATH" \
   || die "failed to download ${ARCHIVE_URL} (prebuilt release may not exist for ${PLATFORM}; build from source or try brew/yay)"
 
-printf 'Downloading %s ...\n' "$SUMS_URL"
-fetch_file "$SUMS_URL" "$SUMS_PATH" \
-  || die "failed to download SHA256SUMS from ${SUMS_URL}; refusing unverified install"
+if [ -n "$PINNED_SHA256" ]; then
+  EXPECTED_HASH="$PINNED_SHA256"
+else
+  printf 'Downloading %s ...\n' "$SUMS_URL"
+  fetch_file "$SUMS_URL" "$SUMS_PATH" \
+    || die "failed to download SHA256SUMS from ${SUMS_URL}; refusing unverified install"
 
-EXPECTED_HASH="$(awk -v target="$ASSET" '
-  {
-    name = $2
-    sub(/^\*/, "", name)
-    if (name == target) { print tolower($1); exit }
-  }
-' "$SUMS_PATH")"
+  MATCH_LINES="$(awk -v target="$ASSET" '
+    /^[[:space:]]*$/ { next }
+    /^[[:space:]]*#/ { next }
+    {
+      digest = tolower($1)
+      name = $2
+      sub(/^\*/, "", name)
+      sub(/^\.\//, "", name)
+      if (name == target) {
+        print digest
+      }
+    }
+  ' "$SUMS_PATH")"
 
-[ -n "$EXPECTED_HASH" ] || die "SHA256SUMS does not contain an entry for ${ASSET}; refusing unverified install"
-printf '%s\n' "$EXPECTED_HASH" | grep -Eq '^[0-9a-f]{64}$' \
-  || die "malformed SHA-256 digest for ${ASSET}"
+  MATCH_COUNT="$(printf '%s\n' "$MATCH_LINES" | awk 'NF { c++ } END { print c + 0 }')"
+  [ "$MATCH_COUNT" -eq 1 ] || die "expected exactly 1 SHA256SUMS entry for ${ASSET}, found ${MATCH_COUNT}; refusing unverified install"
+  EXPECTED_HASH="$(printf '%s\n' "$MATCH_LINES" | head -n 1)"
+  validate_sha256 "$EXPECTED_HASH"
+fi
 
 ACTUAL_HASH="$(sha256_file "$ARCHIVE_PATH" | tr '[:upper:]' '[:lower:]')"
 if [ "$ACTUAL_HASH" != "$EXPECTED_HASH" ]; then
@@ -232,39 +369,85 @@ if [ "$ACTUAL_HASH" != "$EXPECTED_HASH" ]; then
 fi
 printf 'Verified SHA-256: %s\n' "$ACTUAL_HASH"
 
+verify_tar_entries_safe "$ARCHIVE_PATH" "$LIST_PATH"
+
 mkdir -p "$EXTRACT_DIR" "${PREFIX}/versions" "$BIN_DIR"
 tar -xzf "$ARCHIVE_PATH" -C "$EXTRACT_DIR"
-
-DEST="${PREFIX}/versions/${VERSION}"
-rm -rf "$DEST"
+verify_extracted_tree_safe "$EXTRACT_DIR" "$LINKS_PATH"
 
 # Handle archive with either a single top-level directory or flat bin/ layout
-ENTRY_COUNT="$(find "$EXTRACT_DIR" -mindepth 1 -maxdepth 1 | wc -l | tr -d ' ')"
-if [ "$ENTRY_COUNT" -eq 1 ] && [ -d "$(find "$EXTRACT_DIR" -mindepth 1 -maxdepth 1)" ]; then
-  INNER="$(find "$EXTRACT_DIR" -mindepth 1 -maxdepth 1)"
-  mv "$INNER" "$DEST"
+entry_count=0
+single_dir=""
+for entry in "$EXTRACT_DIR"/* "$EXTRACT_DIR"/.[!.]* "$EXTRACT_DIR"/..?*; do
+  [ -e "$entry" ] || [ -L "$entry" ] || continue
+  entry_count=$((entry_count + 1))
+  if [ "$entry_count" -eq 1 ] && [ -d "$entry" ] && [ ! -L "$entry" ]; then
+    single_dir="$entry"
+  else
+    single_dir=""
+  fi
+done
+
+[ "$entry_count" -gt 0 ] || die "archive extracted no files"
+if [ "$entry_count" -eq 1 ] && [ -n "$single_dir" ]; then
+  PAYLOAD_ROOT="$single_dir"
 else
-  mv "$EXTRACT_DIR" "$DEST"
+  PAYLOAD_ROOT="$EXTRACT_DIR"
+fi
+
+# Verify payload contains at least one expected SandRunes binary before touching DEST
+found_bin=0
+for cmd in sandrune sandrunes sandrune-tui sandrunes-tui llama-cli llama-bench llama-server; do
+  if [ -f "${PAYLOAD_ROOT}/bin/${cmd}" ] || [ -f "${PAYLOAD_ROOT}/${cmd}" ]; then
+    found_bin=1
+    break
+  fi
+done
+[ "$found_bin" -eq 1 ] || die "archive does not contain expected SandRunes binaries; aborting before modifying ${PREFIX}"
+
+# Atomic stage and swap into ${PREFIX}/versions/${VERSION}
+DEST="${PREFIX}/versions/${VERSION}"
+STAGE_DIR="${PREFIX}/versions/.stage-${VERSION}.$$"
+BACKUP_DIR="${PREFIX}/versions/.backup-${VERSION}.$$"
+
+rm -rf "$STAGE_DIR" "$BACKUP_DIR"
+mv "$PAYLOAD_ROOT" "$STAGE_DIR"
+
+if [ -e "$DEST" ]; then
+  mv "$DEST" "$BACKUP_DIR"
+fi
+if mv "$STAGE_DIR" "$DEST"; then
+  STAGE_DIR=""
+  rm -rf "$BACKUP_DIR"
+else
+  if [ -e "$BACKUP_DIR" ] && [ ! -e "$DEST" ]; then
+    mv "$BACKUP_DIR" "$DEST" || true
+  fi
+  die "failed to move staged release into ${DEST}"
 fi
 
 ln -sfn "$DEST" "${PREFIX}/current"
 
+linked_count=0
 for cmd in sandrune sandrunes sandrune-tui sandrunes-tui llama-cli llama-bench llama-server; do
   if [ -x "${PREFIX}/current/bin/${cmd}" ]; then
     ln -sfn "${PREFIX}/current/bin/${cmd}" "${BIN_DIR}/${cmd}"
+    linked_count=$((linked_count + 1))
   elif [ -x "${PREFIX}/current/${cmd}" ]; then
     ln -sfn "${PREFIX}/current/${cmd}" "${BIN_DIR}/${cmd}"
+    linked_count=$((linked_count + 1))
   fi
 done
+[ "$linked_count" -gt 0 ] || die "no executable binaries found in ${DEST}"
 
 printf 'Installed SandRunes %s to %s\n' "$VERSION" "$DEST"
-printf 'Symlinked binaries into %s\n' "$BIN_DIR"
+printf 'Symlinked %s binaries into %s\n' "$linked_count" "$BIN_DIR"
 
-case ":${PATH}:" in
+case ":${PATH:-}:" in
   *":${BIN_DIR}:"*) ;;
   *)
     printf '\nAdd %s to your PATH:\n' "$BIN_DIR"
-    printf '  export PATH="%s:$PATH"\n' "$BIN_DIR"
+    printf '  export PATH="%s:%s"\n' "$BIN_DIR" "\$PATH"
     ;;
 esac
 

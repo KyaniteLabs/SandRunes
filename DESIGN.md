@@ -2,10 +2,10 @@
 
 ## Source of truth
 - **Status:** approved
-- **Last refreshed:** 2026-12-17
-- **Primary product surfaces:** Local Web GUI (`tools/sandrune/ui_assets/index.html`, `tools/sandrune/ui_server.py`), Terminal TUI (`tools/sandrune/sandrune-tui`), Omarchy Waybar HUD (`tools/sandrune/omarchy/waybar-sandrune.css`), Android Jetpack Compose (`mobile/android/kotlin/tech/kyanitelabs/sandrune/ui/`), iOS/iPadOS SwiftUI (`mobile/ios/Sources/SandruneKit/UI/`).
-- **Canonical visual & token specification:** [`DESIGN-SYSTEM.md`](DESIGN-SYSTEM.md) (v6.0, "Sand-to-Silicon Lithographic Cymatics")
-- **Evidence reviewed:** Existing v4.1 Web/TUI/Waybar/Android/iOS UI source, live `@kyanitelabs/tastecheck@2.0.1` baseline and v6.0 specimen audits, 3-way Roast Committee UX/a11y reviews, and operator creative direction (Sand Dunes, Technological Runes, Chip Photolithography, Sand Cymatics, ASCII Art, Pixel & Subpixel Art).
+- **Last refreshed:** 2026-12-21
+- **Primary product surfaces:** Public Product Website (`site/`, `sandrunes.kyanitelabs.tech`), Local Web GUI (`tools/sandrune/ui_assets/index.html`, `tools/sandrune/ui_server.py`), Terminal TUI (`tools/sandrune/sandrune-tui`), Omarchy Waybar HUD (`tools/sandrune/omarchy/waybar-sandrune.css`), Android Jetpack Compose (`mobile/android/kotlin/tech/kyanitelabs/sandrune/ui/`), iOS/iPadOS SwiftUI (`mobile/ios/Sources/SandruneKit/UI/`).
+- **Canonical visual & token specification:** [`DESIGN-SYSTEM.md`](DESIGN-SYSTEM.md) (v6.0 shipped 5-platform contract + Section 7 `v6.2` Public Website Pale Silica + Kyanite Photolithography spec)
+- **Evidence reviewed:** Existing v4.1/v6.0 Web/TUI/Waybar/Android/iOS UI source, live `@kyanitelabs/tastecheck@2.0.1` `SHIP` (`0` FAIL / `0` WARN) audit on `site/`, Chrome WebGL2 + no-WebGL visual QA across dark/light/`320px`/`400%` zoom/`forced-colors`, and operator creative direction (Pale Sand Dunes, Technological Runes, Asymmetric Photolithography Silicon Dies, Volumetric Sand Cymatics, Architectural ASCII Art, and `2×4` Braille / Subpixel Art).
 
 ## Brand
 - **Personality:** Tactile Silicon Instrument, Empirical & Measured, Elemental Monumentality.
@@ -33,7 +33,7 @@
 - **Principle 3 (Honest, Offline, Fail-Closed):** Never fabricate roof certainty, never leak host paths, never fall back to cloud STT or external CDNs.
 
 ## Visual language
-- **Color:** 30 semantic tokens + 6 soft alphas across Obsidian Basalt Silica (`#0D0B09`, OKLCH H=68 deg warm volcanic basalt) and Sunlit Desert Erg (`#F3ECDF`) with `SiO2` diffraction spectrum (`#4D2A15 -> #E38B48 -> #F2CB78 -> #5FD3D8 -> #3DD08F`), theme-matched ceramic or obsidian `--die-bg` cavity, and `>= 16:1` `--focus-ring` offsets. See `DESIGN-SYSTEM.md` Section 3.
+- **Color:** Active 5-platform local GUI contract uses `DESIGN-SYSTEM.md` Section 3 (30 semantic tokens + 6 soft alphas). The CEO-approved `v6.2` public website evolution (`DESIGN-SYSTEM.md` Section 7, queued for cross-surface port) shifts to **Kyanite Dichroic Obsidian + Pale Sunlit Silica Dunes** (`#0B0E12`, `#EADBB8`, `#DFC896`, `#4BC2D6`, `#56D6B4`, `#CBE84E`) and **Sun-Bleached Gypsum Light Mode** (`#F5F1E6`, `#09586B`) — eliminating brown/orange tones while preserving `>= 5.71:1` AA contrast and zero black boxes in Light Mode.
 - **Typography:** Monospace instrument display (`JetBrains Mono` / `SF Mono` / `ui-monospace`, `tabular-nums lining-nums`) + offline geometric sans body (`IBM Plex Sans` / `Space Grotesk` / `DejaVu Sans`). Hard `12px` legibility floor.
 - **Spacing/layout rhythm:** `4px/8px` wafer grid; zone-tiered density (commanding hero plate + reticle contact sheets + dense calibrated telemetry).
 - **Shape/radius/elevation:** Tactile-recessed + architectural-ruled; concentric radii (`10px` outer, `6px` inner wells & controls); zero heavy drop shadows or pill CTAs.
@@ -79,6 +79,9 @@
 - [x] **D3 (Chladni Cadence):** Approved finite `6.0s` settling + explicit Pause/Resume button (WCAG 2.2.2).
 - [x] **D4 (Rollout Scope):** Approved single unified 5-platform rollout (Web + Waybar + TUI + Android + iOS) + CI TasteCheck control loop as approved.
 - [x] **D5 (Streaming and thinking traces)** Keep answers, trace text and timing live under reduced motion. Only the plate stays still.
+- [x] **D6 (v6.2 Pale Silica + Kyanite Palette):** Approved replacing brown/orange copper-ochre tones with pale sunlit limestone-quartz sand against Obsidian Graphite and cool Kyanite Petrol/Celadon (`DESIGN-SYSTEM.md` Section 7.1).
+- [x] **D7 (Photographic Asymmetric BSP Die + Volumetric Dunes):** Approved multi-zone asymmetric SRAM/BSP silicon die floorplan beneath Lipschitz-marched tall (`H=0.084`) Chladni sand dunes and rolling twilight dunes (`DESIGN-SYSTEM.md` Section 7.2).
+- [x] **D8 (Public Site First, Cross-Surface Parity Port Second):** Ship `v6.2` on `site/` first while preserving existing v6.0 36-token tests; port to Web GUI, TUI, Waybar, Android, and iOS in a dedicated follow-up parity PR.
 
 ## Open questions
-D1 through D5 are approved.
+D1 through D8 are approved.

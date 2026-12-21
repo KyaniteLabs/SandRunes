@@ -5,7 +5,7 @@
   "measured_date": "2026-12",
   "source_doc": "https://github.com/KyaniteLabs/SandRunes/blob/main/BENCHMARKS.md",
   "command_template": "llama-bench -ngl 99 -fa 1 -r 3",
-  "notes": "All numbers come verbatim from BENCHMARKS.md uncontended hardware runs (engine commit 08f1c76 vs v0.7.0 01875f0 or Stock Mesa; RTX 2060 Max-Q rows retain verified v0.7.0 kernel receipts). Drop fresh v0.10.0 JSON records into the arrays below to update the charts without editing HTML or JS.",
+  "notes": "Uncontended hardware measurements from BENCHMARKS.md comparing SandRunes against baseline Mesa/stock or prior release builds.",
   "suites": [
     {
       "id": "pp512",
@@ -273,7 +273,7 @@
       "unit": "GFLOPS",
       "axis_max": 1000,
       "axis_ticks": [0, 250, 500, 750, 1000],
-      "description": "Isolated operator throughput receipts verified via test-backend-ops on live silicon (GFLOPS, zero baseline). See table for TFLOPS and GB/s rows.",
+      "description": "Isolated operator throughput measurements verified via test-backend-ops on live silicon (GFLOPS, zero baseline). See table for TFLOPS and GB/s rows.",
       "rows": [
         {
           "id": "m4mini-fa-q4-4k",
