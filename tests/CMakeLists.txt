@@ -210,6 +210,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
         LINK Threads::Threads
     )
     target_include_directories(test-server-prefix-index PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+    llama_build_and_test(test-server-slot-sched-wiring.cpp LABEL behavior LINK server-context Threads::Threads)
     llama_build_and_test(test-server-radix-tree.cpp LABEL behavior LINK Threads::Threads)
     target_include_directories(test-server-radix-tree PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     llama_build_and_test(test-server-prefix-snapshot.cpp LABEL behavior LINK Threads::Threads)
@@ -522,9 +523,11 @@ else()
     target_include_directories(test-minicpm5-compounding-loop PRIVATE ${PROJECT_SOURCE_DIR}/src/models)
 endif()
 llama_build_and_test(test-vk-tensor-core-select.cpp LABEL behavior)
+llama_build_and_test(test-vk-tier13-wiring.cpp LABEL behavior)
 
 # Tier 2 standalone behavior tests
 llama_build_and_test(test-speculative-tree.cpp LABEL behavior)
+llama_build_and_test(test-common-spec-wiring.cpp LABEL behavior)
 llama_build_and_test(test-vocab-shortlist.cpp LABEL behavior)
 llama_build_and_test(test-self-spec-draft.cpp LABEL behavior)
 

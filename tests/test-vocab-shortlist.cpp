@@ -453,11 +453,19 @@ void test_confident_shortlist_accept_without_fallback() {
     // Asking for a margin larger than max - tail_upper_bound triggers fallback.
     CHECK(vocab_shortlist_planner::needs_full_vocab_fallback(short_logits, tb.upper_bound, 19.5));
 
-    // Exact boundary: margin == min_margin accepts; 1 ulp below triggers fallback.
+    // Exact boundary: strict lead required (margin == min_margin triggers fallback
+    // so omitted lower-ID tokens cannot win ties); 1 ulp stricter accepts.
     const std::vector<float> edge_logits = { 2.0f, 5.0f, -1.0f };
-    CHECK(!vocab_shortlist_planner::needs_full_vocab_fallback(edge_logits, 3.0, 2.0));
+    CHECK(vocab_shortlist_planner::needs_full_vocab_fallback(edge_logits, 3.0, 2.0));
+    const double slightly_higher_margin = std::nextafter(3.0, 2.0);
+    CHECK(!vocab_shortlist_planner::needs_full_vocab_fallback(edge_logits, slightly_higher_margin, 2.0));
     const double slightly_below = std::nextafter(3.0, 4.0);
     CHECK(vocab_shortlist_planner::needs_full_vocab_fallback(edge_logits, slightly_below, 2.0));
+
+    // Lower-ID tie-break guard: shortlist score 7 vs tail bound 7 with min_margin=0
+    // MUST trigger full-vocab fallback.
+    CHECK(vocab_shortlist_planner::needs_full_vocab_fallback({ 7.0f }, 7.0, 0.0));
+    CHECK(!vocab_shortlist_planner::needs_full_vocab_fallback({ 7.0f }, std::nextafter(7.0, 6.0), 0.0));
 }
 
 void test_clustered_context_and_unassigned_planning() {
