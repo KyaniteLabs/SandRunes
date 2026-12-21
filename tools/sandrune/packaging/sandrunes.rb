@@ -1,0 +1,41 @@
+class Sandrunes < Formula
+  desc "Cross-vendor Apple Silicon, Vulkan, Metal & CUDA local LLM inference engine"
+  homepage "https://github.com/KyaniteLabs/SandRunes"
+  url "https://github.com/KyaniteLabs/SandRunes/archive/refs/tags/v0.10.0.tar.gz"
+  license "MIT"
+  head "https://github.com/KyaniteLabs/SandRunes.git", branch: "main"
+
+  depends_on "cmake" => :build
+  depends_on "python@3.12"
+
+  def install
+    cmake_args = [
+      "-DCMAKE_BUILD_TYPE=Release",
+      "-DBUILD_SHARED_LIBS=ON",
+      "-DLLAMA_BUILD_EXAMPLES=OFF",
+      "-DLLAMA_BUILD_TESTS=OFF",
+    ]
+    if OS.mac?
+      cmake_args << "-DGGML_METAL=ON"
+      cmake_args << "-DGGML_VULKAN=OFF"
+    else
+      cmake_args << "-DGGML_VULKAN=ON"
+    end
+
+    system "cmake", "-S", ".", "-B", "build", *cmake_args
+    system "cmake", "--build", "build", "--target", "llama-server", "llama-bench", "llama-cli"
+
+    libexec.install Dir["build/bin/*"]
+    (libexec/"tools/sandrune").install Dir["tools/sandrune/*"]
+
+    (bin/"sandrune").write_env_script(
+      libexec/"tools/sandrune/sandrune",
+      SANDRUNE_BIN_DIR: libexec,
+    )
+    bin.install_symlink "sandrune" => "sandrunes"
+  end
+
+  test do
+    assert_match "sandrune", shell_output("#{bin}/sandrune --help")
+  end
+end

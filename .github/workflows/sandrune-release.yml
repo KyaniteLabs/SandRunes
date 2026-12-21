@@ -1,0 +1,73 @@
+name: SandRunes Release Packaging
+
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag label (dry-run build if not a git tag)"
+        required: false
+        default: "v0.10.0-rc"
+
+permissions:
+  contents: read
+
+jobs:
+  build-artifacts:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: macos-arm64-metal
+            runner: macos-15
+            cmake_args: -DGGML_METAL=ON -DGGML_VULKAN=OFF -DBUILD_SHARED_LIBS=ON -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF
+            ext: tar.gz
+          - target: linux-x86_64-vulkan
+            runner: ubuntu-24.04
+            cmake_args: -DGGML_VULKAN=ON -DBUILD_SHARED_LIBS=ON -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF
+            ext: tar.gz
+          - target: windows-x64-vulkan
+            runner: windows-2022
+            cmake_args: -DGGML_VULKAN=ON -DBUILD_SHARED_LIBS=ON -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF
+            ext: zip
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install Linux Vulkan dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libvulkan-dev glslc vulkan-tools
+
+      - name: Configure and build SandRunes
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -B build-rel -DCMAKE_BUILD_TYPE=Release ${{ matrix.cmake_args }}
+          cmake --build build-rel --config Release -j 4 --target llama-server llama-bench llama-cli
+
+      - name: Package release archive and SHA-256 checksum
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME:-${{ inputs.tag }}}"
+          STAGE="dist/sandrunes-${TAG}-${{ matrix.target }}"
+          mkdir -p "${STAGE}/bin" "${STAGE}/tools/sandrune"
+          if [ -d build-rel/bin/Release ]; then
+            cp -a build-rel/bin/Release/. "${STAGE}/bin/"
+          else
+            cp -a build-rel/bin/. "${STAGE}/bin/"
+          fi
+          cp -a tools/sandrune/*.py tools/sandrune/sandrune tools/sandrune/sandrune-tui "${STAGE}/tools/sandrune/"
+          if [ "${{ matrix.ext }}" = "tar.gz" ]; then
+            tar -czf "dist/sandrunes-${TAG}-${{ matrix.target }}.tar.gz" -C dist "sandrunes-${TAG}-${{ matrix.target }}"
+            (cd dist && sha256sum "sandrunes-${TAG}-${{ matrix.target }}.tar.gz" > "sandrunes-${TAG}-${{ matrix.target }}.tar.gz.sha256")
+          else
+            (cd dist && 7z a "sandrunes-${TAG}-${{ matrix.target }}.zip" "sandrunes-${TAG}-${{ matrix.target }}")
+            (cd dist && sha256sum "sandrunes-${TAG}-${{ matrix.target }}.zip" > "sandrunes-${TAG}-${{ matrix.target }}.zip.sha256")
+          fi
+          ls -lh dist/

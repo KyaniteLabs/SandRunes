@@ -30,8 +30,15 @@ void rope_yarn(const float theta_extrap, const uint i0, out float cos_theta, out
     if (p.is_back != 0) {
         theta = -theta;
     }
-    cos_theta = cos(theta) * mscale;
-    sin_theta = sin(theta) * mscale;
+    // Range-reduce theta into [-pi, pi] using 2-part Cody-Waite constants for 2*pi
+    // (Vulkan/SPIR-V GLSL.std.450 only guarantees Sin/Cos precision on [-pi, pi]).
+    const float inv_two_pi = 0.15915494309189535f;
+    const float two_pi_hi  = 6.2831854820251465f;
+    const float two_pi_lo  = -1.7484555314695172e-7f;
+    const float k_cw = round(theta * inv_two_pi);
+    const float theta_red = fma(-k_cw, two_pi_lo, fma(-k_cw, two_pi_hi, theta));
+    cos_theta = cos(theta_red) * mscale;
+    sin_theta = sin(theta_red) * mscale;
 }
 
 void rope_norm(const uint i0, const uint i1, const uint i2, const uint i3, rope_params p) {
