@@ -14,6 +14,7 @@ Subcommands (aliases: sandrune, sandrunes):
   sandrune prof  <model> [opts]       Run SANDRUNE_PROF=1 (concurrent GPU timestamps + AGX reg/spill stats)
   sandrune serve <model> [opts]       Generate/start cgroup-safe systemd user unit (AC/battery + MoE k/loop)
   sandrune recipes [opts]             List receipt-backed per-model/per-device serve recipes (--recipe)
+  sandrune plan {list|<name>} [args]  Unified registry and dispatcher for Tier 1-3 planners (25 total)
   sandrune preload [--coopmat] -- cmd Run any GGML app (whisper.cpp, sd.cpp, etc.) on SandRunes
   sandrune evolve [opts]              Discover a compute backend and run native kernel search
   sandrune bootstrap [opts]           Zero-knowledge unseen-chip probe + CPU NEON/AVX2 arbitration
@@ -210,6 +211,73 @@ SANDRUNE_OVERRIDE_VARS = (
     "GGML_VK_FUSE_QKV_MMV",
     "GGML_VK_FUSE_SWIGLU_MMV",
     "SANDRUNE_KOSMICKRISP",
+    "SANDRUNE_PREFIX_INDEX_DIR",
+    "SANDRUNE_RADIX_PREFIX",
+    "SANDRUNE_CACHE_SCHED",
+    "SANDRUNE_PREFIX_SNAPSHOTS",
+    "SANDRUNE_SPEC_SCHED",
+    "SANDRUNE_KV_HEAD_ALLOC",
+    "SANDRUNE_KV_EVICT",
+    "SANDRUNE_BLOCK_SPARSE_ATTN",
+    "SANDRUNE_MLA_LATENT",
+    "SANDRUNE_KV_CROSSLAYER",
+    "SANDRUNE_SPEC_TREE",
+    "SANDRUNE_SELF_SPEC",
+    "SANDRUNE_VOCAB_SHORTLIST",
+    "SANDRUNE_DENSE_EARLY_EXIT",
+    "SANDRUNE_VK_TC_SELECT",
+    "SANDRUNE_VK_FP8_GUARD",
+    "SANDRUNE_AUTOTUNE_DB",
+)
+
+PLAN_REGISTRY: tuple[dict, ...] = (
+    # Tier 1 (7)
+    {"name": "quant", "id": "QT-01", "tier": 1, "module": "quant_planner", "entry": "main", "summary": "Mixed-precision quant planner under size/BPW and KLD budgets."},
+    {"name": "rotate-awq", "id": "QT-03", "tier": 1, "module": "rotation_quant", "entry": "main", "summary": "AWQ per-channel scaling and orthonormal FWHT H64 rotation quantization."},
+    {"name": "moe-place", "id": "MO-04", "tier": 1, "module": "moe_placement", "entry": "main", "summary": "Trace-driven MoE expert placement planner across VRAM and shared host RAM."},
+    {"name": "drafter-catalog", "id": "SP-08", "tier": 1, "module": "drafter_catalog", "entry": "main", "summary": "Speculative drafter catalog, sidecar detection, and fit/conversion planner."},
+    {"name": "compact", "id": "SV-08", "tier": 1, "module": "context_compactor", "entry": "_main", "summary": "Prefix-preserving context compaction for chat and tool transcripts."},
+    {"name": "cascade", "id": "SV-09", "tier": 1, "module": "cascade_router", "entry": "main", "summary": "Cheap-first multi-tier model cascade router and decision planner."},
+    {"name": "autotune-db", "id": "KE-05", "tier": 1, "module": "evolve.autotune_db", "entry": "main", "summary": "Shape-specialized autotune database (record, lookup, export)."},
+    # Tier 2 (12)
+    {"name": "kloop-adaptive", "id": "MO-08", "tier": 2, "module": "kloop_adaptive", "entry": "main", "summary": "Adaptive looped-depth controller and per-request plan selector."},
+    {"name": "multigpu", "id": "KE-14", "tier": 2, "module": "multigpu_split", "entry": "main", "summary": "Local multi-GPU layer/tensor split planner."},
+    {"name": "disagg", "id": "SV-03", "tier": 2, "module": "disagg_pd", "entry": "main", "summary": "Disaggregated prefill/decode router and quantized KV transfer estimator."},
+    {"name": "mesh-parallel", "id": "SV-04", "tier": 2, "module": "mesh_parallel", "entry": "main", "summary": "Multi-node model parallelism and failover planner."},
+    {"name": "drafter-train", "id": "SP-13", "tier": 2, "module": "drafter_train", "entry": "main", "summary": "Drafter distillation recipe planner and acceptance-rate evaluator."},
+    {"name": "mtp", "id": "SP-14", "tier": 2, "module": "mtp_planner", "entry": "main", "summary": "Multi-arch MTP conversion metadata planner and validator."},
+    {"name": "vendor-profiles", "id": "QT-07", "tier": 2, "module": "evolve.vendor_matrix_profiles", "entry": "main", "summary": "Vendor matrix-core device profiles and tile genome space."},
+    {"name": "cpu-vec", "id": "KE-11", "tier": 2, "module": "cpu_vec_planner", "entry": "main", "summary": "CPU backend vectorization and NUMA threadpool planner."},
+    {"name": "hk-readiness", "id": "TP-06", "tier": 2, "module": "hk_coopmat_readiness", "entry": "main", "summary": "Honeykrisp AGX 0x6f VK_KHR_cooperative_matrix upstream readiness checks."},
+    {"name": "diffusion", "id": "MO-13", "tier": 2, "module": "diffusion_sched", "entry": "main", "summary": "Diffusion LM adaptive unmask and KV-reuse decode scheduler."},
+    {"name": "arm-simd", "id": "TP-10", "tier": 2, "module": "arm_simd_planner", "entry": "main", "summary": "ARM ISA / SME / SVE2 / i8mm / dotprod dispatch policy planner."},
+    {"name": "multimodal", "id": "KE-13", "tier": 2, "module": "multimodal_planner", "entry": "main", "summary": "Multimodal, audio, and diffusion Vulkan kernel/tiling planner."},
+    # Tier 3 (6)
+    {"name": "act-sparsity", "id": "MO-12", "tier": 3, "module": "act_sparsity", "entry": "main", "summary": "Activation sparsity exploitation planner and segment-skipping verifier."},
+    {"name": "qat-lowbit", "id": "QT-12", "tier": 3, "module": "qat_lowbit", "entry": "main", "summary": "Quantization-aware training helper for 1-2 bit GGUF formats."},
+    {"name": "distill", "id": "QT-11", "tier": 3, "module": "distill_recipes", "entry": "main", "summary": "Distillation and adapter training recipe planner."},
+    {"name": "kv-lowrank", "id": "KV-14", "tier": 3, "module": "kv_lowrank_merge", "entry": "main", "summary": "Low-rank KV projection and cold token-merging planner."},
+    {"name": "model-prune", "id": "QT-10", "tier": 3, "module": "model_pruner", "entry": "main", "summary": "Offline model pruning planner (layer-drop and width/head pruning)."},
+    {"name": "moe-prune", "id": "MO-02", "tier": 3, "module": "moe_pruner", "entry": "main", "summary": "Trace-driven offline MoE expert pruning and similarity-based merging."},
+)
+PLAN_REGISTRY_BY_NAME: dict[str, dict] = {entry["name"]: entry for entry in PLAN_REGISTRY}
+
+SERVE_TIER13_BOOL_FLAGS: tuple[tuple[str, str, str], ...] = (
+    ("--radix-prefix", "radix_prefix", "SANDRUNE_RADIX_PREFIX"),
+    ("--cache-sched", "cache_sched", "SANDRUNE_CACHE_SCHED"),
+    ("--prefix-snapshots", "prefix_snapshots", "SANDRUNE_PREFIX_SNAPSHOTS"),
+    ("--spec-sched", "spec_sched", "SANDRUNE_SPEC_SCHED"),
+    ("--kv-head-alloc", "kv_head_alloc", "SANDRUNE_KV_HEAD_ALLOC"),
+    ("--kv-evict", "kv_evict", "SANDRUNE_KV_EVICT"),
+    ("--block-sparse-attn", "block_sparse_attn", "SANDRUNE_BLOCK_SPARSE_ATTN"),
+    ("--mla-latent", "mla_latent", "SANDRUNE_MLA_LATENT"),
+    ("--kv-crosslayer", "kv_crosslayer", "SANDRUNE_KV_CROSSLAYER"),
+    ("--spec-tree", "spec_tree", "SANDRUNE_SPEC_TREE"),
+    ("--self-spec", "self_spec", "SANDRUNE_SELF_SPEC"),
+    ("--vocab-shortlist", "vocab_shortlist", "SANDRUNE_VOCAB_SHORTLIST"),
+    ("--dense-early-exit", "dense_early_exit", "SANDRUNE_DENSE_EARLY_EXIT"),
+    ("--vk-tc-select", "vk_tc_select", "SANDRUNE_VK_TC_SELECT"),
+    ("--vk-fp8-guard", "vk_fp8_guard", "SANDRUNE_VK_FP8_GUARD"),
 )
 
 
@@ -1130,6 +1198,31 @@ def validate_device_arg(dev: str | None) -> str:
     return val
 
 
+def _validate_safe_path(raw: str, label: str, *, reject_symlink: bool = False) -> str:
+    reject_control_chars(raw, label)
+    cleaned = raw.strip()
+    if not cleaned:
+        raise SystemExit(f"ERROR: {label} must not be empty")
+    if ".." in re.split(r"[/\\]+", cleaned):
+        raise SystemExit(f"ERROR: {label} must not contain '..' path traversal components")
+    expanded = os.path.expanduser(cleaned)
+    if ".." in Path(expanded).parts:
+        raise SystemExit(f"ERROR: {label} must not contain '..' path traversal components")
+    if reject_symlink:
+        probe = expanded.rstrip("/\\") or expanded
+        abs_probe = Path(probe).absolute()
+        for candidate in (abs_probe, *abs_probe.parents):
+            if os.path.islink(candidate) or candidate.is_symlink():
+                raise SystemExit(f"ERROR: {label} must not be or traverse a symlink: {raw!r}")
+    return expanded
+
+
+def _validate_context_budget_tokens(value) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or not (256 <= value <= 1_000_000):
+        raise SystemExit(f"ERROR: --context-budget-tokens must be an integer in [256, 1000000] (got {value!r})")
+    return value
+
+
 def _validate_layer_k_schedule(raw: str) -> str:
     reject_control_chars(raw, "--moe-k-schedule")
     parts = [p.strip() for p in raw.split(",")]
@@ -1911,6 +2004,195 @@ def cmd_advise(args):
         print(f"  [DEPTH] Found local SandRunes adapters: {', '.join(_sanitize_terminal_text(s.name) for s in siblings[:4])} -> attach with `--loop` / `--engram`.")
     else:
         print("  [DEPTH] Supports zero-extra-VRAM `.kloop` v2 depth escalation (T=1 -> T=2) and CPU-resident Q8 `.keng` Engram v2 memory.")
+    adv_est_tps = None
+    if ceiling_info is not None and ceiling_info.get("decode_ceiling_tps") is not None:
+        adv_est_tps = ceiling_info["decode_ceiling_tps"] * 0.70
+    elif peak_bw and model_gb > 0:
+        active_frac = (min(1.0, (k_used / n_exp) * 1.35 + 0.12) if n_exp > 1 and k_used > 0 else 1.0)
+        adv_est_tps = (peak_bw * 0.65) / max(0.2, (total_b / 1e9) * active_frac)
+    _advise_drafter_catalog_hint(model_path, meta, model_gb, safe_budget, adv_est_tps)
+    _advise_cpu_vec_hint(n_exp)
+
+
+def _load_planner_module(module_name: str):
+    import importlib
+
+    rel_py = Path("tools/sandrune") / (module_name.replace(".", "/") + ".py")
+    candidates: list[Path] = []
+    env_py_dir = os.environ.get("SANDRUNE_PYTHON_DIR", "").strip()
+    if env_py_dir:
+        env_p = Path(env_py_dir).expanduser()
+        if env_p.is_dir():
+            candidates.append(env_p)
+    candidates.extend([
+        _REPO_ROOT,
+        _TOOL_DIR.parent / "share" / "sandrune" / "python",
+        Path("/usr/share/sandrune/python"),
+        Path("/opt/sandrune/share/sandrune/python"),
+    ])
+    for root in candidates:
+        if (root / rel_py).is_file():
+            root_s = str(root.resolve())
+            if root_s not in sys.path:
+                sys.path.insert(0, root_s)
+            return importlib.import_module(f"tools.sandrune.{module_name}")
+    raise ImportError(f"planner module tools.sandrune.{module_name} not found")
+
+
+def _advise_drafter_catalog_hint(
+    model_path: Path,
+    meta: dict,
+    model_gb: float,
+    safe_budget: float,
+    est_tps: float | None,
+) -> None:
+    """Optional SP-08 drafter catalog and sidecar fit advisory for `sandrune advise`."""
+    try:
+        dc = _load_planner_module("drafter_catalog")
+        queries: list[str] = []
+        raw_name = str(meta.get("general.name") or "").strip()
+        if raw_name:
+            queries.append(raw_name)
+        queries.append(model_path.stem)
+        arch = str(meta.get("general.architecture") or "").strip()
+        if arch and arch != "unknown":
+            queries.append(arch)
+        entry = None
+        for q in queries:
+            q_norm = q.lower()
+            cands = dc.catalog_entries_for(q_norm)
+            if not cands:
+                # Try matching normalized catalog target name inside the GGUF filename/name.
+                cands = [e for e in dc.CATALOG_ENTRIES if e.target_model.lower() in q_norm]
+            if cands:
+                entry = max(
+                    cands,
+                    key=lambda e: (
+                        e.expected_accept_rate.get("code", 0.0),
+                        e.recommended_n_max,
+                        e.drafter_id,
+                    ),
+                )
+                break
+        sidecars = dc.detect_sidecar_drafters(model_path)
+        if entry is None and not sidecars:
+            return
+        if entry is not None:
+            fit_note = ""
+            if model_gb > 0 and safe_budget > 0 and est_tps is not None and est_tps > 0:
+                fit = dc.estimate_drafter_fit(model_gb, est_tps, safe_budget, entry, task_class="code")
+                fits_s = "fits" if fit.get("fits") else "exceeds budget"
+                fit_note = f", {fits_s}, ~{fit['speedup']:.2f}x est"
+            print(
+                f"  [DRAFT] SP-08 match: {entry.drafter_id} ({entry.target_model}, "
+                f"{entry.recommended_quant}, ~{entry.est_size_gib:.2f} GiB, "
+                f"n_max={entry.recommended_n_max}{fit_note})"
+            )
+        if sidecars:
+            sc_names = ", ".join(_sanitize_terminal_text(s.path.name) for s in sidecars[:3])
+            print(f"  [DRAFT] Local sidecar(s) detected: {sc_names}")
+    except (ImportError, OSError, ValueError, TypeError, KeyError, RuntimeError):
+        return
+
+
+def _detect_host_cpu_caps() -> tuple[str | None, list[str], dict]:
+    """Best-effort lightweight CPU ISA and topology probe for KE-11 advisory."""
+    import platform
+
+    mach = platform.machine().lower()
+    if mach in ("x86_64", "amd64"):
+        cpu_arch = "x86_64"
+    elif mach in ("aarch64", "arm64"):
+        cpu_arch = "arm64"
+    else:
+        return None, [], {}
+
+    cpuinfo = read_text("/proc/cpuinfo").lower()
+    flags: set[str] = set()
+    for line in cpuinfo.splitlines():
+        if line.startswith(("flags", "features")) and ":" in line:
+            flags.update(line.split(":", 1)[1].split())
+
+    detected: list[str] = []
+    if cpu_arch == "x86_64":
+        if "avx2" in flags:
+            detected.append("avx2")
+        if "avx_vnni" in flags:
+            detected.append("avx_vnni")
+        if "avx512f" in flags or "avx512" in flags:
+            detected.append("avx512")
+        if "avx512_vnni" in flags:
+            detected.append("avx512_vnni")
+        if "amx_tile" in flags or "amx_int8" in flags or "amx" in flags:
+            detected.append("amx")
+    else:
+        if "asimd" in flags or "neon" in flags or not flags:
+            detected.append("neon")
+        if "asimddp" in flags or "dotprod" in flags:
+            detected.append("dotprod")
+        if "i8mm" in flags:
+            detected.append("i8mm")
+        if "sve" in flags:
+            detected.append("sve")
+        if "sve2" in flags:
+            detected.append("sve2")
+        if "sme" in flags:
+            detected.append("sme")
+
+    logical = max(1, os.cpu_count() or 1)
+    p_cores = logical
+    smt_threads = 1
+    if "ht" in flags and logical >= 2 and logical % 2 == 0 and cpu_arch == "x86_64":
+        p_cores = logical // 2
+        smt_threads = 2
+    numa_nodes = 1
+    try:
+        online = read_text("/sys/devices/system/node/online")
+        if online:
+            nodes = 0
+            for part in online.split(","):
+                part = part.strip()
+                if "-" in part:
+                    lo_s, hi_s = part.split("-", 1)
+                    if lo_s.isdigit() and hi_s.isdigit():
+                        nodes += max(0, int(hi_s) - int(lo_s) + 1)
+                elif part.isdigit():
+                    nodes += 1
+            if nodes >= 1:
+                numa_nodes = min(nodes, p_cores)
+    except (OSError, ValueError):
+        numa_nodes = 1
+    topo = {
+        "arch": cpu_arch,
+        "features": detected,
+        "p_cores": p_cores,
+        "e_cores": 0,
+        "smt_threads": smt_threads,
+        "numa_nodes": numa_nodes,
+        "l2_kib_per_core": 1024.0,
+        "l3_mib": 16.0,
+        "dram_bw_gbps": 64.0,
+    }
+    return cpu_arch, detected, topo
+
+
+def _advise_cpu_vec_hint(n_exp: int) -> None:
+    """Optional KE-11 CPU SIMD and threadpool hint for `sandrune advise`."""
+    try:
+        cvp = _load_planner_module("cpu_vec_planner")
+        cpu_arch, feats, topo = _detect_host_cpu_caps()
+        if cpu_arch is None:
+            return
+        kplan = cvp.select_cpu_quant_kernel({"arch": cpu_arch, "features": feats}, "q4_K", op="mul_mat_vec")
+        workload = "moe_offload" if n_exp > 1 else "mixed"
+        tplan = cvp.plan_cpu_threadpool(topo, workload=workload, batch_tokens=1)
+        print(
+            f"  [CPU]   KE-11 hint: {cpu_arch} q4_K={kplan['selected_isa']} "
+            f"({kplan['kernel_kind']}), -t={tplan['threads_decode']} "
+            f"-tb={tplan['threads_batch']}, numa={tplan['numa_policy']}"
+        )
+    except (ImportError, OSError, ValueError, TypeError, KeyError, RuntimeError):
+        return
 
 
 def cmd_ceiling(args):
@@ -2163,6 +2445,50 @@ def cmd_quantize(args):
         raise SystemExit("ERROR: --timeout and --ctx must be > 0")
     if args.max_size_gib is not None and not (args.max_size_gib > 0):
         raise SystemExit("ERROR: --max-size-gib must be > 0")
+    mixed_plan_summary = None
+    mixed_plan_arg = getattr(args, "mixed_plan", None)
+    if mixed_plan_arg:
+        reject_control_chars(str(mixed_plan_arg), "--mixed-plan")
+        mp_path = Path(str(mixed_plan_arg)).expanduser()
+        if not mp_path.is_file():
+            raise SystemExit(f"ERROR: --mixed-plan file not found: {mp_path}")
+        try:
+            qp = _load_planner_module("quant_planner")
+            raw_mp = json.loads(mp_path.read_text(encoding="utf-8"))
+            if isinstance(raw_mp, dict) and raw_mp.get("kind") == "quant_plan_receipt":
+                for req_key in ("schema", "plan", "quantize_argv", "quality_gate"):
+                    if req_key not in raw_mp:
+                        raise ValueError(f"receipt missing required key {req_key!r}")
+                mp_receipt = raw_mp
+                plan_blk = raw_mp["plan"] if isinstance(raw_mp["plan"], dict) else {}
+                print(
+                    f"QT-01 mixed-plan receipt: schema={raw_mp['schema']} "
+                    f"total_gib={plan_blk.get('total_gib')} "
+                    f"effective_bpw={plan_blk.get('effective_bpw')}",
+                    file=sys.stderr,
+                )
+            else:
+                spec = qp.load_spec(mp_path)
+                mp_receipt = qp.plan_quant(spec)
+                print(qp.format_plan(mp_receipt), file=sys.stderr)
+            mixed_plan_summary = {
+                "path": str(mp_path),
+                "schema": mp_receipt.get("schema"),
+                "plan": mp_receipt.get("plan"),
+            }
+        except (ImportError, OSError, ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
+            raise SystemExit(f"ERROR: --mixed-plan validation failed: {exc}")
+    rotate_awq_summary = None
+    if getattr(args, "rotate_awq", False):
+        try:
+            rq = _load_planner_module("rotation_quant")
+            awq_bits = 2 if qtype.startswith(("Q2_", "IQ2_")) else (3 if qtype.startswith(("Q3_", "IQ3_")) else 4)
+            w_demo, x_demo = rq.make_demo_fixture()
+            awq_receipt = rq.evaluate_rotation_awq(w_demo, x_demo, bits=awq_bits, group_size=32)
+            print(rq._format_summary(awq_receipt), file=sys.stderr)
+            rotate_awq_summary = awq_receipt.get("gate")
+        except (ImportError, OSError, ValueError, TypeError, KeyError) as exc:
+            raise SystemExit(f"ERROR: --rotate-awq pre-check failed: {exc}")
     threads = args.threads if args.threads > 0 else (os.cpu_count() or 4)
     bdir = find_sandrune_bin("llama-quantize")
 
@@ -2216,6 +2542,8 @@ def cmd_quantize(args):
         "max_size_gib": args.max_size_gib,
         "track": args.track if args.kld_gate else None,
         "quality_gate": None,
+        "mixed_plan": mixed_plan_summary,
+        "rotate_awq": rotate_awq_summary,
         "accepted": True,
     }
     rejected: str | None = None
@@ -3420,6 +3748,19 @@ def cmd_serve(args):
         extra_serve_env["KYANITE_ENGRAM_PATH"] = str(engram_path)
     if draft_vocab_limit is not None:
         extra_serve_env["SANDRUNE_DRAFT_VOCAB_LIMIT"] = str(draft_vocab_limit)
+    prefix_index_dir_raw = getattr(args, "prefix_index_dir", None)
+    if prefix_index_dir_raw is not None:
+        extra_serve_env["SANDRUNE_PREFIX_INDEX_DIR"] = _validate_safe_path(
+            str(prefix_index_dir_raw), "--prefix-index-dir", reject_symlink=True
+        )
+    autotune_db_raw = getattr(args, "autotune_db", None)
+    if autotune_db_raw is not None:
+        extra_serve_env["SANDRUNE_AUTOTUNE_DB"] = _validate_safe_path(
+            str(autotune_db_raw), "--autotune-db", reject_symlink=False
+        )
+    for _flag, _dest, _env_var in SERVE_TIER13_BOOL_FLAGS:
+        if getattr(args, _dest, False):
+            extra_serve_env[_env_var] = "1"
     if share_token is not None:
         extra_serve_env["LLAMA_API_KEY"] = share_token
 
@@ -3983,6 +4324,10 @@ def cmd_node(args):
 def cmd_router(args):
     rmod = _load_mesh_router_module()
     mesh_mod = _load_mesh_module()
+    cascade_cfg = getattr(args, "cascade_config", None)
+    if cascade_cfg is not None:
+        validated_cfg = _validate_safe_path(str(cascade_cfg), "--cascade-config", reject_symlink=True)
+        os.environ["SANDRUNE_CASCADE_CONFIG"] = validated_cfg
     bind_host = args.host
     if args.tailnet and bind_host in ("127.0.0.1", "::1", "localhost"):
         ts_ip = mesh_mod.detect_local_tailnet_ip()
@@ -4334,6 +4679,9 @@ def cmd_ui(args):
 
 
 def cmd_code(args):
+    ctx_budget = getattr(args, "context_budget_tokens", None)
+    if ctx_budget is not None:
+        os.environ["SANDRUNE_CONTEXT_BUDGET_TOKENS"] = str(_validate_context_budget_tokens(ctx_budget))
     try:
         import code_mode
     except ImportError as exc:
@@ -4576,6 +4924,9 @@ def cmd_mcp(args):
 
 
 def cmd_chat(args):
+    ctx_budget = getattr(args, "context_budget_tokens", None)
+    if ctx_budget is not None:
+        os.environ["SANDRUNE_CONTEXT_BUDGET_TOKENS"] = str(_validate_context_budget_tokens(ctx_budget))
     try:
         import code_mode
     except ImportError as exc:
@@ -4695,9 +5046,85 @@ def cmd_evolve(_args=None):
     raise SystemExit(evolve_main(sys.argv[1:]))
 
 
+def _plan_registry_public() -> list[dict]:
+    return [
+        {
+            "name": entry["name"],
+            "id": entry["id"],
+            "tier": entry["tier"],
+            "module": entry["module"],
+            "summary": entry["summary"],
+        }
+        for entry in PLAN_REGISTRY
+    ]
+
+
+def _print_plan_help() -> None:
+    print(
+        "usage: sandrune plan {list|<name>} [args...]\n\n"
+        "Unified registry and dispatcher for SandRunes Tier 1-3 planners (25 total).\n\n"
+        "commands:\n"
+        "  list [--json]            List all 25 Tier 1-3 planners\n"
+        "  <name> [planner-args...] Dispatch to a planner module preserving exit code\n"
+    )
+
+
+def _dispatch_plan_argv(argv: list[str]) -> int:
+    if not argv or argv[0] in ("-h", "--help"):
+        _print_plan_help()
+        return 0
+    target = argv[0]
+    if any(ord(c) < 32 or ord(c) == 127 for c in target):
+        print("ERROR: planner name contains disallowed control characters", file=sys.stderr)
+        return 2
+    if target == "list":
+        lp = argparse.ArgumentParser(prog="sandrune plan list", description="List all 25 Tier 1-3 planners")
+        lp.add_argument("--json", action="store_true", help="Emit strict RFC-8259 JSON")
+        largs = lp.parse_args(argv[1:])
+        entries = _plan_registry_public()
+        if largs.json:
+            print(json.dumps({"planners": entries, "count": len(entries)}, indent=2, allow_nan=False))
+        else:
+            print(f"{'NAME':16s} {'ID':6s} {'TIER':4s} {'MODULE':30s} SUMMARY")
+            for item in entries:
+                print(
+                    f"{item['name']:16s} {item['id']:6s} T{item['tier']:<3d} "
+                    f"{item['module']:30s} {item['summary']}"
+                )
+        return 0
+    entry = PLAN_REGISTRY_BY_NAME.get(target)
+    if entry is None:
+        print(
+            f"ERROR: unknown planner {target!r} (run 'sandrune plan list' to see all {len(PLAN_REGISTRY)} planners)",
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        mod = _load_planner_module(entry["module"])
+        fn = getattr(mod, entry["entry"], None)
+        if not callable(fn):
+            raise ImportError(f"entry point {entry['entry']!r} not callable in {entry['module']}")
+    except (ImportError, OSError, AttributeError) as exc:
+        print(f"ERROR: failed to load planner {target!r}: {exc}", file=sys.stderr)
+        return 2
+    rc = fn(argv[1:])
+    if rc is None:
+        return 0
+    if isinstance(rc, bool):
+        return 0 if rc else 1
+    return int(rc)
+
+
+def cmd_plan(args):
+    raw_args = list(getattr(args, "plan_args", None) or [])
+    raise SystemExit(_dispatch_plan_argv(raw_args))
+
+
 def main():
     if sys.argv[1:2] == ["evolve"]:
         cmd_evolve()
+    if sys.argv[1:2] == ["plan"]:
+        raise SystemExit(_dispatch_plan_argv(sys.argv[2:]))
     invoked = Path(sys.argv[0]).name if sys.argv else "sandrune"
     prog_name = invoked if invoked in ("sandrune", "sandrunes") else "sandrune"
     ap = argparse.ArgumentParser(
@@ -4706,6 +5133,9 @@ def main():
     )
     sub = ap.add_subparsers(dest="subcmd", required=True)
     sub.add_parser("evolve", help="Discover a compute backend and run native kernel search").set_defaults(fn=cmd_evolve)
+    pplan = sub.add_parser("plan", help="Unified Tier 1-3 planner registry and dispatcher (list | <name> [args...])")
+    pplan.add_argument("plan_args", nargs=argparse.REMAINDER)
+    pplan.set_defaults(fn=cmd_plan)
 
     pc = sub.add_parser("code", help="Run restricted Python locally, or start a REPL")
     action = pc.add_mutually_exclusive_group()
@@ -4719,6 +5149,7 @@ def main():
     pc.add_argument("--timeout", type=float, default=10.0, metavar="SECONDS", help="Per-snippet sandbox timeout")
     pc.add_argument("--llm-timeout", type=float, default=None, metavar="SECONDS", help="Per-turn LLM completion timeout (default: max(60, timeout))")
     pc.add_argument("--allow-chat", action="store_true", help="Enable sr.chat on the local server")
+    pc.add_argument("--context-budget-tokens", type=int, default=None, metavar="TOKENS", help="Context compaction budget in tokens (>= 256; SANDRUNE_CONTEXT_BUDGET_TOKENS)")
     pc.add_argument("--session", metavar="ID", help="In-memory session within this process")
     pc.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
     pc.set_defaults(fn=cmd_code)
@@ -4734,6 +5165,7 @@ def main():
     pch.add_argument("--timeout", type=float, default=15.0, metavar="SECONDS", help="Per-snippet sandbox timeout")
     pch.add_argument("--llm-timeout", type=float, default=None, metavar="SECONDS", help="Per-turn LLM completion timeout")
     pch.add_argument("--allow-chat", action="store_true", help="Enable sr.chat inside sandboxed snippets")
+    pch.add_argument("--context-budget-tokens", type=int, default=None, metavar="TOKENS", help="Context compaction budget in tokens (>= 256; SANDRUNE_CONTEXT_BUDGET_TOKENS)")
     pch.add_argument("--no-mcp", action="store_true", help="Disable host-mediated mcp.* bridge in unified chat")
     pch.add_argument("--session", metavar="ID", help="Persist sandbox JSON state under session ID")
     pch.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
@@ -4834,6 +5266,8 @@ def main():
     pq.add_argument("--receipt", default=None, help="Receipt JSON path (default: <out>.qt02.json)")
     pq.add_argument("--ledger", default=None, help="Append an ABBA receipt to this JSONL ledger when --kld-gate is set")
     pq.add_argument("--keep-on-fail", action="store_true", help="Keep the rejected output file")
+    pq.add_argument("--mixed-plan", default=None, metavar="JSON", help="Validate and preview a QT-01 quant_planner JSON spec or receipt")
+    pq.add_argument("--rotate-awq", action="store_true", help="Run QT-03 rotation_quant FWHT+AWQ pre-check advisory before quantizing")
     pq.set_defaults(fn=cmd_quantize)
 
     pceil = sub.add_parser("ceiling", help="Exact GGUF tensor-level decode & speculative roofline ceiling")
@@ -4954,6 +5388,10 @@ def main():
     ps.add_argument("--rpc-nodes", default=None, help="Explicit comma-separated LAN/Tailnet ggml-rpc worker endpoints")
     ps.add_argument("--tensor-split", default=None, help="Explicit comma-separated --tensor-split weights matching --rpc-nodes")
     ps.add_argument("--allow-derp", action="store_true", help="Permit DERP-relayed nodes in --mesh-split (slow)")
+    ps.add_argument("--prefix-index-dir", default=None, metavar="DIR", help="Persistent prefix index directory (SANDRUNE_PREFIX_INDEX_DIR)")
+    ps.add_argument("--autotune-db", default=None, metavar="PATH", help="Autotune database path (SANDRUNE_AUTOTUNE_DB)")
+    for _flag, _dest, _env_var in SERVE_TIER13_BOOL_FLAGS:
+        ps.add_argument(_flag, dest=_dest, action="store_true", help=f"Enable {_env_var}=1")
     ps.set_defaults(fn=cmd_serve)
 
     pnode = sub.add_parser("node", help="Run or inspect the lightweight SandRunes mesh node beacon")
@@ -4976,6 +5414,7 @@ def main():
     prouter.add_argument("--port", type=int, default=8088, help="Router HTTP port (default: 8088)")
     prouter.add_argument("--tailnet", action="store_true", help="Bind to active Tailnet IPv4 and require bearer auth")
     prouter.add_argument("--auth-token", default=None, help="Bearer token ('auto' to generate)")
+    prouter.add_argument("--cascade-config", default=None, metavar="PATH", help="SV-09 cascade router config path (SANDRUNE_CASCADE_CONFIG)")
     prouter.add_argument("--json", action="store_true", help="Output JSON")
     prouter.set_defaults(fn=cmd_router)
 

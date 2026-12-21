@@ -392,7 +392,7 @@ server_prefix_index::status read_file_bounded(
 #else
     int fd = -1;
     do {
-        fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW);
+        fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     } while (fd < 0 && errno == EINTR);
     if (fd < 0) {
         return server_prefix_index::status::io_error;
