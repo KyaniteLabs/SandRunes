@@ -709,12 +709,12 @@ Java_tech_kyanitelabs_sandrune_SandruneEngine_nativeGenerate(
             return nullptr;
         }
 
-        llama_memory_t mem = llama_get_memory(ctx);
+        llama_memory_t kv_mem = llama_get_memory(ctx);
         std::vector<llama_token> previous;
         previous.swap(session->committed);
-        const bool reuse = session->reuse_history && (mem != nullptr);
-        if (!reuse && mem != nullptr) {
-            llama_memory_clear(mem, true);
+        const bool reuse = session->reuse_history && (kv_mem != nullptr);
+        if (!reuse && kv_mem != nullptr) {
+            llama_memory_clear(kv_mem, true);
         }
 
         const int32_t prompt_len_i32 = static_cast<int32_t>(prompt.size());
@@ -755,10 +755,10 @@ Java_tech_kyanitelabs_sandrune_SandruneEngine_nativeGenerate(
         if (reuse) {
             if (!previous.empty() && previous.size() < prompt_tokens.size() &&
                 std::equal(previous.begin(), previous.end(), prompt_tokens.begin()) &&
-                llama_memory_seq_pos_max(mem, 0) == static_cast<llama_pos>(previous.size() - 1)) {
+                llama_memory_seq_pos_max(kv_mem, 0) == static_cast<llama_pos>(previous.size() - 1)) {
                 n_pos = static_cast<int32_t>(previous.size());
             } else {
-                llama_memory_clear(mem, true);
+                llama_memory_clear(kv_mem, true);
             }
         }
         while (n_pos < total_prompt) {
