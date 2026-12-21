@@ -400,6 +400,7 @@ else()
     llama_build_and_test(test-ple-cache.cpp LABEL behavior)
     target_include_directories(test-ple-cache PRIVATE ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/src)
 endif()
+llama_build_and_test(test-server-kv-evict.cpp LABEL behavior)
 
 # host-side MoE expert-cache admission/eviction policy, extracted into an
 # internal header so it can be exercised without a backend
