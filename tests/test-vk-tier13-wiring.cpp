@@ -1,0 +1,502 @@
+#include "../ggml/src/ggml-vulkan/ggml-vulkan-autotune-hook.h"
+#include "../ggml/src/ggml-vulkan/ggml-vulkan-fp8-guard.h"
+#include "../ggml/src/ggml-vulkan/ggml-vulkan-tensor-core-select.h"
+
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <random>
+#include <string>
+#include <vector>
+
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
+namespace {
+
+struct test_state {
+    int checks   = 0;
+    int failures = 0;
+};
+
+void check_impl(test_state & st, bool cond, const char * expr, int line) {
+    ++st.checks;
+    if (!cond) {
+        ++st.failures;
+        std::fprintf(stderr, "FAIL line %d: %s\n", line, expr);
+    }
+}
+
+#define CHECK(cond) check_impl(st, (cond), #cond, __LINE__)
+
+struct mock_tile_cfg {
+    uint32_t wg_m  = 0u;
+    uint32_t wg_n  = 0u;
+    uint32_t align = 0u;
+};
+
+// Mirrors ggml_vk_tier13_apply_autotune_tile safety rules on pure structs.
+uint32_t apply_autotune_hint_sim(
+        const ggml_vk_autotune::ggml_vk_autotune_db & db,
+        bool is_honeykrisp,
+        uint32_t vendor_id,
+        uint32_t device_id,
+        uint32_t raw_driver_ver,
+        const char * op,
+        const char * quant,
+        int64_t m,
+        int64_t n,
+        int64_t k,
+        const std::vector<mock_tile_cfg> & configs,
+        uint32_t default_idx) {
+    if (!db.is_loaded() || configs.empty()) {
+        return default_idx;
+    }
+    const auto * hit = db.lookup_exact(
+        ggml_vk_autotune::vk_vendor_slug(vendor_id, is_honeykrisp),
+        ggml_vk_autotune::format_vk_device_id_hex(device_id),
+        ggml_vk_autotune::format_vk_driver_version(vendor_id, raw_driver_ver, false),
+        op,
+        quant,
+        "none",
+        m, n, k);
+    if (hit == nullptr || !hit->config.has_tile_bm || !hit->config.has_tile_bn) {
+        return default_idx;
+    }
+    for (uint32_t i = 0u; i < static_cast<uint32_t>(configs.size()); ++i) {
+        if (is_honeykrisp && std::strcmp(quant, "bf16") == 0 &&
+            configs[i].wg_m >= 128u && configs[i].wg_n >= 128u) {
+            continue;
+        }
+        if (ggml_vk_autotune::entry_matches_tile_dims(hit->config, configs[i].wg_m, configs[i].wg_n)) {
+            return i;
+        }
+    }
+    return default_idx;
+}
+
+std::string make_canonical_db_json(
+        const char * vendor,
+        const char * device_id,
+        const char * driver_version,
+        const char * op,
+        const char * quant,
+        const char * kv_type,
+        int64_t m,
+        int64_t n,
+        int64_t k,
+        const char * config_json,
+        double baseline_us = 1000.0,
+        double candidate_us = 850.0,
+        const char * verdict = "WIN",
+        const char * sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        const char * recorded_at = "2026-12-20T00:00:00Z",
+        const char * schema = "sandrune.autotune_db_ke05.v1") {
+    ggml_vk_autotune::query_key q;
+    q.gpu_vendor     = vendor;
+    q.device_id      = device_id;
+    q.driver_version = driver_version;
+    q.op             = op;
+    q.quant          = quant;
+    q.kv_type        = kv_type;
+    q.m              = m;
+    q.n              = n;
+    q.k              = k;
+    const std::string key = ggml_vk_autotune::ggml_vk_autotune_db::format_db_key(q);
+
+    std::string out;
+    out += "{\"schema\":\"";
+    out += schema;
+    out += "\",\"entries\":{\"";
+    for (char ch : key) {
+        if (ch == '"' || ch == '\\') {
+            out.push_back('\\');
+        }
+        out.push_back(ch);
+    }
+    out += "\":{\"key\":{\"gpu_vendor\":\"";
+    out += vendor;
+    out += "\",\"device_id\":\"";
+    out += device_id;
+    out += "\",\"driver_version\":\"";
+    out += driver_version;
+    out += "\",\"op\":\"";
+    out += op;
+    out += "\",\"quant\":\"";
+    out += quant;
+    out += "\",\"kv_type\":\"";
+    out += kv_type;
+    out += "\",\"m\":" + std::to_string(m);
+    out += ",\"n\":" + std::to_string(n);
+    out += ",\"k\":" + std::to_string(k);
+    out += "},\"config\":";
+    out += config_json;
+    out += ",\"verdict\":\"";
+    out += verdict;
+    out += "\",\"baseline_us\":" + std::to_string(baseline_us);
+    out += ",\"candidate_us\":" + std::to_string(candidate_us);
+    out += ",\"baseline_t_s\":null,\"candidate_t_s\":null,\"speedup_pct\":15.0";
+    out += ",\"receipt_sha256\":\"";
+    out += sha;
+    out += "\",\"commit\":\"57752046759479ccff3b1d7269db5cb4819b02bc\",\"recorded_at\":\"";
+    out += recorded_at;
+    out += "\"}}}";
+    return out;
+}
+
+#if !defined(_WIN32)
+bool write_raw_file(const std::string & path, const char * data, size_t len) {
+    const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) {
+        return false;
+    }
+    size_t off = 0u;
+    while (off < len) {
+        const ssize_t n = ::write(fd, data + off, len - off);
+        if (n <= 0) {
+            ::close(fd);
+            return false;
+        }
+        off += static_cast<size_t>(n);
+    }
+    return ::close(fd) == 0;
+}
+#endif
+
+void test_helpers_and_identity(test_state & st) {
+    CHECK(std::strcmp(ggml_vk_autotune::vk_vendor_slug(0x10deu, false), "nvidia") == 0);
+    CHECK(std::strcmp(ggml_vk_autotune::vk_vendor_slug(0x1002u, false), "amd") == 0);
+    CHECK(std::strcmp(ggml_vk_autotune::vk_vendor_slug(0x8086u, false), "intel") == 0);
+    CHECK(std::strcmp(ggml_vk_autotune::vk_vendor_slug(0x106bu, false), "apple") == 0);
+    // Honeykrisp Linux reports non-Apple vendorID; is_honeykrisp must map to "apple".
+    CHECK(std::strcmp(ggml_vk_autotune::vk_vendor_slug(0x106bu, true), "apple") == 0);
+    CHECK(std::strcmp(ggml_vk_autotune::vk_vendor_slug(0x0000u, true), "apple") == 0);
+    CHECK(std::strcmp(ggml_vk_autotune::vk_vendor_slug(0xffffu, false), "unknown") == 0);
+
+    CHECK(ggml_vk_autotune::format_vk_device_id_hex(0x1f11u) == "0x1f11");
+    CHECK(ggml_vk_autotune::format_vk_device_id_hex(0x000au) == "0x000a");
+    CHECK(ggml_vk_autotune::format_vk_device_id_hex(0x12345678u) == "0x12345678");
+
+    const uint32_t nv_raw = (550u << 22) | (120u << 14);
+    CHECK(ggml_vk_autotune::format_vk_driver_version(0x10deu, nv_raw, false) == "550.120");
+    const uint32_t nv_raw_sec = (570u << 22) | (86u << 14) | (16u << 6);
+    CHECK(ggml_vk_autotune::format_vk_driver_version(0x10deu, nv_raw_sec, false) == "570.86.16");
+    const uint32_t vk_std = (25u << 22) | (2u << 12) | 1u;
+    CHECK(ggml_vk_autotune::format_vk_driver_version(0x1002u, vk_std, false) == "25.2.1");
+    const uint32_t amd_prop = (2u << 22) | 416u;
+    CHECK(ggml_vk_autotune::format_vk_driver_version(0x1002u, amd_prop, true) == "2.2.416");
+}
+
+void test_autotune_valid_and_isolation(test_state & st) {
+    const std::string json = make_canonical_db_json(
+        "nvidia", "0x1f11", "550.120", "mul_mm_cm1", "q4_K", "none",
+        4096, 512, 14336,
+        "{\"tile_bm\":128,\"tile_bn\":128,\"tile_bk\":64,\"n_warps\":8,\"split_k\":1,"
+        "\"pipeline_name\":\"matmul_q4_K_f16_l\",\"env_overrides\":{\"GGML_VK_Q1_0_MM_MIN_N\":\"2048\"},"
+        "\"notes\":[1,2,\"ok\",true,null]}");
+
+    ggml_vk_autotune::ggml_vk_autotune_db db;
+    std::string err;
+    CHECK(db.load_from_json(json, err));
+    CHECK(err.empty());
+    CHECK(db.is_loaded());
+    CHECK(db.size() == 1u);
+
+    const auto * hit = db.lookup_exact("nvidia", "0x1f11", "550.120", "mul_mm_cm1", "q4_K", "none", 4096, 512, 14336);
+    CHECK(hit != nullptr);
+    if (hit != nullptr) {
+        CHECK(hit->config.has_tile_bm && hit->config.tile_bm == 128u);
+        CHECK(hit->config.has_tile_bn && hit->config.tile_bn == 128u);
+        CHECK(hit->config.has_tile_bk && hit->config.tile_bk == 64u);
+        CHECK(hit->config.has_n_warps && hit->config.n_warps == 8u);
+        CHECK(hit->config.has_split_k && hit->config.split_k == 1u);
+        CHECK(hit->config.pipeline_name == "matmul_q4_K_f16_l");
+        CHECK(hit->config.env_overrides.size() == 1u);
+        CHECK(hit->config.env_overrides[0].first == "GGML_VK_Q1_0_MM_MIN_N");
+        CHECK(hit->config.env_overrides[0].second == "2048");
+        CHECK(ggml_vk_autotune::entry_matches_tile_dims(hit->config, 128u, 128u));
+        CHECK(!ggml_vk_autotune::entry_matches_tile_dims(hit->config, 64u, 64u));
+    }
+
+    // Strict 9-field identity isolation: every single mismatch must return nullptr.
+    CHECK(db.lookup_exact("amd",    "0x1f11", "550.120", "mul_mm_cm1", "q4_K", "none", 4096, 512, 14336) == nullptr);
+    CHECK(db.lookup_exact("nvidia", "0x1f12", "550.120", "mul_mm_cm1", "q4_K", "none", 4096, 512, 14336) == nullptr);
+    CHECK(db.lookup_exact("nvidia", "0x1f11", "550.121", "mul_mm_cm1", "q4_K", "none", 4096, 512, 14336) == nullptr);
+    CHECK(db.lookup_exact("nvidia", "0x1f11", "550.120", "mul_mm_cm2", "q4_K", "none", 4096, 512, 14336) == nullptr);
+    CHECK(db.lookup_exact("nvidia", "0x1f11", "550.120", "mul_mm_cm1", "q8_0", "none", 4096, 512, 14336) == nullptr);
+    CHECK(db.lookup_exact("nvidia", "0x1f11", "550.120", "mul_mm_cm1", "q4_K", "q8_0", 4096, 512, 14336) == nullptr);
+    CHECK(db.lookup_exact("nvidia", "0x1f11", "550.120", "mul_mm_cm1", "q4_K", "none", 4095, 512, 14336) == nullptr);
+    CHECK(db.lookup_exact("nvidia", "0x1f11", "550.120", "mul_mm_cm1", "q4_K", "none", 4096, 511, 14336) == nullptr);
+    CHECK(db.lookup_exact("nvidia", "0x1f11", "550.120", "mul_mm_cm1", "q4_K", "none", 4096, 512, 14335) == nullptr);
+
+    // Tile selection simulation honors verified hit.
+    const std::vector<mock_tile_cfg> tiles = {
+        { 32u, 32u, 16u },
+        { 64u, 64u, 32u },
+        { 128u, 128u, 64u },
+    };
+    const uint32_t nv_raw = (550u << 22) | (120u << 14);
+    CHECK(apply_autotune_hint_sim(db, false, 0x10deu, 0x1f11u, nv_raw, "mul_mm_cm1", "q4_K", 4096, 512, 14336, tiles, 1u) == 2u);
+    CHECK(apply_autotune_hint_sim(db, false, 0x10deu, 0x1f11u, nv_raw, "mul_mm_cm1", "q4_K", 2048, 512, 14336, tiles, 1u) == 1u);
+
+    // Honeykrisp AGX BF16 128x128 ban overrides even a valid DB entry.
+    const std::string hk_bf16_json = make_canonical_db_json(
+        "apple", "0x0001", "27.0.0", "mul_mm_cm1", "bf16", "none",
+        4096, 512, 4096, "{\"tile_bm\":128,\"tile_bn\":128,\"tile_bk\":64}");
+    ggml_vk_autotune::ggml_vk_autotune_db hk_db;
+    CHECK(hk_db.load_from_json(hk_bf16_json, err));
+    const uint32_t hk_raw = (27u << 22);
+    CHECK(apply_autotune_hint_sim(hk_db, true, 0x0000u, 0x0001u, hk_raw, "mul_mm_cm1", "bf16", 4096, 512, 4096, tiles, 1u) == 1u);
+}
+
+void test_autotune_fail_closed_json(test_state & st) {
+    ggml_vk_autotune::ggml_vk_autotune_db db;
+    std::string err;
+
+    auto expect_reject = [&](const std::string & payload) {
+        CHECK(!db.load_from_json(payload, err));
+        CHECK(!db.is_loaded());
+        CHECK(db.size() == 0u);
+        CHECK(!err.empty());
+    };
+
+    expect_reject("");
+    expect_reject("{}");
+    expect_reject("[]");
+    expect_reject("{\"schema\":\"sandrune.autotune_db_ke05.v2\",\"entries\":{}}");
+    expect_reject("{\"schema\":\"sandrune.autotune_db_ke05.v1\"}");
+    expect_reject("{\"schema\":\"sandrune.autotune_db_ke05.v1\",\"entries\":{}} trailing");
+    expect_reject("{\"schema\":\"sandrune.autotune_db_ke05.v1\",\"schema\":\"sandrune.autotune_db_ke05.v1\",\"entries\":{}}");
+
+    // Non-WIN verdict and candidate >= baseline
+    expect_reject(make_canonical_db_json("nvidia", "0x1f11", "550.120", "mul_mm", "q4_K", "none", 64, 64, 64, "{\"tile_bm\":64}", 1000.0, 900.0, "LOSS"));
+    expect_reject(make_canonical_db_json("nvidia", "0x1f11", "550.120", "mul_mm", "q4_K", "none", 64, 64, 64, "{\"tile_bm\":64}", 1000.0, 900.0, "PASS_WIN"));
+    expect_reject(make_canonical_db_json("nvidia", "0x1f11", "550.120", "mul_mm", "q4_K", "none", 64, 64, 64, "{\"tile_bm\":64}", 1000.0, 1000.0, "WIN"));
+    expect_reject(make_canonical_db_json("nvidia", "0x1f11", "550.120", "mul_mm", "q4_K", "none", 64, 64, 64, "{\"tile_bm\":64}", 1000.0, 1100.0, "WIN"));
+
+    // Bad sha256 and timestamp
+    expect_reject(make_canonical_db_json("nvidia", "0x1f11", "550.120", "mul_mm", "q4_K", "none", 64, 64, 64, "{\"tile_bm\":64}", 1000.0, 900.0, "WIN", "AAAA"));
+    expect_reject(make_canonical_db_json("nvidia", "0x1f11", "550.120", "mul_mm", "q4_K", "none", 64, 64, 64, "{\"tile_bm\":64}", 1000.0, 900.0, "WIN",
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"));
+    expect_reject(make_canonical_db_json("nvidia", "0x1f11", "550.120", "mul_mm", "q4_K", "none", 64, 64, 64, "{\"tile_bm\":64}", 1000.0, 900.0, "WIN",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "2026-02-30T00:00:00Z"));
+
+    // Invalid config hints, env key with '=', duplicate keys, NaN
+    expect_reject(make_canonical_db_json("nvidia", "0x1f11", "550.120", "mul_mm", "q4_K", "none", 64, 64, 64, "{}"));
+    expect_reject(make_canonical_db_json("nvidia", "0x1f11", "550.120", "mul_mm", "q4_K", "none", 64, 64, 64, "{\"tile_bm\":0}"));
+    expect_reject(make_canonical_db_json("nvidia", "0x1f11", "550.120", "mul_mm", "q4_K", "none", 64, 64, 64, "{\"split_k\":-1}"));
+    expect_reject(make_canonical_db_json("nvidia", "0x1f11", "550.120", "mul_mm", "q4_K", "none", 64, 64, 64, "{\"tile_bm\":64,\"tile_bm\":128}"));
+    expect_reject(make_canonical_db_json("nvidia", "0x1f11", "550.120", "mul_mm", "q4_K", "none", 64, 64, 64, "{\"env_overrides\":{\"A=B\":\"1\"}}"));
+    expect_reject(make_canonical_db_json("nvidia", "0x1f11", "550.120", "mul_mm", "q4_K", "none", 64, 64, 64, "{\"extra\":NaN}"));
+    expect_reject(make_canonical_db_json("nvidia", "0x1f11", "550.120", "mul_mm", "q4_K", "none", 64, 64, 64, "{\"extra\":Infinity}"));
+
+    // Mismatched map key (extra space in key string)
+    std::string bad_map_key = make_canonical_db_json("nvidia", "0x1f11", "550.120", "mul_mm", "q4_K", "none", 64, 64, 64, "{\"tile_bm\":64}");
+    const size_t kpos = bad_map_key.find("64,64,64]");
+    CHECK(kpos != std::string::npos);
+    if (kpos != std::string::npos) {
+        bad_map_key.replace(kpos, 9u, "64, 64, 64]");
+        expect_reject(bad_map_key);
+    }
+
+    // Float syntax for integer dimension m
+    std::string float_m = make_canonical_db_json("nvidia", "0x1f11", "550.120", "mul_mm", "q4_K", "none", 64, 64, 64, "{\"tile_bm\":64}");
+    const size_t mpos = float_m.find("\"m\":64");
+    CHECK(mpos != std::string::npos);
+    if (mpos != std::string::npos) {
+        float_m.replace(mpos, 6u, "\"m\":64.0");
+        expect_reject(float_m);
+    }
+
+    // Excess nesting depth inside config
+    std::string deep = "{\"a\":";
+    for (int i = 0; i < 24; ++i) deep += "[";
+    deep += "1";
+    for (int i = 0; i < 24; ++i) deep += "]";
+    deep += "}";
+    expect_reject(make_canonical_db_json("nvidia", "0x1f11", "550.120", "mul_mm", "q4_K", "none", 64, 64, 64, deep.c_str()));
+}
+
+#if !defined(_WIN32)
+void test_autotune_fail_closed_files(test_state & st) {
+    char tmpl[] = "/tmp/sandrune_t13_XXXXXX";
+    char * dir = ::mkdtemp(tmpl);
+    CHECK(dir != nullptr);
+    if (dir == nullptr) {
+        return;
+    }
+    const std::string base(dir);
+    const std::string valid_path = base + "/valid.json";
+    const std::string link_path  = base + "/link.json";
+    const std::string empty_path = base + "/empty.json";
+    const std::string bad_path   = base + "/bad.json";
+    const std::string big_path   = base + "/big.json";
+
+    const std::string valid_json = make_canonical_db_json(
+        "nvidia", "0x1f11", "550.120", "mul_mm_cm1", "q4_K", "none",
+        4096, 512, 14336, "{\"tile_bm\":128,\"tile_bn\":128}");
+    CHECK(write_raw_file(valid_path, valid_json.data(), valid_json.size()));
+    CHECK(::symlink(valid_path.c_str(), link_path.c_str()) == 0);
+    CHECK(write_raw_file(empty_path, "", 0u));
+    CHECK(write_raw_file(bad_path, "{corrupt", 8u));
+
+    // Create oversized (> 16 MiB) sparse regular file.
+    const int big_fd = ::open(big_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    CHECK(big_fd >= 0);
+    if (big_fd >= 0) {
+        const off_t target = static_cast<off_t>(ggml_vk_autotune::kMaxDbFileBytes + 1u);
+        CHECK(::lseek(big_fd, target - 1, SEEK_SET) == target - 1);
+        CHECK(::write(big_fd, " ", 1) == 1);
+        ::close(big_fd);
+    }
+
+    ggml_vk_autotune::ggml_vk_autotune_db db;
+    std::string err;
+
+    // Valid file loads cleanly.
+    CHECK(db.load_from_file(valid_path, err));
+    CHECK(db.size() == 1u);
+
+    // Missing file fails closed (and clears prior loaded state!).
+    CHECK(!db.load_from_file(base + "/missing.json", err));
+    CHECK(!db.is_loaded() && db.size() == 0u);
+
+    // Symlink fails closed.
+    CHECK(!db.load_from_file(link_path, err));
+    CHECK(!db.is_loaded());
+
+    // Directory fails closed.
+    CHECK(!db.load_from_file(base, err));
+    CHECK(!db.is_loaded());
+
+    // Empty file fails closed.
+    CHECK(!db.load_from_file(empty_path, err));
+    CHECK(!db.is_loaded());
+
+    // Corrupt file fails closed.
+    CHECK(!db.load_from_file(bad_path, err));
+    CHECK(!db.is_loaded());
+
+    // Oversized file fails closed.
+    CHECK(!db.load_from_file(big_path, err));
+    CHECK(!db.is_loaded());
+
+    // Control char in path fails closed.
+    CHECK(!db.load_from_file(std::string("bad\npath.json"), err));
+    CHECK(!db.is_loaded());
+
+    ::unlink(link_path.c_str());
+    ::unlink(valid_path.c_str());
+    ::unlink(empty_path.c_str());
+    ::unlink(bad_path.c_str());
+    ::unlink(big_path.c_str());
+    ::rmdir(base.c_str());
+}
+#endif
+
+void test_tc_and_fp8_wired_matrix(test_state & st) {
+    // AGX 0x6f dense f16acc -> 128x128 BK=64; BF16 -> strictly rejected; FP8 -> always fallback F16.
+    ggml_vk_tc::tc_device_caps agx {};
+    agx.vendor                  = ggml_vk_tc::tc_vendor::APPLE_AGX;
+    agx.arch                    = ggml_vk_tc::tc_arch_gen::AGX_G13_G14;
+    agx.has_khr_coopmat         = true;
+    agx.has_bf16_coopmat        = true;
+    agx.subgroup_size           = 32u;
+    agx.max_shmem_bytes         = 32768u;
+    agx.hk_enable_coopmat_optin = true;
+
+    const ggml_vk_tc::tc_matmul_shape dense_f16 { 4096, 512, 4096, ggml_vk_tc::tc_op_dtype::Q4_K, ggml_vk_tc::tc_op_dtype::F16, false, false };
+    const auto p_agx = ggml_vk_tc::select_tensor_core_path(agx, dense_f16);
+    CHECK(p_agx.status == ggml_vk_tc::tc_status::OK);
+    CHECK(p_agx.path == ggml_vk_tc::tc_shader_path::AGX_0X6F_F16);
+    CHECK(p_agx.bm == 128u && p_agx.bn == 128u && p_agx.bk == 64u);
+    CHECK(ggml_vk_tc::verify_tile_plan_invariants(agx, dense_f16, p_agx));
+
+    const ggml_vk_tc::tc_matmul_shape dense_bf16 { 4096, 512, 4096, ggml_vk_tc::tc_op_dtype::BF16, ggml_vk_tc::tc_op_dtype::BF16, true, false };
+    const auto p_agx_bf16 = ggml_vk_tc::select_tensor_core_path(agx, dense_bf16);
+    CHECK(p_agx_bf16.status == ggml_vk_tc::tc_status::FALSIFIED_GUARD_REJECTED);
+    CHECK(p_agx_bf16.path == ggml_vk_tc::tc_shader_path::SCALAR_FALLBACK);
+    CHECK(ggml_vk_tc::verify_tile_plan_invariants(agx, dense_bf16, p_agx_bf16));
+
+    // FP8 guard rejects Honeykrisp AGX, Turing, RDNA2, and small decode batches.
+    ggml_vk_fp8::config_t fp8_cfg {};
+    fp8_cfg.enabled        = true;
+    fp8_cfg.requested_mode = ggml_vk_fp8::gemm_mode_t::FP8_E4M3;
+
+    ggml_vk_fp8::device_caps_t fp8_agx {};
+    fp8_agx.vendor            = ggml_vk_fp8::vendor_t::APPLE;
+    fp8_agx.is_honeykrisp_agx = true;
+    fp8_agx.has_fp8_coopmat   = true;
+    const auto d_agx = ggml_vk_fp8::ggml_vk_select_fp8_gemm_mode(fp8_agx, { 4096u, 128u, 4096u }, fp8_cfg);
+    CHECK(!d_agx.use_quant_gemm);
+    CHECK(d_agx.mode == ggml_vk_fp8::gemm_mode_t::FALLBACK_F16);
+
+    ggml_vk_fp8::device_caps_t fp8_ada {};
+    fp8_ada.vendor           = ggml_vk_fp8::vendor_t::NVIDIA;
+    fp8_ada.arch_version     = 89u;
+    fp8_ada.has_nv_coopmat2  = true;
+    fp8_ada.has_fp8_coopmat  = true;
+    fp8_ada.has_bf16_support = true;
+    const auto d_ada_ok = ggml_vk_fp8::ggml_vk_select_fp8_gemm_mode(fp8_ada, { 4096u, 128u, 4096u }, fp8_cfg);
+    CHECK(d_ada_ok.use_quant_gemm);
+    CHECK(d_ada_ok.mode == ggml_vk_fp8::gemm_mode_t::FP8_E4M3);
+    const auto d_ada_dec = ggml_vk_fp8::ggml_vk_select_fp8_gemm_mode(fp8_ada, { 4096u, 1u, 4096u }, fp8_cfg);
+    CHECK(!d_ada_dec.use_quant_gemm);
+    CHECK(d_ada_dec.reason == ggml_vk_fp8::fallback_reason_t::DECODE_BATCH_TOO_SMALL);
+}
+
+void test_real_python_fixture_if_provided(test_state & st, const char * fixture_path) {
+    if (fixture_path == nullptr || fixture_path[0] == '\0') {
+        return;
+    }
+    ggml_vk_autotune::ggml_vk_autotune_db db;
+    std::string err;
+    CHECK(db.load_from_file(fixture_path, err));
+    if (!err.empty()) {
+        std::fprintf(stderr, "Fixture load error for %s: %s\n", fixture_path, err.c_str());
+    }
+    CHECK(db.is_loaded());
+    CHECK(db.size() >= 1u);
+    const auto * hit = db.lookup_exact("nvidia", "0x1f11", "550.120", "mul_mm_cm1", "q4_K", "none", 4096, 512, 14336);
+    CHECK(hit != nullptr);
+    if (hit != nullptr) {
+        CHECK(hit->config.has_tile_bm && hit->config.tile_bm == 128u);
+        CHECK(hit->config.has_tile_bn && hit->config.tile_bn == 128u);
+        CHECK(hit->config.has_tile_bk && hit->config.tile_bk == 64u);
+        CHECK(hit->config.has_n_warps && hit->config.n_warps == 8u);
+        CHECK(hit->config.has_split_k && hit->config.split_k == 1u);
+    }
+    const auto * mmv = db.lookup_exact("apple", "0x0001", "27.0.0", "mul_mat_vec", "q4_K", "none", 4096, 1, 4096);
+    CHECK(mmv != nullptr);
+    if (mmv != nullptr) {
+        CHECK(mmv->config.pipeline_name == "dequant_mul_mat_vec_q4_K_f16");
+    }
+    std::printf("Cross-checked real autotune_db.py fixture: %s (%zu entries)\n", fixture_path, db.size());
+}
+
+} // namespace
+
+int main(int argc, char ** argv) {
+    test_state st {};
+    test_helpers_and_identity(st);
+    test_autotune_valid_and_isolation(st);
+    test_autotune_fail_closed_json(st);
+#if !defined(_WIN32)
+    test_autotune_fail_closed_files(st);
+#endif
+    test_tc_and_fp8_wired_matrix(st);
+
+    if (argc >= 3 && std::strcmp(argv[1], "--fixture") == 0) {
+        test_real_python_fixture_if_provided(st, argv[2]);
+    }
+
+    if (st.failures != 0) {
+        std::fprintf(stderr, "FAILED: %d / %d checks failed\n", st.failures, st.checks);
+        return 1;
+    }
+    std::printf("PASSED: %d / %d checks\n", st.checks, st.checks);
+    return 0;
+}

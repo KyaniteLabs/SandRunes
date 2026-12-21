@@ -1,5 +1,8 @@
 #include "ggml-vulkan-common.h"
 #include "ggml-vulkan-prefill-fusion.h"
+#include "ggml-vulkan-tensor-core-select.h"
+#include "ggml-vulkan-fp8-guard.h"
+#include "ggml-vulkan-autotune-hook.h"
 #include "ggml-qsa.h"
 #include <charconv>
 #include <cinttypes>
@@ -9359,6 +9362,431 @@ static std::string ggml_vk_drm_kernel_driver(int64_t major, int64_t minor) {
     return "";
 }
 
+struct ggml_vk_tier13_device_state {
+    bool tc_select_enabled = false;
+    bool fp8_guard_enabled = false;
+    bool autotune_loaded   = false;
+    ggml_vk_tc::tc_device_caps tc_caps {};
+    ggml_vk_fp8::device_caps_t fp8_caps {};
+    std::string vendor_slug;
+    std::string device_id_hex;
+    std::string driver_version_str;
+    std::string mm_op_name;
+    ggml_vk_autotune::ggml_vk_autotune_db autotune_db;
+    std::mutex log_mtx;
+    std::unordered_set<std::string> logged_events;
+};
+
+static std::atomic<bool> g_vk_tier13_any_enabled { false };
+static std::mutex g_vk_tier13_mtx;
+static std::unordered_map<size_t, std::shared_ptr<ggml_vk_tier13_device_state>> g_vk_tier13_states;
+
+static bool ggml_vk_tier13_log_once(const std::shared_ptr<ggml_vk_tier13_device_state> & state, const std::string & key) {
+    static constexpr size_t kMaxLoggedEvents = 256u;
+    std::lock_guard<std::mutex> lock(state->log_mtx);
+    if (state->logged_events.size() >= kMaxLoggedEvents) {
+        return false;
+    }
+    return state->logged_events.insert(key).second;
+}
+
+static std::shared_ptr<ggml_vk_tier13_device_state> ggml_vk_tier13_get_state(size_t idx) {
+    if (!g_vk_tier13_any_enabled.load(std::memory_order_acquire)) {
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lock(g_vk_tier13_mtx);
+    const auto it = g_vk_tier13_states.find(idx);
+    return it == g_vk_tier13_states.end() ? nullptr : it->second;
+}
+
+static const char * ggml_vk_tc_path_name(ggml_vk_tc::tc_shader_path path) noexcept {
+    switch (path) {
+        case ggml_vk_tc::tc_shader_path::SCALAR_FALLBACK: return "SCALAR_FALLBACK";
+        case ggml_vk_tc::tc_shader_path::KHR_COOPMAT_F16: return "KHR_COOPMAT_F16";
+        case ggml_vk_tc::tc_shader_path::KHR_COOPMAT_I8:  return "KHR_COOPMAT_I8";
+        case ggml_vk_tc::tc_shader_path::KHR_COOPMAT_FP8: return "KHR_COOPMAT_FP8";
+        case ggml_vk_tc::tc_shader_path::NV_COOPMAT2_F16: return "NV_COOPMAT2_F16";
+        case ggml_vk_tc::tc_shader_path::NV_COOPMAT2_FP8: return "NV_COOPMAT2_FP8";
+        case ggml_vk_tc::tc_shader_path::NV_COOPMAT2_FP4: return "NV_COOPMAT2_FP4";
+        case ggml_vk_tc::tc_shader_path::AMD_WMMA_F16:    return "AMD_WMMA_F16";
+        case ggml_vk_tc::tc_shader_path::AMD_WMMA_BF16:   return "AMD_WMMA_BF16";
+        case ggml_vk_tc::tc_shader_path::AMD_WMMA_FP8:    return "AMD_WMMA_FP8";
+        case ggml_vk_tc::tc_shader_path::INTEL_DPAS_F16:  return "INTEL_DPAS_F16";
+        case ggml_vk_tc::tc_shader_path::INTEL_DPAS_INT8: return "INTEL_DPAS_INT8";
+        case ggml_vk_tc::tc_shader_path::AGX_0X6F_F16:    return "AGX_0X6F_F16";
+    }
+    return "UNKNOWN";
+}
+
+static ggml_vk_tc::tc_vendor ggml_vk_map_tc_vendor(uint32_t vendor_id, bool is_honeykrisp) noexcept {
+    if (is_honeykrisp || vendor_id == VK_VENDOR_ID_APPLE) {
+        return ggml_vk_tc::tc_vendor::APPLE_AGX;
+    }
+    switch (vendor_id) {
+        case VK_VENDOR_ID_NVIDIA: return ggml_vk_tc::tc_vendor::NVIDIA;
+        case VK_VENDOR_ID_AMD:    return ggml_vk_tc::tc_vendor::AMD;
+        case VK_VENDOR_ID_INTEL:  return ggml_vk_tc::tc_vendor::INTEL;
+        default:                  return ggml_vk_tc::tc_vendor::UNKNOWN;
+    }
+}
+
+static ggml_vk_tc::tc_arch_gen ggml_vk_map_tc_arch(
+        uint32_t vendor_id,
+        vk_device_architecture arch,
+        bool is_honeykrisp,
+        bool has_fp4,
+        bool has_float8_cm) noexcept {
+    if (is_honeykrisp || vendor_id == VK_VENDOR_ID_APPLE) {
+        return ggml_vk_tc::tc_arch_gen::AGX_G13_G14;
+    }
+    switch (vendor_id) {
+        case VK_VENDOR_ID_NVIDIA:
+            if (arch == vk_device_architecture::NVIDIA_PRE_TURING) {
+                return ggml_vk_tc::tc_arch_gen::UNKNOWN;
+            }
+            if (arch == vk_device_architecture::NVIDIA_TURING) {
+                return ggml_vk_tc::tc_arch_gen::NV_TURING;
+            }
+            if (has_fp4) {
+                return ggml_vk_tc::tc_arch_gen::NV_BLACKWELL;
+            }
+            if (has_float8_cm) {
+                return ggml_vk_tc::tc_arch_gen::NV_ADA;
+            }
+            return ggml_vk_tc::tc_arch_gen::NV_AMPERE;
+        case VK_VENDOR_ID_AMD:
+            if (arch == vk_device_architecture::AMD_RDNA4) return ggml_vk_tc::tc_arch_gen::AMD_RDNA4;
+            if (arch == vk_device_architecture::AMD_RDNA3) return ggml_vk_tc::tc_arch_gen::AMD_RDNA3;
+            if (arch == vk_device_architecture::AMD_RDNA2) return ggml_vk_tc::tc_arch_gen::AMD_RDNA2;
+            return ggml_vk_tc::tc_arch_gen::UNKNOWN;
+        case VK_VENDOR_ID_INTEL:
+            if (arch == vk_device_architecture::INTEL_XE2) return ggml_vk_tc::tc_arch_gen::INTEL_XE2;
+            if (arch == vk_device_architecture::INTEL_XE1) return ggml_vk_tc::tc_arch_gen::INTEL_XE_HPG;
+            return ggml_vk_tc::tc_arch_gen::UNKNOWN;
+        default:
+            return ggml_vk_tc::tc_arch_gen::UNKNOWN;
+    }
+}
+
+static uint32_t ggml_vk_map_fp8_arch_version(
+        uint32_t vendor_id,
+        vk_device_architecture arch,
+        bool is_honeykrisp,
+        bool has_fp4,
+        bool has_float8_cm) noexcept {
+    if (is_honeykrisp || vendor_id == VK_VENDOR_ID_APPLE) {
+        return 0u;
+    }
+    switch (vendor_id) {
+        case VK_VENDOR_ID_NVIDIA:
+            if (arch == vk_device_architecture::NVIDIA_PRE_TURING) return 70u;
+            if (arch == vk_device_architecture::NVIDIA_TURING)     return 75u;
+            if (has_fp4)                                           return 100u;
+            if (has_float8_cm)                                     return 89u;
+            return 80u;
+        case VK_VENDOR_ID_AMD:
+            if (arch == vk_device_architecture::AMD_RDNA4) return 1200u;
+            if (arch == vk_device_architecture::AMD_RDNA3) return 1100u;
+            if (arch == vk_device_architecture::AMD_RDNA2) return 1030u;
+            if (arch == vk_device_architecture::AMD_RDNA1) return 1010u;
+            return 0u;
+        case VK_VENDOR_ID_INTEL:
+            if (arch == vk_device_architecture::INTEL_XE2) return 20u;
+            if (arch == vk_device_architecture::INTEL_XE1) return 12u;
+            return 9u;
+        default:
+            return 0u;
+    }
+}
+
+static bool ggml_vk_map_tc_dtype(ggml_type t, ggml_vk_tc::tc_op_dtype & out) noexcept {
+    switch (t) {
+        case GGML_TYPE_F16:     out = ggml_vk_tc::tc_op_dtype::F16;      return true;
+        case GGML_TYPE_BF16:    out = ggml_vk_tc::tc_op_dtype::BF16;     return true;
+        case GGML_TYPE_F8_E4M3: out = ggml_vk_tc::tc_op_dtype::FP8_E4M3; return true;
+        case GGML_TYPE_NVFP4:   out = ggml_vk_tc::tc_op_dtype::FP4_E2M1; return true;
+        case GGML_TYPE_Q4_K:    out = ggml_vk_tc::tc_op_dtype::Q4_K;     return true;
+        case GGML_TYPE_Q8_0:    out = ggml_vk_tc::tc_op_dtype::Q8_0;     return true;
+        default: return false;
+    }
+}
+
+static void ggml_vk_tier13_init_device(
+        const vk_device & device,
+        bool has_shader_float8_cm,
+        bool has_mxfp8_block32) {
+    const bool tc_optin  = (ggml_vk_parse_bool_env("SANDRUNE_VK_TC_SELECT") == 1);
+    const bool fp8_optin = (ggml_vk_parse_bool_env("SANDRUNE_VK_FP8_GUARD") == 1);
+    const char * db_env  = std::getenv("SANDRUNE_AUTOTUNE_DB");
+    const bool db_optin  = (db_env != nullptr && db_env[0] != '\0');
+    if (!tc_optin && !fp8_optin && !db_optin) {
+        return;
+    }
+
+    const bool is_hk = ggml_vk_is_honeykrisp(device->driver_id);
+    const bool is_amd_prop = (device->vendor_id == VK_VENDOR_ID_AMD &&
+                              device->driver_id == vk::DriverId::eAmdProprietary);
+
+    auto state = std::make_shared<ggml_vk_tier13_device_state>();
+    state->tc_select_enabled  = tc_optin;
+    state->fp8_guard_enabled  = fp8_optin;
+    state->vendor_slug        = ggml_vk_autotune::vk_vendor_slug(device->vendor_id, is_hk);
+    state->device_id_hex      = ggml_vk_autotune::format_vk_device_id_hex(device->properties.deviceID);
+    state->driver_version_str = ggml_vk_autotune::format_vk_driver_version(
+        device->vendor_id, device->properties.driverVersion, is_amd_prop);
+    state->mm_op_name         = device->coopmat2 ? "mul_mm_cm2"
+                                                 : (device->coopmat_support ? "mul_mm_cm1" : "mul_mm");
+
+    if (tc_optin) {
+        ggml_vk_tc::tc_device_caps caps {};
+        caps.vendor                  = ggml_vk_map_tc_vendor(device->vendor_id, is_hk);
+        caps.arch                    = ggml_vk_map_tc_arch(device->vendor_id, device->architecture, is_hk, device->ocp_fp4, has_shader_float8_cm);
+        caps.has_khr_coopmat         = device->coopmat_support;
+        caps.has_nv_coopmat2         = device->coopmat2;
+        caps.has_khr_float8          = has_shader_float8_cm;
+        caps.has_fp4                 = device->ocp_fp4;
+        caps.has_bf16_coopmat        = device->coopmat_bf16_support;
+        caps.has_int8_coopmat        = device->coopmat_int_support;
+        caps.subgroup_size           = device->subgroup_size;
+        caps.max_shmem_bytes         = device->properties.limits.maxComputeSharedMemorySize;
+        caps.driver_major            = (device->properties.driverVersion >> 22) & 0x3FFu;
+        caps.driver_minor            = (device->vendor_id == VK_VENDOR_ID_NVIDIA)
+                                           ? ((device->properties.driverVersion >> 14) & 0xFFu)
+                                           : ((device->properties.driverVersion >> 12) & 0x3FFu);
+        caps.hk_enable_coopmat_optin = is_hk && device->coopmat_support;
+        state->tc_caps = caps;
+
+        ggml_vk_tc::tc_matmul_shape probe {};
+        probe.m       = 4096;
+        probe.n       = 128;
+        probe.k       = 4096;
+        probe.a_dtype = ggml_vk_tc::tc_op_dtype::F16;
+        probe.b_dtype = ggml_vk_tc::tc_op_dtype::F16;
+        const ggml_vk_tc::tc_tile_plan plan = ggml_vk_tc::select_tensor_core_path(caps, probe);
+        const bool inv_ok = ggml_vk_tc::verify_tile_plan_invariants(caps, probe, plan);
+        if (inv_ok) {
+            GGML_LOG_INFO("ggml_vulkan: SANDRUNE_VK_TC_SELECT dev=%s (%s %s) probe_path=%s status=%u tile=%ux%ux%u shmem=%u reason=%s\n",
+                device->name.c_str(), state->vendor_slug.c_str(), state->device_id_hex.c_str(),
+                ggml_vk_tc_path_name(plan.path), static_cast<unsigned>(plan.status),
+                plan.bm, plan.bn, plan.bk, plan.est_shmem_bytes, plan.reason);
+        } else {
+            GGML_LOG_WARN("ggml_vulkan: SANDRUNE_VK_TC_SELECT dev=%s invariant check failed; failing closed to existing path\n",
+                device->name.c_str());
+        }
+    }
+
+    if (fp8_optin) {
+        ggml_vk_fp8::device_caps_t caps {};
+        caps.vendor            = is_hk ? ggml_vk_fp8::vendor_t::APPLE
+                                       : ggml_vk_fp8::vendor_from_pci_id(device->vendor_id);
+        caps.arch_version      = ggml_vk_map_fp8_arch_version(
+            device->vendor_id, device->architecture, is_hk, device->ocp_fp4, has_shader_float8_cm);
+        caps.has_nv_coopmat2   = device->coopmat2;
+        caps.has_fp8_coopmat   = has_shader_float8_cm;
+        caps.has_mxfp8_block32 = has_mxfp8_block32;
+        caps.has_int8_coopmat  = device->coopmat_int_support;
+        caps.has_bf16_support  = device->bf16;
+        caps.is_honeykrisp_agx = is_hk || (device->vendor_id == VK_VENDOR_ID_APPLE);
+        state->fp8_caps = caps;
+
+        ggml_vk_fp8::config_t cfg {};
+        cfg.enabled              = true;
+        cfg.requested_mode       = ggml_vk_fp8::gemm_mode_t::FP8_E4M3;
+        cfg.prefer_bf16_fallback = device->bf16;
+        const ggml_vk_fp8::gemm_shape_t probe { 4096u, 128u, 4096u };
+        const ggml_vk_fp8::dispatch_decision_t dec =
+            ggml_vk_fp8::ggml_vk_select_fp8_gemm_mode(caps, probe, cfg);
+        GGML_LOG_INFO("ggml_vulkan: SANDRUNE_VK_FP8_GUARD dev=%s (%s %s) fp8_eligible=%d mode=%s reason=%s\n",
+            device->name.c_str(), state->vendor_slug.c_str(), state->device_id_hex.c_str(),
+            dec.use_quant_gemm ? 1 : 0,
+            ggml_vk_fp8::mode_name(dec.mode),
+            ggml_vk_fp8::reason_name(dec.reason));
+    }
+
+    if (db_optin) {
+        std::string err;
+        if (state->autotune_db.load_from_file(db_env, err)) {
+            state->autotune_loaded = true;
+            GGML_LOG_INFO("ggml_vulkan: SANDRUNE_AUTOTUNE_DB dev=%s loaded '%s' (%zu verified WIN entries; id=%s:%s:%s)\n",
+                device->name.c_str(), db_env, state->autotune_db.size(),
+                state->vendor_slug.c_str(), state->device_id_hex.c_str(), state->driver_version_str.c_str());
+        } else {
+            GGML_LOG_WARN("ggml_vulkan: SANDRUNE_AUTOTUNE_DB '%s' rejected (%s); continuing with default dispatch\n",
+                db_env, err.c_str());
+        }
+    }
+
+    if (state->tc_select_enabled || state->fp8_guard_enabled || state->autotune_loaded) {
+        std::lock_guard<std::mutex> lock(g_vk_tier13_mtx);
+        g_vk_tier13_states[device->idx] = std::move(state);
+        g_vk_tier13_any_enabled.store(true, std::memory_order_release);
+    }
+}
+
+static bool ggml_vk_tier13_check_mul_mm(
+        const vk_device & device,
+        ggml_type src0_type,
+        ggml_type b_type,
+        int64_t m,
+        int64_t n,
+        int64_t k,
+        bool f16acc,
+        bool is_moe_id) {
+    const auto state = ggml_vk_tier13_get_state(device->idx);
+    if (!state) {
+        return false;
+    }
+
+    if (state->tc_select_enabled) {
+        ggml_vk_tc::tc_op_dtype ad {};
+        ggml_vk_tc::tc_op_dtype bd {};
+        if (ggml_vk_map_tc_dtype(src0_type, ad) && ggml_vk_map_tc_dtype(b_type, bd)) {
+            ggml_vk_tc::tc_matmul_shape shape {};
+            shape.m         = m;
+            shape.n         = n;
+            shape.k         = k;
+            shape.a_dtype   = ad;
+            shape.b_dtype   = bd;
+            shape.acc_f32   = !f16acc;
+            shape.is_moe_id = is_moe_id;
+            const ggml_vk_tc::tc_tile_plan plan = ggml_vk_tc::select_tensor_core_path(state->tc_caps, shape);
+            const bool inv_ok = ggml_vk_tc::verify_tile_plan_invariants(state->tc_caps, shape, plan);
+            const std::string key = "tc:" + std::string(ggml_type_name(src0_type)) + ":" +
+                                    std::string(ggml_type_name(b_type)) + ":" +
+                                    (f16acc ? "f16acc" : "f32acc") + ":" +
+                                    (inv_ok ? "ok" : "invfail") + ":" +
+                                    std::to_string(static_cast<unsigned>(plan.path)) + ":" +
+                                    std::to_string(static_cast<unsigned>(plan.status));
+            if (ggml_vk_tier13_log_once(state, key)) {
+                if (!inv_ok || plan.status == ggml_vk_tc::tc_status::FALSIFIED_GUARD_REJECTED) {
+                    GGML_LOG_WARN("ggml_vulkan: SANDRUNE_VK_TC_SELECT dev=%s a=%s b=%s fail-closed path=%s status=%u inv=%d reason=%s\n",
+                        device->name.c_str(), ggml_type_name(src0_type), ggml_type_name(b_type),
+                        ggml_vk_tc_path_name(plan.path), static_cast<unsigned>(plan.status),
+                        inv_ok ? 1 : 0, plan.reason);
+                } else {
+                    GGML_LOG_INFO("ggml_vulkan: SANDRUNE_VK_TC_SELECT dev=%s a=%s b=%s path=%s status=%u tile=%ux%ux%u reason=%s\n",
+                        device->name.c_str(), ggml_type_name(src0_type), ggml_type_name(b_type),
+                        ggml_vk_tc_path_name(plan.path), static_cast<unsigned>(plan.status),
+                        plan.bm, plan.bn, plan.bk, plan.reason);
+                }
+            }
+        }
+    }
+
+    if (state->fp8_guard_enabled && (src0_type == GGML_TYPE_F8_E4M3 || b_type == GGML_TYPE_F8_E4M3)) {
+        ggml_vk_fp8::config_t cfg {};
+        cfg.enabled              = true;
+        cfg.requested_mode       = ggml_vk_fp8::gemm_mode_t::FP8_E4M3;
+        cfg.prefer_bf16_fallback = device->bf16;
+        const ggml_vk_fp8::gemm_shape_t shape {
+            m > 0 ? static_cast<uint64_t>(m) : 0u,
+            n > 0 ? static_cast<uint64_t>(n) : 0u,
+            k > 0 ? static_cast<uint64_t>(k) : 0u,
+        };
+        const ggml_vk_fp8::dispatch_decision_t dec =
+            ggml_vk_fp8::ggml_vk_select_fp8_gemm_mode(state->fp8_caps, shape, cfg);
+        const std::string key = "fp8:" + std::string(ggml_vk_fp8::mode_name(dec.mode)) + ":" +
+                                std::string(ggml_vk_fp8::reason_name(dec.reason));
+        if (ggml_vk_tier13_log_once(state, key)) {
+            GGML_LOG_INFO("ggml_vulkan: SANDRUNE_VK_FP8_GUARD dev=%s a=%s m=%" PRId64 " n=%" PRId64 " k=%" PRId64 " mode=%s reason=%s quant=%d\n",
+                device->name.c_str(), ggml_type_name(src0_type), m, n, k,
+                ggml_vk_fp8::mode_name(dec.mode), ggml_vk_fp8::reason_name(dec.reason),
+                dec.use_quant_gemm ? 1 : 0);
+        }
+        if (!dec.use_quant_gemm && src0_type == GGML_TYPE_F8_E4M3 &&
+            device->pipeline_dequant[GGML_TYPE_F8_E4M3] != nullptr) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+static uint32_t ggml_vk_tier13_apply_autotune_tile(
+        const vk_device & device,
+        const std::vector<vk_matmul_pipeline_pair> & configs,
+        uint32_t default_idx,
+        uint32_t m,
+        uint32_t n,
+        uint32_t k,
+        bool mul_mat_id,
+        ggml_type src0_type) {
+    const auto state = ggml_vk_tier13_get_state(device->idx);
+    if (!state || !state->autotune_loaded || configs.empty()) {
+        return default_idx;
+    }
+    const std::string op = mul_mat_id ? "mul_mat_id" : state->mm_op_name;
+    const ggml_vk_autotune::db_entry * hit = state->autotune_db.lookup_exact(
+        state->vendor_slug,
+        state->device_id_hex,
+        state->driver_version_str,
+        op,
+        ggml_type_name(src0_type),
+        "none",
+        static_cast<int64_t>(m),
+        static_cast<int64_t>(n),
+        static_cast<int64_t>(k));
+    if (hit == nullptr) {
+        return default_idx;
+    }
+    const bool is_hk = ggml_vk_is_honeykrisp(device->driver_id);
+    if (hit->config.has_tile_bm && hit->config.has_tile_bn) {
+        for (uint32_t i = 0u; i < static_cast<uint32_t>(configs.size()); ++i) {
+            const vk_pipeline & p = configs[i].unaligned;
+            if (!p) {
+                continue;
+            }
+            if (is_hk && src0_type == GGML_TYPE_BF16 && p->wg_denoms[0] >= 128u && p->wg_denoms[1] >= 128u) {
+                continue;
+            }
+            if (ggml_vk_autotune::entry_matches_tile_dims(hit->config, p->wg_denoms[0], p->wg_denoms[1])) {
+                const std::string key = "at:" + op + ":" + std::string(ggml_type_name(src0_type)) + ":" +
+                                        std::to_string(m) + "x" + std::to_string(n) + "x" + std::to_string(k);
+                if (ggml_vk_tier13_log_once(state, key)) {
+                    GGML_LOG_INFO("ggml_vulkan: SANDRUNE_AUTOTUNE_DB hit op=%s quant=%s shape=%ux%ux%u tile=%ux%u speedup=%.2f%%\n",
+                        op.c_str(), ggml_type_name(src0_type), m, n, k,
+                        p->wg_denoms[0], p->wg_denoms[1], hit->speedup_pct);
+                }
+                return i;
+            }
+        }
+    }
+    return default_idx;
+}
+
+static void ggml_vk_tier13_query_mmv(
+        const vk_device & device,
+        ggml_type src0_type,
+        int64_t m,
+        int64_t n,
+        int64_t k,
+        const char * selected_pipeline) {
+    const auto state = ggml_vk_tier13_get_state(device->idx);
+    if (!state || !state->autotune_loaded) {
+        return;
+    }
+    const ggml_vk_autotune::db_entry * hit = state->autotune_db.lookup_exact(
+        state->vendor_slug,
+        state->device_id_hex,
+        state->driver_version_str,
+        "mul_mat_vec",
+        ggml_type_name(src0_type),
+        "none",
+        m, n, k);
+    if (hit == nullptr) {
+        return;
+    }
+    const std::string key = "at:mmv:" + std::string(ggml_type_name(src0_type)) + ":" +
+                            std::to_string(m) + "x" + std::to_string(n) + "x" + std::to_string(k);
+    if (ggml_vk_tier13_log_once(state, key)) {
+        GGML_LOG_INFO("ggml_vulkan: SANDRUNE_AUTOTUNE_DB hit op=mul_mat_vec quant=%s shape=%" PRId64 "x%" PRId64 "x%" PRId64 " active=%s hint=%s speedup=%.2f%%\n",
+            ggml_type_name(src0_type), m, n, k,
+            selected_pipeline ? selected_pipeline : "",
+            hit->config.pipeline_name.empty() ? "(none)" : hit->config.pipeline_name.c_str(),
+            hit->speedup_pct);
+    }
+}
+
 vk_device ggml_vk_get_device(size_t idx) {
     VK_LOG_DEBUG("ggml_vk_get_device(" << idx << ")");
 
@@ -10668,6 +11096,12 @@ vk_device ggml_vk_get_device(size_t idx) {
         } else if (device->tunables.mmvq_override == 1) {
             device->mmvq_mode = 1;
         }
+
+        ggml_vk_tier13_init_device(
+            device,
+            shader_float8_extension && shader_float8_features.shaderFloat8CooperativeMatrix,
+            ocp_microscaling_extension && shader_float8_extension &&
+                ocp_microscaling_features.shaderFloat8UnsignedE8M0);
 
         // publish the device only when it is fully built
         vk_instance.devices[idx] = device;
@@ -12193,21 +12627,33 @@ static const std::vector<vk_matmul_pipeline_pair> * ggml_vk_get_mul_mat_mat_pipe
     return &it->second;
 }
 
-static vk_pipeline ggml_vk_guess_matmul_pipeline_map(ggml_backend_vk_context * ctx,
+static uint32_t ggml_vk_select_matmul_cfg_idx(
+        ggml_backend_vk_context * ctx,
         const std::vector<vk_matmul_pipeline_pair>& configs,
-        uint32_t m, uint32_t n, bool aligned, bool mul_mat_id, uint32_t k = 0) {
+        uint32_t m, uint32_t n, bool mul_mat_id, uint32_t k,
+        ggml_type src0_type = GGML_TYPE_COUNT) {
     auto& selector = mul_mat_id ? ctx->device->matmul_id_tile_selector : ctx->device->matmul_tile_selector;
     uint32_t idx = selector(m, n, k, ctx->device->shader_core_count, configs);
     if (idx >= configs.size()) idx = (uint32_t)configs.size() - 1;
+    if (g_vk_tier13_any_enabled.load(std::memory_order_relaxed) && src0_type != GGML_TYPE_COUNT) {
+        idx = ggml_vk_tier13_apply_autotune_tile(ctx->device, configs, idx, m, n, k, mul_mat_id, src0_type);
+    }
+    return idx;
+}
+
+static vk_pipeline ggml_vk_guess_matmul_pipeline_map(ggml_backend_vk_context * ctx,
+        const std::vector<vk_matmul_pipeline_pair>& configs,
+        uint32_t m, uint32_t n, bool aligned, bool mul_mat_id, uint32_t k = 0,
+        ggml_type src0_type = GGML_TYPE_COUNT) {
+    const uint32_t idx = ggml_vk_select_matmul_cfg_idx(ctx, configs, m, n, mul_mat_id, k, src0_type);
     return (aligned && configs[idx].aligned) ? configs[idx].aligned : configs[idx].unaligned;
 }
 
 static uint32_t ggml_vk_guess_matmul_pipeline_align_map(ggml_backend_vk_context * ctx,
         const std::vector<vk_matmul_pipeline_pair>& configs,
-        uint32_t m, uint32_t n, bool mul_mat_id, uint32_t k = 0) {
-    auto& selector = mul_mat_id ? ctx->device->matmul_id_tile_selector : ctx->device->matmul_tile_selector;
-    uint32_t idx = selector(m, n, k, ctx->device->shader_core_count, configs);
-    if (idx >= configs.size()) idx = (uint32_t)configs.size() - 1;
+        uint32_t m, uint32_t n, bool mul_mat_id, uint32_t k = 0,
+        ggml_type src0_type = GGML_TYPE_COUNT) {
+    const uint32_t idx = ggml_vk_select_matmul_cfg_idx(ctx, configs, m, n, mul_mat_id, k, src0_type);
     return configs[idx].align;
 }
 
@@ -12831,12 +13277,19 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
         ? nullptr
         : ggml_vk_get_mul_mat_mat_pipeline_map(ctx, mmp_type_a, mmp_type_b, ggml_prec_get_acc(dst), false, false, src0_soa);
 
-    const bool qx_needs_dequant = bf16_to_f16 || mmp_map == nullptr || x_non_contig;
+    const bool fp8_force_fallback = g_vk_tier13_any_enabled.load(std::memory_order_relaxed)
+        ? ggml_vk_tier13_check_mul_mm(
+              ctx->device, src0->type, y_kernel_type,
+              static_cast<int64_t>(ne01), static_cast<int64_t>(ne11), static_cast<int64_t>(ne10),
+              ggml_vk_get_mul_mat_mat_f16acc(ctx, mmp_type_a, mmp_type_b, ggml_prec_get_acc(dst)),
+              false)
+        : false;
+    const bool qx_needs_dequant = bf16_to_f16 || fp8_force_fallback || mmp_map == nullptr || x_non_contig;
     const bool qy_needs_dequant = y_needs_reformat;
 
     if (qx_needs_dequant) {
-        // dequant src0 to f16
-        mmp_type_a = f16_type;
+        // dequant src0 to f16 (or bf16 if src0 is unverified BF16)
+        mmp_type_a = fp8_force_fallback ? GGML_TYPE_F16 : f16_type;
         mmp_map = ggml_vk_get_mul_mat_mat_pipeline_map(ctx, mmp_type_a, mmp_type_b, ggml_prec_get_acc(dst));
     }
 
@@ -12852,7 +13305,7 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
         }
     }
 
-    const uint32_t kpad = quantize_y ? 0 : ggml_vk_align_size(ne10, ggml_vk_guess_matmul_pipeline_align_map(ctx, *mmp_map, ne01, ne11, false, ne10));
+    const uint32_t kpad = quantize_y ? 0 : ggml_vk_align_size(ne10, ggml_vk_guess_matmul_pipeline_align_map(ctx, *mmp_map, ne01, ne11, false, ne10, mmp_type_a));
     const bool batch_aligned_a = qx_needs_dequant || (ne02 * ne03 <= 1) || (ggml_vk_batch_stride(src0) % 8) == 0;
     const bool batch_aligned_b = qy_needs_dequant || (ne12 * ne13 <= 1) || (ggml_vk_batch_stride(src1) % 8) == 0;
     const bool aligned = !quantize_y && ne10 == kpad && ne01 > 8 && ne11 > 8 && batch_aligned_a && batch_aligned_b;
@@ -12862,13 +13315,13 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
         use_stream_k = false;
     }
 
-    vk_pipeline pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, *mmp_map, ne01, ne11, aligned, false, ne10);
+    vk_pipeline pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, *mmp_map, ne01, ne11, aligned, false, ne10, mmp_type_a);
 
     const bool narrow_n = mmp_map->back().narrow_n_max != 0 && ne11 <= mmp_map->back().narrow_n_max;
     const uint32_t split_k = ggml_vk_guess_split_k(ctx, ne01, ne11, ne10, disable_split_k, pipeline, narrow_n, src0->type);
     const uint32_t stream_k_groups = use_stream_k ? ggml_vk_guess_stream_k_groups(ctx, pipeline, ne01, ne11, ne10, stride_d, ne12 * ne13, split_k, disable_split_k) : 0;
     if (use_stream_k && stream_k_groups == 0) {
-        pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, *regular_mmp_map, ne01, ne11, aligned, false, ne10);
+        pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, *regular_mmp_map, ne01, ne11, aligned, false, ne10, mmp_type_a);
     }
 
     if (needs_64b_indexing) {
@@ -13414,6 +13867,12 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
 
     if (ggml_nbytes(src0) > ctx->device->properties.limits.maxStorageBufferRange) {
         dmmv = ggml_vk_get_64b_indexing_pipeline(ctx, dmmv);
+    }
+    if (g_vk_tier13_any_enabled.load(std::memory_order_relaxed)) {
+        ggml_vk_tier13_query_mmv(
+            ctx->device, src0->type,
+            static_cast<int64_t>(ne20), static_cast<int64_t>(ne11), static_cast<int64_t>(ne00),
+            dmmv != nullptr ? dmmv->name.c_str() : "");
     }
 
 
@@ -14959,12 +15418,12 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
     const uint32_t tile_n_eff = (!disable_moe_tpe_tile && n_as > 0)
         ? (uint32_t)std::max<uint64_t>(1, CEIL_DIV(nei0 * nei1, n_as))
         : (uint32_t)nei1;
-    const uint32_t kpad = quantize_y ? 0 : ggml_vk_align_size(ne10, ggml_vk_guess_matmul_pipeline_align_map(ctx, *mmp_map, ne01, tile_n_eff, true, (uint32_t)ne10));
+    const uint32_t kpad = quantize_y ? 0 : ggml_vk_align_size(ne10, ggml_vk_guess_matmul_pipeline_align_map(ctx, *mmp_map, ne01, tile_n_eff, true, (uint32_t)ne10, src0->type));
     const bool batch_aligned_a = qx_needs_dequant || (n_as <= 1) || (ggml_vk_batch_stride(src0) % 8) == 0;
     const bool batch_aligned_b = qy_needs_dequant || (ne12 * ne13 <= 1) || (ggml_vk_batch_stride(src1) % 8) == 0;
     const bool aligned = !quantize_y && ne10 == kpad && ne01 > 8 && nei1 > 8 && batch_aligned_a && batch_aligned_b;
 
-    vk_pipeline pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, *mmp_map, ne01, tile_n_eff, aligned, true, (uint32_t)ne10);
+    vk_pipeline pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, *mmp_map, ne01, tile_n_eff, aligned, true, (uint32_t)ne10, src0->type);
 
     const uint32_t bn = pipeline->wg_denoms[1];
     const uint64_t max_tiles = ggml_vk_mul_mat_id_max_tiles(n_as, nei0 * nei1, bn);

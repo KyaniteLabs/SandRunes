@@ -522,6 +522,7 @@ else()
     target_include_directories(test-minicpm5-compounding-loop PRIVATE ${PROJECT_SOURCE_DIR}/src/models)
 endif()
 llama_build_and_test(test-vk-tensor-core-select.cpp LABEL behavior)
+llama_build_and_test(test-vk-tier13-wiring.cpp LABEL behavior)
 
 # Tier 2 standalone behavior tests
 llama_build_and_test(test-speculative-tree.cpp LABEL behavior)
