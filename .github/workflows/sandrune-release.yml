@@ -93,16 +93,20 @@ jobs:
             cmake --install $spirvBld
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
+          $spirvCfg = Get-ChildItem -Path $sdkRoot -Recurse -Filter "SPIRV-HeadersConfig.cmake" | Select-Object -First 1
+          if (-not $spirvCfg) { throw "SPIRV-HeadersConfig.cmake not found under $sdkRoot" }
+          $spirvDir = $spirvCfg.DirectoryName -replace '\\', '/'
+          "SPIRV_HEADERS_DIR=$spirvDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Configure and build SandRunes
         shell: bash
         run: |
           set -euo pipefail
           CMAKE_EXTRA=()
-          if [ -n "${VULKAN_SDK:-}" ]; then
-            CMAKE_EXTRA+=("-DCMAKE_PREFIX_PATH=${VULKAN_SDK}")
+          if [ -n "${SPIRV_HEADERS_DIR:-}" ]; then
+            CMAKE_EXTRA+=("-DSPIRV-Headers_DIR=${SPIRV_HEADERS_DIR}")
           fi
-          cmake -B build-rel -DCMAKE_BUILD_TYPE=Release "${CMAKE_EXTRA[@]}" ${{ matrix.cmake_args }}
+          cmake -B build-rel -DCMAKE_BUILD_TYPE=Release ${CMAKE_EXTRA[@]+"${CMAKE_EXTRA[@]}"} ${{ matrix.cmake_args }}
           cmake --build build-rel --config Release -j 4 --target llama-server llama-bench llama-cli
 
       - name: Package release archive and SHA-256 checksum
