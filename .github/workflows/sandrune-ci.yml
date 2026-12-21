@@ -80,7 +80,7 @@ jobs:
           spirv-opt --version
 
       - name: Install verification dependencies
-        run: python -m pip install --upgrade pip pytest z3-solver hypothesis sympy numpy pyflakes
+        run: python -m pip install --upgrade pip pytest z3-solver hypothesis sympy numpy pyflakes pyyaml
 
       - name: Lint CLI, TUI, PKGBUILD, Strict Preflight & Formal Gates
         env:

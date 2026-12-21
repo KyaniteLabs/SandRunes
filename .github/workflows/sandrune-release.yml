@@ -136,20 +136,20 @@ jobs:
             fi
           done
           if [ "${{ matrix.ext }}" = "tar.gz" ]; then
-            cat > "${STAGE}/bin/sandrunes" <<'LAUNCH'
-#!/usr/bin/env bash
-SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-export SANDRUNES_BIN_DIR="${SELF_DIR}"
-exec python3 "${SELF_DIR}/../tools/sandrune/sandrune" "$@"
-LAUNCH
+            printf '%s\n' \
+              '#!/usr/bin/env bash' \
+              'SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"' \
+              'export SANDRUNES_BIN_DIR="${SELF_DIR}"' \
+              'exec python3 "${SELF_DIR}/../tools/sandrune/sandrune" "$@"' \
+              > "${STAGE}/bin/sandrunes"
             chmod 0755 "${STAGE}/bin/sandrunes"
             ln -sf "sandrunes" "${STAGE}/bin/sandrune"
           else
-            cat > "${STAGE}/bin/sandrunes.cmd" <<'LAUNCH'
-@echo off
-set "SANDRUNES_BIN_DIR=%~dp0"
-python "%~dp0..\tools\sandrune\sandrune" %*
-LAUNCH
+            printf '%s\r\n' \
+              '@echo off' \
+              'set "SANDRUNES_BIN_DIR=%~dp0"' \
+              'python "%~dp0..\tools\sandrune\sandrune" %*' \
+              > "${STAGE}/bin/sandrunes.cmd"
             cp "${STAGE}/bin/sandrunes.cmd" "${STAGE}/bin/sandrune.cmd"
           fi
           # Smoke-test staged archive directly (0 test_*.py, required assets, native binaries, Python CLI)
@@ -254,12 +254,12 @@ LAUNCH
               find "${STAGE}/tools/sandrune/${sub}" -type f -name 'test_*.py' -delete
             fi
           done
-          cat > "${STAGE}/bin/sandrunes" <<'LAUNCH'
-#!/usr/bin/env bash
-SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-export SANDRUNES_BIN_DIR="${SELF_DIR}"
-exec python3 "${SELF_DIR}/../tools/sandrune/sandrune" "$@"
-LAUNCH
+          printf '%s\n' \
+            '#!/usr/bin/env bash' \
+            'SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"' \
+            'export SANDRUNES_BIN_DIR="${SELF_DIR}"' \
+            'exec python3 "${SELF_DIR}/../tools/sandrune/sandrune" "$@"' \
+            > "${STAGE}/bin/sandrunes"
           chmod 0755 "${STAGE}/bin/sandrunes"
           ln -sf "sandrunes" "${STAGE}/bin/sandrune"
           if find "${STAGE}/tools/sandrune" -type f -name 'test_*.py' | grep -q .; then

@@ -443,12 +443,40 @@ def check_structural_invariants(errors: list[str], pkg_ver: str | None) -> None:
     else:
         ok(f"PKGBUILD packages all {len(required_pkg_assets)} required runtime assets")
 
-    # 3. Verify all GitHub Actions workflows pin external actions to 40-hex SHAs & declare permissions
+    # 3. Verify all GitHub Actions workflows parse as valid YAML, pin external actions to 40-hex SHAs & declare permissions
     wf_dir = REPO / ".github/workflows"
     if wf_dir.is_dir():
         wf_issues: list[str] = []
+        try:
+            import yaml as _yaml  # type: ignore[import-not-found]
+        except ImportError:
+            _yaml = None
         for wf in sorted(wf_dir.glob("*.yml")):
             txt = wf.read_text(encoding="utf-8")
+            if _yaml is not None:
+                try:
+                    parsed_wf = _yaml.safe_load(txt)
+                    if not isinstance(parsed_wf, dict):
+                        wf_issues.append(f"{wf.name}: YAML root is not a mapping")
+                except _yaml.YAMLError as exc:
+                    wf_issues.append(f"{wf.name}: YAML syntax error: {exc}")
+            # Pure-stdlib shift-left check: forbid unindented heredoc delimiters inside run: | blocks
+            in_run_block = False
+            run_indent = 0
+            for lineno, raw_line in enumerate(txt.splitlines(), 1):
+                stripped = raw_line.strip()
+                if not stripped:
+                    continue
+                cur_indent = len(raw_line) - len(raw_line.lstrip(" "))
+                if in_run_block:
+                    if cur_indent <= run_indent:
+                        # A valid YAML key/list item ends the block; column-0 shell lines (#!, LAUNCH, @echo, etc.) are syntax errors.
+                        if cur_indent == 0 and not re.match(r"^[A-Za-z0-9_-]+\s*:", raw_line) and not raw_line.startswith("# "):
+                            wf_issues.append(f"{wf.name}:{lineno}: unindented line inside YAML run block: {raw_line[:40]!r}")
+                        in_run_block = False
+                if re.match(r"^\s+run:\s*\|\s*$", raw_line):
+                    in_run_block = True
+                    run_indent = cur_indent
             if not re.search(r"^permissions:", txt, re.M):
                 wf_issues.append(f"{wf.name}: missing top-level permissions:")
             for m in re.finditer(r"^\s*-?\s*uses:\s*([^\s#]+)", txt, re.M):
@@ -458,9 +486,9 @@ def check_structural_invariants(errors: list[str], pkg_ver: str | None) -> None:
                 if not re.search(r"@[0-9a-f]{40}$", ref):
                     wf_issues.append(f"{wf.name}: unpinned action '{ref}'")
         if wf_issues:
-            fail(errors, "GitHub workflow supply-chain check failed:\n  " + "\n  ".join(wf_issues))
+            fail(errors, "GitHub workflow YAML & supply-chain check failed:\n  " + "\n  ".join(wf_issues))
         else:
-            ok("GitHub Actions workflows SHA-pinned with explicit permissions")
+            ok("GitHub Actions workflows valid YAML, SHA-pinned, and have explicit permissions")
 
     # 4. AST-verify loopback-only ENTRY guards in ui_server.py (P2-32: reject dead/late guards)
     ui_srv = REPO / "tools/sandrune/ui_server.py"
