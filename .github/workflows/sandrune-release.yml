@@ -374,21 +374,27 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - name: Install ROCm/HIP toolchain (Ubuntu 24.04 native packages)
+      - name: Install AMD ROCm 6.4.1 HIP toolchain (slim APT packages)
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
+          set -euo pipefail
+          sudo mkdir -p /etc/apt/keyrings
+          curl -fsSL https://repo.radeon.com/rocm/rocm.gpg.key | gpg --dearmor | sudo tee /etc/apt/keyrings/rocm.gpg >/dev/null
+          printf 'deb [arch=amd64 signed-by=/etc/apt/keyrings/rocm.gpg] https://repo.radeon.com/rocm/apt/6.4.1 noble main\n' | sudo tee /etc/apt/sources.list.d/rocm.list >/dev/null
+          printf 'Package: *\nPin: release o=repo.radeon.com\nPin-Priority: 600\n' | sudo tee /etc/apt/preferences.d/rocm-pin-600 >/dev/null
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            hipcc libhipblas-dev librocblas-dev rocm-cmake cmake ninja-build pkg-config libssl-dev
+            rocm-llvm hip-dev hipblas-dev rocblas-dev rocm-cmake cmake ninja-build pkg-config libssl-dev
 
       - name: Configure and build ROCm/HIP release (RDNA2/RDNA3/Strix Halo)
         shell: bash
         run: |
           set -euo pipefail
-          HIP_CXX="$(command -v hipcc)"
           cmake -B build-rocm -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_HIP_COMPILER="${HIP_CXX}" \
+            -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ \
+            -DROCM_PATH=/opt/rocm \
+            -DCMAKE_PREFIX_PATH=/opt/rocm \
             -DGGML_HIP=ON -DGGML_VULKAN=OFF -DGGML_RPC=ON -DBUILD_SHARED_LIBS=ON \
             -DAMDGPU_TARGETS="gfx1030;gfx1100;gfx1101;gfx1102;gfx1151" \
             -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF
@@ -612,13 +618,16 @@ jobs:
         run: |
           set -euo pipefail
           TAG="${{ inputs.tag || github.ref_name }}"
+          BUILD_TMP="${RUNNER_TEMP}/bm-uefi"
           STAGE="dist/sandrunes-${TAG}-baremetal-uefi"
-          mkdir -p "${STAGE}/x86_64" "${STAGE}/steamdeck" "${STAGE}/aarch64"
-          python3 tools/sandrune/sandrune baremetal build --arch x86_64 --out "${STAGE}/x86_64"
-          python3 tools/sandrune/sandrune baremetal build --target steamdeck --out "${STAGE}/steamdeck"
-          python3 tools/sandrune/sandrune baremetal build --arch aarch64 --out "${STAGE}/aarch64"
+          mkdir -p "${BUILD_TMP}/x86_64" "${BUILD_TMP}/steamdeck" "${BUILD_TMP}/aarch64" \
+            "${STAGE}/x86_64" "${STAGE}/steamdeck" "${STAGE}/aarch64"
+          python3 tools/sandrune/sandrune baremetal build --arch x86_64 --out "${BUILD_TMP}/x86_64"
+          python3 tools/sandrune/sandrune baremetal build --target steamdeck --out "${BUILD_TMP}/steamdeck"
+          python3 tools/sandrune/sandrune baremetal build --arch aarch64 --out "${BUILD_TMP}/aarch64"
           for sub in x86_64 steamdeck aarch64; do
-            if ! find "${STAGE}/${sub}" -type f -name '*.efi' -size +0c | grep -q .; then
+            find "${BUILD_TMP}/${sub}" -path '*-prod-*' -type f -iname '*.efi' -size +0c -exec cp -a {} "${STAGE}/${sub}/" \;
+            if ! find "${STAGE}/${sub}" -type f -iname '*.efi' -size +0c | grep -q .; then
               echo "ERROR: missing non-empty .efi image in ${STAGE}/${sub}" >&2
               exit 1
             fi
@@ -627,7 +636,7 @@ jobs:
           (cd dist && sha256sum "sandrunes-${TAG}-baremetal-uefi.tar.gz" > "sandrunes-${TAG}-baremetal-uefi.tar.gz.sha256")
           EXTRACTED="$(mktemp -d)"
           tar -xzf "dist/sandrunes-${TAG}-baremetal-uefi.tar.gz" -C "${EXTRACTED}"
-          test "$(find "${EXTRACTED}/sandrunes-${TAG}-baremetal-uefi" -type f -name '*.efi' | wc -l)" -ge 3
+          test "$(find "${EXTRACTED}/sandrunes-${TAG}-baremetal-uefi" -type f -iname '*.efi' | wc -l)" -ge 3
           rm -rf "${EXTRACTED}"
           ls -lh dist/
 

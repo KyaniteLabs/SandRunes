@@ -38,6 +38,17 @@ if (SANDRUNE_ANDROID_BUILD_JNI)
     set(LLAMA_OPENSSL OFF CACHE BOOL "Disable OpenSSL in Android JNI build" FORCE)
     set(LLAMA_SUBPROCESS OFF CACHE BOOL "Disable subprocess in Android JNI build" FORCE)
 
+    if (ANDROID AND NOT DEFINED SPIRV-Headers_DIR)
+        foreach(_spirv_dir "/usr/share/cmake/SPIRV-Headers" "/usr/lib/cmake/SPIRV-Headers")
+            if (EXISTS "${_spirv_dir}/SPIRV-HeadersConfig.cmake")
+                set(SPIRV-Headers_DIR "${_spirv_dir}" CACHE PATH "Host header-only SPIRV-Headers CMake dir" FORCE)
+                get_filename_component(_spirv_root "${_spirv_dir}/../.." ABSOLUTE)
+                list(APPEND CMAKE_FIND_ROOT_PATH "${_spirv_root}")
+                break()
+            endif()
+        endforeach()
+    endif()
+
     add_subdirectory("${SANDRUNE_ROOT}" "${CMAKE_BINARY_DIR}/sandrune-core" EXCLUDE_FROM_ALL)
 
     add_library(sandrune_jni SHARED
