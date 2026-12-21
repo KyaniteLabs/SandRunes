@@ -628,7 +628,7 @@ llama_model_dflash::graph_dsv4::graph_dsv4(const llm_graph_params & params) :
     cb(cur, "result_norm", -1);
 
     auto * output = get_lm_head(*this, model);
-    cur = build_lora_mm(output, cur);
+    cur = build_draft_lm_head(output, cur, model.d2t ? 0 : draft_vocab_cap(output->ne[1]));
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 
@@ -833,7 +833,7 @@ llama_model_dflash::graph_dsv41::graph_dsv41(const llm_graph_params & params) :
     cb(cur, "result_norm", -1);
 
     auto * output = get_lm_head(*this, model);
-    cur = build_lora_mm(output, cur);
+    cur = build_draft_lm_head(output, cur, model.d2t ? 0 : draft_vocab_cap(output->ne[1]));
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 
@@ -994,7 +994,9 @@ llama_model_dflash::graph_mistral_large4::graph_mistral_large4(const llm_graph_p
     res->t_embd = cur;
 
     auto * output = get_lm_head(*this, model);
-    ggml_tensor * logits = build_lora_mm(output, cur);
+    // SP-09: the cap's +1000 logit shift would saturate a tanh softcap, so a softcapped head stays full-vocab.
+    const int64_t vocab_cap = (hparams.f_final_logit_softcapping || model.d2t) ? 0 : draft_vocab_cap(output->ne[1]);
+    ggml_tensor * logits = build_draft_lm_head(output, cur, vocab_cap);
 
     // softcap does not apply to the markov bias
     if (hparams.f_final_logit_softcapping) {
