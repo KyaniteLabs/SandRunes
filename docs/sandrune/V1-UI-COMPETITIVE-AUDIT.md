@@ -1,8 +1,8 @@
 # SandRunes v1.0 UI Competitive Audit & Polish Plan (Reassessed Against the New Website Design System)
 
-**Date:** 2026-12-21  
-**Branch:** `v1-ui-polish-design-audit` (read-only audit against `github/main` + standalone `sandrunes-site`)  
-**True Canonical Design System Evaluated:** **SandRunes v6.2 Website Design System** (`sandrunes-site`: *Kyanite Dichroic Obsidian* dark + *Sun-Bleached Silica Gypsum & Prussian Kyanite Photomask* light, 3D ray-marched Chladni wafer, `10px/6px` concentric radii, `1.5px` dichroic focal rim, hairline-ruled architectural index, 76-col ASCII + 2x4 Braille parity).  
+**Date:** 2026-12-21
+**Branch:** `v1-ui-polish-design-audit` (read-only audit against `github/main` + standalone `sandrunes-site`)
+**True Canonical Design System Evaluated:** **SandRunes v6.2 Website Design System** (`sandrunes-site`: *Kyanite Dichroic Obsidian* dark + *Sun-Bleached Silica Gypsum & Prussian Kyanite Photomask* light, 3D ray-marched Chladni wafer, `10px/6px` concentric radii, `1.5px` dichroic focal rim, hairline-ruled architectural index, 76-col ASCII + 2x4 Braille parity).
 **App Migration Context:** Commit `918a597` (`feat(ui): port Web GUI, TUI, Waybar, iOS & Android to v6.2 Pale Silica + Kyanite design system (alpha) (#282)`) was an **alpha token port** onto the legacy v6.0 ASCII/copper app skeleton — the apps are actively moving *to* the Website's design system and have not yet completed that migration.
 
 ---
@@ -11,7 +11,7 @@
 
 Zooming out and comparing **SandRunes' NEW Website Design System (`sandrunes-site`)** directly against the entire local-AI and developer-instrument landscape reveals a crisp strategic truth:
 
-1. **On Brand Distinctiveness, Material Craft & Dual-Theme Execution, SandRunes' NEW Design System ALREADY BEATS almost every inference competitor.**  
+1. **On Brand Distinctiveness, Material Craft & Dual-Theme Execution, SandRunes' NEW Design System ALREADY BEATS almost every inference competitor.**
    LM Studio, Cherry Studio, and vLLM live in generic dark-indigo SaaS slate; Ollama and Open WebUI rely on monochrome starkness; Jan and GPT4All skew consumer-playful; Exo Labs is raw terminal prose. SandRunes' **Kyanite Dichroic Obsidian** (`#0B0E12`) + **Sun-Bleached Silica Gypsum** (`#F5F1E6`), 3D ray-marched silica-on-silicon wafer, `1.5px` dichroic interference rim, hairline-ruled architectural index, and zero-black-box Light Mode sit in a league of their own — closer to **Teenage Engineering × Zed × ASML lithography instrumentation**.
 
 2. **HOWEVER, even evaluating the NEW Website Design System at its best, competitors STILL beat it in 6 structural ways** — because the Website Design System is currently an **editorial showcase system**, not yet a complete **application workspace design system**:
