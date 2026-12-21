@@ -116,23 +116,37 @@ public extension SandruneMeshValidator {
         guard port >= 1 && port <= 65535 else { return nil }
         let cleanScheme = scheme.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard cleanScheme == "http" || cleanScheme == "https" else { return nil }
-        guard let resolved = try? await resolveAndPinEndpointAsync(scheme: cleanScheme, host: host, port: port) else { return nil }
+        let resolved: (url: URL, hostHeader: String?, pinnedIP: String, canonicalHost: String, scheme: String)
+        do {
+            resolved = try await resolveAndPinEndpointAsync(scheme: cleanScheme, host: host, port: port)
+        } catch {
+            NSLog("[SandRunes] probeNodeManifest resolve failed (%@:%d): %@", host, port, error.localizedDescription)
+            return nil
+        }
         let data: Data
         if cleanScheme == "https" && resolved.pinnedIP != resolved.canonicalHost {
             // Hostname HTTPS: URLSession cannot pair a pinned numeric IP with a distinct SNI, so connect
             // via NWConnection + TLS SNI pinned strictly to resolved.pinnedIP (zero DNS rebinding).
             #if canImport(Network) && canImport(Security)
-            guard let (code, body) = try? await SandruneRemoteChatClient.sendPinnedHTTPSRequest(
-                pinnedIP: resolved.pinnedIP,
-                port: port,
-                sniHost: resolved.canonicalHost,
-                method: "GET",
-                path: "/v1/node/manifest",
-                hostHeader: resolved.hostHeader ?? resolved.canonicalHost,
-                headers: ["Accept": "application/json"],
-                body: nil,
-                timeoutSeconds: timeoutSeconds
-            ), code == 200, body.count <= 262_144 else {
+            let code: Int
+            let body: Data
+            do {
+                (code, body) = try await SandruneRemoteChatClient.sendPinnedHTTPSRequest(
+                    pinnedIP: resolved.pinnedIP,
+                    port: port,
+                    sniHost: resolved.canonicalHost,
+                    method: "GET",
+                    path: "/v1/node/manifest",
+                    hostHeader: resolved.hostHeader ?? resolved.canonicalHost,
+                    headers: ["Accept": "application/json"],
+                    body: nil,
+                    timeoutSeconds: timeoutSeconds
+                )
+            } catch {
+                NSLog("[SandRunes] probeNodeManifest HTTPS failed (%@:%d): %@", resolved.canonicalHost, port, error.localizedDescription)
+                return nil
+            }
+            guard code == 200, body.count <= 262_144 else {
                 return nil
             }
             data = body
@@ -1102,12 +1116,16 @@ public final class SandruneRemoteChatClient: NSObject, URLSessionTaskDelegate, @
 
     public func probe(peer: SandruneMeshPeer, token: String? = nil) async -> SandruneMeshPeer {
         var updated = peer
-        guard let resolved = try? await SandruneMeshValidator.resolveAndPinEndpointAsync(
-            scheme: peer.scheme,
-            host: peer.host,
-            port: peer.port,
-            expectedPinnedIP: peer.pinnedIP
-        ) else {
+        let resolved: (url: URL, hostHeader: String?, pinnedIP: String, canonicalHost: String, scheme: String)
+        do {
+            resolved = try await SandruneMeshValidator.resolveAndPinEndpointAsync(
+                scheme: peer.scheme,
+                host: peer.host,
+                port: peer.port,
+                expectedPinnedIP: peer.pinnedIP
+            )
+        } catch {
+            NSLog("[SandRunes] peer probe resolve failed (%@:%d): %@", peer.host, peer.port, error.localizedDescription)
             updated.isOnline = false
             return updated
         }
@@ -1149,15 +1167,19 @@ public final class SandruneRemoteChatClient: NSObject, URLSessionTaskDelegate, @
             if pinVerified, let tok = try? Self.sanitizeBearerToken(token) {
                 modelsReq.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization")
             }
-            if let (mData, mHttp) = try? await fetchBoundedData(for: modelsReq, maxBytes: Self.maxProbeBytes),
-               mHttp.statusCode == 200,
-               let obj = try? JSONSerialization.jsonObject(with: mData) as? [String: Any],
-               let list = obj["data"] as? [[String: Any]] {
-                let ids = list.compactMap { $0["id"] as? String }.filter { !$0.isEmpty }
-                if !ids.isEmpty {
-                    updated.models = ids
-                    updated.activeModel = ids[0]
+            do {
+                let (mData, mHttp) = try await fetchBoundedData(for: modelsReq, maxBytes: Self.maxProbeBytes)
+                if mHttp.statusCode == 200,
+                   let obj = try JSONSerialization.jsonObject(with: mData) as? [String: Any],
+                   let list = obj["data"] as? [[String: Any]] {
+                    let ids = list.compactMap { $0["id"] as? String }.filter { !$0.isEmpty }
+                    if !ids.isEmpty {
+                        updated.models = ids
+                        updated.activeModel = ids[0]
+                    }
                 }
+            } catch {
+                NSLog("[SandRunes] peer /v1/models probe failed (%@:%d): %@", peer.host, peer.port, error.localizedDescription)
             }
         } catch {
             updated.isOnline = false
@@ -1175,17 +1197,21 @@ public final class SandruneRemoteChatClient: NSObject, URLSessionTaskDelegate, @
         #if canImport(Network) && canImport(Security)
         let start = Date()
         let hostHdr = resolved.hostHeader ?? resolved.canonicalHost
-        guard let (hCode, _) = try? await SandruneRemoteChatClient.sendPinnedHTTPSRequest(
-            pinnedIP: resolved.pinnedIP,
-            port: peer.port,
-            sniHost: resolved.canonicalHost,
-            method: "GET",
-            path: "/health",
-            hostHeader: hostHdr,
-            headers: [:],
-            body: nil,
-            timeoutSeconds: 2.5
-        ) else {
+        let hCode: Int
+        do {
+            (hCode, _) = try await SandruneRemoteChatClient.sendPinnedHTTPSRequest(
+                pinnedIP: resolved.pinnedIP,
+                port: peer.port,
+                sniHost: resolved.canonicalHost,
+                method: "GET",
+                path: "/health",
+                hostHeader: hostHdr,
+                headers: [:],
+                body: nil,
+                timeoutSeconds: 2.5
+            )
+        } catch {
+            NSLog("[SandRunes] peer HTTPS /health probe failed (%@:%d): %@", resolved.canonicalHost, peer.port, error.localizedDescription)
             updated.isOnline = false
             updated.latencyMs = nil
             return updated

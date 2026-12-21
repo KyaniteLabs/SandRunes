@@ -501,7 +501,11 @@ suspend fun loadPersistedModels(context: Context): List<ModelCatalogEntry> = wit
     val seenIds = HashSet<String>()
     val seenPaths = HashSet<String>()
     for (dir in defaultModelScanDirectories(context)) {
-        val entries = runCatching { discoverImportedModels(dir) }.getOrDefault(emptyList())
+        val entries = runCatching { discoverImportedModels(dir) }
+            .onFailure { err ->
+                System.err.println("[SandRunes] model scan skipped (${dir.name}): ${err.javaClass.simpleName}")
+            }
+            .getOrDefault(emptyList())
         for (entry in entries) {
             val canon = entry.filePath?.let { runCatching { File(it).canonicalPath }.getOrNull() } ?: entry.id
             if (seenPaths.add(canon) && seenIds.add(entry.id)) {

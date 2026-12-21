@@ -650,6 +650,8 @@ class SandruneMeshClient(context: Context? = null) {
     ): NodeManifest? {
         val pinned = runCatching {
             SandruneMeshValidator.resolveAndPinEndpoint(host = host, port = port, scheme = scheme)
+        }.onFailure { err ->
+            System.err.println("[SandRunes] probeNodeManifest resolve failed ($host:$port): ${err.javaClass.simpleName}")
         }.getOrNull() ?: return null
         val ipUrlHost = if (pinned.pinnedIp.contains(':')) "[${pinned.pinnedIp}]" else pinned.pinnedIp
         val targetUrl = URL("${pinned.scheme}://$ipUrlHost:${pinned.port}/v1/node/manifest")
