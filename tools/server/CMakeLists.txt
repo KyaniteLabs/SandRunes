@@ -26,6 +26,8 @@ add_library(${TARGET} STATIC
     server-tools.h
     server-mcp.cpp
     server-mcp.h
+    server-prefix-index.cpp
+    server-prefix-index.h
     server-schema.cpp
     server-schema.h
     server-slot-sched.cpp

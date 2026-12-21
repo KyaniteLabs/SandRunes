@@ -201,6 +201,13 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-server-prefix-cache.cpp LABEL behavior ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-llama-bpe.gguf)
     target_include_directories(test-server-prefix-cache PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-server-prefix-cache PRIVATE server-context)
+    llama_build_and_test(
+        test-server-prefix-index.cpp
+        ${PROJECT_SOURCE_DIR}/tools/server/server-prefix-index.cpp
+        LABEL behavior
+        LINK Threads::Threads
+    )
+    target_include_directories(test-server-prefix-index PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     llama_build_and_test(test-json-schema-to-grammar.cpp  LABEL behavior)
 
     if (NOT GGML_BACKEND_DL)
