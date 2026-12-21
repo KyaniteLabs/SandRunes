@@ -153,6 +153,9 @@ class TestPlanSelection(unittest.TestCase):
             dict(good, entropy_hint=-0.01), dict(good, entropy_hint=1.5),
             dict(good, entropy_hint=True), dict(good, entropy_hint="0.3"), dict(good, entropy_hint=10 ** 400),
             dict(good, has_code_or_math=1), dict(good, has_code_or_math="yes"), dict(good, has_code_or_math=0),
+            dict(good, task_class="chat\n"), dict(good, task_class="\tchat"),
+            dict(good, task_class="chat\r"), dict(good, task_class="chat\x00"),
+            dict(good, task_class="chat\x7f"),
             dict(good, unknown_key=1),
         ]
         for item in hostile:
@@ -164,7 +167,8 @@ class TestPlanSelection(unittest.TestCase):
 
     def test_hostile_plans_rejected(self) -> None:
         feats = {"task_class": "chat", "prompt_tokens": 10}
-        for plans in (True, False, 0, 2, 4, -3, 3.0, "", "0,,1", ",,", " ", [], [[]], [3], [-1], ["insane"], ["tier=3"], [True], [None], [1.0], {"0": 1}):
+        for plans in (True, False, 0, 2, 4, -3, 3.0, "", "0,,1", ",,", " ", [], [[]], [3], [-1], ["insane"], ["tier=3"], [True], [None], [1.0], {"0": 1},
+                      "easy\n", "0,1\r", ["medium\t"], ["hard\x00"], ["easy\x7f"]):
             with self.subTest(plans=repr(plans)):
                 with self.assertRaises(ValueError):
                     ka.select_kloop_plan(feats, plans=plans)
@@ -257,6 +261,34 @@ class TestAdaptiveLoopController(unittest.TestCase):
         self.assertTrue(a.confident and b.confident)
         self.assertAlmostEqual(ka.normalized_entropy([0.5, 0.5]), 1.0)
         self.assertEqual(ka.normalized_entropy([1.0, 0.0]), 0.0)
+
+    def test_unsorted_logits_and_probs_margin(self) -> None:
+        asc_logits = {"top1_token_id": 7, "logits": [1.0, 2.0, 3.0]}
+        desc_logits = {"top1_token_id": 7, "logits": [3.0, 2.0, 1.0]}
+        d_asc = ka.AdaptiveLoopController(1, 8, stability_k=1).observe(asc_logits)
+        d_desc = ka.AdaptiveLoopController(1, 8, stability_k=1).observe(desc_logits)
+        self.assertAlmostEqual(d_asc.margin, d_desc.margin, places=12)
+        self.assertGreater(d_asc.margin, 0.0)
+        self.assertAlmostEqual(d_asc.margin, 0.4205126455200269, places=6)
+        self.assertAlmostEqual(d_asc.entropy, d_desc.entropy, places=12)
+
+        asc_probs = {"top1_token_id": 7, "probs": [0.01, 0.04, 0.95]}
+        desc_probs = {"top1_token_id": 7, "probs": [0.95, 0.04, 0.01]}
+        p_asc = ka.AdaptiveLoopController(1, 8, stability_k=1).observe(asc_probs)
+        p_desc = ka.AdaptiveLoopController(1, 8, stability_k=1).observe(desc_probs)
+        self.assertAlmostEqual(p_asc.margin, 0.91, places=12)
+        self.assertAlmostEqual(p_asc.margin, p_desc.margin, places=12)
+        self.assertAlmostEqual(p_asc.entropy, p_desc.entropy, places=12)
+
+    def test_entropy_override_rejected_for_non_margin_forms(self) -> None:
+        for obs in (
+            {"top1_token_id": 7, "top1": 0.5, "top2": 0.05, "entropy": 0.0},
+            {"top1_token_id": 7, "probs": [0.5, 0.05], "entropy": 0.0},
+            {"top1_token_id": 7, "logits": [1.0, 2.0, 3.0], "entropy": 0.0},
+        ):
+            with self.subTest(obs=obs):
+                with self.assertRaises(ka.KloopAdaptiveError):
+                    ka.AdaptiveLoopController(1, 8, stability_k=1).observe(obs)
 
     def test_observation_fail_closed(self) -> None:
         bad = [
@@ -369,6 +401,8 @@ class TestStrictJson(unittest.TestCase):
                     ka.loads_strict(text)
         with self.assertRaises(OverflowError):
             ka.loads_strict('{"a": 1e400}')
+        with self.assertRaises(ka.KloopAdaptiveError):
+            ka.loads_strict("[" * 50000 + "]" * 50000)
 
     def test_strict_parse_accepts_valid_documents(self) -> None:
         self.assertEqual(ka.loads_strict('{"a": [1, 2.5, "x", true, null]}'), {"a": [1, 2.5, "x", True, None]})

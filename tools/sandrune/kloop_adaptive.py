@@ -124,6 +124,12 @@ def _finite_float(
     return result
 
 
+def _require_no_control_chars(value: str, name: str) -> str:
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise KloopAdaptiveError(f"{name} must not contain ASCII control characters (got {value!r})")
+    return value
+
+
 def _require_mapping(value: object, name: str) -> Mapping[str, Any]:
     if isinstance(value, (str, bytes, bytearray)) or not isinstance(value, Mapping):
         raise KloopAdaptiveError(f"{name} must be a mapping (got {type(value).__name__})")
@@ -210,6 +216,8 @@ def loads_strict(text: str | bytes) -> Any:
         )
     except json.JSONDecodeError as exc:
         raise KloopAdaptiveError(f"invalid JSON: {exc.msg} (line {exc.lineno} column {exc.colno})") from exc
+    except RecursionError as exc:
+        raise KloopAdaptiveError("JSON input is nested too deeply") from exc
 
 
 # --------------------------------------------------------------------------------------
@@ -285,6 +293,9 @@ def _parse_observation(observation: Mapping[str, Any]) -> tuple[int, float, floa
         entropy = _finite_float(obs["entropy"], "entropy", min_value=0.0, max_value=1.0)
         return token_id, margin, entropy
 
+    if "entropy" in obs:
+        raise KloopAdaptiveError(f"'entropy' is only allowed with 'margin' form (got {forms[0]})")
+
     if has_pair:
         probs: list[float] = [
             _finite_float(obs["top1"], "top1", min_value=0.0, max_value=1.0),
@@ -295,9 +306,11 @@ def _parse_observation(observation: Mapping[str, Any]) -> tuple[int, float, floa
     else:
         probs = list(_require_sequence(obs["probs"], "probs"))
     entropy = normalized_entropy(probs)
-    margin = probs[0] - probs[1]
-    if "entropy" in obs:
-        entropy = _finite_float(obs["entropy"], "entropy", min_value=0.0, max_value=1.0)
+    if has_pair:
+        margin = probs[0] - probs[1]
+    else:
+        top2 = sorted(probs, reverse=True)
+        margin = top2[0] - top2[1]
     return token_id, margin, entropy
 
 
@@ -336,7 +349,10 @@ class KloopPlan:
 
 
 def _normalize_task_class(raw: object) -> str:
-    if not isinstance(raw, str) or not raw.strip():
+    if not isinstance(raw, str):
+        raise KloopAdaptiveError(f"task_class must be a non-empty string (got {raw!r})")
+    _require_no_control_chars(raw, "task_class")
+    if not raw.strip():
         raise KloopAdaptiveError(f"task_class must be a non-empty string (got {raw!r})")
     name = raw.strip().lower().replace("-", "_").replace(" ", "_")
     if name not in _TASK_CLASS_WEIGHTS:
@@ -351,6 +367,7 @@ def _parse_plan_tier(item: object) -> int:
     if isinstance(item, int):
         return _require_int(item, "plan tier", min_value=0, max_value=2)
     if isinstance(item, str):
+        _require_no_control_chars(item, "plan tier")
         key = item.strip().lower()
         if key in _TIER_ALIASES:
             return _TIER_ALIASES[key]
@@ -362,6 +379,7 @@ def _parse_plans(plans: object) -> tuple[int, ...]:
     if isinstance(plans, bool):
         raise KloopAdaptiveError("plans must be an int count (1 or 3) or a sequence of tiers")
     if isinstance(plans, str):
+        _require_no_control_chars(plans, "plans")
         text = plans.strip()
         if text.isdigit():
             plans = int(text, 10)
