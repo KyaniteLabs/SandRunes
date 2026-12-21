@@ -75,7 +75,23 @@ class TestStructuredWorkflows(unittest.TestCase):
                     ]
                 }
             if path == "/v1/systemone":
-                return 200, {"action": "fail_test", "confidence": 0.94}
+                self.assertIn("state", payload)
+                self.assertIn("questions", payload)
+                q = payload["questions"]["outcome"]
+                self.assertEqual(q["type"], "choice")
+                self.assertIsInstance(q["criteria"], dict)
+                self.assertIn("fail_test", q["criteria"])
+                return 200, {
+                    "model": "d1-2b",
+                    "answers": {
+                        "outcome": {
+                            "type": "choice",
+                            "choice": "fail_test",
+                            "confidence": 0.94,
+                        }
+                    },
+                    "usage": {"input_tokens": 42, "output_tokens": 0},
+                }
             return 404, {}
 
         out = d1_distiller.distill_text(
@@ -86,7 +102,7 @@ class TestStructuredWorkflows(unittest.TestCase):
         )
         self.assertEqual(out["schema"], d1_distiller.SCHEMA)
         self.assertEqual(out["mode"], "systemone")
-        self.assertEqual(out["structured"]["action"], "fail_test")
+        self.assertEqual(out["structured"]["answers"]["outcome"]["choice"], "fail_test")
         self.assertEqual([c[1] for c in calls], ["/v1/models", "/v1/systemone"])
 
     def test_d1_distiller_json_schema_chat_mode(self) -> None:

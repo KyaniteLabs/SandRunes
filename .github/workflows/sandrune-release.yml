@@ -10,6 +10,11 @@ on:
         description: "Release tag label (dry-run build if not a git tag)"
         required: false
         default: "v0.10.0-rc"
+      attach_release:
+        description: "Attach built archives to the GitHub Release for tag"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -41,7 +46,53 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libvulkan-dev glslc vulkan-tools
+          sudo apt-get install -y --no-install-recommends libvulkan-dev glslc glslang-tools spirv-headers vulkan-tools
+
+      - name: Install Windows Vulkan SDK (verified SHA-256)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $ver = "1.4.309.0"
+          $expectedSha = "48B132169B64FE65CDB0F20970195335A65354E73F1EA5373032C2A8BBAD4297"
+          $sdkRoot = "C:\VulkanSDK\$ver"
+          $url = "https://sdk.lunarg.com/sdk/download/$ver/windows/VulkanSDK-$ver-Installer.exe"
+          $installer = Join-Path $env:RUNNER_TEMP "VulkanSDK-$ver-Installer.exe"
+          Invoke-WebRequest -Uri $url -OutFile $installer
+          $actualSha = (Get-FileHash -Path $installer -Algorithm SHA256).Hash.ToUpperInvariant()
+          if ($actualSha -ne $expectedSha) {
+            throw "Vulkan SDK SHA-256 mismatch: expected $expectedSha, got $actualSha"
+          }
+          $proc = Start-Process -FilePath $installer -ArgumentList "--root", $sdkRoot, "--accept-licenses", "--default-answer", "--confirm-command", "install" -NoNewWindow -Wait -PassThru
+          if ($proc.ExitCode -ne 0) {
+            throw "Vulkan SDK installer exited with $($proc.ExitCode)"
+          }
+          Remove-Item -Force $installer
+          "VULKAN_SDK=$sdkRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "$sdkRoot\Bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          $existingSpirv = Get-ChildItem -Path $sdkRoot -Recurse -Filter "SPIRV-HeadersConfig.cmake" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $existingSpirv) {
+            $spirvCommit = "09913f088a1197aba4aefd300a876b2ebbaa3391"
+            $spirvSrc = Join-Path $env:RUNNER_TEMP "SPIRV-Headers"
+            $spirvBld = Join-Path $env:RUNNER_TEMP "SPIRV-Headers-build"
+            git init $spirvSrc
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            git -C $spirvSrc remote add origin https://github.com/KhronosGroup/SPIRV-Headers.git
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            git -C $spirvSrc fetch --depth 1 origin $spirvCommit
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            git -C $spirvSrc checkout --detach $spirvCommit
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $actualCommit = (git -C $spirvSrc rev-parse HEAD).Trim()
+            if ($actualCommit -ne $spirvCommit) {
+              throw "SPIRV-Headers commit mismatch: expected $spirvCommit, got $actualCommit"
+            }
+            cmake -S $spirvSrc -B $spirvBld -DCMAKE_INSTALL_PREFIX="$sdkRoot" -DSPIRV_HEADERS_ENABLE_TESTS=OFF
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            cmake --install $spirvBld
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
 
       - name: Configure and build SandRunes
         shell: bash
@@ -73,13 +124,16 @@ jobs:
           ls -lh dist/
 
       - name: Attach release assets on tag push
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.attach_release == true
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
+          if [ -n "${{ inputs.tag }}" ]; then
+            TAG="${{ inputs.tag }}"
+          fi
           if ! gh release view "${TAG}" >/dev/null 2>&1; then
             gh release create "${TAG}" --title "SandRunes ${TAG}" --generate-notes || true
           fi

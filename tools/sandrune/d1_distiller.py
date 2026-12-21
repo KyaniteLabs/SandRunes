@@ -180,6 +180,9 @@ def distill_text(
 
     if resolved_mode == "systemone":
         action_list = actions or ["pass", "fail_compile", "fail_test", "fail_infra", "needs_human"]
+        criteria = {str(act): None for act in action_list if str(act).strip()}
+        if not criteria:
+            criteria = {"pass": None, "fail_test": None, "needs_human": None}
         sysone_body = {
             "state": {
                 "task": task,
@@ -187,7 +190,13 @@ def distill_text(
                 "input_chars": len(raw_text or ""),
                 "excerpt": clipped,
             },
-            "actions": action_list,
+            "questions": {
+                "outcome": {
+                    "type": "choice",
+                    "instructions": f"Classify outcome for task: {task}",
+                    "criteria": criteria,
+                },
+            },
         }
         status, resp = http_fn(
             base_url,
