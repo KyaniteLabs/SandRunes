@@ -1286,6 +1286,17 @@ struct llm_graph_context {
               ggml_tensor * w,
               ggml_tensor * cur) const;
 
+    // SP-09: opt-in lossless draft LM-head vocab tail cap (SANDRUNE_DRAFT_VOCAB_LIMIT, off unless set).
+    // Returns 0 when unset or invalid; a valid cap is in [256, n_vocab_full).
+    static int64_t draft_vocab_cap(int64_t n_vocab_full);
+
+    // build_lora_mm over the first `vocab_cap` rows of `output` (a frequency-sorted LM head), padded back to
+    // output->ne[1] so downstream consumers see the full-vocab shape; falls back to build_lora_mm when cap == 0.
+    ggml_tensor * build_draft_lm_head(
+              ggml_tensor * output,
+              ggml_tensor * cur,
+              int64_t       vocab_cap) const;
+
     // do mat_mul_id, while optionally apply lora and the weight scale
     // if slots is set, the experts are selected by slots instead of ids, from the MoE cache of layer il if cached (see llama_moe_cache::build_lookup)
     ggml_tensor * build_lora_mm_id(
