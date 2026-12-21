@@ -9574,6 +9574,12 @@ static void ggml_vk_tier13_init_device(
                 db_path = std::string(cache_home) + "/sandrune/autotune_db.json";
             } else if (home != nullptr && home[0] != '\0') {
                 db_path = std::string(home) + "/.cache/sandrune/autotune_db.json";
+#ifdef __ANDROID__
+            } else if (const char * tmpdir = std::getenv("TMPDIR"); tmpdir != nullptr && tmpdir[0] != '\0') {
+                db_path = std::string(tmpdir) + "/sandrune/autotune_db.json";
+            } else {
+                db_path = std::string("/data/local/tmp/sandrune") + "/autotune_db.json";
+#endif
             }
 #endif
             if (!db_path.empty()) {
