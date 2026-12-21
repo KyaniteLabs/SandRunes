@@ -3466,6 +3466,8 @@ struct common_speculative {
         std::atomic<uint64_t> early_exit_calls{0};
         std::atomic<uint64_t> early_exit_taken{0};
         std::atomic<uint64_t> early_exit_forced_full{0};
+        std::atomic<uint64_t> dense_exit_decisions{0};
+        std::atomic<uint64_t> dense_exit_accepted{0};
 
         common_speculative_tier23_stats snapshot() const {
             common_speculative_tier23_stats out;
@@ -3485,6 +3487,8 @@ struct common_speculative {
             out.early_exit_calls       = early_exit_calls.load(std::memory_order_acquire);
             out.early_exit_taken       = early_exit_taken.load(std::memory_order_acquire);
             out.early_exit_forced_full = early_exit_forced_full.load(std::memory_order_acquire);
+            out.dense_exit_decisions   = dense_exit_decisions.load(std::memory_order_acquire);
+            out.dense_exit_accepted    = dense_exit_accepted.load(std::memory_order_acquire);
             return out;
         }
     };
@@ -3497,6 +3501,9 @@ struct common_speculative {
     std::vector<spec_tree_attention_mask>        draft_tree_masks;
     std::vector<uint8_t>                         draft_tree_valid;
     std::unique_ptr<self_spec_controller>        self_spec_ctl;
+    std::vector<self_spec_draft_plan>            self_spec_plans;
+    std::vector<uint8_t>                         self_spec_plan_valid;
+    bool                                         self_spec_loop_pending = false;
     std::unique_ptr<vocab_shortlist_planner>     vocab_planner;
     std::unique_ptr<dense_early_exit_controller> early_exit_ctl;
 };
@@ -4017,10 +4024,48 @@ bool common_speculative_load_tier23_config(
             out, err, common_speculative_default_getenv);
 }
 
+static int32_t common_speculative_parse_exit_layer_opt(const char * raw, int32_t n_layers) {
+    if (raw == nullptr || n_layers < 2) {
+        return 0;
+    }
+    const char * begin = raw;
+    while (*begin != '\0' && std::isspace(static_cast<unsigned char>(*begin))) {
+        ++begin;
+    }
+    const char * end = begin + std::strlen(begin);
+    while (end > begin && std::isspace(static_cast<unsigned char>(*(end - 1)))) {
+        --end;
+    }
+    if (begin == end) {
+        return 0;
+    }
+    for (const char * p = begin; p < end; ++p) {
+        if (!std::isdigit(static_cast<unsigned char>(*p))) {
+            return 0;
+        }
+    }
+    const std::string tok(begin, static_cast<size_t>(end - begin));
+    char * endp = nullptr;
+    errno = 0;
+    const long long parsed = std::strtoll(tok.c_str(), &endp, 10);
+    if (endp == tok.c_str() || *endp != '\0' || errno != 0 ||
+            parsed < 1 || parsed >= static_cast<long long>(n_layers)) {
+        return 0;
+    }
+    return static_cast<int32_t>(parsed);
+}
+
 common_speculative * common_speculative_init(common_params_speculative & params, uint32_t n_seq) {
+    return common_speculative_init_with_getenv(params, n_seq, common_speculative_default_getenv);
+}
+
+common_speculative * common_speculative_init_with_getenv(
+        common_params_speculative & params,
+        uint32_t n_seq,
+        const char * (*getenv_fn)(const char *)) {
     common_speculative_tier23_config tier23_cfg;
     std::string tier23_err;
-    if (!common_speculative_load_tier23_config(tier23_cfg, tier23_err)) {
+    if (!common_speculative_load_tier23_config_with_getenv(tier23_cfg, tier23_err, getenv_fn)) {
         throw std::runtime_error(tier23_err);
     }
 
@@ -4273,10 +4318,13 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         /* .tier23_tree_enabled = */ tier23_cfg.spec_tree,
         /* .draft_trees         = */ {},
         /* .draft_tree_masks    = */ {},
-        /* .draft_tree_valid    = */ {},
-        /* .self_spec_ctl       = */ {},
-        /* .vocab_planner       = */ {},
-        /* .early_exit_ctl      = */ {},
+        /* .draft_tree_valid       = */ {},
+        /* .self_spec_ctl          = */ {},
+        /* .self_spec_plans        = */ {},
+        /* .self_spec_plan_valid   = */ {},
+        /* .self_spec_loop_pending = */ false,
+        /* .vocab_planner          = */ {},
+        /* .early_exit_ctl         = */ {},
     });
 
     if (tier23_cfg.spec_tree) {
@@ -4286,6 +4334,25 @@ common_speculative * common_speculative_init(common_params_speculative & params,
     }
     if (tier23_cfg.self_spec) {
         result->self_spec_ctl = std::make_unique<self_spec_controller>();
+        result->self_spec_plans.resize(n_seq);
+        result->self_spec_plan_valid.assign(n_seq, 0);
+        if (params_eff.draft.ctx_tgt != nullptr) {
+            const llama_model * model_tgt = llama_get_model(params_eff.draft.ctx_tgt);
+            const int32_t n_layers_tgt = model_tgt != nullptr ? llama_model_n_layer(model_tgt) : 0;
+            if (n_layers_tgt >= 2) {
+                const char * exit_raw = getenv_fn != nullptr ? getenv_fn("SANDRUNE_EARLY_EXIT_LAYERS") : nullptr;
+                const int32_t parsed_exit = common_speculative_parse_exit_layer_opt(exit_raw, n_layers_tgt);
+                self_spec_config ss_cfg;
+                ss_cfg.n_layers = n_layers_tgt;
+                ss_cfg.exit_layer = parsed_exit > 0 ? parsed_exit : std::max(1, n_layers_tgt / 2);
+                const int32_t n_max_hint = common_speculative_n_max(result.get());
+                ss_cfg.draft_len = n_max_hint > 0
+                    ? std::min(n_max_hint, self_spec_config::k_max_draft_len)
+                    : 4;
+                ss_cfg.prompt_len = 0;
+                (void) result->self_spec_ctl->init(ss_cfg);
+            }
+        }
     }
     if (tier23_cfg.vocab_shortlist) {
         result->vocab_planner = std::make_unique<vocab_shortlist_planner>();
@@ -4303,9 +4370,22 @@ common_speculative * common_speculative_init(common_params_speculative & params,
     }
     if (tier23_cfg.dense_early_exit) {
         result->early_exit_ctl = std::make_unique<dense_early_exit_controller>();
+        if (params_eff.draft.ctx_tgt != nullptr) {
+            const llama_model * model_tgt = llama_get_model(params_eff.draft.ctx_tgt);
+            const int32_t n_layers_tgt = model_tgt != nullptr ? llama_model_n_layer(model_tgt) : 0;
+            if (n_layers_tgt >= 1) {
+                dense_early_exit_config ee_cfg;
+                ee_cfg.n_layers = n_layers_tgt;
+                ee_cfg.min_exit_layer = n_layers_tgt > 1 ? std::max(1, n_layers_tgt / 2) : 0;
+                ee_cfg.has_recurrent_layers = llama_model_is_recurrent(model_tgt) || llama_model_is_hybrid(model_tgt);
+                ee_cfg.kv_sync_mode = dense_early_exit_kv_sync_mode::DEFERRED_BATCH_BACKFILL;
+                ee_cfg.audit_every_n = 16;
+                (void) result->early_exit_ctl->init(ee_cfg);
+            }
+        }
     }
     if (tier23_cfg.any_enabled()) {
-        SPC_INF("tier23 opt-in flags: spec_tree=%d (draft_wiring), vocab_shortlist=%d (draft_wiring), self_spec=%d (standby), dense_early_exit=%d (standby)\n",
+        SPC_INF("tier23 opt-in flags: spec_tree=%d (draft_wiring), vocab_shortlist=%d (draft_wiring), self_spec=%d (draft_wiring), dense_early_exit=%d (draft_wiring)\n",
                 tier23_cfg.spec_tree ? 1 : 0,
                 tier23_cfg.vocab_shortlist ? 1 : 0,
                 tier23_cfg.self_spec ? 1 : 0,
@@ -4473,6 +4553,165 @@ static bool common_speculative_record_draft_tree(
     return true;
 }
 
+static bool common_speculative_record_self_spec_draft(
+        common_speculative *                    spec,
+        llama_seq_id                            seq_id,
+        const common_speculative_draft_params & dp,
+        const llama_tokens &                    draft_tokens) {
+    if (spec == nullptr || !spec->tier23_cfg.self_spec ||
+        spec->self_spec_ctl == nullptr || !spec->self_spec_ctl->is_initialized() ||
+        draft_tokens.empty() || dp.pos0 < 0 || seq_id < 0) {
+        return false;
+    }
+    if (static_cast<size_t>(seq_id) >= spec->self_spec_plans.size()) {
+        return false;
+    }
+
+    if (spec->self_spec_loop_pending && spec->self_spec_ctl->is_draft_pending()) {
+        (void) spec->self_spec_ctl->abort_draft();
+        spec->self_spec_loop_pending = false;
+    }
+    if (spec->self_spec_ctl->is_draft_pending()) {
+        return false;
+    }
+
+    const int64_t base_pos = static_cast<int64_t>(dp.pos0);
+    if (spec->self_spec_ctl->committed_pos() != base_pos) {
+        if (spec->self_spec_ctl->reset(base_pos) != self_spec_status::OK) {
+            return false;
+        }
+    }
+
+    const int32_t n_draft_raw = static_cast<int32_t>(
+            std::min<size_t>(draft_tokens.size(), static_cast<size_t>(self_spec_config::k_max_draft_len)));
+    const int32_t n_draft_plan = std::min(n_draft_raw, spec->self_spec_ctl->draft_len());
+    if (n_draft_plan < 1) {
+        return false;
+    }
+
+    const self_spec_draft_plan plan = common_speculative_plan_self_spec(spec, n_draft_plan, nullptr, nullptr);
+    if (plan.status != self_spec_status::OK) {
+        return false;
+    }
+
+    const int32_t n_layers = spec->self_spec_ctl->n_layers();
+    const bool plan_valid =
+            plan.n_draft == n_draft_plan &&
+            plan.draft_layer_begin == 0 &&
+            plan.draft_layer_end >= 1 &&
+            plan.draft_layer_end == plan.frozen_layer_begin &&
+            plan.frozen_layer_end == n_layers &&
+            plan.lower_kv_target == plan.base_pos + static_cast<int64_t>(n_draft_plan) &&
+            plan.upper_kv_target == plan.base_pos;
+    if (!plan_valid) {
+        (void) spec->self_spec_ctl->abort_draft();
+        std::lock_guard<std::mutex> lock(spec->tier23_stats_mu);
+        common_speculative_sat_add_u64(spec->tier23_stats.self_spec_skew_rejects, 1);
+        return false;
+    }
+
+    spec->self_spec_loop_pending = true;
+    std::lock_guard<std::mutex> lock(spec->tier23_stats_mu);
+    const size_t idx = static_cast<size_t>(seq_id);
+    spec->self_spec_plans[idx] = plan;
+    spec->self_spec_plan_valid[idx] = 1;
+    return true;
+}
+
+static bool common_speculative_eval_draft_dense_early_exit(
+        common_speculative *                    spec,
+        const common_speculative_draft_params & dp,
+        const llama_tokens &                    draft_tokens) {
+    if (spec == nullptr || !spec->tier23_cfg.dense_early_exit ||
+        spec->early_exit_ctl == nullptr || !spec->early_exit_ctl->is_initialized() ||
+        draft_tokens.empty() || dp.pos0 < 0 || draft_tokens[0] < 0) {
+        return false;
+    }
+    if (dp.result_q == nullptr || dp.result_q->empty() || (*dp.result_q)[0].empty()) {
+        return false;
+    }
+
+    const auto & cands = (*dp.result_q)[0];
+    double sum_p = 0.0;
+    int32_t top1_id = -1;
+    int32_t top2_id = -1;
+    double p_top1 = -1.0;
+    double p_top2 = 0.0;
+
+    for (const auto & cand : cands) {
+        if (cand.id < 0 || !std::isfinite(cand.p) || cand.p < 0.0f || cand.p > 1.0f) {
+            return false;
+        }
+        const double p = static_cast<double>(cand.p);
+        sum_p += p;
+        if (top1_id < 0 || p > p_top1) {
+            if (top1_id >= 0 && top1_id != cand.id) {
+                top2_id = top1_id;
+                p_top2 = p_top1;
+            }
+            top1_id = static_cast<int32_t>(cand.id);
+            p_top1 = p;
+        } else if (cand.id != top1_id && (top2_id < 0 || p > p_top2)) {
+            top2_id = static_cast<int32_t>(cand.id);
+            p_top2 = p;
+        }
+    }
+
+    if (top1_id < 0 || !(sum_p > 0.0) || !std::isfinite(sum_p) || sum_p > 1.0 + 1e-3) {
+        return false;
+    }
+    if (p_top2 > p_top1) {
+        p_top2 = p_top1;
+    }
+
+    double norm_entropy = 0.0;
+    if (cands.size() > 1) {
+        double h = 0.0;
+        for (const auto & cand : cands) {
+            const double q = static_cast<double>(cand.p) / sum_p;
+            if (q > 0.0) {
+                h -= q * std::log(q);
+            }
+        }
+        const double max_h = std::log(static_cast<double>(cands.size()));
+        if (!(max_h > 0.0) || !std::isfinite(h)) {
+            return false;
+        }
+        norm_entropy = std::max(0.0, std::min(1.0, h / max_h));
+    }
+
+    const int32_t n_layers = spec->early_exit_ctl->config().n_layers;
+    const int32_t layer_idx = spec->early_exit_ctl->effective_min_exit_layer();
+    if (layer_idx < 0 || layer_idx >= n_layers) {
+        return false;
+    }
+
+    dense_early_exit_observation obs;
+    obs.layer_index        = layer_idx;
+    obs.top1_token_id      = top1_id;
+    obs.top2_token_id      = top2_id;
+    obs.p_top1             = p_top1;
+    obs.p_top2             = (top2_id >= 0) ? p_top2 : 0.0;
+    obs.normalized_entropy = norm_entropy;
+    obs.has_exit_head_conf = false;
+    obs.exit_head_conf     = 0.0;
+
+    if (dense_early_exit_validate_observation(obs, n_layers) != dense_early_exit_status::OK) {
+        return false;
+    }
+
+    const std::vector<dense_early_exit_observation> obs_vec = { obs };
+    common_speculative_dense_early_exit_request req;
+    req.pos                   = static_cast<int64_t>(dp.pos0);
+    req.is_prefill            = false;
+    req.observations          = &obs_vec;
+    req.final_token_id        = static_cast<int32_t>(draft_tokens[0]);
+    req.final_layer_completed = true;
+
+    const auto res = common_speculative_eval_dense_early_exit(spec, req, nullptr, nullptr);
+    return res.ok();
+}
+
 void common_speculative_draft(common_speculative * spec) {
     if (spec == nullptr) {
         return;
@@ -4573,6 +4812,14 @@ void common_speculative_draft(common_speculative * spec) {
 
             if (spec->tier23_cfg.spec_tree) {
                 (void) common_speculative_record_draft_tree(spec, seq_id, dp, result);
+            }
+
+            if (spec->tier23_cfg.self_spec) {
+                (void) common_speculative_record_self_spec_draft(spec, seq_id, dp, result);
+            }
+
+            if (spec->tier23_cfg.dense_early_exit) {
+                (void) common_speculative_eval_draft_dense_early_exit(spec, dp, result);
             }
 
             if (spec->tier23_cfg.vocab_shortlist &&
@@ -4849,7 +5096,7 @@ void common_speculative_print_stats(const common_speculative * spec) {
         SPC_TRC("statistics tier23: tree=%d (calls=%" PRIu64 ", acc=%" PRIu64 ", kv_compact=%" PRIu64 ", kept=%" PRIu64 ", drop=%" PRIu64 ", draft_builds=%" PRIu64 ", draft_nodes=%" PRIu64 "), "
                 "self_spec=%d (plans=%" PRIu64 ", commits=%" PRIu64 ", skew_rej=%" PRIu64 "), "
                 "vocab_shortlist=%d (calls=%" PRIu64 ", hits=%" PRIu64 ", full_fb=%" PRIu64 "), "
-                "dense_early_exit=%d (calls=%" PRIu64 ", exits=%" PRIu64 ", forced_full=%" PRIu64 ")\n",
+                "dense_early_exit=%d (calls=%" PRIu64 ", exits=%" PRIu64 ", forced_full=%" PRIu64 ", decisions=%" PRIu64 ", accepted=%" PRIu64 ")\n",
                 spec->tier23_cfg.spec_tree ? 1 : 0,
                 s.tree_verify_calls, s.tree_accepted_tokens, s.tree_kv_compactions, s.tree_kv_rows_kept, s.tree_kv_rows_discarded,
                 s.tree_draft_builds, s.tree_draft_nodes,
@@ -4858,7 +5105,8 @@ void common_speculative_print_stats(const common_speculative * spec) {
                 spec->tier23_cfg.vocab_shortlist ? 1 : 0,
                 s.vocab_shortlist_calls, s.vocab_shortlist_hits, s.vocab_full_fallbacks,
                 spec->tier23_cfg.dense_early_exit ? 1 : 0,
-                s.early_exit_calls, s.early_exit_taken, s.early_exit_forced_full);
+                s.early_exit_calls, s.early_exit_taken, s.early_exit_forced_full,
+                s.dense_exit_decisions, s.dense_exit_accepted);
     }
 }
 
@@ -5331,6 +5579,23 @@ bool common_speculative_draft_check_vocab_shortlist(
     return false;
 }
 
+bool common_speculative_get_self_spec_plan(
+        const common_speculative * spec,
+        llama_seq_id               seq_id,
+        self_spec_draft_plan &     plan_out) {
+    plan_out = self_spec_draft_plan{};
+    if (spec == nullptr || !spec->tier23_cfg.self_spec || seq_id < 0) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(spec->tier23_stats_mu);
+    const size_t idx = static_cast<size_t>(seq_id);
+    if (idx >= spec->self_spec_plan_valid.size() || spec->self_spec_plan_valid[idx] == 0) {
+        return false;
+    }
+    plan_out = spec->self_spec_plans[idx];
+    return true;
+}
+
 self_spec_draft_plan common_speculative_plan_self_spec(
         common_speculative *              spec,
         int32_t                           n_draft,
@@ -5452,6 +5717,9 @@ self_spec_status common_speculative_commit_self_spec(
         return self_spec_status::KV_SKEW_DETECTED;
     }
 
+    if (ctl_override == nullptr && spec != nullptr) {
+        spec->self_spec_loop_pending = false;
+    }
     if (spec != nullptr) {
         std::lock_guard<std::mutex> lock(spec->tier23_stats_mu);
         common_speculative_sat_add_u64(spec->tier23_stats.self_spec_commits, 1);
@@ -5471,7 +5739,11 @@ self_spec_status common_speculative_abort_self_spec(
     if (ctl == nullptr || !ctl->is_initialized()) {
         return self_spec_status::INVALID_STATE;
     }
-    return ctl->abort_draft();
+    const self_spec_status st = ctl->abort_draft();
+    if (st == self_spec_status::OK && ctl_override == nullptr && spec != nullptr) {
+        spec->self_spec_loop_pending = false;
+    }
+    return st;
 }
 
 common_speculative_vocab_shortlist_result common_speculative_apply_vocab_shortlist(
@@ -5719,8 +5991,10 @@ common_speculative_dense_early_exit_result common_speculative_eval_dense_early_e
     if (spec != nullptr) {
         std::lock_guard<std::mutex> lock(spec->tier23_stats_mu);
         common_speculative_sat_add_u64(spec->tier23_stats.early_exit_calls, 1);
+        common_speculative_sat_add_u64(spec->tier23_stats.dense_exit_decisions, 1);
         if (res.exited_early) {
             common_speculative_sat_add_u64(spec->tier23_stats.early_exit_taken, 1);
+            common_speculative_sat_add_u64(spec->tier23_stats.dense_exit_accepted, 1);
         }
         if (res.token_decision.force_full_pass) {
             common_speculative_sat_add_u64(spec->tier23_stats.early_exit_forced_full, 1);
@@ -5728,8 +6002,10 @@ common_speculative_dense_early_exit_result common_speculative_eval_dense_early_e
     }
     if (stats_out != nullptr) {
         common_speculative_sat_add_u64(stats_out->early_exit_calls, 1);
+        common_speculative_sat_add_u64(stats_out->dense_exit_decisions, 1);
         if (res.exited_early) {
             common_speculative_sat_add_u64(stats_out->early_exit_taken, 1);
+            common_speculative_sat_add_u64(stats_out->dense_exit_accepted, 1);
         }
         if (res.token_decision.force_full_pass) {
             common_speculative_sat_add_u64(stats_out->early_exit_forced_full, 1);
