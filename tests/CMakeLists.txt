@@ -474,6 +474,7 @@ if (TARGET gguf-model-data)
 endif()
 
 llama_build(test-kv-state-policy.cpp)
+llama_build_and_test(test-server-block-sparse-attn.cpp LABEL behavior)
 llama_build_and_test(test-qwen4-1m-remediation.cpp LABEL behavior)
 if (NOT LLAMA_USE_SYSTEM_GGML AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
     llama_build_and_test(test-lazy-cpu-mmap.cpp LABEL "behavior backend" LINK llama ggml)
