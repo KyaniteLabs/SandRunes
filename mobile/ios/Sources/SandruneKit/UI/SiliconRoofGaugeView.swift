@@ -269,13 +269,13 @@ public struct SiliconRoofGaugeView: View {
             }
 
             if theme.isDark {
-                drawDune(baseFrac: 0.62, amp: h * 0.11, freq: 2.1, ph: 0.35, fill: theme.duneUmber.opacity(0.65), crest: theme.sandGold.opacity(0.32))
-                drawDune(baseFrac: 0.76, amp: h * 0.09, freq: 2.6, ph: 1.95, fill: theme.duneOchre.opacity(0.45), crest: theme.accentCopper.opacity(0.58))
-                drawDune(baseFrac: 0.89, amp: h * 0.06, freq: 3.0, ph: 3.70, fill: theme.accentCopper.opacity(0.32), crest: theme.duneCream.opacity(0.68))
+                drawDune(baseFrac: 0.62, amp: h * 0.11, freq: 2.1, ph: 0.35, fill: theme.surfaceHi.opacity(0.75), crest: theme.sandGold.opacity(0.36))
+                drawDune(baseFrac: 0.76, amp: h * 0.09, freq: 2.6, ph: 1.95, fill: theme.borderHairline.opacity(0.82), crest: theme.accentCopper.opacity(0.56))
+                drawDune(baseFrac: 0.89, amp: h * 0.06, freq: 3.0, ph: 3.70, fill: theme.lineStrong.opacity(0.68), crest: theme.duneCream.opacity(0.76))
             } else {
-                drawDune(baseFrac: 0.62, amp: h * 0.11, freq: 2.1, ph: 0.35, fill: theme.sandGold.opacity(0.16), crest: theme.surface.opacity(0.85))
-                drawDune(baseFrac: 0.76, amp: h * 0.09, freq: 2.6, ph: 1.95, fill: theme.duneOchre.opacity(0.20), crest: theme.surface.opacity(0.90))
-                drawDune(baseFrac: 0.89, amp: h * 0.06, freq: 3.0, ph: 3.70, fill: theme.accentCopper.opacity(0.22), crest: theme.surface.opacity(0.95))
+                drawDune(baseFrac: 0.62, amp: h * 0.11, freq: 2.1, ph: 0.35, fill: theme.surfaceWell.opacity(0.78), crest: theme.surface.opacity(0.92))
+                drawDune(baseFrac: 0.76, amp: h * 0.09, freq: 2.6, ph: 1.95, fill: theme.surfaceHi.opacity(0.78), crest: theme.euvCyan.opacity(0.42))
+                drawDune(baseFrac: 0.89, amp: h * 0.06, freq: 3.0, ph: 3.70, fill: theme.borderHairline.opacity(0.62), crest: theme.roofVerified.opacity(0.48))
             }
 
             // 12 chamfered 45-degree Manhattan PCB interconnect buses flush-docked from HUD right edge to Chladni plate left edge.
@@ -463,7 +463,7 @@ public struct SiliconRoofGaugeView: View {
                     RoundedRectangle(cornerRadius: 2, style: .continuous)
                         .fill(
                             LinearGradient(
-                                colors: [theme.duneOchre, theme.accentCopper, theme.sandGold],
+                                colors: [theme.accentCopper, theme.roofVerified, theme.euvCyan],
                                 startPoint: .leading,
                                 endPoint: .trailing
                             )

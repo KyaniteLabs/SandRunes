@@ -261,13 +261,13 @@ fun SiliconRoofGauge(
                 }
 
                 if (colors.isDark) {
-                    drawDune(0.62f, h * 0.11f, 2.1f, 0.35f, colors.duneUmber.copy(alpha = 0.65f), colors.sandGold.copy(alpha = 0.32f))
-                    drawDune(0.76f, h * 0.09f, 2.6f, 1.95f, colors.duneOchre.copy(alpha = 0.45f), colors.accentCopper.copy(alpha = 0.58f))
-                    drawDune(0.89f, h * 0.06f, 3.0f, 3.70f, colors.accentCopper.copy(alpha = 0.32f), colors.duneCream.copy(alpha = 0.68f))
+                    drawDune(0.62f, h * 0.11f, 2.1f, 0.35f, colors.surfaceHi.copy(alpha = 0.75f), colors.sandGold.copy(alpha = 0.36f))
+                    drawDune(0.76f, h * 0.09f, 2.6f, 1.95f, colors.borderHairline.copy(alpha = 0.82f), colors.accentCopper.copy(alpha = 0.56f))
+                    drawDune(0.89f, h * 0.06f, 3.0f, 3.70f, colors.lineStrong.copy(alpha = 0.68f), colors.duneCream.copy(alpha = 0.76f))
                 } else {
-                    drawDune(0.62f, h * 0.11f, 2.1f, 0.35f, colors.sandGold.copy(alpha = 0.16f), colors.surface.copy(alpha = 0.85f))
-                    drawDune(0.76f, h * 0.09f, 2.6f, 1.95f, colors.duneOchre.copy(alpha = 0.20f), colors.surface.copy(alpha = 0.90f))
-                    drawDune(0.89f, h * 0.06f, 3.0f, 3.70f, colors.accentCopper.copy(alpha = 0.22f), colors.surface.copy(alpha = 0.95f))
+                    drawDune(0.62f, h * 0.11f, 2.1f, 0.35f, colors.surfaceWell.copy(alpha = 0.78f), colors.surface.copy(alpha = 0.92f))
+                    drawDune(0.76f, h * 0.09f, 2.6f, 1.95f, colors.surfaceHi.copy(alpha = 0.78f), colors.euvCyan.copy(alpha = 0.42f))
+                    drawDune(0.89f, h * 0.06f, 3.0f, 3.70f, colors.borderHairline.copy(alpha = 0.62f), colors.roofVerified.copy(alpha = 0.48f))
                 }
 
                 val padPx = hPadDp.toPx()
