@@ -21,10 +21,17 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
+import re
+import select
+import shutil
+import signal
+import statistics
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 SCHEMA = "sandrune.multimodal_planner_ke13.v1"
 
@@ -956,6 +963,279 @@ def build_dropin_vulkan_profile(target: str, device: DeviceVulkanProfile) -> dic
     }
 
 
+_MTMD_PROMPT_RE = re.compile(r"prompt eval time\s*=\s*([0-9]+(?:\.[0-9]+)?)\s*ms", re.IGNORECASE)
+_MTMD_EVAL_RE = re.compile(r"(?<!prompt )eval time\s*=\s*([0-9]+(?:\.[0-9]+)?)\s*ms", re.IGNORECASE)
+_MTMD_TOTAL_RE = re.compile(r"total time\s*=\s*([0-9]+(?:\.[0-9]+)?)\s*ms", re.IGNORECASE)
+
+MtmdRunner = Callable[[list[str], Mapping[str, str], float], tuple[int, str, str]]
+
+
+def _resolve_executable(binary: str) -> str | None:
+    path = Path(binary)
+    if path.is_absolute() or os.sep in binary:
+        return str(path) if (path.is_file() and os.access(path, os.X_OK)) else None
+    return shutil.which(binary)
+
+
+def _spawn_capture(
+    argv: list[str],
+    env: Mapping[str, str],
+    timeout_s: float,
+) -> tuple[int, str, str]:
+    """Run argv without importing subprocess or invoking a shell."""
+    exe = _resolve_executable(argv[0])
+    if exe is None:
+        return 127, "", f"executable not found: {argv[0]}"
+
+    out_r, out_w = os.pipe()
+    err_r, err_w = os.pipe()
+    pid = -1
+    try:
+        file_actions = [
+            (os.POSIX_SPAWN_CLOSE, out_r),
+            (os.POSIX_SPAWN_CLOSE, err_r),
+            (os.POSIX_SPAWN_DUP2, out_w, 1),
+            (os.POSIX_SPAWN_DUP2, err_w, 2),
+            (os.POSIX_SPAWN_CLOSE, out_w),
+            (os.POSIX_SPAWN_CLOSE, err_w),
+        ]
+        pid = os.posix_spawn(exe, argv, dict(env), file_actions=file_actions)
+        os.close(out_w)
+        out_w = -1
+        os.close(err_w)
+        err_w = -1
+
+        os.set_blocking(out_r, False)
+        os.set_blocking(err_r, False)
+        out_chunks: list[bytes] = []
+        err_chunks: list[bytes] = []
+        open_fds: dict[int, list[bytes]] = {out_r: out_chunks, err_r: err_chunks}
+        deadline = time.monotonic() + timeout_s
+        status: int | None = None
+        timed_out = False
+
+        while open_fds or status is None:
+            if status is None and time.monotonic() >= deadline:
+                timed_out = True
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                grace_end = time.monotonic() + 1.0
+                while status is None and time.monotonic() < grace_end:
+                    wpid, wstatus = os.waitpid(pid, os.WNOHANG)
+                    if wpid == pid:
+                        status = wstatus
+                        break
+                    time.sleep(0.02)
+                if status is None:
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    _, status = os.waitpid(pid, 0)
+                break
+
+            if open_fds:
+                ready, _, _ = select.select(list(open_fds.keys()), [], [], 0.05)
+                for fd in ready:
+                    try:
+                        chunk = os.read(fd, 65536)
+                    except BlockingIOError:
+                        continue
+                    if not chunk:
+                        open_fds.pop(fd, None)
+                    else:
+                        open_fds[fd].append(chunk)
+            else:
+                time.sleep(0.02)
+
+            if status is None:
+                wpid, wstatus = os.waitpid(pid, os.WNOHANG)
+                if wpid == pid:
+                    status = wstatus
+
+        if status is None:
+            _, status = os.waitpid(pid, 0)
+        rc = 124 if timed_out else (
+            os.waitstatus_to_exitcode(status)
+            if hasattr(os, "waitstatus_to_exitcode")
+            else (status >> 8)
+        )
+        stdout = b"".join(out_chunks).decode("utf-8", errors="replace")
+        stderr = b"".join(err_chunks).decode("utf-8", errors="replace")
+        if timed_out:
+            stderr = (stderr + "\nTIMEOUT").strip()
+        return rc, stdout, stderr
+    finally:
+        for fd in (out_r, out_w, err_r, err_w):
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+
+def _parse_mtmd_timings(text: str) -> dict[str, float | None]:
+    def _extract(pattern: re.Pattern[str]) -> float | None:
+        m = pattern.search(text)
+        if not m:
+            return None
+        try:
+            val = float(m.group(1))
+        except ValueError:
+            return None
+        return val if math.isfinite(val) else None
+
+    return {
+        "prompt_ms": _extract(_MTMD_PROMPT_RE),
+        "eval_ms": _extract(_MTMD_EVAL_RE),
+        "total_ms": _extract(_MTMD_TOTAL_RE),
+    }
+
+
+def run_mtmd_ab(
+    model_path: str | Path,
+    mmproj_path: str | Path,
+    image_path: str | Path,
+    *,
+    prompt: str = "Describe this image.",
+    mtmd_bin: str = "llama-mtmd-cli",
+    stride: int = 2,
+    n_predict: int = 32,
+    reps: int = 2,
+    timeout_s: float = 120.0,
+    extra_args: list[str] | None = None,
+    base_env: Mapping[str, str] | None = None,
+    runner: MtmdRunner | None = None,
+) -> dict[str, Any]:
+    """Run symmetric ABBA latency benchmark for KE-13 ViT token merging.
+
+    Does not mutate os.environ and fails closed on missing inputs or errors.
+    """
+    _strict_int(stride, "stride", min_value=2, allowed=(2,))
+    _strict_int(n_predict, "n_predict", min_value=1, max_value=4096)
+    _strict_int(reps, "reps", min_value=1, max_value=20)
+    timeout = _strict_positive_float(timeout_s, "timeout_s")
+    clean_prompt = _strict_nonempty_str(prompt, "prompt")
+    clean_bin = _strict_nonempty_str(mtmd_bin, "mtmd_bin")
+    if extra_args is not None:
+        if not isinstance(extra_args, list):
+            raise ValueError("extra_args must be a list of strings")
+        for idx, arg in enumerate(extra_args):
+            _strict_nonempty_str(arg, f"extra_args[{idx}]")
+
+    model_p = Path(model_path)
+    mmproj_p = Path(mmproj_path)
+    image_p = Path(image_path)
+
+    for status, path in (
+        ("MISSING_MODEL", model_p),
+        ("MISSING_MMPROJ", mmproj_p),
+        ("MISSING_IMAGE", image_p),
+    ):
+        if not path.is_file():
+            return {
+                "schema": SCHEMA,
+                "status": status,
+                "path": str(path),
+                "stride": stride,
+                "reps": reps,
+                "stock_ms": None,
+                "merge_ms": None,
+                "speedup": None,
+                "runs": [],
+            }
+
+    if runner is None and _resolve_executable(clean_bin) is None:
+        return {
+            "schema": SCHEMA,
+            "status": "MISSING_BINARY",
+            "binary": clean_bin,
+            "stride": stride,
+            "reps": reps,
+            "stock_ms": None,
+            "merge_ms": None,
+            "speedup": None,
+            "runs": [],
+        }
+
+    exec_fn = runner if runner is not None else _spawn_capture
+    argv = [
+        clean_bin,
+        "-m", str(model_p),
+        "--mmproj", str(mmproj_p),
+        "--image", str(image_p),
+        "-p", clean_prompt,
+        "-n", str(n_predict),
+        "--temp", "0",
+    ]
+    if extra_args:
+        argv.extend(extra_args)
+
+    parent_env = dict(os.environ if base_env is None else base_env)
+    schedule = [("stock", 1), ("merge", stride), ("merge", stride), ("stock", 1)] * reps
+    runs: list[dict[str, Any]] = []
+    stock_times: list[float] = []
+    merge_times: list[float] = []
+    failed = False
+
+    for idx, (label, cur_stride) in enumerate(schedule):
+        run_env = dict(parent_env)
+        if cur_stride == 1:
+            run_env.pop("SANDRUNE_VIT_TOKEN_MERGE_STRIDE", None)
+        else:
+            run_env["SANDRUNE_VIT_TOKEN_MERGE_STRIDE"] = str(cur_stride)
+
+        t0 = time.perf_counter()
+        rc, stdout, stderr = exec_fn(list(argv), run_env, timeout)
+        wall_ms = (time.perf_counter() - t0) * 1000.0
+        timings = _parse_mtmd_timings((stdout or "") + "\n" + (stderr or ""))
+
+        runs.append({
+            "index": idx,
+            "label": label,
+            "stride": cur_stride,
+            "rc": rc,
+            "wall_ms": round(wall_ms, 6),
+            "prompt_ms": timings["prompt_ms"],
+            "eval_ms": timings["eval_ms"],
+            "total_ms": timings["total_ms"],
+            "stdout_tail": (stdout or "")[-300:],
+            "stderr_tail": (stderr or "")[-300:],
+        })
+        if rc != 0:
+            failed = True
+            continue
+        metric_ms = timings["total_ms"] if timings["total_ms"] is not None else wall_ms
+        if label == "stock":
+            stock_times.append(metric_ms)
+        else:
+            merge_times.append(metric_ms)
+
+    stock_med = statistics.median(stock_times) if stock_times else None
+    merge_med = statistics.median(merge_times) if merge_times else None
+    speedup = (
+        round(stock_med / merge_med, 6)
+        if (stock_med is not None and merge_med is not None and merge_med > 0.0)
+        else None
+    )
+    return {
+        "schema": SCHEMA,
+        "status": "RUN_FAILED" if failed else "OK",
+        "binary": clean_bin,
+        "model": str(model_p),
+        "mmproj": str(mmproj_p),
+        "image": str(image_p),
+        "stride": stride,
+        "reps": reps,
+        "stock_ms": round(stock_med, 6) if stock_med is not None else None,
+        "merge_ms": round(merge_med, 6) if merge_med is not None else None,
+        "speedup": speedup,
+        "runs": runs,
+    }
+
+
 def _parse_cli_int(raw: str, name: str) -> int:
     text = _strict_nonempty_str(raw, name)
     if text != raw:
@@ -1115,6 +1395,11 @@ def _format_summary(cmd: str, result: Mapping[str, Any]) -> str:
             f"status={result['status']} mode={result['dispatch_mode']} "
             f"passes={result['passes']} shmem={result['workgroup_shmem']}/{result['shmem_cap_bytes']}"
         )
+    if cmd == "ab":
+        return (
+            f"status={result['status']} stride={result['stride']} reps={result['reps']} "
+            f"stock_ms={result['stock_ms']} merge_ms={result['merge_ms']} speedup={result['speedup']}"
+        )
     env_pairs = " ".join(f"{k}={v}" for k, v in result["env_overrides"].items())
     return f"target={result['target']} lib={result['library']} shmem_cap={result['shmem_cap_bytes']} env=[{env_pairs}]"
 
@@ -1174,6 +1459,18 @@ def _build_parser() -> _StrictArgumentParser:
     p_drop.add_argument("--target", required=True)
     p_drop.add_argument("--json", action="store_true")
 
+    p_ab = sub.add_parser("ab", help="Run symmetric ABBA mtmd ViT token-merge benchmark")
+    p_ab.add_argument("--model", required=True)
+    p_ab.add_argument("--mmproj", required=True)
+    p_ab.add_argument("--image", required=True)
+    p_ab.add_argument("--prompt", default="Describe this image.")
+    p_ab.add_argument("--mtmd-bin", default="llama-mtmd-cli")
+    p_ab.add_argument("--stride", default="2")
+    p_ab.add_argument("--n-predict", default="32")
+    p_ab.add_argument("--reps", default="2")
+    p_ab.add_argument("--timeout-s", default="120.0")
+    p_ab.add_argument("--json", action="store_true")
+
     return parser
 
 
@@ -1187,8 +1484,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         parser = _build_parser()
         args = parser.parse_args(argv)
-        device = _resolve_device_arg(args)
         cmd = args.command
+        device = _resolve_device_arg(args) if cmd != "ab" else None
 
         if cmd == "vit":
             if args.request_json is not None or args.request_file is not None:
@@ -1242,6 +1539,18 @@ def main(argv: list[str] | None = None) -> int:
             result = plan_group_norm_dispatch(req, device)
         elif cmd == "dropin":
             result = build_dropin_vulkan_profile(args.target, device)
+        elif cmd == "ab":
+            result = run_mtmd_ab(
+                args.model,
+                args.mmproj,
+                args.image,
+                prompt=args.prompt,
+                mtmd_bin=args.mtmd_bin,
+                stride=_parse_cli_int(args.stride, "stride"),
+                n_predict=_parse_cli_int(args.n_predict, "n_predict"),
+                reps=_parse_cli_int(args.reps, "reps"),
+                timeout_s=_parse_cli_float(args.timeout_s, "timeout_s"),
+            )
         else:
             raise ValueError(f"unknown subcommand: {cmd!r}")
 

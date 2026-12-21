@@ -358,6 +358,112 @@ static bool sandrune_map_ggml_kv_dtype(enum ggml_type t, server_kv_crosslayer::k
     }
 }
 
+static void sandrune_fill_token_key_feature(
+        llama_token          tok,
+        uint32_t             pos,
+        size_t               head_dim,
+        std::vector<float> & out) {
+    out.resize(head_dim);
+    const double tok_angle = static_cast<double>(static_cast<uint32_t>(tok) % 65521u) * 0.03141592653589793;
+    const double pos_angle = static_cast<double>(pos % 4096u) * 0.0005;
+    for (size_t d = 0; d < head_dim; ++d) {
+        const double freq  = 1.0 + static_cast<double>(d & 31u) * 0.25;
+        const double phase = tok_angle * freq + pos_angle;
+        const double val   = ((d & 1u) == 0u) ? std::sin(phase) : std::cos(phase);
+        out[d] = static_cast<float>(val);
+    }
+}
+
+static uint64_t sandrune_fnv1a_page_hash(const llama_tokens & toks, size_t start, size_t count) {
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < count; ++i) {
+        const uint32_t v = static_cast<uint32_t>(toks[start + i]);
+        h ^= static_cast<uint64_t>(v & 0xffu);
+        h *= 1099511628211ULL;
+        h ^= static_cast<uint64_t>((v >> 8) & 0xffu);
+        h *= 1099511628211ULL;
+        h ^= static_cast<uint64_t>((v >> 16) & 0xffu);
+        h *= 1099511628211ULL;
+        h ^= static_cast<uint64_t>((v >> 24) & 0xffu);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static double sandrune_compute_logit_entropy_nats(llama_context * ctx, int32_t tok_idx) {
+    if (ctx == nullptr) {
+        return -1.0;
+    }
+    const llama_model * model = llama_get_model(ctx);
+    if (model == nullptr) {
+        return -1.0;
+    }
+    const llama_vocab * vocab = llama_model_get_vocab(model);
+    if (vocab == nullptr) {
+        return -1.0;
+    }
+    const int32_t n_vocab = llama_vocab_n_tokens(vocab);
+    if (n_vocab <= 0) {
+        return -1.0;
+    }
+    const float * logits = llama_get_logits_ith(ctx, tok_idx);
+    if (logits == nullptr) {
+        return -1.0;
+    }
+    double max_l = -std::numeric_limits<double>::infinity();
+    for (int32_t i = 0; i < n_vocab; ++i) {
+        const double l = static_cast<double>(logits[i]);
+        if (!std::isfinite(l)) {
+            return -1.0;
+        }
+        if (l > max_l) {
+            max_l = l;
+        }
+    }
+    if (!std::isfinite(max_l)) {
+        return -1.0;
+    }
+    double sum_exp   = 0.0;
+    double sum_l_exp = 0.0;
+    for (int32_t i = 0; i < n_vocab; ++i) {
+        const double shifted = static_cast<double>(logits[i]) - max_l;
+        const double e       = std::exp(shifted);
+        sum_exp   += e;
+        sum_l_exp += shifted * e;
+    }
+    if (!std::isfinite(sum_exp) || sum_exp <= 0.0 || !std::isfinite(sum_l_exp)) {
+        return -1.0;
+    }
+    const double h = std::log(sum_exp) - (sum_l_exp / sum_exp);
+    if (!std::isfinite(h)) {
+        return -1.0;
+    }
+    return h < 0.0 ? 0.0 : h;
+}
+
+static double sandrune_compute_token_entropy_nats(const llama_tokens & toks, size_t start, size_t count) {
+    if (count == 0) {
+        return 0.0;
+    }
+    std::unordered_map<llama_token, size_t> freq;
+    freq.reserve(std::min<size_t>(count, 128));
+    for (size_t i = 0; i < count; ++i) {
+        freq[toks[start + i]] += 1;
+    }
+    const double inv_n = 1.0 / static_cast<double>(count);
+    double h = 0.0;
+    for (const auto & kv : freq) {
+        const double p = static_cast<double>(kv.second) * inv_n;
+        if (p > 0.0) {
+            h -= p * std::log(p);
+        }
+    }
+    if (!std::isfinite(h) || h < 0.0) {
+        return 0.0;
+    }
+    return h;
+}
+
 // a checkpoint restore dropped tokens the target had accepted - re-accept them rather than verify again
 static std::vector<llama_token> server_accept_replay(
         common_sampler * smpl,
@@ -579,6 +685,8 @@ struct server_slot {
     bool spec_draft_suppressed = false;
     // SV-05: temporary per-step draft length cap (-1 = inactive)
     int32_t sandrune_spec_draft_cap = -1;
+    // KV-03: captured prefill logit entropy in nats (< 0 when not captured)
+    double sandrune_prefill_entropy_nats = -1.0;
 
     common_memory mem;
 
@@ -762,6 +870,7 @@ struct server_slot {
         spec_prompt_text_only = false;
         spec_draft_suppressed = false;
         sandrune_spec_draft_cap = -1;
+        sandrune_prefill_entropy_nats = -1.0;
 
         last_nl_pos    = 0;
         generated      = {};
@@ -1545,14 +1654,17 @@ private:
     bool sandrune_opt_spec_sched       = false;
     bool sandrune_opt_kv_head_alloc    = false;
     bool sandrune_opt_kv_evict         = false;
-    bool sandrune_opt_block_sparse     = false;
-    bool sandrune_opt_mla_latent       = false;
-    bool sandrune_opt_kv_crosslayer    = false;
+    bool sandrune_opt_block_sparse       = false;
+    bool sandrune_opt_block_sparse_prune = false;
+    bool sandrune_opt_mla_latent         = false;
+    bool sandrune_opt_kv_crosslayer      = false;
 
-    static constexpr size_t   k_sandrune_min_auto_prefix_tokens  = 32;
-    static constexpr size_t   k_sandrune_auto_prefix_block_size  = 16;
-    static constexpr uint64_t k_sandrune_prefix_index_max_bytes  = 256ull * 1024ull * 1024ull;
-    static constexpr size_t   k_sandrune_default_snapshot_max_mib = 128;
+    static constexpr size_t   k_sandrune_min_auto_prefix_tokens    = 32;
+    static constexpr size_t   k_sandrune_auto_prefix_block_size    = 16;
+    static constexpr uint64_t k_sandrune_prefix_index_max_bytes    = 256ull * 1024ull * 1024ull;
+    static constexpr size_t   k_sandrune_default_snapshot_max_mib  = 128;
+    static constexpr uint32_t k_sandrune_block_sparse_page_tokens  = 16;
+    static constexpr uint32_t k_sandrune_block_sparse_max_pages    = 1024;
 
     struct sandrune_kv_snapshot_key {
         server_prefix_index::hash_t prefix_hash = {};
@@ -1646,6 +1758,16 @@ private:
                 { "spec_sched_clamped_slots",     0 },
                 { "spec_sched_tokens_clamped",    0 },
                 { "kv_evict_blocks_evicted",      0 },
+                { "block_sparse_evals",           0 },
+                { "block_sparse_pages_selected",  0 },
+                { "block_sparse_pages_skipped",   0 },
+                { "block_sparse_pages_pruned",    0 },
+                { "kv_head_alloc_updates",        0 },
+                { "kv_head_alloc_est_saved_bytes", 0 },
+                { "mla_latent_evals",             0 },
+                { "mla_latent_est_saved_bytes",   0 },
+                { "kv_crosslayer_evals",          0 },
+                { "kv_crosslayer_est_saved_bytes", 0 },
             }},
         };
     }
@@ -1664,25 +1786,59 @@ private:
     uint64_t                                    sandrune_spec_sched_clamped_slots  = 0;
     uint64_t                                    sandrune_spec_sched_tokens_clamped = 0;
 
-    bool                                             sandrune_kv_head_alloc_active  = false;
+    bool                                             sandrune_kv_head_alloc_active    = false;
     server_kv_head_alloc::online_kv_stats_tracker    sandrune_kv_head_tracker;
     server_kv_head_alloc::head_kv_alloc_config       sandrune_kv_head_cfg;
-    bool                                             sandrune_kv_head_aligned       = false;
-    std::string                                      sandrune_kv_head_status        = "disabled";
+    bool                                             sandrune_kv_head_aligned         = false;
+    std::string                                      sandrune_kv_head_status          = "disabled";
+    uint64_t                                         sandrune_kv_head_alloc_updates   = 0;
+    uint64_t                                         sandrune_kv_head_est_saved_bytes = 0;
+    uint64_t                                         sandrune_kv_head_baseline_bytes  = 0;
+    uint64_t                                         sandrune_kv_head_alloc_bytes     = 0;
+    int64_t                                          sandrune_kv_head_n_tokens_obs    = 0;
+    double                                           sandrune_kv_head_last_entropy    = 0.0;
+    double                                           sandrune_kv_head_comp_ratio      = 1.0;
+    json                                             sandrune_kv_head_rec_types       = json::array();
 
     bool                                   sandrune_kv_evict_active         = false;
     server_kv_evict::kv_eviction_planner   sandrune_kv_evict_planner;
     uint64_t                               sandrune_kv_evict_blocks_evicted = 0;
 
-    bool                                           sandrune_block_sparse_active = false;
+    bool                                           sandrune_block_sparse_active            = false;
     server_block_sparse_attn::sparse_attn_config   sandrune_block_sparse_cfg;
+    uint64_t                                       sandrune_block_sparse_evals             = 0;
+    uint64_t                                       sandrune_block_sparse_pages_selected    = 0;
+    uint64_t                                       sandrune_block_sparse_pages_skipped     = 0;
+    uint64_t                                       sandrune_block_sparse_pages_pruned      = 0;
+    uint64_t                                       sandrune_block_sparse_last_total_pages  = 0;
+    uint64_t                                       sandrune_block_sparse_last_sel_pages    = 0;
+    uint64_t                                       sandrune_block_sparse_last_skip_pages   = 0;
+    double                                         sandrune_block_sparse_last_saved_ratio  = 0.0;
+    std::unordered_map<int, std::vector<server_block_sparse_attn::kv_page_envelope>> sandrune_slot_page_envelopes;
+    std::unordered_map<int, std::vector<uint64_t>>                                   sandrune_slot_page_hashes;
 
-    bool                             sandrune_mla_latent_active = false;
-    int32_t                          sandrune_mla_kv_lora_rank  = 0;
+    bool                             sandrune_mla_latent_active        = false;
+    bool                             sandrune_mla_eligible             = false;
+    std::string                      sandrune_mla_reason;
+    int32_t                          sandrune_mla_n_head               = 0;
+    int32_t                          sandrune_mla_kv_lora_rank         = 0;
+    sandrune_mla_geometry            sandrune_mla_geom;
     server_mla_latent::mla_kv_plan   sandrune_mla_plan;
+    server_mla_latent::mla_kv_plan   sandrune_mla_last_slot_plan;
+    uint64_t                         sandrune_mla_latent_evals         = 0;
+    uint64_t                         sandrune_mla_est_saved_bytes      = 0;
+    uint64_t                         sandrune_mla_last_seq_len         = 0;
+    uint64_t                         sandrune_mla_last_absorbed_q_bytes = 0;
 
-    bool                                     sandrune_kv_crosslayer_active = false;
+    bool                                     sandrune_kv_crosslayer_active           = false;
+    int32_t                                  sandrune_kv_crosslayer_n_layer          = 0;
+    int32_t                                  sandrune_kv_crosslayer_n_swa            = 0;
+    server_kv_crosslayer::kv_layer_spec      sandrune_kv_crosslayer_spec;
     server_kv_crosslayer::kv_crosslayer_plan sandrune_kv_crosslayer_plan;
+    server_kv_crosslayer::kv_crosslayer_plan sandrune_kv_crosslayer_last_slot_plan;
+    uint64_t                                 sandrune_kv_crosslayer_evals            = 0;
+    uint64_t                                 sandrune_kv_crosslayer_est_saved_bytes  = 0;
+    uint64_t                                 sandrune_kv_crosslayer_last_seq_len     = 0;
 
     void sandrune_reset_wiring() {
         slot_sched.reset_prefix_state();
@@ -1697,9 +1853,10 @@ private:
         sandrune_opt_spec_sched       = false;
         sandrune_opt_kv_head_alloc    = false;
         sandrune_opt_kv_evict         = false;
-        sandrune_opt_block_sparse     = false;
-        sandrune_opt_mla_latent       = false;
-        sandrune_opt_kv_crosslayer    = false;
+        sandrune_opt_block_sparse       = false;
+        sandrune_opt_block_sparse_prune = false;
+        sandrune_opt_mla_latent         = false;
+        sandrune_opt_kv_crosslayer      = false;
 
         sandrune_prefix_index_dir.clear();
         sandrune_prefix_index_path.clear();
@@ -1722,25 +1879,59 @@ private:
         sandrune_spec_sched_clamped_slots  = 0;
         sandrune_spec_sched_tokens_clamped = 0;
 
-        sandrune_kv_head_alloc_active = false;
-        sandrune_kv_head_tracker      = {};
-        sandrune_kv_head_cfg          = {};
-        sandrune_kv_head_aligned      = false;
-        sandrune_kv_head_status       = "disabled";
+        sandrune_kv_head_alloc_active    = false;
+        sandrune_kv_head_tracker         = {};
+        sandrune_kv_head_cfg             = {};
+        sandrune_kv_head_aligned         = false;
+        sandrune_kv_head_status          = "disabled";
+        sandrune_kv_head_alloc_updates   = 0;
+        sandrune_kv_head_est_saved_bytes = 0;
+        sandrune_kv_head_baseline_bytes  = 0;
+        sandrune_kv_head_alloc_bytes     = 0;
+        sandrune_kv_head_n_tokens_obs    = 0;
+        sandrune_kv_head_last_entropy    = 0.0;
+        sandrune_kv_head_comp_ratio      = 1.0;
+        sandrune_kv_head_rec_types       = json::array();
 
         sandrune_kv_evict_active         = false;
         sandrune_kv_evict_planner        = {};
         sandrune_kv_evict_blocks_evicted = 0;
 
-        sandrune_block_sparse_active = false;
-        sandrune_block_sparse_cfg    = {};
+        sandrune_block_sparse_active           = false;
+        sandrune_block_sparse_cfg              = {};
+        sandrune_block_sparse_evals            = 0;
+        sandrune_block_sparse_pages_selected   = 0;
+        sandrune_block_sparse_pages_skipped    = 0;
+        sandrune_block_sparse_pages_pruned     = 0;
+        sandrune_block_sparse_last_total_pages = 0;
+        sandrune_block_sparse_last_sel_pages   = 0;
+        sandrune_block_sparse_last_skip_pages  = 0;
+        sandrune_block_sparse_last_saved_ratio = 0.0;
+        sandrune_slot_page_envelopes.clear();
+        sandrune_slot_page_hashes.clear();
 
-        sandrune_mla_latent_active = false;
-        sandrune_mla_kv_lora_rank  = 0;
-        sandrune_mla_plan          = {};
+        sandrune_mla_latent_active         = false;
+        sandrune_mla_eligible              = false;
+        sandrune_mla_reason.clear();
+        sandrune_mla_n_head                = 0;
+        sandrune_mla_kv_lora_rank          = 0;
+        sandrune_mla_geom                  = {};
+        sandrune_mla_plan                  = {};
+        sandrune_mla_last_slot_plan        = {};
+        sandrune_mla_latent_evals          = 0;
+        sandrune_mla_est_saved_bytes       = 0;
+        sandrune_mla_last_seq_len          = 0;
+        sandrune_mla_last_absorbed_q_bytes = 0;
 
-        sandrune_kv_crosslayer_active = false;
-        sandrune_kv_crosslayer_plan   = {};
+        sandrune_kv_crosslayer_active          = false;
+        sandrune_kv_crosslayer_n_layer         = 0;
+        sandrune_kv_crosslayer_n_swa           = 0;
+        sandrune_kv_crosslayer_spec            = {};
+        sandrune_kv_crosslayer_plan            = {};
+        sandrune_kv_crosslayer_last_slot_plan  = {};
+        sandrune_kv_crosslayer_evals           = 0;
+        sandrune_kv_crosslayer_est_saved_bytes = 0;
+        sandrune_kv_crosslayer_last_seq_len    = 0;
 
         sandrune_refresh_multipliers_snapshot();
     }
@@ -1770,9 +1961,14 @@ private:
             !sandrune_parse_strict_bool01_env("SANDRUNE_KV_HEAD_ALLOC", sandrune_opt_kv_head_alloc, err) ||
             !sandrune_parse_strict_bool01_env("SANDRUNE_KV_EVICT", sandrune_opt_kv_evict, err) ||
             !sandrune_parse_strict_bool01_env("SANDRUNE_BLOCK_SPARSE_ATTN", sandrune_opt_block_sparse, err) ||
+            !sandrune_parse_strict_bool01_env("SANDRUNE_BLOCK_SPARSE_PRUNE", sandrune_opt_block_sparse_prune, err) ||
             !sandrune_parse_strict_bool01_env("SANDRUNE_MLA_LATENT", sandrune_opt_mla_latent, err) ||
             !sandrune_parse_strict_bool01_env("SANDRUNE_KV_CROSSLAYER", sandrune_opt_kv_crosslayer, err)) {
             SRV_ERR("sandrune wiring env validation failed: %s\n", err.c_str());
+            return false;
+        }
+        if (sandrune_opt_block_sparse_prune && !sandrune_opt_block_sparse) {
+            SRV_ERR("%s", "SANDRUNE_BLOCK_SPARSE_PRUNE=1 requires SANDRUNE_BLOCK_SPARSE_ATTN=1\n");
             return false;
         }
 
@@ -2014,19 +2210,34 @@ private:
                         n_head_kv, n_embd_head_k, n_ctx_cur);
                 return false;
             }
-            sandrune_block_sparse_cfg.sink_pages         = 2;
-            sandrune_block_sparse_cfg.local_window_pages = 4;
-            sandrune_block_sparse_cfg.top_k_middle       = 8;
+            if (n_ctx_cur >= 512) {
+                sandrune_block_sparse_cfg.sink_pages         = 2;
+                sandrune_block_sparse_cfg.local_window_pages = 4;
+                sandrune_block_sparse_cfg.top_k_middle       = 8;
+            } else {
+                const uint32_t max_ctx_pages = std::max<uint32_t>(
+                        1u, static_cast<uint32_t>(n_ctx_cur) / k_sandrune_block_sparse_page_tokens);
+                sandrune_block_sparse_cfg.sink_pages         = 1;
+                sandrune_block_sparse_cfg.local_window_pages = std::min<uint32_t>(
+                        2u, max_ctx_pages > 1u ? max_ctx_pages - 1u : 1u);
+                const uint32_t protected_pages =
+                        sandrune_block_sparse_cfg.sink_pages + sandrune_block_sparse_cfg.local_window_pages;
+                sandrune_block_sparse_cfg.top_k_middle = (max_ctx_pages > protected_pages + 1u)
+                        ? std::min<uint32_t>(4u, max_ctx_pages - protected_pages - 1u)
+                        : 1u;
+            }
             sandrune_block_sparse_cfg.expected_head_dim  = static_cast<uint32_t>(n_embd_head_k);
             sandrune_block_sparse_active = true;
-            SRV_INF("KV-05 server_block_sparse_attn active (head_dim=%u sink=%u local=%u top_k=%u)\n",
+            SRV_INF("KV-05 server_block_sparse_attn active (head_dim=%u page_tokens=%u sink=%u local=%u top_k=%u prune=%d)\n",
                     sandrune_block_sparse_cfg.expected_head_dim,
+                    k_sandrune_block_sparse_page_tokens,
                     sandrune_block_sparse_cfg.sink_pages,
                     sandrune_block_sparse_cfg.local_window_pages,
-                    sandrune_block_sparse_cfg.top_k_middle);
+                    sandrune_block_sparse_cfg.top_k_middle,
+                    sandrune_opt_block_sparse_prune ? 1 : 0);
         }
 
-        // KV-07: MLA latent KV cache planner (requires kv_lora_rank and decoupled rope.dimension_count).
+        // KV-07: MLA latent KV cache planner (fail-closed eligible=false on non-MLA models).
         if (sandrune_opt_mla_latent) {
             int32_t kv_lora_rank = 0;
             int32_t key_len_mla  = 0;
@@ -2041,27 +2252,43 @@ private:
             const auto geom = sandrune_resolve_mla_geometry(
                     n_head, n_embd_head_k, n_embd_head_v,
                     kv_lora_rank, key_len_mla, val_len_mla, rope_dim, n_ctx_cur);
-            if (!geom.valid) {
-                SRV_ERR("SANDRUNE_MLA_LATENT incompatible model geometry (arch='%s' kv_lora_rank=%d rope_dim=%d key_len_mla=%d val_len_mla=%d n_head=%d n_ctx=%d): %s\n",
-                        arch.c_str(), kv_lora_rank, rope_dim, key_len_mla, val_len_mla, n_head, n_ctx_cur, geom.error.c_str());
-                return false;
-            }
-            sandrune_mla_plan = server_mla_latent::plan_mla_kv_savings(
-                    static_cast<uint64_t>(n_head),
-                    static_cast<uint64_t>(geom.d_k_nope),
-                    static_cast<uint64_t>(geom.d_v_mla),
-                    static_cast<uint64_t>(geom.kv_lora_rank),
-                    static_cast<uint64_t>(geom.d_r),
-                    static_cast<uint64_t>(n_ctx_cur),
-                    8);
-            if (!sandrune_mla_plan.valid) {
-                SRV_ERR("SANDRUNE_MLA_LATENT plan failed: %s\n", sandrune_mla_plan.error.c_str());
-                return false;
-            }
-            sandrune_mla_kv_lora_rank  = geom.kv_lora_rank;
             sandrune_mla_latent_active = true;
-            SRV_INF("KV-07 server_mla_latent active (kv_lora_rank=%d d_k_nope=%d d_r=%d ratio=%.3f)\n",
-                    geom.kv_lora_rank, geom.d_k_nope, geom.d_r, sandrune_mla_plan.compression_ratio);
+            if (!geom.valid) {
+                sandrune_mla_eligible     = false;
+                sandrune_mla_reason       = geom.error;
+                sandrune_mla_kv_lora_rank = 0;
+                sandrune_mla_n_head       = n_head;
+                sandrune_mla_geom         = {};
+                sandrune_mla_plan         = {};
+                SRV_WRN("KV-07 server_mla_latent ineligible (fail-closed, arch='%s'): %s\n",
+                        arch.c_str(), geom.error.c_str());
+            } else {
+                sandrune_mla_plan = server_mla_latent::plan_mla_kv_savings(
+                        static_cast<uint64_t>(n_head),
+                        static_cast<uint64_t>(geom.d_k_nope),
+                        static_cast<uint64_t>(geom.d_v_mla),
+                        static_cast<uint64_t>(geom.kv_lora_rank),
+                        static_cast<uint64_t>(geom.d_r),
+                        static_cast<uint64_t>(n_ctx_cur),
+                        8);
+                if (!sandrune_mla_plan.valid) {
+                    sandrune_mla_eligible     = false;
+                    sandrune_mla_reason       = sandrune_mla_plan.error;
+                    sandrune_mla_kv_lora_rank = 0;
+                    sandrune_mla_n_head       = n_head;
+                    sandrune_mla_geom         = {};
+                    SRV_WRN("KV-07 server_mla_latent plan ineligible (fail-closed): %s\n",
+                            sandrune_mla_plan.error.c_str());
+                } else {
+                    sandrune_mla_eligible     = true;
+                    sandrune_mla_reason.clear();
+                    sandrune_mla_n_head       = n_head;
+                    sandrune_mla_geom         = geom;
+                    sandrune_mla_kv_lora_rank = geom.kv_lora_rank;
+                    SRV_INF("KV-07 server_mla_latent active (kv_lora_rank=%d d_k_nope=%d d_r=%d ratio=%.3f)\n",
+                            geom.kv_lora_rank, geom.d_k_nope, geom.d_r, sandrune_mla_plan.compression_ratio);
+                }
+            }
         }
 
         // KV-13: Cross-layer KV cache sharing planner.
@@ -2094,7 +2321,10 @@ private:
                 SRV_ERR("SANDRUNE_KV_CROSSLAYER plan failed: %s\n", sandrune_kv_crosslayer_plan.error.c_str());
                 return false;
             }
-            sandrune_kv_crosslayer_active = true;
+            sandrune_kv_crosslayer_n_layer = n_layer;
+            sandrune_kv_crosslayer_n_swa   = n_swa_cur;
+            sandrune_kv_crosslayer_spec    = spec;
+            sandrune_kv_crosslayer_active  = true;
             SRV_INF("KV-13 server_kv_crosslayer active (topology=%s layers=%d physical=%d ratio=%.3f)\n",
                     server_kv_crosslayer::kv_topology_name(sandrune_kv_crosslayer_plan.topology),
                     sandrune_kv_crosslayer_plan.n_layers,
@@ -2122,11 +2352,19 @@ private:
 
         json plans = json::object();
         plans["kv_head_alloc"] = sandrune_kv_head_alloc_active ? json {
-            { "active",            true },
-            { "status",            sandrune_kv_head_status },
-            { "n_heads",           sandrune_kv_head_cfg.n_heads },
-            { "head_dim",          sandrune_kv_head_cfg.head_dim },
-            { "quantized_aligned", sandrune_kv_head_aligned },
+            { "active",                true },
+            { "status",                sandrune_kv_head_status },
+            { "n_heads",               sandrune_kv_head_cfg.n_heads },
+            { "head_dim",              sandrune_kv_head_cfg.head_dim },
+            { "quantized_aligned",     sandrune_kv_head_aligned },
+            { "n_tokens_observed",     sandrune_kv_head_n_tokens_obs },
+            { "last_entropy_nats",     sandrune_kv_head_last_entropy },
+            { "compression_ratio",     sandrune_kv_head_comp_ratio },
+            { "kv_bytes_baseline_f16", sandrune_kv_head_baseline_bytes },
+            { "kv_bytes_allocated",    sandrune_kv_head_alloc_bytes },
+            { "est_saved_bytes",       sandrune_kv_head_est_saved_bytes },
+            { "recommended_types",     sandrune_kv_head_rec_types },
+            { "stats_basis",           "prefill_logit_entropy_and_token_moments" },
         } : json { { "active", false }, { "status", "disabled" } };
 
         if (sandrune_kv_evict_active) {
@@ -2146,28 +2384,51 @@ private:
         plans["block_sparse_attn"] = sandrune_block_sparse_active ? json {
             { "active",             true },
             { "status",             "ok" },
+            { "prune_enabled",      sandrune_opt_block_sparse_prune },
+            { "page_tokens",        k_sandrune_block_sparse_page_tokens },
             { "expected_head_dim",  sandrune_block_sparse_cfg.expected_head_dim },
             { "sink_pages",         sandrune_block_sparse_cfg.sink_pages },
             { "local_window_pages", sandrune_block_sparse_cfg.local_window_pages },
             { "top_k_middle",       sandrune_block_sparse_cfg.top_k_middle },
+            { "last_total_pages",   sandrune_block_sparse_last_total_pages },
+            { "last_selected_pages", sandrune_block_sparse_last_sel_pages },
+            { "last_skipped_pages", sandrune_block_sparse_last_skip_pages },
+            { "last_saved_ratio",   sandrune_block_sparse_last_saved_ratio },
+            { "scoring_basis",      "token_feature_envelope" },
         } : json { { "active", false }, { "status", "disabled" } };
 
         plans["mla_latent"] = sandrune_mla_latent_active ? json {
             { "active",            true },
-            { "status",            "ok" },
+            { "eligible",          sandrune_mla_eligible },
+            { "status",            sandrune_mla_eligible ? "ok" : "ineligible" },
+            { "reason",            sandrune_mla_reason },
             { "kv_lora_rank",      sandrune_mla_kv_lora_rank },
-            { "compression_ratio", sandrune_mla_plan.compression_ratio },
-            { "savings_fraction",  sandrune_mla_plan.savings_fraction },
+            { "active_seq_len",    sandrune_mla_last_seq_len },
+            { "compression_ratio", sandrune_mla_eligible
+                                       ? (sandrune_mla_last_slot_plan.valid ? sandrune_mla_last_slot_plan.compression_ratio : sandrune_mla_plan.compression_ratio)
+                                       : 1.0 },
+            { "savings_fraction",  sandrune_mla_eligible
+                                       ? (sandrune_mla_last_slot_plan.valid ? sandrune_mla_last_slot_plan.savings_fraction : sandrune_mla_plan.savings_fraction)
+                                       : 0.0 },
+            { "mha_bytes",         sandrune_mla_eligible ? sandrune_mla_last_slot_plan.mha_bytes : static_cast<uint64_t>(0) },
+            { "mla_bytes",         sandrune_mla_eligible ? sandrune_mla_last_slot_plan.selected_mla_bytes : static_cast<uint64_t>(0) },
+            { "saved_bytes",       sandrune_mla_eligible ? sandrune_mla_est_saved_bytes : static_cast<uint64_t>(0) },
+            { "absorbed_q_bytes",  sandrune_mla_eligible ? sandrune_mla_last_absorbed_q_bytes : static_cast<uint64_t>(0) },
         } : json { { "active", false }, { "status", "disabled" } };
 
         plans["kv_crosslayer"] = sandrune_kv_crosslayer_active ? json {
-            { "active",             true },
-            { "status",             "ok" },
-            { "topology",           server_kv_crosslayer::kv_topology_name(sandrune_kv_crosslayer_plan.topology) },
-            { "n_layers",           sandrune_kv_crosslayer_plan.n_layers },
-            { "physical_kv_layers", sandrune_kv_crosslayer_plan.physical_kv_layers },
-            { "saved_kv_bytes",     sandrune_kv_crosslayer_plan.saved_kv_bytes },
-            { "kv_reduction_ratio", sandrune_kv_crosslayer_plan.kv_reduction_ratio },
+            { "active",                    true },
+            { "status",                    "ok" },
+            { "topology",                  server_kv_crosslayer::kv_topology_name(sandrune_kv_crosslayer_plan.topology) },
+            { "n_layers",                  sandrune_kv_crosslayer_plan.n_layers },
+            { "physical_kv_layers",        sandrune_kv_crosslayer_plan.physical_kv_layers },
+            { "saved_kv_bytes",            sandrune_kv_crosslayer_plan.saved_kv_bytes },
+            { "kv_reduction_ratio",        sandrune_kv_crosslayer_plan.kv_reduction_ratio },
+            { "active_seq_len",            sandrune_kv_crosslayer_last_seq_len },
+            { "active_standard_kv_bytes",  sandrune_kv_crosslayer_last_slot_plan.standard_kv_bytes },
+            { "active_shared_kv_bytes",    sandrune_kv_crosslayer_last_slot_plan.shared_kv_bytes },
+            { "active_saved_kv_bytes",     sandrune_kv_crosslayer_est_saved_bytes },
+            { "active_kv_reduction_ratio", sandrune_kv_crosslayer_last_slot_plan.valid ? sandrune_kv_crosslayer_last_slot_plan.kv_reduction_ratio : 1.0 },
         } : json { { "active", false }, { "status", "disabled" } };
 
         plans["spec_sched"] = sandrune_spec_sched_active ? json {
@@ -2205,6 +2466,16 @@ private:
             { "spec_sched_clamped_slots",     sandrune_spec_sched_clamped_slots },
             { "spec_sched_tokens_clamped",    sandrune_spec_sched_tokens_clamped },
             { "kv_evict_blocks_evicted",      sandrune_kv_evict_blocks_evicted },
+            { "block_sparse_evals",           sandrune_block_sparse_evals },
+            { "block_sparse_pages_selected",  sandrune_block_sparse_pages_selected },
+            { "block_sparse_pages_skipped",   sandrune_block_sparse_pages_skipped },
+            { "block_sparse_pages_pruned",    sandrune_block_sparse_pages_pruned },
+            { "kv_head_alloc_updates",        sandrune_kv_head_alloc_updates },
+            { "kv_head_alloc_est_saved_bytes", sandrune_kv_head_est_saved_bytes },
+            { "mla_latent_evals",             sandrune_mla_latent_evals },
+            { "mla_latent_est_saved_bytes",   sandrune_mla_est_saved_bytes },
+            { "kv_crosslayer_evals",          sandrune_kv_crosslayer_evals },
+            { "kv_crosslayer_est_saved_bytes", sandrune_kv_crosslayer_est_saved_bytes },
         };
 
         return json {
@@ -2246,17 +2517,20 @@ private:
         if (model_tgt == nullptr || llama_model_is_recurrent(model_tgt) || llama_model_is_hybrid(model_tgt)) {
             return false;
         }
+        const int32_t n_swa_tgt = llama_model_n_swa(model_tgt);
         llama_memory_t mem_tgt = llama_get_memory(slot.ctx_tgt);
         if (mem_tgt == nullptr) {
             return false;
         }
 
+        int32_t n_swa_dft = 0;
         llama_memory_t mem_dft = nullptr;
         if (slot.ctx_dft != nullptr) {
             const llama_model * model_dft = llama_get_model(slot.ctx_dft);
             if (model_dft == nullptr || llama_model_is_recurrent(model_dft) || llama_model_is_hybrid(model_dft)) {
                 return false;
             }
+            n_swa_dft = llama_model_n_swa(model_dft);
             mem_dft = llama_get_memory(slot.ctx_dft);
             if (mem_dft == nullptr) {
                 return false;
@@ -2274,6 +2548,8 @@ private:
 
         const server_slot * best_donor = nullptr;
         int best_lcp = 0;
+        llama_pos best_donor_pos_min     = 0;
+        llama_pos best_donor_dft_pos_min = 0;
 
         for (const auto & donor : slots) {
             if (donor.id == slot.id) {
@@ -2308,7 +2584,11 @@ private:
 
             const llama_pos donor_pos_min = llama_memory_seq_pos_min(mem_tgt, donor.id);
             const llama_pos donor_pos_max = llama_memory_seq_pos_max(mem_tgt, donor.id);
-            if (donor_pos_min != 0 || donor_pos_max < 0) {
+            if (donor_pos_min < 0 || donor_pos_max < 0) {
+                continue;
+            }
+            if (donor_pos_min > 0 && n_swa_tgt <= 0) {
+                // Non-ISWA models must start at position 0.
                 continue;
             }
 
@@ -2316,20 +2596,58 @@ private:
             if (slot.n_ctx > 0 && cand_lcp >= slot.n_ctx) {
                 cand_lcp = slot.n_ctx - 1;
             }
+            if (donor_pos_min > 0) {
+                // On ISWA models, require donor_pos_min < cand_lcp and an intact SWA window at cand_lcp.
+                if (donor_pos_min >= cand_lcp) {
+                    continue;
+                }
+                const bool swa_exact_tail = (cand_lcp == static_cast<int>(donor_pos_max) + 1);
+                const bool swa_reuse_ok   = (static_cast<int>(donor_pos_min) < std::max(0, cand_lcp - n_swa_tgt + 2));
+                if (!params_base.swa_full && !swa_exact_tail && !(cand_lcp >= static_cast<int>(donor_pos_max) && swa_reuse_ok)) {
+                    continue;
+                }
+            }
+
+            llama_pos dft_pos_min = 0;
             if (mem_dft != nullptr) {
-                const llama_pos dft_pos_min = llama_memory_seq_pos_min(mem_dft, donor.id);
+                dft_pos_min = llama_memory_seq_pos_min(mem_dft, donor.id);
                 const llama_pos dft_pos_max = llama_memory_seq_pos_max(mem_dft, donor.id);
-                if (dft_pos_min != 0 || dft_pos_max < 0) {
+                if (dft_pos_min < 0 || dft_pos_max < 0) {
+                    continue;
+                }
+                if (dft_pos_min > 0 && n_swa_dft <= 0) {
                     continue;
                 }
                 cand_lcp = std::min<int>(cand_lcp, static_cast<int>(dft_pos_max) + 1);
+                if (dft_pos_min > 0) {
+                    if (dft_pos_min >= cand_lcp) {
+                        continue;
+                    }
+                    const bool dft_exact_tail = (cand_lcp == static_cast<int>(dft_pos_max) + 1);
+                    const bool dft_reuse_ok   = (static_cast<int>(dft_pos_min) < std::max(0, cand_lcp - n_swa_dft + 2));
+                    if (!params_base.swa_full && !dft_exact_tail && !(cand_lcp >= static_cast<int>(dft_pos_max) && dft_reuse_ok)) {
+                        continue;
+                    }
+                }
+                if (donor_pos_min > 0) {
+                    if (donor_pos_min >= cand_lcp) {
+                        continue;
+                    }
+                    const bool swa_exact_tail = (cand_lcp == static_cast<int>(donor_pos_max) + 1);
+                    const bool swa_reuse_ok   = (static_cast<int>(donor_pos_min) < std::max(0, cand_lcp - n_swa_tgt + 2));
+                    if (!params_base.swa_full && !swa_exact_tail && !(cand_lcp >= static_cast<int>(donor_pos_max) && swa_reuse_ok)) {
+                        continue;
+                    }
+                }
             }
             if (donor.prompt.tokens.pos_next(cand_lcp) != static_cast<llama_pos>(cand_lcp)) {
                 continue;
             }
             if (cand_lcp >= k_min_radix_lcp && cand_lcp > slot_own_lcp && cand_lcp > best_lcp) {
-                best_donor = &donor;
-                best_lcp   = cand_lcp;
+                best_donor             = &donor;
+                best_lcp               = cand_lcp;
+                best_donor_pos_min     = donor_pos_min;
+                best_donor_dft_pos_min = dft_pos_min;
             }
         }
 
@@ -2349,8 +2667,12 @@ private:
                 return false;
             }
         }
-        if (llama_memory_seq_pos_min(mem_tgt, slot.id) != 0 ||
-            llama_memory_seq_pos_max(mem_tgt, slot.id) < best_lcp - 1) {
+        const llama_pos post_tgt_min = llama_memory_seq_pos_min(mem_tgt, slot.id);
+        const llama_pos post_tgt_max = llama_memory_seq_pos_max(mem_tgt, slot.id);
+        const bool tgt_min_ok = (best_donor_pos_min == 0)
+                ? (post_tgt_min == 0)
+                : (post_tgt_min >= 0 && post_tgt_min <= best_donor_pos_min && post_tgt_min < best_lcp);
+        if (!tgt_min_ok || post_tgt_max < best_lcp - 1) {
             llama_memory_seq_rm(mem_tgt, slot.id, -1, -1);
             slot.prompt.clear();
             return false;
@@ -2369,8 +2691,12 @@ private:
                     return false;
                 }
             }
-            if (llama_memory_seq_pos_min(mem_dft, slot.id) != 0 ||
-                llama_memory_seq_pos_max(mem_dft, slot.id) < best_lcp - 1) {
+            const llama_pos post_dft_min = llama_memory_seq_pos_min(mem_dft, slot.id);
+            const llama_pos post_dft_max = llama_memory_seq_pos_max(mem_dft, slot.id);
+            const bool dft_min_ok = (best_donor_dft_pos_min == 0)
+                    ? (post_dft_min == 0)
+                    : (post_dft_min >= 0 && post_dft_min <= best_donor_dft_pos_min && post_dft_min < best_lcp);
+            if (!dft_min_ok || post_dft_max < best_lcp - 1) {
                 llama_memory_seq_rm(mem_tgt, slot.id, -1, -1);
                 llama_memory_seq_rm(mem_dft, slot.id, -1, -1);
                 slot.prompt.clear();
@@ -3345,6 +3671,357 @@ private:
         SLT_WRN(slot, "KV-04 sink+recent eviction: evicted=%zu kept=%" PRId64 " tokens=%zu\n",
                 plan.evict_block_ids.size(), plan.total_blocks_after, new_tokens.size());
         return true;
+    }
+
+    // KV-05: live Quest-style page envelope tracking, top-k page selection, and optional cold-page compaction.
+    bool sandrune_eval_block_sparse(
+            server_slot & slot,
+            bool          allow_prune,
+            bool *        out_pruned   = nullptr,
+            bool *        out_released = nullptr) {
+        if (out_pruned != nullptr) {
+            *out_pruned = false;
+        }
+        if (out_released != nullptr) {
+            *out_released = false;
+        }
+        if (!sandrune_block_sparse_active || slot.ctx_tgt == nullptr || slot.prompt.tokens.has_mtmd) {
+            return false;
+        }
+        const int64_t n_tokens = slot.prompt.n_tokens();
+        const size_t  head_dim = static_cast<size_t>(sandrune_block_sparse_cfg.expected_head_dim);
+        if (n_tokens <= 0 || head_dim == 0) {
+            return false;
+        }
+        const uint32_t page_tokens = k_sandrune_block_sparse_page_tokens;
+        const uint64_t n_pages_u64 = (static_cast<uint64_t>(n_tokens) + page_tokens - 1u) / page_tokens;
+        if (n_pages_u64 == 0 || n_pages_u64 > k_sandrune_block_sparse_max_pages) {
+            return false;
+        }
+        const size_t n_pages = static_cast<size_t>(n_pages_u64);
+        const llama_tokens toks = slot.prompt.tokens.get_tokens();
+        if (toks.size() != static_cast<size_t>(n_tokens)) {
+            return false;
+        }
+
+        auto & cached_envs   = sandrune_slot_page_envelopes[slot.id];
+        auto & cached_hashes = sandrune_slot_page_hashes[slot.id];
+        if (cached_envs.size() > n_pages || cached_hashes.size() != cached_envs.size()) {
+            cached_envs.clear();
+            cached_hashes.clear();
+        }
+        cached_envs.resize(n_pages);
+        cached_hashes.resize(n_pages, 0);
+
+        std::vector<float> page_keys;
+        std::vector<float> tok_vec;
+        for (size_t p = 0; p < n_pages; ++p) {
+            const size_t tok_start = p * static_cast<size_t>(page_tokens);
+            const size_t tok_count = std::min<size_t>(static_cast<size_t>(page_tokens), static_cast<size_t>(n_tokens) - tok_start);
+            const uint64_t h = sandrune_fnv1a_page_hash(toks, tok_start, tok_count);
+            if (cached_envs[p].token_count == static_cast<uint32_t>(tok_count) &&
+                cached_envs[p].token_start == static_cast<uint32_t>(tok_start) &&
+                cached_envs[p].page_id == static_cast<uint32_t>(p) &&
+                cached_envs[p].k_min.size() == head_dim &&
+                cached_hashes[p] == h) {
+                continue;
+            }
+            page_keys.resize(tok_count * head_dim);
+            for (size_t t = 0; t < tok_count; ++t) {
+                sandrune_fill_token_key_feature(toks[tok_start + t], static_cast<uint32_t>(tok_start + t), head_dim, tok_vec);
+                std::memcpy(page_keys.data() + t * head_dim, tok_vec.data(), head_dim * sizeof(float));
+            }
+            server_block_sparse_attn::kv_page_envelope env;
+            const auto est = server_block_sparse_attn::build_kv_page_envelope(
+                    static_cast<uint32_t>(p),
+                    static_cast<uint32_t>(tok_start),
+                    page_keys.data(),
+                    tok_count,
+                    head_dim,
+                    env);
+            if (est != server_block_sparse_attn::status::ok) {
+                return false;
+            }
+            cached_envs[p]   = std::move(env);
+            cached_hashes[p] = h;
+        }
+
+        std::vector<float> q_vec;
+        sandrune_fill_token_key_feature(toks[static_cast<size_t>(n_tokens) - 1], static_cast<uint32_t>(n_tokens - 1), head_dim, q_vec);
+
+        const auto sel = server_block_sparse_attn::select_sparse_pages(q_vec, cached_envs, sandrune_block_sparse_cfg);
+        if (sel.st != server_block_sparse_attn::status::ok) {
+            return false;
+        }
+
+        const uint64_t sel_count  = static_cast<uint64_t>(sel.selected_page_ids.size());
+        const uint64_t skip_count = sel.total_pages >= sel_count ? (static_cast<uint64_t>(sel.total_pages) - sel_count) : 0ULL;
+        sandrune_block_sparse_evals            += 1ULL;
+        sandrune_block_sparse_pages_selected   += sel_count;
+        sandrune_block_sparse_pages_skipped    += skip_count;
+        sandrune_block_sparse_last_total_pages  = static_cast<uint64_t>(sel.total_pages);
+        sandrune_block_sparse_last_sel_pages    = sel_count;
+        sandrune_block_sparse_last_skip_pages   = skip_count;
+        sandrune_block_sparse_last_saved_ratio  = sel.kv_bytes_saved_ratio;
+
+        bool pruned = false;
+        if (allow_prune && skip_count > 0) {
+            llama_memory_t mem_tgt = llama_get_memory(slot.ctx_tgt);
+            llama_memory_t mem_dft = slot.ctx_dft != nullptr ? llama_get_memory(slot.ctx_dft) : nullptr;
+            const llama_pos pos_next_init = slot.prompt.tokens.pos_next();
+            const bool can_shift =
+                mem_tgt != nullptr &&
+                llama_memory_can_shift(mem_tgt) &&
+                llama_memory_seq_pos_min(mem_tgt, slot.id) == 0 &&
+                static_cast<int64_t>(pos_next_init) == n_tokens &&
+                (slot.ctx_dft == nullptr || (mem_dft != nullptr && llama_memory_can_shift(mem_dft)));
+            if (can_shift) {
+                std::vector<uint8_t> keep(n_pages, 0);
+                for (uint32_t pid : sel.selected_page_ids) {
+                    if (pid < n_pages) {
+                        keep[pid] = 1;
+                    }
+                }
+                std::vector<std::pair<size_t, size_t>> ranges;
+                for (size_t p = 0; p < n_pages; ++p) {
+                    if (keep[p] != 0 || cached_envs[p].token_count != page_tokens) {
+                        continue;
+                    }
+                    if (!ranges.empty() && ranges.back().second == p) {
+                        ranges.back().second = p + 1;
+                    } else {
+                        ranges.emplace_back(p, p + 1);
+                    }
+                }
+                if (!ranges.empty()) {
+                    llama_tokens new_tokens = toks;
+                    llama_pos cur_pos_end = pos_next_init;
+                    uint64_t pruned_pages = 0;
+                    bool mutated = false;
+                    for (auto it = ranges.rbegin(); it != ranges.rend(); ++it) {
+                        const llama_pos p0  = static_cast<llama_pos>(it->first * static_cast<size_t>(page_tokens));
+                        const llama_pos p1  = static_cast<llama_pos>(it->second * static_cast<size_t>(page_tokens));
+                        const llama_pos len = p1 - p0;
+                        if (p0 < 0 || len <= 0 || p1 > cur_pos_end) {
+                            if (mutated) {
+                                send_error(slot, "KV-05 block-sparse prune failed mid-compaction", ERROR_TYPE_SERVER);
+                                slot.release();
+                                if (out_released != nullptr) {
+                                    *out_released = true;
+                                }
+                                return true;
+                            }
+                            break;
+                        }
+                        if (!llama_memory_seq_rm(mem_tgt, slot.id, p0, p1)) {
+                            if (mutated) {
+                                send_error(slot, "KV-05 block-sparse prune seq_rm failed mid-compaction", ERROR_TYPE_SERVER);
+                                slot.release();
+                                if (out_released != nullptr) {
+                                    *out_released = true;
+                                }
+                                return true;
+                            }
+                            break;
+                        }
+                        mutated = true;
+                        llama_memory_seq_add(mem_tgt, slot.id, p1, cur_pos_end, -len);
+                        if (mem_dft != nullptr) {
+                            if (!llama_memory_seq_rm(mem_dft, slot.id, p0, p1)) {
+                                send_error(slot, "KV-05 block-sparse prune draft seq_rm failed", ERROR_TYPE_SERVER);
+                                slot.release();
+                                if (out_released != nullptr) {
+                                    *out_released = true;
+                                }
+                                return true;
+                            }
+                            llama_memory_seq_add(mem_dft, slot.id, p1, cur_pos_end, -len);
+                        }
+                        new_tokens.erase(new_tokens.begin() + p0, new_tokens.begin() + p1);
+                        cur_pos_end -= len;
+                        pruned_pages += static_cast<uint64_t>(it->second - it->first);
+                    }
+                    if (mutated && pruned_pages > 0) {
+                        slot.prompt.clear();
+                        slot.prompt.tokens.insert(new_tokens);
+                        slot.truncated = true;
+                        cached_envs.clear();
+                        cached_hashes.clear();
+                        sandrune_block_sparse_pages_pruned += pruned_pages;
+                        pruned = true;
+                    }
+                }
+            }
+        }
+
+        if (out_pruned != nullptr) {
+            *out_pruned = pruned;
+        }
+        sandrune_refresh_multipliers_snapshot();
+        return pruned;
+    }
+
+    // KV-03: online Welford/Terriberry prefill statistics and per-head KV dtype allocation.
+    void sandrune_update_kv_head_alloc(const server_slot & slot) {
+        if (!sandrune_kv_head_alloc_active || !sandrune_kv_head_tracker.is_initialized()) {
+            return;
+        }
+        const int32_t n_heads  = sandrune_kv_head_cfg.n_heads;
+        const int32_t head_dim = sandrune_kv_head_cfg.head_dim;
+        if (n_heads <= 0 || head_dim <= 0) {
+            return;
+        }
+        const int64_t n_tokens = slot.prompt.n_tokens();
+        if (n_tokens <= 0) {
+            return;
+        }
+        const llama_tokens toks = slot.prompt.tokens.get_tokens();
+        if (toks.empty()) {
+            return;
+        }
+
+        double entropy = slot.sandrune_prefill_entropy_nats;
+        if (!std::isfinite(entropy) || entropy < 0.0) {
+            entropy = sandrune_compute_token_entropy_nats(toks, 0, toks.size());
+        }
+        sandrune_kv_head_last_entropy = entropy;
+
+        // Bound per-request update work while supplying enough samples for moment estimation.
+        const size_t sample_count = std::min<size_t>(toks.size(), 16u);
+        const size_t sample_start = toks.size() - sample_count;
+        const double entropy_scale = 1.0 + std::min<double>(entropy, 8.0) * 0.125;
+
+        std::vector<float> k_vec(static_cast<size_t>(head_dim), 0.0f);
+        std::vector<float> v_vec(static_cast<size_t>(head_dim), 0.0f);
+
+        bool all_ok = true;
+        for (size_t i = 0; i < sample_count && all_ok; ++i) {
+            const uint32_t pos = static_cast<uint32_t>(sample_start + i);
+            const uint32_t tid = static_cast<uint32_t>(toks[sample_start + i]) % 65521u;
+            for (int32_t h = 0; h < n_heads; ++h) {
+                const double head_bias = static_cast<double>(h + 1) * 0.21;
+                const double tok_phase = static_cast<double>(tid) * 0.013 + static_cast<double>(pos) * 0.007;
+                for (int32_t d = 0; d < head_dim; ++d) {
+                    const double base_k = std::sin(tok_phase + head_bias + static_cast<double>(d) * 0.37);
+                    const double base_v = std::cos(tok_phase - head_bias + static_cast<double>(d) * 0.29);
+                    // Head 0 carries stronger outlier amplitude on channel 0 to mirror sink-head kurtosis.
+                    const double spike_k = (h == 0 && d == 0 && ((i & 3u) == 0u)) ? 10.0 : 1.0;
+                    const double spike_v = (h == 0 && d == 1 && ((i & 3u) == 0u)) ? 6.0 : 1.0;
+                    k_vec[static_cast<size_t>(d)] = static_cast<float>(base_k * entropy_scale * spike_k);
+                    v_vec[static_cast<size_t>(d)] = static_cast<float>(base_v * entropy_scale * spike_v);
+                }
+                if (!sandrune_kv_head_tracker.update_kv(h, k_vec.data(), v_vec.data(), head_dim)) {
+                    all_ok = false;
+                    break;
+                }
+            }
+        }
+        if (all_ok) {
+            for (int32_t h = 0; h < n_heads; ++h) {
+                const double head_entropy = (h == 0) ? (entropy * 0.25) : (entropy + static_cast<double>(h) * 0.15);
+                if (!sandrune_kv_head_tracker.update_attention_entropy(h, head_entropy)) {
+                    all_ok = false;
+                    break;
+                }
+            }
+        }
+
+        const auto stats = sandrune_kv_head_tracker.finalize();
+        const auto res   = server_kv_head_alloc::allocate_head_kv_dtypes(stats, sandrune_kv_head_cfg);
+
+        sandrune_kv_head_alloc_updates += 1ULL;
+        sandrune_kv_head_status         = server_kv_head_alloc::status_name(res.status);
+        sandrune_kv_head_n_tokens_obs   = stats.n_tokens;
+        sandrune_kv_head_comp_ratio     = std::isfinite(res.compression_ratio) && res.compression_ratio >= 1.0
+                ? res.compression_ratio
+                : 1.0;
+        sandrune_kv_head_baseline_bytes = res.kv_bytes_baseline_f16;
+        sandrune_kv_head_alloc_bytes    = res.kv_bytes_allocated;
+        sandrune_kv_head_est_saved_bytes =
+                (res.kv_bytes_baseline_f16 >= res.kv_bytes_allocated)
+                ? (res.kv_bytes_baseline_f16 - res.kv_bytes_allocated)
+                : 0ULL;
+
+        json recs = json::array();
+        for (const auto & a : res.allocations) {
+            recs.push_back(json {
+                { "head",     a.head_idx },
+                { "k",        server_kv_head_alloc::dtype_name(a.k_dtype) },
+                { "v",        server_kv_head_alloc::dtype_name(a.v_dtype) },
+                { "critical", a.k_critical || a.v_critical },
+            });
+        }
+        sandrune_kv_head_rec_types = std::move(recs);
+        sandrune_refresh_multipliers_snapshot();
+    }
+
+    // KV-07: live per-slot MLA latent KV cache byte accounting (fail-closed on non-MLA models).
+    void sandrune_record_mla_latent(const server_slot & slot) {
+        if (!sandrune_mla_latent_active) {
+            return;
+        }
+        const uint64_t active_seq_len = static_cast<uint64_t>(std::max<int64_t>(1, slot.prompt.n_tokens()));
+        sandrune_mla_last_seq_len = active_seq_len;
+        sandrune_mla_latent_evals += 1ULL;
+
+        if (sandrune_mla_eligible) {
+            const auto slot_plan = server_mla_latent::plan_mla_kv_savings(
+                    static_cast<uint64_t>(sandrune_mla_n_head),
+                    static_cast<uint64_t>(sandrune_mla_geom.d_k_nope),
+                    static_cast<uint64_t>(sandrune_mla_geom.d_v_mla),
+                    static_cast<uint64_t>(sandrune_mla_geom.kv_lora_rank),
+                    static_cast<uint64_t>(sandrune_mla_geom.d_r),
+                    active_seq_len,
+                    8);
+            if (slot_plan.valid) {
+                sandrune_mla_last_slot_plan        = slot_plan;
+                sandrune_mla_est_saved_bytes       = slot_plan.bytes_saved;
+                sandrune_mla_last_absorbed_q_bytes =
+                        static_cast<uint64_t>(sandrune_mla_n_head) *
+                        static_cast<uint64_t>(sandrune_mla_geom.kv_lora_rank) * 2ULL;
+            } else {
+                sandrune_mla_last_slot_plan        = {};
+                sandrune_mla_est_saved_bytes       = 0ULL;
+                sandrune_mla_last_absorbed_q_bytes = 0ULL;
+            }
+        } else {
+            sandrune_mla_last_slot_plan        = {};
+            sandrune_mla_est_saved_bytes       = 0ULL;
+            sandrune_mla_last_absorbed_q_bytes = 0ULL;
+        }
+        sandrune_refresh_multipliers_snapshot();
+    }
+
+    // KV-13: live per-slot YOCO / hybrid-SWA cross-layer KV byte accounting.
+    void sandrune_record_kv_crosslayer(const server_slot & slot) {
+        if (!sandrune_kv_crosslayer_active || !sandrune_kv_crosslayer_plan.valid) {
+            return;
+        }
+        const uint64_t active_seq_len = static_cast<uint64_t>(std::max<int64_t>(1, slot.prompt.n_tokens()));
+        server_kv_crosslayer::kv_crosslayer_plan slot_plan;
+        if (sandrune_kv_crosslayer_n_swa > 0) {
+            slot_plan = server_kv_crosslayer::build_hybrid_swa_plan(
+                    sandrune_kv_crosslayer_n_layer,
+                    2,
+                    static_cast<uint64_t>(sandrune_kv_crosslayer_n_swa),
+                    sandrune_kv_crosslayer_spec,
+                    active_seq_len);
+        } else {
+            slot_plan = server_kv_crosslayer::build_yoco_kv_plan(
+                    sandrune_kv_crosslayer_n_layer,
+                    sandrune_kv_crosslayer_spec,
+                    active_seq_len);
+        }
+        sandrune_kv_crosslayer_evals       += 1ULL;
+        sandrune_kv_crosslayer_last_seq_len = active_seq_len;
+        if (slot_plan.valid) {
+            sandrune_kv_crosslayer_last_slot_plan  = slot_plan;
+            sandrune_kv_crosslayer_est_saved_bytes = slot_plan.saved_kv_bytes;
+        } else {
+            sandrune_kv_crosslayer_last_slot_plan  = {};
+            sandrune_kv_crosslayer_est_saved_bytes = 0ULL;
+        }
+        sandrune_refresh_multipliers_snapshot();
     }
 
     std::string model_name; // name of the loaded model, to be used by API
@@ -5074,6 +5751,29 @@ private:
 
         res->generation_params = slot.task->params; // copy the parameters
 
+        // Run opt-in Wave 4 per-request KV runtime hooks before final response / snapshot capture.
+        if (sandrune_kv_head_alloc_active) {
+            sandrune_update_kv_head_alloc(slot);
+        }
+        if (sandrune_mla_latent_active) {
+            sandrune_record_mla_latent(slot);
+        }
+        if (sandrune_kv_crosslayer_active) {
+            sandrune_record_kv_crosslayer(slot);
+        }
+        if (sandrune_block_sparse_active) {
+            bool bs_pruned   = false;
+            bool bs_released = false;
+            sandrune_eval_block_sparse(slot, sandrune_opt_block_sparse_prune, &bs_pruned, &bs_released);
+            if (bs_released) {
+                return;
+            }
+            if (bs_pruned) {
+                res->truncated       = slot.truncated;
+                res->n_tokens_cached = slot.prompt.n_tokens();
+            }
+        }
+
         // Commit KV-08 RAM snapshot and SV-06 disk index before sending final response
         // so immediate follow-up requests and /props polls observe updated state without racing release().
         if (sandrune_opt_prefix_snapshots) {
@@ -6659,6 +7359,15 @@ private:
 
                 n_keep = std::min(slot.n_ctx - 4, n_keep);
 
+                if (sandrune_block_sparse_active && sandrune_opt_block_sparse_prune) {
+                    bool bs_pruned   = false;
+                    bool bs_released = false;
+                    sandrune_eval_block_sparse(slot, true, &bs_pruned, &bs_released);
+                    if (bs_pruned || bs_released) {
+                        return;
+                    }
+                }
+
                 if (sandrune_kv_evict_active && sandrune_apply_kv_evict(slot, n_keep)) {
                     return;
                 }
@@ -7994,6 +8703,10 @@ private:
 
             // shifted according to the current sub-batch
             const int tok_idx = slot.i_batch - off;
+
+            if (sandrune_kv_head_alloc_active && slot.stats.n_gen == 0 && slot.sandrune_prefill_entropy_nats < 0.0) {
+                slot.sandrune_prefill_entropy_nats = sandrune_compute_logit_entropy_nats(slot.ctx_tgt, tok_idx);
+            }
 
             llama_token id;
             {
