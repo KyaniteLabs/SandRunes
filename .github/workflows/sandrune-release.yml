@@ -9,7 +9,7 @@ on:
       tag:
         description: "Release tag label (dry-run build if not a git tag)"
         required: false
-        default: "v0.10.0-rc"
+        default: "v1.0.0-rc1"
       attach_release:
         description: "Attach built archives to the GitHub Release for tag"
         required: false
@@ -29,15 +29,19 @@ jobs:
         include:
           - target: macos-arm64-metal
             runner: macos-15
-            cmake_args: -DGGML_METAL=ON -DGGML_VULKAN=OFF -DBUILD_SHARED_LIBS=ON -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF
+            cmake_args: -DGGML_METAL=ON -DGGML_VULKAN=OFF -DGGML_RPC=ON -DBUILD_SHARED_LIBS=ON -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF
             ext: tar.gz
           - target: linux-x86_64-vulkan
             runner: ubuntu-24.04
-            cmake_args: -DGGML_VULKAN=ON -DBUILD_SHARED_LIBS=ON -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF
+            cmake_args: -DGGML_VULKAN=ON -DGGML_RPC=ON -DBUILD_SHARED_LIBS=ON -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF
+            ext: tar.gz
+          - target: linux-arm64-vulkan
+            runner: ubuntu-24.04-arm
+            cmake_args: -DGGML_VULKAN=ON -DGGML_RPC=ON -DBUILD_SHARED_LIBS=ON -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF
             ext: tar.gz
           - target: windows-x64-vulkan
             runner: windows-2022
-            cmake_args: -DGGML_VULKAN=ON -DBUILD_SHARED_LIBS=ON -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF
+            cmake_args: -DGGML_VULKAN=ON -DGGML_RPC=ON -DBUILD_SHARED_LIBS=ON -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF
             ext: zip
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -105,9 +109,10 @@ jobs:
             CMAKE_EXTRA+=("-DSPIRV-Headers_DIR=${SPIRV_HEADERS_DIR}")
           fi
           cmake -B build-rel -DCMAKE_BUILD_TYPE=Release ${CMAKE_EXTRA[@]+"${CMAKE_EXTRA[@]}"} ${{ matrix.cmake_args }}
-          cmake --build build-rel --config Release -j 4 --target llama-server llama-bench llama-cli
+          cmake --build build-rel --config Release -j 4 \
+            --target llama-server llama-bench llama-cli llama-quantize ggml-rpc-server llama-perplexity llama-mtmd-cli
 
-      - name: Package release archive and SHA-256 checksum
+      - name: Package release archive, smoke-test & SHA-256 checksum
         shell: bash
         run: |
           set -euo pipefail
@@ -119,10 +124,74 @@ jobs:
           else
             cp -a build-rel/bin/. "${STAGE}/bin/"
           fi
-          cp -a tools/sandrune/*.py tools/sandrune/sandrune tools/sandrune/sandrunes tools/sandrune/sandrune-tui tools/sandrune/sandrunes-tui "${STAGE}/tools/sandrune/"
+          # Exclude test_*.py from shipped release archives (Closes #288)
+          find tools/sandrune -maxdepth 1 \( -name '*.py' -o -name '*.json' \) ! -name 'test_*.py' -exec cp -a {} "${STAGE}/tools/sandrune/" \;
+          cp -a tools/sandrune/sandrune tools/sandrune/sandrunes \
+            tools/sandrune/sandrune-tui tools/sandrune/sandrunes-tui \
+            "${STAGE}/tools/sandrune/"
+          for sub in evolve design_space recipes ui_assets packaging; do
+            if [ -d "tools/sandrune/${sub}" ]; then
+              cp -a "tools/sandrune/${sub}" "${STAGE}/tools/sandrune/"
+              find "${STAGE}/tools/sandrune/${sub}" -type f -name 'test_*.py' -delete
+            fi
+          done
+          if [ "${{ matrix.ext }}" = "tar.gz" ]; then
+            cat > "${STAGE}/bin/sandrunes" <<'LAUNCH'
+#!/usr/bin/env bash
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export SANDRUNES_BIN_DIR="${SELF_DIR}"
+exec python3 "${SELF_DIR}/../tools/sandrune/sandrune" "$@"
+LAUNCH
+            chmod 0755 "${STAGE}/bin/sandrunes"
+            ln -sf "sandrunes" "${STAGE}/bin/sandrune"
+          else
+            cat > "${STAGE}/bin/sandrunes.cmd" <<'LAUNCH'
+@echo off
+set "SANDRUNES_BIN_DIR=%~dp0"
+python "%~dp0..\tools\sandrune\sandrune" %*
+LAUNCH
+            cp "${STAGE}/bin/sandrunes.cmd" "${STAGE}/bin/sandrune.cmd"
+          fi
+          # Smoke-test staged archive directly (0 test_*.py, required assets, native binaries, Python CLI)
+          STAGE_BIN="$(cd "${STAGE}/bin" && pwd)"
+          if find "${STAGE}/tools/sandrune" -type f -name 'test_*.py' | grep -q .; then
+            echo "ERROR: release archive contains test_*.py files" >&2
+            exit 1
+          fi
+          test -f "${STAGE}/tools/sandrune/ui_assets/index.html"
+          test -f "${STAGE}/tools/sandrune/design_space/roof_device_anchors.json"
+          test -f "${STAGE}/tools/sandrune/evolve/seeded_autotune_db.json"
+          LD_LIBRARY_PATH="${STAGE_BIN}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" "${STAGE_BIN}/llama-cli" --version >/dev/null
+          LD_LIBRARY_PATH="${STAGE_BIN}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" "${STAGE_BIN}/llama-server" --version >/dev/null
+          SANDRUNES_BIN_DIR="${STAGE_BIN}" python3 "${STAGE}/tools/sandrune/sandrune" --help >/dev/null
+          SANDRUNES_BIN_DIR="${STAGE_BIN}" python3 "${STAGE}/tools/sandrune/sandrune" ui --help >/dev/null
+          SANDRUNES_BIN_DIR="${STAGE_BIN}" python3 "${STAGE}/tools/sandrune/sandrune" recipes --json >/dev/null
+          SANDRUNES_BIN_DIR="${STAGE_BIN}" python3 "${STAGE}/tools/sandrune/sandrune" pull qwen3:4b --dry-run --json >/dev/null
+          SANDRUNES_BIN_DIR="${STAGE_BIN}" python3 "${STAGE}/tools/sandrune/sandrune" launch claude --json >/dev/null
+          SANDRUNES_BIN_DIR="${STAGE_BIN}" python3 "${STAGE}/tools/sandrune/sandrune" receipt --json >/dev/null
           if [ "${{ matrix.ext }}" = "tar.gz" ]; then
             tar -czf "dist/sandrunes-${TAG}-${{ matrix.target }}.tar.gz" -C dist "sandrunes-${TAG}-${{ matrix.target }}"
             (cd dist && sha256sum "sandrunes-${TAG}-${{ matrix.target }}.tar.gz" > "sandrunes-${TAG}-${{ matrix.target }}.tar.gz.sha256")
+            EXTRACTED="$(mktemp -d)"
+            tar -xzf "dist/sandrunes-${TAG}-${{ matrix.target }}.tar.gz" -C "${EXTRACTED}"
+            EXT_ROOT="${EXTRACTED}/sandrunes-${TAG}-${{ matrix.target }}"
+            if find "${EXT_ROOT}/tools/sandrune" -type f -name 'test_*.py' | grep -q .; then
+              echo "ERROR: extracted release tarball contains test_*.py" >&2
+              exit 1
+            fi
+            for req in \
+              "bin/sandrune" "bin/sandrunes" "bin/llama-server" "bin/llama-cli" \
+              "bin/llama-quantize" "bin/ggml-rpc-server" "bin/llama-mtmd-cli" \
+              "tools/sandrune/ui_assets/index.html" \
+              "tools/sandrune/design_space/roof_device_anchors.json" \
+              "tools/sandrune/evolve/seeded_autotune_db.json" \
+              "tools/sandrune/recipes/README.md"; do
+              test -e "${EXT_ROOT}/${req}" || { echo "ERROR: missing ${req} in extracted archive" >&2; exit 1; }
+            done
+            "${EXT_ROOT}/bin/sandrunes" --help >/dev/null
+            "${EXT_ROOT}/bin/sandrunes" ui --help >/dev/null
+            "${EXT_ROOT}/bin/sandrunes" recipes --json >/dev/null
+            rm -rf "${EXTRACTED}"
           else
             (cd dist && 7z a "sandrunes-${TAG}-${{ matrix.target }}.zip" "sandrunes-${TAG}-${{ matrix.target }}")
             (cd dist && sha256sum "sandrunes-${TAG}-${{ matrix.target }}.zip" > "sandrunes-${TAG}-${{ matrix.target }}.zip.sha256")
@@ -144,3 +213,75 @@ jobs:
             gh release create "${TAG}" --title "SandRunes ${TAG}" --generate-notes || true
           fi
           gh release upload "${TAG}" "dist/sandrunes-${TAG}-${{ matrix.target }}.${{ matrix.ext }}" "dist/sandrunes-${TAG}-${{ matrix.target }}.${{ matrix.ext }}.sha256" --clobber
+
+  build-linux-cuda:
+    name: Build (linux-x86_64-cuda)
+    runs-on: ubuntu-24.04
+    container:
+      image: nvidia/cuda:12.6.3-devel-ubuntu24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends cmake build-essential python3 git ca-certificates curl
+
+      - name: Configure and build CUDA release (sm_75/80/86/87/89/90)
+        run: |
+          set -euo pipefail
+          cmake -B build-cuda -DCMAKE_BUILD_TYPE=Release \
+            -DGGML_CUDA=ON -DGGML_RPC=ON -DBUILD_SHARED_LIBS=ON \
+            -DCMAKE_CUDA_ARCHITECTURES="75;80;86;89;90" \
+            -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF
+          cmake --build build-cuda -j 4 \
+            --target llama-server llama-bench llama-cli llama-quantize ggml-rpc-server llama-perplexity llama-mtmd-cli
+
+      - name: Package CUDA release archive & SHA-256
+        run: |
+          set -euo pipefail
+          TAG="${{ inputs.tag || github.ref_name }}"
+          STAGE="dist/sandrunes-${TAG}-linux-x86_64-cuda"
+          mkdir -p "${STAGE}/bin" "${STAGE}/tools/sandrune"
+          cp -a build-cuda/bin/. "${STAGE}/bin/"
+          find tools/sandrune -maxdepth 1 \( -name '*.py' -o -name '*.json' \) ! -name 'test_*.py' -exec cp -a {} "${STAGE}/tools/sandrune/" \;
+          cp -a tools/sandrune/sandrune tools/sandrune/sandrunes \
+            tools/sandrune/sandrune-tui tools/sandrune/sandrunes-tui \
+            "${STAGE}/tools/sandrune/"
+          for sub in evolve design_space recipes ui_assets packaging; do
+            if [ -d "tools/sandrune/${sub}" ]; then
+              cp -a "tools/sandrune/${sub}" "${STAGE}/tools/sandrune/"
+              find "${STAGE}/tools/sandrune/${sub}" -type f -name 'test_*.py' -delete
+            fi
+          done
+          cat > "${STAGE}/bin/sandrunes" <<'LAUNCH'
+#!/usr/bin/env bash
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export SANDRUNES_BIN_DIR="${SELF_DIR}"
+exec python3 "${SELF_DIR}/../tools/sandrune/sandrune" "$@"
+LAUNCH
+          chmod 0755 "${STAGE}/bin/sandrunes"
+          ln -sf "sandrunes" "${STAGE}/bin/sandrune"
+          if find "${STAGE}/tools/sandrune" -type f -name 'test_*.py' | grep -q .; then
+            echo "ERROR: CUDA release archive contains test_*.py files" >&2
+            exit 1
+          fi
+          tar -czf "dist/sandrunes-${TAG}-linux-x86_64-cuda.tar.gz" -C dist "sandrunes-${TAG}-linux-x86_64-cuda"
+          (cd dist && sha256sum "sandrunes-${TAG}-linux-x86_64-cuda.tar.gz" > "sandrunes-${TAG}-linux-x86_64-cuda.tar.gz.sha256")
+          ls -lh dist/
+
+      - name: Attach CUDA release asset on tag push
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.attach_release == true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          apt-get update && apt-get install -y --no-install-recommends gh
+          TAG="${GITHUB_REF_NAME}"
+          if [ -n "${{ inputs.tag }}" ]; then
+            TAG="${{ inputs.tag }}"
+          fi
+          if ! gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release create "${TAG}" --title "SandRunes ${TAG}" --generate-notes || true
+          fi
+          gh release upload "${TAG}" "dist/sandrunes-${TAG}-linux-x86_64-cuda.tar.gz" "dist/sandrunes-${TAG}-linux-x86_64-cuda.tar.gz.sha256" --clobber

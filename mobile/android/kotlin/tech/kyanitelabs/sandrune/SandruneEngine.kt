@@ -69,6 +69,16 @@ class SandruneEngine private constructor(handle: Long) : Closeable {
         reuseHistoryMode: Int
     )
 
+    private external fun nativeSetSamplerConfig(
+        temperature: Float,
+        topK: Int,
+        topP: Float,
+        minP: Float,
+        penaltyLastN: Int,
+        repeatPenalty: Float,
+        presencePenalty: Float
+    )
+
     private external fun nativeGetTuneSummary(handle: Long): String
 
     private external fun nativeFormatChat(handle: Long, userMessage: String): String
@@ -95,6 +105,26 @@ class SandruneEngine private constructor(handle: Long) : Closeable {
                 requestedBatch,
                 requestedThreads,
                 reuseHistoryMode
+            )
+        }
+
+        fun setSamplerConfig(
+            temperature: Float = 0.7f,
+            topK: Int = 40,
+            topP: Float = 0.90f,
+            minP: Float = 0.05f,
+            penaltyLastN: Int = 64,
+            repeatPenalty: Float = 1.10f,
+            presencePenalty: Float = 0.15f
+        ) {
+            SandruneEngine(0L).nativeSetSamplerConfig(
+                temperature,
+                topK,
+                topP,
+                minP,
+                penaltyLastN,
+                repeatPenalty,
+                presencePenalty
             )
         }
 

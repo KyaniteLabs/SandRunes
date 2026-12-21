@@ -1,0 +1,21 @@
+# CheckYourself v1.7+ verification manifest for SandRunes
+version: 1
+project: SandRunes
+surfaces:
+  preflight:
+    command: "python3 tools/sandrune/preflight_check.py --skip-formal --strict-invariants --base HEAD"
+  formal_verification:
+    command: "uv run --no-project --with z3-solver --with hypothesis --with sympy python3 tools/sandrune/verify_formal.py"
+  v1_features_compat:
+    command: "python3 -m unittest -v tools/sandrune/test_v1_features_compat.py"
+  universal_autotune:
+    command: "python3 -m unittest tools/sandrune/test_universal_autotune.py"
+  mesh_and_mobile_portability:
+    command: "python3 -m unittest tools/sandrune/test_mesh.py tools/sandrune/test_ios_portability.py tools/sandrune/test_android_portability.py tools/sandrune/test_windows_portability.py"
+  installer_shell_lint:
+    command: "bash -n tools/sandrune/packaging/install.sh && bash -n tools/sandrune/omarchy/PKGBUILD"
+secrets:
+  deny_patterns:
+    - ".env"
+    - "*.pem"
+    - "*.key"

@@ -139,8 +139,8 @@ class Dictation:
         except Exception:
             try:
                 stream.close()
-            except Exception:
-                pass
+            except (OSError, RuntimeError) as close_exc:
+                self.events.put((sid, "warn", f"stream.close after start failure: {close_exc}"))
             raise
         discard = False
         with self._lock:
@@ -155,8 +155,8 @@ class Dictation:
                     stream.abort()
                 finally:
                     stream.close()
-            except Exception:
-                pass
+            except (OSError, RuntimeError) as close_exc:
+                self.events.put((sid, "warn", f"discarded stream cleanup failed: {close_exc}"))
 
     def poll(self):
         while not self.events.empty():

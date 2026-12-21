@@ -15,3 +15,4 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "sandrune-android"
+include(":app")

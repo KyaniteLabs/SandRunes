@@ -112,6 +112,8 @@ ninja -C build-hk -j 4 && ninja -C build-hk install
 
 ## 3. Complete Environment Variable Reference
 
+Full C++ `getenv()` registry (preflight-synced with `SANDRUNE_OVERRIDE_VARS`): [docs/sandrune/ENV-VARS.md](docs/sandrune/ENV-VARS.md).
+
 | Variable | Default | Effect |
 | :--- | :--- | :--- |
 | `HK_ENABLE_COOPMAT` | unset (`0`) | Mesa Honeykrisp opt-in guard exposing `VK_KHR_cooperative_matrix` (`8x8x8` native + `16x16x16` tiled via AGX `0x6f`) |

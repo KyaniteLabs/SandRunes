@@ -1,0 +1,23 @@
+# WinGet manifest template for SandRunes (update InstallerSha256 from release .sha256 on tag).
+PackageIdentifier: KyaniteLabs.SandRunes
+PackageVersion: 1.0.0
+PackageLocale: en-US
+Publisher: KyaniteLabs
+PublisherUrl: https://github.com/KyaniteLabs
+PackageName: SandRunes
+PackageUrl: https://github.com/KyaniteLabs/SandRunes
+License: MIT
+ShortDescription: Cross-vendor local AI inference engine for the silicon you already own.
+ManifestType: singleton
+ManifestVersion: 1.6.0
+Installers:
+  - Architecture: x64
+    InstallerType: zip
+    NestedInstallerType: portable
+    NestedInstallerFiles:
+      - RelativeFilePath: sandrunes-v1.0.0-windows-x64-vulkan\bin\llama-server.exe
+        PortableCommandAlias: sandrunes-server
+      - RelativeFilePath: sandrunes-v1.0.0-windows-x64-vulkan\bin\llama-cli.exe
+        PortableCommandAlias: sandrunes-cli
+    InstallerUrl: https://github.com/KyaniteLabs/SandRunes/releases/download/v1.0.0/sandrunes-v1.0.0-windows-x64-vulkan.zip
+    InstallerSha256: REPLACE_WITH_RELEASE_SHA256

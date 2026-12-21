@@ -206,6 +206,14 @@ static bool is_pow2(uint32_t x) { return x > 1 && (x & (x-1)) == 0; }
 
 #define VK_VENDOR_ID_SAMSUNG 0x144d
 
+#define VK_VENDOR_ID_ARM 0x13b5
+
+#define VK_VENDOR_ID_BROADCOM 0x14e4
+
+#define VK_VENDOR_ID_IMGTEC 0x1010
+
+#define VK_VENDOR_ID_MESA 0x10005
+
 #define VK_DEVICE_DESCRIPTOR_POOL_SIZE 256
 
 #define VK_CHECK(err, msg, dev)                                     \
@@ -475,6 +483,10 @@ enum vk_device_architecture {
     NVIDIA_PRE_TURING,
     NVIDIA_TURING,
     QUALCOMM_ADRENO,
+    ARM_MALI,
+    BROADCOM_VIDEOCORE,
+    IMG_POWERVR,
+    MESA_LAVAPIPE,
 };
 
 enum vk_conv_shapes {

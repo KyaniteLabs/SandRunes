@@ -2501,6 +2501,7 @@ def discover_mesh_topology(
         }
 
     nodes: list[dict[str, Any]] = []
+    probe_errors = 0
     if host_items:
         workers = min(16, max(1, len(host_items)))
         with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -2508,7 +2509,8 @@ def discover_mesh_topology(
             for fut in as_completed(futs):
                 try:
                     nodes.append(fut.result())
-                except Exception:
+                except (OSError, ValueError, RuntimeError, http.client.HTTPException):
+                    probe_errors += 1
                     continue
 
     # Collapse duplicate loopback row if Self Tailnet row already represents local machine.
@@ -2654,13 +2656,15 @@ def discover_mesh_peers(
         return []
 
     probed: list[dict[str, Any]] = []
+    peer_probe_errors = 0
     workers = min(12, max(1, len(candidates)))
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futs = [pool.submit(probe_mesh_peer, cand, timeout_s=timeout_s) for cand in candidates]
         for fut in as_completed(futs):
             try:
                 res = fut.result()
-            except Exception:
+            except (OSError, ValueError, RuntimeError, http.client.HTTPException):
+                peer_probe_errors += 1
                 continue
             # Keep saved/mdns peers even if offline; only keep tailnet/local probes when reachable
             if res["status"] in ("online", "auth_required") or res["source"] in ("saved", "mdns", "env"):
@@ -2683,7 +2687,7 @@ def detect_self_tailnet_dns() -> str | None:
     """Return this host's normalized lowercase Tailnet MagicDNS name, or None."""
     try:
         info = inspect_tailnet_peers()
-    except Exception:
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
         return None
     for peer in info.get("peers") or []:
         if peer.get("is_self"):

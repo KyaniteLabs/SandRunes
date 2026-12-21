@@ -117,7 +117,7 @@ jobs:
           fi
           gradle -p mobile/android --no-daemon --stacktrace \
             -Psandrune.skipNativeBuild=true \
-            :compileDebugKotlin :testDebugUnitTest
+            :compileDebugKotlin :app:compileDebugKotlin :testDebugUnitTest
 
       - name: Run Android portability tests under python3 and python3 -O
         env:

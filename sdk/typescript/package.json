@@ -1,0 +1,30 @@
+{
+  "name": "@sandrunes/sdk",
+  "version": "1.0.0",
+  "description": "Zero-dependency TypeScript/ESM SDK for SandRunes local & mesh AI inference servers",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": ["dist", "src"],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "prepare": "npm run build"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.0"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/KyaniteLabs/SandRunes.git"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

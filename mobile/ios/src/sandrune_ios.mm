@@ -10,6 +10,7 @@
 #include "../../common/sandrune_mobile_autotune.h"
 #include "llama.h"
 #include "llama-ext.h"
+#include "../../common/sandrune_mobile_sampler.h"
 #include "ThermalGate.hpp"
 #include <chrono>
 #include <cstdio>
@@ -68,6 +69,14 @@ sandrune_mobile_tune_overrides_t g_runtime_overrides{};
 sandrune_mobile_tune_overrides_t snapshot_runtime_overrides() {
     std::lock_guard<std::mutex> lock(g_runtime_overrides_mutex);
     return g_runtime_overrides;
+}
+
+std::mutex g_sampler_config_mutex;
+sandrune_mobile_sampler_params_t g_sampler_config = sandrune_mobile_default_sampler_params();
+
+sandrune_mobile_sampler_params_t snapshot_sampler_config() {
+    std::lock_guard<std::mutex> lock(g_sampler_config_mutex);
+    return g_sampler_config;
 }
 
 std::string format_chatml_fallback(
@@ -706,21 +715,25 @@ SANDRUNE_IOS_API sandrune_ios_status_t sandrune_ios_generate(
             if (sandrune_ios_heat_wait()) return SANDRUNE_IOS_ERR_HEAT;
         }
 
-        llama_sampler_chain_params sparams = llama_sampler_chain_default_params();
-        sparams.no_perf                    = true;
-        ScopedSampler sampler(llama_sampler_chain_init(sparams));
+        sandrune_mobile_sampler_params_t mobile_sparams = snapshot_sampler_config();
+        mobile_sparams.temperature = temperature;
+        mobile_sparams.top_p       = top_p;
+        mobile_sparams.seed        = LLAMA_DEFAULT_SEED;
+        mobile_sparams             = sandrune_mobile_sanitize_sampler_params(mobile_sparams);
+
+        ScopedSampler sampler(sandrune_mobile_build_sampler_chain(
+            llama_vocab_n_tokens(vocab),
+            mobile_sparams));
         if (!sampler.ptr) {
             return SANDRUNE_IOS_ERR_INTERNAL;
         }
-
-        if (!std::isfinite(temperature) || temperature <= 0.0f) {
-            llama_sampler_chain_add(sampler.ptr, llama_sampler_init_greedy());
-        } else {
-            const float clamped_top_p = (std::isfinite(top_p) && top_p > 0.0f && top_p <= 1.0f) ? top_p : 0.9f;
-            llama_sampler_chain_add(sampler.ptr, llama_sampler_init_top_p(clamped_top_p, 1));
-            llama_sampler_chain_add(sampler.ptr, llama_sampler_init_temp(temperature));
-            llama_sampler_chain_add(sampler.ptr, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
-        }
+        /* Seed prompt window into penalty sampler via llama_sampler_accept();
+         * llama_sampler_sample() accepts each generated token once internally. */
+        sandrune_mobile_accept_prompt_tokens(
+            sampler.ptr,
+            prompt_tokens.data(),
+            tokenized,
+            mobile_sparams.penalty_last_n);
 
         std::string generated;
         generated.reserve(std::min<size_t>(static_cast<size_t>(max_tokens) * 4U, 65536U));
@@ -861,6 +874,35 @@ SANDRUNE_IOS_API void sandrune_ios_set_runtime_overrides(const sandrune_ios_tune
             g_runtime_overrides.early_submit_mode  = overrides->early_submit_mode;
             g_runtime_overrides.reuse_history_mode = overrides->reuse_history_mode;
         }
+    } catch (...) {
+    }
+}
+
+SANDRUNE_IOS_API sandrune_ios_sampler_config_t sandrune_ios_default_sampler_config(void) {
+    const sandrune_mobile_sampler_params_t d = sandrune_mobile_default_sampler_params();
+    sandrune_ios_sampler_config_t cfg{};
+    cfg.top_k             = d.top_k;
+    cfg.min_p             = d.min_p;
+    cfg.penalty_last_n    = d.penalty_last_n;
+    cfg.repeat_penalty    = d.repeat_penalty;
+    cfg.frequency_penalty = d.frequency_penalty;
+    cfg.presence_penalty  = d.presence_penalty;
+    return cfg;
+}
+
+SANDRUNE_IOS_API void sandrune_ios_set_sampler_config(const sandrune_ios_sampler_config_t * config) {
+    try {
+        std::lock_guard<std::mutex> lock(g_sampler_config_mutex);
+        sandrune_mobile_sampler_params_t next = sandrune_mobile_default_sampler_params();
+        if (config) {
+            next.top_k             = config->top_k;
+            next.min_p             = config->min_p;
+            next.penalty_last_n    = config->penalty_last_n;
+            next.repeat_penalty    = config->repeat_penalty;
+            next.frequency_penalty = config->frequency_penalty;
+            next.presence_penalty  = config->presence_penalty;
+        }
+        g_sampler_config = sandrune_mobile_sanitize_sampler_params(next);
     } catch (...) {
     }
 }

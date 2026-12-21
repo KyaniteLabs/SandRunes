@@ -80,6 +80,16 @@ typedef struct sandrune_ios_tune_overrides {
     int32_t  reuse_history_mode; /* -1=auto, 0=off, 1=on */
 } sandrune_ios_tune_overrides_t;
 
+/* Anti-loop sampling controls shared with sandrune_ios_generate(). */
+typedef struct sandrune_ios_sampler_config {
+    int32_t top_k;             /* <= 0 disables top_k (default: 40). */
+    float   min_p;             /* 0.0 disables min_p (default: 0.05). */
+    int32_t penalty_last_n;    /* 0 disables penalties (default: 64). */
+    float   repeat_penalty;    /* 1.0 disables repeat penalty (default: 1.10). */
+    float   frequency_penalty; /* 0.0 disables frequency penalty (default: 0.0). */
+    float   presence_penalty;  /* 0.0 disables presence penalty (default: 0.15). */
+} sandrune_ios_sampler_config_t;
+
 typedef struct sandrune_ios_chat_message {
     const char * role;    /* "system", "user", or "assistant" */
     const char * content; /* UTF-8 message body */
@@ -91,6 +101,12 @@ SANDRUNE_IOS_API int32_t sandrune_ios_lfm_chat(const sandrune_ios_ctx_t * ctx);
 
 /* Configure process-local runtime self-tuning overrides (zero reinstalls needed). */
 SANDRUNE_IOS_API void sandrune_ios_set_runtime_overrides(const sandrune_ios_tune_overrides_t * overrides);
+
+/* Returns default anti-loop sampler configuration (top_k=40, min_p=0.05, repeat=1.10, present=0.15). */
+SANDRUNE_IOS_API sandrune_ios_sampler_config_t sandrune_ios_default_sampler_config(void);
+
+/* Configure process-local anti-loop sampler parameters (NULL resets to safe defaults). */
+SANDRUNE_IOS_API void sandrune_ios_set_sampler_config(const sandrune_ios_sampler_config_t * config);
 
 /* Copy the last auto-tuned runtime plan summary into out_buffer (NUL-terminated). */
 SANDRUNE_IOS_API size_t sandrune_ios_last_tune_summary(
