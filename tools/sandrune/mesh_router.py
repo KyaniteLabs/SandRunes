@@ -108,6 +108,28 @@ SHARED_PREFIX_N_MAX = 8
 CIRCUIT_BASE_TTL_S = 30.0
 CIRCUIT_MAX_TTL_S = 120.0
 PRIORITY_MAP = {"P0": 0, "P1": 1, "P2": 2}
+PRIORITY_ALIASES = {
+    "P0": "P0",
+    "P1": "P1",
+    "P2": "P2",
+    "INTERACTIVE": "P0",
+    "DESK": "P0",
+    "URGENT": "P0",
+    "HIGH": "P0",
+    "NORMAL": "P1",
+    "DEFAULT": "P1",
+    "MEDIUM": "P1",
+    "BATCH": "P2",
+    "BACKGROUND": "P2",
+    "LOW": "P2",
+    "HERMES": "P2",
+}
+
+
+def normalize_priority(raw: str | None) -> str:
+    """Normalize X-Sandrune-Priority / X-Mesh-Priority into P0, P1, or P2."""
+    token = str(raw or "P1").strip().upper()
+    return PRIORITY_ALIASES.get(token, "P1")
 TOPOLOGY_CACHE_TTL_S = 5.0
 LAST_GOOD_TOPO_TTL_S = 30.0
 MAX_SSE_SUBSCRIBERS = 32
@@ -844,7 +866,7 @@ class PriorityGate:
         self._cond = threading.Condition()
 
     def acquire(self, priority: str = "P1", timeout_s: float = 30.0) -> bool:
-        prio = PRIORITY_MAP.get(str(priority or "P1").upper(), 1)
+        prio = PRIORITY_MAP.get(normalize_priority(priority), 1)
         ticket = (prio, next(self._seq))
         deadline = time.monotonic() + max(0.1, float(timeout_s))
         with self._cond:
@@ -4312,7 +4334,7 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
                 return
             topo = srv.get_topology()
             route = self.headers.get("X-Mesh-Route") or "auto"
-            prio = self.headers.get("X-Mesh-Priority") or "P1"
+            prio = normalize_priority(self.headers.get("X-Sandrune-Priority") or self.headers.get("X-Mesh-Priority"))
             client = self.headers.get("X-Mesh-Client") or "api"
             try:
                 res = srv.router.embeddings_routed(
@@ -4340,7 +4362,7 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
         if path == "/v1/completions":
             topo = srv.get_topology()
             route = self.headers.get("X-Mesh-Route") or "auto"
-            prio = self.headers.get("X-Mesh-Priority") or "P1"
+            prio = normalize_priority(self.headers.get("X-Sandrune-Priority") or self.headers.get("X-Mesh-Priority"))
             client = self.headers.get("X-Mesh-Client") or "api"
             want_stream = bool(body.get("stream", False))
             if want_stream:
@@ -4482,7 +4504,7 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
         if path == "/v1/chat/completions":
             topo = srv.get_topology()
             route = self.headers.get("X-Mesh-Route") or "auto"
-            prio = self.headers.get("X-Mesh-Priority") or "P1"
+            prio = normalize_priority(self.headers.get("X-Sandrune-Priority") or self.headers.get("X-Mesh-Priority"))
             client = self.headers.get("X-Mesh-Client") or "api"
             want_stream = bool(body.get("stream", False))
             try:
@@ -4693,7 +4715,7 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
                     openai_body["reasoning_effort"] = effort.strip()
             topo = srv.get_topology()
             route = self.headers.get("X-Mesh-Route") or "auto"
-            prio = self.headers.get("X-Mesh-Priority") or "P1"
+            prio = normalize_priority(self.headers.get("X-Sandrune-Priority") or self.headers.get("X-Mesh-Priority"))
             client = self.headers.get("X-Mesh-Client") or "api"
             anth_version = _sanitize_text(self.headers.get("anthropic-version") or ANTHROPIC_VERSION_DEFAULT, 32)
             anth_beta_hdr = self.headers.get("anthropic-beta") or ""

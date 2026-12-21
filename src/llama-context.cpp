@@ -490,6 +490,48 @@ llama_context::llama_context(
         }
     }
 
+    // Clamp auto n_ctx (params.n_ctx == 0) so no single KV tensor exceeds any
+    // assigned backend's max buffer size (e.g., 1M n_ctx_train on Honeykrisp 2 GiB
+    // maxStorageBufferRange overflowing by 1 byte during --fit / init).
+    if (params.n_ctx == 0 && !hparams.vocab_only && cparams.n_ctx > 256u) {
+        size_t min_max_buf = SIZE_MAX;
+        for (const auto & dev : model.devices) {
+            if (dev.dev == nullptr) {
+                continue;
+            }
+            ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(dev.dev);
+            if (buft != nullptr) {
+                const size_t buft_max = ggml_backend_buft_get_max_size(buft);
+                if (buft_max > 0 && buft_max < min_max_buf) {
+                    min_max_buf = buft_max;
+                }
+            }
+        }
+        size_t max_kv_row_bytes = 0;
+        const uint32_t n_layer = hparams.n_layer();
+        for (uint32_t il = 0; il < n_layer; ++il) {
+            const uint32_t nk = hparams.n_embd_k_gqa(il);
+            const uint32_t nv = hparams.n_embd_v_gqa(il);
+            if (nk > 0) {
+                max_kv_row_bytes = std::max(max_kv_row_bytes, ggml_row_size(params.type_k, nk));
+            }
+            if (nv > 0) {
+                max_kv_row_bytes = std::max(max_kv_row_bytes, ggml_row_size(params.type_v, nv));
+            }
+        }
+        if (min_max_buf < SIZE_MAX && max_kv_row_bytes > 0) {
+            // Leave 1-byte safety margin below maxStorageBufferRange, rounded down to 256.
+            const uint64_t safe_cells = (static_cast<uint64_t>(min_max_buf - 1) / static_cast<uint64_t>(max_kv_row_bytes)) & ~uint64_t(255);
+            if (safe_cells >= 256 && static_cast<uint64_t>(cparams.n_ctx) > safe_cells) {
+                LLAMA_LOG_WARN("%s: clamping auto n_ctx from %u to %" PRIu64 " to fit backend max buffer size (%zu bytes)\n",
+                        __func__, cparams.n_ctx, safe_cells, min_max_buf);
+                cparams.n_ctx = static_cast<uint32_t>(std::min<uint64_t>(safe_cells, UINT32_MAX));
+                cparams.n_batch = cparams.causal_attn ? std::min(cparams.n_ctx, cparams.n_batch) : cparams.n_batch;
+                cparams.n_ubatch = std::min(cparams.n_batch, cparams.n_ubatch);
+            }
+        }
+    }
+
     // ref: https://github.com/ggml-org/llama.cpp/pull/17046#discussion_r2503085732
     cparams.n_ctx = GGML_PAD(cparams.n_ctx, 256);
 
