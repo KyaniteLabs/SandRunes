@@ -493,6 +493,24 @@ void test_edge_cases_and_sanitization(testing & t) {
         bad_cfg.max_rel_err = std::numeric_limits<double>::quiet_NaN();
         t.assert_true("nan max_rel_err rejected", !ggml_vk_select_fp8_gemm_mode(make_nvidia_blackwell(), gemm_shape_t{64u, 64u, 64u}, bad_cfg).use_quant_gemm);
 
+        auto nan_act_cfg = cfg;
+        nan_act_cfg.max_activation_abs = std::numeric_limits<double>::quiet_NaN();
+        const auto d_nan_act = ggml_vk_select_fp8_gemm_mode(make_nvidia_blackwell(), gemm_shape_t{64u, 64u, 64u}, nan_act_cfg);
+        t.assert_true("nan max_activation_abs dispatch rejected", !d_nan_act.use_quant_gemm);
+        t.assert_equal("nan max_activation_abs dispatch reason", static_cast<int>(fallback_reason_t::INVALID_CONFIG), static_cast<int>(d_nan_act.reason));
+        const auto p_nan_act = verify_w8a8_gemm_parity(dummy.data(), 2u, 2u, dummy.data(), 2u, nan_act_cfg);
+        t.assert_true("nan max_activation_abs parity rejected", !p_nan_act.ok && !p_nan_act.passed);
+        t.assert_equal("nan max_activation_abs parity reason", static_cast<int>(fallback_reason_t::INVALID_CONFIG), static_cast<int>(p_nan_act.reason));
+
+        auto neg_act_cfg = cfg;
+        neg_act_cfg.max_activation_abs = -1.0;
+        const auto d_neg_act = ggml_vk_select_fp8_gemm_mode(make_nvidia_blackwell(), gemm_shape_t{64u, 64u, 64u}, neg_act_cfg);
+        t.assert_true("neg max_activation_abs dispatch rejected", !d_neg_act.use_quant_gemm);
+        t.assert_equal("neg max_activation_abs dispatch reason", static_cast<int>(fallback_reason_t::INVALID_CONFIG), static_cast<int>(d_neg_act.reason));
+        const auto p_neg_act = verify_w8a8_gemm_parity(dummy.data(), 2u, 2u, dummy.data(), 2u, neg_act_cfg);
+        t.assert_true("neg max_activation_abs parity rejected", !p_neg_act.ok && !p_neg_act.passed);
+        t.assert_equal("neg max_activation_abs parity reason", static_cast<int>(fallback_reason_t::INVALID_CONFIG), static_cast<int>(p_neg_act.reason));
+
         const auto p_null = verify_w8a8_gemm_parity(nullptr, 2u, 2u, dummy.data(), 2u, cfg);
         t.assert_true("null parity ok=false", !p_null.ok && !p_null.passed);
     });

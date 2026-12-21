@@ -11,7 +11,7 @@
 //   (Apple Honeykrisp/AGX, Turing, RDNA2, Intel Gen9/Xe1), decode batches
 //   (n < min_n), unaligned M/N/K tiles, non-finite inputs, or parity failure.
 // - Zero NaN/Inf leaks from E4M3FN/E8M0/INT8 encode or decode paths.
-// - Zero raw assert() calls; all invalid shapes/pointers return ok = false.
+// - Zero raw assert calls; all invalid shapes/pointers return ok = false.
 
 #include <algorithm>
 #include <cmath>
@@ -444,6 +444,7 @@ inline dispatch_decision_t ggml_vk_select_fp8_gemm_mode(
     }
 
     if (!(cfg.max_rel_err > 0.0) || !std::isfinite(cfg.max_rel_err) ||
+        !std::isfinite(cfg.max_activation_abs) || cfg.max_activation_abs < 0.0 ||
         cfg.min_n == 0u || cfg.align_m == 0u || cfg.align_n == 0u || cfg.align_k == 0u) {
         d.reason = fallback_reason_t::INVALID_CONFIG;
         return d;
@@ -848,7 +849,8 @@ inline parity_result_t verify_w8a8_gemm_parity(
         return res;
     }
 
-    if (!(cfg.max_rel_err > 0.0) || !std::isfinite(cfg.max_rel_err)) {
+    if (!(cfg.max_rel_err > 0.0) || !std::isfinite(cfg.max_rel_err) ||
+        !std::isfinite(cfg.max_activation_abs) || cfg.max_activation_abs < 0.0) {
         res.reason = fallback_reason_t::INVALID_CONFIG;
         return res;
     }
