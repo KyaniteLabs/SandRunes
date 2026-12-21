@@ -51,6 +51,5 @@ SandRunes (`v0.9.0`) supports 185 model architectures across all 29 GGUF data ty
 - [docs/sandrune/patches/mesa-honeykrisp-coopmat-rfc.patch](docs/sandrune/patches/mesa-honeykrisp-coopmat-rfc.patch): 13-file (`+543/-5` LOC) Mesa 27.0 Honeykrisp `VK_KHR_cooperative_matrix` (`0x6f`) patch for isolated local ICD builds.
 - [tools/sandrune/omarchy/PKGBUILD](tools/sandrune/omarchy/PKGBUILD), [waybar-sandrune.jsonc](tools/sandrune/omarchy/waybar-sandrune.jsonc), & [hyprland-sandrune.conf](tools/sandrune/omarchy/hyprland-sandrune.conf): Arch/Omarchy packaging and desktop HUD rules.
 - [tools/sandrune/recipes/README.md](tools/sandrune/recipes/README.md): Reference 16 GiB MacBook TOML presets.
-- [DESIGN-SYSTEM.md](DESIGN-SYSTEM.md) & [DESIGN.md](DESIGN.md): Canonical UI design contract across Web GUI, TUI, Waybar, Android, iOS, and the `v6.2` public website (`site/`).
-- [site/](site/): Static public website (`sandrunes.kyanitelabs.tech`), `site/benchmarks.json`, `site/llms.txt`, and SHA-256 verified installers (`site/install.sh`, `site/install.ps1`).
+- [DESIGN-SYSTEM.md](DESIGN-SYSTEM.md) & [DESIGN.md](DESIGN.md): Canonical UI design contract across Web GUI, TUI, Waybar, Android, iOS, and the `v6.2` public website spec (`sandrunes.kyanitelabs.tech`).
 - [LICENSE](LICENSE) & [CONTRIBUTING.md](CONTRIBUTING.md): MIT License and contribution guidelines.

@@ -1,4 +1,0 @@
-User-agent: *
-Allow: /
-
-Sitemap: https://sandrunes.kyanitelabs.tech/sitemap.xml

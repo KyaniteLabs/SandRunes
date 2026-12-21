@@ -3,9 +3,9 @@
 ## Source of truth
 - **Status:** approved
 - **Last refreshed:** 2026-12-21
-- **Primary product surfaces:** Public Product Website (`site/`, `sandrunes.kyanitelabs.tech`), Local Web GUI (`tools/sandrune/ui_assets/index.html`, `tools/sandrune/ui_server.py`), Terminal TUI (`tools/sandrune/sandrune-tui`), Omarchy Waybar HUD (`tools/sandrune/omarchy/waybar-sandrune.css`), Android Jetpack Compose (`mobile/android/kotlin/tech/kyanitelabs/sandrune/ui/`), iOS/iPadOS SwiftUI (`mobile/ios/Sources/SandruneKit/UI/`).
-- **Canonical visual & token specification:** [`DESIGN-SYSTEM.md`](DESIGN-SYSTEM.md) (v6.0 shipped 5-platform contract + Section 7 `v6.2` Public Website Pale Silica + Kyanite Photolithography spec)
-- **Evidence reviewed:** Existing v4.1/v6.0 Web/TUI/Waybar/Android/iOS UI source, live `@kyanitelabs/tastecheck@2.0.1` `SHIP` (`0` FAIL / `0` WARN) audit on `site/`, Chrome WebGL2 + no-WebGL visual QA across dark/light/`320px`/`400%` zoom/`forced-colors`, and operator creative direction (Pale Sand Dunes, Technological Runes, Asymmetric Photolithography Silicon Dies, Volumetric Sand Cymatics, Architectural ASCII Art, and `2×4` Braille / Subpixel Art).
+- **Primary product surfaces:** Local Web GUI (`tools/sandrune/ui_assets/index.html`, `tools/sandrune/ui_server.py`), Terminal TUI (`tools/sandrune/sandrune-tui`), Omarchy Waybar HUD (`tools/sandrune/omarchy/waybar-sandrune.css`), Android Jetpack Compose (`mobile/android/kotlin/tech/kyanitelabs/sandrune/ui/`), iOS/iPadOS SwiftUI (`mobile/ios/Sources/SandruneKit/UI/`), plus the standalone Public Product Website (`sandrunes.kyanitelabs.tech`).
+- **Canonical visual & token specification:** [`DESIGN-SYSTEM.md`](DESIGN-SYSTEM.md) (v6.0 shipped 5-platform contract + Section 7 `v6.2` Pale Silica + Kyanite Photolithography spec)
+- **Evidence reviewed:** Existing v4.1/v6.0 Web/TUI/Waybar/Android/iOS UI source, live `@kyanitelabs/tastecheck@2.0.1` `SHIP` (`0` FAIL / `0` WARN) audit on the standalone public site, Chrome WebGL2 + no-WebGL visual QA across dark/light/`320px`/`400%` zoom/`forced-colors`, and operator creative direction (Pale Sand Dunes, Technological Runes, Asymmetric Photolithography Silicon Dies, Volumetric Sand Cymatics, Architectural ASCII Art, and `2×4` Braille / Subpixel Art).
 
 ## Brand
 - **Personality:** Tactile Silicon Instrument, Empirical & Measured, Elemental Monumentality.
@@ -81,7 +81,7 @@
 - [x] **D5 (Streaming and thinking traces)** Keep answers, trace text and timing live under reduced motion. Only the plate stays still.
 - [x] **D6 (v6.2 Pale Silica + Kyanite Palette):** Approved replacing brown/orange copper-ochre tones with pale sunlit limestone-quartz sand against Obsidian Graphite and cool Kyanite Petrol/Celadon (`DESIGN-SYSTEM.md` Section 7.1).
 - [x] **D7 (Photographic Asymmetric BSP Die + Volumetric Dunes):** Approved multi-zone asymmetric SRAM/BSP silicon die floorplan beneath Lipschitz-marched tall (`H=0.084`) Chladni sand dunes and rolling twilight dunes (`DESIGN-SYSTEM.md` Section 7.2).
-- [x] **D8 (Public Site First, Cross-Surface Parity Port Second):** Ship `v6.2` on `site/` first while preserving existing v6.0 36-token tests; port to Web GUI, TUI, Waybar, Android, and iOS in a dedicated follow-up parity PR.
+- [x] **D8 (Standalone Site First, Cross-Surface Parity Port Second):** Ship `v6.2` first on the standalone public website (`sandrunes.kyanitelabs.tech`) while keeping `SandRunes` clean of website assets and existing v6.0 36-token tests green; port to Web GUI, TUI, Waybar, Android, and iOS in a dedicated follow-up parity PR.
 
 ## Open questions
 D1 through D8 are approved.
