@@ -798,13 +798,13 @@ def probe_rpc_peers(
 
     targets: list[dict[str, Any]] = []
     dns_failures: dict[str, dict[str, Any]] = {}
-    seen: set[str] = set()
+    seen: dict[str, None] = {}
     for raw in endpoints:
         parsed = _parse_rpc_endpoint(raw)
         key = parsed["endpoint"]
         if key in seen:
             continue
-        seen.add(key)
+        seen[key] = None
         try:
             pinned = mesh.resolve_and_pin_mesh_host(parsed["host"], parsed["port"])
         except ValueError as exc:
