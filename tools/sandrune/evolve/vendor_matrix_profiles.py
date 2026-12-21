@@ -1854,7 +1854,8 @@ def emit_autotune_seed_entries(
             ))
         return entries[:cap]
 
-    assert vp is not None
+    if vp is None:
+        raise ValueError("Resolved vendor matrix profile is unexpectedly None")
     ranked = generate_valid_tile_genomes(vp.name, q_s, limit=cap)
     for row in ranked:
         g = row.genome
