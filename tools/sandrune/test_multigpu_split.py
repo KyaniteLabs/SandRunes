@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -19,6 +20,7 @@ from multigpu_split import (  # noqa: E402
     ModelLayout,
     SCHEMA,
     plan_multigpu_split,
+    usable_vram,
 )
 
 _PY = sys.executable
@@ -190,6 +192,198 @@ class TestHardening(unittest.TestCase):
         with self.assertRaises(ValueError):
             plan_multigpu_split([_gpu(0, 1, bw=1e400)], _model())
 
+    def test_reject_zero_bandwidth(self):
+        m = _model()
+        with self.assertRaises(ValueError):
+            plan_multigpu_split([_gpu(0, 1 << 32, bw=0.0)], m)
+        with self.assertRaises(ValueError):
+            plan_multigpu_split([_gpu(0, 1 << 32, bw=0)], m)
+        with self.assertRaises(ValueError):
+            plan_multigpu_split([_gpu(0, 1 << 32, pcie=0.0)], m)
+        with self.assertRaises(ValueError):
+            plan_multigpu_split([_gpu(0, 1 << 32, pcie=0)], m)
+
+    def test_reject_extreme_bandwidth_overflow_underflow(self):
+        m = _model(n_layers=2, layer_bytes=1024, non_layer=512, kv=256, hidden=128)
+        with self.assertRaises(ValueError):
+            plan_multigpu_split([_gpu(0, 1 << 20, bw=1e308)], m, reserve_frac=0.0)
+        with self.assertRaises(ValueError):
+            plan_multigpu_split([_gpu(0, 1 << 20, bw=5e-324)], m, reserve_frac=0.0)
+        with self.assertRaises(ValueError):
+            plan_multigpu_split(
+                [_gpu(0, 2000, bw=400.0, pcie=5e-324), _gpu(1, 2000, bw=400.0, pcie=5e-324)],
+                m,
+                reserve_frac=0.0,
+            )
+
+    def test_huge_pcie_bw_with_normal_mem_bw_stays_finite(self):
+        m = _model(n_layers=4, layer_bytes=100, non_layer=50, kv=0, hidden=64)
+        r = plan_multigpu_split(
+            [_gpu(0, 250, bw=400.0, pcie=1e308), _gpu(1, 200, bw=400.0, pcie=1e308)],
+            m,
+            reserve_frac=0.0,
+        )
+        json.dumps(r, allow_nan=False)
+        self.assertGreater(r["estimate"]["plan_tps"], 0.0)
+
+    def test_reject_all_zero_model_bytes(self):
+        m = ModelLayout(
+            n_layers=4,
+            layer_bytes=0,
+            non_layer_bytes=0,
+            kv_bytes_per_layer=0,
+            hidden_bytes_per_token=64,
+        )
+        with self.assertRaises(ValueError):
+            plan_multigpu_split([_gpu(0, 1 << 20)], m)
+
+    def test_large_n_layers_is_o1(self):
+        n = 10 ** 8
+        m = ModelLayout(
+            n_layers=n,
+            layer_bytes=10,
+            non_layer_bytes=100,
+            kv_bytes_per_layer=2,
+            hidden_bytes_per_token=64,
+        )
+        devs = [_gpu(0, 10 ** 9, bw=800.0), _gpu(1, 10 ** 9, bw=400.0)]
+        t0 = time.monotonic()
+        r = plan_multigpu_split(devs, m, reserve_frac=0.0)
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 1.0)
+        ranges = [tuple(g["layer_range"]) for g in r["used_gpus"]]
+        self.assertEqual(ranges[0][0], 0)
+        self.assertEqual(ranges[-1][1], n)
+        self.assertEqual(sum(b - a for a, b in ranges), n)
+
+    def test_usable_vram_exact_int64_max(self):
+        int64_max = (1 << 63) - 1
+        d = _gpu(0, int64_max)
+        self.assertEqual(usable_vram(d, 0.0), int64_max)
+        self.assertLessEqual(usable_vram(d, 5e-324), int64_max)
+        self.assertEqual(usable_vram(d, 5e-324), int64_max - 1)
+        self.assertEqual(usable_vram(_gpu(0, 100), 0.10), 90)
+
+    def test_reject_int64_max_plus_one(self):
+        int64_max = (1 << 63) - 1
+        m = _model(n_layers=1, layer_bytes=10, non_layer=0, kv=0, hidden=8)
+        r = plan_multigpu_split([_gpu(0, int64_max)], m, reserve_frac=0.0)
+        self.assertEqual(r["used_gpus"][0]["usable_vram_bytes"], int64_max)
+        with self.assertRaises(OverflowError):
+            plan_multigpu_split([_gpu(0, 1 << 63)], m, reserve_frac=0.0)
+
+    def test_exact_int_capacity_comparison_at_int64_max(self):
+        int64_max = (1 << 63) - 1
+        m = ModelLayout(
+            n_layers=1,
+            layer_bytes=int64_max,
+            non_layer_bytes=1,
+            kv_bytes_per_layer=0,
+            hidden_bytes_per_token=8,
+        )
+        with self.assertRaises(ValueError) as ctx:
+            plan_multigpu_split([_gpu(0, int64_max)], m, reserve_frac=0.0)
+        self.assertIn("INFEASIBLE_VRAM", str(ctx.exception))
+
+    def test_tight_feasible_split_100_50(self):
+        m = ModelLayout(
+            n_layers=10,
+            layer_bytes=10,
+            non_layer_bytes=50,
+            kv_bytes_per_layer=0,
+            hidden_bytes_per_token=8,
+        )
+        r = plan_multigpu_split(
+            [_gpu(0, 100, bw=800.0), _gpu(1, 50, bw=400.0)],
+            m,
+            reserve_frac=0.0,
+        )
+        self.assertEqual(r["split_mode"], "layer")
+        self.assertEqual(r["stage_hops"], 1)
+        counts = [g["layer_range"][1] - g["layer_range"][0] for g in r["used_gpus"]]
+        self.assertEqual(counts, [5, 5])
+        for g in r["used_gpus"]:
+            self.assertLessEqual(g["assigned_bytes"], g["usable_vram_bytes"])
+
+    def test_indivisible_layers_infeasible(self):
+        m = ModelLayout(
+            n_layers=3,
+            layer_bytes=10,
+            non_layer_bytes=0,
+            kv_bytes_per_layer=0,
+            hidden_bytes_per_token=8,
+        )
+        with self.assertRaises(ValueError) as ctx:
+            plan_multigpu_split([_gpu(0, 15), _gpu(1, 15)], m, reserve_frac=0.0)
+        self.assertIn("INFEASIBLE_VRAM", str(ctx.exception))
+
+    def test_main_gpu_zero_layers_no_crash(self):
+        m = ModelLayout(
+            n_layers=10,
+            layer_bytes=10,
+            non_layer_bytes=50,
+            kv_bytes_per_layer=0,
+            hidden_bytes_per_token=8,
+        )
+        r = plan_multigpu_split(
+            [_gpu(0, 50, bw=900.0), _gpu(1, 100, bw=400.0)],
+            m,
+            reserve_frac=0.0,
+        )
+        self.assertEqual(r["main_gpu"], 0)
+        self.assertEqual(r["stage_hops"], 0)
+        self.assertEqual(r["used_gpus"][0]["layer_range"], [0, 0])
+        self.assertEqual(r["used_gpus"][0]["assigned_bytes"], 50)
+        self.assertEqual(r["used_gpus"][1]["layer_range"], [0, 10])
+        self.assertEqual(r["used_gpus"][1]["assigned_bytes"], 100)
+        self.assertEqual(r["tensor_split"], [0.0, 1.0])
+
+    def test_stage_hops_excludes_zero_layer_main(self):
+        m = ModelLayout(
+            n_layers=10,
+            layer_bytes=10,
+            non_layer_bytes=50,
+            kv_bytes_per_layer=0,
+            hidden_bytes_per_token=8,
+        )
+        r = plan_multigpu_split(
+            [_gpu(0, 50, bw=900.0), _gpu(1, 60, bw=500.0), _gpu(2, 60, bw=400.0)],
+            m,
+            reserve_frac=0.0,
+        )
+        self.assertEqual(r["main_gpu"], 0)
+        self.assertEqual(r["stage_hops"], 1)
+        counts = [g["layer_range"][1] - g["layer_range"][0] for g in r["used_gpus"]]
+        self.assertEqual(counts, [0, 5, 5])
+
+    def test_tensor_split_index_order_and_exact_sum(self):
+        m = ModelLayout(
+            n_layers=30,
+            layer_bytes=10,
+            non_layer_bytes=0,
+            kv_bytes_per_layer=0,
+            hidden_bytes_per_token=8,
+        )
+        devs = [
+            _gpu(5, 100, bw=300.0),
+            _gpu(1, 100, bw=800.0),
+            _gpu(3, 100, bw=500.0),
+        ]
+        r = plan_multigpu_split(devs, m, reserve_frac=0.0)
+        self.assertEqual([g["index"] for g in r["used_gpus"]], [1, 3, 5])
+        self.assertAlmostEqual(sum(r["tensor_split"]), 1.0, places=9)
+        cli_vals = [float(x) for x in r["cli"]["tensor_split"].split()[1].split(",")]
+        self.assertEqual(cli_vals, r["tensor_split"])
+
+    def test_reject_empty_and_whitespace_name(self):
+        for bad in ("", "   ", "\t"):
+            with self.assertRaises(ValueError):
+                plan_multigpu_split([GpuDevice(0, bad, 1 << 30, 400.0, 32.0)], _model())
+
+    def test_reject_non_bool_prefer_row_split(self):
+        with self.assertRaises(ValueError):
+            plan_multigpu_split([_gpu(0, 1 << 32)], _model(), prefer_row_split="false")  # type: ignore[arg-type]
+
 
 class TestCli(unittest.TestCase):
     def _run_cli(self, spec: dict) -> subprocess.CompletedProcess:
@@ -275,6 +469,76 @@ class TestCli(unittest.TestCase):
                 self.assertIn("ERROR:", p.stderr)
             finally:
                 os.unlink(path)
+
+    def _run_raw_cli(self, raw: str, extra: tuple[str, ...] = ("--json",)) -> subprocess.CompletedProcess:
+        with tempfile.NamedTemporaryFile("wb", suffix=".json", delete=False) as fh:
+            fh.write(raw.encode("utf-8"))
+            path = fh.name
+        try:
+            return subprocess.run(
+                [_PY, "-m", _MODULE, "--spec", path, *extra],
+                capture_output=True, text=True,
+                cwd=os.path.dirname(os.path.dirname(_HERE)),
+            )
+        finally:
+            os.unlink(path)
+
+    def test_cli_rejects_strict_json_violations(self):
+        base_dev = '{"index": 0, "name": "g", "vram_free_bytes": 1000, "mem_bw_gbps": 400, "pcie_bw_gbps": 32}'
+        base_model = '{"n_layers": 1, "layer_bytes": 10, "non_layer_bytes": 0, "kv_bytes_per_layer": 0, "hidden_bytes_per_token": 8}'
+        cases = [
+            f'{{"devices": [{base_dev}], "model": {base_model}, "devices": [{base_dev}]}}',
+            f'\ufeff{{"devices": [{base_dev}], "model": {base_model}}}',
+            "[]",
+            "null",
+            f'{{"devices": [{{"index": 0, "index": 1, "name": "g", "vram_free_bytes": 1000, "mem_bw_gbps": 400, "pcie_bw_gbps": 32}}], "model": {base_model}}}',
+            f'{{"devices": [{{"index": 0, "name": "g", "vram_free_bytes": {1 << 63}, "mem_bw_gbps": 400, "pcie_bw_gbps": 32}}], "model": {base_model}}}',
+            f'{{"devices": [{{"index": 0, "name": "g", "vram_free_bytes": {"9" * 50}, "mem_bw_gbps": 400, "pcie_bw_gbps": 32}}], "model": {base_model}}}',
+        ]
+        for raw in cases:
+            p = self._run_raw_cli(raw)
+            self.assertEqual(p.returncode, 2, f"expected exit 2 for {raw[:60]!r}, got {p.returncode}: {p.stdout} {p.stderr}")
+            self.assertIn("ERROR:", p.stderr)
+
+    def test_cli_rejects_string_bools(self):
+        spec_uma = self._spec()
+        spec_uma["devices"][0]["is_uma"] = "false"
+        p = self._run_cli(spec_uma)
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("is_uma", p.stderr)
+
+        spec_row = self._spec()
+        spec_row["prefer_row_split"] = "false"
+        p2 = self._run_cli(spec_row)
+        self.assertEqual(p2.returncode, 2)
+        self.assertIn("prefer_row_split", p2.stderr)
+
+    def test_cli_rejects_zero_and_extreme_bw(self):
+        for bw_field in ("mem_bw_gbps", "pcie_bw_gbps"):
+            spec = self._spec()
+            spec["devices"][0][bw_field] = 0.0
+            p = self._run_cli(spec)
+            self.assertEqual(p.returncode, 2)
+            self.assertNotIn("Traceback", p.stderr)
+            self.assertIn("ERROR:", p.stderr)
+
+        for bad_bw in (1e308, 5e-324):
+            spec = self._spec(devs=[_gpu(0, 1 << 32, bw=bad_bw)], model=_model(n_layers=1, layer_bytes=1024, non_layer=0, kv=0, hidden=8))
+            p = self._run_cli(spec)
+            self.assertEqual(p.returncode, 2)
+            self.assertNotIn("Traceback", p.stderr)
+            self.assertIn("ERROR:", p.stderr)
+
+    def test_cli_human_readable_output(self):
+        raw = json.dumps(self._spec())
+        p = self._run_raw_cli(raw, extra=())
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("KE-14 split plan", p.stdout)
+        self.assertIn("--split-mode", p.stdout)
+        self.assertIn("--main-gpu", p.stdout)
+        self.assertIn("--tensor-split", p.stdout)
+        with self.assertRaises(json.JSONDecodeError):
+            json.loads(p.stdout)
 
 
 if __name__ == "__main__":
