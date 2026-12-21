@@ -13,7 +13,7 @@
 
 # SandRunes
 
-**SandRunes is a [llama.cpp](https://github.com/ggml-org/llama.cpp) fork that runs local GGUF language, vision and audio models faster on the silicon you already have: Apple Silicon under Linux or macOS, AMD RDNA, NVIDIA, and Intel.** It keeps the upstream tools (`llama-cli`, `llama-bench`, `llama-server`, the converters) and replaces the parts that read weights and compute each token with kernels tuned per GPU vendor. Your existing GGUF files work unchanged across 185 architectures and all 29 GGUF data types.
+**SandRunes is a [llama.cpp](https://github.com/ggml-org/llama.cpp) fork that runs local GGUF language, vision and audio models faster on the silicon you already own: Apple Silicon under Linux or macOS, AMD RDNA, NVIDIA, and Intel.** It keeps the upstream tools (`llama-cli`, `llama-bench`, `llama-server`, the converters) and replaces the parts that read weights and compute each token with kernels tuned per GPU vendor. Your existing GGUF files work unchanged across 185 architectures and all 29 GGUF data types.
 
 Upstream's kernels are written for the average GPU. On a 16 GB laptop or a handheld that leaves real speed on the table: a matrix-core path the driver exposes but the shader never asks for, a decode kernel that reads one weight block per lane instead of four, a KV cache that stays `f16` when `q8_0` would be indistinguishable. SandRunes finds those gaps with on-device measurement, closes them with vendor-scoped shader and graph changes, and proves each one against the operator test matrix before it ships. Decode kernels routinely run at 89 to 98 percent of the measured memory bandwidth of the device they were tuned on.
 
