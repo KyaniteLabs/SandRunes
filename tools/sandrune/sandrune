@@ -1210,14 +1210,16 @@ def _validate_safe_path(raw: str, label: str, *, reject_symlink: bool = False) -
         raise SystemExit(f"ERROR: {label} must not contain '..' path traversal components")
     if reject_symlink:
         probe = expanded.rstrip("/\\") or expanded
-        if os.path.islink(probe) or Path(probe).is_symlink():
-            raise SystemExit(f"ERROR: {label} must not be a symlink: {raw!r}")
+        abs_probe = Path(probe).absolute()
+        for candidate in (abs_probe, *abs_probe.parents):
+            if os.path.islink(candidate) or candidate.is_symlink():
+                raise SystemExit(f"ERROR: {label} must not be or traverse a symlink: {raw!r}")
     return expanded
 
 
 def _validate_context_budget_tokens(value) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value < 256:
-        raise SystemExit(f"ERROR: --context-budget-tokens must be an integer >= 256 (got {value!r})")
+    if isinstance(value, bool) or not isinstance(value, int) or not (256 <= value <= 1_000_000):
+        raise SystemExit(f"ERROR: --context-budget-tokens must be an integer in [256, 1000000] (got {value!r})")
     return value
 
 

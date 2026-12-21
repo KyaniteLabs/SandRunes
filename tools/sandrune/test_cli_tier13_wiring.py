@@ -294,6 +294,7 @@ class TestServeTier13Flags(unittest.TestCase):
             f"{self.root}/a\x07b",
             str(link_dir),
             f"{link_dir}/",
+            str(link_dir / "nested"),
         ]
         for val in bad_prefix_values:
             with self.subTest(flag="--prefix-index-dir", val=val):
@@ -309,6 +310,37 @@ class TestServeTier13Flags(unittest.TestCase):
         with self.assertRaises(SystemExit) as cm_nul:
             cli._validate_safe_path(f"{self.root}/a\x00b", "--prefix-index-dir", reject_symlink=True)
         self.assertIn("ERROR:", str(cm_nul.exception))
+
+        # Symlinked ancestor directory must be rejected even when the leaf itself is not a symlink.
+        nested_real = real_dir / "child"
+        nested_real.mkdir()
+        with self.assertRaises(SystemExit) as cm_anc:
+            cli._validate_safe_path(str(link_dir / "child"), "--prefix-index-dir", reject_symlink=True)
+        self.assertIn("ERROR:", str(cm_anc.exception))
+
+    def test_validate_safe_path_rejects_symlink_ancestor(self) -> None:
+        cli = _load_cli()
+        real_dir = self.root / "real_parent"
+        nested = real_dir / "sub"
+        nested.mkdir(parents=True)
+        cfg = nested / "cascade.json"
+        cfg.write_text("[]", encoding="utf-8")
+        sym_parent = self.root / "sym_parent"
+        sym_parent.symlink_to(real_dir)
+        self.assertEqual(cli._validate_safe_path(str(cfg), "--cascade-config", reject_symlink=True), str(cfg))
+        with self.assertRaises(SystemExit) as cm_sym:
+            cli._validate_safe_path(str(sym_parent / "sub" / "cascade.json"), "--cascade-config", reject_symlink=True)
+        self.assertIn("symlink", str(cm_sym.exception))
+
+    def test_validate_context_budget_tokens_upper_bound(self) -> None:
+        cli = _load_cli()
+        self.assertEqual(cli._validate_context_budget_tokens(256), 256)
+        self.assertEqual(cli._validate_context_budget_tokens(1_000_000), 1_000_000)
+        for bad in (255, 1_000_001, 10**400, True):
+            with self.subTest(bad=bad):
+                with self.assertRaises(SystemExit) as cm_bud:
+                    cli._validate_context_budget_tokens(bad)
+                self.assertIn("ERROR:", str(cm_bud.exception))
 
         bad_db_values = [
             "",
@@ -391,7 +423,8 @@ class TestRouterChatCodeFlags(unittest.TestCase):
 
     def test_chat_and_code_validate_context_budget_tokens(self) -> None:
         cli = _load_cli()
-        for bad in (255, 0, -1, True):
+        self.assertEqual(cli._validate_context_budget_tokens(1_000_000), 1_000_000)
+        for bad in (255, 0, -1, 1_000_001, 10**400, True):
             with self.subTest(cmd="chat", bad=bad):
                 args = argparse.Namespace(
                     prompt="hi", server="http://127.0.0.1:8080", peer=None, model=None,
