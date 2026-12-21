@@ -524,6 +524,8 @@ else()
 endif()
 llama_build_and_test(test-vk-tensor-core-select.cpp LABEL behavior)
 llama_build_and_test(test-vk-tier13-wiring.cpp LABEL behavior)
+llama_build_and_test(test-fp8-guard-runtime.cpp LABEL behavior)
+target_include_directories(test-fp8-guard-runtime PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-vulkan)
 
 # Tier 2 standalone behavior tests
 llama_build_and_test(test-speculative-tree.cpp LABEL behavior)

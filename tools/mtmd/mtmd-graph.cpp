@@ -6,10 +6,36 @@
 #include "ggml-backend.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <vector>
+
+namespace {
+
+// KE-13: parse opt-in ViT token-merge stride strictly (default off -> 1).
+// Fail closed: only "2" enables merging; invalid values warn once and return 1.
+int sandrune_vit_token_merge_stride() {
+    static std::atomic<bool> warn_logged{false};
+    const char * env = std::getenv("SANDRUNE_VIT_TOKEN_MERGE_STRIDE");
+    if (!env || env[0] == '\0') {
+        return 1;
+    }
+    if (std::strcmp(env, "0") == 0 || std::strcmp(env, "1") == 0) {
+        return 1;
+    }
+    if (std::strcmp(env, "2") == 0) {
+        return 2;
+    }
+    if (!warn_logged.exchange(true)) {
+        LOG_WRN("KE-13 ViT token-merge ignored: unsupported SANDRUNE_VIT_TOKEN_MERGE_STRIDE='%s' (expected 1 or 2)\n", env);
+    }
+    return 1;
+}
+
+} // namespace
 
 //
 // mtmd_graph
@@ -132,6 +158,42 @@ ggml_tensor * mtmd_graph::build_vit(
         cb(inpL, "pre_ln", -1);
     }
 
+    // KE-13: opt-in post-pos-embd 1x2 spatial token merging inside build_vit.
+    // Runs all ViT layers at n_pos / 2 and unmerges back to n_pos before return
+    // so downstream projectors and mtmd-subcontext output-token assertions stay intact.
+    // Fail closed when any positional callback, attention mask, layer callback,
+    // CLS/register token, or odd spatial grid is present.
+    const int merge_stride = sandrune_vit_token_merge_stride();
+    const bool vit_merge_applied =
+        merge_stride == 2 &&
+        model.modality == MTMD_MODALITY_VISION &&
+        !model.audio_has_avgpool() &&
+        n_layer > 0 &&
+        !add_pos &&
+        !opts.attn_mask &&
+        opts.attn_mask_layers.empty() &&
+        !opts.callback_layer_out &&
+        n_patches_x > 0 &&
+        n_patches_y > 0 &&
+        n_pos == n_patches &&
+        (n_patches_x % merge_stride) == 0 &&
+        (n_patches_y % merge_stride) == 0 &&
+        (n_pos % merge_stride) == 0 &&
+        n_pos >= merge_stride * 2;
+    int64_t n_pos_eff = n_pos;
+    if (vit_merge_applied) {
+        n_pos_eff = n_pos / merge_stride;
+        static std::atomic<bool> active_logged{false};
+        if (!active_logged.exchange(true)) {
+            LOG_INF("KE-13 ViT token-merge active: stride=%d (%lld -> %lld tokens)\n",
+                    merge_stride, (long long) n_pos, (long long) n_pos_eff);
+        }
+        ggml_tensor * merged = ggml_cont(ctx0, ggml_transpose(ctx0, inpL));
+        merged = ggml_pool_1d(ctx0, merged, GGML_OP_POOL_AVG, merge_stride, merge_stride, 0);
+        inpL = ggml_cont(ctx0, ggml_transpose(ctx0, merged));
+        cb(inpL, "ke13_vit_token_merge", -1);
+    }
+
     // loop over layers
     for (int il = 0; il < n_layer; il++) {
         auto & layer = model.layers[il];
@@ -158,23 +220,23 @@ ggml_tensor * mtmd_graph::build_vit(
                     cur = ggml_add(ctx0, cur, layer.qkv_b);
                 }
 
-                // Q/K/V as [d_head, n_head, n_pos, B], the batch stride is cur->nb[1]*n_pos.
-                Qcur = ggml_view_4d(ctx0, cur, d_head, n_head, n_pos, B,
+                // Q/K/V as [d_head, n_head, n_pos_eff, B], the batch stride is cur->nb[1]*n_pos_eff.
+                Qcur = ggml_view_4d(ctx0, cur, d_head, n_head, n_pos_eff, B,
                 /* nb1    */ ggml_row_size(cur->type, d_head),
                 /* nb2    */ cur->nb[1],
-                /* nb3    */ cur->nb[1] * n_pos,
+                /* nb3    */ cur->nb[1] * n_pos_eff,
                 /* offset */ 0);
 
-                Kcur = ggml_view_4d(ctx0, cur, d_head, n_head, n_pos, B,
+                Kcur = ggml_view_4d(ctx0, cur, d_head, n_head, n_pos_eff, B,
                 /* nb1    */ ggml_row_size(cur->type, d_head),
                 /* nb2    */ cur->nb[1],
-                /* nb3    */ cur->nb[1] * n_pos,
+                /* nb3    */ cur->nb[1] * n_pos_eff,
                 /* offset */ ggml_row_size(cur->type, n_head * d_head));
 
-                Vcur = ggml_view_4d(ctx0, cur, d_head, n_head, n_pos, B,
+                Vcur = ggml_view_4d(ctx0, cur, d_head, n_head, n_pos_eff, B,
                 /* nb1    */ ggml_row_size(cur->type, d_head),
                 /* nb2    */ cur->nb[1],
-                /* nb3    */ cur->nb[1] * n_pos,
+                /* nb3    */ cur->nb[1] * n_pos_eff,
                 /* offset */ ggml_row_size(cur->type, 2 * n_head * d_head));
 
                 if (layer.q_norm) {
@@ -220,9 +282,9 @@ ggml_tensor * mtmd_graph::build_vit(
                     }
                 }
 
-                Qcur = ggml_reshape_4d(ctx0, Qcur, d_head, n_head,    n_pos, B);
-                Kcur = ggml_reshape_4d(ctx0, Kcur, d_head, n_head_kv, n_pos, B);
-                Vcur = ggml_reshape_4d(ctx0, Vcur, d_head, n_head_kv, n_pos, B);
+                Qcur = ggml_reshape_4d(ctx0, Qcur, d_head, n_head,    n_pos_eff, B);
+                Kcur = ggml_reshape_4d(ctx0, Kcur, d_head, n_head_kv, n_pos_eff, B);
+                Vcur = ggml_reshape_4d(ctx0, Vcur, d_head, n_head_kv, n_pos_eff, B);
 
                 if (norm_per_head) {
                     if (layer.q_norm) {
@@ -329,6 +391,15 @@ ggml_tensor * mtmd_graph::build_vit(
     // post-layernorm
     if (model.post_ln_w && !opts.skip_post_ln) {
         inpL = build_norm(inpL, model.post_ln_w, model.post_ln_b, norm_t, eps, -1);
+    }
+
+    // KE-13: unmerge adjacent token pairs [t0, t0, t1, t1, ...] back to n_pos.
+    // Applied after post-LN (which is token-wise) to preserve exact values at lower cost.
+    if (vit_merge_applied) {
+        ggml_tensor * unm = ggml_reshape_4d(ctx0, inpL, n_embd, 1, n_pos_eff * B, 1);
+        unm = ggml_repeat_4d(ctx0, unm, n_embd, merge_stride, n_pos_eff * B, 1);
+        inpL = ggml_cont_2d(ctx0, unm, n_embd, n_pos * B);
+        cb(inpL, "ke13_vit_token_unmerge", -1);
     }
 
     // restore the batch dim

@@ -1000,4 +1000,141 @@ inline parity_result_t verify_w8a8_gemm_parity(
     return res;
 }
 
+struct emulation_ci_report_t {
+    bool              ok                  = false;
+    bool              passed              = false;
+    gemm_mode_t       mode                = gemm_mode_t::FALLBACK_F16;
+    fallback_reason_t reason              = fallback_reason_t::PARITY_GATE_FAILED;
+    double            max_abs_err         = std::numeric_limits<double>::infinity();
+    double            rel_l2              = std::numeric_limits<double>::infinity();
+    double            cosine_similarity   = 0.0;
+    size_t            sanitized_nonfinite = 0u;
+    size_t            saturated           = 0u;
+    size_t            nonfinite_inputs    = 0u;
+    size_t            nonfinite_outputs   = 0u;
+    size_t            zero_scales         = 0u;
+};
+
+// Standalone CI/emulation verification helper for FP8 E4M3FN and MXFP8 block-32 E8M0
+// round-trip quantization accuracy. Fails closed on non-finite inputs, zero/non-finite
+// scales, non-finite outputs, cosine below min_cosine, or max_abs_err above limit.
+inline emulation_ci_report_t verify_fp8_mxfp8_roundtrip_emulation(
+    const float * src,
+    size_t        n_rows,
+    size_t        k,
+    gemm_mode_t   mode,
+    double        min_cosine        = 0.995,
+    double        max_abs_err_limit = 1.0e6) {
+    emulation_ci_report_t rep;
+    rep.mode = mode;
+
+    size_t total = 0u;
+    if (src == nullptr || n_rows == 0u || k == 0u ||
+        detail::mul_overflow_size_t(n_rows, k, total)) {
+        rep.reason = fallback_reason_t::INVALID_SHAPE;
+        return rep;
+    }
+    if ((mode != gemm_mode_t::FP8_E4M3 && mode != gemm_mode_t::MXFP8_E4M3) ||
+        !std::isfinite(min_cosine) || min_cosine <= 0.0 || min_cosine > 1.0 ||
+        !std::isfinite(max_abs_err_limit) || max_abs_err_limit < 0.0) {
+        rep.reason = fallback_reason_t::INVALID_CONFIG;
+        return rep;
+    }
+
+    for (size_t i = 0u; i < total; ++i) {
+        if (!std::isfinite(src[i])) {
+            ++rep.nonfinite_inputs;
+        }
+    }
+
+    std::vector<float> deq;
+    bool q_ok = false;
+    if (mode == gemm_mode_t::FP8_E4M3) {
+        const quant_per_channel_t q = quantize_activations_e4m3_per_channel(src, n_rows, k);
+        rep.sanitized_nonfinite = q.sanitized_nonfinite;
+        rep.saturated           = q.saturated;
+        for (float s : q.scales) {
+            if (!std::isfinite(s) || !(s > 0.0f)) {
+                ++rep.zero_scales;
+            }
+        }
+        q_ok = q.ok && dequantize_activations_e4m3_per_channel(q, deq);
+    } else {
+        const quant_mxfp8_block32_t q = quantize_activations_mxfp8_block32(src, n_rows, k);
+        rep.sanitized_nonfinite = q.sanitized_nonfinite;
+        rep.saturated           = q.saturated;
+        for (uint8_t e : q.exp_e8m0) {
+            const float s = e8m0_to_float(e);
+            if (!std::isfinite(s) || !(s > 0.0f)) {
+                ++rep.zero_scales;
+            }
+        }
+        q_ok = q.ok && dequantize_activations_mxfp8_block32(q, deq);
+    }
+
+    if (!q_ok || deq.size() != total) {
+        rep.reason = fallback_reason_t::INVALID_SHAPE;
+        return rep;
+    }
+
+    rep.ok = true;
+    for (size_t i = 0u; i < total; ++i) {
+        if (!std::isfinite(deq[i])) {
+            ++rep.nonfinite_outputs;
+        }
+    }
+
+    if (rep.nonfinite_inputs > 0u || rep.nonfinite_outputs > 0u || rep.zero_scales > 0u) {
+        rep.passed = false;
+        rep.reason = fallback_reason_t::PARITY_GATE_FAILED;
+        return rep;
+    }
+
+    double dot     = 0.0;
+    double ref_sq  = 0.0;
+    double deq_sq  = 0.0;
+    double err_sq  = 0.0;
+    double max_abs = 0.0;
+    for (size_t i = 0u; i < total; ++i) {
+        const double a = static_cast<double>(src[i]);
+        const double b = static_cast<double>(deq[i]);
+        const double d = std::fabs(b - a);
+        if (d > max_abs) {
+            max_abs = d;
+        }
+        dot    += a * b;
+        ref_sq += a * a;
+        deq_sq += b * b;
+        err_sq += d * d;
+    }
+
+    const double ref_norm = std::sqrt(ref_sq);
+    const double deq_norm = std::sqrt(deq_sq);
+    const double err_norm = std::sqrt(err_sq);
+    rep.max_abs_err = max_abs;
+    rep.rel_l2 = (ref_norm > 1.0e-12) ? (err_norm / ref_norm) : err_norm;
+    if (ref_norm == 0.0 && deq_norm == 0.0) {
+        rep.cosine_similarity = 1.0;
+    } else if (ref_norm > 0.0 && deq_norm > 0.0) {
+        rep.cosine_similarity = dot / (ref_norm * deq_norm);
+    } else {
+        rep.cosine_similarity = 0.0;
+    }
+
+    const bool metrics_ok =
+        std::isfinite(rep.max_abs_err) &&
+        std::isfinite(rep.rel_l2) &&
+        std::isfinite(rep.cosine_similarity) &&
+        rep.cosine_similarity >= min_cosine &&
+        rep.max_abs_err <= max_abs_err_limit;
+    if (metrics_ok) {
+        rep.passed = true;
+        rep.reason = fallback_reason_t::NONE;
+    } else {
+        rep.passed = false;
+        rep.reason = fallback_reason_t::PARITY_GATE_FAILED;
+    }
+    return rep;
+}
+
 } // namespace ggml_vk_fp8
