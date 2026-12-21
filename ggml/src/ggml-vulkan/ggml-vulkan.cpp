@@ -9554,7 +9554,39 @@ static void ggml_vk_tier13_init_device(
     const bool tc_optin  = (tc_sandrune == 1 || tc_ggml == 1) && tc_sandrune != 0 && tc_ggml != 0;
     const bool fp8_optin = (ggml_vk_parse_bool_env("SANDRUNE_VK_FP8_GUARD") == 1);
     const char * db_env  = std::getenv("SANDRUNE_AUTOTUNE_DB");
-    const bool db_optin  = (db_env != nullptr && db_env[0] != '\0');
+    const char * db_disabled = std::getenv("SANDRUNE_DISABLE_AUTOTUNE_DB");
+    std::string db_path;
+    bool db_optin = false;
+    if (db_disabled == nullptr || std::strcmp(db_disabled, "1") != 0) {
+        if (db_env != nullptr && db_env[0] != '\0') {
+            db_path = db_env;
+            db_optin = true;
+        } else {
+#ifdef _WIN32
+            const char * local_app_data = std::getenv("LOCALAPPDATA");
+            if (local_app_data != nullptr && local_app_data[0] != '\0') {
+                db_path = std::string(local_app_data) + "\\sandrune\\autotune_db.json";
+            }
+#else
+            const char * cache_home = std::getenv("XDG_CACHE_HOME");
+            const char * home = std::getenv("HOME");
+            if (cache_home != nullptr && cache_home[0] != '\0') {
+                db_path = std::string(cache_home) + "/sandrune/autotune_db.json";
+            } else if (home != nullptr && home[0] != '\0') {
+                db_path = std::string(home) + "/.cache/sandrune/autotune_db.json";
+            }
+#endif
+            if (!db_path.empty()) {
+                std::error_code db_ec;
+#if defined(_WIN32)
+                const std::filesystem::path db_fs = std::filesystem::u8path(db_path);
+#else
+                const std::filesystem::path db_fs(db_path);
+#endif
+                db_optin = std::filesystem::is_regular_file(db_fs, db_ec) && !db_ec;
+            }
+        }
+    }
     if (!tc_optin && !fp8_optin && !db_optin) {
         return;
     }
@@ -9641,14 +9673,14 @@ static void ggml_vk_tier13_init_device(
 
     if (db_optin) {
         std::string err;
-        if (state->autotune_db.load_from_file(db_env, err)) {
+        if (state->autotune_db.load_from_file(db_path.c_str(), err)) {
             state->autotune_loaded = true;
             GGML_LOG_INFO("ggml_vulkan: SANDRUNE_AUTOTUNE_DB dev=%s loaded '%s' (%zu verified WIN entries; id=%s:%s:%s)\n",
-                device->name.c_str(), db_env, state->autotune_db.size(),
+                device->name.c_str(), db_path.c_str(), state->autotune_db.size(),
                 state->vendor_slug.c_str(), state->device_id_hex.c_str(), state->driver_version_str.c_str());
         } else {
             GGML_LOG_WARN("ggml_vulkan: SANDRUNE_AUTOTUNE_DB '%s' rejected (%s); continuing with default dispatch\n",
-                db_env, err.c_str());
+                db_path.c_str(), err.c_str());
         }
     }
 
