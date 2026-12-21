@@ -5,9 +5,12 @@
 #include "server-prefix-index.h"
 #include "server-prefix-snapshot.h"
 #include "server-radix-tree.h"
+#include "server-spec-sched.h"
 #include "server-task.h"
 
 #include <array>
+#include <deque>
+#include <filesystem>
 #include <list>
 #include <memory>
 #include <string>
@@ -204,18 +207,26 @@ struct server_slot_sched {
     std::string recurrent_state_tag;
 
     // opt-in runtime tracking stores and counters (used only when flags are enabled)
-    mutable server_radix_tree                       radix_tree{16, 4096};
-    mutable server_prefix_snapshot_store            snapshot_store{0};
+    static constexpr size_t k_default_max_snapshots      = 1024;
+    static constexpr size_t k_default_max_snapshot_bytes = 256ull * 1024ull * 1024ull; // 256 MiB
+    size_t                                            max_snapshots          = k_default_max_snapshots;
+    mutable server_radix_tree                         radix_tree{16, 4096};
+    mutable server_prefix_snapshot_store              snapshot_store{k_default_max_snapshot_bytes};
     mutable std::unordered_map<std::string, uint64_t> snapshot_index;
-    mutable uint64_t                                radix_hits             = 0;
-    mutable uint64_t                                radix_matched_blocks   = 0;
-    mutable uint64_t                                cache_sched_hits       = 0;
-    mutable uint64_t                                snapshot_hits          = 0;
-    mutable int64_t                                 next_radix_block_id    = 0;
-    mutable int64_t                                 next_snapshot_block_id = 0;
+    mutable std::unordered_map<uint64_t, std::string> snapshot_keys_by_id;
+    mutable std::deque<uint64_t>                      snapshot_fifo;
+    mutable uint64_t                                  radix_hits             = 0;
+    mutable uint64_t                                  radix_matched_blocks   = 0;
+    mutable uint64_t                                  cache_sched_hits       = 0;
+    mutable uint64_t                                  snapshot_hits          = 0;
+    mutable int64_t                                   next_radix_block_id    = 0;
+    mutable int64_t                                   next_snapshot_block_id = 0;
+
+    // returns false if any LoRA adapter lacks a stable non-empty path (ineligible for disk index)
+    static bool is_lora_persistable(const std::vector<common_adapter_lora_info> & lora);
 
     // builds a deterministic SHA-256 policy fingerprint binding model, KV policy,
-    // RoPE config, LoRA adapters, and .kloop v3 plan index/digest
+    // RoPE config, stable LoRA metadata (never pointer addresses), and .kloop v3 plan index/digest
     std::string compute_policy_fingerprint(
             const std::vector<common_adapter_lora_info> & lora,
             int32_t                                       kloop_plan_index,
@@ -248,4 +259,81 @@ struct server_slot_sched {
     // a paused request resumes after another request is released and its tokens fit next to the running ones, or when no other request can release cells
     // n_release: number of released requests so far, n_ctx: size of the KV cache in tokens
     bool can_resume(const std::vector<server_slot_info> & slots, int id_slot, uint64_t n_release, int32_t n_ctx) const;
+};
+
+// SV-05 helper: maps a server_spec_batch_plan to per-slot draft suppression/clamping.
+// Never emits n_max_override == 0 (which drafters treat as uncapped); zero-grant and
+// deferred slots set spec_draft_suppressed = true instead.
+struct server_spec_draft_decision {
+    int32_t slot_id               = -1;
+    bool    spec_draft_suppressed = false;
+    int32_t n_max_override        = -1; // > 0 only when drafting is allowed and clamped
+};
+
+std::vector<server_spec_draft_decision> sandrune_apply_spec_sched_plan(
+        const std::vector<int32_t> &   requested_slot_ids,
+        const server_spec_batch_plan & plan);
+
+// KV-07 helper: resolves DeepSeek/MLA dimensions using rope.dimension_count (never key_length_mla)
+// and verifies MLA metadata consistency.
+struct sandrune_mla_geometry {
+    bool        valid        = false;
+    std::string error;
+    int32_t     d_k_nope     = 0;
+    int32_t     d_v_mla      = 0;
+    int32_t     kv_lora_rank = 0;
+    int32_t     d_r          = 0;
+};
+
+sandrune_mla_geometry sandrune_resolve_mla_geometry(
+        int32_t n_head,
+        int32_t n_embd_head_k,
+        int32_t n_embd_head_v,
+        int32_t kv_lora_rank,
+        int32_t key_len_mla,
+        int32_t val_len_mla,
+        int32_t rope_dim,
+        int32_t n_ctx);
+
+// SV-06 sidecar metadata persisted alongside prefix-index.bin so SLOT_RESTORE can verify
+// saved expected tokens, key_fp, and .kloop v3 plan index/digest across restarts.
+class server_prefix_sidecar {
+public:
+    static constexpr uint32_t k_format_version   = 1;
+    static constexpr size_t   k_max_entries      = 4096;
+    static constexpr size_t   k_max_tokens_entry = 1u << 20;
+    static constexpr uint64_t k_max_file_bytes   = 64ull * 1024ull * 1024ull;
+
+    enum class status : int {
+        ok = 0,
+        not_found,
+        corrupt_format,
+        truncated_file,
+        version_mismatch,
+        checksum_mismatch,
+        invalid_entry,
+        io_error,
+    };
+
+    struct entry {
+        std::string                      slot_filename;
+        server_prefix_index::fingerprint key_fp            = {};
+        int32_t                          kloop_plan_index  = -1;
+        std::array<uint8_t, 32>          kloop_plan_digest = {};
+        std::vector<int32_t>             tokens;
+    };
+
+    static const char * status_to_str(status s);
+
+    bool put(const entry & e);
+    const entry * find(const std::string & slot_filename) const;
+    bool remove(const std::string & slot_filename);
+    void clear();
+    size_t size() const { return entries_.size(); }
+
+    status save(const std::filesystem::path & path) const;
+    status load(const std::filesystem::path & path);
+
+private:
+    std::unordered_map<std::string, entry> entries_;
 };

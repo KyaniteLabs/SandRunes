@@ -4,8 +4,15 @@
 
 #include <array>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
+
+#ifndef _WIN32
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -245,13 +252,297 @@ static void test_prefix_snapshots_and_reset(testing & t) {
     t.assert_equal("reset clears snapshot_hits", (uint64_t) 0, sched.snapshot_hits);
 }
 
+static void test_default_off_explicit_slot_update_cache(testing & t) {
+    // Blocker 1: when all Tier 1-3 flags are off, selecting an idle slot explicitly by ID
+    // with a dissimilar prompt, non-null prompt_cache, and nonzero slot_prompt_similarity
+    // must preserve main's exact update_cache decision (true when f_keep < 0.5).
+    server_slot_sched sched;
+    sched.slot_prompt_similarity = 0.5f;
+
+    server_prompt_cache cache(/* limit_size_mib = */ 16, /* limit_tokens = */ 4096);
+    const auto p0 = make_prompt(make_seq(1, 32));
+    const auto p1 = make_prompt(make_seq(500, 32));
+    const std::vector<server_slot_info> slots = {
+        make_slot_info(0, p0, 100),
+        make_slot_info(1, p1, 10),
+    };
+
+    auto task_dissimilar = make_task(make_seq(9000, 32));
+    task_dissimilar.id_slot = 0;
+    const auto plan_dis = sched.select(slots, task_dissimilar, {}, &cache);
+    t.assert_equal("explicit idle slot 0 chosen", 0, plan_dis.id_slot);
+    t.assert_true("dissimilar explicit slot sets update_cache=true like main", plan_dis.update_cache);
+
+    auto task_similar = make_task(make_seq(1, 32));
+    task_similar.id_slot = 0;
+    const auto plan_sim = sched.select(slots, task_similar, {}, &cache);
+    t.assert_equal("explicit idle slot 0 chosen for similar prompt", 0, plan_sim.id_slot);
+    t.assert_true("similar explicit slot keeps update_cache=false like main", !plan_sim.update_cache);
+}
+
+static void test_spec_sched_zero_grant_and_deferred(testing & t) {
+    // Blocker 2: zero-grant and deferred slots must suppress drafting rather than
+    // writing n_max = 0 (which drafters treat as uncapped).
+    server_spec_sched_config cfg;
+    cfg.ubatch_budget       = 2;
+    cfg.max_slots           = 2;
+    cfg.verify_bucket_width = 2;
+    cfg.aging_promote_ticks = 8;
+    cfg.max_prefill_chunk   = 0;
+    cfg.max_draft_len       = 4;
+    server_spec_batch_scheduler sched(cfg);
+
+    // Three interactive verify slots with ubatch_budget=2, max_slots=2:
+    // slots 0 and 1 are admitted with 1 verify token each (scheduled_draft=0);
+    // slot 2 is deferred.
+    std::vector<server_spec_slot> slots;
+    for (int32_t i = 0; i < 3; ++i) {
+        server_spec_slot ss;
+        ss.slot_id     = i;
+        ss.kind        = server_spec_slot_kind::SPEC_VERIFY;
+        ss.priority    = server_spec_priority::INTERACTIVE;
+        ss.draft_len   = 4;
+        ss.wait_ticks  = 0;
+        ss.is_ready    = true;
+        ss.was_running = true;
+        slots.push_back(ss);
+    }
+
+    const auto plan = sched.schedule(slots);
+    t.assert_true("spec sched plan ok", plan.ok);
+    const auto decisions = sandrune_apply_spec_sched_plan({0, 1, 2}, plan);
+    t.assert_equal("three draft decisions returned", (size_t) 3, decisions.size());
+    for (const auto & dec : decisions) {
+        t.assert_true("zero-grant or deferred slot suppressed", dec.spec_draft_suppressed);
+        t.assert_true("never emits n_max_override == 0", dec.n_max_override != 0);
+        t.assert_equal("suppressed slot has n_max_override == -1", -1, dec.n_max_override);
+    }
+
+    // Positive clamped grant: ubatch_budget=3 with 1 slot requesting 4 draft tokens -> scheduled_draft=2.
+    server_spec_sched_config cfg2 = cfg;
+    cfg2.ubatch_budget = 3;
+    cfg2.max_slots     = 1;
+    server_spec_batch_scheduler sched2(cfg2);
+    const auto plan2 = sched2.schedule({slots[0]});
+    t.assert_true("spec sched plan2 ok", plan2.ok);
+    const auto dec2 = sandrune_apply_spec_sched_plan({0}, plan2);
+    t.assert_equal("one draft decision returned", (size_t) 1, dec2.size());
+    t.assert_true("positive clamped slot not suppressed", !dec2[0].spec_draft_suppressed);
+    t.assert_equal("positive clamped slot sets exact positive override", 2, dec2[0].n_max_override);
+}
+
+static void test_snapshot_store_bounded_eviction(testing & t) {
+    // Blocker 5: snapshot store and snapshot_index must stay strictly bounded.
+    server_slot_sched sched;
+    sched.enable_prefix_snapshots = true;
+    sched.model_fingerprint       = "model-fp-bound";
+    sched.kv_policy_fingerprint   = "kv-fp-f16";
+    sched.rope_fingerprint        = "rope-fp-default";
+
+    const size_t cap = server_slot_sched::k_default_max_snapshots;
+    const size_t total_inserts = cap + 176;
+    for (size_t i = 0; i < total_inserts; ++i) {
+        const auto p = make_prompt(make_seq(static_cast<llama_token>(1000 + i * 32), 16), 0, 0x33);
+        sched.record_cached_prefix(p, 64);
+    }
+
+    t.assert_true("snapshot_count bounded by default cap", sched.snapshot_store.snapshot_count() <= cap);
+    t.assert_equal("snapshot_count equals default cap", cap, sched.snapshot_store.snapshot_count());
+    t.assert_equal("snapshot_index purged evicted keys", sched.snapshot_store.snapshot_count(), sched.snapshot_index.size());
+    t.assert_equal("reverse index matches live snapshots", sched.snapshot_store.snapshot_count(), sched.snapshot_keys_by_id.size());
+    t.assert_equal("fifo queue matches live snapshots", sched.snapshot_store.snapshot_count(), sched.snapshot_fifo.size());
+    t.assert_true("snapshot invariants valid after eviction", sched.snapshot_store.verify_invariants());
+
+    // Oldest evicted prefix must miss; newest must hit.
+    const auto p_empty = make_prompt({});
+    const std::vector<server_slot_info> slots = { make_slot_info(0, p_empty, 1, 0) };
+    (void) sched.select(slots, make_task(make_seq(1000, 16), 0, 0x33), {}, nullptr);
+    t.assert_equal("evicted oldest prefix misses", (uint64_t) 0, sched.snapshot_hits);
+    const size_t last_idx = total_inserts - 1;
+    (void) sched.select(slots, make_task(make_seq(static_cast<llama_token>(1000 + last_idx * 32), 16), 0, 0x33), {}, nullptr);
+    t.assert_equal("newest retained prefix hits", (uint64_t) 1, sched.snapshot_hits);
+
+    // Byte-cap eviction must also keep total_bytes and index strictly bounded.
+    sched.reset_prefix_state();
+    sched.snapshot_store.set_max_bytes(4096);
+    for (size_t i = 0; i < 20; ++i) {
+        const auto p = make_prompt(make_seq(static_cast<llama_token>(5000 + i * 32), 16), 0, 0x44);
+        sched.record_cached_prefix(p, 1024);
+    }
+    t.assert_true("byte-capped total_bytes <= 4096", sched.snapshot_store.total_bytes() <= 4096);
+    t.assert_equal("byte-capped snapshot_count == 4", (size_t) 4, sched.snapshot_store.snapshot_count());
+    t.assert_equal("byte-capped snapshot_index == 4", (size_t) 4, sched.snapshot_index.size());
+}
+
+static void test_lora_stable_identity_and_sidecar(testing & t) {
+    // Blocker 6: compute_policy_fingerprint must never depend on pointer addresses,
+    // must be order-invariant, and pathless LoRA must be rejected for disk persistence.
+    server_slot_sched sched;
+    sched.model_fingerprint     = "m";
+    sched.kv_policy_fingerprint = "k";
+    sched.rope_fingerprint      = "r";
+
+    std::array<uint8_t, 32> digest_a{};
+    digest_a.fill(0xAB);
+    std::array<uint8_t, 32> digest_b{};
+    digest_b.fill(0xCD);
+
+    int dummy_a = 1;
+    int dummy_b = 2;
+    auto * fake_ptr_1 = reinterpret_cast<llama_adapter_lora *>(&dummy_a);
+    auto * fake_ptr_2 = reinterpret_cast<llama_adapter_lora *>(&dummy_b);
+
+    common_adapter_lora_info la1;
+    la1.path = "/models/adapter_a.gguf";
+    la1.task_name = "chat";
+    la1.prompt_prefix = "sys:";
+    la1.scale = 0.75f;
+    la1.ptr = fake_ptr_1;
+
+    common_adapter_lora_info la2 = la1;
+    la2.ptr = fake_ptr_2;
+
+    common_adapter_lora_info lb;
+    lb.path = "/models/adapter_b.gguf";
+    lb.scale = 0.5f;
+    lb.ptr = fake_ptr_1;
+
+    const auto fp_p1 = sched.compute_policy_fingerprint({la1, lb}, 1, digest_a);
+    const auto fp_p2 = sched.compute_policy_fingerprint({lb, la2}, 1, digest_a);
+    t.assert_equal("LoRA fingerprint ignores ptr addr and order", fp_p1, fp_p2);
+
+    const auto fp_diff_digest = sched.compute_policy_fingerprint({la1, lb}, 1, digest_b);
+    t.assert_true("fingerprint binds .kloop v3 digest", fp_p1 != fp_diff_digest);
+
+    common_adapter_lora_info pathless;
+    pathless.path = "";
+    pathless.scale = 1.0f;
+    pathless.ptr = fake_ptr_1;
+    t.assert_true("empty LoRA list is persistable", server_slot_sched::is_lora_persistable({}));
+    t.assert_true("path-backed LoRA list is persistable", server_slot_sched::is_lora_persistable({la1, lb}));
+    t.assert_true("pathless LoRA rejected for disk index", !server_slot_sched::is_lora_persistable({pathless}));
+
+    // Sidecar persistence + fail-closed checks.
+    const auto tmp_dir = std::filesystem::temp_directory_path() /
+            ("test_sidecar_" + std::to_string(
+#ifndef _WIN32
+                    static_cast<uint64_t>(getpid())
+#else
+                    0ULL
+#endif
+            ));
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir, ec);
+
+    const auto sc_path = tmp_dir / "prefix-index.meta";
+    server_prefix_sidecar sc_w;
+    server_prefix_sidecar::entry e;
+    e.slot_filename     = "slot0.bin";
+    e.key_fp.model      = server_prefix_index::hash_string("m");
+    e.key_fp.kv_policy  = server_prefix_index::hash_string("k");
+    e.key_fp.rope       = server_prefix_index::hash_string("r");
+    e.kloop_plan_index  = 2;
+    e.kloop_plan_digest = digest_a;
+    e.tokens            = {1, 2, 3, 4, 5};
+    t.assert_true("sidecar put ok", sc_w.put(e));
+    t.assert_equal("sidecar save ok",
+            static_cast<int>(server_prefix_sidecar::status::ok),
+            static_cast<int>(sc_w.save(sc_path)));
+
+    server_prefix_sidecar sc_r;
+    t.assert_equal("sidecar load ok",
+            static_cast<int>(server_prefix_sidecar::status::ok),
+            static_cast<int>(sc_r.load(sc_path)));
+    const auto * loaded = sc_r.find("slot0.bin");
+    t.assert_true("sidecar entry present", loaded != nullptr);
+    if (loaded != nullptr) {
+        t.assert_equal("sidecar kloop plan index preserved", 2, loaded->kloop_plan_index);
+        t.assert_true("sidecar kloop digest preserved", loaded->kloop_plan_digest == digest_a);
+        t.assert_true("sidecar tokens preserved", loaded->tokens == e.tokens);
+    }
+
+    // Missing file returns not_found.
+    t.assert_equal("sidecar missing returns not_found",
+            static_cast<int>(server_prefix_sidecar::status::not_found),
+            static_cast<int>(sc_r.load(tmp_dir / "missing.meta")));
+
+    // Corrupt file fails closed.
+    const auto corrupt_path = tmp_dir / "corrupt.meta";
+    {
+        std::ofstream ofs(corrupt_path, std::ios::binary);
+        ofs << "BAD_SIDECAR_DATA_0123456789012345678901234567890123456789";
+    }
+    t.assert_true("sidecar corrupt fails closed",
+            sc_r.load(corrupt_path) != server_prefix_sidecar::status::ok);
+    t.assert_equal("sidecar cleared after corrupt load", (size_t) 0, sc_r.size());
+
+#ifndef _WIN32
+    // Symlink and FIFO must fail closed without hanging.
+    const auto link_path = tmp_dir / "link.meta";
+    std::filesystem::create_symlink(sc_path, link_path, ec);
+    t.assert_equal("sidecar symlink rejected",
+            static_cast<int>(server_prefix_sidecar::status::io_error),
+            static_cast<int>(sc_r.load(link_path)));
+
+    const auto fifo_path = tmp_dir / "fifo.meta";
+    if (mkfifo(fifo_path.c_str(), 0600) == 0) {
+        t.assert_equal("sidecar FIFO rejected nonblocking",
+                static_cast<int>(server_prefix_sidecar::status::io_error),
+                static_cast<int>(sc_r.load(fifo_path)));
+    }
+#endif
+
+    std::filesystem::remove_all(tmp_dir, ec);
+}
+
+static void test_mla_geometry_uses_rope_dim(testing & t) {
+    // Blocker 7: DeepSeek-V2/V3 style MLA geometry must use rope.dimension_count (64),
+    // never attention.key_length_mla (192).
+    const auto ds = sandrune_resolve_mla_geometry(
+            /* n_head = */ 128,
+            /* n_embd_head_k = */ 192,
+            /* n_embd_head_v = */ 128,
+            /* kv_lora_rank = */ 512,
+            /* key_len_mla = */ 192,
+            /* val_len_mla = */ 128,
+            /* rope_dim = */ 64,
+            /* n_ctx = */ 4096);
+    t.assert_true("DeepSeek MLA geometry valid", ds.valid);
+    t.assert_equal("d_k_nope is 192 - 64 = 128", 128, ds.d_k_nope);
+    t.assert_equal("d_v_mla is 128", 128, ds.d_v_mla);
+    t.assert_equal("d_r is rope_dim 64 (not key_len_mla 192)", 64, ds.d_r);
+    t.assert_equal("kv_lora_rank is 512", 512, ds.kv_lora_rank);
+
+    // Non-MLA model (MiniCPM5: kv_lora_rank=0) must fail closed.
+    const auto non_mla = sandrune_resolve_mla_geometry(16, 128, 128, 0, 0, 0, 128, 4096);
+    t.assert_true("non-MLA rejected", !non_mla.valid);
+
+    // Missing rope_dim must fail closed (do not fall back to key_length_mla).
+    const auto no_rope = sandrune_resolve_mla_geometry(128, 192, 128, 512, 192, 128, 0, 4096);
+    t.assert_true("missing rope_dim rejected", !no_rope.valid);
+
+    // rope_dim >= key_length_mla must fail closed.
+    const auto bad_rope = sandrune_resolve_mla_geometry(128, 192, 128, 512, 192, 128, 192, 4096);
+    t.assert_true("rope_dim >= key_len_mla rejected", !bad_rope.valid);
+
+    // Mismatched key_length_mla / value_length_mla pair must fail closed.
+    const auto mismatch = sandrune_resolve_mla_geometry(128, 192, 128, 512, 192, 0, 64, 4096);
+    t.assert_true("mismatched key/val MLA lengths rejected", !mismatch.valid);
+}
+
 } // namespace
 
 int main() {
     testing t(std::cout);
     t.test("default off zero behavior change", test_default_off_zero_behavior_change);
+    t.test("default off explicit slot update_cache", test_default_off_explicit_slot_update_cache);
     t.test("radix prefix hits and isolation", test_radix_prefix_hits_and_isolation);
     t.test("cache sched selection and isolation", test_cache_sched_selection_and_isolation);
     t.test("prefix snapshots and reset", test_prefix_snapshots_and_reset);
+    t.test("spec sched zero grant and deferred", test_spec_sched_zero_grant_and_deferred);
+    t.test("snapshot store bounded eviction", test_snapshot_store_bounded_eviction);
+    t.test("lora stable identity and sidecar", test_lora_stable_identity_and_sidecar);
+    t.test("mla geometry uses rope dim", test_mla_geometry_uses_rope_dim);
     return t.summary();
 }

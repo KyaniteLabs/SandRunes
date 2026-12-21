@@ -14,11 +14,13 @@ Verifies:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import socket
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 import urllib.error
@@ -197,7 +199,12 @@ class TestServerTier13Wiring(unittest.TestCase):
             "--cors-origins", "localhost",
         ]
 
-    def _expect_startup_fail(self, env_extra: dict[str, str], extra_args: list[str] | None = None) -> str:
+    def _expect_startup_fail(
+        self,
+        env_extra: dict[str, str],
+        extra_args: list[str] | None = None,
+        timeout: float = 30.0,
+    ) -> str:
         if self.server_bin is None:
             self.fail("server binary not initialized")
         port = _pick_free_port()
@@ -207,7 +214,7 @@ class TestServerTier13Wiring(unittest.TestCase):
             env=self._clean_env(env_extra),
             capture_output=True,
             text=True,
-            timeout=30.0,
+            timeout=timeout,
         )
         self.assertNotEqual(proc.returncode, 0, f"expected non-zero exit for env={env_extra!r}")
         self.assertGreater(proc.returncode, 0, f"expected clean exit (not signal crash) for env={env_extra!r}, rc={proc.returncode}")
@@ -232,6 +239,9 @@ class TestServerTier13Wiring(unittest.TestCase):
     def test_fail_closed_invalid_envs(self) -> None:
         if self.fixtures is None:
             self.fail("fixtures directory not initialized")
+        # Blocker 8: empty string boolean env var must fail closed (only unset is disabled).
+        self._expect_startup_fail({"SANDRUNE_RADIX_PREFIX": ""})
+        self._expect_startup_fail({"SANDRUNE_PREFIX_INDEX_DIR": ""})
         self._expect_startup_fail({"SANDRUNE_RADIX_PREFIX": "true"})
         self._expect_startup_fail({"SANDRUNE_CACHE_SCHED": "2"})
         self._expect_startup_fail({"SANDRUNE_SPEC_SCHED": "yes"})
@@ -242,20 +252,55 @@ class TestServerTier13Wiring(unittest.TestCase):
         self._expect_startup_fail({"SANDRUNE_PREFIX_INDEX_DIR": str(self.fixtures / "does_not_exist")})
 
         real_dir = self.fixtures / "idx_real_for_link"
-        real_dir.mkdir(exist_ok=True)
+        nested_dir = real_dir / "nested"
+        nested_dir.mkdir(parents=True, exist_ok=True)
         link_dir = self.fixtures / "idx_symlink"
         if not link_dir.exists() and not link_dir.is_symlink():
             link_dir.symlink_to(real_dir)
         self._expect_startup_fail({"SANDRUNE_PREFIX_INDEX_DIR": str(link_dir)})
+        # Blocker 4: trailing slash on symlinked dir and symlinked ancestor dir.
+        self._expect_startup_fail({"SANDRUNE_PREFIX_INDEX_DIR": str(link_dir) + "/"})
+        self._expect_startup_fail({"SANDRUNE_PREFIX_INDEX_DIR": str(link_dir / "nested")})
+
+        # Leaf symlink at prefix-index.bin must fail closed.
+        leaf_sym_dir = self.fixtures / "idx_leaf_symlink"
+        leaf_sym_dir.mkdir(exist_ok=True)
+        leaf_target = leaf_sym_dir / "real.bin"
+        leaf_target.write_bytes(b"placeholder")
+        leaf_link = leaf_sym_dir / "prefix-index.bin"
+        if not leaf_link.exists() and not leaf_link.is_symlink():
+            leaf_link.symlink_to(leaf_target)
+        self._expect_startup_fail({"SANDRUNE_PREFIX_INDEX_DIR": str(leaf_sym_dir)})
+
+        # Blocker 4: FIFO at prefix-index.bin or prefix-index.meta must fail closed without hanging.
+        if hasattr(os, "mkfifo"):
+            fifo_dir = self.fixtures / "idx_fifo"
+            fifo_dir.mkdir(exist_ok=True)
+            fifo_path = fifo_dir / "prefix-index.bin"
+            if not fifo_path.exists():
+                os.mkfifo(fifo_path)
+            self._expect_startup_fail({"SANDRUNE_PREFIX_INDEX_DIR": str(fifo_dir)}, timeout=10.0)
+
+            meta_fifo_dir = self.fixtures / "idx_meta_fifo"
+            meta_fifo_dir.mkdir(exist_ok=True)
+            meta_fifo_path = meta_fifo_dir / "prefix-index.meta"
+            if not meta_fifo_path.exists():
+                os.mkfifo(meta_fifo_path)
+            self._expect_startup_fail({"SANDRUNE_PREFIX_INDEX_DIR": str(meta_fifo_dir)}, timeout=10.0)
 
         # Incompatible model geometry: mcpm5.gguf is not an MLA model.
         self._expect_startup_fail({"SANDRUNE_MLA_LATENT": "1"})
 
-        # Corrupt prefix-index.bin must fail closed at startup.
+        # Corrupt prefix-index.bin and prefix-index.meta must fail closed at startup.
         corrupt_dir = self.fixtures / "idx_corrupt"
         corrupt_dir.mkdir(exist_ok=True)
         (corrupt_dir / "prefix-index.bin").write_bytes(b"NOT_A_VALID_INDEX")
         self._expect_startup_fail({"SANDRUNE_PREFIX_INDEX_DIR": str(corrupt_dir)})
+
+        corrupt_meta_dir = self.fixtures / "idx_corrupt_meta"
+        corrupt_meta_dir.mkdir(exist_ok=True)
+        (corrupt_meta_dir / "prefix-index.meta").write_bytes(b"NOT_A_VALID_SIDECAR")
+        self._expect_startup_fail({"SANDRUNE_PREFIX_INDEX_DIR": str(corrupt_meta_dir)})
 
     def test_opt_in_enabled_and_prefix_index_persistence(self) -> None:
         if self.server_bin is None or self.fixtures is None:
@@ -301,16 +346,44 @@ class TestServerTier13Wiring(unittest.TestCase):
             self.assertGreaterEqual(sm["plans"]["kv_crosslayer"]["n_layers"], 2)
             self.assertTrue((idx_dir / "prefix-index.bin").is_file())
 
-            # Run a completion so slot 0 holds prompt tokens, then save and restore it.
-            status, _ = _http_json(
-                port1,
-                "/completion",
-                {"prompt": "hello world testing prefix index", "n_predict": 2, "temperature": 0.0, "id_slot": 0},
-            )
-            self.assertEqual(status, 200)
+            # Blocker 3: poll /props concurrently while completions run and verify valid JSON every time.
+            stop_poll = threading.Event()
+            poll_errors: list[str] = []
+            poll_count = [0]
+
+            def _poller() -> None:
+                while not stop_poll.is_set():
+                    try:
+                        st, p = _http_json(port1, "/props", timeout=5.0)
+                        if st != 200 or "sandrune_multipliers" not in p:
+                            poll_errors.append(f"bad /props status={st}")
+                        else:
+                            sm_p = p["sandrune_multipliers"]
+                            for k in ("enabled_flags", "plans", "counters"):
+                                if not isinstance(sm_p.get(k), dict):
+                                    poll_errors.append(f"missing/bad {k}")
+                        poll_count[0] += 1
+                    except Exception as exc:
+                        poll_errors.append(str(exc))
+
+            poller = threading.Thread(target=_poller, daemon=True)
+            poller.start()
+            try:
+                status, _ = _http_json(
+                    port1,
+                    "/completion",
+                    {"prompt": "hello world testing prefix index", "n_predict": 2, "temperature": 0.0, "id_slot": 0},
+                )
+                self.assertEqual(status, 200)
+            finally:
+                stop_poll.set()
+                poller.join(timeout=5.0)
+            self.assertEqual(poll_errors, [], f"concurrent /props errors: {poll_errors!r}")
+            self.assertGreaterEqual(poll_count[0], 1)
 
             status, save_res = _http_json(port1, "/slots/0?action=save", {"filename": "t13.slot"})
             self.assertEqual(status, 200, f"slot save failed: {save_res!r}")
+            self.assertTrue((idx_dir / "prefix-index.meta").is_file())
 
             status, props_after_save = _http_json(port1, "/props")
             self.assertEqual(status, 200)
@@ -332,7 +405,8 @@ class TestServerTier13Wiring(unittest.TestCase):
                 1,
             )
 
-        # Restart a fresh llama-server pointing at the same prefix index dir and confirm persistence.
+        # Restart a fresh llama-server pointing at the same prefix index dir and confirm persistence
+        # AND real sidecar verification across restart.
         port2 = _pick_free_port()
         with _LiveServer(self.server_bin, [*self._base_args(), *extra_args], self._clean_env(env_extra), port2):
             status, props_reloaded = _http_json(port2, "/props")
@@ -340,6 +414,42 @@ class TestServerTier13Wiring(unittest.TestCase):
             self.assertGreaterEqual(
                 props_reloaded["sandrune_multipliers"]["counters"]["prefix_index_entries"],
                 1,
+            )
+            self.assertEqual(
+                props_reloaded["sandrune_multipliers"]["counters"]["prefix_index_hits"],
+                0,
+            )
+            status, restore_res2 = _http_json(port2, "/slots/0?action=restore", {"filename": "t13.slot"})
+            self.assertEqual(status, 200, f"slot restore after restart failed: {restore_res2!r}")
+            status, props_reloaded_hit = _http_json(port2, "/props")
+            self.assertEqual(status, 200)
+            self.assertGreaterEqual(
+                props_reloaded_hit["sandrune_multipliers"]["counters"]["prefix_index_hits"],
+                1,
+            )
+
+        # Blocker 6: tamper with expected tokens in prefix-index.meta (keeping valid SHA-256)
+        # and confirm SLOT_RESTORE does NOT credit a prefix-index hit.
+        meta_path = idx_dir / "prefix-index.meta"
+        raw_meta = bytearray(meta_path.read_bytes())
+        # Flip one bit in the last token (just before the 32-byte SHA-256 trailer) and re-sign.
+        raw_meta[-33] ^= 0x01
+        new_digest = hashlib.sha256(bytes(raw_meta[:-32])).digest()
+        raw_meta[-32:] = new_digest
+        meta_path.write_bytes(bytes(raw_meta))
+        # Verify magic stayed intact.
+        self.assertEqual(raw_meta[:8], b"SRPM0001")
+
+        port3 = _pick_free_port()
+        with _LiveServer(self.server_bin, [*self._base_args(), *extra_args], self._clean_env(env_extra), port3):
+            status, restore_res3 = _http_json(port3, "/slots/0?action=restore", {"filename": "t13.slot"})
+            self.assertEqual(status, 200, f"slot restore failed: {restore_res3!r}")
+            status, props_tampered = _http_json(port3, "/props")
+            self.assertEqual(status, 200)
+            self.assertEqual(
+                props_tampered["sandrune_multipliers"]["counters"]["prefix_index_hits"],
+                0,
+                "tampered sidecar tokens must NOT credit a prefix-index hit",
             )
 
 

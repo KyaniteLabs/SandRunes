@@ -42,6 +42,7 @@
 #include <exception>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <filesystem>
 #include <random>
 #include <utility>
@@ -54,6 +55,10 @@
 #   define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 constexpr int HTTP_POLLING_SECONDS = 1;
@@ -92,8 +97,12 @@ static bool sandrune_has_control_chars(const std::string & s) {
 static bool sandrune_parse_strict_bool01_env(const char * name, bool & out, std::string & err) {
     out = false;
     const char * raw = std::getenv(name);
-    if (raw == nullptr || raw[0] == '\0') {
+    if (raw == nullptr) {
         return true;
+    }
+    if (raw[0] == '\0') {
+        err = std::string("invalid ") + name + "='' (expected '0' or '1')";
+        return false;
     }
     const std::string s(raw);
     if (sandrune_has_control_chars(s)) {
@@ -112,11 +121,70 @@ static bool sandrune_parse_strict_bool01_env(const char * name, bool & out, std:
     return false;
 }
 
+#ifndef _WIN32
+static bool sandrune_check_dir_file_nonblocking(int dir_fd, const char * filename, std::string & err) {
+    int fd = -1;
+    do {
+        fd = openat(dir_fd, filename, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    } while (fd < 0 && errno == EINTR);
+    if (fd >= 0) {
+        struct stat st = {};
+        const bool ok_stat = (fstat(fd, &st) == 0 && S_ISREG(st.st_mode));
+        close(fd);
+        if (!ok_stat) {
+            err = std::string("SANDRUNE_PREFIX_INDEX_DIR/") + filename + " must be a regular file";
+            return false;
+        }
+        return true;
+    }
+    if (errno == ENOENT) {
+        return true;
+    }
+    if (errno == ELOOP) {
+        err = std::string("SANDRUNE_PREFIX_INDEX_DIR/") + filename + " must not be a symlink";
+    } else {
+        err = std::string("SANDRUNE_PREFIX_INDEX_DIR/") + filename + " cannot be inspected: " + std::strerror(errno);
+    }
+    return false;
+}
+
+// Returns 1 if regular file exists and passed checks, 0 on ENOENT, -1 on any error (symlink/FIFO/etc).
+static int sandrune_probe_regular_file_nonblocking(const std::filesystem::path & path, std::string & err) {
+    int fd = -1;
+    do {
+        fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0) {
+        if (errno == ENOENT) {
+            return 0;
+        }
+        if (errno == ELOOP) {
+            err = "file must not be a symlink";
+        } else {
+            err = std::strerror(errno);
+        }
+        return -1;
+    }
+    struct stat st = {};
+    const bool ok_stat = (fstat(fd, &st) == 0 && S_ISREG(st.st_mode));
+    close(fd);
+    if (!ok_stat) {
+        err = "path is not a regular file";
+        return -1;
+    }
+    return 1;
+}
+#endif
+
 static bool sandrune_parse_prefix_index_dir_env(std::string & out_dir, std::string & err) {
     out_dir.clear();
     const char * raw = std::getenv("SANDRUNE_PREFIX_INDEX_DIR");
-    if (raw == nullptr || raw[0] == '\0') {
+    if (raw == nullptr) {
         return true;
+    }
+    if (raw[0] == '\0') {
+        err = "SANDRUNE_PREFIX_INDEX_DIR must not be empty";
+        return false;
     }
     const std::string s(raw);
     if (sandrune_has_control_chars(s)) {
@@ -127,8 +195,16 @@ static bool sandrune_parse_prefix_index_dir_env(std::string & out_dir, std::stri
         err = "SANDRUNE_PREFIX_INDEX_DIR must not contain '..'";
         return false;
     }
+
+    // Strip trailing slashes carefully while preserving root "/".
+    std::string cleaned = s;
+    while (cleaned.size() > 1 && cleaned.back() == '/') {
+        cleaned.pop_back();
+    }
+
+#ifdef _WIN32
     std::error_code ec;
-    const std::filesystem::path dir_path(s);
+    const std::filesystem::path dir_path(cleaned);
     const auto st = std::filesystem::symlink_status(dir_path, ec);
     if (ec) {
         err = "SANDRUNE_PREFIX_INDEX_DIR cannot be inspected: " + ec.message();
@@ -142,19 +218,80 @@ static bool sandrune_parse_prefix_index_dir_env(std::string & out_dir, std::stri
         err = "SANDRUNE_PREFIX_INDEX_DIR must be an existing directory";
         return false;
     }
-    const std::filesystem::path idx_path = dir_path / "prefix-index.bin";
-    const auto idx_st = std::filesystem::symlink_status(idx_path, ec);
-    if (!ec) {
-        if (std::filesystem::is_symlink(idx_st)) {
-            err = "SANDRUNE_PREFIX_INDEX_DIR/prefix-index.bin must not be a symlink";
-            return false;
-        }
-        if (!std::filesystem::is_regular_file(idx_st)) {
-            err = "SANDRUNE_PREFIX_INDEX_DIR/prefix-index.bin must be a regular file";
-            return false;
+    for (const char * fname : { "prefix-index.bin", "prefix-index.meta" }) {
+        const std::filesystem::path idx_path = dir_path / fname;
+        const auto idx_st = std::filesystem::symlink_status(idx_path, ec);
+        if (!ec) {
+            if (std::filesystem::is_symlink(idx_st)) {
+                err = std::string("SANDRUNE_PREFIX_INDEX_DIR/") + fname + " must not be a symlink";
+                return false;
+            }
+            if (!std::filesystem::is_regular_file(idx_st)) {
+                err = std::string("SANDRUNE_PREFIX_INDEX_DIR/") + fname + " must be a regular file";
+                return false;
+            }
         }
     }
-    out_dir = s;
+#else
+    // Walk every directory component from root/cwd with O_NOFOLLOW | O_DIRECTORY
+    // so symlinked ancestor directories and leaf symlinks are both rejected.
+    const bool is_abs = !cleaned.empty() && cleaned[0] == '/';
+    int cur_fd = -1;
+    do {
+        cur_fd = open(is_abs ? "/" : ".", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    } while (cur_fd < 0 && errno == EINTR);
+    if (cur_fd < 0) {
+        err = std::string("SANDRUNE_PREFIX_INDEX_DIR cannot open root/cwd: ") + std::strerror(errno);
+        return false;
+    }
+
+    size_t pos = is_abs ? 1 : 0;
+    while (pos < cleaned.size()) {
+        while (pos < cleaned.size() && cleaned[pos] == '/') {
+            ++pos;
+        }
+        if (pos >= cleaned.size()) {
+            break;
+        }
+        const size_t end = cleaned.find('/', pos);
+        const std::string comp = cleaned.substr(pos, end == std::string::npos ? std::string::npos : end - pos);
+        pos = (end == std::string::npos) ? cleaned.size() : end + 1;
+        if (comp.empty() || comp == ".") {
+            continue;
+        }
+        if (comp == "..") {
+            close(cur_fd);
+            err = "SANDRUNE_PREFIX_INDEX_DIR must not contain '..'";
+            return false;
+        }
+        int next_fd = -1;
+        do {
+            next_fd = openat(cur_fd, comp.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        } while (next_fd < 0 && errno == EINTR);
+        if (next_fd < 0) {
+            const int saved_errno = errno;
+            close(cur_fd);
+            if (saved_errno == ELOOP) {
+                err = "SANDRUNE_PREFIX_INDEX_DIR contains a symlink component: " + comp;
+            } else if (saved_errno == ENOTDIR) {
+                err = "SANDRUNE_PREFIX_INDEX_DIR contains a non-directory component: " + comp;
+            } else {
+                err = "SANDRUNE_PREFIX_INDEX_DIR component '" + comp + "' cannot be opened: " + std::strerror(saved_errno);
+            }
+            return false;
+        }
+        close(cur_fd);
+        cur_fd = next_fd;
+    }
+
+    const bool bin_ok  = sandrune_check_dir_file_nonblocking(cur_fd, "prefix-index.bin", err);
+    const bool meta_ok = bin_ok && sandrune_check_dir_file_nonblocking(cur_fd, "prefix-index.meta", err);
+    close(cur_fd);
+    if (!bin_ok || !meta_ok) {
+        return false;
+    }
+#endif
+    out_dir = cleaned;
     return true;
 }
 
@@ -404,6 +541,9 @@ struct server_slot {
     // MiniCPM5 .kloop v3 tier index owning this slot (-1 when inactive)
     int32_t kloop_plan_index = -1;
 
+    // SV-05: suppresses speculative drafting for this step (0-grant or deferred slot)
+    bool spec_draft_suppressed = false;
+
     common_memory mem;
 
     // multimodal
@@ -584,6 +724,7 @@ struct server_slot {
 
         spec_is_replay = false;
         spec_prompt_text_only = false;
+        spec_draft_suppressed = false;
 
         last_nl_pos    = 0;
         generated      = {};
@@ -1281,7 +1422,8 @@ public:
     }
 
     json get_sandrune_multipliers() const {
-        return sandrune_build_multipliers_json();
+        std::lock_guard<std::mutex> lock(sandrune_props_mtx);
+        return sandrune_multipliers_snapshot;
     }
 
 private:
@@ -1368,9 +1510,59 @@ private:
 
     std::string                          sandrune_prefix_index_dir;
     std::filesystem::path                sandrune_prefix_index_path;
+    std::filesystem::path                sandrune_prefix_sidecar_path;
     std::unique_ptr<server_prefix_index> sandrune_prefix_index;
+    server_prefix_sidecar                sandrune_prefix_sidecar;
     server_prefix_index::fingerprint     sandrune_base_fp;
     uint64_t                             sandrune_prefix_index_hits = 0;
+
+    mutable std::mutex sandrune_props_mtx;
+    json               sandrune_multipliers_snapshot = sandrune_default_multipliers_json();
+
+    static json sandrune_default_multipliers_json() {
+        return json {
+            { "enabled_flags", {
+                { "radix_prefix",      false },
+                { "cache_sched",       false },
+                { "prefix_snapshots",  false },
+                { "prefix_index",      false },
+                { "spec_sched",        false },
+                { "kv_head_alloc",     false },
+                { "kv_evict",          false },
+                { "block_sparse_attn", false },
+                { "mla_latent",        false },
+                { "kv_crosslayer",     false },
+            }},
+            { "plans", {
+                { "kv_head_alloc",     { { "active", false }, { "status", "disabled" } } },
+                { "kv_evict",          { { "active", false }, { "status", "disabled" } } },
+                { "block_sparse_attn", { { "active", false }, { "status", "disabled" } } },
+                { "mla_latent",        { { "active", false }, { "status", "disabled" } } },
+                { "kv_crosslayer",     { { "active", false }, { "status", "disabled" } } },
+                { "spec_sched",        { { "active", false }, { "status", "disabled" } } },
+                { "prefix_index",      { { "active", false }, { "status", "disabled" } } },
+            }},
+            { "counters", {
+                { "radix_hits",               0 },
+                { "radix_matched_blocks",     0 },
+                { "cache_sched_hits",         0 },
+                { "snapshot_count",           0 },
+                { "snapshot_hits",            0 },
+                { "prefix_index_entries",     0 },
+                { "prefix_index_hits",        0 },
+                { "spec_sched_batches",       0 },
+                { "spec_sched_verify_groups", 0 },
+                { "spec_sched_clamped_slots", 0 },
+            }},
+        };
+    }
+
+    // Must be called on the model/worker thread whenever flags, plans, or counters change.
+    void sandrune_refresh_multipliers_snapshot() {
+        json snap = sandrune_build_multipliers_json();
+        std::lock_guard<std::mutex> lock(sandrune_props_mtx);
+        sandrune_multipliers_snapshot = std::move(snap);
+    }
 
     bool                                        sandrune_spec_sched_active = false;
     server_spec_batch_scheduler                 sandrune_spec_sched;
@@ -1416,7 +1608,9 @@ private:
 
         sandrune_prefix_index_dir.clear();
         sandrune_prefix_index_path.clear();
+        sandrune_prefix_sidecar_path.clear();
         sandrune_prefix_index.reset();
+        sandrune_prefix_sidecar.clear();
         sandrune_base_fp = {};
         sandrune_prefix_index_hits = 0;
 
@@ -1443,6 +1637,8 @@ private:
 
         sandrune_kv_crosslayer_active = false;
         sandrune_kv_crosslayer_plan   = {};
+
+        sandrune_refresh_multipliers_snapshot();
     }
 
     server_prefix_index::fingerprint sandrune_slot_index_fp(
@@ -1559,10 +1755,49 @@ private:
 
         // SV-06: Disk-persisted content-addressed prefix index.
         if (!sandrune_prefix_index_dir.empty()) {
-            sandrune_prefix_index_path = std::filesystem::path(sandrune_prefix_index_dir) / "prefix-index.bin";
+            sandrune_prefix_index_path   = std::filesystem::path(sandrune_prefix_index_dir) / "prefix-index.bin";
+            sandrune_prefix_sidecar_path = std::filesystem::path(sandrune_prefix_index_dir) / "prefix-index.meta";
             sandrune_prefix_index = std::make_unique<server_prefix_index>(0);
+#ifdef _WIN32
             std::error_code ec;
-            if (std::filesystem::exists(sandrune_prefix_index_path, ec)) {
+            const auto st_info = std::filesystem::symlink_status(sandrune_prefix_index_path, ec);
+            if (!ec) {
+                if (std::filesystem::is_symlink(st_info) || !std::filesystem::is_regular_file(st_info)) {
+                    SRV_ERR("server_prefix_index path '%s' is not a regular file\n",
+                            sandrune_prefix_index_path.string().c_str());
+                    return false;
+                }
+                const auto st = sandrune_prefix_index->load(sandrune_prefix_index_path);
+                if (st != server_prefix_index::status::ok) {
+                    SRV_ERR("failed to load server_prefix_index from '%s': %s\n",
+                            sandrune_prefix_index_path.string().c_str(),
+                            server_prefix_index::status_to_str(st));
+                    return false;
+                }
+            } else if (ec == std::errc::no_such_file_or_directory) {
+                const auto st = sandrune_prefix_index->save(sandrune_prefix_index_path);
+                if (st != server_prefix_index::status::ok) {
+                    SRV_ERR("failed to create server_prefix_index at '%s': %s\n",
+                            sandrune_prefix_index_path.string().c_str(),
+                            server_prefix_index::status_to_str(st));
+                    return false;
+                }
+            } else {
+                SRV_ERR("failed to inspect server_prefix_index at '%s': %s\n",
+                        sandrune_prefix_index_path.string().c_str(),
+                        ec.message().c_str());
+                return false;
+            }
+#else
+            std::string probe_err;
+            const int probe = sandrune_probe_regular_file_nonblocking(sandrune_prefix_index_path, probe_err);
+            if (probe < 0) {
+                SRV_ERR("failed to inspect server_prefix_index at '%s': %s\n",
+                        sandrune_prefix_index_path.string().c_str(),
+                        probe_err.c_str());
+                return false;
+            }
+            if (probe == 1) {
                 const auto st = sandrune_prefix_index->load(sandrune_prefix_index_path);
                 if (st != server_prefix_index::status::ok) {
                     SRV_ERR("failed to load server_prefix_index from '%s': %s\n",
@@ -1579,9 +1814,19 @@ private:
                     return false;
                 }
             }
-            SRV_INF("SV-06 server_prefix_index active at '%s' (%zu entries)\n",
+#endif
+            const auto sc_st = sandrune_prefix_sidecar.load(sandrune_prefix_sidecar_path);
+            if (sc_st != server_prefix_sidecar::status::ok &&
+                sc_st != server_prefix_sidecar::status::not_found) {
+                SRV_ERR("failed to load server_prefix_sidecar from '%s': %s\n",
+                        sandrune_prefix_sidecar_path.string().c_str(),
+                        server_prefix_sidecar::status_to_str(sc_st));
+                return false;
+            }
+            SRV_INF("SV-06 server_prefix_index active at '%s' (%zu entries, %zu sidecar)\n",
                     sandrune_prefix_index_path.string().c_str(),
-                    sandrune_prefix_index->size());
+                    sandrune_prefix_index->size(),
+                    sandrune_prefix_sidecar.size());
         }
 
         // SV-05: Speculative-aware continuous batching scheduler.
@@ -1675,37 +1920,42 @@ private:
                     sandrune_block_sparse_cfg.top_k_middle);
         }
 
-        // KV-07: MLA latent KV cache planner (requires kv_lora_rank metadata).
+        // KV-07: MLA latent KV cache planner (requires kv_lora_rank and decoupled rope.dimension_count).
         if (sandrune_opt_mla_latent) {
             int32_t kv_lora_rank = 0;
+            int32_t key_len_mla  = 0;
+            int32_t val_len_mla  = 0;
+            int32_t rope_dim     = 0;
             if (!arch.empty()) {
                 sandrune_read_model_meta_i32(model_tgt, arch + ".attention.kv_lora_rank", kv_lora_rank);
+                sandrune_read_model_meta_i32(model_tgt, arch + ".attention.key_length_mla", key_len_mla);
+                sandrune_read_model_meta_i32(model_tgt, arch + ".attention.value_length_mla", val_len_mla);
+                sandrune_read_model_meta_i32(model_tgt, arch + ".rope.dimension_count", rope_dim);
             }
-            if (kv_lora_rank <= 0 || n_head <= 0 || n_embd_head_k <= 0 || n_embd_head_v <= 0 || n_ctx_cur <= 0) {
-                SRV_ERR("SANDRUNE_MLA_LATENT incompatible model geometry (arch='%s' kv_lora_rank=%d n_head=%d head_k=%d head_v=%d n_ctx=%d)\n",
-                        arch.c_str(), kv_lora_rank, n_head, n_embd_head_k, n_embd_head_v, n_ctx_cur);
+            const auto geom = sandrune_resolve_mla_geometry(
+                    n_head, n_embd_head_k, n_embd_head_v,
+                    kv_lora_rank, key_len_mla, val_len_mla, rope_dim, n_ctx_cur);
+            if (!geom.valid) {
+                SRV_ERR("SANDRUNE_MLA_LATENT incompatible model geometry (arch='%s' kv_lora_rank=%d rope_dim=%d key_len_mla=%d val_len_mla=%d n_head=%d n_ctx=%d): %s\n",
+                        arch.c_str(), kv_lora_rank, rope_dim, key_len_mla, val_len_mla, n_head, n_ctx_cur, geom.error.c_str());
                 return false;
-            }
-            int32_t d_r = 0;
-            if (!arch.empty()) {
-                sandrune_read_model_meta_i32(model_tgt, arch + ".attention.key_length_mla", d_r);
             }
             sandrune_mla_plan = server_mla_latent::plan_mla_kv_savings(
                     static_cast<uint64_t>(n_head),
-                    static_cast<uint64_t>(n_embd_head_k),
-                    static_cast<uint64_t>(n_embd_head_v),
-                    static_cast<uint64_t>(kv_lora_rank),
-                    static_cast<uint64_t>(std::max<int32_t>(0, d_r)),
+                    static_cast<uint64_t>(geom.d_k_nope),
+                    static_cast<uint64_t>(geom.d_v_mla),
+                    static_cast<uint64_t>(geom.kv_lora_rank),
+                    static_cast<uint64_t>(geom.d_r),
                     static_cast<uint64_t>(n_ctx_cur),
                     8);
             if (!sandrune_mla_plan.valid) {
                 SRV_ERR("SANDRUNE_MLA_LATENT plan failed: %s\n", sandrune_mla_plan.error.c_str());
                 return false;
             }
-            sandrune_mla_kv_lora_rank  = kv_lora_rank;
+            sandrune_mla_kv_lora_rank  = geom.kv_lora_rank;
             sandrune_mla_latent_active = true;
-            SRV_INF("KV-07 server_mla_latent active (kv_lora_rank=%d ratio=%.3f)\n",
-                    kv_lora_rank, sandrune_mla_plan.compression_ratio);
+            SRV_INF("KV-07 server_mla_latent active (kv_lora_rank=%d d_k_nope=%d d_r=%d ratio=%.3f)\n",
+                    geom.kv_lora_rank, geom.d_k_nope, geom.d_r, sandrune_mla_plan.compression_ratio);
         }
 
         // KV-13: Cross-layer KV cache sharing planner.
@@ -1746,6 +1996,7 @@ private:
                     sandrune_kv_crosslayer_plan.kv_reduction_ratio);
         }
 
+        sandrune_refresh_multipliers_snapshot();
         return true;
     }
 
@@ -2959,6 +3210,7 @@ private:
                     if (slot_sched.enable_radix_prefix || slot_sched.enable_prefix_snapshots) {
                         const size_t state_sz = llama_state_seq_get_size_ext(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
                         slot_sched.record_cached_prefix(slot.prompt, state_sz);
+                        sandrune_refresh_multipliers_snapshot();
                     }
                     prompt_cache->update();
                 }
@@ -2981,6 +3233,7 @@ private:
             if (slot_sched.enable_radix_prefix || slot_sched.enable_prefix_snapshots) {
                 const size_t state_sz = llama_state_seq_get_size_ext(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
                 slot_sched.record_cached_prefix(slot.prompt, state_sz);
+                sandrune_refresh_multipliers_snapshot();
             }
         }
 
@@ -4217,6 +4470,9 @@ private:
                     }
 
                     const auto plan = slot_sched.select(get_slot_infos(), task, get_task_lora(task), prompt_cache.get());
+                    if (slot_sched.enable_radix_prefix || slot_sched.enable_cache_sched || slot_sched.enable_prefix_snapshots) {
+                        sandrune_refresh_multipliers_snapshot();
+                    }
 
                     server_slot * slot = plan.id_slot == -1 ? nullptr : get_slot_by_id(plan.id_slot);
 
@@ -4445,23 +4701,46 @@ private:
                     if (!slot->prompt.tokens.empty() && !slot->prompt.tokens.has_mtmd) {
                         slot_sched.record_cached_prefix(slot->prompt, total_saved_bytes);
                         if (sandrune_prefix_index && server_prefix_index::is_valid_slot_filename(filename)) {
-                            const auto & toks = slot->prompt.tokens.get_tokens();
-                            server_prefix_index::entry entry;
-                            entry.key_fp            = sandrune_slot_index_fp(
-                                    slot->prompt.lora, slot->prompt.kloop_plan_index, slot->prompt.kloop_plan_digest);
-                            entry.prefix_token_hash = server_prefix_index::hash_tokens(toks);
-                            entry.prefix_len        = static_cast<uint64_t>(toks.size());
-                            entry.slot_filename     = filename;
-                            entry.hit_count         = 0;
-                            entry.byte_size         = static_cast<uint64_t>(total_saved_bytes);
-                            const auto ins = sandrune_prefix_index->insert(entry);
-                            if (ins.code == server_prefix_index::status::ok) {
-                                const auto st = sandrune_prefix_index->save(sandrune_prefix_index_path);
-                                if (st != server_prefix_index::status::ok) {
-                                    SRV_WRN("SV-06 prefix index save failed after slot save: %s\n",
-                                            server_prefix_index::status_to_str(st));
+                            // Only persist entries whose LoRA adapters carry stable non-empty paths.
+                            if (server_slot_sched::is_lora_persistable(slot->prompt.lora)) {
+                                const auto & toks = slot->prompt.tokens.get_tokens();
+                                const auto fp = sandrune_slot_index_fp(
+                                        slot->prompt.lora, slot->prompt.kloop_plan_index, slot->prompt.kloop_plan_digest);
+                                server_prefix_index::entry entry;
+                                entry.key_fp            = fp;
+                                entry.prefix_token_hash = server_prefix_index::hash_tokens(toks);
+                                entry.prefix_len        = static_cast<uint64_t>(toks.size());
+                                entry.slot_filename     = filename;
+                                entry.hit_count         = 0;
+                                entry.byte_size         = static_cast<uint64_t>(total_saved_bytes);
+                                const auto ins = sandrune_prefix_index->insert(entry);
+                                if (ins.code == server_prefix_index::status::ok) {
+                                    server_prefix_sidecar::entry meta;
+                                    meta.slot_filename     = filename;
+                                    meta.key_fp            = fp;
+                                    meta.kloop_plan_index  = slot->prompt.kloop_plan_index;
+                                    meta.kloop_plan_digest = slot->prompt.kloop_plan_digest;
+                                    meta.tokens            = toks;
+                                    if (sandrune_prefix_sidecar.put(meta)) {
+                                        const auto sc_st = sandrune_prefix_sidecar.save(sandrune_prefix_sidecar_path);
+                                        if (sc_st != server_prefix_sidecar::status::ok) {
+                                            SRV_WRN("SV-06 prefix sidecar save failed after slot save: %s\n",
+                                                    server_prefix_sidecar::status_to_str(sc_st));
+                                        }
+                                    }
+                                    const auto st = sandrune_prefix_index->save(sandrune_prefix_index_path);
+                                    if (st != server_prefix_index::status::ok) {
+                                        SRV_WRN("SV-06 prefix index save failed after slot save: %s\n",
+                                                server_prefix_index::status_to_str(st));
+                                    }
                                 }
+                            } else {
+                                SRV_WRN("SV-06 skipping disk prefix index for slot '%s': LoRA adapter lacks stable path\n",
+                                        filename.c_str());
                             }
+                        }
+                        if (slot_sched.enable_radix_prefix || slot_sched.enable_prefix_snapshots || sandrune_prefix_index) {
+                            sandrune_refresh_multipliers_snapshot();
                         }
                     }
 
@@ -4497,6 +4776,11 @@ private:
 
                     std::string filename = task.slot_action.filename;
                     std::string filepath = task.slot_action.filepath;
+
+                    // Capture pre-restore slot policy/plan expectations before mutating slot->prompt.
+                    const auto expected_lora              = slot->prompt.lora;
+                    const int32_t expected_kloop_plan     = slot->kloop_plan_index;
+                    const auto expected_kloop_digest      = slot->prompt.kloop_plan_digest;
 
                     size_t nread = 0;
                     try {
@@ -4535,28 +4819,46 @@ private:
                     const size_t nread_dft  = load_slot_draft(filepath, nread + nread_ckpt, *slot);
 
                     if (sandrune_prefix_index && !slot->prompt.tokens.empty() && !slot->prompt.tokens.has_mtmd) {
-                        const auto & toks = slot->prompt.tokens.get_tokens();
-                        const auto fp = sandrune_slot_index_fp(
-                                slot->prompt.lora, slot->prompt.kloop_plan_index, slot->prompt.kloop_plan_digest);
-                        const auto tok_hash = server_prefix_index::hash_tokens(toks);
-                        server_prefix_index::entry hit_entry;
-                        const auto verify_fn = [&](const server_prefix_index::entry & cand,
-                                                   const int32_t * query_tokens,
-                                                   size_t query_len) {
-                            if (cand.slot_filename != filename || query_len != cand.prefix_len || toks.size() != cand.prefix_len) {
-                                return false;
-                            }
-                            return std::equal(toks.begin(), toks.end(), query_tokens);
-                        };
-                        const auto st = sandrune_prefix_index->lookup_exact(
-                                fp, tok_hash, static_cast<uint64_t>(toks.size()),
-                                toks.data(), toks.size(), verify_fn, hit_entry);
-                        if (st == server_prefix_index::status::ok) {
-                            sandrune_prefix_index_hits++;
-                            const auto save_st = sandrune_prefix_index->save(sandrune_prefix_index_path);
-                            if (save_st != server_prefix_index::status::ok) {
-                                SRV_WRN("SV-06 prefix index save failed after slot restore hit: %s\n",
-                                        server_prefix_index::status_to_str(save_st));
+                        // Compare restored tokens against independent persisted sidecar expectations
+                        // (never the restored token vector against itself) and verify policy/plan match.
+                        const auto * expected_meta = sandrune_prefix_sidecar.find(filename);
+                        if (expected_meta != nullptr && server_slot_sched::is_lora_persistable(expected_lora)) {
+                            const auto expected_fp = sandrune_slot_index_fp(
+                                    expected_lora, expected_kloop_plan, expected_kloop_digest);
+                            const bool plan_match =
+                                    expected_meta->key_fp == expected_fp &&
+                                    expected_meta->kloop_plan_index == expected_kloop_plan &&
+                                    (expected_kloop_plan < 0 || expected_meta->kloop_plan_digest == expected_kloop_digest);
+                            if (plan_match) {
+                                const auto & restored_toks = slot->prompt.tokens.get_tokens();
+                                const auto tok_hash = server_prefix_index::hash_tokens(restored_toks);
+                                server_prefix_index::entry hit_entry;
+                                const auto verify_fn = [&](const server_prefix_index::entry & cand,
+                                                           const int32_t * query_tokens,
+                                                           size_t query_len) {
+                                    if (cand.slot_filename != filename ||
+                                        cand.key_fp != expected_fp ||
+                                        query_len != cand.prefix_len ||
+                                        expected_meta->tokens.size() != cand.prefix_len) {
+                                        return false;
+                                    }
+                                    return std::equal(
+                                            expected_meta->tokens.begin(),
+                                            expected_meta->tokens.end(),
+                                            query_tokens);
+                                };
+                                const auto st = sandrune_prefix_index->lookup_exact(
+                                        expected_fp, tok_hash, static_cast<uint64_t>(restored_toks.size()),
+                                        restored_toks.data(), restored_toks.size(), verify_fn, hit_entry);
+                                if (st == server_prefix_index::status::ok) {
+                                    sandrune_prefix_index_hits++;
+                                    const auto save_st = sandrune_prefix_index->save(sandrune_prefix_index_path);
+                                    if (save_st != server_prefix_index::status::ok) {
+                                        SRV_WRN("SV-06 prefix index save failed after slot restore hit: %s\n",
+                                                server_prefix_index::status_to_str(save_st));
+                                    }
+                                    sandrune_refresh_multipliers_snapshot();
+                                }
                             }
                         }
                     }
@@ -5225,9 +5527,16 @@ private:
         // generate the actual drafts (if any)
         if (!drafting.empty()) {
             // opt-in SV-05 speculative-aware continuous batching advisory and draft budget clamping
+            for (server_slot * s : drafting) {
+                if (s != nullptr) {
+                    s->spec_draft_suppressed = false;
+                }
+            }
             if (sandrune_spec_sched_active) {
                 std::vector<server_spec_slot> spec_slots;
+                std::vector<int32_t>          req_ids;
                 spec_slots.reserve(drafting.size());
+                req_ids.reserve(drafting.size());
                 for (const server_slot * s : drafting) {
                     if (s == nullptr || s->id < 0) {
                         continue;
@@ -5241,6 +5550,7 @@ private:
                     ss.is_ready    = true;
                     ss.was_running = true;
                     spec_slots.push_back(ss);
+                    req_ids.push_back(s->id);
                 }
                 if (!spec_slots.empty()) {
                     const auto splan = sandrune_spec_sched.schedule(spec_slots);
@@ -5248,22 +5558,57 @@ private:
                         sandrune_spec_sched_batches++;
                         sandrune_spec_sched_verify_groups += static_cast<uint64_t>(splan.verify_groups.size());
                         sandrune_spec_sched_clamped_slots += static_cast<uint64_t>(splan.clamped_draft_slots.size());
-                        for (const auto & entry : splan.entries) {
-                            if (entry.clamped && entry.slot_id >= 0) {
-                                common_speculative_get_draft_params(spec.get(), entry.slot_id).n_max = entry.scheduled_draft;
-                            }
+                        const auto decisions = sandrune_apply_spec_sched_plan(req_ids, splan);
+                        std::unordered_map<int32_t, server_spec_draft_decision> dec_map;
+                        dec_map.reserve(decisions.size());
+                        for (const auto & dec : decisions) {
+                            dec_map[dec.slot_id] = dec;
                         }
+                        std::vector<server_slot *> active_drafting;
+                        active_drafting.reserve(drafting.size());
+                        for (server_slot * s : drafting) {
+                            if (s == nullptr || s->id < 0) {
+                                continue;
+                            }
+                            const auto it = dec_map.find(s->id);
+                            if (it != dec_map.end() && it->second.spec_draft_suppressed) {
+                                // Never write n_max = 0 (drafters treat 0 as uncapped).
+                                // Skip drafting for this slot on this step; 1-token target decode remains in `generating`.
+                                s->spec_draft_suppressed = true;
+                                auto & dp = common_speculative_get_draft_params(spec.get(), s->id);
+                                dp.drafting = false;
+                                dp.prompt   = nullptr;
+                                continue;
+                            }
+                            if (it != dec_map.end() && it->second.n_max_override > 0) {
+                                common_speculative_get_draft_params(spec.get(), s->id).n_max = it->second.n_max_override;
+                            }
+                            active_drafting.push_back(s);
+                        }
+                        drafting = std::move(active_drafting);
+                        sandrune_refresh_multipliers_snapshot();
                     }
                 }
             }
 
-            // While yielding, the worker can inspect metrics and slots. Prompt
-            // mutations resume only after the synchronous draft call returns.
-            queue_tasks.yield_to_queue([&]() {
-                common_speculative_draft(spec.get());
-            });
-            for (const server_slot * slot : drafting) {
-                common_speculative_get_draft_params(spec.get(), slot->id).prompt = nullptr;
+            // Defensive guard: ensure suppressed slots never enter common_speculative_draft.
+            for (const server_slot * s : drafting) {
+                if (s != nullptr && s->spec_draft_suppressed && s->id >= 0) {
+                    auto & dp = common_speculative_get_draft_params(spec.get(), s->id);
+                    dp.drafting = false;
+                    dp.prompt   = nullptr;
+                }
+            }
+
+            if (!drafting.empty()) {
+                // While yielding, the worker can inspect metrics and slots. Prompt
+                // mutations resume only after the synchronous draft call returns.
+                queue_tasks.yield_to_queue([&]() {
+                    common_speculative_draft(spec.get());
+                });
+                for (const server_slot * slot : drafting) {
+                    common_speculative_get_draft_params(spec.get(), slot->id).prompt = nullptr;
+                }
             }
         }
 
