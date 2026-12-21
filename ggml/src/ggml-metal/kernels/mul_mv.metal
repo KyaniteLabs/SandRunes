@@ -3731,3 +3731,188 @@ template [[host_name("kernel_mul_mv_id_iq2_s_f32")]]   kernel kernel_mul_mv_id_t
 template [[host_name("kernel_mul_mv_id_iq4_nl_f32")]]  kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq4_nl_f32_impl <N_R0_IQ4_NL>>>;
 template [[host_name("kernel_mul_mv_id_iq4_xs_f32")]]  kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq4_xs_f32_impl <N_R0_IQ4_XS>>>;
 template [[host_name("kernel_mul_mv_id_tq2_0_f32")]]   kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_tq2_0_f32_impl  <N_R0_TQ2_0>>>;
+
+// Zero-barrier SIMD-dedup + bitwise-exact multi-token weight reuse for IQ3_XXS MUL_MAT_ID (n_slots <= 32, !split).
+// Keeps ne21 == 1 kernel_mul_mv_id_iq3_xxs_f32 register count and behavior completely untouched.
+template<int nr0, int CNT>
+static inline void kernel_mul_mv_iq3_xxs_f32_batch_impl(
+        constant ggml_metal_kargs_mul_mv_id & args,
+        device const char * src0_cur,
+        device const char * src1,
+        device       char * dst,
+        threadgroup const uint32_t * svalues,
+        threadgroup const uint8_t  * ssigns,
+        thread const short (&s_ids)[4],
+        int    first_row,
+        ushort tiisg) {
+    const int nb   = args.ne00 / QK_K;
+    const int nb32 = nb * (QK_K / 32);
+
+    device const float * y_ptr[CNT];
+    FOR_UNROLL (short c = 0; c < CNT; ++c) {
+        const int t_c = s_ids[c] / args.nei0;
+        const int s_c = s_ids[c] % args.nei0;
+        const int64_t i11_c = s_c % args.ne11;
+        y_ptr[c] = (device const float *) (src1 + (uint64_t) i11_c * args.nb11 + (uint64_t) t_c * args.nb12) + 32 * tiisg;
+    }
+
+    float sumf[nr0][CNT];
+    FOR_UNROLL (short row = 0; row < nr0; ++row) {
+        FOR_UNROLL (short c = 0; c < CNT; ++c) {
+            sumf[row][c] = 0.0f;
+        }
+    }
+
+    for (int ib32 = tiisg; ib32 < nb32; ib32 += 32) {
+        const int ibl = ib32 / (QK_K / 32);
+        const int ib  = ib32 % (QK_K / 32);
+
+        FOR_UNROLL (short row = 0; row < nr0; ++row) {
+            const int r = min(first_row + row, args.ne01 - 1);
+            device const block_iq3_xxs * xr = (device const block_iq3_xxs *) (src0_cur + (uint64_t) r * args.nb01) + ibl;
+            device const uint8_t  * q3  = xr->qs + 8 * ib;
+            device const uint16_t * gas = (device const uint16_t *) (xr->qs + QK_K/4) + 2 * ib;
+            const float db = xr->d;
+            const uint32_t aux32 = (uint32_t) gas[0] | ((uint32_t) gas[1] << 16);
+            const float d = db * (0.5f + (aux32 >> 28));
+
+            float sum0[CNT];
+            float sum1[CNT];
+            FOR_UNROLL (short c = 0; c < CNT; ++c) {
+                sum0[c] = 0.0f;
+                sum1[c] = 0.0f;
+            }
+
+            FOR_UNROLL (short l = 0; l < 4; ++l) {
+                const threadgroup uint8_t * grid1 = (const threadgroup uint8_t *) (svalues + q3[2*l + 0]);
+                const threadgroup uint8_t * grid2 = (const threadgroup uint8_t *) (svalues + q3[2*l + 1]);
+                const uint8_t signs = ssigns[(aux32 >> (7*l)) & 127];
+
+                float w0[4];
+                float w1[4];
+                FOR_UNROLL (short j = 0; j < 4; ++j) {
+                    const float g1 = (float) grid1[j];
+                    const float g2 = (float) grid2[j];
+                    w0[j] = (signs & (1u << (j + 0))) ? -g1 : g1;
+                    w1[j] = (signs & (1u << (j + 4))) ? -g2 : g2;
+                }
+
+                FOR_UNROLL (short c = 0; c < CNT; ++c) {
+                    device const float * yc = y_ptr[c] + 8 * l;
+                    FOR_UNROLL (short j = 0; j < 4; ++j) {
+                        sum0[c] += yc[j + 0] * w0[j];
+                        sum1[c] += yc[j + 4] * w1[j];
+                    }
+                }
+            }
+
+            FOR_UNROLL (short c = 0; c < CNT; ++c) {
+                sumf[row][c] += d * (sum0[c] + sum1[c]);
+            }
+        }
+
+        FOR_UNROLL (short c = 0; c < CNT; ++c) {
+            y_ptr[c] += 32 * 32;
+        }
+    }
+
+    FOR_UNROLL (short row = 0; row < nr0; ++row) {
+        if (first_row + row < args.ne0) {
+            FOR_UNROLL (short c = 0; c < CNT; ++c) {
+                const float sum_all = simd_sum(sumf[row][c]);
+                if (tiisg == 0) {
+                    const int t_c = s_ids[c] / args.nei0;
+                    const int s_c = s_ids[c] % args.nei0;
+                    device float * dst_c = (device float *) (dst + ((uint64_t) s_c * args.ne0 + (uint64_t) t_c * args.ne1 * args.ne0) * sizeof(float));
+                    dst_c[first_row + row] = sum_all * 0.5f;
+                }
+            }
+        }
+    }
+}
+
+[[host_name("kernel_mul_mv_id_iq3_xxs_f32_batch")]]
+kernel void kernel_mul_mv_id_iq3_xxs_f32_batch(
+        constant ggml_metal_kargs_mul_mv_id & args,
+        device const char * src0s,
+        device const char * src1,
+        device       char * dst,
+        device const char * ids,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiitg[[thread_index_in_threadgroup]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]],
+        ushort3 ntg [[threads_per_threadgroup]]) {
+    constexpr short NSG = N_SG_IQ3_XXS;
+    constexpr short NR0 = N_R0_IQ3_XXS;
+
+    const int idx  = (int) tgpig.z;
+    const int iid1 = idx / args.nei0;
+    const int slot = idx % args.nei0;
+
+    const int32_t i02 = ((device const int32_t *) (ids + (uint64_t) iid1 * args.nbi1))[slot];
+
+    // MO-01: pruned sentinel id or any id outside [0, ne02) is a zero-output no-op.
+    if (i02 < 0 || i02 >= args.ne02) {
+        device float * dst_f32 = (device float *) (dst + ((uint64_t) slot * args.ne0 + (uint64_t) iid1 * args.ne1 * args.ne0) * sizeof(float));
+        const ushort nth = ntg.x * ntg.y * ntg.z;
+        for (int i0 = tiitg; i0 < args.ne0; i0 += nth) {
+            dst_f32[i0] = 0.0f;
+        }
+        return;
+    }
+
+    // Threadgroup-uniform expert dedup for n_slots <= 32: the lowest slot index picking
+    // expert i02 computes all matching slots; later slots exit before LUT init or DRAM reads.
+    const int n_slots = args.nei0 * args.nei1;
+    int32_t id_lane = -1;
+    if ((int) tiisg < n_slots) {
+        const int t_lane = (int) tiisg / args.nei0;
+        const int s_lane = (int) tiisg % args.nei0;
+        id_lane = ((device const int32_t *) (ids + (uint64_t) t_lane * args.nbi1))[s_lane];
+    }
+    const uint32_t match_mask = (uint32_t) simd_vote::vote_t(simd_ballot(id_lane == i02));
+    const uint32_t earlier_mask = (idx == 0) ? 0u : ((1u << idx) - 1u);
+    if ((match_mask & earlier_mask) != 0u) {
+        return;
+    }
+
+    // Initialize IQ3_XXS grid (1024 B) and signs (128 B) once for all matching slots.
+    threadgroup uint32_t * svalues = (threadgroup uint32_t *) (shmem);
+    threadgroup uint8_t  * ssigns  = (threadgroup uint8_t  *) (svalues + 256);
+    {
+        const int tid = 32 * sgitg + tiisg;
+        const int pos_v = tid * 4;
+        for (int i = 0; i < 4; ++i) {
+            svalues[pos_v + i] = iq3xxs_grid[pos_v + i];
+        }
+        const int pos_s = tid * 2;
+        for (int i = 0; i < 2; ++i) {
+            ssigns[pos_s + i] = ksigns_iq2xs[pos_s + i];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    device const char * src0_cur = src0s + (uint64_t) i02 * args.nb02;
+    const int first_row = ((int) tgpig.x * NSG + sgitg) * NR0;
+
+    uint32_t rem = match_mask;
+    while (rem != 0u) {
+        short s_ids[4] = {0, 0, 0, 0};
+        short cnt = 0;
+        while (rem != 0u && cnt < 4) {
+            s_ids[cnt++] = (short) ctz(rem);
+            rem &= rem - 1u;
+        }
+        if (cnt == 4) {
+            kernel_mul_mv_iq3_xxs_f32_batch_impl<NR0, 4>(args, src0_cur, src1, dst, svalues, ssigns, s_ids, first_row, tiisg);
+        } else if (cnt == 3) {
+            kernel_mul_mv_iq3_xxs_f32_batch_impl<NR0, 3>(args, src0_cur, src1, dst, svalues, ssigns, s_ids, first_row, tiisg);
+        } else if (cnt == 2) {
+            kernel_mul_mv_iq3_xxs_f32_batch_impl<NR0, 2>(args, src0_cur, src1, dst, svalues, ssigns, s_ids, first_row, tiisg);
+        } else {
+            kernel_mul_mv_iq3_xxs_f32_batch_impl<NR0, 1>(args, src0_cur, src1, dst, svalues, ssigns, s_ids, first_row, tiisg);
+        }
+    }
+}

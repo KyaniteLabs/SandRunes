@@ -77,6 +77,9 @@ KV_BYTES_PER_ELEM: dict[str, float] = {
 _SHARD_RE = re.compile(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
 _EXPERT_TENSOR_RE = re.compile(r"(?:^|\.)(?:ffn_(?:gate|up|down|gate_up)_exps|ffn_(?:gate|up|down)\.\d+)(?:\.|$)")
 _VISION_TENSOR_RE = re.compile(r"^(?:v|mm|vision|visual|audio)\.")
+_PLE_EMBD_TENSOR_RE = re.compile(
+    r"(?:^|\.)per_layer_token_embd(?!_norm\b|_proj\b)|\.token_embd(?!_norm\b|_proj\b)"
+)
 _LM_HEAD_NAMES = frozenset({"output.weight", "lm_head.weight"})
 _SCALAR_FMTS: dict[int, tuple[str, int]] = {
     0: ("<B", 1),
@@ -1055,6 +1058,7 @@ def compute_gguf_ceiling(
     moe_routed_bytes = 0
     lm_head_bytes = 0
     tok_embd_bytes = 0
+    ple_embd_bytes = 0
     vision_bytes = 0
     n_vocab = 0
 
@@ -1073,6 +1077,10 @@ def compute_gguf_ceiling(
             dims = t.get("dims") or ()
             if len(dims) >= 2 and n_vocab == 0:
                 n_vocab = int(dims[1])
+        elif _PLE_EMBD_TENSOR_RE.search(name):
+            # Per-layer and auxiliary token embedding tables are row lookups
+            # (1 row per token), not full-table reads per decode step.
+            ple_embd_bytes += nb
         elif _EXPERT_TENSOR_RE.search(name):
             moe_routed_bytes += nb
         else:
@@ -1083,7 +1091,7 @@ def compute_gguf_ceiling(
         lm_head_bytes = tok_embd_bytes
 
     total_file_bytes = sum(sp.stat().st_size for sp in shards if sp.is_file())
-    if (dense_bytes + moe_routed_bytes + lm_head_bytes + vision_bytes) == 0 and total_file_bytes > 0:
+    if (dense_bytes + moe_routed_bytes + lm_head_bytes + vision_bytes + ple_embd_bytes) == 0 and total_file_bytes > 0:
         # Fallback if synthetic test GGUF has 0 tensors
         dense_bytes = total_file_bytes
 
@@ -1155,6 +1163,7 @@ def compute_gguf_ceiling(
         "moe_active_gb": round(moe_active_bytes / 1e9, 3),
         "lm_head_gb": round(lm_head_bytes / 1e9, 3),
         "vision_gb": round(vision_bytes / 1e9, 3),
+        "ple_embd_gb": round(ple_embd_bytes / 1e9, 3),
         "kv_full_gib": round(kv_full_gib, 4),
         "bytes_per_token": bytes_per_token,
         "bytes_per_token_gb": round(bytes_per_token / 1e9, 3),

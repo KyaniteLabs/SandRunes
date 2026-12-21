@@ -217,6 +217,7 @@ struct server_slot_sched {
     mutable std::deque<uint64_t>                      snapshot_fifo;
     mutable uint64_t                                  radix_hits             = 0;
     mutable uint64_t                                  radix_matched_blocks   = 0;
+    mutable uint64_t                                  radix_kv_copied_tokens = 0;
     mutable uint64_t                                  cache_sched_hits       = 0;
     mutable uint64_t                                  snapshot_hits          = 0;
     mutable int64_t                                   next_radix_block_id    = 0;

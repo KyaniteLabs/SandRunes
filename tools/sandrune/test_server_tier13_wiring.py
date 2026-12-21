@@ -155,7 +155,8 @@ class TestServerTier13Wiring(unittest.TestCase):
         fixture_bin = bdir / "bin" / "test-minicpm5-compounding-loop"
 
         cls.tmpdir = tempfile.TemporaryDirectory(prefix="srv_t13_")
-        cls.fixtures = Path(cls.tmpdir.name)
+        # macOS can expose TMPDIR via /var, a symlink refused by the index guard.
+        cls.fixtures = Path(cls.tmpdir.name).resolve(strict=True)
         env = cls._clean_env()
         dump = subprocess.run(
             [str(fixture_bin), "--dump-server-fixtures", str(cls.fixtures)],

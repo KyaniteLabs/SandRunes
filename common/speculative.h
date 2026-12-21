@@ -133,12 +133,14 @@ using common_speculative_init_result_ptr = std::unique_ptr<common_speculative_in
 common_speculative_init_result_ptr common_speculative_init_from_params(common_params & params, llama_model * model_tgt, llama_context * ctx_tgt);
 
 // -----------------------------------------------------------------------------
-// Tier 2-3 opt-in standby helper API (SP-03, SP-02, KV-11, MO-11)
+// Tier 2-3 opt-in helper API (SP-03, SP-02, KV-11, MO-11)
 //
 // All flags default to false when unset; existing common_speculative_* paths
-// are unchanged and these helpers are NOT auto-dispatched inside the normal
-// common_speculative_draft() loop (standby API awaiting runtime caller
-// dispatch). Set env vars must be exact "0" or "1"; any other value fails
+// are unchanged when disabled. When enabled, common_speculative_draft()
+// automatically builds/validates candidate verification trees (spec_tree) and
+// checks model-drafter candidates against the vocab shortlist planner
+// (vocab_shortlist) while keeping self_spec and dense_early_exit ready for
+// caller dispatch. Set env vars must be exact "0" or "1"; any other value fails
 // closed with an error message.
 // -----------------------------------------------------------------------------
 
@@ -159,6 +161,8 @@ struct common_speculative_tier23_stats {
     uint64_t tree_kv_compactions    = 0;
     uint64_t tree_kv_rows_kept      = 0;
     uint64_t tree_kv_rows_discarded = 0;
+    uint64_t tree_draft_builds      = 0;
+    uint64_t tree_draft_nodes       = 0;
 
     uint64_t self_spec_draft_plans  = 0;
     uint64_t self_spec_commits      = 0;
@@ -270,6 +274,24 @@ common_speculative_tree_verify_outcome common_speculative_verify_tree(
         common_speculative *                           spec,
         const common_speculative_tree_verify_request & req,
         common_speculative_tier23_stats *              stats_out = nullptr);
+
+// Retrieve the last candidate verification tree and causal mask built during
+// common_speculative_draft() when SANDRUNE_SPEC_TREE=1.
+bool common_speculative_get_draft_tree(
+        const common_speculative * spec,
+        llama_seq_id               seq_id,
+        spec_draft_tree &          tree_out,
+        spec_tree_attention_mask & mask_out);
+
+// Evaluate draft model candidate logits against the initialized vocab shortlist
+// planner without mutating draft tokens or rejection-sampling distributions.
+// Returns true on proven lossless shortlist hit; false on safe full-vocab fallback.
+bool common_speculative_draft_check_vocab_shortlist(
+        common_speculative *                  spec,
+        const std::vector<int32_t> &          context_tokens,
+        int32_t                               drafted_token,
+        const std::vector<llama_token_data> * candidates,
+        common_speculative_tier23_stats *     stats_out = nullptr);
 
 // SP-02: Self-speculative draft planning and verified commit with KV watermark checks.
 self_spec_draft_plan common_speculative_plan_self_spec(

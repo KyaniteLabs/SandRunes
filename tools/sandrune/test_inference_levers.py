@@ -153,6 +153,64 @@ class TestInferenceOptimisationLevers(unittest.TestCase):
                 res["speculative"]["spec_ceiling_tps"],
             )
 
+    def test_ple_embedding_tables_excluded_from_dense_ceiling(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            model_p = Path(td) / "qwen4-ple.gguf"
+            draft_p = Path(td) / "dflash.gguf"
+            _write_synthetic_gguf(
+                model_p,
+                meta=[
+                    ("general.architecture", 8, "qwen4"),
+                    ("qwen4.block_count", 4, 4),
+                    ("qwen4.embedding_length", 4, 2048),
+                    ("qwen4.attention.head_count", 4, 16),
+                    ("qwen4.attention.head_count_kv", 4, 4),
+                    ("qwen4.attention.key_length", 4, 128),
+                    ("qwen4.attention.value_length", 4, 128),
+                    ("qwen4.expert_count", 4, 8),
+                    ("qwen4.expert_used_count", 4, 2),
+                ],
+                tensors=[
+                    # dense body (Q4_K: 256 el -> 144 B): 4096 * 4096 -> 9,437,184 B
+                    ("blk.0.attn_q.weight", (4096, 4096), 12),
+                    # dense norm/proj tensors containing token_embd must stay in dense_bytes
+                    ("token_embd_norm.weight", (2048,), 0),
+                    ("token_embd_proj.weight", (2048, 256), 1),
+                    # routed MoE experts
+                    ("blk.0.ffn_gate_exps.weight", (2048, 512, 8), 12),
+                    # lm_head (Q6_K: 256 el -> 210 B)
+                    ("output.weight", (2048, 131072), 14),
+                    # standard input embedding table (excluded from dense_bytes)
+                    ("token_embd.weight", (2048, 131072), 12),
+                    # huge PLE / auxiliary lookup tables (must be tracked in ple_embd_gb, NOT dense_bytes)
+                    ("per_layer_token_embd.weight", (4096, 262144), 1),  # 2,147,483,648 B
+                    ("blk.0.per_layer_token_embd.weight", (1024, 131072), 1),  # 268,435,456 B
+                    ("aux.token_embd.weight", (512, 131072), 1),  # 134,217,728 B
+                ],
+            )
+            _write_synthetic_gguf(
+                draft_p,
+                meta=[("general.architecture", 8, "dflash")],
+                tensors=[("blk.0.attn_q.weight", (2048, 2048), 1)],
+            )
+
+            res = rc.compute_gguf_ceiling(
+                model_p,
+                bw_gbs=120.0,
+                ctx=8192,
+                kv_type="q8_0",
+                draft_path=draft_p,
+                accept_len=3.0,
+            )
+            # Expected dense bytes: blk.0.attn_q (9,437,184) + token_embd_norm (8,192) + token_embd_proj (1,048,576)
+            expected_dense_bytes = 9_437_184 + 8_192 + 1_048_576
+            expected_ple_bytes = 2_147_483_648 + 268_435_456 + 134_217_728
+            self.assertEqual(res["dense_gb"], round(expected_dense_bytes / 1e9, 3))
+            self.assertEqual(res["ple_embd_gb"], round(expected_ple_bytes / 1e9, 3))
+            self.assertLess(res["bytes_per_token_gb"], 0.5)
+            self.assertGreater(res["decode_ceiling_tps"], 200.0)
+            self.assertLess(res["speculative"]["bytes_per_emitted_token_gb"], 0.5)
+
     def test_tiny_kv_auto_f16_vs_large_kv_q8_0(self) -> None:
         muse_meta = {
             "general.architecture": "muse_glimmer",
@@ -466,7 +524,7 @@ class TestServeLeversCli(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls._td = tempfile.TemporaryDirectory()
-        root = Path(cls._td.name)
+        root = Path(cls._td.name).resolve()
         cls.model = root / "Muse-Glimmer-1.5-30B-IQ3_S.gguf"
         cls.moe_model = root / "moe.gguf"
         cls.draft = root / "draft.gguf"
@@ -1490,7 +1548,7 @@ class TestServeRecipesCli(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls._td = tempfile.TemporaryDirectory()
-        root = Path(cls._td.name)
+        root = Path(cls._td.name).resolve()
         cls.model = root / "Qwen3-4B-Instruct-Q4_K_M.gguf"
         _write_synthetic_gguf(
             cls.model,
@@ -1633,7 +1691,7 @@ class TestQt02QuantizeCli(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls._td = tempfile.TemporaryDirectory()
-        root = Path(cls._td.name)
+        root = Path(cls._td.name).resolve()
         cls.root = root
         cls.model = root / "base.f16.gguf"
         _write_synthetic_gguf(cls.model, meta=MUSE_SERVE_META, tensors=[("blk.0.attn_q.weight", (4096, 4096), 12)])
