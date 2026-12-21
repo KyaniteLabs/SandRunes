@@ -117,24 +117,34 @@ WEIGHT_BYTES_PER_ELEM: Dict[str, float] = {
 
 VOCAB_LIMIT_FLAG_THRESHOLD = 65536
 
+_INT64_MIN = -(1 << 63)
+_INT64_MAX = (1 << 63) - 1
 _CONTROL_CHARS = set(chr(c) for c in range(0, 32)) | {chr(127)}
 
 
+def _require_int64(name: str, value: Any, *, positive: bool = False) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError("INVALID_TYPE_%s: expected int, got %s" % (name.upper(), type(value).__name__))
+    if value < _INT64_MIN or value > _INT64_MAX:
+        raise ValueError("INVALID_RANGE_%s: integer outside signed int64 bounds" % name.upper())
+    if positive and value <= 0:
+        raise ValueError("INVALID_DIMS_%s: must be positive" % name.upper())
+    return value
+
+
 def _reject_special_float(name: str, value: Any) -> float:
-    if isinstance(value, bool):
-        raise ValueError("INVALID_TYPE_%s: bool is not a number" % name.upper())
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError("INVALID_TYPE_%s: expected int or float" % name.upper())
     try:
         f = float(value)
     except OverflowError:
-        raise
+        raise ValueError("INVALID_RANGE_%s: magnitude beyond finite float range" % name.upper())
     except (TypeError, ValueError):
         raise ValueError("INVALID_TYPE_%s: not a finite number" % name.upper())
     if math.isnan(f):
         raise ValueError("INVALID_%s: NaN" % name.upper())
     if math.isinf(f):
         raise ValueError("INVALID_%s: Inf" % name.upper())
-    if abs(f) >= 10.0 ** 308 or f != f:
-        raise OverflowError("OVERFLOW_%s: magnitude beyond float range" % name.upper())
     return f
 
 
@@ -145,52 +155,82 @@ def _check_no_control(value: str, name: str) -> str:
 
 
 def get_arch_spec(arch: str) -> Dict[str, Any]:
-    _check_no_control(str(arch), "arch")
-    spec = ARCH_SPECS.get(str(arch))
+    if not isinstance(arch, str):
+        raise ValueError("INVALID_TYPE_ARCH: expected str, got %s" % type(arch).__name__)
+    _check_no_control(arch, "arch")
+    spec = ARCH_SPECS.get(arch)
     if spec is None:
-        raise ValueError("UNKNOWN_ARCH: %r not in %s" % (str(arch), sorted(ARCH_SPECS)))
-    return spec
+        raise ValueError("UNKNOWN_ARCH: %r not in %s" % (arch, sorted(ARCH_SPECS)))
+    return dict(spec)
 
 
 def _bytes_per_elem(dtype: str) -> float:
-    _check_no_control(str(dtype), "weight_dtype")
-    if str(dtype) not in WEIGHT_BYTES_PER_ELEM:
-        raise ValueError("UNKNOWN_WEIGHT_DTYPE: %r" % str(dtype))
-    return WEIGHT_BYTES_PER_ELEM[str(dtype)]
+    if not isinstance(dtype, str):
+        raise ValueError("INVALID_TYPE_WEIGHT_DTYPE: expected str, got %s" % type(dtype).__name__)
+    _check_no_control(dtype, "weight_dtype")
+    if dtype not in WEIGHT_BYTES_PER_ELEM:
+        raise ValueError("UNKNOWN_WEIGHT_DTYPE: %r" % dtype)
+    return WEIGHT_BYTES_PER_ELEM[dtype]
 
 
 def validate_mtp_metadata(meta_dict: Dict[str, Any], arch: str) -> Dict[str, Any]:
     """Validate GGUF metadata for MTP attachment. Raises ValueError fail-closed."""
+    if not isinstance(meta_dict, dict):
+        raise ValueError("INVALID_TYPE_META: expected dict, got %s" % type(meta_dict).__name__)
     spec = get_arch_spec(arch)
-    _check_no_control(str(arch), "arch")
     problems: List[str] = []
     for key in spec["required_gguf_keys"]:
         if key not in meta_dict:
             problems.append("missing_key:%s" % key)
+            continue
+        val = meta_dict[key]
+        if key == "%s.mtp.num_heads" % arch:
+            try:
+                _require_int64(key, val, positive=True)
+            except ValueError as exc:
+                problems.append("bad_value:%s:%s" % (key, exc))
         else:
-            _check_no_control(str(key), "gguf_key")
-    n_heads = meta_dict.get("%s.mtp.num_heads" % arch)
-    if n_heads is not None:
-        if isinstance(n_heads, bool):
-            problems.append("bad_type:mtp.num_heads(bool)")
-        elif int(n_heads) <= 0:
-            problems.append("bad_value:mtp.num_heads<=0")
-    meta_hidden = meta_dict.get("%s.hidden_size" % arch)
-    if meta_hidden is not None and int(meta_hidden) != spec["hidden_size"]:
-        problems.append(
-            "mismatch:hidden_size %d != catalog %d" % (int(meta_hidden), spec["hidden_size"])
-        )
-    meta_vocab = meta_dict.get("%s.vocab_size" % arch)
-    if meta_vocab is not None and int(meta_vocab) != spec["vocab_size"]:
-        problems.append(
-            "mismatch:vocab_size %d != catalog %d" % (int(meta_vocab), spec["vocab_size"])
-        )
+            if not isinstance(val, str):
+                problems.append("bad_type:%s:expected str, got %s" % (key, type(val).__name__))
+            else:
+                try:
+                    _check_no_control(val, key)
+                except ValueError as exc:
+                    problems.append("bad_value:%s:%s" % (key, exc))
+                else:
+                    if not val.strip():
+                        problems.append("bad_value:%s:empty string" % key)
+
+    hidden_key = "%s.hidden_size" % arch
+    if hidden_key in meta_dict:
+        try:
+            meta_hidden = _require_int64(hidden_key, meta_dict[hidden_key], positive=True)
+        except ValueError as exc:
+            problems.append("bad_value:%s:%s" % (hidden_key, exc))
+        else:
+            if meta_hidden != spec["hidden_size"]:
+                problems.append(
+                    "mismatch:hidden_size %d != catalog %d" % (meta_hidden, spec["hidden_size"])
+                )
+
+    vocab_key = "%s.vocab_size" % arch
+    if vocab_key in meta_dict:
+        try:
+            meta_vocab = _require_int64(vocab_key, meta_dict[vocab_key], positive=True)
+        except ValueError as exc:
+            problems.append("bad_value:%s:%s" % (vocab_key, exc))
+        else:
+            if meta_vocab != spec["vocab_size"]:
+                problems.append(
+                    "mismatch:vocab_size %d != catalog %d" % (meta_vocab, spec["vocab_size"])
+                )
+
     if problems:
         raise ValueError(
             "INCOMPATIBLE_MTP_METADATA: " + "; ".join(problems)
         )
     return {
-        "arch": str(arch),
+        "arch": arch,
         "ok": True,
         "checked_keys": list(spec["required_gguf_keys"]),
     }
@@ -213,32 +253,30 @@ def plan_mtp_attachment(
     Raises ValueError (INFEASIBLE_MTP_VRAM, UNKNOWN_ARCH, ...) fail-closed.
     """
     spec = get_arch_spec(arch)
-    _check_no_control(str(arch), "arch")
 
-    hidden = _reject_special_float("hidden_size", hidden_size)
-    vocab = _reject_special_float("vocab_size", vocab_size)
-    heads = _reject_special_float("n_mtp_heads", n_mtp_heads)
+    hidden_i = _require_int64("hidden_size", hidden_size, positive=True)
+    vocab_i = _require_int64("vocab_size", vocab_size, positive=True)
+    heads_i = _require_int64("n_mtp_heads", n_mtp_heads, positive=True)
     vram = _reject_special_float("vram_free_bytes", vram_free_bytes)
-    if isinstance(hidden_size, bool) or isinstance(vocab_size, bool) or isinstance(vram_free_bytes, bool):
-        raise ValueError("INVALID_TYPE: bool is not a number")
-    if int(hidden) <= 0 or int(vocab) <= 0:
-        raise ValueError("INVALID_DIMS: dims must be positive integers")
-    if isinstance(n_mtp_heads, bool):
-        raise ValueError("INVALID_TYPE: bool is not a number")
-    if int(heads) <= 0:
-        raise ValueError("INVALID_DIMS: n_mtp_heads must be positive")
     if vram <= 0:
         raise ValueError("INVALID_BUDGET: vram_free_bytes must be positive")
+    for flag_name, flag_val in (
+        ("share_embed", share_embed),
+        ("share_lm_head", share_lm_head),
+        ("share_compute_buf", share_compute_buf),
+    ):
+        if not isinstance(flag_val, bool):
+            raise ValueError(
+                "INVALID_TYPE_%s: expected bool, got %s" % (flag_name.upper(), type(flag_val).__name__)
+            )
 
-    hidden_i, vocab_i, heads_i = int(hidden), int(vocab), int(heads)
     bpe = _bytes_per_elem(weight_dtype)
 
     # MTP draft head weights: one head block (attn qkv+o, mlp, norms) plus
     # the eh_proj glue matrix (2*hidden -> hidden) per spec recipe.
     head_bytes = heads_i * (
-        (3 * hidden_i * hidden_i + hidden_i * hidden_i)  # qkv + out projections
-        + (2 * 4 * hidden_i * hidden_i)  # up/down MLP
-        + (2 * hidden_i)  # two rmsnorm vectors (f32-equivalent rounding)
+        (4 * hidden_i * hidden_i + 8 * hidden_i * hidden_i) * bpe
+        + (2 * hidden_i) * 4.0  # two rmsnorm vectors kept in f32
     )
     eh_proj_bytes = 2 * hidden_i * hidden_i * bpe
     enorm_hnorm_bytes = 2 * hidden_i * 4.0  # norms kept in f32
@@ -326,11 +364,84 @@ def plan_mtp_attachment(
     return receipt
 
 
+def _json_parse_constant(text: str) -> Any:
+    raise ValueError("INVALID_JSON_CONSTANT: %s" % text)
+
+
+def _json_parse_float(text: str) -> float:
+    try:
+        value = float(text)
+    except (ValueError, OverflowError):
+        raise ValueError("INVALID_JSON_FLOAT: %r" % text)
+    if not math.isfinite(value):
+        raise ValueError("INVALID_JSON_FLOAT: non-finite %r" % text)
+    return value
+
+
+def _json_parse_int(text: str) -> int:
+    try:
+        value = int(text)
+    except (ValueError, OverflowError):
+        raise ValueError("INVALID_JSON_INT: %r" % text)
+    if value < _INT64_MIN or value > _INT64_MAX:
+        raise ValueError("INVALID_JSON_INT: integer outside signed int64 bounds")
+    return value
+
+
+def _json_object_pairs_hook(pairs: List[tuple[str, Any]]) -> Dict[str, Any]:
+    obj: Dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError("INVALID_JSON_DUPLICATE_KEY: %r" % key)
+        obj[key] = value
+    return obj
+
+
 def _read_json_strict(path: str) -> Dict[str, Any]:
-    with open(path, "r", encoding="utf-8") as fh:
-        return json.load(fh, parse_constant=lambda c: (_ for _ in ()).throw(
-            ValueError("INVALID_JSON_CONSTANT: %s" % c)
-        ))
+    with open(path, "rb") as fh:
+        raw = fh.read()
+    text = raw.decode("utf-8")
+    if text.startswith("\ufeff"):
+        raise ValueError("INVALID_JSON_BOM: UTF-8 BOM is not allowed")
+    try:
+        obj = json.loads(
+            text,
+            parse_constant=_json_parse_constant,
+            parse_float=_json_parse_float,
+            parse_int=_json_parse_int,
+            object_pairs_hook=_json_object_pairs_hook,
+        )
+    except RecursionError:
+        raise ValueError("INVALID_JSON_RECURSION: JSON input is nested too deeply")
+    if not isinstance(obj, dict):
+        raise ValueError("INVALID_JSON_ROOT: expected JSON object, got %s" % type(obj).__name__)
+    return obj
+
+
+def _format_plan_text(receipt: Dict[str, Any]) -> str:
+    b = receipt["bytes"]
+    s = receipt["sharing"]
+    lines = [
+        "schema: %s" % receipt["schema"],
+        "arch: %s (native_mtp_supported=%s)" % (receipt["arch"], receipt["native_mtp_supported"]),
+        "dims: hidden_size=%d vocab_size=%d n_mtp_heads=%d weight_dtype=%s" % (
+            receipt["hidden_size"], receipt["vocab_size"], receipt["n_mtp_heads"], receipt["weight_dtype"],
+        ),
+        "sharing: embed=%s lm_head=%s compute_buf=%s" % (
+            s["share_embed"], s["share_lm_head"], s["share_compute_buf"],
+        ),
+        "bytes: weight=%d kv=%d total=%d headroom=%d" % (
+            b["extra_weight_bytes"], b["extra_kv_bytes"], b["total_extra_bytes"], b["vram_headroom_bytes"],
+        ),
+        "serve_flags: %s" % " ".join(receipt["serve_flags"]),
+    ]
+    return "\n".join(lines)
+
+
+def _format_validate_text(receipt: Dict[str, Any]) -> str:
+    return "arch: %s ok=%s checked_keys=%s" % (
+        receipt["arch"], receipt["ok"], ",".join(receipt["checked_keys"]),
+    )
 
 
 def main(argv: List[str] | None = None) -> int:
@@ -375,7 +486,12 @@ def main(argv: List[str] | None = None) -> int:
     except (ValueError, OSError, UnicodeDecodeError, OverflowError) as exc:
         sys.stderr.write("ERROR: %s\n" % exc)
         return 2
-    sys.stdout.write(json.dumps(receipt, indent=2, allow_nan=False, sort_keys=True) + "\n")
+    if args.json:
+        sys.stdout.write(json.dumps(receipt, indent=2, allow_nan=False, sort_keys=True) + "\n")
+    elif args.cmd == "plan":
+        sys.stdout.write(_format_plan_text(receipt) + "\n")
+    else:
+        sys.stdout.write(_format_validate_text(receipt) + "\n")
     return 0
 
 
