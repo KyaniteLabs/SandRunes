@@ -18,6 +18,7 @@
 #include <fstream>
 #include <iomanip>
 #include <map>
+#include <mutex>
 #include <random>
 #include <cinttypes>
 
@@ -3444,9 +3445,49 @@ struct common_speculative {
     common_speculative_policy_config policy;
     bool has_hybrid_pair = false;
 
-    // opt-in Tier 2-3 runtime state and counters (all off by default)
+    // opt-in Tier 2-3 standby helper state and counters (all off by default)
+    struct tier23_atomic_stats {
+        std::atomic<uint64_t> tree_verify_calls{0};
+        std::atomic<uint64_t> tree_accepted_tokens{0};
+        std::atomic<uint64_t> tree_kv_compactions{0};
+        std::atomic<uint64_t> tree_kv_rows_kept{0};
+        std::atomic<uint64_t> tree_kv_rows_discarded{0};
+
+        std::atomic<uint64_t> self_spec_draft_plans{0};
+        std::atomic<uint64_t> self_spec_commits{0};
+        std::atomic<uint64_t> self_spec_skew_rejects{0};
+
+        std::atomic<uint64_t> vocab_shortlist_calls{0};
+        std::atomic<uint64_t> vocab_shortlist_hits{0};
+        std::atomic<uint64_t> vocab_full_fallbacks{0};
+
+        std::atomic<uint64_t> early_exit_calls{0};
+        std::atomic<uint64_t> early_exit_taken{0};
+        std::atomic<uint64_t> early_exit_forced_full{0};
+
+        common_speculative_tier23_stats snapshot() const {
+            common_speculative_tier23_stats out;
+            out.tree_verify_calls      = tree_verify_calls.load(std::memory_order_acquire);
+            out.tree_accepted_tokens   = tree_accepted_tokens.load(std::memory_order_acquire);
+            out.tree_kv_compactions    = tree_kv_compactions.load(std::memory_order_acquire);
+            out.tree_kv_rows_kept      = tree_kv_rows_kept.load(std::memory_order_acquire);
+            out.tree_kv_rows_discarded = tree_kv_rows_discarded.load(std::memory_order_acquire);
+            out.self_spec_draft_plans  = self_spec_draft_plans.load(std::memory_order_acquire);
+            out.self_spec_commits      = self_spec_commits.load(std::memory_order_acquire);
+            out.self_spec_skew_rejects = self_spec_skew_rejects.load(std::memory_order_acquire);
+            out.vocab_shortlist_calls  = vocab_shortlist_calls.load(std::memory_order_acquire);
+            out.vocab_shortlist_hits   = vocab_shortlist_hits.load(std::memory_order_acquire);
+            out.vocab_full_fallbacks   = vocab_full_fallbacks.load(std::memory_order_acquire);
+            out.early_exit_calls       = early_exit_calls.load(std::memory_order_acquire);
+            out.early_exit_taken       = early_exit_taken.load(std::memory_order_acquire);
+            out.early_exit_forced_full = early_exit_forced_full.load(std::memory_order_acquire);
+            return out;
+        }
+    };
+
     common_speculative_tier23_config             tier23_cfg;
-    common_speculative_tier23_stats              tier23_stats;
+    mutable std::mutex                           tier23_stats_mu;
+    tier23_atomic_stats                          tier23_stats;
     bool                                         tier23_tree_enabled = false;
     std::unique_ptr<self_spec_controller>        self_spec_ctl;
     std::unique_ptr<vocab_shortlist_planner>     vocab_planner;
@@ -4220,6 +4261,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         /* .policy              = */ policy,
         /* .has_hybrid_pair     = */ has_hybrid_pair,
         /* .tier23_cfg          = */ tier23_cfg,
+        /* .tier23_stats_mu     = */ {},
         /* .tier23_stats        = */ {},
         /* .tier23_tree_enabled = */ tier23_cfg.spec_tree,
         /* .self_spec_ctl       = */ {},
@@ -4237,7 +4279,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         result->early_exit_ctl = std::make_unique<dense_early_exit_controller>();
     }
     if (tier23_cfg.any_enabled()) {
-        SPC_INF("tier23 speculative wiring active: spec_tree=%d, self_spec=%d, vocab_shortlist=%d, dense_early_exit=%d\n",
+        SPC_INF("tier23 opt-in API ready (standby; awaiting caller dispatch): spec_tree=%d, self_spec=%d, vocab_shortlist=%d, dense_early_exit=%d\n",
                 tier23_cfg.spec_tree ? 1 : 0,
                 tier23_cfg.self_spec ? 1 : 0,
                 tier23_cfg.vocab_shortlist ? 1 : 0,
@@ -4641,7 +4683,8 @@ void common_speculative_print_stats(const common_speculative * spec) {
     }
 
     if (spec->tier23_cfg.any_enabled()) {
-        const auto & s = spec->tier23_stats;
+        common_speculative_tier23_stats s;
+        common_speculative_get_tier23_stats(spec, s);
         SPC_TRC("statistics tier23: tree=%d (calls=%" PRIu64 ", acc=%" PRIu64 ", kv_compact=%" PRIu64 ", kept=%" PRIu64 ", drop=%" PRIu64 "), "
                 "self_spec=%d (plans=%" PRIu64 ", commits=%" PRIu64 ", skew_rej=%" PRIu64 "), "
                 "vocab_shortlist=%d (calls=%" PRIu64 ", hits=%" PRIu64 ", full_fb=%" PRIu64 "), "
@@ -4675,7 +4718,8 @@ bool common_speculative_get_tier23_stats(
         out = common_speculative_tier23_stats{};
         return false;
     }
-    out = spec->tier23_stats;
+    std::lock_guard<std::mutex> lock(spec->tier23_stats_mu);
+    out = spec->tier23_stats.snapshot();
     return true;
 }
 
@@ -4704,6 +4748,210 @@ dense_early_exit_status common_speculative_init_dense_early_exit(
         return dense_early_exit_status::NOT_INITIALIZED;
     }
     return spec->early_exit_ctl->init(cfg);
+}
+
+// Verify probabilistic tree proposals with exact target marginal.
+// - When branch_proposals is null, samples directly from target_probs[u] and
+//   follows any matching child node (zero distribution shift on scalar-prob or
+//   deduplicated sibling trees).
+// - When branch_proposals is non-null, runs SpecInfer Alg. 1 sequential
+//   residual sampling across the caller's full un-deduplicated independent
+//   proposal sequence and distributions.
+static spec_tree_verify_result common_speculative_verify_prob_exact(
+        const spec_draft_tree &                                               tree,
+        const std::vector<std::vector<float>> &                               target_probs,
+        uint64_t                                                              seed,
+        const std::vector<std::vector<float>> *                               draft_probs,
+        const std::vector<std::vector<common_speculative_branch_proposal>> *  branch_proposals) {
+    spec_tree_verify_result res;
+    const size_t n = tree.size();
+    if (n == 0) {
+        res.status = spec_tree_status::ERR_EMPTY_TREE;
+        return res;
+    }
+    if (target_probs.size() != n) {
+        res.status = spec_tree_status::ERR_SIZE_MISMATCH;
+        return res;
+    }
+    if (draft_probs != nullptr && draft_probs->size() != n) {
+        res.status = spec_tree_status::ERR_SIZE_MISMATCH;
+        return res;
+    }
+    if (branch_proposals != nullptr && branch_proposals->size() != n) {
+        res.status = spec_tree_status::ERR_SIZE_MISMATCH;
+        return res;
+    }
+
+    const auto & nodes = tree.nodes();
+    std::vector<std::vector<double>> norm_target(n);
+    std::vector<std::vector<std::vector<double>>> norm_branch;
+    if (branch_proposals != nullptr) {
+        norm_branch.resize(n);
+    }
+
+    const size_t vocab = target_probs[0].size();
+    for (size_t i = 0; i < n; ++i) {
+        if (target_probs[i].size() != vocab) {
+            res.status = spec_tree_status::ERR_SIZE_MISMATCH;
+            return res;
+        }
+        if (!spec_tree_detail::normalize_distribution(target_probs[i], norm_target[i])) {
+            res.status = spec_tree_status::ERR_INVALID_DISTRIBUTION;
+            return res;
+        }
+        if (draft_probs != nullptr) {
+            std::vector<double> tmp_draft;
+            if ((*draft_probs)[i].size() != vocab ||
+                !spec_tree_detail::normalize_distribution((*draft_probs)[i], tmp_draft)) {
+                res.status = spec_tree_status::ERR_INVALID_DISTRIBUTION;
+                return res;
+            }
+        }
+        for (int32_t child_id : nodes[i].children) {
+            if (child_id < 0 || static_cast<size_t>(child_id) >= n) {
+                res.status = spec_tree_status::ERR_INVALID_PARENT;
+                return res;
+            }
+            const int32_t ctok = nodes[static_cast<size_t>(child_id)].token;
+            if (ctok < 0 || static_cast<size_t>(ctok) >= vocab) {
+                res.status = spec_tree_status::ERR_INVALID_TOKEN;
+                return res;
+            }
+        }
+        if (branch_proposals != nullptr) {
+            const auto & props = (*branch_proposals)[i];
+            norm_branch[i].resize(props.size());
+            for (size_t j = 0; j < props.size(); ++j) {
+                const auto & prop = props[j];
+                if (prop.token < 0 || static_cast<size_t>(prop.token) >= vocab) {
+                    res.status = spec_tree_status::ERR_INVALID_TOKEN;
+                    return res;
+                }
+                if (prop.draft_dist.size() != vocab ||
+                    !spec_tree_detail::normalize_distribution(prop.draft_dist, norm_branch[i][j])) {
+                    res.status = spec_tree_status::ERR_INVALID_DISTRIBUTION;
+                    return res;
+                }
+            }
+        }
+    }
+
+    auto find_matching_child = [&](size_t u, int32_t tok) -> int32_t {
+        for (int32_t child_id : nodes[u].children) {
+            if (nodes[static_cast<size_t>(child_id)].token == tok) {
+                return child_id;
+            }
+        }
+        return -1;
+    };
+
+    uint64_t rng = seed;
+    int32_t cur = 0;
+    res.accepted_node_ids.push_back(0);
+    size_t steps = 0;
+
+    while (steps < n) {
+        const size_t u = static_cast<size_t>(cur);
+        const std::vector<double> & p = norm_target[u];
+
+        if (branch_proposals == nullptr) {
+            // Exact target marginal: sample directly from p and follow matching child.
+            const int32_t tok = spec_tree_detail::sample_categorical(p, rng);
+            if (tok < 0) {
+                res = {};
+                res.status = spec_tree_status::ERR_INVALID_DISTRIBUTION;
+                return res;
+            }
+            const int32_t matched_child = find_matching_child(u, tok);
+            if (matched_child < 0) {
+                res.bonus_token = tok;
+                res.has_bonus   = true;
+                break;
+            }
+            res.accepted_node_ids.push_back(matched_child);
+            res.accepted_tokens.push_back(tok);
+            cur = matched_child;
+            ++steps;
+            continue;
+        }
+
+        // SpecInfer Alg. 1 sequential residual sampling over caller-supplied
+        // full un-deduplicated independent per-branch proposal distributions.
+        const auto & props = (*branch_proposals)[u];
+        const auto & prop_dists = norm_branch[u];
+        std::vector<double> residual = p;
+        bool accepted = false;
+        int32_t accepted_tok = -1;
+        int32_t matched_child = -1;
+
+        for (size_t j = 0; j < props.size(); ++j) {
+            const size_t tok = static_cast<size_t>(props[j].token);
+            const std::vector<double> & q = prop_dists[j];
+            const double q_tok = q[tok];
+            const double alpha = (q_tok > 0.0)
+                ? std::min(1.0, residual[tok] / q_tok)
+                : 0.0;
+            const double u_rand = spec_tree_detail::splitmix64_uniform01(rng);
+
+            if (u_rand < alpha) {
+                accepted = true;
+                accepted_tok = props[j].token;
+                matched_child = find_matching_child(u, accepted_tok);
+                break;
+            }
+
+            std::vector<double> next_res(residual.size(), 0.0);
+            double next_sum = 0.0;
+            for (size_t t = 0; t < residual.size(); ++t) {
+                const double rv = std::max(0.0, residual[t] - q[t]);
+                next_res[t] = rv;
+                next_sum += rv;
+            }
+            if (!std::isfinite(next_sum) || next_sum <= 0.0) {
+                break;
+            }
+            const double inv_sum = 1.0 / next_sum;
+            for (double & rv : next_res) {
+                rv *= inv_sum;
+            }
+            residual = std::move(next_res);
+        }
+
+        if (accepted) {
+            if (matched_child >= 0) {
+                res.accepted_node_ids.push_back(matched_child);
+                res.accepted_tokens.push_back(accepted_tok);
+                cur = matched_child;
+                ++steps;
+                continue;
+            }
+            // Accepted token was not present in tree (e.g. pruned); emit as
+            // bonus token so target marginal remains exact.
+            res.bonus_token = accepted_tok;
+            res.has_bonus   = true;
+            break;
+        }
+
+        int32_t bonus = -1;
+        if (spec_tree_detail::vector_sum(residual) > 0.0) {
+            bonus = spec_tree_detail::sample_categorical(residual, rng);
+        }
+        if (bonus < 0) {
+            bonus = spec_tree_detail::sample_categorical(p, rng);
+        }
+        if (bonus < 0) {
+            res = {};
+            res.status = spec_tree_status::ERR_INVALID_DISTRIBUTION;
+            return res;
+        }
+        res.bonus_token = bonus;
+        res.has_bonus   = true;
+        break;
+    }
+
+    res.keep_indices = res.accepted_node_ids;
+    res.status       = spec_tree_status::OK;
+    return res;
 }
 
 common_speculative_tree_verify_outcome common_speculative_verify_tree(
@@ -4740,7 +4988,8 @@ common_speculative_tree_verify_outcome common_speculative_verify_tree(
     if (has_greedy) {
         out.verify = req.tree->verify_greedy_tree(*req.target_argmax_tokens);
     } else {
-        out.verify = req.tree->verify_prob_tree(*req.target_probs, req.seed, req.draft_probs);
+        out.verify = common_speculative_verify_prob_exact(
+                *req.tree, *req.target_probs, req.seed, req.draft_probs, req.branch_proposals);
     }
     if (!out.verify.ok()) {
         out.status = out.verify.status;
@@ -4765,20 +5014,25 @@ common_speculative_tree_verify_outcome common_speculative_verify_tree(
         rows_discarded = static_cast<uint64_t>(req.kv_rows_in->size() - out.kv_rows_compacted.size());
     }
 
-    auto bump_stats = [&](common_speculative_tier23_stats & st) {
-        ++st.tree_verify_calls;
-        st.tree_accepted_tokens += static_cast<uint64_t>(out.verify.n_accepted());
-        if (out.kv_compacted) {
-            ++st.tree_kv_compactions;
-            st.tree_kv_rows_kept += rows_kept;
-            st.tree_kv_rows_discarded += rows_discarded;
-        }
-    };
+    const uint64_t n_acc = static_cast<uint64_t>(out.verify.n_accepted());
     if (spec != nullptr) {
-        bump_stats(spec->tier23_stats);
+        std::lock_guard<std::mutex> lock(spec->tier23_stats_mu);
+        common_speculative_sat_add_u64(spec->tier23_stats.tree_verify_calls, 1);
+        common_speculative_sat_add_u64(spec->tier23_stats.tree_accepted_tokens, n_acc);
+        if (out.kv_compacted) {
+            common_speculative_sat_add_u64(spec->tier23_stats.tree_kv_compactions, 1);
+            common_speculative_sat_add_u64(spec->tier23_stats.tree_kv_rows_kept, rows_kept);
+            common_speculative_sat_add_u64(spec->tier23_stats.tree_kv_rows_discarded, rows_discarded);
+        }
     }
     if (stats_out != nullptr) {
-        bump_stats(*stats_out);
+        common_speculative_sat_add_u64(stats_out->tree_verify_calls, 1);
+        common_speculative_sat_add_u64(stats_out->tree_accepted_tokens, n_acc);
+        if (out.kv_compacted) {
+            common_speculative_sat_add_u64(stats_out->tree_kv_compactions, 1);
+            common_speculative_sat_add_u64(stats_out->tree_kv_rows_kept, rows_kept);
+            common_speculative_sat_add_u64(stats_out->tree_kv_rows_discarded, rows_discarded);
+        }
     }
 
     out.status = spec_tree_status::OK;
@@ -4801,10 +5055,11 @@ self_spec_draft_plan common_speculative_plan_self_spec(
 
     auto bump_skew = [&]() {
         if (spec != nullptr) {
-            ++spec->tier23_stats.self_spec_skew_rejects;
+            std::lock_guard<std::mutex> lock(spec->tier23_stats_mu);
+            common_speculative_sat_add_u64(spec->tier23_stats.self_spec_skew_rejects, 1);
         }
         if (stats_out != nullptr) {
-            ++stats_out->self_spec_skew_rejects;
+            common_speculative_sat_add_u64(stats_out->self_spec_skew_rejects, 1);
         }
     };
 
@@ -4820,10 +5075,11 @@ self_spec_draft_plan common_speculative_plan_self_spec(
     plan = ctl->plan_draft_step(n_draft);
     if (plan.status == self_spec_status::OK) {
         if (spec != nullptr) {
-            ++spec->tier23_stats.self_spec_draft_plans;
+            std::lock_guard<std::mutex> lock(spec->tier23_stats_mu);
+            common_speculative_sat_add_u64(spec->tier23_stats.self_spec_draft_plans, 1);
         }
         if (stats_out != nullptr) {
-            ++stats_out->self_spec_draft_plans;
+            common_speculative_sat_add_u64(stats_out->self_spec_draft_plans, 1);
         }
     } else if (plan.status == self_spec_status::KV_SKEW_DETECTED) {
         bump_skew();
@@ -4846,12 +5102,25 @@ self_spec_status common_speculative_commit_self_spec(
         return self_spec_status::INVALID_STATE;
     }
 
+    // Validate all draft and target token IDs BEFORE touching any watermark.
+    for (int32_t tok : draft_tokens) {
+        if (tok < 0) {
+            return self_spec_status::INVALID_STATE;
+        }
+    }
+    for (int32_t tok : target_tokens) {
+        if (tok < 0) {
+            return self_spec_status::INVALID_STATE;
+        }
+    }
+
     auto bump_skew = [&]() {
         if (spec != nullptr) {
-            ++spec->tier23_stats.self_spec_skew_rejects;
+            std::lock_guard<std::mutex> lock(spec->tier23_stats_mu);
+            common_speculative_sat_add_u64(spec->tier23_stats.self_spec_skew_rejects, 1);
         }
         if (stats_out != nullptr) {
-            ++stats_out->self_spec_skew_rejects;
+            common_speculative_sat_add_u64(stats_out->self_spec_skew_rejects, 1);
         }
     };
 
@@ -4892,12 +5161,25 @@ self_spec_status common_speculative_commit_self_spec(
     }
 
     if (spec != nullptr) {
-        ++spec->tier23_stats.self_spec_commits;
+        std::lock_guard<std::mutex> lock(spec->tier23_stats_mu);
+        common_speculative_sat_add_u64(spec->tier23_stats.self_spec_commits, 1);
     }
     if (stats_out != nullptr) {
-        ++stats_out->self_spec_commits;
+        common_speculative_sat_add_u64(stats_out->self_spec_commits, 1);
     }
     return self_spec_status::OK;
+}
+
+self_spec_status common_speculative_abort_self_spec(
+        common_speculative *   spec,
+        self_spec_controller * ctl_override) {
+    self_spec_controller * ctl = ctl_override != nullptr
+        ? ctl_override
+        : (spec != nullptr ? spec->self_spec_ctl.get() : nullptr);
+    if (ctl == nullptr || !ctl->is_initialized()) {
+        return self_spec_status::INVALID_STATE;
+    }
+    return ctl->abort_draft();
 }
 
 common_speculative_vocab_shortlist_result common_speculative_apply_vocab_shortlist(
@@ -4916,19 +5198,20 @@ common_speculative_vocab_shortlist_result common_speculative_apply_vocab_shortli
 
     auto bump_stats = [&](bool used_full) {
         if (spec != nullptr) {
-            ++spec->tier23_stats.vocab_shortlist_calls;
+            std::lock_guard<std::mutex> lock(spec->tier23_stats_mu);
+            common_speculative_sat_add_u64(spec->tier23_stats.vocab_shortlist_calls, 1);
             if (used_full) {
-                ++spec->tier23_stats.vocab_full_fallbacks;
+                common_speculative_sat_add_u64(spec->tier23_stats.vocab_full_fallbacks, 1);
             } else {
-                ++spec->tier23_stats.vocab_shortlist_hits;
+                common_speculative_sat_add_u64(spec->tier23_stats.vocab_shortlist_hits, 1);
             }
         }
         if (stats_out != nullptr) {
-            ++stats_out->vocab_shortlist_calls;
+            common_speculative_sat_add_u64(stats_out->vocab_shortlist_calls, 1);
             if (used_full) {
-                ++stats_out->vocab_full_fallbacks;
+                common_speculative_sat_add_u64(stats_out->vocab_full_fallbacks, 1);
             } else {
-                ++stats_out->vocab_shortlist_hits;
+                common_speculative_sat_add_u64(stats_out->vocab_shortlist_hits, 1);
             }
         }
     };
@@ -4951,10 +5234,20 @@ common_speculative_vocab_shortlist_result common_speculative_apply_vocab_shortli
                 res.status = proj_st;
                 return res;
             }
+            res.used_full_vocab = true;
+            res.is_lossless = true;
+            res.needs_full_eval = false;
+            res.status = vocab_shortlist_status::ok;
+            bump_stats(true);
+            return res;
         }
-        res.used_full_vocab = true;
-        res.is_lossless = true;
-        res.status = vocab_shortlist_status::ok;
+        // Full-vocab evaluation is required but no LM-head weights/inputs were
+        // provided: fail closed rather than claiming ok/lossless with empty logits.
+        res.logits.clear();
+        res.used_full_vocab = false;
+        res.is_lossless = false;
+        res.needs_full_eval = true;
+        res.status = vocab_shortlist_status::full_eval_required;
         bump_stats(true);
         return res;
     };
@@ -4996,6 +5289,7 @@ common_speculative_vocab_shortlist_result common_speculative_apply_vocab_shortli
         res.tail_bound.upper_bound = -std::numeric_limits<double>::infinity();
         res.used_full_vocab = (res.plan.rows_computed == res.plan.full_vocab_size);
         res.is_lossless = true;
+        res.needs_full_eval = false;
         res.status = vocab_shortlist_status::ok;
         bump_stats(res.used_full_vocab);
         return res;
@@ -5039,6 +5333,7 @@ common_speculative_vocab_shortlist_result common_speculative_apply_vocab_shortli
     res.logits = std::move(sl_logits);
     res.used_full_vocab = (res.plan.rows_computed == res.plan.full_vocab_size);
     res.is_lossless = res.used_full_vocab || res.plan.is_lossless;
+    res.needs_full_eval = false;
     res.status = vocab_shortlist_status::ok;
     bump_stats(res.used_full_vocab);
     return res;
@@ -5066,6 +5361,7 @@ common_speculative_dense_early_exit_result common_speculative_eval_dense_early_e
     }
 
     int32_t last_obs_token = -1;
+    int32_t last_obs_layer = -1;
     if (req.observations != nullptr) {
         for (const auto & obs : *req.observations) {
             const dense_early_exit_status obs_st = ctl->observe_layer(
@@ -5075,6 +5371,7 @@ common_speculative_dense_early_exit_result common_speculative_eval_dense_early_e
                 res.status = obs_st;
                 return res;
             }
+            last_obs_layer = obs.layer_index;
             last_obs_token = obs.top1_token_id;
             if (!res.token_decision.force_full_pass &&
                 res.last_layer_decision.action == dense_early_exit_action::EXIT_EARLY) {
@@ -5089,16 +5386,29 @@ common_speculative_dense_early_exit_result common_speculative_eval_dense_early_e
         return res;
     }
 
+    int32_t final_tok = -1;
     if (res.token_decision.force_full_pass || !res.exited_early) {
         res.exited_early = false;
-        res.executed_layers = ctl->config().n_layers;
-    }
-
-    const int32_t final_tok = (req.final_token_id >= 0) ? req.final_token_id : last_obs_token;
-    if (final_tok < 0) {
-        ctl->abort_token();
-        res.status = dense_early_exit_status::INVALID_INPUT;
-        return res;
+        const int32_t n_layers = ctl->config().n_layers;
+        const bool saw_final_layer_obs = (last_obs_layer == n_layers - 1);
+        const bool full_pass_confirmed = req.final_layer_completed || saw_final_layer_obs;
+        final_tok = (req.final_token_id >= 0)
+            ? req.final_token_id
+            : (saw_final_layer_obs ? last_obs_token : -1);
+        if (!full_pass_confirmed || final_tok < 0) {
+            ctl->abort_token();
+            res.executed_layers = (last_obs_layer >= 0) ? (last_obs_layer + 1) : 0;
+            res.status = dense_early_exit_status::INVALID_STATE;
+            return res;
+        }
+        res.executed_layers = n_layers;
+    } else {
+        final_tok = (req.final_token_id >= 0) ? req.final_token_id : last_obs_token;
+        if (final_tok < 0) {
+            ctl->abort_token();
+            res.status = dense_early_exit_status::INVALID_INPUT;
+            return res;
+        }
     }
 
     const dense_early_exit_status fin_st = ctl->finish_token(
@@ -5114,20 +5424,24 @@ common_speculative_dense_early_exit_result common_speculative_eval_dense_early_e
         return res;
     }
 
-    auto bump_stats = [&](common_speculative_tier23_stats & st) {
-        ++st.early_exit_calls;
+    if (spec != nullptr) {
+        std::lock_guard<std::mutex> lock(spec->tier23_stats_mu);
+        common_speculative_sat_add_u64(spec->tier23_stats.early_exit_calls, 1);
         if (res.exited_early) {
-            ++st.early_exit_taken;
+            common_speculative_sat_add_u64(spec->tier23_stats.early_exit_taken, 1);
         }
         if (res.token_decision.force_full_pass) {
-            ++st.early_exit_forced_full;
+            common_speculative_sat_add_u64(spec->tier23_stats.early_exit_forced_full, 1);
         }
-    };
-    if (spec != nullptr) {
-        bump_stats(spec->tier23_stats);
     }
     if (stats_out != nullptr) {
-        bump_stats(*stats_out);
+        common_speculative_sat_add_u64(stats_out->early_exit_calls, 1);
+        if (res.exited_early) {
+            common_speculative_sat_add_u64(stats_out->early_exit_taken, 1);
+        }
+        if (res.token_decision.force_full_pass) {
+            common_speculative_sat_add_u64(stats_out->early_exit_forced_full, 1);
+        }
     }
 
     res.status = dense_early_exit_status::OK;

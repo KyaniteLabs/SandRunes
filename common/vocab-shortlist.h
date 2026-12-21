@@ -40,6 +40,7 @@ enum class vocab_shortlist_status : uint8_t {
     invalid_cluster_spec,
     invalid_logit_value,
     empty_shortlist,
+    full_eval_required,
 };
 
 inline const char * vocab_shortlist_status_str(vocab_shortlist_status status) {
@@ -53,6 +54,7 @@ inline const char * vocab_shortlist_status_str(vocab_shortlist_status status) {
         case vocab_shortlist_status::invalid_cluster_spec: return "invalid_cluster_spec";
         case vocab_shortlist_status::invalid_logit_value:  return "invalid_logit_value";
         case vocab_shortlist_status::empty_shortlist:      return "empty_shortlist";
+        case vocab_shortlist_status::full_eval_required:   return "full_eval_required";
     }
     return "unknown";
 }
@@ -931,7 +933,8 @@ public:
     //   - shortlist_logits is empty or contains any NaN/Inf,
     //   - tail_upper_bound is NaN or +/-Inf,
     //   - min_margin is negative, NaN, or +/-Inf, or
-    //   - max(shortlist_logits) - tail_upper_bound < min_margin.
+    //   - max(shortlist_logits) - tail_upper_bound <= min_margin
+    //     (strict lead required so omitted lower-ID tokens cannot win ties).
     static bool needs_full_vocab_fallback(
             const float * shortlist_logits,
             size_t n_logits,
@@ -962,7 +965,7 @@ public:
         if (!std::isfinite(margin)) {
             return true;
         }
-        return margin < min_margin;
+        return margin <= min_margin;
     }
 
     static bool needs_full_vocab_fallback(

@@ -8,6 +8,9 @@
 #include "vocab-shortlist.h"
 #include "dense-early-exit.h"
 
+#include <atomic>
+#include <limits>
+
 struct common_speculative;
 
 // comma separated list the provided types
@@ -130,11 +133,13 @@ using common_speculative_init_result_ptr = std::unique_ptr<common_speculative_in
 common_speculative_init_result_ptr common_speculative_init_from_params(common_params & params, llama_model * model_tgt, llama_context * ctx_tgt);
 
 // -----------------------------------------------------------------------------
-// Tier 2-3 opt-in runtime wiring (SP-03, SP-02, KV-11, MO-11)
+// Tier 2-3 opt-in standby helper API (SP-03, SP-02, KV-11, MO-11)
 //
 // All flags default to false when unset; existing common_speculative_* paths
-// are unchanged unless explicitly opted in. Set env vars must be exact "0" or
-// "1"; any other value fails closed with an error message.
+// are unchanged and these helpers are NOT auto-dispatched inside the normal
+// common_speculative_draft() loop (standby API awaiting runtime caller
+// dispatch). Set env vars must be exact "0" or "1"; any other value fails
+// closed with an error message.
 // -----------------------------------------------------------------------------
 
 struct common_speculative_tier23_config {
@@ -167,6 +172,32 @@ struct common_speculative_tier23_stats {
     uint64_t early_exit_taken       = 0;
     uint64_t early_exit_forced_full = 0;
 };
+
+// Saturating addition helpers for Tier 2-3 telemetry counters.
+// Never wraps past UINT64_MAX.
+inline uint64_t common_speculative_sat_add_u64(
+        std::atomic<uint64_t> & counter,
+        uint64_t                delta) {
+    uint64_t cur = counter.load(std::memory_order_relaxed);
+    for (;;) {
+        const uint64_t next = (delta > std::numeric_limits<uint64_t>::max() - cur)
+            ? std::numeric_limits<uint64_t>::max()
+            : (cur + delta);
+        if (counter.compare_exchange_weak(
+                cur, next, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+            return next;
+        }
+    }
+}
+
+inline uint64_t common_speculative_sat_add_u64(
+        uint64_t & counter,
+        uint64_t   delta) {
+    counter = (delta > std::numeric_limits<uint64_t>::max() - counter)
+        ? std::numeric_limits<uint64_t>::max()
+        : (counter + delta);
+    return counter;
+}
 
 // Parse SANDRUNE_SPEC_TREE, SANDRUNE_SELF_SPEC, SANDRUNE_VOCAB_SHORTLIST, and
 // SANDRUNE_DENSE_EARLY_EXIT fail-closed (unset -> false, "0"/"1" -> bool,
@@ -202,14 +233,27 @@ dense_early_exit_status common_speculative_init_dense_early_exit(
         const dense_early_exit_config & cfg);
 
 // SP-03: Tree speculative verification + causal mask + KV-row compaction.
+// Full un-deduplicated per-branch proposal entry required to enable SpecInfer
+// Alg. 1 sequential residual sampling.
+struct common_speculative_branch_proposal {
+    int32_t            token = -1;
+    std::vector<float> draft_dist;
+};
+
 struct common_speculative_tree_verify_request {
-    const spec_draft_tree *                 tree                 = nullptr;
-    int64_t                                 base_pos             = 0;
-    const std::vector<int32_t> *            target_argmax_tokens = nullptr;
-    const std::vector<std::vector<float>> * target_probs         = nullptr;
-    const std::vector<std::vector<float>> * draft_probs          = nullptr;
-    uint64_t                                seed                 = 0;
-    const std::vector<int32_t> *            kv_rows_in           = nullptr;
+    const spec_draft_tree *                                          tree                 = nullptr;
+    int64_t                                                          base_pos             = 0;
+    const std::vector<int32_t> *                                     target_argmax_tokens = nullptr;
+    const std::vector<std::vector<float>> *                          target_probs         = nullptr;
+    const std::vector<std::vector<float>> *                          draft_probs          = nullptr;
+    // Optional per-node full independent proposal sequence (preserving any
+    // duplicate draws). SpecInfer Alg. 1 residual sampling runs ONLY when this
+    // pointer is non-null. Otherwise (scalar-prob mode or deduplicated sibling
+    // trees) verification samples directly from target_probs and follows
+    // matching tree children for an exact target marginal with zero shift.
+    const std::vector<std::vector<common_speculative_branch_proposal>> * branch_proposals = nullptr;
+    uint64_t                                                         seed                 = 0;
+    const std::vector<int32_t> *                                     kv_rows_in           = nullptr;
 };
 
 struct common_speculative_tree_verify_outcome {
@@ -242,6 +286,12 @@ self_spec_status common_speculative_commit_self_spec(
         self_spec_controller *            ctl_override = nullptr,
         common_speculative_tier23_stats * stats_out    = nullptr);
 
+// Abort any pending draft on the owned (or overridden) self-spec controller
+// and restore all layer KV watermarks to committed_pos.
+self_spec_status common_speculative_abort_self_spec(
+        common_speculative *   spec,
+        self_spec_controller * ctl_override = nullptr);
+
 // KV-11: Vocab shortlist projection with lossless full-vocab fallback guard.
 struct common_speculative_vocab_shortlist_request {
     const std::vector<int32_t> * context_tokens         = nullptr;
@@ -263,8 +313,9 @@ struct common_speculative_vocab_shortlist_result {
     std::vector<float>         logits;
     bool                       used_full_vocab = false;
     bool                       is_lossless     = false;
+    bool                       needs_full_eval = false;
 
-    bool ok() const { return status == vocab_shortlist_status::ok; }
+    bool ok() const { return status == vocab_shortlist_status::ok && !needs_full_eval; }
 };
 
 common_speculative_vocab_shortlist_result common_speculative_apply_vocab_shortlist(
@@ -276,10 +327,14 @@ common_speculative_vocab_shortlist_result common_speculative_apply_vocab_shortli
 // MO-11: Dense early-exit token evaluation enforcing mandatory full pass on
 // prefill, recurrent/SSM layers, and max_kv_lag bounds.
 struct common_speculative_dense_early_exit_request {
-    int64_t                                           pos            = 0;
-    bool                                              is_prefill     = false;
-    const std::vector<dense_early_exit_observation> * observations   = nullptr;
-    int32_t                                           final_token_id = -1;
+    int64_t                                           pos                   = 0;
+    bool                                              is_prefill            = false;
+    const std::vector<dense_early_exit_observation> * observations          = nullptr;
+    int32_t                                           final_token_id        = -1;
+    // Required true on prefill / forced-full-pass evaluations unless
+    // observations explicitly includes layer n_layers - 1. Prevents advancing
+    // layer L-1's exact KV watermark on incomplete early-layer observations.
+    bool                                              final_layer_completed = false;
 };
 
 struct common_speculative_dense_early_exit_result {

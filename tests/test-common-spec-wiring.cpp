@@ -1,11 +1,13 @@
 #include "speculative.h"
 
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <limits>
 #include <map>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -194,6 +196,156 @@ void test_verify_tree_greedy_prob_and_kv_compaction() {
     const std::vector<int32_t> short_kv = { 1, 2 };
     req.kv_rows_in = &short_kv;
     CHECK(common_speculative_verify_tree(nullptr, req, &stats).status == spec_tree_status::ERR_SIZE_MISMATCH);
+
+    // Fail-closed: malformed branch_proposals.
+    std::vector<std::vector<common_speculative_branch_proposal>> bad_props(1);
+    prob_req.branch_proposals = &bad_props;
+    CHECK(common_speculative_verify_tree(nullptr, prob_req, &stats).status == spec_tree_status::ERR_SIZE_MISMATCH);
+
+    std::vector<std::vector<common_speculative_branch_proposal>> bad_tok_props(tree.size());
+    bad_tok_props[0].push_back({ -1, std::vector<float>(vocab, 1.0f) });
+    prob_req.branch_proposals = &bad_tok_props;
+    CHECK(common_speculative_verify_tree(nullptr, prob_req, &stats).status == spec_tree_status::ERR_INVALID_TOKEN);
+
+    std::vector<std::vector<common_speculative_branch_proposal>> bad_dist_props(tree.size());
+    bad_dist_props[0].push_back({ 10, std::vector<float>(vocab, 0.0f) });
+    prob_req.branch_proposals = &bad_dist_props;
+    CHECK(common_speculative_verify_tree(nullptr, prob_req, &stats).status == spec_tree_status::ERR_INVALID_DISTRIBUTION);
+}
+
+void test_verify_tree_sampling_distribution_exact() {
+    constexpr int32_t k_trials = 60000;
+    constexpr double  k_tol    = 0.015;
+    const std::vector<float> q_unif = { 1.0f / 3.0f, 1.0f / 3.0f, 1.0f / 3.0f };
+
+    auto emitted_first = [](const spec_tree_verify_result & r) -> int32_t {
+        if (!r.accepted_tokens.empty()) {
+            return r.accepted_tokens[0];
+        }
+        return r.has_bonus ? r.bonus_token : -1;
+    };
+
+    // Case 1: Scalar-probability mode (draft_probs == nullptr) with target
+    // (.50, .30, .20) and uniform child token 0 (draft_prob = 1/3).
+    // Token 0 MUST land within tight tolerance of 50% (not 100%!).
+    {
+        spec_draft_tree tree(1, 8, 4);
+        int32_t c0 = -1;
+        CHECK(tree.add_child(0, 0, &c0, 1.0f / 3.0f) == spec_tree_status::OK);
+        const std::vector<std::vector<float>> t_probs = {
+            { 0.50f, 0.30f, 0.20f },
+            { 0.50f, 0.30f, 0.20f },
+        };
+
+        int32_t counts[3] = { 0, 0, 0 };
+        for (int32_t i = 0; i < k_trials; ++i) {
+            common_speculative_tree_verify_request req;
+            req.tree         = &tree;
+            req.base_pos     = 0;
+            req.target_probs = &t_probs;
+            req.seed         = 0x12345678ULL + static_cast<uint64_t>(i);
+            const auto out = common_speculative_verify_tree(nullptr, req);
+            CHECK(out.ok());
+            const int32_t tok = emitted_first(out.verify);
+            CHECK(tok >= 0 && tok < 3);
+            if (tok >= 0 && tok < 3) {
+                ++counts[tok];
+            }
+        }
+        const double p0 = static_cast<double>(counts[0]) / k_trials;
+        const double p1 = static_cast<double>(counts[1]) / k_trials;
+        const double p2 = static_cast<double>(counts[2]) / k_trials;
+        CHECK(std::fabs(p0 - 0.50) <= k_tol);
+        CHECK(std::fabs(p1 - 0.30) <= k_tol);
+        CHECK(std::fabs(p2 - 0.20) <= k_tol);
+    }
+
+    // Case 2: Deduplicated 3-draw sibling tree from uniform q without
+    // full per-branch proposal sequence, target (.45, .35, .20).
+    // Token 0 MUST land within tight tolerance of 45%.
+    {
+        uint64_t draw_rng = 0xabcdef0123456789ULL;
+        int32_t counts[3] = { 0, 0, 0 };
+        for (int32_t i = 0; i < k_trials; ++i) {
+            spec_draft_tree tree(1, 8, 4);
+            bool seen[3] = { false, false, false };
+            for (int d = 0; d < 3; ++d) {
+                const int32_t tok = spec_tree_detail::sample_categorical(
+                        { 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0 }, draw_rng);
+                if (!seen[tok]) {
+                    seen[tok] = true;
+                    CHECK(tree.add_child(0, tok, nullptr, 1.0f / 3.0f) == spec_tree_status::OK);
+                }
+            }
+            const std::vector<std::vector<float>> t_probs(tree.size(), { 0.45f, 0.35f, 0.20f });
+            const std::vector<std::vector<float>> d_probs(tree.size(), q_unif);
+
+            common_speculative_tree_verify_request req;
+            req.tree         = &tree;
+            req.base_pos     = 0;
+            req.target_probs = &t_probs;
+            req.draft_probs  = &d_probs;
+            req.seed         = 0x99887766ULL + static_cast<uint64_t>(i);
+            const auto out = common_speculative_verify_tree(nullptr, req);
+            CHECK(out.ok());
+            const int32_t tok = emitted_first(out.verify);
+            CHECK(tok >= 0 && tok < 3);
+            if (tok >= 0 && tok < 3) {
+                ++counts[tok];
+            }
+        }
+        const double p0 = static_cast<double>(counts[0]) / k_trials;
+        const double p1 = static_cast<double>(counts[1]) / k_trials;
+        const double p2 = static_cast<double>(counts[2]) / k_trials;
+        CHECK(std::fabs(p0 - 0.45) <= k_tol);
+        CHECK(std::fabs(p1 - 0.35) <= k_tol);
+        CHECK(std::fabs(p2 - 0.20) <= k_tol);
+    }
+
+    // Case 3: Explicit full un-deduplicated branch_proposals enables
+    // SpecInfer Alg. 1 sequential residual sampling with exact target (.50, .30, .20).
+    {
+        uint64_t draw_rng = 0x55aa55aa11223344ULL;
+        int32_t counts[3] = { 0, 0, 0 };
+        for (int32_t i = 0; i < k_trials; ++i) {
+            spec_draft_tree tree(1, 8, 4);
+            std::vector<common_speculative_branch_proposal> root_props;
+            root_props.reserve(3);
+            bool seen[3] = { false, false, false };
+            for (int d = 0; d < 3; ++d) {
+                const int32_t tok = spec_tree_detail::sample_categorical(
+                        { 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0 }, draw_rng);
+                root_props.push_back({ tok, q_unif });
+                if (!seen[tok]) {
+                    seen[tok] = true;
+                    CHECK(tree.add_child(0, tok, nullptr, 1.0f / 3.0f) == spec_tree_status::OK);
+                }
+            }
+            const std::vector<std::vector<float>> t_probs(tree.size(), { 0.50f, 0.30f, 0.20f });
+            std::vector<std::vector<common_speculative_branch_proposal>> all_props(tree.size());
+            all_props[0] = std::move(root_props);
+
+            common_speculative_tree_verify_request req;
+            req.tree             = &tree;
+            req.base_pos         = 0;
+            req.target_probs     = &t_probs;
+            req.branch_proposals = &all_props;
+            req.seed             = 0x44332211ULL + static_cast<uint64_t>(i);
+            const auto out = common_speculative_verify_tree(nullptr, req);
+            CHECK(out.ok());
+            const int32_t tok = emitted_first(out.verify);
+            CHECK(tok >= 0 && tok < 3);
+            if (tok >= 0 && tok < 3) {
+                ++counts[tok];
+            }
+        }
+        const double p0 = static_cast<double>(counts[0]) / k_trials;
+        const double p1 = static_cast<double>(counts[1]) / k_trials;
+        const double p2 = static_cast<double>(counts[2]) / k_trials;
+        CHECK(std::fabs(p0 - 0.50) <= k_tol);
+        CHECK(std::fabs(p1 - 0.30) <= k_tol);
+        CHECK(std::fabs(p2 - 0.20) <= k_tol);
+    }
 }
 
 void test_self_spec_plan_and_commit_watermarks() {
@@ -248,6 +400,46 @@ void test_self_spec_plan_and_commit_watermarks() {
     CHECK(common_speculative_commit_self_spec(nullptr, draft_toks, target_toks, vplan, &ctl, &stats) == self_spec_status::INVALID_STATE);
     CHECK(ctl.is_kv_synchronized());
     CHECK(ctl.committed_pos() == 19);
+
+    // Invalid token IDs ({-1, -1}) must fail closed BEFORE mutating any watermark.
+    const auto dp2 = common_speculative_plan_self_spec(nullptr, 2, &ctl, &stats);
+    CHECK(dp2.status == self_spec_status::OK);
+    CHECK(ctl.is_draft_pending());
+    CHECK(ctl.layer_kv_len_at(0) == 21);
+    CHECK(ctl.layer_kv_len_at(4) == 19);
+    CHECK(common_speculative_commit_self_spec(nullptr, { -1, -1 }, { -1, -1, 5 }, vplan, &ctl, &stats) != self_spec_status::OK);
+    CHECK(ctl.is_draft_pending());
+    CHECK(ctl.committed_pos() == 19);
+    CHECK(ctl.layer_kv_len_at(0) == 21);
+    CHECK(ctl.layer_kv_len_at(4) == 19);
+    CHECK(stats.self_spec_commits == 1);
+
+    // Negative target bonus token must also fail closed with zero mutation.
+    CHECK(common_speculative_commit_self_spec(nullptr, { 10, 20 }, { 10, 20, -5 }, vplan, &ctl, &stats) != self_spec_status::OK);
+    CHECK(ctl.is_draft_pending());
+    CHECK(ctl.committed_pos() == 19);
+    CHECK(ctl.layer_kv_len_at(0) == 21);
+    CHECK(stats.self_spec_commits == 1);
+
+    // Abort cleanly restores committed watermarks on all layers.
+    CHECK(common_speculative_abort_self_spec(nullptr, &ctl) == self_spec_status::OK);
+    CHECK(!ctl.is_draft_pending());
+    CHECK(ctl.is_kv_synchronized());
+    CHECK(ctl.committed_pos() == 19);
+    CHECK(ctl.layer_kv_len_at(0) == 19);
+    CHECK(ctl.layer_kv_len_at(3) == 19);
+    CHECK(ctl.layer_kv_len_at(4) == 19);
+    CHECK(ctl.layer_kv_len_at(11) == 19);
+
+    // Aborting with no pending draft or null/uninit controller fails closed.
+    CHECK(common_speculative_abort_self_spec(nullptr, &ctl) == self_spec_status::INVALID_STATE);
+    CHECK(common_speculative_abort_self_spec(nullptr, &uninit_ctl) == self_spec_status::INVALID_STATE);
+    CHECK(common_speculative_abort_self_spec(nullptr, nullptr) == self_spec_status::INVALID_STATE);
+
+    // Subsequent draft step succeeds cleanly after abort.
+    const auto dp3 = common_speculative_plan_self_spec(nullptr, 2, &ctl, &stats);
+    CHECK(dp3.status == self_spec_status::OK);
+    CHECK(common_speculative_abort_self_spec(nullptr, &ctl) == self_spec_status::OK);
 }
 
 void test_vocab_shortlist_and_lossless_fallback() {
@@ -314,7 +506,7 @@ void test_vocab_shortlist_and_lossless_fallback() {
     CHECK(nan_fb.is_lossless);
     CHECK(stats.vocab_full_fallbacks == 2);
 
-    // Uninitialized cluster radii fail closed to full vocab.
+    // Uninitialized cluster radii without lm_head fail closed with full_eval_required.
     vocab_shortlist_planner no_radii;
     CHECK(no_radii.init(vocab_size) == vocab_shortlist_status::ok);
     CHECK(no_radii.set_frequency_shortlist({ 0, 1 }) == vocab_shortlist_status::ok);
@@ -330,10 +522,41 @@ void test_vocab_shortlist_and_lossless_fallback() {
     const std::vector<float> precomputed = { 10.0f, 9.0f, 8.5f };
     req.shortlist_logits     = &precomputed;
     const auto rad_fb = common_speculative_apply_vocab_shortlist(nullptr, req, &no_radii, &stats);
-    CHECK(rad_fb.ok());
-    CHECK(rad_fb.used_full_vocab);
-    CHECK(rad_fb.is_lossless);
+    CHECK(!rad_fb.ok());
+    CHECK(rad_fb.needs_full_eval);
+    CHECK(rad_fb.status == vocab_shortlist_status::full_eval_required);
+    CHECK(!rad_fb.used_full_vocab);
+    CHECK(!rad_fb.is_lossless);
+    CHECK(rad_fb.logits.empty());
     CHECK(stats.vocab_full_fallbacks == 3);
+
+    // Argmax tie-break: shortlist token 1 score 7.0 vs omitted tail bound 7.0
+    // with min_margin=0.0 MUST require full-vocab evaluation.
+    vocab_shortlist_planner tie_planner;
+    CHECK(tie_planner.init(4) == vocab_shortlist_status::ok);
+    CHECK(tie_planner.set_frequency_shortlist({ 1 }) == vocab_shortlist_status::ok);
+    const std::vector<float> tie_logits = { 7.0f };
+    common_speculative_vocab_shortlist_request tie_req;
+    tie_req.shortlist_logits     = &tie_logits;
+    tie_req.has_explicit_tail_ub = true;
+    tie_req.explicit_tail_ub     = 7.0;
+    tie_req.min_margin           = 0.0;
+    const auto tie_res = common_speculative_apply_vocab_shortlist(nullptr, tie_req, &tie_planner, &stats);
+    CHECK(!tie_res.ok());
+    CHECK(tie_res.needs_full_eval);
+    CHECK(tie_res.status == vocab_shortlist_status::full_eval_required);
+    CHECK(!tie_res.used_full_vocab);
+    CHECK(!tie_res.is_lossless);
+    CHECK(tie_res.logits.empty());
+    CHECK(stats.vocab_full_fallbacks == 4);
+
+    // Strictly higher shortlist lead passes without fallback.
+    tie_req.explicit_tail_ub = std::nextafter(7.0, 6.0);
+    const auto lead_res = common_speculative_apply_vocab_shortlist(nullptr, tie_req, &tie_planner, &stats);
+    CHECK(lead_res.ok());
+    CHECK(!lead_res.needs_full_eval);
+    CHECK(lead_res.logits == tie_logits);
+    CHECK(stats.vocab_shortlist_hits == 2);
 }
 
 void test_dense_early_exit_guards_and_execution() {
@@ -363,22 +586,54 @@ void test_dense_early_exit_guards_and_execution() {
 
     common_speculative_tier23_stats stats;
 
-    // Prefill must force full pass even when confidence is high.
+    // Prefill with only early-layer observation and no final_layer_completed
+    // MUST fail closed without advancing layer L-1 exact KV watermark.
     std::vector<dense_early_exit_observation> confident_obs = {
         make_obs(0, 7, 0.95, 0.02, 0.05),
         make_obs(1, 7, 0.95, 0.02, 0.05),
         make_obs(2, 7, 0.96, 0.01, 0.04),
     };
+    const std::vector<dense_early_exit_observation> layer0_only = {
+        make_obs(0, 7, 0.95, 0.02, 0.05),
+    };
+    common_speculative_dense_early_exit_request bad_prefill_req;
+    bad_prefill_req.pos          = 0;
+    bad_prefill_req.is_prefill   = true;
+    bad_prefill_req.observations = &layer0_only;
+    const auto bad_prefill_res = common_speculative_eval_dense_early_exit(nullptr, bad_prefill_req, &ctl, &stats);
+    CHECK(!bad_prefill_res.ok());
+    CHECK(bad_prefill_res.executed_layers < cfg.n_layers);
+    CHECK(ctl.kv_exact_pos(cfg.n_layers - 1) == -1);
+    CHECK(ctl.last_pos() == -1);
+
+    // final_layer_completed=false with final_token_id set still fails closed on early obs.
+    bad_prefill_req.final_token_id = 7;
+    const auto bad_prefill_tok = common_speculative_eval_dense_early_exit(nullptr, bad_prefill_req, &ctl, &stats);
+    CHECK(!bad_prefill_tok.ok());
+    CHECK(bad_prefill_tok.executed_layers < cfg.n_layers);
+    CHECK(ctl.kv_exact_pos(cfg.n_layers - 1) == -1);
+
+    // final_layer_completed=true without final_token_id or final-layer obs fails closed.
+    bad_prefill_req.final_token_id        = -1;
+    bad_prefill_req.final_layer_completed = true;
+    const auto bad_prefill_notok = common_speculative_eval_dense_early_exit(nullptr, bad_prefill_req, &ctl, &stats);
+    CHECK(!bad_prefill_notok.ok());
+    CHECK(ctl.kv_exact_pos(cfg.n_layers - 1) == -1);
+
+    // Prefill must force full pass even when confidence is high (with explicit completion).
     common_speculative_dense_early_exit_request prefill_req;
-    prefill_req.pos          = 0;
-    prefill_req.is_prefill   = true;
-    prefill_req.observations = &confident_obs;
+    prefill_req.pos                   = 0;
+    prefill_req.is_prefill            = true;
+    prefill_req.observations          = &confident_obs;
+    prefill_req.final_token_id        = 7;
+    prefill_req.final_layer_completed = true;
     const auto prefill_res = common_speculative_eval_dense_early_exit(nullptr, prefill_req, &ctl, &stats);
     CHECK(prefill_res.ok());
     CHECK(prefill_res.token_decision.force_full_pass);
     CHECK(prefill_res.token_decision.reason == dense_early_exit_reason::PREFILL_FORCED_FULL);
     CHECK(!prefill_res.exited_early);
     CHECK(prefill_res.executed_layers == 8);
+    CHECK(ctl.kv_exact_pos(7) == 0);
 
     // Decode token 1 exits early at layer 2 (3 executed layers).
     common_speculative_dense_early_exit_request dec1_req;
@@ -391,18 +646,32 @@ void test_dense_early_exit_guards_and_execution() {
     CHECK(dec1_res.exited_early);
     CHECK(dec1_res.executed_layers == 3);
     CHECK(dec1_res.last_layer_decision.exit_layer == 2);
+    CHECK(ctl.kv_exact_pos(7) == 0);
 
-    // Decode token 2 hits max_kv_lag (pos 2 - exact 0 == 2) -> forced full pass!
+    // Decode token 2 hits max_kv_lag: incomplete early obs MUST NOT advance layer 7.
+    common_speculative_dense_early_exit_request dec2_bad;
+    dec2_bad.pos          = 2;
+    dec2_bad.is_prefill   = false;
+    dec2_bad.observations = &confident_obs;
+    const auto dec2_bad_res = common_speculative_eval_dense_early_exit(nullptr, dec2_bad, &ctl, &stats);
+    CHECK(!dec2_bad_res.ok());
+    CHECK(dec2_bad_res.executed_layers < 8);
+    CHECK(ctl.kv_exact_pos(7) == 0);
+
+    // Decode token 2 with final-layer observation commits full pass without flag.
+    std::vector<dense_early_exit_observation> full_obs = confident_obs;
+    full_obs.push_back(make_obs(7, 11, 0.90, 0.05, 0.10));
     common_speculative_dense_early_exit_request dec2_req;
     dec2_req.pos          = 2;
     dec2_req.is_prefill   = false;
-    dec2_req.observations = &confident_obs;
+    dec2_req.observations = &full_obs;
     const auto dec2_res = common_speculative_eval_dense_early_exit(nullptr, dec2_req, &ctl, &stats);
     CHECK(dec2_res.ok());
     CHECK(dec2_res.token_decision.force_full_pass);
     CHECK(dec2_res.token_decision.reason == dense_early_exit_reason::KV_LAG_FORCED_FULL);
     CHECK(!dec2_res.exited_early);
     CHECK(dec2_res.executed_layers == 8);
+    CHECK(ctl.kv_exact_pos(7) == 2);
 
     CHECK(stats.early_exit_calls == 3);
     CHECK(stats.early_exit_taken == 1);
@@ -416,16 +685,128 @@ void test_dense_early_exit_guards_and_execution() {
     CHECK(rec_ctl.init(rec_cfg) == dense_early_exit_status::OK);
 
     common_speculative_dense_early_exit_request rec_req;
-    rec_req.pos            = 0;
-    rec_req.is_prefill     = false;
-    rec_req.observations   = &confident_obs;
-    rec_req.final_token_id = 7;
+    rec_req.pos                   = 0;
+    rec_req.is_prefill            = false;
+    rec_req.observations          = &confident_obs;
+    rec_req.final_token_id        = 7;
+    rec_req.final_layer_completed = true;
     const auto rec_res = common_speculative_eval_dense_early_exit(nullptr, rec_req, &rec_ctl, &stats);
     CHECK(rec_res.ok());
     CHECK(rec_res.token_decision.force_full_pass);
     CHECK(rec_res.token_decision.reason == dense_early_exit_reason::RECURRENT_SSM_FORCED_FULL);
     CHECK(!rec_res.exited_early);
     CHECK(rec_res.executed_layers == 8);
+    CHECK(rec_ctl.kv_exact_pos(7) == 0);
+}
+
+void test_tier23_stats_saturation_and_atomicity() {
+    const uint64_t umax = std::numeric_limits<uint64_t>::max();
+
+    // Atomic saturating add never wraps.
+    std::atomic<uint64_t> ac{ umax };
+    CHECK(common_speculative_sat_add_u64(ac, 1) == umax);
+    CHECK(ac.load() == umax);
+    ac.store(umax - 2);
+    CHECK(common_speculative_sat_add_u64(ac, 5) == umax);
+    CHECK(ac.load() == umax);
+
+    // Multi-threaded atomic increments preserve exact sum and saturate cleanly.
+    std::atomic<uint64_t> mt_sum{ 0 };
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 4; ++t) {
+        threads.emplace_back([&]() {
+            for (int i = 0; i < 5000; ++i) {
+                common_speculative_sat_add_u64(mt_sum, 1);
+            }
+        });
+    }
+    for (auto & th : threads) {
+        th.join();
+    }
+    CHECK(mt_sum.load() == 20000);
+
+    std::atomic<uint64_t> mt_sat{ umax - 10 };
+    threads.clear();
+    for (int t = 0; t < 4; ++t) {
+        threads.emplace_back([&]() {
+            for (int i = 0; i < 100; ++i) {
+                common_speculative_sat_add_u64(mt_sat, 1);
+            }
+        });
+    }
+    for (auto & th : threads) {
+        th.join();
+    }
+    CHECK(mt_sat.load() == umax);
+
+    // Helper API stats_out counters saturate at UINT64_MAX instead of wrapping.
+    common_speculative_tier23_stats sat;
+    sat.tree_verify_calls      = umax;
+    sat.tree_accepted_tokens   = umax;
+    sat.tree_kv_compactions    = umax;
+    sat.tree_kv_rows_kept      = umax;
+    sat.tree_kv_rows_discarded = umax;
+    sat.self_spec_draft_plans  = umax;
+    sat.self_spec_commits      = umax;
+    sat.self_spec_skew_rejects = umax;
+    sat.vocab_shortlist_calls  = umax;
+    sat.vocab_shortlist_hits   = umax;
+    sat.vocab_full_fallbacks   = umax;
+    sat.early_exit_calls       = umax;
+    sat.early_exit_taken       = umax;
+    sat.early_exit_forced_full = umax;
+
+    spec_draft_tree tree(10, 8, 4);
+    int32_t c1 = -1;
+    CHECK(tree.add_child(0, 11, &c1) == spec_tree_status::OK);
+    const std::vector<int32_t> argmax = { 11, 22 };
+    const std::vector<int32_t> kv_rows = { 1, 2 };
+    common_speculative_tree_verify_request t_req;
+    t_req.tree                 = &tree;
+    t_req.base_pos             = 0;
+    t_req.target_argmax_tokens = &argmax;
+    t_req.kv_rows_in           = &kv_rows;
+    CHECK(common_speculative_verify_tree(nullptr, t_req, &sat).ok());
+    CHECK(sat.tree_verify_calls == umax);
+    CHECK(sat.tree_accepted_tokens == umax);
+    CHECK(sat.tree_kv_compactions == umax);
+    CHECK(sat.tree_kv_rows_kept == umax);
+    CHECK(sat.tree_kv_rows_discarded == umax);
+
+    self_spec_config ss_cfg;
+    ss_cfg.n_layers   = 8;
+    ss_cfg.exit_layer = 3;
+    ss_cfg.draft_len  = 2;
+    ss_cfg.prompt_len = 4;
+    self_spec_controller ss_ctl;
+    CHECK(ss_ctl.init(ss_cfg) == self_spec_status::OK);
+    CHECK(common_speculative_plan_self_spec(nullptr, 2, &ss_ctl, &sat).status == self_spec_status::OK);
+    self_spec_verify_plan vp;
+    CHECK(common_speculative_commit_self_spec(nullptr, { 1, 2 }, { 1, 9, 8 }, vp, &ss_ctl, &sat) == self_spec_status::OK);
+    CHECK(sat.self_spec_draft_plans == umax);
+    CHECK(sat.self_spec_commits == umax);
+
+    vocab_shortlist_planner vs_p;
+    CHECK(vs_p.init(4) == vocab_shortlist_status::ok);
+    common_speculative_vocab_shortlist_request vs_req;
+    CHECK(!common_speculative_apply_vocab_shortlist(nullptr, vs_req, &vs_p, &sat).ok());
+    CHECK(sat.vocab_shortlist_calls == umax);
+    CHECK(sat.vocab_full_fallbacks == umax);
+
+    dense_early_exit_config ee_cfg;
+    ee_cfg.n_layers       = 4;
+    ee_cfg.min_exit_layer = 1;
+    ee_cfg.audit_every_n  = 0;
+    dense_early_exit_controller ee_ctl;
+    CHECK(ee_ctl.init(ee_cfg) == dense_early_exit_status::OK);
+    common_speculative_dense_early_exit_request ee_req;
+    ee_req.pos                   = 0;
+    ee_req.is_prefill            = true;
+    ee_req.final_token_id        = 3;
+    ee_req.final_layer_completed = true;
+    CHECK(common_speculative_eval_dense_early_exit(nullptr, ee_req, &ee_ctl, &sat).ok());
+    CHECK(sat.early_exit_calls == umax);
+    CHECK(sat.early_exit_forced_full == umax);
 }
 
 void test_common_speculative_object_wiring() {
@@ -468,8 +849,9 @@ void test_common_speculative_object_wiring() {
         CHECK(common_speculative_init_vocab_shortlist(spec.get(), 4) == vocab_shortlist_status::ok);
         common_speculative_vocab_shortlist_request vs_req;
         const auto vs_res = common_speculative_apply_vocab_shortlist(spec.get(), vs_req);
-        CHECK(vs_res.ok());
-        CHECK(vs_res.used_full_vocab);
+        CHECK(!vs_res.ok());
+        CHECK(vs_res.needs_full_eval);
+        CHECK(vs_res.status == vocab_shortlist_status::full_eval_required);
     } else {
         CHECK(common_speculative_init_vocab_shortlist(spec.get(), 4) == vocab_shortlist_status::invalid_vocab_size);
     }
@@ -482,9 +864,10 @@ void test_common_speculative_object_wiring() {
     if (loaded_cfg.dense_early_exit) {
         CHECK(common_speculative_init_dense_early_exit(spec.get(), ee_cfg) == dense_early_exit_status::OK);
         common_speculative_dense_early_exit_request ee_req;
-        ee_req.pos            = 0;
-        ee_req.is_prefill     = true;
-        ee_req.final_token_id = 3;
+        ee_req.pos                   = 0;
+        ee_req.is_prefill            = true;
+        ee_req.final_token_id        = 3;
+        ee_req.final_layer_completed = true;
         const auto ee_res = common_speculative_eval_dense_early_exit(spec.get(), ee_req);
         CHECK(ee_res.ok());
         CHECK(ee_res.token_decision.force_full_pass);
@@ -532,9 +915,11 @@ void test_common_speculative_object_wiring() {
 int main() {
     run_test("tier23_config_defaults_and_fail_closed", test_tier23_config_defaults_and_fail_closed);
     run_test("verify_tree_greedy_prob_and_kv_compaction", test_verify_tree_greedy_prob_and_kv_compaction);
+    run_test("verify_tree_sampling_distribution_exact", test_verify_tree_sampling_distribution_exact);
     run_test("self_spec_plan_and_commit_watermarks", test_self_spec_plan_and_commit_watermarks);
     run_test("vocab_shortlist_and_lossless_fallback", test_vocab_shortlist_and_lossless_fallback);
     run_test("dense_early_exit_guards_and_execution", test_dense_early_exit_guards_and_execution);
+    run_test("tier23_stats_saturation_and_atomicity", test_tier23_stats_saturation_and_atomicity);
     run_test("common_speculative_object_wiring", test_common_speculative_object_wiring);
 
     std::printf("Summary: %d / %d tests passed (%d failures)\n", g_tests_passed, g_tests, g_failures);
