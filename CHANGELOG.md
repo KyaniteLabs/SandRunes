@@ -2,11 +2,20 @@
 
 All notable changes to **SandRunes** (`KyaniteLabs/SandRunes`) are documented in this file.
 
-## [Unreleased]
+## [v0.10.0] - 2026-12-21
 
-Correctness, security, serving, and performance work landed on `main` after `v0.9.0` (PRs [#131](https://github.com/KyaniteLabs/SandRunes/pull/131) through [#253](https://github.com/KyaniteLabs/SandRunes/pull/253)). There is no version bump here: the current release remains `v0.9.0`, and these changes are being prepared for `v0.10.0`.
+**Full 96/96 Compute Multiplier Runtime & Executable Rollout, Structured Workflows, Plural `sandrunes` CLI Cohesion, Multi-Vendor Kernel Ports, and Cross-Platform Release Packaging** (PRs [#131](https://github.com/KyaniteLabs/SandRunes/pull/131) through [#274](https://github.com/KyaniteLabs/SandRunes/pull/274)).
 
-### Inference Component Rollups
+### Release Highlights (PRs #239, #254, #263, #266, #270-#274)
+
+- **Real Runtime & Executable Rollout for All 96/96 Compute Multipliers ([#263](https://github.com/KyaniteLabs/SandRunes/pull/263), [#266](https://github.com/KyaniteLabs/SandRunes/pull/266), [#270](https://github.com/KyaniteLabs/SandRunes/pull/270)):** Wired live execution for `KV-01` cross-slot radix `llama_memory_seq_cp` sharing (20.4x / 19.6x prompt latency speedup on Apple M4 Metal, ISWA-safe), `KV-04` sink + recent-window eviction, `KV-11` target `lm_head` zero-copy shortlist (`+5.5%` to `+12.7%` decode), `KV-08` in-RAM prefix snapshots, `SV-05` speculative draft cap, `SV-06` disk `.kvbin` prefix index, `SV-02` cache-aware scheduling, `SV-03` 2-stage disaggregated prefill/decode, `SV-04` live multi-node `ggml-rpc` preflight/split execution, `SV-07` shared-prefix `n>1` fan-out, `SV-10` bounded router result cache, `MO-08` adaptive `.kloop` tier routing, `MO-11`/`SP-02` dense early-exit & self-spec draft wiring, `MO-13` C++ confidence-threshold diffusion unmasking, `KE-05`/`TP-08` live Vulkan autotune & tensor-core dispatch, `KE-13` opt-in ViT 1x2 token merge, `SP-05` binary `common_ngram_cache_load` corpus builder, and executable fail-closed runners across all remaining offline/kernel-gated multipliers.
+- **Structured Workflows & Inkling Reliability ([#271](https://github.com/KyaniteLabs/SandRunes/pull/271)):** Added `X-Sandrune-Priority: interactive | normal | batch` preemption in `mesh_router.py`, live Jetson `d1-2b` pre-distiller (`tools/sandrune/d1_distiller.py`), and automatic `maxStorageBufferRange` `n_ctx` clamping in `src/llama-context.cpp` (preventing 1-byte Honeykrisp aborts on `Inkling-2-Mini --fit`).
+- **User-Facing Plural `SandRunes` / `sandrunes` Cohesion ([#273](https://github.com/KyaniteLabs/SandRunes/pull/273)):** Unified CLI (`sandrunes`, `sandrunes-tui`), opt-in web UI, docs, `PKGBUILD`, and CI display names on `SandRunes` / `sandrunes`, and added transparent `SANDRUNES_*` -> `SANDRUNE_*` env bridging with 100% backwards compatibility for `sandrune` and `SANDRUNE_*`.
+- **Newest-Model Catalog Recommender ([#254](https://github.com/KyaniteLabs/SandRunes/pull/254)):** Evidence-backed `sandrunes recommend` ranking with Apple Silicon Metal (`MTL0`) detection and decode tiers.
+- **Upstream Kernel Ports, Release CI, Homebrew & Platform Tools ([#272](https://github.com/KyaniteLabs/SandRunes/pull/272), [#274](https://github.com/KyaniteLabs/SandRunes/pull/274)):** Ported `llama.cpp#35177` (Inkling2 SWA copy skip), `llama.cpp#35234` (Vulkan Cody-Waite `2*pi` RoPE range reduction), and `llama.cpp#35144` (CUDA `Q3_K -> Q8_0` MMQ MMA upcast; verified `67/67` `MUL_MAT` + `19/19` `MUL_MAT_ID` + `16.79 TFLOPS` on RTX 2060 Max-Q `sm_75`). Added `.github/workflows/sandrune-release.yml`, Homebrew `tools/sandrune/packaging/sandrunes.rb`, Hermes 8-seat `:8088` batch-priority config generator, scrubbed `imatrix`/`d1-2b` corpus harvester, and PRQ zero-LUT quant moonshot evaluator (`-39.1%` RMSE at 2.5 bpw).
+- **Verified Fleet Receipts & Honest Falsifications ([#239](https://github.com/KyaniteLabs/SandRunes/pull/239)):** Recorded live Apple M4 `DFlash-2` + `LLGuidance` sweep (`n_max=3` locked at `38.94 t/s` code / `34.34 t/s` JSON = `78.7%` of `49.50 t/s` roof), M1 Pro `Cascade-3 -ub 512` (`+33.1%` prefill), and honest Steam Deck RDNA2 symmetric ABBA falsification of `IQ2_XS` Part B `sdot4` (`-12.9%` vs Part A `f16`).
+
+### Inference Component Rollups (PRs #131-#253)
 
 The three integration rollups below landed header-only C++17 components with standalone ASan/UBSan unit tests and pure-stdlib Python planners with unit tests. Their opt-in runtime and CLI wiring into `llama-server`, the speculative decoders, Vulkan dispatch, `mesh_router`, and `sandrune` is prepared as the next merge; until then each component is reachable through its unit test or its `python3 -m tools.sandrune.<module>` CLI.
 

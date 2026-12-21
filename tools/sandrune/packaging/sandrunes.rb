@@ -28,14 +28,14 @@ class Sandrunes < Formula
     libexec.install Dir["build/bin/*"]
     (libexec/"tools/sandrune").install Dir["tools/sandrune/*"]
 
-    (bin/"sandrune").write_env_script(
+    (bin/"sandrunes").write_env_script(
       libexec/"tools/sandrune/sandrune",
-      SANDRUNE_BIN_DIR: libexec,
+      SANDRUNES_BIN_DIR: libexec,
     )
-    bin.install_symlink "sandrune" => "sandrunes"
+    bin.install_symlink "sandrunes" => "sandrune"
   end
 
   test do
-    assert_match "sandrune", shell_output("#{bin}/sandrune --help")
+    assert_match "sandrunes", shell_output("#{bin}/sandrunes --help")
   end
 end
