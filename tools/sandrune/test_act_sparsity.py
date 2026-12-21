@@ -99,6 +99,41 @@ class TestProfileSparsity(unittest.TestCase):
         self.assertEqual(profile["per_layer"][0]["segments"], 2)
         self.assertAlmostEqual(profile["segment_sparsity"], 1.0)
 
+    def test_partial_tail_segment_element_weighted(self) -> None:
+        # Blocker 4: 32 live elements + 1 dead tail element -> 1/33, not 1/2.
+        row = [1.0] * 32 + [0.0]
+        profile = act.profile_activation_sparsity(
+            [row], threshold=0.0, segment_size=32
+        )
+        entry = profile["per_layer"][0]
+        expected = 1.0 / 33.0
+        self.assertEqual(entry["segments"], 2)
+        self.assertEqual(entry["dead_segment_count"], 1)
+        self.assertEqual(entry["dead_element_count"], 1)
+        self.assertAlmostEqual(entry["segment_sparsity"], expected)
+        self.assertAlmostEqual(entry["bandwidth_saved_fraction"], expected)
+        self.assertAlmostEqual(profile["segment_sparsity"], expected)
+        self.assertAlmostEqual(profile["bandwidth_saved_fraction"], expected)
+
+    def test_multi_layer_segment_sparsity_element_weighted(self) -> None:
+        # Layer 0: 64 elems, 32 dead (1 full dead seg); Layer 1: 1 elem, 1 dead.
+        # Element-weighted aggregate = (32 + 1) / (64 + 1) = 33 / 65.
+        rows = [[0.0] * 32 + [1.0] * 32, [0.0]]
+        profile = act.profile_activation_sparsity(
+            rows, threshold=0.0, segment_size=32
+        )
+        expected = 33.0 / 65.0
+        self.assertAlmostEqual(profile["segment_sparsity"], expected)
+        self.assertAlmostEqual(profile["bandwidth_saved_fraction"], expected)
+
+    def test_negative_zero_normalized_in_profile(self) -> None:
+        profile = act.profile_activation_sparsity(
+            [[-0.0, 1.0]], threshold=-0.0, segment_size=2
+        )
+        self.assertEqual(math.copysign(1.0, profile["threshold"]), 1.0)
+        self.assertEqual(math.copysign(1.0, profile["segment_sparsity"]), 1.0)
+        self.assertNotIn("-0.0", act.dumps_strict(profile))
+
 
 class TestPlanDispatch(unittest.TestCase):
     def _plan(self, profile: dict, **kwargs: object) -> dict:
@@ -133,6 +168,47 @@ class TestPlanDispatch(unittest.TestCase):
     def test_kld_at_boundary_passes(self) -> None:
         plan = self._plan(_make_profile(_relu_layers(dim=64)), kld_measured=0.02)
         self.assertEqual(plan["gate_status"], act.GATE_PASS)
+
+    def test_kld_above_one_fails_gate_not_value_error(self) -> None:
+        # Blocker 5: KL divergence is on [0, +inf), so 1.5 > 0.02 -> GATE_KLD_FAILED.
+        plan = self._plan(
+            _make_profile(_relu_layers(dim=64)), kld_measured=1.5, kld_max=0.02
+        )
+        self.assertEqual(plan["gate_status"], act.GATE_KLD_FAILED)
+        self.assertFalse(plan["gate_pass"])
+        self.assertEqual(plan["enabled_layers"], 0)
+        self.assertEqual(plan["kld_measured"], 1.5)
+
+    def test_kld_above_one_passes_when_within_kld_max(self) -> None:
+        plan = self._plan(
+            _make_profile(_relu_layers(dim=64)), kld_measured=1.5, kld_max=2.0
+        )
+        self.assertEqual(plan["gate_status"], act.GATE_PASS)
+        self.assertTrue(plan["gate_pass"])
+
+    def test_negative_zero_normalized_in_plan(self) -> None:
+        plan = self._plan(
+            _make_profile(_relu_layers(dim=64)),
+            kld_measured=-0.0,
+            kld_max=-0.0,
+            min_segment_sparsity=-0.0,
+        )
+        self.assertEqual(math.copysign(1.0, plan["kld_measured"]), 1.0)
+        self.assertEqual(math.copysign(1.0, plan["kld_max"]), 1.0)
+        self.assertEqual(math.copysign(1.0, plan["min_segment_sparsity"]), 1.0)
+        self.assertNotIn("-0.0", act.dumps_strict(plan))
+
+    def test_max_valid_dims_and_bpw_finite(self) -> None:
+        plan = act.plan_sparse_ffn_dispatch(
+            _make_profile(_relu_layers(dim=64)),
+            hidden_dim=act.MAX_DIM,
+            ffn_dim=act.MAX_DIM,
+            quant_bpw=64.0,
+            kld_measured=0.0,
+        )
+        self.assertTrue(math.isfinite(plan["dense_bytes_per_token_total"]))
+        self.assertTrue(math.isfinite(plan["sparse_bytes_per_token_total"]))
+        self.assertGreaterEqual(plan["predicted_decode_ffn_speedup"], 1.0)
 
     def test_min_segment_sparsity_threshold(self) -> None:
         profile = _make_profile(_relu_layers(dim=64))
@@ -198,21 +274,138 @@ class TestHardenedInputs(unittest.TestCase):
         with self.assertRaises(ValueError):
             act.profile_activation_sparsity([[1e13]])
 
-    def test_bad_segment_size(self) -> None:
+    def test_empty_layer_magnitudes_rejected(self) -> None:
+        # Blocker 1: empty outer list must raise ValueError, not ZeroDivisionError.
         with self.assertRaises(ValueError):
-            act.profile_activation_sparsity([[1.0]], segment_size=0)
+            act.profile_activation_sparsity([])
+
+    def test_negative_threshold_rejected(self) -> None:
+        with self.assertRaises(ValueError):
+            act.profile_activation_sparsity([[0.0]], threshold=-0.1)
+
+    def test_bad_segment_size(self) -> None:
+        for bad in (0, -4, True, 1.5, 10**9 + 1):
+            with self.subTest(segment_size=bad):
+                with self.assertRaises(ValueError):
+                    act.profile_activation_sparsity([[1.0]], segment_size=bad)  # type: ignore[arg-type]
+
+    def test_profile_bad_segment_size_rejected(self) -> None:
+        # Blocker 2: validate profile["segment_size"] strictly in plan path.
+        for bad in (None, True, False, 0, -1, 1.5, "32", 10**9 + 1):
+            with self.subTest(segment_size=bad):
+                profile = _make_profile(_relu_layers(dim=64))
+                if bad is None:
+                    del profile["segment_size"]
+                else:
+                    profile["segment_size"] = bad
+                with self.assertRaises(ValueError):
+                    act.plan_sparse_ffn_dispatch(
+                        profile, hidden_dim=512, ffn_dim=1024, quant_bpw=4.0
+                    )
+
+    def test_profile_bad_layer_id_rejected(self) -> None:
+        for bad in (None, True, False, -1, 1.5, "0", "0\x00", "0\n"):
+            with self.subTest(layer=bad):
+                profile = _make_profile(_relu_layers(dim=64))
+                if bad is None:
+                    del profile["per_layer"][0]["layer"]
+                else:
+                    profile["per_layer"][0]["layer"] = bad
+                with self.assertRaises(ValueError):
+                    act.plan_sparse_ffn_dispatch(
+                        profile, hidden_dim=512, ffn_dim=1024, quant_bpw=4.0
+                    )
 
     def test_bad_dims(self) -> None:
         profile = _make_profile(_relu_layers(dim=64))
-        with self.assertRaises(ValueError):
-            act.plan_sparse_ffn_dispatch(profile, hidden_dim=0, ffn_dim=4, quant_bpw=4.0)
+        for hd, fd in ((0, 4), (4, 0), (2**31, 4), (4, 2**31), (True, 4)):
+            with self.subTest(hidden_dim=hd, ffn_dim=fd):
+                with self.assertRaises(ValueError):
+                    act.plan_sparse_ffn_dispatch(
+                        profile, hidden_dim=hd, ffn_dim=fd, quant_bpw=4.0
+                    )
 
     def test_invalid_bpw(self) -> None:
         profile = _make_profile(_relu_layers(dim=64))
+        for bpw in (-1.0, 0.0, 64.1, float("nan"), float("inf")):
+            with self.subTest(quant_bpw=bpw):
+                with self.assertRaises(ValueError):
+                    act.plan_sparse_ffn_dispatch(
+                        profile, hidden_dim=4, ffn_dim=4, quant_bpw=bpw
+                    )
+
+    def test_negative_kld_rejected(self) -> None:
+        profile = _make_profile(_relu_layers(dim=64))
         with self.assertRaises(ValueError):
             act.plan_sparse_ffn_dispatch(
-                profile, hidden_dim=4, ffn_dim=4, quant_bpw=-1.0
+                profile, hidden_dim=4, ffn_dim=4, quant_bpw=4.0, kld_measured=-0.01
             )
+        with self.assertRaises(ValueError):
+            act.plan_sparse_ffn_dispatch(
+                profile, hidden_dim=4, ffn_dim=4, quant_bpw=4.0, kld_max=-0.01
+            )
+
+    def test_dumps_strict_non_finite_error_in_main(self) -> None:
+        # Blocker 3: dumps_strict failure inside main() exits 2 cleanly.
+        stderr = io.StringIO()
+        with (
+            unittest.mock.patch.object(
+                sys, "stdin", io.StringIO(json.dumps(_relu_layers()))
+            ),
+            unittest.mock.patch.object(
+                act, "dumps_strict", side_effect=OverflowError("boom\nline2")
+            ),
+            unittest.mock.patch.object(sys, "stderr", stderr),
+        ):
+            rc = act.main(["profile", "--json"])
+        self.assertEqual(rc, 2)
+        err = stderr.getvalue()
+        self.assertTrue(err.startswith("ERROR: "))
+        self.assertEqual(len(err.strip().splitlines()), 1)
+        self.assertNotIn("Traceback", err)
+
+    def test_sparse_bytes_zero_and_speedup_guard(self) -> None:
+        # Blocker 2: guard sparse_bytes <= 0.0 and speedup < 1.0 -> ValueError.
+        profile = act.profile_activation_sparsity(
+            [[0.0] * 48], threshold=0.0, segment_size=16
+        )
+        orig_norm = act._norm_zero
+        seen_three = 0
+
+        def fake_norm_zero_sparse(val: float) -> float:
+            nonlocal seen_three
+            if val == 3.0:
+                seen_three += 1
+                if seen_three == 2:
+                    return 0.0
+            return orig_norm(val)
+
+        with unittest.mock.patch.object(act, "_norm_zero", side_effect=fake_norm_zero_sparse):
+            with self.assertRaisesRegex(ValueError, "sparse_bytes must be finite and positive"):
+                act.plan_sparse_ffn_dispatch(
+                    profile,
+                    hidden_dim=512,
+                    ffn_dim=48,
+                    quant_bpw=8.0,
+                    kld_measured=0.0,
+                )
+
+        # dense_bytes = 2 * 48 * 512 * 8 / 8 = 49152.0; bitmap_bytes = 3.0; sparse_bytes = 3.0
+        # speedup = 49152.0 / 3.0 = 16384.0
+        def fake_norm_bad_speedup(val: float) -> float:
+            if val == 16384.0:
+                return 0.5
+            return orig_norm(val)
+
+        with unittest.mock.patch.object(act, "_norm_zero", side_effect=fake_norm_bad_speedup):
+            with self.assertRaisesRegex(ValueError, "predicted_ffn_speedup must be finite and >= 1.0"):
+                act.plan_sparse_ffn_dispatch(
+                    profile,
+                    hidden_dim=512,
+                    ffn_dim=48,
+                    quant_bpw=8.0,
+                    kld_measured=0.0,
+                )
 
     def test_schema_mismatch_rejected(self) -> None:
         profile = _make_profile(_relu_layers(dim=64))
@@ -300,8 +493,38 @@ class TestCli(unittest.TestCase):
         self.assertTrue(proc.stderr.startswith("ERROR: "))
 
     def test_cli_strict_json_payload_exit2(self) -> None:
-        proc = self._run("profile", stdin=json.dumps(_relu_layers())[:-1] + ',"x":1}')
-        self.assertEqual(proc.returncode, 2)
+        cases = {
+            "duplicate_keys": '{"a": 1, "a": 2}',
+            "nan": "[[NaN]]",
+            "overflow_1e400": "[[1e400]]",
+            "bom": "\ufeff[[0.0]]",
+            "depth_20000": "[" * 20000 + "]" * 20000,
+        }
+        for name, payload in cases.items():
+            with self.subTest(case=name):
+                proc = self._run("profile", "--json", stdin=payload)
+                self.assertEqual(proc.returncode, 2)
+                self.assertTrue(proc.stderr.startswith("ERROR: "))
+                self.assertEqual(len(proc.stderr.strip().splitlines()), 1)
+                self.assertNotIn("Traceback", proc.stderr)
+                self.assertEqual(proc.stdout, "")
+
+    def test_cli_empty_and_kld_gt_one(self) -> None:
+        proc_empty = self._run("profile", "--json", stdin="[]")
+        self.assertEqual(proc_empty.returncode, 2)
+        self.assertTrue(proc_empty.stderr.startswith("ERROR: "))
+        self.assertNotIn("Traceback", proc_empty.stderr)
+
+        profile = _make_profile(_relu_layers(dim=64))
+        proc_kld = self._run(
+            "plan", "--json", "--hidden-dim", "512", "--ffn-dim", "1024",
+            "--quant-bpw", "4.0", "--kld-measured", "1.5", "--kld-max", "0.02",
+            stdin=json.dumps(profile),
+        )
+        self.assertEqual(proc_kld.returncode, 0)
+        data = json.loads(proc_kld.stdout)
+        self.assertEqual(data["gate_status"], act.GATE_KLD_FAILED)
+        self.assertEqual(data["enabled_layers"], 0)
 
     def test_main_direct_no_traceback(self) -> None:
         with unittest.mock.patch.object(
