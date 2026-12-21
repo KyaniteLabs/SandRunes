@@ -784,7 +784,8 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
 
     // opt-in SV-02 cache-aware slot scoring (falls back to existing logic if unavailable)
     bool selected_by_cache_sched = false;
-    if (ret == nullptr && enable_cache_sched && has_text_tokens) {
+    if (ret == nullptr && enable_cache_sched && has_text_tokens &&
+            task.type == SERVER_TASK_TYPE_COMPLETION && task.params.cache_prompt && !task.is_stateless()) {
         server_cache_sched_config eff_cfg = cache_sched_config;
         eff_cfg.allow_busy_slot_wait = false;
 

@@ -984,4 +984,131 @@ inline bool verify_tile_plan_invariants(
     return false;
 }
 
+struct tc_tile_candidate {
+    uint32_t wg_m         = 0u;
+    uint32_t wg_n         = 0u;
+    uint32_t align        = 0u;
+    uint32_t narrow_n_max = 0u;
+    bool     has_pipeline = false;
+};
+
+struct tc_tile_override_result {
+    uint32_t       idx              = 0u;
+    bool           overridden       = false;
+    bool           enforce_fallback = false;
+    tc_status      status           = tc_status::OK;
+    tc_shader_path path             = tc_shader_path::SCALAR_FALLBACK;
+    uint32_t       plan_bm          = 0u;
+    uint32_t       plan_bn          = 0u;
+    uint32_t       plan_bk          = 0u;
+    const char *   reason           = "";
+};
+
+inline tc_tile_override_result select_pipeline_tier_from_plan(
+    const tc_device_caps &    caps,
+    const tc_matmul_shape &   shape,
+    const tc_tile_candidate * candidates,
+    uint32_t                  candidate_count,
+    uint32_t                  default_idx) noexcept {
+    tc_tile_override_result res {};
+    if (candidates == nullptr || candidate_count == 0u) {
+        res.idx    = default_idx;
+        res.status = tc_status::INVALID_ARGUMENT;
+        res.reason = "no_candidates";
+        return res;
+    }
+    if (default_idx >= candidate_count) {
+        default_idx = candidate_count - 1u;
+    }
+    res.idx = default_idx;
+
+    const tc_tile_plan plan = select_tensor_core_path(caps, shape);
+    const bool inv_ok = verify_tile_plan_invariants(caps, shape, plan);
+    res.status  = plan.status;
+    res.path    = plan.path;
+    res.plan_bm = plan.bm;
+    res.plan_bn = plan.bn;
+    res.plan_bk = plan.bk;
+    res.reason  = plan.reason;
+
+    if (!inv_ok) {
+        res.path             = tc_shader_path::SCALAR_FALLBACK;
+        res.enforce_fallback = true;
+        res.reason           = "invariant_check_failed";
+        return res;
+    }
+
+    const bool is_agx_bf16 = (caps.vendor == tc_vendor::APPLE_AGX) &&
+                             (shape.a_dtype == tc_op_dtype::BF16 || shape.b_dtype == tc_op_dtype::BF16);
+
+    if (plan.status == tc_status::FALSIFIED_GUARD_REJECTED) {
+        res.enforce_fallback = true;
+        if (is_agx_bf16 && candidates[default_idx].wg_m >= 128u && candidates[default_idx].wg_n >= 128u) {
+            uint32_t best_idx  = candidate_count;
+            uint64_t best_area = 0u;
+            for (uint32_t i = 0u; i < candidate_count; ++i) {
+                const tc_tile_candidate & c = candidates[i];
+                if (!c.has_pipeline || c.wg_m == 0u || c.wg_n == 0u) {
+                    continue;
+                }
+                if (c.narrow_n_max != 0u && shape.n > static_cast<int64_t>(c.narrow_n_max)) {
+                    continue;
+                }
+                if (c.wg_m >= 128u && c.wg_n >= 128u) {
+                    continue;
+                }
+                const uint64_t area = static_cast<uint64_t>(c.wg_m) * static_cast<uint64_t>(c.wg_n);
+                if (best_idx == candidate_count || area > best_area) {
+                    best_idx  = i;
+                    best_area = area;
+                }
+            }
+            if (best_idx < candidate_count) {
+                res.idx        = best_idx;
+                res.overridden = (best_idx != default_idx);
+            }
+        }
+        return res;
+    }
+
+    if (plan.status != tc_status::OK) {
+        if (plan.status == tc_status::SHMEM_EXCEEDED || plan.status == tc_status::ALIGNMENT_MISMATCH) {
+            res.enforce_fallback = true;
+        }
+        return res;
+    }
+
+    if (plan.path == tc_shader_path::SCALAR_FALLBACK) {
+        res.enforce_fallback = true;
+        return res;
+    }
+
+    // Preserve compiled narrow-N tiles for small batch widths.
+    if (candidates[default_idx].narrow_n_max != 0u &&
+        shape.n <= static_cast<int64_t>(candidates[default_idx].narrow_n_max)) {
+        return res;
+    }
+
+    for (uint32_t i = 0u; i < candidate_count; ++i) {
+        const tc_tile_candidate & c = candidates[i];
+        if (!c.has_pipeline || c.wg_m == 0u || c.wg_n == 0u) {
+            continue;
+        }
+        if (c.narrow_n_max != 0u && shape.n > static_cast<int64_t>(c.narrow_n_max)) {
+            continue;
+        }
+        if (is_agx_bf16 && c.wg_m >= 128u && c.wg_n >= 128u) {
+            continue;
+        }
+        if (c.wg_m == plan.bm && c.wg_n == plan.bn) {
+            res.idx        = i;
+            res.overridden = (i != default_idx);
+            return res;
+        }
+    }
+
+    res.reason = "no_matching_compiled_tile";
+    return res;
+}
+
 } // namespace ggml_vk_tc

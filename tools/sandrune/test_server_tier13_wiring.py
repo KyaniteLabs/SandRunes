@@ -289,8 +289,9 @@ class TestServerTier13Wiring(unittest.TestCase):
                 os.mkfifo(meta_fifo_path)
             self._expect_startup_fail({"SANDRUNE_PREFIX_INDEX_DIR": str(meta_fifo_dir)}, timeout=10.0)
 
-        # Incompatible model geometry: mcpm5.gguf is not an MLA model.
-        self._expect_startup_fail({"SANDRUNE_MLA_LATENT": "1"})
+        # Incompatible model geometry (mcpm5.gguf is non-MLA): Wave 4 fails closed
+        # gracefully at runtime with eligible=false (verified in test_server_wave4_kv_runtime.py);
+        # invalid env values still abort startup above.
 
         # Corrupt prefix-index.bin and prefix-index.meta must fail closed at startup.
         corrupt_dir = self.fixtures / "idx_corrupt"

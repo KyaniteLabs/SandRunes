@@ -34,10 +34,20 @@ from dataclasses import dataclass
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
+import re
+import statistics
+import subprocess
 import sys
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
+from .autotune_db import (
+    ABBA_VERDICT_WIN,
+    AUTOTUNE_DB_SCHEMA,
+    AutotuneDBError,
+    ShapeSpecializedAutotuneDB,
+)
 from .device_profiles import DEVICE_PROFILES, DeviceProfile, compute_occupancy
 from .kernel_space import QUANT_SPECS
 
@@ -1492,7 +1502,645 @@ def generate_valid_tile_genomes(
     return out
 
 
-# --- CLI (list | generate | validate) -------------------------------------------
+# --- KE-05 Autotune DB Seeder & Live ABBA Runner (QT-07 -> KE-05) ---------------
+
+_PROFILE_ALIASES: Dict[str, str] = {
+    "agx_0x6f": "apple_agx_m1",
+    "apple_agx_0x6f": "apple_agx_m1",
+    "agx": "apple_agx_m1",
+    "m1_0x6f": "apple_agx_m1",
+    "rdna2": "amd_rdna2",
+    "rdna3": "amd_rdna3",
+    "rdna4": "amd_rdna4",
+    "turing": "nvidia_turing",
+    "ada": "nvidia_ada",
+    "blackwell": "nvidia_blackwell",
+    "xe2": "intel_xe2",
+}
+
+_DEFAULT_SEED_DRIVER_VERSIONS: Dict[str, str] = {
+    "apple_agx_m1": "27.0.0",
+    "amd_rdna2": "24.2.0",
+    "amd_rdna3": "24.2.0",
+    "amd_rdna4": "25.0.0",
+    "nvidia_turing": "550.120",
+    "nvidia_ada": "560.35",
+    "nvidia_blackwell": "570.86",
+    "intel_xe2": "25.0.0",
+}
+
+_DEFAULT_SEED_DEVICE_IDS: Dict[str, str] = {
+    "apple_agx_m1": "0x0000006f",
+    "amd_rdna2": "0x73df",
+    "amd_rdna3": "0x744c",
+    "amd_rdna4": "0x7550",
+    "nvidia_turing": "0x1f15",
+    "nvidia_ada": "0x2684",
+    "nvidia_blackwell": "0x2b85",
+    "intel_xe2": "0xe20b",
+}
+
+_SUPPORTED_SEED_PROFILES: frozenset[str] = frozenset({
+    "apple_agx_m1",
+    "amd_rdna2",
+    "amd_rdna3",
+    "amd_rdna4",
+    "nvidia_turing",
+    "nvidia_ada",
+    "nvidia_blackwell",
+    "intel_xe2",
+})
+
+_TEST_BACKEND_OPS_US_RE = re.compile(r"([0-9]+(?:\.[0-9]+)?)\s*us/run")
+_LLAMA_BENCH_TABLE_RE = re.compile(r"\|\s*[^|]*?(?:pp|tg)\s*[0-9]+\s*\|\s*([0-9]+(?:\.[0-9]+)?)\s*(?:\+/-|\u00b1)")
+
+
+def _make_seed_candidate(
+    *,
+    gpu_vendor: str,
+    device_id: str,
+    driver_version: str,
+    op: str,
+    quant: str,
+    kv_type: str,
+    m: int,
+    n: int,
+    k: int,
+    config: Dict[str, Any],
+    notes: str,
+) -> Dict[str, Any]:
+    key = {
+        "gpu_vendor": _strict_str(gpu_vendor, "gpu_vendor"),
+        "device_id": _strict_str(device_id, "device_id"),
+        "driver_version": _strict_str(driver_version, "driver_version"),
+        "op": _strict_str(op, "op"),
+        "quant": _strict_str(quant, "quant"),
+        "kv_type": _strict_str(kv_type, "kv_type"),
+        "m": _strict_int(m, "m"),
+        "n": _strict_int(n, "n"),
+        "k": _strict_int(k, "k"),
+    }
+    digest = hashlib.sha256(
+        _strict_json_dumps({"key": key, "config": config}).encode("ascii")
+    ).hexdigest()[:16]
+    return {
+        "schema": AUTOTUNE_DB_SCHEMA,
+        "status": "CANDIDATE_UNVERIFIED",
+        "verdict": "INCONCLUSIVE",
+        "candidate_id": digest,
+        "key": key,
+        "config": config,
+        "notes": notes,
+    }
+
+
+def _agx_0x6f_seed_configs(
+    *,
+    quant: str,
+    op: str,
+    include_agx_moe_id: bool,
+) -> List[Tuple[str, Dict[str, Any], str]]:
+    """Verified AGX 0x6f Honeykrisp tile candidates (never emits falsified tiles)."""
+    specs: List[Tuple[str, Dict[str, Any], str]] = []
+    # New Wave 2 8-warp 128x16 BK=32 s_warptile_mmqid (13 KiB shmem -> 2 WGs/core).
+    s_mmqid_cfg = {
+        "profile_id": "apple_agx_m1",
+        "tile_bm": 128,
+        "tile_bn": 16,
+        "tile_bk": 32,
+        "wm": 16,
+        "wn": 16,
+        "mma_m": 8,
+        "mma_n": 8,
+        "mma_k": 8,
+        "n_warps": 8,
+        "num_stages": 1,
+        "split_k": 1,
+        "coopmat": True,
+        "pipeline_name": "mul_mat_id_s_128x16_bk32",
+        "env_overrides": {"GGML_VK_AGX_ID_S_128X16": "1"},
+    }
+    m_mmqid_cfg = {
+        "profile_id": "apple_agx_m1",
+        "tile_bm": 128,
+        "tile_bn": 32,
+        "tile_bk": 32,
+        "wm": 16,
+        "wn": 32,
+        "mma_m": 8,
+        "mma_n": 8,
+        "mma_k": 8,
+        "n_warps": 8,
+        "num_stages": 1,
+        "split_k": 1,
+        "coopmat": True,
+        "pipeline_name": "mul_mat_id_m_128x32_bk32",
+        "env_overrides": {"GGML_VK_AGX_ID_BK": "32"},
+    }
+    l_mmqid_cfg = {
+        "profile_id": "apple_agx_m1",
+        "tile_bm": 128,
+        "tile_bn": 64,
+        "tile_bk": 32,
+        "wm": 16,
+        "wn": 64,
+        "mma_m": 8,
+        "mma_n": 8,
+        "mma_k": 8,
+        "n_warps": 8,
+        "num_stages": 1,
+        "split_k": 1,
+        "coopmat": True,
+        "pipeline_name": "mul_mat_id_l_128x64_bk32",
+        "env_overrides": {"GGML_VK_AGX_ID_BK": "32"},
+    }
+    m_dense_cfg = {
+        "profile_id": "apple_agx_m1",
+        "tile_bm": 64,
+        "tile_bn": 64,
+        "tile_bk": 64,
+        "wm": 32,
+        "wn": 32,
+        "mma_m": 8,
+        "mma_n": 8,
+        "mma_k": 8,
+        "n_warps": 4,
+        "num_stages": 1,
+        "split_k": 1,
+        "coopmat": True,
+        "pipeline_name": "mul_mm_m_64x64_bk64",
+        "env_overrides": {"HK_ENABLE_COOPMAT": "1"},
+    }
+    l_dense_cfg = {
+        "profile_id": "apple_agx_m1",
+        "tile_bm": 128,
+        "tile_bn": 128,
+        "tile_bk": 64,
+        "wm": 32,
+        "wn": 32,
+        "mma_m": 8,
+        "mma_n": 8,
+        "mma_k": 8,
+        "n_warps": 16,
+        "num_stages": 1,
+        "split_k": 1,
+        "coopmat": True,
+        "pipeline_name": "mul_mm_l_128x128_bk64",
+        "env_overrides": {"HK_ENABLE_COOPMAT": "1"},
+    }
+
+    is_moe_op = op in ("mul_mat_id", "mul_mm_id", "mul_mmq_id")
+    if include_agx_moe_id or is_moe_op:
+        moe_op = op if is_moe_op else "mul_mm_id"
+        specs.append((moe_op, s_mmqid_cfg, "AGX 0x6f 8-warp 128x16 BK=32 s_warptile_mmqid (13 KiB shmem, 2 WGs/core)"))
+        specs.append((moe_op, m_mmqid_cfg, "AGX 0x6f 8-warp 128x32 BK=32 m_warptile_mmqid (10.1 KiB shmem)"))
+        specs.append((moe_op, l_mmqid_cfg, "AGX 0x6f 8-warp 128x64 BK=32 l_warptile_mmqid (12.25 KiB shmem)"))
+
+    if not is_moe_op:
+        specs.append((op, m_dense_cfg, "AGX 0x6f 4-warp 64x64 BK=64 m_warptile (16.0 KiB shmem)"))
+        # Never emit BF16 128x128 on AGX (255 GPRs / 241 spills).
+        if quant.lower() != "bf16":
+            specs.append((op, l_dense_cfg, "AGX 0x6f 16-warp 128x128 BK=64 l_warptile (32.0 KiB exact f16acc)"))
+    return specs
+
+
+def _resolve_seed_profile_id(device_profile: Union[VendorMatrixProfile, DeviceProfile, str]) -> Tuple[str, str, Optional[VendorMatrixProfile], Optional[DeviceProfile]]:
+    if isinstance(device_profile, VendorMatrixProfile):
+        return (device_profile.name, device_profile.vendor, device_profile, None)
+    if isinstance(device_profile, DeviceProfile):
+        canon = _PROFILE_ALIASES.get(device_profile.name, device_profile.name)
+        return (canon, device_profile.vendor, VENDOR_MATRIX_PROFILES.get(canon), device_profile)
+    raw = _strict_str(device_profile, "device_profile")
+    canon = _PROFILE_ALIASES.get(raw, raw)
+    if canon in VENDOR_MATRIX_PROFILES:
+        vp = VENDOR_MATRIX_PROFILES[canon]
+        return (vp.name, vp.vendor, vp, None)
+    if canon in DEVICE_PROFILES and canon in _SUPPORTED_SEED_PROFILES:
+        dp = DEVICE_PROFILES[canon]
+        return (dp.name, dp.vendor, None, dp)
+    valid = ", ".join(sorted(_SUPPORTED_SEED_PROFILES))
+    raise VendorMatrixProfileError(f"Unsupported autotune seed profile {raw!r}; expected one of: {valid}")
+
+
+def emit_autotune_seed_entries(
+    device_profile: Union[VendorMatrixProfile, DeviceProfile, str],
+    *,
+    op: str = "mul_mm_cm1",
+    quant: str = "q4_K",
+    kv_type: str = "none",
+    m: int = 4096,
+    n: int = 512,
+    k: int = 14336,
+    driver_version: Optional[str] = None,
+    device_id: Optional[str] = None,
+    max_candidates: int = 6,
+    include_agx_moe_id: bool = True,
+) -> List[Dict[str, Any]]:
+    """Translate a verified device profile into unverified KE-05 candidate configs.
+
+    Never emits ``WIN`` verdicts: every entry carries ``status="CANDIDATE_UNVERIFIED"``
+    and ``verdict="INCONCLUSIVE"`` so ``autotune_db.py`` refuses unverified promotion
+    until ``run_abba_seed(...)`` proves statistical dominance on real hardware.
+    """
+    pid, vendor, vp, dp = _resolve_seed_profile_id(device_profile)
+    op_s = _strict_str(op, "op")
+    q_s = normalize_quant(quant)
+    kv_s = _strict_str(kv_type, "kv_type")
+    m_i = _strict_int(m, "m")
+    n_i = _strict_int(n, "n")
+    k_i = _strict_int(k, "k")
+    cap = _strict_int(max_candidates, "max_candidates", min_value=1, max_value=64)
+    drv = _strict_str(driver_version, "driver_version") if driver_version is not None else _DEFAULT_SEED_DRIVER_VERSIONS.get(pid, "unknown")
+    dev_id = _strict_str(device_id, "device_id") if device_id is not None else _DEFAULT_SEED_DEVICE_IDS.get(pid, pid)
+
+    entries: List[Dict[str, Any]] = []
+
+    if pid == "apple_agx_m1":
+        for entry_op, cfg, note in _agx_0x6f_seed_configs(quant=q_s, op=op_s, include_agx_moe_id=include_agx_moe_id):
+            entries.append(_make_seed_candidate(
+                gpu_vendor=vendor, device_id=dev_id, driver_version=drv,
+                op=entry_op, quant=q_s, kv_type=kv_s, m=m_i, n=n_i, k=k_i,
+                config=cfg, notes=note,
+            ))
+        return entries[:cap]
+
+    if pid == "amd_rdna2":
+        rdna2_op = "mul_mat_vec" if op_s == "mul_mm_cm1" else op_s
+        rdna2_cfgs = [
+            (
+                rdna2_op,
+                {
+                    "profile_id": "amd_rdna2",
+                    "tile_bm": 64,
+                    "tile_bn": 32,
+                    "tile_bk": 32,
+                    "wm": 32,
+                    "wn": 16,
+                    "n_warps": 4,
+                    "num_stages": 1,
+                    "split_k": 1,
+                    "coopmat": False,
+                    "pipeline_name": "mul_mat_vec_rdna2_dot2",
+                    "env_overrides": {"GGML_VK_DISABLE_COOPMAT": "1"},
+                },
+                "AMD RDNA2 non-coopmat fp16:dot2 MMVQ candidate (scalar/wave32)",
+            ),
+            (
+                "mul_mm",
+                {
+                    "profile_id": "amd_rdna2",
+                    "tile_bm": 128,
+                    "tile_bn": 64,
+                    "tile_bk": 32,
+                    "wm": 32,
+                    "wn": 32,
+                    "n_warps": 8,
+                    "num_stages": 1,
+                    "split_k": 1,
+                    "coopmat": False,
+                    "pipeline_name": "mul_mm_rdna2_128x64_bk32",
+                    "env_overrides": {"GGML_VK_DISABLE_COOPMAT": "1"},
+                },
+                "AMD RDNA2 non-coopmat 8-wave 128x64 BK=32 scalar GEMM candidate",
+            ),
+        ]
+        for entry_op, cfg, note in rdna2_cfgs:
+            entries.append(_make_seed_candidate(
+                gpu_vendor=vendor, device_id=dev_id, driver_version=drv,
+                op=entry_op, quant=q_s, kv_type=kv_s, m=m_i, n=n_i, k=k_i,
+                config=cfg, notes=note,
+            ))
+        return entries[:cap]
+
+    if pid == "nvidia_turing" and vp is None:
+        turing_dp = dp if dp is not None else DEVICE_PROFILES["nvidia_turing"]
+        turing_tiles = (
+            (128, 128, 32, 64, 32, 8, 2),
+            (128, 64, 32, 64, 32, 4, 2),
+            (64, 64, 32, 32, 32, 4, 2),
+        )
+        for bm, bn, bk, wm, wn, nw, st in turing_tiles:
+            genome = TileGenome(
+                profile_id=turing_dp.name, quant=q_s, bm=bm, bn=bn, bk=bk,
+                wm=wm, wn=wn, mma_m=turing_dp.coopmat_m, mma_n=turing_dp.coopmat_n,
+                mma_k=turing_dp.coopmat_k, n_warps=nw, num_stages=st,
+                stage_bytes=_default_stage_bytes(MATRIX_QUANT_SPECS[q_s], bm, bn, bk, st),
+                elem_bytes=MATRIX_QUANT_SPECS[q_s].elem_bytes, acc_dtype="f32",
+            )
+            vres = validate_tile_genome(turing_dp, genome)
+            if not vres.valid:
+                continue
+            cfg = {
+                "profile_id": turing_dp.name,
+                "tile_bm": bm,
+                "tile_bn": bn,
+                "tile_bk": bk,
+                "wm": wm,
+                "wn": wn,
+                "mma_m": genome.mma_m,
+                "mma_n": genome.mma_n,
+                "mma_k": genome.mma_k,
+                "n_warps": nw,
+                "num_stages": st,
+                "split_k": 1,
+                "coopmat": True,
+                "pipeline_name": f"mul_mm_turing_{bm}x{bn}_bk{bk}_w{nw}",
+                "env_overrides": {"GGML_VK_MOE_VEC_MAX_TPE": "2"},
+            }
+            entries.append(_make_seed_candidate(
+                gpu_vendor=vendor, device_id=dev_id, driver_version=drv,
+                op=op_s, quant=q_s, kv_type=kv_s, m=m_i, n=n_i, k=k_i,
+                config=cfg, notes=f"NVIDIA Turing validated tile (occ={vres.occupancy:.3f}, shmem={vres.shmem_bytes}B)",
+            ))
+        return entries[:cap]
+
+    if vp is None:
+        raise ValueError("Resolved vendor matrix profile is unexpectedly None")
+    ranked = generate_valid_tile_genomes(vp.name, q_s, limit=cap)
+    for row in ranked:
+        g = row.genome
+        cfg = {
+            "profile_id": vp.name,
+            "tile_bm": g.bm,
+            "tile_bn": g.bn,
+            "tile_bk": g.bk,
+            "wm": g.wm,
+            "wn": g.wn,
+            "mma_m": g.mma_m,
+            "mma_n": g.mma_n,
+            "mma_k": g.mma_k,
+            "n_warps": g.n_warps,
+            "num_stages": g.num_stages,
+            "split_k": 1,
+            "coopmat": True,
+            "pipeline_name": f"mul_mm_{vp.name}_{g.bm}x{g.bn}_bk{g.bk}_w{g.n_warps}",
+            "env_overrides": {},
+        }
+        entries.append(_make_seed_candidate(
+            gpu_vendor=vp.vendor, device_id=dev_id, driver_version=drv,
+            op=op_s, quant=q_s, kv_type=kv_s, m=m_i, n=n_i, k=k_i,
+            config=cfg, notes=f"{vp.name} ({vp.arch}) rank={row.rank} score={row.score:.4f} occ={row.occupancy:.3f}",
+        ))
+    return entries[:cap]
+
+
+def parse_bench_timing_us(output: str) -> Tuple[float, Optional[float]]:
+    """Parse (time_us, optional_t_s) from test-backend-ops perf or llama-bench output."""
+    if type(output) is not str:
+        raise VendorMatrixProfileError("benchmark output must be a str")
+    m_tb = _TEST_BACKEND_OPS_US_RE.search(output)
+    if m_tb:
+        us = float(m_tb.group(1))
+        if not math.isfinite(us) or us <= 0.0:
+            raise VendorMatrixProfileError(f"invalid test-backend-ops timing: {us!r}")
+        return us, None
+
+    for line in output.splitlines():
+        s = line.strip()
+        if s.startswith("{") and s.endswith("}"):
+            try:
+                obj = json.loads(s, parse_constant=_reject_json_constant)
+            except (json.JSONDecodeError, VendorMatrixProfileError):
+                continue
+            if isinstance(obj, dict):
+                if "avg_ns" in obj and type(obj["avg_ns"]) in (int, float):
+                    ns = float(obj["avg_ns"])
+                    if math.isfinite(ns) and ns > 0.0:
+                        ts = float(obj["avg_ts"]) if type(obj.get("avg_ts")) in (int, float) and math.isfinite(float(obj["avg_ts"])) and float(obj["avg_ts"]) > 0.0 else None
+                        return ns / 1000.0, ts
+                if "avg_ts" in obj and type(obj["avg_ts"]) in (int, float):
+                    ts = float(obj["avg_ts"])
+                    if math.isfinite(ts) and ts > 0.0:
+                        return 1_000_000.0 / ts, ts
+
+    m_lb = _LLAMA_BENCH_TABLE_RE.search(output)
+    if m_lb:
+        ts = float(m_lb.group(1))
+        if not math.isfinite(ts) or ts <= 0.0:
+            raise VendorMatrixProfileError(f"invalid llama-bench throughput: {ts!r}")
+        return 1_000_000.0 / ts, ts
+
+    raise VendorMatrixProfileError("could not parse timing from benchmark output")
+
+
+def evaluate_abba_samples(
+    baseline_samples: Sequence[float],
+    candidate_samples: Sequence[float],
+    *,
+    min_speedup_pct: float = 2.0,
+) -> Dict[str, Any]:
+    """Evaluate symmetric ABBA timing samples (lower us = faster) fail-closed."""
+    if not baseline_samples or not candidate_samples:
+        raise VendorMatrixProfileError("baseline_samples and candidate_samples must be non-empty")
+    b_vals = [_strict_positive_float(x, "baseline_sample", max_value=1e12) for x in baseline_samples]
+    c_vals = [_strict_positive_float(x, "candidate_sample", max_value=1e12) for x in candidate_samples]
+    min_pct = _strict_positive_float(min_speedup_pct, "min_speedup_pct", max_value=100.0) if min_speedup_pct != 0 else 0.0
+
+    b_med = float(statistics.median(b_vals))
+    c_med = float(statistics.median(c_vals))
+    speedup_pct = (b_med - c_med) / b_med * 100.0
+
+    b_spread = (max(b_vals) - min(b_vals)) / b_med if b_med > 0 else 0.0
+    c_spread = (max(c_vals) - min(c_vals)) / c_med if c_med > 0 else 0.0
+
+    if max(c_vals) < min(b_vals) and speedup_pct >= min_pct:
+        verdict = ABBA_VERDICT_WIN
+    elif min(c_vals) > max(b_vals) and (-speedup_pct) >= min_pct:
+        verdict = "LOSS"
+    elif max(b_spread, c_spread) > 0.10:
+        verdict = "NOISE"
+    else:
+        verdict = "INCONCLUSIVE"
+
+    return {
+        "verdict": verdict,
+        "baseline_us": b_med,
+        "candidate_us": c_med,
+        "speedup_pct": round(speedup_pct, 3),
+        "baseline_spread": round(b_spread, 4),
+        "candidate_spread": round(c_spread, 4),
+    }
+
+
+def _op_to_test_backend_ops_name(op: str) -> str:
+    low = op.lower()
+    if "id" in low:
+        return "MUL_MAT_ID"
+    if "vec" in low:
+        return "MUL_MAT"
+    return "MUL_MAT"
+
+
+def run_abba_seed(
+    candidates: Sequence[Mapping[str, Any]],
+    *,
+    bench_bin: Union[Path, str],
+    db_path: Union[Path, str],
+    commit: str,
+    mode: str = "auto",
+    reps: int = 1,
+    min_speedup_pct: float = 2.0,
+    timeout_s: float = 120.0,
+    runner: Optional[Any] = None,
+    recorded_at: Optional[str] = None,
+    base_env: Optional[Mapping[str, str]] = None,
+    model_path: Optional[str] = None,
+    backend: str = "Vulkan0",
+) -> Dict[str, Any]:
+    """Run live symmetric A-B-B-A benchmarks and write ONLY winning entries to autotune_db."""
+    bin_str = _strict_str(str(bench_bin), "bench_bin")
+    commit_s = _strict_str(commit, "commit")
+    reps_i = _strict_int(reps, "reps", min_value=1, max_value=16)
+    timeout = _strict_positive_float(timeout_s, "timeout_s", max_value=3600.0)
+    if mode not in ("auto", "test-backend-ops", "llama-bench"):
+        raise VendorMatrixProfileError(f"unknown mode {mode!r}")
+    if runner is None:
+        bp = Path(bin_str)
+        if not bp.is_file() or not os.access(bp, os.X_OK):
+            raise VendorMatrixProfileError(f"benchmark binary missing or not executable: {bin_str}")
+
+    resolved_mode = mode
+    if resolved_mode == "auto":
+        resolved_mode = "llama-bench" if "llama-bench" in Path(bin_str).name.lower() else "test-backend-ops"
+    if resolved_mode == "llama-bench" and not model_path:
+        raise VendorMatrixProfileError("model_path is required when running llama-bench ABBA seeding")
+
+    run_fn = subprocess.run if runner is None else runner
+    db = ShapeSpecializedAutotuneDB(Path(db_path))
+    promoted_count = 0
+    rejected_count = 0
+    results: List[Dict[str, Any]] = []
+
+    for cand in candidates:
+        key = cand["key"]
+        cfg = cand["config"]
+        cand_env_overrides = dict(cfg.get("env_overrides") or {})
+
+        if resolved_mode == "test-backend-ops":
+            tb_op = _op_to_test_backend_ops_name(key["op"])
+            cmd = [
+                bin_str, "perf", "-b", backend, "-o", tb_op,
+                "-p", f"type_a={key['quant']},type_b=f32,m={key['m']},n={key['n']},k={key['k']}",
+            ]
+        else:
+            cmd = [bin_str, "-m", str(model_path), "-p", str(key["n"]), "-n", "0", "-o", "jsonl"]
+
+        base_run_env = dict(os.environ if base_env is None else base_env)
+        cand_run_env = dict(base_run_env)
+        cand_run_env.update({str(ek): str(ev) for ek, ev in cand_env_overrides.items()})
+
+        # Ensure baseline does not accidentally inherit candidate toggle keys.
+        for ek in cand_env_overrides:
+            if ek == "GGML_VK_AGX_ID_S_128X16":
+                base_run_env[ek] = "0"
+
+        baseline_us_samples: List[float] = []
+        candidate_us_samples: List[float] = []
+        baseline_ts_samples: List[float] = []
+        candidate_ts_samples: List[float] = []
+        sample_digests: List[str] = []
+        failed_reason: Optional[str] = None
+
+        schedule = [("A", base_run_env), ("B", cand_run_env), ("B", cand_run_env), ("A", base_run_env)] * reps_i
+        for phase, run_env in schedule:
+            proc = run_fn(cmd, capture_output=True, text=True, timeout=timeout, env=run_env, check=False)
+            out_text = f"{proc.stdout or ''}\n{proc.stderr or ''}"
+            sample_digests.append(hashlib.sha256(out_text.encode("utf-8", errors="replace")).hexdigest()[:16])
+            if proc.returncode != 0:
+                failed_reason = f"phase {phase} exited with rc={proc.returncode}"
+                break
+            try:
+                us, ts = parse_bench_timing_us(out_text)
+            except VendorMatrixProfileError as exc:
+                failed_reason = f"phase {phase} parse error: {exc}"
+                break
+            if phase == "A":
+                baseline_us_samples.append(us)
+                if ts is not None:
+                    baseline_ts_samples.append(ts)
+            else:
+                candidate_us_samples.append(us)
+                if ts is not None:
+                    candidate_ts_samples.append(ts)
+
+        if failed_reason is not None:
+            rejected_count += 1
+            results.append({
+                "candidate_id": cand.get("candidate_id", ""),
+                "key": dict(key),
+                "verdict": "INCONCLUSIVE",
+                "db_action": "skipped",
+                "reason": failed_reason,
+            })
+            continue
+
+        ev = evaluate_abba_samples(
+            baseline_us_samples, candidate_us_samples, min_speedup_pct=min_speedup_pct
+        )
+        receipt_obj = {
+            "schema": AUTOTUNE_DB_SCHEMA,
+            "key": dict(key),
+            "config": dict(cfg),
+            "cmd": cmd,
+            "mode": resolved_mode,
+            "baseline_samples_us": baseline_us_samples,
+            "candidate_samples_us": candidate_us_samples,
+            "sample_digests": sample_digests,
+            "verdict": ev["verdict"],
+            "speedup_pct": ev["speedup_pct"],
+            "commit": commit_s,
+        }
+        receipt_sha256 = hashlib.sha256(
+            _strict_json_dumps(receipt_obj).encode("ascii")
+        ).hexdigest()
+
+        if ev["verdict"] == ABBA_VERDICT_WIN:
+            try:
+                rec = db.record_seed_candidate(
+                    cand,
+                    baseline_us=ev["baseline_us"],
+                    candidate_us=ev["candidate_us"],
+                    verdict=ev["verdict"],
+                    receipt_sha256=receipt_sha256,
+                    commit=commit_s,
+                    baseline_t_s=float(statistics.median(baseline_ts_samples)) if baseline_ts_samples else None,
+                    candidate_t_s=float(statistics.median(candidate_ts_samples)) if candidate_ts_samples else None,
+                    recorded_at=recorded_at,
+                )
+                promoted_count += 1
+                db_action = rec["action"]
+            except AutotuneDBError as exc:
+                rejected_count += 1
+                db_action = f"rejected:{exc}"
+        else:
+            rejected_count += 1
+            db_action = "skipped_non_win"
+
+        results.append({
+            "candidate_id": cand.get("candidate_id", ""),
+            "key": dict(key),
+            "verdict": ev["verdict"],
+            "baseline_us": ev["baseline_us"],
+            "candidate_us": ev["candidate_us"],
+            "speedup_pct": ev["speedup_pct"],
+            "receipt_sha256": receipt_sha256,
+            "db_action": db_action,
+        })
+
+    if promoted_count > 0:
+        db.save()
+
+    return {
+        "schema": AUTOTUNE_DB_SCHEMA,
+        "mode": resolved_mode,
+        "db_path": str(db_path),
+        "promoted_count": promoted_count,
+        "rejected_count": rejected_count,
+        "results": results,
+    }
+
+
+# --- CLI (list | generate | validate | seed | abba-seed) ------------------------
 
 
 def _load_genome_from_args(args: argparse.Namespace) -> Mapping[str, Any]:
@@ -1607,6 +2255,55 @@ def _cmd_validate(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_seed(args: argparse.Namespace) -> int:
+    entries = emit_autotune_seed_entries(
+        args.profile,
+        op=args.op,
+        quant=args.quant,
+        kv_type=args.kv_type,
+        m=_parse_cli_int(args.m, "m"),
+        n=_parse_cli_int(args.n, "n"),
+        k=_parse_cli_int(args.k, "k"),
+        driver_version=args.driver_version,
+        device_id=args.device_id,
+        max_candidates=_parse_cli_int(args.max_candidates, "max_candidates", min_value=1, max_value=64),
+    )
+    if args.run_probe or args.seed_db:
+        if not args.probe_bin:
+            raise VendorMatrixProfileError("--probe-bin is required when --run-probe or --seed-db is set")
+        if not args.db:
+            raise VendorMatrixProfileError("--db is required when --run-probe or --seed-db is set")
+        if not args.commit:
+            raise VendorMatrixProfileError("--commit is required when --run-probe or --seed-db is set")
+        summary = run_abba_seed(
+            entries,
+            bench_bin=args.probe_bin,
+            db_path=args.db,
+            commit=args.commit,
+            model_path=args.model_path,
+            backend=args.backend,
+        )
+        if args.json:
+            print(_strict_json_dumps(summary, indent=2))
+        else:
+            print(
+                f"ABBA seed complete: promoted={summary['promoted_count']} "
+                f"rejected={summary['rejected_count']} db={summary['db_path']}"
+            )
+        return 0
+    if args.json:
+        print(_strict_json_dumps({"schema": AUTOTUNE_DB_SCHEMA, "count": len(entries), "candidates": entries}, indent=2))
+    else:
+        for e in entries:
+            c = e["config"]
+            print(
+                f"[{e['status']}] {e['key']['op']} {e['key']['quant']} "
+                f"{c['tile_bm']}x{c['tile_bn']}x{c['tile_bk']} w={c['n_warps']} "
+                f"id={e['candidate_id']}"
+            )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python3 -m tools.sandrune.evolve.vendor_matrix_profiles",
@@ -1640,6 +2337,27 @@ def build_parser() -> argparse.ArgumentParser:
     sp_val.add_argument("--max-shmem-bytes", default=None, help="Optional shmem cap in bytes")
     sp_val.add_argument("--json", action="store_true", help="Emit strict JSON output")
     sp_val.set_defaults(func=_cmd_validate)
+
+    sp_seed = sub.add_parser("seed", help="Emit unverified KE-05 seed candidates or run live ABBA seeding")
+    sp_seed.add_argument("--profile", required=True, help="Device profile ID (e.g. apple_agx_m1, nvidia_ada)")
+    sp_seed.add_argument("--op", default="mul_mm_cm1")
+    sp_seed.add_argument("--quant", default="q4_K")
+    sp_seed.add_argument("--kv-type", default="none")
+    sp_seed.add_argument("--m", default="4096")
+    sp_seed.add_argument("--n", default="512")
+    sp_seed.add_argument("--k", default="14336")
+    sp_seed.add_argument("--driver-version", default=None)
+    sp_seed.add_argument("--device-id", default=None)
+    sp_seed.add_argument("--max-candidates", default="6")
+    sp_seed.add_argument("--run-probe", action="store_true", help="Execute live ABBA probe")
+    sp_seed.add_argument("--seed-db", action="store_true", help="Write statistically winning WIN entries to --db")
+    sp_seed.add_argument("--probe-bin", default=None, help="Path to test-backend-ops or llama-bench")
+    sp_seed.add_argument("--db", default=None, help="Path to sandrune.autotune_db_ke05.v1 JSON file")
+    sp_seed.add_argument("--commit", default=None, help="Git commit SHA for provenance")
+    sp_seed.add_argument("--model-path", default=None, help="Model path for llama-bench mode")
+    sp_seed.add_argument("--backend", default="Vulkan0", help="Backend name for test-backend-ops")
+    sp_seed.add_argument("--json", action="store_true", help="Emit strict JSON output")
+    sp_seed.set_defaults(func=_cmd_seed)
 
     return parser
 

@@ -11,10 +11,16 @@ Schema: sandrune.arm_simd_planner_tp10.v1
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
+import os
+import platform
+import re
+import subprocess
 import sys
-from typing import Any, Dict, List, Optional, Tuple
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 SCHEMA = "sandrune.arm_simd_planner_tp10.v1"
 
@@ -336,6 +342,360 @@ def detect_features_from_cpuinfo(text: str) -> Tuple[str, ...]:
             if canonical is not None:
                 found.add(canonical)
     return tuple(sorted(found & set(KNOWN_FEATURES)))
+
+
+_SYSCTL_LINE_RE = re.compile(r"^\s*([A-Za-z0-9._-]+)\s*[:=]\s*(.*?)\s*$")
+_GGML_KV_RE = re.compile(r"\b([A-Z][A-Z0-9_]+)\s*=\s*([0-9]+)\b")
+_SYSCTL_FEATURE_MAP: Dict[str, Tuple[str, str]] = {
+    "hw.optional.arm.advsimd": ("aarch64", "neon"),
+    "hw.optional.neon": ("aarch64", "neon"),
+    "hw.optional.arm.feat_fp16": ("aarch64", "fp16"),
+    "hw.optional.neon_fp16": ("aarch64", "fp16"),
+    "hw.optional.arm.feat_bf16": ("aarch64", "bf16"),
+    "hw.optional.arm.feat_dotprod": ("aarch64", "dotprod"),
+    "hw.optional.arm.feat_i8mm": ("aarch64", "i8mm"),
+    "hw.optional.arm.feat_sme": ("aarch64", "sme"),
+    "hw.optional.arm.feat_sme2": ("aarch64", "sme2"),
+    "hw.optional.avx2_0": ("x86_64", "avx2"),
+    "hw.optional.avx512f": ("x86_64", "avx512"),
+    "hw.optional.avx512bw": ("x86_64", "avx512"),
+    "hw.optional.avx512vl": ("x86_64", "avx512"),
+    "hw.optional.avx512vnni": ("x86_64", "avx512_vnni"),
+    "hw.optional.avx512bf16": ("x86_64", "avx512_bf16"),
+}
+_EXTENDED_CPUINFO_ALIASES: Dict[str, str] = {
+    "avx512f": "avx512f",
+    "avx512_bf16": "avx512_bf16",
+    "avx512bf16": "avx512_bf16",
+    "avx_vnni": "avx_vnni",
+    "avxvnni": "avx_vnni",
+    "bf16": "bf16",
+}
+_GGML_FEATURE_MAP: Dict[str, str] = {
+    "NEON": "neon",
+    "FP16_VA": "fp16",
+    "FP16": "fp16",
+    "BF16": "bf16",
+    "DOTPROD": "dotprod",
+    "MATMUL_INT8": "i8mm",
+    "I8MM": "i8mm",
+    "SVE": "sve",
+    "SVE2": "sve2",
+    "SME": "sme",
+    "SME2": "sme2",
+    "AVX2": "avx2",
+    "AVX512": "avx512",
+    "AVX512F": "avx512f",
+    "AVX512_VNNI": "avx512_vnni",
+    "AVX512_BF16": "avx512_bf16",
+    "AMX_INT8": "amx",
+    "AMX_BF16": "amx",
+    "AMX": "amx",
+}
+
+
+def _safe_int_token(raw: str) -> Optional[int]:
+    try:
+        return int(raw.strip(), 10)
+    except (ValueError, OverflowError):
+        return None
+
+
+def detect_features_from_sysctl(text: str) -> Dict[str, Any]:
+    """Parse macOS ``sysctl -a hw.optional`` text into structured ARM64/x86_64 ISA facts."""
+    if isinstance(text, bool) or not isinstance(text, str):
+        raise PlanError("sysctl text must be a string")
+    found_all = set()
+    saw_arm = False
+    saw_x86 = False
+    sme_svl_bits = 0
+    cores = 0
+    brand = ""
+
+    for line in text.splitlines():
+        m = _SYSCTL_LINE_RE.match(line)
+        if not m:
+            continue
+        key_l = m.group(1).lower()
+        val = m.group(2)
+        if key_l == "machdep.cpu.brand_string":
+            if val.strip() and not any(ord(c) < 0x20 or ord(c) == 0x7F for c in val):
+                brand = val.strip()
+            continue
+        if key_l == "hw.ncpu":
+            parsed = _safe_int_token(val)
+            if parsed is not None and parsed > 0:
+                cores = parsed
+            continue
+        if key_l == "hw.optional.arm.sme_max_svl_b":
+            parsed = _safe_int_token(val)
+            if parsed is not None and parsed > 0:
+                sme_svl_bits = parsed * 8
+            continue
+        if key_l == "hw.optional.arm64":
+            if _safe_int_token(val) == 1:
+                saw_arm = True
+            continue
+        if key_l.startswith("hw.optional.arm.") or key_l.startswith("hw.optional.neon"):
+            saw_arm = True
+        mapped = _SYSCTL_FEATURE_MAP.get(key_l)
+        if mapped is not None:
+            m_arch, feat = mapped
+            if m_arch == "aarch64":
+                saw_arm = True
+            else:
+                saw_x86 = True
+            if _safe_int_token(val) == 1:
+                found_all.add(feat)
+
+    arch = "aarch64" if saw_arm or not saw_x86 else "x86_64"
+    if "sme2" in found_all:
+        found_all.add("sme")
+    if "sve2" in found_all:
+        found_all.add("sve")
+    allowed = ARM_FEATURES if arch == "aarch64" else X86_FEATURES
+    canonical = tuple(sorted(found_all & allowed))
+    return {
+        "schema": SCHEMA,
+        "source": "macos_sysctl",
+        "arch": arch,
+        "features": canonical,
+        "extended_features": tuple(sorted(found_all)),
+        "sve_vl_bits": 0,
+        "sme_svl_bits": sme_svl_bits,
+        "cores": cores or 1,
+        "brand": brand,
+    }
+
+
+def detect_extended_features_from_cpuinfo(text: str) -> Dict[str, Any]:
+    """Parse /proc/cpuinfo returning arch, canonical features, and extended flags."""
+    if isinstance(text, bool) or not isinstance(text, str):
+        raise PlanError("cpuinfo text must be a string")
+    canonical = set(detect_features_from_cpuinfo(text))
+    extended = set(canonical)
+    saw_arm = False
+    saw_x86 = False
+    cores = 0
+    brand = ""
+    for line in text.splitlines():
+        if ":" not in line:
+            continue
+        key, rest = line.split(":", 1)
+        k_norm = key.strip()
+        k_l = k_norm.lower()
+        val = rest.strip()
+        if k_l == "processor":
+            cores += 1
+        elif k_l in ("model name", "hardware") and not brand:
+            if val and not any(ord(c) < 0x20 or ord(c) == 0x7F for c in val):
+                brand = val
+        elif k_norm == "Features":
+            saw_arm = True
+            for tok in val.split():
+                ext = _EXTENDED_CPUINFO_ALIASES.get(tok.lower())
+                if ext is not None:
+                    extended.add(ext)
+        elif k_norm == "flags":
+            saw_x86 = True
+            for tok in val.split():
+                ext = _EXTENDED_CPUINFO_ALIASES.get(tok.lower())
+                if ext is not None:
+                    extended.add(ext)
+    if saw_x86 and not saw_arm:
+        arch = "x86_64"
+    elif saw_arm:
+        arch = "aarch64"
+    else:
+        raise PlanError("cpuinfo text contains neither 'Features' nor 'flags' lines")
+    if "avx512f" in extended:
+        extended.add("avx512")
+        canonical.add("avx512")
+    allowed = ARM_FEATURES if arch == "aarch64" else X86_FEATURES
+    return {
+        "schema": SCHEMA,
+        "source": "linux_cpuinfo",
+        "arch": arch,
+        "features": tuple(sorted(canonical & allowed)),
+        "extended_features": tuple(sorted(extended)),
+        "sve_vl_bits": 128 if "sve" in canonical else 0,
+        "sme_svl_bits": 512 if "sme" in canonical else 0,
+        "cores": cores or 1,
+        "brand": brand,
+    }
+
+
+def detect_host_cpu_profile(
+    *,
+    sysctl_text: Optional[str] = None,
+    cpuinfo_text: Optional[str] = None,
+    platform_system: Optional[str] = None,
+    mem_bw_gbps: float = 100.0,
+    runner: Optional[Any] = None,
+) -> ArmCpuProfile:
+    """Build a live ArmCpuProfile from macOS sysctl or Linux /proc/cpuinfo."""
+    if sysctl_text is not None and cpuinfo_text is not None:
+        raise PlanError("pass only one of sysctl_text or cpuinfo_text")
+    if sysctl_text is not None:
+        info = detect_features_from_sysctl(sysctl_text)
+    elif cpuinfo_text is not None:
+        info = detect_extended_features_from_cpuinfo(cpuinfo_text)
+    else:
+        sys_name = platform.system() if platform_system is None else _check_str(platform_system, "platform_system")
+        run_fn = subprocess.run if runner is None else runner
+        if sys_name == "Darwin":
+            cmd = ["sysctl", "hw.optional", "machdep.cpu.brand_string", "hw.ncpu"]
+            proc = run_fn(cmd, capture_output=True, text=True, timeout=10, check=False)
+            combined = "%s\n%s" % (proc.stdout or "", proc.stderr or "")
+            if proc.returncode != 0 and "hw.optional" not in combined:
+                raise PlanError("sysctl probe failed (rc=%d)" % proc.returncode)
+            info = detect_features_from_sysctl(combined)
+        elif sys_name == "Linux":
+            p = Path("/proc/cpuinfo")
+            if not p.is_file():
+                raise PlanError("/proc/cpuinfo is not available on this host")
+            info = detect_extended_features_from_cpuinfo(p.read_text(encoding="utf-8", errors="replace"))
+        else:
+            raise PlanError("unsupported host OS for live ISA detection: %r" % (sys_name,))
+
+    feats = tuple(info["features"])
+    sve_vl = int(info.get("sve_vl_bits", 0))
+    sme_svl = int(info.get("sme_svl_bits", 0))
+    if ("sve" in feats or "sve2" in feats) and sve_vl < 128:
+        sve_vl = 128
+    if ("sme" in feats or "sme2" in feats) and sme_svl < 128:
+        sme_svl = 512
+    name = info.get("brand") or ("host_%s" % info["arch"])
+    return ArmCpuProfile(
+        name=name,
+        arch=info["arch"],
+        cores=int(info.get("cores", 1)) or 1,
+        mem_bw_gbps=mem_bw_gbps,
+        features=feats,
+        sve_vl_bits=sve_vl,
+        sme_svl_bits=sme_svl,
+    )
+
+
+def _parse_ggml_cpu_banner(output: str) -> Dict[str, Any]:
+    raw_flags: Dict[str, int] = {}
+    enabled = set()
+    banner_lines: List[str] = []
+    for line in output.splitlines():
+        matched = False
+        for m in _GGML_KV_RE.finditer(line):
+            name = m.group(1)
+            val = int(m.group(2), 10)
+            if name in _GGML_FEATURE_MAP or name in ("SSE3", "SSSE3", "AVX", "FMA", "F16C", "BMI2", "ACCELERATE", "OPENMP", "SVE_CNT"):
+                matched = True
+                raw_flags[name] = val
+                if val > 0 and name in _GGML_FEATURE_MAP:
+                    enabled.add(_GGML_FEATURE_MAP[name])
+        if matched:
+            banner_lines.append(line.strip())
+    if "avx512f" in enabled:
+        enabled.add("avx512")
+    if "sme2" in enabled:
+        enabled.add("sme")
+    if "sve2" in enabled:
+        enabled.add("sve")
+    return {
+        "features": tuple(sorted(enabled)),
+        "raw_flags": dict(sorted(raw_flags.items())),
+        "banner_lines": banner_lines,
+    }
+
+
+def probe_live_cpu_isa(
+    bench_bin: Path | str,
+    *,
+    host_profile: Optional[ArmCpuProfile] = None,
+    sysctl_text: Optional[str] = None,
+    cpuinfo_text: Optional[str] = None,
+    args: Optional[Sequence[str]] = None,
+    timeout_s: float = 30.0,
+    runner: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Probe a compiled llama-bench / test-backend-ops binary against live host ISA."""
+    bin_str = _check_str(str(bench_bin), "bench_bin")
+    timeout = _check_pos_float(timeout_s, "timeout_s")
+    if runner is None:
+        bin_path = Path(bin_str)
+        if not bin_path.is_file() or not os.access(bin_path, os.X_OK):
+            raise PlanError("probe binary missing or not executable: %s" % bin_str)
+
+    if host_profile is not None:
+        profile = host_profile
+        ext_feats = tuple(profile.features)
+        source = "caller"
+    elif sysctl_text is not None:
+        info = detect_features_from_sysctl(sysctl_text)
+        ext_feats = tuple(info["extended_features"])
+        source = info["source"]
+        profile = detect_host_cpu_profile(sysctl_text=sysctl_text)
+    elif cpuinfo_text is not None:
+        info = detect_extended_features_from_cpuinfo(cpuinfo_text)
+        ext_feats = tuple(info["extended_features"])
+        source = info["source"]
+        profile = detect_host_cpu_profile(cpuinfo_text=cpuinfo_text)
+    else:
+        sys_name = platform.system()
+        run_fn = subprocess.run if runner is None else runner
+        if sys_name == "Darwin":
+            proc_s = run_fn(["sysctl", "hw.optional", "machdep.cpu.brand_string", "hw.ncpu"],
+                            capture_output=True, text=True, timeout=10, check=False)
+            stext = "%s\n%s" % (proc_s.stdout or "", proc_s.stderr or "")
+            info = detect_features_from_sysctl(stext)
+            ext_feats = tuple(info["extended_features"])
+            source = info["source"]
+            profile = detect_host_cpu_profile(sysctl_text=stext)
+        elif sys_name == "Linux":
+            ctext = Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="replace")
+            info = detect_extended_features_from_cpuinfo(ctext)
+            ext_feats = tuple(info["extended_features"])
+            source = info["source"]
+            profile = detect_host_cpu_profile(cpuinfo_text=ctext)
+        else:
+            raise PlanError("unsupported host OS for live ISA detection: %r" % (sys_name,))
+
+    if args is None:
+        base_name = Path(bin_str).name.lower()
+        probe_args: Tuple[str, ...] = () if "test-backend-ops" in base_name else ("--list-devices",)
+    else:
+        probe_args = tuple(_check_str(a, "args[]") for a in args)
+
+    run_fn = subprocess.run if runner is None else runner
+    proc = run_fn([bin_str, *probe_args], capture_output=True, text=True, timeout=timeout, check=False)
+    combined = "%s\n%s" % (proc.stdout or "", proc.stderr or "")
+    parsed = _parse_ggml_cpu_banner(combined)
+
+    compiled = set(parsed["features"])
+    hw_ext = set(ext_feats)
+    hw_canon = set(profile.features)
+    missing_compiled = sorted(hw_canon - compiled)
+    missing_extended = sorted(hw_ext - compiled)
+    status = "GAP" if (missing_compiled or missing_extended or proc.returncode != 0) else "PASS"
+
+    receipt: Dict[str, Any] = {
+        "schema": SCHEMA,
+        "status": status,
+        "probe_bin": bin_str,
+        "probe_args": list(probe_args),
+        "returncode": int(proc.returncode),
+        "host_source": source,
+        "profile": profile.to_dict(),
+        "host_features": list(sorted(hw_canon)),
+        "host_extended_features": list(sorted(hw_ext)),
+        "compiled_features": list(sorted(compiled)),
+        "missing_compiled_features": missing_compiled,
+        "missing_extended_features": missing_extended,
+        "cmake_flags": _cmake_flags(profile, _select_tier(profile, WorkloadSpec("quant_gemv", "q4_k", 1, 128, 4096, profile.cores))),
+        "raw_ggml_flags": parsed["raw_flags"],
+        "banner_lines": parsed["banner_lines"],
+    }
+    digest_src = json.dumps(receipt, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+    receipt["receipt_sha256"] = hashlib.sha256(digest_src.encode("ascii")).hexdigest()
+    return receipt
 
 
 def _tier_supported(profile: ArmCpuProfile, tier: str) -> bool:
@@ -750,12 +1110,51 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     sub.add_parser("presets", help="list built-in CPU presets")
 
+    p_probe = sub.add_parser("probe", help="probe live host ISA and optional ggml-cpu binary")
+    p_probe.add_argument("--probe-bin", default=None, help="path to llama-bench or test-backend-ops")
+    p_probe.add_argument("--sysctl-file", default=None, help="fixture file with macOS sysctl hw.optional output")
+    p_probe.add_argument("--cpuinfo-file", default=None, help="fixture file with Linux /proc/cpuinfo output")
+    p_probe.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+
     args = parser.parse_args(argv)
 
     try:
         if args.command == "presets":
             out = {name: p.to_dict() for name, p in sorted(CPU_PRESETS.items())}
             print(_dump_json({"schema": SCHEMA, "presets": out}))
+            return 0
+
+        if args.command == "probe":
+            sysctl_text = _read_input(args.sysctl_file) if args.sysctl_file else None
+            cpuinfo_text = _read_input(args.cpuinfo_file) if args.cpuinfo_file else None
+            if args.probe_bin:
+                report = probe_live_cpu_isa(
+                    args.probe_bin,
+                    sysctl_text=sysctl_text,
+                    cpuinfo_text=cpuinfo_text,
+                )
+            else:
+                prof = detect_host_cpu_profile(
+                    sysctl_text=sysctl_text,
+                    cpuinfo_text=cpuinfo_text,
+                )
+                report = {"schema": SCHEMA, "profile": prof.to_dict()}
+            if args.json:
+                print(_dump_json(report))
+            elif "status" in report:
+                print(
+                    "probe [%s] %s: host=%s compiled=%s missing=%s"
+                    % (
+                        report["status"],
+                        report["profile"]["arch"],
+                        ",".join(report["host_extended_features"]) or "-",
+                        ",".join(report["compiled_features"]) or "-",
+                        ",".join(report["missing_extended_features"]) or "none",
+                    )
+                )
+            else:
+                p = report["profile"]
+                print("host profile: %s (%s) features=%s" % (p["name"], p["arch"], ",".join(p["features"]) or "-"))
             return 0
 
         if args.command == "select":
