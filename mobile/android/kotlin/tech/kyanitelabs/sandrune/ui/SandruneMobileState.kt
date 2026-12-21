@@ -181,7 +181,7 @@ data class SandruneUiState(
     val isGenerating: Boolean = false,
     val contextSize: Int = 4096,
     val gpuLayers: Int = 99,
-    val maxTokens: Int = 512,
+    val maxTokens: Int = 2048,
     val temperature: Float = 0.7f,
     val topP: Float = 0.9f,
     val kvQuant: String = "q4_0",

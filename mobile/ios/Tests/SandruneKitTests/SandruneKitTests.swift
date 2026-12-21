@@ -756,18 +756,38 @@ final class SandruneKitTests: XCTestCase {
         let pinnedLocal = try SandruneMeshValidator.resolveAndPinEndpoint(scheme: "http", host: "localhost", port: 8080)
         XCTAssertEqual(pinnedLocal.pinnedIP, "127.0.0.1")
 
-        // SSE delta parser
-        let d1 = SandruneSSEDelta.parse(line: #"data: {"choices":[{"delta":{"content":"Hi","reasoning_content":"ok"}}],"usage":{"completion_tokens":2}}"#)
+        // SSE delta parser (including llama-server timings + finish_reason)
+        let d1 = SandruneSSEDelta.parse(line: #"data: {"choices":[{"delta":{"content":"Hi","reasoning_content":"ok"},"finish_reason":"length"}],"usage":{"completion_tokens":2},"timings":{"predicted_n":282,"predicted_ms":11000.0,"cache_n":6}}"#)
         XCTAssertEqual(d1?.content, "Hi")
         XCTAssertEqual(d1?.reasoningContent, "ok")
         XCTAssertEqual(d1?.completionTokens, 2)
+        XCTAssertEqual(d1?.predictedTokens, 282)
+        XCTAssertEqual(d1?.predictedMs, 11000.0)
+        XCTAssertEqual(d1?.cacheTokens, 6)
+        XCTAssertEqual(d1?.finishReason, "length")
         XCTAssertEqual(d1?.isDone, false)
 
         let done = SandruneSSEDelta.parse(line: "data: [DONE]")
         XCTAssertEqual(done?.isDone, true)
 
-        // Zero-local-model ViewModel becomes ready to chat as soon as a Fleet Mesh peer is selected
+        // Thinking-model composition & Turn 2 history stripping (prevents blank Turn 2 bubbles)
+        let capped = SandruneRemoteChatClient.composeAssistantContent(
+            reasoning: "step 1",
+            content: "",
+            hitLengthLimit: true
+        )
+        XCTAssertTrue(capped.contains("<think>"))
+        XCTAssertTrue(capped.contains("Reached max token limit"))
+        let combined = SandruneRemoteChatClient.composeAssistantContent(
+            reasoning: "hidden trace",
+            content: "Pong!",
+            hitLengthLimit: false
+        )
+        XCTAssertEqual(SandruneRemoteChatClient.stripThinkingBlocks(combined), "Pong!")
+
+        // Default maxTokens gives thinking models room to close </think> on multi-turn chats
         let vm = SandruneMobileViewModel(models: [])
+        XCTAssertGreaterThanOrEqual(vm.maxTokens, 1024)
         XCTAssertNil(vm.loadedModel)
         XCTAssertFalse(vm.hasActiveInferenceTarget)
         let peer = SandruneMeshPeer(

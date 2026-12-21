@@ -448,6 +448,7 @@ public struct SandruneChatMessage: Identifiable, Equatable, Sendable {
     public let role: Role
     public let content: String
     public let tokensPerSecond: Double?
+    public let sourceLabel: String?
     public let timestamp: Date
 
     public init(
@@ -455,12 +456,14 @@ public struct SandruneChatMessage: Identifiable, Equatable, Sendable {
         role: Role,
         content: String,
         tokensPerSecond: Double? = nil,
+        sourceLabel: String? = nil,
         timestamp: Date = Date()
     ) {
         self.id = id
         self.role = role
         self.content = content
         self.tokensPerSecond = tokensPerSecond
+        self.sourceLabel = sourceLabel
         self.timestamp = timestamp
     }
 }
@@ -544,7 +547,7 @@ public final class SandruneMobileViewModel: ObservableObject {
 
     @Published public var contextSize: UInt32 = SandruneEngine.defaultContextSize
     @Published public var kvBytesPerToken: UInt64 = SandruneEngine.defaultKVBytesPerToken
-    @Published public var maxTokens: Int32 = 256
+    @Published public var maxTokens: Int32 = 2048
     @Published public var temperature: Float = 0.7
     @Published public var topP: Float = 0.9
 
@@ -1011,7 +1014,8 @@ public final class SandruneMobileViewModel: ObservableObject {
                             self.messages[idx] = SandruneChatMessage(
                                 id: placeholderID,
                                 role: .assistant,
-                                content: partial
+                                content: partial,
+                                sourceLabel: peer.name
                             )
                         }
                     )
@@ -1022,7 +1026,8 @@ public final class SandruneMobileViewModel: ObservableObject {
                             id: placeholderID,
                             role: .assistant,
                             content: output,
-                            tokensPerSecond: timing.tokensPerSecond
+                            tokensPerSecond: timing.tokensPerSecond,
+                            sourceLabel: peer.name
                         )
                     }
                     SilicaHaptics.lightImpact()

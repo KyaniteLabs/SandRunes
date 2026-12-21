@@ -1026,6 +1026,30 @@ public struct SandruneSSEDelta: Equatable, Sendable {
     public let reasoningContent: String
     public let completionTokens: Int?
     public let isDone: Bool
+    public let predictedTokens: Int?
+    public let predictedMs: Double?
+    public let cacheTokens: Int?
+    public let finishReason: String?
+
+    public init(
+        content: String,
+        reasoningContent: String,
+        completionTokens: Int?,
+        isDone: Bool,
+        predictedTokens: Int? = nil,
+        predictedMs: Double? = nil,
+        cacheTokens: Int? = nil,
+        finishReason: String? = nil
+    ) {
+        self.content = content
+        self.reasoningContent = reasoningContent
+        self.completionTokens = completionTokens
+        self.isDone = isDone
+        self.predictedTokens = predictedTokens
+        self.predictedMs = predictedMs
+        self.cacheTokens = cacheTokens
+        self.finishReason = finishReason
+    }
 
     public static func parse(line: String) -> SandruneSSEDelta? {
         let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1039,16 +1063,26 @@ public struct SandruneSSEDelta: Equatable, Sendable {
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         else { return nil }
         let choices = obj["choices"] as? [[String: Any]]
-        let delta = choices?.first?["delta"] as? [String: Any]
+        let firstChoice = choices?.first
+        let delta = firstChoice?["delta"] as? [String: Any]
         let content = delta?["content"] as? String ?? ""
         let reasoning = delta?["reasoning_content"] as? String ?? ""
+        let finishReason = firstChoice?["finish_reason"] as? String
         let usage = obj["usage"] as? [String: Any]
         let tokens = usage?["completion_tokens"] as? Int
+        let timings = obj["timings"] as? [String: Any]
+        let predictedN = (timings?["predicted_n"] as? NSNumber)?.intValue
+        let predictedMs = (timings?["predicted_ms"] as? NSNumber)?.doubleValue
+        let cacheN = (timings?["cache_n"] as? NSNumber)?.intValue
         return SandruneSSEDelta(
             content: content,
             reasoningContent: reasoning,
             completionTokens: tokens,
-            isDone: false
+            isDone: false,
+            predictedTokens: predictedN,
+            predictedMs: predictedMs,
+            cacheTokens: cacheN,
+            finishReason: finishReason
         )
     }
 }
@@ -1059,10 +1093,44 @@ public final class SandruneRemoteChatClient: NSObject, URLSessionTaskDelegate, @
     private static let maxSSELineBytes = 65_536
     private static let maxSSETotalBytes = 4 * 1024 * 1024
 
+    private static let thinkingBlockRegex = try! NSRegularExpression(
+        pattern: #"(?is)<(think|thinking)>.*?(?:</\1>|$)"#
+    )
+
+    /// Strips `<think>...</think>` blocks from prior assistant messages before sending Turn 2+ history.
+    public static func stripThinkingBlocks(_ text: String) -> String {
+        let range = NSRange(text.startIndex..., in: text)
+        return thinkingBlockRegex
+            .stringByReplacingMatches(in: text, range: range, withTemplate: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Combines streamed `reasoning_content` and visible `content` so the mobile UI can render
+    /// an expandable `<THINKING TRACE>` drawer immediately and never leave a blank bubble if
+    /// `max_tokens` is exhausted inside `<think>`.
+    public static func composeAssistantContent(
+        reasoning: String,
+        content: String,
+        hitLengthLimit: Bool
+    ) -> String {
+        let cleanReasoning = reasoning.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanContent = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleanReasoning.isEmpty {
+            return cleanContent
+        }
+        if !cleanContent.isEmpty {
+            return "<think>\n\(cleanReasoning)\n</think>\n\(cleanContent)"
+        }
+        if hitLengthLimit {
+            return "<think>\n\(cleanReasoning)\n</think>\n[Reached max token limit while thinking - raise Max Tokens in Settings]"
+        }
+        return "<think>\n\(cleanReasoning)\n</think>"
+    }
+
     private lazy var session: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = 30
-        cfg.timeoutIntervalForResource = 120
+        cfg.timeoutIntervalForRequest = 90
+        cfg.timeoutIntervalForResource = 300
         cfg.waitsForConnectivity = false
         cfg.httpShouldSetCookies = false
         cfg.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
@@ -1447,7 +1515,12 @@ public final class SandruneRemoteChatClient: NSObject, URLSessionTaskDelegate, @
         let baseURL = resolved.url
         var apiMessages: [[String: String]] = []
         for msg in history where msg.role == .user || msg.role == .assistant {
-            apiMessages.append(["role": msg.role.rawValue, "content": msg.content])
+            let cleaned = (msg.role == .assistant)
+                ? Self.stripThinkingBlocks(msg.content)
+                : msg.content.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleaned.isEmpty {
+                apiMessages.append(["role": msg.role.rawValue, "content": cleaned])
+            }
         }
         apiMessages.append(["role": "user", "content": draft])
 
@@ -1482,7 +1555,7 @@ public final class SandruneRemoteChatClient: NSObject, URLSessionTaskDelegate, @
                 hostHeader: resolved.hostHeader ?? resolved.canonicalHost,
                 headers: hdrs,
                 body: bodyData,
-                timeoutSeconds: 60.0
+                timeoutSeconds: 90.0
             )
             if code == 401 || code == 403 { throw SandruneMeshError.unauthorized }
             guard code == 200 else {
@@ -1493,8 +1566,13 @@ public final class SandruneRemoteChatClient: NSObject, URLSessionTaskDelegate, @
             // text would merge CRLF-framed SSE events. A trailing 0x0D is stripped per line and
             // excluded from the 64 KiB line cap; the whole body is capped at 4 MiB.
             var accumulated = ""
+            var accumulatedReasoning = ""
             var chunkCount = 0
             var reportedCompletionTokens: Int?
+            var serverPredictedTokens: Int?
+            var serverPredictedMs: Double?
+            var serverCacheTokens: Int = 0
+            var hitLengthLimit = false
             var sseLine = Data()
             var totalSSEBytes = 0
             var sawDone = false
@@ -1509,10 +1587,21 @@ public final class SandruneRemoteChatClient: NSObject, URLSessionTaskDelegate, @
                        let delta = SandruneSSEDelta.parse(line: line) {
                         if delta.isDone { sawDone = true; break }
                         if let ct = delta.completionTokens { reportedCompletionTokens = ct }
-                        if !delta.content.isEmpty {
-                            accumulated += delta.content
+                        if let pn = delta.predictedTokens { serverPredictedTokens = pn }
+                        if let pm = delta.predictedMs { serverPredictedMs = pm }
+                        if let cn = delta.cacheTokens { serverCacheTokens = cn }
+                        if delta.finishReason == "length" { hitLengthLimit = true }
+                        if !delta.reasoningContent.isEmpty || !delta.content.isEmpty {
+                            if !delta.reasoningContent.isEmpty { accumulatedReasoning += delta.reasoningContent }
+                            if !delta.content.isEmpty { accumulated += delta.content }
                             chunkCount += 1
-                            if let onToken = onToken { await onToken(accumulated) }
+                            if let onToken = onToken {
+                                await onToken(Self.composeAssistantContent(
+                                    reasoning: accumulatedReasoning,
+                                    content: accumulated,
+                                    hitLengthLimit: false
+                                ))
+                            }
                         }
                     }
                     sseLine.removeAll(keepingCapacity: true)
@@ -1529,27 +1618,41 @@ public final class SandruneRemoteChatClient: NSObject, URLSessionTaskDelegate, @
                 if let line = String(data: trimmed, encoding: .utf8),
                    let delta = SandruneSSEDelta.parse(line: line), !delta.isDone {
                     if let ct = delta.completionTokens { reportedCompletionTokens = ct }
-                    if !delta.content.isEmpty {
-                        accumulated += delta.content
-                        chunkCount += 1
-                        if let onToken = onToken { await onToken(accumulated) }
-                    }
+                    if let pn = delta.predictedTokens { serverPredictedTokens = pn }
+                    if let pm = delta.predictedMs { serverPredictedMs = pm }
+                    if let cn = delta.cacheTokens { serverCacheTokens = cn }
+                    if delta.finishReason == "length" { hitLengthLimit = true }
+                    if !delta.reasoningContent.isEmpty { accumulatedReasoning += delta.reasoningContent }
+                    if !delta.content.isEmpty { accumulated += delta.content }
+                    if !delta.reasoningContent.isEmpty || !delta.content.isEmpty { chunkCount += 1 }
                 }
             }
             let elapsedSec = max(0.001, Date().timeIntervalSince(t0))
+            let totalTokens = serverPredictedTokens ?? reportedCompletionTokens ?? max(1, chunkCount)
+            let decodeSec: Double
+            if let pm = serverPredictedMs, pm.isFinite, pm > 0 {
+                decodeSec = pm / 1000.0
+            } else {
+                decodeSec = elapsedSec
+            }
             let timing = SandruneReplyTiming(
-                generatedTokens: reportedCompletionTokens ?? max(1, chunkCount),
-                reusedTokens: 0,
+                generatedTokens: totalTokens,
+                reusedTokens: serverCacheTokens,
                 timeToFirstToken: elapsedSec,
-                decodeDuration: elapsedSec
+                decodeDuration: decodeSec
             )
-            return (accumulated.trimmingCharacters(in: .whitespacesAndNewlines), timing)
+            let finalText = Self.composeAssistantContent(
+                reasoning: accumulatedReasoning,
+                content: accumulated,
+                hitLengthLimit: hitLengthLimit
+            )
+            return (finalText, timing)
             #else
             throw SandruneMeshError.invalidAddress("pinned HTTPS requires Network framework")
             #endif
         }
 
-        var req = URLRequest(url: baseURL.appendingPathComponent("v1/chat/completions"), timeoutInterval: 60)
+        var req = URLRequest(url: baseURL.appendingPathComponent("v1/chat/completions"), timeoutInterval: 90)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
@@ -1564,8 +1667,13 @@ public final class SandruneRemoteChatClient: NSObject, URLSessionTaskDelegate, @
         let t0 = Date()
         var ttftSec: Double?
         var accumulated = ""
+        var accumulatedReasoning = ""
         var chunkCount = 0
         var reportedCompletionTokens: Int?
+        var serverPredictedTokens: Int?
+        var serverPredictedMs: Double?
+        var serverCacheTokens: Int = 0
+        var hitLengthLimit = false
 
         let (bytes, response) = try await session.bytes(for: req)
         guard let http = response as? HTTPURLResponse else {
@@ -1604,14 +1712,27 @@ public final class SandruneRemoteChatClient: NSObject, URLSessionTaskDelegate, @
                     if let ct = delta.completionTokens {
                         reportedCompletionTokens = ct
                     }
-                    if !delta.content.isEmpty {
+                    if let pn = delta.predictedTokens { serverPredictedTokens = pn }
+                    if let pm = delta.predictedMs { serverPredictedMs = pm }
+                    if let cn = delta.cacheTokens { serverCacheTokens = cn }
+                    if delta.finishReason == "length" { hitLengthLimit = true }
+                    if !delta.reasoningContent.isEmpty || !delta.content.isEmpty {
                         if ttftSec == nil {
                             ttftSec = max(0.001, Date().timeIntervalSince(t0))
                         }
-                        accumulated += delta.content
+                        if !delta.reasoningContent.isEmpty {
+                            accumulatedReasoning += delta.reasoningContent
+                        }
+                        if !delta.content.isEmpty {
+                            accumulated += delta.content
+                        }
                         chunkCount += 1
                         if let onToken = onToken {
-                            await onToken(accumulated)
+                            await onToken(Self.composeAssistantContent(
+                                reasoning: accumulatedReasoning,
+                                content: accumulated,
+                                hitLengthLimit: false
+                            ))
                         }
                     }
                 } else {
@@ -1634,29 +1755,52 @@ public final class SandruneRemoteChatClient: NSObject, URLSessionTaskDelegate, @
             if let ct = delta.completionTokens {
                 reportedCompletionTokens = ct
             }
-            if !delta.content.isEmpty {
+            if let pn = delta.predictedTokens { serverPredictedTokens = pn }
+            if let pm = delta.predictedMs { serverPredictedMs = pm }
+            if let cn = delta.cacheTokens { serverCacheTokens = cn }
+            if delta.finishReason == "length" { hitLengthLimit = true }
+            if !delta.reasoningContent.isEmpty || !delta.content.isEmpty {
                 if ttftSec == nil {
                     ttftSec = max(0.001, Date().timeIntervalSince(t0))
                 }
-                accumulated += delta.content
+                if !delta.reasoningContent.isEmpty {
+                    accumulatedReasoning += delta.reasoningContent
+                }
+                if !delta.content.isEmpty {
+                    accumulated += delta.content
+                }
                 chunkCount += 1
                 if let onToken = onToken {
-                    await onToken(accumulated)
+                    await onToken(Self.composeAssistantContent(
+                        reasoning: accumulatedReasoning,
+                        content: accumulated,
+                        hitLengthLimit: false
+                    ))
                 }
             }
         }
 
         let elapsedSec = max(0.001, Date().timeIntervalSince(t0))
-        let totalTokens = reportedCompletionTokens ?? max(1, chunkCount)
+        let totalTokens = serverPredictedTokens ?? reportedCompletionTokens ?? max(1, chunkCount)
         let firstTokenSec = ttftSec ?? elapsedSec
-        let decodeSec = max(0.001, elapsedSec - (ttftSec ?? 0.0))
+        let decodeSec: Double
+        if let pm = serverPredictedMs, pm.isFinite, pm > 0 {
+            decodeSec = pm / 1000.0
+        } else {
+            decodeSec = max(0.001, elapsedSec - (ttftSec ?? 0.0))
+        }
         let timing = SandruneReplyTiming(
             generatedTokens: totalTokens,
-            reusedTokens: 0,
+            reusedTokens: serverCacheTokens,
             timeToFirstToken: firstTokenSec,
             decodeDuration: decodeSec
         )
-        return (accumulated.trimmingCharacters(in: .whitespacesAndNewlines), timing)
+        let finalText = Self.composeAssistantContent(
+            reasoning: accumulatedReasoning,
+            content: accumulated,
+            hitLengthLimit: hitLengthLimit
+        )
+        return (finalText, timing)
     }
 }
 

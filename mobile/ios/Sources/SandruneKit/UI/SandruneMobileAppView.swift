@@ -1107,7 +1107,7 @@ public struct ChatTabView: View {
                             .foregroundColor(msg.role == .system ? theme.criticalRed : theme.textPrimary)
                     }
                     if let tps = msg.tokensPerSecond {
-                        Text(String(format: "%.1f t/s \u{00B7} Metal", tps))
+                        Text(String(format: "%.1f t/s \u{00B7} %@", tps, msg.sourceLabel ?? "Metal"))
                             .font(SilicaTypography.microMono)
                             .foregroundColor(theme.textMuted)
                     }
@@ -2790,7 +2790,11 @@ private struct AgentOutput: View {
                 .font(SilicaTypography.captionMono).padding(.horizontal, 10).background(theme.euvCyanSoft)
                 .overlay(alignment: .leading) { Rectangle().fill(theme.euvCyan).frame(width: 2) }
             }
-            if !text.isEmpty { Text(verbatim: text).font(SilicaTypography.body).foregroundColor(theme.textPrimary) }
+            if !text.isEmpty {
+                Text(verbatim: text).font(SilicaTypography.body).foregroundColor(theme.textPrimary)
+            } else if reasoningText.isEmpty {
+                Text(verbatim: "...").font(SilicaTypography.captionMono).foregroundColor(theme.textMuted)
+            }
         }
     }
 }
