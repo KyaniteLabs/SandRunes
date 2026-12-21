@@ -1,24 +1,29 @@
 #!/usr/bin/env python3
 """TP-06: Honeykrisp AGX 0x6f VK_KHR_cooperative_matrix upstream readiness auditor.
 
-Pure stdlib, strictly ASCII, zero subprocess execution. Models and verifies:
+Pure stdlib, strictly ASCII. Models and verifies:
   1. AGX 0x6f register non-overlap and even-aligned pair rules (agx_register_allocate.c).
   2. Honeykrisp 32 KiB TG-SRAM tile ceiling, BF16 mul_mat_l rejection, BK=64 -> 32 clamp,
      and 16-warp 128x128 BK=64 vs spilling 4-warp WM=64, WN=64 checks.
   3. dEQP-VK.compute.cooperative_matrix.* CTS and zero-spill upstream Mesa MR gates.
   4. Isolated preview ICD manifest validation (rejecting /usr, /lib, traversal, symlinks).
   5. Pure unified-diff RFC patch surface inspection without invoking git or patch.
+  6. Opt-in live ICD and dEQP-VK CTS runner helper (plain argv, shell=False, fail-closed).
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
 import posixpath
 import re
+import shutil
+import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -55,6 +60,12 @@ _SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+$")
 _API_VERSION_RE = re.compile(r"^\d+\.\d+(?:\.\d+)?$")
 _DIFF_GIT_RE = re.compile(r"^diff --git\s+(\S+)\s+(\S+)$")
 _HUNK_RE = re.compile(r"^@@\s+-\d+(?:,\d+)?\s+\+\d+(?:,\d+)?\s+@@")
+_SHELL_META_RE = re.compile(r"[;&|`$<>\\!\r\n\x00]")
+_CTS_CASE_PREFIX = "dEQP-VK.compute.cooperative_matrix"
+_DEQP_PASSED_RE = re.compile(r"Passed:\s+(\d+)/(\d+)")
+_DEQP_FAILED_RE = re.compile(r"Failed:\s+(\d+)/(\d+)")
+_DEQP_NOT_SUPP_RE = re.compile(r"Not supported:\s+(\d+)/(\d+)")
+_DEQP_WARN_RE = re.compile(r"Warnings:\s+(\d+)/(\d+)")
 
 
 def _reject_json_constant(token: str) -> Any:
@@ -746,6 +757,288 @@ def inspect_rfc_patch_text(patch_text: str) -> dict[str, Any]:
     }
 
 
+def _validate_safe_arg(value: str, name: str) -> str:
+    text = _reject_control_chars(value, name)
+    if not text or text != text.strip():
+        raise ValueError(f"{name} must be a non-empty trimmed string")
+    if _SHELL_META_RE.search(text):
+        raise ValueError(f"{name} contains disallowed shell metacharacter")
+    return text
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def check_live_icd(
+    vk_driver_files: str | None = None,
+    prefix_path: str | None = None,
+) -> dict[str, Any]:
+    """Inspect a live VK_DRIVER_FILES ICD manifest and its library on disk."""
+    raw_icd = vk_driver_files if vk_driver_files is not None else os.environ.get("VK_DRIVER_FILES", "")
+    if raw_icd is None:
+        raw_icd = ""
+    raw_icd = _reject_control_chars(raw_icd, "vk_driver_files")
+    hk_enable = os.environ.get("HK_ENABLE_COOPMAT", "")
+    vulkaninfo_bin = shutil.which("vulkaninfo")
+
+    if not raw_icd.strip():
+        return {
+            "schema": SCHEMA,
+            "ok": False,
+            "verdict": "ICD_NOT_CONFIGURED",
+            "icd_path": None,
+            "library_path": None,
+            "library_exists": False,
+            "hk_enable_coopmat": hk_enable,
+            "vulkaninfo_available": vulkaninfo_bin is not None,
+            "violations": ["VK_DRIVER_FILES is not set"],
+        }
+
+    safe_icd = _validate_safe_arg(raw_icd, "vk_driver_files")
+    if ".." in safe_icd.split("/"):
+        raise ValueError("vk_driver_files contains disallowed '..' traversal")
+
+    icd_file = Path(safe_icd)
+    if not icd_file.is_file():
+        return {
+            "schema": SCHEMA,
+            "ok": False,
+            "verdict": "ICD_MANIFEST_MISSING",
+            "icd_path": safe_icd,
+            "library_path": None,
+            "library_exists": False,
+            "hk_enable_coopmat": hk_enable,
+            "vulkaninfo_available": vulkaninfo_bin is not None,
+            "violations": [f"ICD manifest does not exist: {safe_icd}"],
+        }
+
+    manifest = _read_json_object(safe_icd, "vk_driver_files")
+    if prefix_path is not None:
+        safe_prefix = _validate_safe_arg(prefix_path, "prefix_path")
+        audit = audit_preview_icd_manifest(manifest, safe_prefix)
+        lib_raw = audit["library_path"]
+        lib_file = Path(lib_raw) if lib_raw.startswith("/") else (icd_file.parent / lib_raw)
+        lib_exists = lib_file.is_file()
+        violations = [] if lib_exists else [f"ICD library missing on disk: {lib_file}"]
+        ok = bool(audit["ok"]) and lib_exists
+        return {
+            "schema": SCHEMA,
+            "ok": ok,
+            "verdict": "PASS" if ok else "ICD_LIBRARY_MISSING",
+            "icd_path": safe_icd,
+            "prefix_path": audit["prefix_path"],
+            "file_format_version": audit["file_format_version"],
+            "api_version": audit["api_version"],
+            "library_path": str(lib_file),
+            "library_exists": lib_exists,
+            "icd_sha256": _sha256_bytes(icd_file.read_bytes()),
+            "hk_enable_coopmat": hk_enable,
+            "vulkaninfo_available": vulkaninfo_bin is not None,
+            "activation_env": {
+                "VK_DRIVER_FILES": safe_icd,
+                "HK_ENABLE_COOPMAT": "1",
+            },
+            "violations": violations,
+        }
+
+    ffv = _reject_control_chars(manifest.get("file_format_version"), "file_format_version")
+    if not _SEMVER_RE.fullmatch(ffv):
+        raise ValueError(f"file_format_version must match X.Y.Z, got {ffv!r}")
+    icd_obj = manifest.get("ICD")
+    if not isinstance(icd_obj, dict):
+        raise ValueError("icd_json.ICD must be a dict")
+    raw_lib = _validate_safe_arg(icd_obj.get("library_path"), "ICD.library_path")
+    if ".." in raw_lib.split("/"):
+        raise ValueError("ICD.library_path contains disallowed '..' traversal")
+    api_version = _reject_control_chars(icd_obj.get("api_version"), "ICD.api_version")
+    if not _API_VERSION_RE.fullmatch(api_version):
+        raise ValueError(f"ICD.api_version must match X.Y or X.Y.Z, got {api_version!r}")
+
+    lib_file = Path(raw_lib) if raw_lib.startswith("/") else (icd_file.parent / raw_lib)
+    lib_exists = lib_file.is_file()
+    violations = [] if lib_exists else [f"ICD library missing on disk: {lib_file}"]
+    return {
+        "schema": SCHEMA,
+        "ok": lib_exists,
+        "verdict": "PASS" if lib_exists else "ICD_LIBRARY_MISSING",
+        "icd_path": safe_icd,
+        "file_format_version": ffv,
+        "api_version": api_version,
+        "library_path": str(lib_file),
+        "library_exists": lib_exists,
+        "icd_sha256": _sha256_bytes(icd_file.read_bytes()),
+        "hk_enable_coopmat": hk_enable,
+        "vulkaninfo_available": vulkaninfo_bin is not None,
+        "activation_env": {
+            "VK_DRIVER_FILES": safe_icd,
+            "HK_ENABLE_COOPMAT": "1",
+        },
+        "violations": violations,
+    }
+
+
+def _resolve_exec(name_or_path: str) -> str | None:
+    safe = _validate_safe_arg(name_or_path, "deqp_bin")
+    if "/" in safe:
+        p = Path(safe)
+        if p.is_file() and os.access(str(p), os.X_OK):
+            return str(p)
+        return None
+    return shutil.which(safe)
+
+
+def _parse_deqp_totals(output_text: str) -> dict[str, int]:
+    passed = 0
+    failed = 0
+    not_supported = 0
+    warnings = 0
+    m = _DEQP_PASSED_RE.search(output_text)
+    if m:
+        passed = int(m.group(1))
+    m = _DEQP_FAILED_RE.search(output_text)
+    if m:
+        failed = int(m.group(1))
+    m = _DEQP_NOT_SUPP_RE.search(output_text)
+    if m:
+        not_supported = int(m.group(1))
+    m = _DEQP_WARN_RE.search(output_text)
+    if m:
+        warnings = int(m.group(1))
+    return {
+        "passed": passed,
+        "failed": failed,
+        "not_supported": not_supported,
+        "warnings": warnings,
+    }
+
+
+def run_live_cts_probe(
+    deqp_bin: str | None = None,
+    vk_driver_files: str | None = None,
+    prefix_path: str | None = None,
+    cts_case: str = "dEQP-VK.compute.cooperative_matrix.*",
+    timeout_sec: float = 120.0,
+) -> dict[str, Any]:
+    """Run live dEQP-VK cooperative_matrix CTS probe or fail closed if absent."""
+    safe_case = _validate_safe_arg(cts_case, "cts_case")
+    if not safe_case.startswith(_CTS_CASE_PREFIX):
+        raise ValueError(f"cts_case must start with '{_CTS_CASE_PREFIX}', got {safe_case!r}")
+    if isinstance(timeout_sec, bool) or not isinstance(timeout_sec, (int, float)):
+        raise ValueError("timeout_sec must be a finite positive number")
+    timeout_val = float(timeout_sec)
+    if not math.isfinite(timeout_val) or timeout_val <= 0.0 or timeout_val > 7200.0:
+        raise ValueError(f"timeout_sec must be in (0, 7200], got {timeout_sec!r}")
+
+    icd_status = check_live_icd(vk_driver_files=vk_driver_files, prefix_path=prefix_path)
+    target_deqp = deqp_bin if deqp_bin is not None else "deqp-vk"
+    resolved_deqp = _resolve_exec(target_deqp)
+    argv = [resolved_deqp or target_deqp, f"--deqp-case={safe_case}"]
+
+    if resolved_deqp is None:
+        return {
+            "schema": SCHEMA,
+            "ok": False,
+            "verdict": "CTS_RUNNER_ABSENT",
+            "shell": False,
+            "deqp_bin": target_deqp,
+            "resolved_deqp_bin": None,
+            "cts_case": safe_case,
+            "argv": argv,
+            "icd_check": icd_status,
+            "exit_code": None,
+            "wall_time_sec": 0.0,
+            "totals": {"passed": 0, "failed": 0, "not_supported": 0, "warnings": 0},
+            "stdout_sha256": None,
+            "reason": f"dEQP-VK runner not found or not executable: {target_deqp}",
+        }
+
+    if not icd_status["ok"]:
+        return {
+            "schema": SCHEMA,
+            "ok": False,
+            "verdict": icd_status["verdict"],
+            "shell": False,
+            "deqp_bin": target_deqp,
+            "resolved_deqp_bin": resolved_deqp,
+            "cts_case": safe_case,
+            "argv": argv,
+            "icd_check": icd_status,
+            "exit_code": None,
+            "wall_time_sec": 0.0,
+            "totals": {"passed": 0, "failed": 0, "not_supported": 0, "warnings": 0},
+            "stdout_sha256": None,
+            "reason": "; ".join(icd_status.get("violations", [])),
+        }
+
+    env = dict(os.environ)
+    env["VK_DRIVER_FILES"] = icd_status["icd_path"]
+    env["HK_ENABLE_COOPMAT"] = "1"
+
+    t0 = time.monotonic()
+    try:
+        proc = subprocess.run(
+            argv,
+            shell=False,
+            capture_output=True,
+            text=True,
+            timeout=timeout_val,
+            env=env,
+        )
+    except subprocess.TimeoutExpired:
+        elapsed = round(time.monotonic() - t0, 6)
+        return {
+            "schema": SCHEMA,
+            "ok": False,
+            "verdict": "CTS_TIMEOUT",
+            "shell": False,
+            "deqp_bin": target_deqp,
+            "resolved_deqp_bin": resolved_deqp,
+            "cts_case": safe_case,
+            "argv": argv,
+            "icd_check": icd_status,
+            "exit_code": None,
+            "wall_time_sec": elapsed,
+            "totals": {"passed": 0, "failed": 0, "not_supported": 0, "warnings": 0},
+            "stdout_sha256": None,
+            "reason": f"dEQP-VK timed out after {timeout_val}s",
+        }
+
+    elapsed = round(time.monotonic() - t0, 6)
+    combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    totals = _parse_deqp_totals(combined)
+    stdout_sha256 = _sha256_bytes((proc.stdout or "").encode("utf-8", errors="replace"))
+
+    if proc.returncode != 0 or totals["failed"] > 0:
+        verdict = "HOLD_CTS_FAILURE"
+        ok = False
+    elif totals["passed"] == 0:
+        verdict = "HOLD_CTS_INCOMPLETE"
+        ok = False
+    else:
+        verdict = "PASS"
+        ok = True
+
+    return {
+        "schema": SCHEMA,
+        "ok": ok,
+        "verdict": verdict,
+        "shell": False,
+        "deqp_bin": target_deqp,
+        "resolved_deqp_bin": resolved_deqp,
+        "cts_case": safe_case,
+        "argv": argv,
+        "icd_check": icd_status,
+        "exit_code": proc.returncode,
+        "wall_time_sec": elapsed,
+        "totals": totals,
+        "stdout_sha256": stdout_sha256,
+        "stdout_tail": (proc.stdout or "")[-2000:],
+        "stderr_tail": (proc.stderr or "")[-2000:],
+        "reason": None if ok else f"exit_code={proc.returncode} passed={totals['passed']} failed={totals['failed']}",
+    }
+
+
 def _read_text_file(path_str: str, name: str) -> str:
     _reject_control_chars(path_str, name)
     p = Path(path_str)
@@ -806,6 +1099,16 @@ def _build_parser() -> argparse.ArgumentParser:
     p_patch.add_argument("patch_file")
     p_patch.add_argument("--json", action="store_true")
 
+    p_probe = sub.add_parser("probe", help="Run live ICD check and optional dEQP-VK CTS probe.")
+    p_probe.add_argument("--check-icd", action="store_true", help="Inspect VK_DRIVER_FILES manifest on disk.")
+    p_probe.add_argument("--run-cts", action="store_true", help="Execute dEQP-VK cooperative_matrix CTS.")
+    p_probe.add_argument("--vk-driver-files", default=None, help="Explicit path to Vulkan ICD JSON manifest.")
+    p_probe.add_argument("--prefix", default=None, help="Optional isolated Mesa prefix for manifest validation.")
+    p_probe.add_argument("--deqp-bin", default=None, help="Path or name of deqp-vk binary.")
+    p_probe.add_argument("--cts-case", default="dEQP-VK.compute.cooperative_matrix.*")
+    p_probe.add_argument("--timeout-sec", type=float, default=120.0)
+    p_probe.add_argument("--json", action="store_true")
+
     return parser
 
 
@@ -833,13 +1136,21 @@ def _format_summary(command: str, result: dict[str, Any]) -> str:
             f"patch: {verdict} files={result['files_touched']} "
             f"+{result['additions']}/-{result['deletions']}"
         )
+    if command == "probe":
+        return f"probe: {verdict} ok={result.get('ok')}"
     return f"{command}: {verdict}"
 
 
 def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    known_cmds = {"regalloc", "tile", "cts", "icd", "patch", "probe", "-h", "--help"}
+    if raw_argv and raw_argv[0] not in known_cmds and (
+        "--check-icd" in raw_argv or "--run-cts" in raw_argv
+    ):
+        raw_argv = ["probe", *raw_argv]
     parser = _build_parser()
     try:
-        args = parser.parse_args(argv)
+        args = parser.parse_args(raw_argv)
         cmd = args.command
         if cmd == "regalloc":
             result = validate_agx_0x6f_regalloc(
@@ -888,6 +1199,22 @@ def main(argv: list[str] | None = None) -> int:
         elif cmd == "patch":
             patch_text = _read_text_file(args.patch_file, "patch_file")
             result = inspect_rfc_patch_text(patch_text)
+        elif cmd == "probe":
+            if args.run_cts:
+                result = run_live_cts_probe(
+                    deqp_bin=args.deqp_bin,
+                    vk_driver_files=args.vk_driver_files,
+                    prefix_path=args.prefix,
+                    cts_case=args.cts_case,
+                    timeout_sec=args.timeout_sec,
+                )
+            elif args.check_icd:
+                result = check_live_icd(
+                    vk_driver_files=args.vk_driver_files,
+                    prefix_path=args.prefix,
+                )
+            else:
+                raise ValueError("probe requires --check-icd and/or --run-cts")
         else:
             raise ValueError(f"unknown command: {cmd}")
 
