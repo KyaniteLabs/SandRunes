@@ -162,7 +162,7 @@ class TestProductionHygiene(unittest.TestCase):
         rules = dict(re.findall(r"^#custom-sandrune([\w.:]*)\s*\{([^}]+)\}", css, re.M))
         self.assertIn("@foreground", rules[""])
         self.assertIn("border-left-color: @sr_silica", rules[""])
-        self.assertIn("color: #CBE84E", rules[".warn"])
+        self.assertIn("color: @sr_warn_ink", rules[".warn"])
         self.assertIn("background-color: mix(@background, #F26B7A", rules[".warn"])
         self.assertIn("background-color:", rules[":hover"])
         self.assertIn("background-color:", rules[".warn:hover"])
@@ -818,6 +818,40 @@ class TestOptInWebGUI(unittest.TestCase):
                 capture_output=True, text=True, timeout=10,
             )
             self.assertNotEqual(p_host.returncode, 0)
+
+
+class TestV62ShiftLeftGuardrails(unittest.TestCase):
+    def test_cross_surface_v62_semantic_token_parity(self) -> None:
+        web_html = (TOOLS_DIR / "ui_assets" / "index.html").read_text(encoding="ascii")
+        self.assertIn("--accent:var(--euv-cyan)", web_html)
+        self.assertNotIn("#asciiBg", web_html)
+        self.assertIn(".cta{background:var(--euv-cyan)", web_html)
+
+        dark_pal = sandrune_tui._palette("dark", 256)
+        light_pal = sandrune_tui._palette("light", 256)
+        # Distinct semantic roles (ACCENT, OK, WARN, ERR, META) in both dark and light TUI themes.
+        self.assertEqual(len(set(dark_pal[:5])), 5, f"Dark TUI semantic slots must be distinct: {dark_pal}")
+        self.assertEqual(len(set(light_pal[:5])), 5, f"Light TUI semantic slots must be distinct: {light_pal}")
+        self.assertNotEqual(dark_pal[0], 223, "Dark TUI accent must not revert to beige 223")
+        self.assertNotEqual(dark_pal[3], 79, "Dark TUI error slot must not revert to mint green 79")
+
+        waybar_css = (TOOLS_DIR / "omarchy" / "waybar-sandrune.css").read_text(encoding="ascii")
+        self.assertIn("@sr_warn_ink", waybar_css)
+
+    def test_web_gui_live_endpoint_contract(self) -> None:
+        web_html = (TOOLS_DIR / "ui_assets" / "index.html").read_text(encoding="ascii")
+        ui_srv = (TOOLS_DIR / "ui_server.py").read_text(encoding="utf-8")
+        mesh_router = (TOOLS_DIR / "mesh_router.py").read_text(encoding="utf-8")
+        router_contract = {"/models", "/models/load", "/models/unload", "/v1/models", "/v1/chat/completions"}
+        endpoints = sorted(set(re.findall(r"['\"](/(?:api|v1|models)(?:/[a-zA-Z0-9_{}.-]+)*)['\"]", web_html)))
+        self.assertGreaterEqual(len(endpoints), 10)
+        for ep in endpoints:
+            if ep in router_contract or ep.startswith("/api/stt/"):
+                continue
+            self.assertTrue(
+                ep in ui_srv or ep in mesh_router,
+                f"Dead/drift endpoint in ui_assets/index.html: {ep}",
+            )
 
 
 if __name__ == "__main__":

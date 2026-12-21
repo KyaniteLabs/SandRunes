@@ -221,10 +221,13 @@ public struct ChladniWaveView: View {
         .allowsHitTesting(isInteractive && !reduceMotion)
         .task(id: "\(mode.label)-\(paused)-\(reduceMotion)-\(isInteractive)") {
             guard isInteractive && !paused && !reduceMotion else { return }
-            while !Task.isCancelled {
+            // Finite 6.0s damped settling (150 ticks x 40ms) -> 0% idle battery drain once settled.
+            for step in 0..<150 {
+                guard !Task.isCancelled else { return }
                 do { try await Task.sleep(nanoseconds: 40_000_000) } catch { return }
+                let damp = max(0.0, 1.0 - Double(step) / 150.0)
                 var next = grains
-                SandGrain.step(&next, mode: mode)
+                SandGrain.step(&next, mode: mode, damping: damp)
                 grains = next
                 tick &+= 1
             }
@@ -237,7 +240,7 @@ private struct SandGrain {
     var v = Double.random(in: -1...1)
     var energy = 0.5
 
-    static func step(_ grains: inout [SandGrain], mode: ChladniMode) {
+    static func step(_ grains: inout [SandGrain], mode: ChladniMode, damping: Double = 1.0) {
         let m = Double.pi * Double(mode.m)
         let n = Double.pi * Double(mode.n)
         func reflect(_ a: Double) -> Double {
@@ -250,10 +253,10 @@ private struct SandGrain {
             let gu = -m*sin(m*u)*cos(n*v) + n*sin(n*u)*cos(m*v)
             let gv = -n*cos(m*u)*sin(n*v) + m*cos(n*u)*sin(m*v)
             let drift = -0.42 * z / (gu*gu + gv*gv + 0.55)
-            let kick = 0.044 * abs(z) + 0.002
+            let kick = (0.044 * abs(z) + 0.002) * damping
             grains[i].u = reflect(u + gu*drift + Double.random(in: -1...1)*kick)
             grains[i].v = reflect(v + gv*drift + Double.random(in: -1...1)*kick)
-            grains[i].energy = abs(z)
+            grains[i].energy = abs(z) * damping
         }
     }
 }

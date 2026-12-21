@@ -2,6 +2,7 @@ package tech.kyanitelabs.sandrune.ui
 
 import android.content.Context
 import android.net.Uri
+import android.os.Environment
 import android.provider.OpenableColumns
 import androidx.compose.runtime.Immutable
 import java.io.Closeable
@@ -73,7 +74,8 @@ data class ModelCatalogEntry(
     val parameterScale: String,
     val quantFormat: String,
     val sizeGiB: Float,
-    val filePath: String? = null
+    val filePath: String? = null,
+    val engramPath: String? = null
 ) {
     companion object {
         val sampleCatalog: List<ModelCatalogEntry> = listOf(
@@ -110,27 +112,11 @@ data class SiliconKernelRecord(
     companion object {
         val defaultAndroidRecords: List<SiliconKernelRecord> = listOf(
             SiliconKernelRecord(
-                id = "vk-f16",
-                kernelName = "f16",
-                bandwidthGBs = 84.6f,
-                roofPercent = 99.7f,
-                dramReferenceGBs = 84.9f,
-                isSLCCacheAssisted = false
-            ),
-            SiliconKernelRecord(
-                id = "vk-q4_0-slc",
-                kernelName = "q4_0",
-                bandwidthGBs = 110.3f,
+                id = "vk-local",
+                kernelName = "Vulkan 1.4",
+                bandwidthGBs = null,
                 roofPercent = null,
-                dramReferenceGBs = 106.5f,
-                isSLCCacheAssisted = true
-            ),
-            SiliconKernelRecord(
-                id = "cpu-q8_0",
-                kernelName = "q8_0",
-                bandwidthGBs = 84.4f,
-                roofPercent = 99.4f,
-                dramReferenceGBs = 84.9f,
+                dramReferenceGBs = null,
                 isSLCCacheAssisted = false
             )
         )
@@ -139,7 +125,7 @@ data class SiliconKernelRecord(
 
 @Immutable
 data class SandruneUiState(
-    val activeTab: SandruneMobileTab = SandruneMobileTab.SILICON,
+    val activeTab: SandruneMobileTab = SandruneMobileTab.CHAT,
     val themeMode: SilicaThemeMode = SilicaThemeMode.SYSTEM,
     val deviceName: String = "Android Vulkan 1.4",
     val backend: AndroidBackendType = AndroidBackendType.VULKAN_1_4,
@@ -150,9 +136,12 @@ data class SandruneUiState(
     val loadedModelId: String? = null,
     val isLoadingModel: Boolean = false,
     val isGenerating: Boolean = false,
-    val contextSize: Int = 2048,
+    val contextSize: Int = 4096,
     val gpuLayers: Int = 99,
-    val maxTokens: Int = 256,
+    val maxTokens: Int = 512,
+    val temperature: Float = 0.7f,
+    val topP: Float = 0.9f,
+    val kvQuant: String = "q4_0",
     val lastTokensPerSecond: Float? = null,
     val memorySnapshot: AndroidMemorySnapshot = AndroidMemorySnapshot(),
     val statusError: String? = null,
@@ -203,11 +192,18 @@ data class SandruneUiState(
     }
 
     fun withPersistedModels(persisted: List<ModelCatalogEntry>): SandruneUiState {
-        if (persisted.isEmpty()) return this
-        val existingIds = models.mapTo(HashSet()) { it.id }
-        val missing = persisted.filter { existingIds.add(it.id) }
-        if (missing.isEmpty()) return this
-        return copy(models = missing + models)
+        val persistedById = persisted.associateBy { it.id }
+        val kept = models.mapNotNull { cur ->
+            val updated = persistedById[cur.id]
+            when {
+                updated != null -> updated
+                cur.id.startsWith("local-") && cur.id != loadedModelId -> null
+                else -> cur
+            }
+        }
+        val keptIds = kept.mapTo(HashSet()) { it.id }
+        val added = persisted.filter { keptIds.add(it.id) }
+        return copy(models = added + kept)
     }
 }
 
@@ -377,14 +373,45 @@ fun importModelStreamToDirectory(
 
     val stem = sanitizedName.substring(0, sanitizedName.length - 5)
     val sizeGiB = (destFile.length().toDouble() / (1024.0 * 1024.0 * 1024.0)).toFloat()
+    val siblingEngram = resolveSiblingEngram(destFile)?.absolutePath
     return ModelCatalogEntry(
         id = targetId,
         name = stem,
         parameterScale = "Local",
         quantFormat = "GGUF",
         sizeGiB = sizeGiB,
-        filePath = destFile.absolutePath
+        filePath = destFile.absolutePath,
+        engramPath = siblingEngram
     )
+}
+
+/**
+ * Resolves a non-symlink sibling `.keng` Engram v2 table alongside [modelFile] (matching stem first,
+ * or a unique `.keng` file in the same directory).
+ */
+fun resolveSiblingEngram(modelFile: File): File? {
+    val parent = modelFile.parentFile ?: return null
+    if (!parent.exists() || !parent.isDirectory) return null
+    val name = modelFile.name
+    val stem = if (name.lowercase(Locale.US).endsWith(".gguf")) name.substring(0, name.length - 5) else name
+    val exact = File(parent, "$stem.keng")
+    if (exact.exists() && exact.isFile && !Files.isSymbolicLink(exact.toPath()) && exact.length() > 0L) {
+        return exact
+    }
+    val kengFiles = parent.listFiles()
+        ?.filter { f ->
+            !f.name.startsWith(".") &&
+                f.name.lowercase(Locale.US).endsWith(".keng") &&
+                f.isFile &&
+                !Files.isSymbolicLink(f.toPath()) &&
+                f.length() > 0L
+        }
+        ?.sortedBy { it.name.lowercase(Locale.US) }
+        .orEmpty()
+    val ciMatch = kengFiles.firstOrNull { f ->
+        f.name.substring(0, f.name.length - 5).equals(stem, ignoreCase = true)
+    }
+    return ciMatch ?: if (kengFiles.size == 1) kengFiles.first() else null
 }
 
 /**
@@ -436,6 +463,7 @@ fun discoverImportedModels(modelsDir: File): List<ModelCatalogEntry> {
         val entryId = "local-${name.lowercase(Locale.US)}"
         if (!seenIds.add(entryId)) continue
         val sizeGiB = (file.length().toDouble() / (1024.0 * 1024.0 * 1024.0)).toFloat()
+        val siblingEngram = resolveSiblingEngram(file)?.absolutePath
         discovered.add(
             ModelCatalogEntry(
                 id = entryId,
@@ -443,7 +471,8 @@ fun discoverImportedModels(modelsDir: File): List<ModelCatalogEntry> {
                 parameterScale = "Local",
                 quantFormat = "GGUF",
                 sizeGiB = sizeGiB,
-                filePath = file.absolutePath
+                filePath = file.absolutePath,
+                engramPath = siblingEngram
             )
         )
     }
@@ -451,12 +480,36 @@ fun discoverImportedModels(modelsDir: File): List<ModelCatalogEntry> {
 }
 
 /**
- * Scans app-private `filesDir/sandrune_models` on `Dispatchers.IO` to restore persisted local GGUFs.
+ * Returns app-private and user-visible Documents/Downloads directories scanned for local GGUF models.
+ */
+fun defaultModelScanDirectories(context: Context): List<File> {
+    val dirs = ArrayList<File>(6)
+    dirs.add(File(context.filesDir, IMPORTED_MODELS_DIR_NAME))
+    runCatching { context.getExternalFilesDir(Environment.DIRECTORY_DOCUMENTS) }.getOrNull()?.let { dirs.add(it) }
+    runCatching { context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) }.getOrNull()?.let { dirs.add(it) }
+    runCatching { Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS) }.getOrNull()?.let { dirs.add(it) }
+    runCatching { Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS) }.getOrNull()?.let { dirs.add(it) }
+    return dirs
+}
+
+/**
+ * Scans app-private `filesDir/sandrune_models` AND user-visible Documents/Downloads on `Dispatchers.IO`,
+ * deduplicating by canonical path and model id, and auto-attaching sibling `.keng` Engram v2 tables.
  */
 suspend fun loadPersistedModels(context: Context): List<ModelCatalogEntry> = withContext(Dispatchers.IO) {
-    runCatching {
-        discoverImportedModels(File(context.filesDir, IMPORTED_MODELS_DIR_NAME))
-    }.getOrDefault(emptyList())
+    val merged = ArrayList<ModelCatalogEntry>()
+    val seenIds = HashSet<String>()
+    val seenPaths = HashSet<String>()
+    for (dir in defaultModelScanDirectories(context)) {
+        val entries = runCatching { discoverImportedModels(dir) }.getOrDefault(emptyList())
+        for (entry in entries) {
+            val canon = entry.filePath?.let { runCatching { File(it).canonicalPath }.getOrNull() } ?: entry.id
+            if (seenPaths.add(canon) && seenIds.add(entry.id)) {
+                merged.add(entry)
+            }
+        }
+    }
+    merged
 }
 
 private fun resolveDocumentDisplayName(context: Context, uri: Uri): String {

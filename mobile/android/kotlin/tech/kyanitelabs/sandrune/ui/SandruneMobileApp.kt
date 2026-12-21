@@ -118,7 +118,7 @@ private data class SilicaViewport(
 }
 
 /**
- * Flagship Silica Reticle v6.0 Android Jetpack Compose application shell.
+ * Flagship Pale Silica Dunes & Kyanite Photolithography v6.2 Android Jetpack Compose application shell.
  * Edge-to-edge Material 3 layout with Chat, Silicon Telemetry, and Models tabs.
  */
 @Composable
@@ -190,10 +190,27 @@ fun SandruneMobileApp(
             }
         }
 
+        val refreshPersistedModels: () -> Unit = {
+            scope.launch {
+                val mem = controller.queryMemory()
+                val persisted = loadPersistedModels(context)
+                updateUiState { it.copy(memorySnapshot = mem).withPersistedModels(persisted) }
+            }
+        }
+
         LaunchedEffect(controller) {
-            val mem = controller.queryMemory()
-            val persisted = loadPersistedModels(context)
-            updateUiState { it.copy(memorySnapshot = mem).withPersistedModels(persisted) }
+            refreshPersistedModels()
+        }
+
+        val appLifecycleOwner = LocalLifecycleOwner.current
+        DisposableEffect(appLifecycleOwner, controller) {
+            val observer = LifecycleEventObserver { _, event ->
+                if (event == Lifecycle.Event.ON_RESUME) {
+                    refreshPersistedModels()
+                }
+            }
+            appLifecycleOwner.lifecycle.addObserver(observer)
+            onDispose { appLifecycleOwner.lifecycle.removeObserver(observer) }
         }
 
     SilicaTheme(themeMode = uiState.themeMode) {
@@ -247,12 +264,14 @@ fun SandruneMobileApp(
                     } else {
                         val ctxSize = current.contextSize
                         val nGpu = current.gpuLayers
+                        val resolvedEngram = entry.engramPath ?: resolveSiblingEngram(java.io.File(path))?.absolutePath
                         updateUiState { it.copy(isLoadingModel = true, statusError = null) }
                         scope.launch {
                             val res = controller.loadModel(
                                 modelPath = path,
                                 nCtx = ctxSize,
-                                nGpuLayers = nGpu
+                                nGpuLayers = nGpu,
+                                engramPath = resolvedEngram
                             )
                             res.fold(
                                 onSuccess = { mem ->
@@ -497,7 +516,7 @@ private fun SilicaTopHeader(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            SilicaLogoMark(color = colors.accentCopper, modifier = Modifier.size(24.dp))
+            SilicaLogoMark(color = colors.euvCyan, modifier = Modifier.size(24.dp))
             Text(
                 text = title,
                 style = SilicaTextStyles.screenTitle,
@@ -520,7 +539,7 @@ private fun SilicaTopHeader(
             Text(
                 text = subtitle,
                 style = SilicaTextStyles.captionMono,
-                color = colors.accentCopper
+                color = colors.euvCyan
             )
         }
     }
@@ -563,20 +582,20 @@ private fun WaferNavRail(
             Box(
                 modifier = Modifier
                     .size(40.dp)
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(colors.accentCopper.copy(alpha = 0.14f))
-                    .border(1.dp, colors.accentCopper.copy(alpha = 0.45f), RoundedCornerShape(10.dp)),
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(colors.surfaceWell)
+                    .border(1.dp, colors.borderHairline, RoundedCornerShape(8.dp)),
                 contentAlignment = Alignment.Center
             ) {
-                SilicaLogoMark(color = colors.accentCopper, modifier = Modifier.size(22.dp))
+                SilicaLogoMark(color = colors.euvCyan, modifier = Modifier.size(24.dp))
             }
-            Text("VK", style = SilicaTextStyles.microMono, color = colors.textMuted)
+            Text("SR", style = SilicaTextStyles.microMono.copy(fontWeight = FontWeight.Bold), color = colors.euvCyan)
             HorizontalDivider(modifier = Modifier.width(36.dp), color = colors.borderHairline, thickness = 1.dp)
         }
 
         dockLabels.forEachIndexed { index, label ->
             val isSelected = (active == index)
-            val tint = if (isSelected) colors.accentCopper else colors.textMuted
+            val tint = if (isSelected) colors.euvCyan else colors.textMuted
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -597,8 +616,8 @@ private fun WaferNavRail(
                     modifier = Modifier
                         .weight(1f)
                         .padding(horizontal = 5.dp, vertical = 4.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(if (isSelected) colors.accentCopper.copy(alpha = 0.12f) else Color.Transparent)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(if (isSelected) colors.euvCyanSoft else Color.Transparent)
                         .padding(vertical = if (compactHeight) 4.dp else 6.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(if (compactHeight) 2.dp else 4.dp)
@@ -659,7 +678,7 @@ private fun WideCommandHeader(
     val colors = LocalSilicaColors.current
     val metrics = state.roofMetrics
     val mem = state.memorySnapshot
-    val titles = listOf("SILICON ROOF", "WORKBENCH CHAT", "LOCAL MODELS", "ROOF RECEIPTS", "EVOLVE LEDGER")
+    val titles = listOf("01 // SILICON ROOF", "02 // WORKBENCH CHAT", "03 // LOCAL MODELS", "04 // ROOF RECEIPTS", "05 // EVOLVE LEDGER")
     val sectionTitle = titles[active.coerceIn(0, titles.lastIndex)]
     val pillShape = RoundedCornerShape(999.dp)
 
@@ -672,16 +691,16 @@ private fun WideCommandHeader(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        Column(modifier = Modifier.widthIn(min = 120.dp, max = 210.dp)) {
+        Column(modifier = Modifier.widthIn(min = 130.dp, max = 230.dp)) {
             Text(
                 text = sectionTitle,
-                style = SilicaTextStyles.captionMono.copy(fontWeight = FontWeight.SemiBold),
-                color = colors.textPrimary,
+                style = SilicaTextStyles.captionMono.copy(fontWeight = FontWeight.Bold),
+                color = colors.euvCyan,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
             Text(
-                text = "${metrics.deviceName} \u00B7 ${metrics.backend.label}",
+                text = "SANDRUNES by KyaniteLabs \u00B7 ${metrics.backend.label}",
                 style = SilicaTextStyles.microMono,
                 color = colors.textMuted,
                 maxLines = 1,
@@ -735,7 +754,7 @@ private fun WideCommandHeader(
                 Text(
                     text = metrics.roofPercent?.let { String.format(Locale.US, "%.1f%%", it) } ?: "--%",
                     style = SilicaTextStyles.microMono.copy(fontWeight = FontWeight.SemiBold),
-                    color = colors.accentCopper
+                    color = colors.euvCyan
                 )
                 Text(
                     text = metrics.bandwidthGBs?.let { String.format(Locale.US, "%.1f GB/s", it) } ?: "-- GB/s",
@@ -778,7 +797,7 @@ private fun WideCommandHeader(
             Text(
                 text = "Clear",
                 style = SilicaTextStyles.captionMono.copy(fontWeight = FontWeight.SemiBold),
-                color = colors.accentCopper,
+                color = colors.euvCyan,
                 modifier = Modifier
                     .heightIn(min = 48.dp)
                     .clickable(role = Role.Button, onClick = onClearChat)
@@ -794,7 +813,7 @@ private fun WaferDock(active: Int, onSelect: (Int) -> Unit) {
     val colors = LocalSilicaColors.current
     Row(Modifier.fillMaxWidth().background(colors.surface).navigationBarsPadding()) {
         dockLabels.forEachIndexed { index, label ->
-            val tint = if (active == index) colors.accentCopper else colors.textMuted
+            val tint = if (active == index) colors.euvCyan else colors.textMuted
             Column(Modifier.weight(1f).clickable(role = Role.Tab) { onSelect(index) }
                 .semantics { selected = active == index }.padding(top = 8.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -955,7 +974,7 @@ private fun ChatScreen(
                             .fillMaxWidth()
                             .silicaAsciiFrame(
                                 borderColor = colors.lineStrong.copy(alpha = 0.78f),
-                                cornerColor = colors.accentCopper,
+                                cornerColor = colors.borderHairline,
                                 backgroundColor = colors.surface
                             )
                             .padding(18.dp),
@@ -980,7 +999,7 @@ private fun ChatScreen(
                             Button(
                                 onClick = onOpenModels,
                                 colors = ButtonDefaults.buttonColors(
-                                    containerColor = colors.accentCopper,
+                                    containerColor = colors.euvCyan,
                                     contentColor = colors.onAccent
                                 ),
                                 shape = RoundedCornerShape(10.dp)
@@ -1017,8 +1036,8 @@ private fun ChatScreen(
                 items(state.messages, key = { it.id }) { msg ->
                     val isUser = (msg.role == ChatRole.USER)
                     val bubbleShape = RoundedCornerShape(12.dp)
-                    val bubbleBg = if (isUser) colors.accentCopper.copy(alpha = 0.18f) else colors.surface
-                    val bubbleBorder = if (isUser) colors.accentCopper.copy(alpha = 0.45f) else colors.borderHairline
+                    val bubbleBg = if (isUser) colors.euvCyanSoft else colors.surface
+                    val bubbleBorder = if (isUser) colors.euvCyan.copy(alpha = 0.45f) else colors.borderHairline
 
                     Row(
                         modifier = Modifier
@@ -1071,7 +1090,7 @@ private fun ChatScreen(
                     if (speech.active) speech.stop()
                     else speech.start(draft) { permission.launch(Manifest.permission.RECORD_AUDIO) }
                 },
-                colors = ButtonDefaults.buttonColors(containerColor = colors.surfaceWell, contentColor = colors.accentCopper),
+                colors = ButtonDefaults.buttonColors(containerColor = colors.surfaceWell, contentColor = colors.euvCyan),
                 contentPadding = PaddingValues(horizontal = 8.dp)
             ) { Text(if (speech.active) "Stop" else "Mic", style = SilicaTextStyles.captionMono) }
             OutlinedTextField(
@@ -1090,7 +1109,7 @@ private fun ChatScreen(
                 maxLines = 4,
                 shape = RoundedCornerShape(12.dp),
                 colors = OutlinedTextFieldDefaults.colors(
-                    focusedBorderColor = colors.accentCopper,
+                    focusedBorderColor = colors.euvCyan,
                     unfocusedBorderColor = colors.borderHairline,
                     focusedContainerColor = colors.surfaceWell,
                     unfocusedContainerColor = colors.surfaceWell,
@@ -1113,7 +1132,7 @@ private fun ChatScreen(
                         enabled = !state.isGenerating && !state.isLoadingModel && state.promptDraft.isNotBlank(),
                         shape = RoundedCornerShape(12.dp),
                         colors = ButtonDefaults.buttonColors(
-                            containerColor = colors.accentCopper,
+                            containerColor = colors.euvCyan,
                             contentColor = colors.onAccent
                         ),
                         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
@@ -1162,7 +1181,7 @@ private fun ChatScreen(
                         .fillMaxWidth()
                         .silicaAsciiFrame(
                             borderColor = colors.lineStrong.copy(alpha = 0.78f),
-                            cornerColor = colors.accentCopper,
+                            cornerColor = colors.borderHairline,
                             backgroundColor = colors.surface
                         )
                         .padding(14.dp),
@@ -1177,7 +1196,7 @@ private fun ChatScreen(
                         .fillMaxWidth()
                         .silicaAsciiFrame(
                             borderColor = colors.lineStrong.copy(alpha = 0.78f),
-                            cornerColor = colors.accentCopper,
+                            cornerColor = colors.borderHairline,
                             backgroundColor = colors.surface
                         )
                         .padding(14.dp),
@@ -1222,7 +1241,7 @@ private fun ChatScreen(
                                     Text(
                                         text = "${entry.name} \u00B7 ${entry.parameterScale}",
                                         style = SilicaTextStyles.captionMono,
-                                        color = if (isLoaded) colors.accentCopper else colors.textPrimary,
+                                        color = if (isLoaded) colors.euvCyan else colors.textPrimary,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
@@ -1236,7 +1255,7 @@ private fun ChatScreen(
                                     onClick = { onToggleLoadModel(entry) },
                                     enabled = !state.isLoadingModel && !state.isGenerating,
                                     colors = ButtonDefaults.buttonColors(
-                                        containerColor = if (isLoaded) colors.surfaceWell else colors.accentCopper,
+                                        containerColor = if (isLoaded) colors.surfaceWell else colors.euvCyan,
                                         contentColor = if (isLoaded) colors.textPrimary else colors.onAccent
                                     ),
                                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
@@ -1334,7 +1353,7 @@ private fun SiliconTelemetryScreen(
                         .heightIn(min = 48.dp)
                         .clip(chipShape)
                         .background(
-                            if (isSelected) colors.accentCopper.copy(alpha = 0.16f) else Color.Transparent
+                            if (isSelected) colors.euvCyanSoft else Color.Transparent
                         )
                         .border(
                             width = 1.dp,
@@ -1352,7 +1371,7 @@ private fun SiliconTelemetryScreen(
                     Text(
                         text = backend.label,
                         style = SilicaTextStyles.captionMono,
-                        color = if (isSelected) colors.accentCopper else colors.textSecondary
+                        color = if (isSelected) colors.euvCyan else colors.textSecondary
                     )
                 }
             }
@@ -1495,7 +1514,7 @@ private fun SiliconTelemetryScreen(
                             .fillMaxWidth()
                             .silicaAsciiFrame(
                                 borderColor = colors.lineStrong.copy(alpha = 0.78f),
-                                cornerColor = colors.accentCopper,
+                                cornerColor = colors.borderHairline,
                                 backgroundColor = colors.surface
                             )
                             .padding(16.dp),
@@ -1522,7 +1541,7 @@ private fun SiliconTelemetryScreen(
                                         .clip(RoundedCornerShape(8.dp))
                                         .border(
                                             1.dp,
-                                            if (isSel) colors.accentCopper else colors.borderHairline,
+                                            if (isSel) colors.euvCyan else colors.borderHairline,
                                             RoundedCornerShape(8.dp)
                                         )
                                         .clickable(role = Role.Button) { onSelectKernel(idx) }
@@ -1555,7 +1574,7 @@ private fun SiliconTelemetryScreen(
                             .fillMaxWidth()
                             .silicaAsciiFrame(
                                 borderColor = colors.lineStrong.copy(alpha = 0.78f),
-                                cornerColor = colors.accentCopper,
+                                cornerColor = colors.borderHairline,
                                 backgroundColor = colors.surface
                             )
                             .padding(16.dp),
@@ -1571,7 +1590,7 @@ private fun SiliconTelemetryScreen(
                             .fillMaxWidth()
                             .silicaAsciiFrame(
                                 borderColor = colors.lineStrong.copy(alpha = 0.78f),
-                                cornerColor = colors.accentCopper,
+                                cornerColor = colors.borderHairline,
                                 backgroundColor = colors.surface
                             )
                             .padding(16.dp),
@@ -1591,7 +1610,7 @@ private fun SiliconTelemetryScreen(
                                     .padding(horizontal = 8.dp),
                                 contentAlignment = Alignment.Center
                             ) {
-                                Text("Open Chat", style = SilicaTextStyles.microMono, color = colors.accentCopper)
+                                Text("Open Chat", style = SilicaTextStyles.microMono, color = colors.euvCyan)
                             }
                         }
                         if (state.isGenerating) {
@@ -1614,7 +1633,7 @@ private fun SiliconTelemetryScreen(
                             .fillMaxWidth()
                             .silicaAsciiFrame(
                                 borderColor = colors.lineStrong.copy(alpha = 0.78f),
-                                cornerColor = colors.accentCopper,
+                                cornerColor = colors.borderHairline,
                                 backgroundColor = colors.surface
                             )
                             .padding(16.dp),
@@ -1634,7 +1653,7 @@ private fun SiliconTelemetryScreen(
                                     .padding(horizontal = 8.dp),
                                 contentAlignment = Alignment.Center
                             ) {
-                                Text("Manage Models", style = SilicaTextStyles.microMono, color = colors.accentCopper)
+                                Text("Manage Models", style = SilicaTextStyles.microMono, color = colors.euvCyan)
                             }
                         }
                         val loaded = state.loadedModel
@@ -1887,11 +1906,11 @@ private fun ModelsSettingsScreen(
             ) {
                 val r = CornerRadius(4.dp.toPx(), 4.dp.toPx())
                 drawRoundRect(color = colors.borderHairline, cornerRadius = r)
-                drawRoundRect(
-                    color = if (mem.lowMemory) colors.criticalRed else colors.accentCopper,
-                    size = Size(size.width * mem.usedFraction, size.height),
-                    cornerRadius = r
-                )
+                    drawRoundRect(
+                        color = if (mem.lowMemory) colors.criticalRed else colors.euvCyan,
+                        size = Size(size.width * mem.usedFraction, size.height),
+                        cornerRadius = r
+                    )
             }
         }
     }
@@ -1928,15 +1947,15 @@ private fun ModelsSettingsScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("LOCAL GGUF LIBRARY", style = SilicaTextStyles.microMono, color = colors.textMuted)
+                Text("03 // LOCAL GGUF LIBRARY", style = SilicaTextStyles.microMono.copy(fontWeight = FontWeight.Bold), color = colors.euvCyan)
                 Button(
                     onClick = onImportModel,
                     enabled = !state.isLoadingModel && !state.isGenerating,
-                    shape = RoundedCornerShape(8.dp),
+                    shape = RoundedCornerShape(6.dp),
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = colors.surfaceWell,
-                        contentColor = colors.accentCopper
+                        contentColor = colors.euvCyan
                     ),
                     modifier = Modifier.semantics {
                         contentDescription = "Import local GGUF model"
@@ -1951,7 +1970,7 @@ private fun ModelsSettingsScreen(
 
             if (state.models.isEmpty()) {
                 Text(
-                    text = "No models in library. Tap Import GGUF to add a local model file.",
+                    text = "No models in library. Drop .gguf files into Downloads or Documents, or tap Import GGUF.",
                     style = SilicaTextStyles.body.copy(fontSize = 13.sp),
                     color = colors.textSecondary
                 )
@@ -1971,13 +1990,22 @@ private fun ModelsSettingsScreen(
                         Text(
                             text = "${entry.name} \u00B7 ${entry.parameterScale}",
                             style = SilicaTextStyles.sectionHeading.copy(fontSize = 15.sp),
-                            color = if (isSelected) colors.accentCopper else colors.textPrimary
+                            color = if (isSelected) colors.euvCyan else colors.textPrimary
                         )
-                        Text(
-                            text = entry.quantFormat,
-                            style = SilicaTextStyles.captionMono,
-                            color = colors.textMuted
-                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                text = entry.quantFormat,
+                                style = SilicaTextStyles.captionMono,
+                                color = colors.textMuted
+                            )
+                            if (entry.engramPath != null) {
+                                Text(
+                                    text = "ENGRAM .keng",
+                                    style = SilicaTextStyles.microMono.copy(fontWeight = FontWeight.SemiBold),
+                                    color = colors.roofVerified
+                                )
+                            }
+                        }
                     }
                     Text(
                         text = String.format(Locale.US, "%.1f GiB", entry.sizeGiB),
@@ -1987,10 +2015,10 @@ private fun ModelsSettingsScreen(
                     Button(
                         onClick = { onToggleLoadModel(entry) },
                         enabled = !state.isLoadingModel && !state.isGenerating,
-                        shape = RoundedCornerShape(8.dp),
+                        shape = RoundedCornerShape(6.dp),
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                         colors = ButtonDefaults.buttonColors(
-                            containerColor = if (isLoaded) colors.surfaceWell else colors.accentCopper,
+                            containerColor = if (isLoaded) colors.surfaceWell else colors.euvCyan,
                             contentColor = if (isLoaded) colors.textPrimary else colors.onAccent
                         ),
                         modifier = Modifier.semantics {
@@ -2012,7 +2040,7 @@ private fun ModelsSettingsScreen(
     }
 
     val settingsCard: @Composable () -> Unit = {
-        val cardShape = RoundedCornerShape(14.dp)
+        val cardShape = RoundedCornerShape(10.dp)
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -2022,12 +2050,12 @@ private fun ModelsSettingsScreen(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Text("APPEARANCE & RUNTIME", style = SilicaTextStyles.microMono, color = colors.textMuted)
+            Text("04 // APPEARANCE & RUNTIME", style = SilicaTextStyles.microMono.copy(fontWeight = FontWeight.Bold), color = colors.euvCyan)
 
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(10.dp))
+                    .clip(RoundedCornerShape(8.dp))
                     .background(colors.surfaceWell)
                     .padding(4.dp),
                 horizontalArrangement = Arrangement.spacedBy(4.dp)
@@ -2038,8 +2066,8 @@ private fun ModelsSettingsScreen(
                         modifier = Modifier
                             .weight(1f)
                             .heightIn(min = 48.dp)
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(if (isSelected) colors.surface else Color.Transparent)
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(if (isSelected) colors.euvCyanSoft else Color.Transparent)
                             .clickable { onSelectThemeMode(mode) }
                             .semantics {
                                 contentDescription = "Appearance ${mode.displayName}"
@@ -2051,7 +2079,7 @@ private fun ModelsSettingsScreen(
                         Text(
                             text = mode.displayName,
                             style = SilicaTextStyles.captionMono,
-                            color = if (isSelected) colors.accentCopper else colors.textMuted
+                            color = if (isSelected) colors.euvCyan else colors.textMuted
                         )
                     }
                 }
@@ -2182,7 +2210,7 @@ private fun CodeReceiptsScreen(
                             .background(colors.surfaceWell)
                             .border(
                                 width = if (isSel) 1.5.dp else 1.dp,
-                                color = if (isSel) colors.accentCopper else colors.borderHairline,
+                                color = if (isSel) colors.euvCyan else colors.borderHairline,
                                 shape = RoundedCornerShape(10.dp)
                             )
                             .clickable(role = Role.Button) { onSelectKernel(idx) }
@@ -2333,7 +2361,7 @@ private fun EvolveLedgerScreen(
                 Button(
                     onClick = onOpenChat,
                     colors = ButtonDefaults.buttonColors(
-                        containerColor = colors.accentCopper,
+                        containerColor = colors.euvCyan,
                         contentColor = colors.onAccent
                     ),
                     shape = RoundedCornerShape(9.dp)
@@ -2470,36 +2498,43 @@ private fun buildAnalysisBody(metrics: SiliconRoofMetrics): String {
 
 @Composable
 private fun SilicaLogoMark(color: Color, modifier: Modifier = Modifier) {
+    val colors = LocalSilicaColors.current
     Canvas(modifier = modifier) {
-        val stroke = Stroke(width = 1.8.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
-        val pad = size.width * 0.08f
-        drawRoundRect(
-            color = color,
-            topLeft = Offset(pad, pad),
-            size = Size(size.width - pad * 2f, size.height - pad * 2f),
-            cornerRadius = CornerRadius(size.width * 0.22f, size.width * 0.22f),
-            style = stroke
+        val u = size.minDimension / 24f
+        val ox = (size.width - u * 24f) * 0.5f
+        val oy = (size.height - u * 24f) * 0.5f
+        fun pt(x: Float, y: Float) = Offset(ox + x * u, oy + y * u)
+
+        val bracketStroke = Stroke(width = max(1.3.dp.toPx(), 1.6f * u), cap = StrokeCap.Square, join = StrokeJoin.Miter)
+        val brackets = Path().apply {
+            moveTo(pt(2f, 7f).x, pt(2f, 7f).y); lineTo(pt(2f, 2f).x, pt(2f, 2f).y); lineTo(pt(7f, 2f).x, pt(7f, 2f).y)
+            moveTo(pt(17f, 2f).x, pt(17f, 2f).y); lineTo(pt(22f, 2f).x, pt(22f, 2f).y); lineTo(pt(22f, 7f).x, pt(22f, 7f).y)
+            moveTo(pt(22f, 17f).x, pt(22f, 17f).y); lineTo(pt(22f, 22f).x, pt(22f, 22f).y); lineTo(pt(17f, 22f).x, pt(17f, 22f).y)
+            moveTo(pt(7f, 22f).x, pt(7f, 22f).y); lineTo(pt(2f, 22f).x, pt(2f, 22f).y); lineTo(pt(2f, 17f).x, pt(2f, 17f).y)
+        }
+        drawPath(brackets, color, style = bracketStroke)
+
+        val sTrace = Path().apply {
+            moveTo(pt(18f, 6f).x, pt(18f, 6f).y)
+            lineTo(pt(8f, 6f).x, pt(8f, 6f).y)
+            lineTo(pt(6f, 8f).x, pt(6f, 8f).y)
+            lineTo(pt(6f, 11f).x, pt(6f, 11f).y)
+            lineTo(pt(8f, 12f).x, pt(8f, 12f).y)
+            lineTo(pt(16f, 12f).x, pt(16f, 12f).y)
+            lineTo(pt(18f, 13f).x, pt(18f, 13f).y)
+            lineTo(pt(18f, 16f).x, pt(18f, 16f).y)
+            lineTo(pt(16f, 18f).x, pt(16f, 18f).y)
+            lineTo(pt(6f, 18f).x, pt(6f, 18f).y)
+        }
+        drawPath(
+            sTrace,
+            colors.duneOchre,
+            style = Stroke(width = max(1.6.dp.toPx(), 2.0f * u), cap = StrokeCap.Square, join = StrokeJoin.Miter)
         )
-        drawCircle(
-            color = color,
-            radius = size.width * 0.25f,
-            center = Offset(size.width * 0.5f, size.height * 0.5f),
-            style = stroke
-        )
-        drawLine(
-            color = color,
-            start = Offset(size.width * 0.22f, size.height * 0.22f),
-            end = Offset(size.width * 0.78f, size.height * 0.78f),
-            strokeWidth = 1.6.dp.toPx(),
-            cap = StrokeCap.Round
-        )
-        drawLine(
-            color = color,
-            start = Offset(size.width * 0.22f, size.height * 0.78f),
-            end = Offset(size.width * 0.78f, size.height * 0.22f),
-            strokeWidth = 1.6.dp.toPx(),
-            cap = StrokeCap.Round
-        )
+
+        val viaR = max(1.3.dp.toPx(), 1.6f * u)
+        drawCircle(color = colors.accentCopper, radius = viaR, center = pt(18f, 6f))
+        drawCircle(color = colors.roofVerified, radius = viaR, center = pt(6f, 18f))
     }
 }
 

@@ -1,15 +1,16 @@
 # Design System -- SANDRUNES v6.2 ("Pale Silica Dunes & Kyanite Photolithography")
 
 **Status:** approved
-**Version:** 6.0 (S+++ Six-Pillar Architecture)
-**Date:** 2026-12-17
+**Version:** 6.2 (Unified Website + App Workspace Architecture)
+**Date:** 2026-12-21
 **Governance:** `DESIGN.md` + `@kyanitelabs/tastecheck@2.0.1` (`design-system-interview` + `audit` EXIT 0 `SHIP`) + UI review (Two-Era Rubric v2) + regression checks
-**Surfaces covered (1:1 unified contract, INCLUDING iOS):**
-1. **Web GUI** (`tools/sandrune/ui_assets/index.html`, `tools/sandrune/ui_server.py`)
-2. **Terminal TUI** (`tools/sandrune/sandrune-tui`)
-3. **Omarchy Waybar HUD** (`tools/sandrune/omarchy/waybar-sandrune.css`, `tools/sandrune/sandrune`)
-4. **Android Native GUI** (`mobile/android/kotlin/tech/kyanitelabs/sandrune/ui/`)
-5. **iOS / iPadOS Native GUI** (`mobile/ios/Sources/SandruneKit/UI/`, iOS 16+)
+**Surfaces covered (1:1 unified contract across Website + all 5 App Surfaces):**
+1. **Standalone Public Website** (`sandrunes-site/index.html`, `styles.css`, `app.js`) -- canonical visual expression
+2. **Local Web GUI** (`tools/sandrune/ui_assets/index.html`, `tools/sandrune/ui_server.py`)
+3. **Terminal TUI** (`tools/sandrune/sandrune-tui`)
+4. **Omarchy Waybar HUD** (`tools/sandrune/omarchy/waybar-sandrune.css`, `tools/sandrune/sandrune`)
+5. **Android Native GUI** (`mobile/android/kotlin/tech/kyanitelabs/sandrune/ui/`)
+6. **iOS / iPadOS Native GUI** (`mobile/ios/Sources/SandruneKit/UI/`, iOS 16+)
 
 ---
 
@@ -131,12 +132,26 @@ The 30 tokens comprise 24 colors, three radii and three font stacks. Six translu
 
 ---
 
-## 4. Cross-Platform Architecture & Accessibility Guarantees (All 5 Platforms INCLUDING iOS)
+## 4. Cross-Platform Architecture & App-Workspace Primitives (v6.2 Unified Contract)
 
-- **Web GUI (`index.html`, `ui_server.py`):** Full-bleed Hero Sand-Dune × EUV Wafer × 3D Height-Mapped Chladni Canvas + Pause/Resume control (`>= 44px`), Reticle Contact Sheet for Runes & Fleet, Bayer 8×8 Pixel-Art empty/boot states, 2×4 Braille telemetry micro-bar, Code Mode editor with `Escape`-then-`Tab` keyboard escape, Evolve chart paired with accessible tabular history, preserved focus across async refreshes, shared Local STT mic composer (zero cloud/storage/logs), `>= 16:1` offset focus rings, `@media (forced-colors: active)`, `< 150 KB` zero-CDN single-file bundle.
-- **Terminal TUI (`sandrune-tui`):** Monumental `SANDRUNES` ASCII header + 2×4 Braille Chladni field + 2×2 Quadrant dune ridge + 1/8th-block VRAM/Roof bars + `[p]` pause key in footer bar + `[c]` Code Mode overlay + `[v]` local STT trigger + `LC_ALL=C` pure-ASCII & `NO_COLOR=1` zero-ANSI fallback + `TERM=""` safe fallback to `--once`.
-- **Omarchy Waybar (`waybar-sandrune.css`):** Etched pale silica/kyanite reticle wafer pill (`◈` active / `⊕` `0x6f` / `▲` warn) + high-contrast GTK3 states.
-- **Android Jetpack Compose (`mobile/android/.../ui/`) & iOS SwiftUI (`mobile/ios/Sources/SandruneKit/UI/`):** Strict 1:1 30-token + 6-alpha parity (`SilicaTheme.kt` & `SilicaTheme.swift` with **Full Sunlit Desert Light Mode — ZERO black boxes**: sunlit travertine ceramic Chladni plate `#FAF8F1` with dark magnetite/copper sand in Light Mode, obsidian plate with golden quartz in Dark Mode), radial Silicon Roof arc gauge + bus traces + live Chladni hero, segmented Jetsam/UMA memory bar + Braille throughput sparkline, live streaming collapsible `<thinking>` trace drawer + streaming answer + inline Code Mode receipt, shared local on-device Speech-to-Text mic composer, 5-rune bottom wafer dock, `LaunchedEffect(reduceMotion)` on Android, `.allowsHitTesting(isInteractive)` on iOS, zero iOS 17-only APIs, identical VoiceOver/TalkBack accessibility summaries including thermal state, `>= 48dp` / `>= 44pt` touch targets.
+### Single-Owner Accent & Border Grammar (Zero 4-Accent Visual Noise)
+- **Primary Interactive / Selection (`--euv-cyan` Petrol `#4BC2D6` dark / `#09586B` light):** Active navigation tabs, primary CTAs, active sliders, focus links, and selected items.
+- **Verified / Healthy / Roof Pass (`--roof-ok` Celadon `#56D6B4` dark / `#08634B` light):** Floor/goal attainment, `FITS_CLEAN`, online mesh peers, active `0x6f` lock.
+- **Peak Signal / Gain (`--dune-ochre` Chartreuse `#CBE84E` dark / `#425900` light, `<= 2%` area):** Measured benchmark speedups, live streaming pulse, Chladni crest highlights -- never generic inactive chrome.
+- **Neutral Mineral Silica (`--copper` / `--dune-gold` `#EADBB8`/`#DFC896` dark, `#09586B` light):** Quartz dune ridges, secondary die telemetry, optical ticks. **Explicit ban on brown/orange (`#C4843E`, `rgb(132,56,18)`, `#864220`) in all canvases and controls.**
+- **Fault / Destructive / OOM (`--fault` `#F26B7A` dark / `#B4233C` light):** OOM risk, server errors, Stop/Cancel destructive emphasis.
+- **Quiet Resting Hairlines & Concentric Radii:** Resting app surfaces use `--line` (`#212C38` / `#CFC6B2`) with `--r-outer: 10px` and `--r-control`/`--r-inner: 6px` everywhere (retiring legacy `0px` `* 0` sharp boxes and stacked `+--- [ ... ] ---+` chrome); borders brighten to `--line-hi` / `--euv-cyan` on hover/selection. Reserve the `1.5px` dichroic interference rim (`--dichroic`) for **one** focal die/hero surface per view. Zero noisy full-page animated background canvases behind readable prose.
+
+### Typography Split (Instrument Chrome vs. Long-Form Chat Prose)
+- **Instrument Chrome, Telemetry, Tables, Code, Runes:** `JetBrains Mono` / `SF Mono` (`tabular-nums lining-nums`).
+- **AI Chat Prose & Markdown Headings (`h1..h4` inside conversations):** Humanist sans (`IBM Plex Sans` / `SF Pro`, `68ch` max measure, `1.6` line height) for low-fatigue scanning; fenced code blocks switch cleanly to monospace with language headers and sticky Copy buttons.
+
+### Canonical App-Workspace Primitives (All 6 Surfaces)
+- **3-Zone Desktop Workbench (`index.html`, `ui_server.py`):** Fluid widescreen layout (`max-width: 1600px`) with collapsible left Thread/Nav Rail + 85%-height center Chat Canvas (top active model/fleet pill, streaming Markdown + code-block copy, morphing Stop button, persistent threads, Edit & Branch, file/image paste, pinned bottom composer visible above `1280x800` fold) + collapsible right Silicon Inspector (Chladni wafer plate, live DRAM roof, interactive pre-flight VRAM/KV estimator, live sampling controls, Auto Code Mode & MCP toggles) + `Cmd+K` Command Palette. `< 150 KB` zero-CDN single-file bundle.
+- **Terminal TUI (`sandrune-tui`):** Monumental `SANDRUNES` ASCII header + 2x4 Braille Chladni field + 2x2 Quadrant dune ridge + 1/8th-block VRAM/Roof bars + dedicated `[6] Chat` scrollable workspace + actionable `[Enter]` Serve/Chat in Models + distinct WCAG-legible light-mode 256-color semantic palette + `[t]` live theme toggle + `[p]` pause + `[c]` Code Mode + `[v]` local STT + `LC_ALL=C` & `NO_COLOR=1` fallbacks.
+- **Omarchy Waybar (`waybar-sandrune.css`):** Concentric `10px` pale silica/kyanite reticle pill with theme-safe dark/light `.warn` contrast, distinct `idle`/`active`/`coopmat`/`mesh`/`warn` states.
+- **Android Jetpack Compose (`mobile/android/.../ui/`) & iOS SwiftUI (`mobile/ios/Sources/SandruneKit/UI/`):** Strict 1:1 30-token + 6-alpha parity (`SilicaTheme.kt` & `SilicaTheme.swift`), concentric `10pt`/`6pt` surfaces (zero `0px` box clash, zero black boxes in Light Mode), static 0-CPU photolithography substrate backdrop, finite `6.0s` damped acoustic Chladni settling (zero idle battery drain), native Markdown + fenced code-block Copy cards, morphing Stop button, persistent multi-chat history, curated in-app Hugging Face GGUF downloader alongside `Import GGUF`, live editable Context/Tokens/Temperature/KV/GPU settings wired to the Jetsam/UMA memory rail, Fleet Mesh peer switching on BOTH iOS and Android, honest on-device roof benchmarking, iPad keyboard shortcuts, zero iOS 17-only APIs, `>= 48dp` / `>= 44pt` touch targets.
+- **Standalone Public Website (`sandrunes-site/`):** Above-the-fold `1280x800` hero geometry with WebGL2 3D Chladni wafer + OS-auto-detected install bar, accessible `< 860px` mobile nav drawer, tabbed multi-surface product showcase, interactive hardware-fit model estimator, OpenAI drop-in snippet, and head-to-head `benchmarks.json` provenance.
 
 ---
 

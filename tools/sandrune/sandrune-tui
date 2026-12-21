@@ -41,6 +41,7 @@ import math
 import itertools
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -1449,7 +1450,7 @@ def _load_mesh_module() -> Any | None:
                     mod = importlib.util.module_from_spec(spec)
                     spec.loader.exec_module(mod)
                     return mod
-            except Exception:
+            except (ImportError, OSError, SyntaxError, ValueError, RuntimeError):
                 return None
     return None
 
@@ -1461,7 +1462,7 @@ def collect_mesh_snapshot(timeout_s: float = 0.6) -> dict[str, Any] | None:
         return None
     try:
         return mod.discover_mesh_topology(timeout_s=timeout_s, mdns_timeout_s=0.3)
-    except Exception:
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError):
         return None
 
 
@@ -1746,7 +1747,7 @@ def _probe_tui_vram_guard(device_name: str) -> dict[str, Any]:
             res = fn(preferred_device=device_name)
             if isinstance(res, dict):
                 return res
-    except Exception:
+    except (ImportError, OSError, SyntaxError, ValueError, RuntimeError, TypeError):
         return fallback
     return fallback
 
@@ -2661,10 +2662,12 @@ def _palette(theme, colors=256):
         bg = os.getenv("COLORFGBG", "").split(";")[-1]
         theme = "light" if bg in ("7", "15", "230", "231", "255") else "dark"
     if colors < 256:
-        return (3, 2, 3, 1, 3, 0, 7, 4, 6, 3) if theme == "light" else (3, 2, 3, 1, 3, 7, 0, 7, 6, 3)
+        return (6, 2, 3, 1, 6, 0, 7, 4, 6, 3) if theme == "light" else (6, 2, 3, 1, 7, 7, 0, 7, 6, 3)
     if theme == "light":
-        return (24, 24, 24, 24, 24, 239, 231, 233, 24, 24)
-    return (223, 187, 80, 79, 191, 247, 232, 230, 44, 80)
+        # Sun-Bleached Silica Gypsum & Prussian Kyanite Photomask (distinct OK/WARN/ERR/ACCENT)
+        return (24, 29, 58, 125, 23, 239, 231, 234, 24, 58)
+    # Kyanite Dichroic Obsidian: Petrol (80), Celadon (79), Chartreuse (191), Coral Fault (210), Quartz (187)
+    return (80, 79, 191, 210, 187, 247, 232, 230, 44, 191)
 
 
 def init_colors(theme="auto") -> None:
@@ -3316,6 +3319,10 @@ def _run_dashboard(stdscr, models_dir, interval, initial_view, theme, cm):
         pass
     stdscr.keypad(True)
     stdscr.timeout(180)
+    cur_theme = theme
+    if cur_theme == "auto":
+        bg = os.getenv("COLORFGBG", "").split(";")[-1]
+        cur_theme = "light" if bg in ("7", "15", "230", "231", "255") else "dark"
     init_colors(theme)
 
     snap = collect_snapshot(models_dir, cached_vulkan=None)
@@ -3513,6 +3520,28 @@ def _run_dashboard(stdscr, models_dir, interval, initial_view, theme, cm):
                     status_msg = f"target: {cur_n.get('name')}"
                 else:
                     status_msg = "select an online serving node to chat"
+        elif view == "models" and ch in (10, 13, curses.KEY_ENTER):
+            if snap.models:
+                idx = min(selected, len(snap.models) - 1)
+                model = snap.models[idx]
+                popup_title = f"Model Launch -- {model.display_name}"
+                popup_body = (
+                    f"Model:  {model.display_name}\n"
+                    f"Path:   {model.path}\n"
+                    f"Size:   {model.size_gib:.2f} GiB  ({model.tag})\n\n"
+                    f"Serve (auto recipe + sampling):\n"
+                    f"  sandrunes serve {shlex.quote(str(model.path))} --recipe auto --sampling auto\n\n"
+                    f"Advise (pre-flight memory & flags):\n"
+                    f"  sandrunes advise {shlex.quote(str(model.path))}\n\n"
+                    f"Press [a] on Models view to run live advise, or [c] to open Chat / Code Mode."
+                )
+                popup_scroll = 0
+            else:
+                status_msg = "no local models discovered"
+        elif ch in (ord("t"), ord("T")):
+            cur_theme = "light" if cur_theme == "dark" else "dark"
+            init_colors(cur_theme)
+            status_msg = f"theme: {cur_theme}"
         elif ch in (ord("p"), ord("P")):
             wave_paused = not wave_paused
             status_msg = "wave paused" if wave_paused else "wave live"
