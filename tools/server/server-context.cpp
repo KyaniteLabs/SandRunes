@@ -38,13 +38,16 @@
 #include <cerrno>
 #include <cstddef>
 #include <cinttypes>
+#include <cstdio>
 #include <deque>
 #include <exception>
 #include <limits>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <filesystem>
 #include <random>
+#include <unordered_map>
 #include <utility>
 #include <fstream>
 
@@ -54,6 +57,7 @@
 #ifndef NOMINMAX
 #   define NOMINMAX
 #endif
+#include <process.h>
 #include <windows.h>
 #else
 #include <fcntl.h>
@@ -119,6 +123,36 @@ static bool sandrune_parse_strict_bool01_env(const char * name, bool & out, std:
     }
     err = std::string("invalid ") + name + "='" + s + "' (expected '0' or '1')";
     return false;
+}
+
+static bool sandrune_parse_snapshot_max_mib_env(size_t & out_bytes, std::string & err) {
+    static constexpr size_t k_default_mib = 128;
+    static constexpr size_t k_max_mib     = 65536;
+    out_bytes = k_default_mib * 1024ull * 1024ull;
+    const char * raw = std::getenv("SANDRUNE_PREFIX_SNAPSHOT_MAX_MIB");
+    if (raw == nullptr) {
+        return true;
+    }
+    const std::string s(raw);
+    if (s.empty() || sandrune_has_control_chars(s)) {
+        err = "invalid SANDRUNE_PREFIX_SNAPSHOT_MAX_MIB (must be positive integer MiB)";
+        return false;
+    }
+    for (char c : s) {
+        if (c < '0' || c > '9') {
+            err = "invalid SANDRUNE_PREFIX_SNAPSHOT_MAX_MIB='" + s + "' (expected digits only)";
+            return false;
+        }
+    }
+    size_t mib = 0;
+    try {
+        mib = static_cast<size_t>(kyanite::io::parse_strict_i32(s.c_str(), 1, static_cast<int32_t>(k_max_mib), "SANDRUNE_PREFIX_SNAPSHOT_MAX_MIB"));
+    } catch (const std::exception &) {
+        err = "invalid SANDRUNE_PREFIX_SNAPSHOT_MAX_MIB='" + s + "' (expected 1.." + std::to_string(k_max_mib) + ")";
+        return false;
+    }
+    out_bytes = mib * 1024ull * 1024ull;
+    return true;
 }
 
 #ifndef _WIN32
@@ -543,6 +577,8 @@ struct server_slot {
 
     // SV-05: suppresses speculative drafting for this step (0-grant or deferred slot)
     bool spec_draft_suppressed = false;
+    // SV-05: temporary per-step draft length cap (-1 = inactive)
+    int32_t sandrune_spec_draft_cap = -1;
 
     common_memory mem;
 
@@ -725,6 +761,7 @@ struct server_slot {
         spec_is_replay = false;
         spec_prompt_text_only = false;
         spec_draft_suppressed = false;
+        sandrune_spec_draft_cap = -1;
 
         last_nl_pos    = 0;
         generated      = {};
@@ -909,6 +946,10 @@ struct server_slot {
 
         if (n_remaining() > 0) {
             n_draft_max = std::min(n_draft_max, n_remaining() - 1);
+        }
+
+        if (sandrune_spec_draft_cap >= 0) {
+            n_draft_max = std::min(n_draft_max, sandrune_spec_draft_cap);
         }
 
         SLT_DBG(*this, "max possible draft: %d\n", n_draft_max);
@@ -1508,13 +1549,60 @@ private:
     bool sandrune_opt_mla_latent       = false;
     bool sandrune_opt_kv_crosslayer    = false;
 
+    static constexpr size_t   k_sandrune_min_auto_prefix_tokens  = 32;
+    static constexpr size_t   k_sandrune_auto_prefix_block_size  = 16;
+    static constexpr uint64_t k_sandrune_prefix_index_max_bytes  = 256ull * 1024ull * 1024ull;
+    static constexpr size_t   k_sandrune_default_snapshot_max_mib = 128;
+
+    struct sandrune_kv_snapshot_key {
+        server_prefix_index::hash_t prefix_hash = {};
+        size_t                      n_tokens    = 0;
+        std::string                 policy_fingerprint;
+
+        bool operator==(const sandrune_kv_snapshot_key & other) const {
+            return n_tokens == other.n_tokens &&
+                   prefix_hash == other.prefix_hash &&
+                   policy_fingerprint == other.policy_fingerprint;
+        }
+    };
+
+    struct sandrune_kv_snapshot_key_hash {
+        size_t operator()(const sandrune_kv_snapshot_key & k) const noexcept {
+            size_t h = 0;
+            std::memcpy(&h, k.prefix_hash.data(), sizeof(h));
+            h ^= std::hash<size_t>{}(k.n_tokens) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            h ^= std::hash<std::string>{}(k.policy_fingerprint) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            return h;
+        }
+    };
+
+    struct sandrune_kv_snapshot_entry {
+        sandrune_kv_snapshot_key              key;
+        std::vector<int32_t>                  tokens;
+        std::vector<uint8_t>                  data_tgt;
+        std::vector<uint8_t>                  data_dft;
+        std::vector<common_adapter_lora_info> lora;
+        int32_t                               kloop_plan_index  = -1;
+        std::array<uint8_t, 32>               kloop_plan_digest = {};
+        size_t                                byte_size         = 0;
+    };
+
     std::string                          sandrune_prefix_index_dir;
     std::filesystem::path                sandrune_prefix_index_path;
     std::filesystem::path                sandrune_prefix_sidecar_path;
     std::unique_ptr<server_prefix_index> sandrune_prefix_index;
     server_prefix_sidecar                sandrune_prefix_sidecar;
     server_prefix_index::fingerprint     sandrune_base_fp;
-    uint64_t                             sandrune_prefix_index_hits = 0;
+    uint64_t                             sandrune_prefix_index_hits            = 0;
+    uint64_t                             sandrune_prefix_index_restored_tokens = 0;
+    std::atomic<uint64_t>                sandrune_kvbin_tmp_seq{0};
+
+    // KV-08: bounded in-RAM LRU KV byte snapshot store (default 128 MiB)
+    size_t   sandrune_snapshot_max_bytes       = k_sandrune_default_snapshot_max_mib * 1024ull * 1024ull;
+    size_t   sandrune_snapshot_cur_bytes       = 0;
+    uint64_t sandrune_snapshot_restored_tokens = 0;
+    std::list<sandrune_kv_snapshot_entry> sandrune_snapshot_lru;
+    std::unordered_map<sandrune_kv_snapshot_key, std::list<sandrune_kv_snapshot_entry>::iterator, sandrune_kv_snapshot_key_hash> sandrune_snapshot_map;
 
     mutable std::mutex sandrune_props_mtx;
     json               sandrune_multipliers_snapshot = sandrune_default_multipliers_json();
@@ -1543,18 +1631,21 @@ private:
                 { "prefix_index",      { { "active", false }, { "status", "disabled" } } },
             }},
             { "counters", {
-                { "radix_hits",               0 },
-                { "radix_matched_blocks",     0 },
-                { "radix_kv_copied_tokens",   0 },
-                { "cache_sched_hits",         0 },
-                { "snapshot_count",           0 },
-                { "snapshot_hits",            0 },
-                { "prefix_index_entries",     0 },
-                { "prefix_index_hits",        0 },
-                { "spec_sched_batches",       0 },
-                { "spec_sched_verify_groups", 0 },
-                { "spec_sched_clamped_slots", 0 },
-                { "kv_evict_blocks_evicted",  0 },
+                { "radix_hits",                   0 },
+                { "radix_matched_blocks",         0 },
+                { "radix_kv_copied_tokens",       0 },
+                { "cache_sched_hits",             0 },
+                { "snapshot_count",               0 },
+                { "snapshot_hits",                0 },
+                { "snapshot_restored_tokens",     0 },
+                { "prefix_index_entries",         0 },
+                { "prefix_index_hits",            0 },
+                { "prefix_index_restored_tokens", 0 },
+                { "spec_sched_batches",           0 },
+                { "spec_sched_verify_groups",     0 },
+                { "spec_sched_clamped_slots",     0 },
+                { "spec_sched_tokens_clamped",    0 },
+                { "kv_evict_blocks_evicted",      0 },
             }},
         };
     }
@@ -1568,9 +1659,10 @@ private:
 
     bool                                        sandrune_spec_sched_active = false;
     server_spec_batch_scheduler                 sandrune_spec_sched;
-    uint64_t                                    sandrune_spec_sched_batches       = 0;
-    uint64_t                                    sandrune_spec_sched_verify_groups = 0;
-    uint64_t                                    sandrune_spec_sched_clamped_slots = 0;
+    uint64_t                                    sandrune_spec_sched_batches        = 0;
+    uint64_t                                    sandrune_spec_sched_verify_groups  = 0;
+    uint64_t                                    sandrune_spec_sched_clamped_slots  = 0;
+    uint64_t                                    sandrune_spec_sched_tokens_clamped = 0;
 
     bool                                             sandrune_kv_head_alloc_active  = false;
     server_kv_head_alloc::online_kv_stats_tracker    sandrune_kv_head_tracker;
@@ -1615,12 +1707,20 @@ private:
         sandrune_prefix_index.reset();
         sandrune_prefix_sidecar.clear();
         sandrune_base_fp = {};
-        sandrune_prefix_index_hits = 0;
+        sandrune_prefix_index_hits            = 0;
+        sandrune_prefix_index_restored_tokens = 0;
 
-        sandrune_spec_sched_active        = false;
-        sandrune_spec_sched_batches       = 0;
-        sandrune_spec_sched_verify_groups = 0;
-        sandrune_spec_sched_clamped_slots = 0;
+        sandrune_snapshot_max_bytes       = k_sandrune_default_snapshot_max_mib * 1024ull * 1024ull;
+        sandrune_snapshot_cur_bytes       = 0;
+        sandrune_snapshot_restored_tokens = 0;
+        sandrune_snapshot_map.clear();
+        sandrune_snapshot_lru.clear();
+
+        sandrune_spec_sched_active         = false;
+        sandrune_spec_sched_batches        = 0;
+        sandrune_spec_sched_verify_groups  = 0;
+        sandrune_spec_sched_clamped_slots  = 0;
+        sandrune_spec_sched_tokens_clamped = 0;
 
         sandrune_kv_head_alloc_active = false;
         sandrune_kv_head_tracker      = {};
@@ -1664,6 +1764,7 @@ private:
         if (!sandrune_parse_strict_bool01_env("SANDRUNE_RADIX_PREFIX", sandrune_opt_radix_prefix, err) ||
             !sandrune_parse_strict_bool01_env("SANDRUNE_CACHE_SCHED", sandrune_opt_cache_sched, err) ||
             !sandrune_parse_strict_bool01_env("SANDRUNE_PREFIX_SNAPSHOTS", sandrune_opt_prefix_snapshots, err) ||
+            !sandrune_parse_snapshot_max_mib_env(sandrune_snapshot_max_bytes, err) ||
             !sandrune_parse_prefix_index_dir_env(sandrune_prefix_index_dir, err) ||
             !sandrune_parse_strict_bool01_env("SANDRUNE_SPEC_SCHED", sandrune_opt_spec_sched, err) ||
             !sandrune_parse_strict_bool01_env("SANDRUNE_KV_HEAD_ALLOC", sandrune_opt_kv_head_alloc, err) ||
@@ -1747,6 +1848,7 @@ private:
         slot_sched.enable_radix_prefix     = sandrune_opt_radix_prefix;
         slot_sched.enable_cache_sched      = sandrune_opt_cache_sched;
         slot_sched.enable_prefix_snapshots = sandrune_opt_prefix_snapshots;
+        slot_sched.cache_sched_config.cache_idle_slots = params_base.cache_idle_slots;
         slot_sched.prefix_index_dir        = sandrune_prefix_index_dir;
         slot_sched.model_fingerprint       = server_prefix_index::hash_to_hex(sandrune_base_fp.model);
         slot_sched.kv_policy_fingerprint   = server_prefix_index::hash_to_hex(sandrune_base_fp.kv_policy);
@@ -1761,7 +1863,7 @@ private:
         if (!sandrune_prefix_index_dir.empty()) {
             sandrune_prefix_index_path   = std::filesystem::path(sandrune_prefix_index_dir) / "prefix-index.bin";
             sandrune_prefix_sidecar_path = std::filesystem::path(sandrune_prefix_index_dir) / "prefix-index.meta";
-            sandrune_prefix_index = std::make_unique<server_prefix_index>(0);
+            sandrune_prefix_index = std::make_unique<server_prefix_index>(k_sandrune_prefix_index_max_bytes);
 #ifdef _WIN32
             std::error_code ec;
             const auto st_info = std::filesystem::symlink_status(sandrune_prefix_index_path, ec);
@@ -2088,18 +2190,21 @@ private:
         } : json { { "active", false }, { "status", "disabled" } };
 
         json counters = {
-            { "radix_hits",               slot_sched.radix_hits },
-            { "radix_matched_blocks",     slot_sched.radix_matched_blocks },
-            { "radix_kv_copied_tokens",   slot_sched.radix_kv_copied_tokens },
-            { "cache_sched_hits",         slot_sched.cache_sched_hits },
-            { "snapshot_count",           slot_sched.snapshot_store.snapshot_count() },
-            { "snapshot_hits",            slot_sched.snapshot_hits },
-            { "prefix_index_entries",     sandrune_prefix_index ? sandrune_prefix_index->size() : static_cast<size_t>(0) },
-            { "prefix_index_hits",        sandrune_prefix_index_hits },
-            { "spec_sched_batches",       sandrune_spec_sched_batches },
-            { "spec_sched_verify_groups", sandrune_spec_sched_verify_groups },
-            { "spec_sched_clamped_slots", sandrune_spec_sched_clamped_slots },
-            { "kv_evict_blocks_evicted",  sandrune_kv_evict_blocks_evicted },
+            { "radix_hits",                   slot_sched.radix_hits },
+            { "radix_matched_blocks",         slot_sched.radix_matched_blocks },
+            { "radix_kv_copied_tokens",       slot_sched.radix_kv_copied_tokens },
+            { "cache_sched_hits",             slot_sched.cache_sched_hits },
+            { "snapshot_count",               std::max<size_t>(slot_sched.snapshot_store.snapshot_count(), sandrune_snapshot_lru.size()) },
+            { "snapshot_hits",                slot_sched.snapshot_hits },
+            { "snapshot_restored_tokens",     sandrune_snapshot_restored_tokens },
+            { "prefix_index_entries",         sandrune_prefix_index ? sandrune_prefix_index->size() : static_cast<size_t>(0) },
+            { "prefix_index_hits",            sandrune_prefix_index_hits },
+            { "prefix_index_restored_tokens", sandrune_prefix_index_restored_tokens },
+            { "spec_sched_batches",           sandrune_spec_sched_batches },
+            { "spec_sched_verify_groups",     sandrune_spec_sched_verify_groups },
+            { "spec_sched_clamped_slots",     sandrune_spec_sched_clamped_slots },
+            { "spec_sched_tokens_clamped",    sandrune_spec_sched_tokens_clamped },
+            { "kv_evict_blocks_evicted",      sandrune_kv_evict_blocks_evicted },
         };
 
         return json {
@@ -2285,6 +2390,815 @@ private:
 
         SLT_INF(slot, "KV-01 radix seq_cp: donor=%d -> slot=%d lcp=%d\n",
                 best_donor->id, slot.id, best_lcp);
+        return true;
+    }
+
+    int sandrune_slot_own_lcp(
+            const server_slot &                           slot,
+            const server_task &                           task,
+            const std::vector<common_adapter_lora_info> & task_loras) const {
+        if (slot.prompt.tokens.empty() ||
+            slot.prompt.tokens.has_mtmd ||
+            lora_should_clear_cache(slot.prompt.lora, task_loras) ||
+            slot.prompt.kloop_plan_index != task.kloop_plan_index ||
+            (task.kloop_plan_index >= 0 && slot.prompt.kloop_plan_digest != task.kloop_plan_digest)) {
+            return 0;
+        }
+        return static_cast<int>(slot.prompt.tokens.get_common_prefix(task.tokens));
+    }
+
+    // KV-08: capture real in-RAM KV bytes for a completed slot into the bounded LRU map.
+    void sandrune_try_snapshot_capture(const server_slot & slot) {
+        if (!sandrune_opt_prefix_snapshots) {
+            return;
+        }
+        if (slot.ctx_tgt == nullptr || slot.truncated || mctx != nullptr || slot.stop == STOP_TYPE_NONE) {
+            return;
+        }
+        if (slot.task == nullptr || slot.task->type != SERVER_TASK_TYPE_COMPLETION ||
+            !slot.task->params.cache_prompt || slot.task->is_stateless() || slot.task->is_child() || slot.audio_stream) {
+            return;
+        }
+        if (slot.prompt.tokens.empty() || slot.prompt.tokens.has_mtmd || lora_all_alora(slot.prompt.lora)) {
+            return;
+        }
+        const llama_model * model_tgt_cur = llama_get_model(slot.ctx_tgt);
+        if (model_tgt_cur == nullptr || llama_model_is_recurrent(model_tgt_cur) || llama_model_is_hybrid(model_tgt_cur)) {
+            return;
+        }
+        llama_memory_t mem_tgt = llama_get_memory(slot.ctx_tgt);
+        if (mem_tgt == nullptr) {
+            return;
+        }
+        const llama_pos pos_min = llama_memory_seq_pos_min(mem_tgt, slot.id);
+        const llama_pos pos_max = llama_memory_seq_pos_max(mem_tgt, slot.id);
+        if (pos_min != 0 || pos_max < 0) {
+            return;
+        }
+        size_t n_tok = std::min<size_t>(slot.prompt.tokens.size(), static_cast<size_t>(pos_max) + 1);
+
+        llama_memory_t mem_dft = nullptr;
+        if (slot.ctx_dft != nullptr) {
+            const llama_model * model_dft_cur = llama_get_model(slot.ctx_dft);
+            if (model_dft_cur == nullptr || llama_model_is_recurrent(model_dft_cur) || llama_model_is_hybrid(model_dft_cur)) {
+                return;
+            }
+            mem_dft = llama_get_memory(slot.ctx_dft);
+            if (mem_dft == nullptr) {
+                return;
+            }
+            const llama_pos dft_pos_min = llama_memory_seq_pos_min(mem_dft, slot.id);
+            const llama_pos dft_pos_max = llama_memory_seq_pos_max(mem_dft, slot.id);
+            if (dft_pos_min != 0 || dft_pos_max < 0) {
+                return;
+            }
+            n_tok = std::min<size_t>(n_tok, static_cast<size_t>(dft_pos_max) + 1);
+        }
+
+        if (n_tok < k_sandrune_min_auto_prefix_tokens) {
+            return;
+        }
+        if (slot.prompt.tokens.pos_next(n_tok) != static_cast<llama_pos>(n_tok)) {
+            return;
+        }
+
+        const auto & full_toks = slot.prompt.tokens.get_tokens();
+        std::vector<int32_t> toks(full_toks.begin(), full_toks.begin() + static_cast<ptrdiff_t>(n_tok));
+        const std::string policy_fp = slot_sched.compute_policy_fingerprint(
+                slot.prompt.lora, slot.prompt.kloop_plan_index, slot.prompt.kloop_plan_digest);
+
+        sandrune_kv_snapshot_key key;
+        key.prefix_hash        = server_prefix_index::hash_tokens(toks);
+        key.n_tokens           = n_tok;
+        key.policy_fingerprint = policy_fp;
+
+        const auto existing = sandrune_snapshot_map.find(key);
+        if (existing != sandrune_snapshot_map.end()) {
+            if (existing->second->tokens == toks) {
+                sandrune_snapshot_lru.splice(sandrune_snapshot_lru.begin(), sandrune_snapshot_lru, existing->second);
+                return;
+            }
+            // Extremely unlikely hash collision: drop stale entry before inserting new one.
+            sandrune_snapshot_cur_bytes -= existing->second->byte_size;
+            sandrune_snapshot_lru.erase(existing->second);
+            sandrune_snapshot_map.erase(existing);
+        }
+
+        const size_t size_tgt = llama_state_seq_get_size_ext(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
+        const size_t size_dft = slot.ctx_dft ? llama_state_seq_get_size_ext(slot.ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
+        if (size_tgt == 0 || size_dft > std::numeric_limits<size_t>::max() - size_tgt) {
+            return;
+        }
+        const size_t total_sz = size_tgt + size_dft;
+        if (sandrune_snapshot_max_bytes == 0 || total_sz > sandrune_snapshot_max_bytes) {
+            return;
+        }
+
+        while (!sandrune_snapshot_lru.empty() &&
+               sandrune_snapshot_cur_bytes > sandrune_snapshot_max_bytes - total_sz) {
+            const auto & victim = sandrune_snapshot_lru.back();
+            sandrune_snapshot_cur_bytes -= victim.byte_size;
+            sandrune_snapshot_map.erase(victim.key);
+            sandrune_snapshot_lru.pop_back();
+        }
+
+        sandrune_kv_snapshot_entry entry;
+        entry.key               = key;
+        entry.tokens            = std::move(toks);
+        entry.lora              = slot.prompt.lora;
+        entry.kloop_plan_index  = slot.prompt.kloop_plan_index;
+        entry.kloop_plan_digest = slot.prompt.kloop_plan_digest;
+        entry.byte_size         = total_sz;
+        try {
+            entry.data_tgt.resize(size_tgt);
+            entry.data_dft.resize(size_dft);
+        } catch (const std::bad_alloc &) {
+            return;
+        }
+
+        const size_t n_tgt = llama_state_seq_get_data_ext(
+                slot.ctx_tgt, entry.data_tgt.data(), size_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
+        const size_t n_dft = slot.ctx_dft
+                ? llama_state_seq_get_data_ext(slot.ctx_dft, entry.data_dft.data(), size_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE)
+                : 0;
+        if (n_tgt != size_tgt || n_dft != size_dft) {
+            SRV_WRN("KV-08 snapshot capture incomplete for slot %d (tgt=%zu/%zu dft=%zu/%zu)\n",
+                    slot.id, n_tgt, size_tgt, n_dft, size_dft);
+            return;
+        }
+
+        sandrune_snapshot_lru.push_front(std::move(entry));
+        sandrune_snapshot_map[key] = sandrune_snapshot_lru.begin();
+        sandrune_snapshot_cur_bytes += total_sz;
+        slot_sched.record_cached_prefix(slot.prompt, total_sz);
+        sandrune_refresh_multipliers_snapshot();
+
+        SLT_INF(slot, "KV-08 snapshot captured: n_tokens=%zu bytes=%zu total_snaps=%zu\n",
+                n_tok, total_sz, sandrune_snapshot_lru.size());
+    }
+
+    // KV-08: restore a matching in-RAM KV byte snapshot when strictly longer than slot's own LCP.
+    bool sandrune_try_snapshot_restore(
+            server_slot &                                 slot,
+            const server_task &                           task,
+            const std::vector<common_adapter_lora_info> & task_loras) {
+        if (!sandrune_opt_prefix_snapshots || sandrune_snapshot_lru.empty()) {
+            return false;
+        }
+        if (task.type != SERVER_TASK_TYPE_COMPLETION || !task.params.cache_prompt || task.is_stateless()) {
+            return false;
+        }
+        if (task.tokens.empty() || task.tokens.has_mtmd || mctx != nullptr ||
+            task.tokens.size() < k_sandrune_min_auto_prefix_tokens) {
+            return false;
+        }
+        if (slot.ctx_tgt == nullptr || slot.is_processing() || lora_all_alora(task_loras)) {
+            return false;
+        }
+        const llama_model * model_tgt_cur = llama_get_model(slot.ctx_tgt);
+        if (model_tgt_cur == nullptr || llama_model_is_recurrent(model_tgt_cur) || llama_model_is_hybrid(model_tgt_cur)) {
+            return false;
+        }
+        llama_memory_t mem_tgt = llama_get_memory(slot.ctx_tgt);
+        if (mem_tgt == nullptr) {
+            return false;
+        }
+        llama_memory_t mem_dft = nullptr;
+        if (slot.ctx_dft != nullptr) {
+            const llama_model * model_dft_cur = llama_get_model(slot.ctx_dft);
+            if (model_dft_cur == nullptr || llama_model_is_recurrent(model_dft_cur) || llama_model_is_hybrid(model_dft_cur)) {
+                return false;
+            }
+            mem_dft = llama_get_memory(slot.ctx_dft);
+            if (mem_dft == nullptr) {
+                return false;
+            }
+        }
+
+        const int slot_own_lcp = sandrune_slot_own_lcp(slot, task, task_loras);
+        const std::string req_policy_fp = slot_sched.compute_policy_fingerprint(
+                task_loras, task.kloop_plan_index, task.kloop_plan_digest);
+        const auto & req_toks = task.tokens.get_tokens();
+
+        auto best_it = sandrune_snapshot_lru.end();
+        int best_lcp = 0;
+
+        for (auto it = sandrune_snapshot_lru.begin(); it != sandrune_snapshot_lru.end(); ++it) {
+            if (it->key.policy_fingerprint != req_policy_fp) {
+                continue;
+            }
+            if (it->kloop_plan_index != task.kloop_plan_index ||
+                (task.kloop_plan_index >= 0 && it->kloop_plan_digest != task.kloop_plan_digest)) {
+                continue;
+            }
+            if (!are_lora_equal(it->lora, task_loras)) {
+                continue;
+            }
+            if ((slot.ctx_dft != nullptr) != (!it->data_dft.empty())) {
+                continue;
+            }
+            const size_t limit = std::min(req_toks.size(), it->tokens.size());
+            size_t lcp = 0;
+            while (lcp < limit && req_toks[lcp] == it->tokens[lcp]) {
+                ++lcp;
+            }
+            if (slot.n_ctx > 0 && static_cast<int>(lcp) >= slot.n_ctx) {
+                lcp = static_cast<size_t>(slot.n_ctx - 1);
+            }
+            if (lcp < k_sandrune_min_auto_prefix_tokens ||
+                static_cast<int>(lcp) <= slot_own_lcp ||
+                static_cast<int>(lcp) <= best_lcp) {
+                continue;
+            }
+            best_it  = it;
+            best_lcp = static_cast<int>(lcp);
+        }
+
+        if (best_it == sandrune_snapshot_lru.end() || best_lcp < static_cast<int>(k_sandrune_min_auto_prefix_tokens)) {
+            return false;
+        }
+
+        llama_memory_seq_rm(mem_tgt, slot.id, -1, -1);
+        const size_t n_tgt = llama_state_seq_set_data_ext(
+                slot.ctx_tgt, best_it->data_tgt.data(), best_it->data_tgt.size(), slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
+        if (n_tgt != best_it->data_tgt.size()) {
+            llama_memory_seq_rm(mem_tgt, slot.id, -1, -1);
+            slot.prompt.clear();
+            return false;
+        }
+        if (best_lcp < static_cast<int>(best_it->tokens.size())) {
+            if (!llama_memory_seq_rm(mem_tgt, slot.id, best_lcp, -1)) {
+                llama_memory_seq_rm(mem_tgt, slot.id, -1, -1);
+                slot.prompt.clear();
+                return false;
+            }
+        }
+        if (llama_memory_seq_pos_min(mem_tgt, slot.id) != 0 ||
+            llama_memory_seq_pos_max(mem_tgt, slot.id) < best_lcp - 1) {
+            llama_memory_seq_rm(mem_tgt, slot.id, -1, -1);
+            slot.prompt.clear();
+            return false;
+        }
+
+        if (mem_dft != nullptr) {
+            llama_memory_seq_rm(mem_dft, slot.id, -1, -1);
+            const size_t n_dft = llama_state_seq_set_data_ext(
+                    slot.ctx_dft, best_it->data_dft.data(), best_it->data_dft.size(), slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
+            if (n_dft != best_it->data_dft.size()) {
+                llama_memory_seq_rm(mem_tgt, slot.id, -1, -1);
+                llama_memory_seq_rm(mem_dft, slot.id, -1, -1);
+                slot.prompt.clear();
+                return false;
+            }
+            if (best_lcp < static_cast<int>(best_it->tokens.size())) {
+                if (!llama_memory_seq_rm(mem_dft, slot.id, best_lcp, -1)) {
+                    llama_memory_seq_rm(mem_tgt, slot.id, -1, -1);
+                    llama_memory_seq_rm(mem_dft, slot.id, -1, -1);
+                    slot.prompt.clear();
+                    return false;
+                }
+            }
+            if (llama_memory_seq_pos_min(mem_dft, slot.id) != 0 ||
+                llama_memory_seq_pos_max(mem_dft, slot.id) < best_lcp - 1) {
+                llama_memory_seq_rm(mem_tgt, slot.id, -1, -1);
+                llama_memory_seq_rm(mem_dft, slot.id, -1, -1);
+                slot.prompt.clear();
+                return false;
+            }
+        }
+
+        slot.prompt.clear();
+        llama_tokens restored_prefix(best_it->tokens.begin(), best_it->tokens.begin() + best_lcp);
+        slot.prompt.tokens.insert(restored_prefix);
+        slot.prompt.lora              = task_loras;
+        slot.prompt.kloop_plan_index  = task.kloop_plan_index;
+        slot.prompt.kloop_plan_digest = task.kloop_plan_digest;
+
+        sandrune_snapshot_lru.splice(sandrune_snapshot_lru.begin(), sandrune_snapshot_lru, best_it);
+        slot_sched.snapshot_hits++;
+        sandrune_snapshot_restored_tokens += static_cast<uint64_t>(best_lcp);
+        sandrune_refresh_multipliers_snapshot();
+
+        SLT_INF(slot, "KV-08 snapshot restored: slot=%d lcp=%d\n", slot.id, best_lcp);
+        return true;
+    }
+
+    // SV-06: auto-save completed slot KV state to disk inside SANDRUNE_PREFIX_INDEX_DIR.
+    void sandrune_try_prefix_index_autosave(const server_slot & slot) {
+        if (sandrune_prefix_index_dir.empty() || !sandrune_prefix_index) {
+            return;
+        }
+        if (slot.ctx_tgt == nullptr || slot.truncated || mctx != nullptr || slot.stop == STOP_TYPE_NONE) {
+            return;
+        }
+        if (slot.task == nullptr || slot.task->type != SERVER_TASK_TYPE_COMPLETION ||
+            !slot.task->params.cache_prompt || slot.task->is_stateless() || slot.task->is_child() || slot.audio_stream) {
+            return;
+        }
+        if (slot.prompt.tokens.empty() || slot.prompt.tokens.has_mtmd ||
+            lora_all_alora(slot.prompt.lora) || !server_slot_sched::is_lora_persistable(slot.prompt.lora)) {
+            return;
+        }
+        const llama_model * model_tgt_cur = llama_get_model(slot.ctx_tgt);
+        if (model_tgt_cur == nullptr || llama_model_is_recurrent(model_tgt_cur) || llama_model_is_hybrid(model_tgt_cur)) {
+            return;
+        }
+        llama_memory_t mem_tgt = llama_get_memory(slot.ctx_tgt);
+        if (mem_tgt == nullptr) {
+            return;
+        }
+        const llama_pos pos_min = llama_memory_seq_pos_min(mem_tgt, slot.id);
+        const llama_pos pos_max = llama_memory_seq_pos_max(mem_tgt, slot.id);
+        if (pos_min != 0 || pos_max < 0) {
+            return;
+        }
+        size_t n_tok = std::min<size_t>(slot.prompt.tokens.size(), static_cast<size_t>(pos_max) + 1);
+        if (slot.ctx_dft != nullptr) {
+            const llama_model * model_dft_cur = llama_get_model(slot.ctx_dft);
+            if (model_dft_cur == nullptr || llama_model_is_recurrent(model_dft_cur) || llama_model_is_hybrid(model_dft_cur)) {
+                return;
+            }
+            llama_memory_t mem_dft = llama_get_memory(slot.ctx_dft);
+            if (mem_dft == nullptr) {
+                return;
+            }
+            const llama_pos dft_pos_min = llama_memory_seq_pos_min(mem_dft, slot.id);
+            const llama_pos dft_pos_max = llama_memory_seq_pos_max(mem_dft, slot.id);
+            if (dft_pos_min != 0 || dft_pos_max < 0) {
+                return;
+            }
+            n_tok = std::min<size_t>(n_tok, static_cast<size_t>(dft_pos_max) + 1);
+        }
+
+        if (n_tok < k_sandrune_min_auto_prefix_tokens) {
+            return;
+        }
+        if (slot.prompt.tokens.pos_next(n_tok) != static_cast<llama_pos>(n_tok)) {
+            return;
+        }
+
+        const auto & full_toks = slot.prompt.tokens.get_tokens();
+        std::vector<int32_t> toks(full_toks.begin(), full_toks.begin() + static_cast<ptrdiff_t>(n_tok));
+        const size_t aligned_len = (n_tok / k_sandrune_auto_prefix_block_size) * k_sandrune_auto_prefix_block_size;
+        if (aligned_len < k_sandrune_min_auto_prefix_tokens) {
+            return;
+        }
+
+        const auto fp = sandrune_slot_index_fp(
+                slot.prompt.lora, slot.prompt.kloop_plan_index, slot.prompt.kloop_plan_digest);
+        const auto aligned_hash = server_prefix_index::hash_tokens(toks.data(), aligned_len);
+        const auto comp_key     = server_prefix_index::compute_composite_key(fp, aligned_hash, static_cast<uint64_t>(aligned_len));
+        const std::string filename = server_prefix_index::hash_to_hex(comp_key).substr(0, 32) + ".kvbin";
+        if (!server_prefix_index::is_valid_slot_filename(filename)) {
+            return;
+        }
+
+        const std::filesystem::path target_path = std::filesystem::path(sandrune_prefix_index_dir) / filename;
+        // Skip redundant rewrite if an entry with equal or longer saved tokens already exists on disk.
+        if (const auto * existing_meta = sandrune_prefix_sidecar.find(filename)) {
+            if (existing_meta->key_fp == fp && existing_meta->tokens.size() >= toks.size()) {
+#ifndef _WIN32
+                std::string probe_err;
+                if (sandrune_probe_regular_file_nonblocking(target_path, probe_err) == 1) {
+                    return;
+                }
+#else
+                std::error_code ec;
+                const auto st = std::filesystem::symlink_status(target_path, ec);
+                if (!ec && !std::filesystem::is_symlink(st) && std::filesystem::is_regular_file(st)) {
+                    return;
+                }
+#endif
+            }
+        }
+
+        // Refuse to overwrite a symlink or non-regular file at the destination path.
+#ifndef _WIN32
+        std::string target_err;
+        if (sandrune_probe_regular_file_nonblocking(target_path, target_err) < 0) {
+            SRV_WRN("SV-06 auto-save refused unsafe target '%s': %s\n",
+                    target_path.string().c_str(), target_err.c_str());
+            return;
+        }
+#else
+        {
+            std::error_code ec;
+            const auto st = std::filesystem::symlink_status(target_path, ec);
+            if (!ec && (std::filesystem::is_symlink(st) || !std::filesystem::is_regular_file(st))) {
+                SRV_WRN("SV-06 auto-save refused unsafe target '%s'\n", target_path.string().c_str());
+                return;
+            }
+        }
+#endif
+
+        server_tokens save_tokens = slot.prompt.tokens.clone();
+        if (save_tokens.size() > n_tok) {
+            save_tokens.keep_first(n_tok);
+        }
+        std::vector<char> packed;
+        try {
+            packed = save_tokens.serialize();
+        } catch (const std::exception & e) {
+            SRV_WRN("SV-06 auto-save serialize failed: %s\n", e.what());
+            return;
+        }
+        if (packed.size() % sizeof(llama_token) != 0) {
+            return;
+        }
+
+#ifdef _WIN32
+        const uint64_t pid = static_cast<uint64_t>(_getpid());
+#else
+        const uint64_t pid = static_cast<uint64_t>(getpid());
+#endif
+        std::filesystem::path tmp_path;
+        bool reserved_tmp = false;
+        for (int attempt = 0; attempt < 32; ++attempt) {
+            const uint64_t seq = sandrune_kvbin_tmp_seq.fetch_add(1, std::memory_order_relaxed);
+            std::filesystem::path cand = std::filesystem::path(sandrune_prefix_index_dir) /
+                    (filename + ".tmp." + std::to_string(pid) + "." + std::to_string(seq));
+#ifdef _WIN32
+            HANDLE h = CreateFileW(cand.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (h != INVALID_HANDLE_VALUE) {
+                CloseHandle(h);
+                tmp_path = std::move(cand);
+                reserved_tmp = true;
+                break;
+            }
+            if (GetLastError() != ERROR_FILE_EXISTS) {
+                return;
+            }
+#else
+            int fd = -1;
+            do {
+                fd = open(cand.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+            } while (fd < 0 && errno == EINTR);
+            if (fd >= 0) {
+                close(fd);
+                tmp_path = std::move(cand);
+                reserved_tmp = true;
+                break;
+            }
+            if (errno != EEXIST) {
+                return;
+            }
+#endif
+        }
+        if (!reserved_tmp) {
+            return;
+        }
+
+        const std::string tmp_str = tmp_path.string();
+        auto cleanup_tmp = [&]() {
+            std::remove(tmp_str.c_str());
+        };
+
+        const size_t nwrite = llama_state_seq_save_file(
+                slot.ctx_tgt, tmp_str.c_str(), slot.id,
+                reinterpret_cast<const llama_token *>(packed.data()), packed.size() / sizeof(llama_token));
+        if (nwrite == 0) {
+            cleanup_tmp();
+            return;
+        }
+        size_t nwrite_dft = 0;
+        if (slot.ctx_dft != nullptr && !save_slot_draft(tmp_str, slot, nwrite_dft)) {
+            cleanup_tmp();
+            return;
+        }
+        const uint64_t total_bytes = static_cast<uint64_t>(nwrite + nwrite_dft);
+        if (sandrune_prefix_index->max_bytes() > 0 && total_bytes > sandrune_prefix_index->max_bytes()) {
+            cleanup_tmp();
+            return;
+        }
+
+#ifdef _WIN32
+        if (!MoveFileExW(tmp_path.c_str(), target_path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            cleanup_tmp();
+            return;
+        }
+#else
+        if (std::rename(tmp_str.c_str(), target_path.string().c_str()) != 0) {
+            cleanup_tmp();
+            return;
+        }
+#endif
+
+        server_prefix_index::entry entry;
+        entry.key_fp            = fp;
+        entry.prefix_token_hash = aligned_hash;
+        entry.prefix_len        = static_cast<uint64_t>(aligned_len);
+        entry.slot_filename     = filename;
+        entry.hit_count         = 0;
+        entry.byte_size         = total_bytes;
+        const auto ins = sandrune_prefix_index->insert(entry);
+        if (ins.code != server_prefix_index::status::ok) {
+            std::remove(target_path.string().c_str());
+            return;
+        }
+
+        // Remove evicted auto-saved .kvbin files only (never delete user .slot files).
+        for (const auto & evicted_fn : ins.evicted_filenames) {
+            sandrune_prefix_sidecar.remove(evicted_fn);
+            if (server_prefix_index::is_valid_slot_filename(evicted_fn) &&
+                evicted_fn.size() > 6 &&
+                evicted_fn.compare(evicted_fn.size() - 6, 6, ".kvbin") == 0) {
+                std::remove((std::filesystem::path(sandrune_prefix_index_dir) / evicted_fn).string().c_str());
+            }
+        }
+
+        server_prefix_sidecar::entry meta;
+        meta.slot_filename     = filename;
+        meta.key_fp            = fp;
+        meta.kloop_plan_index  = slot.prompt.kloop_plan_index;
+        meta.kloop_plan_digest = slot.prompt.kloop_plan_digest;
+        meta.tokens            = std::move(toks);
+        if (!sandrune_prefix_sidecar.put(meta)) {
+            SRV_WRN("SV-06 auto-save sidecar put failed for '%s'\n", filename.c_str());
+            return;
+        }
+        const auto sc_st = sandrune_prefix_sidecar.save(sandrune_prefix_sidecar_path);
+        if (sc_st != server_prefix_sidecar::status::ok) {
+            SRV_WRN("SV-06 auto-save sidecar persist failed: %s\n", server_prefix_sidecar::status_to_str(sc_st));
+            return;
+        }
+        const auto idx_st = sandrune_prefix_index->save(sandrune_prefix_index_path);
+        if (idx_st != server_prefix_index::status::ok) {
+            SRV_WRN("SV-06 auto-save index persist failed: %s\n", server_prefix_index::status_to_str(idx_st));
+            return;
+        }
+        sandrune_refresh_multipliers_snapshot();
+
+        SLT_INF(slot, "SV-06 auto-saved prefix '%s' (n_tokens=%zu aligned=%zu bytes=%" PRIu64 ")\n",
+                filename.c_str(), n_tok, aligned_len, total_bytes);
+    }
+
+    // SV-06: auto-restore a disk-persisted KV prefix onto a cold slot (own LCP < 32).
+    bool sandrune_try_prefix_index_autorestore(
+            server_slot &                                 slot,
+            const server_task &                           task,
+            const std::vector<common_adapter_lora_info> & task_loras) {
+        if (sandrune_prefix_index_dir.empty() || !sandrune_prefix_index) {
+            return false;
+        }
+        if (task.type != SERVER_TASK_TYPE_COMPLETION || !task.params.cache_prompt ||
+            task.is_stateless() || task.is_parent() || task.is_child()) {
+            return false;
+        }
+        if (task.tokens.empty() || task.tokens.has_mtmd || mctx != nullptr ||
+            task.tokens.size() < k_sandrune_min_auto_prefix_tokens) {
+            return false;
+        }
+        if (slot.ctx_tgt == nullptr || slot.is_processing() ||
+            lora_all_alora(task_loras) || !server_slot_sched::is_lora_persistable(task_loras)) {
+            return false;
+        }
+        const llama_model * model_tgt_cur = llama_get_model(slot.ctx_tgt);
+        if (model_tgt_cur == nullptr || llama_model_is_recurrent(model_tgt_cur) || llama_model_is_hybrid(model_tgt_cur)) {
+            return false;
+        }
+        llama_memory_t mem_tgt = llama_get_memory(slot.ctx_tgt);
+        if (mem_tgt == nullptr) {
+            return false;
+        }
+        llama_memory_t mem_dft = nullptr;
+        if (slot.ctx_dft != nullptr) {
+            const llama_model * model_dft_cur = llama_get_model(slot.ctx_dft);
+            if (model_dft_cur == nullptr || llama_model_is_recurrent(model_dft_cur) || llama_model_is_hybrid(model_dft_cur)) {
+                return false;
+            }
+            mem_dft = llama_get_memory(slot.ctx_dft);
+            if (mem_dft == nullptr) {
+                return false;
+            }
+        }
+
+        const int slot_own_lcp = sandrune_slot_own_lcp(slot, task, task_loras);
+        if (slot_own_lcp >= static_cast<int>(k_sandrune_min_auto_prefix_tokens)) {
+            return false;
+        }
+
+        const auto expected_fp = sandrune_slot_index_fp(
+                task_loras, task.kloop_plan_index, task.kloop_plan_digest);
+        const auto & req_toks = task.tokens.get_tokens();
+
+        auto file_is_safe = [&](const std::string & fn) -> bool {
+            if (!server_prefix_index::is_valid_slot_filename(fn)) {
+                return false;
+            }
+            const std::filesystem::path p = std::filesystem::path(sandrune_prefix_index_dir) / fn;
+#ifndef _WIN32
+            std::string probe_err;
+            return sandrune_probe_regular_file_nonblocking(p, probe_err) == 1;
+#else
+            std::error_code ec;
+            const auto st = std::filesystem::symlink_status(p, ec);
+            return !ec && !std::filesystem::is_symlink(st) && std::filesystem::is_regular_file(st);
+#endif
+        };
+
+        auto meta_matches_prefix = [&](const server_prefix_index::entry & cand,
+                                       const int32_t * query_tokens,
+                                       size_t query_len,
+                                       size_t check_len) -> bool {
+            if (cand.key_fp != expected_fp || check_len < k_sandrune_min_auto_prefix_tokens || check_len > query_len) {
+                return false;
+            }
+            const auto * meta = sandrune_prefix_sidecar.find(cand.slot_filename);
+            if (meta == nullptr ||
+                meta->key_fp != expected_fp ||
+                meta->kloop_plan_index != task.kloop_plan_index ||
+                (task.kloop_plan_index >= 0 && meta->kloop_plan_digest != task.kloop_plan_digest) ||
+                meta->tokens.size() < check_len) {
+                return false;
+            }
+            if (!file_is_safe(cand.slot_filename)) {
+                return false;
+            }
+            return std::equal(meta->tokens.begin(), meta->tokens.begin() + static_cast<ptrdiff_t>(check_len), query_tokens);
+        };
+
+        server_prefix_index::entry hit_entry;
+        auto verify_longest = [&](const server_prefix_index::entry & cand,
+                                  const int32_t * query_tokens,
+                                  size_t query_len) -> bool {
+            return meta_matches_prefix(cand, query_tokens, query_len, static_cast<size_t>(cand.prefix_len));
+        };
+
+        server_prefix_index::status lookup_st = sandrune_prefix_index->lookup_longest(
+                expected_fp, req_toks, verify_longest, hit_entry);
+
+        // Fallback: if the shared prefix ends between block boundaries, scan sidecar for longest LCP >= 32.
+        if (lookup_st != server_prefix_index::status::ok) {
+            const auto all_entries = sandrune_prefix_index->entries();
+            size_t best_sidecar_lcp = 0;
+            const server_prefix_index::entry * best_cand = nullptr;
+            for (const auto & cand : all_entries) {
+                if (cand.key_fp != expected_fp || !file_is_safe(cand.slot_filename)) {
+                    continue;
+                }
+                const auto * meta = sandrune_prefix_sidecar.find(cand.slot_filename);
+                if (meta == nullptr ||
+                    meta->key_fp != expected_fp ||
+                    meta->kloop_plan_index != task.kloop_plan_index ||
+                    (task.kloop_plan_index >= 0 && meta->kloop_plan_digest != task.kloop_plan_digest)) {
+                    continue;
+                }
+                const size_t limit = std::min(req_toks.size(), meta->tokens.size());
+                size_t lcp = 0;
+                while (lcp < limit && req_toks[lcp] == meta->tokens[lcp]) {
+                    ++lcp;
+                }
+                if (lcp >= k_sandrune_min_auto_prefix_tokens && lcp > best_sidecar_lcp) {
+                    best_sidecar_lcp = lcp;
+                    best_cand        = &cand;
+                }
+            }
+            if (best_cand == nullptr) {
+                return false;
+            }
+            const auto * best_meta = sandrune_prefix_sidecar.find(best_cand->slot_filename);
+            if (best_meta == nullptr || best_meta->tokens.size() < static_cast<size_t>(best_cand->prefix_len)) {
+                return false;
+            }
+            auto verify_exact = [&](const server_prefix_index::entry & cand,
+                                    const int32_t * query_tokens,
+                                    size_t query_len) -> bool {
+                return cand.slot_filename == best_cand->slot_filename &&
+                       cand.key_fp == expected_fp &&
+                       query_len == static_cast<size_t>(cand.prefix_len) &&
+                       best_meta->tokens.size() >= query_len &&
+                       std::equal(best_meta->tokens.begin(), best_meta->tokens.begin() + static_cast<ptrdiff_t>(query_len), query_tokens);
+            };
+            lookup_st = sandrune_prefix_index->lookup_exact(
+                    best_cand->key_fp,
+                    best_cand->prefix_token_hash,
+                    best_cand->prefix_len,
+                    best_meta->tokens.data(),
+                    static_cast<size_t>(best_cand->prefix_len),
+                    verify_exact,
+                    hit_entry);
+            if (lookup_st != server_prefix_index::status::ok) {
+                return false;
+            }
+        }
+
+        const auto * expected_meta = sandrune_prefix_sidecar.find(hit_entry.slot_filename);
+        if (expected_meta == nullptr || !file_is_safe(hit_entry.slot_filename)) {
+            return false;
+        }
+        const std::string filepath = (std::filesystem::path(sandrune_prefix_index_dir) / hit_entry.slot_filename).string();
+
+        size_t nread = 0;
+        size_t n_packed = 0;
+        llama_tokens packed;
+        server_tokens restored;
+        try {
+            llama_memory_seq_rm(mem_tgt, slot.id, -1, -1);
+            nread = llama_state_seq_load_file(slot.ctx_tgt, filepath.c_str(), slot.id, nullptr, 0, &n_packed);
+            if (nread != 0) {
+                packed.resize(std::max<size_t>(1, n_packed));
+                nread = llama_state_seq_load_file(slot.ctx_tgt, filepath.c_str(), slot.id, packed.data(), packed.size(), &n_packed);
+            }
+            if (nread == 0) {
+                llama_memory_seq_rm(mem_tgt, slot.id, -1, -1);
+                return false;
+            }
+            packed.resize(n_packed);
+            restored = server_tokens::deserialize(packed, false);
+            if (restored.size() > static_cast<size_t>(slot.n_ctx) || !restored.validate(slot.ctx_tgt)) {
+                llama_memory_seq_rm(mem_tgt, slot.id, -1, -1);
+                return false;
+            }
+        } catch (const std::exception &) {
+            llama_memory_seq_rm(mem_tgt, slot.id, -1, -1);
+            slot.prompt.clear();
+            return false;
+        }
+
+        const auto & restored_toks = restored.get_tokens();
+        if (restored_toks.size() != expected_meta->tokens.size() ||
+            !std::equal(expected_meta->tokens.begin(), expected_meta->tokens.end(), restored_toks.begin())) {
+            llama_memory_seq_rm(mem_tgt, slot.id, -1, -1);
+            slot.prompt.clear();
+            return false;
+        }
+
+        if (mem_dft != nullptr) {
+            (void) load_slot_draft(filepath, nread, slot);
+        }
+
+        int lcp = static_cast<int>(restored.get_common_prefix(task.tokens));
+        const llama_pos tgt_pos_min = llama_memory_seq_pos_min(mem_tgt, slot.id);
+        const llama_pos tgt_pos_max = llama_memory_seq_pos_max(mem_tgt, slot.id);
+        if (tgt_pos_min != 0 || tgt_pos_max < 0) {
+            llama_memory_seq_rm(mem_tgt, slot.id, -1, -1);
+            if (mem_dft != nullptr) {
+                llama_memory_seq_rm(mem_dft, slot.id, -1, -1);
+            }
+            slot.prompt.clear();
+            return false;
+        }
+        lcp = std::min<int>(lcp, static_cast<int>(tgt_pos_max) + 1);
+        if (slot.n_ctx > 0 && lcp >= slot.n_ctx) {
+            lcp = slot.n_ctx - 1;
+        }
+        if (mem_dft != nullptr) {
+            const llama_pos dft_pos_min = llama_memory_seq_pos_min(mem_dft, slot.id);
+            const llama_pos dft_pos_max = llama_memory_seq_pos_max(mem_dft, slot.id);
+            if (dft_pos_min != 0 || dft_pos_max < 0) {
+                llama_memory_seq_rm(mem_tgt, slot.id, -1, -1);
+                llama_memory_seq_rm(mem_dft, slot.id, -1, -1);
+                slot.prompt.clear();
+                return false;
+            }
+            lcp = std::min<int>(lcp, static_cast<int>(dft_pos_max) + 1);
+        }
+        if (lcp < static_cast<int>(k_sandrune_min_auto_prefix_tokens) ||
+            lcp <= slot_own_lcp ||
+            restored.pos_next(lcp) != static_cast<llama_pos>(lcp)) {
+            llama_memory_seq_rm(mem_tgt, slot.id, -1, -1);
+            if (mem_dft != nullptr) {
+                llama_memory_seq_rm(mem_dft, slot.id, -1, -1);
+            }
+            slot.prompt.clear();
+            return false;
+        }
+
+        if (lcp < static_cast<int>(restored.size())) {
+            if (!llama_memory_seq_rm(mem_tgt, slot.id, lcp, -1)) {
+                llama_memory_seq_rm(mem_tgt, slot.id, -1, -1);
+                if (mem_dft != nullptr) {
+                    llama_memory_seq_rm(mem_dft, slot.id, -1, -1);
+                }
+                slot.prompt.clear();
+                return false;
+            }
+            if (mem_dft != nullptr && !llama_memory_seq_rm(mem_dft, slot.id, lcp, -1)) {
+                llama_memory_seq_rm(mem_tgt, slot.id, -1, -1);
+                llama_memory_seq_rm(mem_dft, slot.id, -1, -1);
+                slot.prompt.clear();
+                return false;
+            }
+        }
+
+        slot.prompt.clear();
+        slot.prompt.tokens            = std::move(restored);
+        slot.prompt.tokens.keep_first(static_cast<size_t>(lcp));
+        slot.prompt.lora              = task_loras;
+        slot.prompt.kloop_plan_index  = task.kloop_plan_index;
+        slot.prompt.kloop_plan_digest = task.kloop_plan_digest;
+
+        sandrune_prefix_index_hits++;
+        sandrune_prefix_index_restored_tokens += static_cast<uint64_t>(lcp);
+        const auto save_st = sandrune_prefix_index->save(sandrune_prefix_index_path);
+        if (save_st != server_prefix_index::status::ok) {
+            SRV_WRN("SV-06 prefix index save failed after auto-restore hit: %s\n",
+                    server_prefix_index::status_to_str(save_st));
+        }
+        sandrune_refresh_multipliers_snapshot();
+
+        SLT_INF(slot, "SV-06 auto-restored prefix '%s': slot=%d lcp=%d\n",
+                hit_entry.slot_filename.c_str(), slot.id, lcp);
         return true;
     }
 
@@ -4160,6 +5074,15 @@ private:
 
         res->generation_params = slot.task->params; // copy the parameters
 
+        // Commit KV-08 RAM snapshot and SV-06 disk index before sending final response
+        // so immediate follow-up requests and /props polls observe updated state without racing release().
+        if (sandrune_opt_prefix_snapshots) {
+            sandrune_try_snapshot_capture(slot);
+        }
+        if (sandrune_prefix_index) {
+            sandrune_try_prefix_index_autosave(slot);
+        }
+
         queue_results.send(std::move(res));
     }
 
@@ -4843,6 +5766,14 @@ private:
 
                     if (slot_sched.enable_radix_prefix && !task.is_parent() && !task.is_child()) {
                         sandrune_try_radix_seq_cp(*slot, task, get_task_lora(task));
+                    }
+
+                    if (sandrune_opt_prefix_snapshots && !task.is_parent() && !task.is_child()) {
+                        sandrune_try_snapshot_restore(*slot, task, get_task_lora(task));
+                    }
+
+                    if (sandrune_prefix_index && !task.is_parent() && !task.is_child()) {
+                        sandrune_try_prefix_index_autorestore(*slot, task, get_task_lora(task));
                     }
 
                     if (task.is_parent()) {
@@ -5867,7 +6798,8 @@ private:
             // opt-in SV-05 speculative-aware continuous batching advisory and draft budget clamping
             for (server_slot * s : drafting) {
                 if (s != nullptr) {
-                    s->spec_draft_suppressed = false;
+                    s->spec_draft_suppressed   = false;
+                    s->sandrune_spec_draft_cap = -1;
                 }
             }
             if (sandrune_spec_sched_active) {
@@ -5896,6 +6828,12 @@ private:
                         sandrune_spec_sched_batches++;
                         sandrune_spec_sched_verify_groups += static_cast<uint64_t>(splan.verify_groups.size());
                         sandrune_spec_sched_clamped_slots += static_cast<uint64_t>(splan.clamped_draft_slots.size());
+                        for (const auto & e : splan.entries) {
+                            if (e.clamped && e.requested_draft > e.scheduled_draft) {
+                                sandrune_spec_sched_tokens_clamped +=
+                                        static_cast<uint64_t>(e.requested_draft - e.scheduled_draft);
+                            }
+                        }
                         const auto decisions = sandrune_apply_spec_sched_plan(req_ids, splan);
                         std::unordered_map<int32_t, server_spec_draft_decision> dec_map;
                         dec_map.reserve(decisions.size());
@@ -5912,14 +6850,17 @@ private:
                             if (it != dec_map.end() && it->second.spec_draft_suppressed) {
                                 // Never write n_max = 0 (drafters treat 0 as uncapped).
                                 // Skip drafting for this slot on this step; 1-token target decode remains in `generating`.
-                                s->spec_draft_suppressed = true;
+                                s->spec_draft_suppressed   = true;
+                                s->sandrune_spec_draft_cap = -1;
                                 auto & dp = common_speculative_get_draft_params(spec.get(), s->id);
                                 dp.drafting = false;
                                 dp.prompt   = nullptr;
                                 continue;
                             }
                             if (it != dec_map.end() && it->second.n_max_override > 0) {
-                                common_speculative_get_draft_params(spec.get(), s->id).n_max = it->second.n_max_override;
+                                s->sandrune_spec_draft_cap = it->second.n_max_override;
+                                auto & dp = common_speculative_get_draft_params(spec.get(), s->id);
+                                dp.n_max = std::min(dp.n_max, s->sandrune_spec_draft_cap);
                             }
                             active_drafting.push_back(s);
                         }
@@ -5944,7 +6885,12 @@ private:
                 queue_tasks.yield_to_queue([&]() {
                     common_speculative_draft(spec.get());
                 });
-                for (const server_slot * slot : drafting) {
+                for (server_slot * slot : drafting) {
+                    if (slot->sandrune_spec_draft_cap > 0 &&
+                        slot->spec_draft.size() > static_cast<size_t>(slot->sandrune_spec_draft_cap)) {
+                        slot->spec_draft.resize(static_cast<size_t>(slot->sandrune_spec_draft_cap));
+                    }
+                    slot->sandrune_spec_draft_cap = -1;
                     common_speculative_get_draft_params(spec.get(), slot->id).prompt = nullptr;
                 }
             }
