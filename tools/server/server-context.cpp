@@ -17,6 +17,7 @@
 #include "server-kv-head-alloc.h"
 #include "server-mla-latent.h"
 #include "server-prefix-index.h"
+#include "server-sandrune-fsm.h"
 #include "server-slot-sched.h"
 #include "server-spec-sched.h"
 #include "server-stream.h"
@@ -1648,6 +1649,8 @@ private:
     server_slot_sched slot_sched;
 
     // opt-in Tier 1-3 server wiring state (all default off; zero behavior change when unset)
+    sandrune_server_fsm::multiplier_fsm sandrune_fsm;
+
     bool sandrune_opt_radix_prefix     = false;
     bool sandrune_opt_cache_sched      = false;
     bool sandrune_opt_prefix_snapshots = false;
@@ -1933,6 +1936,7 @@ private:
         sandrune_kv_crosslayer_est_saved_bytes = 0;
         sandrune_kv_crosslayer_last_seq_len    = 0;
 
+        sandrune_fsm.reset();
         sandrune_refresh_multipliers_snapshot();
     }
 
@@ -1964,11 +1968,8 @@ private:
             !sandrune_parse_strict_bool01_env("SANDRUNE_BLOCK_SPARSE_PRUNE", sandrune_opt_block_sparse_prune, err) ||
             !sandrune_parse_strict_bool01_env("SANDRUNE_MLA_LATENT", sandrune_opt_mla_latent, err) ||
             !sandrune_parse_strict_bool01_env("SANDRUNE_KV_CROSSLAYER", sandrune_opt_kv_crosslayer, err)) {
+            sandrune_fsm.fail_closed(err);
             SRV_ERR("sandrune wiring env validation failed: %s\n", err.c_str());
-            return false;
-        }
-        if (sandrune_opt_block_sparse_prune && !sandrune_opt_block_sparse) {
-            SRV_ERR("%s", "SANDRUNE_BLOCK_SPARSE_PRUNE=1 requires SANDRUNE_BLOCK_SPARSE_ATTN=1\n");
             return false;
         }
 
@@ -1981,6 +1982,7 @@ private:
             sandrune_opt_kv_head_alloc ||
             sandrune_opt_kv_evict ||
             sandrune_opt_block_sparse ||
+            sandrune_opt_block_sparse_prune ||
             sandrune_opt_mla_latent ||
             sandrune_opt_kv_crosslayer;
 
@@ -2011,6 +2013,35 @@ private:
         }
         if (n_embd_head_v <= 0) {
             n_embd_head_v = n_embd_head_k;
+        }
+
+        // Explicit typed FSM validation + pairwise/model compatibility matrix (#290).
+        sandrune_server_fsm::multiplier_options fsm_opts{};
+        fsm_opts.radix_prefix       = sandrune_opt_radix_prefix;
+        fsm_opts.cache_sched        = sandrune_opt_cache_sched;
+        fsm_opts.prefix_snapshots   = sandrune_opt_prefix_snapshots;
+        fsm_opts.spec_sched         = sandrune_opt_spec_sched;
+        fsm_opts.kv_head_alloc      = sandrune_opt_kv_head_alloc;
+        fsm_opts.kv_evict           = sandrune_opt_kv_evict;
+        fsm_opts.block_sparse       = sandrune_opt_block_sparse;
+        fsm_opts.block_sparse_prune = sandrune_opt_block_sparse_prune;
+        fsm_opts.mla_latent         = sandrune_opt_mla_latent;
+        fsm_opts.kv_crosslayer      = sandrune_opt_kv_crosslayer;
+
+        sandrune_server_fsm::model_capabilities fsm_caps{};
+        fsm_caps.is_recurrent_or_hybrid = llama_model_is_recurrent(model_tgt) || llama_model_is_hybrid(model_tgt);
+        fsm_caps.has_iswa               = (n_swa_cur > 0) && !params_base.swa_full;
+        fsm_caps.has_kv_memory          = (llama_get_memory(ctx_tgt) != nullptr);
+        fsm_caps.n_layer                = n_layer;
+        fsm_caps.n_head_kv              = n_head_kv;
+        fsm_caps.n_embd_head_k          = n_embd_head_k;
+        fsm_caps.n_embd_head_v          = n_embd_head_v;
+        fsm_caps.n_ctx                  = n_ctx_cur;
+
+        if (!sandrune_fsm.validate(fsm_opts, fsm_caps)) {
+            SRV_ERR("sandrune multiplier FSM rejected configuration (fail-closed): %s\n",
+                    sandrune_fsm.last_error().c_str());
+            return false;
         }
 
         // Build unified SHA-256 isolation fingerprints (model, KV policy, RoPE).
@@ -2332,12 +2363,33 @@ private:
                     sandrune_kv_crosslayer_plan.kv_reduction_ratio);
         }
 
+        uint32_t fsm_active_mask = 0u;
+        if (sandrune_opt_radix_prefix)       fsm_active_mask |= sandrune_server_fsm::mult_bit(sandrune_server_fsm::multiplier_id::RADIX_PREFIX);
+        if (sandrune_opt_cache_sched)        fsm_active_mask |= sandrune_server_fsm::mult_bit(sandrune_server_fsm::multiplier_id::CACHE_SCHED);
+        if (sandrune_opt_prefix_snapshots)   fsm_active_mask |= sandrune_server_fsm::mult_bit(sandrune_server_fsm::multiplier_id::PREFIX_SNAPSHOTS);
+        if (sandrune_spec_sched_active)      fsm_active_mask |= sandrune_server_fsm::mult_bit(sandrune_server_fsm::multiplier_id::SPEC_SCHED);
+        if (sandrune_kv_head_alloc_active)   fsm_active_mask |= sandrune_server_fsm::mult_bit(sandrune_server_fsm::multiplier_id::KV_HEAD_ALLOC);
+        if (sandrune_kv_evict_active)        fsm_active_mask |= sandrune_server_fsm::mult_bit(sandrune_server_fsm::multiplier_id::KV_EVICT);
+        if (sandrune_block_sparse_active)    fsm_active_mask |= sandrune_server_fsm::mult_bit(sandrune_server_fsm::multiplier_id::BLOCK_SPARSE);
+        if (sandrune_block_sparse_active && sandrune_opt_block_sparse_prune) {
+            fsm_active_mask |= sandrune_server_fsm::mult_bit(sandrune_server_fsm::multiplier_id::BLOCK_SPARSE_PRUNE);
+        }
+        if (sandrune_mla_latent_active)      fsm_active_mask |= sandrune_server_fsm::mult_bit(sandrune_server_fsm::multiplier_id::MLA_LATENT);
+        if (sandrune_kv_crosslayer_active)   fsm_active_mask |= sandrune_server_fsm::mult_bit(sandrune_server_fsm::multiplier_id::KV_CROSSLAYER);
+
+        if (!sandrune_fsm.activate(fsm_active_mask)) {
+            SRV_ERR("sandrune multiplier FSM activation rejected: %s\n", sandrune_fsm.last_error().c_str());
+            return false;
+        }
+
         sandrune_refresh_multipliers_snapshot();
         return true;
     }
 
     json sandrune_build_multipliers_json() const {
         json enabled_flags = {
+            { "fsm_phase",         sandrune_fsm.phase_name() },
+            { "fsm_active_mask",   sandrune_fsm.active_mask() },
             { "radix_prefix",      sandrune_opt_radix_prefix },
             { "cache_sched",       sandrune_opt_cache_sched },
             { "prefix_snapshots",  sandrune_opt_prefix_snapshots },

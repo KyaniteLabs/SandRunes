@@ -10,6 +10,8 @@
     }
   },
   "bin": [
+    ["tools\\sandrune\\sandrune", "sandrunes"],
+    ["tools\\sandrune\\sandrune", "sandrune"],
     "bin\\llama-server.exe",
     "bin\\llama-cli.exe",
     "bin\\llama-bench.exe",

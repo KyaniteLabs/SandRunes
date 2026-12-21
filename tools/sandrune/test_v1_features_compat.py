@@ -7,6 +7,7 @@ import http.server
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -195,7 +196,21 @@ class TestOllamaCompatAndMeshParity(unittest.TestCase):
 
             def do_POST(self) -> None:
                 n = int(self.headers.get("Content-Length") or 0)
-                body = json.loads(self.rfile.read(n).decode("utf-8")) if n else {}
+                raw_in = self.rfile.read(n) if n else b""
+                if self.path == "/v1/audio/transcriptions":
+                    ct_in = self.headers.get("Content-Type", "")
+                    out_tr = json.dumps({
+                        "text": "hello sandrunes",
+                        "content_type_seen": ct_in,
+                        "bytes_seen": len(raw_in),
+                    }).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(out_tr)))
+                    self.end_headers()
+                    self.wfile.write(out_tr)
+                    return
+                body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
                 if self.path == "/v1/chat/completions":
                     if body.get("stream"):
                         self.send_response(200)
@@ -294,6 +309,52 @@ class TestOllamaCompatAndMeshParity(unittest.TestCase):
             with urllib.request.urlopen(f"{base}/api/ps", timeout=5) as r:
                 ps = json.loads(r.read())
                 self.assertEqual([m["name"] for m in ps["models"]], ["qwen3:4b"])
+
+            # /v1/sandrune/discover returns sanitized Bet #1 zero-copy inventory JSON
+            with urllib.request.urlopen(f"{base}/v1/sandrune/discover?source=local&sanitized=1", timeout=5) as r:
+                disc = json.loads(r.read())
+                self.assertEqual(disc["schema"], "sandrune.discovered_models.v1")
+                self.assertTrue(disc["zero_copy"])
+
+            # /v1/audio/transcriptions preserves multipart Content-Type boundary & raw bytes verbatim
+            boundary = "----SandRunesTestBoundary123"
+            mp_body = (
+                f"--{boundary}\r\n"
+                'Content-Disposition: form-data; name="file"; filename="clip.wav"\r\n'
+                "Content-Type: audio/wav\r\n\r\n"
+                "RIFFDATA\r\n"
+                f"--{boundary}--\r\n"
+            ).encode("utf-8")
+            req_stt = urllib.request.Request(
+                f"{base}/v1/audio/transcriptions",
+                data=mp_body,
+                headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req_stt, timeout=5) as r:
+                stt = json.loads(r.read())
+                self.assertEqual(stt["text"], "hello sandrunes")
+                self.assertIn(boundary, stt["content_type_seen"])
+                self.assertEqual(stt["bytes_seen"], len(mp_body))
+
+            # Execute TypeScript SDK live against running router when Node 22+ is available
+            if shutil.which("node"):
+                ts_script = (
+                    'import { SandRunesClient } from "./sdk/typescript/src/index.ts";'
+                    f'const c = new SandRunesClient({{ baseUrl: "{base}", defaultPriority: "interactive" }});'
+                    'const h = await c.health();'
+                    'const r = await c.responses({ model: "qwen3:4b", input: "hi" });'
+                    'const rr = await c.rerank("q", ["doc1"], "qwen3:4b");'
+                    'if (h.status !== "ok" || r.output_text !== "ok" || rr.results[0].index !== 0) process.exit(2);'
+                )
+                ts_proc = subprocess.run(
+                    ["node", "--experimental-strip-types", "--input-type=module", "-e", ts_script],
+                    cwd=str(REPO),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(ts_proc.returncode, 0, ts_proc.stderr)
 
             # /api/show returns 404 for unknown models, 200 for known models
             req_show_bad = urllib.request.Request(
@@ -481,6 +542,171 @@ class TestIpadDogfoodMeshFixes(unittest.TestCase):
         self.assertIn("applySamplerConfig(", swift_eng)
         kt_eng = (REPO / "mobile" / "android" / "kotlin" / "tech" / "kyanitelabs" / "sandrune" / "SandruneEngine.kt").read_text(encoding="utf-8")
         self.assertIn("setSamplerConfig(", kt_eng)
+
+
+class TestViralBetsOneAndTwo(unittest.TestCase):
+    def test_bet1_zero_copy_discovery_ollama_lmstudio_hf_and_fit(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 1. Fake Ollama manifest + sha256 GGUF blob
+            ollama_root = root / "ollama"
+            blobs = ollama_root / "blobs"
+            mf_dir = ollama_root / "manifests" / "registry.ollama.ai" / "library" / "qwen3"
+            blobs.mkdir(parents=True)
+            mf_dir.mkdir(parents=True)
+            digest_hex = "a" * 64
+            blob_file = blobs / f"sha256-{digest_hex}"
+            blob_file.write_bytes(b"GGUF" + b"\x00" * 4096)
+            (mf_dir / "8b").write_text(
+                json.dumps({
+                    "layers": [
+                        {"mediaType": "application/vnd.ollama.image.model", "digest": f"sha256:{digest_hex}", "size": 4100}
+                    ]
+                }),
+                encoding="utf-8",
+            )
+
+            # 2. Fake LM Studio model + sibling mmproj
+            lms_dir = root / "lmstudio" / "org" / "gemma"
+            lms_dir.mkdir(parents=True)
+            (lms_dir / "gemma-4-e4b-Q4_K_M.gguf").write_bytes(b"GGUF" + b"\x00" * 2048)
+            (lms_dir / "mmproj-gemma-f16.gguf").write_bytes(b"GGUF" + b"\x00" * 512)
+
+            # 3. Fake nested HF snapshot cache + remove_local_model nested check
+            hf_dir = root / "hf" / "models--unsloth--Qwen3-4B-GGUF" / "snapshots" / "rev123"
+            hf_dir.mkdir(parents=True)
+            hf_gguf = hf_dir / "Qwen3-4B-Q4_K_M.gguf"
+            hf_gguf.write_bytes(b"GGUF" + b"\x00" * 1024)
+
+            # Non-GGUF file must be ignored
+            (lms_dir / "not-a-model.gguf").write_bytes(b"FAKE" + b"\x00" * 64)
+
+            host = autoconfig_serve.HostProfile(
+                device_id="test_16g",
+                label="Test 16 GiB UMA",
+                total_ram_gib=16.0,
+                vram_gib=16.0,
+                is_uma=True,
+                vendor="apple",
+                bw_gbs=120.0,
+            )
+            inv = hub_cli.discover_local_ggufs(
+                source="all",
+                ollama_dirs=[ollama_root],
+                lmstudio_dirs=[root / "lmstudio"],
+                hf_dirs=[root / "hf"],
+                local_dirs=[],
+                host=host,
+                sanitized=True,
+            )
+            self.assertTrue(inv["zero_copy"])
+            self.assertEqual(inv["count"], 3)
+            self.assertEqual(inv["by_source"], {"ollama": 1, "lmstudio": 1, "hf": 1})
+            ids = {m["id"] for m in inv["models"]}
+            self.assertIn("qwen3:8b", ids)
+            self.assertIn("unsloth/Qwen3-4B-GGUF:Q4_K_M", ids)
+            lms_entry = next(m for m in inv["models"] if m["source"] == "lmstudio")
+            self.assertEqual(lms_entry["mmproj_path"], "mmproj-gemma-f16.gguf")
+            self.assertEqual(lms_entry["fit"]["fit_verdict"], "fits")
+            # Sanitized paths must never leak the tempdir path
+            for m in inv["models"]:
+                self.assertNotIn(str(root), m["path"])
+
+            # Zero-copy match resolves Ollama tag directly to blob path
+            hit = hub_cli.find_discovered_model(
+                "qwen3:8b",
+                ollama_dirs=[ollama_root],
+                lmstudio_dirs=[],
+                hf_dirs=[],
+                local_dirs=[],
+                host=host,
+            )
+            self.assertIsNotNone(hit)
+            assert hit is not None
+            self.assertEqual(Path(hit["path"]).resolve(), blob_file.resolve())
+
+            # Nested HF snapshot removal works safely inside models_dir
+            rm_res = hub_cli.remove_local_model("Qwen3-4B-Q4_K_M.gguf", models_dir=str(root / "hf"), dry_run=True)
+            self.assertTrue(rm_res["dry_run"])
+            self.assertEqual(Path(rm_res["path"]).resolve(), hf_gguf.resolve())
+
+    def test_bet2_prove_receipt_png_card_honest_losses_and_tamper_rejection(self) -> None:
+        import prove
+
+        host = autoconfig_serve.HostProfile(
+            device_id="m1pro_hk_0x6f",
+            label="Apple M1 Pro 16 GiB (Honeykrisp)",
+            total_ram_gib=16.0,
+            vram_gib=16.0,
+            is_uma=True,
+            vendor="honeykrisp",
+            bw_gbs=166.9,
+            bw_is_empirical=True,
+        )
+        # Test both a gain and a negative regression (losses MUST remain visible)
+        receipt = prove.build_prove_receipt(
+            model_name="/Users/secret-user/models/Qwen3-4B-Q4_K_M.gguf",
+            model_size_bytes=int(2.5 * (1024 ** 3)),
+            model_quant="Q4_K_M",
+            model_sha256_prefix="deadbeef01234567",
+            sandrunes_pp_tps=390.4,
+            sandrunes_tg_tps=48.0,
+            stock_pp_tps=161.0,
+            stock_tg_tps=50.0,
+            correctness_verdict="PASS",
+            measured_dram_bw_gbs=166.9,
+            host=host,
+            compare_stock=True,
+        )
+        self.assertEqual(receipt["schema"], "sandrune.prove_receipt.v1")
+        # Full host path stripped to basename only
+        self.assertEqual(receipt["model"]["name"], "Qwen3-4B-Q4_K_M.gguf")
+        self.assertGreater(receipt["results"]["delta_pp_pct"], 100.0)
+        self.assertLess(receipt["results"]["delta_tg_pct"], 0.0)  # loss stays visible!
+        self.assertIn("--compare-stock", receipt["replay_command"])
+        self.assertNotIn("secret-user", json.dumps(receipt))
+
+        # Validation passes on clean receipt and fails closed on tampering or leaked paths
+        prove.validate_prove_receipt(receipt)
+        tampered = json.loads(json.dumps(receipt))
+        tampered["results"]["sandrunes"]["pp_tps"] = 9999.0
+        with self.assertRaises(ValueError):
+            prove.validate_prove_receipt(tampered)
+
+        with tempfile.TemporaryDirectory() as td:
+            card_path = Path(td) / "prove_card.png"
+            out_json = Path(td) / "prove_receipt.json"
+            prove.render_prove_card_png(receipt, card_path)
+            raw = card_path.read_bytes()
+            self.assertTrue(raw.startswith(b"\x89PNG\r\n\x1a\n"))
+            self.assertIn(b"IHDR", raw[:32])
+            self.assertTrue(raw.endswith(b"IEND\xaeB`\x82"))
+
+            # CLI dry-run + --verify end-to-end
+            p1 = subprocess.run(
+                [
+                    sys.executable, str(TOOLS_SR / "sandrune"),
+                    "prove", "qwen3-4b.gguf", "--dry-run", "--json",
+                    "--out-json", str(out_json), "--out-card", str(card_path),
+                ],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p1.returncode, 0, p1.stderr)
+            self.assertTrue(out_json.is_file())
+            p2 = subprocess.run(
+                [sys.executable, str(TOOLS_SR / "sandrune"), "prove", "--verify", str(out_json)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p2.returncode, 0, p2.stderr)
+            self.assertTrue(json.loads(p2.stdout)["valid"])
+
+            # CLI discover --json smoke test
+            p3 = subprocess.run(
+                [sys.executable, str(TOOLS_SR / "sandrune"), "discover", "--source", "local", "--sanitized", "--json"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p3.returncode, 0, p3.stderr)
+            self.assertEqual(json.loads(p3.stdout)["schema"], "sandrune.discovered_models.v1")
 
 
 if __name__ == "__main__":

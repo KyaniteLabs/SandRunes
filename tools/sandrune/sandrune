@@ -252,6 +252,33 @@ SANDRUNE_OVERRIDE_VARS = (
     "SANDRUNE_VK_TC_SELECT",
     "SANDRUNE_VK_FP8_GUARD",
     "SANDRUNE_AUTOTUNE_DB",
+    # Synced C++ getenv vars (#291)
+    "GGML_VK_AGX_BN8_BM",
+    "GGML_VK_AGX_BN8_BK",
+    "GGML_VK_AGX_BN8_SPLIT_K",
+    "GGML_VK_AGX_BN16_BM",
+    "GGML_VK_AGX_BN16_BK",
+    "GGML_VK_AGX_BN32_BM",
+    "GGML_VK_AGX_BN32_BK",
+    "GGML_VK_AGX_IQ3_N4_NR",
+    "GGML_VK_AGX_IQ3_N4_WG",
+    "GGML_VK_AGX_MM_MIN_N",
+    "GGML_VK_ALLREDUCE_SPIN_US",
+    "SANDRUNE_ANDROID_MIN_MEM_MIB",
+    "SANDRUNE_EARLY_EXIT_LAYERS",
+    "SANDRUNE_KLOOP_AUTO_POOL_BUDGET_MB",
+    "SANDRUNE_KV_CALIB_OUT",
+    "SANDRUNE_MOE_K_CONF_THRESH",
+    "SANDRUNE_MOE_K_MIN",
+    "SANDRUNE_MOE_PREFETCH",
+    "SANDRUNE_MTP_CELLS",
+    "SANDRUNE_MTP_OWN_KV",
+    "SANDRUNE_MTP_SHARE_EMBD",
+    "SANDRUNE_NGRAM_RAMP4",
+    "SANDRUNE_PREFIX_SNAPSHOT_MAX_MIB",
+    "SANDRUNE_TARGET_VOCAB_LIMIT",
+    "SANDRUNE_VIT_TOKEN_MERGE_STRIDE",
+    "SANDRUNE_VULKAN_LIB",
 )
 
 PLAN_REGISTRY: tuple[dict, ...] = (
@@ -3828,8 +3855,8 @@ def cmd_serve(args):
             _default_db, _db_src = _sr_mod.resolve_autotune_db_path()
             if _default_db and Path(_default_db).is_file() and not Path(_default_db).is_symlink():
                 extra_serve_env["SANDRUNE_AUTOTUNE_DB"] = _default_db
-        except Exception:
-            pass
+        except (OSError, RuntimeError, ValueError) as exc:
+            print(f"WARN: autotune DB discovery skipped: {exc}", file=sys.stderr)
     for _flag, _dest, _env_var in SERVE_TIER13_BOOL_FLAGS:
         if getattr(args, _dest, False):
             extra_serve_env[_env_var] = "1"
@@ -4844,8 +4871,8 @@ def _serve_router_mode(args, dev_sel: str) -> None:
         db_path, _src = sr.resolve_autotune_db_path()
         if db_path:
             extra_env["SANDRUNE_AUTOTUNE_DB"] = db_path
-    except Exception:
-        pass
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(f"WARN: autotune DB discovery skipped: {exc}", file=sys.stderr)
     fg_env = sandrune_env(bdir, extra=extra_env, coopmat=args.coopmat, allow_env_coopmat=True)
     advertiser = None
     if not getattr(args, "no_mdns", False) and (not _host_is_loopback(host) or getattr(args, "share", False)):
@@ -4903,27 +4930,58 @@ def cmd_pull(args):
 
 
 def cmd_run(args):
-    """One-command pull + auto-configured run for a model alias, HF spec, or local GGUF."""
+    """One-command zero-copy local discovery + auto-configured run for a model alias, HF spec, or local GGUF."""
     hub = _load_planner_module("hub_cli")
     reject_control_chars(args.model, "model")
     try:
         resolved = hub.resolve_model_spec(args.model)
     except ValueError as exc:
         raise SystemExit(f"ERROR: {exc}")
+
+    # Bet #1: If spec is an alias/HF id and an existing Ollama/LM Studio/HF GGUF already lives on disk,
+    # reuse it directly with zero copy and zero re-download unless --no-discover is set.
+    discovered_match = None
+    if resolved["kind"] != "local" and not getattr(args, "no_discover", False):
+        try:
+            discovered_match = hub.find_discovered_model(args.model, target_ctx=args.ctx or 8192)
+        except Exception:
+            discovered_match = None
+        if discovered_match is not None:
+            resolved = {
+                "kind": "local",
+                "path": discovered_match["path"],
+                "spec": args.model,
+                "discovered_source": discovered_match["source"],
+                "zero_copy": True,
+                "fit": discovered_match["fit"],
+            }
+
     bdir = find_sandrune_bin("llama-cli") if not args.dry_run else Path(".")
     cli_bin = str(bdir / _exe_name("llama-cli")) if not args.dry_run else "llama-cli"
     argv = [cli_bin]
+    fit_info = None
     if resolved["kind"] == "local":
         argv.extend(["-m", resolved["path"]])
+        try:
+            fit_info = resolved.get("fit") or hub.estimate_gguf_fit(
+                Path(resolved["path"]).stat().st_size,
+                target_ctx=args.ctx or 8192,
+            )
+        except OSError:
+            fit_info = None
     else:
         argv.extend(["-hf", resolved["hf_spec"]])
-    argv.extend(["-c", str(args.ctx)])
+
+    eff_ctx = args.ctx if args.ctx is not None else (fit_info["recommended_ctx"] if fit_info else 8192)
+    argv.extend(["-c", str(eff_ctx)])
+    if fit_info is not None:
+        argv.extend(["-ngl", str(fit_info["recommended_ngl"])])
     if args.prompt is not None:
         reject_control_chars(args.prompt, "--prompt")
         argv.extend(["-p", args.prompt, "--single-turn"])
     cache_dir = str(hub.default_models_dir())
     if args.json:
-        print(json.dumps({"resolved": resolved, "argv": argv, "env": {"LLAMA_CACHE": cache_dir}}, sort_keys=True))
+        print(json.dumps({"resolved": resolved, "fit": fit_info, "argv": argv, "env": {"LLAMA_CACHE": cache_dir}}, sort_keys=True))
     if args.dry_run:
         if not args.json:
             print(" ".join(argv))
@@ -4934,12 +4992,88 @@ def cmd_run(args):
         db_path, _src = sr.resolve_autotune_db_path()
         if db_path:
             extra_env["SANDRUNE_AUTOTUNE_DB"] = db_path
-    except Exception:
-        pass
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(f"WARN: autotune DB discovery skipped: {exc}", file=sys.stderr)
     env = sandrune_env(bdir, extra=extra_env, coopmat=args.coopmat, allow_env_coopmat=True)
     rc = subprocess.run(argv, env=env, check=False).returncode
     if rc != 0:
         raise SystemExit(rc if rc > 0 else 1)
+
+
+def cmd_discover(args):
+    """Bet #1: Zero-copy auto-discovery of existing Ollama / LM Studio / HF / local GGUFs with live fit."""
+    hub = _load_planner_module("hub_cli")
+    inv = hub.discover_local_ggufs(
+        source=args.source,
+        target_ctx=args.ctx,
+        sanitized=bool(getattr(args, "sanitized", False)),
+    )
+    if args.json:
+        print(json.dumps(inv, indent=2, sort_keys=True))
+        return
+    print(f"Discovered {inv['count']} zero-copy GGUF model(s) across {inv['by_source'] or {'none': 0}}")
+    for m in inv["models"]:
+        fit = m["fit"]
+        print(
+            f"  [{fit['fit_verdict'].upper():8s}] {m['id']} ({m['source']}, {fit['weights_gib']:.2f} GiB weights, "
+            f"est {fit['estimated_total_gib']:.2f}/{fit['available_budget_gib']:.2f} GiB, "
+            f"ctx={fit['recommended_ctx']} kv={fit['recommended_kv']})"
+        )
+
+
+def cmd_prove(args):
+    """Bet #2: Emit a reproducible, leak-scrubbed Silicon Receipt JSON + shareable Pale Silica PNG card."""
+    prove_mod = _load_planner_module("prove")
+    if getattr(args, "verify", None):
+        rc = prove_mod.main(["--verify", args.verify])
+        if rc != 0:
+            raise SystemExit(rc)
+        return
+
+    model_arg = args.model or "dry-run-model.gguf"
+    reject_control_chars(model_arg, "model")
+    if args.dry_run:
+        receipt = prove_mod.build_prove_receipt(
+            model_name=model_arg,
+            model_size_bytes=2_500_000_000,
+            model_quant="Q4_K_M",
+            model_sha256_prefix="dryrun0000000000",
+            pp_tokens=args.pp,
+            tg_tokens=args.tg,
+            reps=args.reps,
+            compare_stock=args.compare_stock,
+        )
+    else:
+        hub = _load_planner_module("hub_cli")
+        mp = Path(model_arg).expanduser()
+        if not mp.is_file():
+            hit = hub.find_discovered_model(model_arg)
+            if hit is None:
+                raise SystemExit(f"ERROR: model not found locally or in discovered GGUF caches: {model_arg}")
+            mp = Path(hit["path"])
+        bdir = find_sandrune_bin("llama-bench")
+        bench_bin = bdir / _exe_name("llama-bench")
+        env = sandrune_env(bdir, coopmat=args.coopmat, allow_env_coopmat=True)
+        receipt = prove_mod.run_prove_live(
+            mp,
+            bench_bin=bench_bin,
+            base_env=env,
+            pp_tokens=args.pp,
+            tg_tokens=args.tg,
+            reps=args.reps,
+            compare_stock=args.compare_stock,
+        )
+
+    if args.out_json:
+        out_j = Path(args.out_json)
+        out_j.parent.mkdir(parents=True, exist_ok=True)
+        out_j.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    if args.out_card:
+        prove_mod.render_prove_card_png(receipt, args.out_card)
+    if args.json:
+        print(json.dumps(receipt, sort_keys=True))
+    else:
+        print(json.dumps(receipt, indent=2, sort_keys=True))
 
 
 def cmd_ps(args):
@@ -4994,6 +5128,11 @@ def cmd_launch(args):
         )
     except ValueError as exc:
         raise SystemExit(f"ERROR: {exc}")
+    if getattr(args, "check_ready", False):
+        readiness = hub.check_server_ready(args.url)
+        plan["readiness"] = readiness
+        if not readiness.get("ready"):
+            raise SystemExit(f"ERROR: SandRunes server at {args.url} is not ready: {readiness.get('error') or readiness.get('detail')}")
     if args.exec:
         try:
             rc = hub.exec_launch_plan(plan)
@@ -5875,14 +6014,36 @@ def main():
     ppull.add_argument("--json", action="store_true", help="Output JSON")
     ppull.set_defaults(fn=cmd_pull)
 
-    prun = sub.add_parser("run", help="One-command pull + auto-configured interactive run for a model alias, HF spec, or local GGUF")
+    prun = sub.add_parser("run", help="One-command zero-copy discover/pull + auto-configured run for a model alias, HF spec, or local GGUF")
     prun.add_argument("model")
     prun.add_argument("-p", "--prompt", default=None, help="Single-turn prompt (default: interactive conversation)")
-    prun.add_argument("--ctx", type=int, default=8192, help="Context window (default: 8192)")
+    prun.add_argument("--ctx", type=int, default=None, help="Context window override (default: auto-fit via host probe)")
+    prun.add_argument("--no-discover", action="store_true", help="Skip zero-copy Ollama/LM Studio/HF local GGUF reuse")
     prun.add_argument("--coopmat", action="store_true", help="Enable Mesa Honeykrisp AGX 0x6f matrix cores")
     prun.add_argument("--dry-run", action="store_true", help="Print resolved command without executing")
     prun.add_argument("--json", action="store_true", help="Output JSON")
     prun.set_defaults(fn=cmd_run)
+
+    pdisc = sub.add_parser("discover", help="Zero-copy auto-discovery of existing Ollama, LM Studio, HF, and local GGUFs with live fit")
+    pdisc.add_argument("--source", choices=["all", "ollama", "lmstudio", "hf", "local"], default="all")
+    pdisc.add_argument("--ctx", type=int, default=8192, help="Target context window for fit estimate (default: 8192)")
+    pdisc.add_argument("--sanitized", action="store_true", help="Strip local directory paths from output")
+    pdisc.add_argument("--json", action="store_true", help="Output JSON")
+    pdisc.set_defaults(fn=cmd_discover)
+
+    pprove = sub.add_parser("prove", help="Generate a reproducible, leak-scrubbed Silicon Receipt JSON + shareable PNG card")
+    pprove.add_argument("model", nargs="?", default=None, help="Local GGUF path or discovered model tag")
+    pprove.add_argument("--pp", type=int, default=512, help="Prompt-eval tokens (default: 512)")
+    pprove.add_argument("--tg", type=int, default=64, help="Token-generation tokens (default: 64)")
+    pprove.add_argument("--reps", type=int, default=3, help="Benchmark repetitions (default: 3)")
+    pprove.add_argument("--compare-stock", action="store_true", help="Also run matched stock baseline for A/B delta")
+    pprove.add_argument("--coopmat", action="store_true", help="Enable Mesa Honeykrisp AGX 0x6f matrix cores")
+    pprove.add_argument("--out-json", default=None, metavar="PATH", help="Write sanitized prove receipt JSON")
+    pprove.add_argument("--out-card", default=None, metavar="PATH", help="Render Pale Silica PNG receipt card")
+    pprove.add_argument("--verify", default=None, metavar="PATH", help="Verify an existing prove receipt JSON (fail-closed)")
+    pprove.add_argument("--dry-run", action="store_true", help="Generate dry-run receipt/card without executing llama-bench")
+    pprove.add_argument("--json", action="store_true", help="Compact JSON output")
+    pprove.set_defaults(fn=cmd_prove)
 
     pps = sub.add_parser("ps", help="List loaded models on a running local SandRunes server")
     pps.add_argument("--url", default="http://127.0.0.1:8080", help="Loopback server URL (default: http://127.0.0.1:8080)")
@@ -5916,6 +6077,7 @@ def main():
     plaunch.add_argument("--url", default="http://127.0.0.1:8080", help="SandRunes server/router base URL")
     plaunch.add_argument("--model", default="local", help="Model name/alias to pass to the client")
     plaunch.add_argument("--api-key", default="sandrunes-local", help="API key value for client env")
+    plaunch.add_argument("--check-ready", action="store_true", help="Probe loopback /health readiness before printing/execing")
     plaunch.add_argument("--exec", action="store_true", help="Execute the target client directly with exported env")
     plaunch.add_argument("--json", action="store_true")
     plaunch.set_defaults(fn=cmd_launch)

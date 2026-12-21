@@ -12,6 +12,7 @@ Pure Python 3 standard library -- zero third-party dependencies.
 from __future__ import annotations
 
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -20,13 +21,19 @@ import shutil
 import subprocess
 import urllib.error
 import urllib.request
-from typing import Any
+from typing import Any, Iterable
 
 _HERE = Path(__file__).resolve().parent
 CATALOG_PATH = _HERE / "model_catalog.json"
 
 _HF_SPEC_RE = re.compile(r"^(?:hf\.co/|https://huggingface\.co/)?([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)(?::([A-Za-z0-9._-]+))?$")
 _ALIAS_RE = re.compile(r"^[a-z0-9][a-z0-9._:-]{0,63}$")
+_QUANT_RE = re.compile(
+    r"(IQ[1-4]_[A-Z0-9]+|Q[1-8]_[0-9A-Z_]+|TQ[12]_0|MXFP4|NVFP4|BF16|F16|F32|UD-Q[0-9]_[A-Z_]+)",
+    re.IGNORECASE,
+)
+_GGUF_MAGIC = b"GGUF"
+GIB = 1024.0 ** 3
 
 # Curated short aliases matching Ollama-style ergonomics while mapping to verified HF GGUFs.
 CURATED_ALIASES: dict[str, dict[str, str]] = {
@@ -207,15 +214,42 @@ def router_model_action(
 
 
 def remove_local_model(name: str, *, models_dir: str | None = None, dry_run: bool = False) -> dict[str, Any]:
-    """Safely remove a GGUF file strictly inside models_dir (no symlink or parent traversal)."""
+    """Safely remove a flat or nested HF-snapshot GGUF strictly inside models_dir (no symlink escape)."""
     target_name = _reject_ctrl(name, "model")
-    if "/" in target_name or "\\" in target_name or ".." in target_name:
+    if ".." in target_name or target_name.startswith(("/", "\\")):
         raise ValueError("rm expects a model filename inside models_dir, not a traversal path")
     root = default_models_dir(models_dir)
-    candidate = root / target_name
-    if candidate.is_symlink():
-        raise ValueError("refusing to delete symlinked model file")
-    resolved = candidate.resolve()
+    if "/" not in target_name and "\\" not in target_name:
+        candidate = root / target_name
+        if candidate.is_symlink():
+            raise ValueError("refusing to delete symlinked model file")
+        resolved: Path | None = None
+        if candidate.is_file():
+            resolved = candidate.resolve()
+        elif root.is_dir():
+            # Also support nested HF revision snapshots (models--org--repo/snapshots/<rev>/<file>.gguf).
+            matches: list[Path] = []
+            for p in root.rglob(target_name):
+                if p.is_symlink() or not p.is_file():
+                    continue
+                try:
+                    rp = p.resolve()
+                    rp.relative_to(root)
+                    matches.append(rp)
+                except ValueError:
+                    continue
+            if len(matches) == 1:
+                resolved = matches[0]
+            elif len(matches) > 1:
+                raise ValueError(f"ambiguous model filename {target_name!r} matched {len(matches)} snapshot files")
+        if resolved is None:
+            raise FileNotFoundError(f"GGUF file not found in {root}: {target_name}")
+    else:
+        rel_path = Path(target_name)
+        candidate = root / rel_path
+        if candidate.is_symlink():
+            raise ValueError("refusing to delete symlinked model file")
+        resolved = candidate.resolve()
     try:
         resolved.relative_to(root)
     except ValueError as exc:
@@ -226,6 +260,360 @@ def remove_local_model(name: str, *, models_dir: str | None = None, dry_run: boo
     if not dry_run:
         resolved.unlink()
     return {"removed": not dry_run, "dry_run": dry_run, "path": str(resolved), "size_bytes": size_bytes}
+
+
+def _is_gguf_file(path: Path) -> bool:
+    """Verify actual GGUF magic bytes without reading or copying model weights."""
+    try:
+        if not path.is_file():
+            return False
+        with path.open("rb") as fh:
+            return fh.read(4) == _GGUF_MAGIC
+    except OSError:
+        return False
+
+
+def _extract_quant_label(name: str, fallback: str = "unknown") -> str:
+    m = _QUANT_RE.search(name or "")
+    return m.group(1).upper() if m else fallback
+
+
+def _ollama_tag_from_manifest(manifest_path: Path, manifests_root: Path) -> str:
+    rel = manifest_path.relative_to(manifests_root).parts
+    # Typical layout: registry.ollama.ai/library/qwen3/8b -> qwen3:8b
+    if len(rel) >= 3 and rel[1] == "library":
+        return f"{rel[2]}:{rel[-1]}"
+    if len(rel) >= 2:
+        return f"{'/'.join(rel[:-1])}:{rel[-1]}"
+    return manifest_path.name
+
+
+def _scan_ollama_models(roots: Iterable[Path]) -> list[dict[str, Any]]:
+    found: list[dict[str, Any]] = []
+    for base in roots:
+        manifests_dir = base / "manifests"
+        blobs_dir = base / "blobs"
+        if not manifests_dir.is_dir() or not blobs_dir.is_dir():
+            continue
+        blobs_resolved = blobs_dir.resolve()
+        for mf in sorted(manifests_dir.rglob("*")):
+            if not mf.is_file() or mf.is_symlink():
+                continue
+            try:
+                data = json.loads(mf.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            layers = data.get("layers")
+            if not isinstance(layers, list):
+                continue
+            model_digest = None
+            projector_path = None
+            for layer in layers:
+                if not isinstance(layer, dict):
+                    continue
+                mt = str(layer.get("mediaType", ""))
+                dg = str(layer.get("digest", ""))
+                if not dg.startswith("sha256:"):
+                    continue
+                hex_part = dg.split(":", 1)[1].strip().lower()
+                if not re.fullmatch(r"[0-9a-f]{64}", hex_part):
+                    continue
+                blob = (blobs_dir / f"sha256-{hex_part}").resolve()
+                try:
+                    blob.relative_to(blobs_resolved)
+                except ValueError:
+                    continue
+                if mt == "application/vnd.ollama.image.model" and _is_gguf_file(blob):
+                    model_digest = (dg, blob)
+                elif mt == "application/vnd.ollama.image.projector" and _is_gguf_file(blob):
+                    projector_path = str(blob)
+            if not model_digest:
+                continue
+            dg, blob = model_digest
+            tag = _ollama_tag_from_manifest(mf, manifests_dir)
+            st = blob.stat()
+            found.append({
+                "id": tag,
+                "name": tag,
+                "source": "ollama",
+                "path": str(blob),
+                "size_bytes": int(st.st_size),
+                "quant": _extract_quant_label(tag, "gguf"),
+                "digest": dg,
+                "mmproj_path": projector_path,
+                "zero_copy": True,
+            })
+    return found
+
+
+def _scan_gguf_tree(root: Path, source: str, *, max_depth: int = 5) -> list[dict[str, Any]]:
+    found: list[dict[str, Any]] = []
+    if not root.is_dir():
+        return found
+    root_resolved = root.resolve()
+    root_depth = len(root_resolved.parts)
+    mmproj_by_dir: dict[Path, str] = {}
+    candidates: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(root_resolved, followlinks=False):
+        cur = Path(dirpath)
+        if len(cur.parts) - root_depth >= max_depth:
+            dirnames[:] = []
+        for fn in sorted(filenames):
+            if not fn.lower().endswith(".gguf"):
+                continue
+            fp = cur / fn
+            if fp.is_symlink() or not _is_gguf_file(fp):
+                continue
+            if "mmproj" in fn.lower():
+                mmproj_by_dir.setdefault(cur, str(fp))
+            else:
+                candidates.append(fp)
+    for fp in candidates:
+        st = fp.stat()
+        rel_parts = fp.relative_to(root_resolved).parts
+        # Derive clean readable id without leaking home paths.
+        display_id = fp.stem
+        if source == "hf" and len(rel_parts) >= 2 and rel_parts[0].startswith("models--"):
+            repo_id = rel_parts[0][len("models--"):].replace("--", "/")
+            display_id = f"{repo_id}:{_extract_quant_label(fp.name, fp.stem)}"
+        found.append({
+            "id": display_id,
+            "name": fp.name,
+            "source": source,
+            "path": str(fp),
+            "size_bytes": int(st.st_size),
+            "quant": _extract_quant_label(fp.name),
+            "digest": None,
+            "mmproj_path": mmproj_by_dir.get(fp.parent),
+            "zero_copy": True,
+        })
+    return found
+
+
+def estimate_gguf_fit(
+    size_bytes: int,
+    *,
+    host: Any | None = None,
+    target_ctx: int = 8192,
+) -> dict[str, Any]:
+    """Estimate real weights + KV + runtime overhead fit against the live host hardware."""
+    if host is None:
+        import sys as _sys
+        if str(_HERE) not in _sys.path:
+            _sys.path.insert(0, str(_HERE))
+        import autoconfig_serve  # noqa: E402
+        host = autoconfig_serve.probe_host_profile()
+
+    weights_gib = max(0.0, float(size_bytes) / GIB)
+    is_uma = bool(getattr(host, "is_uma", False))
+    total_ram = float(getattr(host, "total_ram_gib", 16.0))
+    vram_gib = float(getattr(host, "vram_gib", total_ram if is_uma else 8.0))
+    budget_gib = round(total_ram * 0.78, 2) if is_uma else round(vram_gib * 0.90, 2)
+    overhead_gib = round(max(0.5, 0.08 * weights_gib), 2)
+
+    # Approximate KV bytes/token scales sub-linearly with model size (conservative upper bound).
+    kv_f16_per_tok_bytes = max(32768.0, min(524288.0, weights_gib * 22000.0))
+    # Pick best KV type and context that fits cleanly inside budget_gib.
+    chosen_kv = "q8_0"
+    chosen_ctx = max(512, int(target_ctx))
+    kv_scale = {"f16": 1.0, "q8_0": 0.53, "q4_0": 0.28}
+    best: tuple[str, int, float, float] | None = None
+    for kv_type in ("q8_0", "q4_0"):
+        for ctx_cand in (chosen_ctx, 8192, 4096, 2048, 1024, 512):
+            if ctx_cand > chosen_ctx:
+                continue
+            kv_gib = (ctx_cand * kv_f16_per_tok_bytes * kv_scale[kv_type]) / GIB
+            total_need = weights_gib + kv_gib + overhead_gib
+            headroom = budget_gib - total_need
+            if headroom >= 0.0:
+                best = (kv_type, ctx_cand, kv_gib, headroom)
+                break
+        if best is not None:
+            break
+
+    if best is not None:
+        chosen_kv, chosen_ctx, kv_gib, headroom = best
+        verdict = "fits" if headroom >= 1.0 else "tight"
+        ngl = 999
+    else:
+        chosen_kv = "q4_0"
+        chosen_ctx = 2048
+        kv_gib = (chosen_ctx * kv_f16_per_tok_bytes * kv_scale["q4_0"]) / GIB
+        headroom = budget_gib - (weights_gib + kv_gib + overhead_gib)
+        verdict = "overflow"
+        ngl = 0 if is_uma else max(0, int(math.floor(max(0.0, budget_gib - overhead_gib - kv_gib) / max(weights_gib, 0.1) * 32)))
+
+    total_est = round(weights_gib + kv_gib + overhead_gib, 2)
+    return {
+        "weights_gib": round(weights_gib, 2),
+        "kv_cache_gib": round(kv_gib, 2),
+        "runtime_overhead_gib": overhead_gib,
+        "estimated_total_gib": total_est,
+        "available_budget_gib": budget_gib,
+        "headroom_gib": round(headroom, 2),
+        "fit_verdict": verdict,
+        "fits": verdict in ("fits", "tight"),
+        "recommended_ctx": chosen_ctx,
+        "recommended_kv": chosen_kv,
+        "recommended_ngl": ngl,
+        "host_device_id": str(getattr(host, "device_id", "unknown")),
+        "host_label": str(getattr(host, "label", "Unknown")),
+        "host_is_uma": is_uma,
+    }
+
+
+def discover_local_ggufs(
+    *,
+    source: str = "all",
+    ollama_dirs: Iterable[Path] | None = None,
+    lmstudio_dirs: Iterable[Path] | None = None,
+    hf_dirs: Iterable[Path] | None = None,
+    local_dirs: Iterable[Path] | None = None,
+    host: Any | None = None,
+    target_ctx: int = 8192,
+    sanitized: bool = False,
+) -> dict[str, Any]:
+    """Bet #1: Zero-copy discovery of existing Ollama, LM Studio, HF, and local GGUFs with live fit."""
+    valid_sources = ("all", "ollama", "lmstudio", "hf", "local")
+    if source not in valid_sources:
+        raise ValueError(f"unsupported discovery source {source!r}; choose from {', '.join(valid_sources)}")
+
+    home = Path.home()
+    xdg_cache = Path(os.environ.get("XDG_CACHE_HOME", "").strip() or (home / ".cache")).expanduser()
+
+    if ollama_dirs is None:
+        o_list: list[Path] = []
+        if os.environ.get("OLLAMA_MODELS"):
+            o_list.append(Path(os.environ["OLLAMA_MODELS"]).expanduser())
+        o_list.extend([home / ".ollama" / "models", Path("/usr/share/ollama/.ollama/models")])
+        ollama_dirs = o_list
+
+    if lmstudio_dirs is None:
+        l_list: list[Path] = []
+        if os.environ.get("LMSTUDIO_MODELS_DIR"):
+            l_list.append(Path(os.environ["LMSTUDIO_MODELS_DIR"]).expanduser())
+        l_list.extend([home / ".lmstudio" / "models", home / ".cache" / "lm-studio" / "models"])
+        lmstudio_dirs = l_list
+
+    if hf_dirs is None:
+        h_list: list[Path] = [default_models_dir(), xdg_cache / "huggingface" / "hub"]
+        if os.environ.get("LLAMA_CACHE"):
+            h_list.insert(0, Path(os.environ["LLAMA_CACHE"]).expanduser())
+        hf_dirs = h_list
+
+    if local_dirs is None:
+        loc_list: list[Path] = [home / "models"]
+        env_dir = os.environ.get("SANDRUNES_MODELS_DIR") or os.environ.get("SANDRUNE_MODELS_DIR")
+        if env_dir:
+            loc_list.insert(0, Path(env_dir).expanduser())
+        local_dirs = loc_list
+
+    raw_items: list[dict[str, Any]] = []
+    if source in ("all", "ollama"):
+        raw_items.extend(_scan_ollama_models(ollama_dirs))
+    if source in ("all", "lmstudio"):
+        for d in lmstudio_dirs:
+            raw_items.extend(_scan_gguf_tree(d, "lmstudio", max_depth=5))
+    if source in ("all", "hf"):
+        for d in hf_dirs:
+            raw_items.extend(_scan_gguf_tree(d, "hf", max_depth=5))
+    if source in ("all", "local"):
+        for d in local_dirs:
+            raw_items.extend(_scan_gguf_tree(d, "local", max_depth=3))
+
+    # Deduplicate by filesystem inode (dev, ino) so zero-copy hardlinks/shared caches never double-count.
+    deduped: dict[tuple[int, int] | str, dict[str, Any]] = {}
+    for item in raw_items:
+        p = Path(item["path"])
+        try:
+            st = p.stat()
+            key: tuple[int, int] | str = (int(st.st_dev), int(st.st_ino))
+        except OSError:
+            key = os.path.realpath(item["path"])
+        if key in deduped:
+            existing = deduped[key]
+            if item["source"] not in existing["sources"]:
+                existing["sources"].append(item["source"])
+            if item.get("mmproj_path") and not existing.get("mmproj_path"):
+                existing["mmproj_path"] = item["mmproj_path"]
+            continue
+        fit = estimate_gguf_fit(item["size_bytes"], host=host, target_ctx=target_ctx)
+        entry = {
+            **item,
+            "sources": [item["source"]],
+            "fit": fit,
+        }
+        if sanitized:
+            entry["path"] = Path(item["path"]).name
+            if entry.get("mmproj_path"):
+                entry["mmproj_path"] = Path(entry["mmproj_path"]).name
+        deduped[key] = entry
+
+    models = sorted(
+        deduped.values(),
+        key=lambda m: (0 if m["fit"]["fit_verdict"] == "fits" else (1 if m["fit"]["fit_verdict"] == "tight" else 2), m["size_bytes"], m["id"]),
+    )
+    by_source: dict[str, int] = {}
+    for m in models:
+        src = m["source"]
+        by_source[src] = by_source.get(src, 0) + 1
+    return {
+        "schema": "sandrune.discovered_models.v1",
+        "zero_copy": True,
+        "count": len(models),
+        "by_source": by_source,
+        "models": models,
+    }
+
+
+def find_discovered_model(
+    spec: str,
+    *,
+    ollama_dirs: Iterable[Path] | None = None,
+    lmstudio_dirs: Iterable[Path] | None = None,
+    hf_dirs: Iterable[Path] | None = None,
+    local_dirs: Iterable[Path] | None = None,
+    host: Any | None = None,
+    target_ctx: int = 8192,
+) -> dict[str, Any] | None:
+    """Match a short alias/tag/stem against already-downloaded local GGUFs without copying or re-downloading."""
+    clean = _reject_ctrl(spec, "model").lower()
+    inv = discover_local_ggufs(
+        source="all",
+        ollama_dirs=ollama_dirs,
+        lmstudio_dirs=lmstudio_dirs,
+        hf_dirs=hf_dirs,
+        local_dirs=local_dirs,
+        host=host,
+        target_ctx=target_ctx,
+        sanitized=False,
+    )
+    for m in inv["models"]:
+        mid = str(m.get("id", "")).lower()
+        mname = str(m.get("name", "")).lower()
+        stem = Path(mname).stem.lower()
+        if clean in (mid, mname, stem):
+            return m
+    # Fuzzy match for curated alias (e.g. qwen3:4b -> Qwen3-4B...gguf)
+    norm_clean = re.sub(r"[^a-z0-9]+", "", clean)
+    if len(norm_clean) >= 4:
+        for m in inv["models"]:
+            norm_id = re.sub(r"[^a-z0-9]+", "", str(m.get("id", "")).lower())
+            norm_name = re.sub(r"[^a-z0-9]+", "", str(m.get("name", "")).lower())
+            if norm_clean in norm_id or norm_clean in norm_name:
+                return m
+    return None
+
+
+def check_server_ready(base_url: str = "http://127.0.0.1:8080", *, timeout: float = 2.0) -> dict[str, Any]:
+    """Check loopback /health readiness before launching a coding agent against SandRunes."""
+    root = _validate_loopback_base_url(base_url)
+    try:
+        data = _http_json(f"{root}/health", timeout=timeout)
+        status = str(data.get("status", "ok")).lower()
+        return {"ready": status in ("ok", "ready", "healthy"), "url": root, "detail": data}
+    except Exception as exc:
+        return {"ready": False, "url": root, "error": str(exc)}
 
 
 def build_launch_plan(

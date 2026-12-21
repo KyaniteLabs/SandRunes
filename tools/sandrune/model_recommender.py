@@ -1274,8 +1274,8 @@ def build_hardware_profile(
             if brand.upper().startswith("APPLE M"):
                 device_name = brand
                 selected_id = selected_id or "MTL0"
-        except Exception:
-            pass
+        except (OSError, subprocess.SubprocessError, ValueError):
+            device_name = device_name or ""
     dev_upper = f"{device_name} {driver_name} {selected_id}".upper()
 
     is_apple = (not cpu_only) and (

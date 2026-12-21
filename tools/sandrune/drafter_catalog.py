@@ -620,7 +620,7 @@ def _header_arch(path: Path) -> str | None:
         return None
     try:
         meta, _tensors = rc.read_gguf_header_and_tensors(path)
-    except Exception:
+    except (OSError, ValueError, KeyError, RuntimeError):
         return None
     arch = meta.get("general.architecture")
     return arch.lower() if isinstance(arch, str) else None

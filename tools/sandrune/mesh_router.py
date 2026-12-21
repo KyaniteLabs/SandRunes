@@ -4350,8 +4350,12 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
         if sec_fetch and sec_fetch not in ("same-origin", "none"):
             return 403, "forbidden_cross_site"
         if is_post:
+            req_path = self.path.split("?", 1)[0]
             ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
-            if ctype != "application/json":
+            if req_path == "/v1/audio/transcriptions":
+                if ctype != "multipart/form-data":
+                    return 415, "unsupported_media_type"
+            elif ctype != "application/json":
                 return 415, "unsupported_media_type"
         return None
 
@@ -4413,6 +4417,23 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
             topo["shared_prefix_n_calls"] = spn_stats["calls"]
             topo["shared_prefix_n_branches"] = spn_stats["branches"]
             self._send_json(200, topo)
+            return
+        if path == "/v1/sandrune/discover":
+            try:
+                from urllib.parse import parse_qs as _parse_qs, urlsplit as _urlsplit
+                import hub_cli as _hub_cli
+                qs = _parse_qs(_urlsplit(self.path).query)
+                src_param = (qs.get("source") or ["all"])[0]
+                san_param = (qs.get("sanitized") or ["1"])[0]
+                inv = _hub_cli.discover_local_ggufs(
+                    source=src_param,
+                    sanitized=san_param not in ("0", "false", "no"),
+                )
+                self._send_json(200, inv)
+            except ValueError as exc:
+                self._send_json(400, {"error": str(exc)})
+            except Exception as exc:
+                self._send_json(500, {"error": f"discovery failed: {exc}"})
             return
         if path == "/v1/mesh/calls":
             snap = srv.router.hub.snapshot_payload()
@@ -4542,6 +4563,7 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
             "/v1/rerank",
             "/v1/reranking",
             "/v1/audio/speech",
+            "/v1/audio/transcriptions",
             "/tts",
             "/api/chat",
             "/api/generate",
@@ -4562,12 +4584,64 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
             if len(raw) != length:
                 self._send_json(400, {"error": "truncated_body"})
                 return
+        except OSError:
+            self._send_json(400, {"error": "truncated_body"})
+            return
+        if path == "/v1/audio/transcriptions":
+            # Multipart audio transcription proxy: preserve exact Content-Type boundary & raw bytes.
+            topo = srv.get_topology()
+            route = self.headers.get("X-Mesh-Route") or "default"
+            ct_in = self.headers.get("Content-Type") or "application/octet-stream"
+            trusted_nodes = [n for n in topo["nodes"] if mesh.is_trusted_mesh_node(n)]
+            ranked = srv.router.select_candidates(trusted_nodes, requested_model="", route=route)
+            if not ranked:
+                self._send_json(503, {"error": "no_serving_nodes"})
+                return
+            chosen = ranked[0]
+            try:
+                pinned = mesh.resolve_and_pin_mesh_host(
+                    str(chosen["host"]),
+                    int(chosen["port"]),
+                    scheme=str(chosen.get("scheme") or "http"),
+                )
+                saved_by_id = {sp["id"]: sp for sp in mesh.load_saved_peers()}
+                tok = (saved_by_id.get(chosen.get("id")) or {}).get("token") or chosen.get("token")
+                hdrs: dict[str, str] = {
+                    "Content-Type": ct_in,
+                    "Content-Length": str(len(raw)),
+                    "Accept": "application/json",
+                }
+                if pinned["pinned_ip"] != pinned["host"]:
+                    hdrs["Host"] = pinned["host_header"]
+                if tok:
+                    hdrs["Authorization"] = f"Bearer {tok}"
+                conn = mesh.open_connection_for_pinned(pinned, timeout_s=60.0)
+                try:
+                    conn.request("POST", "/v1/audio/transcriptions", body=raw, headers=hdrs)
+                    resp = conn.getresponse()
+                    out_ct = resp.getheader("Content-Type") or "application/json; charset=utf-8"
+                    out_bytes = resp.read(MAX_INFERENCE_BODY_BYTES + 1)
+                    if len(out_bytes) > MAX_INFERENCE_BODY_BYTES:
+                        self._send_json(502, {"error": "upstream_response_too_large"})
+                        return
+                    self._send_bytes(
+                        resp.status,
+                        out_bytes,
+                        content_type=out_ct,
+                        extra={"X-Sandrune-Node": _sanitize_text(chosen.get("name") or chosen.get("id") or "node", 64)},
+                    )
+                finally:
+                    conn.close()
+            except (OSError, ValueError, http.client.HTTPException) as exc:
+                self._send_json(503, {"error": _sanitize_text(exc, 160)})
+            return
+        try:
             body = json.loads(
                 raw.decode("utf-8"),
                 parse_constant=_reject_json_constant,
                 object_pairs_hook=_reject_duplicate_json_keys if path == "/v1/cascade/plan" else None,
             )
-        except (OSError, ValueError):
+        except ValueError:
             self._send_json(400, {"error": "invalid_json"})
             return
         if not isinstance(body, dict):
@@ -5259,6 +5333,7 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
             "/v1/rerank",
             "/v1/reranking",
             "/v1/audio/speech",
+            "/v1/audio/transcriptions",
             "/tts",
         ):
             topo = srv.get_topology()

@@ -298,6 +298,7 @@ def check_formal(errors: list[str], skip_formal: bool) -> int | None:
         "tools/sandrune/verify_rpc_custom_op.py",
         "tools/sandrune/verify_sp01_adaptive_draft.py",
         "tools/sandrune/verify_draft_vocab_cap.py",
+        "tools/sandrune/verify_server_fsm.py",
     ):
         extra = REPO / extra_rel
         if extra.name == "verify_agx_pipeline.py" and not all(
@@ -959,6 +960,113 @@ def check_shift_left_v1_guardrails(errors: list[str]) -> None:
                 fail(errors, f"Mobile native bridge missing shared anti-loop sampler chain (#293): {bad_mobile}")
             else:
                 ok("Mobile iOS + Android share anti-loop sampler chain (penalties/top_k/min_p/accept) with C++ fixture test")
+
+    # 5. C++ getenv() env-var sync (#291): every non-test SANDRUNE_*/GGML_VK_* getenv()
+    # must be registered in SANDRUNE_OVERRIDE_VARS (or SANDRUNE_DISABLE_PREFIXES) and docs/sandrune/ENV-VARS.md.
+    cli_path = REPO / "tools/sandrune/sandrune"
+    env_doc = REPO / "docs/sandrune/ENV-VARS.md"
+    if cli_path.is_file() and env_doc.is_file():
+        cli_txt = cli_path.read_text(encoding="utf-8")
+        doc_txt = env_doc.read_text(encoding="utf-8")
+        cli_ast = ast.parse(cli_txt, filename=str(cli_path))
+        ov_vars: set[str] = set()
+        dis_pfx: tuple[str, ...] = ()
+        for node in ast.walk(cli_ast):
+            if isinstance(node, ast.Assign):
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name) and tgt.id == "SANDRUNE_OVERRIDE_VARS" and isinstance(node.value, (ast.Tuple, ast.List, ast.Set)):
+                        ov_vars = {elt.value for elt in node.value.elts if isinstance(elt, ast.Constant) and isinstance(elt.value, str)}
+                    elif isinstance(tgt, ast.Name) and tgt.id == "SANDRUNE_DISABLE_PREFIXES" and isinstance(node.value, (ast.Tuple, ast.List)):
+                        dis_pfx = tuple(elt.value for elt in node.value.elts if isinstance(elt, ast.Constant) and isinstance(elt.value, str))
+        plural_ov = {"SANDRUNES_" + v[len("SANDRUNE_"):] for v in ov_vars if v.startswith("SANDRUNE_")}
+        getenv_pat = re.compile(r'getenv\s*\(\s*"((?:SANDRUNE|SANDRUNES|GGML_VK)_[A-Z0-9_]+)"\s*\)')
+        cpp_env_vars: set[str] = set()
+        for base in ("ggml/src", "src", "tools", "common", "mobile"):
+            bp = REPO / base
+            if not bp.is_dir():
+                continue
+            for cf in bp.rglob("*"):
+                if cf.suffix not in (".c", ".cc", ".cpp", ".h", ".hpp", ".m", ".mm", ".cu"):
+                    continue
+                rel_cf = str(cf.relative_to(REPO)).replace("\\", "/")
+                if "/tests/" in f"/{rel_cf}" or rel_cf.startswith("tests/"):
+                    continue
+                for m_ev in getenv_pat.finditer(cf.read_text(encoding="utf-8", errors="ignore")):
+                    cpp_env_vars.add(m_ev.group(1))
+        missing_cli = sorted(
+            v for v in cpp_env_vars
+            if v not in ov_vars
+            and v not in plural_ov
+            and not any(v.startswith(p) for p in dis_pfx)
+            and not v.startswith("SANDRUNES_DISABLE_")
+        )
+        missing_doc = sorted(v for v in cpp_env_vars if f"`{v}`" not in doc_txt)
+        if missing_cli:
+            fail(errors, f"SANDRUNE_OVERRIDE_VARS missing C++ getenv() var(s) (#291): {', '.join(missing_cli[:10])}")
+        elif missing_doc:
+            fail(errors, f"docs/sandrune/ENV-VARS.md missing C++ getenv() var(s) (#291): {', '.join(missing_doc[:10])}")
+        else:
+            ok(f"All {len(cpp_env_vars)} C++ SANDRUNE/GGML_VK getenv() vars synced with CLI and docs/sandrune/ENV-VARS.md")
+
+    # 6. Viral Bets #1 & #2 presence (zero-copy discovery + sandrunes prove receipt/PNG).
+    hub_py = REPO / "tools/sandrune/hub_cli.py"
+    prove_py = REPO / "tools/sandrune/prove.py"
+    if not hub_py.is_file() or "def discover_local_ggufs(" not in hub_py.read_text(encoding="utf-8"):
+        fail(errors, "tools/sandrune/hub_cli.py missing discover_local_ggufs() (Bet #1)")
+    elif not prove_py.is_file() or "def render_prove_card_png(" not in prove_py.read_text(encoding="utf-8"):
+        fail(errors, "tools/sandrune/prove.py missing render_prove_card_png() (Bet #2)")
+    else:
+        ok("Viral Bet #1 (zero-copy GGUF discovery) and Bet #2 (sandrunes prove receipt+PNG) wired")
+
+    # 7. Zero broad silent exception swallows in owned non-test Python files (#289).
+    # ui_server.py and sandrune-tui are tracked on the parallel UI branch; enforced strictly across all other files.
+    swallow_ui_pending = {"tools/sandrune/ui_server.py", "tools/sandrune/sandrune-tui"}
+    swallow_hits: list[str] = []
+    scan_py = sorted((REPO / "tools/sandrune").rglob("*.py")) + [REPO / "tools/sandrune/sandrune"]
+    for pf in scan_py:
+        if not pf.is_file():
+            continue
+        rel_pf = str(pf.relative_to(REPO)).replace("\\", "/")
+        if rel_pf in swallow_ui_pending or "/test_" in f"/{rel_pf}" or pf.name.startswith(("test_", "verify_")):
+            continue
+        src_pf = pf.read_text(encoding="utf-8")
+        lines_pf = src_pf.splitlines()
+        try:
+            tree_pf = ast.parse(src_pf, filename=rel_pf)
+        except SyntaxError:
+            continue
+        for node in ast.walk(tree_pf):
+            if not isinstance(node, ast.ExceptHandler):
+                continue
+            exc_name = ast.unparse(node.type) if node.type else "bare"
+            if exc_name not in ("bare", "Exception", "BaseException"):
+                continue
+            body = node.body
+            is_trivial = len(body) == 1 and (
+                isinstance(body[0], (ast.Pass, ast.Continue))
+                or (isinstance(body[0], ast.Return) and (body[0].value is None or (isinstance(body[0].value, ast.Constant) and body[0].value.value is None)))
+            )
+            if not is_trivial:
+                continue
+            hdr_line = lines_pf[node.lineno - 1] if node.lineno <= len(lines_pf) else ""
+            body_line = lines_pf[body[0].lineno - 1] if body[0].lineno <= len(lines_pf) else ""
+            if "noqa: silent-swallow" not in hdr_line and "noqa: silent-swallow" not in body_line:
+                swallow_hits.append(f"{rel_pf}:{node.lineno} ({exc_name})")
+    if swallow_hits:
+        fail(errors, f"Unannotated broad silent exception swallow(s) (#289): {', '.join(swallow_hits[:10])}")
+    else:
+        ok("Zero unannotated broad silent Python exception swallows in non-test owned tools/sandrune/")
+
+    # 8. Explicit server-context multiplier FSM wired & formally verified (#290).
+    fsm_hdr = REPO / "tools/server/server-sandrune-fsm.h"
+    srv_ctx = REPO / "tools/server/server-context.cpp"
+    fsm_test = REPO / "tests/test-sandrune-multiplier-fsm.cpp"
+    if not fsm_hdr.is_file() or not fsm_test.is_file():
+        fail(errors, "Missing tools/server/server-sandrune-fsm.h or tests/test-sandrune-multiplier-fsm.cpp (#290)")
+    elif not srv_ctx.is_file() or "sandrune_fsm.validate(" not in srv_ctx.read_text(encoding="utf-8"):
+        fail(errors, "tools/server/server-context.cpp does not validate multipliers through sandrune_fsm (#290)")
+    else:
+        ok("Explicit server-context multiplier FSM wired with C++ ASan test and Z3/BFS formal verifier")
 
 
 def main() -> int:
