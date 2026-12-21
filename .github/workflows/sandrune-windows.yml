@@ -6,7 +6,11 @@ on:
     paths:
       - "ggml/src/ggml-vulkan/**"
       - "src/models/kyanite_engram_v2.hpp"
-      - "tools/sandrune/**"
+      - "tools/sandrune/vk_roof_probe.cpp"
+      - "tools/sandrune/evolve/vk_runner.cpp"
+      - "tools/sandrune/bench_memory_roof.py"
+      - "tools/sandrune/test_windows_portability.py"
+      - "tools/sandrune/test_bench_memory_roof.py"
       - "tests/test-kyanite-engram-v2.cpp"
       - ".github/workflows/sandrune-windows.yml"
   pull_request:
@@ -14,7 +18,11 @@ on:
     paths:
       - "ggml/src/ggml-vulkan/**"
       - "src/models/kyanite_engram_v2.hpp"
-      - "tools/sandrune/**"
+      - "tools/sandrune/vk_roof_probe.cpp"
+      - "tools/sandrune/evolve/vk_runner.cpp"
+      - "tools/sandrune/bench_memory_roof.py"
+      - "tools/sandrune/test_windows_portability.py"
+      - "tools/sandrune/test_bench_memory_roof.py"
       - "tests/test-kyanite-engram-v2.cpp"
       - ".github/workflows/sandrune-windows.yml"
   workflow_dispatch:
