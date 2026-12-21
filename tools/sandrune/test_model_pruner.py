@@ -145,6 +145,21 @@ class TestDepthPruning(unittest.TestCase):
         with self.assertRaises(mp.PruneError):
             mp.plan_depth_pruning(self.IMP, kld_max=-0.1)
 
+    def test_negative_kld_measured_rejected(self):
+        with self.assertRaisesRegex(mp.PruneError, "non-negative"):
+            mp.plan_depth_pruning(self.IMP, kld_measured=-0.5)
+
+    def test_zero_protect_low_ratio_keeps_at_least_one_layer(self):
+        plan = mp.plan_depth_pruning(
+            [0.2, 0.9, 0.1, 0.4],
+            target_keep_ratio=0.1,
+            protect_first=0,
+            protect_last=0,
+        )
+        self.assertEqual(plan["kept_layers"], [1])
+        self.assertEqual(plan["dropped_layers"], [0, 2, 3])
+        self.assertEqual(plan["est_speedup"], 4.0)
+
 
 class TestWidthPruning(unittest.TestCase):
     IMP = [0.9, 0.1, 0.8, 0.2, 0.7, 0.3, 0.6, 0.4]  # 8 Q heads, 4 groups of 2
@@ -274,6 +289,117 @@ class TestJsonAndCli(unittest.TestCase):
         proc = run_cli(payload)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("depth pruning", proc.stdout)
+
+    def test_dual_mode_payload_rejected(self):
+        payload = json.dumps(
+            {
+                "layer_importances": [0.9, 0.5, 0.5, 0.8],
+                "head_importances": [0.9, 0.1, 0.8, 0.2],
+                "n_kv_heads": 2,
+            }
+        )
+        with self.assertRaisesRegex(mp.PruneError, "not both"):
+            mp.load_plan(payload)
+        proc = run_cli(payload)
+        self.assertEqual(proc.returncode, 2)
+        self.assertTrue(proc.stderr.startswith("ERROR: "))
+        self.assertIn("not both", proc.stderr)
+
+    def test_depth_unknown_typo_key_rejected(self):
+        payload = json.dumps(
+            {
+                "layer_importances": [0.9, 0.5, 0.5, 0.8],
+                "target_keep_rato": 0.75,
+            }
+        )
+        with self.assertRaisesRegex(mp.PruneError, "target_keep_rato"):
+            mp.load_plan(payload)
+        proc = run_cli(payload)
+        self.assertEqual(proc.returncode, 2)
+        self.assertTrue(proc.stderr.startswith("ERROR: "))
+        self.assertIn("target_keep_rato", proc.stderr)
+
+    def test_width_unknown_typo_key_rejected(self):
+        payload = json.dumps(
+            {
+                "head_importances": [0.9, 0.1, 0.8, 0.2],
+                "n_kv_heads": 2,
+                "target_head_keep_rato": 0.5,
+            }
+        )
+        with self.assertRaisesRegex(mp.PruneError, "target_head_keep_rato"):
+            mp.load_plan(payload)
+        proc = run_cli(payload)
+        self.assertEqual(proc.returncode, 2)
+        self.assertTrue(proc.stderr.startswith("ERROR: "))
+        self.assertIn("target_head_keep_rato", proc.stderr)
+
+    def test_cli_zero_protect_low_ratio_keeps_one(self):
+        payload = json.dumps(
+            {
+                "layer_importances": [0.2, 0.9, 0.1, 0.4],
+                "target_keep_ratio": 0.1,
+                "protect_first": 0,
+                "protect_last": 0,
+            }
+        )
+        proc = run_cli(payload, ["--json"])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        plan = json.loads(proc.stdout)
+        self.assertEqual(plan["kept_layers"], [1])
+        self.assertEqual(plan["dropped_layers"], [0, 2, 3])
+        self.assertEqual(plan["est_speedup"], 4.0)
+
+    def test_cli_negative_kld_measured_exits_2(self):
+        payload = json.dumps(
+            {
+                "layer_importances": [0.9, 0.5, 0.4, 0.3, 0.5, 0.8],
+                "kld_measured": -0.5,
+            }
+        )
+        proc = run_cli(payload, ["--json"])
+        self.assertEqual(proc.returncode, 2)
+        self.assertTrue(proc.stderr.startswith("ERROR: "))
+        self.assertIn("non-negative", proc.stderr)
+
+    def test_cli_symlink_rejected_exits_2(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            target = os.path.join(tmpdir, "real.json")
+            link = os.path.join(tmpdir, "link.json")
+            with open(target, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"layer_importances": [0.9, 0.5, 0.5, 0.8]}))
+            os.symlink(target, link)
+            proc = subprocess.run(
+                [sys.executable, "-m", "tools.sandrune.model_pruner", "--in", link],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 2)
+            self.assertTrue(proc.stderr.startswith("ERROR: "))
+            self.assertEqual(proc.stdout, "")
+
+    def test_cli_non_regular_file_rejected_exits_2(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fifo = os.path.join(tmpdir, "pipe.json")
+            if hasattr(os, "mkfifo"):
+                os.mkfifo(fifo)
+                proc = subprocess.run(
+                    [sys.executable, "-m", "tools.sandrune.model_pruner", "--in", fifo],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                self.assertEqual(proc.returncode, 2)
+                self.assertTrue(proc.stderr.startswith("ERROR: "))
+                self.assertIn("regular file", proc.stderr)
+            proc_dir = subprocess.run(
+                [sys.executable, "-m", "tools.sandrune.model_pruner", "--in", tmpdir],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc_dir.returncode, 2)
+            self.assertTrue(proc_dir.stderr.startswith("ERROR: "))
+            self.assertIn("regular file", proc_dir.stderr)
 
 
 if __name__ == "__main__":

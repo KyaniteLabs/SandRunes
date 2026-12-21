@@ -13,12 +13,34 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
+import stat
 import sys
 from typing import Any, Sequence
 
 SCHEMA = "sandrune.model_pruner_qt10.v1"
 
 MAX_MAGNITUDE = 1e12
+
+_DEPTH_KEYS = frozenset(
+    {
+        "layer_importances",
+        "target_keep_ratio",
+        "protect_first",
+        "protect_last",
+        "layer_bytes",
+        "shared_bytes",
+        "kld_measured",
+        "kld_max",
+    }
+)
+_WIDTH_KEYS = frozenset(
+    {
+        "head_importances",
+        "n_kv_heads",
+        "target_head_keep_ratio",
+    }
+)
 
 
 class PruneError(ValueError):
@@ -107,12 +129,14 @@ def plan_depth_pruning(
     kld: float | None = None
     if kld_measured is not None:
         kld = _check_finite_float(kld_measured, "kld_measured")
+        if kld < 0.0:
+            raise PruneError("kld_measured must be non-negative")
 
     n = len(imps)
     protected = set(range(protect_first)) | set(range(n - protect_last, n))
     middle = [i for i in range(n) if i not in protected]
     min_keep = protect_first + protect_last
-    target_keep = max(min_keep, int(math.floor(n * ratio)))
+    target_keep = max(max(1, min_keep), int(math.floor(n * ratio)))
     target_keep = min(target_keep, n)
     n_drop = len(middle) - (target_keep - min_keep)
     # Drop lowest-importance middle layers; deterministic ascending-index
@@ -163,7 +187,12 @@ def plan_width_pruning(
     n_kv_heads: int,
     target_head_keep_ratio: float = 0.75,
 ) -> dict:
-    """Plan GQA-divisible width pruning, dropping Q heads evenly per KV group."""
+    """Plan GQA-divisible width pruning, dropping Q heads evenly per KV group.
+
+    Assumes contiguous grouped Q-head layout where KV group ``g`` owns Q-head
+    indices ``[g * groups_total, (g + 1) * groups_total)`` with
+    ``groups_total = len(head_importances) // n_kv_heads``.
+    """
     imps = _check_importances(head_importances, "head_importances")
     n_kv = _check_pos_int(n_kv_heads, "n_kv_heads")
     ratio = _check_ratio(target_head_keep_ratio, "target_head_keep_ratio")
@@ -237,7 +266,18 @@ def load_plan(payload: str) -> dict:
         raise PruneError("input JSON nesting is too deep") from None
     if not isinstance(doc, dict):
         raise PruneError("input JSON must be an object")
-    if "layer_importances" in doc:
+    has_depth = "layer_importances" in doc
+    has_width = "head_importances" in doc
+    if has_depth and has_width:
+        raise PruneError(
+            "input must specify either layer_importances or head_importances, not both"
+        )
+    if has_depth:
+        unknown = sorted(set(doc) - _DEPTH_KEYS)
+        if unknown:
+            raise PruneError(
+                "unknown key(s) for depth pruning: %s" % ", ".join(unknown)
+            )
         kwargs = {
             k: doc[k]
             for k in (
@@ -252,7 +292,12 @@ def load_plan(payload: str) -> dict:
             if k in doc
         }
         return plan_depth_pruning(doc["layer_importances"], **kwargs)
-    if "head_importances" in doc:
+    if has_width:
+        unknown = sorted(set(doc) - _WIDTH_KEYS)
+        if unknown:
+            raise PruneError(
+                "unknown key(s) for width pruning: %s" % ", ".join(unknown)
+            )
         if "n_kv_heads" not in doc:
             raise PruneError("width pruning requires n_kv_heads")
         kwargs = {"n_kv_heads": doc["n_kv_heads"]}
@@ -269,16 +314,38 @@ def dumps_strict(plan: dict) -> str:
     return json.dumps(plan, allow_nan=False, sort_keys=True)
 
 
+def _read_regular_file(path: str) -> str:
+    """Open `path` without following symlinks and require a regular file."""
+    flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise PruneError("input path must be a regular file")
+        fh = os.fdopen(fd, "r", encoding="utf-8")
+    except BaseException:
+        os.close(fd)
+        raise
+    with fh:
+        return fh.read()
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="QT-10 offline pruning planner")
     parser.add_argument("--in", dest="inp", required=True, help="input JSON file")
     parser.add_argument("--json", action="store_true", help="emit strict JSON")
     args = parser.parse_args(argv)
     try:
-        with open(args.inp, "r", encoding="utf-8") as fh:
-            payload = fh.read()
+        payload = _read_regular_file(args.inp)
         plan = load_plan(payload)
-    except (ValueError, OSError, UnicodeDecodeError, OverflowError, RecursionError) as e:
+    except (
+        ValueError,
+        OSError,
+        UnicodeDecodeError,
+        OverflowError,
+        RecursionError,
+        ZeroDivisionError,
+    ) as e:
         sys.stderr.write("ERROR: %s\n" % e)
         return 2
     if args.json:
