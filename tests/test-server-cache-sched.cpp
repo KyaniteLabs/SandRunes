@@ -71,6 +71,42 @@ static void test_exact_prefix_and_policy_isolation(testing & t) {
     t.assert_true("isolation status ok", iso.status == server_cache_sched_status::ok);
     t.assert_equal("empty slot beats policy-mismatched exact-token slot", 3, iso.slot_id);
     t.assert_equal("zero saved tokens on empty", int64_t{0}, iso.score.prefill_tokens_saved);
+
+    // Empty-vs-empty policy_fingerprint must fail closed (no prefix sharing).
+    server_cache_request empty_fp_req;
+    empty_fp_req.prompt_tokens = req_tokens;
+    server_cache_slot_candidate empty_fp_slot;
+    empty_fp_slot.slot_id       = 10;
+    empty_fp_slot.cached_tokens = req_tokens;
+    t.assert_equal("direct exact_prefix_match_tokens rejects empty vs empty",
+            int64_t{0},
+            server_cache_aware_scheduler::exact_prefix_match_tokens(
+                    empty_fp_req.prompt_tokens, empty_fp_slot.cached_tokens, "", ""));
+    const auto empty_slot_res = sched.choose_slot(empty_fp_req, { empty_fp_slot });
+    t.assert_true("empty fp slot status ok", empty_slot_res.status == server_cache_sched_status::ok);
+    t.assert_equal("empty vs empty slot saves 0 tokens",
+            int64_t{0}, empty_slot_res.score.prefill_tokens_saved);
+    t.assert_equal("empty vs empty slot needs all prompt tokens",
+            static_cast<int64_t>(req_tokens.size()), empty_slot_res.score.prefill_tokens_needed);
+    t.assert_true("empty vs empty slot policy_matched is false",
+            !empty_slot_res.score.policy_matched);
+
+    server_cache_prefix_entry empty_fp_entry;
+    empty_fp_entry.tokens = req_tokens;
+    server_cache_peer_candidate empty_fp_peer;
+    empty_fp_peer.peer_id              = "peer-empty-fp";
+    empty_fp_peer.cached_prefixes      = { empty_fp_entry };
+    empty_fp_peer.has_unprotected_slot = false;
+    const auto empty_peer_res = sched.choose_peer(empty_fp_req, { empty_fp_peer });
+    t.assert_true("empty fp peer status ok", empty_peer_res.status == server_cache_sched_status::ok);
+    t.assert_equal("empty vs empty peer saves 0 tokens",
+            int64_t{0}, empty_peer_res.score.prefill_tokens_saved);
+    t.assert_equal("empty vs empty peer needs all prompt tokens",
+            static_cast<int64_t>(req_tokens.size()), empty_peer_res.score.prefill_tokens_needed);
+    t.assert_true("empty vs empty peer policy_matched is false",
+            !empty_peer_res.score.policy_matched);
+    t.assert_true("empty vs empty peer without unprotected slot incurs eviction penalty",
+            empty_peer_res.score.eviction_penalty_s > 0.0);
 }
 
 static void test_hot_idle_prefix_protection(testing & t) {
@@ -198,7 +234,8 @@ static void test_busy_high_match_vs_idle_cold_crossover(testing & t) {
     t.assert_equal("bounded sticky-wait dispatches to idle slot when wait exceeds cap", 1, r_cap.slot_id);
     t.assert_true("busy slot flagged wait_exceeded", r_cap.all_scores[0].wait_exceeded);
 
-    // Case 5: all slots busy -> chooses least total_cost busy slot.
+    // Case 5: all slots busy, one within cap -> chooses non-exceeded busy slot;
+    // when all busy slots exceed max_sticky_wait_s -> returns not_found.
     server_cache_slot_candidate busy_cold;
     busy_cold.slot_id            = 2;
     busy_cold.policy_fingerprint = "default";
@@ -206,9 +243,40 @@ static void test_busy_high_match_vs_idle_cold_crossover(testing & t) {
     busy_cold.in_flight_tokens   = 50; // 1.0s + 4.0s = 5.0s
     busy_hot.in_flight_tokens    = 600; // 12.0s > cap
     const auto r_all_busy = sched.choose_slot(req, { busy_hot, busy_cold });
-    t.assert_true("all busy still returns ok", r_all_busy.status == server_cache_sched_status::ok);
+    t.assert_true("all busy with one within cap returns ok", r_all_busy.status == server_cache_sched_status::ok);
     t.assert_equal("picks non-exceeded busy slot when all busy", 2, r_all_busy.slot_id);
     t.assert_true("action is wait_for_slot", r_all_busy.action == server_cache_dispatch_action::wait_for_slot);
+
+    busy_cold.in_flight_tokens = 600; // 12.0s > cap (10.0s)
+    const auto r_all_over_cap = sched.choose_slot(req, { busy_hot, busy_cold });
+    t.assert_true("all busy over cap returns not_found",
+            r_all_over_cap.status == server_cache_sched_status::not_found);
+    t.assert_true("all busy over cap action is none",
+            r_all_over_cap.action == server_cache_dispatch_action::none);
+    t.assert_equal("all busy over cap retains diagnostic scores", size_t{2}, r_all_over_cap.all_scores.size());
+    t.assert_true("both over-cap slots flagged wait_exceeded",
+            r_all_over_cap.all_scores[0].wait_exceeded && r_all_over_cap.all_scores[1].wait_exceeded);
+
+    // Case 6: allow_busy_slot_wait=false with busy-only slots returns not_found, even within cap.
+    server_cache_sched_config no_wait_cfg = cfg;
+    no_wait_cfg.allow_busy_slot_wait = false;
+    server_cache_aware_scheduler no_wait_sched(no_wait_cfg);
+    busy_hot.in_flight_tokens  = 50; // 1.0s <= cap
+    busy_cold.in_flight_tokens = 50; // 1.0s <= cap
+    const auto r_no_wait_busy_only = no_wait_sched.choose_slot(req, { busy_hot, busy_cold });
+    t.assert_true("allow_busy_slot_wait=false busy-only returns not_found",
+            r_no_wait_busy_only.status == server_cache_sched_status::not_found);
+    t.assert_true("allow_busy_slot_wait=false busy-only action is none",
+            r_no_wait_busy_only.action == server_cache_dispatch_action::none);
+
+    // allow_busy_slot_wait=false with an idle option always dispatches now instead of waiting.
+    const auto r_no_wait_with_idle = no_wait_sched.choose_slot(req, { busy_hot, idle_cold });
+    t.assert_true("allow_busy_slot_wait=false with idle returns ok",
+            r_no_wait_with_idle.status == server_cache_sched_status::ok);
+    t.assert_equal("allow_busy_slot_wait=false chooses idle slot over lower-cost busy slot",
+            1, r_no_wait_with_idle.slot_id);
+    t.assert_true("allow_busy_slot_wait=false action is dispatch_now",
+            r_no_wait_with_idle.action == server_cache_dispatch_action::dispatch_now);
 }
 
 static void test_multi_peer_cache_aware_load_balancing(testing & t) {
@@ -280,6 +348,17 @@ static void test_multi_peer_cache_aware_load_balancing(testing & t) {
         }
     }
     t.assert_true("both peers receive traffic (no thundering herd)", routed_a > 0 && routed_b > 0);
+
+    // All healthy peers exceed max_sticky_wait_s -> returns not_found.
+    peer_a.in_flight_tokens = 1024; // 16.0s > max_sticky_wait_s (8.0s)
+    peer_b.in_flight_tokens = 1024; // 16.0s > max_sticky_wait_s (8.0s)
+    const auto r_peers_over_cap = sched.choose_peer(req, { peer_a, peer_b });
+    t.assert_true("all peers over cap returns not_found",
+            r_peers_over_cap.status == server_cache_sched_status::not_found);
+    t.assert_equal("all peers over cap retains diagnostic scores",
+            size_t{2}, r_peers_over_cap.all_scores.size());
+    t.assert_true("both over-cap peers flagged wait_exceeded",
+            r_peers_over_cap.all_scores[0].wait_exceeded && r_peers_over_cap.all_scores[1].wait_exceeded);
 }
 
 static void test_fail_closed_validation_and_tie_breaking(testing & t) {

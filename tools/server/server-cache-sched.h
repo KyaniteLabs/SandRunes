@@ -13,7 +13,7 @@
 //   total_cost           = prefill_cost_s + queue_wait_penalty_s + eviction_penalty_s + network_latency_s
 //
 // Guarantees:
-//   - Strict policy_fingerprint isolation: mismatched fingerprints yield 0 saved tokens.
+//   - Strict policy_fingerprint isolation: mismatched or empty fingerprints yield 0 saved tokens.
 //   - --cache-idle-slots semantics: among idle slots with 0 prefix match, always selects
 //     the coldest/lowest-hit-cost slot (empty -> unprotected cold -> lowest hit cost).
 //   - Bounded sticky-wait: busy high-match slots wait only when prefill+eviction savings
@@ -162,7 +162,7 @@ public:
             const std::vector<int32_t> & cached_tokens,
             const std::string & req_policy_fingerprint,
             const std::string & cached_policy_fingerprint) {
-        if (req_policy_fingerprint != cached_policy_fingerprint) {
+        if (req_policy_fingerprint.empty() || req_policy_fingerprint != cached_policy_fingerprint) {
             return 0;
         }
         const size_t limit = std::min(req_tokens.size(), cached_tokens.size());
@@ -252,7 +252,6 @@ public:
         const server_cache_slot_score * best_miss_idle = nullptr;
         const server_cache_slot_score * best_hit_idle  = nullptr;
         const server_cache_slot_score * best_busy_ok   = nullptr;
-        const server_cache_slot_score * best_busy_any  = nullptr;
 
         for (const auto & s : decision.all_scores) {
             if (!s.is_busy) {
@@ -266,9 +265,6 @@ public:
                     }
                 }
             } else {
-                if (!best_busy_any || cost_better(s, *best_busy_any)) {
-                    best_busy_any = &s;
-                }
                 if (!s.wait_exceeded && (!best_busy_ok || cost_better(s, *best_busy_ok))) {
                     best_busy_ok = &s;
                 }
@@ -291,8 +287,8 @@ public:
                     chosen = best_busy_ok;
                 }
             }
-        } else {
-            chosen = best_busy_ok ? best_busy_ok : best_busy_any;
+        } else if (config_.allow_busy_slot_wait) {
+            chosen = best_busy_ok;
         }
 
         if (!chosen) {
@@ -380,19 +376,15 @@ public:
             return decision;
         }
 
-        const server_cache_peer_score * best_ok  = nullptr;
-        const server_cache_peer_score * best_any = nullptr;
+        const server_cache_peer_score * best_ok = nullptr;
 
         for (const auto & s : decision.all_scores) {
-            if (!best_any || peer_cost_better(s, *best_any)) {
-                best_any = &s;
-            }
             if (!s.wait_exceeded && (!best_ok || peer_cost_better(s, *best_ok))) {
                 best_ok = &s;
             }
         }
 
-        const server_cache_peer_score * chosen = best_ok ? best_ok : best_any;
+        const server_cache_peer_score * chosen = best_ok;
         if (!chosen) {
             decision.status = server_cache_sched_status::not_found;
             decision.error  = "no eligible peer found";
@@ -570,7 +562,8 @@ private:
         out.hot_hit_count     = slot.hot_hit_count;
         out.cached_tokens_len = cached_len;
         out.last_used_seq     = slot.last_used_seq;
-        out.policy_matched    = (req.policy_fingerprint == slot.policy_fingerprint);
+        out.policy_matched    = !req.policy_fingerprint.empty() &&
+                                (req.policy_fingerprint == slot.policy_fingerprint);
 
         out.prefill_tokens_saved = exact_prefix_match_tokens(
                 req.prompt_tokens, slot.cached_tokens,
@@ -625,7 +618,7 @@ private:
         int64_t best_match = 0;
         bool any_policy_match = false;
         for (const auto & entry : peer.cached_prefixes) {
-            if (req.policy_fingerprint != entry.policy_fingerprint) {
+            if (req.policy_fingerprint.empty() || req.policy_fingerprint != entry.policy_fingerprint) {
                 continue;
             }
             any_policy_match = true;
@@ -655,7 +648,8 @@ private:
         if (!peer.has_unprotected_slot && !peer.cached_prefixes.empty()) {
             bool first = true;
             for (const auto & entry : peer.cached_prefixes) {
-                const bool p_match = (req.policy_fingerprint == entry.policy_fingerprint);
+                const bool p_match = !req.policy_fingerprint.empty() &&
+                                     (req.policy_fingerprint == entry.policy_fingerprint);
                 const int64_t m = exact_prefix_match_tokens(
                         req.prompt_tokens, entry.tokens,
                         req.policy_fingerprint, entry.policy_fingerprint);
