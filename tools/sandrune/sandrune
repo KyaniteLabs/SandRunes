@@ -4396,13 +4396,26 @@ def cmd_rpc(args):
 def cmd_split(args):
     mesh_mod = _load_mesh_module()
     smod = _load_mesh_split_module()
-    spec = smod.estimate_model_requirements(
-        args.model,
-        weights_gib=args.weights_gib,
-        n_layers=args.layers,
-        n_ctx=args.ctx,
-        kv_type=args.kv,
-    )
+    do_exec = bool(getattr(args, "do_exec", False))
+    dry_run = bool(getattr(args, "dry_run", False))
+    verify_peers = bool(getattr(args, "verify_peers", False))
+    allow_fallback = bool(getattr(args, "allow_fallback", False))
+    if do_exec and dry_run:
+        print("ERROR: --exec and --dry-run are mutually exclusive", file=sys.stderr)
+        raise SystemExit(2)
+
+    try:
+        spec = smod.estimate_model_requirements(
+            args.model,
+            weights_gib=args.weights_gib,
+            n_layers=args.layers,
+            n_ctx=args.ctx,
+            kv_type=args.kv,
+        )
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        raise SystemExit(2)
+
     topo = mesh_mod.discover_mesh_topology(
         include_mdns=not bool(args.no_mdns),
         include_tailnet=not bool(args.no_tailnet),
@@ -4410,6 +4423,80 @@ def cmd_split(args):
         timeout_s=0.9,
         mdns_timeout_s=0.4,
     )
+
+    if do_exec or dry_run or verify_peers or allow_fallback or args.strategy in ("local", "pipeline", "expert", "tensor"):
+        llama_bin = "llama-server"
+        model_target: str | Path | None = args.model or spec["name"]
+        if do_exec:
+            if not args.model:
+                print("ERROR: --exec requires a local GGUF model path", file=sys.stderr)
+                raise SystemExit(2)
+            model_path = Path(str(args.model)).expanduser()
+            if not model_path.is_file():
+                print(f"ERROR: model file not found: {model_path}", file=sys.stderr)
+                raise SystemExit(2)
+            model_target = model_path
+            bdir = find_sandrune_bin("llama-server")
+            bin_path = bdir / _exe_name("llama-server")
+            if not bin_path.is_file():
+                print(f"ERROR: llama-server not found at {bin_path}", file=sys.stderr)
+                raise SystemExit(2)
+            llama_bin = str(bin_path)
+
+        try:
+            exec_plan = smod.build_parallel_exec_plan(
+                topo.get("nodes") or [],
+                spec,
+                strategy=args.strategy,
+                act_quant=str(getattr(args, "act_quant", "q8_0") or "q8_0"),
+                allow_derp=bool(args.allow_derp),
+                allow_fallback=allow_fallback,
+                verify_peers=True if do_exec else verify_peers,
+                probe_timeout_s=float(getattr(args, "probe_timeout", 1.5)),
+                stage_timeout_ms=float(getattr(args, "stage_timeout_ms", 5000.0)),
+                max_nodes=args.max_nodes,
+                llama_server_bin=llama_bin,
+                model_path=model_target,
+            )
+        except (ValueError, RuntimeError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            raise SystemExit(2)
+
+        if args.json and not do_exec:
+            print(json.dumps(exec_plan, indent=2))
+            return
+
+        lb = exec_plan["link_budget"]
+        out = sys.stderr if do_exec else sys.stdout
+        print(
+            f"Parallel Plan (SV-04): {spec['name']} | strategy={exec_plan['strategy']} "
+            f"mode={exec_plan['parallel_mode']} est={exec_plan['est_tg_tps']:.1f} t/s "
+            f"step={lb['step_ms']:.2f} ms (compute={lb['compute_ms']:.2f}, net={lb['network_ms']:.2f}, "
+            f"budget_ok={lb['ok']})",
+            file=out,
+        )
+        for a in exec_plan["allocations"]:
+            role_tag = "local" if a["is_local"] else (
+                "ready" if a["reachable"] is True else ("down" if a["reachable"] is False else "unprobed")
+            )
+            print(
+                f"  {str(a['name'])[:20]:20s} {a['layers_start']:>2d}-{a['layers_end']:<6d} "
+                f"{a['link_label']:7s} w={a['tensor_split_weight']:.4f}  {role_tag}",
+                file=out,
+            )
+        if exec_plan["failover_order"]:
+            print(f"  failover: {', '.join(exec_plan['failover_order'])}", file=out)
+        print(f"  exec: {exec_plan['exec_cmd']}", file=out)
+        for w in exec_plan.get("warnings") or []:
+            print(f"  warn: {w}", file=out)
+        if exec_plan["excluded_nodes"]:
+            print("  excluded: " + ", ".join(f"{e['name']}({e['reason']})" for e in exec_plan["excluded_nodes"]), file=out)
+
+        if do_exec:
+            res = subprocess.run(exec_plan["llama_server_argv"], check=False)
+            raise SystemExit(res.returncode)
+        return
+
     plan_res = smod.plan_mesh_split(
         topo.get("nodes") or [],
         spec,
@@ -5435,12 +5522,19 @@ def main():
     psplit.add_argument("--layers", type=int, default=None, help="Explicit transformer layer count")
     psplit.add_argument("--ctx", type=int, default=8192, help="Target context length (default: 8192)")
     psplit.add_argument("--kv", choices=["f16", "q8_0", "q4_0", "auto"], default="q8_0", help="KV cache type")
-    psplit.add_argument("--strategy", choices=["auto", "min-latency", "balanced-pipeline", "memory-weighted"], default="auto")
+    psplit.add_argument("--strategy", choices=["auto", "local", "pipeline", "expert", "tensor", "min-latency", "balanced-pipeline", "memory-weighted"], default="auto")
     psplit.add_argument("--max-nodes", type=int, default=4, help="Max nodes to consider (default: 4)")
     psplit.add_argument("--allow-derp", action="store_true", help="Allow DERP-relayed nodes in placement preview")
+    psplit.add_argument("--act-quant", choices=["f16", "q8_0", "q4_0"], default="q8_0", help="Activation quant for SV-04 link-budget check (default: q8_0)")
+    psplit.add_argument("--stage-timeout-ms", type=float, default=5000.0, help="SV-04 stage latency budget in ms (default: 5000.0)")
+    psplit.add_argument("--verify-peers", action="store_true", help="TCP-probe planned ggml-rpc peers before preview or launch (fail-closed)")
+    psplit.add_argument("--allow-fallback", action="store_true", help="Drop unreachable RPC peers during --verify-peers and re-plan onto survivors")
+    psplit.add_argument("--probe-timeout", type=float, default=1.5, help="Per-peer TCP probe timeout in seconds (default: 1.5)")
     psplit.add_argument("--no-mdns", action="store_true", help="Skip LAN mDNS discovery")
     psplit.add_argument("--no-tailnet", action="store_true", help="Skip Tailscale discovery")
     psplit.add_argument("--preview", action="store_true", help="Preview only (default)")
+    psplit.add_argument("--dry-run", action="store_true", help="Build SV-04 launch plan and print llama-server argv without executing")
+    psplit.add_argument("--exec", dest="do_exec", action="store_true", help="Verify RPC peers and execute the planned llama-server argv")
     psplit.add_argument("--json", action="store_true", help="Output JSON")
     psplit.set_defaults(fn=cmd_split)
 
