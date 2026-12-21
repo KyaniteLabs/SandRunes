@@ -219,25 +219,34 @@ jobs:
     runs-on: ubuntu-24.04
     container:
       image: nvidia/cuda:12.6.3-devel-ubuntu24.04
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install build dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends cmake build-essential python3 git ca-certificates curl
+          apt-get install -y --no-install-recommends cmake build-essential pkg-config libssl-dev python3 git ca-certificates curl
 
-      - name: Configure and build CUDA release (sm_75/80/86/87/89/90)
+      - name: Configure and build CUDA release (sm_75/80/86/89/90)
         run: |
           set -euo pipefail
+          # Expose libcuda.so.1 stub for link-time resolution only (rpath-link is NOT embedded in RUNPATH)
+          ln -sf /usr/local/cuda/lib64/stubs/libcuda.so /usr/local/cuda/lib64/stubs/libcuda.so.1
           cmake -B build-cuda -DCMAKE_BUILD_TYPE=Release \
             -DGGML_CUDA=ON -DGGML_RPC=ON -DBUILD_SHARED_LIBS=ON \
             -DCMAKE_CUDA_ARCHITECTURES="75;80;86;89;90" \
+            -DCMAKE_EXE_LINKER_FLAGS="-Wl,-rpath-link,/usr/local/cuda/lib64/stubs" \
+            -DCMAKE_SHARED_LINKER_FLAGS="-Wl,-rpath-link,/usr/local/cuda/lib64/stubs" \
             -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF
           cmake --build build-cuda -j 4 \
             --target llama-server llama-bench llama-cli llama-quantize ggml-rpc-server llama-perplexity llama-mtmd-cli
 
-      - name: Package CUDA release archive & SHA-256
+      - name: Package CUDA release archive, smoke-test & SHA-256
         run: |
           set -euo pipefail
           TAG="${{ inputs.tag || github.ref_name }}"
@@ -268,6 +277,29 @@ jobs:
           fi
           tar -czf "dist/sandrunes-${TAG}-linux-x86_64-cuda.tar.gz" -C dist "sandrunes-${TAG}-linux-x86_64-cuda"
           (cd dist && sha256sum "sandrunes-${TAG}-linux-x86_64-cuda.tar.gz" > "sandrunes-${TAG}-linux-x86_64-cuda.tar.gz.sha256")
+          EXTRACTED="$(mktemp -d)"
+          tar -xzf "dist/sandrunes-${TAG}-linux-x86_64-cuda.tar.gz" -C "${EXTRACTED}"
+          EXT_ROOT="${EXTRACTED}/sandrunes-${TAG}-linux-x86_64-cuda"
+          if find "${EXT_ROOT}/tools/sandrune" -type f -name 'test_*.py' | grep -q .; then
+            echo "ERROR: extracted CUDA tarball contains test_*.py" >&2
+            exit 1
+          fi
+          for req in \
+            "bin/sandrune" "bin/sandrunes" "bin/llama-server" "bin/llama-cli" \
+            "bin/llama-quantize" "bin/ggml-rpc-server" "bin/llama-mtmd-cli" \
+            "tools/sandrune/ui_assets/index.html" \
+            "tools/sandrune/design_space/roof_device_anchors.json" \
+            "tools/sandrune/evolve/seeded_autotune_db.json" \
+            "tools/sandrune/recipes/README.md"; do
+            test -e "${EXT_ROOT}/${req}" || { echo "ERROR: missing ${req} in extracted CUDA archive" >&2; exit 1; }
+          done
+          "${EXT_ROOT}/bin/sandrunes" --help >/dev/null
+          "${EXT_ROOT}/bin/sandrunes" ui --help >/dev/null
+          "${EXT_ROOT}/bin/sandrunes" recipes --json >/dev/null
+          "${EXT_ROOT}/bin/sandrunes" pull qwen3:4b --dry-run --json >/dev/null
+          "${EXT_ROOT}/bin/sandrunes" launch claude --json >/dev/null
+          "${EXT_ROOT}/bin/sandrunes" receipt --json >/dev/null
+          rm -rf "${EXTRACTED}"
           ls -lh dist/
 
       - name: Attach CUDA release asset on tag push
