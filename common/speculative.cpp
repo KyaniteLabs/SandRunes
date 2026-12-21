@@ -3443,6 +3443,14 @@ struct common_speculative {
     // opt-in speculative policy (safe defaults preserve 100% legacy behavior)
     common_speculative_policy_config policy;
     bool has_hybrid_pair = false;
+
+    // opt-in Tier 2-3 runtime state and counters (all off by default)
+    common_speculative_tier23_config             tier23_cfg;
+    common_speculative_tier23_stats              tier23_stats;
+    bool                                         tier23_tree_enabled = false;
+    std::unique_ptr<self_spec_controller>        self_spec_ctl;
+    std::unique_ptr<vocab_shortlist_planner>     vocab_planner;
+    std::unique_ptr<dense_early_exit_controller> early_exit_ctl;
 };
 
 static common_ngram_map get_common_ngram_map(
@@ -3905,7 +3913,69 @@ common_speculative_output_limits common_speculative_get_output_limits(
 
 // initialization of the speculative decoding system
 //
+static bool common_speculative_parse_tier23_flag(
+        const char * key,
+        const char * val,
+        bool & out,
+        std::string & err) {
+    if (val == nullptr) {
+        out = false;
+        return true;
+    }
+    if (val[0] == '0' && val[1] == '\0') {
+        out = false;
+        return true;
+    }
+    if (val[0] == '1' && val[1] == '\0') {
+        out = true;
+        return true;
+    }
+    err = std::string("invalid value for ") + key + ": expected exact '0' or '1', got '" + val + "'";
+    return false;
+}
+
+bool common_speculative_load_tier23_config_with_getenv(
+        common_speculative_tier23_config & out,
+        std::string & err,
+        const char * (*getenv_fn)(const char *)) {
+    out = common_speculative_tier23_config{};
+    err.clear();
+
+    if (getenv_fn == nullptr) {
+        return true;
+    }
+
+    common_speculative_tier23_config parsed;
+    if (!common_speculative_parse_tier23_flag("SANDRUNE_SPEC_TREE", getenv_fn("SANDRUNE_SPEC_TREE"), parsed.spec_tree, err) ||
+        !common_speculative_parse_tier23_flag("SANDRUNE_SELF_SPEC", getenv_fn("SANDRUNE_SELF_SPEC"), parsed.self_spec, err) ||
+        !common_speculative_parse_tier23_flag("SANDRUNE_VOCAB_SHORTLIST", getenv_fn("SANDRUNE_VOCAB_SHORTLIST"), parsed.vocab_shortlist, err) ||
+        !common_speculative_parse_tier23_flag("SANDRUNE_DENSE_EARLY_EXIT", getenv_fn("SANDRUNE_DENSE_EARLY_EXIT"), parsed.dense_early_exit, err)) {
+        out = common_speculative_tier23_config{};
+        return false;
+    }
+
+    out = parsed;
+    return true;
+}
+
+static const char * common_speculative_default_getenv(const char * key) {
+    return std::getenv(key);
+}
+
+bool common_speculative_load_tier23_config(
+        common_speculative_tier23_config & out,
+        std::string & err) {
+    return common_speculative_load_tier23_config_with_getenv(
+            out, err, common_speculative_default_getenv);
+}
+
 common_speculative * common_speculative_init(common_params_speculative & params, uint32_t n_seq) {
+    common_speculative_tier23_config tier23_cfg;
+    std::string tier23_err;
+    if (!common_speculative_load_tier23_config(tier23_cfg, tier23_err)) {
+        throw std::runtime_error(tier23_err);
+    }
+
     common_speculative_policy_config policy_base;
     policy_base.p_cum_min           = params.draft.p_cum_min;
     policy_base.hybrid_arbitration  = params.hybrid_arbitration;
@@ -4143,13 +4213,36 @@ common_speculative * common_speculative_init(common_params_speculative & params,
     }
 
     common_speculative_ptr result(new common_speculative {
-        /* .dparams         = */ common_speculative_draft_params_vec(n_seq),
-        /* .impls           = */ std::move(impls),
-        /* .impl_last       = */ std::vector<common_speculative_impl *>(n_seq, nullptr),
-        /* .synth_probs     = */ {},
-        /* .policy          = */ policy,
-        /* .has_hybrid_pair = */ has_hybrid_pair,
+        /* .dparams             = */ common_speculative_draft_params_vec(n_seq),
+        /* .impls               = */ std::move(impls),
+        /* .impl_last           = */ std::vector<common_speculative_impl *>(n_seq, nullptr),
+        /* .synth_probs         = */ {},
+        /* .policy              = */ policy,
+        /* .has_hybrid_pair     = */ has_hybrid_pair,
+        /* .tier23_cfg          = */ tier23_cfg,
+        /* .tier23_stats        = */ {},
+        /* .tier23_tree_enabled = */ tier23_cfg.spec_tree,
+        /* .self_spec_ctl       = */ {},
+        /* .vocab_planner       = */ {},
+        /* .early_exit_ctl      = */ {},
     });
+
+    if (tier23_cfg.self_spec) {
+        result->self_spec_ctl = std::make_unique<self_spec_controller>();
+    }
+    if (tier23_cfg.vocab_shortlist) {
+        result->vocab_planner = std::make_unique<vocab_shortlist_planner>();
+    }
+    if (tier23_cfg.dense_early_exit) {
+        result->early_exit_ctl = std::make_unique<dense_early_exit_controller>();
+    }
+    if (tier23_cfg.any_enabled()) {
+        SPC_INF("tier23 speculative wiring active: spec_tree=%d, self_spec=%d, vocab_shortlist=%d, dense_early_exit=%d\n",
+                tier23_cfg.spec_tree ? 1 : 0,
+                tier23_cfg.self_spec ? 1 : 0,
+                tier23_cfg.vocab_shortlist ? 1 : 0,
+                tier23_cfg.dense_early_exit ? 1 : 0);
+    }
 
     const int32_t n_max_configured = common_speculative_n_max(&params);
     const int32_t n_max_effective  = common_speculative_n_max(result.get());
@@ -4546,4 +4639,497 @@ void common_speculative_print_stats(const common_speculative * spec) {
                 str_stats.c_str(),
                 str_perf.c_str());
     }
+
+    if (spec->tier23_cfg.any_enabled()) {
+        const auto & s = spec->tier23_stats;
+        SPC_TRC("statistics tier23: tree=%d (calls=%" PRIu64 ", acc=%" PRIu64 ", kv_compact=%" PRIu64 ", kept=%" PRIu64 ", drop=%" PRIu64 "), "
+                "self_spec=%d (plans=%" PRIu64 ", commits=%" PRIu64 ", skew_rej=%" PRIu64 "), "
+                "vocab_shortlist=%d (calls=%" PRIu64 ", hits=%" PRIu64 ", full_fb=%" PRIu64 "), "
+                "dense_early_exit=%d (calls=%" PRIu64 ", exits=%" PRIu64 ", forced_full=%" PRIu64 ")\n",
+                spec->tier23_cfg.spec_tree ? 1 : 0,
+                s.tree_verify_calls, s.tree_accepted_tokens, s.tree_kv_compactions, s.tree_kv_rows_kept, s.tree_kv_rows_discarded,
+                spec->tier23_cfg.self_spec ? 1 : 0,
+                s.self_spec_draft_plans, s.self_spec_commits, s.self_spec_skew_rejects,
+                spec->tier23_cfg.vocab_shortlist ? 1 : 0,
+                s.vocab_shortlist_calls, s.vocab_shortlist_hits, s.vocab_full_fallbacks,
+                spec->tier23_cfg.dense_early_exit ? 1 : 0,
+                s.early_exit_calls, s.early_exit_taken, s.early_exit_forced_full);
+    }
+}
+
+bool common_speculative_get_tier23_config(
+        const common_speculative * spec,
+        common_speculative_tier23_config & out) {
+    if (spec == nullptr) {
+        out = common_speculative_tier23_config{};
+        return false;
+    }
+    out = spec->tier23_cfg;
+    return true;
+}
+
+bool common_speculative_get_tier23_stats(
+        const common_speculative * spec,
+        common_speculative_tier23_stats & out) {
+    if (spec == nullptr) {
+        out = common_speculative_tier23_stats{};
+        return false;
+    }
+    out = spec->tier23_stats;
+    return true;
+}
+
+self_spec_status common_speculative_init_self_spec(
+        common_speculative * spec,
+        const self_spec_config & cfg) {
+    if (spec == nullptr || spec->self_spec_ctl == nullptr) {
+        return self_spec_status::INVALID_STATE;
+    }
+    return spec->self_spec_ctl->init(cfg);
+}
+
+vocab_shortlist_status common_speculative_init_vocab_shortlist(
+        common_speculative * spec,
+        int32_t full_vocab_size) {
+    if (spec == nullptr || spec->vocab_planner == nullptr) {
+        return vocab_shortlist_status::invalid_vocab_size;
+    }
+    return spec->vocab_planner->init(full_vocab_size);
+}
+
+dense_early_exit_status common_speculative_init_dense_early_exit(
+        common_speculative * spec,
+        const dense_early_exit_config & cfg) {
+    if (spec == nullptr || spec->early_exit_ctl == nullptr) {
+        return dense_early_exit_status::NOT_INITIALIZED;
+    }
+    return spec->early_exit_ctl->init(cfg);
+}
+
+common_speculative_tree_verify_outcome common_speculative_verify_tree(
+        common_speculative *                           spec,
+        const common_speculative_tree_verify_request & req,
+        common_speculative_tier23_stats *              stats_out) {
+    common_speculative_tree_verify_outcome out;
+    if (req.tree == nullptr || req.tree->empty()) {
+        out.status = spec_tree_status::ERR_EMPTY_TREE;
+        return out;
+    }
+    if (req.tree->init_status() != spec_tree_status::OK) {
+        out.status = req.tree->init_status();
+        return out;
+    }
+
+    const spec_tree_status mask_st = req.tree->build_tree_attention_mask(req.base_pos, out.mask);
+    if (mask_st != spec_tree_status::OK) {
+        out.status = mask_st;
+        return out;
+    }
+    if (!req.tree->verify_invariants(&out.mask, nullptr)) {
+        out.status = spec_tree_status::ERR_INVALID_CONFIG;
+        return out;
+    }
+
+    const bool has_greedy = (req.target_argmax_tokens != nullptr);
+    const bool has_prob   = (req.target_probs != nullptr);
+    if (has_greedy == has_prob) {
+        out.status = spec_tree_status::ERR_INVALID_CONFIG;
+        return out;
+    }
+
+    if (has_greedy) {
+        out.verify = req.tree->verify_greedy_tree(*req.target_argmax_tokens);
+    } else {
+        out.verify = req.tree->verify_prob_tree(*req.target_probs, req.seed, req.draft_probs);
+    }
+    if (!out.verify.ok()) {
+        out.status = out.verify.status;
+        return out;
+    }
+
+    uint64_t rows_kept = 0;
+    uint64_t rows_discarded = 0;
+    if (req.kv_rows_in != nullptr) {
+        if (req.kv_rows_in->size() != req.tree->size()) {
+            out.status = spec_tree_status::ERR_SIZE_MISMATCH;
+            return out;
+        }
+        const spec_tree_status compact_st = spec_tree_compact_kv_rows(
+                *req.kv_rows_in, out.verify.keep_indices, out.kv_rows_compacted);
+        if (compact_st != spec_tree_status::OK) {
+            out.status = compact_st;
+            return out;
+        }
+        out.kv_compacted = true;
+        rows_kept = static_cast<uint64_t>(out.kv_rows_compacted.size());
+        rows_discarded = static_cast<uint64_t>(req.kv_rows_in->size() - out.kv_rows_compacted.size());
+    }
+
+    auto bump_stats = [&](common_speculative_tier23_stats & st) {
+        ++st.tree_verify_calls;
+        st.tree_accepted_tokens += static_cast<uint64_t>(out.verify.n_accepted());
+        if (out.kv_compacted) {
+            ++st.tree_kv_compactions;
+            st.tree_kv_rows_kept += rows_kept;
+            st.tree_kv_rows_discarded += rows_discarded;
+        }
+    };
+    if (spec != nullptr) {
+        bump_stats(spec->tier23_stats);
+    }
+    if (stats_out != nullptr) {
+        bump_stats(*stats_out);
+    }
+
+    out.status = spec_tree_status::OK;
+    return out;
+}
+
+self_spec_draft_plan common_speculative_plan_self_spec(
+        common_speculative *              spec,
+        int32_t                           n_draft,
+        self_spec_controller *            ctl_override,
+        common_speculative_tier23_stats * stats_out) {
+    self_spec_draft_plan plan;
+    self_spec_controller * ctl = ctl_override != nullptr
+        ? ctl_override
+        : (spec != nullptr ? spec->self_spec_ctl.get() : nullptr);
+    if (ctl == nullptr || !ctl->is_initialized()) {
+        plan.status = self_spec_status::INVALID_STATE;
+        return plan;
+    }
+
+    auto bump_skew = [&]() {
+        if (spec != nullptr) {
+            ++spec->tier23_stats.self_spec_skew_rejects;
+        }
+        if (stats_out != nullptr) {
+            ++stats_out->self_spec_skew_rejects;
+        }
+    };
+
+    const self_spec_status inv = ctl->verify_invariants();
+    if (inv != self_spec_status::OK) {
+        if (inv == self_spec_status::KV_SKEW_DETECTED) {
+            bump_skew();
+        }
+        plan.status = inv;
+        return plan;
+    }
+
+    plan = ctl->plan_draft_step(n_draft);
+    if (plan.status == self_spec_status::OK) {
+        if (spec != nullptr) {
+            ++spec->tier23_stats.self_spec_draft_plans;
+        }
+        if (stats_out != nullptr) {
+            ++stats_out->self_spec_draft_plans;
+        }
+    } else if (plan.status == self_spec_status::KV_SKEW_DETECTED) {
+        bump_skew();
+    }
+    return plan;
+}
+
+self_spec_status common_speculative_commit_self_spec(
+        common_speculative *              spec,
+        const std::vector<int32_t> &      draft_tokens,
+        const std::vector<int32_t> &      target_tokens,
+        self_spec_verify_plan &           verify_plan_out,
+        self_spec_controller *            ctl_override,
+        common_speculative_tier23_stats * stats_out) {
+    verify_plan_out = self_spec_verify_plan{};
+    self_spec_controller * ctl = ctl_override != nullptr
+        ? ctl_override
+        : (spec != nullptr ? spec->self_spec_ctl.get() : nullptr);
+    if (ctl == nullptr || !ctl->is_initialized()) {
+        return self_spec_status::INVALID_STATE;
+    }
+
+    auto bump_skew = [&]() {
+        if (spec != nullptr) {
+            ++spec->tier23_stats.self_spec_skew_rejects;
+        }
+        if (stats_out != nullptr) {
+            ++stats_out->self_spec_skew_rejects;
+        }
+    };
+
+    const self_spec_status pre_inv = ctl->verify_invariants();
+    if (pre_inv != self_spec_status::OK) {
+        if (pre_inv == self_spec_status::KV_SKEW_DETECTED) {
+            bump_skew();
+        }
+        return pre_inv;
+    }
+
+    verify_plan_out = ctl->plan_verify_and_rollback(draft_tokens, target_tokens);
+    if (verify_plan_out.status != self_spec_status::OK) {
+        if (verify_plan_out.status == self_spec_status::KV_SKEW_DETECTED) {
+            bump_skew();
+        }
+        return verify_plan_out.status;
+    }
+
+    if (verify_plan_out.lower_kv_len_after != verify_plan_out.kv_rollback_to ||
+        verify_plan_out.upper_kv_len_after != verify_plan_out.kv_rollback_to ||
+        verify_plan_out.upper_kv_rollback_to != verify_plan_out.kv_rollback_to) {
+        bump_skew();
+        return self_spec_status::KV_SKEW_DETECTED;
+    }
+
+    const self_spec_status commit_st = ctl->commit_verify(verify_plan_out);
+    if (commit_st != self_spec_status::OK) {
+        if (commit_st == self_spec_status::KV_SKEW_DETECTED) {
+            bump_skew();
+        }
+        return commit_st;
+    }
+
+    if (!ctl->is_kv_synchronized() || ctl->verify_invariants() != self_spec_status::OK) {
+        bump_skew();
+        return self_spec_status::KV_SKEW_DETECTED;
+    }
+
+    if (spec != nullptr) {
+        ++spec->tier23_stats.self_spec_commits;
+    }
+    if (stats_out != nullptr) {
+        ++stats_out->self_spec_commits;
+    }
+    return self_spec_status::OK;
+}
+
+common_speculative_vocab_shortlist_result common_speculative_apply_vocab_shortlist(
+        common_speculative *                               spec,
+        const common_speculative_vocab_shortlist_request & req,
+        const vocab_shortlist_planner *                    planner_override,
+        common_speculative_tier23_stats *                  stats_out) {
+    common_speculative_vocab_shortlist_result res;
+    const vocab_shortlist_planner * planner = planner_override != nullptr
+        ? planner_override
+        : (spec != nullptr ? spec->vocab_planner.get() : nullptr);
+    if (planner == nullptr || !planner->valid()) {
+        res.status = vocab_shortlist_status::invalid_vocab_size;
+        return res;
+    }
+
+    auto bump_stats = [&](bool used_full) {
+        if (spec != nullptr) {
+            ++spec->tier23_stats.vocab_shortlist_calls;
+            if (used_full) {
+                ++spec->tier23_stats.vocab_full_fallbacks;
+            } else {
+                ++spec->tier23_stats.vocab_shortlist_hits;
+            }
+        }
+        if (stats_out != nullptr) {
+            ++stats_out->vocab_shortlist_calls;
+            if (used_full) {
+                ++stats_out->vocab_full_fallbacks;
+            } else {
+                ++stats_out->vocab_shortlist_hits;
+            }
+        }
+    };
+
+    auto fallback_to_full = [&]() -> common_speculative_vocab_shortlist_result {
+        res.plan = planner->plan_full_vocab();
+        if (!res.plan.ok()) {
+            res.status = res.plan.status;
+            return res;
+        }
+        if (req.lm_head != nullptr && req.hidden_state != nullptr && req.hidden_dim > 0) {
+            const vocab_shortlist_status proj_st = vocab_shortlist_planner::project_active_rows_f32(
+                    req.lm_head,
+                    planner->full_vocab_size(),
+                    req.hidden_dim,
+                    req.hidden_state,
+                    res.plan.active_rows,
+                    res.logits);
+            if (proj_st != vocab_shortlist_status::ok) {
+                res.status = proj_st;
+                return res;
+            }
+        }
+        res.used_full_vocab = true;
+        res.is_lossless = true;
+        res.status = vocab_shortlist_status::ok;
+        bump_stats(true);
+        return res;
+    };
+
+    const std::vector<int32_t> empty_ctx;
+    const std::vector<int32_t> & ctx = req.context_tokens != nullptr ? *req.context_tokens : empty_ctx;
+    vocab_shortlist_plan sl_plan = planner->plan_shortlist(
+            ctx, req.hidden_state, req.hidden_dim, req.top_k_clusters);
+    if (!sl_plan.ok()) {
+        return fallback_to_full();
+    }
+
+    std::vector<float> sl_logits;
+    if (req.lm_head != nullptr && req.hidden_state != nullptr && req.hidden_dim > 0) {
+        const vocab_shortlist_status proj_st = vocab_shortlist_planner::project_active_rows_f32(
+                req.lm_head,
+                planner->full_vocab_size(),
+                req.hidden_dim,
+                req.hidden_state,
+                sl_plan.active_rows,
+                sl_logits);
+        if (proj_st != vocab_shortlist_status::ok) {
+            res.status = proj_st;
+            return res;
+        }
+    } else if (req.shortlist_logits != nullptr &&
+               req.shortlist_logits->size() == sl_plan.active_rows.size()) {
+        sl_logits = *req.shortlist_logits;
+    } else {
+        // Without logits aligned to active_rows, tail safety cannot be proven.
+        return fallback_to_full();
+    }
+
+    if (sl_plan.is_lossless) {
+        res.plan = std::move(sl_plan);
+        res.logits = std::move(sl_logits);
+        res.tail_bound.status = vocab_shortlist_status::ok;
+        res.tail_bound.has_tail = false;
+        res.tail_bound.upper_bound = -std::numeric_limits<double>::infinity();
+        res.used_full_vocab = (res.plan.rows_computed == res.plan.full_vocab_size);
+        res.is_lossless = true;
+        res.status = vocab_shortlist_status::ok;
+        bump_stats(res.used_full_vocab);
+        return res;
+    }
+
+    bool tail_ok = false;
+    if (req.has_explicit_tail_ub) {
+        res.tail_bound.status = vocab_shortlist_status::ok;
+        res.tail_bound.has_tail = true;
+        res.tail_bound.upper_bound = req.explicit_tail_ub;
+        tail_ok = std::isfinite(req.explicit_tail_ub);
+    } else if (planner->has_clusters() && req.hidden_state != nullptr && req.hidden_dim > 0) {
+        res.tail_bound = planner->compute_tail_upper_bound_clustered(
+                sl_plan.active_rows, req.hidden_state, req.hidden_dim, req.f32_dot_rounding_guard);
+        tail_ok = res.tail_bound.ok();
+    } else if (req.lm_head != nullptr && req.hidden_state != nullptr && req.hidden_dim > 0) {
+        res.tail_bound = vocab_shortlist_planner::compute_tail_upper_bound_from_lm_head(
+                req.lm_head,
+                planner->full_vocab_size(),
+                req.hidden_dim,
+                sl_plan.active_rows,
+                req.hidden_state,
+                req.f32_dot_rounding_guard);
+        tail_ok = res.tail_bound.ok();
+    } else {
+        res.tail_bound.status = vocab_shortlist_status::invalid_cluster_spec;
+        res.tail_bound.has_tail = true;
+        res.tail_bound.upper_bound = std::numeric_limits<double>::infinity();
+        tail_ok = false;
+    }
+
+    const bool must_fallback = !tail_ok ||
+            (res.tail_bound.has_tail &&
+             vocab_shortlist_planner::needs_full_vocab_fallback(
+                 sl_logits, res.tail_bound.upper_bound, req.min_margin));
+    if (must_fallback) {
+        return fallback_to_full();
+    }
+
+    res.plan = std::move(sl_plan);
+    res.logits = std::move(sl_logits);
+    res.used_full_vocab = (res.plan.rows_computed == res.plan.full_vocab_size);
+    res.is_lossless = res.used_full_vocab || res.plan.is_lossless;
+    res.status = vocab_shortlist_status::ok;
+    bump_stats(res.used_full_vocab);
+    return res;
+}
+
+common_speculative_dense_early_exit_result common_speculative_eval_dense_early_exit(
+        common_speculative *                                spec,
+        const common_speculative_dense_early_exit_request & req,
+        dense_early_exit_controller *                       ctl_override,
+        common_speculative_tier23_stats *                   stats_out) {
+    common_speculative_dense_early_exit_result res;
+    dense_early_exit_controller * ctl = ctl_override != nullptr
+        ? ctl_override
+        : (spec != nullptr ? spec->early_exit_ctl.get() : nullptr);
+    if (ctl == nullptr || !ctl->is_initialized()) {
+        res.status = dense_early_exit_status::NOT_INITIALIZED;
+        return res;
+    }
+
+    const dense_early_exit_status begin_st = ctl->begin_token(
+            req.pos, req.is_prefill, res.token_decision);
+    if (begin_st != dense_early_exit_status::OK) {
+        res.status = begin_st;
+        return res;
+    }
+
+    int32_t last_obs_token = -1;
+    if (req.observations != nullptr) {
+        for (const auto & obs : *req.observations) {
+            const dense_early_exit_status obs_st = ctl->observe_layer(
+                    obs, res.last_layer_decision);
+            if (obs_st != dense_early_exit_status::OK) {
+                ctl->abort_token();
+                res.status = obs_st;
+                return res;
+            }
+            last_obs_token = obs.top1_token_id;
+            if (!res.token_decision.force_full_pass &&
+                res.last_layer_decision.action == dense_early_exit_action::EXIT_EARLY) {
+                res.exited_early = true;
+                res.executed_layers = obs.layer_index + 1;
+                break;
+            }
+        }
+    } else if (!res.token_decision.force_full_pass) {
+        ctl->abort_token();
+        res.status = dense_early_exit_status::INVALID_INPUT;
+        return res;
+    }
+
+    if (res.token_decision.force_full_pass || !res.exited_early) {
+        res.exited_early = false;
+        res.executed_layers = ctl->config().n_layers;
+    }
+
+    const int32_t final_tok = (req.final_token_id >= 0) ? req.final_token_id : last_obs_token;
+    if (final_tok < 0) {
+        ctl->abort_token();
+        res.status = dense_early_exit_status::INVALID_INPUT;
+        return res;
+    }
+
+    const dense_early_exit_status fin_st = ctl->finish_token(
+            res.executed_layers, final_tok, res.kv_plan);
+    if (fin_st != dense_early_exit_status::OK) {
+        ctl->abort_token();
+        res.status = fin_st;
+        return res;
+    }
+
+    if (!ctl->verify_invariants()) {
+        res.status = dense_early_exit_status::INVALID_STATE;
+        return res;
+    }
+
+    auto bump_stats = [&](common_speculative_tier23_stats & st) {
+        ++st.early_exit_calls;
+        if (res.exited_early) {
+            ++st.early_exit_taken;
+        }
+        if (res.token_decision.force_full_pass) {
+            ++st.early_exit_forced_full;
+        }
+    };
+    if (spec != nullptr) {
+        bump_stats(spec->tier23_stats);
+    }
+    if (stats_out != nullptr) {
+        bump_stats(*stats_out);
+    }
+
+    res.status = dense_early_exit_status::OK;
+    return res;
 }

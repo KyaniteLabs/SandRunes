@@ -3,6 +3,11 @@
 #include "llama.h"
 #include "common.h"
 
+#include "speculative-tree.h"
+#include "self-spec-draft.h"
+#include "vocab-shortlist.h"
+#include "dense-early-exit.h"
+
 struct common_speculative;
 
 // comma separated list the provided types
@@ -123,3 +128,173 @@ private:
 using common_speculative_init_result_ptr = std::unique_ptr<common_speculative_init_result>;
 
 common_speculative_init_result_ptr common_speculative_init_from_params(common_params & params, llama_model * model_tgt, llama_context * ctx_tgt);
+
+// -----------------------------------------------------------------------------
+// Tier 2-3 opt-in runtime wiring (SP-03, SP-02, KV-11, MO-11)
+//
+// All flags default to false when unset; existing common_speculative_* paths
+// are unchanged unless explicitly opted in. Set env vars must be exact "0" or
+// "1"; any other value fails closed with an error message.
+// -----------------------------------------------------------------------------
+
+struct common_speculative_tier23_config {
+    bool spec_tree        = false; // SANDRUNE_SPEC_TREE ("0" or "1")
+    bool self_spec        = false; // SANDRUNE_SELF_SPEC ("0" or "1")
+    bool vocab_shortlist  = false; // SANDRUNE_VOCAB_SHORTLIST ("0" or "1")
+    bool dense_early_exit = false; // SANDRUNE_DENSE_EARLY_EXIT ("0" or "1")
+
+    bool any_enabled() const {
+        return spec_tree || self_spec || vocab_shortlist || dense_early_exit;
+    }
+};
+
+struct common_speculative_tier23_stats {
+    uint64_t tree_verify_calls      = 0;
+    uint64_t tree_accepted_tokens   = 0;
+    uint64_t tree_kv_compactions    = 0;
+    uint64_t tree_kv_rows_kept      = 0;
+    uint64_t tree_kv_rows_discarded = 0;
+
+    uint64_t self_spec_draft_plans  = 0;
+    uint64_t self_spec_commits      = 0;
+    uint64_t self_spec_skew_rejects = 0;
+
+    uint64_t vocab_shortlist_calls  = 0;
+    uint64_t vocab_shortlist_hits   = 0;
+    uint64_t vocab_full_fallbacks   = 0;
+
+    uint64_t early_exit_calls       = 0;
+    uint64_t early_exit_taken       = 0;
+    uint64_t early_exit_forced_full = 0;
+};
+
+// Parse SANDRUNE_SPEC_TREE, SANDRUNE_SELF_SPEC, SANDRUNE_VOCAB_SHORTLIST, and
+// SANDRUNE_DENSE_EARLY_EXIT fail-closed (unset -> false, "0"/"1" -> bool,
+// anything else resets out to defaults, writes err, and returns false).
+bool common_speculative_load_tier23_config(
+        common_speculative_tier23_config & out,
+        std::string & err);
+
+// Deterministic variant accepting a custom getenv callback for unit tests.
+bool common_speculative_load_tier23_config_with_getenv(
+        common_speculative_tier23_config & out,
+        std::string & err,
+        const char * (*getenv_fn)(const char *));
+
+bool common_speculative_get_tier23_config(
+        const common_speculative * spec,
+        common_speculative_tier23_config & out);
+
+bool common_speculative_get_tier23_stats(
+        const common_speculative * spec,
+        common_speculative_tier23_stats & out);
+
+self_spec_status common_speculative_init_self_spec(
+        common_speculative * spec,
+        const self_spec_config & cfg);
+
+vocab_shortlist_status common_speculative_init_vocab_shortlist(
+        common_speculative * spec,
+        int32_t full_vocab_size);
+
+dense_early_exit_status common_speculative_init_dense_early_exit(
+        common_speculative * spec,
+        const dense_early_exit_config & cfg);
+
+// SP-03: Tree speculative verification + causal mask + KV-row compaction.
+struct common_speculative_tree_verify_request {
+    const spec_draft_tree *                 tree                 = nullptr;
+    int64_t                                 base_pos             = 0;
+    const std::vector<int32_t> *            target_argmax_tokens = nullptr;
+    const std::vector<std::vector<float>> * target_probs         = nullptr;
+    const std::vector<std::vector<float>> * draft_probs          = nullptr;
+    uint64_t                                seed                 = 0;
+    const std::vector<int32_t> *            kv_rows_in           = nullptr;
+};
+
+struct common_speculative_tree_verify_outcome {
+    spec_tree_status         status = spec_tree_status::ERR_EMPTY_TREE;
+    spec_tree_attention_mask mask;
+    spec_tree_verify_result  verify;
+    std::vector<int32_t>     kv_rows_compacted;
+    bool                     kv_compacted = false;
+
+    bool ok() const { return status == spec_tree_status::OK; }
+};
+
+common_speculative_tree_verify_outcome common_speculative_verify_tree(
+        common_speculative *                           spec,
+        const common_speculative_tree_verify_request & req,
+        common_speculative_tier23_stats *              stats_out = nullptr);
+
+// SP-02: Self-speculative draft planning and verified commit with KV watermark checks.
+self_spec_draft_plan common_speculative_plan_self_spec(
+        common_speculative *              spec,
+        int32_t                           n_draft,
+        self_spec_controller *            ctl_override = nullptr,
+        common_speculative_tier23_stats * stats_out    = nullptr);
+
+self_spec_status common_speculative_commit_self_spec(
+        common_speculative *              spec,
+        const std::vector<int32_t> &      draft_tokens,
+        const std::vector<int32_t> &      target_tokens,
+        self_spec_verify_plan &           verify_plan_out,
+        self_spec_controller *            ctl_override = nullptr,
+        common_speculative_tier23_stats * stats_out    = nullptr);
+
+// KV-11: Vocab shortlist projection with lossless full-vocab fallback guard.
+struct common_speculative_vocab_shortlist_request {
+    const std::vector<int32_t> * context_tokens         = nullptr;
+    const float *                hidden_state           = nullptr;
+    int32_t                      hidden_dim             = 0;
+    int32_t                      top_k_clusters         = 0;
+    const float *                lm_head                = nullptr;
+    const std::vector<float> *   shortlist_logits       = nullptr;
+    bool                         has_explicit_tail_ub   = false;
+    double                       explicit_tail_ub       = 0.0;
+    double                       min_margin             = 0.0;
+    bool                         f32_dot_rounding_guard = true;
+};
+
+struct common_speculative_vocab_shortlist_result {
+    vocab_shortlist_status     status          = vocab_shortlist_status::invalid_vocab_size;
+    vocab_shortlist_plan       plan;
+    vocab_shortlist_tail_bound tail_bound;
+    std::vector<float>         logits;
+    bool                       used_full_vocab = false;
+    bool                       is_lossless     = false;
+
+    bool ok() const { return status == vocab_shortlist_status::ok; }
+};
+
+common_speculative_vocab_shortlist_result common_speculative_apply_vocab_shortlist(
+        common_speculative *                               spec,
+        const common_speculative_vocab_shortlist_request & req,
+        const vocab_shortlist_planner *                    planner_override = nullptr,
+        common_speculative_tier23_stats *                  stats_out        = nullptr);
+
+// MO-11: Dense early-exit token evaluation enforcing mandatory full pass on
+// prefill, recurrent/SSM layers, and max_kv_lag bounds.
+struct common_speculative_dense_early_exit_request {
+    int64_t                                           pos            = 0;
+    bool                                              is_prefill     = false;
+    const std::vector<dense_early_exit_observation> * observations   = nullptr;
+    int32_t                                           final_token_id = -1;
+};
+
+struct common_speculative_dense_early_exit_result {
+    dense_early_exit_status         status          = dense_early_exit_status::NOT_INITIALIZED;
+    dense_early_exit_token_decision token_decision;
+    dense_early_exit_layer_decision last_layer_decision;
+    dense_early_exit_kv_plan        kv_plan;
+    int32_t                         executed_layers = 0;
+    bool                            exited_early    = false;
+
+    bool ok() const { return status == dense_early_exit_status::OK; }
+};
+
+common_speculative_dense_early_exit_result common_speculative_eval_dense_early_exit(
+        common_speculative *                                spec,
+        const common_speculative_dense_early_exit_request & req,
+        dense_early_exit_controller *                       ctl_override = nullptr,
+        common_speculative_tier23_stats *                   stats_out    = nullptr);

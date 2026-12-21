@@ -525,6 +525,7 @@ llama_build_and_test(test-vk-tensor-core-select.cpp LABEL behavior)
 
 # Tier 2 standalone behavior tests
 llama_build_and_test(test-speculative-tree.cpp LABEL behavior)
+llama_build_and_test(test-common-spec-wiring.cpp LABEL behavior)
 llama_build_and_test(test-vocab-shortlist.cpp LABEL behavior)
 llama_build_and_test(test-self-spec-draft.cpp LABEL behavior)
 
