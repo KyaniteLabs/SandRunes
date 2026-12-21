@@ -32,7 +32,11 @@ _QUANT_RE = re.compile(
     r"(IQ[1-4]_[A-Z0-9]+|Q[1-8]_[0-9A-Z_]+|TQ[12]_0|MXFP4|NVFP4|BF16|F16|F32|UD-Q[0-9]_[A-Z_]+)",
     re.IGNORECASE,
 )
+_SHARD_FILE_RE = re.compile(r"^(?P<stem>.+)-(?P<idx>\d{5})-of-(?P<total>\d{5})\.gguf$", re.IGNORECASE)
+_LORA_HINT_RE = re.compile(r"(?:^|[._-])lora(?:[._-]|$)", re.IGNORECASE)
 _GGUF_MAGIC = b"GGUF"
+_KENG_MAGIC = b"KENG"
+_KLOOP_MAGIC = b"KLOO"
 GIB = 1024.0 ** 3
 
 # Curated short aliases matching Ollama-style ergonomics while mapping to verified HF GGUFs.
@@ -273,6 +277,190 @@ def _is_gguf_file(path: Path) -> bool:
         return False
 
 
+def _has_magic(path: Path, magic: bytes) -> bool:
+    try:
+        if not path.is_file():
+            return False
+        with path.open("rb") as fh:
+            return fh.read(len(magic)) == magic
+    except OSError:
+        return False
+
+
+def _is_safetensors_file(path: Path) -> bool:
+    """Verify safetensors little-endian 8-byte header length + leading JSON '{'."""
+    try:
+        if not path.is_file() or path.stat().st_size < 16:
+            return False
+        with path.open("rb") as fh:
+            hdr_len = int.from_bytes(fh.read(8), "little")
+            if hdr_len < 2 or hdr_len > 64 * 1024 * 1024:
+                return False
+            return fh.read(1) == b"{"
+    except OSError:
+        return False
+
+
+def _scan_compatible_tree(root: Path, source: str, *, max_depth: int = 5) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Format-first scanner for GGUF (single & multi-shard), mmproj, LoRA, .keng, .kloop, and convertible SafeTensors."""
+    models_out: list[dict[str, Any]] = []
+    sidecars_out: list[dict[str, Any]] = []
+    if not root.is_dir():
+        return models_out, sidecars_out
+    root_resolved = root.resolve()
+    root_depth = len(root_resolved.parts)
+    mmproj_by_dir: dict[Path, str] = {}
+    keng_by_dir: dict[Path, str] = {}
+    kloop_by_dir: dict[Path, str] = {}
+    single_ggufs: list[Path] = []
+    shard_groups: dict[tuple[Path, str, int], list[tuple[int, Path]]] = {}
+    safetensor_dirs: dict[Path, list[Path]] = {}
+
+    for dirpath, dirnames, filenames in os.walk(root_resolved, followlinks=False):
+        cur = Path(dirpath)
+        # Skip hidden VCS / node_modules / build noise
+        dirnames[:] = [d for d in dirnames if d not in (".git", "node_modules", "__pycache__", ".venv", "venv")]
+        if len(cur.parts) - root_depth >= max_depth:
+            dirnames[:] = []
+        has_config_json = "config.json" in filenames
+        for fn in sorted(filenames):
+            low = fn.lower()
+            fp = cur / fn
+            if fp.is_symlink():
+                continue
+            if low.endswith(".gguf"):
+                if not _is_gguf_file(fp):
+                    continue
+                if "mmproj" in low:
+                    mmproj_by_dir.setdefault(cur, str(fp))
+                    sidecars_out.append({
+                        "kind": "mmproj",
+                        "name": fn,
+                        "source": source,
+                        "path": str(fp),
+                        "size_bytes": int(fp.stat().st_size),
+                    })
+                    continue
+                if _LORA_HINT_RE.search(low):
+                    sidecars_out.append({
+                        "kind": "lora",
+                        "name": fn,
+                        "source": source,
+                        "path": str(fp),
+                        "size_bytes": int(fp.stat().st_size),
+                    })
+                    continue
+                m_sh = _SHARD_FILE_RE.match(fn)
+                if m_sh:
+                    total = int(m_sh.group("total"))
+                    idx = int(m_sh.group("idx"))
+                    if total >= 2 and 1 <= idx <= total:
+                        shard_groups.setdefault((cur, m_sh.group("stem"), total), []).append((idx, fp))
+                        continue
+                single_ggufs.append(fp)
+            elif low.endswith(".keng") and (_has_magic(fp, _KENG_MAGIC) or fp.stat().st_size > 0):
+                keng_by_dir.setdefault(cur, str(fp))
+                sidecars_out.append({
+                    "kind": "engram_v2",
+                    "name": fn,
+                    "source": source,
+                    "path": str(fp),
+                    "size_bytes": int(fp.stat().st_size),
+                })
+            elif low.endswith(".kloop") and (_has_magic(fp, _KLOOP_MAGIC) or fp.stat().st_size > 0):
+                kloop_by_dir.setdefault(cur, str(fp))
+                sidecars_out.append({
+                    "kind": "kloop",
+                    "name": fn,
+                    "source": source,
+                    "path": str(fp),
+                    "size_bytes": int(fp.stat().st_size),
+                })
+            elif low.endswith(".safetensors") and has_config_json and _is_safetensors_file(fp):
+                safetensor_dirs.setdefault(cur, []).append(fp)
+
+    def _display_id(fp: Path, fallback_stem: str) -> str:
+        rel_parts = fp.relative_to(root_resolved).parts
+        if source == "hf" and len(rel_parts) >= 2 and rel_parts[0].startswith("models--"):
+            repo_id = rel_parts[0][len("models--"):].replace("--", "/")
+            return f"{repo_id}:{_extract_quant_label(fp.name, fallback_stem)}"
+        return fallback_stem
+
+    for fp in single_ggufs:
+        st = fp.stat()
+        models_out.append({
+            "id": _display_id(fp, fp.stem),
+            "name": fp.name,
+            "format": "gguf",
+            "ready_to_run": True,
+            "convertible": False,
+            "source": source,
+            "path": str(fp),
+            "size_bytes": int(st.st_size),
+            "shards_present": 1,
+            "shards_total": 1,
+            "quant": _extract_quant_label(fp.name),
+            "digest": None,
+            "mmproj_path": mmproj_by_dir.get(fp.parent),
+            "engram_path": keng_by_dir.get(fp.parent),
+            "kloop_path": kloop_by_dir.get(fp.parent),
+            "zero_copy": True,
+        })
+
+    for (parent, stem, total), shard_list in sorted(shard_groups.items()):
+        shard_list.sort(key=lambda item: item[0])
+        first_fp = shard_list[0][1]
+        total_bytes = sum(int(p.stat().st_size) for _, p in shard_list)
+        complete = len(shard_list) == total and [i for i, _ in shard_list] == list(range(1, total + 1))
+        models_out.append({
+            "id": _display_id(first_fp, stem),
+            "name": first_fp.name,
+            "format": "gguf_sharded",
+            "ready_to_run": complete,
+            "convertible": False,
+            "source": source,
+            "path": str(first_fp),
+            "size_bytes": total_bytes,
+            "shards_present": len(shard_list),
+            "shards_total": total,
+            "quant": _extract_quant_label(stem),
+            "digest": None,
+            "mmproj_path": mmproj_by_dir.get(parent),
+            "engram_path": keng_by_dir.get(parent),
+            "kloop_path": kloop_by_dir.get(parent),
+            "zero_copy": True,
+        })
+
+    for st_dir, st_files in sorted(safetensor_dirs.items()):
+        total_bytes = sum(int(p.stat().st_size) for p in st_files)
+        rel_parts = st_dir.relative_to(root_resolved).parts
+        if len(rel_parts) >= 2 and rel_parts[0].startswith("models--"):
+            disp = rel_parts[0][len("models--"):].replace("--", "/")
+        else:
+            disp = st_dir.name
+        models_out.append({
+            "id": f"{disp}:safetensors",
+            "name": st_dir.name,
+            "format": "safetensors_convertible",
+            "ready_to_run": False,
+            "convertible": True,
+            "convert_command": f"python3 convert_hf_to_gguf.py {shlex.quote(str(st_dir))} --outtype q8_0",
+            "source": source,
+            "path": str(st_dir),
+            "size_bytes": total_bytes,
+            "shards_present": len(st_files),
+            "shards_total": len(st_files),
+            "quant": "SAFETENSORS",
+            "digest": None,
+            "mmproj_path": None,
+            "engram_path": keng_by_dir.get(st_dir),
+            "kloop_path": kloop_by_dir.get(st_dir),
+            "zero_copy": True,
+        })
+
+    return models_out, sidecars_out
+
+
 def _extract_quant_label(name: str, fallback: str = "unknown") -> str:
     m = _QUANT_RE.search(name or "")
     return m.group(1).upper() if m else fallback
@@ -335,59 +523,27 @@ def _scan_ollama_models(roots: Iterable[Path]) -> list[dict[str, Any]]:
             found.append({
                 "id": tag,
                 "name": tag,
+                "format": "gguf",
+                "ready_to_run": True,
+                "convertible": False,
                 "source": "ollama",
                 "path": str(blob),
                 "size_bytes": int(st.st_size),
+                "shards_present": 1,
+                "shards_total": 1,
                 "quant": _extract_quant_label(tag, "gguf"),
                 "digest": dg,
                 "mmproj_path": projector_path,
+                "engram_path": None,
+                "kloop_path": None,
                 "zero_copy": True,
             })
     return found
 
 
 def _scan_gguf_tree(root: Path, source: str, *, max_depth: int = 5) -> list[dict[str, Any]]:
-    found: list[dict[str, Any]] = []
-    if not root.is_dir():
-        return found
-    root_resolved = root.resolve()
-    root_depth = len(root_resolved.parts)
-    mmproj_by_dir: dict[Path, str] = {}
-    candidates: list[Path] = []
-    for dirpath, dirnames, filenames in os.walk(root_resolved, followlinks=False):
-        cur = Path(dirpath)
-        if len(cur.parts) - root_depth >= max_depth:
-            dirnames[:] = []
-        for fn in sorted(filenames):
-            if not fn.lower().endswith(".gguf"):
-                continue
-            fp = cur / fn
-            if fp.is_symlink() or not _is_gguf_file(fp):
-                continue
-            if "mmproj" in fn.lower():
-                mmproj_by_dir.setdefault(cur, str(fp))
-            else:
-                candidates.append(fp)
-    for fp in candidates:
-        st = fp.stat()
-        rel_parts = fp.relative_to(root_resolved).parts
-        # Derive clean readable id without leaking home paths.
-        display_id = fp.stem
-        if source == "hf" and len(rel_parts) >= 2 and rel_parts[0].startswith("models--"):
-            repo_id = rel_parts[0][len("models--"):].replace("--", "/")
-            display_id = f"{repo_id}:{_extract_quant_label(fp.name, fp.stem)}"
-        found.append({
-            "id": display_id,
-            "name": fp.name,
-            "source": source,
-            "path": str(fp),
-            "size_bytes": int(st.st_size),
-            "quant": _extract_quant_label(fp.name),
-            "digest": None,
-            "mmproj_path": mmproj_by_dir.get(fp.parent),
-            "zero_copy": True,
-        })
-    return found
+    models_out, _sidecars = _scan_compatible_tree(root, source, max_depth=max_depth)
+    return models_out
 
 
 def estimate_gguf_fit(
@@ -469,17 +625,20 @@ def discover_local_ggufs(
     lmstudio_dirs: Iterable[Path] | None = None,
     hf_dirs: Iterable[Path] | None = None,
     local_dirs: Iterable[Path] | None = None,
+    extra_dirs: Iterable[Path] | None = None,
+    include_convertible: bool = True,
     host: Any | None = None,
     target_ctx: int = 8192,
     sanitized: bool = False,
 ) -> dict[str, Any]:
-    """Bet #1: Zero-copy discovery of existing Ollama, LM Studio, HF, and local GGUFs with live fit."""
-    valid_sources = ("all", "ollama", "lmstudio", "hf", "local")
+    """Universal format-first zero-copy discovery of every SandRunes-compatible weight & sidecar on disk."""
+    valid_sources = ("all", "ollama", "lmstudio", "hf", "local", "apps", "custom")
     if source not in valid_sources:
         raise ValueError(f"unsupported discovery source {source!r}; choose from {', '.join(valid_sources)}")
 
     home = Path.home()
     xdg_cache = Path(os.environ.get("XDG_CACHE_HOME", "").strip() or (home / ".cache")).expanduser()
+    xdg_data = Path(os.environ.get("XDG_DATA_HOME", "").strip() or (home / ".local" / "share")).expanduser()
 
     if ollama_dirs is None:
         o_list: list[Path] = []
@@ -497,33 +656,64 @@ def discover_local_ggufs(
 
     if hf_dirs is None:
         h_list: list[Path] = [default_models_dir(), xdg_cache / "huggingface" / "hub"]
+        if os.environ.get("HF_HOME"):
+            h_list.append(Path(os.environ["HF_HOME"]).expanduser() / "hub")
         if os.environ.get("LLAMA_CACHE"):
             h_list.insert(0, Path(os.environ["LLAMA_CACHE"]).expanduser())
         hf_dirs = h_list
 
+    app_dirs: list[tuple[str, Path]] = [
+        ("jan", home / "jan" / "models"),
+        ("jan", xdg_data / "jan" / "models"),
+        ("gpt4all", xdg_data / "nomic.ai" / "GPT4All"),
+        ("gpt4all", home / "Library" / "Application Support" / "nomic.ai" / "GPT4All"),
+        ("ramalama", xdg_data / "ramalama" / "store"),
+        ("docker_mr", home / ".docker" / "models"),
+        ("localai", xdg_data / "localai" / "models"),
+    ]
+
     if local_dirs is None:
-        loc_list: list[Path] = [home / "models"]
+        loc_list: list[Path] = [home / "models", home / "Downloads", home / "Documents"]
         env_dir = os.environ.get("SANDRUNES_MODELS_DIR") or os.environ.get("SANDRUNE_MODELS_DIR")
         if env_dir:
             loc_list.insert(0, Path(env_dir).expanduser())
         local_dirs = loc_list
 
     raw_items: list[dict[str, Any]] = []
+    raw_sidecars: list[dict[str, Any]] = []
     if source in ("all", "ollama"):
         raw_items.extend(_scan_ollama_models(ollama_dirs))
     if source in ("all", "lmstudio"):
         for d in lmstudio_dirs:
-            raw_items.extend(_scan_gguf_tree(d, "lmstudio", max_depth=5))
+            ms, sc = _scan_compatible_tree(d, "lmstudio", max_depth=5)
+            raw_items.extend(ms)
+            raw_sidecars.extend(sc)
     if source in ("all", "hf"):
         for d in hf_dirs:
-            raw_items.extend(_scan_gguf_tree(d, "hf", max_depth=5))
+            ms, sc = _scan_compatible_tree(d, "hf", max_depth=5)
+            raw_items.extend(ms)
+            raw_sidecars.extend(sc)
+    if source in ("all", "apps"):
+        for app_label, app_root in app_dirs:
+            ms, sc = _scan_compatible_tree(app_root, app_label, max_depth=4)
+            raw_items.extend(ms)
+            raw_sidecars.extend(sc)
     if source in ("all", "local"):
         for d in local_dirs:
-            raw_items.extend(_scan_gguf_tree(d, "local", max_depth=3))
+            ms, sc = _scan_compatible_tree(d, "local", max_depth=3)
+            raw_items.extend(ms)
+            raw_sidecars.extend(sc)
+    if extra_dirs:
+        for d in extra_dirs:
+            ms, sc = _scan_compatible_tree(Path(d).expanduser(), "custom", max_depth=5)
+            raw_items.extend(ms)
+            raw_sidecars.extend(sc)
 
     # Deduplicate by filesystem inode (dev, ino) so zero-copy hardlinks/shared caches never double-count.
     deduped: dict[tuple[int, int] | str, dict[str, Any]] = {}
     for item in raw_items:
+        if not include_convertible and item.get("format") == "safetensors_convertible":
+            continue
         p = Path(item["path"])
         try:
             st = p.stat()
@@ -534,8 +724,9 @@ def discover_local_ggufs(
             existing = deduped[key]
             if item["source"] not in existing["sources"]:
                 existing["sources"].append(item["source"])
-            if item.get("mmproj_path") and not existing.get("mmproj_path"):
-                existing["mmproj_path"] = item["mmproj_path"]
+            for sk in ("mmproj_path", "engram_path", "kloop_path"):
+                if item.get(sk) and not existing.get(sk):
+                    existing[sk] = item[sk]
             continue
         fit = estimate_gguf_fit(item["size_bytes"], host=host, target_ctx=target_ctx)
         entry = {
@@ -545,25 +736,56 @@ def discover_local_ggufs(
         }
         if sanitized:
             entry["path"] = Path(item["path"]).name
-            if entry.get("mmproj_path"):
-                entry["mmproj_path"] = Path(entry["mmproj_path"]).name
+            for sk in ("mmproj_path", "engram_path", "kloop_path"):
+                if entry.get(sk):
+                    entry[sk] = Path(entry[sk]).name
+            if entry.get("convert_command"):
+                entry["convert_command"] = "python3 convert_hf_to_gguf.py <model_dir> --outtype q8_0"
         deduped[key] = entry
+
+    deduped_sidecars: dict[tuple[int, int] | str, dict[str, Any]] = {}
+    for sc in raw_sidecars:
+        p = Path(sc["path"])
+        try:
+            st = p.stat()
+            skey: tuple[int, int] | str = (int(st.st_dev), int(st.st_ino))
+        except OSError:
+            skey = os.path.realpath(sc["path"])
+        if skey in deduped_sidecars:
+            continue
+        sc_entry = dict(sc)
+        if sanitized:
+            sc_entry["path"] = Path(sc["path"]).name
+        deduped_sidecars[skey] = sc_entry
 
     models = sorted(
         deduped.values(),
-        key=lambda m: (0 if m["fit"]["fit_verdict"] == "fits" else (1 if m["fit"]["fit_verdict"] == "tight" else 2), m["size_bytes"], m["id"]),
+        key=lambda m: (
+            0 if m.get("ready_to_run") else 1,
+            0 if m["fit"]["fit_verdict"] == "fits" else (1 if m["fit"]["fit_verdict"] == "tight" else 2),
+            m["size_bytes"],
+            m["id"],
+        ),
     )
     by_source: dict[str, int] = {}
+    by_format: dict[str, int] = {}
     for m in models:
         src = m["source"]
+        fmt = str(m.get("format", "gguf"))
         by_source[src] = by_source.get(src, 0) + 1
+        by_format[fmt] = by_format.get(fmt, 0) + 1
     return {
         "schema": "sandrune.discovered_models.v1",
         "zero_copy": True,
         "count": len(models),
         "by_source": by_source,
+        "by_format": by_format,
         "models": models,
+        "sidecars": sorted(deduped_sidecars.values(), key=lambda s: (s["kind"], s["name"])),
     }
+
+
+discover_local_models = discover_local_ggufs
 
 
 def find_discovered_model(
@@ -589,6 +811,8 @@ def find_discovered_model(
         sanitized=False,
     )
     for m in inv["models"]:
+        if not m.get("ready_to_run", True):
+            continue
         mid = str(m.get("id", "")).lower()
         mname = str(m.get("name", "")).lower()
         stem = Path(mname).stem.lower()
@@ -598,6 +822,8 @@ def find_discovered_model(
     norm_clean = re.sub(r"[^a-z0-9]+", "", clean)
     if len(norm_clean) >= 4:
         for m in inv["models"]:
+            if not m.get("ready_to_run", True):
+                continue
             norm_id = re.sub(r"[^a-z0-9]+", "", str(m.get("id", "")).lower())
             norm_name = re.sub(r"[^a-z0-9]+", "", str(m.get("name", "")).lower())
             if norm_clean in norm_id or norm_clean in norm_name:

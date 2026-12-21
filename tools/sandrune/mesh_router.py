@@ -4435,6 +4435,13 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
             except Exception as exc:
                 self._send_json(500, {"error": f"discovery failed: {exc}"})
             return
+        if path == "/v1/sandrune/optimize/status":
+            try:
+                import self_optimize as _self_opt
+                self._send_json(200, _self_opt.get_optimize_status())
+            except Exception as exc:
+                self._send_json(500, {"error": f"optimize status failed: {exc}"})
+            return
         if path == "/v1/mesh/calls":
             snap = srv.router.hub.snapshot_payload()
             snap["control"] = srv.router.control_state()
@@ -4570,6 +4577,8 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
             "/api/embed",
             "/api/embeddings",
             "/api/show",
+            "/api/pull",
+            "/v1/sandrune/optimize",
         ):
             body_limit = MAX_INFERENCE_BODY_BYTES
         elif path == "/v1/mesh/control":
@@ -4646,6 +4655,41 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
             return
         if not isinstance(body, dict):
             self._send_json(400, {"error": "body_must_be_object"})
+            return
+        if path == "/v1/sandrune/optimize":
+            try:
+                import self_optimize as _self_opt
+                action = str(body.get("action") or "dry_run").strip().lower()
+                model_key = str(body.get("model") or "default-model.gguf")
+                backend = str(body.get("backend") or "auto")
+                if action == "rollback":
+                    res_opt = _self_opt.rollback_profile(model_key, backend=backend)
+                elif action == "status":
+                    res_opt = _self_opt.get_optimize_status()
+                else:
+                    res_opt = _self_opt.run_self_optimize(model_key, backend=backend, dry_run=True)
+                self._send_json(200, res_opt)
+            except ValueError as exc:
+                self._send_json(400, {"error": _sanitize_text(exc, 160)})
+            except Exception as exc:
+                self._send_json(500, {"error": _sanitize_text(exc, 160)})
+            return
+        if path == "/api/pull":
+            try:
+                import hub_cli as _hub_cli
+                m_name = str(body.get("model") or body.get("name") or "").strip()
+                if not m_name:
+                    self._send_json(400, {"error": "model is required"})
+                    return
+                plan = _hub_cli.build_pull_command(m_name)
+                self._send_json(200, {
+                    "status": "already_local" if plan.get("already_local") else "planned",
+                    "model": m_name,
+                    "hf_spec": plan.get("hf_spec"),
+                    "command": " ".join(plan.get("argv") or []),
+                })
+            except ValueError as exc:
+                self._send_json(400, {"error": _sanitize_text(exc, 160)})
             return
         if path == "/v1/mesh/control":
             try:

@@ -10,7 +10,7 @@
  *   ANY          --fail_closed(reason) ---> REJECTED_FAIL_CLOSED (active_mask = 0)
  *   ANY          --reset()---------------> UNCONFIGURED (all masks = 0)
  *
- * Pure C++17 header: zero raw assert(), strictly ASCII comments.
+ * Pure C++17 header: zero raw C assertions, strictly ASCII comments.
  */
 
 #include <cstdint>

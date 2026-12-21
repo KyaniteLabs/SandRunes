@@ -9990,7 +9990,7 @@ static uint32_t ggml_vk_tier13_apply_autotune_split_k(
     return sk;
 }
 
-static void ggml_vk_tier13_query_mmv(
+static const char * ggml_vk_tier13_query_mmv(
         const vk_device & device,
         ggml_type src0_type,
         int64_t m,
@@ -9999,7 +9999,7 @@ static void ggml_vk_tier13_query_mmv(
         const char * selected_pipeline) {
     const auto state = ggml_vk_tier13_get_state(device->idx);
     if (!state || !state->autotune_loaded) {
-        return;
+        return nullptr;
     }
     const ggml_vk_autotune::db_entry * hit = state->autotune_db.lookup_exact(
         state->vendor_slug,
@@ -10010,7 +10010,7 @@ static void ggml_vk_tier13_query_mmv(
         "none",
         m, n, k);
     if (hit == nullptr) {
-        return;
+        return nullptr;
     }
     state->autotune_counters.autotune_hits.fetch_add(1u, std::memory_order_relaxed);
     const std::string key = "at:mmv:" + std::string(ggml_type_name(src0_type)) + ":" +
@@ -10022,6 +10022,7 @@ static void ggml_vk_tier13_query_mmv(
             hit->config.pipeline_name.empty() ? "(none)" : hit->config.pipeline_name.c_str(),
             hit->speedup_pct);
     }
+    return hit->config.pipeline_name.empty() ? nullptr : hit->config.pipeline_name.c_str();
 }
 
 vk_device ggml_vk_get_device(size_t idx) {
@@ -14149,10 +14150,41 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
         dmmv = ggml_vk_get_64b_indexing_pipeline(ctx, dmmv);
     }
     if (g_vk_tier13_any_enabled.load(std::memory_order_relaxed)) {
-        ggml_vk_tier13_query_mmv(
+        const char * mmv_hint = ggml_vk_tier13_query_mmv(
             ctx->device, src0->type,
             static_cast<int64_t>(ne20), static_cast<int64_t>(ne11), static_cast<int64_t>(ne00),
             dmmv != nullptr ? dmmv->name.c_str() : "");
+        if (mmv_hint != nullptr && !q1_0_planes && !ggml_vk_q1_0_is_sb8(src0)) {
+            const std::string hstr(mmv_hint);
+            if (quantize_y && (hstr == "f16" || hstr == "no_dp4a")) {
+                vk_pipeline alt = ggml_vk_get_dequantize_mul_mat_vec(ctx, src0->type, y_kernel_type, ne11, ne20, ne00, src0_soa);
+                if (alt != nullptr) {
+                    if (ggml_nbytes(src0) > ctx->device->properties.limits.maxStorageBufferRange) {
+                        alt = ggml_vk_get_64b_indexing_pipeline(ctx, alt);
+                    }
+                    if (alt != nullptr) {
+                        dmmv = alt;
+                        quantize_y = false;
+                        to_q8_1 = nullptr;
+                    }
+                }
+            } else if (!quantize_y && ctx->device->integer_dot_product && (hstr == "q8_1" || hstr == "dp4a")) {
+                vk_pipeline alt_q = ggml_vk_get_quantize_pipeline(ctx, GGML_TYPE_Q8_1);
+                vk_pipeline alt_mmv = alt_q != nullptr
+                    ? ggml_vk_get_dequantize_mul_mat_vec(ctx, src0->type, GGML_TYPE_Q8_1, ne11, ne20, ne00, src0_soa)
+                    : nullptr;
+                if (alt_mmv != nullptr) {
+                    if (ggml_nbytes(src0) > ctx->device->properties.limits.maxStorageBufferRange) {
+                        alt_mmv = ggml_vk_get_64b_indexing_pipeline(ctx, alt_mmv);
+                    }
+                    if (alt_mmv != nullptr) {
+                        dmmv = alt_mmv;
+                        quantize_y = true;
+                        to_q8_1 = alt_q;
+                    }
+                }
+            }
+        }
     }
 
 

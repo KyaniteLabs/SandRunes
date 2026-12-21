@@ -25,7 +25,9 @@ import re
 import struct
 import subprocess
 import sys
+import time
 from typing import Any
+import urllib.request
 import zlib
 
 _HERE = Path(__file__).resolve().parent
@@ -483,6 +485,82 @@ def parse_llama_bench_json(raw_stdout: str) -> dict[str, float | None]:
             tg_tps = avg_ts
             tg_std = std_ts
     return {"pp_tps": pp_tps, "tg_tps": tg_tps, "stddev_tg_tps": tg_std}
+
+
+def check_token_parity(candidate_text: str, reference_text: str) -> str:
+    """Return PASS only on exact greedy output parity, FAIL on mismatch, UNVERIFIED when missing."""
+    if not candidate_text or not reference_text:
+        return "UNVERIFIED"
+    return "PASS" if candidate_text.strip() == reference_text.strip() else "FAIL"
+
+
+def benchmark_external_server(
+    base_url: str,
+    *,
+    model: str,
+    prompt: str = "Write a concise 4-line haiku about silicon bandwidth.",
+    max_tokens: int = 64,
+    timeout_s: float = 30.0,
+) -> dict[str, Any]:
+    """Measure live TTFT and decode tok/s against any local OpenAI or Ollama server URL."""
+    clean = base_url.strip().rstrip("/")
+    if not (
+        clean.startswith("http://127.0.0.1:")
+        or clean.startswith("http://localhost:")
+        or clean.startswith("http://[::1]:")
+    ):
+        raise ValueError("--compare-url must target a loopback http:// server")
+    url = f"{clean}/v1/chat/completions"
+    payload = json.dumps({
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+        "max_tokens": int(max_tokens),
+        "temperature": 0.0,
+        "stream": True,
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=payload,
+        headers={"Content-Type": "application/json", "Accept": "text/event-stream"},
+        method="POST",
+    )
+    t0 = time.monotonic()
+    t_first: float | None = None
+    chunks = 0
+    text_parts: list[str] = []
+    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        for raw_line in resp:
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if not line.startswith("data:"):
+                continue
+            data_str = line[5:].strip()
+            if data_str == "[DONE]":
+                break
+            try:
+                ev = json.loads(data_str)
+            except ValueError:
+                continue
+            choices = ev.get("choices") or []
+            if not choices or not isinstance(choices[0], dict):
+                continue
+            delta = choices[0].get("delta") or {}
+            tok = delta.get("content") or ""
+            if tok:
+                if t_first is None:
+                    t_first = time.monotonic()
+                chunks += 1
+                text_parts.append(str(tok))
+    t_end = time.monotonic()
+    ttft_ms = round(((t_first or t_end) - t0) * 1000.0, 2)
+    decode_s = max(1e-4, t_end - (t_first or t0))
+    tg_tps = round((max(1, chunks - 1)) / decode_s, 2) if chunks > 1 else None
+    return {
+        "label": "external_server",
+        "ttft_ms": ttft_ms,
+        "tg_tps": tg_tps,
+        "chunks": chunks,
+        "text": "".join(text_parts),
+    }
 
 
 def run_prove_live(

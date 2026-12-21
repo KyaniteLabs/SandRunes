@@ -102,11 +102,19 @@ class SandRunesClient:
     def mesh_status(self) -> dict[str, Any]:
         return self._request_json("GET", "/v1/mesh/status")
 
+    def discover(self, *, source: str = "all", sanitized: bool = True) -> dict[str, Any]:
+        flag = "1" if sanitized else "0"
+        return self._request_json("GET", f"/v1/sandrune/discover?source={source}&sanitized={flag}")
+
+    def optimize_status(self) -> dict[str, Any]:
+        return self._request_json("GET", "/v1/sandrune/optimize/status")
+
     def chat(
         self,
         messages: list[dict[str, Any]],
         *,
         model: str = "local",
+        draft_model: str | None = None,
         temperature: float | None = None,
         max_tokens: int | None = None,
         response_format: dict[str, Any] | None = None,
@@ -116,6 +124,8 @@ class SandRunesClient:
         extra: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         body: dict[str, Any] = {"model": model, "messages": messages, "stream": False}
+        if draft_model is not None:
+            body["draft_model"] = draft_model
         if temperature is not None:
             body["temperature"] = temperature
         if max_tokens is not None:

@@ -5001,24 +5001,50 @@ def cmd_run(args):
 
 
 def cmd_discover(args):
-    """Bet #1: Zero-copy auto-discovery of existing Ollama / LM Studio / HF / local GGUFs with live fit."""
+    """Bet #1 (Universal): Format-first zero-copy discovery of every SandRunes-compatible weight & sidecar."""
     hub = _load_planner_module("hub_cli")
+    extra_dirs = [Path(d) for d in (getattr(args, "dir", None) or [])]
     inv = hub.discover_local_ggufs(
         source=args.source,
+        extra_dirs=extra_dirs or None,
+        include_convertible=not bool(getattr(args, "no_convertible", False)),
         target_ctx=args.ctx,
         sanitized=bool(getattr(args, "sanitized", False)),
     )
     if args.json:
         print(json.dumps(inv, indent=2, sort_keys=True))
         return
-    print(f"Discovered {inv['count']} zero-copy GGUF model(s) across {inv['by_source'] or {'none': 0}}")
+    print(f"Discovered {inv['count']} zero-copy model(s) across {inv['by_source'] or {'none': 0}} (formats={inv.get('by_format', {})})")
     for m in inv["models"]:
         fit = m["fit"]
+        fmt = m.get("format", "gguf")
+        status_tag = fit["fit_verdict"].upper() if m.get("ready_to_run", True) else "CONVERT"
         print(
-            f"  [{fit['fit_verdict'].upper():8s}] {m['id']} ({m['source']}, {fit['weights_gib']:.2f} GiB weights, "
+            f"  [{status_tag:8s}] {m['id']} ({m['source']}/{fmt}, {fit['weights_gib']:.2f} GiB weights, "
             f"est {fit['estimated_total_gib']:.2f}/{fit['available_budget_gib']:.2f} GiB, "
             f"ctx={fit['recommended_ctx']} kv={fit['recommended_kv']})"
         )
+
+
+def cmd_optimize(args):
+    """Bet #3: Universal ABBA self-optimizing silicon loop with thermal-drift guard & instant rollback."""
+    opt = _load_planner_module("self_optimize")
+    if args.status:
+        out = opt.get_optimize_status(args.profiles_path)
+    elif args.rollback:
+        model_arg = args.model or "default-model.gguf"
+        reject_control_chars(model_arg, "model")
+        out = opt.rollback_profile(model_arg, backend=args.backend, profiles_path=args.profiles_path)
+    else:
+        model_arg = args.model or "default-model.gguf"
+        reject_control_chars(model_arg, "model")
+        out = opt.run_self_optimize(
+            model_arg,
+            backend=args.backend,
+            profiles_path=args.profiles_path,
+            dry_run=True if args.dry_run else False,
+        )
+    print(json.dumps(out, sort_keys=True) if args.json else json.dumps(out, indent=2, sort_keys=True))
 
 
 def cmd_prove(args):
@@ -6024,12 +6050,24 @@ def main():
     prun.add_argument("--json", action="store_true", help="Output JSON")
     prun.set_defaults(fn=cmd_run)
 
-    pdisc = sub.add_parser("discover", help="Zero-copy auto-discovery of existing Ollama, LM Studio, HF, and local GGUFs with live fit")
-    pdisc.add_argument("--source", choices=["all", "ollama", "lmstudio", "hf", "local"], default="all")
+    pdisc = sub.add_parser("discover", help="Universal format-first zero-copy discovery of every compatible GGUF, sidecar, and convertible model on disk")
+    pdisc.add_argument("--source", choices=["all", "ollama", "lmstudio", "hf", "apps", "local", "custom"], default="all")
+    pdisc.add_argument("--dir", action="append", default=None, metavar="PATH", help="Additional directory to scan (repeatable)")
+    pdisc.add_argument("--no-convertible", action="store_true", help="Exclude convertible Hugging Face SafeTensors directories")
     pdisc.add_argument("--ctx", type=int, default=8192, help="Target context window for fit estimate (default: 8192)")
     pdisc.add_argument("--sanitized", action="store_true", help="Strip local directory paths from output")
     pdisc.add_argument("--json", action="store_true", help="Output JSON")
     pdisc.set_defaults(fn=cmd_discover)
+
+    popt = sub.add_parser("optimize", help="Universal ABBA self-optimizing silicon loop with thermal-drift guard and instant rollback")
+    popt.add_argument("model", nargs="?", default=None, help="Model path or tag to optimize")
+    popt.add_argument("--backend", default="auto", help="Backend family (auto|vulkan|metal|cuda|rocm|cpu)")
+    popt.add_argument("--profiles-path", default=None, metavar="PATH", help="Override saved self-optimization profiles path")
+    popt.add_argument("--status", action="store_true", help="List saved verified self-optimization profiles")
+    popt.add_argument("--rollback", action="store_true", help="Instant rollback of saved profile for model")
+    popt.add_argument("--dry-run", action="store_true", help="Preview prequalified candidate matrix without executing trials")
+    popt.add_argument("--json", action="store_true", help="Compact JSON output")
+    popt.set_defaults(fn=cmd_optimize)
 
     pprove = sub.add_parser("prove", help="Generate a reproducible, leak-scrubbed Silicon Receipt JSON + shareable PNG card")
     pprove.add_argument("model", nargs="?", default=None, help="Local GGUF path or discovered model tag")

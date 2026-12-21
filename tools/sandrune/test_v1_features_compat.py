@@ -315,6 +315,31 @@ class TestOllamaCompatAndMeshParity(unittest.TestCase):
                 disc = json.loads(r.read())
                 self.assertEqual(disc["schema"], "sandrune.discovered_models.v1")
                 self.assertTrue(disc["zero_copy"])
+                self.assertIn("by_format", disc)
+                self.assertIn("sidecars", disc)
+
+            # /v1/sandrune/optimize/status & /api/pull live checks (Bet #3 + Ollama pull)
+            with urllib.request.urlopen(f"{base}/v1/sandrune/optimize/status", timeout=5) as r:
+                opt_st = json.loads(r.read())
+                self.assertEqual(opt_st["schema"], "sandrune.self_opt_profiles.v1")
+            req_pull = urllib.request.Request(
+                f"{base}/api/pull",
+                data=json.dumps({"model": "qwen3:4b"}).encode(),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req_pull, timeout=5) as r:
+                pull_res = json.loads(r.read())
+                self.assertEqual(pull_res["status"], "planned")
+                self.assertIn("Qwen3-4B", pull_res["hf_spec"])
+
+            # Bet #2 external server head-to-head benchmark helper live against loopback router
+            import prove as _prove_live
+            ext_bench = _prove_live.benchmark_external_server(base, model="qwen3:4b", max_tokens=8)
+            self.assertEqual(ext_bench["text"], "pong")
+            self.assertGreaterEqual(ext_bench["ttft_ms"], 0.0)
+            self.assertEqual(_prove_live.check_token_parity("pong", "pong"), "PASS")
+            self.assertEqual(_prove_live.check_token_parity("pong", "other"), "FAIL")
 
             # /v1/audio/transcriptions preserves multipart Content-Type boundary & raw bytes verbatim
             boundary = "----SandRunesTestBoundary123"
@@ -707,6 +732,105 @@ class TestViralBetsOneAndTwo(unittest.TestCase):
             )
             self.assertEqual(p3.returncode, 0, p3.stderr)
             self.assertEqual(json.loads(p3.stdout)["schema"], "sandrune.discovered_models.v1")
+
+    def test_bet1_universal_format_first_shards_sidecars_and_safetensors(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            custom = Path(td) / "vault"
+            custom.mkdir()
+            # Multi-shard GGUF (2/2 complete) + sibling .keng + .kloop + LoRA sidecar
+            (custom / "DeepModel-Q4_K_M-00001-of-00002.gguf").write_bytes(b"GGUF" + b"\x00" * 1024)
+            (custom / "DeepModel-Q4_K_M-00002-of-00002.gguf").write_bytes(b"GGUF" + b"\x00" * 2048)
+            (custom / "deep-lora-adapter.gguf").write_bytes(b"GGUF" + b"\x00" * 512)
+            (custom / "memory.keng").write_bytes(b"KENG" + b"\x00" * 256)
+            (custom / "loop.kloop").write_bytes(b"KLOO" + b"\x00" * 128)
+            # Convertible Hugging Face SafeTensors repo
+            st_dir = custom / "MyHFModel"
+            st_dir.mkdir()
+            (st_dir / "config.json").write_text('{"model_type": "qwen2"}', encoding="utf-8")
+            hdr = b'{"weight":{"dtype":"F16","shape":[1],"data_offsets":[0,2]}}'
+            (st_dir / "model.safetensors").write_bytes(len(hdr).to_bytes(8, "little") + hdr + b"\x00\x00")
+
+            host = autoconfig_serve.HostProfile(
+                device_id="test_16g", label="Test 16 GiB", total_ram_gib=16.0,
+                vram_gib=16.0, is_uma=True, vendor="apple", bw_gbs=120.0,
+            )
+            inv = hub_cli.discover_local_models(
+                source="custom",
+                extra_dirs=[custom],
+                host=host,
+                sanitized=True,
+            )
+            self.assertEqual(inv["count"], 2)
+            self.assertEqual(inv["by_format"], {"gguf_sharded": 1, "safetensors_convertible": 1})
+            sharded = next(m for m in inv["models"] if m["format"] == "gguf_sharded")
+            self.assertTrue(sharded["ready_to_run"])
+            self.assertEqual(sharded["shards_present"], 2)
+            self.assertEqual(sharded["shards_total"], 2)
+            self.assertEqual(sharded["size_bytes"], 3080)
+            self.assertEqual(sharded["engram_path"], "memory.keng")
+            self.assertEqual(sharded["kloop_path"], "loop.kloop")
+            conv = next(m for m in inv["models"] if m["format"] == "safetensors_convertible")
+            self.assertFalse(conv["ready_to_run"])
+            self.assertTrue(conv["convertible"])
+            self.assertIn("convert_hf_to_gguf.py", conv["convert_command"])
+            sidecar_kinds = {s["kind"] for s in inv["sidecars"]}
+            self.assertEqual(sidecar_kinds, {"lora", "engram_v2", "kloop"})
+
+    def test_bet3_self_optimize_abba_drift_numerical_and_rollback(self) -> None:
+        import self_optimize
+
+        # 1. Thermal drift (> 8%) aborts safely
+        d_res = self_optimize.evaluate_abba_trial(100.0, 120.0, 118.0, 85.0)
+        self.assertEqual(d_res["state"], "aborted_thermal_drift")
+        self.assertFalse(d_res["accepted"])
+
+        # 2. Numerical mismatch rejected even with huge speedup
+        n_res = self_optimize.evaluate_abba_trial(100.0, 150.0, 150.0, 100.0, numerical_ok=False)
+        self.assertEqual(n_res["state"], "rejected_numerical")
+        self.assertFalse(n_res["accepted"])
+
+        # 3. Noisy trial without strict ABBA dominance retained_default
+        noisy = self_optimize.evaluate_abba_trial(98.0, 108.0, 101.0, 102.0)
+        self.assertEqual(noisy["state"], "retained_default")
+        self.assertFalse(noisy["accepted"])
+
+        # 4. Verified improvement persists and rolls back cleanly
+        with tempfile.TemporaryDirectory() as td:
+            store = Path(td) / "self_opt.json"
+            host = autoconfig_serve.HostProfile(
+                device_id="m4_test", label="Apple M4", total_ram_gib=24.0,
+                vram_gib=24.0, is_uma=True, vendor="metal", bw_gbs=120.0,
+            )
+
+            def fake_eval(cand: object) -> tuple[float, bool]:
+                if cand is None:
+                    return (50.0, True)
+                if getattr(cand, "candidate_id", "") == "metal_ub1024_q8":
+                    return (60.0, True)
+                return (50.5, True)
+
+            res = self_optimize.run_self_optimize(
+                "qwen3-4b.gguf",
+                backend="metal",
+                evaluator=fake_eval,
+                profiles_path=store,
+                host=host,
+            )
+            self.assertEqual(res["state"], "verified_improvement")
+            self.assertEqual(res["winner"]["candidate_id"], "metal_ub1024_q8")
+            self.assertAlmostEqual(res["winner"]["gain_pct"], 20.0, places=1)
+            self.assertEqual(self_optimize.get_optimize_status(store)["count"], 1)
+
+            rb = self_optimize.rollback_profile("qwen3-4b.gguf", backend="metal", profiles_path=store, host=host)
+            self.assertTrue(rb["rolled_back"])
+            self.assertEqual(self_optimize.get_optimize_status(store)["count"], 0)
+
+            p_cli = subprocess.run(
+                [sys.executable, str(TOOLS_SR / "sandrune"), "optimize", "qwen3-4b.gguf", "--dry-run", "--json"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_cli.returncode, 0, p_cli.stderr)
+            self.assertEqual(json.loads(p_cli.stdout)["schema"], "sandrune.self_opt_profiles.v1")
 
 
 if __name__ == "__main__":

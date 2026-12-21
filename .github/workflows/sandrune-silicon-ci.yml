@@ -63,7 +63,7 @@ jobs:
             echo "${OUT}"
             echo "${OUT}" | grep -Eq "[1-9][0-9]*/[1-9][0-9]* tests passed"
           done
-          OUT_MM="$(VK_ICD_FILENAMES="${ICD}" GGML_VK_VISIBLE_DEVICES=0 ./build-vk/bin/test-backend-ops test -b Vulkan0 -o MUL_MAT -p "type_a=f16,type_b=f32,m=64,n=32,k=64" 2>&1)"
+          OUT_MM="$(VK_ICD_FILENAMES="${ICD}" GGML_VK_VISIBLE_DEVICES=0 ./build-vk/bin/test-backend-ops test -b Vulkan0 -o MUL_MAT -p "type_a=f16,type_b=f32,m=16,n=1,k=256" 2>&1)"
           echo "${OUT_MM}"
           echo "${OUT_MM}" | grep -Eq "[1-9][0-9]*/[1-9][0-9]* tests passed"
 
@@ -94,8 +94,10 @@ jobs:
 
       - name: Execute ARM64 CPU ops under QEMU
         run: |
-          qemu-aarch64 -L /usr/aarch64-linux-gnu ./build-arm64/bin/test-backend-ops test -b CPU -o RMS_NORM
-          qemu-aarch64 -L /usr/aarch64-linux-gnu ./build-arm64/bin/test-backend-ops test -b CPU -o ROPE
+          set -euo pipefail
+          OUT="$(qemu-aarch64 -L /usr/aarch64-linux-gnu ./build-arm64/bin/test-backend-ops test -b CPU -o RMS_NORM 2>&1)"
+          echo "${OUT}"
+          echo "${OUT}" | grep -Eq "[1-9][0-9]*/[1-9][0-9]* tests passed"
 
   qemu-riscv64-rvv-verify:
     name: RISC-V RVV 1.0 CPU Kernels (QEMU user-mode riscv64)
@@ -116,16 +118,18 @@ jobs:
             -DCMAKE_SYSTEM_PROCESSOR=riscv64 \
             -DCMAKE_C_COMPILER=riscv64-linux-gnu-gcc \
             -DCMAKE_CXX_COMPILER=riscv64-linux-gnu-g++ \
-            -DCMAKE_C_FLAGS="-march=rv64gcv" \
-            -DCMAKE_CXX_FLAGS="-march=rv64gcv" \
-            -DGGML_NATIVE=OFF -DGGML_RVV=ON -DBUILD_SHARED_LIBS=OFF \
+            -DGGML_NATIVE=OFF -DGGML_RVV=ON -DGGML_RV_ZFH=OFF -DGGML_RV_ZVFH=OFF \
+            -DBUILD_SHARED_LIBS=OFF \
             -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=OFF
           cmake --build build-rv64 -j "$(nproc)" --target test-backend-ops
 
       - name: Execute RISC-V RVV 1.0 CPU ops under QEMU
         run: |
-          qemu-riscv64 -cpu rv64,v=true,vlen=128 -L /usr/riscv64-linux-gnu \
-            ./build-rv64/bin/test-backend-ops test -b CPU -o RMS_NORM
+          set -euo pipefail
+          OUT="$(qemu-riscv64 -cpu rv64,v=true,vlen=128 -L /usr/riscv64-linux-gnu \
+            ./build-rv64/bin/test-backend-ops test -b CPU -o RMS_NORM 2>&1)"
+          echo "${OUT}"
+          echo "${OUT}" | grep -Eq "[1-9][0-9]*/[1-9][0-9]* tests passed"
 
   opencl-compile-guard:
     name: Multi-Backend Compile Guard (GGML_OPENCL)

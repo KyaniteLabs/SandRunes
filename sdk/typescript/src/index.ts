@@ -17,6 +17,7 @@ export interface ChatMessage {
 
 export interface ChatRequest {
   model?: string;
+  draft_model?: string;
   messages: ChatMessage[];
   temperature?: number;
   max_tokens?: number;
@@ -109,6 +110,15 @@ export class SandRunesClient {
 
   meshStatus() {
     return this.requestJson("GET", "/v1/mesh/status");
+  }
+
+  discover(source = "all", sanitized = true) {
+    const flag = sanitized ? "1" : "0";
+    return this.requestJson("GET", `/v1/sandrune/discover?source=${encodeURIComponent(source)}&sanitized=${flag}`);
+  }
+
+  optimizeStatus() {
+    return this.requestJson("GET", "/v1/sandrune/optimize/status");
   }
 
   chat(req: ChatRequest) {
