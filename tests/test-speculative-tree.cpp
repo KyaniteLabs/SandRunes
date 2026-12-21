@@ -240,6 +240,133 @@ void test_prob_tree_deeper_branch_and_exact_rejection() {
     }
 }
 
+void test_specinfer_alg1_k2_and_residual_fallback() {
+    // 1. Exact k=2 target marginal p with SpecInfer Alg. 1 full-vocab updates:
+    //    p = {0.25, 0.25, 0.30, 0.20}, q = {0.50, 0.50, 0.00, 0.00}.
+    //    Half of all i.i.d. draws produce two distinct siblings {0, 1}.
+    //    Because r1 = norm(max(0, p - q)) = {0, 0, 0.6, 0.4} satisfies r2 == r1,
+    //    unique-sibling deduplication has zero bias vs true i.i.d. SpecInfer Alg. 1.
+    {
+        const std::vector<float> p = { 0.25f, 0.25f, 0.30f, 0.20f };
+        const std::vector<float> q = { 0.50f, 0.50f, 0.00f, 0.00f };
+        const int trials = 60000;
+        std::vector<int> counts(4, 0);
+        uint64_t draw_rng = 0x123456789abcdef0ULL;
+
+        for (int t = 0; t < trials; ++t) {
+            const int32_t c1 = (spec_tree_detail::splitmix64_uniform01(draw_rng) < 0.5) ? 0 : 1;
+            const int32_t c2 = (spec_tree_detail::splitmix64_uniform01(draw_rng) < 0.5) ? 0 : 1;
+            spec_draft_tree st(0, 6, 2);
+            CHECK(st.add_child(0, c1, nullptr, q[static_cast<size_t>(c1)]) == spec_tree_status::OK);
+            if (c2 != c1) {
+                CHECK(st.add_child(0, c2, nullptr, q[static_cast<size_t>(c2)]) == spec_tree_status::OK);
+            }
+            const std::vector<std::vector<float>> t_probs(st.size(), p);
+            const std::vector<std::vector<float>> d_probs(st.size(), q);
+            const spec_tree_verify_result vr = st.verify_prob_tree(
+                t_probs, static_cast<uint64_t>(t) * 2654435761ULL + 101ULL, &d_probs);
+            CHECK(vr.ok());
+            const int32_t first = vr.n_accepted() > 0 ? vr.accepted_tokens[0] : vr.bonus_token;
+            CHECK(first >= 0 && first < 4);
+            ++counts[static_cast<size_t>(first)];
+        }
+        for (size_t k = 0; k < 4; ++k) {
+            const double empirical = static_cast<double>(counts[k]) / static_cast<double>(trials);
+            CHECK(std::fabs(empirical - static_cast<double>(p[k])) < 0.01);
+        }
+    }
+
+    // 2. General k=2 sequential full-vocab subtraction:
+    //    p = {0.30, 0.30, 0.30, 0.10}, q = {0.45, 0.45, 0.02, 0.08}.
+    //    After rejecting tok0: r1 = norm(max(0, p - q)) = {0, 0, 14/15, 1/15}.
+    //    After rejecting tok1: r2 = norm(max(0, r1 - q)) = {0, 0, 1.0, 0.0}.
+    //    Every double rejection with draft_probs != nullptr must emit bonus_token == 2.
+    {
+        const std::vector<float> p = { 0.30f, 0.30f, 0.30f, 0.10f };
+        const std::vector<float> q = { 0.45f, 0.45f, 0.02f, 0.08f };
+        spec_draft_tree st(0, 6, 2);
+        CHECK(st.add_child(0, 0, nullptr, q[0]) == spec_tree_status::OK);
+        CHECK(st.add_child(0, 1, nullptr, q[1]) == spec_tree_status::OK);
+        const std::vector<std::vector<float>> t_probs(st.size(), p);
+        const std::vector<std::vector<float>> d_probs(st.size(), q);
+
+        int rejected_both = 0;
+        int bonus_tok2 = 0;
+        for (int t = 0; t < 10000; ++t) {
+            const spec_tree_verify_result vr = st.verify_prob_tree(
+                t_probs, static_cast<uint64_t>(t) * 11400714819323198485ULL + 7ULL, &d_probs);
+            CHECK(vr.ok());
+            if (vr.n_accepted() == 0) {
+                ++rejected_both;
+                if (vr.bonus_token == 2) {
+                    ++bonus_tok2;
+                }
+            }
+        }
+        CHECK(rejected_both > 500);
+        CHECK(bonus_tok2 == rejected_both);
+    }
+
+    // 3. p == q edge case: next_sum <= 0 triggers clean fallback without crash.
+    {
+        const std::vector<float> pq = { 0.5f, 0.5f };
+        spec_draft_tree st(0, 4, 2);
+        CHECK(st.add_child(0, 0, nullptr, 0.5f) == spec_tree_status::OK);
+        const std::vector<std::vector<float>> probs(st.size(), pq);
+        const spec_tree_verify_result vr = st.verify_prob_tree(probs, 42ULL, &probs);
+        CHECK(vr.ok());
+        const int32_t tok = vr.n_accepted() > 0 ? vr.accepted_tokens[0] : vr.bonus_token;
+        CHECK(tok == 0 || tok == 1);
+    }
+
+    // 4. General k=2 i.i.d. sampling with unique-sibling tree matches exact analytical
+    //    unique-sibling marginal {0.3, 0.3, 0.291, 0.109} (0.009 shift when c1 == c2 is skipped).
+    {
+        const std::vector<float> p = { 0.30f, 0.30f, 0.30f, 0.10f };
+        const std::vector<float> q = { 0.45f, 0.45f, 0.02f, 0.08f };
+        const std::vector<double> expected = { 0.30, 0.30, 0.291, 0.109 };
+        const int trials = 60000;
+        std::vector<int> counts(4, 0);
+        uint64_t draw_rng = 0xfeedface01234567ULL;
+
+        auto sample_q = [&](uint64_t & rng) -> int32_t {
+            const double u = spec_tree_detail::splitmix64_uniform01(rng);
+            if (u < 0.45) {
+                return 0;
+            }
+            if (u < 0.90) {
+                return 1;
+            }
+            if (u < 0.92) {
+                return 2;
+            }
+            return 3;
+        };
+
+        for (int t = 0; t < trials; ++t) {
+            const int32_t c1 = sample_q(draw_rng);
+            const int32_t c2 = sample_q(draw_rng);
+            spec_draft_tree st(0, 6, 2);
+            CHECK(st.add_child(0, c1, nullptr, q[static_cast<size_t>(c1)]) == spec_tree_status::OK);
+            if (c2 != c1) {
+                CHECK(st.add_child(0, c2, nullptr, q[static_cast<size_t>(c2)]) == spec_tree_status::OK);
+            }
+            const std::vector<std::vector<float>> t_probs(st.size(), p);
+            const std::vector<std::vector<float>> d_probs(st.size(), q);
+            const spec_tree_verify_result vr = st.verify_prob_tree(
+                t_probs, static_cast<uint64_t>(t) * 2654435761ULL + 31ULL, &d_probs);
+            CHECK(vr.ok());
+            const int32_t first = vr.n_accepted() > 0 ? vr.accepted_tokens[0] : vr.bonus_token;
+            CHECK(first >= 0 && first < 4);
+            ++counts[static_cast<size_t>(first)];
+        }
+        for (size_t k = 0; k < 4; ++k) {
+            const double empirical = static_cast<double>(counts[k]) / static_cast<double>(trials);
+            CHECK(std::fabs(empirical - expected[k]) < 0.01);
+        }
+    }
+}
+
 void test_fail_closed_validation() {
     // Invalid construction configs.
     spec_draft_tree bad_nodes(0, 0, 4);
@@ -284,10 +411,14 @@ void test_fail_closed_validation() {
     CHECK(diff_parent.add_child(p2, 99) == spec_tree_status::OK);
     CHECK(diff_parent.verify_invariants());
 
-    // Position overflow guard.
+    // Position overflow and negative base_pos guards.
     spec_tree_attention_mask ovf_mask;
     CHECK(tree.build_tree_attention_mask(std::numeric_limits<int64_t>::max(), ovf_mask) ==
           spec_tree_status::ERR_ALLOC_OVERFLOW);
+    spec_tree_attention_mask neg_mask;
+    CHECK(tree.build_tree_attention_mask(-1, neg_mask) ==
+          spec_tree_status::ERR_ALLOC_OVERFLOW);
+    CHECK(neg_mask.n_nodes == 0);
 
     // Greedy/prob verification size mismatch and invalid distributions.
     CHECK(tree.verify_greedy_tree({ 1, 2 }).status == spec_tree_status::ERR_SIZE_MISMATCH);
@@ -306,6 +437,10 @@ void test_fail_closed_validation() {
     CHECK(tree.verify_prob_tree(tiny_vocab, 1ULL).status == spec_tree_status::ERR_INVALID_TOKEN);
     CHECK(tree.verify_prob_tree(std::vector<std::vector<float>>(2), 1ULL).status ==
           spec_tree_status::ERR_SIZE_MISMATCH);
+    // Ragged target_probs rows must be rejected with ERR_SIZE_MISMATCH.
+    std::vector<std::vector<float>> ragged(4, std::vector<float>(25, 0.04f));
+    ragged[2].push_back(0.04f);
+    CHECK(tree.verify_prob_tree(ragged, 1ULL).status == spec_tree_status::ERR_SIZE_MISMATCH);
 
     // Corrupted mask must fail verify_invariants().
     spec_tree_attention_mask mask;
@@ -429,6 +564,7 @@ int main() {
     run_test("medusa_lookahead_tree_and_mask", test_medusa_lookahead_tree_and_mask);
     run_test("greedy_tree_accepts_deeper_branch_and_compacts_kv", test_greedy_tree_accepts_deeper_branch_and_compacts_kv);
     run_test("prob_tree_deeper_branch_and_exact_rejection", test_prob_tree_deeper_branch_and_exact_rejection);
+    run_test("specinfer_alg1_k2_and_residual_fallback", test_specinfer_alg1_k2_and_residual_fallback);
     run_test("fail_closed_validation", test_fail_closed_validation);
     run_test("fuzz_2000_random_trees", test_fuzz_2000_random_trees);
 

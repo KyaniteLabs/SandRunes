@@ -205,7 +205,7 @@ inline int32_t sample_categorical(
 }
 
 inline bool safe_add_pos(int64_t base_pos, int32_t depth, int64_t & out) {
-    if (depth < 0) {
+    if (base_pos < 0 || depth < 0) {
         return false;
     }
     const int64_t d = static_cast<int64_t>(depth);
@@ -510,11 +510,17 @@ public:
 
     // Single-pass probabilistic tree verification with deterministic RNG seed.
     // target_probs[i] holds the unnormalized or normalized non-negative target
-    // distribution at node i. When draft_probs is null, each child uses its
-    // stored node.draft_prob and rejects decrement residual r[tok] by q.
-    // When draft_probs is provided (same shape as target_probs), each child
-    // uses draft_probs[parent][tok] and full rejection samples the bonus token
-    // from the exact residual max(0, p - q) (falling back to r then p if zero).
+    // distribution at node i (all rows must share the same vocab length).
+    // When draft_probs is provided (same shape as target_probs), rejection
+    // implements SpecInfer Alg. 1 full-vocab residual updates:
+    //   r[v] = max(0, r[v] - q[v]), renormalized after each rejected sibling.
+    // This yields exact target marginal == p for i.i.d. draft draws from q
+    // (note: spec_draft_tree enforces unique siblings, so duplicate draws
+    // must be handled at the caller if strict i.i.d. equivalence is required).
+    // If sum(r) <= 0 after subtraction, sibling verification stops and the
+    // bonus token is sampled from the last valid residual (falling back to p).
+    // When draft_probs is null, the scalar-probability fallback uses each
+    // child's stored node.draft_prob and decrements only residual[tok].
     spec_tree_verify_result verify_prob_tree(
             const std::vector<std::vector<float>> & target_probs,
             uint64_t                                seed,
@@ -545,6 +551,10 @@ public:
         }
 
         for (size_t i = 0; i < n; ++i) {
+            if (i > 0 && target_probs[i].size() != target_probs[0].size()) {
+                res.status = spec_tree_status::ERR_SIZE_MISMATCH;
+                return res;
+            }
             if (!spec_tree_detail::normalize_distribution(target_probs[i], norm_target[i])) {
                 res.status = spec_tree_status::ERR_INVALID_DISTRIBUTION;
                 return res;
@@ -606,22 +616,33 @@ public:
                     accepted_child = true;
                     break;
                 }
-                residual[tok] = std::max(0.0, residual[tok] - q_tok);
+                if (draft_probs != nullptr) {
+                    const std::vector<double> & q = norm_draft[u];
+                    std::vector<double> next_res(residual.size(), 0.0);
+                    double next_sum = 0.0;
+                    for (size_t t = 0; t < residual.size(); ++t) {
+                        const double rv = std::max(0.0, residual[t] - q[t]);
+                        next_res[t] = rv;
+                        next_sum += rv;
+                    }
+                    if (!std::isfinite(next_sum) || next_sum <= 0.0) {
+                        // Keep the last valid normalized residual and stop trying
+                        // further siblings so the bonus sample falls back cleanly.
+                        break;
+                    }
+                    const double inv_sum = 1.0 / next_sum;
+                    for (double & rv : next_res) {
+                        rv *= inv_sum;
+                    }
+                    residual = std::move(next_res);
+                } else {
+                    residual[tok] = std::max(0.0, residual[tok] - q_tok);
+                }
             }
 
             if (!accepted_child) {
                 int32_t bonus = -1;
-                if (draft_probs != nullptr) {
-                    const std::vector<double> & q = norm_draft[u];
-                    std::vector<double> exact_res(p.size(), 0.0);
-                    for (size_t t = 0; t < p.size(); ++t) {
-                        exact_res[t] = std::max(0.0, p[t] - q[t]);
-                    }
-                    if (spec_tree_detail::vector_sum(exact_res) > 0.0) {
-                        bonus = spec_tree_detail::sample_categorical(exact_res, rng);
-                    }
-                }
-                if (bonus < 0 && spec_tree_detail::vector_sum(residual) > 0.0) {
+                if (spec_tree_detail::vector_sum(residual) > 0.0) {
                     bonus = spec_tree_detail::sample_categorical(residual, rng);
                 }
                 if (bonus < 0) {
