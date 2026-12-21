@@ -299,6 +299,8 @@ def check_formal(errors: list[str], skip_formal: bool) -> int | None:
         "tools/sandrune/verify_sp01_adaptive_draft.py",
         "tools/sandrune/verify_draft_vocab_cap.py",
         "tools/sandrune/verify_server_fsm.py",
+        "tools/sandrune/verify_constrained_proof.py",
+        "tools/sandrune/verify_fleet_failover.py",
     ):
         extra = REPO / extra_rel
         if extra.name == "verify_agx_pipeline.py" and not all(
@@ -441,12 +443,40 @@ def check_structural_invariants(errors: list[str], pkg_ver: str | None) -> None:
     else:
         ok(f"PKGBUILD packages all {len(required_pkg_assets)} required runtime assets")
 
-    # 3. Verify all GitHub Actions workflows pin external actions to 40-hex SHAs & declare permissions
+    # 3. Verify all GitHub Actions workflows parse as valid YAML, pin external actions to 40-hex SHAs & declare permissions
     wf_dir = REPO / ".github/workflows"
     if wf_dir.is_dir():
         wf_issues: list[str] = []
+        try:
+            import yaml as _yaml  # type: ignore[import-not-found]
+        except ImportError:
+            _yaml = None
         for wf in sorted(wf_dir.glob("*.yml")):
             txt = wf.read_text(encoding="utf-8")
+            if _yaml is not None:
+                try:
+                    parsed_wf = _yaml.safe_load(txt)
+                    if not isinstance(parsed_wf, dict):
+                        wf_issues.append(f"{wf.name}: YAML root is not a mapping")
+                except _yaml.YAMLError as exc:
+                    wf_issues.append(f"{wf.name}: YAML syntax error: {exc}")
+            # Pure-stdlib shift-left check: forbid unindented heredoc delimiters inside run: | blocks
+            in_run_block = False
+            run_indent = 0
+            for lineno, raw_line in enumerate(txt.splitlines(), 1):
+                stripped = raw_line.strip()
+                if not stripped:
+                    continue
+                cur_indent = len(raw_line) - len(raw_line.lstrip(" "))
+                if in_run_block:
+                    if cur_indent <= run_indent:
+                        # A valid YAML key/list item ends the block; column-0 shell lines (#!, LAUNCH, @echo, etc.) are syntax errors.
+                        if cur_indent == 0 and not re.match(r"^[A-Za-z0-9_-]+\s*:", raw_line) and not raw_line.startswith("# "):
+                            wf_issues.append(f"{wf.name}:{lineno}: unindented line inside YAML run block: {raw_line[:40]!r}")
+                        in_run_block = False
+                if re.match(r"^\s+run:\s*\|\s*$", raw_line):
+                    in_run_block = True
+                    run_indent = cur_indent
             if not re.search(r"^permissions:", txt, re.M):
                 wf_issues.append(f"{wf.name}: missing top-level permissions:")
             for m in re.finditer(r"^\s*-?\s*uses:\s*([^\s#]+)", txt, re.M):
@@ -456,9 +486,9 @@ def check_structural_invariants(errors: list[str], pkg_ver: str | None) -> None:
                 if not re.search(r"@[0-9a-f]{40}$", ref):
                     wf_issues.append(f"{wf.name}: unpinned action '{ref}'")
         if wf_issues:
-            fail(errors, "GitHub workflow supply-chain check failed:\n  " + "\n  ".join(wf_issues))
+            fail(errors, "GitHub workflow YAML & supply-chain check failed:\n  " + "\n  ".join(wf_issues))
         else:
-            ok("GitHub Actions workflows SHA-pinned with explicit permissions")
+            ok("GitHub Actions workflows valid YAML, SHA-pinned, and have explicit permissions")
 
     # 4. AST-verify loopback-only ENTRY guards in ui_server.py (P2-32: reject dead/late guards)
     ui_srv = REPO / "tools/sandrune/ui_server.py"
@@ -1079,26 +1109,36 @@ def check_shift_left_v1_guardrails(errors: list[str]) -> None:
         else:
             ok(f"All {len(cpp_env_vars)} C++ SANDRUNE/GGML_VK getenv() vars synced with CLI and docs/sandrune/ENV-VARS.md")
 
-    # 6. Viral Bets #1 & #2 presence (zero-copy discovery + sandrunes prove receipt/PNG).
+    # 6. Viral Bets #1-#5 presence (universal discovery, prove, ABBA self-optimize, constrained proof, fleet failover).
     hub_py = REPO / "tools/sandrune/hub_cli.py"
     prove_py = REPO / "tools/sandrune/prove.py"
+    opt_py = REPO / "tools/sandrune/self_optimize.py"
+    cp_py = REPO / "tools/sandrune/constrained_proof.py"
+    fo_py = REPO / "tools/sandrune/fleet_orchestrator.py"
     if not hub_py.is_file() or "def discover_local_ggufs(" not in hub_py.read_text(encoding="utf-8"):
         fail(errors, "tools/sandrune/hub_cli.py missing discover_local_ggufs() (Bet #1)")
     elif not prove_py.is_file() or "def render_prove_card_png(" not in prove_py.read_text(encoding="utf-8"):
         fail(errors, "tools/sandrune/prove.py missing render_prove_card_png() (Bet #2)")
+    elif not opt_py.is_file() or "def run_self_optimize(" not in opt_py.read_text(encoding="utf-8"):
+        fail(errors, "tools/sandrune/self_optimize.py missing run_self_optimize() (Bet #3)")
+    elif not cp_py.is_file() or "def evaluate_zero_swap_gate(" not in cp_py.read_text(encoding="utf-8"):
+        fail(errors, "tools/sandrune/constrained_proof.py missing evaluate_zero_swap_gate() (Bet #4)")
+    elif not fo_py.is_file() or "class FleetFailoverFSM" not in fo_py.read_text(encoding="utf-8"):
+        fail(errors, "tools/sandrune/fleet_orchestrator.py missing FleetFailoverFSM (Bet #5)")
     else:
-        ok("Viral Bet #1 (zero-copy GGUF discovery) and Bet #2 (sandrunes prove receipt+PNG) wired")
+        ok("All 5 viral bets wired (discovery, prove, ABBA self-optimize, constrained proof, fleet failover FSM)")
 
-    # 7. Zero broad silent exception swallows in owned non-test Python files (#289).
-    # ui_server.py and sandrune-tui are tracked on the parallel UI branch; enforced strictly across all other files.
-    swallow_ui_pending = {"tools/sandrune/ui_server.py", "tools/sandrune/sandrune-tui"}
+    # 7. Zero broad silent exception swallows in ALL non-test Python files under tools/sandrune/ (#289).
     swallow_hits: list[str] = []
-    scan_py = sorted((REPO / "tools/sandrune").rglob("*.py")) + [REPO / "tools/sandrune/sandrune"]
+    scan_py = sorted((REPO / "tools/sandrune").rglob("*.py")) + [
+        REPO / "tools/sandrune/sandrune",
+        REPO / "tools/sandrune/sandrune-tui",
+    ]
     for pf in scan_py:
         if not pf.is_file():
             continue
         rel_pf = str(pf.relative_to(REPO)).replace("\\", "/")
-        if rel_pf in swallow_ui_pending or "/test_" in f"/{rel_pf}" or pf.name.startswith(("test_", "verify_")):
+        if "/test_" in f"/{rel_pf}" or pf.name.startswith(("test_", "verify_")):
             continue
         src_pf = pf.read_text(encoding="utf-8")
         lines_pf = src_pf.splitlines()
@@ -1126,7 +1166,7 @@ def check_shift_left_v1_guardrails(errors: list[str]) -> None:
     if swallow_hits:
         fail(errors, f"Unannotated broad silent exception swallow(s) (#289): {', '.join(swallow_hits[:10])}")
     else:
-        ok("Zero unannotated broad silent Python exception swallows in non-test owned tools/sandrune/")
+        ok("Zero unannotated broad silent Python exception swallows across ALL non-test tools/sandrune/ files")
 
     # 8. Explicit server-context multiplier FSM wired & formally verified (#290).
     fsm_hdr = REPO / "tools/server/server-sandrune-fsm.h"

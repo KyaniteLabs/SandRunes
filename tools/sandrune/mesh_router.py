@@ -4442,6 +4442,46 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
             except Exception as exc:
                 self._send_json(500, {"error": f"optimize status failed: {exc}"})
             return
+        if path == "/v1/sandrune/constrained-plan":
+            try:
+                from urllib.parse import parse_qs as _parse_qs, urlsplit as _urlsplit
+                import autoconfig_serve as _acfg
+                import constrained_proof as _cp
+                qs = _parse_qs(_urlsplit(self.path).query)
+                hw = _acfg.probe_host_profile()
+                ram_q = float((qs.get("ram_gib") or [str(hw.total_ram_gib)])[0])
+                ctx_q = int((qs.get("ctx") or ["8192"])[0])
+                kv_q = str((qs.get("kv_type") or ["q8_0"])[0])
+                mat = _cp.recommend_constrained_matrix(
+                    ram_gib=ram_q,
+                    is_uma=bool(hw.is_uma),
+                    n_ctx=ctx_q,
+                    kv_type=kv_q,
+                    hardware_label=hw.label,
+                )
+                self._send_json(200, mat)
+            except ValueError as exc:
+                self._send_json(400, {"error": _sanitize_text(exc, 160)})
+            except Exception as exc:
+                self._send_json(500, {"error": _sanitize_text(exc, 160)})
+            return
+        if path == "/v1/sandrune/fleet/plan":
+            try:
+                from urllib.parse import parse_qs as _parse_qs, urlsplit as _urlsplit
+                import fleet_orchestrator as _fo
+                qs = _parse_qs(_urlsplit(self.path).query)
+                mode_q = str((qs.get("mode") or ["auto"])[0])
+                w_q = float((qs.get("weights_gib") or ["8.0"])[0])
+                topo_nodes = list((srv.get_topology() or {}).get("nodes") or [])
+                if not topo_nodes:
+                    topo_nodes, _demo_model = _fo._default_demo_cluster()
+                plan = _fo.plan_fleet_execution(topo_nodes, {"weights_gib": w_q}, requested_mode=mode_q)
+                self._send_json(200, plan)
+            except ValueError as exc:
+                self._send_json(400, {"error": _sanitize_text(exc, 160)})
+            except Exception as exc:
+                self._send_json(500, {"error": _sanitize_text(exc, 160)})
+            return
         if path == "/v1/mesh/calls":
             snap = srv.router.hub.snapshot_payload()
             snap["control"] = srv.router.control_state()
@@ -4579,6 +4619,9 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
             "/api/show",
             "/api/pull",
             "/v1/sandrune/optimize",
+            "/v1/sandrune/constrained-plan",
+            "/v1/sandrune/fleet/plan",
+            "/v1/sandrune/fleet/failover-drill",
         ):
             body_limit = MAX_INFERENCE_BODY_BYTES
         elif path == "/v1/mesh/control":
@@ -4670,6 +4713,77 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
                     res_opt = _self_opt.run_self_optimize(model_key, backend=backend, dry_run=True)
                 self._send_json(200, res_opt)
             except ValueError as exc:
+                self._send_json(400, {"error": _sanitize_text(exc, 160)})
+            except Exception as exc:
+                self._send_json(500, {"error": _sanitize_text(exc, 160)})
+            return
+        if path == "/v1/sandrune/constrained-plan":
+            try:
+                import autoconfig_serve as _acfg
+                import constrained_proof as _cp
+                hw = _acfg.probe_host_profile()
+                plan = _cp.estimate_constrained_plan(
+                    model_name=str(body.get("model_name") or body.get("model") or "custom-model"),
+                    params_b=float(body.get("params_b", 27.0)),
+                    active_params_b=float(body["active_params_b"]) if body.get("active_params_b") is not None else None,
+                    quant=str(body.get("quant") or "Q1_0_SB8"),
+                    ram_gib=float(body.get("ram_gib", hw.total_ram_gib)),
+                    vram_gib=float(body["vram_gib"]) if body.get("vram_gib") is not None else None,
+                    is_uma=bool(body.get("is_uma", hw.is_uma)),
+                    n_ctx=int(body.get("n_ctx", body.get("ctx", 8192))),
+                    kv_type=str(body.get("kv_type") or "q8_0"),
+                    hardware_label=str(body.get("hardware_label") or hw.label),
+                )
+                self._send_json(200, plan.to_dict())
+            except (ValueError, TypeError) as exc:
+                self._send_json(400, {"error": _sanitize_text(exc, 160)})
+            except Exception as exc:
+                self._send_json(500, {"error": _sanitize_text(exc, 160)})
+            return
+        if path == "/v1/sandrune/fleet/plan":
+            try:
+                import fleet_orchestrator as _fo
+                nodes_in = body.get("nodes")
+                if not isinstance(nodes_in, list) or not nodes_in:
+                    nodes_in = list((srv.get_topology() or {}).get("nodes") or [])
+                if not nodes_in:
+                    nodes_in, _dm = _fo._default_demo_cluster()
+                model_in = body.get("model") if isinstance(body.get("model"), dict) else {"weights_gib": float(body.get("weights_gib", 18.0))}
+                plan = _fo.plan_fleet_execution(
+                    nodes_in,
+                    model_in,
+                    requested_mode=str(body.get("mode") or "auto"),
+                    act_quant=str(body.get("act_quant") or "q8_0"),
+                    reserve_frac=float(body.get("reserve_frac", 0.10)),
+                )
+                self._send_json(200, plan)
+            except (ValueError, TypeError) as exc:
+                self._send_json(400, {"error": _sanitize_text(exc, 160)})
+            except Exception as exc:
+                self._send_json(500, {"error": _sanitize_text(exc, 160)})
+            return
+        if path == "/v1/sandrune/fleet/failover-drill":
+            try:
+                import fleet_orchestrator as _fo
+                drop_peer = str(body.get("drop_peer_id") or body.get("drop") or "").strip()
+                if not drop_peer:
+                    self._send_json(400, {"error": "drop_peer_id is required"})
+                    return
+                nodes_in = body.get("nodes")
+                if not isinstance(nodes_in, list) or not nodes_in:
+                    nodes_in = list((srv.get_topology() or {}).get("nodes") or [])
+                if not nodes_in:
+                    nodes_in, _dm = _fo._default_demo_cluster()
+                model_in = body.get("model") if isinstance(body.get("model"), dict) else {"weights_gib": float(body.get("weights_gib", 18.0))}
+                rec = _fo.run_deterministic_failover_drill(
+                    nodes_in,
+                    model_in,
+                    drop_peer_id=drop_peer,
+                    requested_mode=str(body.get("mode") or "auto"),
+                    reserve_frac=float(body.get("reserve_frac", 0.10)),
+                )
+                self._send_json(200, rec)
+            except (ValueError, TypeError, RuntimeError) as exc:
                 self._send_json(400, {"error": _sanitize_text(exc, 160)})
             except Exception as exc:
                 self._send_json(500, {"error": _sanitize_text(exc, 160)})

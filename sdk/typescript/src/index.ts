@@ -121,6 +121,24 @@ export class SandRunesClient {
     return this.requestJson("GET", "/v1/sandrune/optimize/status");
   }
 
+  constrainedPlan(spec?: Record<string, unknown>) {
+    if (!spec) {
+      return this.requestJson("GET", "/v1/sandrune/constrained-plan");
+    }
+    return this.requestJson("POST", "/v1/sandrune/constrained-plan", spec);
+  }
+
+  fleetPlan(spec?: Record<string, unknown>) {
+    if (!spec) {
+      return this.requestJson("GET", "/v1/sandrune/fleet/plan");
+    }
+    return this.requestJson("POST", "/v1/sandrune/fleet/plan", spec);
+  }
+
+  fleetFailoverDrill(spec: { drop_peer_id: string; nodes?: Array<Record<string, unknown>>; model?: Record<string, unknown>; mode?: string }) {
+    return this.requestJson("POST", "/v1/sandrune/fleet/failover-drill", spec);
+  }
+
   chat(req: ChatRequest) {
     const { priority, route, ...payload } = req;
     return this.requestJson(
