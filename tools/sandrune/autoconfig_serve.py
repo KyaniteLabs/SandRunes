@@ -112,27 +112,82 @@ def _detect_total_ram_gib() -> float:
     return 16.0
 
 
+def _read_dt_text(path: str) -> str:
+    try:
+        raw = Path(path).read_bytes()
+        return raw.replace(b"\x00", b" ").decode("utf-8", errors="ignore").strip().lower()
+    except OSError:
+        return ""
+
+
+def _detect_linux_silicon(arch: str, ram_gib: float) -> tuple[str, str, str, float, bool]:
+    """Detect real Linux silicon instead of blindly assuming Honeykrisp on all ARM64."""
+    dt_compat = _read_dt_text("/proc/device-tree/compatible")
+    dt_model = _read_dt_text("/proc/device-tree/model")
+    vk_files = os.environ.get("VK_DRIVER_FILES", "").lower()
+
+    if arch in ("arm64", "aarch64"):
+        if "apple," in dt_compat or "asahi" in vk_files or "honeykrisp" in vk_files:
+            bw = 166.9 if ram_gib >= 16.0 else 62.3
+            return ("honeykrisp", f"hk_{arch}_{int(round(ram_gib))}g", f"Apple Silicon Linux Honeykrisp {ram_gib:.0f} GiB", bw, True)
+        if "nvidia,tegra" in dt_compat or "jetson" in dt_model or "orin" in dt_model:
+            bw = 102.0 if ram_gib >= 16.0 else 68.0
+            return ("nvidia", f"jetson_{arch}_{int(round(ram_gib))}g", f"NVIDIA Jetson Orin {ram_gib:.0f} GiB", bw, True)
+        if "rockchip,rk3588" in dt_compat or "rk3588" in dt_model:
+            return ("rockchip", f"rk3588_{int(round(ram_gib))}g", f"Rockchip RK3588 SBC {ram_gib:.0f} GiB", 34.0, True)
+        if "raspberrypi," in dt_compat or "raspberry pi" in dt_model:
+            bw = 17.0 if "5" in dt_model else 12.0
+            return ("broadcom", f"rpi_{arch}_{int(round(ram_gib))}g", f"Raspberry Pi {ram_gib:.0f} GiB", bw, True)
+        if "qcom," in dt_compat or "snapdragon" in dt_model or Path("/dev/fastrpc-cdsp").exists():
+            return ("qualcomm", f"qcom_{arch}_{int(round(ram_gib))}g", f"Qualcomm Snapdragon Linux {ram_gib:.0f} GiB", 100.0, True)
+        return ("arm64_generic", f"linux_{arch}_{int(round(ram_gib))}g", f"Linux ARM64 {ram_gib:.0f} GiB", 40.0, True)
+
+    if arch in ("riscv64", "riscv32"):
+        return ("riscv", f"linux_{arch}_{int(round(ram_gib))}g", f"Linux RISC-V {ram_gib:.0f} GiB", 20.0, True)
+
+    if Path("/sys/class/drm/card0/device/vendor").is_file():
+        drm_vendor = _read_dt_text("/sys/class/drm/card0/device/vendor")
+        drm_dev = _read_dt_text("/sys/class/drm/card0/device/device")
+        dmi_prod = _read_dt_text("/sys/class/dmi/id/product_name")
+        if "0x10de" in drm_vendor:
+            return ("nvidia", f"nvidia_linux_{int(round(ram_gib))}g", f"NVIDIA Linux {arch} {ram_gib:.0f} GiB", 240.0, False)
+        if "0x1002" in drm_vendor:
+            if "0x163f" in drm_dev or "jupiter" in dmi_prod or "galileo" in dmi_prod:
+                return ("amd", "steamdeck_rdna2", f"AMD Steam Deck RDNA2 {ram_gib:.0f} GiB (UMA)", 84.1, True)
+            return ("amd", f"amd_linux_{int(round(ram_gib))}g", f"AMD Radeon Linux {arch} {ram_gib:.0f} GiB", 160.0, False)
+        if "0x8086" in drm_vendor:
+            # Intel integrated GPUs share host memory (UMA); discrete Arc carries dedicated VRAM.
+            intel_is_uma = not Path("/sys/class/drm/card0/device/mem_info_vram_total").is_file()
+            return ("intel", f"intel_linux_{int(round(ram_gib))}g", f"Intel Graphics Linux {arch} {ram_gib:.0f} GiB", 64.0, intel_is_uma)
+
+    return ("unknown", f"generic_linux_{arch}_{int(round(ram_gib))}g", f"Generic linux {arch} {ram_gib:.0f} GiB", 50.0, False)
+
+
 def probe_host_profile() -> HostProfile:
     """Best-effort live host probe with honest conservative defaults."""
     os_name = platform.system().lower()
     arch = platform.machine().lower()
     ram_gib = _detect_total_ram_gib()
-    is_uma = arch in ("arm64", "aarch64") and os_name in ("darwin", "linux")
-    vendor = "apple" if os_name == "darwin" and arch in ("arm64", "aarch64") else (
-        "honeykrisp" if os_name == "linux" and arch in ("arm64", "aarch64") else "unknown"
-    )
-    if vendor == "apple":
+    if os_name == "darwin" and arch in ("arm64", "aarch64"):
+        vendor = "apple"
         label = f"Apple Silicon {ram_gib:.0f} GiB (Metal)"
         bw_gbs = 120.0 if ram_gib >= 24.0 else 68.25
         dev_id = f"apple_{arch}_{int(round(ram_gib))}g"
-    elif vendor == "honeykrisp":
-        label = f"ARM64 Linux Honeykrisp {ram_gib:.0f} GiB"
-        bw_gbs = 166.9 if ram_gib >= 16.0 else 62.3
-        dev_id = f"hk_{arch}_{int(round(ram_gib))}g"
+        is_uma = True
+    elif os_name == "linux":
+        vendor, dev_id, label, bw_gbs, is_uma = _detect_linux_silicon(arch, ram_gib)
+    elif os_name == "windows" and arch in ("arm64", "aarch64"):
+        vendor = "qualcomm"
+        label = f"Windows ARM64 {ram_gib:.0f} GiB"
+        bw_gbs = 100.0
+        dev_id = f"win_arm64_{int(round(ram_gib))}g"
+        is_uma = True
     else:
+        vendor = "unknown"
         label = f"Generic {os_name} {arch} {ram_gib:.0f} GiB"
         bw_gbs = 50.0
         dev_id = f"generic_{os_name}_{arch}_{int(round(ram_gib))}g"
+        is_uma = False
     return HostProfile(
         device_id=dev_id,
         label=label,

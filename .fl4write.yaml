@@ -1,0 +1,17 @@
+# FL4WRITE quality & verification gate configuration for SandRunes
+version: 1
+project: SandRunes
+language_gates:
+  python:
+    lint: "pyflakes tools/sandrune/hub_cli.py tools/sandrune/ollama_compat.py tools/sandrune/silicon_receipt.py tools/sandrune/autoconfig_serve.py"
+    test: "python3 -m unittest tools/sandrune/test_v1_features_compat.py tools/sandrune/test_universal_autotune.py"
+  cpp:
+    ascii_comments_only: true
+    forbid_raw_assert_in_non_test: true
+    mobile_autotune_test: "c++ -std=c++17 -O2 -Wall -Wextra -Werror -Imobile/common mobile/tests/test_mobile_autotune.cpp -o /tmp/test_mobile_autotune && /tmp/test_mobile_autotune"
+    mobile_sampler_test: "c++ -std=c++17 -O2 -Wall -Wextra -Werror -Imobile/common mobile/tests/test_mobile_sampler.cpp -o /tmp/test_mobile_sampler && /tmp/test_mobile_sampler"
+  swift:
+    swift_version: 6
+    typecheck: "python3 -c 'import subprocess, tempfile, pathlib; stub = pathlib.Path(tempfile.mkstemp(suffix=\".swift\")[1]); stub.write_text(\"import Foundation\\npublic struct SandruneReplyTiming: Equatable, Sendable { public let generatedTokens: Int; public let reusedTokens: Int; public let timeToFirstToken: Double; public let decodeDuration: Double }\\npublic struct SandruneChatMessage: Identifiable, Equatable, Sendable { public enum Role: String, Equatable, Sendable { case user, assistant, system }; public let id: UUID; public let role: Role; public let content: String; public let tokensPerSecond: Double?; public let timestamp: Date }\\n\"); rc = subprocess.call([\"xcrun\", \"--sdk\", \"iphonesimulator\", \"swiftc\", \"-swift-version\", \"6\", \"-typecheck\", \"-target\", \"arm64-apple-ios16.0-simulator\", \"-Xcc\", \"-fmodules\", \"-I\", \"mobile/ios/include\", \"mobile/ios/Sources/SandruneKit/SandruneEngine.swift\", \"mobile/ios/Sources/SandruneKit/Mesh/SandruneMesh.swift\", str(stub)]); stub.unlink(missing_ok=True); raise SystemExit(rc)'"
+preflight:
+  command: "python3 tools/sandrune/preflight_check.py --strict-invariants --base HEAD"

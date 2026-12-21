@@ -880,6 +880,87 @@ def check_git_diff_and_ascii(errors: list[str], base: str) -> None:
         ok("No new raw assert() added in non-test C/C++/ObjC")
 
 
+def check_shift_left_v1_guardrails(errors: list[str]) -> None:
+    """Shift-left gates for #285, #288, and #292 so mobile/mesh/release regressions fail at PR time."""
+    # 1. Every _sandrune*._tcp service browsed in Swift must be declared in iOS Info.plist NSBonjourServices.
+    swift_mesh = REPO / "mobile/ios/Sources/SandruneKit/Mesh/SandruneMesh.swift"
+    ios_plist = REPO / "mobile/ios/App/Info.plist"
+    kt_mesh = REPO / "mobile/android/kotlin/tech/kyanitelabs/sandrune/SandruneMeshClient.kt"
+    if swift_mesh.is_file() and ios_plist.is_file():
+        sw_txt = swift_mesh.read_text(encoding="utf-8")
+        pl_txt = ios_plist.read_text(encoding="utf-8")
+        browsed = sorted(set(re.findall(r'"(_sandrune[a-z0-9-]*\._tcp)"', sw_txt)))
+        missing_bonjour = [svc for svc in browsed if f"<string>{svc}</string>" not in pl_txt]
+        if missing_bonjour:
+            fail(errors, f"mobile/ios/App/Info.plist NSBonjourServices missing browsed service(s): {missing_bonjour}")
+        else:
+            ok(f"iOS Info.plist NSBonjourServices covers all {len(browsed)} browsed _sandrune*._tcp services")
+        if "manifest.servers" not in sw_txt:
+            fail(errors, "SandruneMesh.swift does not consume manifest.servers[].port (hardcoded 8080 regression)")
+        else:
+            ok("SandruneMesh.swift resolves manifest.servers[].port")
+    if kt_mesh.is_file():
+        kt_txt = kt_mesh.read_text(encoding="utf-8")
+        if "manifest.servers" not in kt_txt:
+            fail(errors, "SandruneMeshClient.kt does not consume manifest.servers[].port (hardcoded 8080 regression)")
+        else:
+            ok("SandruneMeshClient.kt resolves manifest.servers[].port")
+
+    # 2. iOS CI must enforce Swift 6 language-mode typechecking (#292).
+    ios_ci = REPO / ".github/workflows/sandrune-ios.yml"
+    if ios_ci.is_file():
+        ios_ci_txt = ios_ci.read_text(encoding="utf-8")
+        if "-swift-version 6" not in ios_ci_txt:
+            fail(errors, ".github/workflows/sandrune-ios.yml missing -swift-version 6 compile check")
+        else:
+            ok("iOS CI enforces Swift 6 language-mode typecheck")
+
+    # 3. Release workflow must exclude test_*.py, build ggml-rpc-server (never nonexistent rpc-server),
+    # and run post-extraction smoke validation (#288).
+    rel_ci = REPO / ".github/workflows/sandrune-release.yml"
+    if rel_ci.is_file():
+        rel_txt = rel_ci.read_text(encoding="utf-8")
+        if re.search(r"(?<![a-zA-Z0-9_-])rpc-server(?![a-zA-Z0-9_-])", rel_txt):
+            fail(errors, ".github/workflows/sandrune-release.yml references nonexistent target 'rpc-server' (use ggml-rpc-server)")
+        elif "ggml-rpc-server" not in rel_txt or "! -name 'test_*.py'" not in rel_txt:
+            fail(errors, ".github/workflows/sandrune-release.yml missing ggml-rpc-server or test_*.py exclusion")
+        else:
+            ok("Release workflow builds ggml-rpc-server, excludes test_*.py, and smoke-tests extracted archive")
+
+    # 4. Mobile anti-loop sampler parity (#293): both iOS and Android must use the shared
+    # penalties + top_k + min_p + prompt llama_sampler_accept chain and ship a C++ regression test.
+    sampler_hdr = REPO / "mobile/common/sandrune_mobile_sampler.h"
+    ios_mm = REPO / "mobile/ios/src/sandrune_ios.mm"
+    android_jni = REPO / "mobile/android/jni/sandrune_jni.cpp"
+    sampler_test = REPO / "mobile/tests/test_mobile_sampler.cpp"
+    if not sampler_hdr.is_file() or not sampler_test.is_file():
+        fail(errors, "Missing mobile/common/sandrune_mobile_sampler.h or mobile/tests/test_mobile_sampler.cpp (#293)")
+    else:
+        hdr_txt = sampler_hdr.read_text(encoding="utf-8")
+        missing_api = [
+            tok for tok in (
+                "llama_sampler_init_penalties",
+                "llama_sampler_init_top_k",
+                "llama_sampler_init_min_p",
+                "llama_sampler_accept",
+            )
+            if tok not in hdr_txt
+        ]
+        if missing_api:
+            fail(errors, f"mobile/common/sandrune_mobile_sampler.h missing anti-loop APIs: {missing_api}")
+        else:
+            ios_txt = ios_mm.read_text(encoding="utf-8") if ios_mm.is_file() else ""
+            and_txt = android_jni.read_text(encoding="utf-8") if android_jni.is_file() else ""
+            bad_mobile: list[str] = []
+            for label, txt in (("iOS sandrune_ios.mm", ios_txt), ("Android sandrune_jni.cpp", and_txt)):
+                if "sandrune_mobile_build_sampler_chain" not in txt or "sandrune_mobile_accept_prompt_tokens" not in txt:
+                    bad_mobile.append(label)
+            if bad_mobile:
+                fail(errors, f"Mobile native bridge missing shared anti-loop sampler chain (#293): {bad_mobile}")
+            else:
+                ok("Mobile iOS + Android share anti-loop sampler chain (penalties/top_k/min_p/accept) with C++ fixture test")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Sandrune deterministic preflight check")
     ap.add_argument("--skip-formal", action="store_true", help="Skip verify_formal.py")
@@ -897,6 +978,7 @@ def main() -> int:
     check_structural_invariants(errors, pkg_ver)
     check_cross_layer_invariants(errors, strict_invariants=args.strict_invariants)
     check_ci_unit_coverage(errors)
+    check_shift_left_v1_guardrails(errors)
     check_git_diff_and_ascii(errors, args.base)
 
     if errors:

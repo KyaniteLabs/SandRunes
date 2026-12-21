@@ -34,6 +34,7 @@
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_sandrune._tcp</string>
+		<string>_sandrune-node._tcp</string>
 	</array>
 	<key>NSAppTransportSecurity</key>
 	<dict>

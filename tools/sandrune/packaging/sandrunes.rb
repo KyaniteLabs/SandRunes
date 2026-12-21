@@ -12,6 +12,7 @@ class Sandrunes < Formula
     cmake_args = [
       "-DCMAKE_BUILD_TYPE=Release",
       "-DBUILD_SHARED_LIBS=ON",
+      "-DGGML_RPC=ON",
       "-DLLAMA_BUILD_EXAMPLES=OFF",
       "-DLLAMA_BUILD_TESTS=OFF",
     ]
@@ -23,7 +24,9 @@ class Sandrunes < Formula
     end
 
     system "cmake", "-S", ".", "-B", "build", *cmake_args
-    system "cmake", "--build", "build", "--target", "llama-server", "llama-bench", "llama-cli"
+    system "cmake", "--build", "build", "--target",
+           "llama-server", "llama-bench", "llama-cli", "llama-quantize",
+           "ggml-rpc-server", "llama-perplexity", "llama-mtmd-cli"
 
     libexec.install Dir["build/bin/*"]
     (libexec/"tools/sandrune").install Dir["tools/sandrune/*"]
@@ -32,10 +35,16 @@ class Sandrunes < Formula
       libexec/"tools/sandrune/sandrune",
       SANDRUNES_BIN_DIR: libexec,
     )
+    (bin/"sandrunes-tui").write_env_script(
+      libexec/"tools/sandrune/sandrune-tui",
+      SANDRUNES_BIN_DIR: libexec,
+    )
     bin.install_symlink "sandrunes" => "sandrune"
+    bin.install_symlink "sandrunes-tui" => "sandrune-tui"
   end
 
   test do
     assert_match "sandrunes", shell_output("#{bin}/sandrunes --help")
+    assert_match "schema", shell_output("#{bin}/sandrunes receipt --json")
   end
 end

@@ -1,0 +1,34 @@
+{
+  "version": "1.0.0",
+  "description": "Cross-vendor local LLM/VLM/Audio inference engine for the silicon you already own.",
+  "homepage": "https://github.com/KyaniteLabs/SandRunes",
+  "license": "MIT",
+  "architecture": {
+    "64bit": {
+      "url": "https://github.com/KyaniteLabs/SandRunes/releases/download/v1.0.0/sandrunes-v1.0.0-windows-x64-vulkan.zip",
+      "extract_dir": "sandrunes-v1.0.0-windows-x64-vulkan"
+    }
+  },
+  "bin": [
+    "bin\\llama-server.exe",
+    "bin\\llama-cli.exe",
+    "bin\\llama-bench.exe",
+    "bin\\llama-quantize.exe",
+    "bin\\ggml-rpc-server.exe"
+  ],
+  "env_set": {
+    "SANDRUNES_BIN_DIR": "$dir\\bin"
+  },
+  "checkver": "github",
+  "autoupdate": {
+    "architecture": {
+      "64bit": {
+        "url": "https://github.com/KyaniteLabs/SandRunes/releases/download/v$version/sandrunes-v$version-windows-x64-vulkan.zip",
+        "extract_dir": "sandrunes-v$version-windows-x64-vulkan",
+        "hash": {
+          "url": "$url.sha256"
+        }
+      }
+    }
+  }
+}

@@ -123,7 +123,9 @@ KNOWN_GPU_BW_GBS = _model_rec.GPU_BANDWIDTH_GBS if _model_rec else {}
 APPLE_SUSTAINED_BW_GBS = KNOWN_GPU_BW_GBS
 
 AB_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,127}\Z")
-DEVICE_RE = re.compile(r"^(?:auto|Vulkan\d+|MTL\d+|CPU|BLAS)\Z")
+DEVICE_RE = re.compile(
+    r"^(?:auto|Vulkan\d+|MTL\d+|CUDA\d+|ROCm\d+|HIP\d+|SYCL\d+|OpenCL\d+|HTP\d+|OpenVINO\d+|WebGPU\d+|CPU|BLAS)\Z"
+)
 
 ALIAS_RE = re.compile(r"^(?!.*\.\.)[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 HOSTNAME_RE = re.compile(r"^(?=.{1,253}\Z)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)*[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\Z")
@@ -3247,6 +3249,14 @@ def _apply_serve_recipe(args, *, recipe_mode: str, explicit: set[str], model_pat
 
 def cmd_serve(args):
     dev_sel = validate_device_arg(getattr(args, "device", "auto"))
+    if getattr(args, "router", False):
+        _serve_router_mode(args, dev_sel)
+        return
+    if not args.model:
+        raise SystemExit("ERROR: serve requires <model> (or pass --router for multi-model LRU router mode)")
+    if not args.alias:
+        stem = re.sub(r"[^A-Za-z0-9._-]+", "-", Path(args.model).stem).strip("-.")
+        args.alias = stem if stem and ALIAS_RE.match(stem) else "local"
     if not ALIAS_RE.match(args.alias) or ".." in args.alias:
         raise SystemExit(f"ERROR: invalid --alias {args.alias!r} (must start with [A-Za-z0-9], allowed [A-Za-z0-9._-], no '..')")
     share_enabled = bool(getattr(args, "share", False))
@@ -3815,7 +3825,7 @@ def cmd_serve(args):
     elif os.environ.get("SANDRUNE_DISABLE_AUTOTUNE_DB") != "1":
         try:
             _sr_mod = _load_planner_module("silicon_receipt")
-            _default_db = _sr_mod.autotune_db_path()
+            _default_db, _db_src = _sr_mod.resolve_autotune_db_path()
             if _default_db and Path(_default_db).is_file() and not Path(_default_db).is_symlink():
                 extra_serve_env["SANDRUNE_AUTOTUNE_DB"] = _default_db
         except Exception:
@@ -3836,19 +3846,20 @@ def cmd_serve(args):
             return
         fg_env = sandrune_env(bdir, extra=extra_serve_env, coopmat=args.coopmat, allow_env_coopmat=True)
         advertiser = None
-        if share_enabled and mesh_mod is not None:
+        should_advertise = share_enabled and (not getattr(args, "no_mdns", False)) and mesh_mod is not None
+        if should_advertise:
             advertiser = mesh_mod.MeshAdvertiser(
                 port=args.port,
                 node_name=share_name,
                 gpu=gpu_desc,
                 model=args.alias,
-                scope=share_scope,
+                scope=share_scope if share_enabled else ("tailnet" if resolved_tailnet_ip else "lan"),
                 auth_required=bool(share_token),
                 tailnet_ip=resolved_tailnet_ip,
             )
             adv_backend = advertiser.start()
             print(
-                f"Advertising SandRunes mesh peer '{advertiser.node_name}' ({mesh_mod.MESH_SERVICE_TYPE}, scope={share_scope}, backend={adv_backend}) on {format_host_port(host, args.port)}",
+                f"Advertising SandRunes mesh peer '{advertiser.node_name}' ({mesh_mod.MESH_SERVICE_TYPE}, scope={advertiser.scope}, backend={adv_backend}) on {format_host_port(host, args.port)}",
                 file=sys.stderr,
             )
         print(f"Starting llama-server in foreground on {format_host_port(host, args.port)}...")
@@ -4408,6 +4419,7 @@ def cmd_router(args):
         port=args.port,
         auth_token=tok,
         tailnet_only=bool(args.tailnet),
+        advertise_mdns=not bool(getattr(args, "no_mdns", False)),
     )
     if rc != 0:
         raise SystemExit(rc)
@@ -4759,14 +4771,257 @@ def cmd_autotune(args):
         print(json.dumps(result, indent=2, sort_keys=True))
 
 
+def _serve_router_mode(args, dev_sel: str) -> None:
+    """Expose llama-server's native multi-model LRU router mode with safe loopback CORS."""
+    host = validate_host(args.host)
+    if not (1 <= args.port <= 65535):
+        raise SystemExit(f"ERROR: invalid --port {args.port} (must be 1..65535)")
+    cors_origins_raw = getattr(args, "cors_origins", None)
+    if cors_origins_raw is not None:
+        reject_control_chars(str(cors_origins_raw), "--cors-origins")
+        cors_origins = str(cors_origins_raw).strip()
+        if not cors_origins:
+            raise SystemExit("ERROR: --cors-origins must not be empty")
+    elif _host_is_loopback(host):
+        cors_origins = "localhost"
+    else:
+        cors_origins = None
+
+    hub = _load_planner_module("hub_cli")
+    models_dir = (
+        _validate_safe_path(str(args.models_dir), "--models-dir")
+        if getattr(args, "models_dir", None)
+        else str(hub.default_models_dir())
+    )
+    if not args.dry_run:
+        Path(models_dir).mkdir(parents=True, exist_ok=True)
+    share_token_raw = getattr(args, "share_token", None)
+    share_token: str | None = None
+    if share_token_raw is not None:
+        if share_token_raw == "auto":
+            share_token = _load_mesh_module().generate_share_token()
+            print(f"Generated SandRunes router bearer token: {share_token}", file=sys.stderr)
+        else:
+            reject_control_chars(str(share_token_raw), "--share-token")
+            if not str(share_token_raw).strip():
+                raise SystemExit("ERROR: --share-token must not be empty")
+            share_token = str(share_token_raw).strip()
+    bdir = find_sandrune_bin("llama-server")
+    exec_args = [
+        str(bdir / _exe_name("llama-server")),
+        "--host", host,
+        "--port", str(args.port),
+        "--models-dir", models_dir,
+    ]
+    if getattr(args, "models_max", None) is not None:
+        if not (1 <= args.models_max <= 64):
+            raise SystemExit(f"ERROR: invalid --models-max {args.models_max} (must be 1..64)")
+        exec_args.extend(["--models-max", str(args.models_max)])
+    if getattr(args, "models_preset", None):
+        preset_path = _validate_safe_path(str(args.models_preset), "--models-preset")
+        exec_args.extend(["--models-preset", preset_path])
+    if getattr(args, "models_memory_margin", None) is not None:
+        if args.models_memory_margin < 0:
+            raise SystemExit("ERROR: --models-memory-margin must be >= 0")
+        exec_args.extend(["--models-memory-margin", str(args.models_memory_margin)])
+    if getattr(args, "sleep_idle_seconds", None) is not None:
+        if args.sleep_idle_seconds < 0:
+            raise SystemExit("ERROR: --sleep-idle-seconds must be >= 0")
+        exec_args.extend(["--sleep-idle-seconds", str(args.sleep_idle_seconds)])
+    if dev_sel != "auto":
+        exec_args.extend(["--device", dev_sel])
+    if cors_origins is not None:
+        exec_args.extend(["--cors-origins", cors_origins])
+    if args.dry_run:
+        quoter = ps_quote_arg if sys.platform == "win32" else systemd_quote_arg
+        print(" ".join(quoter(a) for a in exec_args))
+        return
+    extra_env: dict[str, str] = {}
+    if share_token is not None:
+        extra_env["LLAMA_API_KEY"] = share_token
+    try:
+        sr = _load_planner_module("silicon_receipt")
+        db_path, _src = sr.resolve_autotune_db_path()
+        if db_path:
+            extra_env["SANDRUNE_AUTOTUNE_DB"] = db_path
+    except Exception:
+        pass
+    fg_env = sandrune_env(bdir, extra=extra_env, coopmat=args.coopmat, allow_env_coopmat=True)
+    advertiser = None
+    if not getattr(args, "no_mdns", False) and (not _host_is_loopback(host) or getattr(args, "share", False)):
+        try:
+            mesh_mod = _load_mesh_module()
+            ts_ip = mesh_mod.detect_local_tailnet_ip()
+            advertiser = mesh_mod.MeshAdvertiser(
+                port=args.port,
+                node_name=getattr(args, "share_name", None),
+                gpu="router",
+                model="multi-model-router",
+                scope="tailnet" if ts_ip else "lan",
+                auth_required=bool(share_token),
+                tailnet_ip=ts_ip,
+                extra_txt={"role": "router", "hub": "1"},
+            )
+            advertiser.start()
+        except Exception:
+            advertiser = None
+    print(f"Starting llama-server multi-model LRU router on {format_host_port(host, args.port)} (models_dir={models_dir})...")
+    try:
+        rc = subprocess.run(exec_args, env=fg_env, check=False).returncode
+    finally:
+        if advertiser is not None:
+            advertiser.stop()
+    if rc != 0:
+        raise SystemExit(rc if rc > 0 else 1)
+
+
+def cmd_pull(args):
+    """Pull a GGUF model by curated alias or Hugging Face repo[:quant]."""
+    hub = _load_planner_module("hub_cli")
+    reject_control_chars(args.model, "model")
+    if args.models_dir is not None:
+        reject_control_chars(args.models_dir, "--models-dir")
+    bdir = find_sandrune_bin("llama-cli") if not args.dry_run else Path(".")
+    cli_bin = str(bdir / _exe_name("llama-cli")) if not args.dry_run else "llama-cli"
+    try:
+        plan = hub.build_pull_command(args.model, llama_cli_bin=cli_bin, models_dir=args.models_dir)
+    except ValueError as exc:
+        raise SystemExit(f"ERROR: {exc}")
+    if args.json:
+        print(json.dumps(plan, sort_keys=True))
+    if args.dry_run or plan.get("already_local"):
+        if not args.json:
+            if plan.get("already_local"):
+                print(f"Model already local: {plan['path']}")
+            else:
+                print(" ".join(plan["argv"]))
+        return
+    env = sandrune_env(bdir, extra=plan.get("env") or {}, coopmat=False)
+    rc = subprocess.run(plan["argv"], env=env, check=False).returncode
+    if rc != 0:
+        raise SystemExit(rc if rc > 0 else 1)
+
+
+def cmd_run(args):
+    """One-command pull + auto-configured run for a model alias, HF spec, or local GGUF."""
+    hub = _load_planner_module("hub_cli")
+    reject_control_chars(args.model, "model")
+    try:
+        resolved = hub.resolve_model_spec(args.model)
+    except ValueError as exc:
+        raise SystemExit(f"ERROR: {exc}")
+    bdir = find_sandrune_bin("llama-cli") if not args.dry_run else Path(".")
+    cli_bin = str(bdir / _exe_name("llama-cli")) if not args.dry_run else "llama-cli"
+    argv = [cli_bin]
+    if resolved["kind"] == "local":
+        argv.extend(["-m", resolved["path"]])
+    else:
+        argv.extend(["-hf", resolved["hf_spec"]])
+    argv.extend(["-c", str(args.ctx)])
+    if args.prompt is not None:
+        reject_control_chars(args.prompt, "--prompt")
+        argv.extend(["-p", args.prompt, "--single-turn"])
+    cache_dir = str(hub.default_models_dir())
+    if args.json:
+        print(json.dumps({"resolved": resolved, "argv": argv, "env": {"LLAMA_CACHE": cache_dir}}, sort_keys=True))
+    if args.dry_run:
+        if not args.json:
+            print(" ".join(argv))
+        return
+    extra_env: dict[str, str] = {"LLAMA_CACHE": cache_dir}
+    try:
+        sr = _load_planner_module("silicon_receipt")
+        db_path, _src = sr.resolve_autotune_db_path()
+        if db_path:
+            extra_env["SANDRUNE_AUTOTUNE_DB"] = db_path
+    except Exception:
+        pass
+    env = sandrune_env(bdir, extra=extra_env, coopmat=args.coopmat, allow_env_coopmat=True)
+    rc = subprocess.run(argv, env=env, check=False).returncode
+    if rc != 0:
+        raise SystemExit(rc if rc > 0 else 1)
+
+
+def cmd_ps(args):
+    """List models loaded in a running local SandRunes / llama-server instance."""
+    hub = _load_planner_module("hub_cli")
+    try:
+        data = hub.list_loaded_models(args.url, token=args.token)
+    except Exception as exc:
+        raise SystemExit(f"ERROR: failed to query {args.url}: {exc}")
+    if args.json:
+        print(json.dumps(data, sort_keys=True))
+    else:
+        rows = data.get("data") or data.get("models") or []
+        if not rows:
+            print("No models reported by server.")
+            return
+        for r in rows:
+            mid = r.get("id") or r.get("name") or "?"
+            status = (r.get("status") or {}).get("value") if isinstance(r.get("status"), dict) else r.get("status", "loaded")
+            print(f"{mid}\t{status}")
+
+
+def cmd_model_lifecycle(args):
+    """Load or unload a model in llama-server router mode."""
+    hub = _load_planner_module("hub_cli")
+    try:
+        res = hub.router_model_action(args.lifecycle_action, args.model, base_url=args.url, token=args.token)
+    except Exception as exc:
+        raise SystemExit(f"ERROR: {args.lifecycle_action} failed: {exc}")
+    print(json.dumps(res, indent=2, sort_keys=True) if not args.json else json.dumps(res, sort_keys=True))
+
+
+def cmd_rm(args):
+    """Safely remove a local GGUF file inside models_dir."""
+    hub = _load_planner_module("hub_cli")
+    try:
+        res = hub.remove_local_model(args.model, models_dir=args.models_dir, dry_run=args.dry_run)
+    except Exception as exc:
+        raise SystemExit(f"ERROR: {exc}")
+    print(json.dumps(res, indent=2, sort_keys=True) if not args.json else json.dumps(res, sort_keys=True))
+
+
+def cmd_launch(args):
+    """Print or exec exact client wiring for Claude Code, Codex, OpenCode, Cline, Aider, or Open WebUI."""
+    hub = _load_planner_module("hub_cli")
+    try:
+        plan = hub.build_launch_plan(
+            args.tool,
+            base_url=args.url,
+            model=args.model,
+            api_key=args.api_key,
+        )
+    except ValueError as exc:
+        raise SystemExit(f"ERROR: {exc}")
+    if args.exec:
+        try:
+            rc = hub.exec_launch_plan(plan)
+        except Exception as exc:
+            raise SystemExit(f"ERROR: {exc}")
+        if rc != 0:
+            raise SystemExit(rc)
+        return
+    if args.json:
+        print(json.dumps(plan, sort_keys=True))
+    else:
+        print(f"# {plan['note']}")
+        for line in plan["exports"]:
+            print(line)
+        if plan["command"]:
+            print(plan["command"])
+
+
 def cmd_receipt(args):
-    """Emit a leak-scrubbed Universal Silicon Capability Receipt JSON."""
+    """Emit or validate a leak-scrubbed Universal Silicon Capability Receipt JSON."""
     sr = _load_planner_module("silicon_receipt")
     argv: list[str] = []
     if args.json:
         argv.append("--json")
     if args.out:
         argv.extend(["--out", args.out])
+    if getattr(args, "validate", None):
+        argv.extend(["--validate", args.validate])
     rc = sr.main(argv)
     if rc != 0:
         raise SystemExit(rc)
@@ -5509,9 +5764,15 @@ def main():
     pp.set_defaults(fn=cmd_prof)
 
     ps = sub.add_parser("serve")
-    ps.add_argument("model")
-    ps.add_argument("--alias", required=True)
-    ps.add_argument("--device", default="auto", help="Select GPU device (auto, Vulkan0, Vulkan1, MTL0)")
+    ps.add_argument("model", nargs="?", default=None)
+    ps.add_argument("--alias", default=None)
+    ps.add_argument("--router", action="store_true", help="Start llama-server in multi-model LRU router mode (--models-dir/--models-max)")
+    ps.add_argument("--models-dir", default=None, metavar="DIR", help="Model directory for --router mode")
+    ps.add_argument("--models-max", type=int, default=4, help="Max simultaneously loaded models in --router mode (default: 4)")
+    ps.add_argument("--models-preset", default=None, metavar="PATH", help="INI preset file for --router mode")
+    ps.add_argument("--models-memory-margin", type=int, default=None, metavar="MIB", help="Free VRAM/RAM margin per device in --router mode")
+    ps.add_argument("--sleep-idle-seconds", type=int, default=None, metavar="SEC", help="Unload idle models after N seconds in --router mode")
+    ps.add_argument("--device", default="auto", help="Select GPU/NPU device (auto, Vulkan0, MTL0, CUDA0, ROCm0, SYCL0, OpenCL0, HTP0, OpenVINO0, CPU)")
     ps.add_argument("--host", default="127.0.0.1")
     ps.add_argument("--port", type=int, default=8080)
     ps.add_argument("--cors-origins", default=None, help="Comma-separated allowed CORS origins passed to llama-server (default: 'localhost' for loopback binds, which enables the DNS-rebinding and CSRF guards; '*', the upstream default, disables them)")
@@ -5577,6 +5838,7 @@ def main():
     ps.add_argument("--share-scope", choices=["tailnet", "lan"], default="tailnet", help="Network scope for --share (default: tailnet)")
     ps.add_argument("--share-token", default=None, help="Bearer API key for --share (pass 'auto' to generate a token via LLAMA_API_KEY)")
     ps.add_argument("--share-name", default=None, help="Display name advertised on the SandRunes mesh")
+    ps.add_argument("--no-mdns", action="store_true", help="Disable automatic LAN _sandrune._tcp mDNS advertisement")
     ps.add_argument("--mesh-split", action="store_true", help="Auto-split model layers across eligible mesh nodes via ggml-rpc")
     ps.add_argument("--split-strategy", choices=["auto", "min-latency", "balanced-pipeline", "memory-weighted"], default="auto", help="Partitioning strategy for --mesh-split")
     ps.add_argument("--rpc-nodes", default=None, help="Explicit comma-separated LAN/Tailnet ggml-rpc worker endpoints")
@@ -5600,10 +5862,63 @@ def main():
     pat.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
     pat.set_defaults(fn=cmd_autotune)
 
-    prc = sub.add_parser("receipt", aliases=["silicon-receipt"], help="Emit a leak-scrubbed Universal Silicon Capability Receipt JSON")
+    prc = sub.add_parser("receipt", aliases=["silicon-receipt"], help="Emit or validate a leak-scrubbed Universal Silicon Capability Receipt JSON")
     prc.add_argument("--json", action="store_true", help="Emit compact single-line JSON")
     prc.add_argument("--out", default=None, metavar="PATH", help="Write sanitized receipt JSON to file")
+    prc.add_argument("--validate", default=None, metavar="PATH", help="Validate a community receipt JSON file (fail-closed)")
     prc.set_defaults(fn=cmd_receipt)
+
+    ppull = sub.add_parser("pull", help="Pull a GGUF model by short alias (e.g. qwen3:4b) or hf.co/org/repo[:QUANT]")
+    ppull.add_argument("model")
+    ppull.add_argument("--models-dir", default=None, metavar="DIR", help="Override target model cache directory")
+    ppull.add_argument("--dry-run", action="store_true", help="Print resolved download command without executing")
+    ppull.add_argument("--json", action="store_true", help="Output JSON")
+    ppull.set_defaults(fn=cmd_pull)
+
+    prun = sub.add_parser("run", help="One-command pull + auto-configured interactive run for a model alias, HF spec, or local GGUF")
+    prun.add_argument("model")
+    prun.add_argument("-p", "--prompt", default=None, help="Single-turn prompt (default: interactive conversation)")
+    prun.add_argument("--ctx", type=int, default=8192, help="Context window (default: 8192)")
+    prun.add_argument("--coopmat", action="store_true", help="Enable Mesa Honeykrisp AGX 0x6f matrix cores")
+    prun.add_argument("--dry-run", action="store_true", help="Print resolved command without executing")
+    prun.add_argument("--json", action="store_true", help="Output JSON")
+    prun.set_defaults(fn=cmd_run)
+
+    pps = sub.add_parser("ps", help="List loaded models on a running local SandRunes server")
+    pps.add_argument("--url", default="http://127.0.0.1:8080", help="Loopback server URL (default: http://127.0.0.1:8080)")
+    pps.add_argument("--token", default=None, help="Optional bearer API key")
+    pps.add_argument("--json", action="store_true", help="Output JSON")
+    pps.set_defaults(fn=cmd_ps)
+
+    pload = sub.add_parser("load", help="Load a model on a running llama-server router instance")
+    pload.add_argument("model")
+    pload.add_argument("--url", default="http://127.0.0.1:8080")
+    pload.add_argument("--token", default=None)
+    pload.add_argument("--json", action="store_true")
+    pload.set_defaults(fn=cmd_model_lifecycle, lifecycle_action="load")
+
+    punload = sub.add_parser("unload", help="Unload a model on a running llama-server router instance")
+    punload.add_argument("model")
+    punload.add_argument("--url", default="http://127.0.0.1:8080")
+    punload.add_argument("--token", default=None)
+    punload.add_argument("--json", action="store_true")
+    punload.set_defaults(fn=cmd_model_lifecycle, lifecycle_action="unload")
+
+    prm = sub.add_parser("rm", help="Safely remove a local GGUF file inside models_dir")
+    prm.add_argument("model")
+    prm.add_argument("--models-dir", default=None, metavar="DIR")
+    prm.add_argument("--dry-run", action="store_true")
+    prm.add_argument("--json", action="store_true")
+    prm.set_defaults(fn=cmd_rm)
+
+    plaunch = sub.add_parser("launch", help="Print or exec client env wiring (claude, codex, opencode, cline, aider, openwebui)")
+    plaunch.add_argument("tool", choices=["claude", "codex", "opencode", "cline", "aider", "openwebui"])
+    plaunch.add_argument("--url", default="http://127.0.0.1:8080", help="SandRunes server/router base URL")
+    plaunch.add_argument("--model", default="local", help="Model name/alias to pass to the client")
+    plaunch.add_argument("--api-key", default="sandrunes-local", help="API key value for client env")
+    plaunch.add_argument("--exec", action="store_true", help="Execute the target client directly with exported env")
+    plaunch.add_argument("--json", action="store_true")
+    plaunch.set_defaults(fn=cmd_launch)
 
     pnode = sub.add_parser("node", help="Run or inspect the lightweight SandRunes mesh node beacon")
     pnode.add_argument("--role", choices=["auto", "client-only"], default="auto", help="Node role mode (default: auto)")
@@ -5626,6 +5941,7 @@ def main():
     prouter.add_argument("--tailnet", action="store_true", help="Bind to active Tailnet IPv4 and require bearer auth")
     prouter.add_argument("--auth-token", default=None, help="Bearer token ('auto' to generate)")
     prouter.add_argument("--cascade-config", default=None, metavar="PATH", help="SV-09 cascade router config path (SANDRUNE_CASCADE_CONFIG)")
+    prouter.add_argument("--no-mdns", action="store_true", help="Disable automatic LAN _sandrune._tcp mDNS hub advertisement")
     prouter.add_argument("--json", action="store_true", help="Output JSON")
     prouter.set_defaults(fn=cmd_router)
 

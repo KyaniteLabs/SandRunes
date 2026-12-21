@@ -5,6 +5,7 @@
 #include <jni.h>
 #include "llama.h"
 #include "../../common/sandrune_mobile_autotune.h"
+#include "../../common/sandrune_mobile_sampler.h"
 
 #include <algorithm>
 #include <cctype>
@@ -375,6 +376,21 @@ sandrune_mobile_tune_overrides_t snapshot_android_overrides() {
     return android_overrides_store();
 }
 
+std::mutex& android_sampler_mutex() {
+    static std::mutex mu;
+    return mu;
+}
+
+sandrune_mobile_sampler_params_t& android_sampler_store() {
+    static sandrune_mobile_sampler_params_t params = sandrune_mobile_default_sampler_params();
+    return params;
+}
+
+sandrune_mobile_sampler_params_t snapshot_android_sampler() {
+    std::lock_guard<std::mutex> lock(android_sampler_mutex());
+    return android_sampler_store();
+}
+
 ggml_type map_android_kv_type(int32_t kv_mode) {
     switch (kv_mode) {
         case SANDRUNE_MOBILE_KV_Q4_0: return GGML_TYPE_Q4_0;
@@ -593,14 +609,14 @@ Java_tech_kyanitelabs_sandrune_SandruneEngine_nativeInit(
             }
         }
 
-        llama_sampler_chain_params sparams = llama_sampler_chain_default_params();
-        sparams.no_perf = true;
-        session->sampler.reset(llama_sampler_chain_init(sparams));
+        const sandrune_mobile_sampler_params_t init_sparams = snapshot_android_sampler();
+        const llama_vocab* init_vocab = llama_model_get_vocab(session->model.get());
+        const int32_t init_n_vocab = init_vocab ? llama_vocab_n_tokens(init_vocab) : 0;
+        session->sampler.reset(sandrune_mobile_build_sampler_chain(init_n_vocab, init_sparams));
         if (!session->sampler) {
             throw_java_exception(env, "java/lang/RuntimeException", "Failed to create llama sampler");
             return 0;
         }
-        llama_sampler_chain_add(session->sampler.get(), llama_sampler_init_greedy());
 
         session->batch.reset(llama_batch_ext_init(session->ctx.get()));
         if (!session->batch) {
@@ -775,10 +791,27 @@ Java_tech_kyanitelabs_sandrune_SandruneEngine_nativeGenerate(
             n_pos += chunk;
         }
 
+        sandrune_mobile_sampler_params_t turn_sparams =
+            sandrune_mobile_sanitize_sampler_params(snapshot_android_sampler());
+        turn_sparams.seed = LLAMA_DEFAULT_SEED;
+        std::unique_ptr<llama_sampler, LlamaSamplerDeleter> turn_sampler(
+            sandrune_mobile_build_sampler_chain(llama_vocab_n_tokens(vocab), turn_sparams));
+        if (!turn_sampler) {
+            throw_java_exception(env, "java/lang/RuntimeException", "Failed to build per-turn anti-loop sampler");
+            return nullptr;
+        }
+        /* Seed prompt tail into penalty sampler via llama_sampler_accept();
+         * llama_sampler_sample() accepts each generated token once internally. */
+        sandrune_mobile_accept_prompt_tokens(
+            turn_sampler.get(),
+            prompt_tokens.data(),
+            total_prompt,
+            turn_sparams.penalty_last_n);
+
         std::string generated;
         const int32_t max_steps = std::min<int32_t>(static_cast<int32_t>(maxTokens), session->n_ctx - n_pos);
         for (int32_t step = 0; step < max_steps; ++step) {
-            const llama_token tok = llama_sampler_sample(session->sampler.get(), ctx, -1);
+            const llama_token tok = llama_sampler_sample(turn_sampler.get(), ctx, -1);
             if (llama_vocab_is_eog(vocab, tok)) {
                 break;
             }
@@ -886,6 +919,32 @@ Java_tech_kyanitelabs_sandrune_SandruneEngine_nativeSetTuneOverrides(
         ov.requested_threads  = (requestedThreads > 0) ? static_cast<uint32_t>(requestedThreads) : 0U;
         ov.reuse_history_mode = static_cast<int32_t>(reuseHistoryMode);
         android_overrides_store() = ov;
+    } catch (...) {
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_tech_kyanitelabs_sandrune_SandruneEngine_nativeSetSamplerConfig(
+    JNIEnv* /*env*/,
+    jobject /*thiz*/,
+    jfloat temperature,
+    jint topK,
+    jfloat topP,
+    jfloat minP,
+    jint penaltyLastN,
+    jfloat repeatPenalty,
+    jfloat presencePenalty) {
+    try {
+        std::lock_guard<std::mutex> lock(android_sampler_mutex());
+        sandrune_mobile_sampler_params_t next = sandrune_mobile_default_sampler_params();
+        next.temperature      = static_cast<float>(temperature);
+        next.top_k            = static_cast<int32_t>(topK);
+        next.top_p            = static_cast<float>(topP);
+        next.min_p            = static_cast<float>(minP);
+        next.penalty_last_n   = static_cast<int32_t>(penaltyLastN);
+        next.repeat_penalty   = static_cast<float>(repeatPenalty);
+        next.presence_penalty = static_cast<float>(presencePenalty);
+        android_sampler_store() = sandrune_mobile_sanitize_sampler_params(next);
     } catch (...) {
     }
 }

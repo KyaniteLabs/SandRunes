@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import platform
 import re
@@ -33,6 +34,38 @@ def autotune_db_path(environ: dict[str, str] | None = None, *, platform_name: st
         return os.path.join(cache_home, "sandrune", "autotune_db.json")
     home = env.get("HOME", "")
     return os.path.join(home, ".cache", "sandrune", "autotune_db.json") if home else None
+
+
+SEEDED_AUTOTUNE_DB_PATH = Path(__file__).resolve().parent / "evolve" / "seeded_autotune_db.json"
+
+
+def resolve_autotune_db_path(
+    environ: dict[str, str] | None = None,
+    *,
+    platform_name: str | None = None,
+    seeded_path: Path | None = None,
+) -> tuple[str | None, str]:
+    """Resolve user KE-05 autotune DB first, falling back to shipped seeded DB."""
+    user_db = autotune_db_path(environ, platform_name=platform_name)
+    if user_db and Path(user_db).is_file() and not Path(user_db).is_symlink():
+        return (user_db, "user_cache")
+    seed = SEEDED_AUTOTUNE_DB_PATH if seeded_path is None else seeded_path
+    if seed.is_file() and not seed.is_symlink():
+        return (str(seed), "shipped_seed")
+    return (None, "none")
+
+
+def _detect_npu_accelerators() -> list[str]:
+    npus: list[str] = []
+    if Path("/dev/rknpu").exists():
+        npus.append("rockchip_rknpu")
+    if Path("/dev/fastrpc-cdsp").exists() or Path("/dev/fastrpc-adsp").exists():
+        npus.append("qualcomm_hexagon")
+    if any(Path("/dev/accel").glob("accel*")) if Path("/dev/accel").is_dir() else False:
+        npus.append("drm_accel_npu")
+    if Path("/dev/hailo0").exists():
+        npus.append("hailo_npu")
+    return sorted(set(npus))
 
 
 def _cpu_flags() -> list[str]:
@@ -95,6 +128,11 @@ def _cpu_flags() -> list[str]:
         "sve2": "sve2",
         "sme": "sme",
         "sme2": "sme2",
+        "rvv": "rvv",
+        "v": "rvv",
+        "amx_tile": "amx",
+        "amx_int8": "amx_int8",
+        "amx_bf16": "amx_bf16",
     }
     return sorted({mapping[k] for k in flags if k in mapping})
 
@@ -126,6 +164,17 @@ def make_receipt(*, environ: dict[str, str] | None = None) -> dict:
         backends.append("metal")
     if shutil.which("nvidia-smi"):
         backends.append("cuda")
+    if shutil.which("rocminfo") or shutil.which("hipconfig") or Path("/opt/rocm").is_dir():
+        backends.append("hip")
+    if shutil.which("sycl-ls") or os.environ.get("ONEAPI_ROOT"):
+        backends.append("sycl")
+    if shutil.which("clinfo"):
+        backends.append("opencl")
+    if os.environ.get("INTEL_OPENVINO_DIR") or shutil.which("benchmark_app"):
+        backends.append("openvino")
+    npus = _detect_npu_accelerators()
+    if "qualcomm_hexagon" in npus:
+        backends.append("hexagon")
 
     cmake_flags: list[str] = []
     if "vulkan" in backends:
@@ -134,8 +183,18 @@ def make_receipt(*, environ: dict[str, str] | None = None) -> dict:
         cmake_flags.append("-DGGML_METAL=ON")
     if "cuda" in backends:
         cmake_flags.append("-DGGML_CUDA=ON")
+    if "hip" in backends:
+        cmake_flags.append("-DGGML_HIP=ON")
+    if "sycl" in backends:
+        cmake_flags.append("-DGGML_SYCL=ON")
+    if "opencl" in backends:
+        cmake_flags.append("-DGGML_OPENCL=ON")
+    if "openvino" in backends:
+        cmake_flags.append("-DGGML_OPENVINO=ON")
+    if "hexagon" in backends:
+        cmake_flags.append("-DGGML_HEXAGON=ON")
 
-    db_resolved = autotune_db_path(environ)
+    db_resolved, db_source = resolve_autotune_db_path(environ)
     db_present = bool(db_resolved and Path(db_resolved).is_file())
 
     receipt = {
@@ -144,21 +203,78 @@ def make_receipt(*, environ: dict[str, str] | None = None) -> dict:
         "arch": platform.machine().lower(),
         "simd_features": _cpu_flags(),
         "gpu_backend": backends or ["cpu"],
+        "npu_accelerators": npus,
         "ram_gib": mem,
         "page_size_bytes": page_size,
         "support_tier": "community_probe",
         "recommended_cmake_flags": cmake_flags,
         "autotune_db_path": "sandrune/autotune_db.json",
         "autotune_db_present": db_present,
+        "autotune_db_source": db_source,
     }
     return sanitize_and_validate_receipt(receipt)
+
+
+REQUIRED_RECEIPT_FIELDS = (
+    "schema",
+    "os",
+    "arch",
+    "simd_features",
+    "gpu_backend",
+    "ram_gib",
+    "page_size_bytes",
+    "support_tier",
+    "recommended_cmake_flags",
+)
+
+
+def validate_community_receipt(payload: dict) -> dict:
+    """Fail-closed validator for community-submitted Silicon Capability Receipts."""
+    if not isinstance(payload, dict):
+        raise ValueError("receipt must be a JSON object")
+    if payload.get("schema") != SCHEMA:
+        raise ValueError(f"unsupported receipt schema: {payload.get('schema')!r}")
+    missing = [k for k in REQUIRED_RECEIPT_FIELDS if k not in payload]
+    if missing:
+        raise ValueError(f"receipt missing required fields: {', '.join(missing)}")
+    if not isinstance(payload["os"], str) or not payload["os"].strip():
+        raise ValueError("os must be a non-empty string")
+    if not isinstance(payload["arch"], str) or not payload["arch"].strip():
+        raise ValueError("arch must be a non-empty string")
+    ram = payload["ram_gib"]
+    if isinstance(ram, bool) or not isinstance(ram, (int, float)) or not math.isfinite(float(ram)) or float(ram) < 0.0:
+        raise ValueError("ram_gib must be a finite non-negative number")
+    ps = payload["page_size_bytes"]
+    if isinstance(ps, bool) or not isinstance(ps, int) or ps <= 0:
+        raise ValueError("page_size_bytes must be a positive integer")
+    if payload["support_tier"] != "community_probe":
+        raise ValueError(f"self-declared support_tier {payload['support_tier']!r} rejected; must be 'community_probe'")
+    backends = payload["gpu_backend"]
+    if not isinstance(backends, list) or not backends or not all(isinstance(b, str) and b.strip() for b in backends):
+        raise ValueError("gpu_backend must be a non-empty list of non-empty strings")
+    simd = payload["simd_features"]
+    if not isinstance(simd, list) or not all(isinstance(s, str) and s.strip() for s in simd):
+        raise ValueError("simd_features must be a list of non-empty strings")
+    cmake_flags = payload["recommended_cmake_flags"]
+    if not isinstance(cmake_flags, list) or not all(isinstance(f, str) and f.strip() for f in cmake_flags):
+        raise ValueError("recommended_cmake_flags must be a list of non-empty strings")
+    return sanitize_and_validate_receipt(payload)
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--json", action="store_true", help="Emit compact single-line JSON")
     parser.add_argument("--out", default=None, metavar="PATH", help="Write sanitized receipt JSON to file")
+    parser.add_argument("--validate", default=None, metavar="PATH", help="Validate a community receipt JSON file (fail-closed)")
     args = parser.parse_args(argv)
+    if args.validate:
+        in_path = Path(args.validate)
+        if in_path.is_symlink() or not in_path.is_file():
+            raise SystemExit("ERROR: --validate path must be a regular non-symlink file")
+        data = json.loads(in_path.read_text(encoding="utf-8"))
+        validated = validate_community_receipt(data)
+        print(json.dumps({"valid": True, "schema": validated["schema"], "os": validated["os"], "arch": validated["arch"]}, sort_keys=True))
+        return 0
     receipt = make_receipt()
     text = json.dumps(receipt, sort_keys=True) if args.json else json.dumps(receipt, indent=2, sort_keys=True)
     if args.out:

@@ -80,7 +80,7 @@ jobs:
           [[ "${OS64_INFO}" == *"arm64"* ]]
           [[ "${SIM_INFO}" == *"arm64"* ]]
 
-          for sym in _sandrune_ios_default_config _sandrune_ios_memory_budget _sandrune_ios_init _sandrune_ios_generate _sandrune_ios_free _sandrune_ios_status_string; do
+          for sym in _sandrune_ios_default_config _sandrune_ios_default_sampler_config _sandrune_ios_set_sampler_config _sandrune_ios_memory_budget _sandrune_ios_init _sandrune_ios_generate _sandrune_ios_free _sandrune_ios_status_string; do
             nm -gU "${OS64_LIB}" | grep -F "${sym}" >/dev/null
             nm -gU "${SIM_LIB}" | grep -F "${sym}" >/dev/null
           done
@@ -114,9 +114,35 @@ jobs:
           print("SWIFTPM_DUMP_PACKAGE_OK", sorted(targets))
           '
 
-      - name: Build and test SandruneKit (xcodebuild iOS Simulator)
+      - name: Build and test SandruneKit (xcodebuild iOS Simulator + Swift 6 check)
         run: |
           cd mobile/ios
+          # Swift 6 strict-concurrency compile verification on SandruneMesh + SandruneEngine (Closes #292)
+          STUB_SWIFT="${RUNNER_TEMP}/sandrune_swift6_types.swift"
+          cat > "${STUB_SWIFT}" <<'SWIFT_EOF'
+          import Foundation
+          public struct SandruneReplyTiming: Equatable, Sendable {
+              public let generatedTokens: Int
+              public let reusedTokens: Int
+              public let timeToFirstToken: Double
+              public let decodeDuration: Double
+          }
+          public struct SandruneChatMessage: Identifiable, Equatable, Sendable {
+              public enum Role: String, Equatable, Sendable { case user, assistant, system }
+              public let id: UUID
+              public let role: Role
+              public let content: String
+              public let tokensPerSecond: Double?
+              public let timestamp: Date
+          }
+          SWIFT_EOF
+          xcrun --sdk iphonesimulator swiftc -swift-version 6 -typecheck \
+            -target arm64-apple-ios16.0-simulator \
+            -Xcc -fmodules -I include \
+            Sources/SandruneKit/SandruneEngine.swift \
+            Sources/SandruneKit/Mesh/SandruneMesh.swift \
+            "${STUB_SWIFT}"
+          rm -f "${STUB_SWIFT}"
           xcodebuild build-for-testing \
             -scheme SandruneKit \
             -destination 'generic/platform=iOS Simulator' \
@@ -157,12 +183,20 @@ jobs:
             ARCHS=arm64 \
             ONLY_ACTIVE_ARCH=YES
 
-      - name: Build and run Engram v2 unit tests (Apple Clang)
+      - name: Build and run Engram v2 and mobile C++ unit tests (Apple Clang)
         run: |
           clang++ -O2 -Wall -Wextra -Wpedantic -Wshadow -std=c++17 \
             -Isrc/models tests/test-kyanite-engram-v2.cpp -pthread \
             -o "${RUNNER_TEMP}/test-kyanite-engram-v2"
           "${RUNNER_TEMP}/test-kyanite-engram-v2"
+          clang++ -O2 -Wall -Wextra -Werror -std=c++17 \
+            -Imobile/common mobile/tests/test_mobile_autotune.cpp \
+            -o "${RUNNER_TEMP}/test-mobile-autotune"
+          "${RUNNER_TEMP}/test-mobile-autotune"
+          clang++ -O2 -Wall -Wextra -Werror -std=c++17 \
+            -Imobile/common mobile/tests/test_mobile_sampler.cpp \
+            -o "${RUNNER_TEMP}/test-mobile-sampler"
+          "${RUNNER_TEMP}/test-mobile-sampler"
 
       - name: Run host iOS portability unit tests (python3 and python3 -O)
         run: |

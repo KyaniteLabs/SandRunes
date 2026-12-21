@@ -43,7 +43,8 @@ _HERE = Path(__file__).resolve().parent
 if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
-import mesh  # noqa: E402
+import mesh
+import ollama_compat  # noqa: E402
 import sandrune_common  # noqa: E402
 
 ROUTER_DEFAULT_PORT = 8088
@@ -1117,6 +1118,30 @@ class MeshTelemetryHub:
             "recent": recent,
             "totals": self.kpi_summary(),
         }
+
+
+class _UpstreamProxyStatusError(RuntimeError):
+    """Carry real upstream 4xx status, Content-Type, and body through the router verbatim."""
+
+    def __init__(
+        self,
+        status: int,
+        body: bytes,
+        *,
+        content_type: str = "application/json; charset=utf-8",
+        node: str = "",
+        call_id: str = "",
+        link_mode: str = "",
+        failover: str = "",
+    ) -> None:
+        super().__init__(f"upstream HTTP {status}")
+        self.status = int(status)
+        self.body = body
+        self.content_type = content_type
+        self.node = node
+        self.call_id = call_id
+        self.link_mode = link_mode
+        self.failover = failover
 
 
 class MeshRouter:
@@ -3899,6 +3924,211 @@ class MeshRouter:
         finally:
             self.gate.release()
 
+    def _post_peer_raw(
+        self,
+        *,
+        cand: dict[str, Any],
+        endpoint: str,
+        payload_obj: dict[str, Any],
+        saved_by_id: dict[str, Any],
+        timeout_s: float,
+        accept: str = "*/*",
+        extra_headers: dict[str, str] | None = None,
+        max_bytes: int = MAX_STREAM_BYTES,
+        on_stream_start: Callable[[int, str], None] | None = None,
+        on_stream_chunk: Callable[[bytes], None] | None = None,
+    ) -> tuple[int, str, bytes]:
+        """POST JSON to a pinned mesh peer preserving exact status, Content-Type, and optional streaming."""
+        nid = str(cand.get("id") or cand.get("node_id") or "")
+        pinned = mesh.resolve_and_pin_mesh_host(
+            str(cand["host"]),
+            int(cand["port"]),
+            scheme=str(cand.get("scheme", "http")),
+        )
+        token = None
+        sp = saved_by_id.get(nid)
+        if sp and sp.get("token"):
+            token, quarantined = mesh._token_allowed_for_pinned(sp, pinned)
+            if quarantined:
+                raise ValueError("saved bearer token quarantined due to IP/scheme mismatch")
+        raw_payload = json.dumps(payload_obj, ensure_ascii=True, allow_nan=False).encode("utf-8")
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": accept,
+            "Content-Length": str(len(raw_payload)),
+            "Connection": "keep-alive",
+        }
+        if extra_headers:
+            for k, v in extra_headers.items():
+                headers[_sanitize_text(k, 64)] = _sanitize_text(v, 160)
+        if pinned["pinned_ip"] != pinned["host"]:
+            headers["Host"] = pinned["host_header"]
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        conn: http.client.HTTPConnection | None = None
+        resp: http.client.HTTPResponse | None = None
+        from_pool = False
+        try:
+            conn, from_pool = self.pool.acquire_ex(pinned, timeout_s=timeout_s)
+            try:
+                conn.request("POST", endpoint, body=raw_payload, headers=headers)
+                resp = conn.getresponse()
+            except (OSError, http.client.HTTPException):
+                if not from_pool:
+                    raise
+                self.pool.discard(conn)
+                conn = mesh.open_connection_for_pinned(pinned, timeout_s=timeout_s)
+                from_pool = False
+                conn.request("POST", endpoint, body=raw_payload, headers=headers)
+                resp = conn.getresponse()
+            status_code = resp.status
+            ctype = _sanitize_text(resp.getheader("Content-Type") or "application/octet-stream", 120)
+            if status_code >= 500:
+                resp.close()
+                resp = None
+                raise OSError(f"upstream HTTP {status_code}")
+            if on_stream_chunk is not None and 200 <= status_code < 300:
+                if on_stream_start is not None:
+                    on_stream_start(status_code, ctype)
+                total = 0
+                while True:
+                    chunk = resp.read(4096)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise OSError("stream byte limit exceeded")
+                    on_stream_chunk(chunk)
+                mesh.drain_and_release_pooled_conn(self.pool, pinned, conn, resp, reusable=True)
+                conn = None
+                resp = None
+                return status_code, ctype, b""
+            buf = bytearray()
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                if len(buf) > max_bytes:
+                    raise OSError("response byte limit exceeded")
+            mesh.drain_and_release_pooled_conn(
+                self.pool,
+                pinned,
+                conn,
+                resp,
+                reusable=(200 <= status_code < 400),
+            )
+            conn = None
+            resp = None
+            return status_code, ctype, bytes(buf)
+        finally:
+            if resp is not None:
+                try:
+                    resp.close()
+                except OSError:
+                    pass
+            if conn is not None:
+                self.pool.discard(conn)
+
+    def proxy_json_routed(
+        self,
+        *,
+        endpoint: str,
+        nodes: list[dict[str, Any]],
+        body: dict[str, Any],
+        route: str = "auto",
+        priority: str = "P1",
+        client: str = "router",
+        saved_path: Path | None = None,
+        timeout_s: float = 120.0,
+        trusted_only: bool = True,
+        inject_model: bool = True,
+        on_stream_start: Callable[[int, str, dict[str, str]], None] | None = None,
+        on_stream_chunk: Callable[[bytes], None] | None = None,
+    ) -> dict[str, Any]:
+        """Forward a JSON/SSE/audio endpoint across ranked serving mesh nodes, preserving status & Content-Type."""
+        req_model = str(body.get("model") or "")
+        trusted_nodes = [n for n in nodes if mesh.is_trusted_mesh_node(n)] if trusted_only else nodes
+        candidates = self.select_candidates(
+            trusted_nodes,
+            requested_model=req_model,
+            route=route,
+        )
+        if not candidates:
+            raise RuntimeError("no healthy serving mesh nodes available")
+        if not self.gate.acquire(priority=priority, timeout_s=min(timeout_s, 30.0)):
+            raise RuntimeError("router concurrency queue timed out")
+        try:
+            saved_by_id = {sp["id"]: sp for sp in mesh.load_saved_peers(saved_path)}
+            last_err = ""
+            primary_name = str(candidates[0].get("name") or candidates[0].get("host") or "")
+            for idx, cand in enumerate(candidates):
+                nid = str(cand.get("id") or cand.get("node_id") or "")
+                nname = str(cand.get("name") or cand.get("host") or "")
+                link_mode = str(cand.get("link_mode") or "unknown")
+                model_use = req_model if req_model and req_model != "auto" else str(cand.get("active_model") or "local")
+                failover_tag = f"{primary_name}->{nname}" if idx > 0 else ""
+                call_id = self.hub.start_call(
+                    route=route,
+                    node_id=nid,
+                    node_name=nname,
+                    model=model_use,
+                    priority=priority,
+                    client=client,
+                    stream=(on_stream_chunk is not None),
+                    link_mode=link_mode,
+                    failover=failover_tag,
+                )
+                t0 = time.monotonic()
+                meta = {"node": nname, "call_id": call_id, "link_mode": link_mode, "failover": failover_tag}
+                try:
+                    out_body = {**body, "model": model_use} if inject_model else dict(body)
+                    status_code, ctype, raw_out = self._post_peer_raw(
+                        cand=cand,
+                        endpoint=endpoint,
+                        payload_obj=out_body,
+                        saved_by_id=saved_by_id,
+                        timeout_s=timeout_s,
+                        accept="text/event-stream, application/json, */*" if on_stream_chunk is not None else "*/*",
+                        on_stream_start=(lambda sc, ct: on_stream_start(sc, ct, meta)) if on_stream_start else None,
+                        on_stream_chunk=on_stream_chunk,
+                    )
+                    if status_code >= 400:
+                        self.hub.finish_call(call_id, status=status_code, error=f"HTTP {status_code}")
+                        raise _UpstreamProxyStatusError(
+                            status_code,
+                            raw_out,
+                            content_type=ctype,
+                            node=nname,
+                            call_id=call_id,
+                            link_mode=link_mode,
+                            failover=failover_tag,
+                        )
+                    lat_ms = (time.monotonic() - t0) * 1000.0
+                    self.record_success(nid, model=model_use)
+                    self.hub.finish_call(call_id, status=status_code, latency_ms=lat_ms)
+                    return {
+                        "ok": True,
+                        "call_id": call_id,
+                        "node_id": nid,
+                        "node": nname,
+                        "model": model_use,
+                        "link_mode": link_mode,
+                        "failover": failover_tag,
+                        "content_type": ctype,
+                        "body": raw_out,
+                        "streaming": on_stream_chunk is not None,
+                    }
+                except _UpstreamProxyStatusError:
+                    raise
+                except (OSError, http.client.HTTPException, ValueError) as exc:
+                    last_err = _sanitize_text(exc, 120)
+                    self.record_failure(nid, last_err)
+                    self.hub.finish_call(call_id, status=502, error=last_err)
+            raise RuntimeError(f"all mesh candidates failed: {last_err}")
+        finally:
+            self.gate.release()
+
     def close(self) -> None:
         self.pool.close_all()
 
@@ -4227,6 +4457,31 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
                             ids.append(m)
             self._send_json(200, {"object": "list", "data": [{"id": mid, "object": "model"} for mid in ids]})
             return
+        if path == "/api/version":
+            self._send_json(200, ollama_compat.build_version_response())
+            return
+        if path == "/api/tags":
+            topo = srv.get_topology()
+            model_rows: list[dict[str, Any]] = []
+            for n in topo["nodes"]:
+                if n["role"] == "serving" and n["online"]:
+                    for m in n.get("models") or []:
+                        model_rows.append({"id": m})
+                    am = n.get("active_model")
+                    if am:
+                        model_rows.append({"id": am})
+            self._send_json(200, ollama_compat.openai_models_to_ollama_tags(model_rows))
+            return
+        if path == "/api/ps":
+            topo = srv.get_topology()
+            active_rows: list[dict[str, Any]] = []
+            for n in topo["nodes"]:
+                if n["role"] == "serving" and n["online"]:
+                    am = n.get("active_model")
+                    if am:
+                        active_rows.append({"id": am})
+            self._send_json(200, ollama_compat.openai_models_to_ollama_ps(active_rows))
+            return
         if path == "/v1/mesh/stream":
             try:
                 sub = srv.router.hub.subscribe()
@@ -4276,7 +4531,24 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(400, {"error": "invalid_content_length"})
             return
         length = int(raw_len)
-        if path in ("/v1/messages", "/v1/chat/completions", "/v1/completions", "/v1/embeddings"):
+        if path in (
+            "/v1/messages",
+            "/v1/messages/count_tokens",
+            "/v1/chat/completions",
+            "/v1/completions",
+            "/v1/responses",
+            "/v1/responses/input_tokens",
+            "/v1/embeddings",
+            "/v1/rerank",
+            "/v1/reranking",
+            "/v1/audio/speech",
+            "/tts",
+            "/api/chat",
+            "/api/generate",
+            "/api/embed",
+            "/api/embeddings",
+            "/api/show",
+        ):
             body_limit = MAX_INFERENCE_BODY_BYTES
         elif path == "/v1/mesh/control":
             body_limit = MAX_CONTROL_BODY_BYTES
@@ -4980,6 +5252,264 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
             except OSError:
                 return
             return
+        if path in (
+            "/v1/responses",
+            "/v1/responses/input_tokens",
+            "/v1/messages/count_tokens",
+            "/v1/rerank",
+            "/v1/reranking",
+            "/v1/audio/speech",
+            "/tts",
+        ):
+            topo = srv.get_topology()
+            route = self.headers.get("X-Mesh-Route") or "auto"
+            prio = normalize_priority(self.headers.get("X-Sandrune-Priority") or self.headers.get("X-Mesh-Priority"))
+            client = self.headers.get("X-Mesh-Client") or "api"
+            want_sse = (path == "/v1/responses" and bool(body.get("stream", False)))
+            stream_started = {"sent": False}
+
+            def _start_raw_stream(status_code: int, ctype: str, meta: dict[str, str]) -> None:
+                if stream_started["sent"]:
+                    return
+                self.send_response(status_code)
+                self.send_header("Content-Type", ctype or "text/event-stream")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Sandrune-Node", _sanitize_text(meta.get("node", ""), 64))
+                self.send_header("X-Sandrune-Call-Id", _sanitize_text(meta.get("call_id", ""), 48))
+                self.send_header("X-Sandrune-Link", _sanitize_text(meta.get("link_mode", ""), 24))
+                if meta.get("failover"):
+                    self.send_header("X-Sandrune-Failover", _sanitize_text(meta["failover"], 96))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                stream_started["sent"] = True
+
+            def _write_raw_chunk(data: bytes) -> None:
+                self.wfile.write(data)
+                self.wfile.flush()
+
+            try:
+                res = srv.router.proxy_json_routed(
+                    endpoint=path,
+                    nodes=topo["nodes"],
+                    body=body,
+                    route=route,
+                    priority=prio,
+                    client=client,
+                    inject_model=(path not in ("/tts",)),
+                    on_stream_start=_start_raw_stream if want_sse else None,
+                    on_stream_chunk=_write_raw_chunk if want_sse else None,
+                )
+            except _UpstreamProxyStatusError as exc:
+                if stream_started["sent"]:
+                    return
+                extra_err = {
+                    "X-Sandrune-Node": _sanitize_text(exc.node, 64),
+                    "X-Sandrune-Call-Id": _sanitize_text(exc.call_id, 48),
+                    "X-Sandrune-Link": _sanitize_text(exc.link_mode, 24),
+                }
+                if exc.failover:
+                    extra_err["X-Sandrune-Failover"] = _sanitize_text(exc.failover, 96)
+                self._send_bytes(exc.status, exc.body, content_type=exc.content_type, extra=extra_err)
+                return
+            except RuntimeError as exc:
+                if not stream_started["sent"]:
+                    self._send_json(503, {"error": _sanitize_text(exc, 160)})
+                return
+            if want_sse:
+                return
+            extra = {
+                "X-Sandrune-Node": _sanitize_text(res["node"], 64),
+                "X-Sandrune-Call-Id": _sanitize_text(res["call_id"], 48),
+                "X-Sandrune-Link": _sanitize_text(res["link_mode"], 24),
+            }
+            if res.get("failover"):
+                extra["X-Sandrune-Failover"] = _sanitize_text(res["failover"], 96)
+            ctype = res.get("content_type") or "application/json; charset=utf-8"
+            self._send_bytes(200, res["body"], content_type=ctype, extra=extra)
+            return
+        if path == "/api/show":
+            model_name = str(body.get("model") or body.get("name") or "").strip()
+            if not model_name:
+                self._send_json(400, {"error": "model is required"})
+                return
+            topo = srv.get_topology()
+            known_models: set[str] = set()
+            for n in topo["nodes"]:
+                if n["role"] == "serving" and n["online"]:
+                    for m in n.get("models") or []:
+                        known_models.add(str(m))
+                    if n.get("active_model"):
+                        known_models.add(str(n["active_model"]))
+            if model_name not in known_models:
+                self._send_json(404, {"error": f"model '{_sanitize_text(model_name, 80)}' not found"})
+                return
+            self._send_json(200, ollama_compat.build_show_response(model_name))
+            return
+        if path in ("/api/embed", "/api/embeddings"):
+            try:
+                oai_req = ollama_compat.ollama_embed_to_openai_request(body)
+            except ValueError as exc:
+                self._send_json(400, {"error": _sanitize_text(exc, 120)})
+                return
+            topo = srv.get_topology()
+            route = self.headers.get("X-Mesh-Route") or "auto"
+            prio = normalize_priority(self.headers.get("X-Sandrune-Priority") or self.headers.get("X-Mesh-Priority"))
+            client = self.headers.get("X-Mesh-Client") or "ollama-compat"
+            try:
+                res = srv.router.embeddings_routed(
+                    nodes=topo["nodes"],
+                    body=oai_req,
+                    route=route,
+                    priority=prio,
+                    client=client,
+                )
+                parsed_emb = json.loads(res["body"].decode("utf-8"))
+            except (RuntimeError, ValueError) as exc:
+                self._send_json(503, {"error": _sanitize_text(exc, 160)})
+                return
+            out_obj = ollama_compat.openai_embed_to_ollama_response(
+                parsed_emb,
+                model=res["model"],
+                legacy=(path == "/api/embeddings"),
+            )
+            self._send_json(200, out_obj)
+            return
+        if path in ("/api/chat", "/api/generate"):
+            is_gen = path == "/api/generate"
+            try:
+                oai_req = (
+                    ollama_compat.ollama_generate_to_openai_request(body)
+                    if is_gen
+                    else ollama_compat.ollama_chat_to_openai_request(body)
+                )
+            except ValueError as exc:
+                self._send_json(400, {"error": _sanitize_text(exc, 120)})
+                return
+            topo = srv.get_topology()
+            route = self.headers.get("X-Mesh-Route") or "auto"
+            prio = normalize_priority(self.headers.get("X-Sandrune-Priority") or self.headers.get("X-Mesh-Priority"))
+            client = self.headers.get("X-Mesh-Client") or "ollama-compat"
+            want_stream = bool(oai_req.get("stream", True))
+            req_model = str(oai_req.get("model") or "local")
+            if want_stream:
+                stream_state = {"sent": False}
+
+                def _ensure_ndjson_headers() -> None:
+                    if stream_state["sent"]:
+                        return
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/x-ndjson")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    stream_state["sent"] = True
+
+                def _emit_ollama(delta: dict[str, Any]) -> None:
+                    _ensure_ndjson_headers()
+                    sse_line = "data: " + json.dumps({"model": req_model, "choices": [{"index": 0, "delta": delta}]})
+                    nd = ollama_compat.openai_sse_line_to_ollama_ndjson(sse_line, model=req_model, is_generate=is_gen)
+                    if nd:
+                        self.wfile.write(nd)
+                        self.wfile.flush()
+
+                try:
+                    stream_res = srv.router.stream_chat_routed(
+                        nodes=topo["nodes"],
+                        body=oai_req,
+                        route=route,
+                        priority=prio,
+                        client=client,
+                        on_event=_emit_ollama,
+                    )
+                except RuntimeError as exc:
+                    if not stream_state["sent"]:
+                        self._send_json(503, {"error": _sanitize_text(exc, 160)})
+                        return
+                    return
+                except OSError:
+                    if not stream_state["sent"]:
+                        self._send_json(503, {"error": "stream_failed"})
+                    return
+                if stream_res.get("client_disconnected"):
+                    return
+                _ensure_ndjson_headers()
+                done_nd = ollama_compat.openai_sse_line_to_ollama_ndjson(
+                    "data: [DONE]",
+                    model=str(stream_res.get("model") or req_model),
+                    is_generate=is_gen,
+                    done_reason=str(stream_res.get("finish_reason") or "stop"),
+                )
+                if done_nd:
+                    try:
+                        self.wfile.write(done_nd)
+                        self.wfile.flush()
+                    except OSError:
+                        pass
+                return
+            collected_tc_by_idx: dict[int, dict[str, Any]] = {}
+            collected_content: list[str] = []
+            collected_reasoning: list[str] = []
+
+            def _collect_tc(delta: dict[str, Any]) -> None:
+                if delta.get("content"):
+                    collected_content.append(str(delta["content"]))
+                if delta.get("reasoning_content"):
+                    collected_reasoning.append(str(delta["reasoning_content"]))
+                raw_tcs = delta.get("tool_calls")
+                if not isinstance(raw_tcs, list):
+                    return
+                for pos, tc in enumerate(raw_tcs):
+                    if not isinstance(tc, dict):
+                        continue
+                    idx = tc.get("index") if isinstance(tc.get("index"), int) else pos
+                    slot = collected_tc_by_idx.setdefault(idx, {"id": "", "type": "function", "function": {"name": "", "arguments": ""}})
+                    if tc.get("id"):
+                        slot["id"] = str(tc["id"])
+                    fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+                    if fn.get("name"):
+                        slot["function"]["name"] += str(fn["name"])
+                    if fn.get("arguments") is not None:
+                        if isinstance(fn["arguments"], dict):
+                            slot["function"]["arguments"] = fn["arguments"]
+                        else:
+                            slot["function"]["arguments"] = str(slot["function"]["arguments"]) + str(fn["arguments"])
+
+            try:
+                res = srv.router.stream_chat_routed(
+                    nodes=topo["nodes"],
+                    body=oai_req,
+                    route=route,
+                    priority=prio,
+                    client=client,
+                    on_event=_collect_tc,
+                )
+            except RuntimeError as exc:
+                self._send_json(503, {"error": _sanitize_text(exc, 160)})
+                return
+            full_content = res.get("content") or "".join(collected_content)
+            full_reasoning = res.get("reasoning_content") or "".join(collected_reasoning)
+            msg_payload: dict[str, Any] = {
+                "role": "assistant",
+                "content": full_content,
+            }
+            if full_reasoning:
+                msg_payload["reasoning_content"] = full_reasoning
+            if collected_tc_by_idx:
+                msg_payload["tool_calls"] = [collected_tc_by_idx[k] for k in sorted(collected_tc_by_idx)]
+            oai_obj = {
+                "model": res["model"],
+                "choices": [{
+                    "index": 0,
+                    "message": msg_payload,
+                    "finish_reason": res["finish_reason"] or ("tool_calls" if collected_tc_by_idx else "stop"),
+                }],
+                "usage": res["usage"],
+            }
+            self._send_json(
+                200,
+                ollama_compat.openai_chat_to_ollama_response(oai_obj, model=res["model"], is_generate=is_gen),
+            )
+            return
         self._send_json(404, {"error": "not_found"})
 
 
@@ -4989,6 +5519,7 @@ def serve_router(
     port: int = ROUTER_DEFAULT_PORT,
     auth_token: str | None = None,
     tailnet_only: bool = False,
+    advertise_mdns: bool = True,
 ) -> int:
     canon_host = mesh.resolve_bind_host_ip(host, tailnet_only=tailnet_only)
     tok = auth_token
@@ -4998,12 +5529,31 @@ def serve_router(
     router = MeshRouter(control_state_path=Path.home() / ".config" / "sandrune" / "mesh_control.json")
     httpd = SandruneRouterHTTPServer((canon_host, int(port)), router, auth_token=tok, tailnet_only=tailnet_only)
     bound_h, bound_p = httpd.server_address[:2]
+    advertiser: mesh.MeshAdvertiser | None = None
+    if advertise_mdns:
+        try:
+            ts_ip = mesh.detect_local_tailnet_ip()
+            advertiser = mesh.MeshAdvertiser(
+                port=int(bound_p),
+                node_name=None,
+                gpu="fleet-router",
+                model="sandrunes-router",
+                scope="tailnet" if (tailnet_only or ts_ip) else "lan",
+                auth_required=bool(tok),
+                tailnet_ip=ts_ip,
+                extra_txt={"role": "router", "hub": "1"},
+            )
+            advertiser.start()
+        except Exception:
+            advertiser = None
     print(f"SandRunes Smart Fleet Router listening on {bound_h}:{bound_p} (tailnet_only={tailnet_only})")
     try:
         httpd.serve_forever(poll_interval=0.5)
     except KeyboardInterrupt:
         print("\nStopped SandRunes Smart Fleet Router.")
     finally:
+        if advertiser is not None:
+            advertiser.stop()
         router.close()
         httpd.server_close()
     return 0

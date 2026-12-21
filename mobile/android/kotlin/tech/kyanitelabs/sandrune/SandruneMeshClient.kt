@@ -47,6 +47,13 @@ enum class NodeRole(val wire: String) {
     TAILNET_PEER("tailnet-peer")
 }
 
+data class NodeServerInfo(
+    val port: Int,
+    val models: List<String> = emptyList(),
+    val activeModel: String = "",
+    val authRequired: Boolean = false
+)
+
 data class NodeManifest(
     val nodeName: String,
     val role: NodeRole,
@@ -54,8 +61,12 @@ data class NodeManifest(
     val gpu: String,
     val thermalC: Double?,
     val rpcActive: Boolean,
-    val rdmaCapable: Boolean
-)
+    val rdmaCapable: Boolean,
+    val servers: List<NodeServerInfo> = emptyList()
+) {
+    val primaryServerPort: Int
+        get() = servers.firstOrNull()?.port ?: SandruneMeshValidator.DEFAULT_INFERENCE_PORT
+}
 
 data class MeshPeer(
     val id: String,
@@ -220,6 +231,38 @@ object SandruneMeshValidator {
             return canon to MeshTransport.LAN
         }
         throw IllegalArgumentException("Public or non-ULA IPv6 rejected: $canon")
+    }
+
+    /**
+     * Deduplicate LAN vs (Tailnet) peer entries for the same logical node & port (Closes #285).
+     * Prefers active/Tailnet-reachable entries and suppresses offline LAN ghosts.
+     */
+    fun deduplicatePeers(peers: List<MeshPeer>, onlineIds: Set<String> = emptySet()): List<MeshPeer> {
+        fun baseKey(p: MeshPeer): String {
+            var n = p.name.trim().lowercase()
+            if (n.endsWith(" (tailnet)")) {
+                n = n.removeSuffix(" (tailnet)").trim()
+            }
+            return "$n|${p.port}"
+        }
+        fun rank(p: MeshPeer): Int {
+            var score = 0
+            val isOnline = p.id in onlineIds || p.activeModel.isNotEmpty()
+            if (isOnline) score += 100
+            if (p.transport == MeshTransport.LAN && isOnline) score += 10
+            if (p.transport == MeshTransport.TAILNET && isOnline) score += 8
+            if (p.gpu.isNotEmpty()) score += 2
+            return score
+        }
+        val best = LinkedHashMap<String, MeshPeer>()
+        for (peer in peers) {
+            val k = baseKey(peer)
+            val prev = best[k]
+            if (prev == null || rank(peer) > rank(prev)) {
+                best[k] = peer
+            }
+        }
+        return best.values.toList()
     }
 
     fun isIpLiteral(canonHost: String): Boolean =
@@ -538,25 +581,35 @@ class SandruneMeshClient(context: Context? = null) {
                             if (discoveryGeneration.get() != sessionGen) return@execute
                             val manifest = probeNodeManifest(host = canonHost, port = beaconPort) ?: return@execute
                             if (discoveryGeneration.get() != sessionGen) return@execute
-                            onPeer(
-                                MeshPeer(
-                                    id = SandruneMeshValidator.peerId(canonHost, SandruneMeshValidator.DEFAULT_INFERENCE_PORT),
-                                    name = manifest.nodeName.ifEmpty { fallbackName }.ifEmpty { canonHost },
-                                    host = canonHost,
-                                    port = SandruneMeshValidator.DEFAULT_INFERENCE_PORT,
-                                    scheme = "http",
-                                    transport = transport,
-                                    gpu = manifest.gpu,
-                                    activeModel = model,
-                                    pinnedIp = canonHost,
-                                    role = manifest.role,
-                                    sandruneInstalled = true,
-                                    thermalC = manifest.thermalC,
-                                    beaconPort = beaconPort,
-                                    rpcActive = manifest.rpcActive,
-                                    rdmaCapable = manifest.rdmaCapable
+                            val baseName = manifest.nodeName.ifEmpty { fallbackName }.ifEmpty { canonHost }
+                            val targetServers = manifest.servers.ifEmpty {
+                                listOf(NodeServerInfo(port = SandruneMeshValidator.DEFAULT_INFERENCE_PORT, activeModel = model))
+                            }
+                            for (srv in targetServers) {
+                                if (discoveryGeneration.get() != sessionGen) return@execute
+                                val resolvedModel = srv.activeModel.ifEmpty { srv.models.firstOrNull() ?: model }
+                                val displayName = if (targetServers.size > 1) "$baseName (:${srv.port})" else baseName
+                                onPeer(
+                                    MeshPeer(
+                                        id = SandruneMeshValidator.peerId(canonHost, srv.port),
+                                        name = displayName,
+                                        host = canonHost,
+                                        port = srv.port,
+                                        scheme = "http",
+                                        transport = transport,
+                                        gpu = manifest.gpu,
+                                        activeModel = resolvedModel,
+                                        authRequired = srv.authRequired,
+                                        pinnedIp = canonHost,
+                                        role = manifest.role,
+                                        sandruneInstalled = true,
+                                        thermalC = manifest.thermalC,
+                                        beaconPort = beaconPort,
+                                        rpcActive = manifest.rpcActive,
+                                        rdmaCapable = manifest.rdmaCapable
+                                    )
                                 )
-                            )
+                            }
                         }
                     }
                 })
@@ -646,6 +699,34 @@ class SandruneMeshClient(context: Context? = null) {
             } else {
                 null
             }
+            val parsedServers = mutableListOf<NodeServerInfo>()
+            val rawServers = obj.optJSONArray("servers")
+            if (rawServers != null) {
+                for (i in 0 until minOf(rawServers.length(), 8)) {
+                    val srvObj = rawServers.optJSONObject(i) ?: continue
+                    val sp = srvObj.optInt("port", -1)
+                    if (sp !in 1..65535) continue
+                    val srvModels = mutableListOf<String>()
+                    val rawModels = srvObj.optJSONArray("models")
+                    if (rawModels != null) {
+                        for (j in 0 until minOf(rawModels.length(), 16)) {
+                            val m = SandruneMeshValidator.sanitizeTxtField(rawModels.optString(j, ""))
+                            if (m.isNotEmpty()) srvModels.add(m)
+                        }
+                    }
+                    val activeM = SandruneMeshValidator.sanitizeTxtField(
+                        srvObj.optString("active_model", srvObj.optString("model", ""))
+                    ).ifEmpty { srvModels.firstOrNull() ?: "" }
+                    parsedServers.add(
+                        NodeServerInfo(
+                            port = sp,
+                            models = srvModels,
+                            activeModel = activeM,
+                            authRequired = srvObj.optBoolean("auth_required", false)
+                        )
+                    )
+                }
+            }
             NodeManifest(
                 nodeName = SandruneMeshValidator.sanitizeTxtField(obj.optString("node_name", pinned.canonicalHost)),
                 role = role,
@@ -653,13 +734,127 @@ class SandruneMeshClient(context: Context? = null) {
                 gpu = SandruneMeshValidator.sanitizeTxtField(hw?.optString("gpu", "")),
                 thermalC = thermalVal,
                 rpcActive = rpc?.optBoolean("active", false) ?: false,
-                rdmaCapable = rpc?.optBoolean("rdma", false) ?: false
+                rdmaCapable = rpc?.optBoolean("rdma", false) ?: false,
+                servers = parsedServers
             )
         } catch (_: Exception) {
             null
         } finally {
             conn.disconnect()
         }
+    }
+
+    /**
+     * Hydrate reachable Tailnet/LAN fleet peers from a SandRunes router hub
+     * (/v1/sandrune/topology or /v1/mesh/topology). Every returned host is re-validated
+     * via classifyHost() (fail closed against SSRF/public/metadata endpoints).
+     */
+    fun fetchTopologyPeers(
+        host: String,
+        port: Int,
+        scheme: String = "http",
+        token: String? = null,
+        timeoutMs: Int = 3000
+    ): List<MeshPeer> {
+        val cleanToken = runCatching { SandruneMeshValidator.validateToken(token) }.getOrNull()
+        val pinned = runCatching {
+            SandruneMeshValidator.resolveAndPinEndpoint(host = host, port = port, scheme = scheme)
+        }.getOrNull() ?: return emptyList()
+        val ipUrlHost = if (pinned.pinnedIp.contains(':')) "[${pinned.pinnedIp}]" else pinned.pinnedIp
+        var rawJson: String? = null
+        for (topoPath in listOf("/v1/sandrune/topology", "/v1/mesh/topology")) {
+            val targetUrl = URL("${pinned.scheme}://$ipUrlHost:${pinned.port}$topoPath")
+            val conn = (targetUrl.openConnection(Proxy.NO_PROXY) as HttpURLConnection).apply {
+                instanceFollowRedirects = false
+                requestMethod = "GET"
+                connectTimeout = timeoutMs
+                readTimeout = timeoutMs
+                setRequestProperty("Accept", "application/json")
+                if (cleanToken != null) setRequestProperty("Authorization", "Bearer $cleanToken")
+                if (pinned.pinnedIp != pinned.canonicalHost) setRequestProperty("Host", pinned.hostHeader)
+            }
+            try {
+                if (conn.responseCode == 200) {
+                    val out = java.io.ByteArrayOutputStream()
+                    val buf = ByteArray(4096)
+                    var total = 0
+                    var ok = true
+                    conn.inputStream.use { stream ->
+                        while (true) {
+                            val n = stream.read(buf)
+                            if (n < 0) break
+                            total += n
+                            if (total > 262144) {
+                                ok = false
+                                break
+                            }
+                            out.write(buf, 0, n)
+                        }
+                    }
+                    if (ok) {
+                        rawJson = String(out.toByteArray(), StandardCharsets.UTF_8)
+                        break
+                    }
+                }
+            } catch (_: Exception) {
+                // try fallback path
+            } finally {
+                conn.disconnect()
+            }
+        }
+        val body = rawJson ?: return emptyList()
+        val obj = runCatching { JSONObject(body) }.getOrNull() ?: return emptyList()
+        val nodes = obj.optJSONArray("nodes") ?: return emptyList()
+        val result = mutableListOf<MeshPeer>()
+        for (i in 0 until minOf(nodes.length(), 64)) {
+            val n = nodes.optJSONObject(i) ?: continue
+            val rawHost = SandruneMeshValidator.sanitizeTxtField(
+                n.optString("ip", n.optString("host", ""))
+            )
+            if (rawHost.isEmpty()) continue
+            val (canonHost, transport) = runCatching { SandruneMeshValidator.classifyHost(rawHost) }.getOrNull() ?: continue
+            if (transport == MeshTransport.LOOPBACK) continue
+            val nodePort = n.optInt("port", n.optInt("serve_port", SandruneMeshValidator.DEFAULT_INFERENCE_PORT))
+            if (nodePort !in 1..65535) continue
+            val wireRole = SandruneMeshValidator.sanitizeTxtField(n.optString("role", "serving"))
+            val role = NodeRole.values().firstOrNull { it.wire == wireRole } ?: NodeRole.SERVING
+            val modelsArr = n.optJSONArray("models")
+            val firstModel = if (modelsArr != null && modelsArr.length() > 0) {
+                SandruneMeshValidator.sanitizeTxtField(modelsArr.optString(0, ""))
+            } else {
+                ""
+            }
+            val activeModel = SandruneMeshValidator.sanitizeTxtField(n.optString("active_model", "")).ifEmpty { firstModel }
+            val thermalVal = if (n.has("thermal_c") && !n.isNull("thermal_c")) {
+                n.optDouble("thermal_c").takeIf { it.isFinite() }
+            } else {
+                null
+            }
+            result.add(
+                MeshPeer(
+                    id = SandruneMeshValidator.peerId(canonHost, nodePort),
+                    name = SandruneMeshValidator.sanitizeTxtField(n.optString("name", "")).ifEmpty { canonHost },
+                    host = canonHost,
+                    port = nodePort,
+                    scheme = "http",
+                    transport = transport,
+                    gpu = SandruneMeshValidator.sanitizeTxtField(n.optString("gpu", "")),
+                    activeModel = activeModel,
+                    authRequired = n.optBoolean("auth_required", false),
+                    pinnedIp = canonHost,
+                    role = role,
+                    linkMode = SandruneMeshValidator.sanitizeTxtField(n.optString("link_mode", "hub-hydrated")),
+                    sandruneInstalled = n.optBoolean("sandrune_installed", true),
+                    thermalC = thermalVal,
+                    slotsBusy = n.optInt("slots_busy", 0),
+                    slotsTotal = n.optInt("slots_total", 0),
+                    beaconPort = if (n.has("beacon_port") && !n.isNull("beacon_port")) n.optInt("beacon_port") else null,
+                    rpcActive = n.optBoolean("rpc_active", false),
+                    rdmaCapable = n.optBoolean("rdma_capable", false)
+                )
+            )
+        }
+        return result
     }
 
     /**

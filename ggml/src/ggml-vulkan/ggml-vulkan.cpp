@@ -380,7 +380,7 @@ static vk_device_architecture get_device_architecture(const vk::PhysicalDevice& 
                 return vk_device_architecture::NVIDIA_TURING;
             }
         }
-    } else if(props.vendorID == VK_VENDOR_ID_QUALCOMM){
+    } else if (props.vendorID == VK_VENDOR_ID_QUALCOMM) {
         const std::vector<vk::ExtensionProperties> ext_props = device.enumerateDeviceExtensionProperties();
 
         bool cooperative_matrix = false;
@@ -397,6 +397,14 @@ static vk_device_architecture get_device_architecture(const vk::PhysicalDevice& 
         if (cooperative_matrix && cooperative_matrix_conversion) {
             return vk_device_architecture::QUALCOMM_ADRENO;
         }
+    } else if (props.vendorID == VK_VENDOR_ID_ARM) {
+        return vk_device_architecture::ARM_MALI;
+    } else if (props.vendorID == VK_VENDOR_ID_BROADCOM) {
+        return vk_device_architecture::BROADCOM_VIDEOCORE;
+    } else if (props.vendorID == VK_VENDOR_ID_IMGTEC) {
+        return vk_device_architecture::IMG_POWERVR;
+    } else if (props.vendorID == VK_VENDOR_ID_MESA || props.deviceType == vk::PhysicalDeviceType::eCpu) {
+        return vk_device_architecture::MESA_LAVAPIPE;
     }
     return vk_device_architecture::OTHER;
 }

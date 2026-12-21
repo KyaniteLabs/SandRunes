@@ -1,0 +1,146 @@
+name: SandRunes Emulated Silicon & Multi-Backend CI
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "ggml/src/ggml-vulkan/**"
+      - "ggml/src/ggml-cpu/**"
+      - "ggml/src/ggml-opencl/**"
+      - "tools/sandrune/autoconfig_serve.py"
+      - "tools/sandrune/silicon_receipt.py"
+      - "tools/sandrune/evolve/seeded_autotune_db.json"
+      - ".github/workflows/sandrune-silicon-ci.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "ggml/src/ggml-vulkan/**"
+      - "ggml/src/ggml-cpu/**"
+      - "ggml/src/ggml-opencl/**"
+      - "tools/sandrune/autoconfig_serve.py"
+      - "tools/sandrune/silicon_receipt.py"
+      - "tools/sandrune/evolve/seeded_autotune_db.json"
+      - ".github/workflows/sandrune-silicon-ci.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: silicon-ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  vulkan-lavapipe-verify:
+    name: Vulkan Compute Ops (Mesa lavapipe software GPU)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install Vulkan SDK tools and Mesa lavapipe
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake build-essential libvulkan-dev glslc glslang-tools \
+            spirv-headers mesa-vulkan-drivers vulkan-tools
+
+      - name: Build test-backend-ops with GGML_VULKAN=ON
+        run: |
+          cmake -B build-vk -DCMAKE_BUILD_TYPE=Release \
+            -DGGML_VULKAN=ON -DBUILD_SHARED_LIBS=ON \
+            -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=OFF
+          cmake --build build-vk -j "$(nproc)" --target test-backend-ops
+
+      - name: Run targeted Vulkan backend-ops on Mesa lavapipe (zero physical GPU)
+        run: |
+          set -euo pipefail
+          ICD="$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -n 1)"
+          echo "Using lavapipe ICD: ${ICD}"
+          # GGML_VK_VISIBLE_DEVICES=0 explicitly selects the software lavapipe Vulkan device
+          # (ggml-vulkan skips CPU-type Vulkan devices by default when unspecified).
+          for op in RMS_NORM ROPE ADD; do
+            OUT="$(VK_ICD_FILENAMES="${ICD}" GGML_VK_VISIBLE_DEVICES=0 ./build-vk/bin/test-backend-ops test -b Vulkan0 -o "${op}" 2>&1)"
+            echo "${OUT}"
+            echo "${OUT}" | grep -Eq "[1-9][0-9]*/[1-9][0-9]* tests passed"
+          done
+          OUT_MM="$(VK_ICD_FILENAMES="${ICD}" GGML_VK_VISIBLE_DEVICES=0 ./build-vk/bin/test-backend-ops test -b Vulkan0 -o MUL_MAT -p "type_a=f16,type_b=f32,m=64,n=32,k=64" 2>&1)"
+          echo "${OUT_MM}"
+          echo "${OUT_MM}" | grep -Eq "[1-9][0-9]*/[1-9][0-9]* tests passed"
+
+  qemu-aarch64-cpu-verify:
+    name: ARM64 CPU Kernels (QEMU user-mode aarch64 +dotprod+fp16)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install aarch64 cross-toolchain and qemu-user
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake gcc-aarch64-linux-gnu g++-aarch64-linux-gnu qemu-user
+
+      - name: Cross-compile test-backend-ops for aarch64-linux-gnu
+        run: |
+          cmake -B build-arm64 -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_SYSTEM_NAME=Linux \
+            -DCMAKE_SYSTEM_PROCESSOR=aarch64 \
+            -DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc \
+            -DCMAKE_CXX_COMPILER=aarch64-linux-gnu-g++ \
+            -DCMAKE_C_FLAGS="-march=armv8.2-a+dotprod+fp16" \
+            -DCMAKE_CXX_FLAGS="-march=armv8.2-a+dotprod+fp16" \
+            -DGGML_NATIVE=OFF -DBUILD_SHARED_LIBS=OFF \
+            -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=OFF
+          cmake --build build-arm64 -j "$(nproc)" --target test-backend-ops
+
+      - name: Execute ARM64 CPU ops under QEMU
+        run: |
+          qemu-aarch64 -L /usr/aarch64-linux-gnu ./build-arm64/bin/test-backend-ops test -b CPU -o RMS_NORM
+          qemu-aarch64 -L /usr/aarch64-linux-gnu ./build-arm64/bin/test-backend-ops test -b CPU -o ROPE
+
+  qemu-riscv64-rvv-verify:
+    name: RISC-V RVV 1.0 CPU Kernels (QEMU user-mode riscv64)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install riscv64 cross-toolchain and qemu-user
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake gcc-riscv64-linux-gnu g++-riscv64-linux-gnu qemu-user
+
+      - name: Cross-compile test-backend-ops for riscv64-linux-gnu (RVV 1.0)
+        run: |
+          cmake -B build-rv64 -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_SYSTEM_NAME=Linux \
+            -DCMAKE_SYSTEM_PROCESSOR=riscv64 \
+            -DCMAKE_C_COMPILER=riscv64-linux-gnu-gcc \
+            -DCMAKE_CXX_COMPILER=riscv64-linux-gnu-g++ \
+            -DCMAKE_C_FLAGS="-march=rv64gcv" \
+            -DCMAKE_CXX_FLAGS="-march=rv64gcv" \
+            -DGGML_NATIVE=OFF -DGGML_RVV=ON -DBUILD_SHARED_LIBS=OFF \
+            -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=OFF
+          cmake --build build-rv64 -j "$(nproc)" --target test-backend-ops
+
+      - name: Execute RISC-V RVV 1.0 CPU ops under QEMU
+        run: |
+          qemu-riscv64 -cpu rv64,v=true,vlen=128 -L /usr/riscv64-linux-gnu \
+            ./build-rv64/bin/test-backend-ops test -b CPU -o RMS_NORM
+
+  opencl-compile-guard:
+    name: Multi-Backend Compile Guard (GGML_OPENCL)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install OpenCL headers & ICD loader
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake build-essential ocl-icd-opencl-dev opencl-headers
+
+      - name: Compile ggml-opencl backend
+        run: |
+          cmake -B build-ocl -DCMAKE_BUILD_TYPE=Release \
+            -DGGML_OPENCL=ON -DGGML_OPENCL_USE_ADRENO_KERNELS=OFF \
+            -DBUILD_SHARED_LIBS=ON -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_SERVER=OFF
+          cmake --build build-ocl -j "$(nproc)" --target ggml-opencl

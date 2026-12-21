@@ -1,0 +1,29 @@
+services:
+  sandrunes:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ghcr.io/kyanitelabs/sandrunes:latest
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - sandrunes-models:/models
+    devices:
+      - "/dev/dri:/dev/dri"
+    environment:
+      - SANDRUNES_MODELS_DIR=/models
+    command: ["serve", "--router", "--host", "0.0.0.0", "--port", "8080", "--models-dir", "/models", "--models-max", "4"]
+
+  open-webui:
+    image: ghcr.io/open-webui/open-webui:main
+    profiles: ["ui"]
+    ports:
+      - "127.0.0.1:3000:8080"
+    environment:
+      - OPENAI_API_BASE_URL=http://sandrunes:8080/v1
+      - OPENAI_API_KEY=sandrunes-local
+    depends_on:
+      - sandrunes
+
+volumes:
+  sandrunes-models:

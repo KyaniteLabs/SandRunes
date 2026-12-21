@@ -1,0 +1,128 @@
+{
+  "entries": {
+    "[\"amd\",\"0x163f\",\"25.0.0\",\"mul_mm\",\"iq4_nl\",\"none\",4096,512,14336]": {
+      "baseline_t_s": 157.5,
+      "baseline_us": 28600.0,
+      "candidate_t_s": 190.8,
+      "candidate_us": 23500.0,
+      "commit": "08f1c76",
+      "config": {
+        "bk": 32,
+        "bm": 64,
+        "bn": 128,
+        "env_overrides": {},
+        "n_warps": 8,
+        "wm": 32,
+        "wn": 32
+      },
+      "key": {
+        "device_id": "0x163f",
+        "driver_version": "25.0.0",
+        "gpu_vendor": "amd",
+        "k": 14336,
+        "kv_type": "none",
+        "m": 4096,
+        "n": 512,
+        "op": "mul_mm",
+        "quant": "iq4_nl"
+      },
+      "receipt_sha256": "07d1da04215d29ce48dbd06015284358894bef181cee789ed3ea6109a9e54b73",
+      "recorded_at": "2026-12-18T00:00:00Z",
+      "speedup_pct": 17.832,
+      "verdict": "WIN"
+    },
+    "[\"apple\",\"0x0001\",\"27.0.0\",\"mul_mm_cm1\",\"q4_K\",\"none\",4096,512,14336]": {
+      "baseline_t_s": 161.1,
+      "baseline_us": 19400.0,
+      "candidate_t_s": 390.4,
+      "candidate_us": 8020.0,
+      "commit": "08f1c76",
+      "config": {
+        "bk": 64,
+        "bm": 128,
+        "bn": 128,
+        "env_overrides": {
+          "HK_ENABLE_COOPMAT": "1"
+        },
+        "n_warps": 16,
+        "wm": 32,
+        "wn": 32
+      },
+      "key": {
+        "device_id": "0x0001",
+        "driver_version": "27.0.0",
+        "gpu_vendor": "apple",
+        "k": 14336,
+        "kv_type": "none",
+        "m": 4096,
+        "n": 512,
+        "op": "mul_mm_cm1",
+        "quant": "q4_K"
+      },
+      "receipt_sha256": "d3cd67dc87e846f84b773f345e5cafb522b53c44a9b9d463e18323258cecef46",
+      "recorded_at": "2026-12-18T00:00:00Z",
+      "speedup_pct": 58.66,
+      "verdict": "WIN"
+    },
+    "[\"intel\",\"0x9bca\",\"24.3.0\",\"mul_mm\",\"q8_0\",\"none\",4096,512,4096]": {
+      "baseline_t_s": null,
+      "baseline_us": 14120.0,
+      "candidate_t_s": null,
+      "candidate_us": 12480.0,
+      "commit": "08f1c76",
+      "config": {
+        "bk": 32,
+        "bm": 64,
+        "bn": 64,
+        "env_overrides": {}
+      },
+      "key": {
+        "device_id": "0x9bca",
+        "driver_version": "24.3.0",
+        "gpu_vendor": "intel",
+        "k": 4096,
+        "kv_type": "none",
+        "m": 4096,
+        "n": 512,
+        "op": "mul_mm",
+        "quant": "q8_0"
+      },
+      "receipt_sha256": "f9406dea5f8e11e2f72f37afd6185f64cb75c3bc9f84f70ab91fdbd5cf908054",
+      "recorded_at": "2026-12-18T00:00:00Z",
+      "speedup_pct": 11.615,
+      "verdict": "WIN"
+    },
+    "[\"nvidia\",\"0x1f12\",\"565.57\",\"mul_mm_cm1\",\"q5_K\",\"none\",4096,512,14336]": {
+      "baseline_t_s": null,
+      "baseline_us": 6800.0,
+      "candidate_t_s": null,
+      "candidate_us": 5320.0,
+      "commit": "08f1c76",
+      "config": {
+        "bk": 32,
+        "bm": 128,
+        "bn": 128,
+        "env_overrides": {},
+        "n_warps": 8,
+        "wm": 64,
+        "wn": 32
+      },
+      "key": {
+        "device_id": "0x1f12",
+        "driver_version": "565.57",
+        "gpu_vendor": "nvidia",
+        "k": 14336,
+        "kv_type": "none",
+        "m": 4096,
+        "n": 512,
+        "op": "mul_mm_cm1",
+        "quant": "q5_K"
+      },
+      "receipt_sha256": "7caf29a7bc32010fba84f1d982e7e61a3a4b11b19fa0290a8600e0383020f2a4",
+      "recorded_at": "2026-12-18T00:00:00Z",
+      "speedup_pct": 21.765,
+      "verdict": "WIN"
+    }
+  },
+  "schema": "sandrune.autotune_db_ke05.v1"
+}

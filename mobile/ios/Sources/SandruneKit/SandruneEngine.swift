@@ -686,6 +686,27 @@ public actor SandruneEngine {
         #endif
     }
 
+    public static func applySamplerConfig(
+        topK: Int32 = 40,
+        minP: Float = 0.05,
+        penaltyLastN: Int32 = 64,
+        repeatPenalty: Float = 1.10,
+        frequencyPenalty: Float = 0.0,
+        presencePenalty: Float = 0.15
+    ) {
+        #if canImport(Sandrune)
+        var cfg = sandrune_ios_sampler_config_t(
+            top_k: topK,
+            min_p: minP,
+            penalty_last_n: penaltyLastN,
+            repeat_penalty: repeatPenalty,
+            frequency_penalty: frequencyPenalty,
+            presence_penalty: presencePenalty
+        )
+        sandrune_ios_set_sampler_config(&cfg)
+        #endif
+    }
+
     public func lastTuneSummary() -> String? {
         guard let handle = contextBox?.pointer,
               let session = backend as? ChatSessionBackend else {
