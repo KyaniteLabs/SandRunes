@@ -83,6 +83,38 @@ Correctness: `1,372 / 1,372` `MUL_MAT_ID` PASS (`08f1c76`, `Vulkan0` Intel UHD C
 
 ---
 
+## Measured Fleet Receipts (2026-12-20, `main` @ `1efa11b` with `MO-05` `#187`)
+
+Symmetric ABBA, `-ngl 99 -fa 1`, 64K ctx, `--reps` paired; greedy output bit-exact with `MO-05` enabled vs disabled on both models (`EXACT_MATCH`). `MOE_REDUCE` logs `0` dispatches on these `tg64` runs because the mat-vec path (`n_tokens <= 8`, `max_tpe=2` on RDNA2) fuses on `MUL_MAT_ID_MUL` first; `MOE_REDUCE` is the batched/prefill complement (`pp512`, `tpe > 2`, BF16 or scaled experts).
+
+| Hardware | Model | Quant | Metric | `MO-05` off (stock) | `MO-05` on | Delta |
+| :--- | :--- | :--- | :--- | ---: | ---: | :--- |
+| **Steam Deck** (16 GB, Arch `RADV`) | `Cascade-3-30B-A3B` | `XS-IQ4NL/IQ2XS` | `pp512` | 168.91 | 169.05 | flat (noise) |
+| **Steam Deck** (16 GB, Arch `RADV`) | `Cascade-3-30B-A3B` | `XS-IQ4NL/IQ2XS` | `tg64` | 25.87 | 25.84 | flat (noise) |
+| **Steam Deck** (16 GB, Arch `RADV`) | `MiniCPM5-15B-A2.5B` | `IQ4_XS` | `pp512` | 295.55 | 295.58 | flat (noise) |
+| **Steam Deck** (16 GB, Arch `RADV`) | `MiniCPM5-15B-A2.5B` | `IQ4_XS` | `tg64` | 35.92 | 35.69 | flat (noise) |
+| **Apple M1 Pro** (16 GB, Asahi Linux, Honeykrisp `0x6f`) | `Cascade-3-30B-A3B` | `XS-IQ4NL/IQ2XS` | `tg64` | ~26-28 | ~26-28 | production target; no net gain |
+| **Apple M1 Pro** (16 GB, Asahi Linux, Honeykrisp `0x6f`) | `Inkling-2-Mini` + `DSpark` / `Pi LoRA` | - | `tg64` | - | - | `Pi` adapter: no speed benefit; `DSpark`: slightly faster editing, slower coding (no numbers) |
+| **Apple M4 Air** (24 GB, Metal) | `Qwen4-35B-A3B` | `IQ3_XXS` | `JSON_EXTRACT` / `FRESH_CODE` / `EDIT_REFACTOR` | `draft-mtp n=2 q8_0 KV`: 45.22 / 39.91 / 36.59 | **`draft-dflash2 n=3 q4_0 KV`: 46.66 / 40.88 / 36.60** (locked) | `n=7` worse: 43.94 / 34.72 / 32.20 |
+
+Conclusion: `MO-05` is correctness-neutral and performance-neutral on decode (where it does not fire); its value is on batched MoE prefill, which still needs a `pp512` `SANDRUNES_PROF` receipt showing non-zero `MOE_REDUCE` dispatches.
+
+---
+
+## Measured Fleet Receipts (2026-12-21, Waves 0-6 + Structured Workflows + CUDA `#35144`)
+
+Every row below comes from live hardware runs on `main` (PRs `#263`, `#266`, `#270`, `#271`, `#272`, `#274`), including exact symmetric ABBA pairs where applicable.
+
+| Hardware | Workload / Multiplier | Baseline | SandRunes Measured | Delta / Notes |
+| :--- | :--- | ---: | ---: | :--- |
+| **Apple M4 Air** (24 GB, Metal, `LLGuidance`) | `Qwen4-35B-A3B IQ3_XXS` + `DFlash-2` (`n_max=3` vs `n_max=6/8/12`) | `n_max=12`: 18.90 / 21.30 t/s | **`n_max=3`: 34.34 t/s JSON / 38.94 t/s fresh code** | **`78.7%`** of `49.50 t/s` DRAM roof (`acc=163/273`); larger `n_max` activates extra MoE experts |
+| **Apple M4 Air** (24 GB, Metal) | `KV-01` cross-slot radix `seq_cp` (`SANDRUNES_RADIX_PREFIX=1`) | Cold prefill: 147.6 ms / 141.6 ms | **Warm `seq_cp`: 7.2 ms / 7.2 ms** | **`20.4x` / `19.6x`** prompt latency speedup across slots |
+| **Apple M4 Air** (24 GB, Metal) | `KV-11` target `lm_head` shortlist (`SANDRUNES_TARGET_VOCAB_LIMIT`) | Full 151k/262k vocab | **+12.7% / +11.9% / +8.0% / +5.5%** decode | Zero-copy `ggml_view_2d` + `-INFINITY` tail pad |
+| **Apple M1 Pro** (16 GB, Asahi Linux, `0x6f`) | `Cascade-3-30B-A3B` (`-ub 512` prefill tuning) | `-ub 128` | **`+33.1%` prefill** (`180.9 pp / 24.05 tg` live prod) | `0` spills; uncontended & prod-verified |
+| **Apple M1 Mac mini** (8 GB, macOS, Metal + `LLGuidance`) | `Qwen3.5-4B Q4_K_M` (`-np 2`, 16K, `KV-01` + `KV-08`) | Idle node | **`35.9 pp / 18.94 tg`** live server | Verified with `SANDRUNES_RADIX_PREFIX=1` + `SANDRUNES_PREFIX_SNAPSHOTS=1` |
+| **Steam Deck** (16 GB, AMD RDNA2 `RADV`) | `Cascade-3-30B-A3B` (`IQ2_XS` Part A `f16` vs Part B `sdot4` ABBA) | Part A `f16`: **25.64 +- 0.80 t/s** | Part B `sdot4`: 22.34 +- 0.58 t/s | **Falsified (`-12.9%`)**; `17/17` tests PASS, kept Part A `f16` default |
+| **NVIDIA RTX 2060 Max-Q** (6 GB, CUDA `sm_75`) | `CUDA #35144` `Q3_K -> Q8_0` MMQ MMA (`m=4096, n=512, k=14336`) | - | **`16.79 TFLOPS`** (`3,582.31 us/run`) | **`67/67` `MUL_MAT` + `19/19` `MUL_MAT_ID` PASS** on `CUDA0` |
+
 ## Earlier Mid-December 2026 Multi-Driver Matrix (`e3b5c8f` Reference)
 
 | Machine (RAM / Driver) | Real-World Model | Size | KV / Depth | Prompt (`pp512`) | Generation (`tg64`) | Notes |
