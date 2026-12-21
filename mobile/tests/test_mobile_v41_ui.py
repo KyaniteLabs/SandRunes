@@ -35,38 +35,38 @@ ANDROID_REQUIRED_FILES = [
     ANDROID_UI_DIR / "SandruneMobileApp.kt",
 ]
 
-# Canonical mobile palette in declaration order (Obsidian Basalt Silica dark + Sunlit Desert Erg light).
+# Canonical v6.2 mobile palette in declaration order (Kyanite Dichroic Obsidian dark + Sun-Bleached Gypsum light).
 PALETTE = {
-    "background": ("0D0B09", "F3ECDF"),
-    "surface": ("14110E", "FCF8F0"),
-    "surfaceHi": ("1D1814", "EFE6D6"),
-    "surfaceWell": ("090807", "F7F0E2"),
-    "textPrimary": ("F5EFE4", "191510"),
-    "textMuted": ("B2A695", "4D4339"),
-    "borderHairline": ("2E2720", "D2C5AE"),
-    "lineStrong": ("50463D", "AA987E"),
-    "accentCopper": ("E38B48", "9A4617"),
-    "accentBright": ("FFB770", "7D360E"),
-    "sandGold": ("F2CB78", "7A510B"),
-    "euvCyan": ("5FD3D8", "0D5F67"),
-    "roofVerified": ("3DD08F", "0E6D45"),
-    "criticalRed": ("F06458", "B3261E"),
-    "onAccent": ("0D0B09", "FCF8F0"),
-    "textSecondary": ("B2A695", "4D4339"),
-    "dieBackground": ("090807", "FAF3E4"),
-    "dieTextPrimary": ("F5EFE4", "191510"),
-    "dieTextSecondary": ("B2A695", "4D4339"),
-    "dieTextMuted": ("B2A695", "4D4339"),
-    "diePanelTop": ("1D1814", "FCF8F0"),
-    "diePanelBottom": ("090807", "F7F0E2"),
-    "dieDivider": ("2E2720", "D2C5AE"),
-    "dieTrackFill": ("50463D", "AA987E"),
-    "slcAmber": ("F2CB78", "7A510B"),
-    "slcBadgeText": ("F2CB78", "7A510B"),
-    "duneCream": ("FFF0C4", "FFF0C4"),
-    "duneOchre": ("B8672B", "9A4E1C"),
-    "duneUmber": ("4D2A15", "4D2A15"),
-    "focusRing": ("F5EFE4", "191510"),
+    "background": ("0B0E12", "F5F1E6"),
+    "surface": ("11161D", "FAF8F1"),
+    "surfaceHi": ("18202A", "E1DAC7"),
+    "surfaceWell": ("070A0D", "EAE4D4"),
+    "textPrimary": ("F4EFE2", "12171D"),
+    "textMuted": ("AAB6C2", "3C4752"),
+    "borderHairline": ("212C38", "CFC6B2"),
+    "lineStrong": ("344659", "9C927E"),
+    "accentCopper": ("EADBB8", "09586B"),
+    "accentBright": ("DFC896", "08634B"),
+    "sandGold": ("DFC896", "425900"),
+    "euvCyan": ("4BC2D6", "09586B"),
+    "roofVerified": ("56D6B4", "08634B"),
+    "criticalRed": ("F26B7A", "B4233C"),
+    "onAccent": ("0B0E12", "FAF8F1"),
+    "textSecondary": ("AAB6C2", "3C4752"),
+    "dieBackground": ("070A0D", "FAF8F1"),
+    "dieTextPrimary": ("F4EFE2", "12171D"),
+    "dieTextSecondary": ("AAB6C2", "3C4752"),
+    "dieTextMuted": ("AAB6C2", "3C4752"),
+    "diePanelTop": ("18202A", "FAF8F1"),
+    "diePanelBottom": ("070A0D", "EAE4D4"),
+    "dieDivider": ("212C38", "CFC6B2"),
+    "dieTrackFill": ("344659", "9C927E"),
+    "slcAmber": ("DFC896", "425900"),
+    "slcBadgeText": ("DFC896", "425900"),
+    "duneCream": ("EADBB8", "EADBB8"),
+    "duneOchre": ("CBE84E", "425900"),
+    "duneUmber": ("18202A", "18202A"),
+    "focusRing": ("F4EFE2", "12171D"),
 }
 
 BANNED_CODENAME_TERMS = (
@@ -646,12 +646,12 @@ class TestBridgePreservationProjectRefsAndHygiene(unittest.TestCase):
         self.assertIn("movableContentOf<", android_app)
         self.assertIn("rememberSaveable", android_app)
 
-        # Obsidian Basalt Silica dark neutrals must never drift back to cold slate-blue (R >= G >= B).
+        # v6.2 Kyanite Dichroic Obsidian dark neutrals stay cool graphite/obsidian (zero brown/orange R > B drift).
         for neutral in ("background", "surface", "surfaceHi", "surfaceWell", "borderHairline", "lineStrong"):
             hx = PALETTE[neutral][0]
             r, g, b = int(hx[0:2], 16), int(hx[2:4], 16), int(hx[4:6], 16)
-            self.assertGreaterEqual(r, g, f"Dark neutral {neutral} (#{hx}) must stay warm obsidian (R >= G)")
-            self.assertGreaterEqual(g, b, f"Dark neutral {neutral} (#{hx}) must not have blue bias (G >= B)")
+            self.assertLessEqual(r, g, f"Dark neutral {neutral} (#{hx}) must stay v6.2 obsidian graphite (R <= G)")
+            self.assertLessEqual(g, b, f"Dark neutral {neutral} (#{hx}) must stay v6.2 kyanite obsidian (G <= B)")
 
         # Physical Chladni grain morphing preserves grains across mode transitions + Dynamic Type min-height labels.
         self.assertNotIn(".task(id: mode)", ios_wave)

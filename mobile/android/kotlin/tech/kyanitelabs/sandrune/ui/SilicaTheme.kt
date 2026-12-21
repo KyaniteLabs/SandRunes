@@ -48,7 +48,7 @@ import kotlin.math.min
 import kotlin.math.sin
 
 /**
- * Appearance override for the Silica Reticle v6.0 Android visual system.
+ * Appearance override for the Pale Silica Dunes & Kyanite Photolithography v6.2 Android visual system.
  */
 enum class SilicaThemeMode(val displayName: String) {
     SYSTEM("System"),
@@ -57,75 +57,75 @@ enum class SilicaThemeMode(val displayName: String) {
 }
 
 /**
- * Canonical Silica Reticle v6.0 hex tokens mirrored 1:1 with iOS SilicaTheme.swift.
+ * Canonical Pale Silica Dunes & Kyanite Photolithography v6.2 hex tokens mirrored 1:1 with iOS SilicaTheme.swift.
  */
 object SilicaHexTokens {
-    const val DARK_BACKGROUND = "#0D0B09"
-    const val DARK_SURFACE = "#14110E"
-    const val DARK_SURFACE_HI = "#1D1814"
-    const val DARK_SURFACE_WELL = "#090807"
-    const val DARK_TEXT_PRIMARY = "#F5EFE4"
-    const val DARK_TEXT_MUTED = "#B2A695"
-    const val DARK_BORDER_HAIRLINE = "#2E2720"
-    const val DARK_LINE_STRONG = "#50463D"
-    const val DARK_ACCENT_COPPER = "#E38B48"
-    const val DARK_ACCENT_BRIGHT = "#FFB770"
-    const val DARK_SAND_GOLD = "#F2CB78"
-    const val DARK_EUV_CYAN = "#5FD3D8"
-    const val DARK_ROOF_VERIFIED = "#3DD08F"
-    const val DARK_CRITICAL_RED = "#F06458"
-    const val DARK_ON_ACCENT = "#0D0B09"
-    const val DARK_TEXT_SECONDARY = "#B2A695"
-    const val DARK_DIE_BACKGROUND = "#090807"
-    const val DARK_DIE_TEXT_PRIMARY = "#F5EFE4"
-    const val DARK_DIE_TEXT_SECONDARY = "#B2A695"
-    const val DARK_DIE_TEXT_MUTED = "#B2A695"
-    const val DARK_DIE_PANEL_TOP = "#1D1814"
-    const val DARK_DIE_PANEL_BOTTOM = "#090807"
-    const val DARK_DIE_DIVIDER = "#2E2720"
-    const val DARK_DIE_TRACK_FILL = "#50463D"
-    const val DARK_SLC_AMBER = "#F2CB78"
-    const val DARK_SLC_BADGE_TEXT = "#F2CB78"
-    const val DARK_DUNE_CREAM = "#FFF0C4"
-    const val DARK_DUNE_OCHRE = "#B8672B"
-    const val DARK_DUNE_UMBER = "#4D2A15"
-    const val DARK_FOCUS_RING = "#F5EFE4"
+    const val DARK_BACKGROUND = "#0B0E12"
+    const val DARK_SURFACE = "#11161D"
+    const val DARK_SURFACE_HI = "#18202A"
+    const val DARK_SURFACE_WELL = "#070A0D"
+    const val DARK_TEXT_PRIMARY = "#F4EFE2"
+    const val DARK_TEXT_MUTED = "#AAB6C2"
+    const val DARK_BORDER_HAIRLINE = "#212C38"
+    const val DARK_LINE_STRONG = "#344659"
+    const val DARK_ACCENT_COPPER = "#EADBB8"
+    const val DARK_ACCENT_BRIGHT = "#DFC896"
+    const val DARK_SAND_GOLD = "#DFC896"
+    const val DARK_EUV_CYAN = "#4BC2D6"
+    const val DARK_ROOF_VERIFIED = "#56D6B4"
+    const val DARK_CRITICAL_RED = "#F26B7A"
+    const val DARK_ON_ACCENT = "#0B0E12"
+    const val DARK_TEXT_SECONDARY = "#AAB6C2"
+    const val DARK_DIE_BACKGROUND = "#070A0D"
+    const val DARK_DIE_TEXT_PRIMARY = "#F4EFE2"
+    const val DARK_DIE_TEXT_SECONDARY = "#AAB6C2"
+    const val DARK_DIE_TEXT_MUTED = "#AAB6C2"
+    const val DARK_DIE_PANEL_TOP = "#18202A"
+    const val DARK_DIE_PANEL_BOTTOM = "#070A0D"
+    const val DARK_DIE_DIVIDER = "#212C38"
+    const val DARK_DIE_TRACK_FILL = "#344659"
+    const val DARK_SLC_AMBER = "#DFC896"
+    const val DARK_SLC_BADGE_TEXT = "#DFC896"
+    const val DARK_DUNE_CREAM = "#EADBB8"
+    const val DARK_DUNE_OCHRE = "#CBE84E"
+    const val DARK_DUNE_UMBER = "#18202A"
+    const val DARK_FOCUS_RING = "#F4EFE2"
     const val DARK_COPPER_SOFT_ALPHA = 0.16f
     const val DARK_EUV_CYAN_SOFT_ALPHA = 0.14f
     const val DARK_ROOF_OK_SOFT_ALPHA = 0.16f
     const val DARK_FAULT_SOFT_ALPHA = 0.16f
     const val DARK_GOLD_SOFT_ALPHA = 0.16f
     const val DARK_LINE_SOFT_ALPHA = 0.16f
-    const val LIGHT_BACKGROUND = "#F3ECDF"
-    const val LIGHT_SURFACE = "#FCF8F0"
-    const val LIGHT_SURFACE_HI = "#EFE6D6"
-    const val LIGHT_SURFACE_WELL = "#F7F0E2"
-    const val LIGHT_TEXT_PRIMARY = "#191510"
-    const val LIGHT_TEXT_MUTED = "#4D4339"
-    const val LIGHT_BORDER_HAIRLINE = "#D2C5AE"
-    const val LIGHT_LINE_STRONG = "#AA987E"
-    const val LIGHT_ACCENT_COPPER = "#9A4617"
-    const val LIGHT_ACCENT_BRIGHT = "#7D360E"
-    const val LIGHT_SAND_GOLD = "#7A510B"
-    const val LIGHT_EUV_CYAN = "#0D5F67"
-    const val LIGHT_ROOF_VERIFIED = "#0E6D45"
-    const val LIGHT_CRITICAL_RED = "#B3261E"
-    const val LIGHT_ON_ACCENT = "#FCF8F0"
-    const val LIGHT_TEXT_SECONDARY = "#4D4339"
-    const val LIGHT_DIE_BACKGROUND = "#FAF3E4"
-    const val LIGHT_DIE_TEXT_PRIMARY = "#191510"
-    const val LIGHT_DIE_TEXT_SECONDARY = "#4D4339"
-    const val LIGHT_DIE_TEXT_MUTED = "#4D4339"
-    const val LIGHT_DIE_PANEL_TOP = "#FCF8F0"
-    const val LIGHT_DIE_PANEL_BOTTOM = "#F7F0E2"
-    const val LIGHT_DIE_DIVIDER = "#D2C5AE"
-    const val LIGHT_DIE_TRACK_FILL = "#AA987E"
-    const val LIGHT_SLC_AMBER = "#7A510B"
-    const val LIGHT_SLC_BADGE_TEXT = "#7A510B"
-    const val LIGHT_DUNE_CREAM = "#FFF0C4"
-    const val LIGHT_DUNE_OCHRE = "#9A4E1C"
-    const val LIGHT_DUNE_UMBER = "#4D2A15"
-    const val LIGHT_FOCUS_RING = "#191510"
+    const val LIGHT_BACKGROUND = "#F5F1E6"
+    const val LIGHT_SURFACE = "#FAF8F1"
+    const val LIGHT_SURFACE_HI = "#E1DAC7"
+    const val LIGHT_SURFACE_WELL = "#EAE4D4"
+    const val LIGHT_TEXT_PRIMARY = "#12171D"
+    const val LIGHT_TEXT_MUTED = "#3C4752"
+    const val LIGHT_BORDER_HAIRLINE = "#CFC6B2"
+    const val LIGHT_LINE_STRONG = "#9C927E"
+    const val LIGHT_ACCENT_COPPER = "#09586B"
+    const val LIGHT_ACCENT_BRIGHT = "#08634B"
+    const val LIGHT_SAND_GOLD = "#425900"
+    const val LIGHT_EUV_CYAN = "#09586B"
+    const val LIGHT_ROOF_VERIFIED = "#08634B"
+    const val LIGHT_CRITICAL_RED = "#B4233C"
+    const val LIGHT_ON_ACCENT = "#FAF8F1"
+    const val LIGHT_TEXT_SECONDARY = "#3C4752"
+    const val LIGHT_DIE_BACKGROUND = "#FAF8F1"
+    const val LIGHT_DIE_TEXT_PRIMARY = "#12171D"
+    const val LIGHT_DIE_TEXT_SECONDARY = "#3C4752"
+    const val LIGHT_DIE_TEXT_MUTED = "#3C4752"
+    const val LIGHT_DIE_PANEL_TOP = "#FAF8F1"
+    const val LIGHT_DIE_PANEL_BOTTOM = "#EAE4D4"
+    const val LIGHT_DIE_DIVIDER = "#CFC6B2"
+    const val LIGHT_DIE_TRACK_FILL = "#9C927E"
+    const val LIGHT_SLC_AMBER = "#425900"
+    const val LIGHT_SLC_BADGE_TEXT = "#425900"
+    const val LIGHT_DUNE_CREAM = "#EADBB8"
+    const val LIGHT_DUNE_OCHRE = "#425900"
+    const val LIGHT_DUNE_UMBER = "#18202A"
+    const val LIGHT_FOCUS_RING = "#12171D"
     const val LIGHT_COPPER_SOFT_ALPHA = 0.12f
     const val LIGHT_EUV_CYAN_SOFT_ALPHA = 0.12f
     const val LIGHT_ROOF_OK_SOFT_ALPHA = 0.12f
@@ -160,14 +160,14 @@ data class SilicaColors(
     val criticalRed: Color,
     val onAccent: Color
 ) {
-    val surfaceHi: Color get() = if (isDark) Color(0xFF1D1814) else Color(0xFFEFE6D6)
-    val lineStrong: Color get() = if (isDark) Color(0xFF50463D) else Color(0xFFAA987E)
-    val sandGold: Color get() = if (isDark) Color(0xFFF2CB78) else Color(0xFF7A510B)
-    val euvCyan: Color get() = if (isDark) Color(0xFF5FD3D8) else Color(0xFF0D5F67)
-    val duneCream: Color get() = if (isDark) Color(0xFFFFF0C4) else Color(0xFFFFF0C4)
-    val duneOchre: Color get() = if (isDark) Color(0xFFB8672B) else Color(0xFF9A4E1C)
-    val duneUmber: Color get() = if (isDark) Color(0xFF4D2A15) else Color(0xFF4D2A15)
-    val focusRing: Color get() = if (isDark) Color(0xFFF5EFE4) else Color(0xFF191510)
+    val surfaceHi: Color get() = if (isDark) Color(0xFF18202A) else Color(0xFFE1DAC7)
+    val lineStrong: Color get() = if (isDark) Color(0xFF344659) else Color(0xFF9C927E)
+    val sandGold: Color get() = if (isDark) Color(0xFFDFC896) else Color(0xFF425900)
+    val euvCyan: Color get() = if (isDark) Color(0xFF4BC2D6) else Color(0xFF09586B)
+    val duneCream: Color get() = if (isDark) Color(0xFFEADBB8) else Color(0xFFEADBB8)
+    val duneOchre: Color get() = if (isDark) Color(0xFFCBE84E) else Color(0xFF425900)
+    val duneUmber: Color get() = if (isDark) Color(0xFF18202A) else Color(0xFF18202A)
+    val focusRing: Color get() = if (isDark) Color(0xFFF4EFE2) else Color(0xFF12171D)
     val copperSoft: Color get() = accentCopper.copy(alpha = if (isDark) SilicaHexTokens.DARK_COPPER_SOFT_ALPHA else SilicaHexTokens.LIGHT_COPPER_SOFT_ALPHA)
     val euvCyanSoft: Color get() = euvCyan.copy(alpha = if (isDark) SilicaHexTokens.DARK_EUV_CYAN_SOFT_ALPHA else SilicaHexTokens.LIGHT_EUV_CYAN_SOFT_ALPHA)
     val roofOkSoft: Color get() = roofVerified.copy(alpha = if (isDark) SilicaHexTokens.DARK_ROOF_OK_SOFT_ALPHA else SilicaHexTokens.LIGHT_ROOF_OK_SOFT_ALPHA)
@@ -178,60 +178,60 @@ data class SilicaColors(
 
 val DarkSilicaColors = SilicaColors(
     isDark = true,
-    background = Color(0xFF0D0B09),
-    surface = Color(0xFF14110E),
-    surfaceWell = Color(0xFF090807),
-    textPrimary = Color(0xFFF5EFE4),
-    textMuted = Color(0xFFB2A695),
-    borderHairline = Color(0xFF2E2720),
-    accentCopper = Color(0xFFE38B48),
-    accentBright = Color(0xFFFFB770),
-    roofVerified = Color(0xFF3DD08F),
-    criticalRed = Color(0xFFF06458),
-    onAccent = Color(0xFF0D0B09),
-    textSecondary = Color(0xFFB2A695),
-    dieBackground = Color(0xFF090807),
-    dieTextPrimary = Color(0xFFF5EFE4),
-    dieTextSecondary = Color(0xFFB2A695),
-    dieTextMuted = Color(0xFFB2A695),
-    diePanelTop = Color(0xFF1D1814),
-    diePanelBottom = Color(0xFF090807),
-    dieDivider = Color(0xFF2E2720),
-    dieTrackFill = Color(0xFF50463D),
-    slcAmber = Color(0xFFF2CB78),
-    slcBadgeText = Color(0xFFF2CB78),
+    background = Color(0xFF0B0E12),
+    surface = Color(0xFF11161D),
+    surfaceWell = Color(0xFF070A0D),
+    textPrimary = Color(0xFFF4EFE2),
+    textMuted = Color(0xFFAAB6C2),
+    borderHairline = Color(0xFF212C38),
+    accentCopper = Color(0xFFEADBB8),
+    accentBright = Color(0xFFDFC896),
+    roofVerified = Color(0xFF56D6B4),
+    criticalRed = Color(0xFFF26B7A),
+    onAccent = Color(0xFF0B0E12),
+    textSecondary = Color(0xFFAAB6C2),
+    dieBackground = Color(0xFF070A0D),
+    dieTextPrimary = Color(0xFFF4EFE2),
+    dieTextSecondary = Color(0xFFAAB6C2),
+    dieTextMuted = Color(0xFFAAB6C2),
+    diePanelTop = Color(0xFF18202A),
+    diePanelBottom = Color(0xFF070A0D),
+    dieDivider = Color(0xFF212C38),
+    dieTrackFill = Color(0xFF344659),
+    slcAmber = Color(0xFFDFC896),
+    slcBadgeText = Color(0xFFDFC896),
 )
 
 val LightSilicaColors = SilicaColors(
     isDark = false,
-    background = Color(0xFFF3ECDF),
-    surface = Color(0xFFFCF8F0),
-    surfaceWell = Color(0xFFF7F0E2),
-    textPrimary = Color(0xFF191510),
-    textMuted = Color(0xFF4D4339),
-    borderHairline = Color(0xFFD2C5AE),
-    accentCopper = Color(0xFF9A4617),
-    accentBright = Color(0xFF7D360E),
-    roofVerified = Color(0xFF0E6D45),
-    criticalRed = Color(0xFFB3261E),
-    onAccent = Color(0xFFFCF8F0),
-    textSecondary = Color(0xFF4D4339),
-    dieBackground = Color(0xFFFAF3E4),
-    dieTextPrimary = Color(0xFF191510),
-    dieTextSecondary = Color(0xFF4D4339),
-    dieTextMuted = Color(0xFF4D4339),
-    diePanelTop = Color(0xFFFCF8F0),
-    diePanelBottom = Color(0xFFF7F0E2),
-    dieDivider = Color(0xFFD2C5AE),
-    dieTrackFill = Color(0xFFAA987E),
-    slcAmber = Color(0xFF7A510B),
-    slcBadgeText = Color(0xFF7A510B),
+    background = Color(0xFFF5F1E6),
+    surface = Color(0xFFFAF8F1),
+    surfaceWell = Color(0xFFEAE4D4),
+    textPrimary = Color(0xFF12171D),
+    textMuted = Color(0xFF3C4752),
+    borderHairline = Color(0xFFCFC6B2),
+    accentCopper = Color(0xFF09586B),
+    accentBright = Color(0xFF08634B),
+    roofVerified = Color(0xFF08634B),
+    criticalRed = Color(0xFFB4233C),
+    onAccent = Color(0xFFFAF8F1),
+    textSecondary = Color(0xFF3C4752),
+    dieBackground = Color(0xFFFAF8F1),
+    dieTextPrimary = Color(0xFF12171D),
+    dieTextSecondary = Color(0xFF3C4752),
+    dieTextMuted = Color(0xFF3C4752),
+    diePanelTop = Color(0xFFFAF8F1),
+    diePanelBottom = Color(0xFFEAE4D4),
+    dieDivider = Color(0xFFCFC6B2),
+    dieTrackFill = Color(0xFF9C927E),
+    slcAmber = Color(0xFF425900),
+    slcBadgeText = Color(0xFF425900),
 )
 
 val LocalSilicaColors = staticCompositionLocalOf { DarkSilicaColors }
 
 /**
- * Tabular monospace and clean sans typography styles for Silica Reticle v6.0.
+ * Tabular monospace and clean sans typography styles for Pale Silica Dunes & Kyanite Photolithography v6.2.
  */
 object SilicaTextStyles {
     val heroReading = TextStyle(

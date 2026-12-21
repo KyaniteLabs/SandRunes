@@ -4,7 +4,7 @@
 - **Status:** approved
 - **Last refreshed:** 2026-12-17
 - **Primary product surfaces:** Local Web GUI (`tools/sandrune/ui_assets/index.html`, `tools/sandrune/ui_server.py`), Terminal TUI (`tools/sandrune/sandrune-tui`), Omarchy Waybar HUD (`tools/sandrune/omarchy/waybar-sandrune.css`), Android Jetpack Compose (`mobile/android/kotlin/tech/kyanitelabs/sandrune/ui/`), iOS/iPadOS SwiftUI (`mobile/ios/Sources/SandruneKit/UI/`).
-- **Canonical visual & token specification:** [`DESIGN-SYSTEM.md`](DESIGN-SYSTEM.md) (v6.0, "Sand-to-Silicon Lithographic Cymatics")
+- **Canonical visual & token specification:** [`DESIGN-SYSTEM.md`](DESIGN-SYSTEM.md) (v6.2, "Pale Silica Dunes & Kyanite Photolithography")
 - **Evidence reviewed:** Existing v4.1 Web/TUI/Waybar/Android/iOS UI source, live `@kyanitelabs/tastecheck@2.0.1` baseline and v6.0 specimen audits, 3-way Roast Committee UX/a11y reviews, and operator creative direction (Sand Dunes, Technological Runes, Chip Photolithography, Sand Cymatics, ASCII Art, Pixel & Subpixel Art).
 
 ## Brand
@@ -33,7 +33,7 @@
 - **Principle 3 (Honest, Offline, Fail-Closed):** Never fabricate roof certainty, never leak host paths, never fall back to cloud STT or external CDNs.
 
 ## Visual language
-- **Color:** 30 semantic tokens + 6 soft alphas across Obsidian Basalt Silica (`#0D0B09`, OKLCH H=68 deg warm volcanic basalt) and Sunlit Desert Erg (`#F3ECDF`) with `SiO2` diffraction spectrum (`#4D2A15 -> #E38B48 -> #F2CB78 -> #5FD3D8 -> #3DD08F`), theme-matched ceramic or obsidian `--die-bg` cavity, and `>= 16:1` `--focus-ring` offsets. See `DESIGN-SYSTEM.md` Section 3.
+- **Color:** 30 semantic tokens + 6 soft alphas across Obsidian Basalt Silica (`#0B0E12`, OKLCH H=68 deg warm volcanic basalt) and Sunlit Desert Erg (`#F5F1E6`) with `SiO2` diffraction spectrum (`#18202A -> #EADBB8 -> #DFC896 -> #4BC2D6 -> #56D6B4`), theme-matched ceramic or obsidian `--die-bg` cavity, and `>= 16:1` `--focus-ring` offsets. See `DESIGN-SYSTEM.md` Section 3.
 - **Typography:** Monospace instrument display (`JetBrains Mono` / `SF Mono` / `ui-monospace`, `tabular-nums lining-nums`) + offline geometric sans body (`IBM Plex Sans` / `Space Grotesk` / `DejaVu Sans`). Hard `12px` legibility floor.
 - **Spacing/layout rhythm:** `4px/8px` wafer grid; zone-tiered density (commanding hero plate + reticle contact sheets + dense calibrated telemetry).
 - **Shape/radius/elevation:** Tactile-recessed + architectural-ruled; concentric radii (`10px` outer, `6px` inner wells & controls); zero heavy drop shadows or pill CTAs.
@@ -60,8 +60,8 @@
 ## Interaction states
 - **Loading:** Non-shifting reticle skeleton / live API spinner; never wipes user input or focused element.
 - **Empty:** Bayer 8×8 pixel-art Dune-to-Silicon Monolith + single actionable CLI/picker hint.
-- **Error:** High-contrast `--fault` (`#F06458` / `#B62D1C`) banner with exact actionable remediation; zero fabricated `429` or swallowed errors.
-- **Success:** `--roof-ok` (`#3DD08F` / `#0E6D45`) lock badge + Chladni mode step-up `(4,5)` / `(3,7)`.
+- **Error:** High-contrast `--fault` (`#F26B7A` / `#B4233C`) banner with exact actionable remediation; zero fabricated `429` or swallowed errors.
+- **Success:** `--roof-ok` (`#56D6B4` / `#08634B`) lock badge + Chladni mode step-up `(4,5)` / `(3,7)`.
 - **Disabled / Offline:** Explicit local-only notice (e.g. offline STT unavailable — zero cloud fallback).
 
 ## Content voice
@@ -74,7 +74,7 @@
 - **Performance & verification:** `preflight_check.py`, `14/14` formal checks, `test_tui_design.py`, `test_ui_code_mode.py`, `mobile/tests/test_mobile_v41_ui.py`, and `@kyanitelabs/tastecheck@2.0.1 audit` EXIT 0 (`SHIP`) gated in `sandrune-ci.yml`.
 
 ## Approved decisions
-- [x] **D1 (EUV Cyan Accent):** Approved subtle `SiO2` thin-film cyan (`#5FD3D8` / `#0D5F67`, `<= 10%` reticle accent) alongside dominant Copper/Dune Gold.
+- [x] **D1 (EUV Cyan Accent):** Approved subtle `SiO2` thin-film cyan (`#4BC2D6` / `#09586B`, `<= 10%` reticle accent) alongside dominant Copper/Dune Gold.
 - [x] **D2 (Pixel-Art Monolith Placement):** Approved Bayer 8×8 Dune-to-Silicon Monolith in empty/boot states + README + mobile onboarding.
 - [x] **D3 (Chladni Cadence):** Approved finite `6.0s` settling + explicit Pause/Resume button (WCAG 2.2.2).
 - [x] **D4 (Rollout Scope):** Approved single unified 5-platform rollout (Web + Waybar + TUI + Android + iOS) + CI TasteCheck control loop as approved.

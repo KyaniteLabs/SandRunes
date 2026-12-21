@@ -161,9 +161,9 @@ class TestProductionHygiene(unittest.TestCase):
         css = (TOOLS_DIR / "omarchy/waybar-sandrune.css").read_text(encoding="ascii")
         rules = dict(re.findall(r"^#custom-sandrune([\w.:]*)\s*\{([^}]+)\}", css, re.M))
         self.assertIn("@foreground", rules[""])
-        self.assertIn("border-left-color: @sr_copper", rules[""])
-        self.assertIn("color: #F2CB78", rules[".warn"])
-        self.assertIn("background-color: mix(@background, #E0AF68", rules[".warn"])
+        self.assertIn("border-left-color: @sr_silica", rules[""])
+        self.assertIn("color: #CBE84E", rules[".warn"])
+        self.assertIn("background-color: mix(@background, #F26B7A", rules[".warn"])
         self.assertIn("background-color:", rules[":hover"])
         self.assertIn("background-color:", rules[".warn:hover"])
 

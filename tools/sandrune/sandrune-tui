@@ -178,18 +178,18 @@ REFERENCE_FLEET: tuple[dict[str, object], ...] = (
     },
 )
 
-# Color pair IDs (Lithographic Cymatics oxidized copper & warm slate palette, 256-color with 16-color fallback)
+# Color pair IDs (Pale Silica and Kyanite palette, 256-color with 16-color fallback)
 C_EUV = 9
 C_GOLD = 10
 C_DEFAULT = 0
-C_ACCENT = 1        # Oxidized copper -- primary accent, active tabs, wave core
+C_ACCENT = 1        # Pale silica -- primary accent, active tabs, wave core
 C_OK = 2            # Green -- FITS_CLEAN, active service, 0x6f active
-C_WARN = 3          # Warm amber/yellow -- TIGHT_CGROUP, READY, floor/goal ticks
+C_WARN = 3          # Chartreuse -- TIGHT_CGROUP, READY, floor/goal ticks
 C_ERR = 4           # Red -- OOM_RISK, low memory, failed unit
-C_META = 5          # Warm sandstone ochre -- ADDON, adapters
+C_META = 5          # Celadon -- ADDON, adapters
 C_DIM = 6           # Muted slate/gray -- hairlines, labels, empty reticle
-C_SELECT = 7        # Inverted copper selection bar
-C_WAVE_BRIGHT = 8   # Bright silica/copper harmonic ribbon
+C_SELECT = 7        # Inverted kyanite selection bar
+C_WAVE_BRIGHT = 8   # Bright silica/kyanite harmonic ribbon
 
 
 @dataclass
@@ -1963,7 +1963,7 @@ def draw_code_mode_overlay(stdscr: curses.window, cm: CodeModeState) -> None:
 
 
 # -----------------------------------------------------------------------------
-# HiDPI 2x4 Unicode Braille Standing-Wave & Vernier Instruments (v6.0)
+# HiDPI 2x4 Unicode Braille Standing-Wave & Vernier Instruments (v6.2)
 # -----------------------------------------------------------------------------
 
 def braille_bar(pct: float, width: int) -> str:
@@ -2663,8 +2663,8 @@ def _palette(theme, colors=256):
     if colors < 256:
         return (3, 2, 3, 1, 3, 0, 7, 4, 6, 3) if theme == "light" else (3, 2, 3, 1, 3, 7, 0, 7, 6, 3)
     if theme == "light":
-        return (130, 22, 94, 88, 136, 239, 231, 233, 24, 94)
-    return (209, 114, 221, 203, 180, 247, 232, 230, 87, 222)
+        return (24, 24, 24, 24, 24, 239, 231, 233, 24, 24)
+    return (223, 187, 80, 79, 191, 247, 232, 230, 44, 80)
 
 
 def init_colors(theme="auto") -> None:
@@ -3253,7 +3253,7 @@ def draw_dashboard(
     return list_offset
 
 
-HELP_TEXT = """SandRunes TUI Keybindings (Lithographic Cymatics v6.0)
+HELP_TEXT = """SandRunes TUI Keybindings (Pale Silica Dunes & Kyanite Photolithography v6.2)
 
   1/2/3/4/5       Switch view: Overview, Models, Fleet, Evolve, Mesh
   f / s / x / Ent In Mesh: filter role, split preview, drain, chat with node
