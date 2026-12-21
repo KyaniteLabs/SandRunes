@@ -24,9 +24,13 @@ CLI:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
+import platform
+import re
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence, Tuple
@@ -952,15 +956,528 @@ def _format_human(plan: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
+_PROBE_TIMEOUT_DEFAULT_S = 30.0
+_MAX_PROBE_OUTPUT_BYTES = 4 * 1024 * 1024
+
+_MACOS_SYSCTL_MAP: dict[str, Tuple[str, str]] = {
+    "hw.optional.arm.advsimd": ("arm64", "neon"),
+    "hw.optional.neon": ("arm64", "neon"),
+    "hw.optional.arm.feat_dotprod": ("arm64", "dotprod"),
+    "hw.optional.arm.feat_i8mm": ("arm64", "i8mm"),
+    "hw.optional.arm.feat_fp16": ("arm64", "fp16"),
+    "hw.optional.neon_fp16": ("arm64", "fp16"),
+    "hw.optional.arm.feat_bf16": ("arm64", "bf16"),
+    "hw.optional.arm.feat_sme": ("arm64", "sme"),
+    "hw.optional.arm.feat_sme2": ("arm64", "sme2"),
+    "hw.optional.avx2_0": ("x86_64", "avx2"),
+    "hw.optional.avxvnni": ("x86_64", "avx_vnni"),
+    "hw.optional.avx512f": ("x86_64", "avx512f"),
+    "hw.optional.avx512bw": ("x86_64", "avx512"),
+    "hw.optional.avx512vl": ("x86_64", "avx512"),
+    "hw.optional.avx512vnni": ("x86_64", "avx512_vnni"),
+    "hw.optional.avx512bf16": ("x86_64", "avx512_bf16"),
+}
+
+_LINUX_ARM_FLAG_MAP: dict[str, str] = {
+    "asimd": "neon",
+    "neon": "neon",
+    "asimddp": "dotprod",
+    "dotprod": "dotprod",
+    "i8mm": "i8mm",
+    "fphp": "fp16",
+    "asimdhp": "fp16",
+    "fp16": "fp16",
+    "bf16": "bf16",
+    "sve": "sve",
+    "sve2": "sve2",
+    "sme": "sme",
+    "sme2": "sme2",
+}
+
+_LINUX_X86_FLAG_MAP: dict[str, str] = {
+    "avx2": "avx2",
+    "avx_vnni": "avx_vnni",
+    "avxvnni": "avx_vnni",
+    "avx512f": "avx512f",
+    "avx512bw": "avx512",
+    "avx512vl": "avx512",
+    "avx512dq": "avx512",
+    "avx512_vnni": "avx512_vnni",
+    "avx512vnni": "avx512_vnni",
+    "avx512_bf16": "avx512_bf16",
+    "avx512bf16": "avx512_bf16",
+    "amx_int8": "amx",
+    "amx_bf16": "amx",
+    "amx_tile": "amx",
+    "amx": "amx",
+}
+
+_GGML_CPU_FLAG_MAP: dict[str, str] = {
+    "NEON": "neon",
+    "DOTPROD": "dotprod",
+    "MATMUL_INT8": "i8mm",
+    "I8MM": "i8mm",
+    "FP16_VA": "fp16",
+    "FP16": "fp16",
+    "BF16": "bf16",
+    "SVE": "sve",
+    "SVE2": "sve2",
+    "SME": "sme",
+    "SME2": "sme2",
+    "AVX2": "avx2",
+    "AVX_VNNI": "avx_vnni",
+    "AVX512": "avx512",
+    "AVX512F": "avx512f",
+    "AVX512_VNNI": "avx512_vnni",
+    "AVX512_BF16": "avx512_bf16",
+    "AMX_INT8": "amx",
+    "AMX_BF16": "amx",
+    "AMX": "amx",
+}
+
+_GGML_KV_RE = re.compile(r"\b([A-Z][A-Z0-9_]+)\s*=\s*([0-9]+)\b")
+_SYSCTL_LINE_RE = re.compile(r"^\s*([A-Za-z0-9._-]+)\s*[:=]\s*(.*?)\s*$")
+_EXTENDED_COMPARE_FEATURES: dict[str, Tuple[str, ...]] = {
+    "arm64": ("neon", "fp16", "bf16", "dotprod", "i8mm", "sve", "sve2", "sme", "sme2"),
+    "x86_64": ("avx2", "avx_vnni", "avx512", "avx512f", "avx512_vnni", "avx512_bf16", "amx"),
+}
+
+
+def _sha256_canonical(payload: Mapping[str, Any]) -> str:
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+    return hashlib.sha256(raw.encode("ascii")).hexdigest()
+
+
+def _parse_int_safe(raw: str) -> Optional[int]:
+    try:
+        return int(raw.strip(), 10)
+    except (ValueError, OverflowError):
+        return None
+
+
+def _normalize_isa_bucket(arch: str, raw_feats: set[str]) -> Tuple[list[str], list[str]]:
+    extended = set(raw_feats)
+    if arch == "x86_64" and "avx512f" in extended:
+        extended.add("avx512")
+    if arch == "arm64" and "sme2" in extended:
+        extended.add("sme")
+    if arch == "arm64" and "sve2" in extended:
+        extended.add("sve")
+    allowed = ARCH_FEATURES[arch]
+    ke11_feats = sorted(extended & allowed)
+    return ke11_feats, sorted(extended)
+
+
+def parse_macos_sysctl_isa(text: str) -> dict[str, Any]:
+    """Parse macOS ``sysctl -a hw.optional`` text into structured ISA metadata."""
+    if type(text) is not str:
+        raise CpuVecPlannerError(f"sysctl text must be a str, got {type(text).__name__}")
+    raw_feats: set[str] = set()
+    saw_arm = False
+    saw_x86 = False
+    sme_svl_bits = 0
+    brand = ""
+    p_cores = 0
+    e_cores = 0
+    logical_cpus = 0
+
+    for line in text.splitlines():
+        m = _SYSCTL_LINE_RE.match(line)
+        if not m:
+            continue
+        key, val = m.group(1), m.group(2)
+        key_l = key.lower()
+        if key_l == "machdep.cpu.brand_string":
+            if val and not _has_control_chars(val):
+                brand = val.strip()
+            continue
+        if key_l == "hw.perflevel0.physicalcpu":
+            parsed = _parse_int_safe(val)
+            if parsed is not None and parsed > 0:
+                p_cores = parsed
+            continue
+        if key_l == "hw.perflevel1.physicalcpu":
+            parsed = _parse_int_safe(val)
+            if parsed is not None and parsed >= 0:
+                e_cores = parsed
+            continue
+        if key_l == "hw.ncpu":
+            parsed = _parse_int_safe(val)
+            if parsed is not None and parsed > 0:
+                logical_cpus = parsed
+            continue
+        if key_l == "hw.optional.arm64":
+            if _parse_int_safe(val) == 1:
+                saw_arm = True
+            continue
+        if key_l == "hw.optional.arm.sme_max_svl_b":
+            parsed = _parse_int_safe(val)
+            if parsed is not None and parsed > 0:
+                sme_svl_bits = parsed * 8
+            continue
+        if key_l.startswith("hw.optional.arm.") or key_l.startswith("hw.optional.neon"):
+            saw_arm = True
+        mapped = _MACOS_SYSCTL_MAP.get(key_l)
+        if mapped is not None:
+            m_arch, feat = mapped
+            if m_arch == "arm64":
+                saw_arm = True
+            else:
+                saw_x86 = True
+            if _parse_int_safe(val) == 1:
+                raw_feats.add(feat)
+
+    arch = "arm64" if saw_arm or not saw_x86 else "x86_64"
+    ke11_feats, ext_feats = _normalize_isa_bucket(arch, raw_feats)
+    return {
+        "schema": SCHEMA,
+        "source": "macos_sysctl",
+        "arch": arch,
+        "features": ke11_feats,
+        "extended_features": ext_feats,
+        "sve_vl_bits": 0,
+        "sme_svl_bits": sme_svl_bits,
+        "brand": brand,
+        "p_cores": p_cores,
+        "e_cores": e_cores,
+        "logical_cpus": logical_cpus or (p_cores + e_cores),
+    }
+
+
+def parse_linux_cpuinfo_isa(text: str) -> dict[str, Any]:
+    """Parse Linux ``/proc/cpuinfo`` text for x86_64 and ARM64 hosts."""
+    if type(text) is not str:
+        raise CpuVecPlannerError(f"cpuinfo text must be a str, got {type(text).__name__}")
+    raw_feats: set[str] = set()
+    saw_arm = False
+    saw_x86 = False
+    brand = ""
+    logical_cpus = 0
+    physical_ids: set[str] = set()
+    core_pairs: set[Tuple[str, str]] = set()
+    cur_phys = "0"
+
+    for line in text.splitlines():
+        if ":" not in line:
+            continue
+        key, rest = line.split(":", 1)
+        k_norm = key.strip()
+        k_l = k_norm.lower()
+        val = rest.strip()
+        if k_l == "processor":
+            logical_cpus += 1
+        elif k_l == "physical id":
+            cur_phys = val
+            physical_ids.add(val)
+        elif k_l == "core id":
+            core_pairs.add((cur_phys, val))
+        elif k_l in ("model name", "hardware") and not brand:
+            if val and not _has_control_chars(val):
+                brand = val
+        elif k_norm == "Features":
+            saw_arm = True
+            for tok in val.split():
+                mapped = _LINUX_ARM_FLAG_MAP.get(tok.lower())
+                if mapped is not None:
+                    raw_feats.add(mapped)
+        elif k_norm == "flags":
+            saw_x86 = True
+            for tok in val.split():
+                mapped = _LINUX_X86_FLAG_MAP.get(tok.lower())
+                if mapped is not None:
+                    raw_feats.add(mapped)
+
+    if saw_x86 and not saw_arm:
+        arch = "x86_64"
+    elif saw_arm and not saw_x86:
+        arch = "arm64"
+    elif saw_x86:
+        arch = "x86_64"
+    else:
+        raise CpuVecPlannerError("cpuinfo text contains neither 'flags' nor 'Features' lines")
+
+    ke11_feats, ext_feats = _normalize_isa_bucket(arch, raw_feats)
+    p_cores = len(core_pairs) if core_pairs else logical_cpus
+    return {
+        "schema": SCHEMA,
+        "source": "linux_cpuinfo",
+        "arch": arch,
+        "features": ke11_feats,
+        "extended_features": ext_feats,
+        "sve_vl_bits": 0,
+        "sme_svl_bits": 0,
+        "brand": brand,
+        "p_cores": p_cores,
+        "e_cores": 0,
+        "logical_cpus": logical_cpus,
+        "numa_nodes_hint": max(1, len(physical_ids)) if physical_ids else 1,
+    }
+
+
+def detect_host_isa(
+    *,
+    sysctl_text: Optional[str] = None,
+    cpuinfo_text: Optional[str] = None,
+    platform_system: Optional[str] = None,
+    runner: Optional[Any] = None,
+) -> dict[str, Any]:
+    """Detect live host CPU ISA flags on macOS (sysctl) or Linux (/proc/cpuinfo)."""
+    if sysctl_text is not None and cpuinfo_text is not None:
+        raise CpuVecPlannerError("pass only one of sysctl_text or cpuinfo_text")
+    if sysctl_text is not None:
+        return parse_macos_sysctl_isa(sysctl_text)
+    if cpuinfo_text is not None:
+        return parse_linux_cpuinfo_isa(cpuinfo_text)
+
+    sys_name = platform.system() if platform_system is None else _strict_str(platform_system, "platform_system")
+    run_fn = subprocess.run if runner is None else runner
+
+    if sys_name == "Darwin":
+        cmd = ["sysctl", "hw.optional", "machdep.cpu.brand_string",
+               "hw.perflevel0.physicalcpu", "hw.perflevel1.physicalcpu", "hw.ncpu"]
+        proc = run_fn(cmd, capture_output=True, text=True, timeout=10, check=False)
+        combined = f"{proc.stdout or ''}\n{proc.stderr or ''}"
+        if proc.returncode != 0 and "hw.optional" not in combined:
+            raise CpuVecPlannerError(f"sysctl probe failed (rc={proc.returncode})")
+        return parse_macos_sysctl_isa(combined)
+
+    if sys_name == "Linux":
+        cpuinfo_path = Path("/proc/cpuinfo")
+        if not cpuinfo_path.is_file():
+            raise CpuVecPlannerError("/proc/cpuinfo is not available on this host")
+        return parse_linux_cpuinfo_isa(cpuinfo_path.read_text(encoding="utf-8", errors="replace"))
+
+    raise CpuVecPlannerError(f"unsupported host OS for live ISA detection: {sys_name!r}")
+
+
+def parse_ggml_cpu_features(output: str) -> dict[str, Any]:
+    """Parse active ggml-cpu features from llama-bench / test-backend-ops output."""
+    if type(output) is not str:
+        raise CpuVecPlannerError(f"probe output must be a str, got {type(output).__name__}")
+    raw_flags: dict[str, int] = {}
+    enabled_feats: set[str] = set()
+    sve_vl_bits = 0
+    banner_lines: list[str] = []
+
+    for line in output.splitlines():
+        has_kv = False
+        for m in _GGML_KV_RE.finditer(line):
+            name = m.group(1)
+            val = int(m.group(2), 10)
+            if name in _GGML_CPU_FLAG_MAP or name == "SVE_CNT" or name in ("SSE3", "SSSE3", "AVX", "FMA", "F16C", "BMI2", "ACCELERATE", "OPENMP", "KLEIDIAI"):
+                has_kv = True
+                raw_flags[name] = val
+                if name == "SVE_CNT" and val > 0:
+                    sve_vl_bits = val * 8 if val <= 256 else val
+                elif val > 0 and name in _GGML_CPU_FLAG_MAP:
+                    enabled_feats.add(_GGML_CPU_FLAG_MAP[name])
+        if has_kv:
+            banner_lines.append(line.strip())
+            continue
+        low = line.lower()
+        if "cpu" in low and ("available devices" in low or "load_backend" in low or "system_info" in low):
+            banner_lines.append(line.strip())
+
+    # Canonicalize implied flags (e.g. AVX512F -> avx512, SME2 -> sme).
+    if "avx512f" in enabled_feats:
+        enabled_feats.add("avx512")
+    if "sme2" in enabled_feats:
+        enabled_feats.add("sme")
+    if "sve2" in enabled_feats:
+        enabled_feats.add("sve")
+
+    return {
+        "features": sorted(enabled_feats),
+        "raw_flags": dict(sorted(raw_flags.items())),
+        "sve_vl_bits": sve_vl_bits,
+        "banner_lines": banner_lines,
+    }
+
+
+def _recommended_cmake_flags_for_missing(arch: str, missing: Sequence[str]) -> list[str]:
+    mset = set(missing)
+    flags: list[str] = []
+    if arch == "x86_64":
+        if "avx2" in mset:
+            flags.append("-DGGML_AVX2=ON")
+        if "avx_vnni" in mset:
+            flags.append("-DGGML_AVX_VNNI=ON")
+        if "avx512" in mset or "avx512f" in mset:
+            flags.append("-DGGML_AVX512=ON")
+        if "avx512_vnni" in mset:
+            flags.append("-DGGML_AVX512_VNNI=ON")
+        if "avx512_bf16" in mset:
+            flags.append("-DGGML_AVX512_BF16=ON")
+        if "amx" in mset:
+            flags.append("-DGGML_AMX_INT8=ON")
+    else:
+        if mset:
+            march_parts = ["armv8.2-a"]
+            for feat in ("dotprod", "fp16", "bf16", "i8mm", "sve", "sve2", "sme", "sme2"):
+                if feat in mset:
+                    march_parts.append(feat)
+            flags.append(f"-DCMAKE_C_FLAGS=-march={'+'.join(march_parts)}")
+            if "i8mm" in mset or "sme" in mset or "sme2" in mset:
+                flags.append("-DGGML_CPU_KLEIDIAI=ON")
+    return flags
+
+
+def probe_live_cpu_isa(
+    bench_bin: Path | str,
+    *,
+    host_isa: Optional[Mapping[str, Any]] = None,
+    sysctl_text: Optional[str] = None,
+    cpuinfo_text: Optional[str] = None,
+    args: Optional[Sequence[str]] = None,
+    timeout_s: float = _PROBE_TIMEOUT_DEFAULT_S,
+    runner: Optional[Any] = None,
+) -> dict[str, Any]:
+    """Run ``bench_bin`` to inspect compiled ggml-cpu flags vs live host ISA.
+
+    Emits a structured ``PASS`` / ``GAP`` receipt with SHA-256 digest.
+    """
+    bin_str = _strict_str(str(bench_bin), "bench_bin")
+    timeout = _strict_positive_float(timeout_s, "timeout_s", max_value=3600.0)
+    if runner is None:
+        bin_path = Path(bin_str)
+        if not bin_path.is_file():
+            raise CpuVecPlannerError(f"probe binary not found: {bin_str}")
+        if not os.access(bin_path, os.X_OK):
+            raise CpuVecPlannerError(f"probe binary is not executable: {bin_str}")
+
+    if host_isa is not None:
+        h = dict(_strict_mapping(host_isa, "host_isa"))
+        arch = _validate_arch(h.get("arch", "arm64"))
+        hw_ext = set(str(f) for f in h.get("extended_features", h.get("features", ())))
+        hw_ke11, hw_ext_sorted = _normalize_isa_bucket(arch, hw_ext)
+        host_norm: dict[str, Any] = {
+            "source": str(h.get("source", "caller")),
+            "arch": arch,
+            "features": hw_ke11,
+            "extended_features": hw_ext_sorted,
+            "brand": str(h.get("brand", "")),
+            "sve_vl_bits": int(h.get("sve_vl_bits", 0)),
+            "sme_svl_bits": int(h.get("sme_svl_bits", 0)),
+        }
+    else:
+        host_norm = detect_host_isa(sysctl_text=sysctl_text, cpuinfo_text=cpuinfo_text, runner=runner)
+        arch = host_norm["arch"]
+
+    if args is None:
+        base_name = Path(bin_str).name.lower()
+        probe_args: Tuple[str, ...] = () if "test-backend-ops" in base_name else ("--list-devices",)
+    else:
+        probe_args = tuple(_strict_str(a, "args[]", allow_empty=True) for a in args)
+
+    run_fn = subprocess.run if runner is None else runner
+    cmd = [bin_str, *probe_args]
+    proc = run_fn(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+    combined = f"{proc.stdout or ''}\n{proc.stderr or ''}"[:_MAX_PROBE_OUTPUT_BYTES]
+    parsed = parse_ggml_cpu_features(combined)
+
+    compiled_set = set(parsed["features"])
+    compare_universe = set(_EXTENDED_COMPARE_FEATURES[arch])
+    hw_compare = set(host_norm["extended_features"]) & compare_universe
+    missing_compiled = sorted(hw_compare - compiled_set)
+
+    # Also compute KE-11 kernel coverage gaps for the active compiled ISA.
+    ke11_caps = {
+        "arch": arch,
+        "features": sorted(compiled_set & ARCH_FEATURES[arch]),
+    }
+    kernel_gaps: list[dict[str, Any]] = []
+    for q in ("q4_0", "q4_K", "q8_0"):
+        sel = select_cpu_quant_kernel(ke11_caps, q, op="mul_mat_vec")
+        if sel["has_coverage_gap"]:
+            kernel_gaps.append({
+                "quant": q,
+                "selected_isa": sel["selected_isa"],
+                "target_isa": sel["target_isa"],
+                "missing_isas": sel["missing_isas"],
+                "gap_reason": sel["gap_reason"],
+            })
+
+    status = "GAP" if (missing_compiled or proc.returncode != 0) else "PASS"
+    receipt_body: dict[str, Any] = {
+        "schema": SCHEMA,
+        "status": status,
+        "probe_bin": bin_str,
+        "probe_args": list(probe_args),
+        "returncode": int(proc.returncode),
+        "host_source": host_norm["source"],
+        "arch": arch,
+        "brand": host_norm.get("brand", ""),
+        "host_features": host_norm["features"],
+        "host_extended_features": host_norm["extended_features"],
+        "compiled_features": sorted(compiled_set),
+        "missing_compiled_features": missing_compiled,
+        "recommended_cmake_flags": _recommended_cmake_flags_for_missing(arch, missing_compiled),
+        "kernel_gaps": kernel_gaps,
+        "raw_ggml_flags": parsed["raw_flags"],
+        "banner_lines": parsed["banner_lines"],
+    }
+    receipt_body["receipt_sha256"] = _sha256_canonical(receipt_body)
+    return receipt_body
+
+
+def _read_text_file(path_arg: str, label: str) -> str:
+    path_str = _strict_str(path_arg, label)
+    path = Path(path_str)
+    if not path.is_file():
+        raise CpuVecPlannerError(f"{label} file not found: {path_str}")
+    if os.stat(path).st_size > _MAX_SPEC_BYTES:
+        raise CpuVecPlannerError(f"{label} exceeds {_MAX_SPEC_BYTES} byte limit")
+    return path.read_text(encoding="utf-8", errors="replace")
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         description="KE-11 CPU backend vectorization and NUMA threadpool planner"
     )
-    parser.add_argument("--spec", required=True, help="Path to JSON spec file, or '-' for stdin")
+    parser.add_argument("--spec", default=None, help="Path to JSON spec file, or '-' for stdin")
+    parser.add_argument("--probe-host", action="store_true", help="Detect live host CPU ISA flags")
+    parser.add_argument("--probe-bin", default=None, help="Path to llama-bench or test-backend-ops to probe active ggml-cpu ISA")
+    parser.add_argument("--sysctl-file", default=None, help="Fixture file containing macOS sysctl hw.optional output")
+    parser.add_argument("--cpuinfo-file", default=None, help="Fixture file containing Linux /proc/cpuinfo output")
     parser.add_argument("--json", action="store_true", help="Emit strict JSON output")
     args = parser.parse_args(argv)
 
     try:
+        if args.probe_bin is not None or args.probe_host:
+            sysctl_text = _read_text_file(args.sysctl_file, "--sysctl-file") if args.sysctl_file else None
+            cpuinfo_text = _read_text_file(args.cpuinfo_file, "--cpuinfo-file") if args.cpuinfo_file else None
+            if args.probe_bin is not None:
+                result = probe_live_cpu_isa(
+                    args.probe_bin,
+                    sysctl_text=sysctl_text,
+                    cpuinfo_text=cpuinfo_text,
+                )
+            else:
+                result = detect_host_isa(
+                    sysctl_text=sysctl_text,
+                    cpuinfo_text=cpuinfo_text,
+                )
+            if args.json:
+                print(json.dumps(result, indent=2, sort_keys=True, ensure_ascii=True, allow_nan=False))
+            else:
+                if "status" in result:
+                    missing = ",".join(result["missing_compiled_features"]) or "none"
+                    print(
+                        f"KE-11 Live ISA Probe [{result['status']}] arch={result['arch']} "
+                        f"host={','.join(result['host_extended_features']) or 'none'} "
+                        f"compiled={','.join(result['compiled_features']) or 'none'} "
+                        f"missing={missing}"
+                    )
+                else:
+                    print(
+                        f"KE-11 Host ISA ({result['source']}) arch={result['arch']} "
+                        f"features={','.join(result['extended_features']) or 'none'}"
+                    )
+            return 0
+
+        if args.spec is None:
+            raise CpuVecPlannerError("requires --spec, --probe-host, or --probe-bin")
+
         spec = _load_spec_json(args.spec)
         plan = plan_cpu_backend(spec)
         if args.json:

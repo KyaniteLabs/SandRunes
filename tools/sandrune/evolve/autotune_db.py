@@ -440,6 +440,52 @@ class ShapeSpecializedAutotuneDB:
             "previous": copy.deepcopy(previous),
         }
 
+    def record_seed_candidate(
+        self,
+        candidate: Mapping[str, Any],
+        *,
+        baseline_us: float,
+        candidate_us: float,
+        verdict: str,
+        receipt_sha256: str,
+        commit: str,
+        baseline_t_s: Optional[float] = None,
+        candidate_t_s: Optional[float] = None,
+        recorded_at: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Bridge helper for QT-07 seed candidates; strictly enforces ABBA WIN."""
+        if not isinstance(candidate, Mapping):
+            raise AutotuneDBError(f"candidate must be a mapping, got {type(candidate).__name__}")
+        key = candidate.get("key")
+        config = candidate.get("config")
+        if not isinstance(key, Mapping):
+            raise AutotuneDBError("candidate.key must be a mapping")
+        if not isinstance(config, Mapping):
+            raise AutotuneDBError("candidate.config must be a mapping")
+        missing = [f for f in KEY_FIELDS if f not in key]
+        if missing:
+            raise AutotuneDBError(f"candidate.key missing fields: {', '.join(missing)}")
+        return self.record(
+            gpu_vendor=key["gpu_vendor"],
+            device_id=key["device_id"],
+            driver_version=key["driver_version"],
+            op=key["op"],
+            quant=key["quant"],
+            kv_type=key["kv_type"],
+            m=key["m"],
+            n=key["n"],
+            k=key["k"],
+            config=dict(config),
+            baseline_us=baseline_us,
+            candidate_us=candidate_us,
+            verdict=verdict,
+            receipt_sha256=receipt_sha256,
+            commit=commit,
+            baseline_t_s=baseline_t_s,
+            candidate_t_s=candidate_t_s,
+            recorded_at=recorded_at,
+        )
+
     def lookup(
         self,
         query: Mapping[str, Any],
