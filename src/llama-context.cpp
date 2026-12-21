@@ -29,6 +29,28 @@
 // llama_context
 //
 
+static void copy_logits_rows_safe(
+        ggml_backend_t backend_res,
+        ggml_tensor  * t_logits,
+        float        * dst,
+        int64_t        n_outputs,
+        int64_t        n_vocab) {
+    const int64_t t_n_vocab = t_logits->ne[0];
+    if (t_n_vocab >= n_vocab) {
+        ggml_backend_tensor_get_async(backend_res, t_logits, dst, 0, (size_t) n_outputs * (size_t) n_vocab * sizeof(float));
+        return;
+    }
+    if (t_n_vocab <= 0) {
+        std::fill(dst, dst + (size_t) n_outputs * (size_t) n_vocab, -INFINITY);
+        return;
+    }
+    for (int64_t r = 0; r < n_outputs; ++r) {
+        float * row_dst = dst + r * n_vocab;
+        ggml_backend_tensor_get_async(backend_res, t_logits, row_dst, (size_t) r * t_logits->nb[1], (size_t) t_n_vocab * sizeof(float));
+        std::fill(row_dst + t_n_vocab, row_dst + n_vocab, -INFINITY);
+    }
+}
+
 // check that each folded weight in the graph gets its Hadamard transform, and each latent lookup gets the inverse
 // without this check, an arch that skips the transform helpers loads and computes wrong results
 static void llama_verify_hadamard_graph(
@@ -2383,7 +2405,7 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
         GGML_ASSERT(backend_res != nullptr);
         GGML_ASSERT(logits.data != nullptr);
 
-        ggml_backend_tensor_get_async(backend_res, t_logits, logits.data, 0, n_outputs*n_vocab*sizeof(float));
+        copy_logits_rows_safe(backend_res, t_logits, logits.data, n_outputs, n_vocab);
     }
 
     // extract embeddings
@@ -2909,7 +2931,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             if (n_outputs) {
                 GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
                 GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
-                ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
+                copy_logits_rows_safe(backend_res, t_logits, logits_out, n_outputs, n_vocab);
             }
         }
 

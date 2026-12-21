@@ -1545,6 +1545,7 @@ private:
             { "counters", {
                 { "radix_hits",               0 },
                 { "radix_matched_blocks",     0 },
+                { "radix_kv_copied_tokens",   0 },
                 { "cache_sched_hits",         0 },
                 { "snapshot_count",           0 },
                 { "snapshot_hits",            0 },
@@ -1553,6 +1554,7 @@ private:
                 { "spec_sched_batches",       0 },
                 { "spec_sched_verify_groups", 0 },
                 { "spec_sched_clamped_slots", 0 },
+                { "kv_evict_blocks_evicted",  0 },
             }},
         };
     }
@@ -1576,8 +1578,9 @@ private:
     bool                                             sandrune_kv_head_aligned       = false;
     std::string                                      sandrune_kv_head_status        = "disabled";
 
-    bool                                   sandrune_kv_evict_active = false;
+    bool                                   sandrune_kv_evict_active         = false;
     server_kv_evict::kv_eviction_planner   sandrune_kv_evict_planner;
+    uint64_t                               sandrune_kv_evict_blocks_evicted = 0;
 
     bool                                           sandrune_block_sparse_active = false;
     server_block_sparse_attn::sparse_attn_config   sandrune_block_sparse_cfg;
@@ -1625,8 +1628,9 @@ private:
         sandrune_kv_head_aligned      = false;
         sandrune_kv_head_status       = "disabled";
 
-        sandrune_kv_evict_active  = false;
-        sandrune_kv_evict_planner = {};
+        sandrune_kv_evict_active         = false;
+        sandrune_kv_evict_planner        = {};
+        sandrune_kv_evict_blocks_evicted = 0;
 
         sandrune_block_sparse_active = false;
         sandrune_block_sparse_cfg    = {};
@@ -2086,6 +2090,7 @@ private:
         json counters = {
             { "radix_hits",               slot_sched.radix_hits },
             { "radix_matched_blocks",     slot_sched.radix_matched_blocks },
+            { "radix_kv_copied_tokens",   slot_sched.radix_kv_copied_tokens },
             { "cache_sched_hits",         slot_sched.cache_sched_hits },
             { "snapshot_count",           slot_sched.snapshot_store.snapshot_count() },
             { "snapshot_hits",            slot_sched.snapshot_hits },
@@ -2094,6 +2099,7 @@ private:
             { "spec_sched_batches",       sandrune_spec_sched_batches },
             { "spec_sched_verify_groups", sandrune_spec_sched_verify_groups },
             { "spec_sched_clamped_slots", sandrune_spec_sched_clamped_slots },
+            { "kv_evict_blocks_evicted",  sandrune_kv_evict_blocks_evicted },
         };
 
         return json {
@@ -2101,6 +2107,330 @@ private:
             { "plans",         plans },
             { "counters",      counters },
         };
+    }
+
+    // KV-01: real cross-slot KV prefix sharing via llama_memory_seq_rm + llama_memory_seq_cp.
+    // Default off; runs only when SANDRUNE_RADIX_PREFIX=1.
+    bool sandrune_try_radix_seq_cp(
+            server_slot &                                 slot,
+            const server_task &                           task,
+            const std::vector<common_adapter_lora_info> & task_loras) {
+        static constexpr int k_min_radix_lcp = 16;
+
+        if (!slot_sched.enable_radix_prefix) {
+            return false;
+        }
+        if (task.type != SERVER_TASK_TYPE_COMPLETION || !task.params.cache_prompt || task.is_stateless()) {
+            return false;
+        }
+        if (task.tokens.empty() || task.tokens.has_mtmd || mctx != nullptr) {
+            return false;
+        }
+        if (slot.ctx_tgt == nullptr || slot.is_processing() || lora_all_alora(task_loras)) {
+            return false;
+        }
+
+        // llama_kv_cache::seq_cp returns early without copying when PRO_KV is active.
+        const char * env_prokv = std::getenv("SANDRUNE_PRO_KV");
+        if (env_prokv != nullptr && env_prokv[0] != '\0' && !(env_prokv[0] == '0' && env_prokv[1] == '\0')) {
+            return false;
+        }
+
+        // Skip recurrent/hybrid models because recurrent state cannot be sliced at arbitrary lcp.
+        const llama_model * model_tgt = llama_get_model(slot.ctx_tgt);
+        if (model_tgt == nullptr || llama_model_is_recurrent(model_tgt) || llama_model_is_hybrid(model_tgt)) {
+            return false;
+        }
+        llama_memory_t mem_tgt = llama_get_memory(slot.ctx_tgt);
+        if (mem_tgt == nullptr) {
+            return false;
+        }
+
+        llama_memory_t mem_dft = nullptr;
+        if (slot.ctx_dft != nullptr) {
+            const llama_model * model_dft = llama_get_model(slot.ctx_dft);
+            if (model_dft == nullptr || llama_model_is_recurrent(model_dft) || llama_model_is_hybrid(model_dft)) {
+                return false;
+            }
+            mem_dft = llama_get_memory(slot.ctx_dft);
+            if (mem_dft == nullptr) {
+                return false;
+            }
+        }
+
+        int slot_own_lcp = 0;
+        if (!slot.prompt.tokens.empty() &&
+            !slot.prompt.tokens.has_mtmd &&
+            !lora_should_clear_cache(slot.prompt.lora, task_loras) &&
+            slot.prompt.kloop_plan_index == task.kloop_plan_index &&
+            (task.kloop_plan_index < 0 || slot.prompt.kloop_plan_digest == task.kloop_plan_digest)) {
+            slot_own_lcp = static_cast<int>(slot.prompt.tokens.get_common_prefix(task.tokens));
+        }
+
+        const server_slot * best_donor = nullptr;
+        int best_lcp = 0;
+
+        for (const auto & donor : slots) {
+            if (donor.id == slot.id) {
+                continue;
+            }
+            if (donor.ctx_tgt != slot.ctx_tgt || donor.ctx_dft != slot.ctx_dft) {
+                continue;
+            }
+            // Cross-stream seq_cp defers buffer copy until next update; require idle donor there.
+            if (!params_base.kv_unified && donor.is_processing()) {
+                continue;
+            }
+            if (params_base.kv_unified && donor.is_processing() && donor.state != SLOT_STATE_GENERATING) {
+                continue;
+            }
+            if (donor.prompt.tokens.empty() || donor.prompt.tokens.has_mtmd) {
+                continue;
+            }
+            if (donor.kloop_plan_index != task.kloop_plan_index ||
+                donor.prompt.kloop_plan_index != task.kloop_plan_index ||
+                (task.kloop_plan_index >= 0 && donor.prompt.kloop_plan_digest != task.kloop_plan_digest)) {
+                continue;
+            }
+            if (!are_lora_equal(donor.prompt.lora, task_loras)) {
+                continue;
+            }
+
+            const int raw_lcp = static_cast<int>(donor.prompt.tokens.get_common_prefix(task.tokens));
+            if (raw_lcp < k_min_radix_lcp || raw_lcp <= slot_own_lcp || raw_lcp <= best_lcp) {
+                continue;
+            }
+
+            const llama_pos donor_pos_min = llama_memory_seq_pos_min(mem_tgt, donor.id);
+            const llama_pos donor_pos_max = llama_memory_seq_pos_max(mem_tgt, donor.id);
+            if (donor_pos_min != 0 || donor_pos_max < 0) {
+                continue;
+            }
+
+            int cand_lcp = std::min<int>(raw_lcp, static_cast<int>(donor_pos_max) + 1);
+            if (slot.n_ctx > 0 && cand_lcp >= slot.n_ctx) {
+                cand_lcp = slot.n_ctx - 1;
+            }
+            if (mem_dft != nullptr) {
+                const llama_pos dft_pos_min = llama_memory_seq_pos_min(mem_dft, donor.id);
+                const llama_pos dft_pos_max = llama_memory_seq_pos_max(mem_dft, donor.id);
+                if (dft_pos_min != 0 || dft_pos_max < 0) {
+                    continue;
+                }
+                cand_lcp = std::min<int>(cand_lcp, static_cast<int>(dft_pos_max) + 1);
+            }
+            if (donor.prompt.tokens.pos_next(cand_lcp) != static_cast<llama_pos>(cand_lcp)) {
+                continue;
+            }
+            if (cand_lcp >= k_min_radix_lcp && cand_lcp > slot_own_lcp && cand_lcp > best_lcp) {
+                best_donor = &donor;
+                best_lcp   = cand_lcp;
+            }
+        }
+
+        if (best_donor == nullptr || best_lcp < k_min_radix_lcp) {
+            return false;
+        }
+
+        llama_memory_seq_rm(mem_tgt, slot.id, -1, -1);
+        if (params_base.kv_unified) {
+            llama_memory_seq_cp(mem_tgt, best_donor->id, slot.id, 0, best_lcp);
+        } else {
+            // Non-unified KV requires full-buffer seq_cp followed by trailing seq_rm.
+            llama_memory_seq_cp(mem_tgt, best_donor->id, slot.id, 0, -1);
+            if (!llama_memory_seq_rm(mem_tgt, slot.id, best_lcp, -1)) {
+                llama_memory_seq_rm(mem_tgt, slot.id, -1, -1);
+                slot.prompt.clear();
+                return false;
+            }
+        }
+        if (llama_memory_seq_pos_min(mem_tgt, slot.id) != 0 ||
+            llama_memory_seq_pos_max(mem_tgt, slot.id) < best_lcp - 1) {
+            llama_memory_seq_rm(mem_tgt, slot.id, -1, -1);
+            slot.prompt.clear();
+            return false;
+        }
+
+        if (mem_dft != nullptr) {
+            llama_memory_seq_rm(mem_dft, slot.id, -1, -1);
+            if (params_base.kv_unified) {
+                llama_memory_seq_cp(mem_dft, best_donor->id, slot.id, 0, best_lcp);
+            } else {
+                llama_memory_seq_cp(mem_dft, best_donor->id, slot.id, 0, -1);
+                if (!llama_memory_seq_rm(mem_dft, slot.id, best_lcp, -1)) {
+                    llama_memory_seq_rm(mem_tgt, slot.id, -1, -1);
+                    llama_memory_seq_rm(mem_dft, slot.id, -1, -1);
+                    slot.prompt.clear();
+                    return false;
+                }
+            }
+            if (llama_memory_seq_pos_min(mem_dft, slot.id) != 0 ||
+                llama_memory_seq_pos_max(mem_dft, slot.id) < best_lcp - 1) {
+                llama_memory_seq_rm(mem_tgt, slot.id, -1, -1);
+                llama_memory_seq_rm(mem_dft, slot.id, -1, -1);
+                slot.prompt.clear();
+                return false;
+            }
+        }
+
+        slot.prompt.clear();
+        slot.prompt.tokens            = best_donor->prompt.tokens.clone();
+        slot.prompt.tokens.keep_first(static_cast<size_t>(best_lcp));
+        slot.prompt.lora              = task_loras;
+        slot.prompt.kloop_plan_index  = task.kloop_plan_index;
+        slot.prompt.kloop_plan_digest = task.kloop_plan_digest;
+
+        slot_sched.radix_kv_copied_tokens += static_cast<uint64_t>(best_lcp);
+        sandrune_refresh_multipliers_snapshot();
+
+        SLT_INF(slot, "KV-01 radix seq_cp: donor=%d -> slot=%d lcp=%d\n",
+                best_donor->id, slot.id, best_lcp);
+        return true;
+    }
+
+    // KV-04: sink + recent-window block-level KV eviction on context-shift overflow.
+    // Returns true when handled (either evicted cleanly or released on unexpected failure).
+    bool sandrune_apply_kv_evict(server_slot & slot, int n_keep) {
+        if (!sandrune_kv_evict_active || !sandrune_kv_evict_planner.has_valid_config()) {
+            return false;
+        }
+        if (slot.ctx_tgt == nullptr || slot.prompt.tokens.has_mtmd) {
+            return false;
+        }
+        llama_memory_t mem_tgt = llama_get_memory(slot.ctx_tgt);
+        if (mem_tgt == nullptr || !llama_memory_can_shift(mem_tgt)) {
+            return false;
+        }
+        llama_memory_t mem_dft = nullptr;
+        if (slot.ctx_dft != nullptr) {
+            mem_dft = llama_get_memory(slot.ctx_dft);
+            if (mem_dft == nullptr || !llama_memory_can_shift(mem_dft)) {
+                return false;
+            }
+        }
+
+        const int64_t n_tokens = slot.prompt.n_tokens();
+        const llama_pos pos_next_init = slot.prompt.tokens.pos_next();
+        if (n_tokens <= 0 || static_cast<int64_t>(pos_next_init) != n_tokens) {
+            return false;
+        }
+        const auto & base_cfg = sandrune_kv_evict_planner.config();
+        const int64_t block_size = base_cfg.block_size;
+        if (block_size <= 0) {
+            return false;
+        }
+        const llama_pos mem_pos_min = llama_memory_seq_pos_min(mem_tgt, slot.id);
+        const llama_pos mem_pos_max = llama_memory_seq_pos_max(mem_tgt, slot.id);
+        if (mem_pos_min != 0 || mem_pos_max < 0) {
+            return false;
+        }
+        const int64_t n_cached_tokens = std::min<int64_t>(n_tokens, static_cast<int64_t>(mem_pos_max) + 1);
+        const int64_t n_full_blocks = n_cached_tokens / block_size;
+        if (n_full_blocks < 3) {
+            return false;
+        }
+
+        int64_t sink_blocks = std::min<int64_t>(
+                base_cfg.n_sink_blocks, std::max<int64_t>(1, n_full_blocks / 4));
+        if (n_keep > 0 && sink_blocks * block_size < static_cast<int64_t>(n_keep)) {
+            const int64_t keep_blocks = (static_cast<int64_t>(n_keep) + block_size - 1) / block_size;
+            sink_blocks = std::min<int64_t>(n_full_blocks - 2, keep_blocks);
+            if (sink_blocks * block_size < static_cast<int64_t>(n_keep)) {
+                return false;
+            }
+        }
+        const int64_t recent_blocks = std::min<int64_t>(
+                base_cfg.n_recent_blocks, std::max<int64_t>(1, n_full_blocks - sink_blocks - 1));
+        const int64_t middle_blocks = n_full_blocks - sink_blocks - recent_blocks;
+        if (middle_blocks <= 0) {
+            return false;
+        }
+        const int64_t evict_count = std::max<int64_t>(1, (middle_blocks + 1) / 2);
+
+        server_kv_evict::kv_eviction_config ecfg = base_cfg;
+        ecfg.n_sink_blocks           = sink_blocks;
+        ecfg.n_recent_blocks         = recent_blocks;
+        ecfg.budget_blocks           = n_full_blocks - evict_count;
+        ecfg.min_retained_mass_ratio = 0.0;
+        ecfg.allow_lossy             = true;
+        ecfg.allow_rope_shift        = true;
+
+        std::vector<server_kv_evict::kv_block_state> blocks;
+        blocks.reserve(static_cast<size_t>(n_full_blocks));
+        for (int64_t b = 0; b < n_full_blocks; ++b) {
+            server_kv_evict::kv_block_state st;
+            st.block_id     = b;
+            // Without live per-block attention mass, favor retaining newer middle blocks.
+            st.score        = static_cast<double>(b + 1);
+            st.last_mass    = st.score;
+            st.update_count = 1u;
+            st.pinned       = false;
+            blocks.push_back(st);
+        }
+
+        const auto plan = server_kv_evict::kv_eviction_planner::plan_blocks(blocks, ecfg);
+        if (!plan.ok() || !plan.eviction_performed || plan.evict_block_ids.empty()) {
+            return false;
+        }
+
+        // Group sorted evict_block_ids into contiguous [beg, end) block ranges.
+        std::vector<std::pair<int64_t, int64_t>> ranges;
+        for (int64_t bid : plan.evict_block_ids) {
+            if (!ranges.empty() && ranges.back().second == bid) {
+                ranges.back().second = bid + 1;
+            } else {
+                ranges.emplace_back(bid, bid + 1);
+            }
+        }
+
+        // Apply removals and shifts from highest position down so earlier ranges stay valid.
+        llama_tokens new_tokens = slot.prompt.tokens.get_tokens();
+        llama_pos cur_pos_end = pos_next_init;
+        bool mutated = false;
+        for (auto it = ranges.rbegin(); it != ranges.rend(); ++it) {
+            const llama_pos p0  = static_cast<llama_pos>(it->first * block_size);
+            const llama_pos p1  = static_cast<llama_pos>(it->second * block_size);
+            const llama_pos len = p1 - p0;
+            if (p0 < 0 || len <= 0 || p1 > cur_pos_end) {
+                if (mutated) {
+                    send_error(slot, "KV-04 eviction failed mid-compaction", ERROR_TYPE_SERVER);
+                    slot.release();
+                    return true;
+                }
+                return false;
+            }
+            if (!llama_memory_seq_rm(mem_tgt, slot.id, p0, p1)) {
+                if (mutated) {
+                    send_error(slot, "KV-04 eviction seq_rm failed mid-compaction", ERROR_TYPE_SERVER);
+                    slot.release();
+                    return true;
+                }
+                return false;
+            }
+            mutated = true;
+            llama_memory_seq_add(mem_tgt, slot.id, p1, cur_pos_end, -len);
+            if (mem_dft != nullptr) {
+                if (!llama_memory_seq_rm(mem_dft, slot.id, p0, p1)) {
+                    send_error(slot, "KV-04 eviction draft seq_rm failed", ERROR_TYPE_SERVER);
+                    slot.release();
+                    return true;
+                }
+                llama_memory_seq_add(mem_dft, slot.id, p1, cur_pos_end, -len);
+            }
+            new_tokens.erase(new_tokens.begin() + p0, new_tokens.begin() + p1);
+            cur_pos_end -= len;
+        }
+
+        slot.prompt.clear();
+        slot.prompt.tokens.insert(new_tokens);
+        slot.truncated = true;
+
+        sandrune_kv_evict_blocks_evicted += static_cast<uint64_t>(plan.evict_block_ids.size());
+        sandrune_refresh_multipliers_snapshot();
+
+        SLT_WRN(slot, "KV-04 sink+recent eviction: evicted=%zu kept=%" PRId64 " tokens=%zu\n",
+                plan.evict_block_ids.size(), plan.total_blocks_after, new_tokens.size());
+        return true;
     }
 
     std::string model_name; // name of the loaded model, to be used by API
@@ -4511,6 +4841,10 @@ private:
                         update_prompt_cache(*slot, task);
                     }
 
+                    if (slot_sched.enable_radix_prefix && !task.is_parent() && !task.is_child()) {
+                        sandrune_try_radix_seq_cp(*slot, task, get_task_lora(task));
+                    }
+
                     if (task.is_parent()) {
                         if (!launch_slots_with_parent_task(*slot, child_slots, std::move(task))) {
                             SRV_ERR("failed to launch slot with parent task, id_task = %d\n", id_task);
@@ -5393,6 +5727,10 @@ private:
                 }
 
                 n_keep = std::min(slot.n_ctx - 4, n_keep);
+
+                if (sandrune_kv_evict_active && sandrune_apply_kv_evict(slot, n_keep)) {
+                    return;
+                }
 
                 const int n_left    = slot.prompt.n_tokens() - n_keep;
                 int       n_discard = slot.task->params.n_discard ? slot.task->params.n_discard : (n_left / 2);

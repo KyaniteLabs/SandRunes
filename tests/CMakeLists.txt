@@ -529,6 +529,10 @@ llama_build_and_test(test-vk-tier13-wiring.cpp LABEL behavior)
 llama_build_and_test(test-speculative-tree.cpp LABEL behavior)
 llama_build_and_test(test-common-spec-wiring.cpp LABEL behavior)
 llama_build_and_test(test-vocab-shortlist.cpp LABEL behavior)
+if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
+    llama_build_and_test(test-target-vocab-limit.cpp LABEL behavior LINK llama ggml)
+    target_include_directories(test-target-vocab-limit PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/ggml/src)
+endif()
 llama_build_and_test(test-self-spec-draft.cpp LABEL behavior)
 
 # Tier 3 standalone behavior tests

@@ -3366,6 +3366,13 @@ static bool ggml_vk_iq4_nl_shape_sb4_eligible(const vk_device & dev, const ggml_
     if (!tensor || !dev || dev->tunables.disable_iq4_nl_sb4) {
         return false;
     }
+    // On Apple Honeykrisp, IQ4_NL_SB4 compiles to a 4,107-inst K_PER_ITER=32 shader
+    // that regresses Cascade-3 tg64 (-2.4%) and pp512 (-1.3%) vs AoS IQ4_NL.
+    // Keep opt-in via GGML_VK_FORCE_IQ4_NL_SB4=1 for A/B testing.
+    if (ggml_vk_is_apple_agx_tuned(dev->driver_id) && !dev->tunables.agx_tuning_disabled &&
+        !ggml_vk_env_is_enabled("GGML_VK_FORCE_IQ4_NL_SB4", false)) {
+        return false;
+    }
     if (dev->coopmat2 || !dev->fp16) {
         return false;
     }
@@ -4506,12 +4513,24 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                     l_mmq_wg_denoms  = { 128, 128, 1 };
                 }
             } else {
-                // 4-warp (128-thread) 64x16 tile using native 8x8x8 AGX 0x6f coopmat
+                // 4-warp (128-thread) 64x16 tile using native 8x8x8 AGX 0x6f coopmat.
+                // For MoE MUL_MAT_ID (tpe <= 16), optional 8-warp 128x16 BK=32 (WM=16, WN=16,
+                // 13 KiB shmem <= 16 KiB -> 2 WGs/core) doubles B-tile reuse and dequant threads
+                // per expert without adding per-warp registers (kill-switch: GGML_VK_AGX_ID_S_128X16=0).
+                const bool agx_id_s_128x16 = ggml_vk_env_is_enabled("GGML_VK_AGX_ID_S_128X16", true);
+                const uint32_t agx_id_s_bk = ggml_vk_env_is_enabled("GGML_VK_AGX_ID_S_BK64", false) ? 64u : 32u;
                 s_warptile       = { 128, 64, 16, 16, 16, 16, 2, tm_s, tn_s, tk_s, 32 };
                 s_warptile_mmq   = { 128, 64, 16, 32, 16, 16, 2, tm_s, tn_s, tk_s, 32 };
-                s_warptile_id    = { 128, 64, 16, 16, 16, 16, 2, tm_s, tn_s, tk_s, 32 };
-                s_warptile_mmqid = { 128, 64, 16, 32, 16, 16, 2, tm_s, tn_s, tk_s, 32 };
-                s_mmq_wg_denoms  = s_wg_denoms = s_mmqid_wg_denoms = { 64, 16, 1 };
+                s_warptile_id    = agx_id_s_128x16
+                    ? std::vector<uint32_t>{ 256, 128, 16, agx_id_s_bk, 16, 16, 2, tm_s, tn_s, tk_s, 32 }
+                    : std::vector<uint32_t>{ 128,  64, 16, 16,          16, 16, 2, tm_s, tn_s, tk_s, 32 };
+                s_warptile_mmqid = agx_id_s_128x16
+                    ? std::vector<uint32_t>{ 256, 128, 16, agx_id_s_bk, 16, 16, 2, tm_s, tn_s, tk_s, 32 }
+                    : std::vector<uint32_t>{ 128,  64, 16, agx_id_s_bk, 16, 16, 2, tm_s, tn_s, tk_s, 32 };
+                s_mmq_wg_denoms  = s_wg_denoms = { 64, 16, 1 };
+                s_mmqid_wg_denoms = agx_id_s_128x16
+                    ? std::array<uint32_t, 3>{ 128, 16, 1 }
+                    : std::array<uint32_t, 3>{  64, 16, 1 };
                 s_align          = 32;
                 const bool agx_l_enabled = !device->tunables.agx_tuning_disabled;
                 if (agx_l_enabled) {
@@ -5458,6 +5477,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         if (cm1_pin) {
             tc_mmq_id[2] = { { 512, 128, 128, 32, 32, 32, 2, device->coopmat_m, device->coopmat_n, device->coopmat_k, 32 }, { 128, 128, 1 }, 32 };
         } else if (ggml_vk_is_apple_agx_tuned(device->driver_id) && !device->tunables.agx_tuning_disabled) {
+            tc_mm_id[0]  = { s_warptile_id,    s_mmqid_wg_denoms, s_warptile_id[3] };
+            tc_mmq_id[0] = { s_warptile_mmqid, s_mmqid_wg_denoms, s_warptile_mmqid[3] };
             tc_mm_id[1]  = { m_warptile_id,    m_mmqid_wg_denoms, m_warptile_id[3] };
             tc_mmq_id[1] = { m_warptile_mmqid, m_mmqid_wg_denoms, m_warptile_mmqid[3] };
             tc_mm_id[2]  = { l_warptile_id,    l_mmqid_wg_denoms, l_warptile_id[3] };

@@ -362,8 +362,8 @@ def _has_metal_map0_guard(src: str) -> bool:
 
 def _has_metal_mul_mv_guard(src: str) -> bool:
     return (
-        "if (i02 < 0 || i02 >= args.ne02) {" in src
-        and "dst_f32[i0] = 0.0f;" in src
+        src.count("if (i02 < 0 || i02 >= args.ne02) {") == 2
+        and src.count("dst_f32[i0] = 0.0f;") == 2
     )
 
 

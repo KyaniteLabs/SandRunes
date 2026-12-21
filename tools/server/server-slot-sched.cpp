@@ -702,6 +702,7 @@ void server_slot_sched::reset_prefix_state() const {
     snapshot_fifo.clear();
     radix_hits             = 0;
     radix_matched_blocks   = 0;
+    radix_kv_copied_tokens = 0;
     cache_sched_hits       = 0;
     snapshot_hits          = 0;
     next_radix_block_id    = 0;

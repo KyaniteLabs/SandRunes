@@ -11,6 +11,7 @@
 #include "ggml-metal-tuning.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <limits>
 #include <cmath>
 
@@ -3204,7 +3205,32 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
             ggml_metal_encoder_dispatch_threadgroups(enc, max_tiles, (ne01 + 63)/64, 1, 128, 1, 1);
         }
     } else {
-        auto pipeline = ggml_metal_library_get_pipeline_mul_mv_id(lib, op);
+        // Zero-barrier SIMD-dedup + bitwise-exact multi-token weight reuse for IQ3_XXS MoE verify (n=2..4).
+        // Separate compiled kernel keeps ne21 == 1 decode register pressure unchanged.
+        // Kill-switch: GGML_METAL_MOE_DEDUP=0 for same-binary symmetric ABBA.
+        static const bool moe_dedup_enabled = []() {
+            const char * env = getenv("GGML_METAL_MOE_DEDUP");
+            return env == nullptr || atoi(env) != 0;
+        }();
+        constexpr size_t iq3_xxs_batch_smem = 256*4 + 128;
+        const bool use_iq3_xxs_batch =
+            moe_dedup_enabled &&
+            op->src[0]->type == GGML_TYPE_IQ3_XXS &&
+            op->src[1]->type == GGML_TYPE_F32 &&
+            ne21 >= 2 &&
+            ne20 >= 1 &&
+            (int64_t) ne20 * (int64_t) ne21 <= 32 &&
+            nb20 == sizeof(int32_t) &&
+            nb00 == ggml_type_size(GGML_TYPE_IQ3_XXS) &&
+            nb01 % sizeof(uint16_t) == 0 &&
+            ne00 % 256 == 0 &&
+            (ne00 / 32) >= 32 &&
+            ne01 >= 1 &&
+            iq3_xxs_batch_smem <= props_dev->max_theadgroup_memory_size;
+
+        auto pipeline = use_iq3_xxs_batch
+            ? ggml_metal_library_get_pipeline_mul_mv_id_iq3_xxs_batch(lib)
+            : ggml_metal_library_get_pipeline_mul_mv_id(lib, op);
 
         const int nr0 = pipeline.nr0;
         const int nr1 = pipeline.nr1;

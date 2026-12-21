@@ -1240,6 +1240,12 @@ struct llm_graph_context {
     float                      moe_k_conf_thresh  = 0.0f;
     int                        moe_k_min          = 1;
 
+    // KV-11: set when build_lora_mm sliced model.output via SANDRUNE_TARGET_VOCAB_LIMIT
+    mutable int64_t            target_lm_head_cap        = 0;
+    mutable int64_t            target_lm_head_tail_start = 0;
+    mutable ggml_tensor *      target_lm_head_res        = nullptr;
+    mutable ggml_tensor *      target_lm_head_tail       = nullptr;
+
     std::map<llama_seq_id, llama_sampler *> samplers;
 
     const llm_graph_cb & cb_func;
@@ -1296,6 +1302,23 @@ struct llm_graph_context {
               ggml_tensor * output,
               ggml_tensor * cur,
               int64_t       vocab_cap) const;
+
+    // KV-11: opt-in target LM-head vocab row-shortlist / tail cap (SANDRUNE_TARGET_VOCAB_LIMIT, off unless set).
+    // Returns 0 when unset or invalid; a valid cap is in [1024, n_vocab_full).
+    static int64_t target_vocab_cap(int64_t n_vocab_full);
+
+    // Pure parser shared by target_vocab_cap() and unit tests.
+    // Sets *out_invalid to true when raw is non-blank but malformed or out of [1024, n_vocab_full).
+    static int64_t parse_target_vocab_cap(const char * raw, int64_t n_vocab_full, bool * out_invalid = nullptr);
+
+    // True when `w` is an eligible target LM head that can be sliced by SANDRUNE_TARGET_VOCAB_LIMIT.
+    bool can_cap_target_lm_head(ggml_tensor * w) const;
+
+    // Pad truncated target logits [cap, ...] back to [n_vocab_full, ...] with -INFINITY so
+    // downstream samplers and host logit reads never see uninitialized memory or read out of bounds.
+    ggml_tensor * pad_target_logits(
+              ggml_tensor * cur,
+              int64_t       n_vocab_full) const;
 
     // do mat_mul_id, while optionally apply lora and the weight scale
     // if slots is set, the experts are selected by slots instead of ids, from the MoE cache of layer il if cached (see llama_moe_cache::build_lookup)

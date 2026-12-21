@@ -3452,6 +3452,8 @@ struct common_speculative {
         std::atomic<uint64_t> tree_kv_compactions{0};
         std::atomic<uint64_t> tree_kv_rows_kept{0};
         std::atomic<uint64_t> tree_kv_rows_discarded{0};
+        std::atomic<uint64_t> tree_draft_builds{0};
+        std::atomic<uint64_t> tree_draft_nodes{0};
 
         std::atomic<uint64_t> self_spec_draft_plans{0};
         std::atomic<uint64_t> self_spec_commits{0};
@@ -3472,6 +3474,8 @@ struct common_speculative {
             out.tree_kv_compactions    = tree_kv_compactions.load(std::memory_order_acquire);
             out.tree_kv_rows_kept      = tree_kv_rows_kept.load(std::memory_order_acquire);
             out.tree_kv_rows_discarded = tree_kv_rows_discarded.load(std::memory_order_acquire);
+            out.tree_draft_builds      = tree_draft_builds.load(std::memory_order_acquire);
+            out.tree_draft_nodes       = tree_draft_nodes.load(std::memory_order_acquire);
             out.self_spec_draft_plans  = self_spec_draft_plans.load(std::memory_order_acquire);
             out.self_spec_commits      = self_spec_commits.load(std::memory_order_acquire);
             out.self_spec_skew_rejects = self_spec_skew_rejects.load(std::memory_order_acquire);
@@ -3489,6 +3493,9 @@ struct common_speculative {
     mutable std::mutex                           tier23_stats_mu;
     tier23_atomic_stats                          tier23_stats;
     bool                                         tier23_tree_enabled = false;
+    std::vector<spec_draft_tree>                 draft_trees;
+    std::vector<spec_tree_attention_mask>        draft_tree_masks;
+    std::vector<uint8_t>                         draft_tree_valid;
     std::unique_ptr<self_spec_controller>        self_spec_ctl;
     std::unique_ptr<vocab_shortlist_planner>     vocab_planner;
     std::unique_ptr<dense_early_exit_controller> early_exit_ctl;
@@ -4264,25 +4271,44 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         /* .tier23_stats_mu     = */ {},
         /* .tier23_stats        = */ {},
         /* .tier23_tree_enabled = */ tier23_cfg.spec_tree,
+        /* .draft_trees         = */ {},
+        /* .draft_tree_masks    = */ {},
+        /* .draft_tree_valid    = */ {},
         /* .self_spec_ctl       = */ {},
         /* .vocab_planner       = */ {},
         /* .early_exit_ctl      = */ {},
     });
 
+    if (tier23_cfg.spec_tree) {
+        result->draft_trees.resize(n_seq);
+        result->draft_tree_masks.resize(n_seq);
+        result->draft_tree_valid.assign(n_seq, 0);
+    }
     if (tier23_cfg.self_spec) {
         result->self_spec_ctl = std::make_unique<self_spec_controller>();
     }
     if (tier23_cfg.vocab_shortlist) {
         result->vocab_planner = std::make_unique<vocab_shortlist_planner>();
+        const llama_context * ctx_v = params_eff.draft.ctx_dft != nullptr
+            ? params_eff.draft.ctx_dft
+            : params_eff.draft.ctx_tgt;
+        if (ctx_v != nullptr) {
+            const llama_model * model_v = llama_get_model(ctx_v);
+            const llama_vocab * vocab_v = model_v != nullptr ? llama_model_get_vocab(model_v) : nullptr;
+            const int32_t n_vocab_v = vocab_v != nullptr ? llama_vocab_n_tokens(vocab_v) : 0;
+            if (n_vocab_v > 0) {
+                result->vocab_planner->init(n_vocab_v);
+            }
+        }
     }
     if (tier23_cfg.dense_early_exit) {
         result->early_exit_ctl = std::make_unique<dense_early_exit_controller>();
     }
     if (tier23_cfg.any_enabled()) {
-        SPC_INF("tier23 opt-in API ready (standby; awaiting caller dispatch): spec_tree=%d, self_spec=%d, vocab_shortlist=%d, dense_early_exit=%d\n",
+        SPC_INF("tier23 opt-in flags: spec_tree=%d (draft_wiring), vocab_shortlist=%d (draft_wiring), self_spec=%d (standby), dense_early_exit=%d (standby)\n",
                 tier23_cfg.spec_tree ? 1 : 0,
-                tier23_cfg.self_spec ? 1 : 0,
                 tier23_cfg.vocab_shortlist ? 1 : 0,
+                tier23_cfg.self_spec ? 1 : 0,
                 tier23_cfg.dense_early_exit ? 1 : 0);
     }
 
@@ -4356,6 +4382,95 @@ bool common_speculative_process(common_speculative * spec, const common_batch & 
     }
 
     return result;
+}
+
+static bool common_speculative_record_draft_tree(
+        common_speculative *                    spec,
+        llama_seq_id                            seq_id,
+        const common_speculative_draft_params & dp,
+        const llama_tokens &                    draft_tokens) {
+    if (spec == nullptr || !spec->tier23_cfg.spec_tree || draft_tokens.empty()) {
+        return false;
+    }
+    if (seq_id < 0 || static_cast<size_t>(seq_id) >= spec->draft_trees.size()) {
+        return false;
+    }
+    if (dp.id_last < 0 || dp.pos0 < 0) {
+        return false;
+    }
+
+    const size_t n_draft = draft_tokens.size();
+    const bool has_q = (dp.result_q != nullptr && !dp.result_q->empty());
+    const size_t extra_cap = has_q ? n_draft : 0;
+    const size_t max_nodes = std::min<size_t>(128, 1 + n_draft + extra_cap);
+    const size_t max_depth = std::max<size_t>(1, n_draft);
+
+    spec_draft_tree tree;
+    if (tree.reset(dp.id_last, max_nodes, max_depth) != spec_tree_status::OK) {
+        return false;
+    }
+
+    int32_t cur_parent = 0;
+    for (size_t i = 0; i < n_draft; ++i) {
+        const int32_t tok = draft_tokens[i];
+        if (tok < 0) {
+            return false;
+        }
+        float primary_prob = 1.0f;
+        const std::vector<llama_token_data> * cands =
+            (has_q && i < dp.result_q->size()) ? &(*dp.result_q)[i] : nullptr;
+        if (cands != nullptr) {
+            for (const auto & cand : *cands) {
+                if (cand.id == tok && std::isfinite(cand.p) && cand.p >= 0.0f && cand.p <= 1.0f) {
+                    primary_prob = cand.p;
+                    break;
+                }
+            }
+        }
+
+        int32_t next_parent = -1;
+        if (tree.add_child(cur_parent, tok, &next_parent, primary_prob) != spec_tree_status::OK) {
+            return false;
+        }
+
+        // Attach up to one distinct high-probability alternative sibling when
+        // candidate distributions are available from a probabilistic drafter.
+        if (cands != nullptr) {
+            int32_t best_alt_id = -1;
+            float best_alt_prob = -1.0f;
+            for (const auto & cand : *cands) {
+                if (cand.id >= 0 && cand.id != tok &&
+                    std::isfinite(cand.p) && cand.p > 0.0f && cand.p <= 1.0f &&
+                    cand.p > best_alt_prob) {
+                    best_alt_id = cand.id;
+                    best_alt_prob = cand.p;
+                }
+            }
+            if (best_alt_id >= 0) {
+                (void) tree.add_child(cur_parent, best_alt_id, nullptr, best_alt_prob);
+            }
+        }
+
+        cur_parent = next_parent;
+    }
+
+    spec_tree_attention_mask mask;
+    if (tree.build_tree_attention_mask(static_cast<int64_t>(dp.pos0), mask) != spec_tree_status::OK) {
+        return false;
+    }
+    if (!tree.verify_invariants(&mask, nullptr)) {
+        return false;
+    }
+
+    const uint64_t n_nodes = static_cast<uint64_t>(tree.size());
+    std::lock_guard<std::mutex> lock(spec->tier23_stats_mu);
+    const size_t idx = static_cast<size_t>(seq_id);
+    spec->draft_trees[idx] = std::move(tree);
+    spec->draft_tree_masks[idx] = std::move(mask);
+    spec->draft_tree_valid[idx] = 1;
+    common_speculative_sat_add_u64(spec->tier23_stats.tree_draft_builds, 1);
+    common_speculative_sat_add_u64(spec->tier23_stats.tree_draft_nodes, n_nodes);
+    return true;
 }
 
 void common_speculative_draft(common_speculative * spec) {
@@ -4455,6 +4570,52 @@ void common_speculative_draft(common_speculative * spec) {
 
             winner->n_gen_drafts++;
             winner->n_gen_tokens += result.size();
+
+            if (spec->tier23_cfg.spec_tree) {
+                (void) common_speculative_record_draft_tree(spec, seq_id, dp, result);
+            }
+
+            if (spec->tier23_cfg.vocab_shortlist &&
+                spec->vocab_planner != nullptr &&
+                spec->vocab_planner->valid() &&
+                common_speculative_type_is_model(winner->type)) {
+                constexpr size_t k_max_shortlist_ctx = 256;
+                const int32_t full_vocab = spec->vocab_planner->full_vocab_size();
+                std::vector<int32_t> ctx_tokens;
+                ctx_tokens.reserve(k_max_shortlist_ctx + result.size());
+                if (dp.prompt != nullptr && !dp.prompt->empty()) {
+                    const size_t start = dp.prompt->size() > k_max_shortlist_ctx
+                        ? dp.prompt->size() - k_max_shortlist_ctx
+                        : 0;
+                    for (size_t k = start; k < dp.prompt->size(); ++k) {
+                        const int32_t tok = (*dp.prompt)[k];
+                        if (tok >= 0 && tok < full_vocab) {
+                            ctx_tokens.push_back(tok);
+                        }
+                    }
+                }
+                if (dp.id_last >= 0 && dp.id_last < full_vocab) {
+                    ctx_tokens.push_back(dp.id_last);
+                    if (ctx_tokens.size() > k_max_shortlist_ctx) {
+                        ctx_tokens.erase(ctx_tokens.begin());
+                    }
+                }
+                for (size_t i = 0; i < result.size(); ++i) {
+                    const std::vector<llama_token_data> * cands =
+                        (dp.result_q != nullptr && i < dp.result_q->size())
+                        ? &(*dp.result_q)[i]
+                        : nullptr;
+                    (void) common_speculative_draft_check_vocab_shortlist(
+                            spec, ctx_tokens, result[i], cands, nullptr);
+                    const int32_t drafted_tok = result[i];
+                    if (drafted_tok >= 0 && drafted_tok < full_vocab) {
+                        ctx_tokens.push_back(drafted_tok);
+                        if (ctx_tokens.size() > k_max_shortlist_ctx) {
+                            ctx_tokens.erase(ctx_tokens.begin());
+                        }
+                    }
+                }
+            }
         }
     };
 
@@ -4685,12 +4846,13 @@ void common_speculative_print_stats(const common_speculative * spec) {
     if (spec->tier23_cfg.any_enabled()) {
         common_speculative_tier23_stats s;
         common_speculative_get_tier23_stats(spec, s);
-        SPC_TRC("statistics tier23: tree=%d (calls=%" PRIu64 ", acc=%" PRIu64 ", kv_compact=%" PRIu64 ", kept=%" PRIu64 ", drop=%" PRIu64 "), "
+        SPC_TRC("statistics tier23: tree=%d (calls=%" PRIu64 ", acc=%" PRIu64 ", kv_compact=%" PRIu64 ", kept=%" PRIu64 ", drop=%" PRIu64 ", draft_builds=%" PRIu64 ", draft_nodes=%" PRIu64 "), "
                 "self_spec=%d (plans=%" PRIu64 ", commits=%" PRIu64 ", skew_rej=%" PRIu64 "), "
                 "vocab_shortlist=%d (calls=%" PRIu64 ", hits=%" PRIu64 ", full_fb=%" PRIu64 "), "
                 "dense_early_exit=%d (calls=%" PRIu64 ", exits=%" PRIu64 ", forced_full=%" PRIu64 ")\n",
                 spec->tier23_cfg.spec_tree ? 1 : 0,
                 s.tree_verify_calls, s.tree_accepted_tokens, s.tree_kv_compactions, s.tree_kv_rows_kept, s.tree_kv_rows_discarded,
+                s.tree_draft_builds, s.tree_draft_nodes,
                 spec->tier23_cfg.self_spec ? 1 : 0,
                 s.self_spec_draft_plans, s.self_spec_commits, s.self_spec_skew_rejects,
                 spec->tier23_cfg.vocab_shortlist ? 1 : 0,
@@ -5037,6 +5199,136 @@ common_speculative_tree_verify_outcome common_speculative_verify_tree(
 
     out.status = spec_tree_status::OK;
     return out;
+}
+
+bool common_speculative_get_draft_tree(
+        const common_speculative * spec,
+        llama_seq_id               seq_id,
+        spec_draft_tree &          tree_out,
+        spec_tree_attention_mask & mask_out) {
+    tree_out = spec_draft_tree{};
+    mask_out = spec_tree_attention_mask{};
+    if (spec == nullptr || !spec->tier23_cfg.spec_tree || seq_id < 0) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(spec->tier23_stats_mu);
+    const size_t idx = static_cast<size_t>(seq_id);
+    if (idx >= spec->draft_tree_valid.size() || spec->draft_tree_valid[idx] == 0) {
+        return false;
+    }
+    tree_out = spec->draft_trees[idx];
+    mask_out = spec->draft_tree_masks[idx];
+    return true;
+}
+
+bool common_speculative_draft_check_vocab_shortlist(
+        common_speculative *                  spec,
+        const std::vector<int32_t> &          context_tokens,
+        int32_t                               drafted_token,
+        const std::vector<llama_token_data> * candidates,
+        common_speculative_tier23_stats *     stats_out) {
+    if (spec == nullptr || spec->vocab_planner == nullptr || !spec->vocab_planner->valid()) {
+        return false;
+    }
+
+    auto bump_stats = [&](bool is_hit) {
+        {
+            std::lock_guard<std::mutex> lock(spec->tier23_stats_mu);
+            common_speculative_sat_add_u64(spec->tier23_stats.vocab_shortlist_calls, 1);
+            if (is_hit) {
+                common_speculative_sat_add_u64(spec->tier23_stats.vocab_shortlist_hits, 1);
+            } else {
+                common_speculative_sat_add_u64(spec->tier23_stats.vocab_full_fallbacks, 1);
+            }
+        }
+        if (stats_out != nullptr) {
+            common_speculative_sat_add_u64(stats_out->vocab_shortlist_calls, 1);
+            if (is_hit) {
+                common_speculative_sat_add_u64(stats_out->vocab_shortlist_hits, 1);
+            } else {
+                common_speculative_sat_add_u64(stats_out->vocab_full_fallbacks, 1);
+            }
+        }
+    };
+
+    if (candidates == nullptr || candidates->empty()) {
+        common_speculative_vocab_shortlist_request req;
+        req.context_tokens = &context_tokens;
+        (void) common_speculative_apply_vocab_shortlist(spec, req, nullptr, stats_out);
+        return false;
+    }
+
+    const int32_t full_vocab = spec->vocab_planner->full_vocab_size();
+    const vocab_shortlist_plan sl_plan = spec->vocab_planner->plan_shortlist(context_tokens);
+    if (!sl_plan.ok()) {
+        bump_stats(false);
+        return false;
+    }
+
+    const auto & active_rows = sl_plan.active_rows;
+    std::vector<uint8_t> seen_active(active_rows.size(), 0);
+    std::vector<float> sl_logits_ordered(active_rows.size(), 0.0f);
+    std::vector<float> sl_logits_sparse;
+    sl_logits_sparse.reserve(candidates->size());
+
+    bool cands_valid = true;
+    bool dup_active = false;
+    bool has_tail = false;
+    double tail_ub = -std::numeric_limits<double>::infinity();
+    size_t n_active_seen = 0;
+
+    for (const auto & cand : *candidates) {
+        if (cand.id < 0 || cand.id >= full_vocab || !std::isfinite(cand.logit)) {
+            cands_valid = false;
+            break;
+        }
+        const auto it = std::lower_bound(active_rows.begin(), active_rows.end(), cand.id);
+        if (it != active_rows.end() && *it == cand.id) {
+            const size_t pos = static_cast<size_t>(it - active_rows.begin());
+            if (seen_active[pos] != 0) {
+                dup_active = true;
+                break;
+            }
+            seen_active[pos] = 1;
+            sl_logits_ordered[pos] = cand.logit;
+            sl_logits_sparse.push_back(cand.logit);
+            ++n_active_seen;
+        } else {
+            const double dl = static_cast<double>(cand.logit);
+            if (!has_tail || dl > tail_ub) {
+                tail_ub = dl;
+            }
+            has_tail = true;
+        }
+    }
+
+    const bool drafted_in_shortlist =
+        (drafted_token >= 0 && drafted_token < full_vocab &&
+         std::binary_search(active_rows.begin(), active_rows.end(), drafted_token));
+
+    if (cands_valid && !dup_active &&
+        n_active_seen == active_rows.size() &&
+        candidates->size() == static_cast<size_t>(full_vocab)) {
+        common_speculative_vocab_shortlist_request req;
+        req.context_tokens       = &context_tokens;
+        req.shortlist_logits     = &sl_logits_ordered;
+        req.has_explicit_tail_ub = has_tail;
+        req.explicit_tail_ub     = tail_ub;
+        req.min_margin           = 0.0;
+        const auto res = common_speculative_apply_vocab_shortlist(spec, req, nullptr, stats_out);
+        return res.ok() && !res.used_full_vocab && !res.needs_full_eval && drafted_in_shortlist;
+    }
+
+    if (cands_valid && !dup_active &&
+        drafted_in_shortlist && has_tail &&
+        !sl_logits_sparse.empty() &&
+        !vocab_shortlist_planner::needs_full_vocab_fallback(sl_logits_sparse, tail_ub, 0.0)) {
+        bump_stats(true);
+        return true;
+    }
+
+    bump_stats(false);
+    return false;
 }
 
 self_spec_draft_plan common_speculative_plan_self_spec(

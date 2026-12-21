@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <map>
 #include <string>
@@ -912,6 +913,170 @@ void test_common_speculative_object_wiring() {
 
 } // namespace
 
+struct scoped_env_var {
+    std::string key;
+    bool had_old = false;
+    std::string old_val;
+
+    scoped_env_var(const char * k, const char * v) : key(k) {
+        const char * prev = std::getenv(k);
+        if (prev != nullptr) {
+            had_old = true;
+            old_val = prev;
+        }
+        if (v != nullptr) {
+            setenv(k, v, 1);
+        } else {
+            unsetenv(k);
+        }
+    }
+
+    ~scoped_env_var() {
+        if (had_old) {
+            setenv(key.c_str(), old_val.c_str(), 1);
+        } else {
+            unsetenv(key.c_str());
+        }
+    }
+};
+
+void test_draft_loop_spec_tree_and_vocab_shortlist_wiring() {
+    // 1. Default-off: common_speculative_draft() leaves tree stats at 0.
+    {
+        scoped_env_var g_tree("SANDRUNE_SPEC_TREE", "0");
+        scoped_env_var g_vs("SANDRUNE_VOCAB_SHORTLIST", "0");
+        common_params_speculative params;
+        params.types = { COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE };
+        params.ngram_simple.size_n   = 2;
+        params.ngram_simple.size_m   = 4;
+        params.ngram_simple.min_hits = 1;
+        common_speculative_ptr spec(common_speculative_init(params, 1));
+        CHECK(spec != nullptr);
+
+        const llama_tokens prompt = { 9, 1, 2, 3, 4, 5, 6, 7, 1 };
+        llama_tokens draft;
+        auto & dp = common_speculative_get_draft_params(spec.get(), 0);
+        dp.drafting = true;
+        dp.pos0     = 9;
+        dp.id_last  = 2;
+        dp.prompt   = &prompt;
+        dp.result   = &draft;
+        dp.n_max    = 4;
+        common_speculative_draft(spec.get());
+        CHECK(!draft.empty());
+
+        spec_draft_tree tree;
+        spec_tree_attention_mask mask;
+        CHECK(!common_speculative_get_draft_tree(spec.get(), 0, tree, mask));
+        common_speculative_tier23_stats st;
+        CHECK(common_speculative_get_tier23_stats(spec.get(), st));
+        CHECK(st.tree_draft_builds == 0);
+        CHECK(st.tree_draft_nodes == 0);
+        CHECK(st.vocab_shortlist_calls == 0);
+    }
+
+    // 2. SANDRUNE_SPEC_TREE=1: common_speculative_draft() builds & validates
+    //    a candidate verification tree + causal mask and records real stats.
+    {
+        scoped_env_var g_tree("SANDRUNE_SPEC_TREE", "1");
+        scoped_env_var g_vs("SANDRUNE_VOCAB_SHORTLIST", "1");
+        common_params_speculative params;
+        params.types = { COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE };
+        params.ngram_simple.size_n   = 2;
+        params.ngram_simple.size_m   = 4;
+        params.ngram_simple.min_hits = 1;
+        common_speculative_ptr spec(common_speculative_init(params, 1));
+        CHECK(spec != nullptr);
+
+        const llama_tokens prompt = { 9, 1, 2, 3, 4, 5, 6, 7, 1 };
+        llama_tokens draft;
+        auto & dp = common_speculative_get_draft_params(spec.get(), 0);
+        dp.drafting = true;
+        dp.pos0     = 9;
+        dp.id_last  = 2;
+        dp.prompt   = &prompt;
+        dp.result   = &draft;
+        dp.n_max    = 4;
+        common_speculative_draft(spec.get());
+        CHECK(!draft.empty());
+
+        spec_draft_tree tree;
+        spec_tree_attention_mask mask;
+        CHECK(common_speculative_get_draft_tree(spec.get(), 0, tree, mask));
+        CHECK(tree.size() == 1 + draft.size());
+        CHECK(mask.base_pos == 9);
+        CHECK(tree.verify_invariants(&mask, nullptr));
+
+        common_speculative_tier23_stats st;
+        CHECK(common_speculative_get_tier23_stats(spec.get(), st));
+        CHECK(st.tree_draft_builds == 1);
+        CHECK(st.tree_draft_nodes == tree.size());
+        CHECK(st.tree_verify_calls == 0);
+        // N-gram lookup drafters must not trigger model-drafter vocab shortlist.
+        CHECK(st.vocab_shortlist_calls == 0);
+
+        // 2b. With candidate distributions attached, draft tree adds sibling branches.
+        std::vector<std::vector<llama_token_data>> draft_q = {
+            { { 3, 4.0f, 0.7f }, { 9, 2.5f, 0.25f } },
+            { { 4, 4.0f, 0.8f }, { 8, 2.0f, 0.15f } },
+            { { 5, 4.0f, 0.9f }, { 7, 1.5f, 0.10f } },
+        };
+        const size_t first_tree_nodes = tree.size();
+        draft.clear();
+        dp.drafting = true;
+        dp.pos0     = 9;
+        dp.id_last  = 2;
+        dp.prompt   = &prompt;
+        dp.result   = &draft;
+        dp.result_q = &draft_q;
+        dp.n_max    = 3;
+        common_speculative_draft(spec.get());
+        CHECK(draft.size() == 3);
+        CHECK(common_speculative_get_draft_tree(spec.get(), 0, tree, mask));
+        CHECK(tree.size() == 1 + 2 * draft.size());
+        CHECK(tree.verify_invariants(&mask, nullptr));
+        CHECK(common_speculative_get_tier23_stats(spec.get(), st));
+        CHECK(st.tree_draft_builds == 2);
+        CHECK(st.tree_draft_nodes == first_tree_nodes + 1 + 2 * draft.size());
+
+        // 3. Vocab shortlist draft check: hit, tie fallback, sparse hit, and
+        //    greedy null-candidates fallback.
+        CHECK(common_speculative_init_vocab_shortlist(spec.get(), 6) == vocab_shortlist_status::ok);
+        const std::vector<int32_t> ctx = { 0, 1 };
+
+        // Full-vocab coverage with strict lead in shortlist -> hit.
+        const std::vector<llama_token_data> full_hit = {
+            { 0, 9.0f, 0.70f }, { 1, 7.0f, 0.20f }, { 2, 1.0f, 0.03f },
+            { 3, 0.5f, 0.03f }, { 4, 0.2f, 0.02f }, { 5, 0.1f, 0.02f },
+        };
+        CHECK(common_speculative_draft_check_vocab_shortlist(spec.get(), ctx, 0, &full_hit));
+
+        // Full-vocab coverage with tie against omitted tail -> safe fallback.
+        const std::vector<llama_token_data> full_tie = {
+            { 0, 5.0f, 0.30f }, { 1, 4.0f, 0.20f }, { 2, 5.0f, 0.30f },
+            { 3, 0.5f, 0.07f }, { 4, 0.2f, 0.07f }, { 5, 0.1f, 0.06f },
+        };
+        CHECK(!common_speculative_draft_check_vocab_shortlist(spec.get(), ctx, 0, &full_tie));
+
+        // Sparse top-k candidates with drafted token in shortlist and strict lead -> hit.
+        const std::vector<llama_token_data> sparse_hit = {
+            { 0, 8.0f, 0.80f }, { 2, 2.0f, 0.20f },
+        };
+        CHECK(common_speculative_draft_check_vocab_shortlist(spec.get(), ctx, 0, &sparse_hit));
+
+        // Sparse top-k candidates with drafted token outside shortlist -> safe fallback.
+        CHECK(!common_speculative_draft_check_vocab_shortlist(spec.get(), ctx, 2, &sparse_hit));
+
+        // Greedy / missing candidates -> safe fallback.
+        CHECK(!common_speculative_draft_check_vocab_shortlist(spec.get(), ctx, 0, nullptr));
+
+        CHECK(common_speculative_get_tier23_stats(spec.get(), st));
+        CHECK(st.vocab_shortlist_calls == 5);
+        CHECK(st.vocab_shortlist_hits == 2);
+        CHECK(st.vocab_full_fallbacks == 3);
+    }
+}
+
 int main() {
     run_test("tier23_config_defaults_and_fail_closed", test_tier23_config_defaults_and_fail_closed);
     run_test("verify_tree_greedy_prob_and_kv_compaction", test_verify_tree_greedy_prob_and_kv_compaction);
@@ -921,6 +1086,7 @@ int main() {
     run_test("dense_early_exit_guards_and_execution", test_dense_early_exit_guards_and_execution);
     run_test("tier23_stats_saturation_and_atomicity", test_tier23_stats_saturation_and_atomicity);
     run_test("common_speculative_object_wiring", test_common_speculative_object_wiring);
+    run_test("draft_loop_spec_tree_and_vocab_shortlist_wiring", test_draft_loop_spec_tree_and_vocab_shortlist_wiring);
 
     std::printf("Summary: %d / %d tests passed (%d failures)\n", g_tests_passed, g_tests, g_failures);
     return g_failures == 0 ? 0 : 1;
