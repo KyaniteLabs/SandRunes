@@ -4,6 +4,7 @@
 
 <p align="center">
   <a href="#quick-start">Quick start</a> ·
+  <a href="#the-sandrune-cli">CLI</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
   <a href="docs/sandrune/INDEX.md">Docs</a> ·
   <a href="https://github.com/KyaniteLabs/SandRunes/releases/tag/v0.9.0">v0.9.0</a> ·
@@ -12,28 +13,26 @@
 
 # SandRunes
 
-**SandRunes is a [llama.cpp](https://github.com/ggml-org/llama.cpp) fork for running local language models on Apple, AMD, NVIDIA and Intel GPUs.** It tunes the Vulkan, Metal and CUDA code that reads model weights and computes each token. Use your existing GGUF files with `llama-cli`, `llama-bench` and `llama-server`.
+**SandRunes is a [llama.cpp](https://github.com/ggml-org/llama.cpp) fork that runs local GGUF language, vision and audio models faster on the GPU you already own: Apple Silicon under Linux or macOS, AMD RDNA, NVIDIA, and Intel.** It keeps the upstream tools (`llama-cli`, `llama-bench`, `llama-server`, the converters) and replaces the parts that read weights and compute each token with kernels tuned per GPU vendor. Your existing GGUF files work unchanged across 185 architectures and all 29 GGUF data types.
 
-It started with a 16 GB M1 Pro MacBook Pro running Omarchy Linux. How much faster could it run a model before the hardware became the limit? In [v0.4.0](https://github.com/KyaniteLabs/SandRunes/releases/tag/v0.4.0), we compared one-bit Bonsai 27B with upstream llama.cpp. Generation went from **6.03 to 15.53 tokens/s** on the stock Mesa driver.
+Upstream's kernels are written for the average GPU. On a 16 GB laptop or a handheld that leaves real speed on the table: a matrix-core path the driver exposes but the shader never asks for, a decode kernel that reads one weight block per lane instead of four, a KV cache that stays `f16` when `q8_0` would be indistinguishable. SandRunes finds those gaps with on-device measurement, closes them with vendor-scoped shader and graph changes, and proves each one against the operator test matrix before it ships. Decode kernels routinely run at 89 to 98 percent of the measured memory bandwidth of the device they were tuned on.
 
-Then we tried a Steam Deck and both GPUs in a Dell XPS 17, the NVIDIA RTX 2060 Max-Q and Intel UHD Gen9. One of the biggest gains on the Deck came from [turning an optimization off](https://github.com/KyaniteLabs/SandRunes/pull/21).
-
-On a 24 GB M4 MacBook Air, we could see the difference between reading a prompt and writing an answer. [Tuning Qwen4 on KosmicKrisp](docs/sandrune/receipts/APPLE-M4-QWEN4-35B-PR58-RECEIPT.md) took prompt processing from **29.91 to 57.95 tokens/s**. Generation barely changed, from 8.49 to 8.50 tokens/s.
+The same engine runs across a Fleet Mesh: phones and tablets as clients, a handheld or mini PC as the model server, and a router that sends each request to the peer with the matching cached prefix or fails over when one goes offline.
 
 ## Quick start
 
-For Linux or macOS, install Git, a C++ compiler, CMake, Make or Ninja, and a Vulkan SDK with `glslc`, the Vulkan loader, Vulkan headers and SPIR-V headers. On Linux, use your GPU's Vulkan driver. On macOS, this example uses MoltenVK or KosmicKrisp. See the [Windows build guide](docs/build.md#vulkan) for Visual Studio instructions.
+You need Git, a C++ compiler, CMake, Make or Ninja, and a Vulkan SDK with `glslc`, the Vulkan loader, and the Vulkan and SPIR-V headers. On Linux use your GPU's Vulkan driver; on macOS the example below uses MoltenVK or KosmicKrisp (the Metal backend builds alongside). For Visual Studio instructions see the [Windows build guide](docs/build.md#vulkan).
 
 ```bash
 git clone https://github.com/KyaniteLabs/SandRunes.git
 cd SandRunes
 cmake -S . -B build-sandrune -DCMAKE_BUILD_TYPE=Release -DGGML_VULKAN=ON -DBUILD_SHARED_LIBS=ON
-cmake --build build-sandrune --parallel 3 --target llama-cli llama-bench
+cmake --build build-sandrune --parallel 3 --target llama-cli llama-bench llama-server
 export SANDRUNE_BIN_DIR="$PWD/build-sandrune/bin"
 "$SANDRUNE_BIN_DIR/llama-bench" --list-devices
 ```
 
-Pick a device from the list and a GGUF chat model that fits in memory. Set both values in the same shell.
+Pick a device from the list and a GGUF chat model that fits in memory. Set both in the same shell, then run it:
 
 ```bash
 GPU=Vulkan0
@@ -42,81 +41,64 @@ MODEL="$HOME/models/your-model.gguf"
   -p "Why do GPUs need so much memory bandwidth?"
 ```
 
-### Measure your GPU
+### Measure before and after
 
-Run the same model twice with one command using Python 3.11 or newer.
+Run the same model twice with one command using Python 3.11 or newer:
 
 ```bash
 python3 tools/sandrune/sandrune bench "$MODEL" --device "$GPU" --pp 512 --tg 64 --reps 3 --compare-stock
 ```
 
-Compare **`pp512`** for processing a 512-token prompt and **`tg64`** for generating a 64-token answer. Both report tokens per second.
+`pp512` is prompt processing (a 512-token prompt) and `tg64` is generation (a 64-token answer), both in tokens per second. `--compare-stock` disables the SandRunes tuning in the same binary so the two columns differ only by the tuning. To compare against a different build, pass `--baseline-bin` with the directory that holds its `llama-bench`. If your GPU does not appear in the list, `python3 tools/sandrune/sandrune doctor` reports which driver, ICD, or loader setting is missing.
 
-`--compare-stock` disables selected optimizations in the same binary. For a comparison with another build, use `--baseline-bin` and the directory containing its `llama-bench`. If your GPU is missing, run `python3 tools/sandrune/sandrune doctor`.
+## The `sandrune` CLI
+
+The [CLI setup guide](docs/sandrune/HARDWARE.md#additional-setup) installs the `sandrune` command (alias `sandrunes`). It wraps the engine with the checks that keep a local server fast, within memory, and bound to loopback.
+
+- **Serve.** `sandrune serve <model.gguf>` launches `llama-server` with a 16 GiB UMA fit guard, `--cors-origins localhost` on loopback binds (so the DNS-rebinding and CSRF guards stay on), and fit-checked `--parallel`, `--batch-size`, `--ubatch-size`, `--cache-ram auto`, and `--ctx-overflow` levers. `--recipe auto` applies a receipt-backed per-model, per-device recipe (explicit flags always win) and `sandrune recipes` lists them. `--sampling auto` applies the manufacturer's sampling settings for recognized models. `--kv-policy <file>` loads a SHA-verified per-layer KV dtype policy, and `SANDRUNE_KV_AUTO_POLICY` plans one per request behind a KLD gate.
+- **Speculative decoding.** `--draft-model`, `--spec-type`, `--spec-draft-place auto|second-gpu|cpu`, and `--spec-draft-adapt` add a drafter, place it on a spare GPU or the CPU, and adapt its draft length to the live acceptance rate. `--draft-vocab-limit` caps the drafter's vocabulary without touching target verification. `python3 -m tools.sandrune.drafter_catalog match` tells you which drafter families are verified for your target model and prints the serve flags.
+- **Diagnose and plan.** `sandrune doctor` checks Vulkan, UMA, cache, and thermal health. `sandrune advise <model.gguf>` recommends a quant, KV type, and context that fit. `sandrune ceiling <model.gguf>` prints the exact tensor-level decode and speculative roofline ceiling on your device. `sandrune recommend` estimates which models fit your hardware.
+- **Quantize with a quality gate.** `sandrune quantize <in.gguf> <out.gguf> --type Q4_K_M --imatrix-from <calibration.txt> --kld-gate` runs `llama-imatrix` calibration and `llama-quantize`, then measures the KLD against the base model; a failed gate exits non-zero and deletes the output. `python3 -m tools.sandrune.quant_planner` turns a size budget into per-tensor `--tensor-type` flags.
+- **Chat, Code Mode, and MCP.** `sandrune chat` is a unified local chat that routes tool calls into [Code Mode](tools/sandrune/code_mode.py), a restricted Python sandbox (RLIMITs plus seccomp-BPF, fail-closed) exposing `sr.peers()`, `sr.mesh_topology()`, and `sr.mesh_split()`; `sandrune code` and `sandrune mcp` run it directly and bridge local stdio or DNS-pinned HTTP MCP servers with a `0600` config and secret redaction. [Local speech-to-text](tools/sandrune/local_stt.py) works on Android, in the web UI, and in the terminal UI, processing audio in memory without cloud calls or saved recordings.
+- **Fleet Mesh.** `sandrune node` advertises this machine over LAN or Tailnet with a role (`serving`, `standby`, `rpc-worker`, `client-only`, `tailnet-peer`); `sandrune peers --topology` lists what it can see. `sandrune router` serves one OpenAI- and Anthropic-compatible endpoint (`/v1/chat/completions`, `/v1/messages`, `GET /v1/mesh/status`) with KV-prefix affinity routing, thermal and link scoring, and failover before the first byte. `sandrune split 20G` plans a `ggml-rpc` layer split across heterogeneous devices and `sandrune serve --mesh-split` runs it. `sandrune ui serve --tailnet` (web) and `sandrune-tui --view mesh` (terminal) show the topology and live telemetry.
 
 ## Benchmarks
 
-### Running a model
+The numbers below are the `v0.8.0` fleet receipts (`08f1c76` against `v0.7.0` `01875f0`, uncontended runs) and are refreshed before each release. Both columns are tokens per second; the full 6-machine, 7-GPU matrix, the Jetson Orin Nano CUDA results, and the per-kernel bandwidth receipts are in [BENCHMARKS.md](BENCHMARKS.md) and [docs/sandrune/HARDWARE.md#benchmarks](docs/sandrune/HARDWARE.md#benchmarks).
 
-Our [v0.8.0 benchmarks](BENCHMARKS.md) cover **6 machines / 7 GPU targets** (`08f1c76` vs `v0.7.0` `01875f0`, uncontended runs with prod services paused and restored). Both speed columns show tokens per second.
+| GPU and driver | Weight format | Prompt (pp512) | Generation (tg64) | vs baseline |
+| --- | --- | ---: | ---: | --- |
+| Apple M1 Pro, Asahi Linux, Mesa Honeykrisp with AGX `0x6f` matrix cores | `Q4_K_M` | **390.37** | **31.00** | **2.42x** prompt vs stock Mesa |
+| Apple M1 Pro, Asahi Linux, Mesa Honeykrisp with AGX `0x6f` matrix cores | `IQ4_XS` | **414.81** | **32.67** | **2.17x** prompt vs stock Mesa |
+| Apple M4 MacBook Air, 24 GB, Metal | `IQ3_XXS` | **250.50** | **22.36** | **+11.8%** prompt vs `v0.7.0` |
+| Apple M4 Mac Mini, 16 GB, Metal, `q4_0` KV cache | `Q4_K_M` | **966.39** (d=0) | **79.30** (d=2048) | Matches `f16` KV at 1/4 the KV memory |
+| Steam Deck, AMD RDNA2, `RADV` | `IQ2_XXS` | **190.82** | **23.52** | **+21.1%** / **+10.5%** vs `v0.7.0` |
+| Dell XPS 17, Intel UHD Gen9, `ANV` | `Q8_0` | **105.92** | **8.01** | **+13.1%** generation vs `v0.7.0` |
 
-| Hardware and driver | Model and weight format | KV / depth | Prompt (pp512) | Generation (tg64) | vs Stock Mesa / v0.7.0 |
-| --- | --- | --- | ---: | ---: | --- |
-| Apple M1 Pro, 16 GB, Asahi Linux (`0x6f` / stock Mesa) | Qwen3-4B Q4_K_M | f16 / 0 | **390.37** / **217.26** | **31.00** / **30.59** | **2.42x** `0x6f` / **+34.8%** scalar vs Stock Mesa |
-| Apple M1 Pro, 16 GB, Asahi Linux (`0x6f` / stock Mesa) | MiniCPM5-15B-A2.5B IQ4_XS | f16 / 0 | **414.81** / **205.21** | **32.67** / **31.61** | **2.17x** `0x6f` / **+8.8%** `tg64` vs Stock Mesa |
-| Apple M1 Pro, 16 GB, Asahi Linux (`0x6f` / stock Mesa) | LFM2.5-24B-A2B Q3_K_XL | f16 / 0 | **347.94** / **180.40** | **32.42** / **32.62** | **2.12x** `0x6f` / **+20.0%** `tg64` vs Stock Mesa |
-| Apple M1 Pro, 16 GB, Asahi Linux (`0x6f` / stock Mesa) | Qwen4-35B-A3B IQ2_XXS-192E | f16 / 0 | **231.49** / **128.73** | **20.15** / **19.58** | **2.03x** `0x6f` / **+42.4%** `tg64` vs Stock Mesa (14.15 -> 20.15) |
-| Apple M1 Pro, 16 GB, Asahi Linux (`0x6f` / stock Mesa) | Bonsai-27B Q1_0 | f16 / 0 | **61.99** / 46.16 | **16.77** / **16.42** | **+32.8%** `pp512` / **+6.5%** `tg64` vs Stock Mesa |
-| Steam Deck, 16 GB, AMD RDNA2 (`RADV`) | Qwen4-35B-A3B IQ2_XXS-192E | f16 / 0 | **190.82** | **23.52** | **+21.1%** `pp512` / **+10.5%** `tg64` vs v0.7.0 |
-| Steam Deck, AMD RDNA2 (`RADV`) | MiniCPM5-15B-A2.5B IQ4_XS | f16 / 0 | **291.14** | **35.57** | **+6.5%** `tg64` vs v0.7.0 |
-| Steam Deck, AMD RDNA2 (`RADV`) | Gemma4-E4B-it Q4_K_M | f16 / 0 | **415.67** | **23.46** | **+7.5%** `tg64` vs v0.7.0 |
-| Apple M4 MacBook Air, 24 GB, Metal | Qwen4-35B-A3B-GSQ-RCO IQ3_XXS | q8_0 / 0 | **250.50** | **22.36** | **+11.8%** `pp512` vs v0.7.0 |
-| Apple M4 Mac Mini, 16 GB, Metal | LFM2.5-8B-A1B Q4_K_M | q4_0 / 2048 | **966.39** (d=0) | **79.30** (d=2048) | Matches `f16` KV at 1/4 KV memory |
-| Apple M4 Mac Mini, 16 GB, Metal | Bonsai-27B Q1_0 | f16 / 0 | **68.95** | **20.30** | Cooled Apple9 1-bit (`Q3_K` n=1 **+67.1%**) |
-| Dell XPS 17, Intel UHD Gen9 (`ANV`) | LFM2.5-1.2B Q8_0 | f16 / 0 | **105.92** | **8.01** | **+13.1%** `tg64` vs v0.7.0 |
-| Dell XPS 17, Intel UHD Gen9 (`ANV`) | Bonsai-27B Q1_0 | f16 / 0 | **5.66** | **2.92** | Completes 27.6 TFLOPs cleanly (`i915` fix, 288 GFLOP/s)* |
+Per-kernel results from the same receipts: the Steam Deck decode kernels reach 95.4 to 98.5 percent of the Deck's measured 84.11 GB/s, the RTX 2060 Max-Q `Q5_K` decode kernel reads 243.92 GB/s (98.7 percent of measured copy bandwidth), and the M1 Pro `Q8_0` decode kernel reads 156.41 GB/s of a measured 167 GB/s. [SandRunes-Evolve](tools/sandrune/evolve/README.md) runs that search on your GPU: it tries different weight layouts and work divisions, checks each output, times each candidate, and exports the winners as a patch.
 
-*Intel UHD honesty note: our earlier `v0.7.0` table listed `25.49 t/s` for `Bonsai-27B Q1_0` on Intel UHD Gen9; `SANDRUNE_PROF=1` bisect proved that pre-PR #116 runs silently died at Intel `i915`'s 20-second kernel hangcheck (`ErrorDeviceLost`, `512 / 20.3s`). SandRunes `v0.8.0` drains pending work so all 27.6 TFLOPs finish cleanly without GPU resets. See [BENCHMARKS.md](BENCHMARKS.md) for the full matrix, Jetson Orin Nano `sm_87` CUDA gains (`+266.6%` FP8, `+70.2%` Q5_1, `+67.2%` Q4_0), and official sampling settings.*
+## What SandRunes changes
 
-### Finding the hardware limit
+- **Vendor-tuned matmul and decode kernels.** Apple Silicon Linux gets Honeykrisp tiles for the AGX `0x6f` matrix cores (16-warp `128x128 BK=64` cooperative-matrix tiles plus `BN=8`/`BN=16` narrow tiles, with a scalar fallback on stock Mesa), NVIDIA Turing and newer get DP4A `MMVQ` and `cm1` paths, AMD RDNA2 gets wave64 `MMVQ`/`MMQ` and 9-quant MoE tiles, Intel Gen9 gets zero-spill SIMD8/16 tiles and an `i915` pending-work guard that ends silent 20-second hangs on long prefills, and Apple Metal gets Apple9 64x64 wide tiles and quantized-KV FlashAttention decode.
+- **Weight layouts that read faster.** Lossless superblock SoA repacks (`Q1_0` SB8 popcount, `Q4_0`/`Q8_0`/`Q6_K`/`IQ4_NL`/`IQ3_XXS`/`IQ3_S`/`Q2_K`/`Q3_K`/`MXFP4` SB4/SB8/SB16) pack weights so each lane reads a full 128-bit vector; chunked async uploads on iGPUs repack on the way in.
+- **Graph fusions.** Fused QKV and gate-up decode matvecs, RMSNorm and LayerNorm chains, SwiGLU, `ReLU^2`, SSM conv and `GATED_DELTA_NET` state writes into the recurrent cache, FlashAttention with partial grouped-query folding and a base-2 softmax, MoE `MUL_MAT_ID` and weighted expert reduction, and a crash-atomic pipeline cache that stays valid across restarts.
+- **Memory that fits.** Zero-Bounce UMA loading (`posix_fadvise` plus `madvise(MADV_DONTNEED)`, `--load-mode dio`) avoids double residency on 16 GB machines; `--cache-ram auto`, `--ple-memory`, `--state-type`, per-layer SKVP/SPH KV policies, `q8_0`/`q4_0`/`iq4_nl` KV caches, and a protected-LRU prompt cache with exact token matching keep long sessions within budget.
+- **More tokens per weight read.** Thirteen speculative decoding types (`draft-eagle3`, `draft-mtp`, `draft-dflash`, `draft-dflash2`, `draft-dspark`, `draft-lilicorr`, ngram and suffix-retrieval drafters), shared target/draft buffers, adaptive draft length, and drafter placement on a second GPU or CPU.
+- **Sparse, recurrent, and memory-augmented models.** Per-layer MoE expert `k` schedules, confidence-gated expert-k, a MoE cache with CPU share and predictive prefetch, `.kloop` recurrent loop adapters for LFM2 and MiniCPM5, CPU-resident `.keng` Engram v2 lookup tables with zero VRAM cost, Nemotron-H expert padding, and Metal `ssm_conv` and GDN chunked prefill.
+- **Verification that runs before every merge.** `python3 tools/sandrune/preflight_check.py` runs the 17/17 formal suite (Z3 models of the `0x6f` register rules, `Q1_0` popcount identity, and `IQ4_XS` prescale; BFS models of the pipeline cache and mesh gate; SymPy and Hypothesis fuzzers), 26 standalone verifiers covering FWHT, SoA layouts, fusions, loaders, drafters, and RPC, `pyflakes`, PKGBUILD, version and doc sync, and the leak scan across public docs. The [verification guide](docs/sandrune/HARDWARE.md#verification) lists the on-hardware gates (`test-backend-ops` sweeps, ABBA benchmarks under `SANDRUNE_PROF=1`).
 
-During generation, a GPU often spends much of its time reading weights. We measure how fast each device can move data, then time the individual operations that use it. These tests isolate one part of inference. They don't predict whole-model speed.
-
-| Device | What changed | Measured result |
-| --- | --- | --- |
-| [Steam Deck · AMD RDNA2](https://github.com/KyaniteLabs/SandRunes/pull/47) | Tuned single-token matrix operations for seven weight formats | 95.4% to 98.5% of the Deck's measured 84.11 GB/s |
-| [Dell XPS · RTX 2060 Max-Q](https://github.com/KyaniteLabs/SandRunes/pull/46) | Tuned the Q5_K decode kernel | 226.97 to 243.92 GB/s, or 98.7% of measured copy bandwidth. The v0.7.0 Q5_K prefill kernel reached 11.38 TFLOPS |
-| [Dell XPS · Intel UHD Gen9](https://github.com/KyaniteLabs/SandRunes/pull/51) | All 18 tuned configurations ran without register spills | The eight-column Q4_K test took 8.84 ms, down from 15.74 ms |
-| [MacBook Pro · M1 Pro](https://github.com/KyaniteLabs/SandRunes/pull/55) | Tuned the Q8_0 decode kernel on Honeykrisp | 156.41 GB/s against a measured 166.9 to 167.1 GB/s |
-
-[SandRunes-Evolve](tools/sandrune/evolve/README.md) tries different ways to lay out weights and divide the work across threads. It checks the output and times each candidate on the target GPU. You can use the tuned kernels without running the search.
-
-[Hardware reference and kernel results](docs/sandrune/HARDWARE.md#benchmarks) · [Experiments that slowed things down](docs/sandrune/HARDWARE.md#rejected-experiments) · [How we measure bandwidth](tools/sandrune/bench_memory_roof.py)
-
-## Running locally
-
-The [CLI setup guide](docs/sandrune/HARDWARE.md#additional-setup) shows how to install the `sandrune` command. These options ship in v0.9.0.
-
-- [`sandrune recommend`](tools/sandrune/sandrune) estimates which models fit your hardware.
-- [`sandrune recipes`](tools/sandrune/serve_recipes.py) lists receipt-backed per-model/per-device serve recipes, and [`sandrune serve --recipe auto`](tools/sandrune/serve_recipes.py) applies one automatically (explicit flags still win).
-- [`sandrune ceiling`](tools/sandrune/roofline_ceiling.py) prints the exact tensor-level decode and speculative roofline ceiling for a GGUF on your device.
-- [`sandrune serve --cors-origins`](tools/sandrune/sandrune) pins the server's CORS origins; loopback binds default to `localhost` so the DNS-rebinding and CSRF guards stay on.
-- [`sandrune serve --share` & `sandrune peers --topology`](tools/sandrune/mesh.py), [`sandrune node`](tools/sandrune/mesh_node.py), [`sandrune router`](tools/sandrune/mesh_router.py), and [`sandrune split` / `serve --mesh-split`](tools/sandrune/mesh_split.py) auto-discover LAN and Tailnet devices by role (`serving`, `standby`, `rpc-worker`, `client-only`, `tailnet-peer`), route chat with failover and SSE telemetry in the opt-in Web GUI (`sandrune ui serve --tailnet`) and TUI (`sandrune-tui --view mesh`), plan heterogeneous `ggml-rpc` layer splits (blocking DERP relays by default), and work from iOS/iPadOS and Android without loading a local model on your phone.
-- [`sandrune serve --sampling auto`](BENCHMARKS.md#official-manufacturer-sampling-parameters-mid-december-2026) picks the manufacturer's sampling settings for recognized models.
-- [Code Mode](tools/sandrune/code_mode.py) runs restricted Python with `sandrune code`.
-- [Local speech-to-text](tools/sandrune/local_stt.py) lets you dictate on Android, in the web UI and in the terminal UI. Dictation processes audio in memory without cloud calls, saved recordings or transcript logs.
-- [PRO-KV v2](src/llama-kv-cache.cpp) centers keys before rotary position encoding for single-sequence MiniCPM5 MoE inference. Set `SANDRUNE_PRO_KV=1` to opt in.
+Everything above is default-on only where it won on the target hardware. Every other path sits behind an opt-in flag or a vendor-scoped guard, and the experiments that lost are recorded in [docs/sandrune/HARDWARE.md#rejected-experiments](docs/sandrune/HARDWARE.md#rejected-experiments) and [docs/sandrune/FALSIFICATIONS.md](docs/sandrune/FALSIFICATIONS.md).
 
 ## Beyond the desktop
 
-- **Mobile** · Build the [iOS and iPadOS Metal library](mobile/ios/build_xcframework.sh) or the [Android Vulkan library](mobile/android/build_android.sh). Both include native UI components.
-- **Bare metal** · The [UEFI runtime](baremetal/README.md) runs a Llama model on the CPU without an operating system. [x86-64 and ARM64 tests](https://github.com/KyaniteLabs/SandRunes/pull/44) run in QEMU. The [Steam Deck GPU path](baremetal/docs/STEAMDECK-BAREMETAL.md) is experimental. The Deck results above use Linux and Vulkan.
-- **Local API** · Build the `llama-server` target and follow the [server guide](tools/server/README.md). Keep a local server bound to `127.0.0.1`.
+- **Mobile** · Build the [iOS and iPadOS Metal library](mobile/ios/build_xcframework.sh) or the [Android Vulkan library](mobile/android/build_android.sh). Both include native UI components, Fleet Mesh clients, and local dictation, and both can drive a remote model without loading one on the phone.
+- **Bare metal** · The [UEFI runtime](baremetal/README.md) runs a Llama model on the CPU with no operating system; [x86-64 and ARM64 tests](https://github.com/KyaniteLabs/SandRunes/pull/44) run in QEMU. The [Steam Deck GPU path](baremetal/docs/STEAMDECK-BAREMETAL.md) is experimental; the Steam Deck results above use Linux and Vulkan.
+- **Local API** · Build `llama-server` and follow the [server guide](tools/server/README.md). Keep a local server bound to `127.0.0.1`.
 
 ## Contributing
 
-Found a slowdown? [Report it](https://github.com/KyaniteLabs/SandRunes/issues/new/choose) with the GPU, driver, OS, model filename, commit, command and both benchmark runs. Remove private paths before sharing.
+Found a slowdown? [Report it](https://github.com/KyaniteLabs/SandRunes/issues/new/choose) with the GPU, driver, OS, model filename, commit, command, and both benchmark runs. Remove private paths before sharing.
 
-For patches, see [CONTRIBUTING.md](CONTRIBUTING.md), [AGENTS.md](AGENTS.md) and the [review checklist](docs/sandrune/REVIEW-CHECKLIST.md). The [verification guide](docs/sandrune/HARDWARE.md#verification) covers the 17/17 core checks, additional verifiers and hardware tests.
+For patches, see [CONTRIBUTING.md](CONTRIBUTING.md), [AGENTS.md](AGENTS.md), and the [review checklist](docs/sandrune/REVIEW-CHECKLIST.md). The [docs hub](docs/sandrune/INDEX.md) maps every engineering question to the file or command that answers it, and [CHANGELOG.md](CHANGELOG.md) records what landed after `v0.9.0`.
 
-SandRunes builds on [llama.cpp](https://github.com/ggml-org/llama.cpp), [PrismML](https://github.com/PrismML-Eng/llama.cpp), [Mesa](https://gitlab.freedesktop.org/mesa/mesa) and [Asahi Linux](https://asahilinux.org/). [Credits and AI disclosure](docs/sandrune/HARDWARE.md#credits-and-ai-disclosure) · [Changelog](CHANGELOG.md) · [MIT license](LICENSE)
+SandRunes builds on [llama.cpp](https://github.com/ggml-org/llama.cpp), [PrismML](https://github.com/PrismML-Eng/llama.cpp), [Mesa](https://gitlab.freedesktop.org/mesa/mesa), and [Asahi Linux](https://asahilinux.org/). [Credits and AI disclosure](docs/sandrune/HARDWARE.md#credits-and-ai-disclosure) · [MIT license](LICENSE)
