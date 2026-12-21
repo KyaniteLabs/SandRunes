@@ -404,7 +404,18 @@ fun SandruneMobileApp(
                             auxiliary = null
                             updateUiState { it.copy(activeTab = SandruneMobileTab.MODELS) }
                         },
-                        onToggleLoadModel = handleToggleLoadModel
+                        onToggleLoadModel = handleToggleLoadModel,
+                        onPlanFleet = {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            updateUiState { s -> s.copy(fleetPlan = evaluateMobileFleetPlan(s)) }
+                        },
+                        onFailoverDrill = {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            updateUiState { s ->
+                                val p = s.fleetPlan ?: evaluateMobileFleetPlan(s)
+                                s.copy(fleetPlan = p, failoverDrill = evaluateMobileFailoverDrill(s, p))
+                            }
+                        }
                     )
 
                     SandruneMobileTab.MODELS -> ModelsSettingsScreen(
@@ -1285,7 +1296,9 @@ private fun SiliconTelemetryScreen(
     onSelectBackend: (AndroidBackendType) -> Unit,
     onOpenChat: () -> Unit,
     onOpenModels: () -> Unit,
-    onToggleLoadModel: (ModelCatalogEntry) -> Unit
+    onToggleLoadModel: (ModelCatalogEntry) -> Unit,
+    onPlanFleet: () -> Unit,
+    onFailoverDrill: () -> Unit
 ) {
     val useTwoPane = viewport.useTwoPane
     val colors = LocalSilicaColors.current
@@ -1585,6 +1598,12 @@ private fun SiliconTelemetryScreen(
                         MemoryRail(state)
                     }
                     marginsBlock()
+                    FleetPlannerCard(
+                        plan = state.fleetPlan,
+                        drill = state.failoverDrill,
+                        onPlanFleet = onPlanFleet,
+                        onFailoverDrill = onFailoverDrill
+                    )
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1690,6 +1709,12 @@ private fun SiliconTelemetryScreen(
             kernelSelector()
             backendSelector()
             marginsBlock()
+            FleetPlannerCard(
+                plan = state.fleetPlan,
+                drill = state.failoverDrill,
+                onPlanFleet = onPlanFleet,
+                onFailoverDrill = onFailoverDrill
+            )
             analysisBlock()
             SilicaMonolithStrip(waveMode = liveMode)
             Text(
@@ -1699,6 +1724,172 @@ private fun SiliconTelemetryScreen(
                 modifier = Modifier.padding(horizontal = 4.dp)
             )
         }
+    }
+}
+
+@Composable
+private fun FleetPlannerCard(
+    plan: FleetPlanSummary?,
+    drill: FailoverDrillSummary?,
+    onPlanFleet: () -> Unit,
+    onFailoverDrill: () -> Unit
+) {
+    val colors = LocalSilicaColors.current
+    val shape = RoundedCornerShape(10.dp)
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(colors.surface)
+            .border(1.dp, colors.borderHairline, shape)
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Text(
+            text = "03B // FLEET PLANNER & FAILOVER DRILL",
+            style = SilicaTextStyles.microMono.copy(fontWeight = FontWeight.Bold),
+            color = colors.euvCyan
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(
+                onClick = onPlanFleet,
+                shape = RoundedCornerShape(6.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = colors.euvCyan,
+                    contentColor = colors.onAccent
+                )
+            ) {
+                Text("Plan Fleet", style = SilicaTextStyles.captionMono)
+            }
+            Button(
+                onClick = onFailoverDrill,
+                shape = RoundedCornerShape(6.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = colors.surfaceWell,
+                    contentColor = colors.textPrimary
+                )
+            ) {
+                Text("Unplug Drill", style = SilicaTextStyles.captionMono)
+            }
+        }
+        if (plan != null) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = plan.executionMode.uppercase(Locale.US),
+                    style = SilicaTextStyles.microMono.copy(fontWeight = FontWeight.SemiBold),
+                    color = colors.euvCyan,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(5.dp))
+                        .background(colors.euvCyanSoft)
+                        .padding(horizontal = 7.dp, vertical = 3.dp)
+                )
+                Text(
+                    text = if (plan.tensorParallelAllowed) "TP >=40G: OK" else "TP >=40G: BLOCKED",
+                    style = SilicaTextStyles.microMono.copy(fontWeight = FontWeight.SemiBold),
+                    color = if (plan.tensorParallelAllowed) colors.roofVerified else colors.slcAmber,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(5.dp))
+                        .background(colors.surfaceWell)
+                        .padding(horizontal = 7.dp, vertical = 3.dp)
+                )
+                if (plan.isDemoCluster) {
+                    Text("DEMO", style = SilicaTextStyles.microMono, color = colors.textMuted)
+                }
+            }
+            Text(
+                text = String.format(Locale.US, "%.1f GiB \u00B7 %d peer(s) \u00B7 %s", plan.weightsGiB, plan.peerCount, plan.placementSummary),
+                style = SilicaTextStyles.captionMono,
+                color = colors.textSecondary
+            )
+        } else {
+            Text(
+                text = "Plan route/split/TP across LAN & Tailnet peers (TP strictly gated at >=40 Gbps) and verify deterministic unplug recovery.",
+                style = SilicaTextStyles.body.copy(fontSize = 13.sp),
+                color = colors.textSecondary
+            )
+        }
+        if (drill != null) {
+            val ok = drill.outcome == "RECOVERED"
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(colors.surfaceWell)
+                    .border(1.dp, colors.borderHairline, RoundedCornerShape(8.dp))
+                    .padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text(
+                        text = drill.outcome,
+                        style = SilicaTextStyles.microMono.copy(fontWeight = FontWeight.Bold),
+                        color = if (ok) colors.roofVerified else colors.criticalRed
+                    )
+                    Text(
+                        text = "${drill.modeBefore} -> ${drill.modeAfter} \u00B7 dup ${drill.duplicateReplies}",
+                        style = SilicaTextStyles.microMono,
+                        color = colors.textMuted
+                    )
+                }
+                Text(
+                    text = "Dropped: ${drill.droppedPeerName} \u00B7 ${drill.fsmTrail}",
+                    style = SilicaTextStyles.microMono,
+                    color = colors.textSecondary
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ZeroSwapEnvelopeCard(envelope: ZeroSwapEnvelope) {
+    val colors = LocalSilicaColors.current
+    val badgeColor = when (envelope.verdict) {
+        ZeroSwapVerdict.FITS_IN_VRAM_ZERO_SWAP -> colors.roofVerified
+        ZeroSwapVerdict.FITS_HYBRID_OFFLOAD_ZERO_SWAP -> colors.euvCyan
+        ZeroSwapVerdict.REJECTED_SWAP_THRASH_RISK -> colors.slcAmber
+        ZeroSwapVerdict.REJECTED_OOM_UNSAFE -> colors.criticalRed
+    }
+    val shape = RoundedCornerShape(10.dp)
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(colors.surface)
+            .border(1.dp, colors.borderHairline, shape)
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "02C // ZERO-SWAP ENVELOPE",
+                style = SilicaTextStyles.microMono.copy(fontWeight = FontWeight.Bold),
+                color = colors.euvCyan
+            )
+            Text(
+                text = envelope.verdict.shortLabel,
+                style = SilicaTextStyles.microMono.copy(fontWeight = FontWeight.SemiBold),
+                color = badgeColor,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(5.dp))
+                    .background(badgeColor.copy(alpha = 0.14f))
+                    .padding(horizontal = 7.dp, vertical = 3.dp)
+            )
+        }
+        Text(
+            text = String.format(Locale.US, "%s (%s) \u00B7 %.2f GiB total vs %.2f GiB safe budget", envelope.modelName, envelope.quantFormat, envelope.totalGiB, envelope.safeBudgetGiB),
+            style = SilicaTextStyles.captionMono,
+            color = colors.textPrimary
+        )
+        Text(
+            text = String.format(Locale.US, "Weights %.2fG + KV %.2fG + Scratch %.2fG \u00B7 Zero-swap gate", envelope.weightsGiB, envelope.kvGiB, envelope.scratchGiB),
+            style = SilicaTextStyles.microMono,
+            color = colors.textMuted
+        )
     }
 }
 
@@ -2128,6 +2319,7 @@ private fun ModelsSettingsScreen(
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
                 memoryCard()
+                ZeroSwapEnvelopeCard(state.zeroSwapEnvelope)
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -2152,6 +2344,7 @@ private fun ModelsSettingsScreen(
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
             memoryCard()
+            ZeroSwapEnvelopeCard(state.zeroSwapEnvelope)
             errorBanner()
             libraryCard()
             settingsCard()

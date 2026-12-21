@@ -853,6 +853,72 @@ class TestV62ShiftLeftGuardrails(unittest.TestCase):
                 f"Dead/drift endpoint in ui_assets/index.html: {ep}",
             )
 
+    def test_bet4_and_bet5_local_ui_endpoints(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            prefix = str(Path(tmp) / "ui-bets")
+            ui_server.ui_install(prefix=prefix)
+            httpd, _ = ui_server.create_ui_server(
+                host="127.0.0.1", port=0, prefix=prefix, allow_ephemeral_port=True
+            )
+            port = httpd.server_address[1]
+            thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            thread.start()
+            base = f"http://127.0.0.1:{port}"
+            try:
+                # Bet #4: GET /api/constrained-plan returns sandrune.constrained_matrix.v1
+                with urllib.request.urlopen(f"{base}/api/constrained-plan?ram_gib=16&ctx=8192&kv_type=q8_0", timeout=5) as r:
+                    self.assertEqual(r.status, 200)
+                    mat = json.loads(r.read().decode("utf-8"))
+                self.assertEqual(mat.get("schema"), "sandrune.constrained_matrix.v1")
+                self.assertIsInstance(mat.get("entries"), list)
+                self.assertGreater(len(mat["entries"]), 0)
+
+                # Bet #4 invalid query fails closed with 400
+                with self.assertRaises(urllib.error.HTTPError) as err_bad:
+                    urllib.request.urlopen(f"{base}/api/constrained-plan?ram_gib=-5", timeout=5)
+                self.assertEqual(err_bad.exception.code, 400)
+
+                # Bet #5: GET /api/fleet/plan returns sandrune.fleet_plan.v1
+                with urllib.request.urlopen(f"{base}/api/fleet/plan?mode=auto&weights_gib=18&demo=1", timeout=5) as r:
+                    self.assertEqual(r.status, 200)
+                    fp = json.loads(r.read().decode("utf-8"))
+                self.assertEqual(fp.get("schema"), "sandrune.fleet_plan.v1")
+                self.assertIn("execution_mode", fp)
+                self.assertIn("tensor_parallel_gate", fp)
+
+                # Bet #5 fail-closed 400 when requesting tensor_parallel over < 40 Gbps
+                with self.assertRaises(urllib.error.HTTPError) as err_tp:
+                    urllib.request.urlopen(f"{base}/api/fleet/plan?mode=tensor_parallel&weights_gib=18&demo=1", timeout=5)
+                self.assertEqual(err_tp.exception.code, 400)
+
+                # Bet #5 GET on failover-drill returns 405
+                with self.assertRaises(urllib.error.HTTPError) as err_405:
+                    urllib.request.urlopen(f"{base}/api/fleet/failover-drill", timeout=5)
+                self.assertEqual(err_405.exception.code, 405)
+
+                # Bet #5 POST /api/fleet/failover-drill returns SHA-256-sealed receipt
+                req = urllib.request.Request(
+                    f"{base}/api/fleet/failover-drill",
+                    data=json.dumps({"weights_gib": 18, "mode": "auto", "demo": True}).encode("utf-8"),
+                    headers={
+                        "Content-Type": "application/json",
+                        "Origin": base,
+                        "Sec-Fetch-Site": "same-origin",
+                    },
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    self.assertEqual(r.status, 200)
+                    rec = json.loads(r.read().decode("utf-8"))
+                self.assertEqual(rec.get("schema"), "sandrune.fleet_failover_receipt.v1")
+                self.assertIn(rec.get("outcome"), ("RECOVERED", "UNRECOVERABLE_CAPACITY_LOSS", "ABORTED_BUDGET_EXCEEDED"))
+                self.assertEqual(rec.get("duplicate_replies"), 0)
+                self.assertTrue(rec.get("receipt_sha256") or rec.get("sha256"))
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                thread.join(timeout=3)
+
 
 if __name__ == "__main__":
     unittest.main()

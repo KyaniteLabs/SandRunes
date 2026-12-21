@@ -885,6 +885,16 @@ class TestBridgePreservationProjectRefsAndHygiene(unittest.TestCase):
         self.assertIn("engramPath = resolvedEngram", and_app)
         self.assertIn("Lifecycle.Event.ON_RESUME", and_app)
 
+        # Bet #4 & Bet #5 mobile UI parity (Zero-Swap Envelope + Fleet Planner / Failover Drill)
+        for ios_tok in ("02C // ZERO-SWAP ENVELOPE", "03B // FLEET PLANNER & FAILOVER DRILL", "TP >=40G:"):
+            self.assertIn(ios_tok, ios_app)
+        for and_tok in ("02C // ZERO-SWAP ENVELOPE", "03B // FLEET PLANNER & FAILOVER DRILL", "TP >=40G:"):
+            self.assertIn(and_tok, and_app)
+        self.assertIn("FITS_IN_VRAM_ZERO_SWAP", ios_state)
+        self.assertIn("FITS_IN_VRAM_ZERO_SWAP", and_state)
+        self.assertIn("evaluateFleetPlan", ios_state)
+        self.assertIn("evaluateMobileFleetPlan", and_state)
+
 
 if __name__ == "__main__":
     os.environ.setdefault("PYTHONDONTWRITEBYTECODE", "1")

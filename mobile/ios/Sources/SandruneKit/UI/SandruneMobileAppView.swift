@@ -1256,6 +1256,7 @@ public struct SiliconTelemetryTabView: View {
                             .silicaCard()
 
                             telemetryMarginsGrid(metrics: metrics, theme: theme)
+                            fleetPlannerCard(theme: theme)
                             liveOutputMonitorCard(theme: theme)
                             activeModelSummaryCard(theme: theme)
                         }
@@ -1280,6 +1281,7 @@ public struct SiliconTelemetryTabView: View {
                     }
 
                     telemetryMarginsGrid(metrics: metrics, theme: theme)
+                    fleetPlannerCard(theme: theme)
                     editorialAnalysisCard(metrics: metrics, wide: false, theme: theme)
                     SilicaMonolithStrip(waveMode: waveMode, theme: theme)
 
@@ -1403,6 +1405,104 @@ public struct SiliconTelemetryTabView: View {
             }
         }
         .padding(16)
+        .silicaCard()
+    }
+
+    private func fleetPlannerCard(theme: SilicaTheme) -> some View {
+        let plan = viewModel.fleetPlan
+        let drill = viewModel.failoverDrill
+        return VStack(alignment: .leading, spacing: 10) {
+            Text("03B // FLEET PLANNER & FAILOVER DRILL")
+                .font(SilicaTypography.microMono.weight(.bold))
+                .tracking(0.8)
+                .foregroundColor(theme.euvCyan)
+
+            HStack(spacing: 8) {
+                Button {
+                    viewModel.evaluateFleetPlan()
+                    SilicaHaptics.selectionChanged()
+                } label: {
+                    Text("Plan Fleet")
+                        .font(SilicaTypography.captionMono.weight(.semibold))
+                        .foregroundColor(theme.onAccent)
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 44)
+                        .background(theme.euvCyan)
+                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                }
+                .accessibilityLabel("Plan heterogeneous fleet execution")
+
+                Button {
+                    viewModel.runFleetFailoverDrill()
+                    SilicaHaptics.lightImpact()
+                } label: {
+                    Text("Unplug Drill")
+                        .font(SilicaTypography.captionMono.weight(.semibold))
+                        .foregroundColor(theme.textPrimary)
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 44)
+                        .background(theme.surfaceWell)
+                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(theme.borderHairline, lineWidth: 1))
+                }
+                .accessibilityLabel("Run deterministic unplug failover drill")
+            }
+
+            if let plan = plan {
+                HStack(spacing: 8) {
+                    Text(plan.executionMode.uppercased())
+                        .font(SilicaTypography.microMono.weight(.semibold))
+                        .foregroundColor(theme.euvCyan)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(theme.euvCyanSoft)
+                        .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                    Text(plan.tensorParallelAllowed ? "TP >=40G: OK" : "TP >=40G: BLOCKED")
+                        .font(SilicaTypography.microMono.weight(.semibold))
+                        .foregroundColor(plan.tensorParallelAllowed ? theme.roofVerified : theme.slcAmber)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(theme.surfaceWell)
+                        .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                    if plan.isDemoCluster {
+                        Text("DEMO")
+                            .font(SilicaTypography.microMono)
+                            .foregroundColor(theme.textMuted)
+                    }
+                }
+                Text(String(format: "%.1f GiB \u{00B7} %d peer(s) \u{00B7} %@", plan.weightsGiB, plan.peerCount, plan.placementSummary))
+                    .font(SilicaTypography.captionMono)
+                    .foregroundColor(theme.textSecondary)
+            } else {
+                Text("Plan route/split/TP across LAN & Tailnet peers (TP strictly gated at >=40 Gbps) and verify deterministic unplug recovery.")
+                    .font(SilicaTypography.caption)
+                    .foregroundColor(theme.textSecondary)
+            }
+
+            if let drill = drill {
+                let ok = drill.outcome == "RECOVERED"
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text(drill.outcome)
+                            .font(SilicaTypography.microMono.weight(.bold))
+                            .foregroundColor(ok ? theme.roofVerified : theme.criticalRed)
+                        Spacer()
+                        Text(String(format: "%@ -> %@ \u{00B7} dup %d", drill.modeBefore, drill.modeAfter, drill.duplicateReplies))
+                            .font(SilicaTypography.microMono)
+                            .foregroundColor(theme.textMuted)
+                    }
+                    Text("Dropped: \(drill.droppedPeerName) \u{00B7} \(drill.fsmTrail)")
+                        .font(SilicaTypography.microMono)
+                        .foregroundColor(theme.textSecondary)
+                }
+                .padding(10)
+                .background(theme.surfaceWell)
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(theme.borderHairline, lineWidth: 1))
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .silicaCard()
     }
 
@@ -1873,6 +1973,7 @@ public struct ModelsSettingsTabView: View {
                             ScrollView {
                                 VStack(alignment: .leading, spacing: 16) {
                                     memoryBudgetCard(theme: theme)
+                            zeroSwapEnvelopeCard(theme: theme)
                                     VStack(alignment: .leading, spacing: 8) {
                                         Text("SEGMENTED MEMORY RAIL")
                                             .font(SilicaTypography.microMono.weight(.semibold))
@@ -1883,6 +1984,7 @@ public struct ModelsSettingsTabView: View {
                                     .padding(16)
                                     .silicaCard()
                                     selectedModelPreflightCard(theme: theme)
+                                    zeroSwapEnvelopeCard(theme: theme)
                                     settingsCard(theme: theme)
                                 }
                                 .padding(.vertical, 16)
@@ -1896,6 +1998,7 @@ public struct ModelsSettingsTabView: View {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 16) {
                             memoryBudgetCard(theme: theme)
+                            zeroSwapEnvelopeCard(theme: theme)
 
                             if let err = viewModel.statusError {
                                 Text(err)
@@ -1920,6 +2023,44 @@ public struct ModelsSettingsTabView: View {
             .navigationTitle("Models")
             .modifier(SilicaNavBarVisibilityModifier(hidden: viewport.useNavRail))
         }
+    }
+
+    private func zeroSwapEnvelopeCard(theme: SilicaTheme) -> some View {
+        let env = viewModel.zeroSwapEnvelope
+        let badgeColor: Color = {
+            switch env.verdict {
+            case .fitsInVramZeroSwap: return theme.roofVerified
+            case .fitsHybridZeroSwap: return theme.euvCyan
+            case .rejectedSwapThrashRisk: return theme.slcAmber
+            case .rejectedOomUnsafe: return theme.criticalRed
+            }
+        }()
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("02C // ZERO-SWAP ENVELOPE")
+                    .font(SilicaTypography.microMono.weight(.bold))
+                    .tracking(0.8)
+                    .foregroundColor(theme.euvCyan)
+                Spacer()
+                Text(env.verdict.shortLabel)
+                    .font(SilicaTypography.microMono.weight(.semibold))
+                    .foregroundColor(badgeColor)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(badgeColor.opacity(0.14))
+                    .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+            }
+            Text(String(format: "%@ (%@) \u{00B7} %.2f GiB total vs %.2f GiB safe budget", env.modelName, env.quantFormat, env.totalGiB, env.safeBudgetGiB))
+                .font(SilicaTypography.captionMono)
+                .foregroundColor(theme.textPrimary)
+            Text(String(format: "Weights %.2fG + KV %.2fG + Scratch %.2fG \u{00B7} Zero-swap gate", env.weightsGiB, env.kvGiB, env.scratchGiB))
+                .font(SilicaTypography.microMono)
+                .foregroundColor(theme.textMuted)
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .silicaCard()
+        .accessibilityElement(children: .combine)
     }
 
     private func selectedModelPreflightCard(theme: SilicaTheme) -> some View {

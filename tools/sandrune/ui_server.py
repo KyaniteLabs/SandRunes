@@ -1916,6 +1916,63 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
                     self._send_json(400, {"error": sanitize_text(exc)}, head_only=head_only)
                     return
                 self._send_json(200, plan, head_only=head_only)
+            elif route == "/api/constrained-plan":
+                qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
+                try:
+                    tools_dir = str(Path(__file__).resolve().parent)
+                    if tools_dir not in sys.path:
+                        sys.path.insert(0, tools_dir)
+                    import autoconfig_serve as _acfg  # noqa: PLC0415
+                    import constrained_proof as _cp  # noqa: PLC0415
+
+                    hw = _acfg.probe_host_profile()
+                    raw_ram = (qs.get("ram_gib") or [""])[0].strip()
+                    ram_q = float(raw_ram) if raw_ram else float(hw.total_ram_gib)
+                    ctx_q = int((qs.get("ctx") or ["8192"])[0])
+                    kv_q = (qs.get("kv_type") or ["q8_0"])[0].strip().lower()
+                    if not math.isfinite(ram_q) or ram_q <= 0 or ram_q > 4096:
+                        raise ValueError("ram_gib must be finite and in (0, 4096]")
+                    if ctx_q < 256 or ctx_q > 262144:
+                        raise ValueError("ctx must be in [256, 262144]")
+                    mat = _cp.recommend_constrained_matrix(
+                        ram_gib=ram_q,
+                        is_uma=bool(hw.is_uma),
+                        n_ctx=ctx_q,
+                        kv_type=kv_q,
+                        hardware_label=hw.label,
+                    )
+                except (ValueError, OverflowError, TypeError) as exc:
+                    self._send_json(400, {"error": "invalid_query_params", "detail": sanitize_text(str(exc))}, head_only=head_only)
+                    return
+                except ImportError as exc:
+                    self._send_json(503, {"error": "constrained_plan_unavailable", "detail": sanitize_text(str(exc))}, head_only=head_only)
+                    return
+                self._send_json(200, mat, head_only=head_only)
+            elif route == "/api/fleet/plan":
+                qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
+                try:
+                    tools_dir = str(Path(__file__).resolve().parent)
+                    if tools_dir not in sys.path:
+                        sys.path.insert(0, tools_dir)
+                    import fleet_orchestrator as _fo  # noqa: PLC0415
+
+                    mode_q = (qs.get("mode") or ["auto"])[0].strip().lower()
+                    w_q = float((qs.get("weights_gib") or ["18.0"])[0])
+                    use_demo = (qs.get("demo") or ["0"])[0].strip().lower() in ("1", "true", "yes")
+                    if not math.isfinite(w_q) or w_q <= 0 or w_q > 2048:
+                        raise ValueError("weights_gib must be finite and in (0, 2048]")
+                    topo_nodes, demo_used = self._fleet_planner_nodes(_fo, force_demo=use_demo)
+                    plan = _fo.plan_fleet_execution(topo_nodes, {"weights_gib": w_q}, requested_mode=mode_q)
+                    if isinstance(plan, dict):
+                        plan = dict(plan)
+                        plan["demo_cluster"] = demo_used
+                except (ValueError, OverflowError, TypeError) as exc:
+                    self._send_json(400, {"error": "invalid_fleet_plan", "detail": sanitize_text(str(exc))}, head_only=head_only)
+                    return
+                except ImportError as exc:
+                    self._send_json(503, {"error": "fleet_planner_unavailable", "detail": sanitize_text(str(exc))}, head_only=head_only)
+                    return
+                self._send_json(200, plan, head_only=head_only)
             elif route == "/api/mesh/stream":
                 if head_only:
                     self._send_bytes(200, "text/event-stream; charset=utf-8", b"", head_only=True)
@@ -1965,7 +2022,7 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
                     )
                     return
                 self._send_json(200, manifest, head_only=head_only)
-            elif route in CODE_POST_ROUTES or route in ("/api/chat/stream", "/api/peers", "/api/mcp", "/api/mesh/control", "/api/auth/login", "/api/auth/logout"):
+            elif route in CODE_POST_ROUTES or route in ("/api/chat/stream", "/api/peers", "/api/mcp", "/api/mesh/control", "/api/fleet/failover-drill", "/api/auth/login", "/api/auth/logout"):
                 self._send_json(
                     405,
                     {"error": "method_not_allowed", "detail": "This route requires POST with a JSON body"},
@@ -2359,6 +2416,98 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(exc.status_code, exc.payload)
         except (ValueError, RuntimeError) as exc:
             self._send_json(400, {"error": "invalid_request", "detail": sanitize_text(str(exc))})
+
+    def _fleet_planner_nodes(self, fo_mod: Any, *, force_demo: bool = False) -> tuple[list[Any], bool]:
+        if force_demo:
+            demo_nodes, _dm = fo_mod._default_demo_cluster()
+            return list(demo_nodes), True
+        srv: _SandruneUIHTTPServer = self.server  # type: ignore[assignment]
+        raw_nodes = list((srv.provider.get_mesh_topology(refresh=False) or {}).get("nodes") or [])
+        norm: list[dict[str, Any]] = []
+        for n in raw_nodes:
+            if not isinstance(n, dict):
+                continue
+            role = str(n.get("role") or "")
+            if role not in ("serving", "rpc-worker", "standby"):
+                continue
+            bud = n.get("safe_budget_gib") or n.get("mem_available_gib") or n.get("ram_gib")
+            if bud is None:
+                continue
+            try:
+                bud_f = float(bud)
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(bud_f) or bud_f <= 0.0:
+                continue
+            rtt_raw = n.get("link_rtt_ms")
+            if rtt_raw is None:
+                rtt_raw = n.get("latency_ms")
+            try:
+                rtt_f = float(rtt_raw) if rtt_raw is not None else 1.5
+            except (TypeError, ValueError):
+                rtt_f = 1.5
+            if not math.isfinite(rtt_f) or rtt_f < 0.0:
+                rtt_f = 1.5
+            norm.append({
+                "id": str(n.get("id") or n.get("node_id") or n.get("name") or "node"),
+                "name": str(n.get("name") or n.get("id") or "node"),
+                "safe_budget_gib": bud_f,
+                "mem_bw_gbps": float(n.get("mem_bw_gbps") or n.get("peak_bw_gbs") or 40.0),
+                "link_bw_gbps": float(n.get("link_bw_gbps") or 1.0),
+                "link_rtt_ms": rtt_f,
+                "online": bool(n.get("online", True)) and not bool(n.get("drained", False)),
+            })
+        if not norm:
+            demo_nodes, _dm = fo_mod._default_demo_cluster()
+            return list(demo_nodes), True
+        return norm, False
+
+    def _handle_failover_drill_post(self) -> None:
+        if not self._peer_allowed():
+            self.close_connection = True
+            self._send_json(403, {"error": "loopback_only"})
+            return
+        try:
+            self._require_same_origin_json_post()
+            auth_err = self._check_tailnet_auth()
+            if auth_err is not None:
+                raise _RequestError(auth_err[0], auth_err[1]["error"], auth_err[1]["detail"])
+            body = self._read_json_object(16 * 1024)
+            _reject_unknown_fields(body, frozenset({"drop_peer_id", "weights_gib", "mode", "demo"}))
+            drop_peer = str(body.get("drop_peer_id") or "").strip()
+            mode_q = str(body.get("mode") or "auto").strip().lower()
+            w_q = float(body.get("weights_gib", 18.0))
+            use_demo = bool(body.get("demo", False))
+            if not math.isfinite(w_q) or w_q <= 0 or w_q > 2048:
+                raise ValueError("weights_gib must be finite and in (0, 2048]")
+            tools_dir = str(Path(__file__).resolve().parent)
+            if tools_dir not in sys.path:
+                sys.path.insert(0, tools_dir)
+            import fleet_orchestrator as _fo  # noqa: PLC0415
+
+            topo_nodes, _demo_used = self._fleet_planner_nodes(_fo, force_demo=use_demo)
+            if not drop_peer and topo_nodes:
+                first = topo_nodes[0]
+                drop_peer = str(
+                    getattr(first, "peer_id", None)
+                    or (first.get("peer_id") or first.get("node_id") or first.get("id") or first.get("name") if isinstance(first, dict) else "")
+                    or ""
+                )
+            if not drop_peer:
+                raise ValueError("drop_peer_id is required")
+            rec = _fo.run_deterministic_failover_drill(
+                topo_nodes,
+                {"weights_gib": w_q},
+                drop_peer_id=drop_peer,
+                requested_mode=mode_q,
+            )
+            self._send_json(200, rec)
+        except _RequestError as exc:
+            self._send_json(exc.status_code, exc.payload)
+        except (ValueError, TypeError, RuntimeError, OverflowError) as exc:
+            self._send_json(400, {"error": "invalid_failover_drill", "detail": sanitize_text(str(exc))})
+        except ImportError as exc:
+            self._send_json(503, {"error": "fleet_planner_unavailable", "detail": sanitize_text(str(exc))})
 
     def _handle_peers_post(self) -> None:
         if not self._peer_allowed():
@@ -3120,6 +3269,9 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
             return
         if route == "/api/mesh/control":
             self._handle_mesh_control_post()
+            return
+        if route == "/api/fleet/failover-drill":
+            self._handle_failover_drill_post()
             return
         if route == "/api/peers":
             self._handle_peers_post()

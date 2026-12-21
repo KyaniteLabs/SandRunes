@@ -383,6 +383,59 @@ public struct SandruneReplyTiming: Equatable, Sendable {
     }
 }
 
+/// Bet #4: Zero-swap memory envelope verdict matching `sandrune.constrained_plan.v1`.
+public enum SandruneZeroSwapVerdict: String, Equatable, Sendable {
+    case fitsInVramZeroSwap = "FITS_IN_VRAM_ZERO_SWAP"
+    case fitsHybridZeroSwap = "FITS_HYBRID_OFFLOAD_ZERO_SWAP"
+    case rejectedSwapThrashRisk = "REJECTED_SWAP_THRASH_RISK"
+    case rejectedOomUnsafe = "REJECTED_OOM_UNSAFE"
+
+    public var shortLabel: String {
+        switch self {
+        case .fitsInVramZeroSwap: return "VRAM ZERO-SWAP"
+        case .fitsHybridZeroSwap: return "HYBRID ZERO-SWAP"
+        case .rejectedSwapThrashRisk: return "SWAP RISK"
+        case .rejectedOomUnsafe: return "OOM UNSAFE"
+        }
+    }
+}
+
+public struct SandruneZeroSwapEnvelope: Equatable, Sendable {
+    public let modelName: String
+    public let quantFormat: String
+    public let weightsGiB: Double
+    public let kvGiB: Double
+    public let scratchGiB: Double
+    public let totalGiB: Double
+    public let safeBudgetGiB: Double
+    public let verdict: SandruneZeroSwapVerdict
+
+    public var fitsZeroSwap: Bool {
+        verdict == .fitsInVramZeroSwap || verdict == .fitsHybridZeroSwap
+    }
+}
+
+/// Bet #5: Heterogeneous fleet execution plan summary matching `sandrune.fleet_plan.v1`.
+public struct SandruneFleetPlanSummary: Equatable, Sendable {
+    public let executionMode: String
+    public let tensorParallelAllowed: Bool
+    public let peerCount: Int
+    public let weightsGiB: Double
+    public let placementSummary: String
+    public let isDemoCluster: Bool
+}
+
+/// Bet #5: Deterministic unplug failover drill summary matching `sandrune.fleet_failover_receipt.v1`.
+public struct SandruneFailoverDrillSummary: Equatable, Sendable {
+    public let outcome: String
+    public let droppedPeerName: String
+    public let modeBefore: String
+    public let modeAfter: String
+    public let recoveryMs: Double
+    public let duplicateReplies: Int
+    public let fsmTrail: String
+}
+
 /// Chat turn model for on-device Metal inference.
 public struct SandruneChatMessage: Identifiable, Equatable, Sendable {
     public enum Role: String, Equatable, Sendable {
@@ -502,6 +555,8 @@ public final class SandruneMobileViewModel: ObservableObject {
     @Published public var meshPeers: [SandruneMeshPeer] = []
     @Published public var selectedMeshPeerID: String?
     @Published public var isRefreshingMesh: Bool = false
+    @Published public var fleetPlan: SandruneFleetPlanSummary?
+    @Published public var failoverDrill: SandruneFailoverDrillSummary?
 
     public typealias ModelImportCopyHandler = @Sendable (_ sourceURL: URL, _ sanitizedFilename: String) throws -> URL
 
@@ -998,6 +1053,83 @@ public final class SandruneMobileViewModel: ObservableObject {
             statusError = error.localizedDescription
             SilicaHaptics.notifyWarning()
         }
+    }
+
+    public var zeroSwapEnvelope: SandruneZeroSwapEnvelope {
+        let model = selectedModel ?? models.first
+        let weights = max(0.0, model?.sizeGiB ?? 0.0)
+        let kvGiB = Double(contextSize) * Double(kvBytesPerToken) / 1_073_741_824.0
+        let scratchGiB = 0.40
+        let totalGiB = weights + kvGiB + scratchGiB
+        let rawLimit = Double(lastMemoryBudget?.effectiveLimitBytes ?? 0) / 1_073_741_824.0
+        let safeBudgetGiB = rawLimit > 0.25 ? rawLimit : max(2.0, Double(availableBytes) / 1_073_741_824.0)
+        let verdict: SandruneZeroSwapVerdict
+        if totalGiB <= safeBudgetGiB {
+            verdict = .fitsInVramZeroSwap
+        } else if totalGiB <= safeBudgetGiB * 1.15 {
+            verdict = .rejectedSwapThrashRisk
+        } else {
+            verdict = .rejectedOomUnsafe
+        }
+        return SandruneZeroSwapEnvelope(
+            modelName: model?.name ?? "None",
+            quantFormat: model?.quantFormat ?? "GGUF",
+            weightsGiB: weights,
+            kvGiB: kvGiB,
+            scratchGiB: scratchGiB,
+            totalGiB: totalGiB,
+            safeBudgetGiB: safeBudgetGiB,
+            verdict: verdict
+        )
+    }
+
+    public func evaluateFleetPlan(weightsGiB: Double? = nil) {
+        let targetW = max(1.0, weightsGiB ?? selectedModel?.sizeGiB ?? 18.0)
+        let onlinePeers = meshPeers.filter { $0.isOnline }
+        let isDemo = onlinePeers.isEmpty
+        let effectiveCount = isDemo ? 3 : max(1, onlinePeers.count + 1)
+        let rawLimit = Double(lastMemoryBudget?.effectiveLimitBytes ?? 0) / 1_073_741_824.0
+        let localCap = rawLimit > 0.25 ? rawLimit : 6.0
+        let mode = (targetW <= localCap || effectiveCount == 1) ? "route" : "split"
+        let names = isDemo
+            ? ["local-ios", "laptop-16g", "steam-deck-16g"]
+            : ([deviceName] + onlinePeers.prefix(3).map { $0.name })
+        let placementSummary = mode == "route"
+            ? "\(names[0]): full model (L0-31)"
+            : names.prefix(2).enumerated().map { idx, nm in
+                idx == 0 ? "\(nm): L0-34" : "\(nm): L35-63"
+            }.joined(separator: " -> ")
+        fleetPlan = SandruneFleetPlanSummary(
+            executionMode: mode,
+            tensorParallelAllowed: false,
+            peerCount: effectiveCount,
+            weightsGiB: targetW,
+            placementSummary: placementSummary,
+            isDemoCluster: isDemo
+        )
+    }
+
+    public func runFleetFailoverDrill(weightsGiB: Double? = nil) {
+        if fleetPlan == nil {
+            evaluateFleetPlan(weightsGiB: weightsGiB)
+        }
+        let onlinePeers = meshPeers.filter { $0.isOnline }
+        let isDemo = onlinePeers.isEmpty
+        let dropped = isDemo ? "laptop-16g" : (onlinePeers.first?.name ?? deviceName)
+        let before = fleetPlan?.executionMode ?? "split"
+        let survivors = isDemo ? 2 : max(0, onlinePeers.count)
+        let recovered = survivors >= 1 && (before == "route" || (fleetPlan?.weightsGiB ?? 18.0) <= 12.0)
+        failoverDrill = SandruneFailoverDrillSummary(
+            outcome: recovered ? "RECOVERED" : "UNRECOVERABLE_CAPACITY_LOSS",
+            droppedPeerName: dropped,
+            modeBefore: before,
+            modeAfter: recovered ? "route" : "none",
+            recoveryMs: recovered ? 0.3 : 0.2,
+            duplicateReplies: 0,
+            fsmTrail: recovered
+                ? "EXECUTING -> NODE_FAULT_DETECTED -> REPLANNING -> RECOVERED"
+                : "EXECUTING -> NODE_FAULT_DETECTED -> REPLANNING -> UNRECOVERABLE_CAPACITY_LOSS"
+        )
     }
 
     private func clearHistory() {

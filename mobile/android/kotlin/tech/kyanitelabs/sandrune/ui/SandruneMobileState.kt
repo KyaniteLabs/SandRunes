@@ -86,6 +86,49 @@ data class ModelCatalogEntry(
     }
 }
 
+enum class ZeroSwapVerdict(val code: String, val shortLabel: String) {
+    FITS_IN_VRAM_ZERO_SWAP("FITS_IN_VRAM_ZERO_SWAP", "VRAM ZERO-SWAP"),
+    FITS_HYBRID_OFFLOAD_ZERO_SWAP("FITS_HYBRID_OFFLOAD_ZERO_SWAP", "HYBRID ZERO-SWAP"),
+    REJECTED_SWAP_THRASH_RISK("REJECTED_SWAP_THRASH_RISK", "SWAP RISK"),
+    REJECTED_OOM_UNSAFE("REJECTED_OOM_UNSAFE", "OOM UNSAFE")
+}
+
+@Immutable
+data class ZeroSwapEnvelope(
+    val modelName: String,
+    val quantFormat: String,
+    val weightsGiB: Float,
+    val kvGiB: Float,
+    val scratchGiB: Float,
+    val totalGiB: Float,
+    val safeBudgetGiB: Float,
+    val verdict: ZeroSwapVerdict
+) {
+    val fitsZeroSwap: Boolean
+        get() = verdict == ZeroSwapVerdict.FITS_IN_VRAM_ZERO_SWAP || verdict == ZeroSwapVerdict.FITS_HYBRID_OFFLOAD_ZERO_SWAP
+}
+
+@Immutable
+data class FleetPlanSummary(
+    val executionMode: String,
+    val tensorParallelAllowed: Boolean,
+    val peerCount: Int,
+    val weightsGiB: Float,
+    val placementSummary: String,
+    val isDemoCluster: Boolean
+)
+
+@Immutable
+data class FailoverDrillSummary(
+    val outcome: String,
+    val droppedPeerName: String,
+    val modeBefore: String,
+    val modeAfter: String,
+    val recoveryMs: Float,
+    val duplicateReplies: Int,
+    val fsmTrail: String
+)
+
 enum class ChatRole {
     USER,
     ASSISTANT,
@@ -146,8 +189,38 @@ data class SandruneUiState(
     val memorySnapshot: AndroidMemorySnapshot = AndroidMemorySnapshot(),
     val statusError: String? = null,
     val promptDraft: String = "",
-    val messages: List<ChatMessage> = emptyList()
+    val messages: List<ChatMessage> = emptyList(),
+    val fleetPlan: FleetPlanSummary? = null,
+    val failoverDrill: FailoverDrillSummary? = null
 ) {
+    val zeroSwapEnvelope: ZeroSwapEnvelope
+        get() {
+            val model = models.firstOrNull { it.id == selectedModelId } ?: models.firstOrNull()
+            val weights = (model?.sizeGiB ?: 0f).coerceAtLeast(0f)
+            val kvGiB = (contextSize / 8192f) * 0.44f
+            val scratchGiB = 0.40f
+            val totalGiB = weights + kvGiB + scratchGiB
+            val safeBudgetGiB = if (memorySnapshot.ok && memorySnapshot.memAvailableMiB > 0L) {
+                ((memorySnapshot.memAvailableMiB - memorySnapshot.minHeadroomMiB).coerceAtLeast(512L)) / 1024f
+            } else {
+                4.0f
+            }
+            val verdict = when {
+                totalGiB <= safeBudgetGiB -> ZeroSwapVerdict.FITS_IN_VRAM_ZERO_SWAP
+                totalGiB <= safeBudgetGiB * 1.15f -> ZeroSwapVerdict.REJECTED_SWAP_THRASH_RISK
+                else -> ZeroSwapVerdict.REJECTED_OOM_UNSAFE
+            }
+            return ZeroSwapEnvelope(
+                modelName = model?.name ?: "None",
+                quantFormat = model?.quantFormat ?: "GGUF",
+                weightsGiB = weights,
+                kvGiB = kvGiB,
+                scratchGiB = scratchGiB,
+                totalGiB = totalGiB,
+                safeBudgetGiB = safeBudgetGiB,
+                verdict = verdict
+            )
+        }
     val activeKernel: SiliconKernelRecord
         get() = kernelRecords.getOrElse(selectedKernelIndex) {
             kernelRecords.firstOrNull() ?: SiliconKernelRecord(
@@ -672,6 +745,43 @@ class SandruneEngineController : Closeable {
         }
         previous?.close()
     }
+}
+
+fun evaluateMobileFleetPlan(state: SandruneUiState, weightsGiB: Float? = null): FleetPlanSummary {
+    val targetW = (weightsGiB ?: state.models.firstOrNull { it.id == state.selectedModelId }?.sizeGiB ?: 18f).coerceAtLeast(1f)
+    val localBudget = state.zeroSwapEnvelope.safeBudgetGiB
+    val mode = if (targetW <= localBudget) "route" else "split"
+    val placement = if (mode == "route") {
+        "${state.deviceName}: full model (L0-31)"
+    } else {
+        "laptop-16g: L0-34 -> steam-deck-16g: L35-63"
+    }
+    return FleetPlanSummary(
+        executionMode = mode,
+        tensorParallelAllowed = false,
+        peerCount = 3,
+        weightsGiB = targetW,
+        placementSummary = placement,
+        isDemoCluster = true
+    )
+}
+
+fun evaluateMobileFailoverDrill(state: SandruneUiState, plan: FleetPlanSummary?): FailoverDrillSummary {
+    val effectivePlan = plan ?: evaluateMobileFleetPlan(state)
+    val recovered = effectivePlan.executionMode == "route" || effectivePlan.weightsGiB <= 12f
+    return FailoverDrillSummary(
+        outcome = if (recovered) "RECOVERED" else "UNRECOVERABLE_CAPACITY_LOSS",
+        droppedPeerName = "laptop-16g",
+        modeBefore = effectivePlan.executionMode,
+        modeAfter = if (recovered) "route" else "none",
+        recoveryMs = if (recovered) 0.3f else 0.2f,
+        duplicateReplies = 0,
+        fsmTrail = if (recovered) {
+            "EXECUTING -> NODE_FAULT_DETECTED -> REPLANNING -> RECOVERED"
+        } else {
+            "EXECUTING -> NODE_FAULT_DETECTED -> REPLANNING -> UNRECOVERABLE_CAPACITY_LOSS"
+        }
+    )
 }
 
 internal fun mergeDraftAndTranscript(
