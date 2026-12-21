@@ -472,7 +472,8 @@ public actor SandruneEngine {
         modelURL: URL,
         contextSize: UInt32 = SandruneEngine.defaultContextSize,
         engramURL: URL? = nil,
-        safetyHeadroomBytes: UInt64 = SandruneEngine.defaultSafetyHeadroomBytes
+        safetyHeadroomBytes: UInt64 = SandruneEngine.defaultSafetyHeadroomBytes,
+        kvBytesPerToken: UInt64 = SandruneEngine.defaultKVBytesPerToken
     ) async throws -> SandruneMemoryBudget {
         guard modelURL.isFileURL, !modelURL.path.isEmpty else {
             throw SandruneError.invalidArgument("modelURL must be a local file URL")
@@ -498,7 +499,7 @@ public actor SandruneEngine {
             engramPath: engramURL?.path,
             contextSize: contextSize,
             safetyHeadroomBytes: safetyHeadroomBytes,
-            kvBytesPerToken: Self.defaultKVBytesPerToken
+            kvBytesPerToken: kvBytesPerToken
         )
 
         let capturedBackend = backend
@@ -585,7 +586,8 @@ public actor SandruneEngine {
     public func memoryBudget(
         forModelAt modelURL: URL,
         contextSize: UInt32 = SandruneEngine.defaultContextSize,
-        safetyHeadroomBytes: UInt64 = SandruneEngine.defaultSafetyHeadroomBytes
+        safetyHeadroomBytes: UInt64 = SandruneEngine.defaultSafetyHeadroomBytes,
+        kvBytesPerToken: UInt64 = SandruneEngine.defaultKVBytesPerToken
     ) async throws -> SandruneMemoryBudget {
         guard modelURL.isFileURL, !modelURL.path.isEmpty else {
             throw SandruneError.invalidArgument("modelURL must be a local file URL")
@@ -594,7 +596,7 @@ public actor SandruneEngine {
             modelPath: modelURL.path,
             contextSize: contextSize,
             safetyHeadroomBytes: safetyHeadroomBytes,
-            kvBytesPerToken: Self.defaultKVBytesPerToken
+            kvBytesPerToken: kvBytesPerToken
         )
     }
 

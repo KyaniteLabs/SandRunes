@@ -47,6 +47,16 @@ bool is_iphone_15_pro_max() {
     return uname(&info) == 0 && std::strcmp(info.machine, "iPhone16,2") == 0;
 }
 
+bool is_apple_silicon_ipad() {
+    struct utsname info{};
+    if (uname(&info) != 0) {
+        return false;
+    }
+    return std::strncmp(info.machine, "iPad13,", 7) == 0 ||
+           std::strncmp(info.machine, "iPad14,", 7) == 0 ||
+           std::strncmp(info.machine, "iPad16,", 7) == 0;
+}
+
 // The profile is tied to the two tested GGUF artifacts, including after a rename.
 enum class ChatModel { generic, lira, liquid };
 
@@ -464,6 +474,10 @@ SANDRUNE_IOS_API sandrune_ios_status_t sandrune_ios_init(
             n_threads = static_cast<int32_t>(std::max<NSUInteger>(1, std::min<NSUInteger>(procs, 4)));
         }
 
+        const uint64_t eff_kv_per_tok = (config->kv_bytes_per_token == 0ULL)
+            ? SANDRUNE_IOS_DEFAULT_KV_BYTES_PER_TOKEN
+            : config->kv_bytes_per_token;
+
         llama_context_params cparams = llama_context_default_params();
         cparams.n_ctx                = eff_ctx;
         cparams.n_batch              = eff_batch;
@@ -472,12 +486,24 @@ SANDRUNE_IOS_API sandrune_ios_status_t sandrune_ios_init(
         cparams.n_threads_batch      = n_threads;
         cparams.offload_kqv          = true;
         cparams.no_perf              = true;
+        cparams.flash_attn_type      = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        if (eff_kv_per_tok <= 40960ULL) {
+            cparams.type_k = GGML_TYPE_Q4_0;
+            cparams.type_v = GGML_TYPE_Q4_0;
+        } else if (eff_kv_per_tok <= 81920ULL) {
+            cparams.type_k = GGML_TYPE_Q8_0;
+            cparams.type_v = GGML_TYPE_Q8_0;
+        }
 
+        const bool single_seq_chat = (cparams.n_seq_max == 1 && !cparams.embeddings);
+        if (single_seq_chat) {
+            // Only the final token of each batch requests logits; avoids 150-500 MiB wasted logits buffer on 8 GB iPads.
+            cparams.n_outputs_max = 1;
+        }
 
         const bool use_profile = chat_model == ChatModel::lira && eff_ctx == 8192 &&
-            eff_batch == 512 && cparams.n_seq_max == 1 && !cparams.embeddings;
+            eff_batch == 512 && single_seq_chat;
         if (use_profile) {
-            cparams.n_outputs_max = 1;
             cparams.swa_full = false;
         }
 
@@ -507,8 +533,8 @@ SANDRUNE_IOS_API sandrune_ios_status_t sandrune_ios_init(
         }
 
         wrapper->lfm_chat = chat_model != ChatModel::generic;
-        wrapper->reuse_history = use_profile;
-        wrapper->early_submit = use_profile && is_iphone_15_pro_max();
+        wrapper->reuse_history = single_seq_chat;
+        wrapper->early_submit = (use_profile && is_iphone_15_pro_max()) || (single_seq_chat && is_apple_silicon_ipad());
         wrapper->model   = model;
         wrapper->lctx    = lctx;
         wrapper->n_ctx   = llama_n_ctx(lctx);

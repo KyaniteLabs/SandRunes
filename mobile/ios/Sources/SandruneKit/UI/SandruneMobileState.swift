@@ -424,6 +424,7 @@ public final class SandruneMobileViewModel: ObservableObject {
     @Published public var statusError: String?
 
     @Published public var contextSize: UInt32 = SandruneEngine.defaultContextSize
+    @Published public var kvBytesPerToken: UInt64 = SandruneEngine.defaultKVBytesPerToken
     @Published public var maxTokens: Int32 = 256
     @Published public var temperature: Float = 0.7
     @Published public var topP: Float = 0.9
@@ -704,7 +705,8 @@ public final class SandruneMobileViewModel: ObservableObject {
             if let url = model.fileURL {
                 if let liveBudget = try? await engine.memoryBudget(
                     forModelAt: url,
-                    contextSize: contextSize
+                    contextSize: contextSize,
+                    kvBytesPerToken: kvBytesPerToken
                 ) {
                     lastMemoryBudget = liveBudget
                     return
@@ -715,6 +717,7 @@ public final class SandruneMobileViewModel: ObservableObject {
             lastMemoryBudget = SandruneMemoryBudget.evaluate(
                 modelBytes: model.estimatedBytes,
                 contextSize: contextSize,
+                kvBytesPerToken: kvBytesPerToken,
                 physicalMemoryBytes: phys,
                 jetsamAvailableBytes: fallbackAvailable,
                 metalRecommendedMaxWorkingSetBytes: fallbackAvailable
@@ -802,7 +805,8 @@ public final class SandruneMobileViewModel: ObservableObject {
             let budget = try await engine.load(
                 modelURL: url,
                 contextSize: contextSize,
-                engramURL: engramURL
+                engramURL: engramURL,
+                kvBytesPerToken: kvBytesPerToken
             )
             lastMemoryBudget = budget
             if loadedModelID != item.id { clearHistory() }
