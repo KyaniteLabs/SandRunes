@@ -98,14 +98,18 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cmake -B build-rel -DCMAKE_BUILD_TYPE=Release ${{ matrix.cmake_args }}
+          CMAKE_EXTRA=()
+          if [ -n "${VULKAN_SDK:-}" ]; then
+            CMAKE_EXTRA+=("-DCMAKE_PREFIX_PATH=${VULKAN_SDK}")
+          fi
+          cmake -B build-rel -DCMAKE_BUILD_TYPE=Release "${CMAKE_EXTRA[@]}" ${{ matrix.cmake_args }}
           cmake --build build-rel --config Release -j 4 --target llama-server llama-bench llama-cli
 
       - name: Package release archive and SHA-256 checksum
         shell: bash
         run: |
           set -euo pipefail
-          TAG="${GITHUB_REF_NAME:-${{ inputs.tag }}}"
+          TAG="${{ inputs.tag || github.ref_name }}"
           STAGE="dist/sandrunes-${TAG}-${{ matrix.target }}"
           mkdir -p "${STAGE}/bin" "${STAGE}/tools/sandrune"
           if [ -d build-rel/bin/Release ]; then
