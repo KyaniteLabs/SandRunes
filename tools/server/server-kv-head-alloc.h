@@ -236,6 +236,9 @@ struct tensor_accumulator {
     }
 
     bool update(const float * vec, int32_t len) {
+        if (has_non_finite) {
+            return false;
+        }
         if (vec == nullptr || len <= 0 || static_cast<size_t>(len) != channels.size()) {
             has_non_finite = true;
             return false;
@@ -422,7 +425,8 @@ public:
         if (!checked_mul_u64(static_cast<uint64_t>(n_heads), static_cast<uint64_t>(head_dim), total_elems)) {
             return false;
         }
-        static constexpr uint64_t k_max_tracker_elems = 64ULL * 1024ULL * 1024ULL;
+        // 2 * sizeof(channel_moments) (80 B) per elem -> ~229 MiB cap (< 256 MiB).
+        static constexpr uint64_t k_max_tracker_elems = 3000000ULL;
         if (total_elems > k_max_tracker_elems) {
             return false;
         }
@@ -777,11 +781,15 @@ inline head_kv_alloc_result make_fallback(
     r.allocations.resize(static_cast<size_t>(cfg.n_heads));
     for (int32_t h = 0; h < cfg.n_heads; ++h) {
         head_kv_assignment & a = r.allocations[static_cast<size_t>(h)];
+        const bool sink = h < cfg.protect_first_n_heads;
+        const kv_head_dtype dt = (sink && cfg.strict_critical_protection)
+            ? detail::promote_min_dtype(fb, cfg.critical_min_dtype)
+            : fb;
         a.head_idx   = h;
-        a.k_dtype    = fb;
-        a.v_dtype    = fb;
-        a.k_critical = false;
-        a.v_critical = false;
+        a.k_dtype    = dt;
+        a.v_dtype    = dt;
+        a.k_critical = sink;
+        a.v_critical = sink;
         a.k_score    = 0.0;
         a.v_score    = 0.0;
     }
@@ -1146,9 +1154,23 @@ inline bool verify_allocation_invariants(
         if (!dtype_is_compatible(result.fallback_dtype, cfg.head_dim)) {
             return fail_with("fallback_dtype incompatible with head_dim");
         }
-        for (const head_kv_assignment & a : result.allocations) {
-            if (a.k_dtype != result.fallback_dtype || a.v_dtype != result.fallback_dtype) {
-                return fail_with("fallback allocation must assign fallback_dtype uniformly");
+        for (int32_t h = 0; h < cfg.n_heads; ++h) {
+            const head_kv_assignment & a = result.allocations[static_cast<size_t>(h)];
+            const bool sink = h < cfg.protect_first_n_heads;
+            const kv_head_dtype expected_dt = (sink && cfg.strict_critical_protection)
+                ? detail::promote_min_dtype(result.fallback_dtype, cfg.critical_min_dtype)
+                : result.fallback_dtype;
+            if (sink && cfg.strict_critical_protection) {
+                if (dtype_rank(a.k_dtype) < dtype_rank(cfg.critical_min_dtype) ||
+                    dtype_rank(a.v_dtype) < dtype_rank(cfg.critical_min_dtype)) {
+                    return fail_with("fallback sink head dropped below critical_min_dtype");
+                }
+                if (!a.k_critical || !a.v_critical) {
+                    return fail_with("fallback sink head missing critical flag");
+                }
+            }
+            if (a.k_dtype != expected_dt || a.v_dtype != expected_dt) {
+                return fail_with("fallback allocation dtype mismatch");
             }
         }
         const bool expected_feasible = !budget_active || (result.kv_bytes_allocated <= cfg.target_kv_bytes);

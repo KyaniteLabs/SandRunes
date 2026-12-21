@@ -299,6 +299,65 @@ static void test_fallbacks() {
     CHECK(r_unaligned.status == alloc_status::FALLBACK_UNALIGNED_HEAD_DIM);
     CHECK(r_unaligned.fallback_dtype == kv_head_dtype::F16);
     CHECK(verify_allocation_invariants(r_unaligned, cfg));
+
+    // 5. Fallback preserves sink-head critical_min_dtype floor when strict_critical_protection is true.
+    head_kv_alloc_config sink_fb_cfg;
+    sink_fb_cfg.n_heads                    = 4;
+    sink_fb_cfg.head_dim                   = 64;
+    sink_fb_cfg.min_prefill_tokens         = 8;
+    sink_fb_cfg.default_dtype              = kv_head_dtype::Q4_0;
+    sink_fb_cfg.critical_min_dtype         = kv_head_dtype::Q8_0;
+    sink_fb_cfg.protect_first_n_heads      = 2;
+    sink_fb_cfg.strict_critical_protection = true;
+
+    online_kv_stats_tracker sink_fb_tracker;
+    CHECK(sink_fb_tracker.init(4, 64));
+    for (int32_t h = 0; h < 4; ++h) {
+        for (int32_t t = 0; t < 4; ++t) {
+            CHECK(sink_fb_tracker.update_kv(h, vec.data(), vec.data(), 64));
+        }
+    }
+    const kv_prefill_stats sink_fb_stats = sink_fb_tracker.finalize();
+    CHECK(sink_fb_stats.n_tokens == 4);
+    const head_kv_alloc_result r_sink_fb = allocate_head_kv_dtypes(sink_fb_stats, sink_fb_cfg);
+    CHECK(r_sink_fb.status == alloc_status::FALLBACK_INSUFFICIENT_DATA);
+    CHECK(r_sink_fb.fallback_dtype == kv_head_dtype::Q4_0);
+    for (int32_t h = 0; h < 2; ++h) {
+        CHECK(r_sink_fb.allocations[h].k_dtype == kv_head_dtype::Q8_0);
+        CHECK(r_sink_fb.allocations[h].v_dtype == kv_head_dtype::Q8_0);
+        CHECK(r_sink_fb.allocations[h].k_critical);
+        CHECK(r_sink_fb.allocations[h].v_critical);
+    }
+    for (int32_t h = 2; h < 4; ++h) {
+        CHECK(r_sink_fb.allocations[h].k_dtype == kv_head_dtype::Q4_0);
+        CHECK(r_sink_fb.allocations[h].v_dtype == kv_head_dtype::Q4_0);
+        CHECK(!r_sink_fb.allocations[h].k_critical);
+        CHECK(!r_sink_fb.allocations[h].v_critical);
+    }
+    uint64_t expected_q8_bytes = 0;
+    uint64_t expected_q4_bytes = 0;
+    CHECK(checked_head_bytes(kv_head_dtype::Q8_0, 64, 4, expected_q8_bytes));
+    CHECK(checked_head_bytes(kv_head_dtype::Q4_0, 64, 4, expected_q4_bytes));
+    CHECK(r_sink_fb.kv_bytes_allocated == 4ULL * expected_q8_bytes + 4ULL * expected_q4_bytes);
+    CHECK(verify_allocation_invariants(r_sink_fb, sink_fb_cfg));
+
+    // Verifier must reject tampering a fallback sink head down to Q4_0.
+    head_kv_alloc_result tampered = r_sink_fb;
+    tampered.allocations[0].k_dtype = kv_head_dtype::Q4_0;
+    tampered.allocations[0].v_dtype = kv_head_dtype::Q4_0;
+    tampered.kv_bytes_allocated = 2ULL * expected_q8_bytes + 6ULL * expected_q4_bytes;
+    tampered.compression_ratio = static_cast<double>(tampered.kv_bytes_baseline_f16) /
+                                 static_cast<double>(tampered.kv_bytes_allocated);
+    std::string tamper_reason;
+    CHECK(!verify_allocation_invariants(tampered, sink_fb_cfg, nullptr, &tamper_reason));
+    CHECK(!tamper_reason.empty());
+
+    // Verifier must also reject clearing critical flags on a fallback sink head.
+    head_kv_alloc_result tampered_flag = r_sink_fb;
+    tampered_flag.allocations[1].k_critical = false;
+    tamper_reason.clear();
+    CHECK(!verify_allocation_invariants(tampered_flag, sink_fb_cfg, nullptr, &tamper_reason));
+    CHECK(!tamper_reason.empty());
 }
 
 static void test_guards_and_infeasible_budget() {
@@ -419,7 +478,8 @@ static void test_guards_and_infeasible_budget() {
         for (int32_t t = 0; t < 16; ++t) {
             const float * v = (h == 2 && t == 7) ? bad_vec.data() : outlier.data();
             const bool ok = nan_tracker.update_kv(h, v, outlier.data(), 64);
-            CHECK(ok == !(h == 2 && t == 7));
+            // Sticky has_non_finite rejects subsequent updates on head 2 as well.
+            CHECK(ok == !(h == 2 && t >= 7));
         }
     }
     const kv_prefill_stats nan_stats = nan_tracker.finalize();
@@ -514,12 +574,13 @@ static void test_guards_and_infeasible_budget() {
     CHECK(r_sink.allocations[1].v_dtype == kv_head_dtype::Q4_0);
     CHECK(verify_allocation_invariants(r_sink, sink_cfg, &sink_stats));
 
-    // Invalid tracker init calls fail closed.
+    // Invalid tracker init calls fail closed (including > k_max_tracker_elems).
     online_kv_stats_tracker bad_tracker;
     CHECK(!bad_tracker.init(0, 64));
     CHECK(!bad_tracker.init(4, 0));
     CHECK(!bad_tracker.init(-1, 64));
     CHECK(!bad_tracker.init(std::numeric_limits<int32_t>::max(), 64));
+    CHECK(!bad_tracker.init(50000, 64)); // 3.2M elems > 3.0M cap
 }
 
 static void test_fuzz_1500_cases() {
