@@ -60,7 +60,8 @@ PROTECTED_NORM_SHARE = 0.002
 Q6_K_BPW = 210.0 * 8.0 / 256.0  # 6.5625 bpw (ggml block_q6_K)
 F16_BPW = 16.0
 
-# Domain bounds to reject unbounded floats cleanly.
+# Domain bounds to reject unbounded or subnormal floats cleanly.
+MIN_MODEL_PARAMS_B = 1e-6  # 1,000 parameters
 MAX_MODEL_PARAMS_B = 10_000.0
 MAX_VRAM_GIB = 1_048_576.0
 MAX_CALIBRATION_TOKENS_M = 10_000_000.0
@@ -677,9 +678,8 @@ def build_qat_recipe(
     params_b = _require_finite_float(
         model_params_b,
         "model_params_b",
-        min_value=0.0,
+        min_value=MIN_MODEL_PARAMS_B,
         max_value=MAX_MODEL_PARAMS_B,
-        strict_min=True,
     )
     vram = _require_finite_float(
         vram_gib,
@@ -743,6 +743,8 @@ def build_qat_recipe(
 
     gguf_size_gib = (total_params * (expected_bpw / 8.0)) / GIB_BYTES
     body_only_gib = (total_params * (spec.bpw / 8.0)) / GIB_BYTES
+    if gguf_size_gib <= 0.0:
+        raise ValueError("gguf_size_gib must be > 0.0 (model_params_b underflowed)")
     compression_ratio = fp16_gib / gguf_size_gib
 
     # Conservative full-weight QAT VRAM budget (FP16 weights + grads + 8-bit AdamW + activations).
@@ -1142,6 +1144,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         UnicodeDecodeError,
         RecursionError,
         OverflowError,
+        ZeroDivisionError,
     ) as exc:
         print(f"ERROR: {_single_line(exc)}", file=sys.stderr)
         return 2

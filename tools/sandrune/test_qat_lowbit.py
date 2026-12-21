@@ -391,6 +391,31 @@ class TestQT12Hardening(unittest.TestCase):
             with self.assertRaises(ValueError):
                 ql.build_qat_recipe(
                     "q1_0",
+                    model_params_b=5e-324,
+                    vram_gib=64.0,
+                    base_gguf=str(Path(tmp) / "a.gguf"),
+                    out_gguf=str(Path(tmp) / "b.gguf"),
+                )
+            with self.assertRaises(ValueError):
+                ql.build_qat_recipe(
+                    "q1_0",
+                    model_params_b=9e-7,
+                    vram_gib=64.0,
+                    base_gguf=str(Path(tmp) / "a.gguf"),
+                    out_gguf=str(Path(tmp) / "b.gguf"),
+                )
+            ok = ql.build_qat_recipe(
+                "q1_0",
+                model_params_b=1e-6,
+                vram_gib=64.0,
+                base_gguf=str(Path(tmp) / "a.gguf"),
+                out_gguf=str(Path(tmp) / "b.gguf"),
+            )
+            self.assertGreater(ok["compression_ratio"], 0.0)
+            self.assertTrue(math.isfinite(ok["compression_ratio"]))
+            with self.assertRaises(ValueError):
+                ql.build_qat_recipe(
+                    "q1_0",
                     model_params_b=7.0,
                     vram_gib=64.0,
                     protect_embed_output=1,  # type: ignore[arg-type]
@@ -527,6 +552,25 @@ class TestQT12CLI(unittest.TestCase):
         self.assertEqual(rc3, 2)
         self.assertTrue(err3.startswith("ERROR: "))
         self.assertEqual(len(err3.strip().splitlines()), 1)
+
+    def test_cli_recipe_subnormal_model_params_b_exit_2_no_traceback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rc, out, err = _run_cli(
+                [
+                    "recipe",
+                    "--format", "q1_0",
+                    "--model-params-b", "5e-324",
+                    "--vram-gib", "64",
+                    "--base-gguf", str(Path(tmp) / "base.gguf"),
+                    "--out-gguf", str(Path(tmp) / "out.gguf"),
+                    "--json",
+                ]
+            )
+        self.assertEqual(rc, 2)
+        self.assertEqual(out, "")
+        self.assertTrue(err.startswith("ERROR: "))
+        self.assertNotIn("Traceback", err)
+        self.assertEqual(len(err.strip().splitlines()), 1)
 
     def test_source_files_strictly_ascii_no_bare_assert_no_subprocess(self) -> None:
         tools_dir = Path(__file__).resolve().parent
