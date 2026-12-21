@@ -3,13 +3,16 @@
 
 from __future__ import annotations
 
+import io
 import json
 import math
 import random
 import subprocess
 import sys
 import unittest
+from contextlib import redirect_stderr
 from pathlib import Path
+from unittest import mock
 
 from tools.sandrune import rotation_quant as rq
 
@@ -259,6 +262,55 @@ class TestFailClosedValidation(unittest.TestCase):
         with self.assertRaises(ValueError):
             rq.fwht_block64([1.0] * 64, signs=[2.0] * 64)
 
+    def test_subnormal_absmax_quantization_no_overflow(self) -> None:
+        codes, scales = rq.quantize_symmetric_blockwise([5e-324] * 32, bits=4, group_size=32)
+        self.assertEqual(codes, [7] * 32)
+        self.assertEqual(scales, [0.0])
+
+        mixed = [5e-324 if i % 2 == 0 else -5e-324 for i in range(32)]
+        codes_m, scales_m = rq.quantize_symmetric_blockwise(mixed, bits=4, group_size=32)
+        self.assertEqual(codes_m, [7 if i % 2 == 0 else -7 for i in range(32)])
+        self.assertEqual(scales_m, [0.0])
+
+        dq = rq.quant_dequant_blockwise([5e-324] * 32, bits=4, group_size=32)
+        self.assertEqual(dq, [0.0] * 32)
+
+    def test_awq_alpha_pow_overflow_clamps_to_clip_max(self) -> None:
+        scales = rq.compute_awq_scales([2.0, 0.5, 1.0], alpha=2000.0, clip_min=1e-3, clip_max=1e3)
+        self.assertEqual(scales, [1e3, 1e-3, 1.0])
+
+    def test_huge_weights_receipt_strict_json_roundtrip(self) -> None:
+        weights = [[math.sin(i * 0.37) * 1e200 for i in range(64)]]
+        activations = [[1.0] * 64]
+        receipt = rq.evaluate_rotation_awq(weights, activations, bits=4, group_size=32)
+        encoded = json.dumps(receipt, allow_nan=False)
+        decoded = json.loads(encoded)
+        for mode in ("baseline", "fwht", "awq", "awq_fwht"):
+            self.assertIsNone(decoded["modes"][mode]["mse"])
+            self.assertIsNone(decoded["modes"][mode]["rmse"])
+        for mode in ("awq", "awq_fwht"):
+            for entry in decoded["modes"][mode]["alpha_sweep"]:
+                self.assertIsNone(entry["mse"])
+                self.assertIsNone(entry["rmse"])
+        self.assertFalse(decoded["gate"]["passed"])
+        summary = rq._format_summary(decoded)
+        self.assertIn("mse=inf", summary)
+
+    def test_compute_channel_rms_overflow_error_message(self) -> None:
+        with self.assertRaisesRegex(ValueError, "overflowed"):
+            rq.compute_channel_rms([[1e200] * 64])
+
+    def test_rejects_string_coercion_and_huge_int(self) -> None:
+        for bad in ("1e5", "3.14", "0", b"1.0", 10**400):
+            with self.assertRaises(ValueError):
+                rq._as_finite_float(bad, "x")
+            with self.assertRaises(ValueError):
+                rq.compute_awq_scales([bad])
+            vec = [0.0] * 64
+            vec[0] = bad
+            with self.assertRaises(ValueError):
+                rq.fwht_block64(vec)
+
 
 class TestCLI(unittest.TestCase):
     def test_cli_demo_json_roundtrip(self) -> None:
@@ -297,6 +349,37 @@ class TestCLI(unittest.TestCase):
             check=False,
         )
         self.assertNotEqual(bad_proc.returncode, 0)
+
+    def test_cli_json_serialization_error_returns_2_without_traceback(self) -> None:
+        stderr = io.StringIO()
+        bad_receipt = {
+            "modes": {},
+            "gate": {"passed": False},
+            "bad": float("inf"),
+        }
+        with (
+            mock.patch.object(rq, "evaluate_rotation_awq", return_value=bad_receipt),
+            redirect_stderr(stderr),
+        ):
+            rc = rq.main(["--demo", "--json"])
+        self.assertEqual(rc, 2)
+        err = stderr.getvalue()
+        self.assertTrue(err.startswith("ERROR:"), msg=err)
+        self.assertNotIn("Traceback", err)
+
+    def test_cli_huge_activations_error_returns_2_without_traceback(self) -> None:
+        stderr = io.StringIO()
+        huge_fixture = ([[1.0] * 64], [[1e200] * 64])
+        with (
+            mock.patch.object(rq, "make_demo_fixture", return_value=huge_fixture),
+            redirect_stderr(stderr),
+        ):
+            rc = rq.main(["--demo", "--json"])
+        self.assertEqual(rc, 2)
+        err = stderr.getvalue()
+        self.assertTrue(err.startswith("ERROR:"), msg=err)
+        self.assertIn("overflowed", err)
+        self.assertNotIn("Traceback", err)
 
 
 if __name__ == "__main__":

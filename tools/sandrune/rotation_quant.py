@@ -41,20 +41,19 @@ DEFAULT_MAX_MSE_RATIO = 1.0
 
 
 def _as_finite_float(value: Any, name: str = "value") -> float:
-    if isinstance(value, bool):
-        raise ValueError(f"{name} must be a finite real number, got bool")
-    if isinstance(value, complex):
-        raise ValueError(f"{name} must be a finite real number, got complex")
-    # Guard numpy-style bool scalars without importing numpy.
-    if type(value).__name__ == "bool_":
-        raise ValueError(f"{name} must be a finite real number, got bool_")
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite real number, got {type(value).__name__}")
     try:
         fval = float(value)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError(f"{name} must be a finite real number, got {value!r}") from exc
     if not math.isfinite(fval):
         raise ValueError(f"{name} must be finite (not NaN/Inf), got {value!r}")
     return fval
+
+
+def _json_finite(value: float) -> float | None:
+    return value if math.isfinite(value) else None
 
 
 def _validate_int_choice(value: Any, allowed: tuple[int, ...], name: str) -> int:
@@ -131,10 +130,11 @@ def fwht_block64(
     Apply orthonormal block-64 Walsh-Hadamard transform to a 1D vector.
 
     Requires len(vec) > 0 and len(vec) % 64 == 0, finite non-bool entries.
-    When signs is None, the transform is an exact involution: H(H(x)) == x.
+    When signs is None, the transform is an involution up to floating-point
+    rounding tolerance (~1e-12): H(H(x)) ~= x.
     When Rademacher signs (+1/-1) are supplied (matching fwht.comp FWHT_MUL),
     this computes H * diag(signs) * x, which is orthogonal with inverse
-    diag(signs) * H.
+    diag(signs) * H (up to floating-point rounding tolerance).
     """
     out = _validate_vector(vec, "vec")
     n = len(out)
@@ -228,7 +228,18 @@ def compute_channel_rms(activations: Sequence[Sequence[Any]]) -> list[float]:
         for i in range(n_samples):
             v = act[i][j]
             sq_sum += v * v
-        rms.append(math.sqrt(sq_sum / n_samples))
+        if not math.isfinite(sq_sum):
+            raise ValueError(
+                f"activations channel {j} sum of squares overflowed; "
+                "rescale inputs before computing channel RMS"
+            )
+        val = math.sqrt(sq_sum / n_samples)
+        if not math.isfinite(val):
+            raise ValueError(
+                f"activations channel {j} RMS overflowed to non-finite value ({val!r}); "
+                "rescale inputs before computing channel RMS"
+            )
+        rms.append(val)
     return rms
 
 
@@ -256,7 +267,13 @@ def compute_awq_scales(
     for j, r in enumerate(rms_vals):
         if r < 0.0:
             raise ValueError(f"act_rms[{j}] must be >= 0.0, got {r}")
-        raw = 1.0 if alpha_f == 0.0 else math.pow(r, alpha_f)
+        if alpha_f == 0.0:
+            raw = 1.0
+        else:
+            try:
+                raw = math.pow(r, alpha_f)
+            except OverflowError:
+                raw = cmax
         if not math.isfinite(raw):
             raw = cmax
         if raw < cmin:
@@ -334,9 +351,9 @@ def quantize_symmetric_blockwise(
             continue
         scale = absmax / float(q_max)
         scales.append(scale)
-        inv_scale = float(q_max) / absmax
         for i in range(start, end):
-            q = _round_half_away(vals[i] * inv_scale)
+            # Divide before scaling by q_max so subnormal absmax never overflows to inf.
+            q = _round_half_away((vals[i] / absmax) * float(q_max))
             if q > q_max:
                 q = q_max
             elif q < -q_max:
@@ -453,7 +470,7 @@ def _search_awq_mode(
     alphas: Sequence[float],
     clip_min: float,
     clip_max: float,
-) -> tuple[float, float, float, list[dict[str, float]]]:
+) -> tuple[float, float, float, list[dict[str, float | None]]]:
     """
     Grid-search alpha minimizing activation-weighted output MSE.
 
@@ -462,7 +479,7 @@ def _search_awq_mode(
     best_mse = math.inf
     best_alpha = alphas[0]
     best_inv_err = 0.0
-    sweep: list[dict[str, float]] = []
+    sweep: list[dict[str, float | None]] = []
 
     for alpha in alphas:
         scales = compute_awq_scales(act_rms, alpha=alpha, clip_min=clip_min, clip_max=clip_max)
@@ -476,7 +493,13 @@ def _search_awq_mode(
             w_scaled_q = _quant_dequant_matrix(w_scaled, bits=bits, group_size=group_size)
         w_hat = invert_awq_transform(w_scaled_q, scales)
         mse = _output_reconstruction_mse(w_mat, w_hat, x_mat)
-        sweep.append({"alpha": float(alpha), "mse": mse, "rmse": math.sqrt(mse)})
+        sweep.append(
+            {
+                "alpha": float(alpha),
+                "mse": _json_finite(mse),
+                "rmse": _json_finite(math.sqrt(mse)),
+            }
+        )
         if mse < best_mse:
             best_mse = mse
             best_alpha = float(alpha)
@@ -599,9 +622,6 @@ def evaluate_rotation_awq(
     comb_passed = _gate_passes(comb_ratio, max_ratio)
     gate_passed = _gate_passes(best_ratio, max_ratio)
 
-    def _json_ratio(r: float) -> float | None:
-        return r if math.isfinite(r) else None
-
     return {
         "schema": SCHEMA_VERSION,
         "config": {
@@ -626,49 +646,49 @@ def evaluate_rotation_awq(
         },
         "modes": {
             "baseline": {
-                "mse": base_mse,
-                "rmse": math.sqrt(base_mse),
+                "mse": _json_finite(base_mse),
+                "rmse": _json_finite(math.sqrt(base_mse)),
                 "mse_ratio": 1.0,
                 "improved": False,
                 "passed": True,
             },
             "fwht": {
-                "mse": fwht_mse,
-                "rmse": math.sqrt(fwht_mse),
-                "mse_ratio": _json_ratio(fwht_ratio),
+                "mse": _json_finite(fwht_mse),
+                "rmse": _json_finite(math.sqrt(fwht_mse)),
+                "mse_ratio": _json_finite(fwht_ratio),
                 "improved": fwht_mse < base_mse,
                 "passed": fwht_passed,
             },
             "awq": {
-                "mse": awq_mse,
-                "rmse": math.sqrt(awq_mse),
-                "mse_ratio": _json_ratio(awq_ratio),
+                "mse": _json_finite(awq_mse),
+                "rmse": _json_finite(math.sqrt(awq_mse)),
+                "mse_ratio": _json_finite(awq_ratio),
                 "best_alpha": awq_alpha,
                 "alpha_sweep": awq_sweep,
-                "inverse_max_err": awq_inv_err,
+                "inverse_max_err": _json_finite(awq_inv_err),
                 "improved": awq_mse < base_mse,
                 "passed": awq_passed,
             },
             "awq_fwht": {
-                "mse": comb_mse,
-                "rmse": math.sqrt(comb_mse),
-                "mse_ratio": _json_ratio(comb_ratio),
+                "mse": _json_finite(comb_mse),
+                "rmse": _json_finite(math.sqrt(comb_mse)),
+                "mse_ratio": _json_finite(comb_ratio),
                 "best_alpha": comb_alpha,
                 "alpha_sweep": comb_sweep,
-                "inverse_max_err": comb_inv_err,
+                "inverse_max_err": _json_finite(comb_inv_err),
                 "improved": comb_mse < base_mse,
                 "passed": comb_passed,
             },
         },
         "fwht_diagnostics": {
-            "involution_max_err": fwht_inv_err,
-            "norm_max_rel_err": fwht_norm_err,
+            "involution_max_err": _json_finite(fwht_inv_err),
+            "norm_max_rel_err": _json_finite(fwht_norm_err),
         },
         "gate": {
             "metric": "activation_weighted_output_mse_ratio",
             "max_mse_ratio": max_ratio,
             "selected_mode": best_mode,
-            "mse_ratio": _json_ratio(best_ratio),
+            "mse_ratio": _json_finite(best_ratio),
             "passed": gate_passed,
             "modes_passed": {
                 "fwht": fwht_passed,
@@ -724,10 +744,11 @@ def _format_summary(receipt: dict[str, Any]) -> str:
     ]
     for mode in ("baseline", "fwht", "awq", "awq_fwht"):
         m = receipt["modes"][mode]
+        mse_str = "inf" if m["mse"] is None else f"{m['mse']:.6e}"
         ratio = "inf" if m["mse_ratio"] is None else f"{m['mse_ratio']:.4f}"
         extra = f" alpha={m['best_alpha']:.2f}" if "best_alpha" in m else ""
         status = "PASS" if m["passed"] else "FAIL"
-        lines.append(f"  {mode:9s} mse={m['mse']:.6e} ratio={ratio} [{status}]{extra}")
+        lines.append(f"  {mode:9s} mse={mse_str} ratio={ratio} [{status}]{extra}")
     sel = gate["selected_mode"]
     g_ratio = "inf" if gate["mse_ratio"] is None else f"{gate['mse_ratio']:.4f}"
     lines.append(
@@ -774,16 +795,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("Error: specify --demo to run the QT-03 evaluation fixture.", file=sys.stderr)
         return 2
     weights, activations = make_demo_fixture()
-    receipt = evaluate_rotation_awq(
-        weights,
-        activations,
-        bits=args.bits,
-        group_size=args.group_size,
-    )
-    if args.json:
-        print(json.dumps(receipt, indent=2, allow_nan=False))
-    else:
-        print(_format_summary(receipt))
+    try:
+        receipt = evaluate_rotation_awq(
+            weights,
+            activations,
+            bits=args.bits,
+            group_size=args.group_size,
+        )
+        if args.json:
+            output = json.dumps(receipt, indent=2, allow_nan=False)
+        else:
+            output = _format_summary(receipt)
+    except (ValueError, OverflowError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    print(output)
     return 0 if receipt["gate"]["passed"] else 2
 
 
