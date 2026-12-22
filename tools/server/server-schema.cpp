@@ -518,6 +518,25 @@ task_params eval_llama_cmpl_schema(
         f->eval(ctx, data);
     }
 
+    // Never let a server-level reasoning budget (e.g. --reasoning-budget 4096) exceed the
+    // request's max_tokens/n_predict, which would starve the response inside <think> and
+    // terminate with empty visible content before the forced closing sequence can fire.
+    if (params.n_predict > 0 && params.sampling.reasoning_budget_tokens > 0) {
+        int forced_len = static_cast<int>(params.sampling.reasoning_budget_forced.size());
+        if (forced_len <= 0 && !params.sampling.reasoning_budget_end.empty()) {
+            forced_len = static_cast<int>(params.sampling.reasoning_budget_end.front().size());
+        }
+        forced_len = std::max(1, forced_len);
+        const int answer_reserve = std::min(std::max(64, params.n_predict / 4), 256);
+        const int max_reasoning  = std::max(0, params.n_predict - answer_reserve - forced_len);
+        if (params.sampling.reasoning_budget_tokens > max_reasoning) {
+            SRV_DBG("clamping reasoning_budget_tokens %d -> %d for n_predict=%d (reserve=%d, forced=%d)\n",
+                    params.sampling.reasoning_budget_tokens, max_reasoning,
+                    params.n_predict, answer_reserve, forced_len);
+            params.sampling.reasoning_budget_tokens = max_reasoning;
+        }
+    }
+
     // debugging
     {
         auto budget = params.sampling.reasoning_budget_tokens;

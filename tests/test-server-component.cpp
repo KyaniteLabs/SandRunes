@@ -993,6 +993,67 @@ static void test_dry_sequence_breakers(testing & t) {
     }
 }
 
+static void test_reasoning_budget_clamped_to_max_tokens(testing & t) {
+    common_params params_base;
+    params_base.sampling.reasoning_budget_tokens = 4096;
+    params_base.sampling.reasoning_budget_forced = {10, 11, 12, 13};
+
+    const auto eval = [&](const json & data) {
+        return server_schema::eval_llama_cmpl_schema(nullptr, params_base, {}, data);
+    };
+
+    // max_tokens=512: answer_reserve=128, forced_len=4 -> clamped to 380
+    {
+        json data;
+        data["max_tokens"] = 512;
+        auto res = eval(data);
+        t.assert_equal("max_tokens=512 clamps 4096 -> 380", 380, res.sampling.reasoning_budget_tokens);
+    }
+
+    // max_tokens=2048: answer_reserve=256, forced_len=4 -> clamped to 1788
+    {
+        json data;
+        data["max_tokens"] = 2048;
+        auto res = eval(data);
+        t.assert_equal("max_tokens=2048 clamps 4096 -> 1788", 1788, res.sampling.reasoning_budget_tokens);
+    }
+
+    // tiny max_tokens=64: disables thinking so the answer fits
+    {
+        json data;
+        data["max_tokens"] = 64;
+        auto res = eval(data);
+        t.assert_equal("max_tokens=64 clamps to 0", 0, res.sampling.reasoning_budget_tokens);
+    }
+
+    // smaller explicit reasoning_budget_tokens=100 is preserved untouched
+    {
+        json data;
+        data["max_tokens"] = 2048;
+        data["reasoning_budget_tokens"] = 100;
+        auto res = eval(data);
+        t.assert_equal("explicit small budget untouched", 100, res.sampling.reasoning_budget_tokens);
+    }
+
+    // unlimited max_tokens (-1) keeps server budget (4096)
+    {
+        json data;
+        data["max_tokens"] = -1;
+        auto res = eval(data);
+        t.assert_equal("unlimited n_predict keeps 4096", 4096, res.sampling.reasoning_budget_tokens);
+    }
+
+    // unrestricted server budget (-1) stays unrestricted
+    {
+        common_params unrestricted;
+        unrestricted.sampling.reasoning_budget_tokens = -1;
+        json data;
+        data["max_tokens"] = 512;
+        auto res = server_schema::eval_llama_cmpl_schema(nullptr, unrestricted, {}, data);
+        t.assert_equal("unrestricted -1 stays -1", -1, res.sampling.reasoning_budget_tokens);
+    }
+}
+
 static void test_stop_strings(testing & t) {
     common_params params_base;
 
@@ -1368,6 +1429,7 @@ int main(int argc, char ** argv) {
     t.test("decision_media_order", test_decision_media_order);
     t.test("glob_match",      test_glob_match);
     t.test("dry_sequence_breakers", test_dry_sequence_breakers);
+    t.test("reasoning_budget_clamp", test_reasoning_budget_clamped_to_max_tokens);
     t.test("stop_strings",    test_stop_strings);
     t.test("speech_convert",  test_speech_convert);
     t.test("pcm_f32_to_s16",  test_pcm_f32_to_s16);
