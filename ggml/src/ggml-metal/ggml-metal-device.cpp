@@ -1153,7 +1153,13 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
             } break;
         case GGML_TYPE_Q8_0:
             {
-                nsg = N_SG_Q8_0;
+                static const bool q8_short_k_enabled = []() {
+                    const char * env = getenv("GGML_METAL_Q8_SHORT_K");
+                    return env == nullptr || atoi(env) != 0;
+                }();
+                nsg = q8_short_k_enabled
+                    ? std::min<int>(N_SG_Q8_0, std::max<int>(1, (int) ((ne00 / ggml_blck_size(GGML_TYPE_Q8_0) + 7) / 8)))
+                    : N_SG_Q8_0;
                 nr0 = N_R0_Q8_0;
                 smem = 32*sizeof(float)*N_R0_Q8_0;
             } break;
@@ -1480,7 +1486,13 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
             } break;
         case GGML_TYPE_Q8_0:
             {
-                nsg = N_SG_Q8_0;
+                static const bool q8_short_k_enabled = []() {
+                    const char * env = getenv("GGML_METAL_Q8_SHORT_K");
+                    return env == nullptr || atoi(env) != 0;
+                }();
+                nsg = q8_short_k_enabled
+                    ? std::min<int>(N_SG_Q8_0, std::max<int>(1, (int) ((ne00 / ggml_blck_size(GGML_TYPE_Q8_0) + 7) / 8)))
+                    : N_SG_Q8_0;
                 nr0 = N_R0_Q8_0;
                 smem = 32*sizeof(float)*N_R0_Q8_0;
             } break;

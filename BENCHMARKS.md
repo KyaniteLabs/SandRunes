@@ -8,6 +8,20 @@
 
 ---
 
+## `v1.0.0` Uncontended Physical-Ceiling Verification (December 2026)
+
+Every row below ran uncontended (standing server stopped, zero competing GPU processes, restored to HTTP 200 `/health`) with paired symmetric ABBA (`A1-B1-B2-A2`, two-sided 95% CI). Full falsification table: [`docs/sandrune/FALSIFICATIONS.md`](docs/sandrune/FALSIFICATIONS.md).
+
+| Platform & Backend | Workload | Before | After (`v1.0.0`) | Gain (95% CI) | Gate Matrix |
+| :--- | :--- | ---: | ---: | :--- | :--- |
+| **Apple M4 (`16 GiB`, Metal `MTL0`)** | `Qwen4-35B-A3B IQ2_XXS-192E` `tg128` (standalone) | `34.047 +- 0.664` t/s | **`35.289 +- 0.458` t/s** | **`+3.65%`** (`[+0.484, +2.000]`, `6/7`) | `MUL_MAT 2855/2855`, `MUL_MAT_ID 1278/1278`, `SSM_SCAN 52/52` |
+| **AMD Custom APU 0405 (`16 GiB`, RDNA2 `RADV`)** | `Inkling-2-Mini-M4-v2` `tg64` (`Q2_0` DP4A) | `17.059 +- 0.026` t/s | **`18.302 +- 0.023` t/s** | **`+7.29%`** (`[+1.203, +1.283]`, `7/7`) | `MUL_MAT 2999/2999`, `MUL_MAT_ID 1376/1376`, `FA 6269/6269`, `SSM_SCAN 47/47` |
+| **AMD Custom APU 0405 (`16 GiB`, RDNA2 `RADV`)** | `Inkling-2-Mini-M4-v2` `pp256` (`-ub 512` vs `128`) | `49.335 +- 0.027` t/s | **`51.920 +- 0.009` t/s** | **`+5.24%`** (`[+2.540, +2.629]`, `4/4`) | Same binary |
+| **Apple M1 Pro (`16 GiB`, Honeykrisp `0x6f`)** | `Cascade-3-30B-A3B` `tg64` (`iq2xs_shmem_grid=0`) | `29.465 +- 0.085` t/s | **`29.671 +- 0.086` t/s** | **`+0.70%`** (`[+0.125, +0.286]`, `10/11`) | `MUL_MAT_ID 1364/1364`, `FA 6269/6269`, `SSM_SCAN 47/47` |
+| **Apple M1 Pro (`16 GiB`, Honeykrisp `0x6f`)** | `MUL_MAT_ID iq2_xs n=4` (`m=768,k=2048,E=128,k_used=8`) | `620.47 us` (`162.2 GF`) | **`337.77 us` (`298.0 GF`)** | **`1.84x`** (`MMID_BATCH` exclusion) | `MUL_MAT_ID 1364/1364` |
+
+---
+
 ## `v0.8.0` (`08f1c76`) vs `v0.7.0` (`01875f0`) Uncontended Release Scorecard
 
 ### 1. Apple M1 Pro Linux (`15 GiB`, Mesa Honeykrisp: Stock Mesa vs `v0.7.0` vs `v0.8.0` Scalar vs `v0.8.0` + `0x6f`)
