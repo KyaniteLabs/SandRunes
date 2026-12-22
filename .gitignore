@@ -160,3 +160,6 @@ AGENTS.local.md
 !.env.example
 *.pem
 *.key
+
+# Local Cloudflare Wrangler cache
+.wrangler/

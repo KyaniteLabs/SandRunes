@@ -3720,6 +3720,17 @@ def cmd_serve(args):
     loop_plan = _validate_loop_plan(args.loop_plan) if getattr(args, "loop_plan", None) is not None else None
     if loop_plan is not None and loop_path is None:
         raise SystemExit("ERROR: --loop-plan requires --loop <adapter.kloop>")
+    reasoning_budget = getattr(args, "reasoning_budget", None)
+    if reasoning_budget is not None and (reasoning_budget < -1 or reasoning_budget > 1048576):
+        raise SystemExit(
+            f"ERROR: invalid --reasoning-budget {reasoning_budget} (must be -1 or 0..1048576)"
+        )
+    reasoning_format = getattr(args, "reasoning_format", None)
+    chat_tpl_raw = getattr(args, "chat_template_file", None)
+    chat_tpl_path: Path | None = None
+    if chat_tpl_raw is not None:
+        reject_control_chars(str(chat_tpl_raw), "--chat-template-file")
+        chat_tpl_path = require_model_file(chat_tpl_raw, check_gguf_magic=False)
     bdir = find_sandrune_bin("llama-server")
     vk = get_vulkan_summary(device_selector=dev_sel)
     mem = get_mem_info_gib()
@@ -4136,6 +4147,26 @@ def cmd_serve(args):
         "--jinja",
         "--no-ui",
     ])
+    if chat_tpl_path is None and model_path.is_file():
+        sidecar_candidates = [model_path.with_suffix(".jinja")]
+        if "minicpm5" in model_path.name.lower() or "minicpm5" in arch.lower():
+            sidecar_candidates.append(model_path.parent / "minicpm5_official_chat_template.jinja")
+        for cand in sidecar_candidates:
+            if cand.is_file():
+                try:
+                    resolved_cand = cand.resolve()
+                    reject_control_chars(str(resolved_cand), "sidecar chat template")
+                except (OSError, SystemExit):
+                    continue
+                chat_tpl_path = resolved_cand
+                print(f"INFO: auto-attaching sidecar chat template {resolved_cand.name}", file=sys.stderr)
+                break
+    if chat_tpl_path is not None:
+        exec_args.extend(["--chat-template-file", str(chat_tpl_path)])
+    if reasoning_format is not None:
+        exec_args.extend(["--reasoning-format", str(reasoning_format)])
+    if reasoning_budget is not None:
+        exec_args.extend(["--reasoning-budget", str(int(reasoning_budget))])
     if cors_origins is not None:
         exec_args.extend(["--cors-origins", cors_origins])
     if levers["cache_reuse"] is not None:
@@ -6687,6 +6718,25 @@ def main():
         choices=["auto", "thinking", "coding", "instruct", "official", "off"],
         default="auto",
         help="Apply model sampling flags (default: auto; 'official' restores raw vendor flags such as Cascade-3 --top-k 0)",
+    )
+    ps_basic.add_argument(
+        "--chat-template-file",
+        default=None,
+        metavar="PATH",
+        help="Override GGUF embedded Jinja chat template (auto-discovers <stem>.jinja or minicpm5_official_chat_template.jinja when present)",
+    )
+    ps_basic.add_argument(
+        "--reasoning-format",
+        choices=["deepseek", "none", "auto"],
+        default=None,
+        help="Reasoning extraction format passed to llama-server (--reasoning-format)",
+    )
+    ps_basic.add_argument(
+        "--reasoning-budget",
+        type=int,
+        default=None,
+        metavar="TOKENS",
+        help="Max thinking tokens per turn (-1 = unrestricted, 0 = disable, >0 = cap; prevents unbounded <think> KV growth)",
     )
     ps_basic.add_argument("--profile", choices=["auto", "ac", "battery"], default="auto")
     ps_basic.add_argument("--coopmat", action="store_true", help="Enable SandRunes Mesa Honeykrisp AGX 0x6f matrix cores")

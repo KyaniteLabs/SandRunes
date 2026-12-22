@@ -1356,6 +1356,7 @@ class TestServeRecipes(unittest.TestCase):
     def test_lookup_returns_the_receipt_backed_recipe_for_each_device(self) -> None:
         cases = (
             (self.QWEN3_FILE, "m1pro_hk_0x6f", "m1pro-qwen3-4b-q4km-0x6f-f16", "receipted"),
+            ("MiniCPM5-15B-A2.5B-SH-Agent-IQ4XS-Q8Spine-8.0G.gguf", "m4_metal", "m4-minicpm5-15b-iq4xs-f16", "receipted"),
             ("Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS.gguf", "m4_metal", "m4-qwen4-35b-a3b-iq3xxs-f16", "receipted"),
             ("Qwen4-35B-A3B-IQ2_XXS-192E.gguf", "steamdeck_rdna2", "steamdeck-qwen4-35b-a3b-iq2xxs-f16", "receipted"),
             (self.LFM3_FILE, "intel_gen9", "intel-gen9-lfm3-1p7b-q4km-f16", "receipted"),
@@ -1629,6 +1630,73 @@ class TestServeRecipesCli(unittest.TestCase):
         with self.assertRaises(SystemExit) as cm:
             self._serve("--recipe", "no-such-recipe")
         self.assertIn("unknown recipe", str(cm.exception))
+
+    def test_reasoning_and_chat_template_flags_and_sidecar_autodiscovery(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            tpl = root / "minicpm5_official_chat_template.jinja"
+            tpl.write_text("{{ messages }}", encoding="utf-8")
+            mc5 = root / "MiniCPM5-15B-A2.5B-SH-Agent-IQ4XS.gguf"
+            mc5.write_bytes(self.model.read_bytes())
+
+            # Explicit flags land verbatim.
+            tokens, _err = self._serve(
+                "--chat-template-file", str(tpl),
+                "--reasoning-format", "deepseek",
+                "--reasoning-budget", "1024",
+            )
+            self.assertEqual(tokens[tokens.index("--chat-template-file") + 1], str(tpl))
+            self.assertEqual(tokens[tokens.index("--reasoning-format") + 1], "deepseek")
+            self.assertEqual(tokens[tokens.index("--reasoning-budget") + 1], "1024")
+
+            # Invalid reasoning budget fails closed.
+            with self.assertRaises(SystemExit) as cm:
+                self._serve("--reasoning-budget", "-2")
+            self.assertIn("invalid --reasoning-budget", str(cm.exception))
+
+            # Sidecar auto-discovery attaches minicpm5_official_chat_template.jinja.
+            argv = [
+                "sandrune", "serve", str(mc5), "--alias", "mc5",
+                "--foreground", "--dry-run", "--reasoning-budget", "768",
+            ]
+            rec_stub = mock.Mock()
+            rec_stub.VALID_TASKS = tuple(getattr(self.cli._model_rec, "VALID_TASKS", ("chat", "code")))
+            rec_stub.build_hardware_profile = mock.Mock(return_value=argparse.Namespace(backend="apple_metal"))
+            rec_stub.lookup_sampling_profile = mock.Mock(return_value=None)
+            out, err = io.StringIO(), io.StringIO()
+            mc5_meta = [
+                ("general.architecture", "str", "minicpm5_moe"),
+                ("minicpm5_moe.block_count", "u32", 28),
+                ("minicpm5_moe.attention.head_count_kv", "u32", 2),
+                ("minicpm5_moe.attention.key_length", "u32", 128),
+            ]
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(sys, "argv", argv))
+                stack.enter_context(mock.patch.object(self.cli, "_model_rec", rec_stub))
+                stack.enter_context(mock.patch.object(self.cli, "find_sandrune_bin", return_value=self.bin_dir))
+                stack.enter_context(mock.patch.object(
+                    self.cli, "get_vulkan_summary",
+                    return_value={"device": "Apple M4", "driver": "Metal", "all_devices": [], "selected_id": None},
+                ))
+                stack.enter_context(mock.patch.object(self.cli, "get_mem_info_gib", return_value={"total": 24.0, "available": 18.0}))
+                stack.enter_context(mock.patch.object(
+                    self.cli, "get_live_vram_guard_gib",
+                    return_value={"backend": "none", "total_gib": None, "free_gib": None, "active_llm_units": [], "active_llm_pids": []},
+                ))
+                stack.enter_context(mock.patch.object(self.cli, "get_macsmc_telemetry", return_value={"ac_online": True}))
+                stack.enter_context(mock.patch.object(
+                    self.cli, "read_gguf_metadata", return_value={k: v for k, _t, v in mc5_meta},
+                ))
+                stack.enter_context(mock.patch.object(self.cli, "find_default_coopmat_icd", return_value=None))
+                stack.enter_context(mock.patch.object(self.cli, "resolve_coopmat_icd", return_value=None))
+                stack.enter_context(mock.patch.object(self.cli, "_device_is_metal", return_value=True))
+                stack.enter_context(contextlib.redirect_stdout(out))
+                stack.enter_context(contextlib.redirect_stderr(err))
+                self.cli.main()
+            mc5_tokens = [tok.strip('"') for tok in out.getvalue().strip().split(" ")]
+            self.assertEqual(mc5_tokens[mc5_tokens.index("--chat-template-file") + 1], str(tpl))
+            self.assertEqual(mc5_tokens[mc5_tokens.index("--reasoning-budget") + 1], "768")
+            self.assertIn("auto-attaching sidecar chat template", err.getvalue())
 
     def test_recipes_subcommand_lists_filters_and_emits_json(self) -> None:
         table = subprocess.run(
