@@ -43,6 +43,12 @@ typedef enum ggml_metal_fusion_id {
     GGML_METAL_FUSION_MOE_REDUCE,   // MUL + expert VIEWs + ADD chain (MoE output reduction)
     GGML_METAL_FUSION_SSM_CONV_SILU, // SSM_CONV + UNARY (silu)
     GGML_METAL_FUSION_MUL_MAT_ADD,  // MUL_MAT + ADD (residual added in the few-row MMA store)
+    GGML_METAL_FUSION_SITU,           // SCALE + TANH + SCALE + SIGMOID + MUL + SCALE + TANH + SCALE + MUL
+    GGML_METAL_FUSION_LOOP_CTRL_TANH, // TANH + MUL + SUB + TANH + MUL + ADD: (cur - tanh(f)*cur) + tanh(g)*msg
+    GGML_METAL_FUSION_ADD_SCALE,      // ADD + SCALE: (a + b) * scale
+    GGML_METAL_FUSION_ADD_SCALE_ADD,  // ADD + SCALE + ADD: (a + b) * scale + c
+    GGML_METAL_FUSION_ATTN_RES,        // MUL_MAT + SOFT_MAX + TRANSPOSE + CONT + MUL_MAT
+    GGML_METAL_FUSION_SHORTCONV_RES,   // CONCAT + CPY(state) + SSM_CONV + ADD + SCALE (+ ADD)
 } ggml_metal_fusion_id;
 
 struct ggml_metal_fusion; // defined in ggml-metal-fusion.cpp

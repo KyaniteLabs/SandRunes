@@ -224,10 +224,23 @@ kernel void kernel_l2_norm_impl(
     sumf = shmem_f32[tiisg];
     sumf = simd_sum(sumf);
 
-    const float scale = 1.0f/max(sqrt(sumf), args.eps);
+    const float inv_norm = 1.0f/max(sqrt(sumf), args.eps);
+    const float combined = inv_norm * args.scale;
+    const uint  comb_exp = as_type<uint>(combined) & 0x7f800000u;
 
-    for (int i00 = tpitg.x; i00 < args.ne00; i00 += ntg.x) {
-        y[i00] = x[i00] * scale;
+    if (comb_exp != 0u && comb_exp != 0x7f800000u) {
+        for (int i00 = tpitg.x; i00 < args.ne00; i00 += ntg.x) {
+            y[i00] = x[i00] * combined;
+        }
+    } else if (args.scale == 0.0f) {
+        for (int i00 = tpitg.x; i00 < args.ne00; i00 += ntg.x) {
+            y[i00] = T(0.0f);
+        }
+    } else {
+        for (int i00 = tpitg.x; i00 < args.ne00; i00 += ntg.x) {
+            const T xn = x[i00] * inv_norm;
+            y[i00] = precise::fma(xn, T(args.scale), T(0.0f));
+        }
     }
 }
 

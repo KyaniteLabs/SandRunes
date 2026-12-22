@@ -490,6 +490,8 @@ typedef struct {
     float    m1;
     int32_t  n_head_log2;
     float    logit_softcap;
+    int32_t  bias_n_bins;
+    int32_t  bias_n_keys;
 } ggml_metal_kargs_flash_attn_ext;
 
 typedef struct {
@@ -526,6 +528,8 @@ typedef struct {
     int32_t  n_head_log2;
     float    logit_softcap;
     int32_t  n_kv_max_padded;
+    int32_t  bias_n_bins;
+    int32_t  bias_n_keys;
 } ggml_metal_kargs_flash_attn_ext_vec;
 
 typedef struct {
@@ -699,6 +703,7 @@ typedef struct {
     uint64_t nb2;
     uint64_t nb3;
     float    eps;
+    float    scale;
 } ggml_metal_kargs_l2_norm;
 
 typedef struct {
@@ -739,6 +744,59 @@ typedef struct {
     int32_t T;
     int32_t C;
 } ggml_metal_kargs_snake;
+
+typedef struct {
+    int32_t  ne0;
+    int32_t  ne1;
+    int32_t  ne2;
+    int32_t  ne3;
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb03;
+    uint64_t nb11;
+    uint64_t nb12;
+    uint64_t nb13;
+    uint64_t nb1;
+    uint64_t nb2;
+    uint64_t nb3;
+    float    inv_beta;
+    float    beta;
+    float    inv_lb;
+    float    lb;
+} ggml_metal_kargs_situ;
+
+typedef struct {
+    int64_t n;
+} ggml_metal_kargs_loop_ctrl_tanh;
+
+typedef struct {
+    int64_t n;
+    float   scale;
+    int32_t has_c;
+} ggml_metal_kargs_add_scale;
+
+typedef struct {
+    int32_t  ne0;
+    int32_t  K;
+    int32_t  Q;
+    int32_t  T;
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb11;
+    uint64_t nb12;
+    uint64_t nb1;
+    uint64_t nb2;
+    float    scale;
+} ggml_metal_kargs_attn_res;
+
+typedef struct {
+    int32_t  C;
+    int32_t  n_hist;
+    uint64_t past_nb1;
+    uint64_t xin_nb1;
+    float    scale;
+    int32_t  has_res;
+} ggml_metal_kargs_shortconv_res;
 
 typedef struct {
     int32_t  IC;
