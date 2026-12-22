@@ -12,9 +12,20 @@
 #include "ggml.h"
 
 #include <algorithm>
+#include <array>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <unordered_map>
 #include <vector>
+
+#if defined(_WIN32)
+#include <malloc.h>
+#elif defined(__linux__)
+#include <sys/mman.h>
+#endif
 
 // ClassLRU: one LRU list per frequency class, over the experts of a group of layers
 // slot_map[il][e] is the slot of expert e of layer il, n_slots or later if not cached, the host slot map tensor
@@ -693,5 +704,468 @@ struct moe_cache_predictor {
         for (size_t i = 0; i < n_out; ++i) {
             out_candidates.push_back(cands[i].expert);
         }
+    }
+};
+
+// Opt-in Tier-2 host-RAM block cache with O(1) 8-class Decayed-CRF eviction.
+// Stores aligned blocks of host expert tensors in either caller-owned pinned
+// GPU host memory (zero-copy DMA) or an owned 2 MiB-aligned host buffer.
+struct moe_tier2_ram_cache {
+    static constexpr size_t  DEFAULT_BLOCK_SHIFT = 18; // 256 KiB (multiple of 4 KiB O_DIRECT & 16 KiB F_NOCACHE)
+    static constexpr int32_t N_CLASSES           = 8;  // 8-class segregated LRU lists for O(1) CRF victim selection
+    static constexpr int32_t MIN_SLOTS           = 16;
+
+    enum class eviction_policy : uint8_t {
+        LRU       = 0,
+        CRF       = 1,
+        CRF_ADMIT = 2,
+    };
+
+    struct crf_hist {
+        float    score     = 0.0f;
+        uint64_t last_tick = 0;
+    };
+
+    uint8_t *       pool        = nullptr;
+    bool            owns_pool   = false;
+    bool            is_pinned   = false;
+    size_t          block_shift = DEFAULT_BLOCK_SHIFT;
+    size_t          block_size  = 1ull << DEFAULT_BLOCK_SHIFT;
+    size_t          cap_bytes   = 0;
+    int32_t         n_slots     = 0;
+    int32_t         n_used      = 0;
+    uint64_t        cur_gen     = 1;
+    eviction_policy policy      = eviction_policy::CRF_ADMIT;
+    float           half_life   = 512.0f;
+
+    std::array<int32_t, N_CLASSES> head = {};
+    std::array<int32_t, N_CLASSES> tail = {};
+
+    std::vector<uint64_t> key_of;
+    std::vector<uint64_t> gen_of;
+    std::vector<float>    score_of;
+    std::vector<uint64_t> tick_of;
+    std::vector<uint8_t>  class_of;
+    std::vector<int32_t>  prev;
+    std::vector<int32_t>  next;
+    std::unordered_map<uint64_t, int32_t>  index;
+    std::unordered_map<uint64_t, crf_hist> hist;
+
+    size_t hits       = 0;
+    size_t misses     = 0;
+    size_t hit_bytes  = 0;
+    size_t miss_bytes = 0;
+    size_t bypasses   = 0;
+
+    moe_tier2_ram_cache() {
+        head.fill(-1);
+        tail.fill(-1);
+    }
+
+    moe_tier2_ram_cache(const moe_tier2_ram_cache &) = delete;
+    moe_tier2_ram_cache & operator=(const moe_tier2_ram_cache &) = delete;
+
+    ~moe_tier2_ram_cache() {
+        reset();
+    }
+
+    void reset() {
+        if (owns_pool && pool != nullptr) {
+#if defined(_WIN32)
+            _aligned_free(pool);
+#else
+            std::free(pool);
+#endif
+        }
+        pool      = nullptr;
+        owns_pool = false;
+        is_pinned = false;
+        cap_bytes = 0;
+        n_slots   = 0;
+        n_used    = 0;
+        cur_gen   = 1;
+        head.fill(-1);
+        tail.fill(-1);
+        key_of.clear();
+        gen_of.clear();
+        score_of.clear();
+        tick_of.clear();
+        class_of.clear();
+        prev.clear();
+        next.clear();
+        index.clear();
+        hist.clear();
+        hits       = 0;
+        misses     = 0;
+        hit_bytes  = 0;
+        miss_bytes = 0;
+        bypasses   = 0;
+    }
+
+    static inline bool parse_env_i64(const char * s, long long & out) {
+        if (s == nullptr || *s == '\0') {
+            return false;
+        }
+        errno = 0;
+        char * end = nullptr;
+        const long long v = std::strtoll(s, &end, 10);
+        if (errno != 0 || end == s || *end != '\0') {
+            return false;
+        }
+        out = v;
+        return true;
+    }
+
+    static inline bool parse_env_f32(const char * s, float & out) {
+        if (s == nullptr || *s == '\0') {
+            return false;
+        }
+        errno = 0;
+        char * end = nullptr;
+        const float v = std::strtof(s, &end);
+        if (errno != 0 || end == s || *end != '\0' || !std::isfinite(v)) {
+            return false;
+        }
+        out = v;
+        return true;
+    }
+
+    static inline uint64_t make_key(uint32_t tensor_idx, uint64_t blk_idx) {
+        return ((uint64_t) tensor_idx << 40) | (blk_idx & ((1ull << 40) - 1));
+    }
+
+    const char * policy_name() const {
+        switch (policy) {
+            case eviction_policy::LRU:       return "lru";
+            case eviction_policy::CRF_ADMIT: return "crf_admit";
+            case eviction_policy::CRF:
+            default:                         return "crf";
+        }
+    }
+
+    static inline int32_t score_to_class(float sc) {
+        if (sc < 1.5f) {
+            return 0;
+        }
+        int32_t c = 1 + (int32_t) std::floor(std::log2(sc - 0.5f));
+        if (c < 1) {
+            c = 1;
+        }
+        if (c >= N_CLASSES) {
+            c = N_CLASSES - 1;
+        }
+        return c;
+    }
+
+    inline float decayed_score(float sc, uint64_t last_tick, uint64_t now) const {
+        if (now <= last_tick) {
+            return sc;
+        }
+        const float dt = (float) (now - last_tick);
+        if (dt > half_life * 20.0f) {
+            return 0.0f;
+        }
+        return sc * std::exp2(-dt / half_life);
+    }
+
+    inline float update_hist(uint64_t key) {
+        const size_t max_hist = std::max<size_t>(65536, (size_t) n_slots * 8);
+        if (hist.size() > max_hist) {
+            const uint64_t stale_span = (uint64_t) (half_life * 8.0f);
+            const uint64_t cutoff = cur_gen > stale_span ? cur_gen - stale_span : 0;
+            for (auto it = hist.begin(); it != hist.end(); ) {
+                if (it->second.last_tick < cutoff && index.find(it->first) == index.end()) {
+                    it = hist.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        crf_hist & h = hist[key];
+        if (h.last_tick == 0) {
+            h.score     = 1.0f;
+            h.last_tick = cur_gen;
+        } else if (h.last_tick != cur_gen) {
+            h.score     = decayed_score(h.score, h.last_tick, cur_gen) + 1.0f;
+            h.last_tick = cur_gen;
+        }
+        return h.score;
+    }
+
+    void init_metadata(size_t b_shift, size_t capacity_bytes, eviction_policy pol, float hl) {
+        block_shift = b_shift;
+        block_size  = 1ull << b_shift;
+        const size_t slots = capacity_bytes / block_size;
+        cap_bytes   = slots * block_size;
+        n_slots     = (int32_t) slots;
+        n_used      = 0;
+        cur_gen     = 1;
+        policy      = pol;
+        half_life   = std::clamp(hl, 8.0f, 1e7f);
+        head.fill(-1);
+        tail.fill(-1);
+        key_of.assign(n_slots, UINT64_MAX);
+        gen_of.assign(n_slots, 0);
+        score_of.assign(n_slots, 1.0f);
+        tick_of.assign(n_slots, 0);
+        class_of.assign(n_slots, 0);
+        prev.assign(n_slots, -1);
+        next.assign(n_slots, -1);
+        index.clear();
+        hist.clear();
+        index.reserve((size_t) n_slots * 2);
+        if (policy != eviction_policy::LRU) {
+            hist.reserve((size_t) n_slots * 4);
+        }
+        hits       = 0;
+        misses     = 0;
+        hit_bytes  = 0;
+        miss_bytes = 0;
+        bypasses   = 0;
+    }
+
+    bool init_with_pool(
+            uint8_t * ext_pinned_pool,
+            size_t cap_bytes_in,
+            size_t b_shift = DEFAULT_BLOCK_SHIFT,
+            eviction_policy pol = eviction_policy::CRF_ADMIT,
+            float hl = 512.0f) {
+        reset();
+        if (ext_pinned_pool == nullptr || b_shift < 12 || b_shift > 24) {
+            return false;
+        }
+        const size_t b_sz = 1ull << b_shift;
+        if (cap_bytes_in / b_sz < (size_t) MIN_SLOTS) {
+            return false;
+        }
+        pool      = ext_pinned_pool;
+        owns_pool = false;
+        is_pinned = true;
+        init_metadata(b_shift, cap_bytes_in, pol, hl);
+        return true;
+    }
+
+    bool init_owned(
+            size_t cap_bytes_in,
+            size_t b_shift = DEFAULT_BLOCK_SHIFT,
+            eviction_policy pol = eviction_policy::CRF_ADMIT,
+            float hl = 512.0f) {
+        reset();
+        if (b_shift < 12 || b_shift > 24) {
+            return false;
+        }
+        const size_t b_sz  = 1ull << b_shift;
+        const size_t slots = cap_bytes_in / b_sz;
+        if (slots < (size_t) MIN_SLOTS) {
+            return false;
+        }
+        const size_t aligned_bytes = slots * b_sz;
+        uint8_t * p = nullptr;
+#if defined(_WIN32)
+        p = (uint8_t *) _aligned_malloc(aligned_bytes, 2 * 1024 * 1024);
+#else
+        void * raw = nullptr;
+        if (posix_memalign(&raw, 2 * 1024 * 1024, aligned_bytes) == 0) {
+            p = (uint8_t *) raw;
+        }
+#endif
+        if (p == nullptr) {
+            return false;
+        }
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+        madvise(p, aligned_bytes, MADV_HUGEPAGE);
+#endif
+        volatile uint8_t * vp = p;
+        for (size_t off = 0; off < aligned_bytes; off += 4096) {
+            vp[off] = 0;
+        }
+        pool      = p;
+        owns_pool = true;
+        is_pinned = false;
+        init_metadata(b_shift, aligned_bytes, pol, hl);
+        return true;
+    }
+
+    inline bool enabled() const { return pool != nullptr && n_slots > 0; }
+
+    // Advance DMA generation and skip admitting wide prefill sweeps (>25% of cache capacity).
+    inline bool begin_step(size_t total_req_bytes) {
+        cur_gen++;
+        return total_req_bytes <= cap_bytes / 4;
+    }
+
+    inline void unlink(int32_t s) {
+        const int32_t c = class_of[s];
+        const int32_t p = prev[s];
+        const int32_t n = next[s];
+        if (p >= 0) next[p] = n; else head[c] = n;
+        if (n >= 0) prev[n] = p; else tail[c] = p;
+        prev[s] = -1;
+        next[s] = -1;
+    }
+
+    inline void push_front(int32_t s, int32_t c) {
+        class_of[s] = (uint8_t) c;
+        prev[s] = -1;
+        next[s] = head[c];
+        if (head[c] >= 0) prev[head[c]] = s; else tail[c] = s;
+        head[c] = s;
+    }
+
+    inline uint8_t * peek(uint64_t key) const {
+        const auto it = index.find(key);
+        if (it == index.end()) {
+            return nullptr;
+        }
+        return pool + (size_t) it->second * block_size;
+    }
+
+    inline uint8_t * lookup(uint64_t key) {
+        const auto it = index.find(key);
+        if (it == index.end()) {
+            return nullptr;
+        }
+        const int32_t s = it->second;
+        gen_of[s] = cur_gen;
+        if (policy == eviction_policy::LRU) {
+            if (s != head[0]) {
+                unlink(s);
+                push_front(s, 0);
+            }
+        } else {
+            const float sc = update_hist(key);
+            score_of[s] = sc;
+            tick_of[s]  = cur_gen;
+            const int32_t new_cls = score_to_class(sc);
+            if (new_cls != (int32_t) class_of[s] || s != head[new_cls]) {
+                unlink(s);
+                push_front(s, new_cls);
+            }
+        }
+        return pool + (size_t) s * block_size;
+    }
+
+    // Insert an aligned block into Tier-2 RAM; returns false if bypassed or all candidates are pinned in cur_gen.
+    inline bool insert(uint64_t key, const uint8_t * data, size_t n_valid) {
+        if (!enabled() || data == nullptr) {
+            return false;
+        }
+        const auto it = index.find(key);
+        if (it != index.end()) {
+            const int32_t s = it->second;
+            gen_of[s] = cur_gen;
+            if (policy == eviction_policy::LRU) {
+                if (s != head[0]) {
+                    unlink(s);
+                    push_front(s, 0);
+                }
+            } else {
+                const float sc = update_hist(key);
+                score_of[s] = sc;
+                tick_of[s]  = cur_gen;
+                const int32_t new_cls = score_to_class(sc);
+                if (new_cls != (int32_t) class_of[s] || s != head[new_cls]) {
+                    unlink(s);
+                    push_front(s, new_cls);
+                }
+            }
+            return true;
+        }
+
+        const float sc = (policy == eviction_policy::LRU) ? 1.0f : update_hist(key);
+        int32_t s = -1;
+        if (n_used < n_slots) {
+            s = n_used++;
+        } else if (policy == eviction_policy::LRU) {
+            int32_t cand = tail[0];
+            while (cand >= 0 && gen_of[cand] == cur_gen) {
+                cand = prev[cand];
+            }
+            if (cand < 0) {
+                return false;
+            }
+            s = cand;
+            unlink(s);
+            index.erase(key_of[s]);
+        } else {
+            int32_t  best_s    = -1;
+            float    best_live = 0.0f;
+            uint64_t best_tick = UINT64_MAX;
+            for (int32_t c = 0; c < N_CLASSES; ++c) {
+                int32_t cand = tail[c];
+                while (cand >= 0 && gen_of[cand] == cur_gen) {
+                    cand = prev[cand];
+                }
+                if (cand < 0) {
+                    continue;
+                }
+                const float live = decayed_score(score_of[cand], tick_of[cand], cur_gen);
+                if (best_s < 0 || live < best_live || (live == best_live && tick_of[cand] < best_tick)) {
+                    best_s    = cand;
+                    best_live = live;
+                    best_tick = tick_of[cand];
+                }
+            }
+            if (best_s < 0) {
+                return false;
+            }
+            if (policy == eviction_policy::CRF_ADMIT && sc < best_live) {
+                bypasses++;
+                return false;
+            }
+            s = best_s;
+            unlink(s);
+            index.erase(key_of[s]);
+        }
+
+        const size_t copy_n = std::min(n_valid, block_size);
+        uint8_t * dst = pool + (size_t) s * block_size;
+        std::memcpy(dst, data, copy_n);
+        if (copy_n < block_size) {
+            std::memset(dst + copy_n, 0, block_size - copy_n);
+        }
+        key_of[s]   = key;
+        gen_of[s]   = cur_gen;
+        score_of[s] = sc;
+        tick_of[s]  = cur_gen;
+        index[key]  = s;
+        const int32_t dst_cls = (policy == eviction_policy::LRU) ? 0 : score_to_class(sc);
+        push_front(s, dst_cls);
+        return true;
+    }
+
+    bool check_invariants() const {
+        if (!enabled()) {
+            return n_used == 0 && index.empty();
+        }
+        if (n_used < 0 || n_used > n_slots || (int32_t) index.size() != n_used) {
+            return false;
+        }
+        std::vector<uint8_t> seen((size_t) n_slots, 0);
+        int32_t total = 0;
+        for (int32_t c = 0; c < N_CLASSES; ++c) {
+            int32_t p = -1;
+            int32_t cur = head[c];
+            while (cur >= 0) {
+                if (cur >= n_slots || total >= n_slots) {
+                    return false;
+                }
+                if (seen[(size_t) cur] || prev[cur] != p || class_of[cur] != (uint8_t) c) {
+                    return false;
+                }
+                const auto it = index.find(key_of[cur]);
+                if (it == index.end() || it->second != cur) {
+                    return false;
+                }
+                seen[(size_t) cur] = 1;
+                p = cur;
+                cur = next[cur];
+                total++;
+            }
+            if (p != tail[c]) {
+                return false;
+            }
+        }
+        return total == n_used;
     }
 };

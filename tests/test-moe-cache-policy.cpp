@@ -915,6 +915,123 @@ static void check_prefetch_disabled_parity(testing & t) {
     });
 }
 
+static void test_tier2_ram_cache_lru_and_invariants(testing & t) {
+    t.test("tier2 LRU invariants, partial tail zero-fill, and eviction order", [&](testing & t) {
+        constexpr size_t B = 1ull << moe_tier2_ram_cache::DEFAULT_BLOCK_SHIFT; // 256 KiB
+        constexpr size_t N_SLOTS = 16;
+        moe_tier2_ram_cache cache;
+        t.assert_true("init_owned succeeds", cache.init_owned(N_SLOTS * B, moe_tier2_ram_cache::DEFAULT_BLOCK_SHIFT, moe_tier2_ram_cache::eviction_policy::LRU));
+        t.assert_true("initial invariants hold", cache.check_invariants());
+
+        std::vector<uint8_t> payload(B, 0);
+        for (uint64_t blk = 0; blk < N_SLOTS; ++blk) {
+            std::fill(payload.begin(), payload.end(), (uint8_t) (0x20u + blk));
+            const size_t n_valid = (blk == 5) ? (B / 2 + 17) : B;
+            const uint64_t key = moe_tier2_ram_cache::make_key(1, blk);
+            cache.begin_step(B);
+            t.assert_true("insert succeeds", cache.insert(key, payload.data(), n_valid));
+            t.assert_true("invariants hold after insert", cache.check_invariants());
+        }
+
+        // Verify partial tail block zero-fill and unaligned sub-block offset read.
+        const uint64_t key5 = moe_tier2_ram_cache::make_key(1, 5);
+        uint8_t * ptr5 = cache.peek(key5);
+        t.assert_true("partial block resident", ptr5 != nullptr);
+        if (ptr5 != nullptr) {
+            t.assert_true("unaligned valid byte matches", ptr5[B / 2 + 16] == (uint8_t) (0x20u + 5));
+            t.assert_true("tail padding zero-filled", ptr5[B / 2 + 17] == 0 && ptr5[B - 1] == 0);
+        }
+
+        // Touch block 0 so block 1 becomes the LRU victim.
+        cache.begin_step(B);
+        t.assert_true("lookup block 0 hits", cache.lookup(moe_tier2_ram_cache::make_key(1, 0)) != nullptr);
+        t.assert_true("invariants hold after lookup", cache.check_invariants());
+
+        std::fill(payload.begin(), payload.end(), (uint8_t) 0xEEu);
+        cache.begin_step(B);
+        t.assert_true("insert block 16 evicts LRU", cache.insert(moe_tier2_ram_cache::make_key(1, 16), payload.data(), B));
+        t.assert_true("block 0 preserved after touch", cache.peek(moe_tier2_ram_cache::make_key(1, 0)) != nullptr);
+        t.assert_true("block 1 evicted as LRU", cache.peek(moe_tier2_ram_cache::make_key(1, 1)) == nullptr);
+        t.assert_true("block 16 present", cache.peek(moe_tier2_ram_cache::make_key(1, 16)) != nullptr);
+        t.assert_true("invariants hold after eviction", cache.check_invariants());
+    });
+}
+
+static void test_tier2_ram_cache_crf_admit_and_decay(testing & t) {
+    t.test("tier2 CRF_ADMIT class promotion, cold scan bypass, and decay", [&](testing & t) {
+        constexpr size_t B = 1ull << 12; // 4 KiB blocks for fast ASan test
+        constexpr size_t N_SLOTS = 16;
+        std::vector<uint8_t> backing(N_SLOTS * B, 0);
+        moe_tier2_ram_cache cache;
+        t.assert_true("init_with_pool succeeds", cache.init_with_pool(backing.data(), backing.size(), 12, moe_tier2_ram_cache::eviction_policy::CRF_ADMIT, 64.0f));
+
+        std::vector<uint8_t> buf(B, 0x42u);
+        // Fill all 16 slots across distinct generations.
+        for (uint64_t blk = 0; blk < N_SLOTS; ++blk) {
+            cache.begin_step(B);
+            t.assert_true("fill insert ok", cache.insert(moe_tier2_ram_cache::make_key(0, blk), buf.data(), B));
+        }
+        // Promote every slot above score 1.0 so cold one-shot scans are bypassed by CRF_ADMIT.
+        for (int round = 0; round < 3; ++round) {
+            for (uint64_t blk = 0; blk < N_SLOTS; ++blk) {
+                cache.begin_step(B);
+                t.assert_true("hot lookup ok", cache.lookup(moe_tier2_ram_cache::make_key(0, blk)) != nullptr);
+            }
+        }
+        const int32_t s0 = cache.index.at(moe_tier2_ram_cache::make_key(0, 0));
+        t.assert_true("hot slot promoted above class 0", cache.class_of[s0] > 0);
+        t.assert_true("invariants hold after promotion", cache.check_invariants());
+
+        // Cold one-shot block should be bypassed when all resident slots have higher decayed score.
+        cache.begin_step(B);
+        const bool admitted_cold = cache.insert(moe_tier2_ram_cache::make_key(0, 99), buf.data(), B);
+        t.assert_true("CRF_ADMIT rejects cold one-shot block", !admitted_cold);
+        t.assert_true("bypasses counter incremented", cache.bypasses == 1);
+        t.assert_true("invariants hold after bypass", cache.check_invariants());
+
+        // Advance past many half-lives so stale hot scores decay below a fresh admission (sc=1.0).
+        for (int step = 0; step < 220; ++step) {
+            cache.begin_step(B);
+        }
+        const bool admitted_after_decay = cache.insert(moe_tier2_ram_cache::make_key(0, 100), buf.data(), B);
+        t.assert_true("decayed stale hot slot can be evicted", admitted_after_decay);
+        t.assert_true("new block resident after decay", cache.peek(moe_tier2_ram_cache::make_key(0, 100)) != nullptr);
+        t.assert_true("invariants hold after decay eviction", cache.check_invariants());
+    });
+}
+
+static void test_tier2_ram_cache_prefill_bypass_and_gen_pin(testing & t) {
+    t.test("tier2 wide-prefill bypass (>25%) and same-generation pin safety", [&](testing & t) {
+        constexpr size_t B = 1ull << 12; // 4 KiB
+        constexpr size_t N_SLOTS = 16;
+        std::vector<uint8_t> backing(N_SLOTS * B, 0);
+        moe_tier2_ram_cache cache;
+        t.assert_true("init_with_pool ok", cache.init_with_pool(backing.data(), backing.size(), 12, moe_tier2_ram_cache::eviction_policy::LRU, 64.0f));
+
+        t.assert_true("request <= 25% allows admission", cache.begin_step((N_SLOTS * B) / 4));
+        t.assert_true("request > 25% bypasses admission", !cache.begin_step((N_SLOTS * B) / 4 + 1));
+
+        std::vector<uint8_t> buf(B, 0x7Au);
+        // Touch all 16 slots in one generation so none may be evicted inside that same generation.
+        cache.begin_step(B);
+        for (uint64_t blk = 0; blk < N_SLOTS; ++blk) {
+            t.assert_true("gen-pin insert ok", cache.insert(moe_tier2_ram_cache::make_key(2, blk), buf.data(), B));
+        }
+        const bool extra = cache.insert(moe_tier2_ram_cache::make_key(2, N_SLOTS), buf.data(), B);
+        t.assert_true("no eviction inside same DMA generation", !extra);
+        t.assert_true("invariants hold under gen-pin", cache.check_invariants());
+
+        // Safe numeric env parser checks (reject trailing junk, empty, and overflow).
+        long long iv = 0;
+        float fv = 0.0f;
+        t.assert_true("parse_env_i64 accepts valid", moe_tier2_ram_cache::parse_env_i64("512", iv) && iv == 512);
+        t.assert_true("parse_env_i64 rejects trailing junk", !moe_tier2_ram_cache::parse_env_i64("512x", iv));
+        t.assert_true("parse_env_i64 rejects overflow", !moe_tier2_ram_cache::parse_env_i64("99999999999999999999999", iv));
+        t.assert_true("parse_env_f32 accepts valid", moe_tier2_ram_cache::parse_env_f32("128.5", fv) && fv == 128.5f);
+        t.assert_true("parse_env_f32 rejects nan", !moe_tier2_ram_cache::parse_env_f32("nan", fv));
+    });
+}
+
 int main() {
     testing t;
     t.test("normal_decode", [&](testing & t) { check_normal_decode(t); });
@@ -928,5 +1045,8 @@ int main() {
     t.test("prefetch_bijection_fuzz", [&](testing & t) { check_prefetch_bijection_fuzz(t); });
     t.test("prefetch_hit_rate_gain", [&](testing & t) { check_prefetch_hit_rate_gain(t); });
     t.test("prefetch_disabled_parity", [&](testing & t) { check_prefetch_disabled_parity(t); });
+    t.test("tier2_ram_cache_lru", [&](testing & t) { test_tier2_ram_cache_lru_and_invariants(t); });
+    t.test("tier2_ram_cache_crf_admit", [&](testing & t) { test_tier2_ram_cache_crf_admit_and_decay(t); });
+    t.test("tier2_ram_cache_prefill_pin", [&](testing & t) { test_tier2_ram_cache_prefill_bypass_and_gen_pin(t); });
     return t.summary();
 }
