@@ -1432,7 +1432,7 @@ const alts=Array.isArray(prev.alts)?prev.alts.slice():[{content:prev.content,tra
 alts.push({content:replyObj.content,trace:replyObj.trace,steps:replyObj.steps,meta:replyObj.meta})
 state.chatMessages[regenIdx]=Object.assign({},prev,replyObj,{alts,altIdx:alts.length-1})
 }else if(Array.isArray(state.chatMessages)){
-if(replyObj.content||replyObj.trace){if(fullPrompt)state.chatMessages.push({role:'user',content:fullPrompt.slice(0,16384)});state.chatMessages.push(replyObj);if(state.chatMessages.length>40)state.chatMessages=state.chatMessages.slice(-40);state.runnerPrompt='';state.attachments=[]}
+if(replyObj.content){if(fullPrompt)state.chatMessages.push({role:'user',content:fullPrompt.slice(0,16384)});state.chatMessages.push(replyObj);if(state.chatMessages.length>40)state.chatMessages=state.chatMessages.slice(-40);state.runnerPrompt='';state.attachments=[]}
 }
 saveThreads()
 }catch(err){
