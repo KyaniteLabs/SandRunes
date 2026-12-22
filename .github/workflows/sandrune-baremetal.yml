@@ -3,6 +3,10 @@ name: SandRunes Bare-Metal CI
 permissions:
   contents: read
 
+concurrency:
+  group: baremetal-ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 on:
   push:
     branches: [main]
@@ -33,12 +37,13 @@ jobs:
 
       - name: Run bare-metal Python unit & CLI tests
         run: |
+          python3 -m pip install --quiet pyflakes pyyaml
           python3 -m py_compile baremetal/cli.py baremetal/host/image.py baremetal/host/compare.py baremetal/host/run_qemu.py tools/sandrune/evolve/baremetal_cpu_eval.py
           python3 -m unittest discover -s baremetal/tests -p "test_*.py" -v
           python3 -O -m unittest discover -s baremetal/tests -p "test_*.py" -v
           python3 -m unittest tools/sandrune/evolve/test_baremetal_cpu_eval.py -v
           python3 -O -m unittest tools/sandrune/evolve/test_baremetal_cpu_eval.py -v
-          python3 tools/sandrune/preflight_check.py --skip-formal
+          python3 tools/sandrune/preflight_check.py --skip-formal --strict-invariants
 
   uefi-qemu-parity:
     runs-on: ubuntu-24.04

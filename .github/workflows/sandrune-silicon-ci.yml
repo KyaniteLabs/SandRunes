@@ -28,7 +28,7 @@ permissions:
 
 concurrency:
   group: silicon-ci-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   vulkan-lavapipe-verify:
@@ -41,21 +41,34 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            cmake build-essential libvulkan-dev glslc glslang-tools \
+            cmake ninja-build ccache build-essential libvulkan-dev glslc glslang-tools \
             spirv-headers mesa-vulkan-drivers vulkan-tools
+          ccache --set-config cache_dir="$HOME/.cache/ccache"
+          ccache --set-config max_size=1G
 
-      - name: Build test-backend-ops with GGML_VULKAN=ON
+      - name: Restore ccache (lavapipe)
+        uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-lavapipe-${{ runner.os }}-v1-${{ hashFiles('CMakeLists.txt', 'ggml/CMakeLists.txt', 'ggml/src/ggml-vulkan/CMakeLists.txt') }}
+          restore-keys: ccache-lavapipe-${{ runner.os }}-v1-
+
+      - name: Build Vulkan test targets with GGML_VULKAN=ON
         run: |
-          cmake -B build-vk -DCMAKE_BUILD_TYPE=Release \
+          cmake -B build-vk -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DGGML_VULKAN=ON -DBUILD_SHARED_LIBS=ON \
-            -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=OFF
-          cmake --build build-vk -j "$(nproc)" --target test-backend-ops
+            -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=OFF \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          cmake --build build-vk -j "$(nproc)" --target test-backend-ops test-vk-prefill-fusion test-vk-soa-integrity test-vk-fusion
 
-      - name: Run targeted Vulkan backend-ops on Mesa lavapipe (zero physical GPU)
+      - name: Run targeted Vulkan backend-ops & fusion suites on Mesa lavapipe (zero physical GPU)
         run: |
           set -euo pipefail
           ICD="$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -n 1)"
           echo "Using lavapipe ICD: ${ICD}"
+          ./build-vk/bin/test-vk-prefill-fusion
+          VK_ICD_FILENAMES="${ICD}" GGML_VK_VISIBLE_DEVICES=0 ./build-vk/bin/test-vk-soa-integrity
+          VK_ICD_FILENAMES="${ICD}" GGML_VK_VISIBLE_DEVICES=0 ./build-vk/bin/test-vk-fusion --mode parity
           # GGML_VK_VISIBLE_DEVICES=0 explicitly selects the software lavapipe Vulkan device
           # (ggml-vulkan skips CPU-type Vulkan devices by default when unspecified).
           for op in RMS_NORM ROPE ADD; do
@@ -70,35 +83,41 @@ jobs:
           rm -f "${LOG_MM}"
 
   qemu-aarch64-cpu-verify:
-    name: ARM64 CPU Kernels (QEMU user-mode aarch64 +dotprod+fp16)
-    runs-on: ubuntu-24.04
+    name: ARM64 CPU Kernels (native ubuntu-24.04-arm)
+    runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - name: Install aarch64 cross-toolchain and qemu-user
+      - name: Install native ARM64 build tools
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            cmake gcc-aarch64-linux-gnu g++-aarch64-linux-gnu qemu-user
+            cmake ninja-build ccache build-essential
+          ccache --set-config cache_dir="$HOME/.cache/ccache"
+          ccache --set-config max_size=512M
 
-      - name: Cross-compile test-backend-ops for aarch64-linux-gnu
+      - name: Restore ccache (arm64)
+        uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-arm64-${{ runner.os }}-v1-${{ hashFiles('CMakeLists.txt', 'ggml/CMakeLists.txt', 'ggml/src/ggml-cpu/CMakeLists.txt') }}
+          restore-keys: ccache-arm64-${{ runner.os }}-v1-
+
+      - name: Build test-backend-ops natively on ARM64
         run: |
-          cmake -B build-arm64 -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_SYSTEM_NAME=Linux \
-            -DCMAKE_SYSTEM_PROCESSOR=aarch64 \
-            -DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc \
-            -DCMAKE_CXX_COMPILER=aarch64-linux-gnu-g++ \
+          cmake -B build-arm64 -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_C_FLAGS="-march=armv8.2-a+dotprod+fp16" \
             -DCMAKE_CXX_FLAGS="-march=armv8.2-a+dotprod+fp16" \
             -DGGML_NATIVE=OFF -DBUILD_SHARED_LIBS=OFF \
-            -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=OFF
+            -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=OFF \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build build-arm64 -j "$(nproc)" --target test-backend-ops
 
-      - name: Execute ARM64 CPU ops under QEMU
+      - name: Execute ARM64 CPU ops natively
         run: |
           set -euo pipefail
           LOG_FILE="$(mktemp)"
-          qemu-aarch64 -L /usr/aarch64-linux-gnu ./build-arm64/bin/test-backend-ops test -b CPU -o RMS_NORM 2>&1 | tee "${LOG_FILE}"
+          ./build-arm64/bin/test-backend-ops test -b CPU -o RMS_NORM 2>&1 | tee "${LOG_FILE}"
           grep -E "[1-9][0-9]*/[1-9][0-9]* tests passed" "${LOG_FILE}" >/dev/null
           rm -f "${LOG_FILE}"
 

@@ -3,24 +3,36 @@ name: SandRunes iOS CI
 permissions:
   contents: read
 
+concurrency:
+  group: ios-ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 on:
   push:
     branches: [main]
     paths:
       - "mobile/ios/**"
+      - "mobile/common/**"
+      - "mobile/tests/**"
       - "src/models/kyanite_engram_v2.hpp"
       - "src/llama-model-loader.cpp"
       - "ggml/src/ggml-metal/**"
       - "tools/sandrune/test_ios_portability.py"
+      - "tools/sandrune/test_bench_metal_roof.py"
+      - "tools/sandrune/test_wave2_isa_and_profiles.py"
       - ".github/workflows/sandrune-ios.yml"
   pull_request:
     branches: [main]
     paths:
       - "mobile/ios/**"
+      - "mobile/common/**"
+      - "mobile/tests/**"
       - "src/models/kyanite_engram_v2.hpp"
       - "src/llama-model-loader.cpp"
       - "ggml/src/ggml-metal/**"
       - "tools/sandrune/test_ios_portability.py"
+      - "tools/sandrune/test_bench_metal_roof.py"
+      - "tools/sandrune/test_wave2_isa_and_profiles.py"
       - ".github/workflows/sandrune-ios.yml"
   workflow_dispatch:
 
@@ -32,10 +44,10 @@ jobs:
         shell: bash -euo pipefail {0}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Setup Python 3.12
-        uses: actions/setup-python@0b93645e9fea7318ecaed2b359559ac225c90a2b # v5.3.0
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
 
@@ -198,7 +210,16 @@ jobs:
             -o "${RUNNER_TEMP}/test-mobile-sampler"
           "${RUNNER_TEMP}/test-mobile-sampler"
 
-      - name: Run host iOS portability unit tests (python3 and python3 -O)
+      - name: Build and run test-metal-graph-optimize (macOS Metal)
         run: |
-          python3 -m unittest -v tools/sandrune/test_ios_portability.py
+          cmake -B "${RUNNER_TEMP}/build-macos-metal" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DGGML_METAL=ON -DBUILD_SHARED_LIBS=OFF \
+            -DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_EXAMPLES=OFF
+          cmake --build "${RUNNER_TEMP}/build-macos-metal" -j "$(sysctl -n hw.ncpu)" --target test-metal-graph-optimize
+          "${RUNNER_TEMP}/build-macos-metal/bin/test-metal-graph-optimize"
+
+      - name: Run host iOS portability and Darwin-only Python unit tests (python3 and python3 -O)
+        run: |
+          python3 -m unittest -v tools/sandrune/test_ios_portability.py tools/sandrune/test_bench_metal_roof.py tools/sandrune/test_wave2_isa_and_profiles.py
           python3 -O -m unittest -v tools/sandrune/test_ios_portability.py
