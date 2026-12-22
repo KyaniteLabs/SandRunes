@@ -1097,12 +1097,92 @@ public final class SandruneRemoteChatClient: NSObject, URLSessionTaskDelegate, @
         pattern: #"(?is)<(think|thinking)>.*?(?:</\1>|$)"#
     )
 
-    /// Strips `<think>...</think>` blocks from prior assistant messages before sending Turn 2+ history.
+    private static let thinkingCaptureRegex = try! NSRegularExpression(
+        pattern: #"(?is)<(think|thinking)>(.*?)(?:</\1>|$)"#
+    )
+
+    /// Strips `<think>...</think>` blocks from text for display or non-reasoning consumers.
     public static func stripThinkingBlocks(_ text: String) -> String {
         let range = NSRange(text.startIndex..., in: text)
         return thinkingBlockRegex
             .stringByReplacingMatches(in: text, range: range, withTemplate: "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Splits a stored assistant message into `(reasoning, visibleContent)` so multi-turn
+    /// requests can replay `reasoning_content` verbatim (preserving Mamba-2/hybrid Turn 2
+    /// prompt caches on `preserve_reasoning=true` templates like Cascade-3 while templates
+    /// that drop historical thinking ignore `reasoning_content` cleanly).
+    public static func splitThinkingContent(_ text: String) -> (reasoning: String?, content: String) {
+        let nsText = text as NSString
+        let fullRange = NSRange(location: 0, length: nsText.length)
+        var reasoningParts: [String] = []
+        for match in thinkingCaptureRegex.matches(in: text, range: fullRange) {
+            if match.numberOfRanges >= 3 {
+                let r = match.range(at: 2)
+                if r.location != NSNotFound {
+                    let piece = nsText.substring(with: r).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !piece.isEmpty {
+                        reasoningParts.append(piece)
+                    }
+                }
+            }
+        }
+        let visible = stripThinkingBlocks(text)
+        let joined = reasoningParts.joined(separator: "\n")
+        return (joined.isEmpty ? nil : joined, visible)
+    }
+
+    /// Builds the OpenAI-compatible `/v1/chat/completions` JSON dictionary.
+    /// Sampling fields (`temperature`, `top_p`) are omitted when `nil` so the server's
+    /// model-calibrated profile governs instead of being overridden by generic mobile defaults.
+    public static func buildChatPayload(
+        model: String,
+        draft: String,
+        history: [SandruneChatMessage],
+        maxTokens: Int32,
+        temperature: Float? = nil,
+        topP: Float? = nil
+    ) -> [String: Any] {
+        var apiMessages: [[String: String]] = []
+        for msg in history where msg.role == .user || msg.role == .assistant {
+            if msg.role == .assistant {
+                let split = splitThinkingContent(msg.content)
+                var entry: [String: String] = ["role": msg.role.rawValue]
+                if !split.content.isEmpty {
+                    entry["content"] = split.content
+                } else if split.reasoning != nil {
+                    entry["content"] = ""
+                }
+                if let r = split.reasoning, !r.isEmpty {
+                    entry["reasoning_content"] = r
+                }
+                if entry["content"] != nil {
+                    apiMessages.append(entry)
+                }
+            } else {
+                let cleaned = msg.content.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cleaned.isEmpty {
+                    apiMessages.append(["role": msg.role.rawValue, "content": cleaned])
+                }
+            }
+        }
+        apiMessages.append(["role": "user", "content": draft])
+
+        var payloadObj: [String: Any] = [
+            "model": model.isEmpty ? "local" : model,
+            "messages": apiMessages,
+            "max_tokens": Int(max(1, maxTokens)),
+            "stream": true,
+            "stream_options": ["include_usage": true],
+        ]
+        if let temp = temperature {
+            payloadObj["temperature"] = Double(temp)
+        }
+        if let tp = topP {
+            payloadObj["top_p"] = Double(tp)
+        }
+        return payloadObj
     }
 
     /// Combines streamed `reasoning_content` and visible `content` so the mobile UI can render
@@ -1129,8 +1209,8 @@ public final class SandruneRemoteChatClient: NSObject, URLSessionTaskDelegate, @
 
     private lazy var session: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = 90
-        cfg.timeoutIntervalForResource = 300
+        cfg.timeoutIntervalForRequest = 180
+        cfg.timeoutIntervalForResource = 600
         cfg.waitsForConnectivity = false
         cfg.httpShouldSetCookies = false
         cfg.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
@@ -1497,8 +1577,8 @@ public final class SandruneRemoteChatClient: NSObject, URLSessionTaskDelegate, @
         draft: String,
         history: [SandruneChatMessage],
         maxTokens: Int32,
-        temperature: Float,
-        topP: Float,
+        temperature: Float? = nil,
+        topP: Float? = nil,
         onToken: (@MainActor @Sendable (String) -> Void)? = nil
     ) async throws -> (output: String, timing: SandruneReplyTiming) {
         // Fail closed: a client-only node has no inference server, so never open a chat stream to it.
@@ -1513,26 +1593,14 @@ public final class SandruneRemoteChatClient: NSObject, URLSessionTaskDelegate, @
             expectedPinnedIP: peer.pinnedIP
         )
         let baseURL = resolved.url
-        var apiMessages: [[String: String]] = []
-        for msg in history where msg.role == .user || msg.role == .assistant {
-            let cleaned = (msg.role == .assistant)
-                ? Self.stripThinkingBlocks(msg.content)
-                : msg.content.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !cleaned.isEmpty {
-                apiMessages.append(["role": msg.role.rawValue, "content": cleaned])
-            }
-        }
-        apiMessages.append(["role": "user", "content": draft])
-
-        let payloadObj: [String: Any] = [
-            "model": peer.activeModel.isEmpty ? "local" : peer.activeModel,
-            "messages": apiMessages,
-            "max_tokens": Int(max(1, maxTokens)),
-            "temperature": Double(temperature),
-            "top_p": Double(topP),
-            "stream": true,
-            "stream_options": ["include_usage": true],
-        ]
+        let payloadObj = Self.buildChatPayload(
+            model: peer.activeModel,
+            draft: draft,
+            history: history,
+            maxTokens: maxTokens,
+            temperature: temperature,
+            topP: topP
+        )
         let cleanToken = try Self.sanitizeBearerToken(token)
         let bodyData = try JSONSerialization.data(withJSONObject: payloadObj)
 
@@ -1555,7 +1623,7 @@ public final class SandruneRemoteChatClient: NSObject, URLSessionTaskDelegate, @
                 hostHeader: resolved.hostHeader ?? resolved.canonicalHost,
                 headers: hdrs,
                 body: bodyData,
-                timeoutSeconds: 90.0
+                timeoutSeconds: 300.0
             )
             if code == 401 || code == 403 { throw SandruneMeshError.unauthorized }
             guard code == 200 else {
@@ -1652,7 +1720,7 @@ public final class SandruneRemoteChatClient: NSObject, URLSessionTaskDelegate, @
             #endif
         }
 
-        var req = URLRequest(url: baseURL.appendingPathComponent("v1/chat/completions"), timeoutInterval: 90)
+        var req = URLRequest(url: baseURL.appendingPathComponent("v1/chat/completions"), timeoutInterval: 300)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
