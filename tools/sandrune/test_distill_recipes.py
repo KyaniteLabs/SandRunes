@@ -722,5 +722,67 @@ class TestCliAndSourceHygiene(unittest.TestCase):
                 self.assertNotEqual(node.module, "subprocess")
 
 
+    def test_smol_playbook_options_and_fail_closed_validation(self) -> None:
+        recipe = dr.build_distillation_recipe(
+            "logit_kd",
+            **_base_recipe_kwargs(
+                lr_schedule="wsd_1sqrt",
+                on_policy_ratio=0.5,
+                think_mix_ratio=0.85,
+                preference_loss="apo_zero",
+                z_loss_weight=1e-4,
+                exclude_embed_weight_decay=True,
+            ),
+        )
+        hp = recipe["hyperparameters"]
+        sched = hp["lr_schedule"]
+        self.assertEqual(sched["name"], "wsd_1sqrt")
+        self.assertEqual(sched["cooldown_shape"], "1-sqrt")
+        self.assertTrue(sched["branchable_checkpoints"])
+        self.assertAlmostEqual(
+            sched["warmup_ratio"] + sched["stable_ratio"] + sched["decay_ratio"], 1.0, places=6
+        )
+        self.assertTrue(hp["exclude_embed_weight_decay"])
+        self.assertAlmostEqual(hp["think_mix_ratio"], 0.85, places=6)
+        self.assertAlmostEqual(recipe["loss"]["on_policy_ratio"], 0.5, places=6)
+        self.assertEqual(recipe["loss"]["preference_loss"], "apo_zero")
+        self.assertAlmostEqual(recipe["loss"]["z_loss_weight"], 1e-4, places=8)
+        recs = " ".join(recipe["recommendations"])
+        self.assertIn("On-policy KD", recs)
+        self.assertIn("Dual-mode calibration mix", recs)
+        self.assertIn("apo_zero", recs)
+        self.assertIn("WSD schedule", recs)
+
+        rc, out, err = _run_cli([
+            "recipe", "--family", "drafter_dflash2",
+            "--teacher-id", "qwen4", "--student-id", "dflash2",
+            "--teacher-params-b", "35", "--student-params-b", "0.4", "--vram-gib", "48",
+            "--lr-schedule", "wsd", "--on-policy-ratio", "0.25",
+            "--think-mix-ratio", "0.15", "--preference-loss", "apo_down",
+            "--z-loss-weight", "0.0001", "--json",
+        ])
+        self.assertEqual(rc, 0, err)
+        parsed = json.loads(out)
+        self.assertEqual(parsed["hyperparameters"]["lr_schedule"]["name"], "wsd")
+        self.assertEqual(parsed["hyperparameters"]["lr_schedule"]["cooldown_shape"], "linear")
+        self.assertEqual(parsed["loss"]["preference_loss"], "apo_down")
+
+        for bad_kwargs in (
+            {"lr_schedule": "step_bogus"},
+            {"preference_loss": "simpo_bogus"},
+            {"on_policy_ratio": 1.5},
+            {"on_policy_ratio": -0.1},
+            {"on_policy_ratio": True},
+            {"think_mix_ratio": 1.1},
+            {"think_mix_ratio": -0.01},
+            {"z_loss_weight": -1e-4},
+            {"exclude_embed_weight_decay": "yes"},
+        ):
+            with self.subTest(bad_kwargs=bad_kwargs):
+                with self.assertRaises(dr.DistillRecipeError) as ctx:
+                    dr.build_distillation_recipe("logit_kd", **_base_recipe_kwargs(**bad_kwargs))
+                self.assertEqual(ctx.exception.code, dr.ERROR_INVALID_INPUT)
+
+
 if __name__ == "__main__":
     unittest.main()

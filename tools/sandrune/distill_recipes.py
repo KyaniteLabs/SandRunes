@@ -162,6 +162,12 @@ KL_SMOOTH_EPS = 1e-12
 UTF8_BOM_BYTES = b"\xef\xbb\xbf"
 UTF8_BOM_STR = "\ufeff"
 
+LR_SCHEDULES: tuple[str, ...] = ("cosine", "wsd", "wsd_1sqrt")
+PREFERENCE_LOSSES: tuple[str, ...] = ("none", "dpo", "apo_zero", "apo_down")
+DEFAULT_WSD_WARMUP_RATIO = 0.05
+DEFAULT_WSD_DECAY_RATIO = 0.15
+DEFAULT_Z_LOSS_WEIGHT = 1e-4
+
 
 class DistillRecipeError(ValueError):
     """Fail-closed exception carrying a stable error code."""
@@ -791,6 +797,12 @@ def build_distillation_recipe(
     lora_rank: int = 16,
     dataset_tokens_m: float = 50.0,
     output_dir: str = "./out",
+    lr_schedule: str = "cosine",
+    on_policy_ratio: float = 0.0,
+    think_mix_ratio: float | None = None,
+    preference_loss: str = "none",
+    z_loss_weight: float = 0.0,
+    exclude_embed_weight_decay: bool = True,
 ) -> dict[str, Any]:
     """Build a deterministic distillation, drafter, kloop, or LoRA merge recipe."""
     if not isinstance(family, str) or family not in FAMILY_SPECS:
@@ -798,6 +810,32 @@ def build_distillation_recipe(
             ERROR_INVALID_INPUT,
             f"unknown recipe family {family!r}; expected one of {', '.join(RECIPE_FAMILIES)}",
         )
+    if not isinstance(lr_schedule, str) or lr_schedule not in LR_SCHEDULES:
+        raise DistillRecipeError(
+            ERROR_INVALID_INPUT,
+            f"unknown lr_schedule {lr_schedule!r}; expected one of {', '.join(LR_SCHEDULES)}",
+        )
+    if not isinstance(preference_loss, str) or preference_loss not in PREFERENCE_LOSSES:
+        raise DistillRecipeError(
+            ERROR_INVALID_INPUT,
+            f"unknown preference_loss {preference_loss!r}; expected one of {', '.join(PREFERENCE_LOSSES)}",
+        )
+    if not isinstance(exclude_embed_weight_decay, bool):
+        raise DistillRecipeError(
+            ERROR_INVALID_INPUT,
+            f"exclude_embed_weight_decay must be a bool (got {type(exclude_embed_weight_decay).__name__})",
+        )
+    valid_on_policy = _require_bool_free_number(
+        on_policy_ratio, "on_policy_ratio", min_value=0.0, max_value=1.0
+    )
+    valid_think_mix: float | None = None
+    if think_mix_ratio is not None:
+        valid_think_mix = _require_bool_free_number(
+            think_mix_ratio, "think_mix_ratio", min_value=0.0, max_value=1.0
+        )
+    valid_z_loss = _require_bool_free_number(
+        z_loss_weight, "z_loss_weight", min_value=0.0, max_value=1.0
+    )
     safe_teacher = _validate_identifier(teacher_id, "teacher_id")
     safe_student = _validate_identifier(student_id, "student_id")
     t_params = _require_bool_free_number(
@@ -862,6 +900,59 @@ def build_distillation_recipe(
     batch_tokens = spec["default_batch_tokens"]
     total_steps = 0 if batch_tokens <= 0 else max(1, int(math.ceil((tokens_m * 1e6) / batch_tokens)))
 
+    is_merge = family == "lora_merge_export"
+    warmup_ratio = 0.0 if is_merge else DEFAULT_WSD_WARMUP_RATIO
+    if is_merge:
+        schedule_obj: dict[str, Any] = {
+            "name": lr_schedule,
+            "warmup_ratio": 0.0,
+            "stable_ratio": 0.0,
+            "decay_ratio": 0.0,
+            "cooldown_shape": "none",
+            "branchable_checkpoints": False,
+        }
+    elif lr_schedule in ("wsd", "wsd_1sqrt"):
+        decay_ratio = DEFAULT_WSD_DECAY_RATIO
+        stable_ratio = round(1.0 - warmup_ratio - decay_ratio, 6)
+        schedule_obj = {
+            "name": lr_schedule,
+            "warmup_ratio": warmup_ratio,
+            "stable_ratio": stable_ratio,
+            "decay_ratio": decay_ratio,
+            "cooldown_shape": "1-sqrt" if lr_schedule == "wsd_1sqrt" else "linear",
+            "branchable_checkpoints": True,
+        }
+    else:
+        schedule_obj = {
+            "name": "cosine",
+            "warmup_ratio": warmup_ratio,
+            "stable_ratio": 0.0,
+            "decay_ratio": round(1.0 - warmup_ratio, 6),
+            "cooldown_shape": "cosine",
+            "branchable_checkpoints": False,
+        }
+
+    if valid_on_policy > 0.0 and not is_merge:
+        recommendations.append(
+            f"On-policy KD ratio={valid_on_policy:.2f}: sample student rollouts and score with teacher logits "
+            "to reduce exposure bias and catastrophic forgetting (SmolLM3 / Qwen3 / Thinking Machines recipe)."
+        )
+    if valid_think_mix is not None and not is_merge:
+        recommendations.append(
+            f"Dual-mode calibration mix: {valid_think_mix:.2%} /think traces paired with "
+            f"{(1.0 - valid_think_mix):.2%} /no_think anchor samples to protect base perplexity."
+        )
+    if preference_loss in ("apo_zero", "apo_down") and not is_merge:
+        recommendations.append(
+            f"Anchored preference loss ({preference_loss}): scan LR 5x-20x below SFT LR and beta in [0.1, 0.5] "
+            "for 1 epoch to anchor chosen likelihoods and reduce <think> degeneration loops."
+        )
+    if lr_schedule in ("wsd", "wsd_1sqrt") and not is_merge:
+        recommendations.append(
+            f"WSD schedule ({lr_schedule}): branchable checkpoints with {DEFAULT_WSD_DECAY_RATIO:.0%} "
+            "final cooldown decay safe for hard-capped cloud/Kaggle runs."
+        )
+
     export_commands = _build_export_commands(
         family=family,
         output_dir=safe_out_dir,
@@ -895,7 +986,12 @@ def build_distillation_recipe(
         "export_format": spec["export_format"],
         "vram_budget": vram_plan,
         "vram_candidates": candidates,
-        "loss": loss_obj,
+        "loss": {
+            **loss_obj,
+            "on_policy_ratio": round(valid_on_policy, 6) if not is_merge else 0.0,
+            "preference_loss": "none" if is_merge else preference_loss,
+            "z_loss_weight": round(valid_z_loss, 8) if not is_merge else 0.0,
+        },
         "hyperparameters": {
             "seq_len": valid_seq_len,
             "lora_rank": rank,
@@ -904,7 +1000,10 @@ def build_distillation_recipe(
             "target_modules": list(spec["target_modules"]),
             "learning_rate": spec["default_lr"],
             "weight_decay": 0.01 if family != "lora_merge_export" else 0.0,
-            "warmup_ratio": 0.05 if family != "lora_merge_export" else 0.0,
+            "exclude_embed_weight_decay": exclude_embed_weight_decay,
+            "warmup_ratio": warmup_ratio,
+            "lr_schedule": schedule_obj,
+            "think_mix_ratio": round(valid_think_mix, 6) if valid_think_mix is not None else None,
             "micro_batch_size": 1,
             "global_batch_tokens": batch_tokens,
             "dataset_tokens_m": tokens_m,
@@ -1259,6 +1358,12 @@ def _build_parser() -> _StrictArgumentParser:
     p_recipe.add_argument("--lora-rank", default="16")
     p_recipe.add_argument("--dataset-tokens-m", default="50.0")
     p_recipe.add_argument("--output-dir", default="./out")
+    p_recipe.add_argument("--lr-schedule", default="cosine")
+    p_recipe.add_argument("--on-policy-ratio", default="0.0")
+    p_recipe.add_argument("--think-mix-ratio", default=None)
+    p_recipe.add_argument("--preference-loss", default="none")
+    p_recipe.add_argument("--z-loss-weight", default="0.0")
+    p_recipe.add_argument("--allow-embed-weight-decay", action="store_true")
     p_recipe.add_argument("--json", action="store_true")
 
     p_eval = sub.add_parser("eval", help="Evaluate a distillation checkpoint")
@@ -1292,6 +1397,12 @@ def _run_recipe_cmd(args: argparse.Namespace) -> dict[str, Any]:
             lora_rank=obj.get("lora_rank", 16),
             dataset_tokens_m=obj.get("dataset_tokens_m", 50.0),
             output_dir=obj.get("output_dir", "./out"),
+            lr_schedule=obj.get("lr_schedule", "cosine"),
+            on_policy_ratio=obj.get("on_policy_ratio", 0.0),
+            think_mix_ratio=obj.get("think_mix_ratio", None),
+            preference_loss=obj.get("preference_loss", "none"),
+            z_loss_weight=obj.get("z_loss_weight", 0.0),
+            exclude_embed_weight_decay=obj.get("exclude_embed_weight_decay", True),
         )
     missing = [
         flag for flag, val in (
@@ -1322,6 +1433,16 @@ def _run_recipe_cmd(args: argparse.Namespace) -> dict[str, Any]:
         lora_rank=_parse_cli_int(args.lora_rank, "lora_rank"),
         dataset_tokens_m=_parse_cli_number(args.dataset_tokens_m, "dataset_tokens_m"),
         output_dir=args.output_dir,
+        lr_schedule=args.lr_schedule,
+        on_policy_ratio=_parse_cli_number(args.on_policy_ratio, "on_policy_ratio"),
+        think_mix_ratio=(
+            _parse_cli_number(args.think_mix_ratio, "think_mix_ratio")
+            if args.think_mix_ratio is not None
+            else None
+        ),
+        preference_loss=args.preference_loss,
+        z_loss_weight=_parse_cli_number(args.z_loss_weight, "z_loss_weight"),
+        exclude_embed_weight_decay=not bool(args.allow_embed_weight_decay),
     )
 
 
