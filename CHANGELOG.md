@@ -2,6 +2,21 @@
 
 All notable changes to **SandRunes** (`KyaniteLabs/SandRunes`) are documented in this file.
 
+## [1.0.0] - Unreleased
+
+**Cross-Surface UX & Fleet Mesh Parity, Durable Sessions & Trajectory Receipts, Zero-Token System-1 Routing, Fail-Closed NOCA/SWM Skill Compilation, and CI/CD Hardening** (PRs #308-#311; release tag pending final approval).
+
+### Added & Changed
+
+- **Durable Cross-Device Sessions & 2-Role Pairing (`tools/sandrune/session_store.py`, `ui_server.py`, `mesh_router.py`, `sandrune`):** Added `0700`/`0600` `O_NOFOLLOW` `flock`-guarded append-only JSONL sessions with monotonic `seq`, source tags (`user`, `assistant`, `router`, `systemone`, `model:thinking`, `sandbox:sr`, `mcp`, `receipt`), `GET/POST /api/sessions` cursor resume (`?after_seq=N`), `sandrunes chat --session`, and `sandrunes pair --role chat|admin` emitting `sandrunes://pair?...` URIs.
+- **Zero-Token System-1 & Fail-Closed NOCA/SWM Primitives (`tools/sandrune/mcp_bridge.py`, `tools/sandrune/code_mode.py`, `mesh_router.py`):** Added `POST /v1/systemone` (`usage.output_tokens == 0`) routing and `sr.systemone` SDK binding, canonical SHA-256 `expected_state_hash` fail-closed MCP preconditions (`PreconditionFailedError` before RPC), and `@swm_skill` / `SWMSkillRegistry` enforcing MDL compression, counterfactual gates, and first-violation postcondition auto-quarantine.
+- **Cross-Surface UX Remediation (CLI, TUI, Web GUI, iPhone/iPad, Android):**
+  - **CLI:** Added 4-tier Quickstart epilog, filled all 9 blank subparser help descriptions, organized `serve --help` into 5 argument groups, deduplicated `peers` (`aliases=["mesh"]`), added `serve --status`/`--stop` PID+fingerprint daemon lifecycle, blocked zero-flag systemd writes on macOS, added `rm --yes`/TTY guard, auto-installed default Web GUI bundle on `ui serve`, and added `chat` `/help` + clean `KeyboardInterrupt` exit.
+  - **TUI:** Preserved `target_peer` and `history` across turns while clearing `draft`, stopped `Esc` on main dashboard from quitting, mapped `Space` in popups to page down, added cross-OS `ps -axo` `llama-server` detection, and synced `--view` and `HELP_TEXT`.
+  - **Web GUI:** Fixed non-loopback Tailnet chat `403` deadlock via `/api/health` `loopback_client` auto-guard, added `<=1120px`/`<=780px` slide-over drawers with close buttons, inline `.chatErrBanner`, honest offline empty state, bearer token + `sandrunes://pair` inputs, collapsible `TRAJECTORY RECEIPT` drawer + session sync, `localhost:<port>` STT parity, `Cmd+K` arrow/Enter keyboard navigation, and `Models` tab probing.
+  - **iPhone/iPad & Android:** Added Stop/Cancel generation controls, live Android `onDelta` streaming preview and `<THINKING TRACE>` display, Android `SandruneMeshClient` LAN discovery + saved peers + `sandrunes://pair` pairing + `BackHandler` + editable persisted runtime settings + reference-spec catalog badging, iOS Keychain token persistence + `chatEligibleMeshPeers` filtering + duplicate iPad card removal + `UserDefaults` persistence (default `temperature = 0.7`, `maxTokens = 1024`), `.keng` sibling import, and staged model deletion on both platforms.
+- **Verification & Docs:** Added `tools/sandrune/test_v1_uat_journeys.py`, `test_durable_sessions_and_pairing.py`, `test_mcp_preconditions.py`, `test_swm_skills.py`, and `docs/sandrune/AGENTIC-HARNESS-PATTERNS.md`; refreshed `README.md`, `llms.txt`, and `docs/sandrune/INDEX.md`.
+
 ## [v0.10.0] - 2026-12-21
 
 **Full 96/96 Compute Multiplier Runtime & Executable Rollout, Structured Workflows, Plural `sandrunes` CLI Cohesion, Multi-Vendor Kernel Ports, and Cross-Platform Release Packaging** (PRs [#131](https://github.com/KyaniteLabs/SandRunes/pull/131) through [#274](https://github.com/KyaniteLabs/SandRunes/pull/274)).

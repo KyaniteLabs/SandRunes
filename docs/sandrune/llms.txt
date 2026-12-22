@@ -5,6 +5,7 @@
 ## Documentation
 
 - [SandRunes Engineering Docs Hub](INDEX.md): Master navigation hub mapping engineering, Evolve, mobile, bare-metal, and ops questions to exact files and commands.
+- [Agentic Harness Patterns](AGENTIC-HARNESS-PATTERNS.md): Durable JSONL sessions (`GET/POST /api/sessions`), 2-role `sandrunes://pair` pairing, source-attributed Trajectory Drawer, zero-token `POST /v1/systemone`, MCP `expected_state_hash` guards, and `@swm_skill` compilation.
 - [Changelog](../../CHANGELOG.md): Release history through `v0.10.0` (full 96/96 compute multiplier rollout, Structured Workflows, plural `sandrunes` CLI, Radar ports & release packaging).
 - [SandRunes-Evolve Engine](../../tools/sandrune/evolve/README.md): Closed-loop evolutionary kernel optimizer (`GF(2)` layout search, constrained MAP-Elites, persistent ABBA/BAAB `vk_runner.cpp`, 5-fold CV Online Ridge surrogate, Kill Gate verification, native CPU Evolve, and idempotent patch export).
 - [Bare-Metal UEFI Mode](../../baremetal/README.md) & [Steam Deck Bare-Metal Guide](../../baremetal/docs/STEAMDECK-BAREMETAL.md): Freestanding `BOOTX64.EFI` and `BOOTAA64.EFI` OS-less LLM engines with SMP, strict W^X paging, and PCIe ECAM/GPU probe.

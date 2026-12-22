@@ -9,6 +9,7 @@ SandRunes (`v0.10.0`) supports 185 model architectures across all 29 GGUF data t
 - [README.md](README.md): What SandRunes changes per GPU vendor, Quick start, the `sandrune` CLI (serve, doctor, advise, recipes, quantize with a KLD gate, chat, Code Mode, MCP, Fleet Mesh router), verified benchmarks, and multi-platform support.
 - [CHANGELOG.md](CHANGELOG.md): Release history through `v0.10.0` (full 96/96 compute multiplier rollout, Structured Workflows, plural `sandrunes` CLI, Radar ports & release packaging).
 - [AGENTS.md](AGENTS.md): Machine-first instructions for AI coding agents: repo layout, build/test/bench/formal commands, environment variable table, hardware invariants, and verification gates.
+- [docs/sandrune/AGENTIC-HARNESS-PATTERNS.md](docs/sandrune/AGENTIC-HARNESS-PATTERNS.md): Durable JSONL sessions (`GET/POST /api/sessions`), 2-role `sandrunes://pair` pairing, source-attributed Trajectory Drawer, zero-token `POST /v1/systemone`, MCP `expected_state_hash` guards, and `@swm_skill` compilation.
 - [docs/sandrune/INDEX.md](docs/sandrune/INDEX.md): Cross-document engineering hub with quick-lookup table for humans and agents.
 - [docs/sandrune/REVIEW-CHECKLIST.md](docs/sandrune/REVIEW-CHECKLIST.md): Reviewer checklist for custom Vulkan SoA layouts, graph fusions, and two-sided FP16 bounds.
 - [tools/sandrune/evolve/README.md](tools/sandrune/evolve/README.md): `SandRunes-Evolve` closed-loop kernel optimizer (MAP-Elites, `GF(2)` layout search, persistent ABBA/BAAB `vk_runner.cpp`, 5-fold CV Ridge surrogate, Kill Gate, and idempotent patch export).
