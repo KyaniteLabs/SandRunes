@@ -95,6 +95,7 @@ Checked automatically by `tools/sandrune/preflight_check.py` (`Closes #291`).
 | `GGML_VK_KEEPALIVE` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Submit periodic GPU keepalive work to avoid power-state downclocking |
 | `GGML_VK_MAX_NODES_PER_SUBMIT` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Cap graph nodes batched per Vulkan queue submission |
 | `GGML_VK_MEMORY_LOGGER` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Enable Vulkan buffer allocation logger |
+| `GGML_VK_MIN_SPLIT_GFLOPS` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Minimum graph GFLOPS before Vulkan splits submissions (`1..200`, default `1`; `16` on Apple Mesa Honeykrisp unless AGX tuning is disabled) |
 | `GGML_VK_MOE_VEC_MAX_TPE` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Avg tokens/expert threshold for `mul_mat_vec_id` vs `mul_mm_id` |
 | `GGML_VK_PERF_LOGGER` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Enable Vulkan kernel timing logger |
 | `GGML_VK_PERF_LOGGER_CONCURRENT` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Enable concurrent perf logger capture |

@@ -1679,6 +1679,330 @@ void run_norm_fusion_tests(
     std::printf("ALL NORM FUSION PARITY & SAFETY TESTS PASSED\n");
 }
 
+void run_situ_and_loop_ctrl_fusion_tests(
+        ggml_backend_t vk,
+        ggml_backend_t cpu,
+        ggml_backend_buffer_type_t vk_buft,
+        ggml_backend_buffer_type_t cpu_buft,
+        const fusion_probe & probe,
+        bool expect_fused,
+        std::mt19937 & rng) {
+    GGML_UNUSED(vk_buft);
+    GGML_UNUSED(cpu_buft);
+    const int64_t n_ff = 64;
+    const int64_t n_exp = 4;
+    const int64_t n_tok = 3;
+    const int64_t ne = n_ff * n_exp * n_tok;
+
+    auto eval_sched = [&](ggml_backend_t backend, const std::function<ggml_tensor *(ggml_context *, ggml_cgraph *, std::vector<ggml_tensor *> &)> & build,
+                          const std::vector<std::vector<float>> & inputs, bool clear_probe) -> std::vector<float> {
+        ggml_init_params ip { 16u << 20, nullptr, true };
+        ggml_context_ptr ctx(ggml_init(ip));
+        ggml_cgraph * gf = ggml_new_graph(ctx.get());
+        std::vector<ggml_tensor *> ins;
+        ggml_tensor * out = build(ctx.get(), gf, ins);
+        ggml_build_forward_expand(gf, out);
+
+        ggml_backend_buffer_ptr in_buf(ggml_backend_alloc_ctx_tensors(ctx.get(), backend));
+        GGML_ASSERT(in_buf.get() != nullptr);
+        GGML_ASSERT(ins.size() == inputs.size());
+        for (size_t i = 0; i < ins.size(); ++i) {
+            ggml_backend_tensor_set(ins[i], inputs[i].data(), 0, inputs[i].size() * sizeof(float));
+        }
+
+        std::vector<float> got((size_t) ggml_nelements(out));
+        if (backend == vk) {
+            ggml_backend_t backends[2] = { vk, cpu };
+            ggml_backend_sched_t sched = ggml_backend_sched_new(backends, nullptr, 2, 1024, false, true);
+            GGML_ASSERT(sched != nullptr);
+            GGML_ASSERT(ggml_backend_sched_alloc_graph(sched, gf));
+            if (clear_probe) {
+                probe.clear();
+            }
+            GGML_ASSERT(ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS);
+            ggml_backend_tensor_get(out, got.data(), 0, got.size() * sizeof(float));
+            ggml_backend_sched_free(sched);
+        } else {
+            GGML_ASSERT(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS);
+            ggml_backend_tensor_get(out, got.data(), 0, got.size() * sizeof(float));
+        }
+        return got;
+    };
+
+    auto gu_a = make_random_floats((size_t) (ne * 2), 0.3f, rng);
+    auto gu_b = make_random_floats((size_t) (ne * 2), 0.3f, rng);
+    auto g_in = make_random_floats((size_t) ne, 0.5f, rng);
+    auto u_in = make_random_floats((size_t) ne, 0.5f, rng);
+    auto c_in = make_random_floats((size_t) ne, 0.5f, rng);
+    auto f_in = make_random_floats((size_t) ne, 0.8f, rng);
+    auto gn_in = make_random_floats((size_t) ne, 0.8f, rng);
+    auto m_in = make_random_floats((size_t) ne, 0.5f, rng);
+
+    const float beta = 2.0f;
+    const float lb = 4.0f;
+
+    // 1. Positive: SITU with contiguous inputs via gallocr/sched (intermediate slot reuse).
+    {
+        auto build = [&](ggml_context * ctx, ggml_cgraph * gf, std::vector<ggml_tensor *> & ins) {
+            GGML_UNUSED(gf);
+            ggml_tensor * gate = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_ff, n_exp, n_tok);
+            ggml_tensor * up   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_ff, n_exp, n_tok);
+            ins = { gate, up };
+            ggml_tensor * act = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, gate, 1.0f / beta)), beta);
+            act = ggml_mul(ctx, act, ggml_sigmoid(ctx, gate));
+            ggml_tensor * uact = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, up, 1.0f / lb)), lb);
+            return ggml_mul(ctx, act, uact);
+        };
+        auto ref = eval_sched(cpu, build, { g_in, u_in }, false);
+        auto got = eval_sched(vk,  build, { g_in, u_in }, true);
+        const uint64_t hits = probe.count("SITU");
+        check_vectors_close(got, ref, GGML_TYPE_F32, "situ_contig_sched");
+        if (probe.available && expect_fused) {
+            GGML_ASSERT(hits > 0);
+        } else if (probe.available) {
+            GGML_ASSERT(hits == 0);
+        }
+        std::printf("[PASS] situ_contig_sched (hits=%llu)\n", (unsigned long long) hits);
+    }
+
+    // 2. Positive: SITU with row-contiguous gate/up view_3d sliced from predecessor gate_up.
+    {
+        auto build = [&](ggml_context * ctx, ggml_cgraph * gf, std::vector<ggml_tensor *> & ins) {
+            GGML_UNUSED(gf);
+            ggml_tensor * in0 = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_ff * 2, n_exp, n_tok);
+            ggml_tensor * in1 = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_ff * 2, n_exp, n_tok);
+            ins = { in0, in1 };
+            ggml_tensor * gate_up = ggml_add(ctx, in0, in1);
+            ggml_tensor * gate = ggml_view_3d(ctx, gate_up, n_ff, n_exp, n_tok, gate_up->nb[1], gate_up->nb[2], 0);
+            ggml_tensor * up   = ggml_view_3d(ctx, gate_up, n_ff, n_exp, n_tok, gate_up->nb[1], gate_up->nb[2], n_ff * gate_up->nb[0]);
+            ggml_tensor * act = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, gate, 1.0f / beta)), beta);
+            act = ggml_mul(ctx, act, ggml_sigmoid(ctx, gate));
+            ggml_tensor * uact = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, up, 1.0f / lb)), lb);
+            return ggml_mul(ctx, act, uact);
+        };
+        auto ref = eval_sched(cpu, build, { gu_a, gu_b }, false);
+        auto got = eval_sched(vk,  build, { gu_a, gu_b }, true);
+        const uint64_t hits = probe.count("SITU");
+        check_vectors_close(got, ref, GGML_TYPE_F32, "situ_view_sched");
+        if (probe.available && expect_fused) {
+            GGML_ASSERT(hits > 0);
+        } else if (probe.available) {
+            GGML_ASSERT(hits == 0);
+        }
+        std::printf("[PASS] situ_view_sched (hits=%llu)\n", (unsigned long long) hits);
+    }
+
+    // 3. Positive: LOOP_CTRL_TANH with contiguous predecessor nodes via gallocr/sched.
+    {
+        auto build = [&](ggml_context * ctx, ggml_cgraph * gf, std::vector<ggml_tensor *> & ins) {
+            ggml_tensor * cur = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_ff, n_exp, n_tok);
+            ggml_tensor * f0  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_ff, n_exp, n_tok);
+            ggml_tensor * g0  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_ff, n_exp, n_tok);
+            ggml_tensor * msg = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_ff, n_exp, n_tok);
+            ins = { cur, f0, g0, msg };
+            ggml_tensor * gain_raw   = ggml_scale(ctx, g0, 0.8f);
+            ggml_tensor * forget_raw = ggml_scale(ctx, f0, 1.1f);
+            ggml_build_forward_expand(gf, gain_raw);
+            ggml_build_forward_expand(gf, forget_raw);
+            ggml_tensor * t0 = ggml_tanh(ctx, forget_raw);
+            ggml_tensor * t1 = ggml_mul(ctx, t0, cur);
+            ggml_tensor * t2 = ggml_sub(ctx, cur, t1);
+            ggml_tensor * t3 = ggml_tanh(ctx, gain_raw);
+            ggml_tensor * t4 = ggml_mul(ctx, t3, msg);
+            return ggml_add(ctx, t2, t4);
+        };
+        auto ref = eval_sched(cpu, build, { c_in, f_in, gn_in, m_in }, false);
+        auto got = eval_sched(vk,  build, { c_in, f_in, gn_in, m_in }, true);
+        const uint64_t hits = probe.count("LOOP_CTRL_TANH");
+        check_vectors_close(got, ref, GGML_TYPE_F32, "loop_ctrl_tanh_sched");
+        if (probe.available && expect_fused) {
+            GGML_ASSERT(hits > 0);
+        } else if (probe.available) {
+            GGML_ASSERT(hits == 0);
+        }
+        std::printf("[PASS] loop_ctrl_tanh_sched (hits=%llu)\n", (unsigned long long) hits);
+    }
+
+    // 4. Positive: LOOP_CTRL_TANH with ne[1]==1 view_2d msg slice matching inkling2_loop decode.
+    {
+        const int64_t n_embd = 128;
+        auto c1 = make_random_floats((size_t) n_embd, 0.5f, rng);
+        auto f1 = make_random_floats((size_t) n_embd, 0.8f, rng);
+        auto g1 = make_random_floats((size_t) n_embd, 0.8f, rng);
+        auto mb = make_random_floats((size_t) (n_embd * 4), 0.5f, rng);
+        auto build = [&](ggml_context * ctx, ggml_cgraph * gf, std::vector<ggml_tensor *> & ins) {
+            ggml_tensor * cur  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, 1);
+            ggml_tensor * f0   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, 1);
+            ggml_tensor * g0   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, 1);
+            ggml_tensor * msgs = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, 4, 1);
+            ins = { cur, f0, g0, msgs };
+            ggml_tensor * msg = ggml_view_2d(ctx, msgs, n_embd, 1, msgs->nb[2], 2 * msgs->nb[1]);
+            // Mirror inkling2.cpp::control(), which reads msg in gate=concat(cur, msg) before gain/forget/tanh.
+            ggml_build_forward_expand(gf, msg);
+            ggml_tensor * gain_raw   = ggml_scale(ctx, g0, 0.7f);
+            ggml_tensor * forget_raw = ggml_scale(ctx, f0, 0.9f);
+            ggml_build_forward_expand(gf, gain_raw);
+            ggml_build_forward_expand(gf, forget_raw);
+            ggml_tensor * t0 = ggml_tanh(ctx, forget_raw);
+            ggml_tensor * t1 = ggml_mul(ctx, t0, cur);
+            ggml_tensor * t2 = ggml_sub(ctx, cur, t1);
+            ggml_tensor * t3 = ggml_tanh(ctx, gain_raw);
+            ggml_tensor * t4 = ggml_mul(ctx, t3, msg);
+            return ggml_add(ctx, t2, t4);
+        };
+        auto ref = eval_sched(cpu, build, { c1, f1, g1, mb }, false);
+        auto got = eval_sched(vk,  build, { c1, f1, g1, mb }, true);
+        const uint64_t hits = probe.count("LOOP_CTRL_TANH");
+        check_vectors_close(got, ref, GGML_TYPE_F32, "loop_ctrl_tanh_msg_view2d_sched");
+        if (probe.available && expect_fused) {
+            GGML_ASSERT(hits > 0);
+        } else if (probe.available) {
+            GGML_ASSERT(hits == 0);
+        }
+        std::printf("[PASS] loop_ctrl_tanh_msg_view2d_sched (hits=%llu)\n", (unsigned long long) hits);
+    }
+
+    // 5. Negative: SITU with up bound to an eliminated intermediate (n2) must refuse fusion.
+    {
+        auto build = [&](ggml_context * ctx, ggml_cgraph * gf, std::vector<ggml_tensor *> & ins) {
+            GGML_UNUSED(gf);
+            ggml_tensor * gate = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_ff, n_exp, n_tok);
+            ins = { gate };
+            ggml_tensor * n0 = ggml_scale(ctx, gate, 1.0f / beta);
+            ggml_tensor * n1 = ggml_tanh(ctx, n0);
+            ggml_tensor * n2 = ggml_scale(ctx, n1, beta);
+            ggml_tensor * n3 = ggml_sigmoid(ctx, gate);
+            ggml_tensor * n4 = ggml_mul(ctx, n2, n3);
+            ggml_tensor * n5 = ggml_scale(ctx, n2, 1.0f / lb);
+            ggml_tensor * n6 = ggml_tanh(ctx, n5);
+            ggml_tensor * n7 = ggml_scale(ctx, n6, lb);
+            return ggml_mul(ctx, n4, n7);
+        };
+        auto ref = eval_sched(cpu, build, { g_in }, false);
+        auto got = eval_sched(vk,  build, { g_in }, true);
+        const uint64_t hits = probe.count("SITU");
+        if (probe.available) {
+            GGML_ASSERT(hits == 0);
+        }
+        check_vectors_close(got, ref, GGML_TYPE_F32, "neg_situ_bound_eliminated");
+        std::printf("[PASS] NEG situ_bound_eliminated (hits=0)\n");
+    }
+
+    // 6. Negative: LOOP_CTRL_TANH with gain_raw bound to an eliminated intermediate (n1) must refuse fusion.
+    {
+        auto build = [&](ggml_context * ctx, ggml_cgraph * gf, std::vector<ggml_tensor *> & ins) {
+            GGML_UNUSED(gf);
+            ggml_tensor * cur = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_ff, n_exp, n_tok);
+            ggml_tensor * f0  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_ff, n_exp, n_tok);
+            ggml_tensor * msg = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_ff, n_exp, n_tok);
+            ins = { cur, f0, msg };
+            ggml_tensor * t0 = ggml_tanh(ctx, f0);
+            ggml_tensor * t1 = ggml_mul(ctx, t0, cur);
+            ggml_tensor * t2 = ggml_sub(ctx, cur, t1);
+            ggml_tensor * t3 = ggml_tanh(ctx, t1);
+            ggml_tensor * t4 = ggml_mul(ctx, t3, msg);
+            return ggml_add(ctx, t2, t4);
+        };
+        auto ref = eval_sched(cpu, build, { c_in, f_in, m_in }, false);
+        auto got = eval_sched(vk,  build, { c_in, f_in, m_in }, true);
+        const uint64_t hits = probe.count("LOOP_CTRL_TANH");
+        if (probe.available) {
+            GGML_ASSERT(hits == 0);
+        }
+        check_vectors_close(got, ref, GGML_TYPE_F32, "neg_loop_ctrl_bound_eliminated");
+        std::printf("[PASS] NEG loop_ctrl_bound_eliminated (hits=0)\n");
+    }
+
+    // 7. Negative: SITU with shifted partial overlap between up view and dst must refuse fusion.
+    {
+        const int64_t total_len = ne + n_ff;
+        auto base_g = make_random_floats((size_t) ne, 0.5f, rng);
+        auto base_u = make_random_floats((size_t) total_len, 0.5f, rng);
+        auto eval_overlap = [&](ggml_backend_t backend, bool clear_probe) -> std::vector<float> {
+            ggml_init_params ip { 16u << 20, nullptr, true };
+            ggml_context_ptr ctx(ggml_init(ip));
+            ggml_tensor * gate = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, n_ff, n_exp, n_tok);
+            ggml_tensor * stor = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, total_len);
+            ggml_tensor * up   = ggml_view_3d(ctx.get(), stor, n_ff, n_exp, n_tok,
+                                              n_ff * sizeof(float), n_ff * n_exp * sizeof(float), n_ff * sizeof(float));
+            ggml_tensor * act  = ggml_scale(ctx.get(), ggml_tanh(ctx.get(), ggml_scale(ctx.get(), gate, 1.0f / beta)), beta);
+            act = ggml_mul(ctx.get(), act, ggml_sigmoid(ctx.get(), gate));
+            ggml_tensor * uact = ggml_scale(ctx.get(), ggml_tanh(ctx.get(), ggml_scale(ctx.get(), up, 1.0f / lb)), lb);
+            ggml_tensor * raw_out = ggml_mul(ctx.get(), act, uact);
+            ggml_tensor * dst  = ggml_view_3d(ctx.get(), stor, n_ff, n_exp, n_tok,
+                                              n_ff * sizeof(float), n_ff * n_exp * sizeof(float), 0);
+            raw_out->view_src = stor;
+            raw_out->view_offs = 0;
+            ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx.get(), backend));
+            GGML_ASSERT(buf.get() != nullptr);
+            ggml_backend_tensor_set(gate, base_g.data(), 0, base_g.size() * sizeof(float));
+            ggml_backend_tensor_set(stor, base_u.data(), 0, base_u.size() * sizeof(float));
+            raw_out->buffer = stor->buffer;
+            raw_out->data   = dst->data;
+            ggml_cgraph * gf = ggml_new_graph(ctx.get());
+            ggml_build_forward_expand(gf, raw_out);
+            if (backend == vk && clear_probe) {
+                probe.clear();
+            }
+            GGML_ASSERT(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS);
+            std::vector<float> out((size_t) ne);
+            ggml_backend_tensor_get(raw_out, out.data(), 0, out.size() * sizeof(float));
+            return out;
+        };
+        auto ref = eval_overlap(cpu, false);
+        auto got = eval_overlap(vk, true);
+        if (probe.available) {
+            GGML_ASSERT(probe.count("SITU") == 0);
+        }
+        check_vectors_close(got, ref, GGML_TYPE_F32, "neg_situ_partial_overlap");
+        std::printf("[PASS] NEG situ_partial_overlap (hits=0)\n");
+    }
+
+    // 8. Negative: SITU with strided non-contiguous up view overlapping dst must refuse fusion.
+    {
+        const int64_t row_stride = n_ff * 2;
+        const int64_t total_len = row_stride * n_exp * n_tok;
+        auto base_g = make_random_floats((size_t) ne, 0.5f, rng);
+        auto base_s = make_random_floats((size_t) total_len, 0.5f, rng);
+        auto eval_strided = [&](ggml_backend_t backend, bool clear_probe) -> std::vector<float> {
+            ggml_init_params ip { 16u << 20, nullptr, true };
+            ggml_context_ptr ctx(ggml_init(ip));
+            ggml_tensor * gate = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, n_ff, n_exp, n_tok);
+            ggml_tensor * stor = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, total_len);
+            ggml_tensor * up   = ggml_view_3d(ctx.get(), stor, n_ff, n_exp, n_tok,
+                                              row_stride * sizeof(float), row_stride * n_exp * sizeof(float), 0);
+            ggml_tensor * act  = ggml_scale(ctx.get(), ggml_tanh(ctx.get(), ggml_scale(ctx.get(), gate, 1.0f / beta)), beta);
+            act = ggml_mul(ctx.get(), act, ggml_sigmoid(ctx.get(), gate));
+            ggml_tensor * uact = ggml_scale(ctx.get(), ggml_tanh(ctx.get(), ggml_scale(ctx.get(), up, 1.0f / lb)), lb);
+            ggml_tensor * raw_out = ggml_mul(ctx.get(), act, uact);
+            raw_out->view_src = stor;
+            raw_out->view_offs = 0;
+            ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx.get(), backend));
+            GGML_ASSERT(buf.get() != nullptr);
+            ggml_backend_tensor_set(gate, base_g.data(), 0, base_g.size() * sizeof(float));
+            ggml_backend_tensor_set(stor, base_s.data(), 0, base_s.size() * sizeof(float));
+            ggml_cgraph * gf = ggml_new_graph(ctx.get());
+            ggml_build_forward_expand(gf, raw_out);
+            if (backend == vk && clear_probe) {
+                probe.clear();
+            }
+            GGML_ASSERT(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS);
+            std::vector<float> out((size_t) ne);
+            ggml_backend_tensor_get(raw_out, out.data(), 0, out.size() * sizeof(float));
+            return out;
+        };
+        auto ref = eval_strided(cpu, false);
+        auto got = eval_strided(vk, true);
+        if (probe.available) {
+            GGML_ASSERT(probe.count("SITU") == 0);
+        }
+        check_vectors_close(got, ref, GGML_TYPE_F32, "neg_situ_strided_overlap");
+        std::printf("[PASS] NEG situ_strided_overlap (hits=0)\n");
+    }
+
+    std::printf("ALL SITU & LOOP_CTRL_TANH FUSION PARITY & SAFETY TESTS PASSED\n");
+}
+
 void run_bench(ggml_backend_t vk, ggml_backend_buffer_type_t vk_buft, const fusion_probe & probe, std::mt19937 & rng, const std::string & filter = "") {
     size_t free_mem = 0, total_mem = 0;
     ggml_backend_dev_memory(ggml_backend_get_device(vk), &free_mem, &total_mem);
@@ -2039,6 +2363,8 @@ int main(int argc, char ** argv) {
         const bool norm_fusion_disabled = env_norm != nullptr && std::strcmp(env_norm, "1") == 0;
         run_norm_fusion_tests(vk.get(), cpu.get(), vk_buft, cpu_buft, probe,
                               !disable_fusion && !norm_fusion_disabled, rng);
+        run_situ_and_loop_ctrl_fusion_tests(vk.get(), cpu.get(), vk_buft, cpu_buft, probe,
+                                            !disable_fusion, rng);
         std::printf("ALL VK FUSION PARITY & SAFETY TESTS PASSED\n");
     }
 

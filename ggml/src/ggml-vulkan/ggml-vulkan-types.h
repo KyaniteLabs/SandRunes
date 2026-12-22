@@ -669,6 +669,13 @@ static constexpr std::initializer_list<ggml_op> situ_pattern               { GGM
                                                                              GGML_OP_UNARY,    GGML_OP_SCALE,
                                                                              GGML_OP_MUL };
 
+// Real LLM_FFN_SITU graphs expand lazy ffn_moe_up GGML_OP_VIEW at offset 5.
+static constexpr std::initializer_list<ggml_op> situ_view_pattern          { GGML_OP_SCALE,    GGML_OP_UNARY,
+                                                                             GGML_OP_SCALE,    GGML_OP_UNARY,
+                                                                             GGML_OP_MUL,      GGML_OP_VIEW,
+                                                                             GGML_OP_SCALE,    GGML_OP_UNARY,
+                                                                             GGML_OP_SCALE,    GGML_OP_MUL };
+
 static constexpr std::initializer_list<ggml_op> loop_ctrl_tanh_pattern     { GGML_OP_UNARY,    GGML_OP_MUL,
                                                                              GGML_OP_SUB,      GGML_OP_UNARY,
                                                                              GGML_OP_MUL,      GGML_OP_ADD };
@@ -1024,6 +1031,8 @@ struct vk_device_tunables {
     bool     disable_gdn_chunk16          = false;
     bool     disable_chunked_soa          = false;
     uint32_t keepalive_seconds            = 0u;
+    uint32_t min_split_gflops             = 1u;
+    bool     has_min_split_gflops         = false;
 };
 
 class vk_memory_logger;
