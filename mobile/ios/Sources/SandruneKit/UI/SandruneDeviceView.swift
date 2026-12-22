@@ -33,9 +33,13 @@ import SwiftUI
         )
         model.contextSize = ctxOverride > 0 ? ctxOverride : 8192
         model.kvBytesPerToken = (kvOverride == 1) ? 131_072 : ((kvOverride == 2) ? 69_632 : 32_768)
-        model.maxTokens = 512
-        model.temperature = 0
-        model.topP = 1
+        let savedMaxTok = defaults.integer(forKey: "sandrune.tune.maxTokens")
+        model.maxTokens = savedMaxTok > 0 ? Int32(savedMaxTok) : 1024
+        model.temperature = defaults.object(forKey: "sandrune.tune.temperature") == nil
+            ? 0.7
+            : Float(defaults.double(forKey: "sandrune.tune.temperature"))
+        model.topP = 0.9
+        model.useCustomRemoteSampling = defaults.bool(forKey: "sandrune.tune.useCustomRemoteSampling")
         model.appearance = SilicaAppearance(rawValue: UserDefaults.standard.string(forKey: "phoneTheme") ?? "") ?? .system
         _model = StateObject(wrappedValue: model)
     }
@@ -49,6 +53,18 @@ import SwiftUI
             }
             .onChange(of: model.loadedModelID) { id in
                 savedID = id ?? ""
+            }
+            .onChange(of: model.contextSize) { val in
+                UserDefaults.standard.set(Int(val), forKey: "sandrune.tune.contextSize")
+            }
+            .onChange(of: model.maxTokens) { val in
+                UserDefaults.standard.set(Int(val), forKey: "sandrune.tune.maxTokens")
+            }
+            .onChange(of: model.temperature) { val in
+                UserDefaults.standard.set(Double(val), forKey: "sandrune.tune.temperature")
+            }
+            .onChange(of: model.useCustomRemoteSampling) { val in
+                UserDefaults.standard.set(val, forKey: "sandrune.tune.useCustomRemoteSampling")
             }
             .onChange(of: model.appearance) { appearance in
                 UserDefaults.standard.set(appearance.rawValue, forKey: "phoneTheme")
@@ -78,7 +94,7 @@ import SwiftUI
                 let preferred = model.models.first { $0.id == savedID }
                 if let item = preferred {
                     await model.loadModel(item)
-                } else if model.models.isEmpty {
+                } else if model.models.isEmpty && !model.hasActiveInferenceTarget {
                     model.selectedTab = .models
                 }
             }

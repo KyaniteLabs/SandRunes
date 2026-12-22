@@ -153,9 +153,11 @@ def _load_code_mode() -> Any:
             if spec is None or spec.loader is None:
                 continue
             mod = importlib.util.module_from_spec(spec)
+            sys.modules["code_mode"] = mod
             try:
                 spec.loader.exec_module(mod)
             except Exception as exc:
+                sys.modules.pop("code_mode", None)
                 print(
                     f"sandrune-ui: {CODE_MODULE_FILENAME} failed to load from {cand}: {exc!r}",
                     file=sys.stderr,
@@ -163,7 +165,6 @@ def _load_code_mode() -> Any:
                 raise CodeModeUnavailable(
                     f"{CODE_MODULE_FILENAME} failed to load ({type(exc).__name__}); see server log"
                 ) from exc
-            sys.modules["code_mode"] = mod
             return _check_code_mode_interface(mod)
     raise CodeModeUnavailable(
         f"{CODE_MODULE_FILENAME} not found; install the SandRunes python tools or set SANDRUNE_PYTHON_DIR"
@@ -1874,7 +1875,31 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
                     "service": "sandrune-ui",
                     "version": UI_VERSION,
                     "auth_required": bool(getattr(srv, "allow_tailnet", False) and srv.auth_token),
+                    "loopback_client": _is_loopback_peer(self.client_address[0]),
                 }, head_only=head_only)
+            elif route == "/api/sessions":
+                ss_mod = _load_session_store()
+                if ss_mod is None:
+                    self._send_json(503, {"error": "session_store_unavailable"}, head_only=head_only)
+                    return
+                self._send_json(200, {"sessions": ss_mod.list_sessions()}, head_only=head_only)
+            elif route.startswith("/api/sessions/"):
+                ss_mod = _load_session_store()
+                if ss_mod is None:
+                    self._send_json(503, {"error": "session_store_unavailable"}, head_only=head_only)
+                    return
+                sid_raw = route[len("/api/sessions/"):].strip("/")
+                qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
+                raw_after = (qs.get("after_seq") or ["0"])[0].strip()
+                if not raw_after.isdigit():
+                    self._send_json(400, {"error": "invalid_after_seq"}, head_only=head_only)
+                    return
+                try:
+                    data = ss_mod.read_session_events(sid_raw, after_seq=int(raw_after))
+                except ValueError as exc:
+                    self._send_json(400, {"error": "invalid_session", "detail": sanitize_text(str(exc))}, head_only=head_only)
+                    return
+                self._send_json(200, data, head_only=head_only)
             elif route == "/api/status":
                 self._send_json(200, srv.provider.get_status(), head_only=head_only)
             elif route == "/api/models":
@@ -2206,11 +2231,12 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
                 pass
 
     def _handle_stt(self, route):
-        host = f"127.0.0.1:{self.server.server_port}"
-        required = {"Host": host, "Origin": "http://" + host, "X-Sandrune-STT": "1",
-                    "Content-Type": "application/octet-stream"}
+        port = self.server.server_port
+        allowed_hosts = (f"127.0.0.1:{port}", f"localhost:{port}")
         if (self.client_address[0] != "127.0.0.1" or self.server.server_address[0] != "127.0.0.1"
-                or any(self.headers.get_all(k) != [v] for k, v in required.items())
+                or not any(self.headers.get_all("Host") == [h] and self.headers.get_all("Origin") == ["http://" + h] for h in allowed_hosts)
+                or self.headers.get_all("X-Sandrune-STT") != ["1"]
+                or self.headers.get_all("Content-Type") != ["application/octet-stream"]
                 or self.headers.get("Sec-Fetch-Site", "same-origin") != "same-origin"):
             self.close_connection = True
             self._send_json(403, {"error": "loopback_only"})
@@ -2509,6 +2535,39 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
         except ImportError as exc:
             self._send_json(503, {"error": "fleet_planner_unavailable", "detail": sanitize_text(str(exc))})
 
+    def _handle_sessions_post(self, route: str) -> None:
+        if not self._peer_allowed():
+            self.close_connection = True
+            self._send_json(403, {"error": "loopback_only"})
+            return
+        try:
+            self._require_same_origin_json_post()
+            auth_err = self._check_tailnet_auth()
+            if auth_err is not None:
+                raise _RequestError(auth_err[0], auth_err[1]["error"], auth_err[1]["detail"])
+            ss_mod = _load_session_store()
+            if ss_mod is None:
+                self._send_json(503, {"error": "session_store_unavailable"})
+                return
+            parts = [p for p in route[len("/api/sessions/"):].split("/") if p]
+            if len(parts) != 2 or parts[1] != "events":
+                self._send_json(404, {"error": "not_found"})
+                return
+            sid = parts[0]
+            body = self._read_json_object(65536)
+            _reject_unknown_fields(body, frozenset({"source", "type", "payload"}))
+            ev = ss_mod.append_session_event(
+                sid,
+                str(body.get("source") or "user"),
+                body.get("payload", {}),
+                event_type=str(body.get("type") or "message"),
+            )
+            self._send_json(200, {"ok": True, "event": ev})
+        except _RequestError as exc:
+            self._send_json(exc.status_code, exc.payload)
+        except (OSError, ValueError, RuntimeError) as exc:
+            self._send_json(400, {"error": "invalid_request", "detail": sanitize_text(str(exc))})
+
     def _handle_peers_post(self) -> None:
         if not self._peer_allowed():
             self.close_connection = True
@@ -2522,18 +2581,29 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
             body = self._read_json_object(CODE_MAX_BODY_BYTES)
             _reject_unknown_fields(
                 body,
-                frozenset({"action", "address", "name", "token", "control_token", "beacon_port", "target"}),
+                frozenset({"action", "address", "name", "token", "control_token", "beacon_port", "target", "pairing_uri"}),
             )
             action = str(body.get("action") or "").strip().lower()
             srv: _SandruneUIHTTPServer = self.server  # type: ignore[assignment]
             if action == "add":
+                pair_uri = body.get("pairing_uri")
                 addr = body.get("address")
-                if not isinstance(addr, str) or not addr.strip():
-                    raise ValueError("address is required")
                 name = body.get("name")
+                token = body.get("token")
+                if pair_uri is not None and str(pair_uri).strip():
+                    ss_mod = _load_session_store()
+                    if ss_mod is None:
+                        raise RuntimeError("session_store module unavailable for pairing URI")
+                    parsed_pair = ss_mod.parse_pairing_uri(str(pair_uri))
+                    addr = parsed_pair["address"]
+                    if not name and parsed_pair.get("name"):
+                        name = parsed_pair["name"]
+                    if not token and parsed_pair.get("token"):
+                        token = parsed_pair["token"]
+                if not isinstance(addr, str) or not addr.strip():
+                    raise ValueError("address or pairing_uri is required")
                 if name is not None and not isinstance(name, str):
                     raise ValueError("name must be a string")
-                token = body.get("token")
                 if token is not None and not isinstance(token, str):
                     raise ValueError("token must be a string")
                 ctrl_tok = body.get("control_token")
@@ -3168,6 +3238,29 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
                 else:
                     blocks = []
                 if not blocks:
+                    if req_session_id is not None:
+                        ss_mod = _load_session_store()
+                        if ss_mod is not None:
+                            try:
+                                ss_mod.append_session_event(
+                                    req_session_id, "user", {"text": prompt_text, "model": model_name}
+                                )
+                                ss_mod.append_session_event(
+                                    req_session_id, "router",
+                                    {"node": node_name_tel, "link": link_tel, "failover": failover_label or ""},
+                                    event_type="route",
+                                )
+                                turn_rc_txt = "".join(turn_reasoning_chunks)
+                                if turn_rc_txt:
+                                    ss_mod.append_session_event(
+                                        req_session_id, "model:thinking", {"text": turn_rc_txt}, event_type="thinking"
+                                    )
+                                ss_mod.append_session_event(
+                                    req_session_id, "assistant",
+                                    {"text": turn_text, "used_code": steps_run > 0, "node": node_name_tel},
+                                )
+                            except (OSError, ValueError) as exc:
+                                print(f"sandrune-ui: session log skipped ({type(exc).__name__})", file=sys.stderr)
                     call_id = self._finish_router_call(
                         router, call_id, node_id_tel=node_id_tel, node_name_tel=node_name_tel,
                         model_name=model_name, link_tel=link_tel, failover_label=failover_label,
@@ -3294,6 +3387,9 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
         if route == "/api/peers":
             self._handle_peers_post()
             return
+        if route.startswith("/api/sessions/"):
+            self._handle_sessions_post(route)
+            return
         if route == "/api/mcp":
             self._handle_mcp_post()
             return
@@ -3316,6 +3412,18 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
 
     def do_TRACE(self) -> None:
         self._reject_write()
+
+
+def _load_session_store() -> Any:
+    tools_dir = str(Path(__file__).resolve().parent)
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    try:
+        import session_store  # noqa: PLC0415
+        return session_store
+    except ImportError as exc:
+        print(f"sandrune-ui: session_store unavailable ({type(exc).__name__})", file=sys.stderr)
+        return None
 
 
 def create_ui_server(

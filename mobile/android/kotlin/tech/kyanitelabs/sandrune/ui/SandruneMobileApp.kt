@@ -1,6 +1,8 @@
 package tech.kyanitelabs.sandrune.ui
 
 import android.Manifest
+import android.content.Context
+import androidx.activity.compose.BackHandler
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
@@ -42,13 +44,16 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.DisposableEffect
@@ -151,6 +156,72 @@ fun SandruneMobileApp(
         val scope = rememberCoroutineScope()
         val context = LocalContext.current
         val haptic = LocalHapticFeedback.current
+        val prefs = remember(context) { context.getSharedPreferences("sandrune_mobile_prefs", Context.MODE_PRIVATE) }
+        val meshClient = remember(context) { tech.kyanitelabs.sandrune.SandruneMeshClient(context) }
+        var activeGenerationJob by remember(controller) { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+        var showAddPeerDialog by remember { mutableStateOf(false) }
+        var addPeerInput by remember { mutableStateOf("") }
+        var addPeerLabel by remember { mutableStateOf("") }
+        var addPeerToken by remember { mutableStateOf("") }
+        var addPeerError by remember { mutableStateOf<String?>(null) }
+
+        val upsertMeshPeer: (tech.kyanitelabs.sandrune.MeshPeer, String?) -> Unit = { peer, tok ->
+            updateUiState { cur ->
+                val merged = tech.kyanitelabs.sandrune.SandruneMeshValidator.deduplicatePeers(cur.meshPeers + peer)
+                val nextTokens = if (!tok.isNullOrBlank()) cur.meshPeerTokens + (peer.id to tok) else cur.meshPeerTokens
+                cur.copy(meshPeers = merged, meshPeerTokens = nextTokens)
+            }
+        }
+
+        val persistSettings: (Int, Int, Float) -> Unit = { ctx, maxTok, temp ->
+            prefs.edit()
+                .putInt("ctx_size", ctx)
+                .putInt("max_tokens", maxTok)
+                .putFloat("temperature", temp)
+                .apply()
+        }
+
+        val persistSavedPeers: (List<tech.kyanitelabs.sandrune.MeshPeer>, Map<String, String>) -> Unit = { peers, toks ->
+            val arr = org.json.JSONArray()
+            for (p in peers) {
+                val obj = org.json.JSONObject()
+                    .put("id", p.id)
+                    .put("name", p.name)
+                    .put("host", p.host)
+                    .put("port", p.port)
+                    .put("scheme", p.scheme)
+                    .put("transport", p.transport.name)
+                    .put("token", toks[p.id] ?: "")
+                arr.put(obj)
+            }
+            prefs.edit().putString("saved_mesh_peers", arr.toString()).apply()
+        }
+
+        BackHandler(enabled = auxiliary != null || uiState.activeTab != SandruneMobileTab.CHAT) {
+            if (auxiliary != null) {
+                auxiliary = null
+            } else {
+                updateUiState { it.copy(activeTab = SandruneMobileTab.CHAT) }
+            }
+        }
+
+        val importEngramLauncher = rememberLauncherForActivityResult(
+            contract = ActivityResultContracts.OpenDocument()
+        ) { uri ->
+            if (uri == null) return@rememberLauncherForActivityResult
+            scope.launch {
+                val res = importLocalEngram(context, uri)
+                res.fold(
+                    onSuccess = {
+                        val persisted = loadPersistedModels(context)
+                        updateUiState { it.withPersistedModels(persisted).copy(statusError = null) }
+                    },
+                    onFailure = { err ->
+                        updateUiState { it.copy(statusError = err.message ?: "Failed to import .keng file") }
+                    }
+                )
+            }
+        }
 
         val importModelLauncher = rememberLauncherForActivityResult(
             contract = ActivityResultContracts.OpenDocument()
@@ -199,18 +270,66 @@ fun SandruneMobileApp(
         }
 
         LaunchedEffect(controller) {
+            val savedCtx = prefs.getInt("ctx_size", 4096)
+            val savedMaxTok = prefs.getInt("max_tokens", 2048)
+            val savedTemp = prefs.getFloat("temperature", 0.7f)
+            val savedRaw = prefs.getString("saved_mesh_peers", null)
+            val loadedPeers = mutableListOf<tech.kyanitelabs.sandrune.MeshPeer>()
+            val loadedTokens = mutableMapOf<String, String>()
+            if (!savedRaw.isNullOrBlank()) {
+                runCatching {
+                    val arr = org.json.JSONArray(savedRaw)
+                    for (i in 0 until arr.length()) {
+                        val o = arr.getJSONObject(i)
+                        val host = o.optString("host")
+                        val port = o.optInt("port", 8080)
+                        val (canon, transport) = tech.kyanitelabs.sandrune.SandruneMeshValidator.classifyHost(host)
+                        val peer = tech.kyanitelabs.sandrune.MeshPeer(
+                            id = tech.kyanitelabs.sandrune.SandruneMeshValidator.peerId(canon, port),
+                            name = o.optString("name", canon).ifEmpty { canon },
+                            host = canon,
+                            port = port,
+                            scheme = tech.kyanitelabs.sandrune.SandruneMeshValidator.validateScheme(o.optString("scheme", "http")),
+                            transport = transport
+                        )
+                        loadedPeers.add(peer)
+                        val tok = o.optString("token", "")
+                        if (tok.isNotBlank()) loadedTokens[peer.id] = tok
+                    }
+                }
+            }
+            updateUiState {
+                it.copy(
+                    contextSize = savedCtx,
+                    maxTokens = savedMaxTok,
+                    temperature = savedTemp,
+                    meshPeers = tech.kyanitelabs.sandrune.SandruneMeshValidator.deduplicatePeers(it.meshPeers + loadedPeers),
+                    meshPeerTokens = it.meshPeerTokens + loadedTokens
+                )
+            }
             refreshPersistedModels()
         }
 
         val appLifecycleOwner = LocalLifecycleOwner.current
-        DisposableEffect(appLifecycleOwner, controller) {
+        DisposableEffect(appLifecycleOwner, controller, meshClient) {
             val observer = LifecycleEventObserver { _, event ->
                 if (event == Lifecycle.Event.ON_RESUME) {
                     refreshPersistedModels()
+                } else if (event == Lifecycle.Event.ON_START) {
+                    runCatching {
+                        meshClient.startLanDiscovery { discovered ->
+                            upsertMeshPeer(discovered, null)
+                        }
+                    }
+                } else if (event == Lifecycle.Event.ON_STOP) {
+                    runCatching { meshClient.stopLanDiscovery() }
                 }
             }
             appLifecycleOwner.lifecycle.addObserver(observer)
-            onDispose { appLifecycleOwner.lifecycle.removeObserver(observer) }
+            onDispose {
+                runCatching { meshClient.stopLanDiscovery() }
+                appLifecycleOwner.lifecycle.removeObserver(observer)
+            }
         }
 
     SilicaTheme(themeMode = uiState.themeMode) {
@@ -299,23 +418,38 @@ fun SandruneMobileApp(
                 }
             }
         }
+        val handleStopGeneration: () -> Unit = {
+            activeGenerationJob?.cancel()
+            activeGenerationJob = null
+            updateUiState { cur ->
+                val partial = cur.streamingPreview.trim()
+                val nextMsgs = if (partial.isNotEmpty()) {
+                    cur.messages + ChatMessage(nextMsgId++, ChatRole.ASSISTANT, "$partial\n[Generation stopped]")
+                } else {
+                    cur.messages
+                }
+                cur.copy(isGenerating = false, streamingPreview = "", messages = nextMsgs)
+            }
+        }
         val handleSendPrompt: () -> Unit = {
             val current = uiStateHolder.value
             val prompt = current.promptDraft.trim()
             if (prompt.isNotEmpty() && !current.isGenerating && !current.isLoadingModel) {
                 val maxTokensSnapshot = current.maxTokens
                 val remotePeer = current.selectedMeshPeer
+                val remoteToken = remotePeer?.let { current.meshPeerTokens[it.id] }
                 val priorHistory = current.messages
                 val userMsg = ChatMessage(nextMsgId++, ChatRole.USER, prompt)
                 updateUiState {
                     it.copy(
                         promptDraft = "",
                         isGenerating = true,
+                        streamingPreview = "",
                         statusError = null,
                         messages = it.messages + userMsg
                     )
                 }
-                scope.launch {
+                activeGenerationJob = scope.launch {
                     val startMs = System.nanoTime()
                     if (remotePeer != null) {
                         val meshHistory = buildList<tech.kyanitelabs.sandrune.SandruneMeshClient.MeshChatMessage> {
@@ -347,11 +481,14 @@ fun SandruneMobileApp(
                         }
                         val remoteRes = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                             runCatching {
-                                tech.kyanitelabs.sandrune.SandruneMeshClient().streamChatMessages(
+                                meshClient.streamChatMessages(
                                     peer = remotePeer,
                                     messages = meshHistory,
+                                    token = remoteToken,
                                     maxTokens = maxTokensSnapshot,
-                                    onDelta = {}
+                                    onDelta = { partial ->
+                                        updateUiState { cur -> cur.copy(streamingPreview = partial) }
+                                    }
                                 )
                             }
                         }
@@ -378,17 +515,20 @@ fun SandruneMobileApp(
                                 updateUiState {
                                     it.copy(
                                         isGenerating = false,
+                                        streamingPreview = "",
                                         lastTokensPerSecond = tps,
                                         messages = it.messages + botMsg
                                     )
                                 }
                             },
                             onFailure = { err ->
+                                if (err is CancellationException) throw err
                                 val msg = err.message ?: "Remote mesh generation failed"
                                 val sysMsg = ChatMessage(nextMsgId++, ChatRole.SYSTEM, msg)
                                 updateUiState {
                                     it.copy(
                                         isGenerating = false,
+                                        streamingPreview = "",
                                         statusError = msg,
                                         messages = it.messages + sysMsg
                                     )
@@ -406,17 +546,20 @@ fun SandruneMobileApp(
                                 updateUiState {
                                     it.copy(
                                         isGenerating = false,
+                                        streamingPreview = "",
                                         lastTokensPerSecond = tps,
                                         messages = it.messages + botMsg
                                     )
                                 }
                             },
                             onFailure = { err ->
+                                if (err is CancellationException) throw err
                                 val msg = err.message ?: "Generation failed"
                                 val sysMsg = ChatMessage(nextMsgId++, ChatRole.SYSTEM, msg)
                                 updateUiState {
                                     it.copy(
                                         isGenerating = false,
+                                        streamingPreview = "",
                                         statusError = msg,
                                         messages = it.messages + sysMsg
                                     )
@@ -424,6 +567,7 @@ fun SandruneMobileApp(
                             }
                         )
                     }
+                    activeGenerationJob = null
                 }
             }
         }
@@ -439,6 +583,29 @@ fun SandruneMobileApp(
                             onSelectKernel = { idx ->
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 updateUiState { it.copy(selectedKernelIndex = idx) }
+                            },
+                            onSelectMeshPeer = { peer ->
+                                updateUiState { it.copy(selectedMeshPeer = peer, messages = emptyList(), statusError = null) }
+                                if (peer != null) {
+                                    auxiliary = null
+                                    updateUiState { it.copy(activeTab = SandruneMobileTab.CHAT) }
+                                }
+                            },
+                            onAddMeshPeer = {
+                                addPeerError = null
+                                showAddPeerDialog = true
+                            },
+                            onRemoveMeshPeer = { peerId ->
+                                updateUiState { cur ->
+                                    val nextPeers = cur.meshPeers.filterNot { it.id == peerId }
+                                    val nextToks = cur.meshPeerTokens - peerId
+                                    persistSavedPeers(nextPeers, nextToks)
+                                    cur.copy(
+                                        meshPeers = nextPeers,
+                                        meshPeerTokens = nextToks,
+                                        selectedMeshPeer = if (cur.selectedMeshPeer?.id == peerId) null else cur.selectedMeshPeer
+                                    )
+                                }
                             }
                         )
                     } else {
@@ -460,11 +627,19 @@ fun SandruneMobileApp(
                             auxiliary = null
                             updateUiState { it.copy(activeTab = SandruneMobileTab.MODELS) }
                         },
+                        onConnectMesh = {
+                            addPeerError = null
+                            showAddPeerDialog = true
+                        },
+                        onSelectMeshPeer = { peer ->
+                            updateUiState { it.copy(selectedMeshPeer = peer, messages = emptyList(), statusError = null) }
+                        },
                         onToggleLoadModel = handleToggleLoadModel,
                         onClear = {
                             updateUiState { it.copy(messages = emptyList(), statusError = null) }
                         },
-                        onSend = handleSendPrompt
+                        onSend = handleSendPrompt,
+                        onStop = handleStopGeneration
                     )
 
                     SandruneMobileTab.SILICON -> SiliconTelemetryScreen(
@@ -506,6 +681,34 @@ fun SandruneMobileApp(
                         onImportModel = {
                             importModelLauncher.launch(arrayOf("*/*"))
                         },
+                        onImportEngram = {
+                            importEngramLauncher.launch(arrayOf("*/*"))
+                        },
+                        onConnectMesh = {
+                            addPeerError = null
+                            showAddPeerDialog = true
+                        },
+                        onDeleteModel = { entry ->
+                            runCatching {
+                                deleteImportedModelFile(entry, java.io.File(context.filesDir, "sandrune_models"), curState.loadedModelId)
+                            }.fold(
+                                onSuccess = {
+                                    updateUiState { s ->
+                                        s.copy(
+                                            models = s.models.filterNot { it.id == entry.id },
+                                            statusError = null
+                                        )
+                                    }
+                                },
+                                onFailure = { err ->
+                                    updateUiState { it.copy(statusError = err.message ?: "Delete failed") }
+                                }
+                            )
+                        },
+                        onUpdateSettings = { ctx, maxTok, temp ->
+                            persistSettings(ctx, maxTok, temp)
+                            updateUiState { it.copy(contextSize = ctx, maxTokens = maxTok, temperature = temp) }
+                        },
                         onSelectModel = { id ->
                             updateUiState { it.copy(selectedModelId = id) }
                         },
@@ -517,6 +720,71 @@ fun SandruneMobileApp(
                     )
                 }
             }
+        }
+
+        if (showAddPeerDialog) {
+            AlertDialog(
+                onDismissRequest = { showAddPeerDialog = false },
+                title = { Text("Add Tailnet / LAN Host", style = SilicaTextStyles.sectionHeading, color = colors.textPrimary) },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = addPeerInput,
+                            onValueChange = { addPeerInput = it },
+                            label = { Text("host:port or sandrunes://pair?...") },
+                            singleLine = true
+                        )
+                        OutlinedTextField(
+                            value = addPeerLabel,
+                            onValueChange = { addPeerLabel = it },
+                            label = { Text("Label (optional)") },
+                            singleLine = true
+                        )
+                        OutlinedTextField(
+                            value = addPeerToken,
+                            onValueChange = { addPeerToken = it },
+                            label = { Text("Bearer token (optional)") },
+                            singleLine = true
+                        )
+                        addPeerError?.let { err ->
+                            Text(err, style = SilicaTextStyles.microMono, color = colors.criticalRed)
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        runCatching {
+                            parseManualMeshEndpoint(addPeerInput, addPeerLabel, addPeerToken)
+                        }.fold(
+                            onSuccess = { (peer, tok) ->
+                                val cur = uiStateHolder.value
+                                val nextPeers = tech.kyanitelabs.sandrune.SandruneMeshValidator.deduplicatePeers(cur.meshPeers + peer)
+                                val nextToks = if (!tok.isNullOrBlank()) cur.meshPeerTokens + (peer.id to tok) else cur.meshPeerTokens
+                                persistSavedPeers(nextPeers, nextToks)
+                                updateUiState {
+                                    it.copy(
+                                        meshPeers = nextPeers,
+                                        meshPeerTokens = nextToks,
+                                        selectedMeshPeer = peer,
+                                        statusError = null
+                                    )
+                                }
+                                addPeerInput = ""
+                                addPeerLabel = ""
+                                addPeerToken = ""
+                                addPeerError = null
+                                showAddPeerDialog = false
+                            },
+                            onFailure = { err ->
+                                addPeerError = err.message ?: "Invalid host or pairing URI"
+                            }
+                        )
+                    }) { Text("Save") }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showAddPeerDialog = false }) { Text("Cancel") }
+                }
+            )
         }
 
         BoxWithConstraints(modifier = modifier.fillMaxSize().background(colors.background)) {
@@ -933,9 +1201,12 @@ private fun ChatScreen(
     viewport: SilicaViewport,
     onPromptChange: (String) -> Unit,
     onOpenModels: () -> Unit,
+    onConnectMesh: () -> Unit,
+    onSelectMeshPeer: (tech.kyanitelabs.sandrune.MeshPeer?) -> Unit,
     onToggleLoadModel: (ModelCatalogEntry) -> Unit,
     onClear: () -> Unit,
-    onSend: () -> Unit
+    onSend: () -> Unit,
+    onStop: () -> Unit
 ) {
     val isWide = viewport.useTwoPane
     val colors = LocalSilicaColors.current
@@ -1010,13 +1281,15 @@ private fun ChatScreen(
                 modifier = Modifier
                     .size(8.dp)
                     .clip(CircleShape)
-                    .background(if (state.loadedModel != null) colors.roofVerified else colors.slcAmber)
+                    .background(if (state.hasActiveInferenceTarget) colors.roofVerified else colors.slcAmber)
             )
             Text(
-                text = state.loadedModel?.let { "${it.name} ${it.parameterScale}" } ?: "No model loaded",
+                text = state.selectedMeshPeer?.let { "Fleet: ${it.name}" }
+                    ?: state.loadedModel?.let { "${it.name} ${it.parameterScale}" }
+                    ?: "No model loaded",
                 style = SilicaTextStyles.captionMono,
                 color = colors.textPrimary,
-                modifier = Modifier.weight(1f)
+                modifier = Modifier.weight(1f).clickable { onConnectMesh() }
             )
             state.lastTokensPerSecond?.let { tps ->
                 Text(
@@ -1050,6 +1323,49 @@ private fun ChatScreen(
         HorizontalDivider(color = colors.borderHairline, thickness = 1.dp)
         }
 
+        if (state.statusError != null) {
+            Text(
+                text = state.statusError,
+                style = SilicaTextStyles.captionMono,
+                color = colors.criticalRed,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(colors.faultSoft)
+                    .padding(horizontal = 16.dp, vertical = 8.dp)
+            )
+        }
+
+        if (state.chatEligibleMeshPeers.isNotEmpty()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                val localSel = state.selectedMeshPeer == null
+                Button(
+                    onClick = { onSelectMeshPeer(null) },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (localSel) colors.euvCyan else colors.surfaceWell,
+                        contentColor = if (localSel) colors.onAccent else colors.textSecondary
+                    ),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                ) { Text("Local", style = SilicaTextStyles.microMono) }
+                state.chatEligibleMeshPeers.forEach { peer ->
+                    val sel = state.selectedMeshPeer?.id == peer.id
+                    Button(
+                        onClick = { onSelectMeshPeer(peer) },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = if (sel) colors.euvCyan else colors.surfaceWell,
+                            contentColor = if (sel) colors.onAccent else colors.textSecondary
+                        ),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                    ) { Text(peer.name, style = SilicaTextStyles.microMono) }
+                }
+            }
+        }
+
         LazyColumn(
             state = listState,
             modifier = Modifier
@@ -1079,25 +1395,37 @@ private fun ChatScreen(
                             color = colors.textMuted
                         )
                         Text(
-                            text = if (state.loadedModel != null) "Ready for prompts." else "Load a local GGUF model to start.",
+                            text = if (state.hasActiveInferenceTarget) "Ready for prompts." else "Load a local GGUF model or connect to a Fleet Mesh peer.",
                             style = SilicaTextStyles.sectionHeading,
                             color = colors.textPrimary
                         )
                         Text(
-                            text = "Inference runs locally through Sandrune JNI with Vulkan 1.4 compute and low-memory headroom guards.",
+                            text = "Inference runs locally through Sandrune JNI with Vulkan 1.4 compute, or streams remotely from a LAN/Tailnet Fleet Mesh peer.",
                             style = SilicaTextStyles.body,
                             color = colors.textSecondary
                         )
-                        if (state.loadedModel == null) {
-                            Button(
-                                onClick = onOpenModels,
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = colors.euvCyan,
-                                    contentColor = colors.onAccent
-                                ),
-                                shape = RoundedCornerShape(10.dp)
-                            ) {
-                                Text("Open Models", style = SilicaTextStyles.captionMono)
+                        if (!state.hasActiveInferenceTarget) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button(
+                                    onClick = onOpenModels,
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = colors.euvCyan,
+                                        contentColor = colors.onAccent
+                                    ),
+                                    shape = RoundedCornerShape(10.dp)
+                                ) {
+                                    Text("Open Models", style = SilicaTextStyles.captionMono)
+                                }
+                                Button(
+                                    onClick = onConnectMesh,
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = colors.surfaceWell,
+                                        contentColor = colors.euvCyan
+                                    ),
+                                    shape = RoundedCornerShape(10.dp)
+                                ) {
+                                    Text("Connect to Fleet Mesh", style = SilicaTextStyles.captionMono)
+                                }
                             }
                         } else {
                             Text(
@@ -1148,7 +1476,12 @@ private fun ChatScreen(
                             verticalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
                             if (msg.role == ChatRole.ASSISTANT) {
-                                AgentOutput(msg.content)
+                                AgentOutput(
+                                    msg.content,
+                                    stream = msg.reasoningContent?.takeIf { it.isNotEmpty() }?.let {
+                                        SandruneStreamSnapshot(reasoningText = it, text = msg.content)
+                                    }
+                                )
                             } else Text(
                                 text = msg.content,
                                 style = SilicaTextStyles.body,
@@ -1167,7 +1500,17 @@ private fun ChatScreen(
             }
         }
 
-        if (state.isGenerating) StreamingOutput()
+        if (state.isGenerating) {
+            if (state.streamingPreview.isNotEmpty()) {
+                Text(
+                    text = state.streamingPreview,
+                    style = SilicaTextStyles.body,
+                    color = colors.textPrimary,
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)
+                )
+            }
+            StreamingOutput()
+        }
         HorizontalDivider(color = colors.borderHairline, thickness = 1.dp)
 
         Row(
@@ -1217,6 +1560,24 @@ private fun ChatScreen(
                         onClick = { speech.cancel() },
                         modifier = Modifier.semantics { contentDescription = "Cancel dictation" }
                     ) { Text("Cancel", style = SilicaTextStyles.captionMono) }
+                }
+            } else if (state.isGenerating) {
+                key("stop") {
+                    Button(
+                        onClick = onStop,
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = colors.criticalRed,
+                            contentColor = colors.onAccent
+                        ),
+                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
+                        modifier = Modifier.semantics { contentDescription = "Stop generation" }
+                    ) {
+                        Text(
+                            text = "Stop",
+                            style = SilicaTextStyles.captionMono.copy(fontWeight = FontWeight.SemiBold)
+                        )
+                    }
                 }
             } else {
                 key("send") {
@@ -1783,7 +2144,17 @@ private fun SiliconTelemetryScreen(
             }
         } else {
             MemoryRail(state)
-            if (state.isGenerating) StreamingOutput()
+            if (state.isGenerating) {
+            if (state.streamingPreview.isNotEmpty()) {
+                Text(
+                    text = state.streamingPreview,
+                    style = SilicaTextStyles.body,
+                    color = colors.textPrimary,
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)
+                )
+            }
+            StreamingOutput()
+        }
             state.messages.lastOrNull()?.takeIf { it.role == ChatRole.ASSISTANT }?.let {
                 key(it.id) { AgentOutput(it.content) }
             }
@@ -2133,6 +2504,10 @@ private fun ModelsSettingsScreen(
     state: SandruneUiState,
     viewport: SilicaViewport,
     onImportModel: () -> Unit,
+    onImportEngram: () -> Unit,
+    onConnectMesh: () -> Unit,
+    onDeleteModel: (ModelCatalogEntry) -> Unit,
+    onUpdateSettings: (Int, Int, Float) -> Unit,
     onSelectModel: (String) -> Unit,
     onToggleLoadModel: (ModelCatalogEntry) -> Unit,
     onSelectThemeMode: (SilicaThemeMode) -> Unit
@@ -2239,11 +2614,41 @@ private fun ModelsSettingsScreen(
                         style = SilicaTextStyles.captionMono
                     )
                 }
+                TextButton(onClick = onImportEngram) {
+                    Text(".keng", style = SilicaTextStyles.microMono, color = colors.textSecondary)
+                }
+            }
+
+            if (state.models.none { it.filePath != null }) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(colors.surfaceWell)
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "No imported local GGUF yet. Use Import GGUF (Android Scoped Storage picker) or connect directly to a remote Fleet Mesh host.",
+                        style = SilicaTextStyles.captionMono,
+                        color = colors.textSecondary
+                    )
+                    Button(
+                        onClick = onConnectMesh,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = colors.surface,
+                            contentColor = colors.euvCyan
+                        ),
+                        shape = RoundedCornerShape(6.dp)
+                    ) {
+                        Text("Connect to Fleet Mesh", style = SilicaTextStyles.microMono)
+                    }
+                }
             }
 
             if (state.models.isEmpty()) {
                 Text(
-                    text = "No models in library. Drop .gguf files into Downloads or Documents, or tap Import GGUF.",
+                    text = "No models in library. Tap Import GGUF or Connect to Fleet Mesh.",
                     style = SilicaTextStyles.body.copy(fontSize = 13.sp),
                     color = colors.textSecondary
                 )
@@ -2251,6 +2656,7 @@ private fun ModelsSettingsScreen(
                 state.models.forEachIndexed { idx, entry ->
                 val isSelected = (entry.id == state.selectedModelId)
                 val isLoaded = (entry.id == state.loadedModelId)
+                val hasFile = entry.filePath != null
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -2271,6 +2677,13 @@ private fun ModelsSettingsScreen(
                                 style = SilicaTextStyles.captionMono,
                                 color = colors.textMuted
                             )
+                            if (!hasFile) {
+                                Text(
+                                    text = "REFERENCE SPEC",
+                                    style = SilicaTextStyles.microMono.copy(fontWeight = FontWeight.SemiBold),
+                                    color = colors.slcBadgeText
+                                )
+                            }
                             if (entry.engramPath != null) {
                                 Text(
                                     text = "ENGRAM .keng",
@@ -2285,8 +2698,13 @@ private fun ModelsSettingsScreen(
                         style = SilicaTextStyles.telemetryMono,
                         color = colors.textSecondary
                     )
+                    if (hasFile && !isLoaded) {
+                        TextButton(onClick = { onDeleteModel(entry) }) {
+                            Text("Del", style = SilicaTextStyles.microMono, color = colors.criticalRed)
+                        }
+                    }
                     Button(
-                        onClick = { onToggleLoadModel(entry) },
+                        onClick = { if (hasFile) onToggleLoadModel(entry) else onImportModel() },
                         enabled = !state.isLoadingModel && !state.isGenerating,
                         shape = RoundedCornerShape(6.dp),
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
@@ -2295,11 +2713,11 @@ private fun ModelsSettingsScreen(
                             contentColor = if (isLoaded) colors.textPrimary else colors.onAccent
                         ),
                         modifier = Modifier.semantics {
-                            contentDescription = "${if (isLoaded) "Unload" else "Load"} ${entry.name} ${entry.parameterScale}"
+                            contentDescription = "${if (!hasFile) "Import GGUF for" else if (isLoaded) "Unload" else "Load"} ${entry.name} ${entry.parameterScale}"
                         }
                     ) {
                         Text(
-                            text = if (isLoaded) "Unload" else "Load",
+                            text = if (!hasFile) "Import GGUF" else if (isLoaded) "Unload" else "Load",
                             style = SilicaTextStyles.captionMono
                         )
                     }
@@ -2365,6 +2783,57 @@ private fun ModelsSettingsScreen(
                 Text("Context window", style = SilicaTextStyles.body, color = colors.textSecondary)
                 Text("${state.contextSize} tokens", style = SilicaTextStyles.telemetryMono, color = colors.textPrimary)
             }
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                listOf(2048, 4096, 8192, 16384).forEach { ctx ->
+                    val sel = state.contextSize == ctx
+                    Button(
+                        onClick = { onUpdateSettings(ctx, state.maxTokens, state.temperature) },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(6.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = if (sel) colors.euvCyan else colors.surfaceWell,
+                            contentColor = if (sel) colors.onAccent else colors.textSecondary
+                        ),
+                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp)
+                    ) { Text("${ctx / 1024}k", style = SilicaTextStyles.microMono) }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text("Max tokens", style = SilicaTextStyles.body, color = colors.textSecondary)
+                Text("${state.maxTokens}", style = SilicaTextStyles.telemetryMono, color = colors.textPrimary)
+            }
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                listOf(512, 1024, 2048, 4096).forEach { tok ->
+                    val sel = state.maxTokens == tok
+                    Button(
+                        onClick = { onUpdateSettings(state.contextSize, tok, state.temperature) },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(6.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = if (sel) colors.euvCyan else colors.surfaceWell,
+                            contentColor = if (sel) colors.onAccent else colors.textSecondary
+                        ),
+                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp)
+                    ) { Text("$tok", style = SilicaTextStyles.microMono) }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text("Temperature", style = SilicaTextStyles.body, color = colors.textSecondary)
+                Text(String.format(Locale.US, "%.2f", state.temperature), style = SilicaTextStyles.telemetryMono, color = colors.textPrimary)
+            }
+            Slider(
+                value = state.temperature,
+                onValueChange = { onUpdateSettings(state.contextSize, state.maxTokens, it) },
+                valueRange = 0f..1.5f
+            )
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -2438,7 +2907,10 @@ private fun ModelsSettingsScreen(
 private fun CodeReceiptsScreen(
     state: SandruneUiState,
     viewport: SilicaViewport,
-    onSelectKernel: (Int) -> Unit
+    onSelectKernel: (Int) -> Unit,
+    onSelectMeshPeer: (tech.kyanitelabs.sandrune.MeshPeer?) -> Unit,
+    onAddMeshPeer: () -> Unit,
+    onRemoveMeshPeer: (String) -> Unit
 ) {
     val isWide = viewport.useTwoPane
     val colors = LocalSilicaColors.current
@@ -2450,6 +2922,57 @@ private fun CodeReceiptsScreen(
         streamingActive = streamingActive,
         voiceListening = LocalSandruneVoiceListening.current
     )
+
+    val meshCard: @Composable () -> Unit = {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .background(colors.surface)
+                .border(1.dp, colors.borderHairline, RoundedCornerShape(14.dp))
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Text("03A // LIVE FLEET MESH & PAIRING", style = SilicaTextStyles.microMono, color = colors.euvCyan)
+                TextButton(onClick = onAddMeshPeer) {
+                    Text("+ Pair / Host", style = SilicaTextStyles.microMono, color = colors.euvCyan)
+                }
+            }
+            if (state.chatEligibleMeshPeers.isEmpty()) {
+                Text(
+                    text = "No fleet peers discovered. Tap + Pair / Host to add a Tailnet host or paste a sandrunes://pair URI.",
+                    style = SilicaTextStyles.body.copy(fontSize = 13.sp),
+                    color = colors.textSecondary
+                )
+            } else {
+                state.chatEligibleMeshPeers.forEach { peer ->
+                    val isSel = state.selectedMeshPeer?.id == peer.id
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(peer.name, style = SilicaTextStyles.captionMono, color = if (isSel) colors.euvCyan else colors.textPrimary)
+                            Text("${peer.host}:${peer.port}", style = SilicaTextStyles.microMono, color = colors.textMuted)
+                        }
+                        TextButton(onClick = { onRemoveMeshPeer(peer.id) }) {
+                            Text("Del", style = SilicaTextStyles.microMono, color = colors.criticalRed)
+                        }
+                        Button(
+                            onClick = { onSelectMeshPeer(if (isSel) null else peer) },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = if (isSel) colors.surfaceWell else colors.euvCyan,
+                                contentColor = if (isSel) colors.textPrimary else colors.onAccent
+                            ),
+                            shape = RoundedCornerShape(6.dp)
+                        ) { Text(if (isSel) "Active" else "Connect", style = SilicaTextStyles.microMono) }
+                    }
+                }
+            }
+        }
+    }
 
     val receiptsCard: @Composable () -> Unit = {
         Column(
@@ -2550,8 +3073,10 @@ private fun CodeReceiptsScreen(
                     .weight(0.52f)
                     .fillMaxHeight()
                     .verticalScroll(rememberScrollState())
-                    .padding(vertical = 16.dp)
+                    .padding(vertical = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
+                meshCard()
                 receiptsCard()
             }
             Column(
@@ -2572,6 +3097,7 @@ private fun CodeReceiptsScreen(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
+            meshCard()
             receiptsCard()
             inspectorColumn()
         }

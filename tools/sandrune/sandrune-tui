@@ -631,7 +631,18 @@ class CodeModeState:
             if self.listening:
                 self.stop_speech()
             elif self.draft.strip() and not self.chat.busy:
-                self.chat = _send_prompt(self.draft)
+                prompt_text = self.draft
+                self.draft = ""
+                self.cursor = 0
+                self.chat.cancelled.clear()
+                self.chat.busy = True
+                self.chat.error = ""
+                self.chat.thinking = ""
+                self.chat.answer = ""
+                self.chat.count = 0
+                self.chat._turn_chunks = []
+                self.chat._turn_reasoning_chunks = []
+                threading.Thread(target=self.chat.request, args=(prompt_text,), daemon=True).start()
         elif ch in (curses.KEY_LEFT, curses.KEY_RIGHT, curses.KEY_HOME, curses.KEY_END,
                     8, 127, curses.KEY_BACKSPACE, curses.KEY_DC) or 32 <= ch < 127:
             self.stop_speech()
@@ -1076,7 +1087,39 @@ def get_vulkan_info() -> VulkanInfo:
 
 def get_systemd_units() -> list[ServiceUnit]:
     if not shutil.which("systemctl"):
-        return []
+        # Cross-OS fallback: detect live llama-server processes on macOS/Linux/BSD without systemd.
+        units_fb: list[ServiceUnit] = []
+        if sys.platform != "win32":
+            try:
+                cp = subprocess.run(
+                    ["ps", "-axo", "pid=,command="],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=2,
+                    check=False,
+                )
+                if cp.returncode == 0:
+                    for raw in cp.stdout.splitlines():
+                        parts = raw.strip().split(None, 1)
+                        if len(parts) < 2:
+                            continue
+                        pid_s, cmd_s = parts[0], parts[1]
+                        if "llama-server" in cmd_s and "grep" not in cmd_s:
+                            port_m = re.search(r"--port\s+(\d+)", cmd_s)
+                            label = f"llama-server:{port_m.group(1)}" if port_m else f"llama-server (pid {pid_s})"
+                            units_fb.append(ServiceUnit(
+                                name=_sanitize_text(label),
+                                load="process",
+                                active="active",
+                                sub="running",
+                                description=_sanitize_text(cmd_s[:80]),
+                            ))
+            except (subprocess.SubprocessError, OSError):
+                return []
+        return units_fb
     try:
         proc = subprocess.run(
             [
@@ -2019,11 +2062,16 @@ def _load_code_mode() -> Any:
         if spec is None or spec.loader is None:
             continue
         candidate = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(candidate)
+        sys.modules["code_mode"] = candidate
+        try:
+            spec.loader.exec_module(candidate)
+        except Exception:
+            sys.modules.pop("code_mode", None)
+            raise
         missing = [fn for fn in ("get_sdk_manifest", "execute_code") if not callable(getattr(candidate, fn, None))]
         if missing:
+            sys.modules.pop("code_mode", None)
             raise RuntimeError(f"code_mode.py is missing required function(s): {', '.join(missing)}")
-        sys.modules["code_mode"] = candidate
         return candidate
     raise RuntimeError("code_mode.py not found; install SandRunes python tools or set SANDRUNE_PYTHON_DIR")
 
@@ -2103,7 +2151,8 @@ def draw_code_mode_overlay(stdscr: curses.window, cm: CodeModeState) -> None:
         safe_addstr(stdscr, r, px, " " * pw)
     accent = curses.color_pair(C_ACCENT) | curses.A_BOLD
     dim = curses.color_pair(C_DIM)
-    draw_box(stdscr, py, px, ph, pw, title="Code Mode | typed sr SDK", border_attr=accent, title_attr=accent)
+    target_lbl = f"Peer: {_sanitize_text(str(cm.chat.target_peer.get('name') or 'mesh'))}" if cm.chat.target_peer else "Local :8080"
+    draw_box(stdscr, py, px, ph, pw, title=f"Code Mode | {target_lbl}", border_attr=accent, title_attr=accent)
 
     inner_w = max(4, pw - 4)
     row = py + 1
@@ -3236,7 +3285,7 @@ def draw_dashboard(
                         row_text = f"{m.size_gib:6.2f} GiB  {m.tag:<12s}  {m.display_name}"
                         safe_addstr(stdscr, mod_y + 1 + idx, 2, _clip_line(row_text, w - 4), tag_attr(m.tag) if idx == 0 else curses.A_NORMAL)
                 else:
-                    safe_addstr(stdscr, mod_y + 1, 2, "No .gguf / .kloop / .keng models found", dim)
+                    safe_addstr(stdscr, mod_y + 1, 2, "No models found. Run: sandrunes pull qwen3:4b or sandrunes discover", dim)
 
     elif view_norm == "models":
         bud_h = 4
@@ -3281,7 +3330,7 @@ def draw_dashboard(
                     safe_addstr(stdscr, y_pos, 15, tag_col, tag_attr(m.tag))
                     safe_addstr(stdscr, y_pos, 29, _clip_line(name_col, max(1, w - 31)), curses.A_NORMAL)
         else:
-            safe_addstr(stdscr, row_y0, 2, _clip_line("No .gguf / .kloop / .keng files found (set SANDRUNES_MODELS_DIR)", w - 4), dim)
+            safe_addstr(stdscr, row_y0, 2, _clip_line("No models found. Run: sandrunes pull qwen3:4b  or  sandrunes discover", w - 4), dim)
 
     elif view_norm == "fleet":
         fleet = snap.fleet
@@ -3469,9 +3518,11 @@ HELP_TEXT = """SandRunes TUI Keybindings (Pale Silica Dunes & Kyanite Photolitho
   f/s/l/u/x/Ent   In Mesh: filter, split, fleet plan, unplug drill, drain, chat
   p               Pause or resume all artwork
   v / Ctrl-V      Local Vosk mic. Enter stops, Esc cancels. Review before sending.
-  /               In Code Mode, chat with local llama-server on port 8080
-                  THINK counts reasoning deltas until the server reports tokens
+  i / /           In Code Mode, type a prompt (Local :8080 or selected Mesh peer)
+  t               Toggle dark / light theme
+  Enter           On Models: show launch command; on Mesh: chat with node
   j / k / Up / Dn Move row selection (or nudge Evolve candidate +/-0.1%)
+  Space / PgDn    Page down inside popups
   g / G           Jump to top / bottom of list
   a               Run `sandrunes advise` for selected model
   d               Run `sandrunes doctor` hardware diagnostics
@@ -3480,7 +3531,7 @@ HELP_TEXT = """SandRunes TUI Keybindings (Pale Silica Dunes & Kyanite Photolitho
                     j/k or arrows move the selection; Esc/q closes
   r               Force refresh hardware, models, services & receipts
   ?               Toggle this help overlay
-  q / Esc         Close overlay or quit
+  q / Q           Quit dashboard (Esc closes active overlay/popup only)
 
 Default install is CLI + TUI only (stdlib curses, zero extra deps).
 To install the optional web GUI (< 150 KB):
@@ -3606,10 +3657,12 @@ def _run_dashboard(stdscr, models_dir, interval, initial_view, theme, cm):
             continue
 
         if popup_title is not None:
-            if ch in (27, ord("q"), ord("Q"), ord("?"), 10, 13, ord(" ")):
+            if ch in (27, ord("q"), ord("Q"), ord("?"), 10, 13):
                 popup_title = None
                 popup_body = ""
                 popup_scroll = 0
+            elif ch == ord(" "):
+                popup_scroll += 10
             elif ch in (ord("j"), curses.KEY_DOWN):
                 popup_scroll += 1
             elif ch in (ord("k"), curses.KEY_UP):
@@ -3632,8 +3685,9 @@ def _run_dashboard(stdscr, models_dir, interval, initial_view, theme, cm):
             recipes = code_mode_recipes(cm.manifest)
             if ch in (27, ord("q"), ord("Q"), ord("c"), ord("C")):
                 cm.stop_speech()
-                cm.chat.cancelled.set()
-                cm.chat = ChatStream()
+                if cm.chat.busy:
+                    cm.chat.cancelled.set()
+                    cm.chat.busy = False
                 cm.open = False
                 status_msg = ""
             elif recipes and ch in (ord("j"), curses.KEY_DOWN):
@@ -3681,7 +3735,7 @@ def _run_dashboard(stdscr, models_dir, interval, initial_view, theme, cm):
             continue
 
         status_msg = ""
-        if ch in (ord("q"), ord("Q"), 27):
+        if ch in (ord("q"), ord("Q")):
             return
         elif ch in (ord("1"), ord("2"), ord("3"), ord("4"), ord("5")):
             cm.stop_speech()
@@ -3751,7 +3805,7 @@ def _run_dashboard(stdscr, models_dir, interval, initial_view, theme, cm):
                     f"Path:   {model.path}\n"
                     f"Size:   {model.size_gib:.2f} GiB  ({model.tag})\n\n"
                     f"Serve (auto recipe + sampling):\n"
-                    f"  sandrunes serve {shlex.quote(str(model.path))} --recipe auto --sampling auto\n\n"
+                    f"  sandrunes serve {shlex.quote(str(model.path))} --recipe auto --sampling auto --foreground\n\n"
                     f"Advise (pre-flight memory & flags):\n"
                     f"  sandrunes advise {shlex.quote(str(model.path))}\n\n"
                     f"Press [a] on Models view to run live advise, or [c] to open Chat / Code Mode."
@@ -3869,7 +3923,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         "--view",
         choices=list(VALID_VIEWS),
         default="overview",
-        help="Select view: overview, models, fleet, or evolve (default: overview)",
+        help="Select view: overview, models, fleet, evolve, or mesh (default: overview)",
     )
     ap.add_argument(
         "--width",
