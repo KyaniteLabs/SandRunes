@@ -434,6 +434,106 @@ static int run_adversarial_inkling_fusion_cases() {
         ggml_free(c);
     }
 
+    // 3. In-place intermediate view_src mutation, chained views, and L2_NORM+SCALE 1e-30f underflow (vec4 + scalar)
+    for (int mode = 0; mode < 12; ++mode) {
+        ggml_context * c  = ggml_init({ 2 << 20, nullptr, true });
+        ggml_cgraph  * gf = ggml_new_graph(c);
+        auto mat = [&](int64_t n0, int64_t n1, int64_t n2 = 1) {
+            return ggml_new_tensor_3d(c, GGML_TYPE_F32, n0, n1, n2);
+        };
+        const int C = 128;
+        ggml_tensor * y     = nullptr;
+        ggml_tensor * a     = nullptr;
+        ggml_tensor * b     = nullptr;
+        ggml_tensor * cur   = nullptr;
+        ggml_tensor * w     = nullptr;
+        ggml_tensor * state = nullptr;
+        ggml_tensor * cell  = nullptr;
+
+        if (mode < 6 || mode == 11) {
+            state = mat(4 * C + 4, 1);
+            a     = (mode < 2) ? mat(3, C) : ggml_view_2d(c, state, 3, C, (mode == 4 ? 4 : 3) * sizeof(float), sizeof(float));
+            b     = mat(1, C);
+            cur   = mat(C, 1);
+            w     = mat(4, C);
+            ggml_tensor * x    = ggml_concat(c, a, b, 0);
+            ggml_tensor * last = ggml_view_3d(c, x, 3, C, 1, 16, x->nb[2], sizeof(float));
+            cell = ggml_view_2d(c, state, 3 * C, 1, state->nb[1], (mode == 3 ? 8 : 4));
+            ggml_build_forward_expand(gf, ggml_cpy(c, last, cell));
+            ggml_tensor * conv   = ggml_reshape_2d(c, ggml_ssm_conv(c, x, w), C, 1);
+            ggml_tensor * sum    = (mode == 1 || mode == 5 || mode == 11) ? ggml_add_inplace(c, cur, conv) : ggml_add(c, cur, conv);
+            ggml_tensor * scaled = ggml_scale(c, sum, 0.5f);
+            y = (mode == 11) ? scaled : ggml_add(c, scaled, cur);
+            if (mode == 11) {
+                ggml_set_output(cur);
+            }
+        } else if (mode < 9) {
+            a = mat(mode == 7 ? 127 : C, 1);
+            y = ggml_scale(c, ggml_l2_norm(c, a, 1e-6f), mode == 8 ? 1e38f : 1e-30f);
+        } else {
+            a = mat(C, 1);
+            b = mat(C, 1);
+            ggml_tensor * s  = ggml_add(c, a, b);
+            ggml_tensor * p  = ggml_scale(c, s, 2.0f);
+            ggml_tensor * v  = ggml_view_1d(c, mode == 9 ? s : p, C, 0);
+            ggml_tensor * vv = ggml_view_1d(c, v, C, 0);
+            y = ggml_add(c, p, vv);
+        }
+
+        ggml_set_output(y);
+        ggml_build_forward_expand(gf, y);
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(c, dev);
+        ggml_backend_buffer_clear(buf, 0);
+        if (mode < 6 || mode == 11) {
+            if (mode < 2) {
+                fill_f32_tensor(a, 1.0f);
+            } else {
+                fill_f32_tensor(state, 1.0f);
+            }
+            fill_f32_tensor(b, 2.0f);
+            fill_f32_tensor(cur, 3.0f);
+            fill_f32_tensor(w, 1.0f);
+        } else if (mode < 9) {
+            const float s = (mode == 8) ? 0.25f : 1e18f;
+            ggml_backend_tensor_set(a, &s, 0, sizeof(float));
+        } else {
+            fill_f32_tensor(a, 2.0f);
+            fill_f32_tensor(b, 3.0f);
+        }
+
+        const ggml_status rc = ggml_backend_graph_compute(dev, gf);
+        std::vector<float> data(ggml_nelements(y));
+        ggml_backend_tensor_get(mode == 11 ? cur : y, data.data(), 0, sizeof(float) * data.size());
+
+        const float ref = (mode == 11) ? 8.0f :
+            (mode < 6) ? ((mode == 1 || mode == 5) ? 12.0f : 7.0f) :
+            (mode < 8) ? 1e-30f :
+            (mode == 8) ? 1e38f :
+            (mode == 9) ? 15.0f : 20.0f;
+        int bad = 0;
+        for (size_t i = 0; i < data.size(); ++i) {
+            const float goal = (mode >= 6 && mode < 9 && i > 0) ? 0.0f : ref;
+            if (!std::isfinite(data[i]) || std::fabs(data[i] - goal) > 1e-5f * std::fabs(goal)) {
+                ++bad;
+            }
+        }
+        int cell_bad = 0;
+        if (cell) {
+            std::vector<float> mem(3 * C);
+            ggml_backend_tensor_get(cell, mem.data(), 0, sizeof(float) * mem.size());
+            for (size_t j = 0; j < mem.size(); ++j) {
+                cell_bad += (mem[j] != ((j % 3 == 2) ? 2.0f : 1.0f)) ? 1 : 0;
+            }
+        }
+        const bool ok = (rc == GGML_STATUS_SUCCESS) && (bad == 0) && (cell_bad == 0);
+        std::printf("adversarial_edge[%d]: bad=%d/%zu cell_bad=%d %s\n", mode, bad, data.size(), cell_bad, ok ? "OK" : "FAIL");
+        if (!ok) {
+            ++failures;
+        }
+        ggml_backend_buffer_free(buf);
+        ggml_free(c);
+    }
+
     ggml_backend_free(dev);
     return failures;
 }

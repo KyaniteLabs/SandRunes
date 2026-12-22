@@ -852,6 +852,30 @@ static bool ggml_metal_fusion_binds_eliminated(
     return false;
 }
 
+// true if any eliminated compute op in [raw_start, raw_end] mutates a view_src tensor in-place
+// (e.g. ggml_add_inplace / ggml_scale_inplace), whose side-effect write would be lost if elided.
+static bool ggml_metal_fusion_has_inplace_intermediate(
+        const ggml_cgraph * gf,
+        int                 raw_start,
+        int                 raw_end,
+        const ggml_tensor * primary_out,
+        const ggml_tensor * extra_op = nullptr) {
+    for (int r = raw_start; r <= raw_end; ++r) {
+        const ggml_tensor * node = gf->nodes[r];
+        if (node == primary_out || node == extra_op) {
+            continue;
+        }
+        if (node->op == GGML_OP_VIEW || node->op == GGML_OP_RESHAPE ||
+            node->op == GGML_OP_PERMUTE || node->op == GGML_OP_TRANSPOSE) {
+            continue;
+        }
+        if (node->view_src != nullptr) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool ggml_metal_fusion_check_situ(
         const ggml_metal_fusion       * fusion,
         const ggml_tensor * const     * nodes,
@@ -878,7 +902,8 @@ static bool ggml_metal_fusion_check_situ(
 
     const int raw_start = node_idxs[idx];
     const int raw_end   = node_idxs[idx + 8];
-    if (ggml_metal_fusion_binds_eliminated(gate, gf, raw_start, raw_end, n8) ||
+    if (ggml_metal_fusion_has_inplace_intermediate(gf, raw_start, raw_end, n8) ||
+        ggml_metal_fusion_binds_eliminated(gate, gf, raw_start, raw_end, n8) ||
         ggml_metal_fusion_binds_eliminated(up,   gf, raw_start, raw_end, n8)) {
         return false;
     }
@@ -955,6 +980,9 @@ static bool ggml_metal_fusion_check_loop_ctrl_tanh(
     const ggml_tensor * gain_raw   = n3->src[0];
     const int raw_start = node_idxs[idx];
     const int raw_end   = node_idxs[idx + 5];
+    if (ggml_metal_fusion_has_inplace_intermediate(gf, raw_start, raw_end, n5)) {
+        return false;
+    }
     const ggml_tensor * ext_inputs[4] = { cur, forget_raw, gain_raw, msg };
     for (const ggml_tensor * in : ext_inputs) {
         if (ggml_metal_fusion_binds_eliminated(in, gf, raw_start, raw_end, n5)) {
@@ -994,7 +1022,8 @@ static bool ggml_metal_fusion_check_add_scale(
     const ggml_tensor * b = n0->src[1];
     const int raw_start = node_idxs[idx];
     const int raw_end   = node_idxs[idx + n - 1];
-    if (ggml_metal_fusion_binds_eliminated(a, gf, raw_start, raw_end, out) ||
+    if (ggml_metal_fusion_has_inplace_intermediate(gf, raw_start, raw_end, out) ||
+        ggml_metal_fusion_binds_eliminated(a, gf, raw_start, raw_end, out) ||
         ggml_metal_fusion_binds_eliminated(b, gf, raw_start, raw_end, out)) {
         return false;
     }
@@ -1086,7 +1115,9 @@ static bool ggml_metal_fusion_check_attn_res(
             return false;
         }
     }
-    if (ggml_metal_fusion_binds_eliminated(states,  gf, raw_start, raw_end, n3) ||
+    if (ggml_metal_fusion_has_inplace_intermediate(gf, raw_start, raw_end, n3) ||
+        n3->view_src != nullptr ||
+        ggml_metal_fusion_binds_eliminated(states,  gf, raw_start, raw_end, n3) ||
         ggml_metal_fusion_binds_eliminated(queries, gf, raw_start, raw_end, n3)) {
         return false;
     }
@@ -1213,6 +1244,9 @@ static bool ggml_metal_fusion_check_shortconv_res(
         }
     }
     const ggml_tensor * cell_base = cell->view_src ? cell->view_src : cell;
+    if (ggml_metal_fusion_has_inplace_intermediate(gf, raw_start, raw_end, dst, n1) || dst->view_src != nullptr) {
+        return false;
+    }
     const ggml_tensor * ext_inputs[6] = { past, xin, weight, cur, cell_base, res };
     for (const ggml_tensor * in : ext_inputs) {
         if (in && ggml_metal_fusion_binds_eliminated(in, gf, raw_start, raw_end, dst, cell)) {
