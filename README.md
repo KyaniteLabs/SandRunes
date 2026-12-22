@@ -7,7 +7,7 @@
   <a href="#the-sandrunes-cli">CLI</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
   <a href="docs/sandrune/INDEX.md">Docs</a> ·
-  <a href="https://github.com/KyaniteLabs/SandRunes/releases/tag/v0.10.0">v0.10.0</a> ·
+  <a href="https://github.com/KyaniteLabs/SandRunes/releases/tag/v0.10.1">v0.10.1</a> ·
   <a href="LICENSE">MIT</a>
 </p>
 
@@ -110,6 +110,6 @@ Everything above is default-on only where it won on the target hardware. Every o
 
 Found a slowdown? [Report it](https://github.com/KyaniteLabs/SandRunes/issues/new/choose) with the GPU, driver, OS, model filename, commit, command, and both benchmark runs. Remove private paths before sharing.
 
-For patches, see [CONTRIBUTING.md](CONTRIBUTING.md), [AGENTS.md](AGENTS.md), and the [review checklist](docs/sandrune/REVIEW-CHECKLIST.md). The [docs hub](docs/sandrune/INDEX.md) maps every engineering question to the file or command that answers it, and [CHANGELOG.md](CHANGELOG.md) records the `v0.10.0` release notes.
+For patches, see [CONTRIBUTING.md](CONTRIBUTING.md), [AGENTS.md](AGENTS.md), and the [review checklist](docs/sandrune/REVIEW-CHECKLIST.md). The [docs hub](docs/sandrune/INDEX.md) maps every engineering question to the file or command that answers it, and [CHANGELOG.md](CHANGELOG.md) records the `v0.10.1` release notes.
 
 SandRunes builds on [llama.cpp](https://github.com/ggml-org/llama.cpp), [PrismML](https://github.com/PrismML-Eng/llama.cpp), [Mesa](https://gitlab.freedesktop.org/mesa/mesa), and [Asahi Linux](https://asahilinux.org/). [Credits and AI disclosure](docs/sandrune/HARDWARE.md#credits-and-ai-disclosure) · [MIT license](LICENSE)
