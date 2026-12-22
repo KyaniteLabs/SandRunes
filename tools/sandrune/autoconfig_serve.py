@@ -928,8 +928,8 @@ def autoconfig_serve(
     if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
         raise ValueError("port must be an integer in [1, 65535]")
 
-    host = host_profile if host_profile is not None else probe_host_profile()
     geom = _inspect_gguf_geometry(gp)
+    host = host_profile if host_profile is not None else probe_host_profile()
     safe_budget = float(safe_budget_override_gib) if safe_budget_override_gib is not None else _safe_budget_gib(host)
     eff_metal = (not is_cpu_only) and (bool(is_metal) if is_metal is not None else (host.vendor == "apple" and host.os_name == "darwin"))
 
