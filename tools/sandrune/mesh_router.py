@@ -4643,6 +4643,12 @@ class SandruneRouterHTTPServer(http.server.ThreadingHTTPServer):
         self._shutdown_event = threading.Event()
         super().__init__(server_address, _RouterRequestHandler)
 
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError)):
+            return
+        super().handle_error(request, client_address)
+
     def get_topology(self, refresh: bool = False) -> dict[str, Any]:
         """Return a short-lived cached mesh topology (5s) to de-storm discovery.
 

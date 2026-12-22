@@ -1064,7 +1064,14 @@ def _build_parser() -> _CLIParser:
     return parser
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    out_stream: Any = None,
+    err_stream: Any = None,
+) -> int:
+    out_fp = sys.stdout if out_stream is None else out_stream
+    err_fp = sys.stderr if err_stream is None else err_stream
     try:
         parser = _build_parser()
         args = parser.parse_args(list(argv) if argv is not None else None)
@@ -1077,14 +1084,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             block_size = _parse_int_arg(args.block_size, "block_size")
             result = simulate_lowbit_quant_block(weights, args.fmt, block_size=block_size)
             if args.json:
-                print(strict_json_dumps(result))
+                print(strict_json_dumps(result), file=out_fp)
             else:
                 snr_text = "exact" if result["snr_db"] is None else f"{result['snr_db']:.3f} dB"
                 print(
                     f"format={result['format']} blocks={result['num_blocks']} "
                     f"bpw={result['bpw']:.4f} rel_l2={result['rel_l2']:.6f} "
                     f"snr={snr_text} zero_frac={result['zero_fraction']:.4f} "
-                    f"ste_pass={result['ste_pass_fraction']:.4f}"
+                    f"ste_pass={result['ste_pass_fraction']:.4f}",
+                    file=out_fp,
                 )
             return 0
 
@@ -1101,14 +1109,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 out_gguf=args.out_gguf,
             )
             if args.json:
-                print(strict_json_dumps(result))
+                print(strict_json_dumps(result), file=out_fp)
             else:
                 print(
                     f"status={result['status']} format={result['format']} "
                     f"bpw={result['expected_bpw']:.4f} gguf_gib={result['gguf_size_gib']:.3f} "
                     f"compression={result['compression_ratio']:.2f}x "
                     f"est_vram_gib={result['estimated_qat_vram_gib']:.2f} "
-                    f"steps={result['training_schedule']['total_steps']}"
+                    f"steps={result['training_schedule']['total_steps']}",
+                    file=out_fp,
                 )
             return 0
 
@@ -1128,12 +1137,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 ),
             )
             if args.json:
-                print(strict_json_dumps(result))
+                print(strict_json_dumps(result), file=out_fp)
             else:
                 print(
                     f"verdict={result['verdict']} promote={result['promote']} "
                     f"kld_gain={result['metrics']['kld_improvement']:.6f} "
-                    f"ppl_gain={result['metrics']['ppl_delta_improvement_pct']:.4f}%"
+                    f"ppl_gain={result['metrics']['ppl_delta_improvement_pct']:.4f}%",
+                    file=out_fp,
                 )
             return 0
 
@@ -1146,7 +1156,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         OverflowError,
         ZeroDivisionError,
     ) as exc:
-        print(f"ERROR: {_single_line(exc)}", file=sys.stderr)
+        print(f"ERROR: {_single_line(exc)}", file=err_fp)
         return 2
 
 

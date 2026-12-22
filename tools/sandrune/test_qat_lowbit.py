@@ -9,7 +9,6 @@ Passes cleanly under both normal Python and `python3 -O`.
 from __future__ import annotations
 
 import ast
-import contextlib
 import io
 import json
 import math
@@ -27,8 +26,7 @@ import qat_lowbit as ql  # noqa: E402
 def _run_cli(argv: list[str]) -> tuple[int, str, str]:
     out = io.StringIO()
     err = io.StringIO()
-    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-        rc = ql.main(argv)
+    rc = ql.main(argv, out_stream=out, err_stream=err)
     return rc, out.getvalue(), err.getvalue()
 
 

@@ -1608,6 +1608,12 @@ class _SandruneUIHTTPServer(http.server.ThreadingHTTPServer):
         self._shutdown_event = threading.Event()
         super().__init__(server_address, _SandruneUIRequestHandler)
 
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError)):
+            return
+        super().handle_error(request, client_address)
+
     def get_tailnet_dns_name(self) -> str | None:
         """Return this host's MagicDNS name, re-detecting at most every 60s so a late Tailscale start is honored."""
         if not self.allow_tailnet:

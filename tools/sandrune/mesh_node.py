@@ -1087,6 +1087,12 @@ class SandruneNodeServer(http.server.ThreadingHTTPServer):
                         self.tailnet_dns_name = name
             return self.tailnet_dns_name
 
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError)):
+            return
+        super().handle_error(request, client_address)
+
 
 class _NodeRequestHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
