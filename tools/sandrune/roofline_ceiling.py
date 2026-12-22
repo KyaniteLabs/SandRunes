@@ -175,7 +175,14 @@ def read_gguf_header_and_tensors(path: Path, max_kv: int = 2048, max_tensors: in
                         raise EOFError
                     atype, alen = struct.unpack("<IQ", abuf)
                     if atype in _SCALAR_FMTS:
-                        fh.seek(alen * _SCALAR_FMTS[atype][1], os.SEEK_CUR)
+                        fmt, sz = _SCALAR_FMTS[atype]
+                        nbytes = alen * sz
+                        if alen <= 4096:
+                            arr_buf = fh.read(nbytes)
+                            if len(arr_buf) < nbytes:
+                                raise EOFError
+                            return list(struct.unpack(f"<{alen}{fmt[1:]}", arr_buf))
+                        fh.seek(nbytes, os.SEEK_CUR)
                         return None
                     if atype == 8:
                         if alen > 2_000_000:
@@ -217,6 +224,7 @@ def read_gguf_header_and_tensors(path: Path, max_kv: int = 2048, max_tensors: in
                         ".attention.key_length",
                         ".attention.value_length",
                         ".attention.sliding_window",
+                        ".attention.sliding_window_pattern",
                         ".full_attention_interval",
                         ".loop.start",
                         ".loop.end",
@@ -270,32 +278,12 @@ def estimate_gguf_kv_gib(
     if ctx_i <= 0:
         return 0.0
     arch = str(meta.get("general.architecture") or "")
-    n_layers = int(meta.get(f"{arch}.block_count") or 32)
-    loop_start = int(meta.get(f"{arch}.loop.start") or 0)
-    loop_end = int(meta.get(f"{arch}.loop.end") or 0)
-    loop_count = int(meta.get(f"{arch}.loop.count") or 0)
-    if loop_count > 1 and loop_end > loop_start:
-        n_layers = n_layers + (loop_count - 1) * (loop_end - loop_start)
+    _n_layers, n_global, n_swa, swa_window = _kv_layer_group_counts(meta)
     n_embd = int(meta.get(f"{arch}.embedding_length") or 4096)
     n_head = int(meta.get(f"{arch}.attention.head_count") or 32)
     n_kv = int(meta.get(f"{arch}.attention.head_count_kv") or max(1, n_head // 4))
     head_k = int(meta.get(f"{arch}.attention.key_length") or (n_embd // max(1, n_head)))
     head_v = int(meta.get(f"{arch}.attention.value_length") or head_k)
-    swa_window = int(meta.get(f"{arch}.attention.sliding_window") or 0)
-    full_interval = int(meta.get(f"{arch}.full_attention_interval") or 0)
-
-    if swa_window > 0 and full_interval > 1:
-        n_global = max(1, n_layers // full_interval)
-        n_swa = max(0, n_layers - n_global)
-    elif arch in ("muse_glimmer", "inkling2", "inkling2_loop") and swa_window > 0:
-        n_global = max(1, n_layers // 4)
-        n_swa = max(0, n_layers - n_global)
-    elif arch in ("qwen35", "qwen35moe", "qwen4", "qwen4exp", "qwen4moe"):
-        n_global = max(1, n_layers // 4)
-        n_swa = 0
-    else:
-        n_global = n_layers
-        n_swa = 0
 
     bpe = KV_BYTES_PER_ELEM.get(kv_type, 34.0 / 32.0)
     if swa_window > 0 and n_swa > 0:
@@ -430,12 +418,28 @@ def _quality_gate_or_none(quality: dict[str, Any] | None, track: str) -> dict[st
 
 
 def _kv_layer_group_counts(meta: dict[str, Any]) -> tuple[int, int, int, int]:
-    """(n_layers, n_global, n_swa, swa_window) using the same rules as estimate_gguf_kv_gib."""
+    """(n_layers, n_global, n_swa, swa_window) expanding looped blocks and explicit SWA patterns."""
     arch = str(meta.get("general.architecture") or "")
-    n_layers = int(meta.get(f"{arch}.block_count") or 32)
+    n_phys = max(0, int(meta.get(f"{arch}.block_count") or 32))
+    loop_start = max(0, int(meta.get(f"{arch}.loop.start") or 0))
+    loop_end = min(n_phys, int(meta.get(f"{arch}.loop.end") or 0))
+    loop_count = int(meta.get(f"{arch}.loop.count") or 0)
+    if loop_count > 1 and loop_end > loop_start:
+        visits = (
+            list(range(0, loop_start))
+            + list(range(loop_start, loop_end)) * loop_count
+            + list(range(loop_end, n_phys))
+        )
+    else:
+        visits = list(range(n_phys))
+    n_layers = len(visits)
     swa_window = int(meta.get(f"{arch}.attention.sliding_window") or 0)
     full_interval = int(meta.get(f"{arch}.full_attention_interval") or 0)
-    if swa_window > 0 and full_interval > 1:
+    raw_pat = meta.get(f"{arch}.attention.sliding_window_pattern")
+    if swa_window > 0 and isinstance(raw_pat, (list, tuple)) and len(raw_pat) >= n_phys and n_phys > 0:
+        n_swa = sum(1 for idx in visits if bool(raw_pat[idx]))
+        n_global = max(0, n_layers - n_swa)
+    elif swa_window > 0 and full_interval > 1:
         n_global = max(1, n_layers // full_interval)
         n_swa = max(0, n_layers - n_global)
     elif arch in ("muse_glimmer", "inkling2", "inkling2_loop") and swa_window > 0:
@@ -1127,9 +1131,10 @@ def compute_gguf_ceiling(
     if lm_head_bytes == 0 and tok_embd_bytes > 0:
         lm_head_bytes = tok_embd_bytes
 
+    valid_gguf = bool(meta.get("_version") in (2, 3) and meta.get("general.architecture"))
     total_file_bytes = sum(sp.stat().st_size for sp in shards if sp.is_file())
-    if (dense_bytes + moe_routed_bytes + lm_head_bytes + vision_bytes + ple_embd_bytes) == 0 and total_file_bytes > 0:
-        # Fallback if synthetic test GGUF has 0 tensors
+    if valid_gguf and (dense_bytes + moe_routed_bytes + lm_head_bytes + vision_bytes + ple_embd_bytes) == 0 and total_file_bytes > 0:
+        # Fallback only when a valid GGUF header was parsed with 0 tensor descriptors (synthetic test fixture).
         dense_bytes = total_file_bytes
 
     if n_experts > 1 and k_used > 0 and moe_logical_routed_bytes > 0:
@@ -1164,10 +1169,12 @@ def compute_gguf_ceiling(
         if draft_vocab_limit and n_vocab > 0 and 0 < draft_vocab_limit < n_vocab:
             eff_draft_head = int(round(eff_draft_head * (float(draft_vocab_limit) / float(n_vocab))))
         a = max(1.0, float(accept_len))
-        # Union of routed experts across verification block of length ceil(a)
+        # Verification evaluates V >= ceil(A) + 1 candidate positions (drafted tokens + bonus slot),
+        # touching a wider union of routed experts than accepted length A alone.
+        v_pos = float(max(int(math.ceil(a)) + 1, int(round(a * 1.5))))
         if n_experts > 1 and k_used > 0 and moe_logical_routed_bytes > 0:
             p_miss = max(0.0, 1.0 - (min(k_used, n_experts) / float(n_experts)))
-            verify_moe = int(round(moe_logical_routed_bytes * (1.0 - (p_miss ** a))))
+            verify_moe = int(round(moe_logical_routed_bytes * (1.0 - (p_miss ** v_pos))))
         else:
             verify_moe = moe_active_bytes
         verify_bytes = dense_bytes + verify_moe + lm_head_bytes + kv_mid_bytes
@@ -1179,12 +1186,14 @@ def compute_gguf_ceiling(
             "shared_lm_head": shared_head,
             "draft_vocab_limit": draft_vocab_limit,
             "accept_len": a,
+            "verify_positions": int(v_pos),
             "draft_step_gb": round(draft_bytes / 1e9, 3),
             "bytes_per_emitted_token_gb": round(spec_bpt / 1e9, 3),
             "spec_ceiling_tps": round(spec_tps, 2) if spec_tps is not None else None,
         }
 
     return {
+        "valid_gguf": valid_gguf,
         "model": model_path.name,
         "arch": arch,
         "shards": len(shards),

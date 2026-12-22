@@ -713,11 +713,19 @@ def detect_sidecar_drafters(
                 continue
             drafter_id: str | None = family if family != _UNRESOLVED else None
             source = "name"
+            arch = _header_arch(cand)
             if drafter_id is None:
-                arch = _header_arch(cand)
                 if arch is not None and arch in DRAFTER_ARCH_TO_FAMILY:
                     drafter_id = DRAFTER_ARCH_TO_FAMILY[arch]
                     source = "gguf-header"
+            elif arch is not None:
+                # If the GGUF header parses cleanly to a known architecture string, reject
+                # sidecars whose architecture contradicts the filename-claimed drafter family.
+                mapped = DRAFTER_ARCH_TO_FAMILY.get(arch)
+                if mapped is not None and mapped != drafter_id:
+                    continue
+                if mapped is None and drafter_id != "draft-simple":
+                    continue
             try:
                 size_gib = cand.stat().st_size / (1024 ** 3)
             except OSError:

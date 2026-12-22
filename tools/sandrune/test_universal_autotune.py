@@ -103,7 +103,7 @@ class TestUniversalAutotuneAndReceipts(unittest.TestCase):
             kb = k.encode("utf-8")
             return struct.pack("<Q", len(kb)) + kb + struct.pack("<I", 4) + struct.pack("<I", v)
 
-        def _write_gguf(path: Path, *, arch: str, layers: int = 8, vocab: int = 152064) -> None:
+        def _write_gguf(path: Path, *, arch: str, layers: int = 8, vocab: int = 152064, tensor_name: bytes = b"token_embd.weight") -> None:
             kvs = [
                 _pack_kv_str("general.architecture", arch),
                 _pack_kv_u32(f"{arch}.block_count", layers),
@@ -113,11 +113,9 @@ class TestUniversalAutotuneAndReceipts(unittest.TestCase):
                 _pack_kv_u32(f"{arch}.attention.key_length", 128),
                 _pack_kv_u32(f"{arch}.attention.value_length", 128),
             ]
-            # One small token_embd tensor descriptor so vocab is read cleanly from the GGUF.
-            tname = b"token_embd.weight"
             tinfo = (
-                struct.pack("<Q", len(tname))
-                + tname
+                struct.pack("<Q", len(tensor_name))
+                + tensor_name
                 + struct.pack("<I", 2)
                 + struct.pack("<QQ", 2048, vocab)
                 + struct.pack("<II", 0, 0)  # F32, offset 0
@@ -139,8 +137,7 @@ class TestUniversalAutotuneAndReceipts(unittest.TestCase):
             model_p = root / "Qwen4-35B-A3B-Q4_K_M.gguf"
             _write_gguf(model_p, arch="qwen4exp", layers=40, vocab=248320)
             ple_p = root / "Qwen4-35B-A3B-engram-IQ4_NL.gguf_file"
-            # Sparse-like marker file (actual >4 GiB check or tiny resident sidecar)
-            ple_p.write_bytes(b"GGUF" + b"\x00" * 1024)
+            _write_gguf(ple_p, arch="qwen4exp", layers=40, vocab=248320, tensor_name=b"per_layer_token_embd.weight")
             draft_p = root / "dflash2-Qwen4-35B-A3B-Q8_0.gguf"
             _write_gguf(draft_p, arch="dflash2", layers=4, vocab=248320)
 

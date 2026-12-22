@@ -805,6 +805,22 @@ final class SandruneKitTests: XCTestCase {
         XCTAssertEqual(sentMsgs?.count, 3)
         XCTAssertEqual(sentMsgs?[1]["content"], "Pong!")
         XCTAssertEqual(sentMsgs?[1]["reasoning_content"], "hidden trace")
+
+        // Truncated Turn 1 banner must NEVER leak into Turn 2 assistant content, and inner whitespace must survive verbatim.
+        let cappedWhitespace = SandruneRemoteChatClient.composeAssistantContent(
+            reasoning: "  indented thought\n",
+            content: "",
+            hitLengthLimit: true
+        )
+        let cappedPayload = SandruneRemoteChatClient.buildChatPayload(
+            model: "cascade-3-30b-a3b",
+            draft: "retry",
+            history: [SandruneChatMessage(role: .assistant, content: cappedWhitespace)],
+            maxTokens: 512
+        )
+        let cappedMsgs = cappedPayload["messages"] as? [[String: String]]
+        XCTAssertEqual(cappedMsgs?[0]["content"], "")
+        XCTAssertEqual(cappedMsgs?[0]["reasoning_content"], "  indented thought\n")
         let customPayload = SandruneRemoteChatClient.buildChatPayload(
             model: "cascade-3-30b-a3b",
             draft: "Explain more",

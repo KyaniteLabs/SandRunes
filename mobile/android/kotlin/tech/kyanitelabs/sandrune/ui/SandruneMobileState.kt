@@ -140,7 +140,8 @@ data class ChatMessage(
     val id: Long,
     val role: ChatRole,
     val content: String,
-    val tokensPerSecond: Float? = null
+    val tokensPerSecond: Float? = null,
+    val reasoningContent: String? = null
 )
 
 @Immutable

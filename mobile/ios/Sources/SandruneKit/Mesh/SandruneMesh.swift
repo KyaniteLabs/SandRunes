@@ -1101,34 +1101,50 @@ public final class SandruneRemoteChatClient: NSObject, URLSessionTaskDelegate, @
         pattern: #"(?is)<(think|thinking)>(.*?)(?:</\1>|$)"#
     )
 
-    /// Strips `<think>...</think>` blocks from text for display or non-reasoning consumers.
+    public static let lengthLimitNotice = "[Reached max token limit while thinking - raise Max Tokens in Settings]"
+
+    private static func stripLengthLimitNotice(_ text: String) -> String {
+        return text
+            .replacingOccurrences(of: "\n" + lengthLimitNotice, with: "")
+            .replacingOccurrences(of: lengthLimitNotice, with: "")
+    }
+
+    private static func unwrapComposeNewlines(_ raw: String) -> String {
+        var s = raw
+        if s.hasPrefix("\n") { s.removeFirst() }
+        if s.hasSuffix("\n") { s.removeLast() }
+        return s
+    }
+
+    /// Strips `<think>...</think>` blocks and UI-only truncation notices from text for display or non-reasoning consumers.
     public static func stripThinkingBlocks(_ text: String) -> String {
-        let range = NSRange(text.startIndex..., in: text)
+        let cleaned = stripLengthLimitNotice(text)
+        let range = NSRange(cleaned.startIndex..., in: cleaned)
         return thinkingBlockRegex
-            .stringByReplacingMatches(in: text, range: range, withTemplate: "")
+            .stringByReplacingMatches(in: cleaned, range: range, withTemplate: "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     /// Splits a stored assistant message into `(reasoning, visibleContent)` so multi-turn
-    /// requests can replay `reasoning_content` verbatim (preserving Mamba-2/hybrid Turn 2
-    /// prompt caches on `preserve_reasoning=true` templates like Cascade-3 while templates
-    /// that drop historical thinking ignore `reasoning_content` cleanly).
+    /// requests replay `reasoning_content` without injecting UI truncation banners or mutating
+    /// inner whitespace inside thinking traces.
     public static func splitThinkingContent(_ text: String) -> (reasoning: String?, content: String) {
-        let nsText = text as NSString
+        let cleaned = stripLengthLimitNotice(text)
+        let nsText = cleaned as NSString
         let fullRange = NSRange(location: 0, length: nsText.length)
         var reasoningParts: [String] = []
-        for match in thinkingCaptureRegex.matches(in: text, range: fullRange) {
+        for match in thinkingCaptureRegex.matches(in: cleaned, range: fullRange) {
             if match.numberOfRanges >= 3 {
                 let r = match.range(at: 2)
                 if r.location != NSNotFound {
-                    let piece = nsText.substring(with: r).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let piece = unwrapComposeNewlines(nsText.substring(with: r))
                     if !piece.isEmpty {
                         reasoningParts.append(piece)
                     }
                 }
             }
         }
-        let visible = stripThinkingBlocks(text)
+        let visible = stripThinkingBlocks(cleaned)
         let joined = reasoningParts.joined(separator: "\n")
         return (joined.isEmpty ? nil : joined, visible)
     }
@@ -1161,9 +1177,8 @@ public final class SandruneRemoteChatClient: NSObject, URLSessionTaskDelegate, @
                     apiMessages.append(entry)
                 }
             } else {
-                let cleaned = msg.content.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !cleaned.isEmpty {
-                    apiMessages.append(["role": msg.role.rawValue, "content": cleaned])
+                if !msg.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    apiMessages.append(["role": msg.role.rawValue, "content": msg.content])
                 }
             }
         }
@@ -1187,24 +1202,22 @@ public final class SandruneRemoteChatClient: NSObject, URLSessionTaskDelegate, @
 
     /// Combines streamed `reasoning_content` and visible `content` so the mobile UI can render
     /// an expandable `<THINKING TRACE>` drawer immediately and never leave a blank bubble if
-    /// `max_tokens` is exhausted inside `<think>`.
+    /// `max_tokens` is exhausted inside `<think>`, while preserving exact untrimmed reasoning bytes.
     public static func composeAssistantContent(
         reasoning: String,
         content: String,
         hitLengthLimit: Bool
     ) -> String {
-        let cleanReasoning = reasoning.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanContent = content.trimmingCharacters(in: .whitespacesAndNewlines)
-        if cleanReasoning.isEmpty {
-            return cleanContent
+        if reasoning.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return content
         }
-        if !cleanContent.isEmpty {
-            return "<think>\n\(cleanReasoning)\n</think>\n\(cleanContent)"
+        if !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return "<think>\n\(reasoning)\n</think>\n\(content)"
         }
         if hitLengthLimit {
-            return "<think>\n\(cleanReasoning)\n</think>\n[Reached max token limit while thinking - raise Max Tokens in Settings]"
+            return "<think>\n\(reasoning)\n</think>\n\(lengthLimitNotice)"
         }
-        return "<think>\n\(cleanReasoning)\n</think>"
+        return "<think>\n\(reasoning)\n</think>"
     }
 
     private lazy var session: URLSession = {

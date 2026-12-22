@@ -1488,16 +1488,20 @@ def _compatible_kv_candidates(
     requested_kv: str,
     *,
     prefer_f16_tiny_kv: bool = False,
+    is_metal: bool = False,
 ) -> tuple[str, ...]:
     if requested_kv != "auto":
+        if is_metal and requested_kv in ("sph3_kv", "sph2_kv"):
+            return ()
         return (requested_kv,) if is_kv_type_compatible(requested_kv, head_dim) else ()
     # Prefer lossless f16 KV first when the model's f16 KV footprint is tiny (<= 0.50 GiB),
     # avoiding quantized-KV FlashAttention overhead on sparse-KV / SWA / hybrid models.
     cands = ["f16", "q8_0", "iq4_nl"] if prefer_f16_tiny_kv else ["q8_0", "iq4_nl"]
-    if is_kv_type_compatible("sph3_kv", head_dim):
-        cands.append("sph3_kv")
-    if is_kv_type_compatible("sph2_kv", head_dim):
-        cands.append("sph2_kv")
+    if not is_metal:
+        if is_kv_type_compatible("sph3_kv", head_dim):
+            cands.append("sph3_kv")
+        if is_kv_type_compatible("sph2_kv", head_dim):
+            cands.append("sph2_kv")
     return tuple(c for c in cands if is_kv_type_compatible(c, head_dim))
 
 
@@ -1565,6 +1569,7 @@ def recommend_models(
             model.head_dim,
             kv_norm,
             prefer_f16_tiny_kv=(f16_kv_probe <= 0.60),
+            is_metal=(hw.backend == "metal"),
         )
         if not kv_cands:
             continue
@@ -1702,13 +1707,8 @@ def recommend_models(
     for idx, rec in enumerate(ranked, start=1):
         rec.rank = idx
 
-    # Newest-first shortlist among fitting models that clear the decode speed floor.
-    latest_pool = best_fast_per_model if best_fast_per_model else best_slow_per_model
-    latest_qualified = [
-        r for r in latest_pool
-        if (r.expected_decode_tps if r.expected_decode_tps is not None else r.est_tg_tps) >= min_tps_f
-    ]
-    latest_pool = latest_qualified
+    # Newest-first shortlist among fitting models using the same speed-floor predicate as recommendations.
+    latest_pool = [r for r in best_fast_per_model if r.meets_speed_floor] if best_fast_per_model else []
     latest_sorted = sorted(
         latest_pool,
         key=lambda r: (r.release_date or f"{r.release_year}-01-01", r.score, r.est_tg_tps),

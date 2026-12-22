@@ -563,7 +563,8 @@ class TestServeLeversCli(unittest.TestCase):
         proc = self._serve()
         self.assertEqual(proc.returncode, 0, proc.stderr)
         argv = self._argv(proc)
-        for flag, val in (("-np", "1"), ("-ub", "128"), ("-fa", "on"), ("--load-mode", "dio")):
+        exp_load = "mmap" if sys.platform == "darwin" else "dio"
+        for flag, val in (("-np", "1"), ("-ub", "128"), ("-fa", "on"), ("--load-mode", exp_load)):
             self.assertEqual(argv[argv.index(flag) + 1], val, flag)
         for flag in ("--jinja", "--no-ui", "--no-context-shift"):
             self.assertIn(flag, argv)
@@ -615,7 +616,8 @@ class TestServeLeversCli(unittest.TestCase):
         self.assertIn("INFO: KV-16 auto-policy (SANDRUNE_KV_AUTO_POLICY): q8_0 -> ", on.stderr)
         argv = self._argv(on)
         chosen = argv[argv.index("-ctk") + 1]
-        self.assertIn(chosen, ("sph3_kv", "iq4_nl"))  # vendor-dependent (AGX avoids uniform sph3_kv)
+        exp_kvs = ("q8_0", "q4_0", "iq4_nl") if sys.platform == "darwin" else ("sph3_kv", "iq4_nl")
+        self.assertIn(chosen, exp_kvs)  # vendor-dependent (Metal excludes SPH; AGX avoids uniform sph3_kv)
         self.assertEqual(argv[argv.index("-ctv") + 1], chosen)
 
         # A failing budget fails closed to lossless f16 (never silently lossy).
