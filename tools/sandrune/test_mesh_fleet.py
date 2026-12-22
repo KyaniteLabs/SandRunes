@@ -3988,6 +3988,58 @@ class TestMeshRouterStrictModelAndTunnelHost(unittest.TestCase):
         self.assertEqual(_check("100.74.110.12", "evil.example:8088"), (403, "forbidden_host"))
         self.assertEqual(_check("100.74.110.12", "127.0.0.1:9999"), (403, "forbidden_host"))
 
+    def test_select_candidates_fails_closed_on_explicit_model_mismatch(self) -> None:
+        router = mesh_router.MeshRouter()
+        self.addCleanup(router.close)
+        nodes = [
+            {
+                "id": "node-cascade",
+                "node_id": "node-cascade",
+                "name": "omarchymbp",
+                "host": "100.99.3.87",
+                "port": 46810,
+                "role": "serving",
+                "status": "online",
+                "online": True,
+                "active_model": "cascade-3-30b-a3b",
+                "models": ["cascade-3-30b-a3b"],
+                "slots_total": 1,
+                "slots_busy": 0,
+            }
+        ]
+        # Explicit request for qwen4 must fail closed (never route to cascade-3).
+        self.assertEqual(router.select_candidates(nodes, requested_model="qwen4"), [])
+        # Even with a route override pointing at omarchymbp, explicit model mismatch fails closed.
+        router.route_overrides["default"] = "omarchymbp"
+        self.assertEqual(router.select_candidates(nodes, requested_model="qwen4"), [])
+        # Exact/partial match and auto routing still succeed.
+        self.assertEqual(len(router.select_candidates(nodes, requested_model="cascade-3")), 1)
+        self.assertEqual(len(router.select_candidates(nodes, requested_model="auto")), 1)
+
+    def test_cascade_evaluate_rejects_reasoning_only_without_tool_calls(self) -> None:
+        import cascade_router
+
+        tiers = [
+            cascade_router.CascadeTier(name="cheap", model="lfm3-1.7b", cost_per_tok=1.0, max_ctx=4096),
+            cascade_router.CascadeTier(name="heavy", model="qwen4-35b", cost_per_tok=8.0, max_ctx=8192),
+        ]
+        router = mesh_router.MeshRouter()
+        router.cascade_tiers = tiers
+        self.addCleanup(router.close)
+        ctx = {"module": cascade_router, "tier": "cheap", "confidence": 0.99, "prompt_tokens": 64}
+
+        # Reasoning-only answer with empty visible content and no tool calls MUST escalate.
+        d_empty = router._cascade_evaluate(
+            ctx, content="   ", reasoning="thinking for 1024 tokens...", finish_reason="stop", has_tool_calls=False
+        )
+        self.assertTrue(d_empty.escalated)
+
+        # Tool-call response with empty visible content is legitimate and must NOT escalate.
+        d_tool = router._cascade_evaluate(
+            ctx, content="", reasoning="calling search_files", finish_reason="tool_calls", has_tool_calls=True
+        )
+        self.assertFalse(d_tool.escalated)
+
 
 if __name__ == "__main__":
     unittest.main()

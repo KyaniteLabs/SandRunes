@@ -2051,7 +2051,8 @@ class MeshRouter:
         scored: list[tuple[float, dict[str, Any]]] = []
         with self._lock:
             override_target = self.route_overrides.get(route.lower()) or self.route_overrides.get("default")
-        override_matched = False
+        req_m = requested_model.strip().lower()
+        explicit_model = bool(req_m and req_m not in ("auto", "local", "default"))
         for node in nodes:
             sc = self.score_candidate(
                 node,
@@ -2065,17 +2066,20 @@ class MeshRouter:
             if override_target and (
                 override_target in ids or str(node.get("name") or "") == override_target
             ):
-                sc += 1000.0
-                override_matched = True
+                # Overrides only boost compatible nodes when an explicit model was requested.
+                if not explicit_model or _node_model_match_rank(node, req_m) > 0:
+                    sc += 1000.0
             scored.append((sc, node))
-        req_m = requested_model.strip().lower()
-        if req_m and req_m not in ("auto", "local", "default") and not override_matched:
+        if explicit_model:
             exact = [pair for pair in scored if _node_model_match_rank(pair[1], req_m) == 2]
             partial = [pair for pair in scored if _node_model_match_rank(pair[1], req_m) == 1]
             if exact:
                 scored = exact
             elif partial:
                 scored = partial
+            else:
+                # Fail closed: never route an explicit model request to an unrelated model.
+                scored = []
         scored.sort(key=lambda pair: -pair[0])
         return [n for _, n in scored]
 
@@ -2133,11 +2137,16 @@ class MeshRouter:
         content: str,
         reasoning: str,
         finish_reason: str,
+        has_tool_calls: bool = False,
     ) -> Any:
-        """Judge one cheap-tier answer: escalate on empty/refusal/length-cap/low-confidence signals."""
+        """Judge one cheap-tier answer: escalate on empty/refusal/length-cap/low-confidence signals.
+
+        A reasoning-only terminal response with no visible content and no tool call is invalid
+        and must escalate rather than pass silently.
+        """
         mod = ctx["module"]
         text = (content or "").strip()
-        schema_valid = bool(text or (reasoning or "").strip()) and not _cascade_refusal(text)
+        schema_valid = bool(text or has_tool_calls) and not _cascade_refusal(text)
         confidence = ctx["confidence"] if ctx["confidence"] is not None else 1.0
         return mod.evaluate_escalation(
             self.cascade_tiers,
@@ -2382,6 +2391,7 @@ class MeshRouter:
                 first_tok_ms: float | None = None
                 content_parts: list[str] = []
                 reasoning_parts: list[str] = []
+                saw_tool_calls = False
                 # SV-09: hold deltas back until the cascade judgement so an escalation never leaks cheap output.
                 forward_events = on_event if cascade is None else None
                 pending_deltas: list[dict[str, Any]] = []
@@ -2522,6 +2532,8 @@ class MeshRouter:
                                 if isinstance(th_txt, str) and th_txt:
                                     reasoning_parts.append(th_txt)
                                     has_tok = True
+                                if delta.get("tool_calls"):
+                                    saw_tool_calls = True
                                 if delta.get("content"):
                                     if forward_events is None:
                                         content_parts.append(str(delta["content"]))
@@ -2556,6 +2568,7 @@ class MeshRouter:
                             content="".join(content_parts),
                             reasoning="".join(reasoning_parts),
                             finish_reason=upstream_finish,
+                            has_tool_calls=saw_tool_calls,
                         )
                         next_candidates: list[dict[str, Any]] = []
                         if decision.escalated:
