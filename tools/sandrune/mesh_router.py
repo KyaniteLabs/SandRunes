@@ -225,19 +225,7 @@ def estimate_prompt_tokens(text: str) -> int:
 
 
 def _estimate_messages_tokens(messages: list[dict[str, Any]]) -> int:
-    total = 0
-    for msg in messages:
-        if not isinstance(msg, dict):
-            continue
-        content = msg.get("content")
-        if isinstance(content, str):
-            total += len(content)
-        elif content is not None:
-            try:
-                total += len(json.dumps(content, ensure_ascii=True, default=str))
-            except (TypeError, ValueError):
-                pass
-    return max(1, -(-total // _CHARS_PER_TOKEN))
+    return estimate_prompt_tokens(_messages_to_prompt_text(messages))
 
 
 def _cascade_module():
@@ -465,13 +453,25 @@ def _messages_to_prompt_text(messages: list[dict[str, Any]]) -> str:
         if not isinstance(msg, dict):
             continue
         content = msg.get("content")
-        if isinstance(content, str):
+        if isinstance(content, str) and content:
             parts.append(content)
-        elif content is not None:
+        elif content is not None and content != "":
             try:
                 parts.append(json.dumps(content, ensure_ascii=True, default=str))
             except (TypeError, ValueError):
-                continue
+                pass
+        rc_txt = msg.get("reasoning_content") or msg.get("thinking")
+        if isinstance(rc_txt, str) and rc_txt:
+            parts.append(rc_txt)
+        tcs = msg.get("tool_calls")
+        if isinstance(tcs, list) and tcs:
+            try:
+                parts.append(json.dumps(tcs, ensure_ascii=True, separators=(",", ":"), default=str))
+            except (TypeError, ValueError):
+                pass
+        tc_id = msg.get("tool_call_id")
+        if isinstance(tc_id, str) and tc_id:
+            parts.append(tc_id)
     return "\n".join(parts)
 
 
@@ -699,16 +699,42 @@ def _node_model_match_rank(node: dict[str, Any], req_m: str) -> int:
         if len(m_toks) < len(req_toks):
             continue
         if m_toks[:len(req_toks)] == req_toks:
-            if len(m_toks) > len(req_toks) and re.fullmatch(r"v\d+", m_toks[len(req_toks)]):
+            if len(m_toks) > len(req_toks) and re.fullmatch(r"v\d[a-z0-9]*|\d+(?:\.\d+)*", m_toks[len(req_toks)]):
                 continue
             return 1
     return 0
 
 
-def _validate_json_schema_value(val: Any, schema: dict[str, Any], depth: int = 0) -> bool:
+def _resolve_json_pointer(root: dict[str, Any], ref: str) -> dict[str, Any] | None:
+    if not isinstance(ref, str) or not ref.startswith("#/"):
+        return None
+    cur: Any = root
+    for seg in ref[2:].split("/"):
+        key = seg.replace("~1", "/").replace("~0", "~")
+        if isinstance(cur, dict) and key in cur:
+            cur = cur[key]
+        else:
+            return None
+    return cur if isinstance(cur, dict) else None
+
+
+def _validate_json_schema_value(
+    val: Any,
+    schema: dict[str, Any],
+    depth: int = 0,
+    root_schema: dict[str, Any] | None = None,
+) -> bool:
     """Validate a parsed JSON value against a subset of JSON Schema Draft 7 / OpenAI strict schema."""
     if depth > 32 or not isinstance(schema, dict):
         return True
+    root = schema if root_schema is None else root_schema
+    ref = schema.get("$ref")
+    if isinstance(ref, str):
+        target = _resolve_json_pointer(root, ref)
+        if target is None:
+            return False
+        if not _validate_json_schema_value(val, target, depth + 1, root):
+            return False
     if "enum" in schema and isinstance(schema["enum"], list):
         if val not in schema["enum"]:
             return False
@@ -717,7 +743,10 @@ def _validate_json_schema_value(val: Any, schema: dict[str, Any], depth: int = 0
     for comb_key in ("allOf", "anyOf", "oneOf"):
         subs = schema.get(comb_key)
         if isinstance(subs, list) and subs:
-            matches = sum(1 for sub in subs if isinstance(sub, dict) and _validate_json_schema_value(val, sub, depth + 1))
+            matches = sum(
+                1 for sub in subs
+                if isinstance(sub, dict) and _validate_json_schema_value(val, sub, depth + 1, root)
+            )
             if comb_key == "allOf" and matches != len(subs):
                 return False
             if comb_key == "anyOf" and matches < 1:
@@ -746,6 +775,20 @@ def _validate_json_schema_value(val: Any, schema: dict[str, Any], depth: int = 0
                     type_ok = True
             if not type_ok:
                 return False
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        min_v = schema.get("minimum")
+        if isinstance(min_v, (int, float)) and not isinstance(min_v, bool) and val < min_v:
+            return False
+        max_v = schema.get("maximum")
+        if isinstance(max_v, (int, float)) and not isinstance(max_v, bool) and val > max_v:
+            return False
+    if isinstance(val, str):
+        min_l = schema.get("minLength")
+        if isinstance(min_l, int) and len(val) < min_l:
+            return False
+        max_l = schema.get("maxLength")
+        if isinstance(max_l, int) and len(val) > max_l:
+            return False
     if isinstance(val, dict):
         req_keys = schema.get("required")
         if isinstance(req_keys, list):
@@ -756,12 +799,12 @@ def _validate_json_schema_value(val: Any, schema: dict[str, Any], depth: int = 0
         addl = schema.get("additionalProperties", True)
         for k, v in val.items():
             if k in props and isinstance(props[k], dict):
-                if not _validate_json_schema_value(v, props[k], depth + 1):
+                if not _validate_json_schema_value(v, props[k], depth + 1, root):
                     return False
             else:
                 if addl is False:
                     return False
-                if isinstance(addl, dict) and not _validate_json_schema_value(v, addl, depth + 1):
+                if isinstance(addl, dict) and not _validate_json_schema_value(v, addl, depth + 1, root):
                     return False
     elif isinstance(val, list):
         min_items = schema.get("minItems")
@@ -773,9 +816,13 @@ def _validate_json_schema_value(val: Any, schema: dict[str, Any], depth: int = 0
         item_schema = schema.get("items")
         if isinstance(item_schema, dict):
             for elem in val:
-                if not _validate_json_schema_value(elem, item_schema, depth + 1):
+                if not _validate_json_schema_value(elem, item_schema, depth + 1, root):
                     return False
     return True
+
+
+def _reject_nonfinite_json_constant(const: str) -> Any:
+    raise ValueError(f"non-finite JSON constant: {const}")
 
 
 def _validate_response_format(text: str, response_format: Any) -> bool:
@@ -789,7 +836,7 @@ def _validate_response_format(text: str, response_format: Any) -> bool:
     if not stripped:
         return False
     try:
-        parsed = json.loads(stripped)
+        parsed = json.loads(stripped, parse_constant=_reject_nonfinite_json_constant)
     except ValueError:
         return False
     if rf_type == "json_object":
@@ -798,7 +845,7 @@ def _validate_response_format(text: str, response_format: Any) -> bool:
         js = response_format.get("json_schema")
         schema = js.get("schema") if isinstance(js, dict) else response_format.get("schema")
         if isinstance(schema, dict):
-            return _validate_json_schema_value(parsed, schema)
+            return _validate_json_schema_value(parsed, schema, 0, schema)
         return True
     return True
 
@@ -5741,36 +5788,9 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
                         _sse("content_block_start", {"type": "content_block_start", "index": idx, "content_block": {"type": "text", "text": ""}})
                     _sse("content_block_delta", {"type": "content_block_delta", "index": stream_state["open_idx"], "delta": {"type": "text_delta", "text": c_str}})
                 if has_tc:
-                    for pos, tc in enumerate(raw_tcs):
-                        if not isinstance(tc, dict):
-                            continue
-                        tc_idx = tc.get("index") if isinstance(tc.get("index"), int) and not isinstance(tc.get("index"), bool) else pos
-                        fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
-                        kind_key = f"tool:{tc_idx}"
-                        if stream_state["open_kind"] != kind_key:
-                            _sse_close_open()
-                            idx = stream_state["next_idx"]
-                            stream_state["next_idx"] = idx + 1
-                            stream_state["open_kind"] = kind_key
-                            stream_state["open_idx"] = idx
-                            _sse("content_block_start", {
-                                "type": "content_block_start",
-                                "index": idx,
-                                "content_block": {
-                                    "type": "tool_use",
-                                    "id": str(tc.get("id") or f"toolu_{idx}"),
-                                    "name": str(fn.get("name") or ""),
-                                    "input": {},
-                                },
-                            })
-                        part_args = fn.get("arguments")
-                        if isinstance(part_args, str) and part_args:
-                            _sse("content_block_delta", {
-                                "type": "content_block_delta",
-                                "index": stream_state["open_idx"],
-                                "delta": {"type": "input_json_delta", "partial_json": part_args},
-                            })
+                    _assemble_tool_call_delta(pending_anth_tcs, raw_tcs)
 
+            pending_anth_tcs: dict[int, dict[str, Any]] = {}
             try:
                 stream_res = srv.router.stream_chat_routed(
                     nodes=topo["nodes"],
@@ -5798,6 +5818,29 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
             _ensure_sse_headers()
             try:
                 _sse_close_open()
+                for tc_idx in sorted(pending_anth_tcs):
+                    tc_obj = pending_anth_tcs[tc_idx]
+                    fn = tc_obj.get("function") if isinstance(tc_obj.get("function"), dict) else {}
+                    idx = stream_state["next_idx"]
+                    stream_state["next_idx"] = idx + 1
+                    _sse("content_block_start", {
+                        "type": "content_block_start",
+                        "index": idx,
+                        "content_block": {
+                            "type": "tool_use",
+                            "id": str(tc_obj.get("id") or f"toolu_{idx}"),
+                            "name": str(fn.get("name") or ""),
+                            "input": {},
+                        },
+                    })
+                    part_args = fn.get("arguments")
+                    if isinstance(part_args, str) and part_args:
+                        _sse("content_block_delta", {
+                            "type": "content_block_delta",
+                            "index": idx,
+                            "delta": {"type": "input_json_delta", "partial_json": part_args},
+                        })
+                    _sse("content_block_stop", {"type": "content_block_stop", "index": idx})
                 usage = stream_res["usage"]
                 _sse("message_delta", {
                     "type": "message_delta",
@@ -5956,6 +5999,7 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
             req_model = str(oai_req.get("model") or "local")
             if want_stream:
                 stream_state = {"sent": False}
+                ollama_stream_tcs: dict[int, dict[str, Any]] = {}
 
                 def _ensure_ndjson_headers() -> None:
                     if stream_state["sent"]:
@@ -5968,8 +6012,13 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
                     stream_state["sent"] = True
 
                 def _emit_ollama(delta: dict[str, Any]) -> None:
+                    if isinstance(delta.get("tool_calls"), list) and delta["tool_calls"]:
+                        _assemble_tool_call_delta(ollama_stream_tcs, delta["tool_calls"])
+                    emit_delta = {k: v for k, v in delta.items() if k != "tool_calls"}
+                    if not emit_delta.get("content") and not emit_delta.get("reasoning_content"):
+                        return
                     _ensure_ndjson_headers()
-                    sse_line = "data: " + json.dumps({"model": req_model, "choices": [{"index": 0, "delta": delta}]})
+                    sse_line = "data: " + json.dumps({"model": req_model, "choices": [{"index": 0, "delta": emit_delta}]})
                     nd = ollama_compat.openai_sse_line_to_ollama_ndjson(sse_line, model=req_model, is_generate=is_gen)
                     if nd:
                         self.wfile.write(nd)
@@ -5996,6 +6045,23 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
                 if stream_res.get("client_disconnected"):
                     return
                 _ensure_ndjson_headers()
+                if ollama_stream_tcs and not is_gen:
+                    assembled_list = [ollama_stream_tcs[k] for k in sorted(ollama_stream_tcs)]
+                    tc_sse = "data: " + json.dumps({
+                        "model": str(stream_res.get("model") or req_model),
+                        "choices": [{"index": 0, "delta": {"tool_calls": assembled_list}}],
+                    })
+                    tc_nd = ollama_compat.openai_sse_line_to_ollama_ndjson(
+                        tc_sse,
+                        model=str(stream_res.get("model") or req_model),
+                        is_generate=False,
+                    )
+                    if tc_nd:
+                        try:
+                            self.wfile.write(tc_nd)
+                            self.wfile.flush()
+                        except OSError:
+                            pass
                 done_nd = ollama_compat.openai_sse_line_to_ollama_ndjson(
                     "data: [DONE]",
                     model=str(stream_res.get("model") or req_model),
