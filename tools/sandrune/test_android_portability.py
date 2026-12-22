@@ -625,6 +625,8 @@ def test_android_ci_workflow_pins_and_permissions() -> None:
         "vk_roof_probe",
         "test-kyanite-engram-v2",
         "sandrune_jni.cpp",
+        "build_android.sh",
+        "libsandrune_jni.so",
         "-fsyntax-only",
         "readelf -h",
         "AArch64",

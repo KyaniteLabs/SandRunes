@@ -281,12 +281,41 @@ static void fill_f32_tensor(ggml_tensor * t, float val) {
     ggml_backend_tensor_set(t, buf.data(), 0, sizeof(float) * buf.size());
 }
 
+static bool device_supports_graph(ggml_backend_dev_t bdev, ggml_cgraph * gf) {
+    for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+        const ggml_tensor * node = ggml_graph_node(gf, i);
+        if (!ggml_op_is_empty(node->op) && !ggml_backend_dev_supports_op(bdev, node)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool graph_has_fusion(ggml_cgraph * gf, ggml_metal_fusion_id want) {
+    std::vector<int> idxs;
+    for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+        if (!ggml_op_is_empty(ggml_graph_node(gf, i)->op)) {
+            idxs.push_back(i);
+        }
+    }
+    for (size_t i = 0; i < idxs.size(); ++i) {
+        int n_fused = 1;
+        const ggml_metal_fusion * fusion =
+            ggml_metal_fusion_next(gf, idxs.data(), (int) idxs.size(), (int) i, GGML_METAL_FUSION_FULL, &n_fused);
+        if (fusion != nullptr && ggml_metal_fusion_get_id(fusion) == want) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static int run_adversarial_inkling_fusion_cases() {
     ggml_backend_t dev = ggml_backend_metal_init();
     if (!dev) {
         std::printf("adversarial_inkling_fusion: Metal device unavailable, skipping runtime checks\n");
         return 0;
     }
+    ggml_backend_dev_t bdev = ggml_backend_get_device(dev);
 
     int failures = 0;
 
@@ -330,6 +359,11 @@ static int run_adversarial_inkling_fusion_cases() {
 
         ggml_set_output(y);
         ggml_build_forward_expand(gf, y);
+        if (!device_supports_graph(bdev, gf)) {
+            std::printf("adversarial_probe[%d]: unsupported op on Metal device, skipping compute\n", which);
+            ggml_free(c);
+            continue;
+        }
         ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(c, dev);
         ggml_backend_buffer_clear(buf, 0);
         fill_f32_tensor(a, 2.0f);
@@ -393,6 +427,25 @@ static int run_adversarial_inkling_fusion_cases() {
         ggml_build_forward_expand(gf, y);
         ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(c, dev);
         ggml_backend_buffer_clear(buf, 0);
+        bool pred_ok = true;
+        if (mode <= 3) {
+            const ggml_metal_fusion_id want = mode <= 1 ? GGML_METAL_FUSION_SHORTCONV_RES : GGML_METAL_FUSION_ATTN_RES;
+            const bool expect_fused = (mode == 0 || mode == 2);
+            const bool got_fused = graph_has_fusion(gf, want);
+            pred_ok = (got_fused == expect_fused);
+            if (!pred_ok) {
+                std::printf("adversarial_state[%d]: fusion predicate got=%d expected=%d FAIL\n",
+                    mode, got_fused, expect_fused);
+                ++failures;
+            }
+        }
+        if (!device_supports_graph(bdev, gf)) {
+            std::printf("adversarial_state[%d]: predicate=%s (skipping simdgroup compute on paravirtual GPU)\n",
+                mode, pred_ok ? "OK" : "FAIL");
+            ggml_backend_buffer_free(buf);
+            ggml_free(c);
+            continue;
+        }
         if (mode <= 1) {
             fill_f32_tensor(a, 1.0f);
             fill_f32_tensor(b, 2.0f);
@@ -484,6 +537,24 @@ static int run_adversarial_inkling_fusion_cases() {
         ggml_build_forward_expand(gf, y);
         ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(c, dev);
         ggml_backend_buffer_clear(buf, 0);
+        bool pred_ok = true;
+        if (mode < 6 || mode == 11) {
+            const bool expect_fused = (mode == 0 || mode == 2);
+            const bool got_fused = graph_has_fusion(gf, GGML_METAL_FUSION_SHORTCONV_RES);
+            pred_ok = (got_fused == expect_fused);
+            if (!pred_ok) {
+                std::printf("adversarial_edge[%d]: fusion predicate got=%d expected=%d FAIL\n",
+                    mode, got_fused, expect_fused);
+                ++failures;
+            }
+        }
+        if (!device_supports_graph(bdev, gf)) {
+            std::printf("adversarial_edge[%d]: predicate=%s (skipping simdgroup compute on paravirtual GPU)\n",
+                mode, pred_ok ? "OK" : "FAIL");
+            ggml_backend_buffer_free(buf);
+            ggml_free(c);
+            continue;
+        }
         if (mode < 6 || mode == 11) {
             if (mode < 2) {
                 fill_f32_tensor(a, 1.0f);

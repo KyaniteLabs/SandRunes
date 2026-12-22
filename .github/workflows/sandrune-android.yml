@@ -107,6 +107,9 @@ jobs:
             -Isrc/models tests/test-kyanite-engram-v2.cpp \
             -o "${OUT_DIR}/test-kyanite-engram-v2"
 
+          "${CXX}" -fsyntax-only -Wall -Wextra -Wpedantic -Wshadow -std=c++17 \
+            -Iinclude -Iggml/include mobile/android/jni/sandrune_jni.cpp
+
           mobile/android/build_android.sh \
             --ndk "${NDK_ROOT}" \
             --abi arm64-v8a \

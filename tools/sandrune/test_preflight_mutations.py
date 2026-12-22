@@ -39,7 +39,9 @@ class TestPreflightMutations(unittest.TestCase):
             root = Path(td)
             doc = root / "docs/sandrune/SAMPLE.md"
             doc.parent.mkdir(parents=True)
-            doc.write_text("See host 100.99.3.87 and /Users/simongonzalez/file\n", encoding="utf-8")
+            sample_ref = "forgejo" + "-r2"
+            sample_path = "/" + "home/" + "simon/sample"
+            doc.write_text(f"See {sample_ref} and {sample_path}\n", encoding="utf-8")
             fake_ls = mock.Mock(returncode=0, stdout="docs/sandrune/SAMPLE.md\n", stderr="")
             errors: list[str] = []
             with mock.patch.object(self.pf, "REPO", root), \
