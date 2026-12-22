@@ -888,6 +888,70 @@ def _read_amd_drm_mem() -> dict | None:
     return lowest
 
 
+def _list_active_inference_processes(exclude_pids: set[int] | None = None) -> list[dict]:
+    """Cross-platform (Linux /proc + macOS ps) detection of active competing LLM processes.
+
+    Detects live llama-server, llama-bench, llama-cli, and active `ollama runner`
+    subprocesses (idle `ollama serve` daemon with no runner is intentionally ignored).
+    """
+    excluded = {os.getpid()}
+    if exclude_pids:
+        excluded.update(int(p) for p in exclude_pids)
+    found: list[dict] = []
+
+    def _classify(cmdline: str) -> str | None:
+        low = cmdline.lower()
+        if not low.strip():
+            return None
+        # Ignore our own sandrune CLI wrapper, grep, editors, or shell invocations inspecting args.
+        first_tok = low.split()[0] if low.split() else ""
+        base = Path(first_tok).name if first_tok else ""
+        if base in ("llama-server", "llama-bench", "llama-cli"):
+            return base
+        if "ollama" in base and " runner " in f" {low} ":
+            return "ollama-runner"
+        if "/llama-server" in first_tok or "/llama-bench" in first_tok or "/llama-cli" in first_tok:
+            return Path(first_tok).name
+        return None
+
+    if Path("/proc").is_dir():
+        for proc_cmd in glob.glob("/proc/[0-9]*/cmdline"):
+            try:
+                pid = int(Path(proc_cmd).parent.name)
+                if pid in excluded:
+                    continue
+                raw = Path(proc_cmd).read_bytes()
+                cmd_str = " ".join(p.decode("utf-8", errors="ignore") for p in raw.split(b"\x00") if p)
+                kind = _classify(cmd_str)
+                if kind is not None:
+                    found.append({"pid": pid, "kind": kind, "cmd": cmd_str[:160]})
+            except (OSError, ValueError):
+                continue
+    elif shutil.which("ps"):
+        try:
+            ps_out = subprocess.check_output(
+                ["ps", "-axo", "pid=,command="],
+                stderr=subprocess.DEVNULL, text=True, timeout=3,
+            )
+            for line in ps_out.splitlines():
+                parts = line.strip().split(None, 1)
+                if len(parts) < 2:
+                    continue
+                try:
+                    pid = int(parts[0])
+                except ValueError:
+                    continue
+                if pid in excluded:
+                    continue
+                kind = _classify(parts[1])
+                if kind is not None:
+                    found.append({"pid": pid, "kind": kind, "cmd": parts[1][:160]})
+        except (subprocess.SubprocessError, OSError):
+            pass
+    found.sort(key=lambda item: item["pid"])
+    return found
+
+
 def get_live_vram_guard_gib(preferred_device: str = "") -> dict:
     """Query live free GPU memory (AMD DRM GTT+VRAM, NVIDIA nvidia-smi) + running LLM services."""
     out = {"backend": "uma", "free_gib": None, "total_gib": None, "gtt_free_gib": None, "active_llm_units": [], "active_llm_pids": []}
@@ -952,15 +1016,10 @@ def get_live_vram_guard_gib(preferred_device: str = "") -> dict:
                     out["active_llm_units"].append(u.removesuffix(".service"))
         except (subprocess.SubprocessError, OSError):
             pass
-    # 4. Running llama-server processes (even outside sandrune-* units)
-    for proc_cmd in glob.glob("/proc/[0-9]*/cmdline"):
-        try:
-            raw = Path(proc_cmd).read_bytes()
-            if b"llama-server" in raw:
-                pid = int(Path(proc_cmd).parent.name)
-                out["active_llm_pids"].append(pid)
-        except (OSError, ValueError):
-            continue
+    # 4. Running inference processes across Linux (/proc) and macOS (ps)
+    for proc in _list_active_inference_processes():
+        if proc["kind"] == "llama-server" or proc["kind"] == "ollama-runner":
+            out["active_llm_pids"].append(proc["pid"])
     return out
 
 
@@ -1486,6 +1545,29 @@ def cmd_doctor(args):
             print(f"Recommended Model: NONE ({reason})")
     except Exception as exc:
         print(f"Recommended Model: unavailable ({type(exc).__name__})", file=sys.stderr)
+
+    model_arg = getattr(args, "model", None)
+    if model_arg and _roof is not None:
+        mpath = Path(str(model_arg)).expanduser()
+        if not mpath.is_file():
+            print(f"Model Admission : FAIL (file not found: {mpath})", file=sys.stderr)
+        else:
+            ctx_val = int(getattr(args, "ctx", 16384) or 16384)
+            ceil = _roof.compute_gguf_ceiling(mpath, bw_gbs=peak_bw, ctx=ctx_val, kv_type="auto")
+            tot_need_gib = float(ceil.get("file_gib") or 0.0) + float(ceil.get("kv_full_gib") or 0.0) + 0.8
+            avail_gib = float(vram_guard["free_gib"]) if vram_guard.get("free_gib") is not None else float(mem.get("available") or 0.0)
+            margin_gib = avail_gib - tot_need_gib
+            unk = ceil.get("unknown_tensor_types") or []
+            verdict = "PASS" if (not unk and margin_gib >= 0.5) else "WARN"
+            print("=== MODEL ADMISSION CHECK ===")
+            print(f"  Model          : {ceil['model']} (arch={ceil['arch']}, tensors={ceil['n_tensors']}, loop_passes={ceil.get('loop_passes', 1)})")
+            print(f"  Active Bytes   : {ceil['active_weight_bytes']:,} B weights ({ceil['bytes_per_token_gb']:.3f} GB/tok incl. 50% {ceil['kv_type']} KV @ {ctx_val})")
+            print(f"  Ceiling        : {ceil['decode_ceiling_tps']} t/s raw DRAM ({ceil['bw_gbs']} GB/s)" if ceil.get("decode_ceiling_tps") else "  Ceiling        : n/a")
+            print(f"  Memory Margin  : {ceil['file_gib']:.2f} GiB weights + {ceil['kv_full_gib']:.2f} GiB KV vs {avail_gib:.2f} GiB free (margin={margin_gib:+.2f} GiB) -> {verdict}")
+            if unk:
+                print(f"  WARNING        : unknown GGML tensor type IDs detected: {unk} (ceiling accounting may be inaccurate)")
+            if margin_gib < 0.5:
+                print("  WARNING        : tight memory headroom (< 0.5 GiB); expect swap/paging or OOM under long context")
 
 
 def _sanitize_terminal_text(val: object, max_len: int = 256) -> str:
@@ -2756,7 +2838,36 @@ def cmd_bench(args):
         elif len(vk.get("all_devices", [])) > 1 and vk.get("selected_id"):
             dev_flag = ["-dev", vk["selected_id"]]
 
+    allow_contended = bool(getattr(args, "allow_contended", False))
+
+    def _check_bench_exclusivity(phase: str) -> None:
+        competing_procs = _list_active_inference_processes()
+        competing_units = list(vram_guard.get("active_llm_units") or []) if phase == "pre-run" else []
+        if not competing_procs and not competing_units:
+            return
+        details: list[str] = []
+        if competing_procs:
+            details.append(
+                "processes: " + ", ".join(f"{p['kind']}(pid={p['pid']})" for p in competing_procs)
+            )
+        if competing_units:
+            details.append("systemd units: " + ", ".join(competing_units))
+        detail_str = "; ".join(details)
+        if allow_contended:
+            print(f"WARN: benchmark contention ({phase}) allowed via --allow-contended ({detail_str})", file=sys.stderr)
+            return
+        if phase == "post-run":
+            raise SystemExit(
+                f"ERROR: benchmark CONTAMINATED -- competing inference appeared mid-run ({detail_str}). "
+                "Results invalidated. Stop co-resident LLM servers or pass --allow-contended to override."
+            )
+        raise SystemExit(
+            f"ERROR: refusing to benchmark while another LLM process is active ({detail_str}). "
+            "Stop co-resident LLM servers for clean uncontended numbers, or pass --allow-contended to override."
+        )
+
     def run_once(run_bdir: Path, label: str, extra_env: dict, use_coopmat: bool, allow_env_cm: bool) -> dict[str, float]:
+        _check_bench_exclusivity("pre-run")
         cmd = [
             str(run_bdir / _exe_name("llama-bench")),
             "-m", str(model_path),
@@ -2776,6 +2887,7 @@ def cmd_bench(args):
         t0 = time.monotonic()
         p, peaks = _run_with_power_sampler(cmd, env, args.timeout)
         dt = time.monotonic() - t0
+        _check_bench_exclusivity("post-run")
         hp_s = f"{peaks['hp_w']:.1f}W" if peaks["hp_w"] is not None else "n/a"
         sys_s = f"{peaks['sys_w']:.1f}W" if peaks["sys_w"] is not None else "n/a"
         tg_tps = _parse_tg_tps(p.stdout)
@@ -3805,7 +3917,7 @@ def cmd_serve(args):
         if loop_path is not None and _inspect_kloop_v3_header(loop_path)[0]:
             raise SystemExit("ERROR: --kv-policy is forbidden with .kloop v3 (SANDRUNE_KV_POLICY is rejected by the runtime)")
         extra_serve_env["SANDRUNE_KV_POLICY"] = str(levers["kv_policy"])
-    if getattr(args, "autoconfig", True) and not getattr(args, "no_autoconfig", False) and not getattr(args, "recipe", None):
+    if recipe_mode == "off" and not getattr(args, "no_autoconfig", False):
         try:
             _ac_mod = _load_planner_module("autoconfig_serve")
             _ac_plan = _ac_mod.autoconfig_serve(
@@ -3813,28 +3925,65 @@ def cmd_serve(args):
                 ctx=args.ctx,
                 parallel=levers["parallel"],
                 kv_type=None if args.kv_type == "auto" else args.kv_type,
+                host_bind=host,
+                port=args.port,
+                ubatch=levers["ubatch"],
+                draft_enabled=draft_path is not None,
+                draft_vocab_cap=draft_vocab_limit,
+                cache_ram=levers["cache_ram_request"],
             )
-            _ac_flags = list(_ac_plan.get("server_flags", []))
+            _ac_policies = _ac_plan.get("policies") or {}
+            _ac_ple = _ac_policies.get("ple") or {}
+            _ac_flags = list(_ac_plan.get("policy_flags") or [])
+            # If PLE sidecar/embedded table requires lazy mmap streaming, switch default
+            # --load-mode dio -> --load-mode mmap cleanly so --lazy-mode on actually works.
+            if _ac_ple.get("requires_mmap") and "--load-mode" in exec_args:
+                _lm_idx = exec_args.index("--load-mode")
+                if _lm_idx + 1 < len(exec_args) and exec_args[_lm_idx + 1] == "dio":
+                    exec_args[_lm_idx + 1] = "mmap"
             _existing_flags = set(exec_args)
+            _skip_flags = {"-ctk", "-ctv", "-cram", "--cache-ram", "-c", "--ctx-size", "-ngl", "--load-mode"}
             _i = 0
             while _i < len(_ac_flags):
                 _tok = _ac_flags[_i]
                 _has_val = (_i + 1 < len(_ac_flags)) and not _ac_flags[_i + 1].startswith("-")
-                # Never clobber explicit CLI flags or KV/cache flags already emitted by serve.
-                if _tok not in _existing_flags and _tok not in ("-ctk", "-ctv", "-cram", "--cache-ram", "-c", "--ctx-size"):
+                # Multi-value flags like -ot may appear multiple times; never clobber explicit CLI flags.
+                if _tok == "-ot" or (_tok not in _existing_flags and _tok not in _skip_flags):
                     exec_args.append(_tok)
                     if _has_val:
                         exec_args.append(_ac_flags[_i + 1])
+                    _existing_flags.add(_tok)
                 _i += 2 if _has_val else 1
+            _sd_pol = _ac_policies.get("sidecar_draft") or {}
+            _has_any_draft = (draft_path is not None) or bool(_sd_pol.get("detected"))
+            for _ek, _ev in (_ac_plan.get("env") or {}).items():
+                # Never auto-inject SANDRUNE_TARGET_VOCAB_LIMIT (it slices target LM-head rows
+                # and can cut off special EOS/<think> tokens on >32K vocab models unless opt-in).
+                if _ek == "SANDRUNE_TARGET_VOCAB_LIMIT":
+                    continue
+                if _ek == "SANDRUNE_DRAFT_VOCAB_LIMIT" and not _has_any_draft:
+                    continue
+                if _ek not in extra_serve_env:
+                    extra_serve_env[_ek] = str(_ev)
+            _kv_pol = _ac_policies.get("kv15") or {}
+            _sv11_pol = _ac_policies.get("sv11") or {}
+            _extras_note = ""
+            if _ac_ple.get("sidecar_path"):
+                _extras_note += f" ple={Path(_ac_ple['sidecar_path']).name}"
+            elif _ac_ple.get("mode") == "embedded_lazy_bounded":
+                _extras_note += " ple=embedded_lazy(64M)"
+            if _sd_pol.get("detected"):
+                _extras_note += f" draft={Path(_sd_pol['path']).name}({_sd_pol['spec_type']})"
             print(
                 f"INFO: SV-13 universal autoconfig ({_ac_plan.get('schema', 'sandrune.autoconfig_serve.v1')}): "
-                f"kv={_ac_plan.get('kv', {}).get('kv_type', effective_kv_type)} "
-                f"cram={_ac_plan.get('cache_ram_mib', 0)}MiB",
+                f"kv={_kv_pol.get('kv_type', effective_kv_type)} "
+                f"cram={_sv11_pol.get('cache_ram_mib', cache_ram_mib)}MiB{_extras_note}",
                 file=sys.stderr,
             )
         except Exception as exc:
             if getattr(args, "autoconfig_explicit", False):
                 raise SystemExit(f"ERROR: --autoconfig failed: {exc}")
+            print(f"WARN: SV-13 universal autoconfig skipped: {exc}", file=sys.stderr)
     if engram_path is not None:
         extra_serve_env["KYANITE_ENGRAM_PATH"] = str(engram_path)
     if draft_vocab_limit is not None:
@@ -5890,6 +6039,8 @@ def main():
     pd = sub.add_parser("doctor")
     pd.add_argument("--coopmat", action="store_true", help="Inspect Vulkan capabilities through SandRunes Mesa AGX 0x6f ICD")
     pd.add_argument("--device", default="auto", help="Select GPU device (auto, Vulkan0, Vulkan1, MTL0, CPU)")
+    pd.add_argument("--model", default=None, help="Run model-specific admission check against a local GGUF file")
+    pd.add_argument("--ctx", type=int, default=16384, help="Context length for --model admission check (default: 16384)")
     pd.set_defaults(fn=cmd_doctor)
 
     pm = sub.add_parser("models")
@@ -5981,6 +6132,7 @@ def main():
     pb.add_argument("--abba", action="store_true", help="Run symmetric A1 -> B1 -> B2 -> A2 dominance gate (requires 2 arms)")
     pb.add_argument("--max-regression-pct", type=float, default=3.0, help="Max allowed regression percent for --abba gate (default: 3.0)")
     pb.add_argument("--no-lock", action="store_true", help="Skip advisory GPU benchmark flock serialization")
+    pb.add_argument("--allow-contended", action="store_true", help="Permit benchmarking while another LLM server/runner is active (results may be noisy)")
     pb.add_argument("--seed", type=int, default=42, help="RNG seed for randomized arm ordering in paired ablation")
     pb.add_argument("--no-cache", action="store_true", help="Disable VK/Mesa shader caches and force SANDRUNE_PROF=0")
     pb.add_argument("--coopmat", action="store_true", help="Enable SandRunes Mesa Honeykrisp AGX 0x6f matrix cores")
@@ -6053,9 +6205,9 @@ def main():
     ps.add_argument("--engram", default=None, help="Attach zero-VRAM CPU-resident .keng Engram v2 table")
     ps.add_argument(
         "--sampling",
-        choices=["auto", "thinking", "coding", "instruct", "off"],
+        choices=["auto", "thinking", "coding", "instruct", "official", "off"],
         default="auto",
-        help="Apply official manufacturer sampling flags (default: auto; --min-p 0 where required)",
+        help="Apply model sampling flags (default: auto; 'official' restores raw vendor flags such as Cascade-3 --top-k 0)",
     )
     ps.add_argument("--profile", choices=["auto", "ac", "battery"], default="auto")
     ps.add_argument("--coopmat", action="store_true", help="Enable SandRunes Mesa Honeykrisp AGX 0x6f matrix cores")

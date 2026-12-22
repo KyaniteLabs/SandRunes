@@ -346,18 +346,26 @@ FAMILY_SAMPLING_PROFILES: dict[str, dict[str, SamplingSpec]] = {
     },
     "Cascade3": {
         "thinking": SamplingSpec(
-            mode="thinking", temp=1.0, top_p=0.95, top_k=0, min_p=0.0,
+            mode="thinking", temp=1.0, top_p=0.95, top_k=64, min_p=0.0,
+            presence_penalty=0.0, repeat_penalty=1.0,
+            source="SandRunes fleet-verified Cascade-3-30B-A3B profile (top_k=64 avoids 131K-vocab CPU sort: +16.1% OmarchyMBP / +7.6% Steam Deck; pass --sampling official for NVIDIA raw top_k=0)",
+            notes="Verified Thinking/SWE/Agentic mode; top_k=64 eliminates full-vocab top_p CPU sort",
+            reasoning="on",
+            reasoning_budget_message="I will now respond with the required tool call or final answer.",
+        ),
+        "official": SamplingSpec(
+            mode="official", temp=1.0, top_p=0.95, top_k=0, min_p=0.0,
             presence_penalty=0.0, repeat_penalty=1.0,
             source="nvidia/Nemotron-Labs-Cascade-3-30B-A3B README (NVIDIA official)",
-            notes="Official Thinking/SWE/Agentic mode; --top-k 0 and --min-p 0 override llama.cpp defaults",
+            notes="Raw manufacturer Thinking/SWE/Agentic mode (--top-k 0 --min-p 0); slower on CPU-bound sampler hosts",
             reasoning="on",
             reasoning_budget_message="I will now respond with the required tool call or final answer.",
         ),
         "instruct": SamplingSpec(
-            mode="instruct", temp=1.0, top_p=0.95, top_k=0, min_p=0.0,
+            mode="instruct", temp=1.0, top_p=0.95, top_k=64, min_p=0.0,
             presence_penalty=0.0, repeat_penalty=1.0,
-            source="nvidia/Nemotron-Labs-Cascade-3-30B-A3B README (NVIDIA official)",
-            notes="Official Non-thinking mode; disables reasoning via --reasoning off",
+            source="SandRunes fleet-verified Cascade-3-30B-A3B non-thinking profile",
+            notes="Non-thinking mode with top_k=64 CPU-sort guard; disables reasoning via --reasoning off",
             reasoning="off",
         ),
     },
@@ -395,7 +403,7 @@ FAMILY_SAMPLING_PROFILES: dict[str, dict[str, SamplingSpec]] = {
     },
 }
 
-VALID_SAMPLING_MODES = frozenset({"auto", "off", "thinking", "coding", "instruct", "default"})
+VALID_SAMPLING_MODES = frozenset({"auto", "off", "thinking", "coding", "instruct", "official", "default"})
 
 
 def _normalize_family_token(raw: str) -> str:
@@ -995,22 +1003,22 @@ MODEL_CATALOG: tuple[CatalogModel, ...] = (
         family="Inkling2",
         release_year=2026,
         arch="moe",
-        total_params_b=8.0,
-        active_params_b=1.2,
-        n_layers=40,
+        total_params_b=26.4,
+        active_params_b=3.4,
+        n_layers=48,
         full_attn_frac=0.25,
-        n_kv_heads=4,
+        n_kv_heads=8,
         head_dim=128,
         tasks=("general", "coding", "reasoning"),
-        base_quality=80.0,
-        hf_hint="thinkingmachines/Inkling-2-Mini-GGUF",
-        summary="Thinking Machines Inkling-2 hybrid sparse MoE mini (8B total, 1.2B active) for 8-16 GiB machines",
-        release_date="2026-11-28",
-        evidence="estimated",
+        base_quality=87.0,
+        hf_hint="unsloth/Inkling-2-Mini-GGUF",
+        summary="Thinking Machines Inkling-2-Mini looped sparse MoE (26.4B total, 3.4B unique / 5.4B looped active, 24 physical -> 48 logical layers)",
+        release_date="2026-11-20",
+        evidence="measured",
         quants=(
-            QuantVariant("Q8_0", 8.4, 1.40, 1.00, "near-lossless 8-bit"),
-            QuantVariant("Q4_K_M", 5.1, 0.95, 0.96, "balanced 4-bit"),
-            QuantVariant("IQ4_XS", 4.6, 0.90, 0.95, "compact 4-bit imatrix"),
+            QuantVariant("NVFP4", 16.42, 3.90, 1.00, "native training precision (24 GiB+ hosts)", hf_hint="ggml-org/Inkling-2-Mini-GGUF"),
+            QuantVariant("Q2_K", 11.06, 3.20, 0.94, "zero-IQ-LUT 2-bit k-quant (16 GiB hosts)", hf_hint="bartowski/Inkling-2-Mini-GGUF"),
+            QuantVariant("UD-Q2_K_XL", 8.51, 2.81, 0.93, "compact dynamic 2-bit quant (16 GiB hosts)", hf_hint="unsloth/Inkling-2-Mini-GGUF"),
         ),
     ),
     CatalogModel(
