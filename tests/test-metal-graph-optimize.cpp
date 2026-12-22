@@ -4,10 +4,13 @@
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-impl.h"
+#include "ggml-metal.h"
 #include "ggml-metal-common.h"
 #include "ggml-metal-device.h"
 #include "ggml-metal-fusion.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <vector>
 
@@ -273,13 +276,175 @@ static bool check_chained_pack_reader() {
     return report_reader("reader of a chained MUL_MAT+ADD sum", packed, after);
 }
 
+static void fill_f32_tensor(ggml_tensor * t, float val) {
+    std::vector<float> buf(ggml_nelements(t), val);
+    ggml_backend_tensor_set(t, buf.data(), 0, sizeof(float) * buf.size());
+}
+
+static int run_adversarial_inkling_fusion_cases() {
+    ggml_backend_t dev = ggml_backend_metal_init();
+    if (!dev) {
+        std::printf("adversarial_inkling_fusion: Metal device unavailable, skipping runtime checks\n");
+        return 0;
+    }
+
+    int failures = 0;
+
+    // 1. Eliminated-operand reuse probes across ADD+SCALE(+ADD), LOOP_CTRL_TANH, and SiTU
+    for (int which = 0; which < 7; ++which) {
+        ggml_context * c = ggml_init({ 1024 * 1024, nullptr, true });
+        ggml_cgraph  * gf = ggml_new_graph(c);
+        auto mk = [&]() { return ggml_new_tensor_1d(c, GGML_TYPE_F32, 128); };
+        ggml_tensor * a = mk();
+        ggml_tensor * b = mk();
+        ggml_tensor * g = mk();
+        ggml_tensor * m = mk();
+        ggml_tensor * y = nullptr;
+        float ref = 0.0f;
+
+        if (which < 3) {
+            ggml_tensor * s = ggml_add(c, a, b);
+            ggml_tensor * p = ggml_scale(c, s, 2.0f);
+            y = ggml_add(c, p, which == 0 ? g : (which == 1 ? s : p));
+            ref = 10.0f + (which == 0 ? 1.0f : (which == 1 ? 5.0f : 10.0f));
+        } else if (which == 3 || which == 4) {
+            // which==3 reuses eliminated r as msg; which==4 uses independent external m
+            ggml_tensor * f    = ggml_tanh(c, b);
+            ggml_tensor * r    = ggml_sub(c, a, ggml_mul(c, f, a));
+            ggml_tensor * gain = ggml_tanh(c, g);
+            ggml_tensor * msg  = (which == 3) ? r : m;
+            y = ggml_add(c, r, ggml_mul(c, gain, msg));
+            const float rv = 2.0f - 2.0f * tanhf(3.0f);
+            ref = rv + tanhf(1.0f) * (which == 3 ? rv : 4.0f);
+        } else {
+            // which==5 reuses eliminated h as up; which==6 uses independent external b
+            ggml_tensor * h   = ggml_scale(c, ggml_tanh(c, ggml_scale(c, a, 0.5f)), 2.0f);
+            ggml_tensor * z   = ggml_mul(c, h, ggml_sigmoid(c, a));
+            ggml_tensor * src = (which == 5) ? h : b;
+            ggml_tensor * u   = ggml_scale(c, ggml_tanh(c, ggml_scale(c, src, 0.25f)), 4.0f);
+            y = ggml_mul(c, z, u);
+            const float hv = tanhf(1.0f) * 2.0f;
+            const float uv = 4.0f * tanhf(0.25f * (which == 5 ? hv : 3.0f));
+            ref = (hv / (1.0f + expf(-2.0f))) * uv;
+        }
+
+        ggml_set_output(y);
+        ggml_build_forward_expand(gf, y);
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(c, dev);
+        ggml_backend_buffer_clear(buf, 0);
+        fill_f32_tensor(a, 2.0f);
+        fill_f32_tensor(b, 3.0f);
+        fill_f32_tensor(g, 1.0f);
+        fill_f32_tensor(m, 4.0f);
+
+        const ggml_status rc = ggml_backend_graph_compute(dev, gf);
+        float actual = 0.0f;
+        ggml_backend_tensor_get(y, &actual, 0, sizeof(float));
+        const bool ok = (rc == GGML_STATUS_SUCCESS) && std::isfinite(actual) && std::fabs(actual - ref) < 1e-4f;
+        std::printf("adversarial_probe[%d]: got=%.8f ref=%.8f %s\n", which, actual, ref, ok ? "OK" : "FAIL");
+        if (!ok) {
+            ++failures;
+        }
+        ggml_backend_buffer_free(buf);
+        ggml_free(c);
+    }
+
+    // 2. SHORTCONV_RES stride validation, ATTN_RES reshaping CONT validation, and L2_NORM+SCALE 1e38f boundary
+    for (int mode = 0; mode < 6; ++mode) {
+        ggml_context * c  = ggml_init({ 2 << 20, nullptr, true });
+        ggml_cgraph  * gf = ggml_new_graph(c);
+        auto mat = [&](int64_t n0, int64_t n1, int64_t n2 = 1) {
+            return ggml_new_tensor_3d(c, GGML_TYPE_F32, n0, n1, n2);
+        };
+        const int C = 128;
+        ggml_tensor * y     = nullptr;
+        ggml_tensor * a     = nullptr;
+        ggml_tensor * b     = nullptr;
+        ggml_tensor * cur   = nullptr;
+        ggml_tensor * w     = nullptr;
+        ggml_tensor * state = nullptr;
+
+        if (mode <= 1) {
+            a     = mat(3, C);
+            b     = mat(1, C);
+            cur   = mat(C, 1);
+            w     = mat(4, C);
+            state = mat(3 * C, 1);
+            ggml_tensor * x    = ggml_concat(c, a, b, 0);
+            ggml_tensor * last = ggml_view_3d(c, x, 3, C, 1, (mode ? 3 : 4) * sizeof(float), x->nb[2], sizeof(float));
+            ggml_tensor * cell = ggml_view_2d(c, state, 3 * C, 1, state->nb[1], 0);
+            ggml_build_forward_expand(gf, ggml_cpy(c, last, cell));
+            ggml_tensor * conv = ggml_reshape_2d(c, ggml_ssm_conv(c, x, w), C, 1);
+            y = ggml_scale(c, ggml_add(c, cur, conv), 0.5f);
+        } else if (mode <= 3) {
+            a = mat(64, 4, 2);
+            b = mat(64, 3, 2);
+            ggml_tensor * scores = ggml_soft_max(c, ggml_mul_mat(c, a, b));
+            ggml_build_forward_expand(gf, scores);
+            ggml_tensor * tr   = ggml_transpose(c, a);
+            ggml_tensor * cont = (mode == 2) ? ggml_cont(c, tr) : ggml_cont_3d(c, tr, 4, 128, 1);
+            y = ggml_mul_mat(c, cont, scores);
+        } else {
+            a = mat(C, 1);
+            y = ggml_scale(c, ggml_l2_norm(c, a, 1e-6f), mode == 4 ? 2.0f : 1e38f);
+        }
+
+        ggml_set_output(y);
+        ggml_build_forward_expand(gf, y);
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(c, dev);
+        ggml_backend_buffer_clear(buf, 0);
+        if (mode <= 1) {
+            fill_f32_tensor(a, 1.0f);
+            fill_f32_tensor(b, 2.0f);
+            fill_f32_tensor(cur, 3.0f);
+            fill_f32_tensor(w, 1.0f);
+        } else if (mode <= 3) {
+            fill_f32_tensor(a, 1.0f);
+            fill_f32_tensor(b, 0.0f);
+        } else {
+            const float s = 0.25f;
+            ggml_backend_tensor_set(a, &s, 0, sizeof(float));
+        }
+
+        const ggml_status rc = ggml_backend_graph_compute(dev, gf);
+        ggml_tensor * target = state ? state : y;
+        std::vector<float> data(ggml_nelements(target));
+        ggml_backend_tensor_get(target, data.data(), 0, sizeof(float) * data.size());
+
+        int bad = 0;
+        for (size_t i = 0; i < data.size(); ++i) {
+            float ref = 0.0f;
+            if (mode <= 1) {
+                ref = (((i / 3 * (mode ? 3 : 4) + i % 3 + 1) % 4) == 3) ? 2.0f : 1.0f;
+            } else if (mode <= 3) {
+                ref = 1.0f;
+            } else {
+                ref = (i > 0) ? 0.0f : (mode == 4 ? 2.0f : 1e38f);
+            }
+            if (!std::isfinite(data[i]) || std::fabs(data[i] - ref) > 1e-4f * std::max(1.0f, ref)) {
+                ++bad;
+            }
+        }
+        const bool ok = (rc == GGML_STATUS_SUCCESS) && (bad == 0);
+        std::printf("adversarial_state[%d]: bad=%d/%zu %s\n", mode, bad, data.size(), ok ? "OK" : "FAIL");
+        if (!ok) {
+            ++failures;
+        }
+        ggml_backend_buffer_free(buf);
+        ggml_free(c);
+    }
+
+    ggml_backend_free(dev);
+    return failures;
+}
+
 int main() {
     const std::vector<device_case> devices = {
         { "native simdgroup matrices",       true,  true },
         { "probed or no simdgroup matrices", false, true },
     };
     const int failures = run_pack_cases(devices) + (check_chained_pack_reader() ? 0 : 1) + run_row_independent_pack_cases() +
-        (check_encoder_skips_weight_residual() ? 0 : 1);
+        (check_encoder_skips_weight_residual() ? 0 : 1) + run_adversarial_inkling_fusion_cases();
 
     return failures == 0 ? 0 : 1;
 }
