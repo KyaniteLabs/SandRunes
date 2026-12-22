@@ -407,6 +407,8 @@ static void test_compact_mtp_mismatched_draft_arch_rejected(const fs::path & dir
         std::vector<const char *> tok_ptrs;
         std::vector<float> scores(n_vocab, 0.0f);
         std::vector<int32_t> ttypes(n_vocab, 1);
+        toks.reserve(n_vocab);
+        tok_ptrs.reserve(n_vocab);
         for (uint32_t i = 0; i < n_vocab; ++i) {
             toks.push_back("t" + std::to_string(i));
             tok_ptrs.push_back(toks.back().c_str());
@@ -462,7 +464,7 @@ static void test_compact_mtp_mismatched_draft_arch_rejected(const fs::path & dir
     params.n_parallel            = 1;
     params.n_gpu_layers          = 0;
     params.no_kv_offload         = true;
-    params.devices               = { ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU) };
+    params.devices               = { ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU), nullptr };
     params.speculative.types     = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
     params.speculative.draft.n_max        = 4;
     params.speculative.draft.n_gpu_layers = 0;
