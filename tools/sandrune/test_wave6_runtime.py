@@ -537,8 +537,18 @@ class TestWave6AutoconfigServe(unittest.TestCase):
             self.assertIn("--cache-ram", plan["argv"])
             self.assertIn("SANDRUNE_PIPELINE_CACHE", plan["env"])
             self.assertEqual(plan["env"].get("SANDRUNE_PUSH_DESCRIPTORS"), "1")
-            self.assertEqual(plan["env"].get("SANDRUNE_TARGET_VOCAB_LIMIT"), "32768")
-            self.assertEqual(plan["env"].get("SANDRUNE_DRAFT_VOCAB_LIMIT"), "32768")
+            self.assertIsNone(plan["env"].get("SANDRUNE_TARGET_VOCAB_LIMIT"))
+            self.assertIsNone(plan["env"].get("SANDRUNE_DRAFT_VOCAB_LIMIT"))
+            capped = autoconfig_serve.autoconfig_serve(
+                gguf,
+                host_profile=host,
+                ctx=4096,
+                parallel=1,
+                target_vocab_cap=32768,
+                draft_vocab_cap=32768,
+            )
+            self.assertEqual(capped["env"].get("SANDRUNE_TARGET_VOCAB_LIMIT"), "32768")
+            self.assertEqual(capped["env"].get("SANDRUNE_DRAFT_VOCAB_LIMIT"), "32768")
             self.assertTrue(plan["policies"]["ke06"]["bootstrap"])
             self.assertEqual(plan["policies"]["ke06"]["schema"], "sandrune.roof.device_anchors.v1")
 
@@ -559,7 +569,7 @@ class TestWave6AutoconfigServe(unittest.TestCase):
                 ffn_dim=2048,
                 ffn_type=0,  # F32 (~9.0 GiB experts)
             )
-            tight_host = autoconfig_serve.HostProfile(
+            tight_uma_host = autoconfig_serve.HostProfile(
                 device_id="m1_8gb",
                 label="Apple M1 8 GiB",
                 total_ram_gib=8.0,
@@ -570,17 +580,35 @@ class TestWave6AutoconfigServe(unittest.TestCase):
                 os_name="darwin",
                 arch="arm64",
             )
-            plan = autoconfig_serve.autoconfig_serve(gguf, host_profile=tight_host, ctx=8192, parallel=2)
+            uma_plan = autoconfig_serve.autoconfig_serve(gguf, host_profile=tight_uma_host, ctx=8192, parallel=2)
+            self.assertEqual(uma_plan["policies"]["kv15"]["swa_mode"], "ring_checkpoints")
+            self.assertIn("-ctxcp", uma_plan["argv"])
+            self.assertIn("-cms", uma_plan["argv"])
+            # UMA CPU and GPU share physical LPDDR RAM; -ot ...=CPU saves 0 bytes on UMA.
+            self.assertTrue(uma_plan["policies"]["qt05"]["offload_needed"])
+            self.assertFalse(uma_plan["policies"]["qt05"]["fits_after_offload"])
+            self.assertNotIn("-ot", uma_plan["argv"])
+            self.assertFalse(uma_plan["policies"]["ke06"]["bootstrap"])  # m1_8gb is in roof_device_anchors.json
+
+            # Discrete GPU (6.5 GiB safe-ish VRAM + 32 GiB host RAM) legitimately offloads experts/FFNs to host CPU RAM.
+            discrete_host = autoconfig_serve.HostProfile(
+                device_id="rtx_2060_6gb",
+                label="NVIDIA GeForce RTX 2060",
+                total_ram_gib=32.0,
+                vram_gib=6.5,
+                is_uma=False,
+                vendor="nvidia",
+                bw_gbs=336.0,
+                os_name="linux",
+                arch="x86_64",
+            )
+            plan = autoconfig_serve.autoconfig_serve(gguf, host_profile=discrete_host, ctx=8192, parallel=2)
             self.assertEqual(plan["policies"]["kv15"]["swa_mode"], "ring_checkpoints")
-            self.assertIn("-ctxcp", plan["argv"])
-            self.assertIn("-cms", plan["argv"])
             self.assertTrue(plan["policies"]["qt05"]["offload_needed"])
             self.assertIn("-ot", plan["argv"])
             self.assertIn(r"\.ffn_(gate|up|down|gate_up)_exps\.=CPU", plan["policies"]["qt05"]["overrides"])
             self.assertTrue(plan["policies"]["qt05"]["fits_after_offload"])
-            self.assertFalse(plan["policies"]["ke06"]["bootstrap"])  # m1_8gb is in roof_device_anchors.json
 
-            # Also verify tight-UMA dense model offloads upper blocks' FFN tensors to CPU.
             dense_gguf = _write_synthetic_gguf(
                 Path(td) / "dense_tight.gguf",
                 arch="llama",
@@ -592,7 +620,7 @@ class TestWave6AutoconfigServe(unittest.TestCase):
                 ffn_dim=8192,
                 ffn_type=0,  # F32 (~6.0 GiB FFN)
             )
-            dense_plan = autoconfig_serve.autoconfig_serve(dense_gguf, host_profile=tight_host, ctx=4096, parallel=1)
+            dense_plan = autoconfig_serve.autoconfig_serve(dense_gguf, host_profile=discrete_host, ctx=4096, parallel=1)
             self.assertTrue(dense_plan["policies"]["qt05"]["offload_needed"])
             self.assertTrue(any("blk\\." in ov and "ffn_.*=CPU" in ov for ov in dense_plan["policies"]["qt05"]["overrides"]))
 
