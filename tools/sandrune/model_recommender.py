@@ -348,7 +348,7 @@ FAMILY_SAMPLING_PROFILES: dict[str, dict[str, SamplingSpec]] = {
         "thinking": SamplingSpec(
             mode="thinking", temp=1.0, top_p=0.95, top_k=64, min_p=0.0,
             presence_penalty=0.0, repeat_penalty=1.0,
-            source="SandRunes fleet-verified Cascade-3-30B-A3B profile (top_k=64 avoids 131K-vocab CPU sort: +16.1% OmarchyMBP / +7.6% Steam Deck; pass --sampling official for NVIDIA raw top_k=0)",
+            source="SandRunes fleet-verified Cascade-3-30B-A3B profile (top_k=64 avoids 131K-vocab CPU sort: +16.1% Apple M1 Pro Honeykrisp / +7.6% Steam Deck; pass --sampling official for NVIDIA raw top_k=0)",
             notes="Verified Thinking/SWE/Agentic mode; top_k=64 eliminates full-vocab top_p CPU sort",
             reasoning="on",
             reasoning_budget_message="I will now respond with the required tool call or final answer.",

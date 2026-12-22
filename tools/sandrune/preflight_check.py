@@ -44,17 +44,35 @@ def discover_py_files() -> list[Path]:
     return discovered
 
 
+def discover_public_docs() -> list[Path]:
+    docs: set[Path] = set()
+    for p in REPO.glob("*.md"):
+        if p.is_file():
+            docs.add(p)
+    for rel in ("llms.txt", "docs/sandrune/llms.txt"):
+        p = REPO / rel
+        if p.is_file():
+            docs.add(p)
+    docs_dir = REPO / "docs"
+    if docs_dir.is_dir():
+        for p in docs_dir.rglob("*.md"):
+            rel = str(p.relative_to(REPO)).replace("\\", "/")
+            if rel.startswith("docs/sandrune/patches/"):
+                continue
+            docs.add(p)
+    return sorted(docs)
+
+
 PY_FILES = discover_py_files()
-PUBLIC_DOCS = [
-    REPO / "README.md",
-    REPO / "BENCHMARKS.md",
-    REPO / "CHANGELOG.md",
-    REPO / "AGENTS.md",
-    REPO / "llms.txt",
-    REPO / "docs/sandrune/INDEX.md",
-    REPO / "docs/sandrune/llms.txt",
-    REPO / "docs/sandrune/REVIEW-CHECKLIST.md",
-]
+PUBLIC_DOCS = discover_public_docs()
+# Historical docs that predate the expanded PUBLIC_DOCS leak gate (World-B IP/host/path
+# checks still run unconditionally against every doc including these).
+LEGACY_SPRINT_LABEL_ALLOWLIST: frozenset[str] = frozenset({
+    "docs/sandrune/M3-GEOMETRIC-KV-PHASE1-REPORT.md",
+    "docs/sandrune/M3-GEOMETRIC-KV-PHASE2-REPORT.md",
+    "docs/sandrune/V1-UI-COMPETITIVE-AUDIT.md",
+    "docs/sandrune/V1-VIRAL-REASSESSMENT-ASTRA63.md",
+})
 
 # Fast CPU-only C++ unit test targets that the ASan/UBSan CI step must both build
 # (cmake --build --target) and execute (./build-asan/bin/<name>). Keep in sync with
@@ -375,11 +393,14 @@ def check_doc_sync(errors: list[str], pkg_ver: str | None, formal_count: int | N
     for p in PUBLIC_DOCS:
         if not p.is_file():
             continue
+        rel = str(p.relative_to(REPO)).replace("\\", "/")
+        if rel in LEGACY_SPRINT_LABEL_ALLOWLIST:
+            continue
         txt = p.read_text(encoding="utf-8")
         m = leak_pat.search(txt)
         if m:
-            fail(errors, f"Internal label or fleet ref '{m.group(0)}' leaked in {p.relative_to(REPO)}")
-    ok("No internal sprint labels or fleet refs in public docs")
+            fail(errors, f"Internal label or fleet ref '{m.group(0)}' leaked in {rel}")
+    ok(f"No internal sprint labels or fleet refs in {len(PUBLIC_DOCS)} public docs")
 
     # Internal sprint-label leak scan over the shipped mesh control-plane sources themselves. Wave-N ONLY:
     # these files legitimately reference `tailscale status`, so the broader fleet-ref pattern is not applied.
@@ -1195,6 +1216,57 @@ def check_shift_left_v1_guardrails(errors: list[str]) -> None:
         ok("Explicit server-context multiplier FSM wired with C++ ASan test and Z3/BFS formal verifier")
 
 
+def check_world_b_fleet_leaks(errors: list[str]) -> None:
+    """Enforce the World-A (public repo) vs World-B (private fleet) firewall on tracked text files."""
+    ls_res = run(["git", "ls-files"])
+    if ls_res.returncode != 0:
+        fail(errors, f"git ls-files failed in World-B leak check: {ls_res.stderr.strip()}")
+        return
+
+    world_b_pat = re.compile(
+        r"100\.97\.231\.117|100\.74\.110\.12|100\.99\.3\.87|100\.115\.175\.18|"
+        r"100\.108\.124\.22|100\.75\.187\.127|192\.168\.68\.63|"
+        r"simon-xps|omarchymbp|simongonzalez|/home/simon|/Users/simon|"
+        r"g2-worker|\bg2:/|\bg2:~/|nucbox|desk\s+pi|t3_thread|t3-code|"
+        r"org-bus|kyanite-inbox|forgejo-r2",
+        re.IGNORECASE,
+    )
+    doc_extra_pat = re.compile(r"\btask-\d{3,}\b|\bLane\s+[ABC][12]\b|\bhiggsfield\b", re.IGNORECASE)
+    binary_suffixes = (
+        ".png", ".jpg", ".jpeg", ".gif", ".webp", ".gguf", ".bin",
+        ".ico", ".woff2", ".ttf", ".pt", ".safetensors",
+    )
+    pub_doc_rels = {str(p.relative_to(REPO)).replace("\\", "/") for p in PUBLIC_DOCS}
+
+    hits: list[str] = []
+    scanned = 0
+    for rel in ls_res.stdout.splitlines():
+        if rel == "tools/sandrune/preflight_check.py" or rel.startswith("docs/sandrune/patches/"):
+            continue
+        is_root_doc = "/" not in rel and (rel.endswith(".md") or rel == "llms.txt")
+        if not (is_root_doc or any(rel.startswith(pfx) for pfx in ("docs/", "tools/sandrune/", "mobile/", "sdk/", ".github/"))):
+            continue
+        if rel.lower().endswith(binary_suffixes):
+            continue
+        path = REPO / rel
+        if not path.is_file():
+            continue
+        scanned += 1
+        txt = path.read_text(encoding="utf-8", errors="ignore")
+        m = world_b_pat.search(txt)
+        if m:
+            hits.append(f"{rel}: '{m.group(0)}'")
+            continue
+        if rel in pub_doc_rels:
+            m2 = doc_extra_pat.search(txt)
+            if m2:
+                hits.append(f"{rel}: '{m2.group(0)}'")
+    if hits:
+        fail(errors, "World-B private fleet leak(s) detected:\n  " + "\n  ".join(hits[:15]))
+    else:
+        ok(f"World-A repo leak gate clean ({scanned} tracked files scanned)")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Sandrune deterministic preflight check")
     ap.add_argument("--skip-formal", action="store_true", help="Skip verify_formal.py")
@@ -1209,6 +1281,7 @@ def main() -> int:
     formal_count = check_formal(errors, args.skip_formal)
     check_readme_dashes(errors)
     check_doc_sync(errors, pkg_ver, formal_count)
+    check_world_b_fleet_leaks(errors)
     check_structural_invariants(errors, pkg_ver)
     check_cross_layer_invariants(errors, strict_invariants=args.strict_invariants)
     check_ui_v62_semantic_parity(errors)

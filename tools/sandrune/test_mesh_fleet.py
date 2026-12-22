@@ -3907,16 +3907,16 @@ class TestMeshRouterStrictModelAndTunnelHost(unittest.TestCase):
         router = mesh_router.MeshRouter()
         self.addCleanup(router.close)
         node_qwen = {
-            "id": "peer-qwen4", "node_id": "peer-qwen4", "name": "mba",
-            "host": "100.97.231.117", "port": 46795, "scheme": "http",
+            "id": "peer-qwen4", "node_id": "peer-qwen4", "name": "peer-a",
+            "host": "100.64.0.11", "port": 46795, "scheme": "http",
             "role": "serving", "status": "online", "online": True,
             "is_local": False, "transport": "tailnet", "source": "saved",
             "link_mode": "direct", "active_model": "qwen4-35b-a3b",
             "models": ["qwen4-35b-a3b"], "slots_total": 4, "slots_busy": 0,
         }
         node_comp = {
-            "id": "peer-compaction", "node_id": "peer-compaction", "name": "xps",
-            "host": "100.74.110.12", "port": 8793, "scheme": "http",
+            "id": "peer-compaction", "node_id": "peer-compaction", "name": "peer-b",
+            "host": "100.64.0.10", "port": 8793, "scheme": "http",
             "role": "serving", "status": "online", "online": True,
             "is_local": True, "transport": "loopback", "source": "local",
             "link_mode": "self", "active_model": "compaction",
@@ -3944,7 +3944,7 @@ class TestMeshRouterStrictModelAndTunnelHost(unittest.TestCase):
         router = mesh_router.MeshRouter()
         self.addCleanup(router.close)
         n1 = {
-            "id": "peer-omarchy", "node_id": "peer-omarchy", "name": "omarchy",
+            "id": "peer-m1pro", "node_id": "peer-m1pro", "name": "peer-m1pro",
             "role": "serving", "status": "online", "online": True,
             "active_model": "cascade-3-30b-a3b", "models": ["cascade-3-30b-a3b"],
             "slots_total": 1, "slots_busy": 0, "latency_ms": 10.0,
@@ -3956,7 +3956,7 @@ class TestMeshRouterStrictModelAndTunnelHost(unittest.TestCase):
             "slots_total": 1, "slots_busy": 0, "latency_ms": 20.0,
         }
         n3 = {
-            "id": "peer-xps", "node_id": "peer-xps", "name": "xps",
+            "id": "peer-b", "node_id": "peer-b", "name": "peer-b",
             "role": "serving", "status": "online", "online": True,
             "active_model": "compaction", "models": ["compaction"],
             "slots_total": 2, "slots_busy": 0, "is_local": True,
@@ -3966,16 +3966,16 @@ class TestMeshRouterStrictModelAndTunnelHost(unittest.TestCase):
             messages=[{"role": "user", "content": "hi"}],
             requested_model="cascade-3-30b-a3b",
         )
-        self.assertEqual([n["id"] for n in cands], ["peer-omarchy", "peer-deck"])
+        self.assertEqual([n["id"] for n in cands], ["peer-m1pro", "peer-deck"])
 
     def test_self_tunnel_loopback_host_allowed_only_for_local_peer(self) -> None:
         class _FakeSrv:
-            server_address = ("100.74.110.12", 8088)
+            server_address = ("100.64.0.10", 8088)
             server_port = 8088
             tailnet_only = True
 
             def get_tailnet_dns_name(self) -> str:
-                return "simon-xps-17-9700.ts.net"
+                return "router-node.example.ts.net"
 
         def _check(peer_ip: str, host_hdr: str):
             handler = object.__new__(mesh_router._RouterRequestHandler)
@@ -3985,17 +3985,17 @@ class TestMeshRouterStrictModelAndTunnelHost(unittest.TestCase):
             return handler._check_request_origin(is_post=False)
 
         # Self-originated SSH reverse tunnel from bound tailnet IP accepts 127.0.0.1/localhost on exact port.
-        self.assertIsNone(_check("100.74.110.12", "127.0.0.1:8088"))
-        self.assertIsNone(_check("100.74.110.12", "localhost:8088"))
+        self.assertIsNone(_check("100.64.0.10", "127.0.0.1:8088"))
+        self.assertIsNone(_check("100.64.0.10", "localhost:8088"))
         self.assertIsNone(_check("127.0.0.1", "127.0.0.1:8088"))
         # Remote tailnet peer spoofing Host: 127.0.0.1:8088 is still rejected fail-closed.
-        self.assertEqual(_check("100.99.3.87", "127.0.0.1:8088"), (403, "forbidden_host"))
-        self.assertEqual(_check("100.99.3.87", "localhost:8088"), (403, "forbidden_host"))
+        self.assertEqual(_check("100.64.0.12", "127.0.0.1:8088"), (403, "forbidden_host"))
+        self.assertEqual(_check("100.64.0.12", "localhost:8088"), (403, "forbidden_host"))
         # Remote tailnet peer with legitimate tailnet Host works.
-        self.assertIsNone(_check("100.99.3.87", "100.74.110.12:8088"))
+        self.assertIsNone(_check("100.64.0.12", "100.64.0.10:8088"))
         # DNS rebinding host and wrong port remain rejected even from local peer.
-        self.assertEqual(_check("100.74.110.12", "evil.example:8088"), (403, "forbidden_host"))
-        self.assertEqual(_check("100.74.110.12", "127.0.0.1:9999"), (403, "forbidden_host"))
+        self.assertEqual(_check("100.64.0.10", "evil.example:8088"), (403, "forbidden_host"))
+        self.assertEqual(_check("100.64.0.10", "127.0.0.1:9999"), (403, "forbidden_host"))
 
     def test_select_candidates_fails_closed_on_explicit_model_mismatch(self) -> None:
         router = mesh_router.MeshRouter()
@@ -4004,8 +4004,8 @@ class TestMeshRouterStrictModelAndTunnelHost(unittest.TestCase):
             {
                 "id": "node-cascade",
                 "node_id": "node-cascade",
-                "name": "omarchymbp",
-                "host": "100.99.3.87",
+                "name": "peer-m1pro",
+                "host": "100.64.0.12",
                 "port": 46810,
                 "role": "serving",
                 "status": "online",
@@ -4018,8 +4018,8 @@ class TestMeshRouterStrictModelAndTunnelHost(unittest.TestCase):
         ]
         # Explicit request for qwen4 must fail closed (never route to cascade-3).
         self.assertEqual(router.select_candidates(nodes, requested_model="qwen4"), [])
-        # Even with a route override pointing at omarchymbp, explicit model mismatch fails closed.
-        router.route_overrides["default"] = "omarchymbp"
+        # Even with a route override pointing at peer-m1pro, explicit model mismatch fails closed.
+        router.route_overrides["default"] = "peer-m1pro"
         self.assertEqual(router.select_candidates(nodes, requested_model="qwen4"), [])
         # Exact/partial match and auto routing still succeed.
         self.assertEqual(len(router.select_candidates(nodes, requested_model="cascade-3")), 1)

@@ -1,10 +1,8 @@
 # Smol Training Playbook — Analysis & KyaniteLabs / SandRunes Adaptations
 
 - **Primary source:** Hugging Face TB, *The Smol Training Playbook: The Secrets to Building World-Class LLMs* (`https://huggingface.co/spaces/HuggingFaceTB/smol-training-playbook`, `app/src/content/article.mdx`, 5,807 lines / ~67,321 words)
-- **Archived verbatim raw copy:** `g2:/home/simon/wiki/raw/articles/huggingface-smol-training-playbook-2025.mdx` (+ benchmark JSONs in `g2:/home/simon/wiki/raw/assets/smol-training-playbook/`)
 - **Ingested:** 2026-12-22
-- **Cross-agent skill:** `smol-training-playbook` (installed across MBA and `g2` agent skill roots)
-- **Wiki pages:** `concepts/smol-training-playbook-pretraining-and-architecture.md`, `concepts/smol-training-playbook-posttraining-and-adaptations.md`
+- **Local reference implementation:** `tools/sandrune/distill_recipes.py` (tested by `tools/sandrune/test_distill_recipes.py`)
 
 ---
 
@@ -43,22 +41,22 @@
 
 ---
 
-## 2. KyaniteLabs / SandRunes Adaptable Techniques Action Matrix
+## 2. SandRunes Adaptable Techniques Action Matrix
 
-| # | Playbook Technique | Exact Local Pain Point It Fixes | Concrete SandRunes / Kyanite Adaptation | Status |
+| # | Playbook Technique | Exact Local Pain Point It Fixes | Concrete SandRunes Adaptation | Status |
 |---|---|---|---|---|
-| 1 | **On-policy KD (`on_policy_kd`, Qwen3 + Thinking Machines + GOLD)** | Pure off-policy teacher CE/KL leaves exposure bias and degrades non-target behavior after healing/QAD | Sample 1 student rollout per prompt and grade with teacher top-k logits during **LFM3 Pocket QAD** (Kaggle) and **Qwen4 / Cascade-3 healing** (Higgsfield). Cheaper than GRPO and directly reverses catastrophic forgetting. | Wired in `tools/sandrune/distill_recipes.py` (`--on-policy-ratio`) |
-| 2 | **Dual-mode `/think` + `/no_think` calibration mix + `IFThink` turns** | Lane B1/B2 healing improved `<think>` closing (`2x` Grug exact) but drifted WikiText-2 PPL (`7.32 -> 9.69` / `10.69 -> 11.15`) | Pair every Vault v5 `<think>` healing batch with anchored `/no_think` general/prose traces (e.g., `think_mix_ratio=0.85` or `0.15` anchor sweep) plus multi-turn `/think` <-> `/no_think` transitions. | Wired in `tools/sandrune/distill_recipes.py` (`--think-mix-ratio`) |
-| 3 | **`APO-zero` + DAPO overlong `<think>` soft penalty** | Cascade iPad loop-to-death and `4/36` `think_truncated_no_code` misses; plain DPO lets both chosen & rejected log-probs fall | Run a short 1-epoch `APO-zero` pass (`LR = SFT/10`, `beta in [0.1, 0.5]`) on strong-vs-terse `<think>` pairs and apply DAPO soft length penalty (`L_max`, `L_cache`) to prevent runaway thinking loops. | Wired in `tools/sandrune/distill_recipes.py` (`--preference-loss apo_zero`) |
-| 4 | **WSD schedule (`1-sqrt`, 15% cooldown decay)** | Hard credit caps on Higgsfield (`120 cr`) & Kaggle timeouts interrupted cosine runs mid-slope | Default new training/drafter runs to WSD (`5%` warmup, `80%` stable, `15%` branchable cooldown decay) so any intermediate checkpoint can trigger a clean final decay into a deployable model. | Wired in `tools/sandrune/distill_recipes.py` (`--lr-schedule wsd_1sqrt`) |
+| 1 | **On-policy KD (`on_policy_kd`, Qwen3 + Thinking Machines + GOLD)** | Pure off-policy teacher CE/KL leaves exposure bias and degrades non-target behavior after healing/QAD | Sample 1 student rollout per prompt and grade with teacher top-k logits during **LFM3 Pocket QAD** and **Qwen4 / Cascade-3 healing** runs. Cheaper than GRPO and directly reverses catastrophic forgetting. | Wired in `tools/sandrune/distill_recipes.py` (`--on-policy-ratio`) |
+| 2 | **Dual-mode `/think` + `/no_think` calibration mix + `IFThink` turns** | Low-bit MoE healing improved `<think>` closing (`2x` Grug exact) but drifted WikiText-2 PPL (`7.32 -> 9.69` / `10.69 -> 11.15`) | Pair every Vault v5 `<think>` healing batch with anchored `/no_think` general/prose traces (e.g., `think_mix_ratio=0.85` or `0.15` anchor sweep) plus multi-turn `/think` <-> `/no_think` transitions. | Wired in `tools/sandrune/distill_recipes.py` (`--think-mix-ratio`) |
+| 3 | **`APO-zero` + DAPO overlong `<think>` soft penalty** | Reasoning loops and `4/36` `think_truncated_no_code` misses; plain DPO lets both chosen & rejected log-probs fall | Run a short 1-epoch `APO-zero` pass (`LR = SFT/10`, `beta in [0.1, 0.5]`) on strong-vs-terse `<think>` pairs and apply DAPO soft length penalty (`L_max`, `L_cache`) to prevent runaway thinking loops. | Wired in `tools/sandrune/distill_recipes.py` (`--preference-loss apo_zero`) |
+| 4 | **WSD schedule (`1-sqrt`, 15% cooldown decay)** | Hard budget caps and cloud timeouts interrupt cosine runs mid-slope | Default new training/drafter runs to WSD (`5%` warmup, `80%` stable, `15%` branchable cooldown decay) so any intermediate checkpoint can trigger a clean final decay into a deployable model. | Wired in `tools/sandrune/distill_recipes.py` (`--lr-schedule wsd_1sqrt`) |
 | 5 | **Tied embeddings + RNoPE + intra-doc masking** | `201k-248k` vocab drafters (`Inkling-2`, `Qwen4`) bloat param/VRAM footprint and drift past 4k context | Use tied input/output embeddings on sub-2B LFM3 pocket specialists & small drafters (saves ~13-18% params), apply RNoPE on every 4th draft layer where supported, and enforce intra-document attention masks during packed training. | Design spec for `drafter_train.py` & LFM3 v2 |
 | 6 | **Z-loss (`1e-4`) + no embedding weight decay + `QK-norm`** | Low-bit (`IQ2_XS`/`Q2_K`) quantized-spine LoRA healing risks FP16/BF16 logit spikes | Default `exclude_embed_weight_decay=True` and expose opt-in `--z-loss-weight 1e-4` in low-bit spine healing recipes. | Wired in `tools/sandrune/distill_recipes.py` |
-| 7 | **Matched small-canary + local NVMe staging + vibe-test gate** | Mystery #1-4 & vampire bug burn real GPU hours silently even when loss curves look smooth | Before any Higgsfield H200 / Kaggle multi-hour run: (a) stage shards to local `/tmp` NVMe (never network FS), (b) run a 5-min canary validating RNG rank seeds, exact decay step count, sequence-level pre-shuffle, and assistant masks, (c) print & visually inspect 3 rendered chat-template samples (`custom_instructions=None` check!). | Operational checklist for all GPU lanes |
+| 7 | **Matched small-canary + local NVMe staging + vibe-test gate** | Mystery #1-4 & vampire bug burn real GPU hours silently even when loss curves look smooth | Before any multi-hour cloud GPU run: (a) stage shards to local `/tmp` NVMe (never network FS), (b) run a 5-min canary validating RNG rank seeds, exact decay step count, sequence-level pre-shuffle, and assistant masks, (c) print & visually inspect 3 rendered chat-template samples (`custom_instructions=None` check!). | Operational checklist for all GPU runs |
 
 ---
 
 ## 3. Links & Verification Notes
-- Raw MDX copy on `g2`: `/home/simon/wiki/raw/articles/huggingface-smol-training-playbook-2025.mdx`
-- Curated org wiki pages: `g2:/home/simon/wiki/concepts/smol-training-playbook-pretraining-and-architecture.md`, `g2:/home/simon/wiki/concepts/smol-training-playbook-posttraining-and-adaptations.md`
-- Cross-agent skill: `smol-training-playbook`
-- Caveats: Quantitative Qwen3 on-policy KD gains and SmolLM3 ablation curves are cited from Hugging Face's published playbook (`2025-10` snapshots) and have not yet been re-measured on Kyanite's LFM3/Qwen4/Cascade-3 checkpoints. Treat `--on-policy-ratio`, `--think-mix-ratio`, and `--preference-loss apo_zero` as ablation candidates to screen on a cheap canary first.
+- Primary article: `https://huggingface.co/spaces/HuggingFaceTB/smol-training-playbook`
+- Distillation config helpers: `tools/sandrune/distill_recipes.py`
+- Unit test suite: `tools/sandrune/test_distill_recipes.py`
+- Caveats: Quantitative Qwen3 on-policy KD gains and SmolLM3 ablation curves are cited from Hugging Face's published playbook (`2025-10` snapshots) and have not yet been re-measured on SandRunes LFM3/Qwen4/Cascade-3 checkpoints. Treat `--on-policy-ratio`, `--think-mix-ratio`, and `--preference-loss apo_zero` as ablation candidates to screen on a cheap canary first.

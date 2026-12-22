@@ -1311,7 +1311,7 @@ class TestTuiRecommendAndCodeMode(unittest.TestCase):
         self.assertTrue(ui_server._is_loopback_peer("127.0.0.1"))
         self.assertTrue(ui_server._is_loopback_peer("::1"))
         self.assertTrue(ui_server._is_loopback_peer("::ffff:127.0.0.1"))
-        self.assertFalse(ui_server._is_loopback_peer("192.168.68.63"))
+        self.assertFalse(ui_server._is_loopback_peer("192.168.1.50"))
         self.assertFalse(ui_server._is_loopback_peer("10.0.0.5"))
 
         # 5. index.html shq() quotes shell metacharacters (;, |, &, (), !, etc.)
