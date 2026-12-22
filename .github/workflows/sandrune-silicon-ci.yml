@@ -59,13 +59,15 @@ jobs:
           # GGML_VK_VISIBLE_DEVICES=0 explicitly selects the software lavapipe Vulkan device
           # (ggml-vulkan skips CPU-type Vulkan devices by default when unspecified).
           for op in RMS_NORM ROPE ADD; do
-            OUT="$(VK_ICD_FILENAMES="${ICD}" GGML_VK_VISIBLE_DEVICES=0 ./build-vk/bin/test-backend-ops test -b Vulkan0 -o "${op}" 2>&1)"
-            echo "${OUT}"
-            echo "${OUT}" | grep -Eq "[1-9][0-9]*/[1-9][0-9]* tests passed"
+            LOG_FILE="$(mktemp)"
+            VK_ICD_FILENAMES="${ICD}" GGML_VK_VISIBLE_DEVICES=0 ./build-vk/bin/test-backend-ops test -b Vulkan0 -o "${op}" 2>&1 | tee "${LOG_FILE}"
+            grep -E "[1-9][0-9]*/[1-9][0-9]* tests passed" "${LOG_FILE}" >/dev/null
+            rm -f "${LOG_FILE}"
           done
-          OUT_MM="$(VK_ICD_FILENAMES="${ICD}" GGML_VK_VISIBLE_DEVICES=0 ./build-vk/bin/test-backend-ops test -b Vulkan0 -o MUL_MAT -p "type_a=f16,type_b=f32,m=16,n=1,k=256" 2>&1)"
-          echo "${OUT_MM}"
-          echo "${OUT_MM}" | grep -Eq "[1-9][0-9]*/[1-9][0-9]* tests passed"
+          LOG_MM="$(mktemp)"
+          VK_ICD_FILENAMES="${ICD}" GGML_VK_VISIBLE_DEVICES=0 ./build-vk/bin/test-backend-ops test -b Vulkan0 -o MUL_MAT -p "type_a=f16,type_b=f32,m=16,n=1,k=256" 2>&1 | tee "${LOG_MM}"
+          grep -E "[1-9][0-9]*/[1-9][0-9]* tests passed" "${LOG_MM}" >/dev/null
+          rm -f "${LOG_MM}"
 
   qemu-aarch64-cpu-verify:
     name: ARM64 CPU Kernels (QEMU user-mode aarch64 +dotprod+fp16)
@@ -95,9 +97,10 @@ jobs:
       - name: Execute ARM64 CPU ops under QEMU
         run: |
           set -euo pipefail
-          OUT="$(qemu-aarch64 -L /usr/aarch64-linux-gnu ./build-arm64/bin/test-backend-ops test -b CPU -o RMS_NORM 2>&1)"
-          echo "${OUT}"
-          echo "${OUT}" | grep -Eq "[1-9][0-9]*/[1-9][0-9]* tests passed"
+          LOG_FILE="$(mktemp)"
+          qemu-aarch64 -L /usr/aarch64-linux-gnu ./build-arm64/bin/test-backend-ops test -b CPU -o RMS_NORM 2>&1 | tee "${LOG_FILE}"
+          grep -E "[1-9][0-9]*/[1-9][0-9]* tests passed" "${LOG_FILE}" >/dev/null
+          rm -f "${LOG_FILE}"
 
   qemu-riscv64-rvv-verify:
     name: RISC-V RVV 1.0 CPU Kernels (QEMU user-mode riscv64)
@@ -126,10 +129,11 @@ jobs:
       - name: Execute RISC-V RVV 1.0 CPU ops under QEMU
         run: |
           set -euo pipefail
-          OUT="$(qemu-riscv64 -cpu rv64,v=true,vlen=128 -L /usr/riscv64-linux-gnu \
-            ./build-rv64/bin/test-backend-ops test -b CPU -o RMS_NORM 2>&1)"
-          echo "${OUT}"
-          echo "${OUT}" | grep -Eq "[1-9][0-9]*/[1-9][0-9]* tests passed"
+          LOG_FILE="$(mktemp)"
+          qemu-riscv64 -cpu rv64,v=true,vlen=128 -L /usr/riscv64-linux-gnu \
+            ./build-rv64/bin/test-backend-ops test -b CPU -o RMS_NORM 2>&1 | tee "${LOG_FILE}"
+          grep -E "[1-9][0-9]*/[1-9][0-9]* tests passed" "${LOG_FILE}" >/dev/null
+          rm -f "${LOG_FILE}"
 
   opencl-compile-guard:
     name: Multi-Backend Compile Guard (GGML_OPENCL)
