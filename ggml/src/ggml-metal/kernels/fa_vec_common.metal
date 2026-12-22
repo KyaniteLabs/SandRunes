@@ -14,6 +14,7 @@ constant int32_t FC_flash_attn_ext_vec_nsg  [[function_constant(FC_FLASH_ATTN_EX
 constant int32_t FC_flash_attn_ext_vec_nwg  [[function_constant(FC_FLASH_ATTN_EXT_VEC + 23)]];
 constant bool    FC_flash_attn_ext_vec_has_sparse [[function_constant(FC_FLASH_ATTN_EXT_VEC + 5)]];
 constant bool    FC_flash_attn_ext_vec_has_rows   [[function_constant(FC_FLASH_ATTN_EXT_VEC + 6)]];
+constant bool    FC_flash_attn_ext_vec_has_bias_indexed [[function_constant(FC_FLASH_ATTN_EXT_VEC + 7)]];
 template<
     typename q_t,   // query types in shared memory
     typename k_t,   // key types in shared memory
@@ -43,6 +44,8 @@ kernel void kernel_flash_attn_ext_vec(
         device const char * pad,
         device       char * dst,
         device const char * idx,
+        device const char * bias_data,
+        device const char * bias_idxs_data,
         threadgroup  half * shmem_f16 [[threadgroup(0)]],
         uint3   tgpig[[threadgroup_position_in_grid]],
         ushort  tiisg[[thread_index_in_simdgroup]],
@@ -196,6 +199,7 @@ kernel void kernel_flash_attn_ext_vec(
         // each simdgroup handles blocks of Q rows and C columns
         for (int ic0 = iwg*NSG + sgitg; ; ic0 += NWG*NSG) {
             int ic = ic0*C;
+            const int ic_orig = ic;
             if (ic >= args.ne11) {
                 break;
             }
@@ -403,7 +407,8 @@ kernel void kernel_flash_attn_ext_vec(
                 FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
                     if (FC_flash_attn_ext_vec_has_mask &&
                        !FC_flash_attn_ext_vec_has_scap &&
-                       !FC_flash_attn_ext_vec_has_bias) {
+                       !FC_flash_attn_ext_vec_has_bias &&
+                       !FC_flash_attn_ext_vec_has_bias_indexed) {
                         ss[qq*C + NE*tx + ty] = fma(mqk[qq][tx], args.scale, (qk_t) sm[qq*C + NE*tx + ty]);
                     } else {
                         mqk[qq][tx] *= args.scale;
@@ -412,10 +417,25 @@ kernel void kernel_flash_attn_ext_vec(
                             mqk[qq][tx] = args.logit_softcap*precise::tanh(mqk[qq][tx]);
                         }
 
+                        qk_t mv = (qk_t) sm[qq*C + NE*tx + ty];
+                        if (FC_flash_attn_ext_vec_has_bias_indexed) {
+                            const int q_local  = iq1*Q + qq;
+                            const int k_global = ic_orig + NE*tx + ty;
+                            if (q_local < args.ne01 && k_global < args.ne11 && k_global < args.bias_n_keys) {
+                                const int64_t q_global = (int64_t) iq3 * args.ne01 + q_local;
+                                device const int32_t * pi = (device const int32_t *) bias_idxs_data + q_global * args.bias_n_keys;
+                                const int32_t bin = pi[k_global];
+                                if (bin >= 0 && bin < args.bias_n_bins) {
+                                    device const float * pb = (device const float *) bias_data + (q_global * args.ne02 + iq2) * args.bias_n_bins;
+                                    mv += (qk_t) pb[bin];
+                                }
+                            }
+                        }
+
                         if (FC_flash_attn_ext_vec_has_bias) {
-                            mqk[qq][tx] += (qk_t) sm[qq*C + NE*tx + ty]*slope;
+                            mqk[qq][tx] += mv*slope;
                         } else {
-                            mqk[qq][tx] += (qk_t) sm[qq*C + NE*tx + ty];
+                            mqk[qq][tx] += mv;
                         }
 
                         ss[qq*C + NE*tx + ty] = mqk[qq][tx];

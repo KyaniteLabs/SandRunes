@@ -541,6 +541,190 @@ template [[host_name("kernel_snake_f16")]]  kernel void kernel_snake<half>(const
 template [[host_name("kernel_snake_bf16")]] kernel void kernel_snake<bfloat>(constant ggml_metal_kargs_snake &, device const bfloat *, device const float *, device const float *, device bfloat *, uint, uint, uint);
 #endif
 
+kernel void kernel_situ_f32(
+        constant ggml_metal_kargs_situ & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        uint3  tpitg [[thread_position_in_threadgroup]],
+        uint3  ntg   [[threads_per_threadgroup]]) {
+    const int i3 = (int) tgpig.z;
+    const int i2 = (int) tgpig.y;
+    const int i1 = (int) tgpig.x;
+
+    device const float * g = (device const float *) (src0 + (uint64_t) i3*args.nb03 + (uint64_t) i2*args.nb02 + (uint64_t) i1*args.nb01);
+    device const float * u = (device const float *) (src1 + (uint64_t) i3*args.nb13 + (uint64_t) i2*args.nb12 + (uint64_t) i1*args.nb11);
+    device       float * d = (device       float *) (dst  + (uint64_t) i3*args.nb3  + (uint64_t) i2*args.nb2  + (uint64_t) i1*args.nb1);
+
+    for (int i0 = (int) tpitg.x; i0 < args.ne0; i0 += (int) ntg.x) {
+        const float gv  = g[i0];
+        const float uv  = u[i0];
+        const float act = args.beta * tanh(gv * args.inv_beta) * (1.0f / (1.0f + exp(-gv)));
+        const float lin = args.lb   * tanh(uv * args.inv_lb);
+        d[i0] = act * lin;
+    }
+}
+
+kernel void kernel_loop_ctrl_tanh_f32(
+        constant ggml_metal_kargs_loop_ctrl_tanh & args,
+        device const float * cur,
+        device const float * forget_raw,
+        device const float * gain_raw,
+        device const float * msg,
+        device       float * dst,
+        uint   tgpig [[threadgroup_position_in_grid]],
+        uint   tpitg [[thread_position_in_threadgroup]],
+        uint   ntg   [[threads_per_threadgroup]]) {
+    const int64_t idx = (int64_t) tgpig * ntg + tpitg;
+    if (idx >= args.n) {
+        return;
+    }
+    const float c = cur[idx];
+    const float f = tanh(forget_raw[idx]);
+    const float g = tanh(gain_raw[idx]);
+    dst[idx] = (c - f * c) + g * msg[idx];
+}
+
+kernel void kernel_add_scale_f32(
+        constant ggml_metal_kargs_add_scale & args,
+        device const float * src_a,
+        device const float * src_b,
+        device const float * src_c,
+        device       float * dst,
+        uint   tgpig [[threadgroup_position_in_grid]],
+        uint   tpitg [[thread_position_in_threadgroup]],
+        uint   ntg   [[threads_per_threadgroup]]) {
+    const int64_t idx = (int64_t) tgpig * ntg + tpitg;
+    if (idx >= args.n) {
+        return;
+    }
+    float v = (src_a[idx] + src_b[idx]) * args.scale;
+    if (args.has_c) {
+        v += src_c[idx];
+    }
+    dst[idx] = v;
+}
+
+kernel void kernel_attn_res_f32(
+        constant ggml_metal_kargs_attn_res & args,
+        device const char * states_raw,
+        device const char * queries_raw,
+        device       char * dst_raw,
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        uint   tpitg [[thread_index_in_threadgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        uint3  ntg   [[threads_per_threadgroup]]) {
+    const int q_idx = (int) tgpig.x;
+    const int t_idx = (int) tgpig.y;
+
+    device const char  * st_base = states_raw  + (uint64_t) t_idx * args.nb02;
+    device const float * q_ptr   = (device const float *) (queries_raw + (uint64_t) t_idx * args.nb12 + (uint64_t) q_idx * args.nb11);
+    device       float * d_ptr   = (device       float *) (dst_raw     + (uint64_t) t_idx * args.nb2  + (uint64_t) q_idx * args.nb1);
+
+    threadgroup float sm_sg[8];
+    threadgroup float sm_w[32];
+
+    const int n_sg = (int) (ntg.x / 32);
+
+    for (int k = 0; k < args.K; ++k) {
+        device const float * s_ptr = (device const float *) (st_base + (uint64_t) k * args.nb01);
+        float sum = 0.0f;
+        for (int i = (int) tpitg; i < args.ne0; i += (int) ntg.x) {
+            sum += s_ptr[i] * q_ptr[i];
+        }
+        sum = simd_sum(sum);
+        if (tiisg == 0) {
+            sm_sg[sgitg] = sum;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tpitg == 0) {
+            float tot = 0.0f;
+            for (int s = 0; s < n_sg; ++s) {
+                tot += sm_sg[s];
+            }
+            sm_w[k] = tot * args.scale;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (tpitg == 0) {
+        float m = sm_w[0];
+        for (int k = 1; k < args.K; ++k) {
+            m = max(m, sm_w[k]);
+        }
+        float inv_s = 0.0f;
+        for (int k = 0; k < args.K; ++k) {
+            float e = exp(sm_w[k] - m);
+            sm_w[k] = e;
+            inv_s += e;
+        }
+        inv_s = 1.0f / inv_s;
+        for (int k = 0; k < args.K; ++k) {
+            sm_w[k] *= inv_s;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int i = (int) tpitg; i < args.ne0; i += (int) ntg.x) {
+        float acc = 0.0f;
+        for (int k = 0; k < args.K; ++k) {
+            device const float * s_ptr = (device const float *) (st_base + (uint64_t) k * args.nb01);
+            acc += sm_w[k] * s_ptr[i];
+        }
+        d_ptr[i] = acc;
+    }
+}
+
+kernel void kernel_shortconv_res_f32(
+        constant ggml_metal_kargs_shortconv_res & args,
+        device const char  * past_raw,
+        device const char  * xin_raw,
+        device const float * weight,
+        device const float * cur,
+        device const float * residual,
+        device       float * state_dst,
+        device       float * dst,
+        uint   tgpig [[threadgroup_position_in_grid]],
+        uint   tpitg [[thread_position_in_threadgroup]],
+        uint   ntg   [[threads_per_threadgroup]]) {
+    const int c = (int) (tgpig * ntg + tpitg);
+    if (c >= args.C) {
+        return;
+    }
+
+    const int nh = args.n_hist;
+    const int nc = nh + 1;
+
+    device const float * p = (device const float *) (past_raw + (uint64_t) c * args.past_nb1);
+    const float x_new = *((device const float *) (xin_raw + (uint64_t) c * args.xin_nb1));
+
+    // load all history values into registers before writing state_dst (safe even when past aliases state_dst)
+    float h[8];
+    for (int i = 0; i < nh; ++i) {
+        h[i] = p[i];
+    }
+
+    device const float * w = weight + (int64_t) c * nc;
+    float conv = x_new * w[nh];
+    for (int i = 0; i < nh; ++i) {
+        conv += h[i] * w[i];
+    }
+
+    device float * sd = state_dst + (int64_t) c * nh;
+    for (int i = 0; i < nh - 1; ++i) {
+        sd[i] = h[i + 1];
+    }
+    sd[nh - 1] = x_new;
+
+    float out = (cur[c] + conv) * args.scale;
+    if (args.has_res) {
+        out += residual[c];
+    }
+    dst[c] = out;
+}
+
 template<int N, typename src_t>
 kernel void kernel_fwht(
         constant ggml_metal_kargs_fwht & args,
