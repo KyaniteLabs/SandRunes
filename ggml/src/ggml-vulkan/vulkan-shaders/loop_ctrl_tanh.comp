@@ -1,0 +1,34 @@
+#version 450
+
+// Fused gated residual highway update (Inkling-2-Mini):
+//   dst = (cur - tanh(forget_raw) * cur) + tanh(gain_raw) * msg
+// Contiguous F32 tensors with identical shape and optional element offsets for view alignment.
+
+layout (binding = 0) readonly  buffer Cur    { float data_cur[];    };
+layout (binding = 1) readonly  buffer Forget { float data_forget[]; };
+layout (binding = 2) readonly  buffer Gain   { float data_gain[];   };
+layout (binding = 3) readonly  buffer Msg    { float data_msg[];    };
+layout (binding = 4) writeonly buffer Dst    { float data_dst[];    };
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout (push_constant) uniform parameter {
+    uint ne;
+    uint c_off;
+    uint f_off;
+    uint g_off;
+    uint m_off;
+    uint d_off;
+} p;
+
+void main() {
+    const uint idx = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 256u + gl_LocalInvocationID.x;
+    if (idx >= p.ne) {
+        return;
+    }
+    const float c = data_cur[p.c_off + idx];
+    const float f = tanh(data_forget[p.f_off + idx]);
+    const float g = tanh(data_gain[p.g_off + idx]);
+    const float m = data_msg[p.m_off + idx];
+    data_dst[p.d_off + idx] = (c - f * c) + g * m;
+}

@@ -1,0 +1,43 @@
+#version 450
+
+// Fused SiTU activation (Inkling-2-Mini):
+//   dst = (beta * tanh(gate / beta) * sigmoid(gate)) * (lb * tanh(up / lb))
+// gate/up are row-contiguous F32 views (e.g. sliced from ffn_gate_up_exps), dst is contiguous F32.
+
+layout (binding = 0) readonly  buffer Gate { float data_gate[]; };
+layout (binding = 1) readonly  buffer Up   { float data_up[];   };
+layout (binding = 2) writeonly buffer Dst  { float data_dst[];  };
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout (push_constant) uniform parameter {
+    uint  ne;
+    uint  ne0;
+    uint  ne1;
+    uint  g_nb1;
+    uint  g_nb2;
+    uint  u_nb1;
+    uint  u_nb2;
+    uint  g_off;
+    uint  u_off;
+    uint  d_off;
+    float inv_beta;
+    float beta;
+    float inv_lb;
+    float lb;
+} p;
+
+void main() {
+    const uint idx = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 256u + gl_LocalInvocationID.x;
+    if (idx >= p.ne) {
+        return;
+    }
+    const uint i0  = idx % p.ne0;
+    const uint rem = idx / p.ne0;
+    const uint i1  = rem % p.ne1;
+    const uint i2  = rem / p.ne1;
+    const float g = data_gate[p.g_off + i0 + i1 * p.g_nb1 + i2 * p.g_nb2];
+    const float u = data_up  [p.u_off + i0 + i1 * p.u_nb1 + i2 * p.u_nb2];
+    const float sig = 1.0 / (1.0 + exp(-g));
+    data_dst[p.d_off + idx] = (p.beta * tanh(g * p.inv_beta) * sig) * (p.lb * tanh(u * p.inv_lb));
+}

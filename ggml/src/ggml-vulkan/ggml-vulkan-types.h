@@ -663,6 +663,16 @@ static constexpr std::initializer_list<ggml_op> snake_pattern              { GGM
                                                                              GGML_OP_SQR,      GGML_OP_MUL,
                                                                              GGML_OP_ADD };
 
+static constexpr std::initializer_list<ggml_op> situ_pattern               { GGML_OP_SCALE,    GGML_OP_UNARY,
+                                                                             GGML_OP_SCALE,    GGML_OP_UNARY,
+                                                                             GGML_OP_MUL,      GGML_OP_SCALE,
+                                                                             GGML_OP_UNARY,    GGML_OP_SCALE,
+                                                                             GGML_OP_MUL };
+
+static constexpr std::initializer_list<ggml_op> loop_ctrl_tanh_pattern     { GGML_OP_UNARY,    GGML_OP_MUL,
+                                                                             GGML_OP_SUB,      GGML_OP_UNARY,
+                                                                             GGML_OP_MUL,      GGML_OP_ADD };
+
 static constexpr std::initializer_list<ggml_op> topk_qsa_pattern { GGML_OP_GET_ROWS, GGML_OP_PERMUTE,
                                                                    GGML_OP_CONT,     GGML_OP_CPY,
                                                                    GGML_OP_RESHAPE,  GGML_OP_ADD,
@@ -1496,6 +1506,8 @@ struct vk_device_struct {
     vk_pipeline pipeline_snake_f32;
     vk_pipeline pipeline_snake_f16;
     vk_pipeline pipeline_snake_bf16;
+    vk_pipeline pipeline_situ_f32;
+    vk_pipeline pipeline_loop_ctrl_tanh_f32;
     vk_pipeline pipeline_pool1d_f32;
     vk_pipeline pipeline_pool1d_subgroup_f32;
     vk_pipeline pipeline_pool2d_f32;
@@ -1997,6 +2009,8 @@ struct ggml_backend_vk_context {
     bool fused_hc_post_gate {};
     bool fused_scale_silu {};
     bool fused_relu_sqr {};
+    bool fused_situ {};
+    bool fused_loop_ctrl_tanh {};
     bool fused_moe_reduce {};
     bool fused_ssm_conv_gate {};
     ssm_conv_state_fusion_mode fused_ssm_conv_state_mode {SSM_CONV_STATE_NONE};
