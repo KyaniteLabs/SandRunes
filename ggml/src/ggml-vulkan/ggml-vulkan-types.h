@@ -170,6 +170,10 @@ typedef struct VkPhysicalDeviceShaderFloat8FeaturesEXT {
 } VkPhysicalDeviceShaderFloat8FeaturesEXT;
 #endif
 
+#ifndef VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT
+#define VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT ((VkComponentTypeKHR)1000491002)
+#endif
+
 #ifndef VK_KHR_INTERNALLY_SYNCHRONIZED_QUEUES_EXTENSION_NAME
 #define VK_KHR_INTERNALLY_SYNCHRONIZED_QUEUES_EXTENSION_NAME "VK_KHR_internally_synchronized_queues"
 #define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INTERNALLY_SYNCHRONIZED_QUEUES_FEATURES_KHR ((VkStructureType)1000504000)
@@ -1139,8 +1143,19 @@ struct vk_device_struct {
     uint32_t coopmat_int_n;
     uint32_t coopmat_int_k;
 
+    bool coopmat_fp8_support {};
+    uint32_t coopmat_fp8_m {};
+    uint32_t coopmat_fp8_n {};
+    uint32_t coopmat_fp8_k {};
+
     bool coopmat2;
     bool coopmat2_bf16_support {};
+    bool coopmat2_fp8_support {};
+    uint32_t coopmat2_fp8_k {};
+    // e4m3 x e4m3 -> f32 granularities of the flash attention workgroup (128 invocations), 0 if unsupported
+    uint32_t coopmat2_fa_fp8_m {};
+    uint32_t coopmat2_fa_fp8_n {};
+    uint32_t coopmat2_fa_fp8_k {};
     bool coopmat2_gdn_support {};
     bool coopmat2_ssm_support {};
     bool coopmat2_decode_vector;
@@ -1148,6 +1163,7 @@ struct vk_device_struct {
 
     bool dot2_f16 {};
     bool ocp_fp4 {};
+    bool float8_native {};
 
     bool workgroup_memory_explicit_layout {};
     bool workgroup_memory_explicit_layout_16bit {};

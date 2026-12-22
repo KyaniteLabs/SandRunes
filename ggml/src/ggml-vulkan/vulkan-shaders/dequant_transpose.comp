@@ -27,6 +27,12 @@ vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
 #include "dequant_funcs.glsl"
 #endif
 
+#if QUANT_K == 1
+#define EFF_QUANT_K 16
+#else
+#define EFF_QUANT_K QUANT_K
+#endif
+
 void main() {
 #ifdef NEEDS_INIT_IQ_SHMEM
     init_iq_shmem(gl_WorkGroupSize);
@@ -39,16 +45,16 @@ void main() {
     }
 
     // [HS, NH, KV, NS] -> [HS, KV, NH, NS]. Only the source uses the row list.
-    const uint blocks_per_head = p.M / QUANT_K;
+    const uint blocks_per_head = p.M / EFF_QUANT_K;
     const uint nh = p.K, kv = p.stride_a;
-    const uint ib = i / (QUANT_K / 16);
+    const uint ib = i / (EFF_QUANT_K / 16);
     const uint block_in_head = ib % blocks_per_head;
     const uint head_idx = ib / blocks_per_head;
     const uint list_idx = head_idx / nh;
     const uint head = head_idx % nh;
     const uint dst_head = (list_idx / kv * nh + head) * kv + list_idx % kv;
-    const uint dst = (dst_head * blocks_per_head + block_in_head) * (QUANT_K / 4);
-    const uint offset = (i * 16 % QUANT_K) / QUANT_R;
+    const uint dst = (dst_head * blocks_per_head + block_in_head) * (EFF_QUANT_K / 4);
+    const uint offset = (i * 16 % EFF_QUANT_K) / QUANT_R;
 
     uint src = ib;
     bool valid = true;
@@ -62,18 +68,24 @@ void main() {
         const uint q = offset + j / QUANT_R;
         vec4 a = vec4(0.0), b = vec4(0.0);
         if (valid) {
-#if QUANT_R == 2
+#if defined(DATA_A_F8_E4M3)
+            const uint src_base = src * 16;
+            a = dequantize4(src_base, q, 0);
+            b = dequantize4(src_base, q + 4, 0);
+#elif QUANT_R == 2
             const float d = float(data_a_packed16[src].d);
-#else
-            const float d = float(data_a[src].d);
-#endif
             a = d * dequantize4(src, q, 0);
             b = d * dequantize4(src, q + 4 / QUANT_R, 0);
+#else
+            const float d = float(data_a[src].d);
+            a = d * dequantize4(src, q, 0);
+            b = d * dequantize4(src, q + 4 / QUANT_R, 0);
+#endif
         }
 #if QUANT_R == 2
         // Low and high nibbles belong to opposite halves of the block.
         data_d[dst + q / 4] = f16vec4(vec4(a.xz, b.xz));
-        data_d[dst + q / 4 + QUANT_K / 8] = f16vec4(vec4(a.yw, b.yw));
+        data_d[dst + q / 4 + EFF_QUANT_K / 8] = f16vec4(vec4(a.yw, b.yw));
 #else
         data_d[dst + q / 4] = f16vec4(a);
         data_d[dst + q / 4 + 1] = f16vec4(b);

@@ -71,6 +71,8 @@ Checked automatically by `tools/sandrune/preflight_check.py` (`Closes #291`).
 | `GGML_VK_DISABLE_DESCRIPTOR_REUSE` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Disable descriptor set reuse cache |
 | `GGML_VK_DISABLE_DOT2` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Disable `fp16` dot2 paths |
 | `GGML_VK_DISABLE_F16` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Disable FP16 storage/arithmetic pipelines |
+| `GGML_VK_DISABLE_FA_FP8` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Disable native FP8 (`F8_E4M3`) FlashAttention coopmat path |
+| `GGML_VK_DISABLE_FP8_NATIVE` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Disable `VK_EXT_shader_float8` native conversion shaders (use software FP8 conversion) |
 | `GGML_VK_DISABLE_FUSE_MOE_REDUCE` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Disable fused MoE reduce graph fusion |
 | `GGML_VK_DISABLE_FUSE_RELU_SQR` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Disable fused `ReLU^2` graph fusion |
 | `GGML_VK_DISABLE_FUSION` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Disable Vulkan graph operator fusion |
