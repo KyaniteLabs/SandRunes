@@ -324,11 +324,57 @@ def _is_zero_temperature(body: dict[str, Any]) -> bool:
     return math.isfinite(fval) and fval == 0.0
 
 
+_SYSTEMONE_TYPES = frozenset({"choice", "noul", "score"})
+_SYSTEMONE_MAX_QUESTIONS = 64
+_SYSTEMONE_MODEL_RE = re.compile(r"(?:^|[^a-z0-9])(?:lfm[23]-)?d1(?:-[a-z0-9]+)?(?:$|[^a-z0-9])|decision|systemone", re.I)
+
+
+def _is_systemone_candidate(node: dict[str, Any]) -> bool:
+    """Return True when a mesh node advertises decision/systemone capability or model naming."""
+    mods = node.get("output_modalities")
+    if isinstance(mods, list) and any(str(m).strip().lower() == "decisions" for m in mods):
+        return True
+    arch = node.get("architecture")
+    if isinstance(arch, dict):
+        amods = arch.get("output_modalities")
+        if isinstance(amods, list) and any(str(m).strip().lower() == "decisions" for m in amods):
+            return True
+    caps = node.get("capabilities")
+    if isinstance(caps, list) and any(str(c).strip().lower() in ("decisions", "systemone") for c in caps):
+        return True
+    names = [str(node.get("active_model") or "")]
+    if isinstance(node.get("models"), list):
+        names.extend(str(m) for m in node["models"])
+    return any(n and _SYSTEMONE_MODEL_RE.search(n) for n in names)
+
+
+def _validate_systemone_body(body: Any) -> tuple[bool, str]:
+    """Validate POST /v1/systemone payload shape per tools/server/server-decision.cpp."""
+    if not isinstance(body, dict):
+        return False, "request body must be a JSON object"
+    if "state" not in body:
+        return False, "'state' must be provided"
+    questions = body.get("questions")
+    if not isinstance(questions, dict) or not questions:
+        return False, "'questions' must be a non-empty object"
+    if len(questions) > _SYSTEMONE_MAX_QUESTIONS:
+        return False, f"'questions' exceeds maximum count ({_SYSTEMONE_MAX_QUESTIONS})"
+    for qid, qdef in questions.items():
+        if not isinstance(qid, str) or not qid.strip():
+            return False, "question ids must be non-empty strings"
+        if not isinstance(qdef, dict):
+            return False, f"question '{qid}' must be an object"
+        qtype = qdef.get("type")
+        if not isinstance(qtype, str) or qtype not in _SYSTEMONE_TYPES:
+            return False, f"question '{qid}' type must be one of: choice, noul, score"
+    return True, ""
+
+
 def is_result_cacheable(endpoint: str, body: dict[str, Any]) -> bool:
-    """SV-10: eligible iff non-streaming and deterministic (temp==0 or /v1/embeddings)."""
+    """SV-10: eligible iff non-streaming and deterministic (temp==0, embeddings, or systemone)."""
     if not isinstance(body, dict) or bool(body.get("stream", False)):
         return False
-    if endpoint == "/v1/embeddings":
+    if endpoint in ("/v1/embeddings", "/v1/systemone"):
         return True
     if endpoint in ("/v1/chat/completions", "/v1/completions"):
         return _is_zero_temperature(body)
@@ -351,6 +397,12 @@ def compute_result_cache_key(endpoint: str, body: dict[str, Any]) -> str:
         "response_format": body.get("response_format"),
         "stop": body.get("stop"),
     }
+    if endpoint == "/v1/systemone":
+        canonical["state"] = body.get("state")
+        canonical["questions"] = body.get("questions")
+        canonical["files"] = body.get("files")
+        canonical["images"] = body.get("images")
+        canonical["audio"] = body.get("audio")
     if n_norm is not None:
         canonical["n"] = n_norm
     encoded = json.dumps(
@@ -4230,6 +4282,130 @@ class MeshRouter:
         finally:
             self.gate.release()
 
+    def systemone_routed(
+        self,
+        *,
+        nodes: list[dict[str, Any]],
+        body: dict[str, Any],
+        route: str = "auto",
+        priority: str = "P1",
+        client: str = "router",
+        saved_path: Path | None = None,
+        timeout_s: float = 30.0,
+        trusted_only: bool = True,
+    ) -> dict[str, Any]:
+        """Forward a non-streaming zero-token /v1/systemone request to decision/d1 mesh peers."""
+        ok_body, err_msg = _validate_systemone_body(body)
+        if not ok_body:
+            raise ValueError(err_msg)
+        req_model = str(body.get("model") or "")
+        req_m_low = req_model.strip().lower()
+        explicit_model = bool(req_m_low and req_m_low not in ("auto", "local", "default"))
+        trusted_nodes = [n for n in nodes if mesh.is_trusted_mesh_node(n)] if trusted_only else nodes
+        base_candidates = self.select_candidates(
+            trusted_nodes,
+            requested_model=req_model,
+            route=route,
+        )
+        d1_cands = [n for n in base_candidates if _is_systemone_candidate(n)]
+        other_cands = [n for n in base_candidates if not _is_systemone_candidate(n)]
+        candidates = (d1_cands + other_cands) if explicit_model else d1_cands
+        if not candidates:
+            raise RuntimeError("no healthy decision/systemone mesh nodes available")
+        if not self.gate.acquire(priority=priority, timeout_s=min(timeout_s, 15.0)):
+            raise RuntimeError("router concurrency queue timed out")
+        try:
+            saved_by_id = {sp["id"]: sp for sp in mesh.load_saved_peers(saved_path)}
+            last_err = ""
+            primary_name = str(candidates[0].get("name") or candidates[0].get("host") or "")
+            for idx, cand in enumerate(candidates):
+                nid = str(cand.get("id") or cand.get("node_id") or "")
+                nname = str(cand.get("name") or cand.get("host") or "")
+                link_mode = str(cand.get("link_mode") or "unknown")
+                model_use = req_model if explicit_model else str(cand.get("active_model") or "d1")
+                failover_tag = f"{primary_name}->{nname}" if idx > 0 else ""
+                call_id = self.hub.start_call(
+                    route=route,
+                    node_id=nid,
+                    node_name=nname,
+                    model=model_use,
+                    priority=priority,
+                    client=client,
+                    stream=False,
+                    link_mode=link_mode,
+                    failover=failover_tag,
+                )
+                t0 = time.monotonic()
+                try:
+                    out_body = dict(body)
+                    out_body["model"] = model_use
+                    status_code, raw_out, parsed = self._post_peer_json(
+                        cand=cand,
+                        endpoint="/v1/systemone",
+                        payload_obj=out_body,
+                        saved_by_id=saved_by_id,
+                        timeout_s=timeout_s,
+                    )
+                    if status_code in (404, 405, 501):
+                        last_err = f"mesh peer {nname} does not support /v1/systemone (HTTP {status_code})"
+                        self.hub.finish_call(call_id, status=status_code, error=f"HTTP {status_code}")
+                        continue
+                    if status_code in (400, 413, 422):
+                        self.hub.finish_call(call_id, status=status_code, error=f"HTTP {status_code}")
+                        raise _UpstreamProxyStatusError(
+                            status_code,
+                            raw_out,
+                            content_type="application/json",
+                            node=nname,
+                            call_id=call_id,
+                            link_mode=link_mode,
+                            failover=failover_tag,
+                        )
+                    if status_code >= 400:
+                        last_err = f"mesh peer {nname} returned HTTP {status_code}"
+                        self.record_failure(nid, last_err)
+                        self.hub.finish_call(call_id, status=status_code, error=f"HTTP {status_code}")
+                        continue
+                    if not isinstance(parsed, dict):
+                        raise ValueError(f"mesh peer {nname} returned non-object JSON for /v1/systemone")
+                    usage = parsed.get("usage")
+                    input_toks = 0
+                    if isinstance(usage, dict):
+                        if "output_tokens" in usage:
+                            ot = usage["output_tokens"]
+                            if type(ot) is not int or ot != 0:
+                                raise ValueError(f"mesh peer {nname} returned non-zero output_tokens={ot!r}")
+                        it = usage.get("input_tokens")
+                        if type(it) is int and it > 0:
+                            input_toks = it
+                    lat_ms = (time.monotonic() - t0) * 1000.0
+                    self.record_success(nid, model=model_use)
+                    self.hub.finish_call(
+                        call_id,
+                        status=200,
+                        latency_ms=lat_ms,
+                        prompt_tokens=input_toks,
+                    )
+                    return {
+                        "ok": True,
+                        "call_id": call_id,
+                        "node_id": nid,
+                        "node": nname,
+                        "model": model_use,
+                        "link_mode": link_mode,
+                        "failover": failover_tag,
+                        "body": raw_out,
+                    }
+                except _UpstreamProxyStatusError:
+                    raise
+                except (OSError, http.client.HTTPException, ValueError) as exc:
+                    last_err = _sanitize_text(exc, 120)
+                    self.record_failure(nid, last_err)
+                    self.hub.finish_call(call_id, status=502, error=last_err)
+            raise RuntimeError(f"all decision/systemone candidates failed: {last_err}")
+        finally:
+            self.gate.release()
+
     def _post_peer_raw(
         self,
         *,
@@ -4913,6 +5089,7 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
             "/v1/responses",
             "/v1/responses/input_tokens",
             "/v1/embeddings",
+            "/v1/systemone",
             "/v1/rerank",
             "/v1/reranking",
             "/v1/audio/speech",
@@ -5132,6 +5309,59 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json(503, {"error": _sanitize_text(exc, 160)})
                 return
             self._send_json(200, plan)
+            return
+        if path == "/v1/systemone":
+            ok_body, err_msg = _validate_systemone_body(body)
+            if not ok_body:
+                self._send_json(400, {"error": err_msg})
+                return
+            cache_key, cached_bytes = srv.router.result_cache_lookup("/v1/systemone", body)
+            if cached_bytes is not None:
+                self._send_bytes(
+                    200,
+                    cached_bytes,
+                    extra={"X-Sandrune-Result-Cache": "HIT"},
+                )
+                return
+            topo = srv.get_topology()
+            route = self.headers.get("X-Mesh-Route") or "auto"
+            prio = normalize_priority(self.headers.get("X-Sandrune-Priority") or self.headers.get("X-Mesh-Priority"))
+            client = self.headers.get("X-Mesh-Client") or "api"
+            try:
+                res = srv.router.systemone_routed(
+                    nodes=topo["nodes"],
+                    body=body,
+                    route=route,
+                    priority=prio,
+                    client=client,
+                )
+            except ValueError as exc:
+                self._send_json(400, {"error": _sanitize_text(exc, 160)})
+                return
+            except _UpstreamProxyStatusError as exc:
+                extra_err = {
+                    "X-Sandrune-Node": _sanitize_text(exc.node, 64),
+                    "X-Sandrune-Call-Id": _sanitize_text(exc.call_id, 48),
+                    "X-Sandrune-Link": _sanitize_text(exc.link_mode, 24),
+                }
+                if exc.failover:
+                    extra_err["X-Sandrune-Failover"] = _sanitize_text(exc.failover, 96)
+                self._send_bytes(exc.status, exc.body, content_type=exc.content_type, extra=extra_err)
+                return
+            except RuntimeError as exc:
+                self._send_json(503, {"error": _sanitize_text(exc, 160)})
+                return
+            extra = {
+                "X-Sandrune-Node": _sanitize_text(res["node"], 64),
+                "X-Sandrune-Call-Id": _sanitize_text(res["call_id"], 48),
+                "X-Sandrune-Link": _sanitize_text(res["link_mode"], 24),
+            }
+            if res.get("failover"):
+                extra["X-Sandrune-Failover"] = _sanitize_text(res["failover"], 96)
+            if cache_key is not None:
+                srv.router.result_cache_store(cache_key, res["body"], model=res["model"])
+                extra["X-Sandrune-Result-Cache"] = "MISS"
+            self._send_bytes(200, res["body"], extra=extra)
             return
         if path == "/v1/embeddings":
             cache_key, cached_bytes = srv.router.result_cache_lookup("/v1/embeddings", body)
