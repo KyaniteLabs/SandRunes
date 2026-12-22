@@ -9,20 +9,25 @@ from __future__ import annotations
 import atexit
 import ast
 import contextvars
+from dataclasses import dataclass
+import errno
 import functools
+import hashlib
 import importlib.machinery
 import importlib.util
+import inspect
 import io
 import json
 import math
 import os
 from pathlib import Path
 import re
+import stat
 import sys
 import threading
 import time
 from types import SimpleNamespace
-from typing import Callable
+from typing import Any, Callable
 
 CODE_MODE_SDK_SPEC: str = """SandRunes Python SDK (sr is already available)
 sr.status() -> dict  # hardware, vulkan, coopmat, memory, vram, binaries
@@ -2145,6 +2150,260 @@ def run_unified_chat_turn(prompt: str, *, history: list[dict] | None = None,
         session_id=session_id,
         compaction=compaction,
     )
+
+
+_SWM_SKILL_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+
+
+class SWMSkillError(ValueError):
+    """Raised when a Symbolic World Model skill fails admission or lookup."""
+
+
+class SWMPostconditionError(SWMSkillError):
+    """Raised when an admitted SWM skill violates its postcondition and is quarantined."""
+
+
+@dataclass(frozen=True)
+class SWMSkillSpec:
+    name: str
+    description: str
+    fn: Callable[..., Any]
+    precondition: Callable[[Any], bool]
+    postcondition: Callable[[Any, Any], bool]
+    source_sha256: str
+    source_bits: int
+
+
+def swm_skill(
+    name: str,
+    *,
+    precondition: Callable[[Any], bool],
+    postcondition: Callable[[Any, Any], bool],
+    description: str = "",
+) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    """Annotate a Python callable with Symbolic World Model pre/postconditions."""
+    clean_name = str(name or "").strip()
+    if ".." in clean_name or not _SWM_SKILL_NAME_RE.fullmatch(clean_name):
+        raise SWMSkillError(f"invalid SWM skill name {name!r}")
+    if not callable(precondition) or not callable(postcondition):
+        raise SWMSkillError("swm_skill requires callable precondition and postcondition")
+    clean_desc = str(description or "").strip()[:256]
+
+    def _decorate(fn: Callable[..., Any]) -> Callable[..., Any]:
+        if not callable(fn):
+            raise SWMSkillError("swm_skill target must be callable")
+        try:
+            src_txt = inspect.getsource(fn)
+        except (OSError, TypeError):
+            src_txt = f"{clean_name}:{clean_desc}"
+        src_bytes = src_txt.encode("utf-8")
+        spec = SWMSkillSpec(
+            name=clean_name,
+            description=clean_desc,
+            fn=fn,
+            precondition=precondition,
+            postcondition=postcondition,
+            source_sha256=hashlib.sha256(src_bytes).hexdigest(),
+            source_bits=len(src_bytes) * 8,
+        )
+        setattr(fn, "__swm_skill_spec__", spec)
+        return fn
+
+    return _decorate
+
+
+def _default_swm_skills_dir() -> Path:
+    xdg = os.environ.get("XDG_DATA_HOME", "").strip()
+    base = Path(xdg).expanduser() if xdg else (Path.home() / ".local" / "share")
+    return base / "sandrune" / "swm_skills"
+
+
+def _write_swm_json_atomic(path: Path, obj: dict[str, Any]) -> None:
+    parent = path.parent
+    if parent.is_symlink():
+        raise SWMSkillError(f"refusing symlinked SWM skill directory: {parent}")
+    parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(parent, 0o700)
+    except OSError as exc:
+        if exc.errno not in (errno.EPERM, errno.EINVAL):
+            raise
+    if path.is_symlink():
+        raise SWMSkillError(f"refusing symlinked SWM skill record: {path.name}")
+    tmp = parent / f".{path.name}.tmp.{os.getpid()}.{time.monotonic_ns()}"
+    payload = json.dumps(obj, sort_keys=True, ensure_ascii=True, allow_nan=False, indent=2).encode("utf-8")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(tmp), flags, 0o600)
+    try:
+        view = memoryview(payload)
+        written = 0
+        while written < len(payload):
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise OSError("short write persisting SWM skill record")
+            written += n
+        os.fsync(fd)
+    except Exception:
+        os.close(fd)
+        tmp.unlink(missing_ok=True)
+        raise
+    os.close(fd)
+    os.replace(tmp, path)
+
+
+class SWMSkillRegistry:
+    """MDL-gated, counterfactual-tested, auto-quarantining registry for @swm_skill callables."""
+
+    def __init__(self, registry_dir: Path | None = None) -> None:
+        self.registry_dir = Path(registry_dir) if registry_dir is not None else _default_swm_skills_dir()
+        self._lock = threading.Lock()
+        self._specs: dict[str, SWMSkillSpec] = {}
+        self._records: dict[str, dict[str, Any]] = {}
+
+    def _record_path(self, name: str) -> Path:
+        clean = str(name or "").strip()
+        if ".." in clean or not _SWM_SKILL_NAME_RE.fullmatch(clean):
+            raise SWMSkillError(f"invalid SWM skill name {name!r}")
+        return self.registry_dir / f"{clean}.json"
+
+    def _load_persisted(self, name: str) -> dict[str, Any] | None:
+        path = self._record_path(name)
+        if path.is_symlink():
+            raise SWMSkillError(f"refusing symlinked SWM skill record: {path.name}")
+        if not path.is_file():
+            return None
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(path), flags, 0o600)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise SWMSkillError(f"SWM skill record is not a regular file: {path.name}")
+            data = os.read(fd, 262144)
+        finally:
+            os.close(fd)
+        obj = json.loads(data.decode("utf-8"))
+        if not isinstance(obj, dict):
+            raise SWMSkillError(f"corrupt SWM skill record: {path.name}")
+        return obj
+
+    def register(
+        self,
+        fn: Callable[..., Any],
+        *,
+        positive_traces: list[Any],
+        positive_states: list[Any],
+        counterfactual_states: list[Any],
+        candidate_bits: int | None = None,
+    ) -> dict[str, Any]:
+        spec: SWMSkillSpec | None = getattr(fn, "__swm_skill_spec__", None)
+        if spec is None:
+            raise SWMSkillError("callable is not decorated with @swm_skill")
+        if not isinstance(positive_traces, list) or len(positive_traces) < 2:
+            raise SWMSkillError("MDL admission requires at least 2 positive traces")
+        if not isinstance(positive_states, list) or len(positive_states) < 2:
+            raise SWMSkillError("admission requires at least 2 positive initial states")
+        if not isinstance(counterfactual_states, list) or len(counterfactual_states) < 1:
+            raise SWMSkillError("counterfactual gate requires at least 1 negative state")
+
+        baseline_json = json.dumps(positive_traces, sort_keys=True, ensure_ascii=True, allow_nan=False)
+        baseline_bits = len(baseline_json.encode("utf-8")) * 8
+        cand_bits = int(candidate_bits) if candidate_bits is not None else spec.source_bits
+        if cand_bits <= 0 or cand_bits >= baseline_bits:
+            raise SWMSkillError(
+                f"MDL gate rejected skill {spec.name!r}: candidate_bits={cand_bits} >= baseline_trace_bits={baseline_bits}"
+            )
+
+        for idx, pos_state in enumerate(positive_states):
+            if not bool(spec.precondition(pos_state)):
+                raise SWMSkillError(
+                    f"precondition rejected positive state[{idx}] for skill {spec.name!r}"
+                )
+        for idx, neg_state in enumerate(counterfactual_states):
+            if bool(spec.precondition(neg_state)):
+                raise SWMSkillError(
+                    f"counterfactual gate rejected skill {spec.name!r}: precondition accepted negative state[{idx}]"
+                )
+
+        record: dict[str, Any] = {
+            "name": spec.name,
+            "description": spec.description,
+            "status": "admitted",
+            "source_sha256": spec.source_sha256,
+            "candidate_bits": cand_bits,
+            "baseline_trace_bits": baseline_bits,
+            "mdl_ratio": round(cand_bits / baseline_bits, 4),
+            "positive_trace_count": len(positive_traces),
+            "counterfactual_count": len(counterfactual_states),
+            "runs": 0,
+            "quarantine_reason": None,
+            "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }
+        with self._lock:
+            _write_swm_json_atomic(self._record_path(spec.name), record)
+            self._specs[spec.name] = spec
+            self._records[spec.name] = dict(record)
+        return record
+
+    def get_record(self, name: str) -> dict[str, Any] | None:
+        with self._lock:
+            if name in self._records:
+                return dict(self._records[name])
+            loaded = self._load_persisted(name)
+            if loaded is not None:
+                self._records[name] = dict(loaded)
+                return dict(loaded)
+            return None
+
+    def _quarantine_locked(self, name: str, reason: str) -> dict[str, Any]:
+        rec = dict(self._records.get(name) or self._load_persisted(name) or {"name": name})
+        rec["status"] = "quarantined"
+        rec["quarantine_reason"] = str(reason)[:256]
+        rec["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        _write_swm_json_atomic(self._record_path(name), rec)
+        self._records[name] = dict(rec)
+        return rec
+
+    def execute_skill(self, name: str, state: Any, *args: Any, **kwargs: Any) -> Any:
+        with self._lock:
+            spec = self._specs.get(name)
+            rec = dict(self._records.get(name) or self._load_persisted(name) or {})
+        if not rec or spec is None:
+            raise SWMSkillError(f"SWM skill {name!r} is not registered")
+        if rec.get("status") == "quarantined":
+            raise SWMPostconditionError(
+                f"SWM skill {name!r} is quarantined: {rec.get('quarantine_reason') or 'postcondition violated'}"
+            )
+        if not bool(spec.precondition(state)):
+            raise SWMSkillError(f"SWM skill {name!r} precondition failed for provided state")
+        try:
+            out_state = spec.fn(state, *args, **kwargs)
+        except Exception as exc:
+            with self._lock:
+                self._quarantine_locked(name, f"runtime exception: {type(exc).__name__}: {exc}")
+            raise SWMPostconditionError(
+                f"SWM skill {name!r} quarantined after runtime exception ({type(exc).__name__})"
+            ) from exc
+        ok_post = False
+        try:
+            ok_post = bool(spec.postcondition(state, out_state))
+        except Exception as exc:
+            with self._lock:
+                self._quarantine_locked(name, f"postcondition exception: {type(exc).__name__}: {exc}")
+            raise SWMPostconditionError(
+                f"SWM skill {name!r} quarantined after postcondition error ({type(exc).__name__})"
+            ) from exc
+        if not ok_post:
+            with self._lock:
+                self._quarantine_locked(name, "postcondition returned False")
+            raise SWMPostconditionError(
+                f"SWM skill {name!r} quarantined: postcondition violation on live execution"
+            )
+        with self._lock:
+            rec["runs"] = int(rec.get("runs", 0)) + 1
+            rec["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            _write_swm_json_atomic(self._record_path(name), rec)
+            self._records[name] = dict(rec)
+        return out_state
 
 
 if __name__ == "__main__":

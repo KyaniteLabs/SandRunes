@@ -193,8 +193,16 @@ data class SandruneUiState(
     val messages: List<ChatMessage> = emptyList(),
     val selectedMeshPeer: tech.kyanitelabs.sandrune.MeshPeer? = null,
     val fleetPlan: FleetPlanSummary? = null,
-    val failoverDrill: FailoverDrillSummary? = null
+    val failoverDrill: FailoverDrillSummary? = null,
+    val meshPeers: List<tech.kyanitelabs.sandrune.MeshPeer> = emptyList(),
+    val meshPeerTokens: Map<String, String> = emptyMap(),
+    val streamingPreview: String = ""
 ) {
+    val chatEligibleMeshPeers: List<tech.kyanitelabs.sandrune.MeshPeer>
+        get() = meshPeers.filter { it.role != tech.kyanitelabs.sandrune.NodeRole.CLIENT_ONLY }
+
+    val hasActiveInferenceTarget: Boolean
+        get() = selectedMeshPeer != null || loadedModel != null
     val zeroSwapEnvelope: ZeroSwapEnvelope
         get() {
             val model = models.firstOrNull { it.id == selectedModelId } ?: models.firstOrNull()
@@ -458,6 +466,124 @@ fun importModelStreamToDirectory(
         filePath = destFile.absolutePath,
         engramPath = siblingEngram
     )
+}
+
+fun sanitizeImportedEngramFilename(raw: String): String {
+    if (raw.any { it.code < 0x20 || it.code == 0x7F }) {
+        throw IllegalArgumentException("Invalid filename: control characters are not allowed.")
+    }
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty() || trimmed == "." || trimmed == ".." || trimmed.startsWith(".")) {
+        throw IllegalArgumentException("Invalid filename: must not be empty or hidden.")
+    }
+    if (trimmed.contains("..") || trimmed.contains("/") || trimmed.contains("\\")) {
+        throw IllegalArgumentException("Invalid filename: path separators and traversal are not allowed.")
+    }
+    if (!trimmed.lowercase(Locale.ROOT).endsWith(".keng")) {
+        throw IllegalArgumentException("Invalid filename: expected a .keng engram file.")
+    }
+    return trimmed
+}
+
+fun deleteImportedModelFile(entry: ModelCatalogEntry, modelsDir: File, loadedModelId: String?): Boolean {
+    if (loadedModelId == entry.id) {
+        throw IllegalStateException("Unload ${entry.name} before deleting its local file.")
+    }
+    val path = entry.filePath ?: return false
+    val canonicalRoot = modelsDir.canonicalFile
+    val target = File(path).canonicalFile
+    val prefix = canonicalRoot.path.let { if (it.endsWith(File.separator)) it else it + File.separator }
+    if (!target.path.startsWith(prefix)) {
+        throw IllegalArgumentException("Refused to delete file outside app models directory.")
+    }
+    return if (target.exists()) target.delete() else false
+}
+
+suspend fun importLocalEngram(
+    context: Context,
+    uri: Uri
+): Result<File> = withContext(Dispatchers.IO) {
+    runCatching {
+        val rawName = resolveDocumentDisplayName(context, uri)
+        val cleanName = sanitizeImportedEngramFilename(rawName)
+        val modelsDir = File(context.filesDir, IMPORTED_MODELS_DIR_NAME).apply { mkdirs() }
+        val destFile = File(modelsDir.canonicalFile, cleanName)
+        val input = context.contentResolver.openInputStream(uri)
+            ?: throw IllegalStateException("Unable to open selected .keng file.")
+        input.use { stream ->
+            FileOutputStream(destFile).use { fos ->
+                stream.copyTo(fos, IMPORT_COPY_BUFFER_BYTES)
+                fos.flush()
+                fos.fd.sync()
+            }
+        }
+        destFile
+    }
+}
+
+fun parsePairingUri(raw: String): Triple<tech.kyanitelabs.sandrune.MeshPeer, String?, String> {
+    val trimmed = raw.trim()
+    val parsed = java.net.URI(trimmed)
+    if (!"sandrunes".equals(parsed.scheme, ignoreCase = true) || !"pair".equals(parsed.host, ignoreCase = true)) {
+        throw IllegalArgumentException("Expected sandrunes://pair?host=...&port=... URI.")
+    }
+    val params = mutableMapOf<String, String>()
+    for (part in (parsed.rawQuery ?: "").split("&")) {
+        if (part.isEmpty()) continue
+        val eq = part.indexOf('=')
+        if (eq > 0) {
+            val k = java.net.URLDecoder.decode(part.substring(0, eq), "UTF-8").lowercase(Locale.ROOT)
+            val v = java.net.URLDecoder.decode(part.substring(eq + 1), "UTF-8")
+            params[k] = v
+        }
+    }
+    val role = (params["role"] ?: "chat").lowercase(Locale.ROOT)
+    if (role != "chat" && role != "admin") {
+        throw IllegalArgumentException("Pairing role must be chat or admin.")
+    }
+    val scheme = tech.kyanitelabs.sandrune.SandruneMeshValidator.validateScheme(params["scheme"] ?: "http")
+    val hostRaw = params["host"]?.trim().orEmpty()
+    val (canonHost, transport) = tech.kyanitelabs.sandrune.SandruneMeshValidator.classifyHost(hostRaw)
+    val port = (params["port"] ?: "8080").toIntOrNull()
+        ?: throw IllegalArgumentException("Invalid pairing port.")
+    if (port !in 1..65535) {
+        throw IllegalArgumentException("Pairing port out of range.")
+    }
+    val label = params["name"]?.trim().orEmpty().ifEmpty { canonHost }
+    val token = tech.kyanitelabs.sandrune.SandruneMeshValidator.validateToken(params["token"])
+    val peer = tech.kyanitelabs.sandrune.MeshPeer(
+        id = tech.kyanitelabs.sandrune.SandruneMeshValidator.peerId(canonHost, port),
+        name = label,
+        host = canonHost,
+        port = port,
+        scheme = scheme,
+        transport = transport
+    )
+    return Triple(peer, token, role)
+}
+
+fun parseManualMeshEndpoint(address: String, name: String? = null, token: String? = null): Pair<tech.kyanitelabs.sandrune.MeshPeer, String?> {
+    val trimmed = address.trim()
+    if (trimmed.lowercase(Locale.ROOT).startsWith("sandrunes://")) {
+        val (peer, tok, _) = parsePairingUri(trimmed)
+        return peer to (tok ?: tech.kyanitelabs.sandrune.SandruneMeshValidator.validateToken(token))
+    }
+    val withScheme = if (trimmed.contains("://")) trimmed else "http://$trimmed"
+    val uri = java.net.URI(withScheme)
+    val scheme = tech.kyanitelabs.sandrune.SandruneMeshValidator.validateScheme(uri.scheme ?: "http")
+    val rawHost = uri.host ?: throw IllegalArgumentException("Invalid host address.")
+    val (canonHost, transport) = tech.kyanitelabs.sandrune.SandruneMeshValidator.classifyHost(rawHost)
+    val port = if (uri.port > 0) uri.port else tech.kyanitelabs.sandrune.SandruneMeshValidator.DEFAULT_INFERENCE_PORT
+    val label = name?.trim().orEmpty().ifEmpty { canonHost }
+    val validTok = tech.kyanitelabs.sandrune.SandruneMeshValidator.validateToken(token)
+    return tech.kyanitelabs.sandrune.MeshPeer(
+        id = tech.kyanitelabs.sandrune.SandruneMeshValidator.peerId(canonHost, port),
+        name = label,
+        host = canonHost,
+        port = port,
+        scheme = scheme,
+        transport = transport
+    ) to validTok
 }
 
 /**

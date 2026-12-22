@@ -8,6 +8,10 @@ import Combine
 import SwiftUI
 #endif
 
+#if canImport(Security)
+import Security
+#endif
+
 /// Primary mobile navigation tabs for SandRunes iOS.
 public enum SandruneMobileTab: String, CaseIterable, Identifiable, Sendable {
     case chat
@@ -565,11 +569,14 @@ public final class SandruneMobileViewModel: ObservableObject {
     public typealias ModelImportCopyHandler = @Sendable (_ sourceURL: URL, _ sanitizedFilename: String) throws -> URL
 
     private static let savedPeersDefaultsKey = "sandrune.mesh.savedPeers.v1"
+    private static let keychainService = "tech.kyanitelabs.sandrune.mesh-tokens"
     private let engine: SandruneEngine
     private let remoteClient: SandruneRemoteChatClient
     private let importCopyHandler: ModelImportCopyHandler
     private let modelsDirectoryOverride: URL?
     private var meshPeerTokens: [String: String] = [:]
+    private var activeGenerationTask: Task<Void, Never>?
+    private var activePlaceholderID: UUID?
     #if canImport(Network)
     private var bonjourBrowser: SandruneBonjourBrowser?
     #endif
@@ -731,6 +738,7 @@ public final class SandruneMobileViewModel: ObservableObject {
         upsertDiscoveredPeer(peer)
         if let tok = token?.trimmingCharacters(in: .whitespacesAndNewlines), !tok.isEmpty {
             meshPeerTokens[peer.id] = tok
+            savePeerTokenToKeychain(peerID: peer.id, token: tok)
         }
         persistSavedMeshPeers()
         selectedMeshPeerID = peer.id
@@ -738,13 +746,156 @@ public final class SandruneMobileViewModel: ObservableObject {
         return peer
     }
 
+    @discardableResult
+    public func parseAndAddPairingURI(_ uriString: String) throws -> SandruneMeshPeer {
+        let trimmed = uriString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let comps = URLComponents(string: trimmed),
+              comps.scheme?.lowercased() == "sandrunes",
+              comps.host?.lowercased() == "pair" else {
+            throw SandruneModelImportError.invalidFilename("Expected sandrunes://pair?host=...&port=... URI")
+        }
+        var params: [String: String] = [:]
+        for item in comps.queryItems ?? [] {
+            params[item.name.lowercased()] = item.value ?? ""
+        }
+        let host = (params["host"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let port = (params["port"] ?? "8080").trimmingCharacters(in: .whitespacesAndNewlines)
+        let name = params["name"]
+        let token = params["token"]
+        let role = (params["role"] ?? "chat").lowercased()
+        guard role == "chat" || role == "admin" else {
+            throw SandruneModelImportError.invalidFilename("Pairing role must be chat or admin")
+        }
+        let scheme = (params["scheme"] ?? "http").lowercased()
+        let address = "\(scheme)://\(host):\(port)"
+        return try addManualMeshPeer(address: address, name: name, token: token)
+    }
+
     public func removeMeshPeer(id: String) {
         meshPeers.removeAll { $0.id == id }
         meshPeerTokens.removeValue(forKey: id)
+        deletePeerTokenFromKeychain(peerID: id)
         if selectedMeshPeerID == id {
             selectedMeshPeerID = nil
         }
         persistSavedMeshPeers()
+    }
+
+    private func savePeerTokenToKeychain(peerID: String, token: String) {
+        #if canImport(Security)
+        guard let data = token.data(using: .utf8) else { return }
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: Self.keychainService,
+            kSecAttrAccount as String: peerID
+        ]
+        SecItemDelete(query as CFDictionary)
+        var attrs = query
+        attrs[kSecValueData as String] = data
+        let status = SecItemAdd(attrs as CFDictionary, nil)
+        if status != errSecSuccess {
+            NSLog("[SandRunes] Keychain save fallback (%d) for peer %@", Int(status), peerID)
+        }
+        #endif
+    }
+
+    private func loadPeerTokenFromKeychain(peerID: String) -> String? {
+        #if canImport(Security)
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: Self.keychainService,
+            kSecAttrAccount as String: peerID,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        var result: AnyObject?
+        if SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
+           let data = result as? Data,
+           let tok = String(data: data, encoding: .utf8), !tok.isEmpty {
+            return tok
+        }
+        #endif
+        return nil
+    }
+
+    private func deletePeerTokenFromKeychain(peerID: String) {
+        #if canImport(Security)
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: Self.keychainService,
+            kSecAttrAccount as String: peerID
+        ]
+        SecItemDelete(query as CFDictionary)
+        #endif
+    }
+
+    public static func sanitizeImportedEngramFilename(_ raw: String) throws -> String {
+        if raw.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) {
+            throw SandruneModelImportError.invalidFilename("control characters are not allowed.")
+        }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || trimmed == "." || trimmed == ".." || trimmed.hasPrefix(".") {
+            throw SandruneModelImportError.invalidFilename("filename must not be empty or hidden.")
+        }
+        if trimmed.contains("..") || trimmed.contains("/") || trimmed.contains("\\") {
+            throw SandruneModelImportError.invalidFilename("path separators and traversal sequences are not allowed.")
+        }
+        guard trimmed.lowercased().hasSuffix(".keng") else {
+            throw SandruneModelImportError.invalidFilename("expected a .keng engram file.")
+        }
+        return trimmed
+    }
+
+    @discardableResult
+    public func importLocalEngram(from url: URL) async -> URL? {
+        guard !isLoadingModel, !isGenerating else { return nil }
+        statusError = nil
+        do {
+            guard url.isFileURL else { throw SandruneModelImportError.nonFileURL }
+            let cleanName = try Self.sanitizeImportedEngramFilename(url.lastPathComponent)
+            let destDir = try (modelsDirectoryOverride ?? SandruneModelItem.defaultModelsDirectory())
+            try FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
+            let destURL = destDir.appendingPathComponent(cleanName, isDirectory: false)
+            let didAccess = url.startAccessingSecurityScopedResource()
+            defer { if didAccess { url.stopAccessingSecurityScopedResource() } }
+            if FileManager.default.fileExists(atPath: destURL.path) {
+                try FileManager.default.removeItem(at: destURL)
+            }
+            try FileManager.default.copyItem(at: url, to: destURL)
+            await refreshModels()
+            SilicaHaptics.notifySuccess()
+            return destURL
+        } catch {
+            statusError = error.localizedDescription
+            SilicaHaptics.notifyWarning()
+            return nil
+        }
+    }
+
+    public func deleteImportedModel(_ item: SandruneModelItem) {
+        guard loadedModelID != item.id else {
+            statusError = "Unload \(item.name) before deleting its local file."
+            SilicaHaptics.notifyWarning()
+            return
+        }
+        guard let fileURL = item.fileURL else { return }
+        do {
+            let rootDir = try (modelsDirectoryOverride ?? SandruneModelItem.defaultModelsDirectory()).standardizedFileURL
+            let targetURL = fileURL.standardizedFileURL
+            guard targetURL.path.hasPrefix(rootDir.path + "/") else {
+                statusError = "Refused to delete file outside app models directory."
+                return
+            }
+            try FileManager.default.removeItem(at: targetURL)
+            models.removeAll { $0.id == item.id }
+            if selectedModelID == item.id {
+                selectedModelID = models.first?.id
+            }
+            SilicaHaptics.lightImpact()
+        } catch {
+            statusError = "Delete failed: \(error.localizedDescription)"
+            SilicaHaptics.notifyWarning()
+        }
     }
 
     public func refreshMeshPeers() async {
@@ -827,6 +978,9 @@ public final class SandruneMobileViewModel: ObservableObject {
                 }
                 p.isSaved = true
                 p.isOnline = false
+                if let savedTok = loadPeerTokenFromKeychain(peerID: p.id) {
+                    meshPeerTokens[p.id] = savedTok
+                }
                 upsertDiscoveredPeer(p)
             }
         }
@@ -980,6 +1134,33 @@ public final class SandruneMobileViewModel: ObservableObject {
         SilicaHaptics.lightImpact()
     }
 
+    public func startSendPrompt() {
+        guard activeGenerationTask == nil, !isGenerating else { return }
+        activeGenerationTask = Task { @MainActor [weak self] in
+            await self?.sendPrompt()
+            self?.activeGenerationTask = nil
+        }
+    }
+
+    public func cancelGeneration() {
+        activeGenerationTask?.cancel()
+        activeGenerationTask = nil
+        if let pid = activePlaceholderID,
+           let idx = messages.firstIndex(where: { $0.id == pid }) {
+            let cur = messages[idx]
+            let stopped = cur.content.isEmpty ? "[Generation stopped]" : cur.content + "\n[Generation stopped]"
+            messages[idx] = SandruneChatMessage(
+                id: pid,
+                role: .assistant,
+                content: stopped,
+                sourceLabel: cur.sourceLabel
+            )
+        }
+        activePlaceholderID = nil
+        thermalLevel = SandruneThermalLevel.current
+        isGenerating = false
+    }
+
     public func sendPrompt() async {
         let draft = promptDraft
         guard !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -992,6 +1173,7 @@ public final class SandruneMobileViewModel: ObservableObject {
         messages.append(pending)
         isGenerating = true
         defer {
+            activePlaceholderID = nil
             thermalLevel = SandruneThermalLevel.current
             isGenerating = false
         }
@@ -999,6 +1181,7 @@ public final class SandruneMobileViewModel: ObservableObject {
         do {
             if let peer = selectedMeshPeer {
                 let placeholderID = UUID()
+                activePlaceholderID = placeholderID
                 messages.append(SandruneChatMessage(id: placeholderID, role: .assistant, content: ""))
                 do {
                     let (output, timing) = try await remoteClient.generate(
@@ -1020,6 +1203,7 @@ public final class SandruneMobileViewModel: ObservableObject {
                             )
                         }
                     )
+                    if Task.isCancelled { return }
                     lastReplyTiming = timing
                     lastTokensPerSecond = timing.tokensPerSecond
                     if let idx = messages.firstIndex(where: { $0.id == placeholderID }) {
@@ -1032,7 +1216,10 @@ public final class SandruneMobileViewModel: ObservableObject {
                         )
                     }
                     SilicaHaptics.lightImpact()
+                } catch is CancellationError {
+                    return
                 } catch {
+                    if Task.isCancelled { return }
                     messages.removeAll { $0.id == placeholderID }
                     throw error
                 }
@@ -1041,6 +1228,7 @@ public final class SandruneMobileViewModel: ObservableObject {
                     draft: draft, history: history, maxTokens: maxTokens,
                     temperature: temperature, topP: topP
                 )
+                if Task.isCancelled { return }
                 lastReplyTiming = timing
                 lastTokensPerSecond = timing?.tokensPerSecond
                 messages.append(SandruneChatMessage(
@@ -1049,7 +1237,10 @@ public final class SandruneMobileViewModel: ObservableObject {
                 ))
                 SilicaHaptics.lightImpact()
             }
+        } catch is CancellationError {
+            return
         } catch {
+            if Task.isCancelled { return }
             messages.removeAll { $0.id == pending.id }
             if promptDraft.isEmpty {
                 promptDraft = draft

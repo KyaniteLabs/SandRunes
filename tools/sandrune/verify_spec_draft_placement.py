@@ -62,7 +62,7 @@ def check_sources() -> None:
     m = re.search(r"^SANDRUNE_OVERRIDE_VARS = \((.*?)^\)", src, re.S | re.M)
     check(m is not None and "SANDRUNE_SPEC_DRAFT_PLACE" in m.group(1),
           "env var lives inside the SANDRUNE_OVERRIDE_VARS tuple")
-    check(re.search(r'ps\.add_argument\("--spec-draft-place", default=None, choices=list\(SERVE_SPEC_DRAFT_PLACEMENTS\)', src) is not None,
+    check(re.search(r'ps(?:_spec)?\.add_argument\("--spec-draft-place", default=None, choices=list\(SERVE_SPEC_DRAFT_PLACEMENTS\)', src) is not None,
           "--spec-draft-place registered on the serve parser with default None (opt-in)")
     check(re.search(r'^SERVE_SPEC_DRAFT_PLACEMENTS = \("auto", "gpu", "second-gpu", "cpu"\)$', src, re.M) is not None,
           "placement vocabulary is exactly auto, gpu, second-gpu, cpu")

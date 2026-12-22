@@ -152,7 +152,7 @@ public struct SandruneMobileAppView: View {
                             Text("ENDPOINT ADDRESS")
                                 .font(SilicaTypography.microMono.weight(.semibold))
                                 .foregroundColor(theme.textMuted)
-                            TextField("100.x.y.z:8080 or host.ts.net:8080", text: $newPeerAddress)
+                            TextField("100.x.y.z:8080 or sandrunes://pair?...", text: $newPeerAddress)
                                 #if os(iOS)
                                 .textInputAutocapitalization(.never)
                                 .autocorrectionDisabled(true)
@@ -205,11 +205,16 @@ public struct SandruneMobileAppView: View {
 
                     Button {
                         do {
-                            _ = try viewModel.addManualMeshPeer(
-                                address: newPeerAddress,
-                                name: newPeerName,
-                                token: newPeerToken
-                            )
+                            let trimmed = newPeerAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if trimmed.lowercased().hasPrefix("sandrunes://") {
+                                _ = try viewModel.parseAndAddPairingURI(trimmed)
+                            } else {
+                                _ = try viewModel.addManualMeshPeer(
+                                    address: newPeerAddress,
+                                    name: newPeerName,
+                                    token: newPeerToken
+                                )
+                            }
                             newPeerAddress = ""
                             newPeerName = ""
                             newPeerToken = ""
@@ -288,7 +293,12 @@ public struct SandruneMobileAppView: View {
                 viewModel: viewModel,
                 viewport: viewport,
                 waveMode: liveMode,
-                theme: theme
+                theme: theme,
+                onAddMeshPeer: {
+                    newPeerError = nil
+                    isShowingAddPeerSheet = true
+                },
+                onOpenChat: openChatWorkspace
             )
         } else if active == 4 {
             EvolveLedgerWorkspaceView(
@@ -321,7 +331,11 @@ public struct SandruneMobileAppView: View {
                 ModelsSettingsTabView(
                     viewModel: viewModel,
                     viewport: viewport,
-                    onRequestImport: { isShowingFileImporter = true }
+                    onRequestImport: { isShowingFileImporter = true },
+                    onConnectMesh: {
+                        newPeerError = nil
+                        isShowingAddPeerSheet = true
+                    }
                 )
             }
         }
@@ -486,10 +500,10 @@ public struct SandruneMobileAppView: View {
                             }
                         }
                         Section("Fleet Mesh (LAN & Tailnet)") {
-                            if viewModel.meshPeers.isEmpty {
+                            if viewModel.chatEligibleMeshPeers.isEmpty {
                                 Text("No LAN/Tailnet peers found yet")
                             } else {
-                                ForEach(viewModel.meshPeers) { peer in
+                                ForEach(viewModel.chatEligibleMeshPeers) { peer in
                                     Button {
                                         viewModel.selectMeshPeer(peer.id)
                                     } label: {
@@ -895,6 +909,18 @@ public struct ChatTabView: View {
                                 .foregroundColor(theme.textMuted)
                         }
                         Spacer()
+                        if item.fileURL != nil && !isLoaded {
+                            Button {
+                                viewModel.deleteImportedModel(item)
+                            } label: {
+                                Image(systemName: "trash")
+                                    .font(.system(size: 13))
+                                    .foregroundColor(theme.criticalRed)
+                                    .frame(width: 44, height: 44)
+                            }
+                            .accessibilityLabel("Delete \(item.name)")
+                        }
+
                         Button {
                             Task {
                                 if isLoaded {
@@ -940,10 +966,10 @@ public struct ChatTabView: View {
                     }
                 }
                 Section("Fleet Mesh (LAN & Tailnet)") {
-                    if viewModel.meshPeers.isEmpty {
+                    if viewModel.chatEligibleMeshPeers.isEmpty {
                         Text("No peers discovered yet")
                     } else {
-                        ForEach(viewModel.meshPeers) { peer in
+                        ForEach(viewModel.chatEligibleMeshPeers) { peer in
                             Button {
                                 viewModel.selectMeshPeer(peer.id)
                             } label: {
@@ -1034,25 +1060,44 @@ public struct ChatTabView: View {
                 .font(SilicaTypography.body)
                 .foregroundColor(theme.textSecondary)
 
-            if viewModel.loadedModel == nil {
-                Button {
-                    if let open = onOpenModels {
-                        open()
-                    } else {
-                        viewModel.selectedTab = .models
+            if !viewModel.hasActiveInferenceTarget {
+                HStack(spacing: 10) {
+                    Button {
+                        if let open = onOpenModels {
+                            open()
+                        } else {
+                            viewModel.selectedTab = .models
+                        }
+                        SilicaHaptics.selectionChanged()
+                    } label: {
+                        Text("Open Models")
+                            .font(SilicaTypography.captionMono.weight(.semibold))
+                            .foregroundColor(theme.onAccent)
+                            .padding(.horizontal, 14)
+                            .frame(minHeight: 44)
+                            .background(theme.euvCyan)
+                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                     }
-                    SilicaHaptics.selectionChanged()
-                } label: {
-                    Text("Open Models")
-                        .font(SilicaTypography.captionMono.weight(.semibold))
-                        .foregroundColor(theme.onAccent)
-                        .padding(.horizontal, 14)
-                        .frame(minHeight: 44)
-                        .background(theme.euvCyan)
-                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .accessibilityHint("Switch to Models tab to select a local GGUF model")
+
+                    if let addPeer = onAddMeshPeer {
+                        Button {
+                            addPeer()
+                            SilicaHaptics.selectionChanged()
+                        } label: {
+                            Text("Connect to Fleet Mesh")
+                                .font(SilicaTypography.captionMono.weight(.semibold))
+                                .foregroundColor(theme.euvCyan)
+                                .padding(.horizontal, 14)
+                                .frame(minHeight: 44)
+                                .background(theme.surfaceWell)
+                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(theme.euvCyan.opacity(0.45), lineWidth: 1))
+                        }
+                        .accessibilityLabel("Connect to Fleet Mesh")
+                    }
                 }
                 .padding(.top, 2)
-                .accessibilityHint("Switch to Models tab to select a local GGUF model")
             } else {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("DRAFT STARTERS (POPULATES INPUT ONLY)")
@@ -1149,24 +1194,34 @@ public struct ChatTabView: View {
                 .silicaInstrumentWell(cornerRadius: 12)
                 .accessibilityLabel("Prompt input")
 
-            Button {
-                Task { await viewModel.sendPrompt() }
-            } label: {
-                if viewModel.isGenerating {
-                    ProgressView()
-                        .tint(theme.onAccent)
-                        .frame(width: 44, height: 44)
-                } else {
+            if viewModel.isGenerating {
+                Button {
+                    viewModel.cancelGeneration()
+                    SilicaHaptics.lightImpact()
+                } label: {
+                    Text("Stop")
+                        .font(SilicaTypography.captionMono.weight(.bold))
+                        .foregroundColor(theme.onAccent)
+                        .padding(.horizontal, 14)
+                        .frame(minWidth: 58, minHeight: 44)
+                }
+                .background(theme.criticalRed)
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .accessibilityLabel("Stop generation")
+            } else {
+                Button {
+                    viewModel.startSendPrompt()
+                } label: {
                     Image(systemName: "arrow.up")
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundColor(theme.onAccent)
                         .frame(width: 44, height: 44)
                 }
+                .background(theme.euvCyan)
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .disabled(viewModel.isLoadingModel || viewModel.promptDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .accessibilityLabel("Send prompt")
             }
-            .background(theme.euvCyan)
-            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .disabled(viewModel.isGenerating || viewModel.isLoadingModel || viewModel.promptDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            .accessibilityLabel("Send prompt")
         }
         .frame(maxWidth: constrainReadWidth ? 740 : .infinity)
         .padding(.horizontal, 16)
@@ -1897,17 +1952,21 @@ public struct ModelsSettingsTabView: View {
     @ObservedObject var viewModel: SandruneMobileViewModel
     @Environment(\.colorScheme) private var colorScheme
     @State private var localFileImporter: Bool = false
+    @State private var engramFileImporter: Bool = false
     private let viewport: SilicaViewportClass
     private let onRequestImport: (() -> Void)?
+    private let onConnectMesh: (() -> Void)?
 
     public init(
         viewModel: SandruneMobileViewModel,
         viewport: SilicaViewportClass = SilicaViewportClass(width: 390, height: 844),
-        onRequestImport: (() -> Void)? = nil
+        onRequestImport: (() -> Void)? = nil,
+        onConnectMesh: (() -> Void)? = nil
     ) {
         self.viewModel = viewModel
         self.viewport = viewport
         self.onRequestImport = onRequestImport
+        self.onConnectMesh = onConnectMesh
     }
 
     public var body: some View {
@@ -1984,7 +2043,6 @@ public struct ModelsSettingsTabView: View {
                                     .padding(16)
                                     .silicaCard()
                                     selectedModelPreflightCard(theme: theme)
-                                    zeroSwapEnvelopeCard(theme: theme)
                                     settingsCard(theme: theme)
                                 }
                                 .padding(.vertical, 16)
@@ -2169,6 +2227,26 @@ public struct ModelsSettingsTabView: View {
 
                 #if canImport(UniformTypeIdentifiers)
                 Button {
+                    engramFileImporter = true
+                    SilicaHaptics.selectionChanged()
+                } label: {
+                    Text("Import .keng")
+                        .font(SilicaTypography.microMono.weight(.semibold))
+                        .foregroundColor(theme.textSecondary)
+                        .frame(minHeight: 44)
+                }
+                .accessibilityLabel("Import sibling keng engram table")
+                .fileImporter(
+                    isPresented: $engramFileImporter,
+                    allowedContentTypes: [.data, .item],
+                    allowsMultipleSelection: false
+                ) { result in
+                    if case .success(let urls) = result, let picked = urls.first {
+                        Task { _ = await viewModel.importLocalEngram(from: picked) }
+                    }
+                }
+
+                Button {
                     if let trigger = onRequestImport {
                         trigger()
                     } else {
@@ -2188,9 +2266,27 @@ public struct ModelsSettingsTabView: View {
             }
 
             if viewModel.models.isEmpty {
-                Text("No models in library. Drop .gguf files into Files -> SandRunes (Documents) and tap Refresh, or tap Import GGUF.")
-                    .font(SilicaTypography.caption)
-                    .foregroundColor(theme.textSecondary)
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("No models in library. Drop .gguf files into Files -> SandRunes (Documents) and tap Refresh, tap Import GGUF, or connect to a remote Fleet Mesh host.")
+                        .font(SilicaTypography.caption)
+                        .foregroundColor(theme.textSecondary)
+                    if let connect = onConnectMesh {
+                        Button {
+                            connect()
+                            SilicaHaptics.selectionChanged()
+                        } label: {
+                            Text("Connect to Fleet Mesh")
+                                .font(SilicaTypography.captionMono.weight(.semibold))
+                                .foregroundColor(theme.euvCyan)
+                                .padding(.horizontal, 12)
+                                .frame(minHeight: 44)
+                                .background(theme.surfaceWell)
+                                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(theme.euvCyan.opacity(0.45), lineWidth: 1))
+                        }
+                        .accessibilityLabel("Connect to Fleet Mesh")
+                    }
+                }
             } else {
                 ForEach(viewModel.models) { item in
                     let isSelected = (viewModel.selectedModelID == item.id)
@@ -2230,6 +2326,18 @@ public struct ModelsSettingsTabView: View {
                         Text(String(format: "%.1f GiB", item.sizeGiB))
                             .font(SilicaTypography.telemetryMono)
                             .foregroundColor(theme.textSecondary)
+
+                        if item.fileURL != nil && !isLoaded {
+                            Button {
+                                viewModel.deleteImportedModel(item)
+                            } label: {
+                                Image(systemName: "trash")
+                                    .font(.system(size: 13))
+                                    .foregroundColor(theme.criticalRed)
+                                    .frame(width: 44, height: 44)
+                            }
+                            .accessibilityLabel("Delete \(item.name)")
+                        }
 
                         Button {
                             Task {
@@ -2296,6 +2404,11 @@ public struct ModelsSettingsTabView: View {
                     Text("\(viewModel.contextSize) tokens")
                         .font(SilicaTypography.telemetryMono)
                         .foregroundColor(theme.euvCyan)
+                }
+                if viewModel.loadedModel != nil {
+                    Text("Reload model to apply context window changes.")
+                        .font(SilicaTypography.microMono)
+                        .foregroundColor(theme.textMuted)
                 }
                 HStack(spacing: 6) {
                     ForEach(ctxOptions, id: \.self) { ctx in
@@ -2372,6 +2485,8 @@ private struct CodeReceiptsWorkspaceView: View {
     let viewport: SilicaViewportClass
     let waveMode: ChladniMode
     let theme: SilicaTheme
+    var onAddMeshPeer: (() -> Void)? = nil
+    var onOpenChat: (() -> Void)? = nil
 
     var body: some View {
         NavigationStack {
@@ -2381,8 +2496,11 @@ private struct CodeReceiptsWorkspaceView: View {
                         let inspectorW = min(480, max(340, (geo.size.width - 48) * 0.48))
                         HStack(alignment: .top, spacing: 16) {
                             ScrollView {
-                                receiptsCard
-                                    .padding(.vertical, 16)
+                                VStack(alignment: .leading, spacing: 16) {
+                                    fleetMeshCard
+                                    receiptsCard
+                                }
+                                .padding(.vertical, 16)
                             }
                             .frame(maxWidth: .infinity)
 
@@ -2398,6 +2516,7 @@ private struct CodeReceiptsWorkspaceView: View {
                 } else {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 16) {
+                            fleetMeshCard
                             receiptsCard
                             inspectorColumn
                         }
@@ -2409,6 +2528,81 @@ private struct CodeReceiptsWorkspaceView: View {
             .navigationTitle("Code")
             .modifier(SilicaNavBarVisibilityModifier(hidden: viewport.useNavRail))
         }
+    }
+
+    private var fleetMeshCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("03A // LIVE FLEET MESH & PAIRING")
+                    .font(SilicaTypography.microMono.weight(.semibold))
+                    .tracking(1.0)
+                    .foregroundColor(theme.euvCyan)
+                Spacer()
+                Button {
+                    Task { await viewModel.refreshMeshPeers() }
+                } label: {
+                    Text("Refresh")
+                        .font(SilicaTypography.microMono.weight(.semibold))
+                        .foregroundColor(theme.textSecondary)
+                        .frame(minHeight: 44)
+                }
+                if let addPeer = onAddMeshPeer {
+                    Button {
+                        addPeer()
+                    } label: {
+                        Text("+ Pair / Host")
+                            .font(SilicaTypography.microMono.weight(.semibold))
+                            .foregroundColor(theme.euvCyan)
+                            .frame(minHeight: 44)
+                    }
+                }
+            }
+            if viewModel.chatEligibleMeshPeers.isEmpty {
+                Text("No fleet peers discovered. Tap + Pair / Host to add a Tailnet host or paste a sandrunes://pair URI.")
+                    .font(SilicaTypography.caption)
+                    .foregroundColor(theme.textSecondary)
+            } else {
+                ForEach(viewModel.chatEligibleMeshPeers) { peer in
+                    let isSelected = (viewModel.selectedMeshPeerID == peer.id)
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(peer.name)
+                                .font(SilicaTypography.captionMono.weight(.semibold))
+                                .foregroundColor(isSelected ? theme.euvCyan : theme.textPrimary)
+                            Text(peer.displaySubtitle)
+                                .font(SilicaTypography.microMono)
+                                .foregroundColor(theme.textMuted)
+                        }
+                        Spacer()
+                        Button {
+                            viewModel.selectMeshPeer(isSelected ? nil : peer.id)
+                            if !isSelected { onOpenChat?() }
+                        } label: {
+                            Text(isSelected ? "Active" : "Connect")
+                                .font(SilicaTypography.microMono.weight(.semibold))
+                                .foregroundColor(isSelected ? theme.textPrimary : theme.onAccent)
+                                .padding(.horizontal, 10)
+                                .frame(minHeight: 44)
+                                .background(isSelected ? theme.surfaceWell : theme.euvCyan)
+                                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        }
+                        if peer.isSaved {
+                            Button {
+                                viewModel.removeMeshPeer(id: peer.id)
+                            } label: {
+                                Image(systemName: "trash")
+                                    .font(.system(size: 13))
+                                    .foregroundColor(theme.criticalRed)
+                                    .frame(width: 44, height: 44)
+                            }
+                            .accessibilityLabel("Remove \(peer.name)")
+                        }
+                    }
+                }
+            }
+        }
+        .padding(16)
+        .silicaCard()
     }
 
     private var receiptsCard: some View {

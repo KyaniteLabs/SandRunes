@@ -23,6 +23,8 @@ Security invariants:
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import http.client
 import ipaddress
 import json
@@ -38,7 +40,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 import urllib.parse
 
 _HERE = Path(__file__).resolve().parent
@@ -986,6 +988,36 @@ def discover_mcp_tools(
     return payload
 
 
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}\Z")
+
+
+class PreconditionFailedError(ValueError):
+    """Raised before an MCP tool executes when expected_state_hash mismatches live state."""
+
+    def __init__(self, expected_state_hash: str, actual_state_hash: str, message: str | None = None) -> None:
+        self.expected_state_hash = expected_state_hash
+        self.actual_state_hash = actual_state_hash
+        super().__init__(
+            message
+            or (
+                "MCP precondition failed: expected_state_hash "
+                f"{expected_state_hash[:12]} != actual {actual_state_hash[:12]}"
+            )
+        )
+
+
+def compute_state_hash(state: Any) -> str:
+    """Return canonical lowercase SHA-256 hex digest of JSON-normalized state."""
+    canonical = json.dumps(
+        _clean_json(state),
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+        allow_nan=False,
+    ).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
 def call_mcp_tool(
     server_name: str,
     tool_name: str,
@@ -994,11 +1026,35 @@ def call_mcp_tool(
     timeout_s: float = MCP_DEFAULT_TIMEOUT_S,
     path: Path | None = None,
     config_path: Path | None = None,
+    expected_state_hash: str | None = None,
+    current_state: Any = None,
+    state_provider: Callable[[], Any] | None = None,
 ) -> dict[str, Any]:
     entry = _require_enabled_server(server_name, path=path or config_path)
     if entry.get("read_only"):
         raise ValueError(f"MCP server {entry['name']!r} is configured read_only; mcp.call is disabled")
     clean_tool = validate_tool_name(tool_name)
+    verified_state_hash: str | None = None
+    if expected_state_hash is not None:
+        exp_norm = str(expected_state_hash).strip().lower()
+        if not _HEX64_RE.fullmatch(exp_norm):
+            raise ValueError("expected_state_hash must be a 64-character lowercase hex SHA-256 digest")
+        if state_provider is not None:
+            if not callable(state_provider):
+                raise ValueError("state_provider must be callable")
+            live_state = state_provider()
+        elif current_state is not None:
+            live_state = current_state
+        else:
+            raise PreconditionFailedError(
+                exp_norm,
+                "0" * 64,
+                "MCP precondition failed: expected_state_hash supplied without current_state or state_provider",
+            )
+        actual_hash = compute_state_hash(live_state)
+        if not hmac.compare_digest(exp_norm, actual_hash):
+            raise PreconditionFailedError(exp_norm, actual_hash)
+        verified_state_hash = actual_hash
     args_obj = {} if arguments is None else arguments
     if not isinstance(args_obj, dict):
         raise ValueError("MCP tool arguments must be a JSON object")
@@ -1018,9 +1074,12 @@ def call_mcp_tool(
                 text_parts.append(blk["text"])
     scrubbed_raw = _scrub_json_secrets(_clean_json(raw), secrets_list)
     scrubbed_text = _redact_secrets("\n".join(text_parts), secrets_list)
-    return _bound_json_payload({
+    out_payload: dict[str, Any] = {
         "server": entry["name"],
         "tool": clean_tool,
         "text": scrubbed_text,
         "result": scrubbed_raw,
-    })
+    }
+    if verified_state_hash is not None:
+        out_payload["state_hash"] = verified_state_hash
+    return _bound_json_payload(out_payload)

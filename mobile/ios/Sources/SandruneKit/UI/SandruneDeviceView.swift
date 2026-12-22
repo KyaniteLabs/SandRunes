@@ -33,27 +33,51 @@ import SwiftUI
         )
         model.contextSize = ctxOverride > 0 ? ctxOverride : 8192
         model.kvBytesPerToken = (kvOverride == 1) ? 131_072 : ((kvOverride == 2) ? 69_632 : 32_768)
-        model.maxTokens = 512
-        model.temperature = 0
-        model.topP = 1
+        let savedMaxTok = defaults.integer(forKey: "sandrune.tune.maxTokens")
+        model.maxTokens = savedMaxTok > 0 ? Int32(savedMaxTok) : 1024
+        model.temperature = defaults.object(forKey: "sandrune.tune.temperature") == nil
+            ? 0.7
+            : Float(defaults.double(forKey: "sandrune.tune.temperature"))
+        model.topP = 0.9
+        model.useCustomRemoteSampling = defaults.bool(forKey: "sandrune.tune.useCustomRemoteSampling")
         model.appearance = SilicaAppearance(rawValue: UserDefaults.standard.string(forKey: "phoneTheme") ?? "") ?? .system
         _model = StateObject(wrappedValue: model)
     }
 
-    public var body: some View {
+    private var baseAppView: some View {
         SandruneMobileAppView(viewModel: model)
             .environment(\.sandruneDictation, toggleDictation)
             .environment(\.sandruneVoiceListening, voice.state == .listening)
-            .onChange(of: model.promptDraft) { draft in
+            .onChange(of: model.promptDraft) { (draft: String) in
                 if draft != expectedDraft { voice.cancel() }
             }
-            .onChange(of: model.loadedModelID) { id in
+            .onChange(of: model.loadedModelID) { (id: String?) in
                 savedID = id ?? ""
             }
-            .onChange(of: model.appearance) { appearance in
+    }
+
+    private var tunePersistedView: some View {
+        baseAppView
+            .onChange(of: model.contextSize) { (val: UInt32) in
+                UserDefaults.standard.set(Int(val), forKey: "sandrune.tune.contextSize")
+            }
+            .onChange(of: model.maxTokens) { (val: Int32) in
+                UserDefaults.standard.set(Int(val), forKey: "sandrune.tune.maxTokens")
+            }
+            .onChange(of: model.temperature) { (val: Float) in
+                UserDefaults.standard.set(Double(val), forKey: "sandrune.tune.temperature")
+            }
+    }
+
+    public var body: some View {
+        tunePersistedView
+            .onChange(of: model.useCustomRemoteSampling) { (val: Bool) in
+                UserDefaults.standard.set(val, forKey: "sandrune.tune.useCustomRemoteSampling")
+            }
+            .onChange(of: model.appearance) { (appearance: SilicaAppearance) in
                 UserDefaults.standard.set(appearance.rawValue, forKey: "phoneTheme")
             }
-            .onChange(of: phase) { phase in
+            .onChange(of: phase) { (phase: ScenePhase) in
                 if phase == .background || (phase == .inactive && voice.state == .listening) {
                     voice.cancel()
                 } else if phase == .active {
@@ -78,7 +102,7 @@ import SwiftUI
                 let preferred = model.models.first { $0.id == savedID }
                 if let item = preferred {
                     await model.loadModel(item)
-                } else if model.models.isEmpty {
+                } else if model.models.isEmpty && !model.hasActiveInferenceTarget {
                     model.selectedTab = .models
                 }
             }

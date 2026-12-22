@@ -33,6 +33,7 @@ import ipaddress
 import json
 import math
 import os
+import secrets
 import platform
 import random
 import re
@@ -1794,7 +1795,7 @@ def cmd_models(args):
 
     print(f"=== LOCAL MODELS (safe memory budget ~{safe_budget:.1f} GiB on {mem['total']:.1f} GiB host) ===")
     if not entries:
-        print("  (none found)")
+        print("  (none found)  Try: sandrunes discover  or  sandrunes pull qwen3:4b")
         return
     for sz, f, note in entries:
         gb = sz / (1024.0 ** 3)
@@ -3510,7 +3511,112 @@ def _apply_serve_recipe(args, *, recipe_mode: str, explicit: set[str], model_pat
     return merged
 
 
+def _daemon_manifest_path(port: int) -> Path:
+    d = _cache_dir() / "daemons"
+    d.mkdir(parents=True, exist_ok=True)
+    return d / f"port-{int(port)}.json"
+
+
+def _pid_command_line(pid: int) -> str | None:
+    if pid <= 0:
+        return None
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return None
+    if sys.platform != "win32":
+        proc = Path(f"/proc/{pid}/cmdline")
+        if proc.is_file():
+            try:
+                raw = proc.read_bytes()
+                return raw.replace(b"\x00", b" ").decode("utf-8", errors="replace").strip()
+            except OSError:
+                return None
+        try:
+            cp = subprocess.run(
+                ["ps", "-p", str(pid), "-o", "command="],
+                capture_output=True, text=True, timeout=3, check=False,
+            )
+            if cp.returncode == 0 and cp.stdout.strip():
+                return cp.stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            return None
+    return None
+
+
+def _read_daemon_manifest(port: int) -> dict | None:
+    mp = _daemon_manifest_path(port)
+    if mp.is_symlink() or not mp.is_file():
+        return None
+    try:
+        obj = json.loads(mp.read_text(encoding="utf-8"))
+        return obj if isinstance(obj, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _write_daemon_manifest(port: int, payload: dict) -> Path:
+    mp = _daemon_manifest_path(port)
+    _atomic_write_text_0600(mp, json.dumps(payload, sort_keys=True) + "\n", encoding="utf-8", mode=0o600)
+    return mp
+
+
+def _serve_daemon_status(port: int, *, stop: bool = False) -> None:
+    mp = _daemon_manifest_path(port)
+    rec = _read_daemon_manifest(port)
+    if rec is None:
+        print(f"No SandRunes daemon manifest recorded for port {port}.")
+        if stop:
+            raise SystemExit(1)
+        return
+    pid = int(rec.get("pid") or 0)
+    expected_fp = str(rec.get("cmd_fingerprint") or "")
+    live_cmd = _pid_command_line(pid)
+    if not live_cmd:
+        mp.unlink(missing_ok=True)
+        print(f"Cleaned stale daemon manifest for port {port} (pid {pid} not running).")
+        if stop:
+            raise SystemExit(1)
+        return
+    if expected_fp and expected_fp not in live_cmd:
+        raise SystemExit(
+            f"ERROR: refusing action on pid {pid} (port {port}): command fingerprint mismatch."
+        )
+    if not stop:
+        print(json.dumps({
+            "running": True,
+            "port": port,
+            "pid": pid,
+            "alias": rec.get("alias"),
+            "host": rec.get("host"),
+            "started_at": rec.get("started_at"),
+        }, sort_keys=True))
+        return
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError as exc:
+        raise SystemExit(f"ERROR: failed to SIGTERM pid {pid}: {exc}")
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        if _pid_command_line(pid) is None:
+            break
+        time.sleep(0.1)
+    if _pid_command_line(pid) is not None:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError as exc:
+            raise SystemExit(f"ERROR: failed to SIGKILL pid {pid}: {exc}")
+    mp.unlink(missing_ok=True)
+    print(f"Stopped SandRunes server on port {port} (pid {pid}).")
+
+
 def cmd_serve(args):
+    if getattr(args, "status", False):
+        _serve_daemon_status(int(args.port), stop=False)
+        return
+    if getattr(args, "stop", False):
+        _serve_daemon_status(int(args.port), stop=True)
+        return
     dev_sel = validate_device_arg(getattr(args, "device", "auto"))
     if getattr(args, "router", False):
         _serve_router_mode(args, dev_sel)
@@ -4226,6 +4332,24 @@ def cmd_serve(args):
             )
         print(f"Starting llama-server in foreground on {format_host_port(host, args.port)}...")
         child = subprocess.Popen(exec_args, env=fg_env)
+        child_pid = getattr(child, "pid", None)
+        lock_file = _daemon_manifest_path(args.port).with_suffix(".lock")
+        lock_fd = None
+        if isinstance(child_pid, int) and child_pid > 0:
+            try:
+                lock_fd = os.open(str(lock_file), os.O_RDWR | os.O_CREAT, 0o600)
+                if fcntl is not None:
+                    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                _write_daemon_manifest(args.port, {
+                    "pid": child_pid,
+                    "port": int(args.port),
+                    "host": host,
+                    "alias": args.alias,
+                    "cmd_fingerprint": str(exec_args[0]),
+                    "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                })
+            except OSError as exc:
+                print(f"WARN: could not write daemon manifest for port {args.port}: {exc}", file=sys.stderr)
         prev_sigterm = signal.getsignal(signal.SIGTERM)
 
         def _forward_sigterm(_signum, _frame) -> None:
@@ -4255,6 +4379,19 @@ def cmd_serve(args):
             signal.signal(signal.SIGTERM, prev_sigterm)
             if advertiser is not None:
                 advertiser.stop()
+            try:
+                cur_m = _read_daemon_manifest(args.port)
+                if cur_m and int(cur_m.get("pid") or 0) == child.pid:
+                    _daemon_manifest_path(args.port).unlink(missing_ok=True)
+            except OSError as exc:
+                print(f"WARN: failed to clear daemon manifest: {exc}", file=sys.stderr)
+            if lock_fd is not None:
+                try:
+                    if fcntl is not None:
+                        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                    os.close(lock_fd)
+                except OSError as exc:
+                    print(f"WARN: failed to release daemon lock: {exc}", file=sys.stderr)
         if rc != 0:
             raise SystemExit(rc if rc > 0 else 1)
         return
@@ -4368,10 +4505,11 @@ def cmd_serve(args):
             print(f"Started LaunchAgent {plist_label} on {format_host_port(host, args.port)}")
         return
 
-    if sys.platform == "darwin" and args.start and not args.dry_run and shutil.which("systemctl") is None:
+    if sys.platform == "darwin" and not args.dry_run and shutil.which("systemctl") is None:
         raise SystemExit(
-            "ERROR: systemd user services are unavailable on macOS; "
-            "pass --foreground to run directly or --launchd --start to install and start a macOS LaunchAgent."
+            "ERROR: systemd user services are unavailable on macOS.\n"
+            f"  Run directly:       sandrunes serve {shlex.quote(str(args.model))} --foreground\n"
+            f"  Install LaunchAgent: sandrunes serve {shlex.quote(str(args.model))} --launchd --start"
         )
 
     unit_name = f"sandrune-{args.alias}.service"
@@ -4434,6 +4572,11 @@ WantedBy=default.target
         print(f"Backed up existing unit to {bak}", file=sys.stderr)
     _atomic_write_bytes_0600(unit_path, unit_bytes, mode=0o600)
     print(f"Wrote {unit_path} (profile={profile}, MemoryHigh={mem_high}G, MemoryMax={mem_max}G)")
+    if not args.start:
+        print(
+            f"Start now with: systemctl --user daemon-reload && systemctl --user enable --now {unit_name} "
+            "(or run directly with --foreground)"
+        )
     if args.start:
         try:
             subprocess.run(["systemctl", "--user", "daemon-reload"], check=True, capture_output=True, text=True)
@@ -5614,11 +5757,59 @@ def cmd_model_lifecycle(args):
 def cmd_rm(args):
     """Safely remove a local GGUF file inside models_dir."""
     hub = _load_planner_module("hub_cli")
+    if not args.dry_run and not getattr(args, "yes", False):
+        if not sys.stdin.isatty():
+            raise SystemExit(
+                f"ERROR: refusing to remove {args.model!r} non-interactively without --yes (preview with --dry-run)."
+            )
+        try:
+            ans = input(f"Remove local model {args.model!r}? [y/N]: ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            raise SystemExit("\nAborted.")
+        if ans not in ("y", "yes"):
+            raise SystemExit("Aborted.")
     try:
         res = hub.remove_local_model(args.model, models_dir=args.models_dir, dry_run=args.dry_run)
     except Exception as exc:
         raise SystemExit(f"ERROR: {exc}")
     print(json.dumps(res, indent=2, sort_keys=True) if not args.json else json.dumps(res, sort_keys=True))
+
+
+def cmd_pair(args):
+    """Emit a 2-role sandrunes://pair capability URI (chat or admin)."""
+    ss = _load_planner_module("session_store")
+    raw_host = args.host
+    if raw_host in ("127.0.0.1", "::1", "localhost") and getattr(args, "tailnet", False):
+        mesh_mod = _load_mesh_module()
+        ts_ip = mesh_mod.detect_local_tailnet_ip() if mesh_mod is not None else None
+        if not ts_ip:
+            raise SystemExit("ERROR: --tailnet requires an active Tailnet IPv4 (100.64.0.0/10)")
+        raw_host = ts_ip
+    tok = args.token
+    if tok == "auto":
+        tok = f"sr_{args.role}_{secrets.token_urlsafe(24)}"
+    uri = ss.build_pairing_uri(
+        host=raw_host,
+        port=int(args.port),
+        role=args.role,
+        token=tok,
+        name=args.name,
+        scheme=args.scheme,
+    )
+    out = {
+        "uri": uri,
+        "role": args.role,
+        "host": raw_host,
+        "port": int(args.port),
+        "scheme": args.scheme,
+        "has_token": bool(tok),
+    }
+    if args.json:
+        print(json.dumps(out, sort_keys=True))
+    else:
+        print(f"Role : {args.role}")
+        print(f"URI  : {uri}")
+        print("Paste this URI into SandRunes Web GUI, iPhone/iPad, or Android 'Add Tailnet / LAN Host'.")
 
 
 def cmd_launch(args):
@@ -5752,6 +5943,17 @@ def cmd_ui(args):
         _warn_weak_token("--auth-token", auth_token)
         if args.port < 1 or args.port > 65535:
             raise SystemExit(f"ERROR: invalid --port {args.port} (must be 1..65535)")
+        env_prefix_set = bool(
+            (os.environ.get("SANDRUNES_UI_PREFIX") or os.environ.get("SANDRUNE_UI_PREFIX") or "").strip()
+        )
+        if args.prefix is None and not env_prefix_set:
+            try:
+                cur_st = ui_mod.ui_status(prefix=None)
+                if not cur_st.get("installed"):
+                    print("SandRunes Web GUI not yet installed; installing verified bundle to user data dir...", file=sys.stderr)
+                    ui_mod.ui_install(prefix=None)
+            except (OSError, ValueError, RuntimeError, FileNotFoundError) as exc:
+                raise SystemExit(f"ERROR: auto-install failed: {exc}")
         try:
             rc = ui_mod.serve_ui(
                 host=host,
@@ -6074,25 +6276,59 @@ def cmd_chat(args):
 
     # Interactive unified multi-turn chat REPL
     session = args.session or "chat-repl"
-    history = []
+    ss_mod = None
+    if getattr(args, "session", None):
+        try:
+            ss_mod = _load_planner_module("session_store")
+            loaded = ss_mod.read_session_events(session, after_seq=0, limit=80)
+            history = []
+            for ev in loaded.get("events", []):
+                src = ev.get("source")
+                pl = ev.get("payload") or {}
+                txt = pl.get("text") if isinstance(pl, dict) else str(pl)
+                if src in ("user", "assistant") and isinstance(txt, str) and txt.strip():
+                    history.append({"role": src, "content": txt})
+        except (OSError, ValueError, RuntimeError, ImportError) as exc:
+            print(f"WARN: durable session resume unavailable ({exc})", file=sys.stderr)
+            history = []
+            ss_mod = None
+    else:
+        history = []
     is_tty = sys.stdin.isatty()
     had_failure = False
+    target_label = f"peer={args.peer}" if getattr(args, "peer", None) else args.server
+    if is_tty and not args.json:
+        print(
+            f"SandRunes chat | target: {target_label} | session: {session} | "
+            "type /help for commands, /reset to clear, /quit to exit"
+        )
     while True:
         try:
             line = input("you> " if (is_tty and not args.json) else "")
-        except EOFError:
+        except (EOFError, KeyboardInterrupt):
+            if is_tty and not args.json:
+                print()
             break
         text = line.strip()
         if not text:
             continue
         if text in ("quit", "exit", "/quit", "/exit"):
             break
+        if text == "/help":
+            if not args.json:
+                print("Commands: /help  /reset (clear history & sandbox)  /quit (exit)")
+            continue
         if text == "/reset":
             history.clear()
             code_mode.clear_session(session)
             if not args.json:
                 print("[chat history and sandbox session reset]")
             continue
+        if ss_mod is not None:
+            try:
+                ss_mod.append_session_event(session, "user", {"text": text, "target": target_label})
+            except (OSError, ValueError) as exc:
+                print(f"WARN: session write failed ({exc})", file=sys.stderr)
         try:
             report = code_mode.run_unified_chat_turn(
                 text,
@@ -6129,6 +6365,19 @@ def cmd_chat(args):
             if report.get("reasoning_content"):
                 asst_entry["reasoning_content"] = report["reasoning_content"]
             history.append(asst_entry)
+            if ss_mod is not None:
+                try:
+                    if report.get("reasoning_content"):
+                        ss_mod.append_session_event(
+                            session, "model:thinking", {"text": report["reasoning_content"]}, event_type="thinking"
+                        )
+                    for step in report.get("steps") or []:
+                        ss_mod.append_session_event(session, "sandbox:sr", step, event_type="code_step")
+                    ss_mod.append_session_event(
+                        session, "assistant", {"text": report["answer"], "used_code": bool(report.get("used_code"))}
+                    )
+                except (OSError, ValueError) as exc:
+                    print(f"WARN: session write failed ({exc})", file=sys.stderr)
         else:
             had_failure = True
     if had_failure and not is_tty:
@@ -6226,6 +6475,14 @@ def main():
     ap = argparse.ArgumentParser(
         prog=prog_name,
         description="SandRunes - Multi-Vendor Local AI Inference Control Plane (CLI: sandrunes; alias: sandrune)",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Workflow tiers:\n"
+            "  Start     : discover, pull, run, serve, chat, ui\n"
+            "  Inspect   : doctor, models, recommend, advise, ceiling\n"
+            "  Mesh      : node, router, peers (mesh), pair, split, rpc, fleet\n"
+            "  Lab & Ops : bench, prof, quantize, optimize, prove, evolve, baremetal\n"
+        ),
     )
     sub = ap.add_subparsers(dest="subcmd", required=True)
     sub.add_parser("evolve", help="Discover a compute backend and run native kernel search").set_defaults(fn=cmd_evolve)
@@ -6301,14 +6558,14 @@ def main():
     pmcp_tl.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
     pmcp_tl.set_defaults(fn=cmd_mcp)
 
-    pd = sub.add_parser("doctor")
+    pd = sub.add_parser("doctor", help="Hardware, Vulkan/Metal/CUDA, UMA, thermal, and cache diagnostics")
     pd.add_argument("--coopmat", action="store_true", help="Inspect Vulkan capabilities through SandRunes Mesa AGX 0x6f ICD")
     pd.add_argument("--device", default="auto", help="Select GPU device (auto, Vulkan0, Vulkan1, MTL0, CPU)")
     pd.add_argument("--model", default=None, help="Run model-specific admission check against a local GGUF file")
     pd.add_argument("--ctx", type=int, default=16384, help="Context length for --model admission check (default: 16384)")
     pd.set_defaults(fn=cmd_doctor)
 
-    pm = sub.add_parser("models")
+    pm = sub.add_parser("models", help="List local GGUF, .kloop, and .keng models with memory fit verdicts")
     pm.add_argument("dir", nargs="?", default=None)
     pm.set_defaults(fn=cmd_models)
 
@@ -6327,7 +6584,7 @@ def main():
     pr.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
     pr.set_defaults(fn=cmd_recommend)
 
-    pa = sub.add_parser("advise")
+    pa = sub.add_parser("advise", help="Inspect a GGUF model against host memory and bandwidth (or recommend when omitted)")
     pa.add_argument("model", nargs="?", default=None, help="GGUF model to inspect (omit to recommend best latest model for this machine)")
     pa.add_argument("--device", default="auto", help="Select GPU device (auto, Vulkan0, Vulkan1, MTL0, CPU)")
     pa.add_argument("--task", default="general", choices=tasks, help="Target workload when recommending without a model")
@@ -6380,10 +6637,10 @@ def main():
     pceil.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
     pceil.set_defaults(fn=cmd_ceiling)
 
-    pw = sub.add_parser("waybar")
+    pw = sub.add_parser("waybar", help="Emit live Waybar JSON HUD status (active server, UMA, power)")
     pw.set_defaults(fn=cmd_waybar)
 
-    pb = sub.add_parser("bench")
+    pb = sub.add_parser("bench", help="Benchmark llama-bench throughput with optional --compare-stock and ABBA gates")
     pb.add_argument("model")
     pb.add_argument("--device", default="auto", help="Select GPU device (auto, Vulkan0, Vulkan1, MTL0)")
     pb.add_argument("--pp", default="16,512", help="Prompt sizes (comma-separated ints, default: 16,512)")
@@ -6403,7 +6660,7 @@ def main():
     pb.add_argument("--coopmat", action="store_true", help="Enable SandRunes Mesa Honeykrisp AGX 0x6f matrix cores")
     pb.set_defaults(fn=cmd_bench)
 
-    pp = sub.add_parser("prof")
+    pp = sub.add_parser("prof", help="Profile GPU kernel timestamps and shader register stats (SANDRUNE_PROF=1)")
     pp.add_argument("model")
     pp.add_argument("--device", default="auto", help="Select GPU device (auto, Vulkan0, Vulkan1, MTL0)")
     pp.add_argument("--pp", type=int, default=64)
@@ -6413,94 +6670,105 @@ def main():
     pp.add_argument("--coopmat", action="store_true")
     pp.set_defaults(fn=cmd_prof)
 
-    ps = sub.add_parser("serve")
-    ps.add_argument("model", nargs="?", default=None)
-    ps.add_argument("--alias", default=None)
-    ps.add_argument("--router", action="store_true", help="Start llama-server in multi-model LRU router mode (--models-dir/--models-max)")
-    ps.add_argument("--models-dir", default=None, metavar="DIR", help="Model directory for --router mode")
-    ps.add_argument("--models-max", type=int, default=4, help="Max simultaneously loaded models in --router mode (default: 4)")
-    ps.add_argument("--models-preset", default=None, metavar="PATH", help="INI preset file for --router mode")
-    ps.add_argument("--models-memory-margin", type=int, default=None, metavar="MIB", help="Free VRAM/RAM margin per device in --router mode")
-    ps.add_argument("--sleep-idle-seconds", type=int, default=None, metavar="SEC", help="Unload idle models after N seconds in --router mode")
-    ps.add_argument("--device", default="auto", help="Select GPU/NPU device (auto, Vulkan0, MTL0, CUDA0, ROCm0, SYCL0, OpenCL0, HTP0, OpenVINO0, CPU)")
-    ps.add_argument("--host", default="127.0.0.1")
-    ps.add_argument("--port", type=int, default=8080)
-    ps.add_argument("--cors-origins", default=None, help="Comma-separated allowed CORS origins passed to llama-server (default: 'localhost' for loopback binds, which enables the DNS-rebinding and CSRF guards; '*', the upstream default, disables them)")
-    ps.add_argument("--ctx", type=int, default=16384)
-    ps.add_argument(
-        "--kv-type", default="auto",
-        help="KV cache type (default: auto -- f16 when <=0.5 GiB, else q8_0; "
-             "set SANDRUNE_KV_AUTO_POLICY='{\"kld\":..,\"ppl_delta_pct\":..,\"niah\":..}' to auto-policy "
-             "q4_0/iq4_nl/SPH/SKVP behind that quality budget)",
-    )
-    ps.add_argument("--mmproj", default=None, help="Optional multimodal projector GGUF")
-    ps.add_argument("--parallel", "-np", type=int, default=1, help="Server slots 1..16 (default 1). --ctx is the TOTAL context, split across slots; fails closed if weights + KV do not fit")
-    ps.add_argument("--batch-size", "-b", type=int, default=None, help="Logical batch size (default: 512 on AC, 256 on battery)")
-    ps.add_argument("--ubatch-size", "-ub", type=int, default=None, help="Physical micro-batch (default 128); raises the KV/SWA estimate and is fit-checked")
-    ps.add_argument("--cache-ram", default="auto", help="Host prompt-cache MiB: 'auto' (default; half of remaining safe headroom, max 2048, off if < 256), 0 = off, or MiB. Unbounded (-1) is refused on UMA")
-    ps.add_argument("--cache-reuse", type=int, default=None, help="Min chunk size (tokens) to reuse from the cache via KV shifting (server default when omitted)")
-    ps.add_argument("--cache-idle-slots", action=argparse.BooleanOptionalAction, default=None, help="Save idle slots to the prompt cache (requires --cache-ram > 0)")
-    ps.add_argument("--ctx-checkpoints", type=int, default=None, help="Max context checkpoints per slot, 0..64 (server default when omitted)")
-    ps.add_argument("--ctx-overflow", choices=["error", "shift"], default=None, help="When the prompt reaches --ctx: 'error' (default, explicit API error, history never silently dropped) or 'shift' (opt-in context shift)")
-    ps.add_argument("--ctx-shift", action="store_true", help="Alias for --ctx-overflow shift (silently drops the oldest tokens)")
-    ps.add_argument("--kv-policy", default=None, help="Per-layer KV policy file (SANDRUNE_KV_POLICY)")
-    ps.add_argument("--moe-cache-mib", type=int, default=None, help="GPU cache MiB for MoE experts kept on the CPU (MoE GGUF only)")
-    ps.add_argument("--moe-cache-cpu-share", type=float, default=None, help="Share 0..1 of MoE cache misses computed on the CPU (MoE GGUF only)")
-    ps.add_argument("--spec-draft-n-max", type=int, default=None, help="Max drafted tokens per round (requires --draft-model)")
-    ps.add_argument("--spec-draft-n-min", type=int, default=None, help="Min drafted tokens per round (requires --draft-model)")
-    ps.add_argument("--spec-draft-p-min", type=float, default=None, help="Min draft token probability 0..1 (requires --draft-model)")
-    ps.add_argument("--spec-draft-ubatch", type=int, default=None, help="Draft context micro-batch (requires --draft-model)")
-    ps.add_argument("--spec-draft-threads", type=int, default=None, help="Draft CPU threads (requires --draft-model)")
-    ps.add_argument("--spec-draft-place", default=None, choices=list(SERVE_SPEC_DRAFT_PLACEMENTS),
-                    help="Opt-in SP-07 draft placement: gpu (target device), second-gpu, cpu, auto "
-                         "(second-gpu if it fits, else cpu for small drafters); env SANDRUNE_SPEC_DRAFT_PLACE")
-    ps.add_argument("--draft-model", "-md", default=None, help="Optional speculative / DFlash-2 draft model GGUF")
-    ps.add_argument("--draft-vocab-limit", type=int, default=None, help="Optional lossless draft LM-head top-M vocab cap for every full-vocab drafter (DFlash-2, EAGLE-3, DSpark, Qwen4 MTP; SANDRUNE_DRAFT_VOCAB_LIMIT)")
-    ps.add_argument("--spec-type", default=None, help="Optional speculative type override (default: inferred from draft GGUF metadata)")
-    ps.add_argument("--moe-k", type=int, default=None, help="Override MoE active experts per token (width scaling k=n)")
-    ps.add_argument("--moe-k-schedule", default=None, help="Per-layer MiniCPM5-MoE k(l) CSV schedule (MINICPM5_LAYER_K_SCHEDULE)")
-    ps.add_argument("--loop", default=None, help="Attach .kloop v2/v3 looped-depth adapter")
-    ps.add_argument(
-        "--loop-plan", "--kloop-plan", "--loop-pass-spec",
-        dest="loop_plan", default=None,
-        help="Select .kloop v3 plan (fixed, auto, 0/easy/tier=0, 1/medium/tier=1, 2/hard/tier=2; maps to MINICPM5_LOOP_PASS_SPEC)",
-    )
-    ps.add_argument("--loop-passes", type=int, default=None, help="Number of recurrent loop passes T (1..16)")
-    ps.add_argument("--loop-repulsion-beta", type=float, default=None, help="Cumulative cross-pass MoE expert repulsion beta (MINICPM5_LOOP_REPULSION_BETA)")
-    ps.add_argument("--engram", default=None, help="Attach zero-VRAM CPU-resident .keng Engram v2 table")
-    ps.add_argument(
+    ps = sub.add_parser("serve", help="Serve a GGUF model with auto-tuned llama-server (use --foreground or --status/--stop)")
+    ps_basic = ps.add_argument_group("Basic & Lifecycle")
+    ps_basic.add_argument("model", nargs="?", default=None)
+    ps_basic.add_argument("--status", action="store_true", help="Check status of a SandRunes foreground daemon recorded for --port")
+    ps_basic.add_argument("--stop", action="store_true", help="Gracefully stop a SandRunes foreground daemon recorded for --port")
+    ps_basic.add_argument("--alias", default=None)
+    ps_basic.add_argument("--device", default="auto", help="Select GPU/NPU device (auto, Vulkan0, MTL0, CUDA0, ROCm0, SYCL0, OpenCL0, HTP0, OpenVINO0, CPU)")
+    ps_basic.add_argument("--host", default="127.0.0.1")
+    ps_basic.add_argument("--port", type=int, default=8080)
+    ps_basic.add_argument(
         "--sampling",
         choices=["auto", "thinking", "coding", "instruct", "official", "off"],
         default="auto",
         help="Apply model sampling flags (default: auto; 'official' restores raw vendor flags such as Cascade-3 --top-k 0)",
     )
-    ps.add_argument("--profile", choices=["auto", "ac", "battery"], default="auto")
-    ps.add_argument("--coopmat", action="store_true", help="Enable SandRunes Mesa Honeykrisp AGX 0x6f matrix cores")
-    ps.add_argument(
+    ps_basic.add_argument("--profile", choices=["auto", "ac", "battery"], default="auto")
+    ps_basic.add_argument("--coopmat", action="store_true", help="Enable SandRunes Mesa Honeykrisp AGX 0x6f matrix cores")
+    ps_basic.add_argument(
         "--recipe", default="off",
         help="Opt-in receipt-backed recipe auto-config (TP-05/SV-13): off (default), auto (look up this model on this device), or a recipe id; explicit flags win; see `sandrunes recipes`",
     )
-    ps.add_argument("--force", action="store_true", help="Overwrite existing unit/launcher without creating .bak")
-    ps.add_argument("--dry-run", action="store_true")
-    ps.add_argument("--start", action="store_true")
-    ps.add_argument("--launchd", action="store_true", help="Write/manage a macOS LaunchAgent plist instead of a Linux systemd unit")
-    ps.add_argument("--foreground", action="store_true", help="Run llama-server directly in the foreground")
-    ps.add_argument("--share", action="store_true", help="Share this inference server over Tailnet/LAN and advertise _sandrune._tcp")
-    ps.add_argument("--share-scope", choices=["tailnet", "lan"], default="tailnet", help="Network scope for --share (default: tailnet)")
-    ps.add_argument("--share-token", default=None, help="Bearer API key for --share (pass 'auto' to generate a token via LLAMA_API_KEY)")
-    ps.add_argument("--share-name", default=None, help="Display name advertised on the SandRunes mesh")
-    ps.add_argument("--no-mdns", action="store_true", help="Disable automatic LAN _sandrune._tcp mDNS advertisement")
-    ps.add_argument("--mesh-split", action="store_true", help="Auto-split model layers across eligible mesh nodes via ggml-rpc")
-    ps.add_argument("--split-strategy", choices=["auto", "min-latency", "balanced-pipeline", "memory-weighted"], default="auto", help="Partitioning strategy for --mesh-split")
-    ps.add_argument("--rpc-nodes", default=None, help="Explicit comma-separated LAN/Tailnet ggml-rpc worker endpoints")
-    ps.add_argument("--tensor-split", default=None, help="Explicit comma-separated --tensor-split weights matching --rpc-nodes")
-    ps.add_argument("--allow-derp", action="store_true", help="Permit DERP-relayed nodes in --mesh-split (slow)")
-    ps.add_argument("--prefix-index-dir", default=None, metavar="DIR", help="Persistent prefix index directory (SANDRUNE_PREFIX_INDEX_DIR)")
-    ps.add_argument("--autotune-db", default=None, metavar="PATH", help="Autotune database path (SANDRUNE_AUTOTUNE_DB)")
-    ps.add_argument("--autoconfig", dest="autoconfig_explicit", action="store_true", help="Require live host & GGUF autoconfig (default: enabled automatically)")
-    ps.add_argument("--no-autoconfig", action="store_true", help="Disable automatic SV-13 host & GGUF self-tuning")
+    ps_basic.add_argument("--force", action="store_true", help="Overwrite existing unit/launcher without creating .bak")
+    ps_basic.add_argument("--dry-run", action="store_true")
+    ps_basic.add_argument("--start", action="store_true")
+    ps_basic.add_argument("--launchd", action="store_true", help="Write/manage a macOS LaunchAgent plist instead of a Linux systemd unit")
+    ps_basic.add_argument("--foreground", action="store_true", help="Run llama-server directly in the foreground")
+    ps_basic.add_argument("--autoconfig", dest="autoconfig_explicit", action="store_true", help="Require live host & GGUF autoconfig (default: enabled automatically)")
+    ps_basic.add_argument("--no-autoconfig", action="store_true", help="Disable automatic SV-13 host & GGUF self-tuning")
+
+    ps_mem = ps.add_argument_group("Memory, Context & KV")
+    ps_mem.add_argument("--router", action="store_true", help="Start llama-server in multi-model LRU router mode (--models-dir/--models-max)")
+    ps_mem.add_argument("--models-dir", default=None, metavar="DIR", help="Model directory for --router mode")
+    ps_mem.add_argument("--models-max", type=int, default=4, help="Max simultaneously loaded models in --router mode (default: 4)")
+    ps_mem.add_argument("--models-preset", default=None, metavar="PATH", help="INI preset file for --router mode")
+    ps_mem.add_argument("--models-memory-margin", type=int, default=None, metavar="MIB", help="Free VRAM/RAM margin per device in --router mode")
+    ps_mem.add_argument("--sleep-idle-seconds", type=int, default=None, metavar="SEC", help="Unload idle models after N seconds in --router mode")
+    ps_mem.add_argument("--ctx", type=int, default=16384)
+    ps_mem.add_argument(
+        "--kv-type", default="auto",
+        help="KV cache type (default: auto -- f16 when <=0.5 GiB, else q8_0; "
+             "set SANDRUNE_KV_AUTO_POLICY='{\"kld\":..,\"ppl_delta_pct\":..,\"niah\":..}' to auto-policy "
+             "q4_0/iq4_nl/SPH/SKVP behind that quality budget)",
+    )
+    ps_mem.add_argument("--mmproj", default=None, help="Optional multimodal projector GGUF")
+    ps_mem.add_argument("--parallel", "-np", type=int, default=1, help="Server slots 1..16 (default 1). --ctx is the TOTAL context, split across slots; fails closed if weights + KV do not fit")
+    ps_mem.add_argument("--batch-size", "-b", type=int, default=None, help="Logical batch size (default: 512 on AC, 256 on battery)")
+    ps_mem.add_argument("--ubatch-size", "-ub", type=int, default=None, help="Physical micro-batch (default 128); raises the KV/SWA estimate and is fit-checked")
+    ps_mem.add_argument("--cache-ram", default="auto", help="Host prompt-cache MiB: 'auto' (default; half of remaining safe headroom, max 2048, off if < 256), 0 = off, or MiB. Unbounded (-1) is refused on UMA")
+    ps_mem.add_argument("--cache-reuse", type=int, default=None, help="Min chunk size (tokens) to reuse from the cache via KV shifting (server default when omitted)")
+    ps_mem.add_argument("--cache-idle-slots", action=argparse.BooleanOptionalAction, default=None, help="Save idle slots to the prompt cache (requires --cache-ram > 0)")
+    ps_mem.add_argument("--ctx-checkpoints", type=int, default=None, help="Max context checkpoints per slot, 0..64 (server default when omitted)")
+    ps_mem.add_argument("--ctx-overflow", choices=["error", "shift"], default=None, help="When the prompt reaches --ctx: 'error' (default, explicit API error, history never silently dropped) or 'shift' (opt-in context shift)")
+    ps_mem.add_argument("--ctx-shift", action="store_true", help="Alias for --ctx-overflow shift (silently drops the oldest tokens)")
+    ps_mem.add_argument("--kv-policy", default=None, help="Per-layer KV policy file (SANDRUNE_KV_POLICY)")
+    ps_mem.add_argument("--moe-cache-mib", type=int, default=None, help="GPU cache MiB for MoE experts kept on the CPU (MoE GGUF only)")
+    ps_mem.add_argument("--moe-cache-cpu-share", type=float, default=None, help="Share 0..1 of MoE cache misses computed on the CPU (MoE GGUF only)")
+    ps_mem.add_argument("--prefix-index-dir", default=None, metavar="DIR", help="Persistent prefix index directory (SANDRUNE_PREFIX_INDEX_DIR)")
+    ps_mem.add_argument("--autotune-db", default=None, metavar="PATH", help="Autotune database path (SANDRUNE_AUTOTUNE_DB)")
+
+    ps_spec = ps.add_argument_group("Speculative & Adapters")
+    ps_spec.add_argument("--spec-draft-n-max", type=int, default=None, help="Max drafted tokens per round (requires --draft-model)")
+    ps_spec.add_argument("--spec-draft-n-min", type=int, default=None, help="Min drafted tokens per round (requires --draft-model)")
+    ps_spec.add_argument("--spec-draft-p-min", type=float, default=None, help="Min draft token probability 0..1 (requires --draft-model)")
+    ps_spec.add_argument("--spec-draft-ubatch", type=int, default=None, help="Draft context micro-batch (requires --draft-model)")
+    ps_spec.add_argument("--spec-draft-threads", type=int, default=None, help="Draft CPU threads (requires --draft-model)")
+    ps_spec.add_argument("--spec-draft-place", default=None, choices=list(SERVE_SPEC_DRAFT_PLACEMENTS),
+                         help="Opt-in SP-07 draft placement: gpu (target device), second-gpu, cpu, auto "
+                              "(second-gpu if it fits, else cpu for small drafters); env SANDRUNE_SPEC_DRAFT_PLACE")
+    ps_spec.add_argument("--draft-model", "-md", default=None, help="Optional speculative / DFlash-2 draft model GGUF")
+    ps_spec.add_argument("--draft-vocab-limit", type=int, default=None, help="Optional lossless draft LM-head top-M vocab cap for every full-vocab drafter (DFlash-2, EAGLE-3, DSpark, Qwen4 MTP; SANDRUNE_DRAFT_VOCAB_LIMIT)")
+    ps_spec.add_argument("--spec-type", default=None, help="Optional speculative type override (default: inferred from draft GGUF metadata)")
+    ps_spec.add_argument("--moe-k", type=int, default=None, help="Override MoE active experts per token (width scaling k=n)")
+    ps_spec.add_argument("--moe-k-schedule", default=None, help="Per-layer MiniCPM5-MoE k(l) CSV schedule (MINICPM5_LAYER_K_SCHEDULE)")
+    ps_spec.add_argument("--loop", default=None, help="Attach .kloop v2/v3 looped-depth adapter")
+    ps_spec.add_argument(
+        "--loop-plan", "--kloop-plan", "--loop-pass-spec",
+        dest="loop_plan", default=None,
+        help="Select .kloop v3 plan (fixed, auto, 0/easy/tier=0, 1/medium/tier=1, 2/hard/tier=2; maps to MINICPM5_LOOP_PASS_SPEC)",
+    )
+    ps_spec.add_argument("--loop-passes", type=int, default=None, help="Number of recurrent loop passes T (1..16)")
+    ps_spec.add_argument("--loop-repulsion-beta", type=float, default=None, help="Cumulative cross-pass MoE expert repulsion beta (MINICPM5_LOOP_REPULSION_BETA)")
+    ps_spec.add_argument("--engram", default=None, help="Attach zero-VRAM CPU-resident .keng Engram v2 table")
+
+    ps_mesh = ps.add_argument_group("Mesh, RPC & Security")
+    ps_mesh.add_argument("--cors-origins", default=None, help="Comma-separated allowed CORS origins passed to llama-server (default: 'localhost' for loopback binds, which enables the DNS-rebinding and CSRF guards; '*', the upstream default, disables them)")
+    ps_mesh.add_argument("--share", action="store_true", help="Share this inference server over Tailnet/LAN and advertise _sandrune._tcp")
+    ps_mesh.add_argument("--share-scope", choices=["tailnet", "lan"], default="tailnet", help="Network scope for --share (default: tailnet)")
+    ps_mesh.add_argument("--share-token", default=None, help="Bearer API key for --share (pass 'auto' to generate a token via LLAMA_API_KEY)")
+    ps_mesh.add_argument("--share-name", default=None, help="Display name advertised on the SandRunes mesh")
+    ps_mesh.add_argument("--no-mdns", action="store_true", help="Disable automatic LAN _sandrune._tcp mDNS advertisement")
+    ps_mesh.add_argument("--mesh-split", action="store_true", help="Auto-split model layers across eligible mesh nodes via ggml-rpc")
+    ps_mesh.add_argument("--split-strategy", choices=["auto", "min-latency", "balanced-pipeline", "memory-weighted"], default="auto", help="Partitioning strategy for --mesh-split")
+    ps_mesh.add_argument("--rpc-nodes", default=None, help="Explicit comma-separated LAN/Tailnet ggml-rpc worker endpoints")
+    ps_mesh.add_argument("--tensor-split", default=None, help="Explicit comma-separated --tensor-split weights matching --rpc-nodes")
+    ps_mesh.add_argument("--allow-derp", action="store_true", help="Permit DERP-relayed nodes in --mesh-split (slow)")
+
+    ps_exp = ps.add_argument_group("Experimental Kernel Toggles")
     for _flag, _dest, _env_var in SERVE_TIER13_BOOL_FLAGS:
-        ps.add_argument(_flag, dest=_dest, action="store_true", help=f"Enable {_env_var}=1")
+        ps_exp.add_argument(_flag, dest=_dest, action="store_true", help=f"Enable {_env_var}=1")
     ps.set_defaults(fn=cmd_serve)
 
     pat = sub.add_parser("autotune", help="Run or preview local KE-05/QT-07 hardware autotune into default cache DB")
@@ -6622,6 +6890,7 @@ def main():
     prm = sub.add_parser("rm", help="Safely remove a local GGUF file inside models_dir")
     prm.add_argument("model")
     prm.add_argument("--models-dir", default=None, metavar="DIR")
+    prm.add_argument("-y", "--yes", action="store_true", help="Skip interactive confirmation prompt")
     prm.add_argument("--dry-run", action="store_true")
     prm.add_argument("--json", action="store_true")
     prm.set_defaults(fn=cmd_rm)
@@ -6698,31 +6967,41 @@ def main():
     prec.add_argument("--device", default=None, help="Restrict the table to one device profile")
     prec.set_defaults(fn=cmd_recipes)
 
-    for peer_cmd in ("peers", "mesh"):
-        pm = sub.add_parser(peer_cmd, help="Discover, add, or remove LAN/Tailnet SandRunes inference peers")
-        pm.add_argument("--json", action="store_true", help="Output JSON")
-        pm.add_argument("--add", default=None, help="Save a Tailnet/LAN peer (host:port or http://host:port)")
-        pm.add_argument("--name", default=None, help="Display name for --add")
-        pm.add_argument("--token", default=None, help="Optional bearer token for --add (stored 0600; prefer --token-stdin/--token-file)")
-        pm.add_argument("--token-stdin", action="store_true", help="Read bearer token for --add from stdin (avoids argv/ps exposure)")
-        pm.add_argument("--token-file", default=None, help="Read bearer token for --add from a 0600 file (avoids argv/ps exposure)")
-        pm.add_argument("--control-token", default=None, help="Optional beacon control token for --add (stored 0600)")
-        pm.add_argument("--beacon-port", type=int, default=None, help="Optional beacon HTTP port for --add (default: 7331)")
-        pm.add_argument("--topology", action="store_true", help="Show full Tailnet + LAN beacon topology grouped by role")
-        pm.add_argument("--role", choices=["serving", "standby", "rpc-worker", "client-only", "tailnet-peer"], default=None, help="Filter topology by role")
-        pm.add_argument("--remove", default=None, help="Remove a saved peer by peer_id, host:port, or name")
-        pm.add_argument("--no-mdns", action="store_true", help="Skip LAN mDNS discovery")
-        pm.add_argument("--no-tailnet", action="store_true", help="Skip Tailscale peer discovery")
-        pm.add_argument("--no-local", action="store_true", help="Skip local loopback probe")
-        pm.add_argument("--timeout", type=float, default=1.2, help="Per-peer probe timeout in seconds (default: 1.2)")
-        pm.set_defaults(fn=cmd_peers)
+    pm = sub.add_parser("peers", aliases=["mesh"], help="Discover, add, or remove LAN/Tailnet SandRunes inference peers")
+    pm.add_argument("--json", action="store_true", help="Output JSON")
+    pm.add_argument("--add", default=None, help="Save a Tailnet/LAN peer (host:port or http://host:port)")
+    pm.add_argument("--name", default=None, help="Display name for --add")
+    pm.add_argument("--token", default=None, help="Optional bearer token for --add (stored 0600; prefer --token-stdin/--token-file)")
+    pm.add_argument("--token-stdin", action="store_true", help="Read bearer token for --add from stdin (avoids argv/ps exposure)")
+    pm.add_argument("--token-file", default=None, help="Read bearer token for --add from a 0600 file (avoids argv/ps exposure)")
+    pm.add_argument("--control-token", default=None, help="Optional beacon control token for --add (stored 0600)")
+    pm.add_argument("--beacon-port", type=int, default=None, help="Optional beacon HTTP port for --add (default: 7331)")
+    pm.add_argument("--topology", action="store_true", help="Show full Tailnet + LAN beacon topology grouped by role")
+    pm.add_argument("--role", choices=["serving", "standby", "rpc-worker", "client-only", "tailnet-peer"], default=None, help="Filter topology by role")
+    pm.add_argument("--remove", default=None, help="Remove a saved peer by peer_id, host:port, or name")
+    pm.add_argument("--no-mdns", action="store_true", help="Skip LAN mDNS discovery")
+    pm.add_argument("--no-tailnet", action="store_true", help="Skip Tailscale peer discovery")
+    pm.add_argument("--no-local", action="store_true", help="Skip local loopback probe")
+    pm.add_argument("--timeout", type=float, default=1.2, help="Per-peer probe timeout in seconds (default: 1.2)")
+    pm.set_defaults(fn=cmd_peers)
 
-    pl = sub.add_parser("preload")
+    ppair = sub.add_parser("pair", help="Generate a 2-role sandrunes://pair URI (chat or admin) for Web/Mobile onboarding")
+    ppair.add_argument("--host", default="127.0.0.1", help="Target host or IP (default: 127.0.0.1)")
+    ppair.add_argument("--tailnet", action="store_true", help="Use this machine's active Tailnet IPv4 when --host is loopback")
+    ppair.add_argument("--port", type=int, default=8090, help="Target port (default: 8090)")
+    ppair.add_argument("--role", choices=["chat", "admin"], default="chat", help="Capability role (default: chat)")
+    ppair.add_argument("--token", default="auto", help="Bearer token ('auto' generates a fresh token)")
+    ppair.add_argument("--name", default=None, help="Optional peer label")
+    ppair.add_argument("--scheme", choices=["http", "https"], default="http", help="Transport scheme (default: http)")
+    ppair.add_argument("--json", action="store_true", help="Output JSON")
+    ppair.set_defaults(fn=cmd_pair)
+
+    pl = sub.add_parser("preload", help="Run any GGML command with SandRunes shared library and environment")
     pl.add_argument("--coopmat", action="store_true", help="Enable SandRunes Mesa Honeykrisp AGX 0x6f matrix cores")
     pl.add_argument("cmd", nargs=argparse.REMAINDER)
     pl.set_defaults(fn=cmd_preload)
 
-    pbs = sub.add_parser("bootstrap")
+    pbs = sub.add_parser("bootstrap", help="Probe unseen hardware and emit a verified sandrunes.device_profile.v1 JSON")
     pbs.add_argument("--probe-json", default=None, help="Load raw unseen-chip probe JSON")
     pbs.add_argument(
         "--fixture",

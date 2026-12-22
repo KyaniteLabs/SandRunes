@@ -4643,6 +4643,12 @@ class SandruneRouterHTTPServer(http.server.ThreadingHTTPServer):
         self._shutdown_event = threading.Event()
         super().__init__(server_address, _RouterRequestHandler)
 
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError)):
+            return
+        super().handle_error(request, client_address)
+
     def get_topology(self, refresh: bool = False) -> dict[str, Any]:
         """Return a short-lived cached mesh topology (5s) to de-storm discovery.
 
@@ -4871,6 +4877,29 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
         origin_err = self._check_request_origin(is_post=False)
         if origin_err is not None:
             self._send_json(origin_err[0], {"error": origin_err[1]})
+            return
+        if path == "/api/sessions":
+            try:
+                import session_store as _ss  # noqa: PLC0415
+                self._send_json(200, {"sessions": _ss.list_sessions()})
+            except ImportError:
+                self._send_json(503, {"error": "session_store_unavailable"})
+            return
+        if path.startswith("/api/sessions/"):
+            try:
+                from urllib.parse import parse_qs as _parse_qs, urlsplit as _urlsplit
+                import session_store as _ss  # noqa: PLC0415
+                sid_raw = path[len("/api/sessions/"):].strip("/")
+                qs = _parse_qs(_urlsplit(self.path).query)
+                raw_after = (qs.get("after_seq") or ["0"])[0].strip()
+                if not raw_after.isdigit():
+                    self._send_json(400, {"error": "invalid_after_seq"})
+                    return
+                self._send_json(200, _ss.read_session_events(sid_raw, after_seq=int(raw_after)))
+            except ValueError as exc:
+                self._send_json(400, {"error": "invalid_session", "detail": str(exc)})
+            except ImportError:
+                self._send_json(503, {"error": "session_store_unavailable"})
             return
         if path in ("/v1/mesh/topology", "/v1/sandrune/topology"):
             topo = dict(srv.get_topology())
@@ -5121,6 +5150,28 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
                 return
         except OSError:
             self._send_json(400, {"error": "truncated_body"})
+            return
+        if path.startswith("/api/sessions/"):
+            try:
+                import session_store as _ss  # noqa: PLC0415
+                parts = [p for p in path[len("/api/sessions/"):].split("/") if p]
+                if len(parts) != 2 or parts[1] != "events":
+                    self._send_json(404, {"error": "not_found"})
+                    return
+                body_obj = json.loads(raw.decode("utf-8"))
+                if not isinstance(body_obj, dict):
+                    raise ValueError("JSON object required")
+                ev = _ss.append_session_event(
+                    parts[0],
+                    str(body_obj.get("source") or "user"),
+                    body_obj.get("payload", {}),
+                    event_type=str(body_obj.get("type") or "message"),
+                )
+                self._send_json(200, {"ok": True, "event": ev})
+            except (UnicodeDecodeError, ValueError, OSError) as exc:
+                self._send_json(400, {"error": "invalid_session_event", "detail": str(exc)})
+            except ImportError:
+                self._send_json(503, {"error": "session_store_unavailable"})
             return
         if path == "/v1/audio/transcriptions":
             # Multipart audio transcription proxy: preserve exact Content-Type boundary & raw bytes.

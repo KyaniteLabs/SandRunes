@@ -639,6 +639,7 @@ def check_structural_invariants(errors: list[str], pkg_ver: str | None) -> None:
         "tools/sandrune/mcp_bridge.py",
         "tools/sandrune/ui_server.py",
         "tools/sandrune/ui_mesh_bridge.py",
+        "tools/sandrune/session_store.py",
         "tools/sandrune/ui_assets/index.html",
         "tools/sandrune/local_stt.py",
         "tools/sandrune/bench_matrix.py",
@@ -688,6 +689,7 @@ def check_structural_invariants(errors: list[str], pkg_ver: str | None) -> None:
             "_handle_auth_login",
             "_handle_auth_logout",
             "_handle_mcp_post",
+            "_handle_sessions_post",
         ):
             # Code Mode and the MCP bridge are loopback-ONLY: the tailnet-aware _peer_allowed fallback
             # must never substitute for the strict _is_loopback_peer gate on these two handlers.
