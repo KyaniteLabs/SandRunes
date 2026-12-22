@@ -318,14 +318,19 @@ fun SandruneMobileApp(
                 scope.launch {
                     val startMs = System.nanoTime()
                     if (remotePeer != null) {
-                        val meshHistory = buildList {
+                        val meshHistory = buildList<tech.kyanitelabs.sandrune.SandruneMeshClient.MeshChatMessage> {
                             for (m in priorHistory) {
                                 if (m.role == ChatRole.USER) {
-                                    add(tech.kyanitelabs.sandrune.MeshChatMessage(role = "user", content = m.content))
+                                    add(
+                                        tech.kyanitelabs.sandrune.SandruneMeshClient.MeshChatMessage(
+                                            role = "user",
+                                            content = m.content
+                                        )
+                                    )
                                 } else if (m.role == ChatRole.ASSISTANT) {
                                     val cleanContent = if (m.content == "[Reached max token limit while thinking - raise Max Tokens in Settings]") "" else m.content
                                     add(
-                                        tech.kyanitelabs.sandrune.MeshChatMessage(
+                                        tech.kyanitelabs.sandrune.SandruneMeshClient.MeshChatMessage(
                                             role = "assistant",
                                             content = cleanContent,
                                             reasoningContent = m.reasoningContent
@@ -333,22 +338,29 @@ fun SandruneMobileApp(
                                     )
                                 }
                             }
-                            add(tech.kyanitelabs.sandrune.MeshChatMessage(role = "user", content = prompt))
+                            add(
+                                tech.kyanitelabs.sandrune.SandruneMeshClient.MeshChatMessage(
+                                    role = "user",
+                                    content = prompt
+                                )
+                            )
                         }
                         val remoteRes = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                             runCatching {
                                 tech.kyanitelabs.sandrune.SandruneMeshClient().streamChatMessages(
                                     peer = remotePeer,
                                     messages = meshHistory,
-                                    maxTokens = maxTokensSnapshot
+                                    maxTokens = maxTokensSnapshot,
+                                    onDelta = {}
                                 )
                             }
                         }
                         val elapsedSec = max(0.001f, (System.nanoTime() - startMs) / 1_000_000_000f)
                         remoteRes.fold(
                             onSuccess = { reply ->
-                                val visible = reply.content.ifEmpty {
-                                    if (reply.hitLengthLimit && reply.reasoningContent.isNotEmpty()) {
+                                val hitLengthLimit = reply.finishReason == "length"
+                                val visible = reply.visibleContent.ifEmpty {
+                                    if (hitLengthLimit && reply.reasoningContent.isNotEmpty()) {
                                         "[Reached max token limit while thinking - raise Max Tokens in Settings]"
                                     } else {
                                         ""
