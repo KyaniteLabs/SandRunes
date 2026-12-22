@@ -47,6 +47,7 @@ sr.serve_cmd(model, ctx=8192, kv_type="auto", host="127.0.0.1", port=8080, cpu_o
     # cmd (argv), command (shell text). Preview only. Use a .gguf path.
 sr.help() -> str
 sr.chat(prompt, model=None, max_tokens=256, temperature=0.2, peer_id=None) -> str  # opt-in, localhost, verified mesh peer_id, or "auto"/"__auto__" smart routing via MeshRouter
+sr.systemone(state, questions, model=None, peer_id="auto") -> dict  # opt-in zero-token POST /v1/systemone decision query (choice/noul/score, output_tokens==0)
 Host-Mediated MCP Bridge (mcp is already available; progressive discovery, zero prompt bloat)
 mcp.servers() -> list[dict]  # configured MCP servers (name, transport, description)
 mcp.tools(server, query=None) -> list[dict]  # discover tool names and schemas on demand
@@ -484,6 +485,68 @@ def _strip_secrets(data):
             out = pattern.sub(repl, out)
         return out
     return data
+
+
+def _systemone_direct(base_url, payload, timeout_val, *, allow_private_peer=False, bearer_token=None, pinned_peer=None):
+    import http.client
+    import urllib.parse
+
+    parsed = urllib.parse.urlsplit(str(base_url or "").strip())
+    if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username or parsed.password:
+        raise ValueError("invalid systemone server_url")
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    if pinned_peer is not None:
+        connect_host = pinned_peer["pinned_ip"]
+        port = int(pinned_peer["port"])
+        scheme = str(pinned_peer.get("scheme") or parsed.scheme)
+        host_hdr = f"[{parsed.hostname}]:{port}" if ":" in parsed.hostname else f"{parsed.hostname}:{port}"
+    elif allow_private_peer:
+        mesh_mod = _mesh_module()
+        if mesh_mod is None:
+            raise RuntimeError("SandRunes mesh module unavailable")
+        pinned = mesh_mod.resolve_and_pin_mesh_host(parsed.hostname, port, scheme=parsed.scheme)
+        connect_host = pinned["pinned_ip"]
+        scheme = parsed.scheme
+        host_hdr = f"[{parsed.hostname}]:{port}" if ":" in parsed.hostname else f"{parsed.hostname}:{port}"
+    else:
+        if parsed.hostname not in ("127.0.0.1", "localhost", "::1"):
+            raise ValueError("direct systemone requires loopback server_url or explicit peer_id")
+        connect_host = parsed.hostname
+        scheme = parsed.scheme
+        host_hdr = f"[{parsed.hostname}]:{port}" if ":" in parsed.hostname else f"{parsed.hostname}:{port}"
+    raw_body = json.dumps(payload, ensure_ascii=True, allow_nan=False).encode("utf-8")
+    hdrs = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "Content-Length": str(len(raw_body)),
+        "Host": host_hdr,
+    }
+    if bearer_token:
+        hdrs["Authorization"] = f"Bearer {bearer_token}"
+    conn_cls = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
+    conn = conn_cls(connect_host, port, timeout=max(1.0, float(timeout_val)))
+    prefix = parsed.path.rstrip("/")
+    try:
+        conn.request("POST", prefix + "/v1/systemone", body=raw_body, headers=hdrs)
+        resp = conn.getresponse()
+        raw_out = resp.read(_FRAME_LIMIT)
+        status = int(resp.status)
+    finally:
+        conn.close()
+    try:
+        out = json.loads(raw_out.decode("utf-8")) if raw_out else {}
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"invalid JSON from /v1/systemone: {exc}") from exc
+    if status != 200:
+        raise RuntimeError(f"/v1/systemone returned HTTP {status}")
+    if not isinstance(out, dict):
+        raise RuntimeError("/v1/systemone returned non-object JSON")
+    usage = out.get("usage")
+    if isinstance(usage, dict) and "output_tokens" in usage:
+        ot = usage["output_tokens"]
+        if type(ot) is not int or ot != 0:
+            raise RuntimeError(f"/v1/systemone returned non-zero output_tokens={ot!r}")
+    return _clean(out, keep_whitespace=True)
 
 
 def _complete_auto_routed(messages, model, max_tokens, temperature, timeout_val, *, server_url=None, return_reasoning=False):
@@ -1025,6 +1088,68 @@ def build_default_host_handlers(*, server_url: str | None = None, allow_chat: bo
         return _complete(server_url or _DEFAULT_URL, [{"role": "user", "content": prompt}],
                          model, max_tokens, temperature, timeout_val)
 
+    def systemone(state, questions, model=None, peer_id="auto"):
+        if not isinstance(questions, dict) or not (1 <= len(questions) <= 64):
+            raise ValueError("questions must be a dict with 1..64 entries")
+        for qid, qdef in questions.items():
+            if not isinstance(qid, str) or not qid.strip() or not isinstance(qdef, dict):
+                raise ValueError("each question must map a non-empty string id to an object")
+            if qdef.get("type") not in ("choice", "noul", "score"):
+                raise ValueError("question type must be one of: choice, noul, score")
+        payload = {"state": state, "questions": questions}
+        if model is not None:
+            payload["model"] = _label("model", model, 128)
+        if len(_json(payload)) > _STATE_LIMIT:
+            raise ValueError("systemone payload too large")
+        timeout_val = _remaining_timeout(30.0)
+        clean_peer = "auto" if peer_id is None else _label("peer_id", peer_id, 64)
+        if clean_peer in ("auto", "__auto__"):
+            mesh_mod = _mesh_module()
+            router_mod = _mesh_router_module()
+            if mesh_mod is not None and router_mod is not None:
+                topo = mesh_mod.discover_mesh_topology(
+                    include_mdns=True,
+                    include_tailnet=True,
+                    include_local=True,
+                    timeout_s=min(2.0, timeout_val),
+                    mdns_timeout_s=0.35,
+                )
+                router = _get_shared_mesh_router(router_mod)
+                try:
+                    res = router.systemone_routed(
+                        nodes=topo.get("nodes") or [],
+                        body=payload,
+                        route="auto",
+                        timeout_s=timeout_val,
+                    )
+                    return _clean(json.loads(res["body"].decode("utf-8")), keep_whitespace=True)
+                except RuntimeError:
+                    if not server_url:
+                        raise
+            if server_url:
+                return _systemone_direct(server_url, payload, timeout_val)
+            raise RuntimeError("no healthy decision/systemone mesh nodes available")
+        mesh_mod = _mesh_module()
+        if mesh_mod is None:
+            raise RuntimeError("SandRunes mesh module unavailable")
+        if not mesh_mod.is_valid_peer_id(clean_peer):
+            raise ValueError("invalid peer_id format")
+        discovered = mesh_mod.discover_mesh_peers(
+            include_mdns=True,
+            include_tailnet=True,
+            include_local=True,
+            timeout_s=min(2.0, timeout_val),
+        )
+        resolved = mesh_mod.resolve_peer_for_chat(clean_peer, discovered, trusted_only=True)
+        return _systemone_direct(
+            resolved["base_url"],
+            payload,
+            timeout_val,
+            allow_private_peer=True,
+            bearer_token=resolved.get("token"),
+            pinned_peer=resolved,
+        )
+
     def mcp_servers():
         bridge = _mcp_bridge_module()
         if bridge is None:
@@ -1087,6 +1212,7 @@ def build_default_host_handlers(*, server_url: str | None = None, allow_chat: bo
             handlers["mcp.call"] = mcp_call
     if allow_chat:
         handlers["chat"] = chat
+        handlers["systemone"] = systemone
     return handlers
 
 

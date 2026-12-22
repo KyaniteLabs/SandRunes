@@ -197,7 +197,8 @@ class TestCodeModePlannerSdk(unittest.TestCase):
             self.assertIn(cap, manifest["capabilities"])
             self.assertIn(f"sr.{cap}(", manifest["sdk_spec"])
         handlers = cm.build_default_host_handlers(allow_mcp=True)
-        self.assertEqual(set(manifest["capabilities"]), set(handlers) | {"chat"})
+        self.assertEqual(set(manifest["capabilities"]), set(handlers) | {"chat", "systemone"})
+        self.assertEqual(set(manifest["capabilities"]), set(cm.build_default_host_handlers(allow_mcp=True, allow_chat=True)))
         self.assertTrue(any(r["id"] == "fleet" for r in manifest["recipes"]))
 
     def test_planner_inputs_fail_closed_inside_worker(self):
