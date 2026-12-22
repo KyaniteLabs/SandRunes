@@ -537,17 +537,20 @@ task_params eval_llama_cmpl_schema(
         !params.sampling.reasoning_budget_start.empty() &&
         !params.sampling.reasoning_budget_end.empty();
 
+    // Under very tight token caps, drop optional closing message tokens before sacrificing the end tag
+    // (applies even when the caller explicitly passed reasoning_budget_tokens = 0).
+    if (params.n_predict > 0 && !explicit_unlimited_budget &&
+        !params.sampling.reasoning_budget_end.empty() &&
+        params.sampling.reasoning_budget_forced.size() > params.sampling.reasoning_budget_end.front().size() &&
+        params.n_predict < static_cast<int>(params.sampling.reasoning_budget_forced.size()) + 16) {
+        params.sampling.reasoning_budget_forced = params.sampling.reasoning_budget_end.front();
+    }
+
     // Never let a server-level or implicit reasoning budget starve a finite max_tokens/n_predict
     // request inside <think> and terminate with empty visible content (unless the caller
     // explicitly requested reasoning_budget_tokens = -1).
     if (params.n_predict > 0 && !explicit_unlimited_budget &&
         (params.sampling.reasoning_budget_tokens > 0 || (params.sampling.reasoning_budget_tokens < 0 && has_thinking_tags))) {
-        // Under very tight token caps, drop optional closing message tokens before sacrificing the end tag.
-        if (!params.sampling.reasoning_budget_end.empty() &&
-            params.sampling.reasoning_budget_forced.size() > params.sampling.reasoning_budget_end.front().size() &&
-            params.n_predict < static_cast<int>(params.sampling.reasoning_budget_forced.size()) + 16) {
-            params.sampling.reasoning_budget_forced = params.sampling.reasoning_budget_end.front();
-        }
         int forced_len = static_cast<int>(params.sampling.reasoning_budget_forced.size());
         if (forced_len <= 0 && !params.sampling.reasoning_budget_end.empty()) {
             forced_len = static_cast<int>(params.sampling.reasoning_budget_end.front().size());
@@ -561,6 +564,11 @@ task_params eval_llama_cmpl_schema(
                     params.n_predict, answer_reserve, forced_len);
             params.sampling.reasoning_budget_tokens = max_reasoning;
         }
+    } else if (params.n_predict < 0 && !explicit_unlimited_budget &&
+               params.sampling.reasoning_budget_tokens < 0 && has_thinking_tags) {
+        // When max_tokens is omitted (n_predict == -1) on an active thinking model, cap implicit
+        // reasoning at 4096 tokens so runaway thinking loops close </think> instead of exhausting n_ctx.
+        params.sampling.reasoning_budget_tokens = 4096;
     }
 
     // debugging

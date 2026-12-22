@@ -1069,6 +1069,20 @@ static void test_reasoning_budget_clamped_to_max_tokens(testing & t) {
         data["reasoning_budget_tokens"] = -1;
         auto res_optout = server_schema::eval_llama_cmpl_schema(nullptr, implicit_thinking, {}, data);
         t.assert_equal("explicit -1 opt-out stays -1", -1, res_optout.sampling.reasoning_budget_tokens);
+
+        // omitted max_tokens (n_predict == -1) with active thinking tags bounds implicit -1 to 4096
+        json omitted_max;
+        auto res_omitted = server_schema::eval_llama_cmpl_schema(nullptr, implicit_thinking, {}, omitted_max);
+        t.assert_equal("omitted max_tokens bounds implicit thinking to 4096", 4096, res_omitted.sampling.reasoning_budget_tokens);
+
+        // explicit budget=0 under tight max_tokens=4 drops optional message tokens so end tag fits
+        common_params tight_msg = implicit_thinking;
+        tight_msg.sampling.reasoning_budget_forced = {4, 4, 4, 4, 2, 3};
+        json tight_req;
+        tight_req["max_tokens"] = 4;
+        tight_req["reasoning_budget_tokens"] = 0;
+        auto res_tight = server_schema::eval_llama_cmpl_schema(nullptr, tight_msg, {}, tight_req);
+        t.assert_equal("explicit budget=0 under tight cap drops optional message", (size_t) 2, res_tight.sampling.reasoning_budget_forced.size());
     }
 
     // zero-budget + trailing prefill tokens in common_reasoning_budget_init must still force close
