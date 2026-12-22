@@ -518,18 +518,44 @@ task_params eval_llama_cmpl_schema(
         f->eval(ctx, data);
     }
 
-    // Never let a server-level reasoning budget (e.g. --reasoning-budget 4096) exceed the
-    // request's max_tokens/n_predict, which would starve the response inside <think> and
-    // terminate with empty visible content before the forced closing sequence can fire.
-    if (params.n_predict > 0 && params.sampling.reasoning_budget_tokens > 0) {
+    // Ensure a non-empty forced closing sequence whenever end tags are configured (even on raw
+    // /completion requests that omitted reasoning_budget_message).
+    if (params.sampling.reasoning_budget_forced.empty() && !params.sampling.reasoning_budget_end.empty()) {
+        llama_tokens end_tag = params.sampling.reasoning_budget_end.front();
+        if (vocab != nullptr && !params.sampling.reasoning_budget_message.empty()) {
+            llama_tokens msg_toks = common_tokenize(vocab, params.sampling.reasoning_budget_message, false, true);
+            end_tag.insert(end_tag.begin(), msg_toks.begin(), msg_toks.end());
+        }
+        params.sampling.reasoning_budget_forced = std::move(end_tag);
+    }
+
+    const bool explicit_unlimited_budget =
+        data.contains("reasoning_budget_tokens") &&
+        data.at("reasoning_budget_tokens").is_number_integer() &&
+        data.at("reasoning_budget_tokens").get<int>() < 0;
+    const bool has_thinking_tags =
+        !params.sampling.reasoning_budget_start.empty() &&
+        !params.sampling.reasoning_budget_end.empty();
+
+    // Never let a server-level or implicit reasoning budget starve a finite max_tokens/n_predict
+    // request inside <think> and terminate with empty visible content (unless the caller
+    // explicitly requested reasoning_budget_tokens = -1).
+    if (params.n_predict > 0 && !explicit_unlimited_budget &&
+        (params.sampling.reasoning_budget_tokens > 0 || (params.sampling.reasoning_budget_tokens < 0 && has_thinking_tags))) {
+        // Under very tight token caps, drop optional closing message tokens before sacrificing the end tag.
+        if (!params.sampling.reasoning_budget_end.empty() &&
+            params.sampling.reasoning_budget_forced.size() > params.sampling.reasoning_budget_end.front().size() &&
+            params.n_predict < static_cast<int>(params.sampling.reasoning_budget_forced.size()) + 16) {
+            params.sampling.reasoning_budget_forced = params.sampling.reasoning_budget_end.front();
+        }
         int forced_len = static_cast<int>(params.sampling.reasoning_budget_forced.size());
         if (forced_len <= 0 && !params.sampling.reasoning_budget_end.empty()) {
             forced_len = static_cast<int>(params.sampling.reasoning_budget_end.front().size());
         }
         forced_len = std::max(1, forced_len);
-        const int answer_reserve = std::min(std::max(64, params.n_predict / 4), 256);
+        const int answer_reserve = std::min(std::max(64, params.n_predict / 4), 384);
         const int max_reasoning  = std::max(0, params.n_predict - answer_reserve - forced_len);
-        if (params.sampling.reasoning_budget_tokens > max_reasoning) {
+        if (params.sampling.reasoning_budget_tokens < 0 || params.sampling.reasoning_budget_tokens > max_reasoning) {
             SRV_DBG("clamping reasoning_budget_tokens %d -> %d for n_predict=%d (reserve=%d, forced=%d)\n",
                     params.sampling.reasoning_budget_tokens, max_reasoning,
                     params.n_predict, answer_reserve, forced_len);

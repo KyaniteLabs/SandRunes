@@ -1,4 +1,5 @@
 #include "testing.h"
+#include "reasoning-budget.h"
 
 #include "../tools/server/server-chat.h"
 #include "../tools/server/server-common.h"
@@ -1010,12 +1011,12 @@ static void test_reasoning_budget_clamped_to_max_tokens(testing & t) {
         t.assert_equal("max_tokens=512 clamps 4096 -> 380", 380, res.sampling.reasoning_budget_tokens);
     }
 
-    // max_tokens=2048: answer_reserve=256, forced_len=4 -> clamped to 1788
+    // max_tokens=2048: answer_reserve=384, forced_len=4 -> clamped to 1660
     {
         json data;
         data["max_tokens"] = 2048;
         auto res = eval(data);
-        t.assert_equal("max_tokens=2048 clamps 4096 -> 1788", 1788, res.sampling.reasoning_budget_tokens);
+        t.assert_equal("max_tokens=2048 clamps 4096 -> 1660", 1660, res.sampling.reasoning_budget_tokens);
     }
 
     // tiny max_tokens=64: disables thinking so the answer fits
@@ -1043,14 +1044,46 @@ static void test_reasoning_budget_clamped_to_max_tokens(testing & t) {
         t.assert_equal("unlimited n_predict keeps 4096", 4096, res.sampling.reasoning_budget_tokens);
     }
 
-    // unrestricted server budget (-1) stays unrestricted
+    // unrestricted server budget (-1) without thinking tags stays -1
     {
         common_params unrestricted;
         unrestricted.sampling.reasoning_budget_tokens = -1;
         json data;
         data["max_tokens"] = 512;
         auto res = server_schema::eval_llama_cmpl_schema(nullptr, unrestricted, {}, data);
-        t.assert_equal("unrestricted -1 stays -1", -1, res.sampling.reasoning_budget_tokens);
+        t.assert_equal("unrestricted -1 without tags stays -1", -1, res.sampling.reasoning_budget_tokens);
+    }
+
+    // implicit -1 with active thinking start/end tags clamps to max_reasoning unless caller passes explicit -1
+    {
+        common_params implicit_thinking;
+        implicit_thinking.sampling.reasoning_budget_tokens = -1;
+        implicit_thinking.sampling.reasoning_budget_start = {1};
+        implicit_thinking.sampling.reasoning_budget_end = {{2, 3}};
+        json data;
+        data["max_tokens"] = 1536;
+        auto res = server_schema::eval_llama_cmpl_schema(nullptr, implicit_thinking, {}, data);
+        t.assert_equal("implicit -1 with thinking tags clamps 1536 -> 1150", 1150, res.sampling.reasoning_budget_tokens);
+        t.assert_equal("forced populated from end tag", (size_t) 2, res.sampling.reasoning_budget_forced.size());
+
+        data["reasoning_budget_tokens"] = -1;
+        auto res_optout = server_schema::eval_llama_cmpl_schema(nullptr, implicit_thinking, {}, data);
+        t.assert_equal("explicit -1 opt-out stays -1", -1, res_optout.sampling.reasoning_budget_tokens);
+    }
+
+    // zero-budget + trailing prefill tokens in common_reasoning_budget_init must still force close
+    {
+        llama_sampler * s = common_reasoning_budget_init(nullptr, {{1}}, {{2}}, {}, 0);
+        llama_sampler_accept(s, 1); // <think>
+        llama_sampler_accept(s, 3); // trailing prefill '\n' (must not consume forced close!)
+        llama_token_data cands[] = {{2, 0.0f, 0.0f}, {3, 1.0f, 0.0f}, {4, 0.0f, 0.0f}};
+        llama_token_data_array arr = {cands, 3, -1, false};
+        s->iface->apply(s, &arr);
+        t.assert_true("close token 2 kept finite", std::isfinite(cands[0].logit));
+        t.assert_true("non-close token 3 suppressed to -inf", !std::isfinite(cands[1].logit) && cands[1].logit < 0.0f);
+        llama_sampler_accept(s, 2); // now forced close is emitted
+        t.assert_equal("reaches DONE after actual close token", (int) REASONING_BUDGET_DONE, (int) common_reasoning_budget_get_state(s));
+        llama_sampler_free(s);
     }
 }
 
