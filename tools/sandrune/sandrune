@@ -1852,7 +1852,10 @@ def _run_with_power_sampler(cmd: list[str], env: dict, timeout_s: int) -> tuple[
 
 
 def read_gguf_metadata(path: Path, max_kv: int = 512) -> dict:
-    """Zero-dependency safe GGUF v2/v3 metadata header reader for sandrune advise."""
+    """Zero-dependency safe GGUF v2/v3 metadata header reader for sandrune advise/serve."""
+    if _roof is not None:
+        meta_r, _ = _roof.read_gguf_header_and_tensors(path, max_kv=max_kv)
+        return meta_r
     scalar_fmts = {
         0: ("<B", 1), 1: ("<b", 1), 2: ("<H", 2), 3: ("<h", 2),
         4: ("<I", 4), 5: ("<i", 4), 6: ("<f", 4), 7: ("<?", 1),
@@ -2978,7 +2981,7 @@ def cmd_bench(args):
         )
         mid_seen: dict[int, dict] = {}
         stop_mon = threading.Event()
-        baseline_pids = {p["pid"] for p in _list_active_inference_processes()}
+        baseline_pids = {p["pid"] for p in _list_active_inference_processes()} if allow_contended else set()
 
         def _mid_monitor() -> None:
             while not stop_mon.wait(0.25):
@@ -3916,7 +3919,13 @@ def cmd_serve(args):
             _sd_pol = _ac_policies.get("sidecar_draft") or {}
             _ac_flags = list(_ac_plan.get("policy_flags") or [])
         except Exception as exc:
-            if getattr(args, "autoconfig_explicit", False) or levers["cache_ram_request"] not in ("auto", None):
+            err_msg = str(exc)
+            if (
+                getattr(args, "autoconfig_explicit", False)
+                or levers["cache_ram_request"] not in ("auto", None)
+                or "split GGUF" in err_msg
+                or "invalid or corrupt" in err_msg
+            ):
                 raise SystemExit(f"ERROR: serve autoconfig admission failed: {exc}")
             print(f"WARN: SV-13 universal autoconfig skipped: {exc}", file=sys.stderr)
 
@@ -3926,9 +3935,11 @@ def cmd_serve(args):
             raise SystemExit("ERROR: roofline_ceiling module unavailable (needed to size --parallel / --cache-ram)")
         cache_ram_mib, cache_reason = 0, "roof_unavailable"
     else:
-        if (levers["parallel"] > 1 or levers["ubatch_explicit"]) and est_kv_gib is not None:
+        if est_kv_gib is not None:
             need = eff_resident_model_gb + est_kv_gib + _roof.serve_overhead_gib(local_model_gb)
-            if not nvidia_vram and need > safe_serve_budget:
+            _qt05_pol = ((_ac_plan or {}).get("policies") or {}).get("qt05") or {}
+            _offload_saves = (not is_cpu_only) and bool(_qt05_pol.get("offload_needed")) and bool(_qt05_pol.get("fits_after_offload"))
+            if not nvidia_vram and not _offload_saves and need > safe_serve_budget:
                 raise SystemExit(
                     f"ERROR: --parallel {levers['parallel']} / --ubatch-size {levers['ubatch']} need ~{need:.2f} GiB "
                     f"(weights {local_model_gb:.2f} + KV {est_kv_gib:.2f} + overhead) > safe budget {safe_serve_budget:.2f} GiB; "
@@ -3964,7 +3975,7 @@ def cmd_serve(args):
         if dev_sel not in ("auto", "CPU", "BLAS"):
             exec_args.extend(["-dev", ",".join([f"RPC0[{ep}]" for ep in rpc_list] + [dev_sel])])
     elif dev_sel != "auto":
-        exec_args.extend(["-dev", dev_sel])
+        exec_args.extend(["-dev", "none" if dev_sel in ("CPU", "BLAS") else dev_sel])
     elif len(vk.get("all_devices", [])) > 1 and vk.get("selected_id"):
         exec_args.extend(["-dev", vk["selected_id"]])
     if mmproj_path:

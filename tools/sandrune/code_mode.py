@@ -1761,7 +1761,11 @@ def validate_chat_history(history: object) -> list[dict[str, str]]:
         content = item.get("content")
         if role not in ("user", "assistant"):
             raise ValueError("history role must be 'user' or 'assistant'")
-        if not isinstance(content, str) or not content.strip():
+        if not isinstance(content, str):
+            raise ValueError("history content must be a non-empty string")
+        rc_val = item.get("reasoning_content")
+        has_rc = (role == "assistant" and isinstance(rc_val, str) and len(rc_val) > 0)
+        if not content.strip() and not has_rc:
             raise ValueError("history content must be a non-empty string")
         if len(content) > 16384:
             raise ValueError("history message exceeds 16384 characters")
@@ -1769,8 +1773,7 @@ def validate_chat_history(history: object) -> list[dict[str, str]]:
             raise ValueError("history content contains invalid control characters")
         total_chars += len(content)
         msg_clean: dict[str, str] = {"role": role, "content": content}
-        rc_val = item.get("reasoning_content")
-        if role == "assistant" and isinstance(rc_val, str) and rc_val:
+        if has_rc:
             if len(rc_val) > 32768:
                 raise ValueError("history reasoning_content exceeds 32768 characters")
             if any(ord(ch) < 32 and ch not in ("\n", "\r", "\t") or ord(ch) == 127 for ch in rc_val):

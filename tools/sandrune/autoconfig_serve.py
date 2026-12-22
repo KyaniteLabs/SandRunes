@@ -355,14 +355,23 @@ def _inspect_gguf_geometry(gguf_path: Path) -> dict[str, Any]:
     primary = normalize_primary_shard_path(gguf_path)
     shards = _sibling_shard_paths(primary)
     meta, tensors = roofline_ceiling.read_gguf_header_and_tensors(primary)
-    if not meta.get("general.architecture"):
+    if (
+        meta.get("_version") not in (2, 3)
+        or not meta.get("_header_complete", False)
+        or not meta.get("_body_valid", True)
+        or not meta.get("general.architecture")
+    ):
         raise ValueError(f"invalid or unreadable GGUF metadata: {primary.name}")
     all_tensors = list(tensors)
     for shard in shards:
         if shard == primary:
             continue
         _sm, s_tensors = roofline_ceiling.read_gguf_header_and_tensors(shard)
-        if _sm.get("_version") not in (2, 3):
+        if (
+            _sm.get("_version") not in (2, 3)
+            or not _sm.get("_header_complete", False)
+            or not _sm.get("_body_valid", True)
+        ):
             raise ValueError(f"invalid or corrupt split GGUF shard: {shard.name}")
         all_tensors.extend(s_tensors)
     tensors = all_tensors
@@ -499,8 +508,9 @@ def plan_qt05_tensor_overrides(
     *,
     safe_budget_gib: float,
     kv_gib: float,
+    is_uma: bool = False,
 ) -> dict[str, Any]:
-    """QT-05: emit -ot CPU/GPU overrides protecting embeddings/norms/attention when tight."""
+    """QT-05: emit -ot CPU/GPU overrides protecting embeddings/norms/attention on discrete GPUs."""
     model_gib = float(geom["model_gib"])
     overhead_gib = roofline_ceiling.serve_overhead_gib(model_gib)
     total_need = model_gib + kv_gib + overhead_gib
@@ -514,6 +524,20 @@ def plan_qt05_tensor_overrides(
             "est_cpu_gib": 0.0,
             "protected_tensors": ["token_embd", "output", "output_norm", "attn_*", "*_norm"],
             "fits_after_offload": True,
+        }
+
+    # On unified memory (UMA), CPU and GPU share one physical LPDDR pool: moving routed experts
+    # to CPU does not free unified RAM and degrades decode to CPU straggler bandwidth.
+    if is_uma:
+        return {
+            "offload_needed": True,
+            "gpu_layers": 999,
+            "overrides": [],
+            "flags": ["-ngl", "999"],
+            "est_gpu_gib": round(total_need, 4),
+            "est_cpu_gib": 0.0,
+            "protected_tensors": ["token_embd", "output", "output_norm", "attn_*", "*_norm"],
+            "fits_after_offload": False,
         }
 
     deficit_gib = total_need - safe_budget_gib
@@ -578,8 +602,8 @@ def plan_qt14_vocab_limits(
             raise ValueError("draft_vocab_cap must be an integer")
         if VOCAB_CAP_FLOOR <= draft_vocab_cap < vocab:
             d_lim = draft_vocab_cap
-    elif draft_enabled and vocab > 32768:
-        d_lim = min(vocab - 1, max(VOCAB_CAP_FLOOR, 32768))
+    # Never auto-cap non-frequency-sorted BPE draft LM heads: in Qwen4/Cascade/LFM3, special tokens
+    # (<think>, </think>, <|im_end|>, <tool_call>) and BPE merges live at IDs >= 32768.
 
     if t_lim is not None:
         env["SANDRUNE_TARGET_VOCAB_LIMIT"] = str(t_lim)
@@ -688,12 +712,18 @@ def _extract_pruning_signature(filename: str) -> tuple[set[str], bool]:
 
 
 def _is_valid_ple_sidecar(cand: Path, target_arch: str) -> bool:
-    """Verify a candidate PLE shard has a valid GGUF header with PLE tensors (never an unrelated model)."""
+    """Verify a candidate PLE shard has a complete valid GGUF header with PLE tensors."""
     meta, tensors = roofline_ceiling.read_gguf_header_and_tensors(cand)
-    if meta.get("_version") not in (2, 3):
+    if (
+        meta.get("_version") not in (2, 3)
+        or not meta.get("_header_complete", False)
+        or not meta.get("_body_valid", True)
+    ):
         return False
     c_arch = str(meta.get("general.architecture") or "").strip().lower()
     if c_arch and c_arch not in (_PLE_ARCHES | {target_arch, "ple", "engram"}):
+        return False
+    if int(meta.get("_n_tensors") or 0) > 0 and not tensors:
         return False
     if tensors:
         return any("per_layer_token_embd" in str(t.get("name") or "") or "engram" in str(t.get("name") or "") for t in tensors)
@@ -795,7 +825,7 @@ def plan_sidecar_drafter(
     is_cpu_only: bool = False,
 ) -> dict[str, Any]:
     """Detect compatible sibling drafter sidecars (e.g. dflash2-<target>-<quant>.gguf)."""
-    if draft_enabled or draft_disabled:
+    if draft_enabled or draft_disabled or is_cpu_only:
         return {"detected": False, "path": None, "spec_type": None, "size_gib": 0.0, "resident_gib": 0.0, "flags": [], "env": {}}
     try:
         import drafter_catalog  # noqa: WPS433
@@ -812,7 +842,11 @@ def plan_sidecar_drafter(
         if m.path.is_symlink():
             continue
         d_meta, d_tensors = roofline_ceiling.read_gguf_header_and_tensors(m.path)
-        if d_meta.get("_version") not in (2, 3):
+        if (
+            d_meta.get("_version") not in (2, 3)
+            or not d_meta.get("_header_complete", False)
+            or not d_meta.get("_body_valid", True)
+        ):
             continue
         d_arch = str(d_meta.get("general.architecture") or "").strip().lower()
         if not d_arch:
@@ -846,8 +880,6 @@ def plan_sidecar_drafter(
         if m.spec_type == "draft-dflash2":
             flags.extend(["--spec-draft-n-max", "6"])
         env: dict[str, str] = {}
-        if target_vocab > 48000:
-            env["SANDRUNE_DRAFT_VOCAB_LIMIT"] = "48000"
         return {
             "detected": True,
             "path": str(m.path),
@@ -925,7 +957,7 @@ def autoconfig_serve(
         except (TypeError, ValueError):
             pass
 
-    qt05 = plan_qt05_tensor_overrides(eff_geom, safe_budget_gib=safe_budget, kv_gib=kv15["kv_gib"])
+    qt05 = plan_qt05_tensor_overrides(eff_geom, safe_budget_gib=safe_budget, kv_gib=kv15["kv_gib"], is_uma=bool(host.is_uma))
     if is_cpu_only:
         qt05 = dict(qt05, gpu_layers=0, flags=["-ngl", "0"])
     sidecar_draft = plan_sidecar_drafter(

@@ -332,11 +332,15 @@ class ChatStream:
     auto_code: bool = False
     session_id: str | None = None
     step_lines: list[str] = field(default_factory=list)
+    history: list[dict[str, str]] = field(default_factory=list)
     _turn_chunks: list[str] = field(default_factory=list)
     _turn_reasoning_chunks: list[str] = field(default_factory=list)
 
     def set_peer(self, peer: dict[str, Any] | None) -> None:
-        self.target_peer = dict(peer) if peer is not None else None
+        new_peer = dict(peer) if peer is not None else None
+        if (self.target_peer or {}).get("id") != (new_peer or {}).get("id"):
+            self.history = []
+        self.target_peer = new_peer
 
     def receive(self, response):
         # Only the display consumes SSE; raw chunks are buffered for optional auto Code Mode.
@@ -461,6 +465,8 @@ class ChatStream:
         messages: list[dict[str, str]] = []
         if code_mod is not None and callable(getattr(code_mod, "build_unified_chat_system_prompt", None)):
             messages.append({"role": "system", "content": code_mod.build_unified_chat_system_prompt(allow_mcp=False)})
+        for h_item in self.history[-20:]:
+            messages.append(dict(h_item))
         messages.append({"role": "user", "content": prompt})
         max_turns = 4 if code_mod is not None else 1
         steps_run = 0
@@ -527,6 +533,17 @@ class ChatStream:
                     self.answer = ""
             if not completed and not self.error and not self.cancelled.is_set():
                 self.error = "maximum turns reached"
+            elif completed and not self.error and not self.cancelled.is_set():
+                final_txt = "".join(self._turn_chunks)
+                final_rc = "".join(self._turn_reasoning_chunks)
+                if final_txt or final_rc:
+                    self.history.append({"role": "user", "content": str(prompt)[:16384]})
+                    stored_asst: dict[str, str] = {"role": "assistant", "content": final_txt[:16384]}
+                    if final_rc:
+                        stored_asst["reasoning_content"] = final_rc[:32768]
+                    self.history.append(stored_asst)
+                    if len(self.history) > 40:
+                        self.history = self.history[-40:]
         except (OSError, http.client.HTTPException, ValueError, AttributeError, TypeError, KeyError, RecursionError) as exc:
             self.error = _sanitize_text(str(exc))
         finally:

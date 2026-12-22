@@ -155,13 +155,13 @@ class TestUniversalAutotuneAndReceipts(unittest.TestCase):
             # Must actually invoke SV-13 autoconfig (previously silently skipped because --recipe defaulted to "off").
             self.assertIn("SV-13 universal autoconfig", proc.stderr)
             self.assertNotIn("SV-13 universal autoconfig skipped", proc.stderr)
-            # Must auto-attach sibling PLE and matching DFlash-2 drafter + vocab cap env.
+            # Must auto-attach sibling PLE and matching DFlash-2 drafter without truncating BPE vocab by default.
             self.assertIn('"--ple"', proc.stdout)
             self.assertIn(ple_p.name, proc.stdout)
             self.assertIn('"--model-draft"', proc.stdout)
             self.assertIn(draft_p.name, proc.stdout)
             self.assertIn('"--spec-type" "draft-dflash2"', proc.stdout)
-            self.assertIn("SANDRUNE_DRAFT_VOCAB_LIMIT=48000", proc.stdout)
+            self.assertNotIn("SANDRUNE_DRAFT_VOCAB_LIMIT=", proc.stdout)
             self.assertNotIn("SANDRUNE_TARGET_VOCAB_LIMIT=", proc.stdout)
             self.assertIn("SANDRUNE_PIPELINE_CACHE=", proc.stdout)
 

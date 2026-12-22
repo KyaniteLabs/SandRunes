@@ -191,6 +191,7 @@ data class SandruneUiState(
     val statusError: String? = null,
     val promptDraft: String = "",
     val messages: List<ChatMessage> = emptyList(),
+    val selectedMeshPeer: tech.kyanitelabs.sandrune.MeshPeer? = null,
     val fleetPlan: FleetPlanSummary? = null,
     val failoverDrill: FailoverDrillSummary? = null
 ) {

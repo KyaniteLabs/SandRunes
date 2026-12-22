@@ -1097,6 +1097,10 @@ public final class SandruneRemoteChatClient: NSObject, URLSessionTaskDelegate, @
         pattern: #"(?is)<(think|thinking)>.*?(?:</\1>|$)"#
     )
 
+    private static let thinkingOpenRegex = try! NSRegularExpression(
+        pattern: #"(?i)<(think|thinking)>"#
+    )
+
     private static let thinkingCaptureRegex = try! NSRegularExpression(
         pattern: #"(?is)<(think|thinking)>(.*?)(?:</\1>|$)"#
     )
@@ -1104,34 +1108,62 @@ public final class SandruneRemoteChatClient: NSObject, URLSessionTaskDelegate, @
     public static let lengthLimitNotice = "[Reached max token limit while thinking - raise Max Tokens in Settings]"
 
     private static func stripLengthLimitNotice(_ text: String) -> String {
+        let nlSuffix = "\n" + lengthLimitNotice
+        if text.hasSuffix(nlSuffix) {
+            return String(text.dropLast(nlSuffix.count))
+        }
+        if text == lengthLimitNotice {
+            return ""
+        }
         return text
-            .replacingOccurrences(of: "\n" + lengthLimitNotice, with: "")
-            .replacingOccurrences(of: lengthLimitNotice, with: "")
     }
 
     private static func unwrapComposeNewlines(_ raw: String) -> String {
-        var s = raw
-        if s.hasPrefix("\n") { s.removeFirst() }
-        if s.hasSuffix("\n") { s.removeLast() }
-        return s
+        var bytes = Array(raw.utf8)
+        if bytes.first == 0x0A { bytes.removeFirst() }
+        if bytes.last == 0x0A { bytes.removeLast() }
+        return String(decoding: bytes, as: UTF8.self)
     }
 
     /// Strips `<think>...</think>` blocks and UI-only truncation notices from text for display or non-reasoning consumers.
     public static func stripThinkingBlocks(_ text: String) -> String {
-        let cleaned = stripLengthLimitNotice(text)
-        let range = NSRange(cleaned.startIndex..., in: cleaned)
-        return thinkingBlockRegex
-            .stringByReplacingMatches(in: cleaned, range: range, withTemplate: "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return splitThinkingContent(text).content
     }
 
     /// Splits a stored assistant message into `(reasoning, visibleContent)` so multi-turn
-    /// requests replay `reasoning_content` without injecting UI truncation banners or mutating
-    /// inner whitespace inside thinking traces.
+    /// requests replay `reasoning_content` without injecting UI truncation banners, breaking on
+    /// literal `</think>` mentions inside single-block traces, or mutating CRLF / inner whitespace.
     public static func splitThinkingContent(_ text: String) -> (reasoning: String?, content: String) {
         let cleaned = stripLengthLimitNotice(text)
         let nsText = cleaned as NSString
         let fullRange = NSRange(location: 0, length: nsText.length)
+        let openMatches = thinkingOpenRegex.matches(in: cleaned, range: fullRange)
+        if openMatches.isEmpty {
+            return (nil, cleaned.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        if openMatches.count == 1, let firstOpen = openMatches.first {
+            let tag = nsText.substring(with: firstOpen.range(at: 1))
+            let closeLiteral = "</\(tag)>"
+            let prefixVisible = nsText.substring(to: firstOpen.range.location)
+            let bodyStart = firstOpen.range.location + firstOpen.range.length
+            let closeRange = nsText.range(
+                of: closeLiteral,
+                options: [.caseInsensitive, .backwards],
+                range: NSRange(location: bodyStart, length: nsText.length - bodyStart)
+            )
+            if closeRange.location != NSNotFound {
+                let rawInner = nsText.substring(with: NSRange(location: bodyStart, length: closeRange.location - bodyStart))
+                let suffixVisible = nsText.substring(from: closeRange.location + closeRange.length)
+                let unwrapped = unwrapComposeNewlines(rawInner)
+                let visible = (prefixVisible + suffixVisible).trimmingCharacters(in: .whitespacesAndNewlines)
+                return (unwrapped.isEmpty ? nil : unwrapped, visible)
+            } else {
+                let rawInner = nsText.substring(from: bodyStart)
+                let unwrapped = unwrapComposeNewlines(rawInner)
+                let visible = prefixVisible.trimmingCharacters(in: .whitespacesAndNewlines)
+                return (unwrapped.isEmpty ? nil : unwrapped, visible)
+            }
+        }
         var reasoningParts: [String] = []
         for match in thinkingCaptureRegex.matches(in: cleaned, range: fullRange) {
             if match.numberOfRanges >= 3 {
@@ -1144,7 +1176,9 @@ public final class SandruneRemoteChatClient: NSObject, URLSessionTaskDelegate, @
                 }
             }
         }
-        let visible = stripThinkingBlocks(cleaned)
+        let visible = thinkingBlockRegex
+            .stringByReplacingMatches(in: cleaned, range: fullRange, withTemplate: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         let joined = reasoningParts.joined(separator: "\n")
         return (joined.isEmpty ? nil : joined, visible)
     }
@@ -1208,7 +1242,7 @@ public final class SandruneRemoteChatClient: NSObject, URLSessionTaskDelegate, @
         content: String,
         hitLengthLimit: Bool
     ) -> String {
-        if reasoning.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if reasoning.isEmpty {
             return content
         }
         if !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
