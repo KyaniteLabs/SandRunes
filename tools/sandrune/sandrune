@@ -2036,7 +2036,10 @@ def _discover_local_model_entries(models_dir: str | Path | None = None) -> list[
             n_heads = _model_rec._safe_int(meta.get(f"{arch}.attention.head_count"), 0)
             n_kv_heads = _model_rec._safe_int(meta.get(f"{arch}.attention.head_count_kv"), n_heads or 4)
             n_embd = _model_rec._safe_int(meta.get(f"{arch}.embedding_length"), 0)
-            head_dim = (n_embd // n_heads) if (n_embd > 0 and n_heads > 0 and n_embd % n_heads == 0) else 128
+            key_len = _model_rec._safe_int(meta.get(f"{arch}.attention.key_length"), 0)
+            head_dim = key_len if key_len > 0 else (
+                (n_embd // n_heads) if (n_embd > 0 and n_heads > 0 and n_embd % n_heads == 0) else 128
+            )
             out.append({
                 "path": str(target_path),
                 "name": target_name,

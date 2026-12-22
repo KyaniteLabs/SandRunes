@@ -919,6 +919,81 @@ class TestV62ShiftLeftGuardrails(unittest.TestCase):
                 httpd.server_close()
                 thread.join(timeout=3)
 
+    def test_health_default_server_url_and_runner_models_proxy(self) -> None:
+        import http.server as _hs
+        import os as _os
+        import socket as _sock
+        from unittest import mock as _mock
+
+        class _MockModels(_hs.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def do_GET(self):
+                if self.path != "/v1/models":
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                body = json.dumps({"models": [{"name": "mock-minicpm5", "model": "mock-minicpm5"}]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        mock_srv = _hs.HTTPServer(("127.0.0.1", 0), _MockModels)
+        mock_port = mock_srv.server_address[1]
+        mock_thread = threading.Thread(target=mock_srv.serve_forever, daemon=True)
+        mock_thread.start()
+
+        with _sock.socket() as _s:
+            _s.bind(("127.0.0.1", 0))
+            dead_port = _s.getsockname()[1]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            prefix = str(Path(tmp) / "ui-proxy")
+            ui_server.ui_install(prefix=prefix)
+            httpd, _ = ui_server.create_ui_server(
+                host="127.0.0.1", port=0, prefix=prefix, allow_ephemeral_port=True
+            )
+            port = httpd.server_address[1]
+            thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            thread.start()
+            base = f"http://127.0.0.1:{port}"
+            try:
+                with _mock.patch.dict(_os.environ, {"SANDRUNE_SERVER_URL": f"http://127.0.0.1:{mock_port}"}):
+                    with urllib.request.urlopen(f"{base}/api/health", timeout=5) as r:
+                        hl = json.loads(r.read().decode("utf-8"))
+                    self.assertEqual(hl.get("default_server_url"), f"http://127.0.0.1:{mock_port}")
+                    with urllib.request.urlopen(f"{base}/api/runner/models", timeout=5) as r:
+                        self.assertEqual(r.status, 200)
+                        rm = json.loads(r.read().decode("utf-8"))
+                    self.assertEqual(rm.get("data"), [{"id": "mock-minicpm5"}])
+
+                with _mock.patch.dict(_os.environ, {"SANDRUNE_SERVER_URL": "http://example.com:8080"}):
+                    with urllib.request.urlopen(f"{base}/api/health", timeout=5) as r:
+                        hl_fb = json.loads(r.read().decode("utf-8"))
+                    self.assertEqual(hl_fb.get("default_server_url"), ui_server.CODE_DEFAULT_SERVER_URL)
+
+                with self.assertRaises(urllib.error.HTTPError) as err_bad:
+                    urllib.request.urlopen(
+                        f"{base}/api/runner/models?server_url=http%3A%2F%2Fexample.com%3A8080", timeout=5
+                    )
+                self.assertEqual(err_bad.exception.code, 400)
+
+                with self.assertRaises(urllib.error.HTTPError) as err_down:
+                    urllib.request.urlopen(
+                        f"{base}/api/runner/models?server_url=http%3A%2F%2F127.0.0.1%3A{dead_port}", timeout=5
+                    )
+                self.assertEqual(err_down.exception.code, 502)
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                thread.join(timeout=3)
+                mock_srv.shutdown()
+                mock_srv.server_close()
+                mock_thread.join(timeout=3)
+
 
 if __name__ == "__main__":
     unittest.main()

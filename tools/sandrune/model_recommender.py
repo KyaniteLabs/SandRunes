@@ -194,14 +194,14 @@ KV_QUALITY_PENALTY: dict[str, float] = {
 VALID_TASKS = ("general", "coding", "reasoning", "vision", "edge", "all")
 
 QUANT_TAG_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"(?:^|[^A-Z0-9])(Q1_0|IQ1_S|IQ1_M)(?:$|[^A-Z0-9])"), "Q1_0"),
-    (re.compile(r"(?:^|[^A-Z0-9])(IQ2_XXS|IQ2_XS|IQ2_S|IQ2_M|Q2_K|Q2_0)(?:$|[^A-Z0-9])"), "IQ2_XXS"),
-    (re.compile(r"(?:^|[^A-Z0-9])(IQ3_XXS|IQ3_XS|IQ3_S|IQ3_M|Q3_K(?:_[SML])?)(?:$|[^A-Z0-9])"), "IQ3_XXS"),
-    (re.compile(r"(?:^|[^A-Z0-9])(IQ4_XS|IQ4_NL)(?:$|[^A-Z0-9])"), "IQ4_XS"),
-    (re.compile(r"(?:^|[^A-Z0-9])(Q4_K(?:_[SML])?|Q4_0|Q4_1|MXFP4)(?:$|[^A-Z0-9])"), "Q4_K_M"),
-    (re.compile(r"(?:^|[^A-Z0-9])(Q5_K(?:_[SML])?|Q5_0|Q5_1)(?:$|[^A-Z0-9])"), "Q5_K_M"),
-    (re.compile(r"(?:^|[^A-Z0-9])(Q6_K)(?:$|[^A-Z0-9])"), "Q6_K"),
-    (re.compile(r"(?:^|[^A-Z0-9])(Q8_0)(?:$|[^A-Z0-9])"), "Q8_0"),
+    (re.compile(r"(?:^|[^A-Z0-9])(Q1_?0|IQ1_?[SM])(?:$|[^A-Z0-9])"), "Q1_0"),
+    (re.compile(r"(?:^|[^A-Z0-9])(IQ2_?(?:XXS|XS|S|M)|Q2_?[K0])(?:$|[^A-Z0-9])"), "IQ2_XXS"),
+    (re.compile(r"(?:^|[^A-Z0-9])(IQ3_?(?:XXS|XS|S|M)|Q3_?K(?:_?[SML])?)(?:$|[^A-Z0-9])"), "IQ3_XXS"),
+    (re.compile(r"(?:^|[^A-Z0-9])(IQ4_?(?:XS|NL))(?:$|[^A-Z0-9])"), "IQ4_XS"),
+    (re.compile(r"(?:^|[^A-Z0-9])(Q4_?K(?:_?[SML])?|Q4_?[01]|MXFP4)(?:$|[^A-Z0-9])"), "Q4_K_M"),
+    (re.compile(r"(?:^|[^A-Z0-9])(Q5_?K(?:_?[SML])?|Q5_?[01])(?:$|[^A-Z0-9])"), "Q5_K_M"),
+    (re.compile(r"(?:^|[^A-Z0-9])(Q6_?K)(?:$|[^A-Z0-9])"), "Q6_K"),
+    (re.compile(r"(?:^|[^A-Z0-9])(Q8_?0)(?:$|[^A-Z0-9])"), "Q8_0"),
     (re.compile(r"(?:^|[^A-Z0-9])(F16|BF16)(?:$|[^A-Z0-9])"), "F16"),
 )
 
