@@ -167,6 +167,14 @@ inline float block_q_n_dot_y(device const block_q5_1 * qb_curr, float sumy, thre
     return d * (acc[0] + acc[1] + acc[2] + acc[3]) + sumy * m;
 }
 
+constant short FC_mul_mv_nsg    [[function_constant(FC_MUL_MV + 0)]];
+constant short FC_mul_mv_nxpsg  [[function_constant(FC_MUL_MV + 1)]];
+constant short FC_mul_mv_ne12   [[function_constant(FC_MUL_MV + 2)]];
+constant short FC_mul_mv_r2     [[function_constant(FC_MUL_MV + 3)]];
+constant short FC_mul_mv_r3     [[function_constant(FC_MUL_MV + 4)]];
+constant bool  FC_mul_mv_split  [[function_constant(FC_MUL_MV + 5)]];
+constant bool  FC_mul_mv_tg_lut [[function_constant(FC_MUL_MV + 6)]];
+
 template<short NR0>
 static inline void helper_mv_reduce_and_write(
         device float * dst_f32,
@@ -176,6 +184,16 @@ static inline void helper_mv_reduce_and_write(
         ushort tiisg,
         ushort sgitg,
         threadgroup char * shmem) {
+    if (FC_mul_mv_nsg == 1) {
+        for (short row = 0; row < NR0 && r0 + row < ne01; ++row) {
+            const float tot = simd_sum(sumf[row]);
+            if (tiisg == 0) {
+                dst_f32[r0 + row] = tot;
+            }
+        }
+        return;
+    }
+
     constexpr short NW = N_SIMDWIDTH;
 
     threadgroup float * shmem_f32[NR0];
@@ -208,14 +226,6 @@ static inline void helper_mv_reduce_and_write(
         }
     }
 }
-
-constant short FC_mul_mv_nsg    [[function_constant(FC_MUL_MV + 0)]];
-constant short FC_mul_mv_nxpsg  [[function_constant(FC_MUL_MV + 1)]];
-constant short FC_mul_mv_ne12   [[function_constant(FC_MUL_MV + 2)]];
-constant short FC_mul_mv_r2     [[function_constant(FC_MUL_MV + 3)]];
-constant short FC_mul_mv_r3     [[function_constant(FC_MUL_MV + 4)]];
-constant bool  FC_mul_mv_split  [[function_constant(FC_MUL_MV + 5)]];
-constant bool  FC_mul_mv_tg_lut [[function_constant(FC_MUL_MV + 6)]];
 
 template<typename block_q_type, short NR0, typename args_t>
 void mul_vec_q_n_f32_impl(

@@ -80,9 +80,11 @@ Checked automatically by `tools/sandrune/preflight_check.py` (`Closes #291`).
 | `GGML_VK_DISABLE_GRAPH_OPTIMIZE` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Disable Vulkan graph optimization passes |
 | `GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Disable host-visible device-local BAR allocations |
 | `GGML_VK_DISABLE_INTEGER_DOT_PRODUCT` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Disable DP4A `VK_KHR_shader_integer_dot_product` |
+| `GGML_VK_DISABLE_IQ2_XS_SHMEM_GRID` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Override `iq2_xs` shared-memory grid table in `mul_mat_vec_id` (`0` forces on, `1` forces off; defaults off on Apple Mesa Honeykrisp) |
 | `GGML_VK_DISABLE_MULTI_ADD` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Disable multi-add fusion |
 | `GGML_VK_DISABLE_NARROW_MUL_MAT` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Disable narrow `mul_mat` tile selection |
 | `GGML_VK_DISABLE_OCP_FP4` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Disable OCP FP4 / MXFP4 hardware path |
+| `GGML_VK_DISABLE_RDNA2_SHORT_K_Q2` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Disable RDNA2 short-`K` (`k >= 512`) wave64 DP4A `MMVQ` routing for `Q2_0`, `Q2_K`, and `Q3_K` |
 | `GGML_VK_DISABLE_SHADER_CLOCK` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Disable `VK_KHR_shader_clock` instrumentation |
 | `GGML_VK_ENABLE_FUSE_GDN_CACHE` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Enable/toggle `GDN_CACHE` fusion (`GGML_VK_DISABLE_FUSE_GDN_CACHE` opts out) |
 | `GGML_VK_ENABLE_MEMORY_PRIORITY` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Enable `VK_EXT_memory_priority` on allocations |
