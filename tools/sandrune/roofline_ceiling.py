@@ -41,7 +41,7 @@ GGML_TYPE_SPEC: dict[int, tuple[int, int]] = {
     16: (256, 66),  # IQ2_XXS
     17: (256, 74),  # IQ2_XS
     18: (256, 98),  # IQ3_XXS
-    19: (256, 56),  # IQ1_S
+    19: (256, 50),  # IQ1_S
     20: (32, 18),   # IQ4_NL
     21: (256, 110), # IQ3_S
     22: (256, 82),  # IQ2_S
@@ -56,8 +56,14 @@ GGML_TYPE_SPEC: dict[int, tuple[int, int]] = {
     34: (256, 54),  # TQ1_0
     35: (256, 66),  # TQ2_0
     39: (32, 17),   # MXFP4
-    40: (128, 18),  # Q1_0
-    41: (32, 18),   # NVFP4 (approx)
+    40: (64, 36),   # NVFP4 (4 x 16-elem sub-blocks with UE4M3 scales)
+    41: (128, 18),  # Q1_0
+    42: (64, 18),   # Q2_0
+    43: (1, 1),     # F8_E4M3
+    44: (128, 50),  # SPH3_KV
+    45: (128, 34),  # SPH2_KV
+    46: (128, 50),  # SPH3_PAIR64
+    47: (128, 34),  # SPH2_PAIR16
 }
 
 KV_BYTES_PER_ELEM: dict[str, float] = {
@@ -75,6 +81,7 @@ KV_BYTES_PER_ELEM: dict[str, float] = {
 }
 
 _SHARD_RE = re.compile(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
+_BLK_LAYER_RE = re.compile(r"^blk\.(\d+)\.")
 _EXPERT_TENSOR_RE = re.compile(r"(?:^|\.)(?:ffn_(?:gate|up|down|gate_up)_exps|ffn_(?:gate|up|down)\.\d+)(?:\.|$)")
 _VISION_TENSOR_RE = re.compile(r"^(?:v|mm|vision|visual|audio)\.")
 _PLE_EMBD_TENSOR_RE = re.compile(
@@ -211,6 +218,10 @@ def read_gguf_header_and_tensors(path: Path, max_kv: int = 2048, max_tensors: in
                         ".attention.value_length",
                         ".attention.sliding_window",
                         ".full_attention_interval",
+                        ".loop.start",
+                        ".loop.end",
+                        ".loop.count",
+                        ".loop.varying",
                     )
                 ):
                     meta[k] = v
@@ -260,6 +271,11 @@ def estimate_gguf_kv_gib(
         return 0.0
     arch = str(meta.get("general.architecture") or "")
     n_layers = int(meta.get(f"{arch}.block_count") or 32)
+    loop_start = int(meta.get(f"{arch}.loop.start") or 0)
+    loop_end = int(meta.get(f"{arch}.loop.end") or 0)
+    loop_count = int(meta.get(f"{arch}.loop.count") or 0)
+    if loop_count > 1 and loop_end > loop_start:
+        n_layers = n_layers + (loop_count - 1) * (loop_end - loop_start)
     n_embd = int(meta.get(f"{arch}.embedding_length") or 4096)
     n_head = int(meta.get(f"{arch}.attention.head_count") or 32)
     n_kv = int(meta.get(f"{arch}.attention.head_count_kv") or max(1, n_head // 4))
@@ -271,7 +287,7 @@ def estimate_gguf_kv_gib(
     if swa_window > 0 and full_interval > 1:
         n_global = max(1, n_layers // full_interval)
         n_swa = max(0, n_layers - n_global)
-    elif arch == "muse_glimmer" and swa_window > 0:
+    elif arch in ("muse_glimmer", "inkling2", "inkling2_loop") and swa_window > 0:
         n_global = max(1, n_layers // 4)
         n_swa = max(0, n_layers - n_global)
     elif arch in ("qwen35", "qwen35moe", "qwen4", "qwen4exp", "qwen4moe"):
@@ -422,7 +438,7 @@ def _kv_layer_group_counts(meta: dict[str, Any]) -> tuple[int, int, int, int]:
     if swa_window > 0 and full_interval > 1:
         n_global = max(1, n_layers // full_interval)
         n_swa = max(0, n_layers - n_global)
-    elif arch == "muse_glimmer" and swa_window > 0:
+    elif arch in ("muse_glimmer", "inkling2", "inkling2_loop") and swa_window > 0:
         n_global = max(1, n_layers // 4)
         n_swa = max(0, n_layers - n_global)
     elif arch in ("qwen35", "qwen35moe", "qwen4", "qwen4exp", "qwen4moe"):
@@ -1053,18 +1069,38 @@ def compute_gguf_ceiling(
     arch = str(meta.get("general.architecture") or "unknown")
     n_experts = int(meta.get(f"{arch}.expert_count") or 0)
     k_used = int(meta.get(f"{arch}.expert_used_count") or 0)
+    loop_start = int(meta.get(f"{arch}.loop.start") or 0)
+    loop_end = int(meta.get(f"{arch}.loop.end") or 0)
+    loop_count = int(meta.get(f"{arch}.loop.count") or 0)
+    has_loop = loop_count > 1 and loop_end > loop_start
 
     dense_bytes = 0
     moe_routed_bytes = 0
+    moe_logical_routed_bytes = 0
     lm_head_bytes = 0
     tok_embd_bytes = 0
     ple_embd_bytes = 0
     vision_bytes = 0
     n_vocab = 0
+    unknown_tensor_types: set[int] = set()
 
     for t in all_tensors:
         name = str(t["name"])
         nb = int(t["nbytes"])
+        t_type = int(t.get("type", -1))
+        if t_type not in GGML_TYPE_SPEC and t_type >= 0:
+            unknown_tensor_types.add(t_type)
+
+        # Looped architectures (e.g. inkling2_loop) evaluate core layers [loop_start, loop_end)
+        # loop_count times per token, while .loop_ controller weights run on passes 1..loop_count-1.
+        mult = 1
+        if has_loop:
+            bm = _BLK_LAYER_RE.match(name)
+            if bm:
+                il = int(bm.group(1))
+                if loop_start <= il < loop_end:
+                    mult = max(0, loop_count - 1) if ".loop_" in name else loop_count
+
         if _VISION_TENSOR_RE.match(name):
             vision_bytes += nb
         elif name in _LM_HEAD_NAMES:
@@ -1083,8 +1119,9 @@ def compute_gguf_ceiling(
             ple_embd_bytes += nb
         elif _EXPERT_TENSOR_RE.search(name):
             moe_routed_bytes += nb
+            moe_logical_routed_bytes += nb * mult
         else:
-            dense_bytes += nb
+            dense_bytes += nb * mult
 
     # Tied embeddings when explicit output.weight is absent
     if lm_head_bytes == 0 and tok_embd_bytes > 0:
@@ -1095,10 +1132,10 @@ def compute_gguf_ceiling(
         # Fallback if synthetic test GGUF has 0 tensors
         dense_bytes = total_file_bytes
 
-    if n_experts > 1 and k_used > 0 and moe_routed_bytes > 0:
-        moe_active_bytes = int(round(moe_routed_bytes * (min(k_used, n_experts) / float(n_experts))))
+    if n_experts > 1 and k_used > 0 and moe_logical_routed_bytes > 0:
+        moe_active_bytes = int(round(moe_logical_routed_bytes * (min(k_used, n_experts) / float(n_experts))))
     else:
-        moe_active_bytes = moe_routed_bytes
+        moe_active_bytes = moe_logical_routed_bytes
 
     resolved_kv = "f16" if (kv_type == "auto" and estimate_gguf_kv_gib(meta, ctx, "f16") <= 0.60) else (
         "q8_0" if kv_type == "auto" else kv_type
@@ -1128,9 +1165,9 @@ def compute_gguf_ceiling(
             eff_draft_head = int(round(eff_draft_head * (float(draft_vocab_limit) / float(n_vocab))))
         a = max(1.0, float(accept_len))
         # Union of routed experts across verification block of length ceil(a)
-        if n_experts > 1 and k_used > 0 and moe_routed_bytes > 0:
+        if n_experts > 1 and k_used > 0 and moe_logical_routed_bytes > 0:
             p_miss = max(0.0, 1.0 - (min(k_used, n_experts) / float(n_experts)))
-            verify_moe = int(round(moe_routed_bytes * (1.0 - (p_miss ** a))))
+            verify_moe = int(round(moe_logical_routed_bytes * (1.0 - (p_miss ** a))))
         else:
             verify_moe = moe_active_bytes
         verify_bytes = dense_bytes + verify_moe + lm_head_bytes + kv_mid_bytes
@@ -1165,8 +1202,11 @@ def compute_gguf_ceiling(
         "vision_gb": round(vision_bytes / 1e9, 3),
         "ple_embd_gb": round(ple_embd_bytes / 1e9, 3),
         "kv_full_gib": round(kv_full_gib, 4),
+        "active_weight_bytes": active_weight_bytes,
         "bytes_per_token": bytes_per_token,
         "bytes_per_token_gb": round(bytes_per_token / 1e9, 3),
+        "unknown_tensor_types": sorted(unknown_tensor_types),
+        "loop_passes": loop_count if has_loop else 1,
         "bw_gbs": round(bw_gbs, 2) if bw_gbs is not None else None,
         "decode_ceiling_tps": round(decode_ceiling_tps, 2) if decode_ceiling_tps is not None else None,
         "speculative": spec_info,

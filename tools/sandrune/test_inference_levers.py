@@ -1828,5 +1828,43 @@ class TestQt02QuantizeCli(unittest.TestCase):
         self.assertIn("--overwrite", proc.stderr)
 
 
+class TestCeilingAndCatalogP0Fixes(unittest.TestCase):
+    def test_ggml_type_spec_matches_ggml_h(self) -> None:
+        self.assertEqual(rc.GGML_TYPE_SPEC[19], (256, 50))  # IQ1_S
+        self.assertEqual(rc.GGML_TYPE_SPEC[40], (64, 36))   # NVFP4
+        self.assertEqual(rc.GGML_TYPE_SPEC[41], (128, 18))  # Q1_0
+        self.assertEqual(rc.GGML_TYPE_SPEC[42], (64, 18))   # Q2_0
+        self.assertEqual(rc.GGML_TYPE_SPEC[43], (1, 1))     # F8_E4M3
+        self.assertEqual(rc.GGML_TYPE_SPEC[44], (128, 50))  # SPH3_KV
+        self.assertEqual(rc.GGML_TYPE_SPEC[45], (128, 34))  # SPH2_KV
+
+    def test_inkling2_loop_catalog_and_loop_kv_accounting(self) -> None:
+        cat_path = Path(__file__).resolve().parent / "model_catalog.json"
+        data = json.loads(cat_path.read_text(encoding="utf-8"))
+        entries = [m for m in data["models"] if m["id"] == "inkling-2-mini"]
+        self.assertEqual(len(entries), 1)
+        m = entries[0]
+        self.assertGreaterEqual(float(m["total_params_b"]), 25.0)
+        self.assertEqual(int(m["n_layers"]), 48)
+        self.assertLessEqual(float(m["expected_decode_tps"]["apple_agx_m4"]), 35.0)
+
+        meta = {
+            "general.architecture": "inkling2_loop",
+            "inkling2_loop.block_count": 24,
+            "inkling2_loop.loop.start": 6,
+            "inkling2_loop.loop.end": 18,
+            "inkling2_loop.loop.count": 3,
+            "inkling2_loop.embedding_length": 2304,
+            "inkling2_loop.attention.head_count": 16,
+            "inkling2_loop.attention.head_count_kv": 8,
+            "inkling2_loop.attention.key_length": 128,
+            "inkling2_loop.attention.value_length": 128,
+            "inkling2_loop.attention.sliding_window": 1024,
+        }
+        kv_gib = rc.estimate_gguf_kv_gib(meta, 16384, "q4_0")
+        self.assertGreater(kv_gib, 0.20)
+        self.assertLess(kv_gib, 0.35)
+
+
 if __name__ == "__main__":
     unittest.main()
