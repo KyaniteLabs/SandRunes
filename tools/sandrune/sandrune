@@ -1075,7 +1075,10 @@ def get_live_vram_guard_gib(preferred_device: str = "") -> dict:
             for line in su.splitlines():
                 u = line.split()[0] if line.split() else ""
                 ul = u.lower()
-                if any(k in ul for k in ("sandrune-", "llama", "minicpm", "embeddinggemma", "qwen", "ollama")):
+                if (
+                    any(k in ul for k in ("sandrune-", "llama", "minicpm", "embeddinggemma", "qwen", "ollama"))
+                    and not ul.startswith(("sandrune-node.", "sandrune-node@", "sandrune-router.", "sandrune-router@", "sandrune-ui.", "sandrune-beacon."))
+                ):
                     out["active_llm_units"].append(u.removesuffix(".service"))
         except (subprocess.SubprocessError, OSError):
             pass
