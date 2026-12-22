@@ -169,6 +169,20 @@ jobs:
           set -euo pipefail
           echo "$OUT" | grep -Eq "ok"
 """,
+            "ccache_native_sigill.yml": f"""name: Test
+on: [pull_request]
+permissions:
+  contents: read
+concurrency:
+  group: test
+  cancel-in-progress: ${{{{ github.event_name == 'pull_request' }}}}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@{sha}
+      - run: cmake -B build -DCMAKE_C_COMPILER_LAUNCHER=ccache
+""",
         }
         for filename, body in cases.items():
             with self.subTest(filename=filename), tempfile.TemporaryDirectory() as td:

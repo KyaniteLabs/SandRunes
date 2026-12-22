@@ -50,13 +50,13 @@ jobs:
         uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
         with:
           path: ~/.cache/ccache
-          key: ccache-lavapipe-${{ runner.os }}-v1-${{ hashFiles('CMakeLists.txt', 'ggml/CMakeLists.txt', 'ggml/src/ggml-vulkan/CMakeLists.txt') }}
-          restore-keys: ccache-lavapipe-${{ runner.os }}-v1-
+          key: ccache-lavapipe-${{ runner.os }}-v2-${{ hashFiles('CMakeLists.txt', 'ggml/CMakeLists.txt', 'ggml/src/ggml-vulkan/CMakeLists.txt') }}
+          restore-keys: ccache-lavapipe-${{ runner.os }}-v2-
 
       - name: Build Vulkan test targets with GGML_VULKAN=ON
         run: |
           cmake -B build-vk -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DGGML_VULKAN=ON -DBUILD_SHARED_LIBS=ON \
+            -DGGML_NATIVE=OFF -DGGML_VULKAN=ON -DBUILD_SHARED_LIBS=ON \
             -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=OFF \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build build-vk -j "$(nproc)" --target test-backend-ops test-vk-prefill-fusion test-vk-soa-integrity test-vk-fusion

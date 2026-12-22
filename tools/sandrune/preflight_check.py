@@ -497,6 +497,26 @@ def validate_github_workflows(wf_dir: Path, strict_invariants: bool = True) -> l
                                 wf_issues.append(
                                     f"{wf.name}: job '{jname}' step {s_idx} pipes echo/find into grep -q under pipefail (SIGPIPE hazard)"
                                 )
+                            if (
+                                strict_invariants
+                                and "cmake -B" in run_txt
+                                and "COMPILER_LAUNCHER=ccache" in run_txt
+                                and "CMAKE_SYSTEM_NAME" not in run_txt
+                                and "CMAKE_TOOLCHAIN_FILE" not in run_txt
+                                and "-DGGML_NATIVE=OFF" not in run_txt
+                            ):
+                                wf_issues.append(
+                                    f"{wf.name}: ccache cmake step missing -DGGML_NATIVE=OFF (heterogeneous runner SIGILL hazard)"
+                                )
+                            if (
+                                strict_invariants
+                                and wf.name == "sandrune-release.yml"
+                                and "cmake -B" in run_txt
+                                and "-DGGML_NATIVE=OFF" not in run_txt
+                            ):
+                                wf_issues.append(
+                                    "sandrune-release.yml: release cmake build missing -DGGML_NATIVE=OFF"
+                                )
             except _yaml.YAMLError as exc:
                 wf_issues.append(f"{wf.name}: YAML syntax error: {exc}")
         # Stdlib fallback checks (run even when PyYAML is not installed on dev hosts).
@@ -532,6 +552,17 @@ def validate_github_workflows(wf_dir: Path, strict_invariants: bool = True) -> l
                     wf_issues.append(msg)
             if _yaml is None and re.search(r"^\s+container:\s*$", txt, re.M) and "pipefail" in txt and not re.search(r"^\s+shell:\s*bash\s*$", txt, re.M):
                 wf_issues.append(f"{wf.name}: container job uses pipefail without shell: bash")
+            if _yaml is None:
+                if (
+                    "cmake -B" in txt
+                    and "COMPILER_LAUNCHER=ccache" in txt
+                    and "CMAKE_SYSTEM_NAME" not in txt
+                    and "CMAKE_TOOLCHAIN_FILE" not in txt
+                    and "-DGGML_NATIVE=OFF" not in txt
+                ):
+                    wf_issues.append(f"{wf.name}: ccache cmake step missing -DGGML_NATIVE=OFF (heterogeneous runner SIGILL hazard)")
+                if wf.name == "sandrune-release.yml" and "cmake -B" in txt and "-DGGML_NATIVE=OFF" not in txt:
+                    wf_issues.append("sandrune-release.yml: release cmake build missing -DGGML_NATIVE=OFF")
         # Pure-stdlib shift-left check: forbid unindented heredoc delimiters inside run: | blocks
         in_run_block = False
         run_indent = 0

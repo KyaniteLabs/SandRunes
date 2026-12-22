@@ -61,17 +61,30 @@ def _fake_runner_for_outputs(outputs: list[tuple[int, str, str]]):
     return _run
 
 
+def _darwin_sysctl_bool(key: str) -> bool:
+    proc = subprocess.run(["sysctl", "-n", key], capture_output=True, text=True, check=False)
+    return proc.returncode == 0 and proc.stdout.strip() == "1"
+
+
 class TestLiveMacOSAppleM4ISA(unittest.TestCase):
     @unittest.skipUnless(platform.system() == "Darwin", "requires macOS sysctl")
     def test_live_macos_sysctl_ke11_detects_m4_features(self) -> None:
         info = ke11.detect_host_isa()
+        has_i8mm = _darwin_sysctl_bool("hw.optional.arm.FEAT_I8MM")
+        has_bf16 = _darwin_sysctl_bool("hw.optional.arm.FEAT_BF16")
         self.assertEqual(info["source"], "macos_sysctl")
         self.assertEqual(info["arch"], "arm64")
         self.assertIn("dotprod", info["features"])
-        self.assertIn("i8mm", info["features"])
+        if has_i8mm:
+            self.assertIn("i8mm", info["features"])
+        else:
+            self.assertNotIn("i8mm", info["features"])
         self.assertIn("neon", info["features"])
         self.assertIn("fp16", info["extended_features"])
-        self.assertIn("bf16", info["extended_features"])
+        if has_bf16:
+            self.assertIn("bf16", info["extended_features"])
+        else:
+            self.assertNotIn("bf16", info["extended_features"])
         if "Apple M4" in info.get("brand", ""):
             self.assertIn("sme", info["features"])
             self.assertIn("sme2", info["extended_features"])
@@ -82,9 +95,13 @@ class TestLiveMacOSAppleM4ISA(unittest.TestCase):
     @unittest.skipUnless(platform.system() == "Darwin", "requires macOS sysctl")
     def test_live_macos_sysctl_tp10_detects_m4_profile(self) -> None:
         profile = tp10.detect_host_cpu_profile()
+        has_i8mm = _darwin_sysctl_bool("hw.optional.arm.FEAT_I8MM")
         self.assertEqual(profile.arch, "aarch64")
         self.assertIn("dotprod", profile.features)
-        self.assertIn("i8mm", profile.features)
+        if has_i8mm:
+            self.assertIn("i8mm", profile.features)
+        else:
+            self.assertNotIn("i8mm", profile.features)
         self.assertIn("fp16", profile.features)
         self.assertIn("neon", profile.features)
         if "Apple M4" in profile.name:
@@ -94,6 +111,7 @@ class TestLiveMacOSAppleM4ISA(unittest.TestCase):
 
     @unittest.skipUnless(platform.system() == "Darwin", "requires macOS sysctl")
     def test_live_cli_probe_host_json(self) -> None:
+        has_i8mm = _darwin_sysctl_bool("hw.optional.arm.FEAT_I8MM")
         proc_ke = subprocess.run(
             [sys.executable, "-m", "tools.sandrune.cpu_vec_planner", "--probe-host", "--json"],
             cwd=REPO_ROOT, capture_output=True, text=True, check=False,
@@ -101,7 +119,10 @@ class TestLiveMacOSAppleM4ISA(unittest.TestCase):
         self.assertEqual(proc_ke.returncode, 0, proc_ke.stderr)
         data_ke = json.loads(proc_ke.stdout)
         self.assertIn("dotprod", data_ke["features"])
-        self.assertIn("i8mm", data_ke["features"])
+        if has_i8mm:
+            self.assertIn("i8mm", data_ke["features"])
+        else:
+            self.assertNotIn("i8mm", data_ke["features"])
 
         proc_tp = subprocess.run(
             [sys.executable, "-m", "tools.sandrune.arm_simd_planner", "probe", "--json"],
@@ -110,7 +131,10 @@ class TestLiveMacOSAppleM4ISA(unittest.TestCase):
         self.assertEqual(proc_tp.returncode, 0, proc_tp.stderr)
         data_tp = json.loads(proc_tp.stdout)
         self.assertIn("dotprod", data_tp["profile"]["features"])
-        self.assertIn("i8mm", data_tp["profile"]["features"])
+        if has_i8mm:
+            self.assertIn("i8mm", data_tp["profile"]["features"])
+        else:
+            self.assertNotIn("i8mm", data_tp["profile"]["features"])
 
     def test_m4_probe_bin_detects_missing_i8mm_and_sme(self) -> None:
         m4_sysctl = (

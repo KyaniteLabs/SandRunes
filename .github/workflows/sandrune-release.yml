@@ -35,7 +35,7 @@ jobs:
             runner: macos-15
             needs_vulkan: false
             verify_no_vulkan: false
-            cmake_args: -DGGML_METAL=ON -DGGML_VULKAN=OFF -DGGML_RPC=ON -DBUILD_SHARED_LIBS=ON -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF
+            cmake_args: -DGGML_CPU_ARM_ARCH=armv8.2-a+fp16+dotprod -DGGML_METAL=ON -DGGML_VULKAN=OFF -DGGML_RPC=ON -DBUILD_SHARED_LIBS=ON -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF
             ext: tar.gz
           - target: linux-x86_64-vulkan
             runner: ubuntu-24.04
@@ -47,7 +47,7 @@ jobs:
             runner: ubuntu-24.04-arm
             needs_vulkan: true
             verify_no_vulkan: false
-            cmake_args: -DGGML_VULKAN=ON -DGGML_RPC=ON -DBUILD_SHARED_LIBS=ON -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF
+            cmake_args: -DGGML_CPU_ARM_ARCH=armv8.2-a+fp16+dotprod -DGGML_VULKAN=ON -DGGML_RPC=ON -DBUILD_SHARED_LIBS=ON -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF
             ext: tar.gz
           - target: linux-x86_64-cpu
             runner: ubuntu-24.04
@@ -59,7 +59,7 @@ jobs:
             runner: ubuntu-24.04-arm
             needs_vulkan: false
             verify_no_vulkan: true
-            cmake_args: -DGGML_VULKAN=OFF -DGGML_RPC=ON -DBUILD_SHARED_LIBS=ON -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF
+            cmake_args: -DGGML_CPU_ARM_ARCH=armv8.2-a+fp16+dotprod -DGGML_VULKAN=OFF -DGGML_RPC=ON -DBUILD_SHARED_LIBS=ON -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF
             ext: tar.gz
           - target: windows-x64-vulkan
             runner: windows-2022
@@ -138,7 +138,7 @@ jobs:
           if [ -n "${SPIRV_HEADERS_DIR:-}" ]; then
             CMAKE_EXTRA+=("-DSPIRV-Headers_DIR=${SPIRV_HEADERS_DIR}")
           fi
-          cmake -B build-rel -DCMAKE_BUILD_TYPE=Release ${CMAKE_EXTRA[@]+"${CMAKE_EXTRA[@]}"} ${{ matrix.cmake_args }}
+          cmake -B build-rel -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=OFF ${CMAKE_EXTRA[@]+"${CMAKE_EXTRA[@]}"} ${{ matrix.cmake_args }}
           cmake --build build-rel --config Release -j 4 \
             --target llama-server llama-bench llama-cli llama-quantize ggml-rpc-server llama-perplexity llama-mtmd-cli
 
@@ -286,7 +286,7 @@ jobs:
           # Expose libcuda.so.1 stub for link-time resolution only (rpath-link is NOT embedded in RUNPATH)
           ln -sf /usr/local/cuda/lib64/stubs/libcuda.so /usr/local/cuda/lib64/stubs/libcuda.so.1
           cmake -B build-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DGGML_CUDA=ON -DGGML_RPC=ON -DBUILD_SHARED_LIBS=ON \
+            -DGGML_NATIVE=OFF -DGGML_CUDA=ON -DGGML_RPC=ON -DBUILD_SHARED_LIBS=ON \
             -DCMAKE_CUDA_ARCHITECTURES="75;80;86;89;90" \
             -DCMAKE_EXE_LINKER_FLAGS="-Wl,-rpath-link,/usr/local/cuda/lib64/stubs" \
             -DCMAKE_SHARED_LINKER_FLAGS="-Wl,-rpath-link,/usr/local/cuda/lib64/stubs" \
@@ -391,7 +391,7 @@ jobs:
           export ROCM_PATH="${ROCM_ROOT}"
           export HIP_PATH="${ROCM_ROOT}"
           cmake -B build-rocm -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_HIP_COMPILER="${HIP_CLANG}" \
+            -DGGML_NATIVE=OFF -DCMAKE_HIP_COMPILER="${HIP_CLANG}" \
             -DROCM_PATH="${ROCM_ROOT}" \
             -DCMAKE_PREFIX_PATH="${ROCM_ROOT}" \
             -DGGML_HIP=ON -DGGML_VULKAN=OFF -DGGML_RPC=ON -DBUILD_SHARED_LIBS=ON \
