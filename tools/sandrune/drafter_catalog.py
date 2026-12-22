@@ -104,13 +104,22 @@ VERIFY_OVERHEAD = 1.15
 VOCAB_CAP_FAMILIES: frozenset[str] = frozenset({"draft-eagle3", "draft-dflash2", "draft-mtp"})
 
 # Drafter architectures a sidecar GGUF can carry in general.architecture (used
-# to resolve bare "<target>.draft.gguf" sidecars).
+# to resolve bare "<target>.draft.gguf" sidecars and validate named sidecars).
+# In llama.cpp, draft-dflash, draft-dflash2, and draft-dspark all share
+# general.architecture == "dflash" and are distinguished by dflash.* metadata.
 DRAFTER_ARCH_TO_FAMILY: dict[str, str] = {
     "eagle3": "draft-eagle3",
     "dflash": "draft-dflash",
     "dflash2": "draft-dflash2",
     "dspark": "draft-dspark",
     "lilicorr": "draft-lilicorr",
+}
+DRAFTER_ARCH_COMPATIBLE_FAMILIES: dict[str, frozenset[str]] = {
+    "eagle3": frozenset({"draft-eagle3"}),
+    "dflash": frozenset({"draft-dflash", "draft-dflash2", "draft-dspark"}),
+    "dflash2": frozenset({"draft-dflash2"}),
+    "dspark": frozenset({"draft-dspark"}),
+    "lilicorr": frozenset({"draft-lilicorr"}),
 }
 
 KNOWN_QUANTS: frozenset[str] = frozenset({
@@ -173,6 +182,8 @@ TARGET_MODELS: dict[str, TargetModel] = {
         TargetModel("Cascade-3-30B-A3B", "afmoe", 151936, "q4_K_M", 17.90, 30.5, "estimated"),
         TargetModel("MiniCPM5-15B-A2.5B", "minicpm5_moe", 122753, "IQ4_XS", 8.03, 15.5,
                     "receipt (8.03 GiB IQ4_XS row)"),
+        TargetModel("Inkling-2-Mini", "inkling2_loop", 201024, "UD-Q2_K_XL", 8.50, 26.1,
+                    "receipt (8.50 GiB UD-Q2_K_XL Steam Deck baseline)"),
     )
 }
 
@@ -360,6 +371,16 @@ CATALOG_ENTRIES: tuple[DrafterEntry, ...] = tuple([
         est_size_gib=0.55,
         accept=(0.58, 0.55, 0.49),
         recommended_n_max=6,
+        supports_vocab_cap=False,
+    ),
+    _build_entry(
+        drafter_id="draft-dspark",
+        target_model="Inkling-2-Mini",
+        vocab_size=201024,
+        recommended_quant="q8_0",
+        est_size_gib=0.38,
+        accept=(0.58, 0.55, 0.49),
+        recommended_n_max=4,
         supports_vocab_cap=False,
     ),
     _build_entry(
@@ -615,15 +636,36 @@ def _target_base_stem(target_gguf_path: Path) -> str:
     return _SHARD_SUFFIX_RE.sub("", target_gguf_path.stem)
 
 
-def _header_arch(path: Path) -> str | None:
+def _header_drafter_info(path: Path) -> tuple[str | None, str | None, frozenset[str]]:
+    """Return (arch, inferred_family, compatible_families) from a GGUF header."""
     if rc is None:
-        return None
+        return None, None, frozenset()
     try:
         meta, _tensors = rc.read_gguf_header_and_tensors(path)
     except (OSError, ValueError, KeyError, RuntimeError):
-        return None
-    arch = meta.get("general.architecture")
-    return arch.lower() if isinstance(arch, str) else None
+        return None, None, frozenset()
+    raw_arch = meta.get("general.architecture")
+    arch = raw_arch.lower() if isinstance(raw_arch, str) else None
+    if arch is None:
+        return None, None, frozenset()
+    compat = DRAFTER_ARCH_COMPATIBLE_FAMILIES.get(arch, frozenset())
+    inferred = DRAFTER_ARCH_TO_FAMILY.get(arch)
+    if arch == "dflash":
+        if "dflash.selector_top_k" in meta:
+            inferred = "draft-dflash2"
+        elif any(
+            k in meta
+            for k in ("dflash.has_markov_context", "dflash.sample_from_anchor", "dflash.has_confidence_head")
+        ):
+            inferred = "draft-dspark"
+        else:
+            inferred = "draft-dflash"
+    return arch, inferred, compat
+
+
+def _header_arch(path: Path) -> str | None:
+    arch, _inferred, _compat = _header_drafter_info(path)
+    return arch
 
 
 def _match_prefix_sidecar(cand_stem: str, base_stem: str) -> str | None:
@@ -713,18 +755,19 @@ def detect_sidecar_drafters(
                 continue
             drafter_id: str | None = family if family != _UNRESOLVED else None
             source = "name"
-            arch = _header_arch(cand)
+            arch, inferred_family, compat_families = _header_drafter_info(cand)
             if drafter_id is None:
-                if arch is not None and arch in DRAFTER_ARCH_TO_FAMILY:
-                    drafter_id = DRAFTER_ARCH_TO_FAMILY[arch]
+                if inferred_family is not None:
+                    drafter_id = inferred_family
                     source = "gguf-header"
             elif arch is not None:
                 # If the GGUF header parses cleanly to a known architecture string, reject
                 # sidecars whose architecture contradicts the filename-claimed drafter family.
-                mapped = DRAFTER_ARCH_TO_FAMILY.get(arch)
-                if mapped is not None and mapped != drafter_id:
-                    continue
-                if mapped is None and drafter_id != "draft-simple":
+                # Note: general.architecture == "dflash" serves dflash, dflash2, and dspark.
+                if compat_families:
+                    if drafter_id not in compat_families:
+                        continue
+                elif drafter_id != "draft-simple":
                     continue
             try:
                 size_gib = cand.stat().st_size / (1024 ** 3)

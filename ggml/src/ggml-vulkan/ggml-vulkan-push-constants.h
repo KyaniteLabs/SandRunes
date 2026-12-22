@@ -839,6 +839,32 @@ struct vk_op_snake_push_constants {
     uint32_t ne0_L;
 };
 
+struct vk_op_situ_push_constants {
+    uint32_t ne;
+    uint32_t ne0;
+    uint32_t ne1;
+    uint32_t g_nb1;
+    uint32_t g_nb2;
+    uint32_t u_nb1;
+    uint32_t u_nb2;
+    uint32_t g_off;
+    uint32_t u_off;
+    uint32_t d_off;
+    float    inv_beta;
+    float    beta;
+    float    inv_lb;
+    float    lb;
+};
+
+struct vk_op_loop_ctrl_tanh_push_constants {
+    uint32_t ne;
+    uint32_t c_off;
+    uint32_t f_off;
+    uint32_t g_off;
+    uint32_t m_off;
+    uint32_t d_off;
+};
+
 struct vk_op_pool1d_push_constants {
     uint32_t IL;
     uint32_t OL;

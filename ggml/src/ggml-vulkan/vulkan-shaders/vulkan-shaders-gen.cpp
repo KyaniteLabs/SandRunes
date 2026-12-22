@@ -1264,8 +1264,8 @@ void process_shaders() {
         string_to_spv("cpy_iq4_nl_sb8_f32",      "copy_from_quant.comp", {{"DATA_A_IQ4_NL", "1"}, {"IQ4_NL_SB8", "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}});
     }
     {
-        const std::map<std::string, std::string> iq4_nl_sb4_f32_b = {{"DATA_A_IQ4_NL", "1"}, {"IQ4_NL_SB4", "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}};
-        const std::map<std::string, std::string> iq4_nl_sb4_f16_b = {{"DATA_A_IQ4_NL", "1"}, {"IQ4_NL_SB4", "1"}, {"B_TYPE", "float16_t"}, {"B_TYPEV2", "f16vec2"}, {"B_TYPEV4", "f16vec4"}, {"D_TYPE", "float"}};
+        const std::map<std::string, std::string> iq4_nl_sb4_f32_b = {{"DATA_A_IQ4_NL", "1"}, {"IQ4_NL_SB4", "1"}, {"IQ4_NL_SB4_K8", "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}};
+        const std::map<std::string, std::string> iq4_nl_sb4_f16_b = {{"DATA_A_IQ4_NL", "1"}, {"IQ4_NL_SB4", "1"}, {"IQ4_NL_SB4_K8", "1"}, {"B_TYPE", "float16_t"}, {"B_TYPEV2", "f16vec2"}, {"B_TYPEV4", "f16vec4"}, {"D_TYPE", "float"}};
         string_to_spv("mul_mat_vec_iq4_nl_sb4_f32_f32", "mul_mat_vec.comp", merge_maps(base_dict, iq4_nl_sb4_f32_b));
         string_to_spv("mul_mat_vec_iq4_nl_sb4_f16_f32", "mul_mat_vec.comp", merge_maps(base_dict, iq4_nl_sb4_f16_b));
         string_to_spv("mul_mat_vec_iq4_nl_sb4_f32_f32_subgroup", "mul_mat_vec.comp", merge_maps(base_dict, merge_maps(iq4_nl_sb4_f32_b, {{"USE_SUBGROUP_ADD", "1"}})));
@@ -1497,6 +1497,8 @@ void process_shaders() {
     string_to_spv("snake_f32",  "snake.comp", {{"DATA_A_F32", "1"},  {"A_TYPE", "float"},     {"D_TYPE", "float"}});
     string_to_spv("snake_f16",  "snake.comp", {{"DATA_A_F16", "1"},  {"A_TYPE", "float16_t"}, {"D_TYPE", "float16_t"}});
     string_to_spv("snake_bf16", "snake.comp", {{"DATA_A_BF16", "1"}, {"DATA_D_BF16", "1"}, {"A_TYPE", "uint16_t"},  {"D_TYPE", "uint16_t"}});
+    string_to_spv("situ_f32",           "situ.comp",           {});
+    string_to_spv("loop_ctrl_tanh_f32", "loop_ctrl_tanh.comp", {});
 
     string_to_spv("pool1d_f32", "pool1d.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));
     string_to_spv("pool1d_subgroup_f32", "pool1d.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}, {"USE_SUBGROUP", "1"}}));

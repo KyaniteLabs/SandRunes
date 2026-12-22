@@ -820,6 +820,7 @@ def plan_sidecar_drafter(
     safe_budget_gib: float,
     kv_gib: float,
     reserved_cache_gib: float = 0.0,
+    host_mem_bw_gbs: float = 0.0,
     draft_enabled: bool = False,
     draft_disabled: bool = False,
     is_cpu_only: bool = False,
@@ -851,11 +852,11 @@ def plan_sidecar_drafter(
         d_arch = str(d_meta.get("general.architecture") or "").strip().lower()
         if not d_arch:
             continue
-        expected_fam = drafter_catalog.DRAFTER_ARCH_TO_FAMILY.get(d_arch)
+        expected_compat = drafter_catalog.DRAFTER_ARCH_COMPATIBLE_FAMILIES.get(d_arch, frozenset())
         if m.spec_type == "draft-simple":
             if d_arch != target_arch:
                 continue
-        elif expected_fam != m.spec_type:
+        elif m.spec_type not in expected_compat:
             continue
         d_vocab = 0
         for dt in d_tensors:
@@ -867,18 +868,47 @@ def plan_sidecar_drafter(
             continue
         if (t_counts or t_reap) and m.spec_type in ("draft-dflash", "draft-dflash2", "draft-eagle3", "draft-mtp"):
             d_counts, d_reap = _extract_pruning_signature(m.path.name)
-            if t_counts and d_counts != t_counts:
+            if t_reap != d_reap:
                 continue
-            if not t_counts and t_reap and not d_reap:
+            if t_counts and d_counts and d_counts != t_counts:
                 continue
-        draft_overhead = (m.size_gib + 2.5) if (m.spec_type in ("draft-dflash", "draft-dflash2") and m.size_gib >= 0.05) else (m.size_gib * 2.0)
+        # Empirical falsification (Steam Deck RDNA2 60 GB/s): looped MoE Inkling-2-Mini activates k=8 experts
+        # across T=3 loop passes per verify token, making DSpark slower than standalone decode below 100 GB/s.
+        if (
+            m.spec_type == "draft-dspark"
+            and target_arch == "inkling2_loop"
+            and 0.0 < float(host_mem_bw_gbs) < 100.0
+        ):
+            continue
+        # Size SWA drafter KV/compute headroom proportionally rather than adding a flat +2.5 GiB.
+        if m.spec_type in ("draft-dflash", "draft-dflash2", "draft-dspark") and m.size_gib >= 0.05:
+            draft_overhead = m.size_gib + max(0.18, min(0.60, 0.15 + 0.35 * m.size_gib))
+        else:
+            draft_overhead = m.size_gib * 2.0
         need_gib = float(geom["model_gib"]) + kv_gib + overhead_gib + draft_overhead + max(0.0, float(reserved_cache_gib))
         if need_gib > safe_budget_gib:
             continue
         ngld = "0" if is_cpu_only else "999"
         flags = ["--model-draft", str(m.path), "-ngld", ngld, "--spec-type", str(m.spec_type)]
+        raw_bs = d_meta.get("dflash.block_size")
+        bs = int(raw_bs) if isinstance(raw_bs, int) and raw_bs >= 2 else None
         if m.spec_type == "draft-dflash2":
-            flags.extend(["--spec-draft-n-max", "6"])
+            # FALSIFICATIONS.md: MoE targets degrade monotonically above n_max=3 due to wider expert activation.
+            n_max = 3 if geom.get("is_moe") else 6
+            if bs is not None:
+                n_max = min(n_max, bs - 1)
+            flags.extend(["--spec-draft-n-max", str(n_max)])
+            if geom.get("is_moe"):
+                flags.extend(["--spec-draft-p-min", "0.55"])
+        elif m.spec_type == "draft-dspark":
+            sample_anchor = str(d_meta.get("dflash.sample_from_anchor", "")).strip().lower() == "true"
+            n_max = 3 if geom.get("is_moe") else 4
+            if bs is not None:
+                n_max = min(n_max, bs if sample_anchor else (bs - 1))
+            flags.extend(["--spec-draft-n-max", str(n_max)])
+            has_conf = d_meta.get("dflash.has_confidence_head")
+            if has_conf is False or str(has_conf).strip().lower() == "false":
+                flags.extend(["--spec-draft-p-min", "0"])
         env: dict[str, str] = {}
         return {
             "detected": True,
@@ -966,6 +996,7 @@ def autoconfig_serve(
         safe_budget_gib=safe_budget,
         kv_gib=kv15["kv_gib"],
         reserved_cache_gib=reserved_cache_gib,
+        host_mem_bw_gbs=float(host.bw_gbs),
         draft_enabled=draft_enabled,
         draft_disabled=draft_disabled,
         is_cpu_only=is_cpu_only,

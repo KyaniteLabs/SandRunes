@@ -19,6 +19,38 @@ if str(TOOLS_DIR) not in sys.path:
 import silicon_receipt  # noqa: E402
 
 
+def _write_test_gguf(path: Path, *, arch: str, layers: int = 8, vocab: int = 152064, tensor_name: bytes = b"token_embd.weight") -> None:
+    import struct
+
+    def _pack_kv_str(k: str, v: str) -> bytes:
+        kb = k.encode("utf-8")
+        vb = v.encode("utf-8")
+        return struct.pack("<Q", len(kb)) + kb + struct.pack("<I", 8) + struct.pack("<Q", len(vb)) + vb
+
+    def _pack_kv_u32(k: str, v: int) -> bytes:
+        kb = k.encode("utf-8")
+        return struct.pack("<Q", len(kb)) + kb + struct.pack("<I", 4) + struct.pack("<I", v)
+
+    kvs = [
+        _pack_kv_str("general.architecture", arch),
+        _pack_kv_u32(f"{arch}.block_count", layers),
+        _pack_kv_u32(f"{arch}.attention.head_count", 16),
+        _pack_kv_u32(f"{arch}.attention.head_count_kv", 4),
+        _pack_kv_u32(f"{arch}.embedding_length", 2048),
+        _pack_kv_u32(f"{arch}.attention.key_length", 128),
+        _pack_kv_u32(f"{arch}.attention.value_length", 128),
+    ]
+    tinfo = (
+        struct.pack("<Q", len(tensor_name))
+        + tensor_name
+        + struct.pack("<I", 2)
+        + struct.pack("<QQ", 2048, vocab)
+        + struct.pack("<II", 0, 0)  # F32, offset 0
+    )
+    header = struct.pack("<4sIQQ", b"GGUF", 3, 1, len(kvs)) + b"".join(kvs) + tinfo
+    path.write_bytes(header + b"\x00" * 4096)
+
+
 class TestUniversalAutotuneAndReceipts(unittest.TestCase):
     def test_autotune_db_path_resolution(self) -> None:
         self.assertEqual(
@@ -92,36 +124,7 @@ class TestUniversalAutotuneAndReceipts(unittest.TestCase):
 
     def test_cli_serve_executes_autoconfig_ple_and_sidecar_drafter(self) -> None:
         """Executable integration test proving default `sandrune serve` actually runs autoconfig_serve."""
-        import struct
-
-        def _pack_kv_str(k: str, v: str) -> bytes:
-            kb = k.encode("utf-8")
-            vb = v.encode("utf-8")
-            return struct.pack("<Q", len(kb)) + kb + struct.pack("<I", 8) + struct.pack("<Q", len(vb)) + vb
-
-        def _pack_kv_u32(k: str, v: int) -> bytes:
-            kb = k.encode("utf-8")
-            return struct.pack("<Q", len(kb)) + kb + struct.pack("<I", 4) + struct.pack("<I", v)
-
-        def _write_gguf(path: Path, *, arch: str, layers: int = 8, vocab: int = 152064, tensor_name: bytes = b"token_embd.weight") -> None:
-            kvs = [
-                _pack_kv_str("general.architecture", arch),
-                _pack_kv_u32(f"{arch}.block_count", layers),
-                _pack_kv_u32(f"{arch}.attention.head_count", 16),
-                _pack_kv_u32(f"{arch}.attention.head_count_kv", 4),
-                _pack_kv_u32(f"{arch}.embedding_length", 2048),
-                _pack_kv_u32(f"{arch}.attention.key_length", 128),
-                _pack_kv_u32(f"{arch}.attention.value_length", 128),
-            ]
-            tinfo = (
-                struct.pack("<Q", len(tensor_name))
-                + tensor_name
-                + struct.pack("<I", 2)
-                + struct.pack("<QQ", 2048, vocab)
-                + struct.pack("<II", 0, 0)  # F32, offset 0
-            )
-            header = struct.pack("<4sIQQ", b"GGUF", 3, 1, len(kvs)) + b"".join(kvs) + tinfo
-            path.write_bytes(header + b"\x00" * 4096)
+        _write_gguf = _write_test_gguf
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -178,6 +181,50 @@ class TestUniversalAutotuneAndReceipts(unittest.TestCase):
             self.assertEqual(proc_pruned.returncode, 0, proc_pruned.stderr)
             self.assertNotIn('"--model-draft"', proc_pruned.stdout)
             self.assertIn('"--ple"', proc_pruned.stdout)
+
+    def test_dflash2_non_reap_192e_and_dspark_bw_gate(self) -> None:
+        import autoconfig_serve as ac
+        _write_gguf = _write_test_gguf
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            q4_192 = root / "Qwen4-35B-A3B-12GB-IQ2XXS-192E-Multi-00001-of-00002.gguf"
+            _write_gguf(q4_192, arch="qwen4exp", layers=40, vocab=248320)
+            q4_draft = root / "dflash2-Qwen4-35B-A3B-Q8_0.gguf"
+            _write_gguf(q4_draft, arch="dflash", layers=5, vocab=248320)
+            geom_q4 = {
+                "arch": "qwen4exp", "vocab": 248320, "is_moe": True,
+                "model_gib": 9.8, "expert_gib": 6.0,
+            }
+            res_q4 = ac.plan_sidecar_drafter(
+                geom_q4, q4_192, safe_budget_gib=14.0, kv_gib=0.5, host_mem_bw_gbs=102.0
+            )
+            self.assertTrue(res_q4["detected"])
+            self.assertEqual(res_q4["spec_type"], "draft-dflash2")
+            self.assertIn("--spec-draft-n-max", res_q4["flags"])
+            self.assertIn("3", res_q4["flags"])
+            self.assertIn("--spec-draft-p-min", res_q4["flags"])
+            self.assertIn("0.55", res_q4["flags"])
+
+            # Verify Inkling-2-Mini (inkling2_loop) skips DSpark below 100 GB/s (Steam Deck)
+            # and attaches on >= 100 GB/s hosts.
+            ink = root / "Inkling-2-Mini-UD-Q2_K_XL.gguf"
+            _write_gguf(ink, arch="inkling2_loop", layers=16, vocab=201024)
+            ink_draft = root / "dspark-Inkling-2-Mini-Q8_0.gguf"
+            _write_gguf(ink_draft, arch="dflash", layers=3, vocab=201024)
+            geom_ink = {
+                "arch": "inkling2_loop", "vocab": 201024, "is_moe": True,
+                "model_gib": 8.5, "expert_gib": 5.0,
+            }
+            res_deck = ac.plan_sidecar_drafter(
+                geom_ink, ink, safe_budget_gib=12.0, kv_gib=0.5, host_mem_bw_gbs=60.0
+            )
+            self.assertFalse(res_deck["detected"])
+            res_fast = ac.plan_sidecar_drafter(
+                geom_ink, ink, safe_budget_gib=12.0, kv_gib=0.5, host_mem_bw_gbs=168.7
+            )
+            self.assertTrue(res_fast["detected"])
+            self.assertEqual(res_fast["spec_type"], "draft-dspark")
 
     def test_bench_refuses_competing_inference_process_by_default(self) -> None:
         """Executable test proving `sandrune bench` fails closed when another LLM is running."""

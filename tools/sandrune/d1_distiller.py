@@ -281,7 +281,7 @@ def distill_text(
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="SandRunes structured log/text pre-distiller (d1-2b / LLGuidance)")
-    ap.add_argument("--url", required=True, help="Mesh peer base URL (e.g. http://100.75.187.127:46492)")
+    ap.add_argument("--url", required=True, help="Mesh peer base URL (e.g. http://100.64.0.10:8080)")
     ap.add_argument("--task", default="triage", help="Distillation task label")
     ap.add_argument("--mode", choices=("auto", "systemone", "json_schema_chat"), default="auto")
     ap.add_argument("--model", default="", help="Optional model override")

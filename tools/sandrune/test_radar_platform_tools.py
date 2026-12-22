@@ -29,7 +29,7 @@ class TestRadarAndPlatformTools(unittest.TestCase):
             lines = [
                 json.dumps({
                     "role": "assistant",
-                    "content": "FAIL: /Users/alice/repo/a.py token=sk-secret123456789012 on 100.99.3.87 email alice@corp.io",
+                    "content": "FAIL: /Users/alice/repo/a.py token=sk-secret123456789012 on 100.64.0.42 email alice@corp.io",
                 }),
                 json.dumps({
                     "role": "user",
@@ -42,7 +42,7 @@ class TestRadarAndPlatformTools(unittest.TestCase):
             self.assertEqual(res["d1_samples"], 2)
             txt = (out_dir / "imatrix_corpus.txt").read_text(encoding="utf-8")
             self.assertNotIn("sk-secret123456789012", txt)
-            self.assertNotIn("100.99.3.87", txt)
+            self.assertNotIn("100.64.0.42", txt)
             self.assertNotIn("alice@corp.io", txt)
             self.assertNotIn("/Users/alice", txt)
 
