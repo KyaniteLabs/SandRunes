@@ -247,13 +247,12 @@ class TestV1UatJourneys(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             prefix = Path(tmp) / "ui"
             ui_server.ui_install(prefix=str(prefix))
-            sdir = Path(tmp) / "sessions"
             httpd, _ui_dir = ui_server.create_ui_server(host="127.0.0.1", port=0, prefix=str(prefix), allow_ephemeral_port=True)
             port = httpd.server_address[1]
             t = threading.Thread(target=httpd.serve_forever, daemon=True)
             t.start()
             try:
-                with mock.patch.dict(os.environ, {"SANDRUNE_SESSIONS_DIR": str(sdir)}, clear=False):
+                with mock.patch.dict(os.environ, {"XDG_DATA_HOME": tmp}, clear=False):
                     st, raw = _http_req(port, "GET", "/api/health")
                     self.assertEqual(st, 200)
                     health = json.loads(raw)

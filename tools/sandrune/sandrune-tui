@@ -631,18 +631,17 @@ class CodeModeState:
             if self.listening:
                 self.stop_speech()
             elif self.draft.strip() and not self.chat.busy:
+                global _PENDING_CHAT_STREAM
                 prompt_text = self.draft
                 self.draft = ""
                 self.cursor = 0
-                self.chat.cancelled.clear()
-                self.chat.busy = True
-                self.chat.error = ""
-                self.chat.thinking = ""
-                self.chat.answer = ""
-                self.chat.count = 0
-                self.chat._turn_chunks = []
-                self.chat._turn_reasoning_chunks = []
-                threading.Thread(target=self.chat.request, args=(prompt_text,), daemon=True).start()
+                _PENDING_CHAT_STREAM = self.chat
+                try:
+                    res_chat = _send_prompt(prompt_text)
+                finally:
+                    _PENDING_CHAT_STREAM = None
+                if isinstance(res_chat, ChatStream):
+                    self.chat = res_chat
         elif ch in (curses.KEY_LEFT, curses.KEY_RIGHT, curses.KEY_HOME, curses.KEY_END,
                     8, 127, curses.KEY_BACKSPACE, curses.KEY_DC) or 32 <= ch < 127:
             self.stop_speech()
@@ -677,8 +676,22 @@ def _load_dictation():
     raise RuntimeError("Local speech module unavailable")
 
 
+_PENDING_CHAT_STREAM: ChatStream | None = None
+
+
 def _send_prompt(draft):
-    chat = ChatStream(busy=True, auto_code=True, session_id="tui-chat")
+    chat = _PENDING_CHAT_STREAM
+    if isinstance(chat, ChatStream):
+        chat.cancelled.clear()
+        chat.busy = True
+        chat.error = ""
+        chat.thinking = ""
+        chat.answer = ""
+        chat.count = 0
+        chat._turn_chunks = []
+        chat._turn_reasoning_chunks = []
+    else:
+        chat = ChatStream(busy=True, auto_code=True, session_id="tui-chat")
     threading.Thread(target=chat.request, args=(draft,), daemon=True).start()
     return chat
 
