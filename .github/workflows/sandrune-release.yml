@@ -17,7 +17,11 @@ on:
         default: false
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   build-artifacts:
@@ -31,7 +35,7 @@ jobs:
             runner: macos-15
             needs_vulkan: false
             verify_no_vulkan: false
-            cmake_args: -DGGML_METAL=ON -DGGML_VULKAN=OFF -DGGML_RPC=ON -DBUILD_SHARED_LIBS=ON -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF
+            cmake_args: -DGGML_CPU_ARM_ARCH=armv8.2-a+fp16+dotprod -DGGML_METAL=ON -DGGML_VULKAN=OFF -DGGML_RPC=ON -DBUILD_SHARED_LIBS=ON -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF
             ext: tar.gz
           - target: linux-x86_64-vulkan
             runner: ubuntu-24.04
@@ -43,7 +47,7 @@ jobs:
             runner: ubuntu-24.04-arm
             needs_vulkan: true
             verify_no_vulkan: false
-            cmake_args: -DGGML_VULKAN=ON -DGGML_RPC=ON -DBUILD_SHARED_LIBS=ON -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF
+            cmake_args: -DGGML_CPU_ARM_ARCH=armv8.2-a+fp16+dotprod -DGGML_VULKAN=ON -DGGML_RPC=ON -DBUILD_SHARED_LIBS=ON -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF
             ext: tar.gz
           - target: linux-x86_64-cpu
             runner: ubuntu-24.04
@@ -55,7 +59,7 @@ jobs:
             runner: ubuntu-24.04-arm
             needs_vulkan: false
             verify_no_vulkan: true
-            cmake_args: -DGGML_VULKAN=OFF -DGGML_RPC=ON -DBUILD_SHARED_LIBS=ON -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF
+            cmake_args: -DGGML_CPU_ARM_ARCH=armv8.2-a+fp16+dotprod -DGGML_VULKAN=OFF -DGGML_RPC=ON -DBUILD_SHARED_LIBS=ON -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF
             ext: tar.gz
           - target: windows-x64-vulkan
             runner: windows-2022
@@ -134,7 +138,7 @@ jobs:
           if [ -n "${SPIRV_HEADERS_DIR:-}" ]; then
             CMAKE_EXTRA+=("-DSPIRV-Headers_DIR=${SPIRV_HEADERS_DIR}")
           fi
-          cmake -B build-rel -DCMAKE_BUILD_TYPE=Release ${CMAKE_EXTRA[@]+"${CMAKE_EXTRA[@]}"} ${{ matrix.cmake_args }}
+          cmake -B build-rel -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=OFF ${CMAKE_EXTRA[@]+"${CMAKE_EXTRA[@]}"} ${{ matrix.cmake_args }}
           cmake --build build-rel --config Release -j 4 \
             --target llama-server llama-bench llama-cli llama-quantize ggml-rpc-server llama-perplexity llama-mtmd-cli
 
@@ -180,7 +184,7 @@ jobs:
           fi
           # Smoke-test staged archive directly (0 test_*.py, required assets, native binaries, Python CLI)
           STAGE_BIN="$(cd "${STAGE}/bin" && pwd)"
-          if find "${STAGE}/tools/sandrune" -type f -name 'test_*.py' | grep -q .; then
+          if [ -n "$(find "${STAGE}/tools/sandrune" -type f -name 'test_*.py' -print -quit)" ]; then
             echo "ERROR: release archive contains test_*.py files" >&2
             exit 1
           fi
@@ -208,7 +212,7 @@ jobs:
             EXTRACTED="$(mktemp -d)"
             tar -xzf "dist/sandrunes-${TAG}-${{ matrix.target }}.tar.gz" -C "${EXTRACTED}"
             EXT_ROOT="${EXTRACTED}/sandrunes-${TAG}-${{ matrix.target }}"
-            if find "${EXT_ROOT}/tools/sandrune" -type f -name 'test_*.py' | grep -q .; then
+            if [ -n "$(find "${EXT_ROOT}/tools/sandrune" -type f -name 'test_*.py' -print -quit)" ]; then
               echo "ERROR: extracted release tarball contains test_*.py" >&2
               exit 1
             fi
@@ -231,7 +235,7 @@ jobs:
             EXTRACTED="$(mktemp -d)"
             7z x "dist/sandrunes-${TAG}-${{ matrix.target }}.zip" "-o${EXTRACTED}" >/dev/null
             EXT_ROOT="${EXTRACTED}/sandrunes-${TAG}-${{ matrix.target }}"
-            if find "${EXT_ROOT}/tools/sandrune" -type f -name 'test_*.py' | grep -q .; then
+            if [ -n "$(find "${EXT_ROOT}/tools/sandrune" -type f -name 'test_*.py' -print -quit)" ]; then
               echo "ERROR: extracted Windows release zip contains test_*.py" >&2
               exit 1
             fi
@@ -248,21 +252,15 @@ jobs:
           fi
           ls -lh dist/
 
-      - name: Attach release assets on tag push
-        if: startsWith(github.ref, 'refs/tags/v') || inputs.attach_release == true
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          TAG="${GITHUB_REF_NAME}"
-          if [ -n "${{ inputs.tag }}" ]; then
-            TAG="${{ inputs.tag }}"
-          fi
-          if ! gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release create "${TAG}" --title "SandRunes ${TAG}" --generate-notes || true
-          fi
-          gh release upload "${TAG}" "dist/sandrunes-${TAG}-${{ matrix.target }}.${{ matrix.ext }}" "dist/sandrunes-${TAG}-${{ matrix.target }}.${{ matrix.ext }}.sha256" --clobber
+      - name: Upload release artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-${{ matrix.target }}
+          path: |
+            dist/sandrunes-*-${{ matrix.target }}.${{ matrix.ext }}
+            dist/sandrunes-*-${{ matrix.target }}.${{ matrix.ext }}.sha256
+          if-no-files-found: error
+          retention-days: 7
 
   build-linux-cuda:
     name: Build (linux-x86_64-cuda)
@@ -280,20 +278,20 @@ jobs:
           DEBIAN_FRONTEND: noninteractive
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends cmake build-essential pkg-config libssl-dev python3 git ca-certificates curl
+          apt-get install -y --no-install-recommends cmake ninja-build build-essential pkg-config libssl-dev python3 git ca-certificates curl
 
       - name: Configure and build CUDA release (sm_75/80/86/89/90)
         run: |
           set -euo pipefail
           # Expose libcuda.so.1 stub for link-time resolution only (rpath-link is NOT embedded in RUNPATH)
           ln -sf /usr/local/cuda/lib64/stubs/libcuda.so /usr/local/cuda/lib64/stubs/libcuda.so.1
-          cmake -B build-cuda -DCMAKE_BUILD_TYPE=Release \
-            -DGGML_CUDA=ON -DGGML_RPC=ON -DBUILD_SHARED_LIBS=ON \
+          cmake -B build-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DGGML_NATIVE=OFF -DGGML_CUDA=ON -DGGML_RPC=ON -DBUILD_SHARED_LIBS=ON \
             -DCMAKE_CUDA_ARCHITECTURES="75;80;86;89;90" \
             -DCMAKE_EXE_LINKER_FLAGS="-Wl,-rpath-link,/usr/local/cuda/lib64/stubs" \
             -DCMAKE_SHARED_LINKER_FLAGS="-Wl,-rpath-link,/usr/local/cuda/lib64/stubs" \
             -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF
-          cmake --build build-cuda -j 4 \
+          cmake --build build-cuda -j "$(nproc)" \
             --target llama-server llama-bench llama-cli llama-quantize ggml-rpc-server llama-perplexity llama-mtmd-cli
 
       - name: Package CUDA release archive, smoke-test & SHA-256
@@ -321,7 +319,7 @@ jobs:
             > "${STAGE}/bin/sandrunes"
           chmod 0755 "${STAGE}/bin/sandrunes"
           ln -sf "sandrunes" "${STAGE}/bin/sandrune"
-          if find "${STAGE}/tools/sandrune" -type f -name 'test_*.py' | grep -q .; then
+          if [ -n "$(find "${STAGE}/tools/sandrune" -type f -name 'test_*.py' -print -quit)" ]; then
             echo "ERROR: CUDA release archive contains test_*.py files" >&2
             exit 1
           fi
@@ -330,7 +328,7 @@ jobs:
           EXTRACTED="$(mktemp -d)"
           tar -xzf "dist/sandrunes-${TAG}-linux-x86_64-cuda.tar.gz" -C "${EXTRACTED}"
           EXT_ROOT="${EXTRACTED}/sandrunes-${TAG}-linux-x86_64-cuda"
-          if find "${EXT_ROOT}/tools/sandrune" -type f -name 'test_*.py' | grep -q .; then
+          if [ -n "$(find "${EXT_ROOT}/tools/sandrune" -type f -name 'test_*.py' -print -quit)" ]; then
             echo "ERROR: extracted CUDA tarball contains test_*.py" >&2
             exit 1
           fi
@@ -352,21 +350,15 @@ jobs:
           rm -rf "${EXTRACTED}"
           ls -lh dist/
 
-      - name: Attach CUDA release asset on tag push
-        if: startsWith(github.ref, 'refs/tags/v') || inputs.attach_release == true
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          apt-get update && apt-get install -y --no-install-recommends gh
-          TAG="${GITHUB_REF_NAME}"
-          if [ -n "${{ inputs.tag }}" ]; then
-            TAG="${{ inputs.tag }}"
-          fi
-          if ! gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release create "${TAG}" --title "SandRunes ${TAG}" --generate-notes || true
-          fi
-          gh release upload "${TAG}" "dist/sandrunes-${TAG}-linux-x86_64-cuda.tar.gz" "dist/sandrunes-${TAG}-linux-x86_64-cuda.tar.gz.sha256" --clobber
+      - name: Upload CUDA release artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-linux-x86_64-cuda
+          path: |
+            dist/sandrunes-*-linux-x86_64-cuda.tar.gz
+            dist/sandrunes-*-linux-x86_64-cuda.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 7
 
   build-linux-rocm:
     name: Build (linux-x86_64-rocm)
@@ -399,13 +391,13 @@ jobs:
           export ROCM_PATH="${ROCM_ROOT}"
           export HIP_PATH="${ROCM_ROOT}"
           cmake -B build-rocm -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_HIP_COMPILER="${HIP_CLANG}" \
+            -DGGML_NATIVE=OFF -DCMAKE_HIP_COMPILER="${HIP_CLANG}" \
             -DROCM_PATH="${ROCM_ROOT}" \
             -DCMAKE_PREFIX_PATH="${ROCM_ROOT}" \
             -DGGML_HIP=ON -DGGML_VULKAN=OFF -DGGML_RPC=ON -DBUILD_SHARED_LIBS=ON \
             -DAMDGPU_TARGETS="gfx1030;gfx1100;gfx1101;gfx1102;gfx1151" \
             -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF
-          cmake --build build-rocm -j 4 \
+          cmake --build build-rocm -j "$(nproc)" \
             --target llama-server llama-bench llama-cli llama-quantize ggml-rpc-server llama-perplexity llama-mtmd-cli
 
       - name: Package ROCm release archive, smoke-test & SHA-256
@@ -439,7 +431,7 @@ jobs:
           EXTRACTED="$(mktemp -d)"
           tar -xzf "dist/sandrunes-${TAG}-linux-x86_64-rocm.tar.gz" -C "${EXTRACTED}"
           EXT_ROOT="${EXTRACTED}/sandrunes-${TAG}-linux-x86_64-rocm"
-          if find "${EXT_ROOT}/tools/sandrune" -type f -name 'test_*.py' | grep -q .; then
+          if [ -n "$(find "${EXT_ROOT}/tools/sandrune" -type f -name 'test_*.py' -print -quit)" ]; then
             echo "ERROR: extracted ROCm tarball contains test_*.py" >&2
             exit 1
           fi
@@ -457,21 +449,15 @@ jobs:
           rm -rf "${EXTRACTED}"
           ls -lh dist/
 
-      - name: Attach ROCm release asset on tag push
-        if: startsWith(github.ref, 'refs/tags/v') || inputs.attach_release == true
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          TAG="${GITHUB_REF_NAME}"
-          if [ -n "${{ inputs.tag }}" ]; then
-            TAG="${{ inputs.tag }}"
-          fi
-          if ! gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release create "${TAG}" --title "SandRunes ${TAG}" --generate-notes || true
-          fi
-          gh release upload "${TAG}" "dist/sandrunes-${TAG}-linux-x86_64-rocm.tar.gz" "dist/sandrunes-${TAG}-linux-x86_64-rocm.tar.gz.sha256" --clobber
+      - name: Upload ROCm release artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-linux-x86_64-rocm
+          path: |
+            dist/sandrunes-*-linux-x86_64-rocm.tar.gz
+            dist/sandrunes-*-linux-x86_64-rocm.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 7
 
   build-android-arm64:
     name: Build (android-arm64)
@@ -527,8 +513,8 @@ jobs:
           for elf in "${STAGE}/lib/arm64-v8a/libsandrune_jni.so" "${STAGE}/bin/vk_runner" "${STAGE}/bin/vk_roof_probe"; do
             test -f "${elf}"
             HDR="$(readelf -h "${elf}")"
-            echo "${HDR}" | grep -q "ELF64"
-            echo "${HDR}" | grep -q "AArch64"
+            grep -F "ELF64" <<< "${HDR}" >/dev/null
+            grep -F "AArch64" <<< "${HDR}" >/dev/null
           done
           tar -czf "dist/sandrunes-${TAG}-android-arm64-native.tar.gz" -C dist "sandrunes-${TAG}-android-arm64-native"
           (cd dist && sha256sum "sandrunes-${TAG}-android-arm64-native.tar.gz" > "sandrunes-${TAG}-android-arm64-native.tar.gz.sha256")
@@ -537,28 +523,22 @@ jobs:
           gradle -p mobile/android --no-daemon --stacktrace :app:assembleDebug
           APK_SRC="mobile/android/app/build/outputs/apk/debug/app-debug.apk"
           test -f "${APK_SRC}"
-          unzip -l "${APK_SRC}" | grep -q "lib/arm64-v8a/libsandrune_jni.so"
+          unzip -l "${APK_SRC}" | grep -F "lib/arm64-v8a/libsandrune_jni.so" >/dev/null
           cp -a "${APK_SRC}" "dist/sandrunes-${TAG}-android-arm64.apk"
           (cd dist && sha256sum "sandrunes-${TAG}-android-arm64.apk" > "sandrunes-${TAG}-android-arm64.apk.sha256")
           ls -lh dist/
 
-      - name: Attach Android release assets on tag push
-        if: startsWith(github.ref, 'refs/tags/v') || inputs.attach_release == true
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          TAG="${GITHUB_REF_NAME}"
-          if [ -n "${{ inputs.tag }}" ]; then
-            TAG="${{ inputs.tag }}"
-          fi
-          if ! gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release create "${TAG}" --title "SandRunes ${TAG}" --generate-notes || true
-          fi
-          gh release upload "${TAG}" \
-            "dist/sandrunes-${TAG}-android-arm64.apk" "dist/sandrunes-${TAG}-android-arm64.apk.sha256" \
-            "dist/sandrunes-${TAG}-android-arm64-native.tar.gz" "dist/sandrunes-${TAG}-android-arm64-native.tar.gz.sha256" --clobber
+      - name: Upload Android release artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-android-arm64
+          path: |
+            dist/sandrunes-*-android-arm64.apk
+            dist/sandrunes-*-android-arm64.apk.sha256
+            dist/sandrunes-*-android-arm64-native.tar.gz
+            dist/sandrunes-*-android-arm64-native.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 7
 
   build-ios-xcframework:
     name: Build (ios-xcframework)
@@ -592,21 +572,15 @@ jobs:
           (cd dist && shasum -a 256 "sandrunes-${TAG}-ios-xcframework.zip" > "sandrunes-${TAG}-ios-xcframework.zip.sha256")
           ls -lh dist/
 
-      - name: Attach iOS XCFramework release asset on tag push
-        if: startsWith(github.ref, 'refs/tags/v') || inputs.attach_release == true
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          TAG="${GITHUB_REF_NAME}"
-          if [ -n "${{ inputs.tag }}" ]; then
-            TAG="${{ inputs.tag }}"
-          fi
-          if ! gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release create "${TAG}" --title "SandRunes ${TAG}" --generate-notes || true
-          fi
-          gh release upload "${TAG}" "dist/sandrunes-${TAG}-ios-xcframework.zip" "dist/sandrunes-${TAG}-ios-xcframework.zip.sha256" --clobber
+      - name: Upload iOS XCFramework release artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-ios-xcframework
+          path: |
+            dist/sandrunes-*-ios-xcframework.zip
+            dist/sandrunes-*-ios-xcframework.zip.sha256
+          if-no-files-found: error
+          retention-days: 7
 
   build-baremetal-uefi:
     name: Build (baremetal-uefi)
@@ -634,7 +608,7 @@ jobs:
           python3 tools/sandrune/sandrune baremetal build --arch aarch64 --out "${BUILD_TMP}/aarch64"
           for sub in x86_64 steamdeck aarch64; do
             find "${BUILD_TMP}/${sub}" -path '*-prod-*' -type f -iname '*.efi' -size +0c -exec cp -a {} "${STAGE}/${sub}/" \;
-            if ! find "${STAGE}/${sub}" -type f -iname '*.efi' -size +0c | grep -q .; then
+            if [ -z "$(find "${STAGE}/${sub}" -type f -iname '*.efi' -size +0c -print -quit)" ]; then
               echo "ERROR: missing non-empty .efi image in ${STAGE}/${sub}" >&2
               exit 1
             fi
@@ -647,18 +621,45 @@ jobs:
           rm -rf "${EXTRACTED}"
           ls -lh dist/
 
-      - name: Attach Bare-Metal UEFI release asset on tag push
-        if: startsWith(github.ref, 'refs/tags/v') || inputs.attach_release == true
+      - name: Upload Bare-Metal UEFI release artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-baremetal-uefi
+          path: |
+            dist/sandrunes-*-baremetal-uefi.tar.gz
+            dist/sandrunes-*-baremetal-uefi.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-release:
+    name: Publish atomic GitHub Release (all 12 targets)
+    needs: [build-artifacts, build-linux-cuda, build-linux-rocm, build-android-arm64, build-ios-xcframework, build-baremetal-uefi]
+    if: startsWith(github.ref, 'refs/tags/v') || (inputs.attach_release == true && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download all 12 target artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate unified SHA256SUMS.txt and publish atomically
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          TAG="${GITHUB_REF_NAME}"
-          if [ -n "${{ inputs.tag }}" ]; then
-            TAG="${{ inputs.tag }}"
-          fi
+          TAG="${{ inputs.tag || github.ref_name }}"
+          cd release-assets
+          ARCHIVE_COUNT="$(find . -maxdepth 1 -type f \( -name '*.tar.gz' -o -name '*.zip' -o -name '*.apk' \) | wc -l)"
+          echo "Downloaded ${ARCHIVE_COUNT} release archives"
+          test "${ARCHIVE_COUNT}" -ge 12
+          find . -maxdepth 1 -type f -name '*.sha256' | sort | xargs cat > SHA256SUMS.txt
+          cat SHA256SUMS.txt
           if ! gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release create "${TAG}" --title "SandRunes ${TAG}" --generate-notes || true
+            gh release create "${TAG}" --title "SandRunes ${TAG}" --draft --generate-notes
           fi
-          gh release upload "${TAG}" "dist/sandrunes-${TAG}-baremetal-uefi.tar.gz" "dist/sandrunes-${TAG}-baremetal-uefi.tar.gz.sha256" --clobber
+          gh release upload "${TAG}" * --clobber
+          gh release edit "${TAG}" --draft=false

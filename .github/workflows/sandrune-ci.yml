@@ -11,7 +11,7 @@ permissions:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   changes:
@@ -32,20 +32,20 @@ jobs:
           else
             git diff --name-only "HEAD~1...HEAD" > /tmp/changed.txt || : > /tmp/changed.txt
           fi
-          # Docs and pure-Python/JSON/shell tooling skip the ASan C++ build, except the two
-          # live llama-server tests executed at the end of cpp-sanitizers.
-          if grep -E '^tools/sandrune/(test_kloop_v3_server|test_server_security)\.py$' /tmp/changed.txt | grep -q . || \
-             grep -v -E '^(docs/|[^/]+\.md$|tools/sandrune/(sandrune|sandrune-tui)$|tools/sandrune/.*\.(py|md|json|txt|sh)$|\.gitignore$)' /tmp/changed.txt | grep -q .; then
+          # Docs and pure-Python/JSON/shell tooling skip the ASan C++ build, except the six
+          # live llama-server tests executed at the end of cpp-sanitizers and mobile C++ tests.
+          if grep -E '^(tools/sandrune/(test_kloop_v3_server|test_server_security|test_server_real_kv_runtime|test_server_tier13_wiring|test_server_wave1_runtime|test_server_wave4_kv_runtime)\.py$|mobile/(common|tests)/)' /tmp/changed.txt >/dev/null || \
+             grep -v -E '^(docs/|[^/]+\.md$|llms\.txt$|baremetal/|tools/sandrune/(sandrune|sandrunes|sandrune-tui|sandrunes-tui)$|tools/sandrune/ui_assets/|tools/sandrune/recipes/|tools/sandrune/omarchy/|tools/sandrune/.*\.(py|md|json|txt|sh|html|toml)$|\.gitignore$)' /tmp/changed.txt >/dev/null; then
             echo "cpp=true" >> "$GITHUB_OUTPUT"
           else
             echo "cpp=false" >> "$GITHUB_OUTPUT"
           fi
-          if grep -E '^(tools/sandrune/m3_geom_kv/|\.github/workflows/sandrune-ci\.yml$)' /tmp/changed.txt | grep -q .; then
+          if grep -E '^(tools/sandrune/m3_geom_kv/|tests/test_kv_cache_scales\.py$|tests/test_conversion_fp8\.py$|conversion/|gguf-py/|convert_hf_to_gguf\.py$|\.github/workflows/sandrune-ci\.yml$)' /tmp/changed.txt >/dev/null; then
             echo "m3=true" >> "$GITHUB_OUTPUT"
           else
             echo "m3=false" >> "$GITHUB_OUTPUT"
           fi
-          if grep -E '^(tools/sandrune/(ui_server\.py|ui/|sandrune$|sandrune-tui$)|\.github/workflows/sandrune-ci\.yml$)' /tmp/changed.txt | grep -q .; then
+          if grep -E '^(tools/sandrune/(ui_server\.py|ui_mesh_bridge\.py|ui_assets/|sandrune$|sandrune-tui$)|\.github/workflows/sandrune-ci\.yml$)' /tmp/changed.txt >/dev/null; then
             echo "ui=true" >> "$GITHUB_OUTPUT"
           else
             echo "ui=false" >> "$GITHUB_OUTPUT"
@@ -87,8 +87,6 @@ jobs:
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PUSH_BEFORE_SHA: ${{ github.event.before }}
         run: |
-          python -m py_compile tools/sandrune/sandrune tools/sandrune/sandrune-tui tools/sandrune/verify_formal.py
-          bash -n tools/sandrune/omarchy/PKGBUILD
           BASE_REF="${PR_BASE_SHA:-$PUSH_BEFORE_SHA}"
           if [ -z "$BASE_REF" ] || [ "$BASE_REF" = "0000000000000000000000000000000000000000" ]; then
             if git rev-parse --verify --quiet HEAD~1 >/dev/null; then
@@ -113,10 +111,17 @@ jobs:
           import time
           import unittest
 
-          excluded = (
+          excluded = {
               "tools/sandrune/m3_geom_kv/test_m3_unit.py",
               "tools/sandrune/evolve/test_baremetal_cpu_eval.py",
-          )
+              # Live llama-server suites run fail-closed in cpp-sanitizers against freshly built llama-server.
+              "tools/sandrune/test_kloop_v3_server.py",
+              "tools/sandrune/test_server_security.py",
+              "tools/sandrune/test_server_real_kv_runtime.py",
+              "tools/sandrune/test_server_tier13_wiring.py",
+              "tools/sandrune/test_server_wave1_runtime.py",
+              "tools/sandrune/test_server_wave4_kv_runtime.py",
+          }
           files = sorted(
               f for f in (
                   glob.glob("tools/sandrune/**/test_*.py", recursive=True)
@@ -128,34 +133,47 @@ jobs:
           units = []
           seen_classes = set()
           load_errors = []
+          base_setup = getattr(unittest.TestCase.setUpClass, "__func__", unittest.TestCase.setUpClass)
+          base_teardown = getattr(unittest.TestCase.tearDownClass, "__func__", unittest.TestCase.tearDownClass)
 
-          def collect(suite):
+          def collect(suite, path):
+              weight = max(1, os.path.getsize(path)) if os.path.isfile(path) else 1
               for item in suite:
                   if isinstance(item, unittest.TestSuite):
-                      collect(item)
+                      collect(item, path)
                   else:
                       tid = item.id()
                       if tid.startswith("unittest.loader._FailedTest"):
                           load_errors.append(tid)
                           continue
                       cls = type(item)
-                      if cls.setUpClass is not unittest.TestCase.setUpClass:
+                      has_cls_hook = (
+                          getattr(cls.setUpClass, "__func__", None) is not base_setup
+                          or getattr(cls.tearDownClass, "__func__", None) is not base_teardown
+                      )
+                      if has_cls_hook:
                           cid = f"{cls.__module__}.{cls.__qualname__}"
                           if cid not in seen_classes:
                               seen_classes.add(cid)
-                              units.append(cid)
+                              units.append((weight, cid))
                       else:
-                          units.append(tid)
+                          units.append((max(1, weight // 8), tid))
 
           for path in files:
               mod = path[:-3].replace("/", ".")
-              collect(loader.loadTestsFromName(mod))
+              collect(loader.loadTestsFromName(mod), path)
 
           if load_errors:
               raise SystemExit(f"Failed to import unittest modules: {load_errors}")
 
           n_workers = max(1, min(os.cpu_count() or 4, len(units)))
-          shards = [units[i::n_workers] for i in range(n_workers)]
+          # LPT bin-packing prevents heavy test modules from clustering onto one shard.
+          shards = [[] for _ in range(n_workers)]
+          loads = [0] * n_workers
+          for weight, uid in sorted(units, key=lambda pair: (-pair[0], pair[1])):
+              idx = min(range(n_workers), key=lambda i: loads[i])
+              shards[idx].append(uid)
+              loads[idx] += weight
           print(f"Running {len(files)} auto-discovered unittest modules ({len(units)} units across {n_workers} workers)")
 
           def run_shard(idx_shard):
@@ -191,15 +209,15 @@ jobs:
                       print(err, file=sys.stderr)
               raise SystemExit(1)
           PY
-          c++ -std=c++17 -O1 -g -fsanitize=thread -pthread -Wall -Wextra -Werror \
-            mobile/ios/Tests/Native/thermal.cpp -o /tmp/test_thermal_tsan && setarch "$(uname -m)" -R /tmp/test_thermal_tsan && rm -f /tmp/test_thermal_tsan
 
-      - name: Run m3_geom_kv unit tests (CPU torch)
+      - name: Run m3_geom_kv, FP8 conversion & torch KV scale unit tests (CPU torch)
         if: github.event_name == 'push' || needs.changes.outputs.m3 == 'true'
         run: |
           python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
-          python -m pip install transformers
+          python -m pip install transformers safetensors sentencepiece "protobuf>=4.21.0,<5.0.0" ./gguf-py
           PYTHONPATH="tools/sandrune:." pytest -v tools/sandrune/m3_geom_kv/test_m3_unit.py
+          python -m unittest discover -s tests -p "test_kv_cache_scales.py" -v
+          python -m unittest discover -s tests -p "test_conversion_fp8.py" -v
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         if: github.event_name == 'push' || needs.changes.outputs.ui == 'true'
@@ -272,27 +290,27 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          fetch-depth: 0
+          fetch-depth: 1
 
       - name: Install C++ build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y cmake ninja-build libcurl4-openssl-dev ccache
           ccache --set-config cache_dir="$HOME/.cache/ccache"
-          ccache --set-config max_size=2G
+          ccache --set-config max_size=1G
           ccache --set-config compiler_check=content
 
       - name: Restore ccache
         uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
         with:
           path: ~/.cache/ccache
-          key: ccache-asan-${{ runner.os }}-${{ github.sha }}
-          restore-keys: ccache-asan-${{ runner.os }}-
+          key: ccache-asan-${{ runner.os }}-v3-${{ hashFiles('CMakeLists.txt', 'ggml/CMakeLists.txt', 'src/CMakeLists.txt', 'tests/CMakeLists.txt', 'tools/server/CMakeLists.txt') }}
+          restore-keys: ccache-asan-${{ runner.os }}-v3-
 
       - name: Show ccache stats (before)
         run: ccache -s || true
 
-      - name: Run standalone Engram v2 & ThermalGate sanitizers (ASan/UBSan + TSan)
+      - name: Run standalone Engram v2, ThermalGate & mobile C++ sanitizers (ASan/UBSan + TSan)
         run: |
           c++ -std=c++17 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
             -Isrc/models tests/test-kyanite-engram-v2.cpp -pthread -o /tmp/test_engram_asan
@@ -303,7 +321,13 @@ jobs:
           c++ -std=c++17 -O1 -g -fsanitize=thread -pthread -Wall -Wextra -Werror \
             mobile/ios/Tests/Native/thermal.cpp -o /tmp/test_thermal_tsan
           setarch "$(uname -m)" -R /tmp/test_thermal_tsan
-          rm -f /tmp/test_engram_asan /tmp/test_engram_tsan /tmp/test_thermal_tsan
+          c++ -std=c++17 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Werror \
+            -Imobile/common mobile/tests/test_mobile_autotune.cpp -o /tmp/test_mobile_autotune_asan
+          /tmp/test_mobile_autotune_asan
+          c++ -std=c++17 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Werror \
+            -Imobile/common mobile/tests/test_mobile_sampler.cpp -o /tmp/test_mobile_sampler_asan
+          /tmp/test_mobile_sampler_asan
+          rm -f /tmp/test_engram_asan /tmp/test_engram_tsan /tmp/test_thermal_tsan /tmp/test_mobile_autotune_asan /tmp/test_mobile_sampler_asan
 
       - name: Build & run targeted C++ tests with ASan/UBSan
         env:
@@ -312,6 +336,7 @@ jobs:
         run: |
           cmake -B build-asan -G Ninja \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DGGML_NATIVE=OFF \
             -DGGML_VULKAN=OFF \
             -DLLAMA_BUILD_TESTS=ON \
             -DLLAMA_BUILD_SERVER=ON \
@@ -322,7 +347,16 @@ jobs:
           cmake --build build-asan -j "$(nproc)" --target \
             test-minicpm5-compounding-loop test-kv-cache test-server-component \
             test-llama-mmap test-server-prefix-cache test-speculative-policy \
-            test-moe-cache-policy llama-server
+            test-moe-cache-policy test-sandrune-multiplier-fsm test-server-kv-evict \
+            test-server-cache-sched test-server-kv-head-alloc test-server-kv-crosslayer \
+            test-server-prefix-index test-server-prefix-snapshot test-server-radix-tree \
+            test-server-slot-sched-wiring test-server-spec-sched test-server-block-sparse-attn \
+            test-server-mla-latent test-ple-cache test-lazy-cpu-mmap \
+            test-qwen4-1m-remediation test-speculative-tree test-common-spec-wiring \
+            test-vocab-shortlist test-target-vocab-limit test-self-spec-draft \
+            test-dense-early-exit test-layer-skip-runtime test-vk-fp8-guard \
+            test-fp8-guard-runtime test-vk-tensor-core-select test-vk-tier13-wiring \
+            llama-server
 
           ./build-asan/bin/test-kv-cache
           ./build-asan/bin/test-server-component
@@ -331,16 +365,36 @@ jobs:
           ./build-asan/bin/test-server-prefix-cache models/ggml-vocab-llama-bpe.gguf
           ./build-asan/bin/test-speculative-policy
           ./build-asan/bin/test-moe-cache-policy
+          ./build-asan/bin/test-sandrune-multiplier-fsm
+          ./build-asan/bin/test-server-kv-evict
+          ./build-asan/bin/test-server-cache-sched
+          ./build-asan/bin/test-server-kv-head-alloc
+          ./build-asan/bin/test-server-kv-crosslayer
+          ./build-asan/bin/test-server-prefix-index
+          ./build-asan/bin/test-server-prefix-snapshot
+          ./build-asan/bin/test-server-radix-tree
+          ./build-asan/bin/test-server-slot-sched-wiring
+          ./build-asan/bin/test-server-spec-sched
+          ./build-asan/bin/test-server-block-sparse-attn
+          ./build-asan/bin/test-server-mla-latent
+          ./build-asan/bin/test-ple-cache
+          ./build-asan/bin/test-lazy-cpu-mmap
+          ./build-asan/bin/test-qwen4-1m-remediation
+          ./build-asan/bin/test-speculative-tree
+          ./build-asan/bin/test-common-spec-wiring
+          ./build-asan/bin/test-vocab-shortlist
+          ./build-asan/bin/test-target-vocab-limit
+          ./build-asan/bin/test-self-spec-draft
+          ./build-asan/bin/test-dense-early-exit
+          ./build-asan/bin/test-layer-skip-runtime
+          ./build-asan/bin/test-vk-fp8-guard
+          ./build-asan/bin/test-fp8-guard-runtime
+          ./build-asan/bin/test-vk-tensor-core-select
+          ./build-asan/bin/test-vk-tier13-wiring
       - name: Show ccache stats (after)
         run: ccache -s || true
 
-
-      - name: Live llama-server security & .kloop v3 regression (fail-closed)
-        # Runs the offline, local-synthetic-GGUF live server tests against the freshly built
-        # llama-server. SANDRUNE_CI_REQUIRE_* turns a missing binary into a hard failure instead
-        # of a silent skip, so the guards can never regress to a false green. The sanitizer
-        # enforcement gate stays in the step above; here the assertions (HTTP status codes) are
-        # what must fail closed, so leak detection is off and sanitizer diagnostics are non-fatal.
+      - name: Live llama-server security, KV, runtime & .kloop v3 regression (fail-closed)
         env:
           SANDRUNE_TEST_BUILD_DIR: ${{ github.workspace }}/build-asan
           SANDRUNE_CI_REQUIRE_KLOOP_V3: "1"
@@ -348,5 +402,10 @@ jobs:
           ASAN_OPTIONS: detect_leaks=0
           UBSAN_OPTIONS: print_stacktrace=1
         run: |
-          python3 -m unittest -v tools.sandrune.test_kloop_v3_server
-          python3 -m unittest -v tools.sandrune.test_server_security
+          python3 -m unittest -v \
+            tools.sandrune.test_kloop_v3_server \
+            tools.sandrune.test_server_security \
+            tools.sandrune.test_server_real_kv_runtime \
+            tools.sandrune.test_server_tier13_wiring \
+            tools.sandrune.test_server_wave1_runtime \
+            tools.sandrune.test_server_wave4_kv_runtime

@@ -1342,9 +1342,25 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
                     }
                 }
 
-                dev->props.use_residency_sets = true;
+                dev->props.use_residency_sets = false;
 #if defined(GGML_METAL_HAS_RESIDENCY_SETS)
-                dev->props.use_residency_sets = getenv("GGML_METAL_NO_RESIDENCY") == nil;
+                if (@available(macOS 15.0, iOS 18.0, tvOS 18.0, visionOS 2.0, *)) {
+                    if (getenv("GGML_METAL_NO_RESIDENCY") == nil) {
+                        MTLResidencySetDescriptor * probe_desc = [[MTLResidencySetDescriptor alloc] init];
+                        probe_desc.label = @"ggml_metal_probe";
+                        probe_desc.initialCapacity = 1;
+                        NSError * probe_err = nil;
+                        id probe_rset = [dev->mtl_device newResidencySetWithDescriptor:probe_desc error:&probe_err];
+                        if (probe_err == nil && probe_rset != nil) {
+                            dev->props.use_residency_sets = true;
+                            [probe_rset release];
+                        } else {
+                            GGML_LOG_WARN("%s: residency sets unsupported on %s - disabling\n",
+                                __func__, [[dev->mtl_device name] UTF8String]);
+                        }
+                        [probe_desc release];
+                    }
+                }
 #endif
 
                 dev->props.use_shared_buffers = dev->props.has_unified_memory;

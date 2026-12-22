@@ -22,10 +22,13 @@ from __future__ import annotations
 
 import argparse
 import ast
+import concurrent.futures
+import os
 import re
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
@@ -87,6 +90,32 @@ CI_ASAN_UNIT_TESTS: tuple[str, ...] = (
     "test-server-prefix-cache",
     "test-speculative-policy",
     "test-moe-cache-policy",
+    "test-sandrune-multiplier-fsm",
+    "test-server-kv-evict",
+    "test-server-cache-sched",
+    "test-server-kv-head-alloc",
+    "test-server-kv-crosslayer",
+    "test-server-prefix-index",
+    "test-server-prefix-snapshot",
+    "test-server-radix-tree",
+    "test-server-slot-sched-wiring",
+    "test-server-spec-sched",
+    "test-server-block-sparse-attn",
+    "test-server-mla-latent",
+    "test-ple-cache",
+    "test-lazy-cpu-mmap",
+    "test-qwen4-1m-remediation",
+    "test-speculative-tree",
+    "test-common-spec-wiring",
+    "test-vocab-shortlist",
+    "test-target-vocab-limit",
+    "test-self-spec-draft",
+    "test-dense-early-exit",
+    "test-layer-skip-runtime",
+    "test-vk-fp8-guard",
+    "test-fp8-guard-runtime",
+    "test-vk-tensor-core-select",
+    "test-vk-tier13-wiring",
 )
 
 
@@ -265,84 +294,78 @@ def check_pkgbuild(errors: list[str]) -> str | None:
     return ver
 
 
+def _formal_deps_available() -> bool:
+    for mod in ("z3", "hypothesis", "sympy", "numpy"):
+        try:
+            __import__(mod)
+        except Exception:  # noqa: silent-swallow
+            return False
+    return True
+
+
+def _run_formal_script(args: tuple[str, list[str], str]) -> tuple[str, int, float, str, str]:
+    name, cmd, cwd_str = args
+    t0 = time.monotonic()
+    res = subprocess.run(
+        cmd,
+        cwd=cwd_str,
+        text=True,
+        capture_output=True,
+        env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+    )
+    return name, res.returncode, time.monotonic() - t0, res.stdout, res.stderr
+
+
+def discover_formal_scripts(repo_root: Path = REPO) -> list[Path]:
+    return sorted(
+        p for p in (repo_root / "tools/sandrune").glob("verify_*.py")
+        if p.is_file() and p.name != "verify_formal.py"
+    )
+
+
 def check_formal(errors: list[str], skip_formal: bool) -> int | None:
     if skip_formal:
-        print("[SKIP] verify_formal.py (--skip-formal)")
+        print("[SKIP] verify_formal.py (--skip-formal)", flush=True)
         return None
-    script = REPO / "tools/sandrune/verify_formal.py"
-    if shutil.which("uv"):
-        cmd = [
-            "uv", "run", "--no-project",
-            "--with", "z3-solver", "--with", "hypothesis", "--with", "sympy",
-            "python3", str(script),
-        ]
-    else:
-        cmd = [sys.executable, str(script)]
-    env_res = subprocess.run(
-        cmd, cwd=REPO, text=True, capture_output=True,
-        env={**__import__("os").environ, "PYTHONDONTWRITEBYTECODE": "1"},
-    )
-    if env_res.returncode != 0:
-        fail(errors, f"verify_formal.py failed:\n{env_res.stdout}\n{env_res.stderr}".strip())
-        return None
-    m = re.search(r"ALL (\d+) CHECKS PASSED", env_res.stdout)
-    count = int(m.group(1)) if m else None
-    ok(f"verify_formal.py ({count}/{count} PASS)" if count else "verify_formal.py PASS")
+    has_deps = _formal_deps_available()
+    use_uv = (not has_deps) and bool(shutil.which("uv"))
 
-    for extra_rel in (
-        "tools/sandrune/verify_fwht_kq.py",
-        "tools/sandrune/verify_q4_0_sb8.py",
-        "tools/sandrune/verify_iq4_nl_sb4.py",
-        "tools/sandrune/verify_q5_0_fp16.py",
-        "tools/sandrune/verify_iq3_dp4a.py",
-        "tools/sandrune/verify_iq2xs_sign_add.py",
-        "tools/sandrune/verify_mxfp4_sb16.py",
-        "tools/sandrune/verify_batch3.py",
-        "tools/sandrune/verify_gdn_chunk16.py",
-        "tools/sandrune/verify_agx_pipeline.py",
-        "tools/sandrune/verify_vk_fusion.py",
-        "tools/sandrune/verify_norm_fusion_parity.py",
-        "tools/sandrune/verify_moe_reduce_fusion.py",
-        "tools/sandrune/verify_gdn_cache_fusion.py",
-        "tools/sandrune/verify_qwen4_1m_wins.py",
-        "tools/sandrune/verify_chunked_soa_upload.py",
-        "tools/sandrune/verify_dio_upload_bounds.py",
-        "tools/sandrune/verify_ple_cache.py",
-        "tools/sandrune/verify_suffix_drafting.py",
-        "tools/sandrune/verify_spec_draft_placement.py",
-        "tools/sandrune/verify_mo01_dynamic_k.py",
-        "tools/sandrune/verify_relu_sqr_fusion.py",
-        "tools/sandrune/verify_recurrent_state_dtype.py",
-        "tools/sandrune/verify_rpc_custom_op.py",
-        "tools/sandrune/verify_sp01_adaptive_draft.py",
-        "tools/sandrune/verify_draft_vocab_cap.py",
-        "tools/sandrune/verify_server_fsm.py",
-        "tools/sandrune/verify_constrained_proof.py",
-        "tools/sandrune/verify_fleet_failover.py",
-    ):
-        extra = REPO / extra_rel
-        if extra.name == "verify_agx_pipeline.py" and not all(
-            shutil.which(t) or (Path("/usr/bin") / t).is_file()
-            for t in ("glslc", "spirv-val", "spirv-opt")
-        ):
-            print(f"[SKIP] {extra.name} (glslc/spirv-val/spirv-opt not installed on host)")
-            continue
-        if shutil.which("uv"):
-            ecmd = [
+    def _cmd_for(script: Path) -> list[str]:
+        if use_uv:
+            return [
                 "uv", "run", "--no-project",
                 "--with", "z3-solver", "--with", "hypothesis", "--with", "sympy", "--with", "numpy",
-                "python3", str(extra),
+                "python3", str(script),
             ]
-        else:
-            ecmd = [sys.executable, str(extra)]
-        eres = subprocess.run(
-            ecmd, cwd=REPO, text=True, capture_output=True,
-            env={**__import__("os").environ, "PYTHONDONTWRITEBYTECODE": "1"},
-        )
-        if eres.returncode != 0:
-            fail(errors, f"{extra.name} failed:\n{eres.stdout}\n{eres.stderr}".strip())
-        else:
-            ok(f"{extra.name} PASS")
+        return [sys.executable, str(script)]
+
+    script = REPO / "tools/sandrune/verify_formal.py"
+    _, rc, dt, out, err = _run_formal_script((script.name, _cmd_for(script), str(REPO)))
+    if rc != 0:
+        fail(errors, f"verify_formal.py failed:\n{out}\n{err}".strip())
+        return None
+    m = re.search(r"ALL (\d+) CHECKS PASSED", out)
+    count = int(m.group(1)) if m else None
+    print(f"[PASS] verify_formal.py ({count}/{count} PASS, {dt:.1f}s)" if count else f"[PASS] verify_formal.py PASS ({dt:.1f}s)", flush=True)
+
+    has_shader_tools = all(
+        shutil.which(t) or (Path("/usr/bin") / t).is_file()
+        for t in ("glslc", "spirv-val", "spirv-opt")
+    )
+    jobs: list[tuple[str, list[str], str]] = []
+    for extra in discover_formal_scripts(REPO):
+        if extra.name == "verify_agx_pipeline.py" and not has_shader_tools:
+            print(f"[SKIP] {extra.name} (glslc/spirv-val/spirv-opt not installed on host)", flush=True)
+            continue
+        jobs.append((extra.name, _cmd_for(extra), str(REPO)))
+
+    workers = max(1, min(4, os.cpu_count() or 2, len(jobs)))
+    with concurrent.futures.ProcessPoolExecutor(max_workers=workers) as pool:
+        for name, jrc, jdt, jout, jerr in pool.map(_run_formal_script, jobs):
+            if jrc != 0:
+                fail(errors, f"{name} failed:\n{jout}\n{jerr}".strip())
+            else:
+                print(f"[PASS] {name} PASS ({jdt:.1f}s)", flush=True)
     return count
 
 
@@ -423,6 +446,169 @@ def check_doc_sync(errors: list[str], pkg_ver: str | None, formal_count: int | N
     ok("No internal sprint labels in mesh control-plane sources")
 
 
+def validate_github_workflows(wf_dir: Path, strict_invariants: bool = True) -> list[str]:
+    """Validate workflow YAML, pinning, permissions, concurrency, cache keys, and pipefail safety."""
+    wf_issues: list[str] = []
+    try:
+        import yaml as _yaml  # type: ignore[import-not-found]
+    except ImportError:
+        _yaml = None
+    grep_q_pipe_pat = re.compile(r"(?:echo\s+|find\s+)[^|\n]*\|\s*grep\s+(?:-[A-Za-z]*q[A-Za-z]*\b)")
+    for wf in sorted(wf_dir.glob("*.yml")):
+        txt = wf.read_text(encoding="utf-8")
+        if _yaml is not None:
+            try:
+                parsed_wf = _yaml.safe_load(txt)
+                if not isinstance(parsed_wf, dict):
+                    wf_issues.append(f"{wf.name}: YAML root is not a mapping")
+                else:
+                    on_block = parsed_wf.get("on") if "on" in parsed_wf else parsed_wf.get(True)
+                    pushes_main = False
+                    if isinstance(on_block, dict) and isinstance(on_block.get("push"), dict):
+                        branches = on_block["push"].get("branches") or []
+                        pushes_main = "main" in branches
+                    conc = parsed_wf.get("concurrency")
+                    if strict_invariants and not isinstance(conc, dict):
+                        wf_issues.append(f"{wf.name}: missing top-level concurrency:")
+                    elif strict_invariants and pushes_main and isinstance(conc, dict) and conc.get("cancel-in-progress") is True:
+                        wf_issues.append(f"{wf.name}: cancel-in-progress: true aborts pushes to main (use github.event_name == 'pull_request')")
+                    perms = parsed_wf.get("permissions")
+                    if strict_invariants and wf.name == "sandrune-release.yml" and isinstance(perms, dict) and perms.get("contents") == "write":
+                        wf_issues.append(f"{wf.name}: top-level permissions must be contents: read (scope write to publish-release)")
+                    for jname, jdef in (parsed_wf.get("jobs") or {}).items():
+                        if not isinstance(jdef, dict):
+                            continue
+                        job_shell = ((jdef.get("defaults") or {}).get("run") or {}).get("shell")
+                        for s_idx, step in enumerate(jdef.get("steps") or [], 1):
+                            if not isinstance(step, dict):
+                                continue
+                            uses = str(step.get("uses") or "")
+                            if strict_invariants and uses.startswith("actions/cache@"):
+                                cache_key = str((step.get("with") or {}).get("key") or "")
+                                if "${{ github.sha }}" in cache_key:
+                                    wf_issues.append(f"{wf.name}: job '{jname}' step {s_idx} actions/cache key contains github.sha")
+                            run_txt = str(step.get("run") or "")
+                            step_shell = step.get("shell") or job_shell
+                            if jdef.get("container") and "pipefail" in run_txt and step_shell != "bash":
+                                wf_issues.append(
+                                    f"{wf.name}: container job '{jname}' step {s_idx} uses pipefail without shell: bash"
+                                )
+                            if strict_invariants and "pipefail" in (run_txt + " " + str(step_shell or "")) and grep_q_pipe_pat.search(run_txt):
+                                wf_issues.append(
+                                    f"{wf.name}: job '{jname}' step {s_idx} pipes echo/find into grep -q under pipefail (SIGPIPE hazard)"
+                                )
+                            if (
+                                strict_invariants
+                                and "cmake -B" in run_txt
+                                and "COMPILER_LAUNCHER=ccache" in run_txt
+                                and "CMAKE_SYSTEM_NAME" not in run_txt
+                                and "CMAKE_TOOLCHAIN_FILE" not in run_txt
+                                and "-DGGML_NATIVE=OFF" not in run_txt
+                            ):
+                                wf_issues.append(
+                                    f"{wf.name}: ccache cmake step missing -DGGML_NATIVE=OFF (heterogeneous runner SIGILL hazard)"
+                                )
+                            if (
+                                strict_invariants
+                                and wf.name == "sandrune-release.yml"
+                                and "cmake -B" in run_txt
+                                and "-DGGML_NATIVE=OFF" not in run_txt
+                            ):
+                                wf_issues.append(
+                                    "sandrune-release.yml: release cmake build missing -DGGML_NATIVE=OFF"
+                                )
+            except _yaml.YAMLError as exc:
+                wf_issues.append(f"{wf.name}: YAML syntax error: {exc}")
+        # Stdlib fallback checks (run even when PyYAML is not installed on dev hosts).
+        if strict_invariants:
+            if not re.search(r"^concurrency:", txt, re.M):
+                msg = f"{wf.name}: missing top-level concurrency:"
+                if msg not in wf_issues:
+                    wf_issues.append(msg)
+            if re.search(r"branches:\s*\[[^\]]*\bmain\b", txt):
+                m_conc = re.search(r"^concurrency:\s*$", txt, re.M)
+                if m_conc:
+                    conc_lines: list[str] = []
+                    for cline in txt[m_conc.end() + 1 :].splitlines():
+                        if cline.strip() == "" or cline.startswith((" ", "\t")):
+                            conc_lines.append(cline)
+                        else:
+                            break
+                    if any(re.match(r"^\s+cancel-in-progress:\s*true\s*$", cl) for cl in conc_lines):
+                        msg = f"{wf.name}: cancel-in-progress: true aborts pushes to main (use github.event_name == 'pull_request')"
+                        if msg not in wf_issues:
+                            wf_issues.append(msg)
+            if wf.name == "sandrune-release.yml" and re.search(r"^permissions:\s*\n\s+contents:\s*write\b", txt, re.M):
+                msg = f"{wf.name}: top-level permissions must be contents: read (scope write to publish-release)"
+                if msg not in wf_issues:
+                    wf_issues.append(msg)
+            if re.search(r"^\s+key:.*\$\{\{\s*github\.sha\s*\}\}", txt, re.M):
+                msg = f"{wf.name}: actions/cache key contains github.sha"
+                if msg not in wf_issues:
+                    wf_issues.append(msg)
+            if "pipefail" in txt and grep_q_pipe_pat.search(txt):
+                msg = f"{wf.name}: pipes echo/find into grep -q under pipefail (SIGPIPE hazard)"
+                if not any("SIGPIPE hazard" in x and x.startswith(f"{wf.name}:") for x in wf_issues):
+                    wf_issues.append(msg)
+            if _yaml is None and re.search(r"^\s+container:\s*$", txt, re.M) and "pipefail" in txt and not re.search(r"^\s+shell:\s*bash\s*$", txt, re.M):
+                wf_issues.append(f"{wf.name}: container job uses pipefail without shell: bash")
+            if _yaml is None:
+                if (
+                    "cmake -B" in txt
+                    and "COMPILER_LAUNCHER=ccache" in txt
+                    and "CMAKE_SYSTEM_NAME" not in txt
+                    and "CMAKE_TOOLCHAIN_FILE" not in txt
+                    and "-DGGML_NATIVE=OFF" not in txt
+                ):
+                    wf_issues.append(f"{wf.name}: ccache cmake step missing -DGGML_NATIVE=OFF (heterogeneous runner SIGILL hazard)")
+                if wf.name == "sandrune-release.yml" and "cmake -B" in txt and "-DGGML_NATIVE=OFF" not in txt:
+                    wf_issues.append("sandrune-release.yml: release cmake build missing -DGGML_NATIVE=OFF")
+        # Pure-stdlib shift-left check: forbid unindented heredoc delimiters inside run: | blocks
+        in_run_block = False
+        run_indent = 0
+        for lineno, raw_line in enumerate(txt.splitlines(), 1):
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            cur_indent = len(raw_line) - len(raw_line.lstrip(" "))
+            if in_run_block:
+                if cur_indent <= run_indent:
+                    if cur_indent == 0 and not re.match(r"^[A-Za-z0-9_-]+\s*:", raw_line) and not raw_line.startswith("# "):
+                        wf_issues.append(f"{wf.name}:{lineno}: unindented line inside YAML run block: {raw_line[:40]!r}")
+                    in_run_block = False
+            if re.match(r"^\s+run:\s*\|\s*$", raw_line):
+                in_run_block = True
+                run_indent = cur_indent
+        if not re.search(r"^permissions:", txt, re.M):
+            wf_issues.append(f"{wf.name}: missing top-level permissions:")
+        for m in re.finditer(r"^\s*-?\s*uses:\s*([^\s#]+)", txt, re.M):
+            ref = m.group(1).strip().strip("'\"")
+            if ref.startswith("./"):
+                continue
+            if not re.search(r"@[0-9a-f]{40}$", ref):
+                wf_issues.append(f"{wf.name}: unpinned action '{ref}'")
+    return wf_issues
+
+
+def check_engram_attach_lifecycle(repo_root: Path, errors: list[str], strict_invariants: bool = False) -> None:
+    hdr = repo_root / "src/models/kyanite_engram_v2.hpp"
+    if not hdr.is_file() or "attach_graph_input" not in hdr.read_text(encoding="utf-8", errors="ignore"):
+        warn_or_fail(errors, strict_invariants, "src/models/kyanite_engram_v2.hpp missing attach_graph_input definition")
+        return
+    callers: list[str] = []
+    for p in sorted((repo_root / "src/models").glob("*.cpp")):
+        if "attach_graph_input(" in p.read_text(encoding="utf-8", errors="ignore"):
+            callers.append(p.name)
+    if len(callers) < 2:
+        warn_or_fail(
+            errors,
+            strict_invariants,
+            f"Engram v2 attach_graph_input called in only {len(callers)} model(s) (< 2): {callers}",
+        )
+    else:
+        ok(f"Engram v2 attach_graph_input defined and wired in {len(callers)} models ({', '.join(callers)})")
+
+
 def check_structural_invariants(errors: list[str], pkg_ver: str | None) -> None:
     # 1. Verify mobile/ios/App/project.yml MARKETING_VERSION matches PKGBUILD pkgver
     ios_proj = REPO / "mobile/ios/App/project.yml"
@@ -467,64 +653,11 @@ def check_structural_invariants(errors: list[str], pkg_ver: str | None) -> None:
     # 3. Verify all GitHub Actions workflows parse as valid YAML, pin external actions to 40-hex SHAs & declare permissions
     wf_dir = REPO / ".github/workflows"
     if wf_dir.is_dir():
-        wf_issues: list[str] = []
-        try:
-            import yaml as _yaml  # type: ignore[import-not-found]
-        except ImportError:
-            _yaml = None
-        for wf in sorted(wf_dir.glob("*.yml")):
-            txt = wf.read_text(encoding="utf-8")
-            if _yaml is not None:
-                try:
-                    parsed_wf = _yaml.safe_load(txt)
-                    if not isinstance(parsed_wf, dict):
-                        wf_issues.append(f"{wf.name}: YAML root is not a mapping")
-                    else:
-                        # Shift-left check: container jobs default to POSIX sh (dash), which rejects `set -o pipefail`.
-                        for jname, jdef in (parsed_wf.get("jobs") or {}).items():
-                            if not isinstance(jdef, dict) or not jdef.get("container"):
-                                continue
-                            job_shell = ((jdef.get("defaults") or {}).get("run") or {}).get("shell")
-                            for s_idx, step in enumerate(jdef.get("steps") or [], 1):
-                                if not isinstance(step, dict):
-                                    continue
-                                run_txt = str(step.get("run") or "")
-                                step_shell = step.get("shell") or job_shell
-                                if "pipefail" in run_txt and step_shell != "bash":
-                                    wf_issues.append(
-                                        f"{wf.name}: container job '{jname}' step {s_idx} uses pipefail without shell: bash"
-                                    )
-                except _yaml.YAMLError as exc:
-                    wf_issues.append(f"{wf.name}: YAML syntax error: {exc}")
-            # Pure-stdlib shift-left check: forbid unindented heredoc delimiters inside run: | blocks
-            in_run_block = False
-            run_indent = 0
-            for lineno, raw_line in enumerate(txt.splitlines(), 1):
-                stripped = raw_line.strip()
-                if not stripped:
-                    continue
-                cur_indent = len(raw_line) - len(raw_line.lstrip(" "))
-                if in_run_block:
-                    if cur_indent <= run_indent:
-                        # A valid YAML key/list item ends the block; column-0 shell lines (#!, LAUNCH, @echo, etc.) are syntax errors.
-                        if cur_indent == 0 and not re.match(r"^[A-Za-z0-9_-]+\s*:", raw_line) and not raw_line.startswith("# "):
-                            wf_issues.append(f"{wf.name}:{lineno}: unindented line inside YAML run block: {raw_line[:40]!r}")
-                        in_run_block = False
-                if re.match(r"^\s+run:\s*\|\s*$", raw_line):
-                    in_run_block = True
-                    run_indent = cur_indent
-            if not re.search(r"^permissions:", txt, re.M):
-                wf_issues.append(f"{wf.name}: missing top-level permissions:")
-            for m in re.finditer(r"^\s*-?\s*uses:\s*([^\s#]+)", txt, re.M):
-                ref = m.group(1).strip().strip("'\"")
-                if ref.startswith("./"):
-                    continue
-                if not re.search(r"@[0-9a-f]{40}$", ref):
-                    wf_issues.append(f"{wf.name}: unpinned action '{ref}'")
+        wf_issues = validate_github_workflows(wf_dir, strict_invariants=True)
         if wf_issues:
             fail(errors, "GitHub workflow YAML & supply-chain check failed:\n  " + "\n  ".join(wf_issues))
         else:
-            ok("GitHub Actions workflows valid YAML, SHA-pinned, and have explicit permissions")
+            ok("GitHub Actions workflows valid YAML, SHA-pinned, concurrent, cache-safe, and least-privilege")
 
     # 4. AST-verify loopback-only ENTRY guards in ui_server.py (P2-32: reject dead/late guards)
     ui_srv = REPO / "tools/sandrune/ui_server.py"
@@ -779,18 +912,8 @@ def check_cross_layer_invariants(errors: list[str], strict_invariants: bool = Fa
                 ok(f"{check_label} covers all {len(non_none)} vk_soa_layout members")
 
     # 5. Cross-PR tracked invariants (WARN on origin/main until Wave 1/2B land; FAIL under --strict-invariants)
-    # (a) Engram v2 Registry::attach / Registry::detach pairing (D3-01)
-    attach_count = 0
-    detach_count = 0
-    for p in (REPO / "src").rglob("*"):
-        if p.suffix in (".h", ".hpp", ".c", ".cpp"):
-            txt = p.read_text(encoding="utf-8", errors="ignore")
-            attach_count += len(re.findall(r"Registry::attach\s*\(", txt))
-            detach_count += len(re.findall(r"Registry::detach\s*\(", txt))
-    if attach_count > 0 and detach_count == 0:
-        warn_or_fail(errors, strict_invariants, f"Engram v2 Registry::attach ({attach_count}) has 0 Registry::detach callers (D3-01, pending t3-fix-runtime)")
-    else:
-        ok(f"Engram v2 Registry lifecycle paired (attach={attach_count}, detach={detach_count})")
+    # (a) Engram v2 attach_graph_input definition and model call sites (non-vacuous check)
+    check_engram_attach_lifecycle(REPO, errors, strict_invariants=strict_invariants)
 
     # (b) SANDRUNE_OVERRIDE_VARS sync vs ggml-vulkan.cpp GGML_VK_FORCE_* / *_DISABLE (P2-13)
     cli_path = REPO / "tools/sandrune/sandrune"

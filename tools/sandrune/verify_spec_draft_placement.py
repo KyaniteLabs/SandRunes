@@ -71,7 +71,11 @@ def check_sources() -> None:
     check('"--spec-draft-device"' not in src and '"--device-draft"' not in src,
           "placement is the only route to the draft device flag (no conflicting alias)")
     pf = PREFLIGHT.read_text(encoding="utf-8")
-    check('"tools/sandrune/verify_spec_draft_placement.py",' in pf, "verifier registered in preflight_check.py")
+    check(
+        '"tools/sandrune/verify_spec_draft_placement.py",' in pf
+        or ('def discover_formal_scripts(' in pf and '.glob("verify_*.py")' in pf),
+        "verifier registered or auto-discovered in preflight_check.py",
+    )
 
 
 def check_behavior(mod) -> None:

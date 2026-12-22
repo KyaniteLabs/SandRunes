@@ -231,7 +231,10 @@ class TestServerTier13Wiring(unittest.TestCase):
             self.assertIn("sandrune_multipliers", props)
             sm = props["sandrune_multipliers"]
             for name, val in sm["enabled_flags"].items():
-                self.assertFalse(val, f"flag {name} must default to false")
+                if name == "fsm_phase":
+                    self.assertEqual(val, "UNCONFIGURED", "fsm_phase must default to UNCONFIGURED")
+                else:
+                    self.assertFalse(val, f"flag {name} must default to false")
             for name, plan in sm["plans"].items():
                 self.assertFalse(plan["active"], f"plan {name} must default to inactive")
             for name, count in sm["counters"].items():
