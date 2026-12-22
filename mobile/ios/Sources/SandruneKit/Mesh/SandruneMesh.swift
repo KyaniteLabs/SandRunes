@@ -1097,40 +1097,167 @@ public final class SandruneRemoteChatClient: NSObject, URLSessionTaskDelegate, @
         pattern: #"(?is)<(think|thinking)>.*?(?:</\1>|$)"#
     )
 
-    /// Strips `<think>...</think>` blocks from prior assistant messages before sending Turn 2+ history.
+    private static let thinkingOpenRegex = try! NSRegularExpression(
+        pattern: #"(?i)<(think|thinking)>"#
+    )
+
+    private static let thinkingCaptureRegex = try! NSRegularExpression(
+        pattern: #"(?is)<(think|thinking)>(.*?)(?:</\1>|$)"#
+    )
+
+    public static let lengthLimitNotice = "[Reached max token limit while thinking - raise Max Tokens in Settings]"
+
+    private static func stripLengthLimitNotice(_ text: String) -> String {
+        let nlSuffix = "\n" + lengthLimitNotice
+        if text.hasSuffix(nlSuffix) {
+            return String(text.dropLast(nlSuffix.count))
+        }
+        if text == lengthLimitNotice {
+            return ""
+        }
+        return text
+    }
+
+    private static func unwrapComposeNewlines(_ raw: String) -> String {
+        var bytes = Array(raw.utf8)
+        if bytes.first == 0x0A { bytes.removeFirst() }
+        if bytes.last == 0x0A { bytes.removeLast() }
+        return String(decoding: bytes, as: UTF8.self)
+    }
+
+    /// Strips `<think>...</think>` blocks and UI-only truncation notices from text for display or non-reasoning consumers.
     public static func stripThinkingBlocks(_ text: String) -> String {
-        let range = NSRange(text.startIndex..., in: text)
-        return thinkingBlockRegex
-            .stringByReplacingMatches(in: text, range: range, withTemplate: "")
+        return splitThinkingContent(text).content
+    }
+
+    /// Splits a stored assistant message into `(reasoning, visibleContent)` so multi-turn
+    /// requests replay `reasoning_content` without injecting UI truncation banners, breaking on
+    /// literal `</think>` mentions inside single-block traces, or mutating CRLF / inner whitespace.
+    public static func splitThinkingContent(_ text: String) -> (reasoning: String?, content: String) {
+        let cleaned = stripLengthLimitNotice(text)
+        let nsText = cleaned as NSString
+        let fullRange = NSRange(location: 0, length: nsText.length)
+        let openMatches = thinkingOpenRegex.matches(in: cleaned, range: fullRange)
+        if openMatches.isEmpty {
+            return (nil, cleaned.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        if openMatches.count == 1, let firstOpen = openMatches.first {
+            let tag = nsText.substring(with: firstOpen.range(at: 1))
+            let closeLiteral = "</\(tag)>"
+            let prefixVisible = nsText.substring(to: firstOpen.range.location)
+            let bodyStart = firstOpen.range.location + firstOpen.range.length
+            let closeRange = nsText.range(
+                of: closeLiteral,
+                options: [.caseInsensitive, .backwards],
+                range: NSRange(location: bodyStart, length: nsText.length - bodyStart)
+            )
+            if closeRange.location != NSNotFound {
+                let rawInner = nsText.substring(with: NSRange(location: bodyStart, length: closeRange.location - bodyStart))
+                let suffixVisible = nsText.substring(from: closeRange.location + closeRange.length)
+                let unwrapped = unwrapComposeNewlines(rawInner)
+                let visible = (prefixVisible + suffixVisible).trimmingCharacters(in: .whitespacesAndNewlines)
+                return (unwrapped.isEmpty ? nil : unwrapped, visible)
+            } else {
+                let rawInner = nsText.substring(from: bodyStart)
+                let unwrapped = unwrapComposeNewlines(rawInner)
+                let visible = prefixVisible.trimmingCharacters(in: .whitespacesAndNewlines)
+                return (unwrapped.isEmpty ? nil : unwrapped, visible)
+            }
+        }
+        var reasoningParts: [String] = []
+        for match in thinkingCaptureRegex.matches(in: cleaned, range: fullRange) {
+            if match.numberOfRanges >= 3 {
+                let r = match.range(at: 2)
+                if r.location != NSNotFound {
+                    let piece = unwrapComposeNewlines(nsText.substring(with: r))
+                    if !piece.isEmpty {
+                        reasoningParts.append(piece)
+                    }
+                }
+            }
+        }
+        let visible = thinkingBlockRegex
+            .stringByReplacingMatches(in: cleaned, range: fullRange, withTemplate: "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
+        let joined = reasoningParts.joined(separator: "\n")
+        return (joined.isEmpty ? nil : joined, visible)
+    }
+
+    /// Builds the OpenAI-compatible `/v1/chat/completions` JSON dictionary.
+    /// Sampling fields (`temperature`, `top_p`) are omitted when `nil` so the server's
+    /// model-calibrated profile governs instead of being overridden by generic mobile defaults.
+    public static func buildChatPayload(
+        model: String,
+        draft: String,
+        history: [SandruneChatMessage],
+        maxTokens: Int32,
+        temperature: Float? = nil,
+        topP: Float? = nil
+    ) -> [String: Any] {
+        var apiMessages: [[String: String]] = []
+        for msg in history where msg.role == .user || msg.role == .assistant {
+            if msg.role == .assistant {
+                let split = splitThinkingContent(msg.content)
+                var entry: [String: String] = ["role": msg.role.rawValue]
+                if !split.content.isEmpty {
+                    entry["content"] = split.content
+                } else if split.reasoning != nil {
+                    entry["content"] = ""
+                }
+                if let r = split.reasoning, !r.isEmpty {
+                    entry["reasoning_content"] = r
+                }
+                if entry["content"] != nil {
+                    apiMessages.append(entry)
+                }
+            } else {
+                if !msg.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    apiMessages.append(["role": msg.role.rawValue, "content": msg.content])
+                }
+            }
+        }
+        apiMessages.append(["role": "user", "content": draft])
+
+        var payloadObj: [String: Any] = [
+            "model": model.isEmpty ? "local" : model,
+            "messages": apiMessages,
+            "max_tokens": Int(max(1, maxTokens)),
+            "stream": true,
+            "stream_options": ["include_usage": true],
+        ]
+        if let temp = temperature {
+            payloadObj["temperature"] = Double(temp)
+        }
+        if let tp = topP {
+            payloadObj["top_p"] = Double(tp)
+        }
+        return payloadObj
     }
 
     /// Combines streamed `reasoning_content` and visible `content` so the mobile UI can render
     /// an expandable `<THINKING TRACE>` drawer immediately and never leave a blank bubble if
-    /// `max_tokens` is exhausted inside `<think>`.
+    /// `max_tokens` is exhausted inside `<think>`, while preserving exact untrimmed reasoning bytes.
     public static func composeAssistantContent(
         reasoning: String,
         content: String,
         hitLengthLimit: Bool
     ) -> String {
-        let cleanReasoning = reasoning.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanContent = content.trimmingCharacters(in: .whitespacesAndNewlines)
-        if cleanReasoning.isEmpty {
-            return cleanContent
+        if reasoning.isEmpty {
+            return content
         }
-        if !cleanContent.isEmpty {
-            return "<think>\n\(cleanReasoning)\n</think>\n\(cleanContent)"
+        if !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return "<think>\n\(reasoning)\n</think>\n\(content)"
         }
         if hitLengthLimit {
-            return "<think>\n\(cleanReasoning)\n</think>\n[Reached max token limit while thinking - raise Max Tokens in Settings]"
+            return "<think>\n\(reasoning)\n</think>\n\(lengthLimitNotice)"
         }
-        return "<think>\n\(cleanReasoning)\n</think>"
+        return "<think>\n\(reasoning)\n</think>"
     }
 
     private lazy var session: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = 90
-        cfg.timeoutIntervalForResource = 300
+        cfg.timeoutIntervalForRequest = 180
+        cfg.timeoutIntervalForResource = 600
         cfg.waitsForConnectivity = false
         cfg.httpShouldSetCookies = false
         cfg.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
@@ -1497,8 +1624,8 @@ public final class SandruneRemoteChatClient: NSObject, URLSessionTaskDelegate, @
         draft: String,
         history: [SandruneChatMessage],
         maxTokens: Int32,
-        temperature: Float,
-        topP: Float,
+        temperature: Float? = nil,
+        topP: Float? = nil,
         onToken: (@MainActor @Sendable (String) -> Void)? = nil
     ) async throws -> (output: String, timing: SandruneReplyTiming) {
         // Fail closed: a client-only node has no inference server, so never open a chat stream to it.
@@ -1513,26 +1640,14 @@ public final class SandruneRemoteChatClient: NSObject, URLSessionTaskDelegate, @
             expectedPinnedIP: peer.pinnedIP
         )
         let baseURL = resolved.url
-        var apiMessages: [[String: String]] = []
-        for msg in history where msg.role == .user || msg.role == .assistant {
-            let cleaned = (msg.role == .assistant)
-                ? Self.stripThinkingBlocks(msg.content)
-                : msg.content.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !cleaned.isEmpty {
-                apiMessages.append(["role": msg.role.rawValue, "content": cleaned])
-            }
-        }
-        apiMessages.append(["role": "user", "content": draft])
-
-        let payloadObj: [String: Any] = [
-            "model": peer.activeModel.isEmpty ? "local" : peer.activeModel,
-            "messages": apiMessages,
-            "max_tokens": Int(max(1, maxTokens)),
-            "temperature": Double(temperature),
-            "top_p": Double(topP),
-            "stream": true,
-            "stream_options": ["include_usage": true],
-        ]
+        let payloadObj = Self.buildChatPayload(
+            model: peer.activeModel,
+            draft: draft,
+            history: history,
+            maxTokens: maxTokens,
+            temperature: temperature,
+            topP: topP
+        )
         let cleanToken = try Self.sanitizeBearerToken(token)
         let bodyData = try JSONSerialization.data(withJSONObject: payloadObj)
 
@@ -1555,7 +1670,7 @@ public final class SandruneRemoteChatClient: NSObject, URLSessionTaskDelegate, @
                 hostHeader: resolved.hostHeader ?? resolved.canonicalHost,
                 headers: hdrs,
                 body: bodyData,
-                timeoutSeconds: 90.0
+                timeoutSeconds: 300.0
             )
             if code == 401 || code == 403 { throw SandruneMeshError.unauthorized }
             guard code == 200 else {
@@ -1652,7 +1767,7 @@ public final class SandruneRemoteChatClient: NSObject, URLSessionTaskDelegate, @
             #endif
         }
 
-        var req = URLRequest(url: baseURL.appendingPathComponent("v1/chat/completions"), timeoutInterval: 90)
+        var req = URLRequest(url: baseURL.appendingPathComponent("v1/chat/completions"), timeoutInterval: 300)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("text/event-stream", forHTTPHeaderField: "Accept")

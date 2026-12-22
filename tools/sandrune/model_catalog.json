@@ -1057,60 +1057,60 @@
       "family": "Inkling2",
       "release_year": 2026,
       "arch": "moe",
-      "total_params_b": 8.0,
-      "active_params_b": 1.2,
-      "n_layers": 40,
+      "total_params_b": 26.4,
+      "active_params_b": 3.4,
+      "n_layers": 48,
       "full_attn_frac": 0.25,
-      "n_kv_heads": 4,
+      "n_kv_heads": 8,
       "head_dim": 128,
       "tasks": [
         "general",
         "coding",
         "reasoning"
       ],
-      "base_quality": 80.0,
-      "hf_hint": "thinkingmachines/Inkling-2-Mini-GGUF",
-      "summary": "Thinking Machines Inkling-2 hybrid sparse MoE mini (8B total, 1.2B active) for 8-16 GiB machines",
+      "base_quality": 87.0,
+      "hf_hint": "unsloth/Inkling-2-Mini-GGUF",
+      "summary": "Thinking Machines Inkling-2-Mini looped sparse MoE (26.4B total, 3.4B unique / 5.4B looped active, 24 physical -> 48 logical layers)",
       "quants": [
         {
-          "quant": "Q8_0",
-          "size_gib": 8.4,
-          "active_gb": 1.4,
+          "quant": "NVFP4",
+          "size_gib": 16.42,
+          "active_gb": 3.9,
           "quality_mult": 1.0,
-          "note": "near-lossless 8-bit",
-          "hf_hint": null
+          "note": "native training precision (24 GiB+ hosts)",
+          "hf_hint": "ggml-org/Inkling-2-Mini-GGUF"
         },
         {
-          "quant": "Q4_K_M",
-          "size_gib": 5.1,
-          "active_gb": 0.95,
-          "quality_mult": 0.96,
-          "note": "balanced 4-bit",
-          "hf_hint": null
+          "quant": "Q2_K",
+          "size_gib": 11.06,
+          "active_gb": 3.2,
+          "quality_mult": 0.94,
+          "note": "zero-IQ-LUT 2-bit k-quant (16 GiB hosts)",
+          "hf_hint": "bartowski/Inkling-2-Mini-GGUF"
         },
         {
-          "quant": "IQ4_XS",
-          "size_gib": 4.6,
-          "active_gb": 0.9,
-          "quality_mult": 0.95,
-          "note": "compact 4-bit imatrix",
-          "hf_hint": null
+          "quant": "UD-Q2_K_XL",
+          "size_gib": 8.51,
+          "active_gb": 2.81,
+          "quality_mult": 0.93,
+          "note": "compact dynamic 2-bit quant (16 GiB hosts)",
+          "hf_hint": "unsloth/Inkling-2-Mini-GGUF"
         }
       ],
-      "release_date": "2026-11-28",
-      "evidence": "estimated",
+      "release_date": "2026-11-20",
+      "evidence": "measured",
       "min_free_mem_gib": {
-        "Q8_0": 10.4,
-        "Q4_K_M": 7.1,
-        "IQ4_XS": 6.6
+        "NVFP4": 18.5,
+        "Q2_K": 13.0,
+        "UD-Q2_K_XL": 10.5
       },
       "expected_decode_tps": {
-        "apple_agx_m1": 50.0,
-        "apple_agx_m4": 80.0,
-        "amd_rdna2_steam_deck": 40.0,
-        "nvidia_turing_plus": 100.0,
-        "intel_gen9": 8.0,
-        "cpu": 5.0
+        "apple_agx_m1": 9.2,
+        "apple_agx_m4": 20.3,
+        "amd_rdna2_steam_deck": 13.5,
+        "nvidia_turing_plus": 38.0,
+        "intel_gen9": 3.0,
+        "cpu": 2.0
       }
     },
     {

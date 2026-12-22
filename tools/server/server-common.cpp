@@ -1882,14 +1882,21 @@ json oaicompat_chat_params_parse(
 
     // Reasoning budget: pass parameters through to sampling layer
     {
+        const bool explicit_budget =
+            (body.contains("reasoning_budget_tokens") && !body.at("reasoning_budget_tokens").is_null()) ||
+            (body.contains("thinking_budget_tokens")  && !body.at("thinking_budget_tokens").is_null());
         int reasoning_budget = json_value(body, "reasoning_budget_tokens",
                                json_value(body, "thinking_budget_tokens", -1));
-        if (reasoning_budget == -1) {
+        if (!explicit_budget) {
             reasoning_budget = opt.reasoning_budget;
         }
 
         if (!out_session.thinking_end_tags().empty()) {
-            llama_params["reasoning_budget_tokens"] = reasoning_budget;
+            // Only stamp reasoning_budget_tokens when explicitly provided or configured >= 0 so
+            // eval_llama_cmpl_schema can distinguish explicit -1 (opt-out) from default unset (-1).
+            if (explicit_budget || reasoning_budget >= 0) {
+                llama_params["reasoning_budget_tokens"] = reasoning_budget;
+            }
             llama_params["reasoning_budget_start_tag"] = out_session.thinking_start_tag();
             llama_params["reasoning_budget_end_tags"] = out_session.thinking_end_tags();
             llama_params["reasoning_budget_message"] = json_value(body, "reasoning_budget_message", opt.reasoning_budget_message);

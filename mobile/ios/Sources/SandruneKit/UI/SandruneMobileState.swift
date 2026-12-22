@@ -550,6 +550,7 @@ public final class SandruneMobileViewModel: ObservableObject {
     @Published public var maxTokens: Int32 = 2048
     @Published public var temperature: Float = 0.7
     @Published public var topP: Float = 0.9
+    @Published public var useCustomRemoteSampling: Bool = false
 
     @Published public var promptDraft: String = ""
     @Published public var messages: [SandruneChatMessage] = []
@@ -1006,8 +1007,8 @@ public final class SandruneMobileViewModel: ObservableObject {
                         draft: draft,
                         history: history,
                         maxTokens: maxTokens,
-                        temperature: temperature,
-                        topP: topP,
+                        temperature: useCustomRemoteSampling ? temperature : nil,
+                        topP: useCustomRemoteSampling ? topP : nil,
                         onToken: { [weak self] partial in
                             guard let self = self,
                                   let idx = self.messages.firstIndex(where: { $0.id == placeholderID }) else { return }

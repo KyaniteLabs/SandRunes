@@ -346,18 +346,26 @@ FAMILY_SAMPLING_PROFILES: dict[str, dict[str, SamplingSpec]] = {
     },
     "Cascade3": {
         "thinking": SamplingSpec(
-            mode="thinking", temp=1.0, top_p=0.95, top_k=0, min_p=0.0,
+            mode="thinking", temp=1.0, top_p=0.95, top_k=64, min_p=0.0,
+            presence_penalty=0.0, repeat_penalty=1.0,
+            source="SandRunes fleet-verified Cascade-3-30B-A3B profile (top_k=64 avoids 131K-vocab CPU sort: +16.1% OmarchyMBP / +7.6% Steam Deck; pass --sampling official for NVIDIA raw top_k=0)",
+            notes="Verified Thinking/SWE/Agentic mode; top_k=64 eliminates full-vocab top_p CPU sort",
+            reasoning="on",
+            reasoning_budget_message="I will now respond with the required tool call or final answer.",
+        ),
+        "official": SamplingSpec(
+            mode="official", temp=1.0, top_p=0.95, top_k=0, min_p=0.0,
             presence_penalty=0.0, repeat_penalty=1.0,
             source="nvidia/Nemotron-Labs-Cascade-3-30B-A3B README (NVIDIA official)",
-            notes="Official Thinking/SWE/Agentic mode; --top-k 0 and --min-p 0 override llama.cpp defaults",
+            notes="Raw manufacturer Thinking/SWE/Agentic mode (--top-k 0 --min-p 0); slower on CPU-bound sampler hosts",
             reasoning="on",
             reasoning_budget_message="I will now respond with the required tool call or final answer.",
         ),
         "instruct": SamplingSpec(
-            mode="instruct", temp=1.0, top_p=0.95, top_k=0, min_p=0.0,
+            mode="instruct", temp=1.0, top_p=0.95, top_k=64, min_p=0.0,
             presence_penalty=0.0, repeat_penalty=1.0,
-            source="nvidia/Nemotron-Labs-Cascade-3-30B-A3B README (NVIDIA official)",
-            notes="Official Non-thinking mode; disables reasoning via --reasoning off",
+            source="SandRunes fleet-verified Cascade-3-30B-A3B non-thinking profile",
+            notes="Non-thinking mode with top_k=64 CPU-sort guard; disables reasoning via --reasoning off",
             reasoning="off",
         ),
     },
@@ -395,7 +403,7 @@ FAMILY_SAMPLING_PROFILES: dict[str, dict[str, SamplingSpec]] = {
     },
 }
 
-VALID_SAMPLING_MODES = frozenset({"auto", "off", "thinking", "coding", "instruct", "default"})
+VALID_SAMPLING_MODES = frozenset({"auto", "off", "thinking", "coding", "instruct", "official", "default"})
 
 
 def _normalize_family_token(raw: str) -> str:
@@ -995,22 +1003,22 @@ MODEL_CATALOG: tuple[CatalogModel, ...] = (
         family="Inkling2",
         release_year=2026,
         arch="moe",
-        total_params_b=8.0,
-        active_params_b=1.2,
-        n_layers=40,
+        total_params_b=26.4,
+        active_params_b=3.4,
+        n_layers=48,
         full_attn_frac=0.25,
-        n_kv_heads=4,
+        n_kv_heads=8,
         head_dim=128,
         tasks=("general", "coding", "reasoning"),
-        base_quality=80.0,
-        hf_hint="thinkingmachines/Inkling-2-Mini-GGUF",
-        summary="Thinking Machines Inkling-2 hybrid sparse MoE mini (8B total, 1.2B active) for 8-16 GiB machines",
-        release_date="2026-11-28",
-        evidence="estimated",
+        base_quality=87.0,
+        hf_hint="unsloth/Inkling-2-Mini-GGUF",
+        summary="Thinking Machines Inkling-2-Mini looped sparse MoE (26.4B total, 3.4B unique / 5.4B looped active, 24 physical -> 48 logical layers)",
+        release_date="2026-11-20",
+        evidence="measured",
         quants=(
-            QuantVariant("Q8_0", 8.4, 1.40, 1.00, "near-lossless 8-bit"),
-            QuantVariant("Q4_K_M", 5.1, 0.95, 0.96, "balanced 4-bit"),
-            QuantVariant("IQ4_XS", 4.6, 0.90, 0.95, "compact 4-bit imatrix"),
+            QuantVariant("NVFP4", 16.42, 3.90, 1.00, "native training precision (24 GiB+ hosts)", hf_hint="ggml-org/Inkling-2-Mini-GGUF"),
+            QuantVariant("Q2_K", 11.06, 3.20, 0.94, "zero-IQ-LUT 2-bit k-quant (16 GiB hosts)", hf_hint="bartowski/Inkling-2-Mini-GGUF"),
+            QuantVariant("UD-Q2_K_XL", 8.51, 2.81, 0.93, "compact dynamic 2-bit quant (16 GiB hosts)", hf_hint="unsloth/Inkling-2-Mini-GGUF"),
         ),
     ),
     CatalogModel(
@@ -1480,16 +1488,20 @@ def _compatible_kv_candidates(
     requested_kv: str,
     *,
     prefer_f16_tiny_kv: bool = False,
+    is_metal: bool = False,
 ) -> tuple[str, ...]:
     if requested_kv != "auto":
+        if is_metal and requested_kv in ("sph3_kv", "sph2_kv"):
+            return ()
         return (requested_kv,) if is_kv_type_compatible(requested_kv, head_dim) else ()
     # Prefer lossless f16 KV first when the model's f16 KV footprint is tiny (<= 0.50 GiB),
     # avoiding quantized-KV FlashAttention overhead on sparse-KV / SWA / hybrid models.
     cands = ["f16", "q8_0", "iq4_nl"] if prefer_f16_tiny_kv else ["q8_0", "iq4_nl"]
-    if is_kv_type_compatible("sph3_kv", head_dim):
-        cands.append("sph3_kv")
-    if is_kv_type_compatible("sph2_kv", head_dim):
-        cands.append("sph2_kv")
+    if not is_metal:
+        if is_kv_type_compatible("sph3_kv", head_dim):
+            cands.append("sph3_kv")
+        if is_kv_type_compatible("sph2_kv", head_dim):
+            cands.append("sph2_kv")
     return tuple(c for c in cands if is_kv_type_compatible(c, head_dim))
 
 
@@ -1557,6 +1569,7 @@ def recommend_models(
             model.head_dim,
             kv_norm,
             prefer_f16_tiny_kv=(f16_kv_probe <= 0.60),
+            is_metal=(hw.backend == "metal"),
         )
         if not kv_cands:
             continue
@@ -1694,13 +1707,8 @@ def recommend_models(
     for idx, rec in enumerate(ranked, start=1):
         rec.rank = idx
 
-    # Newest-first shortlist among fitting models that clear the decode speed floor.
-    latest_pool = best_fast_per_model if best_fast_per_model else best_slow_per_model
-    latest_qualified = [
-        r for r in latest_pool
-        if (r.expected_decode_tps if r.expected_decode_tps is not None else r.est_tg_tps) >= min_tps_f
-    ]
-    latest_pool = latest_qualified
+    # Newest-first shortlist among fitting models using the same speed-floor predicate as recommendations.
+    latest_pool = [r for r in best_fast_per_model if r.meets_speed_floor] if best_fast_per_model else []
     latest_sorted = sorted(
         latest_pool,
         key=lambda r: (r.release_date or f"{r.release_year}-01-01", r.score, r.est_tg_tps),

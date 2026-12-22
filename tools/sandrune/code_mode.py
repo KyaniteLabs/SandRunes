@@ -333,7 +333,8 @@ def _endpoint(url):
 
 
 def _complete(url, messages, model, max_tokens, temperature, timeout, *,
-              allow_private_peer=False, bearer_token=None, pinned_peer=None):
+              allow_private_peer=False, bearer_token=None, pinned_peer=None,
+              return_reasoning=False):
     import http.client
     import urllib.parse
 
@@ -357,7 +358,9 @@ def _complete(url, messages, model, max_tokens, temperature, timeout, *,
         connection = http.client.HTTPSConnection if secure else http.client.HTTPConnection
         conn = connection(host, port, timeout=timeout)
         host_header = None
-    payload = dict(messages=messages, max_tokens=max_tokens, temperature=temperature, stream=False)
+    payload = dict(messages=messages, max_tokens=max_tokens, stream=False)
+    if temperature is not None:
+        payload["temperature"] = temperature
     if model is not None:
         payload["model"] = _label("model", model, 256)
     headers = {"Content-Type": "application/json"}
@@ -390,6 +393,9 @@ def _complete(url, messages, model, max_tokens, temperature, timeout, *,
             answer = msg.get("content")
             if not isinstance(answer, str) or not answer.strip():
                 raise ValueError("expected a non-empty text completion")
+            reasoning = msg.get("reasoning_content")
+            if return_reasoning:
+                return answer, (reasoning if isinstance(reasoning, str) else "")
             return answer
     finally:
         conn.close()
@@ -480,14 +486,14 @@ def _strip_secrets(data):
     return data
 
 
-def _complete_auto_routed(messages, model, max_tokens, temperature, timeout_val, *, server_url=None):
+def _complete_auto_routed(messages, model, max_tokens, temperature, timeout_val, *, server_url=None, return_reasoning=False):
     import http.client
 
     mesh_mod = _mesh_module()
     router_mod = _mesh_router_module()
     if mesh_mod is None or router_mod is None:
         if server_url:
-            return _complete(server_url, messages, model, max_tokens, temperature, timeout_val)
+            return _complete(server_url, messages, model, max_tokens, temperature, timeout_val, return_reasoning=return_reasoning)
         raise RuntimeError("SandRunes mesh routing modules unavailable")
     topo = mesh_mod.discover_mesh_topology(
         include_mdns=True,
@@ -505,7 +511,7 @@ def _complete_auto_routed(messages, model, max_tokens, temperature, timeout_val,
     )
     if not candidates:
         if server_url:
-            return _complete(server_url, messages, model, max_tokens, temperature, timeout_val)
+            return _complete(server_url, messages, model, max_tokens, temperature, timeout_val, return_reasoning=return_reasoning)
         raise RuntimeError("no healthy serving mesh nodes available")
     saved_by_id = {sp["id"]: sp for sp in mesh_mod.load_saved_peers()}
     last_err = ""
@@ -535,6 +541,7 @@ def _complete_auto_routed(messages, model, max_tokens, temperature, timeout_val,
                 allow_private_peer=True,
                 bearer_token=token,
                 pinned_peer=pinned,
+                return_reasoning=return_reasoning,
             )
             router.record_success(
                 nid, prefix_hash=router_mod.compute_prefix_hash(messages), model=req_model or "",
@@ -984,11 +991,12 @@ def build_default_host_handlers(*, server_url: str | None = None, allow_chat: bo
             cmd.extend(["--device", "CPU"])
         return {"cmd": cmd, "command": shlex.join(cmd)}
 
-    def chat(prompt, model=None, max_tokens=256, temperature=0.2, peer_id=None):
+    def chat(prompt, model=None, max_tokens=512, temperature=None, peer_id=None):
         if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 32768:
             raise ValueError("invalid prompt")
         _integer("max_tokens", max_tokens, 1, 8192)
-        _number("temperature", temperature, 2, zero=True)
+        if temperature is not None:
+            _number("temperature", temperature, 2, zero=True)
         timeout_val = _remaining_timeout(60.0)
         if peer_id is not None:
             clean_peer_id = _label("peer_id", peer_id, 64)
@@ -1286,7 +1294,20 @@ def _worker():
             hard = resource.getrlimit(kind)[1]
             if hard != resource.RLIM_INFINITY:
                 cap = min(cap, hard)
-            resource.setrlimit(kind, (cap, cap))
+            try:
+                resource.setrlimit(kind, (cap, cap))
+            except ValueError:
+                # On macOS XNU, every process maps the ~400+ GiB dyld shared cache into
+                # virtual address space, so RLIMIT_AS < current virtual size raises ValueError.
+                if kind != resource.RLIMIT_AS or sys.platform != "darwin":
+                    raise
+                if hasattr(resource, "RLIMIT_RSS"):
+                    try:
+                        rss_hard = resource.getrlimit(resource.RLIMIT_RSS)[1]
+                        rss_cap = min(cap, rss_hard) if rss_hard != resource.RLIM_INFINITY else cap
+                        resource.setrlimit(resource.RLIMIT_RSS, (rss_cap, rss_cap))
+                    except (ValueError, OSError):
+                        pass
         builtins, attrs = _language()
         sdk = SimpleNamespace(**{name: functools.partial(rpc, name) for name in _CAPABILITIES})
         mcp_sdk = SimpleNamespace(**{name: functools.partial(rpc, f"mcp.{name}") for name in _MCP_METHODS})
@@ -1626,7 +1647,9 @@ def run_agent_loop(goal: str, *, server_url: str, model: str | None = None,
                    mcp_config_path: str | Path | None = None,
                    session_id: str | None = None,
                    completion_fn: Callable | None = None,
-                   context_budget_tokens: int | None = None) -> dict:
+                   context_budget_tokens: int | None = None,
+                   temperature: float | None = None,
+                   max_tokens: int = 1024) -> dict:
     """completion_fn(messages) may supply text in place of a local server.
 
     context_budget_tokens (or SANDRUNE_CONTEXT_BUDGET_TOKENS, int >= 256) enables SV-08
@@ -1644,6 +1667,9 @@ def run_agent_loop(goal: str, *, server_url: str, model: str | None = None,
     _integer("max_turns", max_turns, 1, 12)
     if completion_timeout_s is not None:
         _number("completion_timeout_s", completion_timeout_s, 300)
+    if temperature is not None:
+        _number("temperature", temperature, 2, zero=True)
+    _integer("max_tokens", max_tokens, 1, 32768)
     if not isinstance(goal, str) or not goal.strip() or len(goal) > 8192:
         raise ValueError("goal must contain 1 to 8192 characters")
     if completion_fn is None or allow_chat:
@@ -1666,7 +1692,7 @@ def run_agent_loop(goal: str, *, server_url: str, model: str | None = None,
             if budget_tokens is not None:
                 model_messages, compaction = _compact_context_for_budget(messages, budget_tokens)
             if completion_fn is None:
-                text = _complete(server_url, model_messages, model, 1024, 0.2, llm_timeout)
+                text = _complete(server_url, model_messages, model, max_tokens, temperature, llm_timeout)
             else:
                 text = completion_fn([m.copy() for m in model_messages])
             if not isinstance(text, str) or not text.strip() or len(text) > 65536:
@@ -1735,16 +1761,28 @@ def validate_chat_history(history: object) -> list[dict[str, str]]:
         content = item.get("content")
         if role not in ("user", "assistant"):
             raise ValueError("history role must be 'user' or 'assistant'")
-        if not isinstance(content, str) or not content.strip():
+        if not isinstance(content, str):
+            raise ValueError("history content must be a non-empty string")
+        rc_val = item.get("reasoning_content")
+        has_rc = (role == "assistant" and isinstance(rc_val, str) and len(rc_val) > 0)
+        if not content.strip() and not has_rc:
             raise ValueError("history content must be a non-empty string")
         if len(content) > 16384:
             raise ValueError("history message exceeds 16384 characters")
         if any(ord(ch) < 32 and ch not in ("\n", "\r", "\t") or ord(ch) == 127 for ch in content):
             raise ValueError("history content contains invalid control characters")
         total_chars += len(content)
+        msg_clean: dict[str, str] = {"role": role, "content": content}
+        if has_rc:
+            if len(rc_val) > 32768:
+                raise ValueError("history reasoning_content exceeds 32768 characters")
+            if any(ord(ch) < 32 and ch not in ("\n", "\r", "\t") or ord(ch) == 127 for ch in rc_val):
+                raise ValueError("history reasoning_content contains invalid control characters")
+            total_chars += len(rc_val)
+            msg_clean["reasoning_content"] = rc_val
         if total_chars > 65536:
             raise ValueError("history total length exceeds 65536 characters")
-        cleaned.append({"role": role, "content": content})
+        cleaned.append(msg_clean)
     return cleaned
 
 
@@ -1814,7 +1852,9 @@ def run_unified_chat_turn(prompt: str, *, history: list[dict] | None = None,
                           mcp_config_path: str | Path | None = None,
                           session_id: str | None = None,
                           completion_fn: Callable | None = None,
-                          context_budget_tokens: int | None = None) -> dict:
+                          context_budget_tokens: int | None = None,
+                          temperature: float | None = None,
+                          max_tokens: int = 1536) -> dict:
     """Unified Main Chat turn: answers directly, or auto-enters Code Mode on sr.*/mcp.* blocks.
 
     context_budget_tokens (or SANDRUNE_CONTEXT_BUDGET_TOKENS, int >= 256) enables SV-08
@@ -1835,6 +1875,9 @@ def run_unified_chat_turn(prompt: str, *, history: list[dict] | None = None,
     _integer("max_turns", max_turns, 1, 12)
     if completion_timeout_s is not None:
         _number("completion_timeout_s", completion_timeout_s, 300)
+    if temperature is not None:
+        _number("temperature", temperature, 2, zero=True)
+    _integer("max_tokens", max_tokens, 1, 32768)
     if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 32768:
         raise ValueError("prompt must contain 1 to 32768 characters")
     clean_history = validate_chat_history(history)
@@ -1866,21 +1909,22 @@ def run_unified_chat_turn(prompt: str, *, history: list[dict] | None = None,
     session = session_id or secrets.token_hex(16)
     llm_timeout = float(completion_timeout_s) if completion_timeout_s is not None else max(30.0, float(timeout_s))
 
-    def _call_model(msgs: list[dict[str, str]]) -> str:
+    def _call_model(msgs: list[dict[str, str]]) -> tuple[str, str]:
         if completion_fn is not None:
-            return completion_fn([m.copy() for m in msgs])
+            res_fn = completion_fn([m.copy() for m in msgs])
+            return (res_fn[0], res_fn[1]) if isinstance(res_fn, tuple) else (res_fn, "")
         if auto_route:
             return _complete_auto_routed(
-                msgs, model, 1536, 0.2, llm_timeout,
-                server_url=server_url,
+                msgs, model, max_tokens, temperature, llm_timeout,
+                server_url=server_url, return_reasoning=True,
             )
         if resolved_peer is not None:
             return _complete(
-                resolved_peer["base_url"], msgs, model, 1536, 0.2, llm_timeout,
+                resolved_peer["base_url"], msgs, model, max_tokens, temperature, llm_timeout,
                 allow_private_peer=True, bearer_token=resolved_peer.get("token"),
-                pinned_peer=resolved_peer,
+                pinned_peer=resolved_peer, return_reasoning=True,
             )
-        return _complete(target_url, msgs, model, 1536, 0.2, llm_timeout)
+        return _complete(target_url, msgs, model, max_tokens, temperature, llm_timeout, return_reasoning=True)
 
     messages: list[dict[str, str]] = []
     if auto_code:
@@ -1911,7 +1955,7 @@ def run_unified_chat_turn(prompt: str, *, history: list[dict] | None = None,
     messages.append({"role": "user", "content": prompt})
 
     steps: list[dict] = []
-    answer, error, total = "", "maximum turns reached", 0
+    answer, answer_reasoning, error, total = "", "", "maximum turns reached", 0
     compaction = None
     turns_limit = max_turns if auto_code else 1
     try:
@@ -1919,15 +1963,15 @@ def run_unified_chat_turn(prompt: str, *, history: list[dict] | None = None,
             model_messages: list[dict[str, str]] = messages
             if budget_tokens is not None:
                 model_messages, compaction = _compact_context_for_budget(messages, budget_tokens)
-            text = _call_model(model_messages)
+            text, turn_reasoning = _call_model(model_messages)
             if not isinstance(text, str) or not text.strip() or len(text) > 65536:
                 raise ValueError("expected a non-empty completion of at most 65536 characters")
             if not auto_code:
-                answer, error = text, None
+                answer, answer_reasoning, error = text, turn_reasoning, None
                 break
             blocks = extract_tool_python_blocks(text, require_sdk_ref=(len(steps) == 0))
             if not blocks:
-                answer, error = text, None
+                answer, answer_reasoning, error = text, turn_reasoning, None
                 break
             code = "\n".join(blocks)
             report = execute_code(
@@ -1949,8 +1993,11 @@ def run_unified_chat_turn(prompt: str, *, history: list[dict] | None = None,
                 "execution": report,
                 "compaction": compaction,
             })
+            asst_hist: dict[str, str] = {"role": "assistant", "content": text}
+            if turn_reasoning:
+                asst_hist["reasoning_content"] = turn_reasoning
             messages.extend([
-                {"role": "assistant", "content": text},
+                asst_hist,
                 {"role": "user", "content": format_observation(report)},
             ])
     except Exception as exc:
@@ -1962,6 +2009,7 @@ def run_unified_chat_turn(prompt: str, *, history: list[dict] | None = None,
     return dict(
         ok=error is None,
         answer=answer,
+        reasoning_content=answer_reasoning,
         auto_code=auto_code,
         used_code=bool(steps),
         steps=steps,

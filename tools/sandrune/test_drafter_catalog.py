@@ -178,6 +178,14 @@ class TestSidecarDetection(unittest.TestCase):
                 [m.path.name for m in matches],
                 [m.path.name for m in dc.detect_sidecar_drafters(target)],
             )
+            # Prefix-style sibling drafter naming: dflash2-<target-family>-<quant>.gguf
+            q4_target = d / "Qwen4-35B-A3B-REAP-E176-Healed-16GB.gguf"
+            q4_target.write_bytes(b"\x00")
+            (d / "dflash2-Qwen4-35B-A3B-Q8_0.gguf").write_bytes(b"\x00")
+            (d / "dflash2-Qwen4-8B-Q8_0.gguf").write_bytes(b"\x00")
+            q4_matches = dc.detect_sidecar_drafters(q4_target)
+            self.assertEqual([m.path.name for m in q4_matches], ["dflash2-Qwen4-35B-A3B-Q8_0.gguf"])
+            self.assertEqual(q4_matches[0].spec_type, "draft-dflash2")
 
     def test_target_and_unrelated_files_excluded(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

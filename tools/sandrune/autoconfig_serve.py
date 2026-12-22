@@ -95,8 +95,9 @@ class HostProfile:
 def _detect_total_ram_gib() -> float:
     sys_name = platform.system().lower()
     if sys_name == "darwin":
+        sysctl_bin = "/usr/sbin/sysctl" if Path("/usr/sbin/sysctl").is_file() else "sysctl"
         try:
-            out = subprocess.check_output(["sysctl", "-n", "hw.memsize"], text=True, timeout=3)
+            out = subprocess.check_output([sysctl_bin, "-n", "hw.memsize"], text=True, timeout=3)
             val = int(out.strip())
             if val > 0:
                 return round(val / GIB, 2)
@@ -163,6 +164,41 @@ def _detect_linux_silicon(arch: str, ram_gib: float) -> tuple[str, str, str, flo
     return ("unknown", f"generic_linux_{arch}_{int(round(ram_gib))}g", f"Generic linux {arch} {ram_gib:.0f} GiB", 50.0, False)
 
 
+def _detect_darwin_apple_chip() -> tuple[str, float]:
+    """Detect Apple Silicon chip marketing string and unified memory bandwidth (GB/s)."""
+    sysctl_bin = "/usr/sbin/sysctl" if Path("/usr/sbin/sysctl").is_file() else "sysctl"
+    try:
+        brand = subprocess.check_output(
+            [sysctl_bin, "-n", "machdep.cpu.brand_string"], text=True, timeout=2
+        ).strip()
+    except (OSError, subprocess.SubprocessError):
+        brand = ""
+    low = brand.lower()
+    # Match longest/most-specific suffix first (Ultra > Max > Pro > base).
+    chip_bw_table = (
+        ("apple m4 ultra", 819.0),
+        ("apple m4 max", 546.0),
+        ("apple m4 pro", 273.0),
+        ("apple m4", 120.0),
+        ("apple m3 ultra", 800.0),
+        ("apple m3 max", 400.0),
+        ("apple m3 pro", 150.0),
+        ("apple m3", 100.0),
+        ("apple m2 ultra", 800.0),
+        ("apple m2 max", 400.0),
+        ("apple m2 pro", 200.0),
+        ("apple m2", 100.0),
+        ("apple m1 ultra", 800.0),
+        ("apple m1 max", 400.0),
+        ("apple m1 pro", 200.0),
+        ("apple m1", 68.25),
+    )
+    for key, bw in chip_bw_table:
+        if key in low:
+            return (brand, bw)
+    return (brand or "Apple Silicon", 100.0)
+
+
 def probe_host_profile() -> HostProfile:
     """Best-effort live host probe with honest conservative defaults."""
     os_name = platform.system().lower()
@@ -170,9 +206,10 @@ def probe_host_profile() -> HostProfile:
     ram_gib = _detect_total_ram_gib()
     if os_name == "darwin" and arch in ("arm64", "aarch64"):
         vendor = "apple"
-        label = f"Apple Silicon {ram_gib:.0f} GiB (Metal)"
-        bw_gbs = 120.0 if ram_gib >= 24.0 else 68.25
-        dev_id = f"apple_{arch}_{int(round(ram_gib))}g"
+        chip_name, bw_gbs = _detect_darwin_apple_chip()
+        label = f"{chip_name} {ram_gib:.0f} GiB (Metal)"
+        chip_slug = re.sub(r"[^a-z0-9]+", "_", chip_name.lower()).strip("_") or f"apple_{arch}"
+        dev_id = f"{chip_slug}_{int(round(ram_gib))}g"
         is_uma = True
     elif os_name == "linux":
         vendor, dev_id, label, bw_gbs, is_uma = _detect_linux_silicon(arch, ram_gib)
@@ -260,10 +297,84 @@ def emit_bootstrap_device_profile(
     return profile
 
 
+_SPLIT_SHARD_RE = re.compile(r"^(.*)-(\d{5})-of-(\d{5})(\.gguf)$", re.IGNORECASE)
+
+
+def normalize_primary_shard_path(gguf_path: Path) -> Path:
+    """Return shard 00001-of-NNNNN when a split GGUF (>1) was given, verifying shard 1 exists."""
+    m = _SPLIT_SHARD_RE.match(gguf_path.name)
+    if not m:
+        return gguf_path
+    prefix, cur_s, total_s, ext = m.groups()
+    try:
+        cur = int(cur_s)
+        total = int(total_s)
+    except ValueError:
+        return gguf_path
+    if total <= 1 or cur == 1:
+        return gguf_path
+    first = gguf_path.parent / f"{prefix}-{1:05d}-of-{total:05d}{ext}"
+    if not first.is_file():
+        raise ValueError(
+            f"split GGUF shard {gguf_path.name} requires primary shard {first.name}, which is missing"
+        )
+    return first
+
+
+def _sibling_shard_paths(gguf_path: Path) -> list[Path]:
+    """Return all present shard paths for a split GGUF (1..total), failing closed on missing shards."""
+    primary = normalize_primary_shard_path(gguf_path)
+    m = _SPLIT_SHARD_RE.match(primary.name)
+    if not m:
+        return [primary]
+    prefix, _cur, total_s, ext = m.groups()
+    try:
+        total = int(total_s)
+    except ValueError:
+        return [primary]
+    if total <= 1:
+        return [primary]
+    if total > 256:
+        raise ValueError(f"unsupported split shard total {total} (> 256) for {primary.name}")
+    shards: list[Path] = []
+    missing: list[str] = []
+    for idx in range(1, total + 1):
+        cand = primary.parent / f"{prefix}-{idx:05d}-of-{total:05d}{ext}"
+        if cand.is_file():
+            shards.append(cand)
+        else:
+            missing.append(cand.name)
+    if missing:
+        raise ValueError(
+            f"incomplete split GGUF {primary.name}: missing {len(missing)}/{total} shard(s): {', '.join(missing[:4])}"
+        )
+    return shards
+
+
 def _inspect_gguf_geometry(gguf_path: Path) -> dict[str, Any]:
-    meta, tensors = roofline_ceiling.read_gguf_header_and_tensors(gguf_path)
-    if not meta.get("general.architecture"):
-        raise ValueError(f"invalid or unreadable GGUF metadata: {gguf_path.name}")
+    primary = normalize_primary_shard_path(gguf_path)
+    shards = _sibling_shard_paths(primary)
+    meta, tensors = roofline_ceiling.read_gguf_header_and_tensors(primary)
+    if (
+        meta.get("_version") not in (2, 3)
+        or not meta.get("_header_complete", False)
+        or not meta.get("_body_valid", True)
+        or not meta.get("general.architecture")
+    ):
+        raise ValueError(f"invalid or unreadable GGUF metadata: {primary.name}")
+    all_tensors = list(tensors)
+    for shard in shards:
+        if shard == primary:
+            continue
+        _sm, s_tensors = roofline_ceiling.read_gguf_header_and_tensors(shard)
+        if (
+            _sm.get("_version") not in (2, 3)
+            or not _sm.get("_header_complete", False)
+            or not _sm.get("_body_valid", True)
+        ):
+            raise ValueError(f"invalid or corrupt split GGUF shard: {shard.name}")
+        all_tensors.extend(s_tensors)
+    tensors = all_tensors
     arch = str(meta["general.architecture"]).strip().lower()
     n_layers = int(meta.get(f"{arch}.block_count") or 0)
     swa_window = int(meta.get(f"{arch}.attention.sliding_window") or 0)
@@ -275,7 +386,7 @@ def _inspect_gguf_geometry(gguf_path: Path) -> dict[str, Any]:
 
     total_bytes = sum(int(t.get("nbytes") or 0) for t in tensors)
     if total_bytes <= 0 and gguf_path.is_file():
-        total_bytes = gguf_path.stat().st_size
+        total_bytes = sum(s.stat().st_size for s in shards if s.is_file())
     expert_bytes = sum(int(t.get("nbytes") or 0) for t in tensors if _EXPERT_RE.search(str(t.get("name") or "")))
     vocab = 0
     block_ffn_bytes: dict[int, int] = {}
@@ -291,6 +402,16 @@ def _inspect_gguf_geometry(gguf_path: Path) -> dict[str, Any]:
             bidx = int(m_blk.group(1))
             block_ffn_bytes[bidx] = block_ffn_bytes.get(bidx, 0) + nb
 
+    has_embedded_ple = any(
+        str(t.get("name") or "") in ("per_layer_token_embd.weight", "per_layer_token_embd")
+        for t in tensors
+    )
+    ple_bytes = sum(
+        int(t.get("nbytes") or 0)
+        for t in tensors
+        if "per_layer_token_embd" in str(t.get("name") or "")
+    )
+
     return {
         "meta": meta,
         "tensors": tensors,
@@ -302,6 +423,8 @@ def _inspect_gguf_geometry(gguf_path: Path) -> dict[str, Any]:
         "is_swa": is_swa,
         "is_hybrid": is_hybrid,
         "is_moe": is_moe,
+        "has_embedded_ple": has_embedded_ple,
+        "ple_gib": ple_bytes / GIB,
         "model_gib": total_bytes / GIB,
         "expert_gib": expert_bytes / GIB,
         "vocab": vocab,
@@ -326,6 +449,7 @@ def plan_kv15_policy(
     parallel: int,
     safe_budget_gib: float,
     ubatch: int = 512,
+    kv_type_override: str | None = None,
 ) -> dict[str, Any]:
     """KV-15: pick KV dtype and SWA/hybrid cache mode (--swa-full vs -ctxcp/-cms)."""
     meta = geom["meta"]
@@ -333,14 +457,19 @@ def plan_kv15_policy(
     overhead_gib = roofline_ceiling.serve_overhead_gib(model_gib)
     avail_for_kv_gib = max(0.0, safe_budget_gib - model_gib - overhead_gib)
 
-    chosen_kv = "q4_0"
-    chosen_kv_gib = roofline_ceiling.estimate_gguf_kv_gib(meta, ctx, "q4_0", ubatch=ubatch, n_seq=parallel)
-    for cand in ("f16", "q8_0", "q4_0"):
-        est = roofline_ceiling.estimate_gguf_kv_gib(meta, ctx, cand, ubatch=ubatch, n_seq=parallel)
-        if est <= avail_for_kv_gib * 0.85 or (cand == "f16" and est <= 0.50 and est <= avail_for_kv_gib):
-            chosen_kv = cand
-            chosen_kv_gib = est
-            break
+    req_kv = (kv_type_override or "").strip().lower()
+    if req_kv and req_kv != "auto":
+        chosen_kv = req_kv
+        chosen_kv_gib = roofline_ceiling.estimate_gguf_kv_gib(meta, ctx, chosen_kv, ubatch=ubatch, n_seq=parallel)
+    else:
+        chosen_kv = "q4_0"
+        chosen_kv_gib = roofline_ceiling.estimate_gguf_kv_gib(meta, ctx, "q4_0", ubatch=ubatch, n_seq=parallel)
+        for cand in ("f16", "q8_0", "q4_0"):
+            est = roofline_ceiling.estimate_gguf_kv_gib(meta, ctx, cand, ubatch=ubatch, n_seq=parallel)
+            if est <= avail_for_kv_gib * 0.85 or (cand == "f16" and est <= 0.50 and est <= avail_for_kv_gib):
+                chosen_kv = cand
+                chosen_kv_gib = est
+                break
 
     flags: list[str] = ["-ctk", chosen_kv, "-ctv", chosen_kv]
     swa_mode = "none"
@@ -379,8 +508,9 @@ def plan_qt05_tensor_overrides(
     *,
     safe_budget_gib: float,
     kv_gib: float,
+    is_uma: bool = False,
 ) -> dict[str, Any]:
-    """QT-05: emit -ot CPU/GPU overrides protecting embeddings/norms/attention when tight."""
+    """QT-05: emit -ot CPU/GPU overrides protecting embeddings/norms/attention on discrete GPUs."""
     model_gib = float(geom["model_gib"])
     overhead_gib = roofline_ceiling.serve_overhead_gib(model_gib)
     total_need = model_gib + kv_gib + overhead_gib
@@ -394,6 +524,20 @@ def plan_qt05_tensor_overrides(
             "est_cpu_gib": 0.0,
             "protected_tensors": ["token_embd", "output", "output_norm", "attn_*", "*_norm"],
             "fits_after_offload": True,
+        }
+
+    # On unified memory (UMA), CPU and GPU share one physical LPDDR pool: moving routed experts
+    # to CPU does not free unified RAM and degrades decode to CPU straggler bandwidth.
+    if is_uma:
+        return {
+            "offload_needed": True,
+            "gpu_layers": 999,
+            "overrides": [],
+            "flags": ["-ngl", "999"],
+            "est_gpu_gib": round(total_need, 4),
+            "est_cpu_gib": 0.0,
+            "protected_tensors": ["token_embd", "output", "output_norm", "attn_*", "*_norm"],
+            "fits_after_offload": False,
         }
 
     deficit_gib = total_need - safe_budget_gib
@@ -448,20 +592,18 @@ def plan_qt14_vocab_limits(
     if target_vocab_cap is not None:
         if isinstance(target_vocab_cap, bool) or not isinstance(target_vocab_cap, int):
             raise ValueError("target_vocab_cap must be an integer")
-        if VOCAB_CAP_FLOOR <= target_vocab_cap < vocab:
+        if max(1024, VOCAB_CAP_FLOOR) <= target_vocab_cap < vocab:
             t_lim = target_vocab_cap
-    elif vocab > 32768:
-        t_lim = min(vocab - 1, max(VOCAB_CAP_FLOOR, 32768))
+    # Never auto-cap target LM-head vocabulary without an explicit opt-in target_vocab_cap:
+    # slicing output.weight rows cuts off EOS / <think> / control token IDs >= 32768.
 
     if draft_vocab_cap is not None:
         if isinstance(draft_vocab_cap, bool) or not isinstance(draft_vocab_cap, int):
             raise ValueError("draft_vocab_cap must be an integer")
         if VOCAB_CAP_FLOOR <= draft_vocab_cap < vocab:
             d_lim = draft_vocab_cap
-    elif draft_enabled and vocab > 32768:
-        d_lim = min(vocab - 1, max(VOCAB_CAP_FLOOR, 32768))
-    elif vocab >= 65536:
-        d_lim = min(vocab - 1, max(VOCAB_CAP_FLOOR, 32768))
+    # Never auto-cap non-frequency-sorted BPE draft LM heads: in Qwen4/Cascade/LFM3, special tokens
+    # (<think>, </think>, <|im_end|>, <tool_call>) and BPE merges live at IDs >= 32768.
 
     if t_lim is not None:
         env["SANDRUNE_TARGET_VOCAB_LIMIT"] = str(t_lim)
@@ -476,13 +618,14 @@ def plan_sv11_warm_start(
     *,
     safe_budget_gib: float,
     kv_gib: float,
+    draft_gib: float = 0.0,
     cache_ram_req: str | int | None = "auto",
 ) -> dict[str, Any]:
     """SV-11: wire SANDRUNE_PIPELINE_CACHE, push descriptors, and --cache-ram."""
     headroom_gib = roofline_ceiling.serve_headroom_gib(
-        safe_budget_gib,
-        float(geom["model_gib"]),
-        kv_gib,
+        model_gib=float(geom["model_gib"]) + float(draft_gib),
+        kv_gib=kv_gib,
+        safe_budget_gib=safe_budget_gib,
     )
     cache_ram_mib, cache_reason = roofline_ceiling.plan_serve_cache_ram(headroom_gib, cache_ram_req)
     digest = hashlib.sha256(f"{host.device_id}:{host.vendor}:{geom['arch']}".encode("utf-8")).hexdigest()[:12]
@@ -551,16 +694,219 @@ def build_pipeline_argv(
     raise ValueError(f"unknown pipeline stage: {stage!r} (expected convert, pull, or run)")
 
 
+_PLE_ARCHES = frozenset({"qwen4", "qwen4exp", "qwen4moe", "gemma3n", "deepseek41"})
+_PRUNE_EXPERT_COUNT_RE = re.compile(r"(?:^|[-_.])(?:e(\d{1,4})|(\d{1,4})e(?:xperts)?)(?=$|[-_.])", re.IGNORECASE)
+_PRUNE_REAP_RE = re.compile(r"(?:^|[-_.])reap(?=$|[-_.])", re.IGNORECASE)
+
+
+def _extract_pruning_signature(filename: str) -> tuple[set[str], bool]:
+    """Extract (expert_counts, has_reap) from a GGUF filename without false-matching `32epoch` or `e2b`/`e4b`."""
+    low = filename.lower().removesuffix(".gguf")
+    counts: set[str] = set()
+    for m in _PRUNE_EXPERT_COUNT_RE.finditer(low):
+        num = m.group(1) or m.group(2)
+        if num:
+            counts.add(str(int(num)))
+    has_reap = bool(_PRUNE_REAP_RE.search(low))
+    return counts, has_reap
+
+
+def _is_valid_ple_sidecar(cand: Path, target_arch: str) -> bool:
+    """Verify a candidate PLE shard has a complete valid GGUF header with PLE tensors."""
+    meta, tensors = roofline_ceiling.read_gguf_header_and_tensors(cand)
+    if (
+        meta.get("_version") not in (2, 3)
+        or not meta.get("_header_complete", False)
+        or not meta.get("_body_valid", True)
+    ):
+        return False
+    c_arch = str(meta.get("general.architecture") or "").strip().lower()
+    if c_arch and c_arch not in (_PLE_ARCHES | {target_arch, "ple", "engram"}):
+        return False
+    if int(meta.get("_n_tensors") or 0) > 0 and not tensors:
+        return False
+    if tensors:
+        return any("per_layer_token_embd" in str(t.get("name") or "") or "engram" in str(t.get("name") or "") for t in tensors)
+    return bool(c_arch in (_PLE_ARCHES | {target_arch, "ple", "engram"}))
+
+
+def plan_ple_sidecar(
+    geom: dict[str, Any],
+    gguf_path: Path,
+    *,
+    safe_budget_gib: float,
+    kv_gib: float,
+    vendor: str = "",
+    is_metal: bool = False,
+) -> dict[str, Any]:
+    """Detect sibling external PLE shard (--ple) and plan bounded lazy or GPU-resident PLE."""
+    if geom.get("has_embedded_ple"):
+        ple_gib = float(geom.get("ple_gib") or 0.0)
+        flags: list[str] = []
+        mode = "embedded_resident"
+        resident_delta = 0.0
+        if ple_gib > 4.0 or (float(geom["model_gib"]) + kv_gib > safe_budget_gib and ple_gib > 0.5):
+            flags = ["--load-mode", "mmap", "--lazy-mode", "on", "--ple-memory", "64M", "-ot", "per_layer_token_embd=CPU"]
+            mode = "embedded_lazy_bounded"
+            resident_delta = -(ple_gib - 0.0625) if ple_gib > 0.0625 else 0.0
+        elif is_metal and vendor == "apple" and ple_gib > 0.0 and (float(geom["model_gib"]) + kv_gib <= safe_budget_gib):
+            # Empirically verified on Mac mini M4 Metal (Qwen4 192E Q1_0 2.7 GiB PLE): keeping compact
+            # embedded PLE resident on MTL0 eliminates CPU/GPU sync (+5.0%: 32.9 -> 34.7 t/s).
+            flags = ["--lazy-mode", "off", "-ot", "per_layer_token_embd=MTL0"]
+            mode = "embedded_gpu_resident"
+        return {
+            "sidecar_path": None,
+            "mode": mode,
+            "ple_gib": round(ple_gib, 4),
+            "resident_delta_gib": round(resident_delta, 4),
+            "requires_mmap": mode == "embedded_lazy_bounded",
+            "flags": flags,
+        }
+
+    arch = str(geom.get("arch") or "").lower()
+    if arch not in _PLE_ARCHES:
+        return {"sidecar_path": None, "mode": "none", "ple_gib": 0.0, "resident_delta_gib": 0.0, "requires_mmap": False, "flags": []}
+
+    stem_tokens = [tok for tok in re.split(r"[^a-z0-9]+", gguf_path.stem.lower()) if tok]
+    anchor_tokens = stem_tokens[:2]
+    try:
+        siblings = sorted(gguf_path.parent.iterdir())
+    except OSError:
+        siblings = []
+
+    matches_found: list[Path] = []
+    for cand in siblings:
+        if cand.is_symlink() or not cand.is_file():
+            continue
+        if cand == gguf_path:
+            continue
+        low_name = cand.name.lower()
+        if not (low_name.endswith(".gguf_file") or (low_name.endswith(".gguf") and ("engram" in low_name or low_name.startswith("ple-")))):
+            continue
+        if not ("engram" in low_name or "ple" in low_name):
+            continue
+        if anchor_tokens and not all(tok in low_name for tok in anchor_tokens):
+            continue
+        if not _is_valid_ple_sidecar(cand, arch):
+            continue
+        matches_found.append(cand)
+
+    if len(matches_found) != 1:
+        return {"sidecar_path": None, "mode": "none", "ple_gib": 0.0, "resident_delta_gib": 0.0, "requires_mmap": False, "flags": []}
+    best = matches_found[0]
+
+    try:
+        ple_gib = best.stat().st_size / GIB
+    except OSError:
+        ple_gib = 0.0
+    oversized = ple_gib > 4.0 or (float(geom["model_gib"]) + ple_gib + kv_gib + roofline_ceiling.serve_overhead_gib(float(geom["model_gib"])) > safe_budget_gib)
+    flags = ["--ple", str(best)]
+    if oversized:
+        flags.extend(["--load-mode", "mmap", "--lazy-mode", "on", "--ple-memory", "64M", "-ot", "per_layer_token_embd=CPU"])
+    return {
+        "sidecar_path": str(best),
+        "mode": "sidecar_lazy_bounded" if oversized else "sidecar_resident",
+        "ple_gib": round(ple_gib, 4),
+        "resident_delta_gib": round(0.0625 if oversized else ple_gib, 4),
+        "requires_mmap": oversized,
+        "flags": flags,
+    }
+
+
+def plan_sidecar_drafter(
+    geom: dict[str, Any],
+    gguf_path: Path,
+    *,
+    safe_budget_gib: float,
+    kv_gib: float,
+    reserved_cache_gib: float = 0.0,
+    draft_enabled: bool = False,
+    draft_disabled: bool = False,
+    is_cpu_only: bool = False,
+) -> dict[str, Any]:
+    """Detect compatible sibling drafter sidecars (e.g. dflash2-<target>-<quant>.gguf)."""
+    if draft_enabled or draft_disabled or is_cpu_only:
+        return {"detected": False, "path": None, "spec_type": None, "size_gib": 0.0, "resident_gib": 0.0, "flags": [], "env": {}}
+    try:
+        import drafter_catalog  # noqa: WPS433
+        matches = drafter_catalog.detect_sidecar_drafters(gguf_path)
+    except Exception:
+        return {"detected": False, "path": None, "spec_type": None, "size_gib": 0.0, "resident_gib": 0.0, "flags": [], "env": {}}
+    overhead_gib = roofline_ceiling.serve_overhead_gib(float(geom["model_gib"]))
+    t_counts, t_reap = _extract_pruning_signature(gguf_path.name)
+    target_arch = str(geom.get("arch") or "").lower()
+    target_vocab = int(geom.get("vocab") or 0)
+    for m in matches:
+        if not m.resolved or not m.spec_type:
+            continue
+        if m.path.is_symlink():
+            continue
+        d_meta, d_tensors = roofline_ceiling.read_gguf_header_and_tensors(m.path)
+        if (
+            d_meta.get("_version") not in (2, 3)
+            or not d_meta.get("_header_complete", False)
+            or not d_meta.get("_body_valid", True)
+        ):
+            continue
+        d_arch = str(d_meta.get("general.architecture") or "").strip().lower()
+        if not d_arch:
+            continue
+        expected_fam = drafter_catalog.DRAFTER_ARCH_TO_FAMILY.get(d_arch)
+        if m.spec_type == "draft-simple":
+            if d_arch != target_arch:
+                continue
+        elif expected_fam != m.spec_type:
+            continue
+        d_vocab = 0
+        for dt in d_tensors:
+            if str(dt.get("name") or "") in (_LM_HEAD_NAMES | {"token_embd.weight"}):
+                ddims = dt.get("dims") or ()
+                if len(ddims) >= 2:
+                    d_vocab = max(d_vocab, int(ddims[1]))
+        if target_vocab > 0 and d_vocab > 0 and d_vocab != target_vocab:
+            continue
+        if (t_counts or t_reap) and m.spec_type in ("draft-dflash", "draft-dflash2", "draft-eagle3", "draft-mtp"):
+            d_counts, d_reap = _extract_pruning_signature(m.path.name)
+            if t_counts and d_counts != t_counts:
+                continue
+            if not t_counts and t_reap and not d_reap:
+                continue
+        draft_overhead = (m.size_gib + 2.5) if (m.spec_type in ("draft-dflash", "draft-dflash2") and m.size_gib >= 0.05) else (m.size_gib * 2.0)
+        need_gib = float(geom["model_gib"]) + kv_gib + overhead_gib + draft_overhead + max(0.0, float(reserved_cache_gib))
+        if need_gib > safe_budget_gib:
+            continue
+        ngld = "0" if is_cpu_only else "999"
+        flags = ["--model-draft", str(m.path), "-ngld", ngld, "--spec-type", str(m.spec_type)]
+        if m.spec_type == "draft-dflash2":
+            flags.extend(["--spec-draft-n-max", "6"])
+        env: dict[str, str] = {}
+        return {
+            "detected": True,
+            "path": str(m.path),
+            "spec_type": str(m.spec_type),
+            "size_gib": round(m.size_gib, 4),
+            "resident_gib": round(draft_overhead, 4),
+            "flags": flags,
+            "env": env,
+        }
+    return {"detected": False, "path": None, "spec_type": None, "size_gib": 0.0, "resident_gib": 0.0, "flags": [], "env": {}}
+
+
 def autoconfig_serve(
     gguf_path: str | Path,
     *,
     host_profile: HostProfile | None = None,
+    safe_budget_override_gib: float | None = None,
+    is_metal: bool | None = None,
+    is_cpu_only: bool = False,
     ctx: int = 8192,
     parallel: int = 1,
+    kv_type: str | None = None,
     host_bind: str = "127.0.0.1",
     port: int = 8080,
     ubatch: int = 512,
     draft_enabled: bool = False,
+    draft_disabled: bool = False,
     target_vocab_cap: int | None = None,
     draft_vocab_cap: int | None = None,
     cache_ram: str | int | None = "auto",
@@ -573,6 +919,7 @@ def autoconfig_serve(
         raise ValueError(f"refusing symlink GGUF path: {gp}")
     if not gp.is_file():
         raise ValueError(f"GGUF file not found: {gp}")
+    gp = normalize_primary_shard_path(gp)
     if isinstance(ctx, bool) or not isinstance(ctx, int) or ctx < 256:
         raise ValueError("ctx must be an integer >= 256")
     if isinstance(parallel, bool) or not isinstance(parallel, int) or parallel < 1:
@@ -581,26 +928,71 @@ def autoconfig_serve(
     if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
         raise ValueError("port must be an integer in [1, 65535]")
 
-    host = host_profile if host_profile is not None else probe_host_profile()
     geom = _inspect_gguf_geometry(gp)
-    safe_budget = _safe_budget_gib(host)
+    host = host_profile if host_profile is not None else probe_host_profile()
+    safe_budget = float(safe_budget_override_gib) if safe_budget_override_gib is not None else _safe_budget_gib(host)
+    eff_metal = (not is_cpu_only) and (bool(is_metal) if is_metal is not None else (host.vendor == "apple" and host.os_name == "darwin"))
 
-    kv15 = plan_kv15_policy(geom, ctx=ctx, parallel=parallel, safe_budget_gib=safe_budget, ubatch=ubatch)
-    qt05 = plan_qt05_tensor_overrides(geom, safe_budget_gib=safe_budget, kv_gib=kv15["kv_gib"])
-    qt14 = plan_qt14_vocab_limits(
-        geom,
+    ple = plan_ple_sidecar(geom, gp, safe_budget_gib=safe_budget, kv_gib=0.0, vendor=host.vendor, is_metal=eff_metal)
+    eff_geom = dict(geom)
+    eff_geom["model_gib"] = max(0.0625, float(geom["model_gib"]) + float(ple.get("resident_delta_gib") or 0.0))
+
+    kv15 = plan_kv15_policy(
+        eff_geom,
+        ctx=ctx,
+        parallel=parallel,
+        safe_budget_gib=safe_budget,
+        ubatch=ubatch,
+        kv_type_override=kv_type,
+    )
+    ple = plan_ple_sidecar(geom, gp, safe_budget_gib=safe_budget, kv_gib=kv15["kv_gib"], vendor=host.vendor, is_metal=eff_metal)
+    eff_geom["model_gib"] = max(0.0625, float(geom["model_gib"]) + float(ple.get("resident_delta_gib") or 0.0))
+
+    reserved_cache_gib = 0.0
+    if cache_ram not in (None, "auto"):
+        try:
+            c_mib = int(cache_ram)
+            if c_mib > 0:
+                reserved_cache_gib = c_mib / 1024.0
+        except (TypeError, ValueError):
+            pass
+
+    qt05 = plan_qt05_tensor_overrides(eff_geom, safe_budget_gib=safe_budget, kv_gib=kv15["kv_gib"], is_uma=bool(host.is_uma))
+    if is_cpu_only:
+        qt05 = dict(qt05, gpu_layers=0, flags=["-ngl", "0"])
+    sidecar_draft = plan_sidecar_drafter(
+        eff_geom,
+        gp,
+        safe_budget_gib=safe_budget,
+        kv_gib=kv15["kv_gib"],
+        reserved_cache_gib=reserved_cache_gib,
         draft_enabled=draft_enabled,
+        draft_disabled=draft_disabled,
+        is_cpu_only=is_cpu_only,
+    )
+    effective_draft = draft_enabled or bool(sidecar_draft["detected"])
+    qt14 = plan_qt14_vocab_limits(
+        eff_geom,
+        draft_enabled=effective_draft,
         target_vocab_cap=target_vocab_cap,
         draft_vocab_cap=draft_vocab_cap,
     )
     sv11 = plan_sv11_warm_start(
-        geom,
+        eff_geom,
         host,
         safe_budget_gib=safe_budget,
         kv_gib=kv15["kv_gib"],
+        draft_gib=float(sidecar_draft.get("resident_gib") or 0.0),
         cache_ram_req=cache_ram,
     )
     ke06 = emit_bootstrap_device_profile(host)
+
+    policy_flags: list[str] = []
+    policy_flags.extend(kv15["flags"])
+    policy_flags.extend(qt05["flags"])
+    policy_flags.extend(ple["flags"])
+    policy_flags.extend(sidecar_draft["flags"])
+    policy_flags.extend(sv11["flags"])
 
     argv: list[str] = [
         llama_server_bin,
@@ -611,9 +1003,7 @@ def autoconfig_serve(
         "-np", str(parallel),
         "--flash-attn", "on",
     ]
-    argv.extend(kv15["flags"])
-    argv.extend(qt05["flags"])
-    argv.extend(sv11["flags"])
+    argv.extend(policy_flags)
     if lookup_cache_static is not None:
         lp = Path(_reject_control_chars(str(lookup_cache_static), "lookup_cache_static"))
         if lp.is_symlink():
@@ -623,6 +1013,7 @@ def autoconfig_serve(
     env: dict[str, str] = {}
     env.update(sv11["env"])
     env.update(qt14["env"])
+    env.update(sidecar_draft["env"])
 
     return {
         "schema": "sandrune.autoconfig_serve.v1",
@@ -636,6 +1027,7 @@ def autoconfig_serve(
             "is_swa": geom["is_swa"],
             "is_hybrid": geom["is_hybrid"],
             "is_moe": geom["is_moe"],
+            "has_embedded_ple": geom["has_embedded_ple"],
             "model_gib": round(geom["model_gib"], 4),
             "vocab": geom["vocab"],
         },
@@ -647,7 +1039,10 @@ def autoconfig_serve(
             "qt14": qt14,
             "sv11": sv11,
             "ke06": ke06,
+            "ple": ple,
+            "sidecar_draft": sidecar_draft,
         },
+        "policy_flags": policy_flags,
         "argv": argv,
         "env": env,
     }

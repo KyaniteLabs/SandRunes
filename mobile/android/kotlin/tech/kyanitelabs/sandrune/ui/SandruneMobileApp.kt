@@ -304,6 +304,8 @@ fun SandruneMobileApp(
             val prompt = current.promptDraft.trim()
             if (prompt.isNotEmpty() && !current.isGenerating && !current.isLoadingModel) {
                 val maxTokensSnapshot = current.maxTokens
+                val remotePeer = current.selectedMeshPeer
+                val priorHistory = current.messages
                 val userMsg = ChatMessage(nextMsgId++, ChatRole.USER, prompt)
                 updateUiState {
                     it.copy(
@@ -315,33 +317,113 @@ fun SandruneMobileApp(
                 }
                 scope.launch {
                     val startMs = System.nanoTime()
-                    val res = controller.generate(prompt, maxTokensSnapshot)
-                    val elapsedSec = max(0.001f, (System.nanoTime() - startMs) / 1_000_000_000f)
-                    res.fold(
-                        onSuccess = { output ->
-                            val approxTokens = max(1, output.trim().split(Regex("\\s+")).size)
-                            val tps = approxTokens / elapsedSec
-                            val botMsg = ChatMessage(nextMsgId++, ChatRole.ASSISTANT, output, tps)
-                            updateUiState {
-                                it.copy(
-                                    isGenerating = false,
-                                    lastTokensPerSecond = tps,
-                                    messages = it.messages + botMsg
-                                )
+                    if (remotePeer != null) {
+                        val meshHistory = buildList<tech.kyanitelabs.sandrune.SandruneMeshClient.MeshChatMessage> {
+                            for (m in priorHistory) {
+                                if (m.role == ChatRole.USER) {
+                                    add(
+                                        tech.kyanitelabs.sandrune.SandruneMeshClient.MeshChatMessage(
+                                            role = "user",
+                                            content = m.content
+                                        )
+                                    )
+                                } else if (m.role == ChatRole.ASSISTANT) {
+                                    val cleanContent = if (m.content == "[Reached max token limit while thinking - raise Max Tokens in Settings]") "" else m.content
+                                    add(
+                                        tech.kyanitelabs.sandrune.SandruneMeshClient.MeshChatMessage(
+                                            role = "assistant",
+                                            content = cleanContent,
+                                            reasoningContent = m.reasoningContent
+                                        )
+                                    )
+                                }
                             }
-                        },
-                        onFailure = { err ->
-                            val msg = err.message ?: "Generation failed"
-                            val sysMsg = ChatMessage(nextMsgId++, ChatRole.SYSTEM, msg)
-                            updateUiState {
-                                it.copy(
-                                    isGenerating = false,
-                                    statusError = msg,
-                                    messages = it.messages + sysMsg
+                            add(
+                                tech.kyanitelabs.sandrune.SandruneMeshClient.MeshChatMessage(
+                                    role = "user",
+                                    content = prompt
+                                )
+                            )
+                        }
+                        val remoteRes = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                            runCatching {
+                                tech.kyanitelabs.sandrune.SandruneMeshClient().streamChatMessages(
+                                    peer = remotePeer,
+                                    messages = meshHistory,
+                                    maxTokens = maxTokensSnapshot,
+                                    onDelta = {}
                                 )
                             }
                         }
-                    )
+                        val elapsedSec = max(0.001f, (System.nanoTime() - startMs) / 1_000_000_000f)
+                        remoteRes.fold(
+                            onSuccess = { reply ->
+                                val hitLengthLimit = reply.finishReason == "length"
+                                val visible = reply.visibleContent.ifEmpty {
+                                    if (hitLengthLimit && reply.reasoningContent.isNotEmpty()) {
+                                        "[Reached max token limit while thinking - raise Max Tokens in Settings]"
+                                    } else {
+                                        ""
+                                    }
+                                }
+                                val approxTokens = max(1, (visible + " " + reply.reasoningContent).trim().split(Regex("\\s+")).size)
+                                val tps = approxTokens / elapsedSec
+                                val botMsg = ChatMessage(
+                                    id = nextMsgId++,
+                                    role = ChatRole.ASSISTANT,
+                                    content = visible,
+                                    tokensPerSecond = tps,
+                                    reasoningContent = reply.reasoningContent.ifEmpty { null }
+                                )
+                                updateUiState {
+                                    it.copy(
+                                        isGenerating = false,
+                                        lastTokensPerSecond = tps,
+                                        messages = it.messages + botMsg
+                                    )
+                                }
+                            },
+                            onFailure = { err ->
+                                val msg = err.message ?: "Remote mesh generation failed"
+                                val sysMsg = ChatMessage(nextMsgId++, ChatRole.SYSTEM, msg)
+                                updateUiState {
+                                    it.copy(
+                                        isGenerating = false,
+                                        statusError = msg,
+                                        messages = it.messages + sysMsg
+                                    )
+                                }
+                            }
+                        )
+                    } else {
+                        val res = controller.generate(prompt, maxTokensSnapshot)
+                        val elapsedSec = max(0.001f, (System.nanoTime() - startMs) / 1_000_000_000f)
+                        res.fold(
+                            onSuccess = { output ->
+                                val approxTokens = max(1, output.trim().split(Regex("\\s+")).size)
+                                val tps = approxTokens / elapsedSec
+                                val botMsg = ChatMessage(nextMsgId++, ChatRole.ASSISTANT, output, tps)
+                                updateUiState {
+                                    it.copy(
+                                        isGenerating = false,
+                                        lastTokensPerSecond = tps,
+                                        messages = it.messages + botMsg
+                                    )
+                                }
+                            },
+                            onFailure = { err ->
+                                val msg = err.message ?: "Generation failed"
+                                val sysMsg = ChatMessage(nextMsgId++, ChatRole.SYSTEM, msg)
+                                updateUiState {
+                                    it.copy(
+                                        isGenerating = false,
+                                        statusError = msg,
+                                        messages = it.messages + sysMsg
+                                    )
+                                }
+                            }
+                        )
+                    }
                 }
             }
         }

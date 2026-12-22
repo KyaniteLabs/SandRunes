@@ -2340,6 +2340,13 @@ public struct ModelsSettingsTabView: View {
                 }
             }
 
+            Toggle(isOn: $viewModel.useCustomRemoteSampling) {
+                Text("Override Remote Server Sampling")
+                    .font(SilicaTypography.body)
+                    .foregroundColor(theme.textSecondary)
+            }
+            .tint(theme.euvCyan)
+
             VStack(alignment: .leading, spacing: 4) {
                 HStack {
                     Text("Temperature")

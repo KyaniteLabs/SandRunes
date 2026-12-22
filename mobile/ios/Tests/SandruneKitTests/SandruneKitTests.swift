@@ -785,6 +785,53 @@ final class SandruneKitTests: XCTestCase {
         )
         XCTAssertEqual(SandruneRemoteChatClient.stripThinkingBlocks(combined), "Pong!")
 
+        // Turn 2 payload preserves reasoning_content for Mamba-2/hybrid prefix cache and
+        // omits temperature/top_p when nil so server sampling profiles govern.
+        let split = SandruneRemoteChatClient.splitThinkingContent(combined)
+        XCTAssertEqual(split.reasoning, "hidden trace")
+        XCTAssertEqual(split.content, "Pong!")
+        let turn2Payload = SandruneRemoteChatClient.buildChatPayload(
+            model: "cascade-3-30b-a3b",
+            draft: "Explain more",
+            history: [
+                SandruneChatMessage(role: .user, content: "ping"),
+                SandruneChatMessage(role: .assistant, content: combined),
+            ],
+            maxTokens: 2048
+        )
+        XCTAssertNil(turn2Payload["temperature"])
+        XCTAssertNil(turn2Payload["top_p"])
+        let sentMsgs = turn2Payload["messages"] as? [[String: String]]
+        XCTAssertEqual(sentMsgs?.count, 3)
+        XCTAssertEqual(sentMsgs?[1]["content"], "Pong!")
+        XCTAssertEqual(sentMsgs?[1]["reasoning_content"], "hidden trace")
+
+        // Truncated Turn 1 banner must NEVER leak into Turn 2 assistant content, and inner whitespace must survive verbatim.
+        let cappedWhitespace = SandruneRemoteChatClient.composeAssistantContent(
+            reasoning: "  indented thought\n",
+            content: "",
+            hitLengthLimit: true
+        )
+        let cappedPayload = SandruneRemoteChatClient.buildChatPayload(
+            model: "cascade-3-30b-a3b",
+            draft: "retry",
+            history: [SandruneChatMessage(role: .assistant, content: cappedWhitespace)],
+            maxTokens: 512
+        )
+        let cappedMsgs = cappedPayload["messages"] as? [[String: String]]
+        XCTAssertEqual(cappedMsgs?[0]["content"], "")
+        XCTAssertEqual(cappedMsgs?[0]["reasoning_content"], "  indented thought\n")
+        let customPayload = SandruneRemoteChatClient.buildChatPayload(
+            model: "cascade-3-30b-a3b",
+            draft: "Explain more",
+            history: [],
+            maxTokens: 2048,
+            temperature: 0.3,
+            topP: 0.85
+        )
+        XCTAssertEqual(customPayload["temperature"] as? Double ?? -1, 0.3, accuracy: 1e-4)
+        XCTAssertEqual(customPayload["top_p"] as? Double ?? -1, 0.85, accuracy: 1e-4)
+
         // Default maxTokens gives thinking models room to close </think> on multi-turn chats
         let vm = SandruneMobileViewModel(models: [])
         XCTAssertGreaterThanOrEqual(vm.maxTokens, 1024)

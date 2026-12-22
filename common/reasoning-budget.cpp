@@ -137,14 +137,36 @@ static void common_reasoning_budget_accept(struct llama_sampler * smpl, llama_to
         }
         case REASONING_BUDGET_FORCING:
         {
-            // track the end sequence within forced_tokens so it is also reported on DONE
+            // track the end sequence within forced_tokens so it is also reported on DONE;
+            // an end tag already present in the prompt (e.g. "<think></think>") also ends forcing
             const int32_t match = ctx->end_matcher.advance(token);
-            ctx->force_pos++;
-            // an end tag that is already in the prompt (e.g. "<think></think>") also ends forcing
-            if (match >= 0 || ctx->force_pos >= ctx->forced_tokens.size()) {
+            if (match >= 0) {
                 ctx->state = REASONING_BUDGET_DONE;
                 ctx->end_match = match;
-                COM_TRC("%s", "forced sequence complete, done\n");
+                COM_TRC("%s", "forced sequence complete (end tag matched), done\n");
+                break;
+            }
+            if (ctx->forced_tokens.empty()) {
+                ctx->state = REASONING_BUDGET_DONE;
+                ctx->end_match = -1;
+                break;
+            }
+            // During prefill, prompt tokens after `<think>` (e.g. a trailing newline) are fed via
+            // accept() without apply(); only advance force_pos when the accepted token actually
+            // matches the expected forced token so prefill tokens never consume the closing tag.
+            if (ctx->force_pos < ctx->forced_tokens.size() && token == ctx->forced_tokens[ctx->force_pos]) {
+                ctx->force_pos++;
+                if (ctx->force_pos >= ctx->forced_tokens.size()) {
+                    ctx->state = REASONING_BUDGET_DONE;
+                    ctx->end_match = match;
+                    COM_TRC("%s", "forced sequence complete, done\n");
+                }
+            } else {
+                ctx->force_pos = (token == ctx->forced_tokens[0]) ? 1 : 0;
+                if (ctx->force_pos >= ctx->forced_tokens.size()) {
+                    ctx->state = REASONING_BUDGET_DONE;
+                    ctx->end_match = match;
+                }
             }
             break;
         }
@@ -247,13 +269,23 @@ static struct llama_sampler * common_reasoning_budget_init_state(
         initial_state = REASONING_BUDGET_FORCING;
     }
 
+    llama_tokens eff_forced = forced_tokens;
+    if (eff_forced.empty()) {
+        for (const auto & seq : end_seqs) {
+            if (!seq.empty()) {
+                eff_forced = seq;
+                break;
+            }
+        }
+    }
+
     return llama_sampler_init(
         /* .iface = */ &common_reasoning_budget_i,
         /* .ctx   = */ new common_reasoning_budget_ctx {
             /* .vocab         = */ vocab,
             /* .start_matcher = */ token_matcher(start_seqs),
             /* .end_matcher   = */ token_matcher(end_seqs),
-            /* .forced_tokens = */ forced_tokens,
+            /* .forced_tokens = */ std::move(eff_forced),
             /* .budget        = */ budget,
             /* .remaining     = */ budget,
             /* .state         = */ initial_state,

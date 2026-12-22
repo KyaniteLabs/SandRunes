@@ -563,7 +563,8 @@ class TestServeLeversCli(unittest.TestCase):
         proc = self._serve()
         self.assertEqual(proc.returncode, 0, proc.stderr)
         argv = self._argv(proc)
-        for flag, val in (("-np", "1"), ("-ub", "128"), ("-fa", "on"), ("--load-mode", "dio")):
+        exp_load = "mmap" if sys.platform == "darwin" else "dio"
+        for flag, val in (("-np", "1"), ("-ub", "128"), ("-fa", "on"), ("--load-mode", exp_load)):
             self.assertEqual(argv[argv.index(flag) + 1], val, flag)
         for flag in ("--jinja", "--no-ui", "--no-context-shift"):
             self.assertIn(flag, argv)
@@ -615,7 +616,8 @@ class TestServeLeversCli(unittest.TestCase):
         self.assertIn("INFO: KV-16 auto-policy (SANDRUNE_KV_AUTO_POLICY): q8_0 -> ", on.stderr)
         argv = self._argv(on)
         chosen = argv[argv.index("-ctk") + 1]
-        self.assertIn(chosen, ("sph3_kv", "iq4_nl"))  # vendor-dependent (AGX avoids uniform sph3_kv)
+        exp_kvs = ("q8_0", "q4_0", "iq4_nl") if sys.platform == "darwin" else ("sph3_kv", "iq4_nl")
+        self.assertIn(chosen, exp_kvs)  # vendor-dependent (Metal excludes SPH; AGX avoids uniform sph3_kv)
         self.assertEqual(argv[argv.index("-ctv") + 1], chosen)
 
         # A failing budget fails closed to lossless f16 (never silently lossy).
@@ -1826,6 +1828,44 @@ class TestQt02QuantizeCli(unittest.TestCase):
         proc, _ = self._quantize("exists")
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("--overwrite", proc.stderr)
+
+
+class TestCeilingAndCatalogP0Fixes(unittest.TestCase):
+    def test_ggml_type_spec_matches_ggml_h(self) -> None:
+        self.assertEqual(rc.GGML_TYPE_SPEC[19], (256, 50))  # IQ1_S
+        self.assertEqual(rc.GGML_TYPE_SPEC[40], (64, 36))   # NVFP4
+        self.assertEqual(rc.GGML_TYPE_SPEC[41], (128, 18))  # Q1_0
+        self.assertEqual(rc.GGML_TYPE_SPEC[42], (64, 18))   # Q2_0
+        self.assertEqual(rc.GGML_TYPE_SPEC[43], (1, 1))     # F8_E4M3
+        self.assertEqual(rc.GGML_TYPE_SPEC[44], (128, 50))  # SPH3_KV
+        self.assertEqual(rc.GGML_TYPE_SPEC[45], (128, 34))  # SPH2_KV
+
+    def test_inkling2_loop_catalog_and_loop_kv_accounting(self) -> None:
+        cat_path = Path(__file__).resolve().parent / "model_catalog.json"
+        data = json.loads(cat_path.read_text(encoding="utf-8"))
+        entries = [m for m in data["models"] if m["id"] == "inkling-2-mini"]
+        self.assertEqual(len(entries), 1)
+        m = entries[0]
+        self.assertGreaterEqual(float(m["total_params_b"]), 25.0)
+        self.assertEqual(int(m["n_layers"]), 48)
+        self.assertLessEqual(float(m["expected_decode_tps"]["apple_agx_m4"]), 35.0)
+
+        meta = {
+            "general.architecture": "inkling2_loop",
+            "inkling2_loop.block_count": 24,
+            "inkling2_loop.loop.start": 6,
+            "inkling2_loop.loop.end": 18,
+            "inkling2_loop.loop.count": 3,
+            "inkling2_loop.embedding_length": 2304,
+            "inkling2_loop.attention.head_count": 16,
+            "inkling2_loop.attention.head_count_kv": 8,
+            "inkling2_loop.attention.key_length": 128,
+            "inkling2_loop.attention.value_length": 128,
+            "inkling2_loop.attention.sliding_window": 1024,
+        }
+        kv_gib = rc.estimate_gguf_kv_gib(meta, 16384, "q4_0")
+        self.assertGreater(kv_gib, 0.20)
+        self.assertLess(kv_gib, 0.35)
 
 
 if __name__ == "__main__":

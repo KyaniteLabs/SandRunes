@@ -375,12 +375,17 @@ class TestModelRecommender(unittest.TestCase):
         c3_think = mr.lookup_sampling_profile("Cascade-3-30B-A3B-XS-IQ4NL-IQ2XS.gguf")
         self.assertEqual(
             (c3_think.temp, c3_think.top_p, c3_think.top_k, c3_think.min_p, c3_think.repeat_penalty, c3_think.reasoning),
+            (1.0, 0.95, 64, 0.0, 1.0, "on"),
+        )
+        c3_official = mr.lookup_sampling_profile("Cascade-3-30B-A3B-XS-IQ4NL-IQ2XS.gguf", mode="official")
+        self.assertEqual(
+            (c3_official.temp, c3_official.top_p, c3_official.top_k, c3_official.min_p, c3_official.repeat_penalty, c3_official.reasoning),
             (1.0, 0.95, 0, 0.0, 1.0, "on"),
         )
         c3_inst = mr.lookup_sampling_profile("Nemotron-Labs-Cascade-3-30B-A3B.gguf", mode="instruct")
         self.assertEqual(
             (c3_inst.temp, c3_inst.top_p, c3_inst.top_k, c3_inst.min_p, c3_inst.reasoning),
-            (1.0, 0.95, 0, 0.0, "off"),
+            (1.0, 0.95, 64, 0.0, "off"),
         )
 
         # 16 GiB UMA machine (Steam Deck) should include Qwen4-35B-A3B IQ2_XXS in top recommendations
@@ -460,7 +465,8 @@ class TestModelRecommender(unittest.TestCase):
             )
             self.assertNotEqual(p_bad.returncode, 0)
 
-            # Cascade-3 dry-run applies official NVIDIA thinking sampling flags
+            # Cascade-3 dry-run applies fleet-verified thinking sampling (top_k=64 CPU-sort guard);
+            # explicit --sampling official restores raw NVIDIA top_k=0.
             c3_file = root / "Cascade-3-30B-A3B-XS-IQ4NL-IQ2XS.gguf"
             _write_minimal_gguf(c3_file, arch="nemotron_h_moe", size_pad=1024)
             p_c3 = subprocess.run(
@@ -469,10 +475,16 @@ class TestModelRecommender(unittest.TestCase):
             )
             self.assertIn('"--temp" "1"', p_c3.stdout)
             self.assertIn('"--top-p" "0.95"', p_c3.stdout)
-            self.assertIn('"--top-k" "0"', p_c3.stdout)
+            self.assertIn('"--top-k" "64"', p_c3.stdout)
             self.assertIn('"--min-p" "0"', p_c3.stdout)
             self.assertIn('"--repeat-penalty" "1"', p_c3.stdout)
             self.assertIn('"--reasoning" "on"', p_c3.stdout)
+
+            p_c3_off = subprocess.run(
+                [sys.executable, str(cli), "serve", str(c3_file), "--alias", "c3", "--sampling", "official", "--dry-run"],
+                env=env, capture_output=True, text=True, check=True, timeout=15,
+            )
+            self.assertIn('"--top-k" "0"', p_c3_off.stdout)
 
     def test_sampling_normalization_modes_and_iq2_budget_edges(self) -> None:
         # Normalization handles underscores, dashes, dots, and mixed case
@@ -637,8 +649,10 @@ class ReasoningBudgetMessageTests(unittest.TestCase):
 
     def test_cascade3_sampling_params_remain_official(self) -> None:
         mc = mr.lookup_sampling_profile("Cascade-3-30B-A3B-XS-IQ4NL-IQ2XS.gguf")
-        self.assertEqual((mc.temp, mc.top_p, mc.top_k, mc.min_p), (1.0, 0.95, 0, 0.0))
+        self.assertEqual((mc.temp, mc.top_p, mc.top_k, mc.min_p), (1.0, 0.95, 64, 0.0))
         self.assertEqual((mc.presence_penalty, mc.repeat_penalty), (0.0, 1.0))
+        mc_off = mr.lookup_sampling_profile("Cascade-3-30B-A3B-XS-IQ4NL-IQ2XS.gguf", mode="official")
+        self.assertEqual((mc_off.temp, mc_off.top_p, mc_off.top_k, mc_off.min_p), (1.0, 0.95, 0, 0.0))
 
 
 class LatestCatalogTests(unittest.TestCase):

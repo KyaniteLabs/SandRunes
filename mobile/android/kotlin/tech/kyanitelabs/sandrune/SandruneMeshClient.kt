@@ -859,20 +859,38 @@ class SandruneMeshClient(context: Context? = null) {
         return result
     }
 
+    data class MeshChatMessage(
+        val role: String,
+        val content: String,
+        val reasoningContent: String? = null
+    )
+
+    data class MeshChatReply(
+        val displayContent: String,
+        val visibleContent: String,
+        val reasoningContent: String,
+        val finishReason: String
+    )
+
     /**
-     * Stream a prompt against a validated LAN/Tailnet SandRunes server using
+     * Stream a multi-turn conversation against a validated LAN/Tailnet SandRunes server using
      * OpenAI-compatible `/v1/chat/completions` SSE with single-lookup IP pinning,
-     * Proxy.NO_PROXY isolation, safe JSONObject serialization, and redirects disabled.
+     * Proxy.NO_PROXY isolation, safe JSONObject serialization, redirects disabled,
+     * verbatim `reasoning_content` replay for Turn 2+ hybrid prefix cache, and omitted
+     * default sampling so server-side model profiles govern unless overridden.
      */
-    fun streamChat(
+    fun streamChatMessages(
         peer: MeshPeer,
-        prompt: String,
+        messages: List<MeshChatMessage>,
         token: String? = null,
         maxTokens: Int = 2048,
+        temperature: Float? = null,
+        topP: Float? = null,
         onDelta: (String) -> Unit
-    ): String {
+    ): MeshChatReply {
         // Fail closed: a client-only node has no inference server, so never open a chat stream to it.
         require(peer.role != NodeRole.CLIENT_ONLY) { "Cannot send chat to client-only node: ${peer.name}" }
+        require(messages.isNotEmpty()) { "messages must not be empty" }
         require(maxTokens in 1..32768) { "Invalid maxTokens: $maxTokens" }
         val cleanToken = SandruneMeshValidator.validateToken(token)
         val pinned = SandruneMeshValidator.resolveAndPinEndpoint(
@@ -887,7 +905,7 @@ class SandruneMeshClient(context: Context? = null) {
             instanceFollowRedirects = false
             requestMethod = "POST"
             connectTimeout = 5000
-            readTimeout = 60000
+            readTimeout = 300000
             doOutput = true
             setRequestProperty("Content-Type", "application/json")
             setRequestProperty("Accept", "text/event-stream")
@@ -907,18 +925,32 @@ class SandruneMeshClient(context: Context? = null) {
             }
         }
         val safeModel = SandruneMeshValidator.sanitizeTxtField(peer.activeModel).ifEmpty { "local" }
-        val msgObj = JSONObject().apply {
-            put("role", "user")
-            put("content", prompt)
+        val msgsArr = JSONArray()
+        for (m in messages) {
+            require(m.role in setOf("system", "user", "assistant")) { "Unsupported chat role: ${m.role}" }
+            val msgObj = JSONObject().apply {
+                put("role", m.role)
+                put("content", m.content)
+                if (m.role == "assistant" && !m.reasoningContent.isNullOrEmpty()) {
+                    put("reasoning_content", m.reasoningContent)
+                }
+            }
+            msgsArr.put(msgObj)
         }
         val bodyObj = JSONObject().apply {
             put("model", safeModel)
-            put("messages", JSONArray().put(msgObj))
+            put("messages", msgsArr)
             put("max_tokens", maxTokens)
             put("stream", true)
+            put("stream_options", JSONObject().put("include_usage", true))
+            if (temperature != null) put("temperature", temperature.toDouble())
+            if (topP != null) put("top_p", topP.toDouble())
         }
         val payload = bodyObj.toString()
-        val full = StringBuilder()
+        val visible = StringBuilder()
+        val fullReasoning = StringBuilder()
+        var finishReason = "stop"
+        var hitLengthLimit = false
         try {
             conn.outputStream.use { it.write(payload.toByteArray(StandardCharsets.UTF_8)) }
             val code = conn.responseCode
@@ -927,8 +959,6 @@ class SandruneMeshClient(context: Context? = null) {
                 conn.inputStream,
                 SandruneMeshValidator.MAX_SSE_TOTAL_BYTES.toLong()
             )
-            val fullReasoning = StringBuilder()
-            var hitLengthLimit = false
             InputStreamReader(bounded, StandardCharsets.UTF_8).use { reader ->
                 while (true) {
                     val line = readBoundedLine(reader, SandruneMeshValidator.MAX_SSE_LINE_CHARS) ?: break
@@ -939,8 +969,10 @@ class SandruneMeshClient(context: Context? = null) {
                     val choices = obj.optJSONArray("choices") ?: continue
                     if (choices.length() == 0) continue
                     val choice = choices.optJSONObject(0) ?: continue
-                    if (choice.optString("finish_reason", "") == "length") {
-                        hitLengthLimit = true
+                    val fr = choice.optString("finish_reason", "")
+                    if (fr.isNotEmpty() && fr != "null") {
+                        finishReason = fr
+                        if (fr == "length") hitLengthLimit = true
                     }
                     val delta = choice.optJSONObject("delta") ?: continue
                     val reasoningChunk = delta.optString("reasoning_content", "")
@@ -949,20 +981,50 @@ class SandruneMeshClient(context: Context? = null) {
                     }
                     val chunk = delta.optString("content", "")
                     if (chunk.isNotEmpty()) {
-                        full.append(chunk)
+                        visible.append(chunk)
                         onDelta(chunk)
                     }
                 }
             }
-            if (full.isEmpty() && fullReasoning.isNotEmpty()) {
-                val trace = "<think>\n${fullReasoning.toString().trim()}\n</think>" +
-                    if (hitLengthLimit) "\n[Reached max token limit while thinking - raise Max Tokens in Settings]" else ""
-                full.append(trace)
-                onDelta(trace)
-            }
         } finally {
             conn.disconnect()
         }
-        return full.toString()
+        val visStr = visible.toString()
+        val reasonStr = fullReasoning.toString()
+        val displayStr = when {
+            reasonStr.trim().isEmpty() -> visStr
+            visStr.trim().isNotEmpty() -> "<think>\n$reasonStr\n</think>\n$visStr"
+            hitLengthLimit -> "<think>\n$reasonStr\n</think>\n[Reached max token limit while thinking - raise Max Tokens in Settings]"
+            else -> "<think>\n$reasonStr\n</think>"
+        }
+        if (visStr.isEmpty() && displayStr.isNotEmpty()) {
+            onDelta(displayStr)
+        }
+        return MeshChatReply(
+            displayContent = displayStr,
+            visibleContent = visStr,
+            reasoningContent = reasonStr,
+            finishReason = finishReason
+        )
+    }
+
+    /**
+     * Single-turn convenience wrapper over [streamChatMessages].
+     */
+    fun streamChat(
+        peer: MeshPeer,
+        prompt: String,
+        token: String? = null,
+        maxTokens: Int = 2048,
+        onDelta: (String) -> Unit
+    ): String {
+        val reply = streamChatMessages(
+            peer = peer,
+            messages = listOf(MeshChatMessage(role = "user", content = prompt)),
+            token = token,
+            maxTokens = maxTokens,
+            onDelta = onDelta
+        )
+        return if (reply.visibleContent.isNotEmpty()) reply.visibleContent else reply.displayContent
     }
 }

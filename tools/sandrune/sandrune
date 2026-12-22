@@ -33,8 +33,10 @@ import ipaddress
 import json
 import math
 import os
+import platform
 import random
 import re
+import shlex
 import shutil
 import signal
 import statistics
@@ -610,27 +612,31 @@ def get_mem_info_gib() -> dict:
             "swap_total": info.get("SwapTotal", 0.0),
             "swap_free": info.get("SwapFree", 0.0),
         }
-    # macOS (Darwin) fallback via sysctl + vm_stat
+    # macOS (Darwin) fallback via /usr/sbin/sysctl + /usr/bin/vm_stat
     if sys.platform == "darwin":
         total = 0.0
         avail = 0.0
+        sysctl_bin = "/usr/sbin/sysctl" if Path("/usr/sbin/sysctl").is_file() else "sysctl"
+        vmstat_bin = "/usr/bin/vm_stat" if Path("/usr/bin/vm_stat").is_file() else "vm_stat"
         try:
-            raw_tot = subprocess.check_output(["sysctl", "-n", "hw.memsize"], text=True, timeout=3).strip()
+            raw_tot = subprocess.check_output([sysctl_bin, "-n", "hw.memsize"], text=True, timeout=3).strip()
             total = int(raw_tot) / (1024.0 ** 3)
         except (subprocess.SubprocessError, OSError, ValueError):
             pass
         try:
-            vs = subprocess.check_output(["vm_stat"], text=True, timeout=3)
+            vs = subprocess.check_output([vmstat_bin], text=True, timeout=3)
             pm = re.search(r"page size of (\d+) bytes", vs)
             psize = int(pm.group(1)) if pm else 16384
             pages = 0
-            for key in ("Pages free", "Pages inactive", "Pages speculative"):
+            for key in ("Pages free", "Pages inactive", "Pages speculative", "Pages purgeable"):
                 km = re.search(rf"^{re.escape(key)}:\s+(\d+)\.", vs, re.MULTILINE)
                 if km:
                     pages += int(km.group(1))
-            avail = (pages * psize) / (1024.0 ** 3)
+            avail = min(total, (pages * psize) / (1024.0 ** 3)) if total > 0 else (pages * psize) / (1024.0 ** 3)
         except (subprocess.SubprocessError, OSError, ValueError):
             pass
+        if avail <= 0.0 and total > 0.0:
+            avail = total * 0.75
         return {"total": total, "available": avail, "swap_total": 0.0, "swap_free": 0.0}
     return {"total": 0.0, "available": 0.0, "swap_total": 0.0, "swap_free": 0.0}
 
@@ -723,7 +729,7 @@ def _is_addon_model(path: Path) -> bool:
     parts_l = {p.lower() for p in path.parts}
     if path.suffix.lower() in (".kloop", ".keng"):
         return True
-    if any(tok in name_l for tok in ("mmproj", "lora", "cvector")):
+    if any(tok in name_l for tok in ("mmproj", "lora", "cvector", "imatrix")):
         return True
     if re.search(r"(?:^|[-_.])dflash(?:$|[-_.0-9])", name_l):
         return True
@@ -888,6 +894,127 @@ def _read_amd_drm_mem() -> dict | None:
     return lowest
 
 
+def _list_active_inference_processes(exclude_pids: set[int] | None = None) -> list[dict]:
+    """Cross-platform (Linux /proc + macOS ps) detection of active competing LLM processes.
+
+    Detects live llama-server, llama-bench, llama-cli, and active `ollama runner`
+    subprocesses (idle `ollama serve` daemon with no runner is intentionally ignored).
+    """
+    excluded = {os.getpid()}
+    if exclude_pids:
+        excluded.update(int(p) for p in exclude_pids)
+    found: list[dict] = []
+
+    def _classify(cmdline: str) -> str | None:
+        s = cmdline.strip()
+        if not s:
+            return None
+        # Handle unquoted executable paths containing spaces (e.g. "/opt/With Space/llama-bench -m ...")
+        m_space_bin = re.match(
+            r"^(?:.*?[/\\])?(llama-(?:server|bench|cli)|ollama|vllm|mlx_lm(?:\.[a-z0-9_]+)?)(?:\.exe)?(?=\s|$)(.*)$",
+            s,
+            re.IGNORECASE,
+        )
+        if m_space_bin:
+            bname = m_space_bin.group(1).lower()
+            rest = m_space_bin.group(2).strip().lower()
+            if bname in ("llama-server", "llama-bench", "llama-cli"):
+                return bname
+            if bname == "ollama":
+                return "ollama-runner" if re.search(r"(?:^|\s)runner(?:\s|$)", rest) else None
+            if bname == "vllm":
+                return "vllm" if re.search(r"(?:^|\s)(?:serve|bench)(?:\s|$)", rest) or not rest else None
+            if bname.startswith("mlx_lm"):
+                return "mlx-lm"
+        try:
+            toks = shlex.split(s)
+        except ValueError:
+            toks = s.split()
+        # Strip leading VAR=val assignments and process wrappers (env, nice, nohup, timeout, taskset, numactl, stdbuf)
+        idx = 0
+        wrappers_with_arg = {"-n", "-c", "-p", "-k", "-s"}
+        wrapper_bins = {"env", "nice", "nohup", "timeout", "taskset", "numactl", "stdbuf", "chrt", "ionice"}
+        while idx < len(toks):
+            t = toks[idx]
+            base_t = Path(t).name.lower().removesuffix(".exe")
+            if "=" in t and not t.startswith("-") and "/" not in t.split("=", 1)[0]:
+                idx += 1
+                continue
+            if base_t in wrapper_bins:
+                idx += 1
+                while idx < len(toks) and toks[idx].startswith("-"):
+                    opt = toks[idx]
+                    idx += 2 if (opt in wrappers_with_arg and idx + 1 < len(toks)) else 1
+                if base_t == "timeout" and idx < len(toks):
+                    idx += 1
+                continue
+            break
+        if idx >= len(toks):
+            return None
+        exe_base = Path(toks[idx]).name.lower().removesuffix(".exe")
+        tail = [x.lower() for x in toks[idx + 1:]]
+        if exe_base in ("llama-server", "llama-bench", "llama-cli"):
+            return exe_base
+        if exe_base == "ollama" and "runner" in tail:
+            return "ollama-runner"
+        if exe_base == "vllm" and (not tail or tail[0] in ("serve", "bench")):
+            return "vllm"
+        if exe_base.startswith("mlx_lm"):
+            return "mlx-lm"
+        if exe_base in ("sandrune", "sandrunes") and tail and tail[0] == "run":
+            return "sandrune-run"
+        if re.match(r"^(?:python(?:\d+(?:\.\d+)*)?|pypy3?|uv)$", exe_base):
+            for j, arg in enumerate(tail):
+                if arg == "-m" and j + 1 < len(tail):
+                    mod = tail[j + 1]
+                    if mod == "mlx_lm" or mod.startswith("mlx_lm."):
+                        return "mlx-lm"
+                    if mod == "vllm" or mod.startswith("vllm."):
+                        return "vllm"
+                if "mlx_lm" in arg and any(k in arg for k in ("server", "generate", "chat")):
+                    return "mlx-lm"
+                if "vllm" in arg and ("entrypoints" in arg or "api_server" in arg):
+                    return "vllm"
+        return None
+
+    if Path("/proc").is_dir():
+        for proc_cmd in glob.glob("/proc/[0-9]*/cmdline"):
+            try:
+                pid = int(Path(proc_cmd).parent.name)
+                if pid in excluded:
+                    continue
+                raw = Path(proc_cmd).read_bytes()
+                cmd_str = " ".join(p.decode("utf-8", errors="ignore") for p in raw.split(b"\x00") if p)
+                kind = _classify(cmd_str)
+                if kind is not None:
+                    found.append({"pid": pid, "kind": kind, "cmd": cmd_str[:160]})
+            except (OSError, ValueError):
+                continue
+    elif shutil.which("ps"):
+        try:
+            ps_out = subprocess.check_output(
+                ["ps", "-axo", "pid=,command="],
+                stderr=subprocess.DEVNULL, text=True, timeout=3,
+            )
+            for line in ps_out.splitlines():
+                parts = line.strip().split(None, 1)
+                if len(parts) < 2:
+                    continue
+                try:
+                    pid = int(parts[0])
+                except ValueError:
+                    continue
+                if pid in excluded:
+                    continue
+                kind = _classify(parts[1])
+                if kind is not None:
+                    found.append({"pid": pid, "kind": kind, "cmd": parts[1][:160]})
+        except (subprocess.SubprocessError, OSError):
+            pass
+    found.sort(key=lambda item: item["pid"])
+    return found
+
+
 def get_live_vram_guard_gib(preferred_device: str = "") -> dict:
     """Query live free GPU memory (AMD DRM GTT+VRAM, NVIDIA nvidia-smi) + running LLM services."""
     out = {"backend": "uma", "free_gib": None, "total_gib": None, "gtt_free_gib": None, "active_llm_units": [], "active_llm_pids": []}
@@ -948,19 +1075,17 @@ def get_live_vram_guard_gib(preferred_device: str = "") -> dict:
             for line in su.splitlines():
                 u = line.split()[0] if line.split() else ""
                 ul = u.lower()
-                if any(k in ul for k in ("sandrune-", "llama", "minicpm", "embeddinggemma", "qwen", "ollama")):
+                if (
+                    any(k in ul for k in ("sandrune-", "llama", "minicpm", "embeddinggemma", "qwen", "ollama"))
+                    and not ul.startswith(("sandrune-node.", "sandrune-node@", "sandrune-router.", "sandrune-router@", "sandrune-ui.", "sandrune-beacon."))
+                ):
                     out["active_llm_units"].append(u.removesuffix(".service"))
         except (subprocess.SubprocessError, OSError):
             pass
-    # 4. Running llama-server processes (even outside sandrune-* units)
-    for proc_cmd in glob.glob("/proc/[0-9]*/cmdline"):
-        try:
-            raw = Path(proc_cmd).read_bytes()
-            if b"llama-server" in raw:
-                pid = int(Path(proc_cmd).parent.name)
-                out["active_llm_pids"].append(pid)
-        except (OSError, ValueError):
-            continue
+    # 4. Running inference processes across Linux (/proc) and macOS (ps)
+    for proc in _list_active_inference_processes():
+        if proc["kind"] == "llama-server" or proc["kind"] == "ollama-runner":
+            out["active_llm_pids"].append(proc["pid"])
     return out
 
 
@@ -1064,6 +1189,18 @@ def get_vulkan_summary(env: dict | None = None, device_selector: str = "auto") -
         res["driver"] = f"{pref['id']} ({pref.get('matrix_cores', 'unknown')})"
         res["subgroup_size"] = int(pref.get("warp_size") or 0)
         res["coopmat"] = "coopmat" in str(pref.get("matrix_cores", "")).lower()
+        res["error"] = None
+    elif sys.platform == "darwin" and platform.machine().lower() in ("arm64", "aarch64") and device_selector in ("auto", "MTL0"):
+        sysctl_bin = "/usr/sbin/sysctl" if Path("/usr/sbin/sysctl").is_file() else "sysctl"
+        try:
+            chip = subprocess.check_output([sysctl_bin, "-n", "machdep.cpu.brand_string"], text=True, timeout=2).strip()
+        except (subprocess.SubprocessError, OSError):
+            chip = "Apple Silicon"
+        res["device"] = chip or "Apple Silicon"
+        res["driver"] = "MTL0 (Apple Metal)"
+        res["api"] = "Metal"
+        res["selected_id"] = "MTL0"
+        res["subgroup_size"] = 32
         res["error"] = None
     return res
 
@@ -1487,6 +1624,46 @@ def cmd_doctor(args):
     except Exception as exc:
         print(f"Recommended Model: unavailable ({type(exc).__name__})", file=sys.stderr)
 
+    model_arg = getattr(args, "model", None)
+    if model_arg and _roof is not None:
+        mpath = Path(str(model_arg)).expanduser()
+        if not mpath.is_file():
+            print(f"Model Admission : FAIL (file not found: {mpath})", file=sys.stderr)
+            raise SystemExit(1)
+        m_sh = SHARD_RE.match(mpath.name)
+        if m_sh and int(m_sh.group(2)) != 1:
+            cand_first = mpath.parent / f"{m_sh.group(1)}-{1:05d}-of-{int(m_sh.group(3)):05d}.gguf"
+            if not cand_first.is_file():
+                print(f"Model Admission : FAIL (missing primary shard {cand_first.name})", file=sys.stderr)
+                raise SystemExit(1)
+            mpath = cand_first
+        _tot_b, present_sh, expected_sh = total_model_size_bytes(mpath)
+        if present_sh < expected_sh:
+            print(
+                f"Model Admission : FAIL (incomplete split GGUF: only {present_sh}/{expected_sh} shards present for {mpath.name})",
+                file=sys.stderr,
+            )
+            raise SystemExit(1)
+        ctx_val = int(getattr(args, "ctx", 16384) or 16384)
+        ceil = _roof.compute_gguf_ceiling(mpath, bw_gbs=peak_bw, ctx=ctx_val, kv_type="auto")
+        if not ceil.get("valid_gguf"):
+            print(f"Model Admission : FAIL (invalid or corrupt GGUF header: {mpath})", file=sys.stderr)
+            raise SystemExit(1)
+        tot_need_gib = float(ceil.get("file_gib") or 0.0) + float(ceil.get("kv_full_gib") or 0.0) + 0.8
+        avail_gib = float(vram_guard["free_gib"]) if vram_guard.get("free_gib") is not None else float(mem.get("available") or 0.0)
+        margin_gib = avail_gib - tot_need_gib
+        unk = ceil.get("unknown_tensor_types") or []
+        verdict = "PASS" if (not unk and margin_gib >= 0.5) else "WARN"
+        print("=== MODEL ADMISSION CHECK ===")
+        print(f"  Model          : {ceil['model']} (arch={ceil['arch']}, tensors={ceil['n_tensors']}, loop_passes={ceil.get('loop_passes', 1)})")
+        print(f"  Active Bytes   : {ceil['active_weight_bytes']:,} B weights ({ceil['bytes_per_token_gb']:.3f} GB/tok incl. 50% {ceil['kv_type']} KV @ {ctx_val})")
+        print(f"  Ceiling        : {ceil['decode_ceiling_tps']} t/s sustained-BW ceiling ({ceil['bw_gbs']} GB/s)" if ceil.get("decode_ceiling_tps") else "  Ceiling        : n/a")
+        print(f"  Memory Margin  : {ceil['file_gib']:.2f} GiB weights + {ceil['kv_full_gib']:.2f} GiB KV vs {avail_gib:.2f} GiB free (margin={margin_gib:+.2f} GiB) -> {verdict}")
+        if unk:
+            print(f"  WARNING        : unknown GGML tensor type IDs detected: {unk} (ceiling accounting may be inaccurate)")
+        if margin_gib < 0.5:
+            print("  WARNING        : tight memory headroom (< 0.5 GiB); expect swap/paging or OOM under long context")
+
 
 def _sanitize_terminal_text(val: object, max_len: int = 256) -> str:
     """Strip ANSI escape sequences and C0/C1 control chars before printing untrusted paths/metadata."""
@@ -1678,7 +1855,10 @@ def _run_with_power_sampler(cmd: list[str], env: dict, timeout_s: int) -> tuple[
 
 
 def read_gguf_metadata(path: Path, max_kv: int = 512) -> dict:
-    """Zero-dependency safe GGUF v2/v3 metadata header reader for sandrune advise."""
+    """Zero-dependency safe GGUF v2/v3 metadata header reader for sandrune advise/serve."""
+    if _roof is not None:
+        meta_r, _ = _roof.read_gguf_header_and_tensors(path, max_kv=max_kv)
+        return meta_r
     scalar_fmts = {
         0: ("<B", 1), 1: ("<b", 1), 2: ("<H", 2), 3: ("<h", 2),
         4: ("<I", 4), 5: ("<i", 4), 6: ("<f", 4), 7: ("<?", 1),
@@ -2756,7 +2936,36 @@ def cmd_bench(args):
         elif len(vk.get("all_devices", [])) > 1 and vk.get("selected_id"):
             dev_flag = ["-dev", vk["selected_id"]]
 
+    allow_contended = bool(getattr(args, "allow_contended", False))
+
+    def _check_bench_exclusivity(phase: str) -> None:
+        competing_procs = _list_active_inference_processes()
+        competing_units = list(vram_guard.get("active_llm_units") or []) if phase == "pre-run" else []
+        if not competing_procs and not competing_units:
+            return
+        details: list[str] = []
+        if competing_procs:
+            details.append(
+                "processes: " + ", ".join(f"{p['kind']}(pid={p['pid']})" for p in competing_procs)
+            )
+        if competing_units:
+            details.append("systemd units: " + ", ".join(competing_units))
+        detail_str = "; ".join(details)
+        if allow_contended:
+            print(f"WARN: benchmark contention ({phase}) allowed via --allow-contended ({detail_str})", file=sys.stderr)
+            return
+        if phase == "post-run":
+            raise SystemExit(
+                f"ERROR: benchmark CONTAMINATED -- competing inference appeared mid-run ({detail_str}). "
+                "Results invalidated. Stop co-resident LLM servers or pass --allow-contended to override."
+            )
+        raise SystemExit(
+            f"ERROR: refusing to benchmark while another LLM process is active ({detail_str}). "
+            "Stop co-resident LLM servers for clean uncontended numbers, or pass --allow-contended to override."
+        )
+
     def run_once(run_bdir: Path, label: str, extra_env: dict, use_coopmat: bool, allow_env_cm: bool) -> dict[str, float]:
+        _check_bench_exclusivity("pre-run")
         cmd = [
             str(run_bdir / _exe_name("llama-bench")),
             "-m", str(model_path),
@@ -2773,9 +2982,35 @@ def cmd_bench(args):
             allow_env_coopmat=allow_env_cm,
             clean_sandrune_flags=True,
         )
+        mid_seen: dict[int, dict] = {}
+        stop_mon = threading.Event()
+        baseline_pids = {p["pid"] for p in _list_active_inference_processes()} if allow_contended else set()
+
+        def _mid_monitor() -> None:
+            while not stop_mon.wait(0.25):
+                cur = _list_active_inference_processes()
+                # More than 1 llama-bench (our own child) or any non-llama-bench competitor is contention.
+                benches = [x for x in cur if x["kind"] == "llama-bench" and x["pid"] not in baseline_pids]
+                others = [x for x in cur if x["kind"] != "llama-bench" and x["pid"] not in baseline_pids]
+                for x in others + (benches[1:] if len(benches) > 1 else []):
+                    mid_seen[x["pid"]] = x
+
+        mon_thr = threading.Thread(target=_mid_monitor, daemon=True)
+        mon_thr.start()
         t0 = time.monotonic()
-        p, peaks = _run_with_power_sampler(cmd, env, args.timeout)
+        try:
+            p, peaks = _run_with_power_sampler(cmd, env, args.timeout)
+        finally:
+            stop_mon.set()
+            mon_thr.join(timeout=1.0)
         dt = time.monotonic() - t0
+        _check_bench_exclusivity("post-run")
+        if mid_seen and not allow_contended:
+            detail_mid = ", ".join(f"{x['kind']}(pid={x['pid']})" for x in mid_seen.values())
+            raise SystemExit(
+                f"ERROR: benchmark CONTAMINATED -- transient competing inference ran mid-window (processes: {detail_mid}). "
+                "Results invalidated. Stop co-resident LLM workloads or pass --allow-contended to override."
+            )
         hp_s = f"{peaks['hp_w']:.1f}W" if peaks["hp_w"] is not None else "n/a"
         sys_s = f"{peaks['sys_w']:.1f}W" if peaks["sys_w"] is not None else "n/a"
         tg_tps = _parse_tg_tps(p.stdout)
@@ -3398,11 +3633,44 @@ def cmd_serve(args):
             f"WARN: current available RAM ({mem['available']:.2f} GiB) < MemoryHigh ({mem_high} GiB); verify co-resident workloads",
             file=sys.stderr,
         )
-    model_gb = total_model_size_bytes(model_path)[0] / (1024.0 ** 3)
+    m_sh_serve = SHARD_RE.match(model_path.name)
+    if m_sh_serve and int(m_sh_serve.group(2)) != 1:
+        first_shard = model_path.parent / f"{m_sh_serve.group(1)}-{1:05d}-of-{int(m_sh_serve.group(3)):05d}.gguf"
+        if not first_shard.is_file():
+            raise SystemExit(
+                f"ERROR: split GGUF shard {model_path.name} requires primary shard {first_shard.name}, which is missing"
+            )
+        model_path = first_shard.resolve()
+        if getattr(args, "alias", None) in (None, "") or args.alias == Path(args.model).stem:
+            args.alias = model_path.stem
+    total_b, present_sh, expected_sh = total_model_size_bytes(model_path)
+    if present_sh < expected_sh:
+        raise SystemExit(
+            f"ERROR: incomplete split GGUF {model_path.name}: only {present_sh}/{expected_sh} shards found"
+        )
+    model_gb = total_b / (1024.0 ** 3)
     if draft_path:
         model_gb += total_model_size_bytes(draft_path)[0] / (1024.0 ** 3)
 
+    is_cpu_only = dev_sel in ("CPU", "BLAS")
+    metal_device = (not is_cpu_only) and (
+        _device_is_metal(vk, dev_sel)
+        or (
+            sys.platform == "darwin"
+            and not args.coopmat
+            and dev_sel in ("auto", "MTL0")
+            and not str(vk.get("selected_id") or "").startswith("Vulkan")
+        )
+    )
     threads = 6 if profile == "ac" else 4
+    if sys.platform == "darwin" and metal_device:
+        sysctl_bin = "/usr/sbin/sysctl" if Path("/usr/sbin/sysctl").is_file() else "sysctl"
+        try:
+            p_cores = int(subprocess.check_output([sysctl_bin, "-n", "hw.perflevel0.physicalcpu"], text=True, timeout=2).strip())
+            if p_cores >= 2:
+                threads = min(p_cores, 16) if profile == "ac" else min(p_cores, 4)
+        except (subprocess.SubprocessError, OSError, ValueError):
+            pass
     batch = 512 if profile == "ac" else 256
     levers = _validate_serve_levers(args, ctx=args.ctx, has_draft=draft_path is not None, default_batch=batch)
     meta = read_gguf_metadata(model_path)
@@ -3538,7 +3806,6 @@ def cmd_serve(args):
         kv_extra["ubatch"] = levers["ubatch"]
     if levers["parallel"] > 1:
         kv_extra["n_seq"] = levers["parallel"]
-    metal_device = _device_is_metal(vk, dev_sel)
     # KV-16 opt-in per-request KV dtype auto-policy (SANDRUNE_KV_AUTO_POLICY=<json quality
     # budget>): the full planner (q4_0/iq4_nl/SPH/SKVP, vendor + quality gated) replaces the
     # f16-or-q8_0 default for --kv-type auto and prints the memory/quality tradeoff.
@@ -3623,21 +3890,66 @@ def cmd_serve(args):
     # weights + KV + runtime overhead no longer fit the safe budget. The prompt cache is sized from
     # whatever headroom remains and is never unbounded.
     nvidia_vram = bool(vram_guard["backend"] == "nvidia_vram" and vram_guard["total_gib"])
+    # Resolve SV-13 universal autoconfig BEFORE finalizing cache_ram_mib, load_mode, and exec_args
+    # so there is one coherent serve plan with joint memory admission across weights, PLE, KV, drafter, and prompt cache.
+    spec_type_norm = str(getattr(args, "spec_type", "") or "").strip().lower()
+    draft_disabled = (spec_type_norm == "none")
+    _ac_plan: dict | None = None
+    _ac_ple: dict = {}
+    _sd_pol: dict = {}
+    _ac_flags: list[str] = []
+    if recipe_mode == "off" and not getattr(args, "no_autoconfig", False):
+        try:
+            _ac_mod = _load_planner_module("autoconfig_serve")
+            _ac_plan = _ac_mod.autoconfig_serve(
+                model_path,
+                safe_budget_override_gib=float(mem_high) if nvidia_vram else safe_serve_budget,
+                is_metal=metal_device,
+                is_cpu_only=is_cpu_only,
+                ctx=args.ctx,
+                parallel=levers["parallel"],
+                kv_type=effective_kv_type,
+                host_bind=host,
+                port=args.port,
+                ubatch=levers["ubatch"],
+                draft_enabled=draft_path is not None,
+                draft_disabled=draft_disabled,
+                draft_vocab_cap=draft_vocab_limit,
+                cache_ram=levers["cache_ram_request"],
+            )
+            _ac_policies = _ac_plan.get("policies") or {}
+            _ac_ple = _ac_policies.get("ple") or {}
+            _sd_pol = _ac_policies.get("sidecar_draft") or {}
+            _ac_flags = list(_ac_plan.get("policy_flags") or [])
+        except Exception as exc:
+            err_msg = str(exc)
+            if (
+                getattr(args, "autoconfig_explicit", False)
+                or levers["cache_ram_request"] not in ("auto", None)
+                or "split GGUF" in err_msg
+                or "invalid or corrupt" in err_msg
+            ):
+                raise SystemExit(f"ERROR: serve autoconfig admission failed: {exc}")
+            print(f"WARN: SV-13 universal autoconfig skipped: {exc}", file=sys.stderr)
+
+    eff_resident_model_gb = max(0.0625, local_model_gb + float(_ac_ple.get("resident_delta_gib") or 0.0)) + float(_sd_pol.get("resident_gib") or 0.0)
     if _roof is None:
         if levers["parallel"] != 1 or levers["cache_ram_request"] not in ("auto", "0"):
             raise SystemExit("ERROR: roofline_ceiling module unavailable (needed to size --parallel / --cache-ram)")
         cache_ram_mib, cache_reason = 0, "roof_unavailable"
     else:
-        if (levers["parallel"] > 1 or levers["ubatch_explicit"]) and est_kv_gib is not None:
-            need = local_model_gb + est_kv_gib + _roof.serve_overhead_gib(local_model_gb)
-            if not nvidia_vram and need > safe_serve_budget:
+        if est_kv_gib is not None:
+            need = eff_resident_model_gb + est_kv_gib + _roof.serve_overhead_gib(local_model_gb)
+            _qt05_pol = ((_ac_plan or {}).get("policies") or {}).get("qt05") or {}
+            _offload_saves = (not is_cpu_only) and bool(_qt05_pol.get("offload_needed")) and bool(_qt05_pol.get("fits_after_offload"))
+            if not nvidia_vram and not _offload_saves and need > safe_serve_budget:
                 raise SystemExit(
                     f"ERROR: --parallel {levers['parallel']} / --ubatch-size {levers['ubatch']} need ~{need:.2f} GiB "
                     f"(weights {local_model_gb:.2f} + KV {est_kv_gib:.2f} + overhead) > safe budget {safe_serve_budget:.2f} GiB; "
                     "lower --ctx/--parallel/--ubatch-size or use a smaller --kv-type"
                 )
         headroom = _roof.serve_headroom_gib(
-            local_model_gb, est_kv_gib or 0.0, float(mem_high) if nvidia_vram else safe_serve_budget,
+            eff_resident_model_gb, est_kv_gib or 0.0, float(mem_high) if nvidia_vram else safe_serve_budget,
             host_only_budget=nvidia_vram,
         )
         try:
@@ -3666,7 +3978,7 @@ def cmd_serve(args):
         if dev_sel not in ("auto", "CPU", "BLAS"):
             exec_args.extend(["-dev", ",".join([f"RPC0[{ep}]" for ep in rpc_list] + [dev_sel])])
     elif dev_sel != "auto":
-        exec_args.extend(["-dev", dev_sel])
+        exec_args.extend(["-dev", "none" if dev_sel in ("CPU", "BLAS") else dev_sel])
     elif len(vk.get("all_devices", [])) > 1 and vk.get("selected_id"):
         exec_args.extend(["-dev", vk["selected_id"]])
     if mmproj_path:
@@ -3692,13 +4004,16 @@ def cmd_serve(args):
         if not arch or not re.match(r"^[a-z0-9_]+$", arch):
             raise SystemExit("ERROR: --moe-k requires a GGUF with a valid general.architecture metadata key")
         exec_args.extend(["--override-kv", f"{arch}.expert_used_count=int:{args.moe_k}"])
+    # On macOS Apple Silicon Metal, mmap maps clean file-backed pages zero-copy into unified memory
+    # (`newBufferWithBytesNoCopy`, 0 swap), whereas `dio` allocates dirty anonymous heap pages that swap-thrash 16 GB Macs.
+    load_mode_val = "mmap" if (metal_device or _ac_ple.get("requires_mmap")) else "dio"
     exec_args.extend([
         "--alias", args.alias,
         "--host", host,
         "--port", str(args.port),
-        "-ngl", "0" if dev_sel in ("CPU", "BLAS") else "999",
+        "-ngl", "0" if is_cpu_only else "999",
         "-fa", "on",
-        "--load-mode", "dio",
+        "--load-mode", load_mode_val,
         "-c", str(args.ctx),
         "-np", str(levers["parallel"]),
         "-t", str(threads),
@@ -3805,36 +4120,55 @@ def cmd_serve(args):
         if loop_path is not None and _inspect_kloop_v3_header(loop_path)[0]:
             raise SystemExit("ERROR: --kv-policy is forbidden with .kloop v3 (SANDRUNE_KV_POLICY is rejected by the runtime)")
         extra_serve_env["SANDRUNE_KV_POLICY"] = str(levers["kv_policy"])
-    if getattr(args, "autoconfig", True) and not getattr(args, "no_autoconfig", False) and not getattr(args, "recipe", None):
-        try:
-            _ac_mod = _load_planner_module("autoconfig_serve")
-            _ac_plan = _ac_mod.autoconfig_serve(
-                model_path,
-                ctx=args.ctx,
-                parallel=levers["parallel"],
-                kv_type=None if args.kv_type == "auto" else args.kv_type,
-            )
-            _ac_flags = list(_ac_plan.get("server_flags", []))
-            _existing_flags = set(exec_args)
-            _i = 0
-            while _i < len(_ac_flags):
-                _tok = _ac_flags[_i]
-                _has_val = (_i + 1 < len(_ac_flags)) and not _ac_flags[_i + 1].startswith("-")
-                # Never clobber explicit CLI flags or KV/cache flags already emitted by serve.
-                if _tok not in _existing_flags and _tok not in ("-ctk", "-ctv", "-cram", "--cache-ram", "-c", "--ctx-size"):
-                    exec_args.append(_tok)
-                    if _has_val:
-                        exec_args.append(_ac_flags[_i + 1])
-                _i += 2 if _has_val else 1
-            print(
-                f"INFO: SV-13 universal autoconfig ({_ac_plan.get('schema', 'sandrune.autoconfig_serve.v1')}): "
-                f"kv={_ac_plan.get('kv', {}).get('kv_type', effective_kv_type)} "
-                f"cram={_ac_plan.get('cache_ram_mib', 0)}MiB",
-                file=sys.stderr,
-            )
-        except Exception as exc:
-            if getattr(args, "autoconfig_explicit", False):
-                raise SystemExit(f"ERROR: --autoconfig failed: {exc}")
+    if _ac_plan is not None:
+        _existing_flags = set(exec_args)
+        _skip_flags = {"-ctk", "-ctv", "-cram", "--cache-ram", "-c", "--ctx-size", "-ngl", "--load-mode"}
+        if levers["ctx_checkpoints"] is not None:
+            _skip_flags.update({"-ctxcp", "--ctx-checkpoints", "-cms", "--swa-full"})
+        if draft_disabled or draft_path is not None:
+            _skip_flags.update({"--model-draft", "-md", "-ngld", "--spec-type", "--spec-draft-n-max"})
+        _i = 0
+        while _i < len(_ac_flags):
+            _tok = _ac_flags[_i]
+            _has_val = (_i + 1 < len(_ac_flags)) and not _ac_flags[_i + 1].startswith("-")
+            if _tok == "-ot":
+                _ov = _ac_flags[_i + 1] if _has_val else ""
+                if is_cpu_only and "=MTL" in _ov.upper():
+                    _i += 2 if _has_val else 1
+                    continue
+                exec_args.append(_tok)
+                if _has_val:
+                    exec_args.append(_ov)
+                _existing_flags.add(_tok)
+            elif _tok not in _existing_flags and _tok not in _skip_flags:
+                exec_args.append(_tok)
+                if _has_val:
+                    exec_args.append(_ac_flags[_i + 1])
+                _existing_flags.add(_tok)
+            _i += 2 if _has_val else 1
+        _has_any_draft = (not draft_disabled) and ((draft_path is not None) or bool(_sd_pol.get("detected")))
+        for _ek, _ev in (_ac_plan.get("env") or {}).items():
+            if _ek == "SANDRUNE_TARGET_VOCAB_LIMIT":
+                continue
+            if _ek == "SANDRUNE_DRAFT_VOCAB_LIMIT" and not _has_any_draft:
+                continue
+            if _ek not in extra_serve_env:
+                extra_serve_env[_ek] = str(_ev)
+        _extras_note = ""
+        if _ac_ple.get("sidecar_path"):
+            _extras_note += f" ple={Path(_ac_ple['sidecar_path']).name}"
+        elif _ac_ple.get("mode") == "embedded_lazy_bounded":
+            _extras_note += " ple=embedded_lazy(64M)"
+        elif _ac_ple.get("mode") == "embedded_gpu_resident":
+            _extras_note += " ple=MTL0"
+        if _sd_pol.get("detected") and not draft_disabled:
+            _extras_note += f" draft={Path(_sd_pol['path']).name}({_sd_pol['spec_type']})"
+        print(
+            f"INFO: SV-13 universal autoconfig ({_ac_plan.get('schema', 'sandrune.autoconfig_serve.v1')}): "
+            f"kv={effective_kv_type} "
+            f"cram={cache_ram_mib}MiB load={load_mode_val}{_extras_note}",
+            file=sys.stderr,
+        )
     if engram_path is not None:
         extra_serve_env["KYANITE_ENGRAM_PATH"] = str(engram_path)
     if draft_vocab_limit is not None:
@@ -3974,6 +4308,70 @@ def cmd_serve(args):
             except (subprocess.CalledProcessError, FileNotFoundError) as exc:
                 raise SystemExit(f"ERROR: failed to start {ps_name}: {exc}")
         return
+
+    if sys.platform == "darwin" and getattr(args, "launchd", False):
+        import plistlib
+
+        safe_label_suffix = re.sub(r"[^A-Za-z0-9._-]+", "-", str(args.alias)).strip("-") or "server"
+        plist_label = f"tech.kyanitelabs.sandrune.{safe_label_suffix}"
+        agents_dir = Path.home() / "Library" / "LaunchAgents"
+        plist_path = agents_dir / f"{plist_label}.plist"
+        log_dir = _cache_dir() / "logs"
+        dyld_dirs = [str(bdir)]
+        if (bdir.parent / "lib").is_dir():
+            dyld_dirs.append(str(bdir.parent / "lib"))
+        plist_env: dict[str, str] = {
+            "DYLD_LIBRARY_PATH": ":".join(dyld_dirs),
+            "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+        }
+        for k, v in extra_serve_env.items():
+            plist_env[str(k)] = str(v)
+        plist_obj = {
+            "Label": plist_label,
+            "ProgramArguments": [str(a) for a in exec_args],
+            "EnvironmentVariables": plist_env,
+            "RunAtLoad": True,
+            "KeepAlive": True,
+            "ThrottleInterval": 5,
+            "StandardOutPath": str(log_dir / f"{safe_label_suffix}.log"),
+            "StandardErrorPath": str(log_dir / f"{safe_label_suffix}.err.log"),
+        }
+        plist_bytes = plistlib.dumps(plist_obj, fmt=plistlib.FMT_XML, sort_keys=True)
+        if args.dry_run:
+            print(plist_bytes.decode("utf-8"))
+            return
+        agents_dir.mkdir(parents=True, exist_ok=True)
+        log_dir.mkdir(parents=True, exist_ok=True)
+        had_prev_plist = plist_path.exists() and not plist_path.is_symlink()
+        prev_plist_bytes = plist_path.read_bytes() if had_prev_plist else None
+        if had_prev_plist and prev_plist_bytes is not None and prev_plist_bytes != plist_bytes and not args.force:
+            bak_p = plist_path.with_suffix(".plist.bak")
+            _atomic_write_bytes_0600(bak_p, prev_plist_bytes, mode=0o600)
+            print(f"Backed up existing LaunchAgent to {bak_p}", file=sys.stderr)
+        _atomic_write_bytes_0600(plist_path, plist_bytes, mode=0o600)
+        print(f"Wrote {plist_path} (label={plist_label})")
+        if args.start:
+            uid_s = str(os.getuid())
+            launchctl_bin = "/bin/launchctl" if Path("/bin/launchctl").is_file() else "launchctl"
+            subprocess.run([launchctl_bin, "bootout", f"gui/{uid_s}", str(plist_path)], check=False, capture_output=True, text=True)
+            try:
+                subprocess.run([launchctl_bin, "bootstrap", f"gui/{uid_s}", str(plist_path)], check=True, capture_output=True, text=True)
+                subprocess.run([launchctl_bin, "kickstart", "-k", f"gui/{uid_s}/{plist_label}"], check=False, capture_output=True, text=True)
+            except (subprocess.CalledProcessError, FileNotFoundError) as exc:
+                err = exc.stderr.strip() if isinstance(exc, subprocess.CalledProcessError) and exc.stderr else str(exc)
+                if had_prev_plist and prev_plist_bytes is not None:
+                    _atomic_write_bytes_0600(plist_path, prev_plist_bytes, mode=0o600)
+                else:
+                    plist_path.unlink(missing_ok=True)
+                raise SystemExit(f"ERROR: failed to bootstrap LaunchAgent {plist_label}: {err}")
+            print(f"Started LaunchAgent {plist_label} on {format_host_port(host, args.port)}")
+        return
+
+    if sys.platform == "darwin" and args.start and not args.dry_run and shutil.which("systemctl") is None:
+        raise SystemExit(
+            "ERROR: systemd user services are unavailable on macOS; "
+            "pass --foreground to run directly or --launchd --start to install and start a macOS LaunchAgent."
+        )
 
     unit_name = f"sandrune-{args.alias}.service"
     unit_dir = Path.home() / ".config/systemd/user"
@@ -4963,12 +5361,24 @@ def cmd_run(args):
     argv = [cli_bin]
     fit_info = None
     if resolved["kind"] == "local":
+        rpath = Path(resolved["path"])
+        m_sh_run = SHARD_RE.match(rpath.name)
+        if m_sh_run and int(m_sh_run.group(2)) != 1:
+            cand_r1 = rpath.parent / f"{m_sh_run.group(1)}-{1:05d}-of-{int(m_sh_run.group(3)):05d}.gguf"
+            if cand_r1.is_file():
+                rpath = cand_r1
+                resolved["path"] = str(rpath)
         argv.extend(["-m", resolved["path"]])
         try:
-            fit_info = resolved.get("fit") or hub.estimate_gguf_fit(
-                Path(resolved["path"]).stat().st_size,
-                target_ctx=args.ctx or 8192,
-            )
+            tot_run_bytes, pres_run, exp_run = total_model_size_bytes(rpath)
+            if pres_run < exp_run:
+                raise SystemExit(f"ERROR: incomplete split GGUF {rpath.name}: only {pres_run}/{exp_run} shards found")
+            fit_info = resolved.get("fit") if exp_run == 1 else None
+            if fit_info is None:
+                fit_info = hub.estimate_gguf_fit(
+                    tot_run_bytes,
+                    target_ctx=args.ctx or 8192,
+                )
         except OSError:
             fit_info = None
     else:
@@ -5714,7 +6124,10 @@ def cmd_chat(args):
                 print(display(report["error"]), file=sys.stderr)
         if report.get("ok"):
             history.append({"role": "user", "content": text})
-            history.append({"role": "assistant", "content": report["answer"]})
+            asst_entry = {"role": "assistant", "content": report["answer"]}
+            if report.get("reasoning_content"):
+                asst_entry["reasoning_content"] = report["reasoning_content"]
+            history.append(asst_entry)
         else:
             had_failure = True
     if had_failure and not is_tty:
@@ -5890,6 +6303,8 @@ def main():
     pd = sub.add_parser("doctor")
     pd.add_argument("--coopmat", action="store_true", help="Inspect Vulkan capabilities through SandRunes Mesa AGX 0x6f ICD")
     pd.add_argument("--device", default="auto", help="Select GPU device (auto, Vulkan0, Vulkan1, MTL0, CPU)")
+    pd.add_argument("--model", default=None, help="Run model-specific admission check against a local GGUF file")
+    pd.add_argument("--ctx", type=int, default=16384, help="Context length for --model admission check (default: 16384)")
     pd.set_defaults(fn=cmd_doctor)
 
     pm = sub.add_parser("models")
@@ -5981,6 +6396,7 @@ def main():
     pb.add_argument("--abba", action="store_true", help="Run symmetric A1 -> B1 -> B2 -> A2 dominance gate (requires 2 arms)")
     pb.add_argument("--max-regression-pct", type=float, default=3.0, help="Max allowed regression percent for --abba gate (default: 3.0)")
     pb.add_argument("--no-lock", action="store_true", help="Skip advisory GPU benchmark flock serialization")
+    pb.add_argument("--allow-contended", action="store_true", help="Permit benchmarking while another LLM server/runner is active (results may be noisy)")
     pb.add_argument("--seed", type=int, default=42, help="RNG seed for randomized arm ordering in paired ablation")
     pb.add_argument("--no-cache", action="store_true", help="Disable VK/Mesa shader caches and force SANDRUNE_PROF=0")
     pb.add_argument("--coopmat", action="store_true", help="Enable SandRunes Mesa Honeykrisp AGX 0x6f matrix cores")
@@ -6053,9 +6469,9 @@ def main():
     ps.add_argument("--engram", default=None, help="Attach zero-VRAM CPU-resident .keng Engram v2 table")
     ps.add_argument(
         "--sampling",
-        choices=["auto", "thinking", "coding", "instruct", "off"],
+        choices=["auto", "thinking", "coding", "instruct", "official", "off"],
         default="auto",
-        help="Apply official manufacturer sampling flags (default: auto; --min-p 0 where required)",
+        help="Apply model sampling flags (default: auto; 'official' restores raw vendor flags such as Cascade-3 --top-k 0)",
     )
     ps.add_argument("--profile", choices=["auto", "ac", "battery"], default="auto")
     ps.add_argument("--coopmat", action="store_true", help="Enable SandRunes Mesa Honeykrisp AGX 0x6f matrix cores")
@@ -6066,6 +6482,7 @@ def main():
     ps.add_argument("--force", action="store_true", help="Overwrite existing unit/launcher without creating .bak")
     ps.add_argument("--dry-run", action="store_true")
     ps.add_argument("--start", action="store_true")
+    ps.add_argument("--launchd", action="store_true", help="Write/manage a macOS LaunchAgent plist instead of a Linux systemd unit")
     ps.add_argument("--foreground", action="store_true", help="Run llama-server directly in the foreground")
     ps.add_argument("--share", action="store_true", help="Share this inference server over Tailnet/LAN and advertise _sandrune._tcp")
     ps.add_argument("--share-scope", choices=["tailnet", "lan"], default="tailnet", help="Network scope for --share (default: tailnet)")

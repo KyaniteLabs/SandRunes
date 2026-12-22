@@ -626,6 +626,32 @@ def _header_arch(path: Path) -> str | None:
     return arch.lower() if isinstance(arch, str) else None
 
 
+def _match_prefix_sidecar(cand_stem: str, base_stem: str) -> str | None:
+    """Match `<family>-<target-family-prefix>[-<quant>]` (e.g. `dflash2-qwen4-35b-a3b-q8_0`)."""
+    c_parts = [p for p in re.split(r"[-._]+", cand_stem) if p]
+    b_parts = [p for p in re.split(r"[-._]+", base_stem) if p]
+    if len(c_parts) < 3 or len(b_parts) < 2:
+        return None
+    family = _DRAFTER_ALIASES.get(c_parts[0])
+    if family is None:
+        return None
+    # Strip optional trailing quant token(s) such as q8_0 or q4_k_m (which split on `_`).
+    rejoined_rest = cand_stem[len(c_parts[0]) + 1:]
+    # Match trailing quant suffix separated by `-` or `.`
+    m_q = re.match(r"^(.+?)[-._]([a-z0-9_]+)$", rejoined_rest)
+    model_part = rejoined_rest
+    if m_q and _QUANT_TOKEN_RE.fullmatch(m_q.group(2)):
+        model_part = m_q.group(1)
+    m_parts = [p for p in re.split(r"[-._]+", model_part) if p]
+    # Require >= 2 leading family tokens to match target stem (e.g. qwen4 + 35b)
+    # so an unrelated model size in the same folder is never attached.
+    if len(m_parts) < 2 or len(b_parts) < len(m_parts):
+        return None
+    if b_parts[:len(m_parts)] == m_parts:
+        return family
+    return None
+
+
 def detect_sidecar_drafters(
     target_gguf_path: Path,
     search_dirs: list[Path] | None = None,
@@ -676,21 +702,30 @@ def detect_sidecar_drafters(
             if target_real is not None and cand_real == str(target_real):
                 continue
             cand_stem = _SHARD_SUFFIX_RE.sub("", cand.stem).lower()
-            if not cand_stem.startswith(base_stem):
-                continue
-            rem = cand_stem[len(base_stem):]
-            if not rem or rem[0] not in "-._":
-                continue
-            family = _resolve_sidecar_token(rem[1:])
+            family: str | None = None
+            if cand_stem.startswith(base_stem):
+                rem = cand_stem[len(base_stem):]
+                if rem and rem[0] in "-._":
+                    family = _resolve_sidecar_token(rem[1:])
+            if family is None:
+                family = _match_prefix_sidecar(cand_stem, base_stem)
             if family is None:
                 continue
             drafter_id: str | None = family if family != _UNRESOLVED else None
             source = "name"
+            arch = _header_arch(cand)
             if drafter_id is None:
-                arch = _header_arch(cand)
                 if arch is not None and arch in DRAFTER_ARCH_TO_FAMILY:
                     drafter_id = DRAFTER_ARCH_TO_FAMILY[arch]
                     source = "gguf-header"
+            elif arch is not None:
+                # If the GGUF header parses cleanly to a known architecture string, reject
+                # sidecars whose architecture contradicts the filename-claimed drafter family.
+                mapped = DRAFTER_ARCH_TO_FAMILY.get(arch)
+                if mapped is not None and mapped != drafter_id:
+                    continue
+                if mapped is None and drafter_id != "draft-simple":
+                    continue
             try:
                 size_gib = cand.stat().st_size / (1024 ** 3)
             except OSError:

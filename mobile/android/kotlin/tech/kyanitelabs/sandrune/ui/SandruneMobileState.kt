@@ -140,7 +140,8 @@ data class ChatMessage(
     val id: Long,
     val role: ChatRole,
     val content: String,
-    val tokensPerSecond: Float? = null
+    val tokensPerSecond: Float? = null,
+    val reasoningContent: String? = null
 )
 
 @Immutable
@@ -190,6 +191,7 @@ data class SandruneUiState(
     val statusError: String? = null,
     val promptDraft: String = "",
     val messages: List<ChatMessage> = emptyList(),
+    val selectedMeshPeer: tech.kyanitelabs.sandrune.MeshPeer? = null,
     val fleetPlan: FleetPlanSummary? = null,
     val failoverDrill: FailoverDrillSummary? = null
 ) {

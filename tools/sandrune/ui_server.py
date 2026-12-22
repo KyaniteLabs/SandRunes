@@ -2669,13 +2669,23 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
             content = item.get("content")
             if role not in ("user", "assistant"):
                 raise ValueError("history role must be 'user' or 'assistant'")
-            text = _validate_code_source(content, "history.content")
+            text = _validate_code_source(content, "history.content") if content != "" else ""
             if len(text) > 16384:
                 raise ValueError("history message exceeds 16384 characters")
             total_chars += len(text)
+            entry: dict[str, str] = {"role": role, "content": text}
+            raw_rc = item.get("reasoning_content")
+            if role == "assistant" and isinstance(raw_rc, str) and raw_rc:
+                rc_clean = _validate_code_source(raw_rc, "history.reasoning_content")
+                if len(rc_clean) > 32768:
+                    raise ValueError("history reasoning_content exceeds 32768 characters")
+                total_chars += len(rc_clean)
+                entry["reasoning_content"] = rc_clean
+            if not text and "reasoning_content" not in entry:
+                raise ValueError("history.content must be non-empty")
             if total_chars > 65536:
                 raise ValueError("history total length exceeds 65536 characters")
-            cleaned.append({"role": role, "content": text})
+            cleaned.append(entry)
         return cleaned
 
     def _open_chat_upstream(
@@ -2797,7 +2807,7 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
             )
             raw_temp = body.get("temperature")
             if raw_temp is None:
-                req_temp = 0.2
+                req_temp: float | None = None
             elif isinstance(raw_temp, bool) or not isinstance(raw_temp, (int, float)) or not math.isfinite(float(raw_temp)) or not 0.0 <= float(raw_temp) <= 2.0:
                 raise ValueError("temperature must be a finite number within 0.0..2.0")
             else:
@@ -2978,6 +2988,7 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
         try:
             for turn_idx in range(1, turns_limit + 1):
                 turn_chunks: list[str] = []
+                turn_reasoning_chunks: list[str] = []
                 cand_plan: list[Any] = (
                     auto_candidates
                     if (route_label == "auto" and not streaming and auto_candidates)
@@ -2994,10 +3005,11 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
                     req_body: dict[str, Any] = {
                         "model": cand.model,
                         "messages": messages,
-                        "temperature": req_temp,
                         "stream": True,
                         "stream_options": {"include_usage": True},
                     }
+                    if req_temp is not None:
+                        req_body["temperature"] = req_temp
                     if req_top_p is not None:
                         req_body["top_p"] = req_top_p
                     if req_max_tokens is not None:
@@ -3113,13 +3125,15 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
                         delta = choices[0].get("delta", {}) if choices else {}
                         # Forward text only, never raw tool calls or executable instructions.
                         out = {k: delta[k] for k in ("reasoning_content", "content") if isinstance(delta.get(k), str)}
+                        if "reasoning_content" in out:
+                            turn_reasoning_chunks.append(out["reasoning_content"])
+                            if call_ttft_ms is None:
+                                call_ttft_ms = (time.monotonic() - call_t0) * 1000.0
                         if "content" in out:
                             if call_ttft_ms is None:
                                 call_ttft_ms = (time.monotonic() - call_t0) * 1000.0
                             turn_chunks.append(out["content"])
                             call_comp_toks += 1
-                        elif "reasoning_content" in out and call_ttft_ms is None:
-                            call_ttft_ms = (time.monotonic() - call_t0) * 1000.0
                         usage = event.get("usage") or {}
                         if isinstance(usage.get("completion_tokens"), int):
                             out["completion_tokens"] = usage["completion_tokens"]
@@ -3213,7 +3227,11 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
                         separators=(",", ":"),
                     )[:8192]
                 )
-                messages.append({"role": "assistant", "content": turn_text})
+                asst_turn_msg: dict[str, str] = {"role": "assistant", "content": turn_text}
+                turn_reasoning_text = "".join(turn_reasoning_chunks)
+                if turn_reasoning_text:
+                    asst_turn_msg["reasoning_content"] = turn_reasoning_text
+                messages.append(asst_turn_msg)
                 messages.append({"role": "user", "content": obs_msg})
                 if turn_idx < turns_limit:
                     self._chat_event({"turn_reset": turn_idx + 1})

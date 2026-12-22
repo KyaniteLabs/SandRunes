@@ -32,6 +32,7 @@ import math
 import os
 from pathlib import Path
 import queue
+import re
 import socket
 import stat
 import sys
@@ -224,19 +225,7 @@ def estimate_prompt_tokens(text: str) -> int:
 
 
 def _estimate_messages_tokens(messages: list[dict[str, Any]]) -> int:
-    total = 0
-    for msg in messages:
-        if not isinstance(msg, dict):
-            continue
-        content = msg.get("content")
-        if isinstance(content, str):
-            total += len(content)
-        elif content is not None:
-            try:
-                total += len(json.dumps(content, ensure_ascii=True, default=str))
-            except (TypeError, ValueError):
-                pass
-    return max(1, -(-total // _CHARS_PER_TOKEN))
+    return estimate_prompt_tokens(_messages_to_prompt_text(messages))
 
 
 def _cascade_module():
@@ -464,13 +453,25 @@ def _messages_to_prompt_text(messages: list[dict[str, Any]]) -> str:
         if not isinstance(msg, dict):
             continue
         content = msg.get("content")
-        if isinstance(content, str):
+        if isinstance(content, str) and content:
             parts.append(content)
-        elif content is not None:
+        elif content is not None and content != "":
             try:
                 parts.append(json.dumps(content, ensure_ascii=True, default=str))
             except (TypeError, ValueError):
-                continue
+                pass
+        rc_txt = msg.get("reasoning_content") or msg.get("thinking")
+        if isinstance(rc_txt, str) and rc_txt:
+            parts.append(rc_txt)
+        tcs = msg.get("tool_calls")
+        if isinstance(tcs, list) and tcs:
+            try:
+                parts.append(json.dumps(tcs, ensure_ascii=True, separators=(",", ":"), default=str))
+            except (TypeError, ValueError):
+                pass
+        tc_id = msg.get("tool_call_id")
+        if isinstance(tc_id, str) and tc_id:
+            parts.append(tc_id)
     return "\n".join(parts)
 
 
@@ -675,16 +676,224 @@ def _normalize_affinity_model(model: str) -> str:
 
 
 def _node_model_match_rank(node: dict[str, Any], req_m: str) -> int:
-    """Return 2 on exact model match, 1 on substring match, 0 on mismatch."""
-    models_low = [str(m).lower() for m in (node.get("models") or [])]
-    active_low = str(node.get("active_model") or "").lower()
-    if req_m == active_low or req_m in models_low:
+    """Return 2 on exact model match, 1 on forward family/prefix token match, 0 on mismatch."""
+    req_clean = str(req_m or "").strip().lower()
+    if not req_clean:
+        return 0
+    models_low = [str(m).strip().lower() for m in (node.get("models") or []) if str(m).strip()]
+    active_low = str(node.get("active_model") or "").strip().lower()
+    all_models = list(models_low)
+    if active_low and active_low not in all_models:
+        all_models.append(active_low)
+    if req_clean in all_models:
         return 2
-    if any(req_m in m or m in req_m for m in models_low if m):
-        return 1
-    if active_low and (req_m in active_low or active_low in req_m):
-        return 1
+    req_base = req_clean.split("/")[-1].removesuffix(".gguf")
+    req_toks = [t for t in re.split(r"[-._:]+", req_base) if t]
+    if not req_toks:
+        return 0
+    for m in all_models:
+        m_base = m.split("/")[-1].removesuffix(".gguf")
+        if m_base == req_base:
+            return 2
+        m_toks = [t for t in re.split(r"[-._:]+", m_base) if t]
+        if len(m_toks) < len(req_toks):
+            continue
+        if m_toks[:len(req_toks)] == req_toks:
+            if len(m_toks) > len(req_toks) and re.fullmatch(r"v\d[a-z0-9]*|\d+(?:\.\d+)*", m_toks[len(req_toks)]):
+                continue
+            return 1
     return 0
+
+
+def _resolve_json_pointer(root: dict[str, Any], ref: str) -> dict[str, Any] | None:
+    if not isinstance(ref, str) or not ref.startswith("#/"):
+        return None
+    cur: Any = root
+    for seg in ref[2:].split("/"):
+        key = seg.replace("~1", "/").replace("~0", "~")
+        if isinstance(cur, dict) and key in cur:
+            cur = cur[key]
+        else:
+            return None
+    return cur if isinstance(cur, dict) else None
+
+
+def _validate_json_schema_value(
+    val: Any,
+    schema: dict[str, Any],
+    depth: int = 0,
+    root_schema: dict[str, Any] | None = None,
+) -> bool:
+    """Validate a parsed JSON value against a subset of JSON Schema Draft 7 / OpenAI strict schema."""
+    if depth > 32 or not isinstance(schema, dict):
+        return True
+    root = schema if root_schema is None else root_schema
+    ref = schema.get("$ref")
+    if isinstance(ref, str):
+        target = _resolve_json_pointer(root, ref)
+        if target is None:
+            return False
+        if not _validate_json_schema_value(val, target, depth + 1, root):
+            return False
+    if "enum" in schema and isinstance(schema["enum"], list):
+        if val not in schema["enum"]:
+            return False
+    if "const" in schema and val != schema["const"]:
+        return False
+    for comb_key in ("allOf", "anyOf", "oneOf"):
+        subs = schema.get(comb_key)
+        if isinstance(subs, list) and subs:
+            matches = sum(
+                1 for sub in subs
+                if isinstance(sub, dict) and _validate_json_schema_value(val, sub, depth + 1, root)
+            )
+            if comb_key == "allOf" and matches != len(subs):
+                return False
+            if comb_key == "anyOf" and matches < 1:
+                return False
+            if comb_key == "oneOf" and matches != 1:
+                return False
+    expected_type = schema.get("type")
+    if expected_type is not None:
+        allowed = [expected_type] if isinstance(expected_type, str) else (list(expected_type) if isinstance(expected_type, list) else [])
+        if allowed:
+            type_ok = False
+            for tname in allowed:
+                if tname == "object" and isinstance(val, dict):
+                    type_ok = True
+                elif tname == "array" and isinstance(val, list):
+                    type_ok = True
+                elif tname == "string" and isinstance(val, str):
+                    type_ok = True
+                elif tname == "boolean" and isinstance(val, bool):
+                    type_ok = True
+                elif tname == "integer" and isinstance(val, int) and not isinstance(val, bool):
+                    type_ok = True
+                elif tname == "number" and isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+                    type_ok = True
+                elif tname == "null" and val is None:
+                    type_ok = True
+            if not type_ok:
+                return False
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        min_v = schema.get("minimum")
+        if isinstance(min_v, (int, float)) and not isinstance(min_v, bool) and val < min_v:
+            return False
+        max_v = schema.get("maximum")
+        if isinstance(max_v, (int, float)) and not isinstance(max_v, bool) and val > max_v:
+            return False
+    if isinstance(val, str):
+        min_l = schema.get("minLength")
+        if isinstance(min_l, int) and len(val) < min_l:
+            return False
+        max_l = schema.get("maxLength")
+        if isinstance(max_l, int) and len(val) > max_l:
+            return False
+    if isinstance(val, dict):
+        req_keys = schema.get("required")
+        if isinstance(req_keys, list):
+            for rk in req_keys:
+                if isinstance(rk, str) and rk not in val:
+                    return False
+        props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
+        addl = schema.get("additionalProperties", True)
+        for k, v in val.items():
+            if k in props and isinstance(props[k], dict):
+                if not _validate_json_schema_value(v, props[k], depth + 1, root):
+                    return False
+            else:
+                if addl is False:
+                    return False
+                if isinstance(addl, dict) and not _validate_json_schema_value(v, addl, depth + 1, root):
+                    return False
+    elif isinstance(val, list):
+        min_items = schema.get("minItems")
+        if isinstance(min_items, int) and len(val) < min_items:
+            return False
+        max_items = schema.get("maxItems")
+        if isinstance(max_items, int) and len(val) > max_items:
+            return False
+        item_schema = schema.get("items")
+        if isinstance(item_schema, dict):
+            for elem in val:
+                if not _validate_json_schema_value(elem, item_schema, depth + 1, root):
+                    return False
+    return True
+
+
+def _reject_nonfinite_json_constant(const: str) -> Any:
+    raise ValueError(f"non-finite JSON constant: {const}")
+
+
+def _validate_response_format(text: str, response_format: Any) -> bool:
+    """Validate text against OpenAI response_format (`json_object` / `json_schema`)."""
+    if not isinstance(response_format, dict):
+        return True
+    rf_type = str(response_format.get("type") or "").strip().lower()
+    if rf_type in ("", "text"):
+        return True
+    stripped = (text or "").strip()
+    if not stripped:
+        return False
+    try:
+        parsed = json.loads(stripped, parse_constant=_reject_nonfinite_json_constant)
+    except ValueError:
+        return False
+    if rf_type == "json_object":
+        return isinstance(parsed, dict)
+    if rf_type == "json_schema":
+        js = response_format.get("json_schema")
+        schema = js.get("schema") if isinstance(js, dict) else response_format.get("schema")
+        if isinstance(schema, dict):
+            return _validate_json_schema_value(parsed, schema, 0, schema)
+        return True
+    return True
+
+
+def _assemble_tool_call_delta(store_by_idx: dict[int, dict[str, Any]], raw_tcs: Any) -> bool:
+    """Accumulate OpenAI streamed `delta.tool_calls` fragments in index order."""
+    if not isinstance(raw_tcs, list) or not raw_tcs:
+        return False
+    saw = False
+    for pos, tc in enumerate(raw_tcs):
+        if not isinstance(tc, dict):
+            continue
+        saw = True
+        idx = tc.get("index") if isinstance(tc.get("index"), int) and not isinstance(tc.get("index"), bool) else pos
+        slot = store_by_idx.setdefault(
+            idx,
+            {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
+        )
+        if tc.get("id"):
+            slot["id"] = str(tc["id"])
+        if tc.get("type"):
+            slot["type"] = str(tc["type"])
+        fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+        if fn.get("name"):
+            slot["function"]["name"] += str(fn["name"])
+        if fn.get("arguments") is not None:
+            if isinstance(fn["arguments"], dict):
+                slot["function"]["arguments"] = json.dumps(fn["arguments"], ensure_ascii=True)
+            else:
+                slot["function"]["arguments"] = str(slot["function"]["arguments"]) + str(fn["arguments"])
+    return saw
+
+
+def _tool_calls_are_valid(tool_calls: list[dict[str, Any]]) -> bool:
+    if not tool_calls:
+        return False
+    for tc in tool_calls:
+        fn = tc.get("function") if isinstance(tc, dict) else None
+        if not isinstance(fn, dict) or not str(fn.get("name") or "").strip():
+            return False
+        raw_args = fn.get("arguments", "")
+        try:
+            parsed = json.loads(raw_args) if isinstance(raw_args, str) and raw_args.strip() else (raw_args if isinstance(raw_args, dict) else None)
+        except ValueError:
+            return False
+        if not isinstance(parsed, dict):
+            return False
+    return True
 
 
 def _sanitize_text(value: Any, max_len: int = 160) -> str:
@@ -835,11 +1044,11 @@ def _anthropic_flat_text(content: Any) -> str:
     return "\n".join(parts)
 
 
-def anthropic_messages_to_openai(body: dict[str, Any]) -> list[dict[str, str]]:
+def anthropic_messages_to_openai(body: dict[str, Any]) -> list[dict[str, Any]]:
     """Translate an Anthropic /v1/messages body into OpenAI chat messages for
     upstream mesh peers. System + first user text survive verbatim so the
     KV-prefix affinity hash sees the same conversation the client sent."""
-    msgs: list[dict[str, str]] = []
+    msgs: list[dict[str, Any]] = []
     sys_txt = _anthropic_flat_text(body.get("system"))
     if sys_txt:
         msgs.append({"role": "system", "content": sys_txt})
@@ -852,8 +1061,79 @@ def anthropic_messages_to_openai(body: dict[str, Any]) -> list[dict[str, str]]:
         role = str(m.get("role") or "").strip().lower()
         if role not in ("user", "assistant"):
             raise ValueError("message roles must be user or assistant")
-        msgs.append({"role": role, "content": _anthropic_flat_text(m.get("content"))})
+        raw_content = m.get("content")
+        if isinstance(raw_content, list) and any(
+            isinstance(b, dict) and b.get("type") in ("thinking", "tool_use", "tool_result")
+            for b in raw_content
+        ):
+            text_parts: list[str] = []
+            thinking_parts: list[str] = []
+            tool_calls_out: list[dict[str, Any]] = []
+            tool_results_out: list[dict[str, Any]] = []
+            for idx_b, block in enumerate(raw_content):
+                if not isinstance(block, dict):
+                    continue
+                btype = str(block.get("type") or "").strip().lower()
+                if btype == "text" and isinstance(block.get("text"), str) and block["text"]:
+                    text_parts.append(block["text"])
+                elif btype == "thinking" and isinstance(block.get("thinking"), str) and block["thinking"]:
+                    thinking_parts.append(block["thinking"])
+                elif btype == "tool_use" and role == "assistant":
+                    inp = block.get("input")
+                    args_str = json.dumps(inp if inp is not None else {}, ensure_ascii=True) if not isinstance(inp, str) else inp
+                    tool_calls_out.append({
+                        "id": str(block.get("id") or f"toolu_{idx_b}"),
+                        "type": "function",
+                        "function": {
+                            "name": str(block.get("name") or ""),
+                            "arguments": args_str,
+                        },
+                    })
+                elif btype == "tool_result" and role == "user":
+                    tr_content = _anthropic_flat_text(block.get("content"))
+                    tool_results_out.append({
+                        "role": "tool",
+                        "tool_call_id": str(block.get("tool_use_id") or ""),
+                        "content": tr_content,
+                    })
+            if role == "assistant":
+                asst_msg: dict[str, Any] = {"role": "assistant", "content": "\n".join(text_parts)}
+                if thinking_parts:
+                    asst_msg["reasoning_content"] = "\n".join(thinking_parts)
+                if tool_calls_out:
+                    asst_msg["tool_calls"] = tool_calls_out
+                msgs.append(asst_msg)
+            else:
+                for tr_msg in tool_results_out:
+                    msgs.append(tr_msg)
+                if text_parts or not tool_results_out:
+                    msgs.append({"role": "user", "content": "\n".join(text_parts)})
+        else:
+            msgs.append({"role": role, "content": _anthropic_flat_text(raw_content)})
     return msgs
+
+
+def anthropic_tools_to_openai(tools: Any) -> list[dict[str, Any]]:
+    """Translate Anthropic `tools` definitions into OpenAI function-tool descriptors."""
+    if not isinstance(tools, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for item in tools:
+        if not isinstance(item, dict):
+            continue
+        if item.get("type") == "function" and isinstance(item.get("function"), dict):
+            out.append(dict(item))
+            continue
+        name = str(item.get("name") or "").strip()
+        if not name:
+            continue
+        fn_obj: dict[str, Any] = {"name": name}
+        if isinstance(item.get("description"), str) and item["description"]:
+            fn_obj["description"] = item["description"]
+        schema = item.get("input_schema")
+        fn_obj["parameters"] = dict(schema) if isinstance(schema, dict) else {"type": "object", "properties": {}}
+        out.append({"type": "function", "function": fn_obj})
+    return out
 
 
 class PriorityGate:
@@ -2051,7 +2331,8 @@ class MeshRouter:
         scored: list[tuple[float, dict[str, Any]]] = []
         with self._lock:
             override_target = self.route_overrides.get(route.lower()) or self.route_overrides.get("default")
-        override_matched = False
+        req_m = requested_model.strip().lower()
+        explicit_model = bool(req_m and req_m not in ("auto", "local", "default"))
         for node in nodes:
             sc = self.score_candidate(
                 node,
@@ -2065,17 +2346,20 @@ class MeshRouter:
             if override_target and (
                 override_target in ids or str(node.get("name") or "") == override_target
             ):
-                sc += 1000.0
-                override_matched = True
+                # Overrides only boost compatible nodes when an explicit model was requested.
+                if not explicit_model or _node_model_match_rank(node, req_m) > 0:
+                    sc += 1000.0
             scored.append((sc, node))
-        req_m = requested_model.strip().lower()
-        if req_m and req_m not in ("auto", "local", "default") and not override_matched:
+        if explicit_model:
             exact = [pair for pair in scored if _node_model_match_rank(pair[1], req_m) == 2]
             partial = [pair for pair in scored if _node_model_match_rank(pair[1], req_m) == 1]
             if exact:
                 scored = exact
             elif partial:
                 scored = partial
+            else:
+                # Fail closed: never route an explicit model request to an unrelated model.
+                scored = []
         scored.sort(key=lambda pair: -pair[0])
         return [n for _, n in scored]
 
@@ -2133,11 +2417,20 @@ class MeshRouter:
         content: str,
         reasoning: str,
         finish_reason: str,
+        has_tool_calls: bool = False,
+        response_format: Any = None,
     ) -> Any:
-        """Judge one cheap-tier answer: escalate on empty/refusal/length-cap/low-confidence signals."""
+        """Judge one cheap-tier answer: escalate on empty/refusal/length-cap/low-confidence signals.
+
+        A reasoning-only terminal response with no visible content and no tool call is invalid
+        and must escalate rather than pass silently.
+        """
         mod = ctx["module"]
         text = (content or "").strip()
-        schema_valid = bool(text or (reasoning or "").strip()) and not _cascade_refusal(text)
+        if has_tool_calls:
+            schema_valid = True
+        else:
+            schema_valid = bool(text) and not _cascade_refusal(text) and _validate_response_format(text, response_format)
         confidence = ctx["confidence"] if ctx["confidence"] is not None else 1.0
         return mod.evaluate_escalation(
             self.cascade_tiers,
@@ -2382,6 +2675,8 @@ class MeshRouter:
                 first_tok_ms: float | None = None
                 content_parts: list[str] = []
                 reasoning_parts: list[str] = []
+                tool_calls_by_idx: dict[int, dict[str, Any]] = {}
+                saw_tool_calls = False
                 # SV-09: hold deltas back until the cascade judgement so an escalation never leaks cheap output.
                 forward_events = on_event if cascade is None else None
                 pending_deltas: list[dict[str, Any]] = []
@@ -2511,7 +2806,7 @@ class MeshRouter:
                                 upstream_finish = fr
                             delta = ch0.get("delta") if isinstance(ch0, dict) else None
                             if isinstance(delta, dict):
-                                if first_tok_ms is None and (delta.get("content") or delta.get("reasoning_content")):
+                                if first_tok_ms is None and (delta.get("content") or delta.get("reasoning_content") or delta.get("tool_calls")):
                                     first_tok_ms = (time.monotonic() - t0) * 1000.0
                                 has_tok = False
                                 r_txt = delta.get("reasoning_content")
@@ -2522,6 +2817,10 @@ class MeshRouter:
                                 if isinstance(th_txt, str) and th_txt:
                                     reasoning_parts.append(th_txt)
                                     has_tok = True
+                                if _assemble_tool_call_delta(tool_calls_by_idx, delta.get("tool_calls")):
+                                    saw_tool_calls = True
+                                    has_tok = True
+                                    emitted_any = True
                                 if delta.get("content"):
                                     if forward_events is None:
                                         content_parts.append(str(delta["content"]))
@@ -2549,6 +2848,10 @@ class MeshRouter:
                     eff_toks = comp_toks if comp_toks > 0 else stream_chunks
                     tps = (eff_toks / max(0.001, (lat_ms - (first_tok_ms or 0.0)) / 1000.0)) if eff_toks > 0 else None
                     self.record_success(nid, prefix_hash=prefix_hash, model=model_use, prefix_hit=(prefix_nid == nid))
+                    assembled_tool_calls = [tool_calls_by_idx[k] for k in sorted(tool_calls_by_idx)]
+                    valid_tool_calls = bool(assembled_tool_calls) and _tool_calls_are_valid(assembled_tool_calls)
+                    if saw_tool_calls and not upstream_finish:
+                        upstream_finish = "tool_calls"
                     cascade_rec: dict[str, Any] | None = None
                     if cascade is not None:
                         decision = self._cascade_evaluate(
@@ -2556,6 +2859,8 @@ class MeshRouter:
                             content="".join(content_parts),
                             reasoning="".join(reasoning_parts),
                             finish_reason=upstream_finish,
+                            has_tool_calls=valid_tool_calls,
+                            response_format=body.get("response_format"),
                         )
                         next_candidates: list[dict[str, Any]] = []
                         if decision.escalated:
@@ -2662,6 +2967,7 @@ class MeshRouter:
                         "failover": failover_tag,
                         "content": "".join(content_parts),
                         "reasoning_content": "".join(reasoning_parts),
+                        "tool_calls": assembled_tool_calls,
                         "finish_reason": upstream_finish,
                         "usage": {
                             "prompt_tokens": prompt_toks,
@@ -5066,6 +5372,13 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
                     return
                 _ensure_sse_headers()
                 try:
+                    term_fr = stream_res.get("finish_reason") or ("tool_calls" if stream_res.get("tool_calls") else "stop")
+                    term_chunk: dict[str, Any] = {
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": term_fr}],
+                    }
+                    if isinstance(stream_res.get("usage"), dict):
+                        term_chunk["usage"] = stream_res["usage"]
+                    self.wfile.write(b"data: " + json.dumps(term_chunk).encode("utf-8") + b"\n\n")
                     self.wfile.write(b"data: [DONE]\n\n")
                     self.wfile.flush()
                 except OSError:
@@ -5148,6 +5461,8 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
             msg: dict[str, Any] = {"role": "assistant", "content": res["content"]}
             if res.get("reasoning_content"):
                 msg["reasoning_content"] = res["reasoning_content"]
+            if res.get("tool_calls"):
+                msg["tool_calls"] = res["tool_calls"]
             resp_obj = {
                 "id": res["call_id"],
                 "object": "chat.completion",
@@ -5155,7 +5470,7 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
                 "choices": [{
                     "index": 0,
                     "message": msg,
-                    "finish_reason": res["finish_reason"] or "stop",
+                    "finish_reason": res["finish_reason"] or ("tool_calls" if res.get("tool_calls") else "stop"),
                 }],
                 "usage": res["usage"],
             }
@@ -5188,6 +5503,20 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
                 _anth_err(400, "invalid_request_error", str(exc))
                 return
             openai_body: dict[str, Any] = {"model": model, "messages": openai_msgs, "max_tokens": int(max_tokens)}
+            oai_tools = anthropic_tools_to_openai(body.get("tools"))
+            if oai_tools:
+                openai_body["tools"] = oai_tools
+                tc = body.get("tool_choice")
+                if isinstance(tc, dict):
+                    tc_type = str(tc.get("type") or "").strip().lower()
+                    if tc_type == "auto":
+                        openai_body["tool_choice"] = "auto"
+                    elif tc_type == "any":
+                        openai_body["tool_choice"] = "required"
+                    elif tc_type == "none":
+                        openai_body["tool_choice"] = "none"
+                    elif tc_type == "tool" and isinstance(tc.get("name"), str) and tc["name"].strip():
+                        openai_body["tool_choice"] = {"type": "function", "function": {"name": tc["name"].strip()}}
             for passthrough in ("temperature", "top_p"):
                 val = body.get(passthrough)
                 if isinstance(val, (int, float)) and not isinstance(val, bool):
@@ -5349,6 +5678,22 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
                     content_blocks.append({"type": "thinking", "thinking": res["reasoning_content"]})
                 if res.get("content"):
                     content_blocks.append({"type": "text", "text": res["content"]})
+                for tc_item in (res.get("tool_calls") or []):
+                    fn = tc_item.get("function") if isinstance(tc_item, dict) else {}
+                    fn = fn if isinstance(fn, dict) else {}
+                    raw_args = fn.get("arguments", "{}")
+                    try:
+                        parsed_in = json.loads(raw_args) if isinstance(raw_args, str) and raw_args.strip() else (raw_args if isinstance(raw_args, dict) else {})
+                    except ValueError:
+                        parsed_in = {}
+                    if not isinstance(parsed_in, dict):
+                        parsed_in = {"value": parsed_in}
+                    content_blocks.append({
+                        "type": "tool_use",
+                        "id": str(tc_item.get("id") or f"toolu_{res['call_id']}"),
+                        "name": str(fn.get("name") or ""),
+                        "input": parsed_in,
+                    })
                 usage = res["usage"]
                 extra = {
                     "anthropic-version": anth_version,
@@ -5416,10 +5761,12 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
                 r_txt = delta.get("reasoning_content")
                 th_txt = delta.get("thinking")
                 c_txt = delta.get("content")
+                raw_tcs = delta.get("tool_calls")
                 r_str = r_txt if isinstance(r_txt, str) else ""
                 th_str = th_txt if isinstance(th_txt, str) else ""
                 c_str = c_txt if isinstance(c_txt, str) else ""
-                if not (r_str or th_str or c_str):
+                has_tc = isinstance(raw_tcs, list) and bool(raw_tcs)
+                if not (r_str or th_str or c_str or has_tc):
                     return
                 _ensure_sse_headers()
                 if r_str or th_str:
@@ -5440,7 +5787,10 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
                         stream_state["open_idx"] = idx
                         _sse("content_block_start", {"type": "content_block_start", "index": idx, "content_block": {"type": "text", "text": ""}})
                     _sse("content_block_delta", {"type": "content_block_delta", "index": stream_state["open_idx"], "delta": {"type": "text_delta", "text": c_str}})
+                if has_tc:
+                    _assemble_tool_call_delta(pending_anth_tcs, raw_tcs)
 
+            pending_anth_tcs: dict[int, dict[str, Any]] = {}
             try:
                 stream_res = srv.router.stream_chat_routed(
                     nodes=topo["nodes"],
@@ -5468,6 +5818,29 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
             _ensure_sse_headers()
             try:
                 _sse_close_open()
+                for tc_idx in sorted(pending_anth_tcs):
+                    tc_obj = pending_anth_tcs[tc_idx]
+                    fn = tc_obj.get("function") if isinstance(tc_obj.get("function"), dict) else {}
+                    idx = stream_state["next_idx"]
+                    stream_state["next_idx"] = idx + 1
+                    _sse("content_block_start", {
+                        "type": "content_block_start",
+                        "index": idx,
+                        "content_block": {
+                            "type": "tool_use",
+                            "id": str(tc_obj.get("id") or f"toolu_{idx}"),
+                            "name": str(fn.get("name") or ""),
+                            "input": {},
+                        },
+                    })
+                    part_args = fn.get("arguments")
+                    if isinstance(part_args, str) and part_args:
+                        _sse("content_block_delta", {
+                            "type": "content_block_delta",
+                            "index": idx,
+                            "delta": {"type": "input_json_delta", "partial_json": part_args},
+                        })
+                    _sse("content_block_stop", {"type": "content_block_stop", "index": idx})
                 usage = stream_res["usage"]
                 _sse("message_delta", {
                     "type": "message_delta",
@@ -5626,6 +5999,7 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
             req_model = str(oai_req.get("model") or "local")
             if want_stream:
                 stream_state = {"sent": False}
+                ollama_stream_tcs: dict[int, dict[str, Any]] = {}
 
                 def _ensure_ndjson_headers() -> None:
                     if stream_state["sent"]:
@@ -5638,8 +6012,13 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
                     stream_state["sent"] = True
 
                 def _emit_ollama(delta: dict[str, Any]) -> None:
+                    if isinstance(delta.get("tool_calls"), list) and delta["tool_calls"]:
+                        _assemble_tool_call_delta(ollama_stream_tcs, delta["tool_calls"])
+                    emit_delta = {k: v for k, v in delta.items() if k != "tool_calls"}
+                    if not emit_delta.get("content") and not emit_delta.get("reasoning_content"):
+                        return
                     _ensure_ndjson_headers()
-                    sse_line = "data: " + json.dumps({"model": req_model, "choices": [{"index": 0, "delta": delta}]})
+                    sse_line = "data: " + json.dumps({"model": req_model, "choices": [{"index": 0, "delta": emit_delta}]})
                     nd = ollama_compat.openai_sse_line_to_ollama_ndjson(sse_line, model=req_model, is_generate=is_gen)
                     if nd:
                         self.wfile.write(nd)
@@ -5666,6 +6045,23 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
                 if stream_res.get("client_disconnected"):
                     return
                 _ensure_ndjson_headers()
+                if ollama_stream_tcs and not is_gen:
+                    assembled_list = [ollama_stream_tcs[k] for k in sorted(ollama_stream_tcs)]
+                    tc_sse = "data: " + json.dumps({
+                        "model": str(stream_res.get("model") or req_model),
+                        "choices": [{"index": 0, "delta": {"tool_calls": assembled_list}}],
+                    })
+                    tc_nd = ollama_compat.openai_sse_line_to_ollama_ndjson(
+                        tc_sse,
+                        model=str(stream_res.get("model") or req_model),
+                        is_generate=False,
+                    )
+                    if tc_nd:
+                        try:
+                            self.wfile.write(tc_nd)
+                            self.wfile.flush()
+                        except OSError:
+                            pass
                 done_nd = ollama_compat.openai_sse_line_to_ollama_ndjson(
                     "data: [DONE]",
                     model=str(stream_res.get("model") or req_model),
