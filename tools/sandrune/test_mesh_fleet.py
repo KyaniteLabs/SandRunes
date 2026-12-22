@@ -912,10 +912,14 @@ class TestTUIAndCLIMesh(unittest.TestCase):
             self.assertIn('"-dev" "RPC0[100.64.0.2:50052],Vulkan0"', dev_res.stdout)
 
             # --parallel 2 scales the local memory check by coord_share (the last tensor-split weight).
-            meminfo = Path("/proc/meminfo").read_text(encoding="utf-8")
-            match = re.search(r"^MemTotal:\s+(\d+)\s+kB", meminfo, re.MULTILINE)
-            self.assertIsNotNone(match, "cannot read MemTotal")
-            total_gib = int(match.group(1)) / (1024.0 * 1024.0)
+            if Path("/proc/meminfo").is_file():
+                meminfo = Path("/proc/meminfo").read_text(encoding="utf-8")
+                match = re.search(r"^MemTotal:\s+(\d+)\s+kB", meminfo, re.MULTILINE)
+                self.assertIsNotNone(match, "cannot read MemTotal")
+                total_gib = int(match.group(1)) / (1024.0 * 1024.0)
+            else:
+                sysctl_out = subprocess.check_output(["/usr/sbin/sysctl", "-n", "hw.memsize"], text=True).strip()
+                total_gib = int(sysctl_out) / (1024.0 ** 3)
             budget_gib = max(1, min(int(total_gib * 0.75), int(total_gib - 4)))
             model_gib = max(24, 20 * budget_gib)
             big_gguf = root / "big.gguf"
@@ -962,9 +966,10 @@ class TestMeshCodeModeAgent(unittest.TestCase):
                 {"id": "n2", "name": "Phone", "host": "100.64.0.9", "is_local": False, "role": "client-only", "status": "online", "token": "tok_leak_abc"},
             ],
         }
-        with mock.patch.object(cm_mesh, "discover_mesh_topology", return_value=fake_topo):
+        env_patch = {} if sys.platform == "linux" else {"SANDRUNE_ALLOW_UNSANDBOXED_CODE_MODE": "1"}
+        with mock.patch.dict(os.environ, env_patch), mock.patch.object(cm_mesh, "discover_mesh_topology", return_value=fake_topo):
             rep_topo = code_mode.execute_code(
-                "sr.mesh_topology(include_mdns=False, include_tailnet=False, timeout_s=0.6)"
+                "sr.mesh_topology(include_mdns=False, include_tailnet=False, timeout_s=0.6)",
             )
             self.assertTrue(rep_topo["ok"], rep_topo)
             if sys.platform == "linux" and sys.modules["os"].uname().machine in ("x86_64", "aarch64"):
@@ -978,10 +983,10 @@ class TestMeshCodeModeAgent(unittest.TestCase):
             self.assertTrue(rep_split["ok"], rep_split)
             self.assertEqual(rep_split["result"]["recommended_plan"]["strategy"], "single-node")
 
-        rep_bad = code_mode.execute_code("sr.mesh_split(weights_gib=-1)")
-        self.assertFalse(rep_bad["ok"])
-        rep_bad2 = code_mode.execute_code("sr.mesh_topology(include_mdns='yes')")
-        self.assertFalse(rep_bad2["ok"])
+            rep_bad = code_mode.execute_code("sr.mesh_split(weights_gib=-1)")
+            self.assertFalse(rep_bad["ok"])
+            rep_bad2 = code_mode.execute_code("sr.mesh_topology(include_mdns='yes')")
+            self.assertFalse(rep_bad2["ok"])
 
     def test_auto_routed_chat_and_unified_agent_loop(self) -> None:
         class _Fail503(http.server.BaseHTTPRequestHandler):
@@ -1040,8 +1045,9 @@ class TestMeshCodeModeAgent(unittest.TestCase):
                 {"id": "peer-cccccccccccc", "name": "ClientOnly", "host": "100.64.0.9", "port": 7331, "scheme": "http", "role": "client-only", "status": "online", "online": False},
             ],
         }
+        env_patch = {} if sys.platform == "linux" else {"SANDRUNE_ALLOW_UNSANDBOXED_CODE_MODE": "1"}
         try:
-            with mock.patch.object(cm_mesh, "discover_mesh_topology", return_value=fake_topo):
+            with mock.patch.dict(os.environ, env_patch), mock.patch.object(cm_mesh, "discover_mesh_topology", return_value=fake_topo):
                 rep_chat = code_mode.execute_code("print(sr.chat('hi', peer_id='auto'))", allow_chat=True, timeout_s=15)
                 self.assertTrue(rep_chat["ok"], rep_chat)
                 self.assertEqual(rep_chat["stdout"].strip(), "routed ok")
@@ -2841,7 +2847,9 @@ class TestCodeModeSharedRouterPersistence(unittest.TestCase):
         ], "counts": {"serving": 2, "total": 2},
             "control": {"disabled_nodes": [], "circuit_breakers": {}, "route_overrides": {}}, "kpi": {}}
         cm_mesh = code_mode._mesh_module()
-        with mock.patch.object(cm_mesh, "discover_mesh_topology", return_value=topo), \
+        env_patch = {} if sys.platform == "linux" else {"SANDRUNE_ALLOW_UNSANDBOXED_CODE_MODE": "1"}
+        with mock.patch.dict(os.environ, env_patch), \
+                mock.patch.object(cm_mesh, "discover_mesh_topology", return_value=topo), \
                 mock.patch.object(cm_mesh, "load_saved_peers", return_value=[]):
             rep1 = code_mode.execute_code("print(sr.chat('hi', peer_id='auto'))", allow_chat=True, timeout_s=20)
             rep2 = code_mode.execute_code("print(sr.chat('hi again', peer_id='auto'))", allow_chat=True, timeout_s=20)
@@ -2854,8 +2862,9 @@ class TestCodeModeSharedRouterPersistence(unittest.TestCase):
         self.assertIn("peer-ffffffffffff", router.control_state()["circuit_breakers"])
 
     def test_execute_code_mesh_split_pathlike_model_fails_closed(self):
+        env_patch = {} if sys.platform == "linux" else {"SANDRUNE_ALLOW_UNSANDBOXED_CODE_MODE": "1"}
         cm_mesh = code_mode._mesh_module()
-        with mock.patch.object(cm_mesh, "discover_mesh_topology", return_value={"nodes": []}):
+        with mock.patch.dict(os.environ, env_patch), mock.patch.object(cm_mesh, "discover_mesh_topology", return_value={"nodes": []}):
             rep = code_mode.execute_code("print(sr.mesh_split(model='/etc/hosts'))", timeout_s=25)
         self.assertFalse(rep["ok"], rep)
         self.assertIn("weights_gib", str(rep.get("error")))
