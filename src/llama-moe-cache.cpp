@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <unordered_map>
 #include <vector>
@@ -156,6 +157,11 @@ struct llama_moe_cache::impl {
 
     // views used by copy_experts
     ggml_context_ptr ctx_views;
+
+    // Opt-in Tier-2 host-RAM block cache (SANDRUNE_MOE_RAM_CACHE_MIB / LLAMA_MOE_RAM_CACHE_MIB)
+    ggml_backend_buffer_ptr tier2_pinned_buf;
+    moe_tier2_ram_cache     tier2_ram;
+    std::unordered_map<const ggml_tensor *, uint32_t> tensor_t2_id;
 
     impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) :
             n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)) {
@@ -479,6 +485,97 @@ struct llama_moe_cache::impl {
                 }
             }
         }
+
+        if (!no_alloc) {
+            const char * env_ram = std::getenv("SANDRUNE_MOE_RAM_CACHE_MIB");
+            if (env_ram == nullptr || *env_ram == '\0') {
+                env_ram = std::getenv("LLAMA_MOE_RAM_CACHE_MIB");
+            }
+            long long mib = 0;
+            if (moe_tier2_ram_cache::parse_env_i64(env_ram, mib) && mib > 0) {
+                const size_t max_mib = std::numeric_limits<size_t>::max() / (1024ull * 1024ull);
+                if ((unsigned long long) mib <= max_mib) {
+                    size_t b_shift = (mib >= 16384) ? 21 : moe_tier2_ram_cache::DEFAULT_BLOCK_SHIFT;
+                    long long kib = 0;
+                    if (moe_tier2_ram_cache::parse_env_i64(std::getenv("LLAMA_MOE_RAM_CACHE_BLOCK_KIB"), kib)) {
+                        if (kib == 256)       b_shift = 18;
+                        else if (kib == 512)  b_shift = 19;
+                        else if (kib == 1024) b_shift = 20;
+                        else if (kib == 2048) b_shift = 21;
+                    }
+                    bool try_pinned = true;
+                    long long pin_val = 1;
+                    if (moe_tier2_ram_cache::parse_env_i64(std::getenv("LLAMA_MOE_RAM_CACHE_PINNED"), pin_val)) {
+                        try_pinned = pin_val != 0;
+                    }
+                    auto pol = moe_tier2_ram_cache::eviction_policy::CRF_ADMIT;
+                    if (const char * env_pol = std::getenv("LLAMA_MOE_RAM_CACHE_POLICY")) {
+                        if (std::strcmp(env_pol, "lru") == 0) {
+                            pol = moe_tier2_ram_cache::eviction_policy::LRU;
+                        } else if (std::strcmp(env_pol, "crf_admit") == 0) {
+                            pol = moe_tier2_ram_cache::eviction_policy::CRF_ADMIT;
+                        } else if (std::strcmp(env_pol, "crf") == 0) {
+                            pol = moe_tier2_ram_cache::eviction_policy::CRF;
+                        }
+                    }
+                    float hl = 512.0f;
+                    float hl_env = 0.0f;
+                    if (moe_tier2_ram_cache::parse_env_f32(std::getenv("LLAMA_MOE_RAM_CACHE_HALFLIFE"), hl_env) &&
+                            hl_env >= 8.0f && hl_env <= 1e7f) {
+                        hl = hl_env;
+                    }
+                    const size_t want_bytes = (size_t) mib * 1024ull * 1024ull;
+                    const size_t b_size     = 1ull << b_shift;
+                    const size_t slots      = want_bytes / b_size;
+                    if (slots >= (size_t) moe_tier2_ram_cache::MIN_SLOTS) {
+                        const size_t cap_bytes = slots * b_size;
+                        bool t2_ok = false;
+                        if (try_pinned) {
+                            for (const device & d : devices) {
+                                ggml_backend_dev_t dev = ggml_backend_get_device(d.backend);
+                                ggml_backend_buffer_type_t buft = ggml_backend_dev_host_buffer_type(dev);
+                                if (buft != nullptr) {
+                                    ggml_backend_buffer_ptr buf(ggml_backend_buft_alloc_buffer(buft, cap_bytes));
+                                    if (buf) {
+                                        uint8_t * base = (uint8_t *) ggml_backend_buffer_get_base(buf.get());
+                                        if (tier2_ram.init_with_pool(base, cap_bytes, b_shift, pol, hl)) {
+                                            tier2_pinned_buf = std::move(buf);
+                                            t2_ok = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (!t2_ok) {
+                            t2_ok = tier2_ram.init_owned(cap_bytes, b_shift, pol, hl);
+                        }
+                        if (t2_ok) {
+                            uint32_t next_id = 0;
+                            for (const layer & l : layers) {
+                                if (l.ig < 0) {
+                                    continue;
+                                }
+                                for (const ggml_tensor * w : l.experts) {
+                                    if (w != nullptr && tensor_t2_id.find(w) == tensor_t2_id.end()) {
+                                        tensor_t2_id[w] = next_id++;
+                                    }
+                                }
+                            }
+                            LLAMA_LOG_INFO("llama_moe_cache: initialized Tier-2 host-RAM cache: %.2f GiB (%d x %zu KiB %s slots, policy=%s, half_life=%.1f)\n",
+                                tier2_ram.cap_bytes / 1024.0 / 1024.0 / 1024.0,
+                                tier2_ram.n_slots,
+                                tier2_ram.block_size / 1024,
+                                tier2_ram.is_pinned ? "pinned-zero-copy" : "hugepage-prefaulted",
+                                tier2_ram.policy_name(),
+                                tier2_ram.half_life);
+                        } else {
+                            LLAMA_LOG_WARN("llama_moe_cache: failed to allocate %lld MiB Tier-2 host-RAM cache\n", mib);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // the device that caches layer il
@@ -716,17 +813,66 @@ struct llama_moe_cache::impl {
         // upload the missing experts, consecutive experts going to consecutive slots are uploaded together
         auto upload_fills = [&](const layer & target_l, const std::vector<moe_cache_lru::fill> & target_fills) -> size_t {
             size_t uploaded = 0;
+            const bool use_t2 = tier2_ram.enabled() && !target_fills.empty();
+            bool admit_t2 = false;
+            if (use_t2) {
+                size_t total_req = 0;
+                for (size_t ip = 0; ip < target_l.experts.size(); ++ip) {
+                    total_req += target_l.experts[ip]->nb[2] * target_fills.size();
+                }
+                admit_t2 = tier2_ram.begin_step(total_req);
+            }
             for (size_t ip = 0; ip < target_l.experts.size(); ++ip) {
                 const ggml_tensor * w    = target_l.experts[ip];
                 ggml_tensor       * bank = g.banks[ip];
                 const size_t expert_size = w->nb[2];
+                const size_t w_nbytes    = ggml_nbytes(w);
+                const auto   it_t2       = use_t2 ? tensor_t2_id.find(w) : tensor_t2_id.end();
                 for (size_t i = 0; i < target_fills.size();) {
                     size_t n = 1;
                     while (i + n < target_fills.size() && target_fills[i + n].expert == target_fills[i].expert + (int32_t) n && target_fills[i + n].slot == target_fills[i].slot + (int32_t) n) {
                         n++;
                     }
-                    ggml_backend_tensor_set_async(backend, bank, (const uint8_t *) w->data + target_fills[i].expert*expert_size, target_fills[i].slot*expert_size, n*expert_size);
-                    uploaded += n*expert_size;
+                    const size_t src_off   = (size_t) target_fills[i].expert * expert_size;
+                    const size_t dst_off   = (size_t) target_fills[i].slot   * expert_size;
+                    const size_t run_bytes = n * expert_size;
+                    if (!use_t2 || it_t2 == tensor_t2_id.end()) {
+                        ggml_backend_tensor_set_async(backend, bank, (const uint8_t *) w->data + src_off, dst_off, run_bytes);
+                    } else {
+                        const uint32_t t2_id   = it_t2->second;
+                        const size_t   B       = tier2_ram.block_size;
+                        const size_t   B_SHIFT = tier2_ram.block_shift;
+                        size_t done = 0;
+                        while (done < run_bytes) {
+                            const size_t   offs    = src_off + done;
+                            const uint64_t blk     = offs >> B_SHIFT;
+                            const size_t   blk_off = offs & (B - 1);
+                            const size_t   chunk   = std::min(run_bytes - done, B - blk_off);
+                            const uint64_t key     = moe_tier2_ram_cache::make_key(t2_id, blk);
+                            if (uint8_t * hit = tier2_ram.lookup(key)) {
+                                tier2_ram.hits++;
+                                tier2_ram.hit_bytes += chunk;
+                                ggml_backend_tensor_set_async(backend, bank, hit + blk_off, dst_off + done, chunk);
+                            } else {
+                                tier2_ram.misses++;
+                                tier2_ram.miss_bytes += chunk;
+                                const size_t blk_base = (size_t) (blk << B_SHIFT);
+                                const size_t n_valid  = blk_base < w_nbytes ? std::min(B, w_nbytes - blk_base) : 0;
+                                if (admit_t2 && n_valid > 0 && tier2_ram.insert(key, (const uint8_t *) w->data + blk_base, n_valid)) {
+                                    uint8_t * slot_ptr = tier2_ram.peek(key);
+                                    if (slot_ptr != nullptr) {
+                                        ggml_backend_tensor_set_async(backend, bank, slot_ptr + blk_off, dst_off + done, chunk);
+                                    } else {
+                                        ggml_backend_tensor_set_async(backend, bank, (const uint8_t *) w->data + offs, dst_off + done, chunk);
+                                    }
+                                } else {
+                                    ggml_backend_tensor_set_async(backend, bank, (const uint8_t *) w->data + offs, dst_off + done, chunk);
+                                }
+                            }
+                            done += chunk;
+                        }
+                    }
+                    uploaded += run_bytes;
                     for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
                         if (ggml_tensor * scale_bank = g.scale_banks[ip][k]) {
                             const int64_t rows = g.scale_rows[ip][k];
@@ -796,6 +942,19 @@ struct llama_moe_cache::impl {
         }
         if (prefetch_enabled && prefetch_admitted > 0) {
             LLAMA_LOG_INFO("llama_moe_cache: prefetch: %zu experts prefetched, %.2f MiB\n", prefetch_admitted, prefetch_bytes/1024.0/1024.0);
+        }
+        if (tier2_ram.enabled()) {
+            const size_t tot = tier2_ram.hits + tier2_ram.misses;
+            if (tot > 0) {
+                const double hr = 100.0 * tier2_ram.hits / tot;
+                LLAMA_LOG_INFO("llama_moe_cache: tier-2 RAM cache (%.2f GiB, policy=%s): hits = %zu, misses = %zu, hit rate = %.2f%%, bypasses = %zu, ram_served = %.2f MiB, cold_miss = %.2f MiB\n",
+                    tier2_ram.cap_bytes / 1024.0 / 1024.0 / 1024.0,
+                    tier2_ram.policy_name(),
+                    tier2_ram.hits, tier2_ram.misses, hr,
+                    tier2_ram.bypasses,
+                    tier2_ram.hit_bytes / 1024.0 / 1024.0,
+                    tier2_ram.miss_bytes / 1024.0 / 1024.0);
+            }
         }
     }
 };
@@ -930,6 +1089,9 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown()
     }
     if (pimpl->buf_host) {
         res[ggml_backend_buffer_get_type(pimpl->buf_host.get())] += pimpl->buf_host_size;
+    }
+    if (pimpl->tier2_pinned_buf) {
+        res[ggml_backend_buffer_get_type(pimpl->tier2_pinned_buf.get())] += ggml_backend_buffer_get_size(pimpl->tier2_pinned_buf.get());
     }
     return res;
 }

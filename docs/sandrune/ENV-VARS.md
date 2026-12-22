@@ -22,6 +22,7 @@ Checked automatically by `tools/sandrune/preflight_check.py` (`Closes #291`).
 | `SANDRUNE_MOE_K_CONF_THRESH` | `src/llama-graph.cpp` | Router confidence threshold for MO-01 dynamic active-expert `k` pruning |
 | `SANDRUNE_MOE_K_MIN` | `src/llama-graph.cpp` | Minimum active experts floor for MO-01 dynamic `k` pruning |
 | `SANDRUNE_MOE_PREFETCH` | `src/llama-moe-cache.cpp` | Enable MO-03 Markov cross-layer expert prefetch (`1`) |
+| `SANDRUNE_MOE_RAM_CACHE_MIB` | `src/llama-moe-cache.cpp` | Opt-in Tier-2 pinned/hugepage host-RAM block cache size in MiB (alias: `LLAMA_MOE_RAM_CACHE_MIB`) |
 | `SANDRUNE_MTP_CELLS` | `common/speculative.cpp` | Number of Qwen4 MTP speculative cells |
 | `SANDRUNE_MTP_OWN_KV` | `common/speculative.cpp` | Allocate dedicated KV state for Qwen4 MTP head |
 | `SANDRUNE_MTP_SHARE_EMBD` | `src/models/qwen4exp.cpp` | Share main embedding weights with Qwen4 MTP head |

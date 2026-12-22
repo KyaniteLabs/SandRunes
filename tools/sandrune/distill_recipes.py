@@ -24,14 +24,30 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Mapping, Sequence
+import hashlib
 import json
 import math
 import os
 import posixpath
+import re
 import sys
 from typing import Any
 
 SCHEMA = "sandrune.distill_recipes_qt11.v1"
+LOOP_LOCK_SCHEMA = "sandrune.loop_weight_lock.v1"
+LOOP_LOCK_MODES: tuple[str, ...] = ("lock_and_entangle", "lock_and_reinforce")
+_LOOP_LAYER_RE = re.compile(r"^blk\.(\d+)\.")
+_LOOP_ROLE_MULTIPLIERS: dict[str, float] = {
+    "ffn_gate": 1.35,
+    "ffn_up": 1.35,
+    "ffn_down": 1.20,
+    "attn_o": 1.20,
+    "attn_q": 1.10,
+    "attn_k": 1.10,
+    "attn_v": 1.10,
+    "norm": 1.05,
+    "other": 1.00,
+}
 
 ERROR_INVALID_INPUT = "INVALID_INPUT"
 ERROR_INVALID_JSON = "INVALID_JSON"
@@ -1296,6 +1312,187 @@ def plan_lora_merge_export(
     }
 
 
+def _infer_loop_layer_and_role(name: str, entry: Mapping[str, Any]) -> tuple[int, str]:
+    layer = entry.get("layer")
+    if layer is None:
+        m = _LOOP_LAYER_RE.match(name)
+        layer = int(m.group(1)) if m else 0
+    elif isinstance(layer, bool) or not isinstance(layer, int) or layer < 0:
+        raise DistillRecipeError(ERROR_INVALID_INPUT, f"invalid layer for tensor {name!r}: {layer!r}")
+    role = entry.get("role")
+    if role is not None:
+        if not isinstance(role, str) or role not in _LOOP_ROLE_MULTIPLIERS:
+            raise DistillRecipeError(ERROR_INVALID_INPUT, f"invalid role for tensor {name!r}: {role!r}")
+        return int(layer), role
+    if "ffn_gate" in name:
+        return int(layer), "ffn_gate"
+    if "ffn_up" in name:
+        return int(layer), "ffn_up"
+    if "ffn_down" in name:
+        return int(layer), "ffn_down"
+    if "attn_output" in name or "attn_o" in name:
+        return int(layer), "attn_o"
+    if "attn_q" in name:
+        return int(layer), "attn_q"
+    if "attn_k" in name:
+        return int(layer), "attn_k"
+    if "attn_v" in name:
+        return int(layer), "attn_v"
+    if "norm" in name:
+        return int(layer), "norm"
+    return int(layer), "other"
+
+
+def plan_loop_weight_lock(
+    tensors: Sequence[Mapping[str, Any]],
+    *,
+    loop_passes: int = 3,
+    spectral_gain: float = 1.15,
+    lock_fraction: float = 0.05,
+    mode: str = "lock_and_entangle",
+) -> dict[str, Any]:
+    """Plan deterministic zero-LLM weight locks for recurrent looped Transformers (arXiv:2612.35476)."""
+    if isinstance(loop_passes, bool) or not isinstance(loop_passes, int) or not (2 <= loop_passes <= 32):
+        raise DistillRecipeError(ERROR_INVALID_INPUT, f"loop_passes must be an integer in [2, 32] (got {loop_passes!r})")
+    if isinstance(spectral_gain, bool) or not isinstance(spectral_gain, (int, float)) or not math.isfinite(float(spectral_gain)) or float(spectral_gain) <= 0.0:
+        raise DistillRecipeError(ERROR_INVALID_INPUT, f"spectral_gain must be finite and > 0 (got {spectral_gain!r})")
+    if isinstance(lock_fraction, bool) or not isinstance(lock_fraction, (int, float)) or not math.isfinite(float(lock_fraction)) or not (0.0 < float(lock_fraction) <= 0.50):
+        raise DistillRecipeError(ERROR_INVALID_INPUT, f"lock_fraction must be in (0.0, 0.50] (got {lock_fraction!r})")
+    if mode not in LOOP_LOCK_MODES:
+        raise DistillRecipeError(ERROR_INVALID_INPUT, f"mode must be one of {LOOP_LOCK_MODES} (got {mode!r})")
+    if not isinstance(tensors, Sequence) or isinstance(tensors, (str, bytes)) or not tensors:
+        raise DistillRecipeError(ERROR_INVALID_INPUT, "tensors must be a non-empty list of objects")
+
+    rho = float(spectral_gain)
+    amplification = sum(rho ** t for t in range(loop_passes))
+    items: list[dict[str, Any]] = []
+    seen_names: set[str] = set()
+    total_params = 0
+
+    for idx, raw in enumerate(tensors):
+        if not isinstance(raw, Mapping):
+            raise DistillRecipeError(ERROR_INVALID_INPUT, f"tensors[{idx}] must be an object")
+        name = raw.get("name")
+        if not isinstance(name, str) or not name.strip():
+            raise DistillRecipeError(ERROR_INVALID_INPUT, f"tensors[{idx}].name must be a non-empty string")
+        if name in seen_names:
+            raise DistillRecipeError(ERROR_INVALID_INPUT, f"duplicate tensor name {name!r}")
+        seen_names.add(name)
+        n_params = raw.get("n_params")
+        if isinstance(n_params, bool) or not isinstance(n_params, int) or n_params <= 0:
+            raise DistillRecipeError(ERROR_INVALID_INPUT, f"tensors[{idx}].n_params must be a positive integer")
+        readability = raw.get("readability", 1.0)
+        if isinstance(readability, bool) or not isinstance(readability, (int, float)) or not math.isfinite(float(readability)) or float(readability) < 0.0:
+            raise DistillRecipeError(ERROR_INVALID_INPUT, f"tensors[{idx}].readability must be finite and >= 0")
+        layer, role = _infer_loop_layer_and_role(name, raw)
+        mult = _LOOP_ROLE_MULTIPLIERS[role]
+        score = float(readability) * amplification * mult
+        total_params += n_params
+        items.append({
+            "name": name,
+            "layer": layer,
+            "role": role,
+            "n_params": n_params,
+            "readability": float(readability),
+            "role_multiplier": mult,
+            "score": score,
+        })
+
+    budget_params = max(1, int(math.floor(total_params * float(lock_fraction))))
+    by_layer_role: dict[tuple[int, str], dict[str, Any]] = {}
+    for it in items:
+        if it["role"] in ("ffn_gate", "ffn_up"):
+            by_layer_role[(it["layer"], it["role"])] = it
+
+    ranked = sorted(items, key=lambda x: (-x["score"], x["name"]))
+    allocated: dict[str, int] = {}
+    entangled_reason: dict[str, bool] = {}
+    remaining = budget_params
+    coupled_swiglu_pairs: list[list[str]] = []
+
+    if mode == "lock_and_entangle":
+        visited: set[str] = set()
+        for it in ranked:
+            if remaining <= 0:
+                break
+            name = it["name"]
+            if name in visited:
+                continue
+            partner_role = "ffn_up" if it["role"] == "ffn_gate" else ("ffn_gate" if it["role"] == "ffn_up" else None)
+            partner = by_layer_role.get((it["layer"], partner_role)) if partner_role else None
+            if partner is not None and partner["name"] not in visited and remaining >= 2:
+                pair_share = min(remaining, max(2, min(it["n_params"] + partner["n_params"], max(2, int(round(budget_params * 0.5))))))
+                half = max(1, pair_share // 2)
+                alloc_a = min(it["n_params"], half)
+                alloc_b = min(partner["n_params"], min(remaining - alloc_a, pair_share - alloc_a))
+                if alloc_b == 0 and alloc_a >= 2:
+                    alloc_a -= 1
+                    alloc_b = 1
+                if alloc_a > 0 and alloc_b > 0:
+                    allocated[name] = alloc_a
+                    allocated[partner["name"]] = alloc_b
+                    entangled_reason[name] = True
+                    entangled_reason[partner["name"]] = True
+                    remaining -= alloc_a + alloc_b
+                    visited.add(name)
+                    visited.add(partner["name"])
+                    coupled_swiglu_pairs.append(sorted([name, partner["name"]]))
+                    continue
+            take = min(remaining, it["n_params"])
+            if take > 0:
+                allocated[name] = take
+                entangled_reason[name] = False
+                remaining -= take
+                visited.add(name)
+    else:
+        for it in ranked:
+            if remaining <= 0:
+                break
+            take = min(remaining, it["n_params"])
+            if take > 0:
+                allocated[it["name"]] = take
+                entangled_reason[it["name"]] = False
+                remaining -= take
+
+    locked_entries: list[dict[str, Any]] = []
+    locked_params = 0
+    for it in ranked:
+        cnt = allocated.get(it["name"], 0)
+        if cnt <= 0:
+            continue
+        locked_params += cnt
+        entry: dict[str, Any] = {
+            "name": it["name"],
+            "layer": it["layer"],
+            "role": it["role"],
+            "locked_params": cnt,
+            "tensor_params": it["n_params"],
+            "tensor_lock_fraction": round(cnt / float(it["n_params"]), 6),
+            "score": round(it["score"], 6),
+            "entangled_pair": bool(entangled_reason.get(it["name"], False)),
+        }
+        if mode == "lock_and_reinforce":
+            entry["reinforcement_weight"] = round(amplification, 6)
+        locked_entries.append(entry)
+
+    body: dict[str, Any] = {
+        "schema": LOOP_LOCK_SCHEMA,
+        "loop_passes": loop_passes,
+        "spectral_gain": round(rho, 6),
+        "amplification_factor": round(amplification, 6),
+        "mode": mode,
+        "target_lock_fraction": round(float(lock_fraction), 6),
+        "actual_lock_fraction": round(locked_params / float(total_params), 6),
+        "total_params": total_params,
+        "locked_params": locked_params,
+        "coupled_swiglu_pairs": coupled_swiglu_pairs,
+        "locked_entries": locked_entries,
+    }
+    digest = hashlib.sha256(dumps_strict_json(body, indent=None).encode("utf-8")).hexdigest()
+    body["sha256"] = digest
+    return body
+
+
 def _require_mapping_payload(data: Any, ctx: str) -> Mapping[str, Any]:
     if not isinstance(data, Mapping):
         raise DistillRecipeError(
@@ -1377,6 +1574,14 @@ def _build_parser() -> _StrictArgumentParser:
     p_merge.add_argument("--out-gguf", default=None)
     p_merge.add_argument("--scale", default="1.0")
     p_merge.add_argument("--json", action="store_true")
+
+    p_lock = sub.add_parser("lock", help="Plan deterministic loop Transformer weight locks (arXiv:2612.35476)")
+    p_lock.add_argument("--in-json", dest="in_json", required=True)
+    p_lock.add_argument("--loop-passes", default="3")
+    p_lock.add_argument("--spectral-gain", default="1.15")
+    p_lock.add_argument("--lock-fraction", default="0.05")
+    p_lock.add_argument("--mode", default="lock_and_entangle")
+    p_lock.add_argument("--json", action="store_true")
 
     return parser
 
@@ -1488,6 +1693,23 @@ def _run_merge_cmd(args: argparse.Namespace) -> dict[str, Any]:
     )
 
 
+def _run_lock_cmd(args: argparse.Namespace) -> dict[str, Any]:
+    raw = load_strict_json_file(args.in_json)
+    if isinstance(raw, list):
+        tensors: Any = raw
+    elif isinstance(raw, Mapping) and "tensors" in raw:
+        tensors = raw["tensors"]
+    else:
+        raise DistillRecipeError(ERROR_INVALID_INPUT, "lock input JSON must be a list or an object with 'tensors'")
+    return plan_loop_weight_lock(
+        tensors,
+        loop_passes=_parse_cli_int(args.loop_passes, "loop_passes"),
+        spectral_gain=_parse_cli_number(args.spectral_gain, "spectral_gain"),
+        lock_fraction=_parse_cli_number(args.lock_fraction, "lock_fraction"),
+        mode=args.mode,
+    )
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     try:
         parser = _build_parser()
@@ -1498,6 +1720,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             result = _run_eval_cmd(args)
         elif args.command == "merge":
             result = _run_merge_cmd(args)
+        elif args.command == "lock":
+            result = _run_lock_cmd(args)
         else:
             raise DistillRecipeError(ERROR_INVALID_INPUT, f"unknown command {args.command!r}")
 
@@ -1514,6 +1738,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(
                 f"schema={result['schema']} verdict={result['verdict']} "
                 f"kl={result['kl_divergence']:.6f} ppl_delta_pct={result['ppl_delta_pct']:.4f}"
+            )
+        elif args.command == "lock":
+            print(
+                f"schema={result['schema']} mode={result['mode']} "
+                f"loop_passes={result['loop_passes']} locked={result['locked_params']}/{result['total_params']} "
+                f"({result['actual_lock_fraction']:.4f}) pairs={len(result['coupled_swiglu_pairs'])}"
             )
         else:
             print(

@@ -652,6 +652,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           TAG="${{ inputs.tag || github.ref_name }}"
@@ -661,8 +662,8 @@ jobs:
           test "${ARCHIVE_COUNT}" -ge 12
           find . -maxdepth 1 -type f -name '*.sha256' | sort | xargs cat > SHA256SUMS.txt
           cat SHA256SUMS.txt
-          if ! gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release create "${TAG}" --title "SandRunes ${TAG}" --draft --generate-notes
+          if ! gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release create "${TAG}" --repo "${GITHUB_REPOSITORY}" --verify-tag --title "SandRunes ${TAG}" --draft --generate-notes
           fi
-          gh release upload "${TAG}" * --clobber
-          gh release edit "${TAG}" --draft=false
+          gh release upload "${TAG}" --repo "${GITHUB_REPOSITORY}" * --clobber
+          gh release edit "${TAG}" --repo "${GITHUB_REPOSITORY}" --draft=false

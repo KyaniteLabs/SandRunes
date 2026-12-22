@@ -64,6 +64,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 import heapq
 import json
@@ -1161,6 +1162,50 @@ def format_plan(receipt: dict[str, Any]) -> str:
     lines.append("llama-quantize command:")
     lines.append("  " + receipt["quantize_command"])
     return "\n".join(lines)
+
+
+_FEED_MOE_TENSOR_RE = re.compile(r"^blk\.(\d+)\.ffn_(?:gate|up|down|gate_up)_exps(?:\.\d+)?\.weight$")
+
+
+def apply_feed_layer_sensitivities(
+    tensors: Sequence[TensorInput | Mapping[str, Any]],
+    layer_routers: Mapping[int, Sequence[Sequence[float]]],
+    *,
+    top_k: int = 2,
+    samples_per_expert: int = 4,
+) -> list[TensorInput | dict[str, Any]]:
+    """Assign normalized corpus-free FEED router-boundary sensitivities to MoE FFN tensors."""
+    if not layer_routers:
+        return [t if isinstance(t, TensorInput) else dict(t) for t in tensors]
+    import feed_moe_calibrator  # noqa: E402
+
+    raw_sens: dict[int, float] = {}
+    for il, router_w in sorted(layer_routers.items()):
+        cal = feed_moe_calibrator.generate_feed_calibration(
+            router_w,
+            top_k=top_k,
+            samples_per_expert=samples_per_expert,
+        )
+        raw_sens[int(il)] = float(cal["feed_sensitivity"])
+    mean_sens = sum(raw_sens.values()) / float(len(raw_sens)) if raw_sens else 1.0
+    norm_factor = mean_sens if mean_sens > 0.0 else 1.0
+    norm_sens = {il: val / norm_factor for il, val in raw_sens.items()}
+
+    out: list[TensorInput | dict[str, Any]] = []
+    for t in tensors:
+        name = t.name if isinstance(t, TensorInput) else str(t.get("name") or "")
+        m = _FEED_MOE_TENSOR_RE.match(name)
+        if m is not None and int(m.group(1)) in norm_sens:
+            s_val = round(norm_sens[int(m.group(1))], 6)
+            if isinstance(t, TensorInput):
+                out.append(replace(t, raw_sensitivity=s_val, sensitivity=s_val))
+            else:
+                updated = dict(t)
+                updated["sensitivity"] = s_val
+                out.append(updated)
+        else:
+            out.append(t if isinstance(t, TensorInput) else dict(t))
+    return out
 
 
 def spec_from_gguf(
