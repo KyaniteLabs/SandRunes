@@ -44,32 +44,40 @@ import SwiftUI
         _model = StateObject(wrappedValue: model)
     }
 
-    public var body: some View {
+    private var baseAppView: some View {
         SandruneMobileAppView(viewModel: model)
             .environment(\.sandruneDictation, toggleDictation)
             .environment(\.sandruneVoiceListening, voice.state == .listening)
-            .onChange(of: model.promptDraft) { draft in
+            .onChange(of: model.promptDraft) { (draft: String) in
                 if draft != expectedDraft { voice.cancel() }
             }
-            .onChange(of: model.loadedModelID) { id in
+            .onChange(of: model.loadedModelID) { (id: String?) in
                 savedID = id ?? ""
             }
-            .onChange(of: model.contextSize) { val in
+    }
+
+    private var tunePersistedView: some View {
+        baseAppView
+            .onChange(of: model.contextSize) { (val: UInt32) in
                 UserDefaults.standard.set(Int(val), forKey: "sandrune.tune.contextSize")
             }
-            .onChange(of: model.maxTokens) { val in
+            .onChange(of: model.maxTokens) { (val: Int32) in
                 UserDefaults.standard.set(Int(val), forKey: "sandrune.tune.maxTokens")
             }
-            .onChange(of: model.temperature) { val in
+            .onChange(of: model.temperature) { (val: Float) in
                 UserDefaults.standard.set(Double(val), forKey: "sandrune.tune.temperature")
             }
-            .onChange(of: model.useCustomRemoteSampling) { val in
+    }
+
+    public var body: some View {
+        tunePersistedView
+            .onChange(of: model.useCustomRemoteSampling) { (val: Bool) in
                 UserDefaults.standard.set(val, forKey: "sandrune.tune.useCustomRemoteSampling")
             }
-            .onChange(of: model.appearance) { appearance in
+            .onChange(of: model.appearance) { (appearance: SilicaAppearance) in
                 UserDefaults.standard.set(appearance.rawValue, forKey: "phoneTheme")
             }
-            .onChange(of: phase) { phase in
+            .onChange(of: phase) { (phase: ScenePhase) in
                 if phase == .background || (phase == .inactive && voice.state == .listening) {
                     voice.cancel()
                 } else if phase == .active {
