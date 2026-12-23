@@ -31,26 +31,35 @@ WHITESPACE_RE = re.compile(r"\s+")
 # Sustained memory bandwidth lookup (GB/s).
 # Apple Silicon entries require an Apple/Honeykrisp/MTL device context so NVIDIA
 # SKUs such as "Tesla M40" never collide with "M4".
-APPLE_GPU_BANDWIDTH_GBS: dict[str, float] = {
-    "M5 Max": 465.0,
-    "M5 Pro": 235.0,
-    "M5": 130.0,
-    "M4 Max": 464.0,
-    "M4 Pro": 232.0,
-    "M4": 102.0,
-    "M3 Ultra": 680.0,
-    "M3 Max": 340.0,
-    "M3 Pro": 127.5,
-    "M3": 85.0,
-    "M2 Ultra": 680.0,
-    "M2 Max": 340.0,
-    "M2 Pro": 170.0,
-    "M2": 85.0,
-    "M1 Ultra": 680.0,
-    "M1 Max": 340.0,
-    "M1 Pro": 168.6,
-    "M1": 58.0,
-}
+try:
+    from .hardware import APPLE_SUSTAINED_BW_GBS as _HW_APPLE_SUSTAINED_BW_GBS
+except ImportError:
+    try:
+        from hardware import APPLE_SUSTAINED_BW_GBS as _HW_APPLE_SUSTAINED_BW_GBS
+    except ImportError:
+        import importlib.util as _importlib_util
+        import sys as _sys
+
+        _hw_path = Path(__file__).resolve().parent / "hardware.py"
+        if _hw_path.is_file():
+            _hw_spec = _importlib_util.spec_from_file_location("_sandrune_model_rec_hardware", _hw_path)
+            if _hw_spec is None or _hw_spec.loader is None:
+                raise
+            _hw_mod = _importlib_util.module_from_spec(_hw_spec)
+            _sys.modules.setdefault("_sandrune_model_rec_hardware", _hw_mod)
+            _hw_spec.loader.exec_module(_hw_mod)
+            _HW_APPLE_SUSTAINED_BW_GBS = _hw_mod.APPLE_SUSTAINED_BW_GBS
+        else:
+            # Single-file hermetic fallback when packaged without sibling hardware.py.
+            _HW_APPLE_SUSTAINED_BW_GBS = {
+                "M5 Max": 465.0, "M5 Pro": 235.0, "M5": 130.0,
+                "M4 Max": 464.0, "M4 Pro": 232.0, "M4": 106.5,
+                "M3 Ultra": 680.0, "M3 Max": 340.0, "M3 Pro": 127.5, "M3": 85.0,
+                "M2 Ultra": 680.0, "M2 Max": 340.0, "M2 Pro": 170.0, "M2": 85.0,
+                "M1 Ultra": 680.0, "M1 Max": 340.0, "M1 Pro": 168.6, "M1": 58.0,
+            }
+
+APPLE_GPU_BANDWIDTH_GBS: dict[str, float] = dict(_HW_APPLE_SUSTAINED_BW_GBS)
 
 NON_APPLE_GPU_BANDWIDTH_GBS: dict[str, float] = {
     # NVIDIA Blackwell / Ada / Ampere / Turing / Datacenter / Jetson

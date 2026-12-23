@@ -50,7 +50,7 @@ class TestModelRecommender(unittest.TestCase):
         bw_m4_max, src_max = mr.lookup_gpu_bandwidth("Apple M4 Max (Honeykrisp)")
         bw_m4, src_m4 = mr.lookup_gpu_bandwidth("Apple M4 (Honeykrisp)")
         self.assertEqual(bw_m4_max, 464.0)
-        self.assertEqual(bw_m4, 102.0)
+        self.assertEqual(bw_m4, 106.5)
         self.assertIn("M4 Max", src_max)
         self.assertIn("M4", src_m4)
 

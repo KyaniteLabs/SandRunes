@@ -386,7 +386,7 @@ class CommandLine(unittest.TestCase):
             shutil.copy2(TOOLS / "sandrune", script)
             modules = root / "usr/share/sandrune/python/tools/sandrune"
             modules.mkdir(parents=True)
-            for filename in ("model_recommender.py", "code_mode.py"):
+            for filename in ("model_recommender.py", "code_mode.py", "hardware.py"):
                 shutil.copy2(TOOLS / filename, modules / filename)
             code = 'sr.recommend(task="coding", mem_gib=24, bw_gbs=102)["best"]["name"]'
             for env in ({}, {"SANDRUNE_PYTHON_DIR": str(modules.parents[1])}):

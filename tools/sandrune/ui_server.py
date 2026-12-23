@@ -78,8 +78,6 @@ _HOSTNAME_RE = re.compile(
     r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\Z"
 )
 _ALIAS_CLEAN_RE = re.compile(r"[^A-Za-z0-9._-]+")
-_TUI_MODULE_CACHE: Any = None
-_TUI_LOAD_LOCK = threading.Lock()
 _CLI_MODULE_CACHE: Any = None
 _CLI_LOAD_LOCK = threading.Lock()
 _CODE_LOAD_LOCK = threading.Lock()
@@ -803,25 +801,31 @@ def ui_uninstall(prefix: str | None = None) -> dict[str, Any]:
     }
 
 
-def _load_tui_probe_module() -> Any:
-    global _TUI_MODULE_CACHE
-    if _TUI_MODULE_CACHE is not None:
-        return _TUI_MODULE_CACHE
-    with _TUI_LOAD_LOCK:
-        if _TUI_MODULE_CACHE is not None:
-            return _TUI_MODULE_CACHE
-        tui_path = Path(__file__).resolve().parent / "sandrune-tui"
-        if not tui_path.is_file():
-            return None
-        loader = importlib.machinery.SourceFileLoader("_sandrune_tui_probes", str(tui_path))
-        spec = importlib.util.spec_from_loader("_sandrune_tui_probes", loader)
-        if spec is None:
-            return None
-        mod = importlib.util.module_from_spec(spec)
-        sys.modules["_sandrune_tui_probes"] = mod
-        loader.exec_module(mod)
-        _TUI_MODULE_CACHE = mod
-        return mod
+def _load_hardware_module() -> Any:
+    try:
+        from . import hardware as _hw
+        return _hw
+    except ImportError:
+        pass
+    try:
+        import hardware as _hw
+        return _hw
+    except ImportError:
+        pass
+    hw_path = Path(__file__).resolve().parent / "hardware.py"
+    if not hw_path.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location("_sandrune_ui_hardware", hw_path)
+    if spec is None or spec.loader is None:
+        return None
+    _hw = importlib.util.module_from_spec(spec)
+    sys.modules.setdefault("_sandrune_ui_hardware", _hw)
+    spec.loader.exec_module(_hw)
+    return _hw
+
+
+_hardware = _load_hardware_module()
+
 
 
 def _safe_alias_from_name(display_name: str) -> str:
@@ -887,7 +891,7 @@ class LiveProbeProvider:
             return self._cached_vk
 
     def get_status(self) -> dict[str, Any]:
-        tui = _load_tui_probe_module()
+        tui = _hardware
         if tui is None:
             return {
                 "service": "sandrune-ui",
@@ -956,7 +960,7 @@ class LiveProbeProvider:
         }
 
     def get_models(self) -> dict[str, Any]:
-        tui = _load_tui_probe_module()
+        tui = _hardware
         if tui is None:
             return {"memory": {"total_gib": 0.0, "available_gib": 0.0, "safe_budget_gib": 8.0}, "model_dirs": [], "models": []}
         mem = tui.get_mem_info()
@@ -987,7 +991,7 @@ class LiveProbeProvider:
         }
 
     def get_evolve(self) -> dict[str, Any]:
-        tui = _load_tui_probe_module()
+        tui = _hardware
         if tui is None:
             return {
                 "has_runs": False,
@@ -1129,7 +1133,7 @@ class LiveProbeProvider:
             return None
 
     def get_fleet(self) -> dict[str, Any]:
-        tui = _load_tui_probe_module()
+        tui = _hardware
         machines: list[dict[str, Any]] = []
         if tui is not None:
             vk = self._get_vulkan(tui)
@@ -2109,7 +2113,12 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json(200, rec, head_only=head_only)
             elif route == CODE_SDK_ROUTE:
                 try:
-                    manifest = _load_code_mode().get_sdk_manifest()
+                    _cm = _load_code_mode()
+                    manifest = dict(_cm.get_sdk_manifest())
+                    if hasattr(_cm, "sandbox_capabilities"):
+                        _sb = _cm.sandbox_capabilities()
+                        manifest["sandbox"] = _sb
+                        manifest["usable"] = bool(_sb.get("usable", False))
                 except CodeModeUnavailable as exc:
                     self._send_json(
                         503,
