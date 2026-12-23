@@ -18618,26 +18618,26 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const 
             return ctx->device->pipeline_lightning_indexer_f32[src1->type];
         }
         return nullptr;
-    case GGML_OP_GATED_DELTA_NET:
-        if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
-            const uint32_t S_v = dst->src[2]->ne[0];
-            const uint32_t kda = (dst->src[3]->ne[0] == (int64_t)S_v) ? 1 : 0;
-            const uint32_t rep = dst->src[6] != nullptr ? 1 : 0;
-            uint32_t si;
-            switch (S_v) {
-                case 16:  si = 0; break;
-                case 32:  si = 1; break;
-                case 64:  si = 2; break;
-                case 128: si = 3; break;
-                default: return nullptr;
+        case GGML_OP_GATED_DELTA_NET:
+            if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
+                const uint32_t S_k = (uint32_t)dst->src[0]->ne[0];
+                const uint32_t kda = (dst->src[3]->ne[0] == (int64_t)S_k) ? 1 : 0;
+                const uint32_t rep = dst->src[6] != nullptr ? 1 : 0;
+                uint32_t si;
+                switch (S_k) {
+                    case 16:  si = 0; break;
+                    case 32:  si = 1; break;
+                    case 64:  si = 2; break;
+                    case 128: si = 3; break;
+                    default: return nullptr;
+                }
+                const int64_t n_tokens = dst->src[2]->ne[2];
+                if (n_tokens <= 8 && ctx->device->pipeline_gated_delta_net_decode[si][kda][rep]) {
+                    return ctx->device->pipeline_gated_delta_net_decode[si][kda][rep];
+                }
+                return ctx->device->pipeline_gated_delta_net[si][kda][rep];
             }
-            const int64_t n_tokens = dst->src[2]->ne[2];
-            if (n_tokens <= 8 && ctx->device->pipeline_gated_delta_net_decode[si][kda][rep]) {
-                return ctx->device->pipeline_gated_delta_net_decode[si][kda][rep];
-            }
-            return ctx->device->pipeline_gated_delta_net[si][kda][rep];
-        }
-        return nullptr;
+            return nullptr;
     case GGML_OP_SSM_SCAN:
         if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
             const uint32_t d_state = src0->ne[0];
@@ -19846,12 +19846,13 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, 
 
     GGML_ASSERT(dst->buffer != nullptr);
 
+    const uint32_t S_k      = (uint32_t)src_q->ne[0];
     const uint32_t S_v      = (uint32_t)src_v->ne[0];
     const uint32_t H        = (uint32_t)src_v->ne[1];
     const uint32_t n_tokens = (uint32_t)src_v->ne[2];
     const uint32_t n_seqs   = (uint32_t)src_v->ne[3];
 
-    // K (snapshot slot count) is an op param; state holds s0 only [S_v, S_v, H, n_seqs].
+    // K (snapshot slot count) is an op param; state holds s0 only [S_k, S_v, H, n_seqs].
     const uint32_t K = (uint32_t)ggml_get_op_params_i32(dst, 0);
 
     const uint32_t s_off = S_v * H * n_tokens * n_seqs;
@@ -19948,7 +19949,7 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, 
     const uint32_t neq1 = (uint32_t)src_q->ne[1];
     const uint32_t rq3  = (uint32_t)(src_v->ne[3] / src_q->ne[3]);
 
-    const float scale = 1.0f / sqrtf((float)S_v);
+    const float scale = 1.0f / sqrtf((float)S_k);
     const vk_op_gated_delta_net_push_constants pc = {
         H, n_tokens, n_seqs, s_off,
         sq1, sq2, sq3,
@@ -19969,6 +19970,7 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, 
         src_pgb ? (uint32_t)(src_pgb->nb[1] / sizeof(float)) : 0u,
         src_pgb ? (uint32_t)(src_pgb->nb[2] / sizeof(float)) : 0u,
         src_pgb ? (uint32_t)(src_pgb->nb[3] / sizeof(float)) : 0u,
+        S_v,
     };
 
     // State snapshots go to a dedicated binding. Unfused it is the dst tensor advanced past the core
@@ -26300,7 +26302,7 @@ static bool ggml_vk_can_fuse_gdn_cache(const ggml_backend_vk_context * ctx, cons
     const int64_t K        = ggml_get_op_params_i32(gdn, 0);
     const size_t  tail_off = ggml_row_size(GGML_TYPE_F32, S_v * H * n_tokens * n_seqs);
 
-    const int64_t D         = S_v * S_v * H;
+    const int64_t D         = gdn->src[0]->ne[0] * S_v * H;
     const int64_t n_written = std::min<int64_t>(n_tokens, K);
 
     const ggml_tensor * src = cpy->src[0]; // gdn snapshot tail view
@@ -30872,8 +30874,9 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
             }
         case GGML_OP_GATED_DELTA_NET:
             {
-                const uint32_t S_v = op->src[2]->ne[0];
-                if (S_v != 16 && S_v != 32 && S_v != 64 && S_v != 128) {
+                const int64_t S_k = op->src[0]->ne[0];
+                const int64_t S_v = op->src[2]->ne[0];
+                if ((S_k != 16 && S_k != 32 && S_k != 64 && S_k != 128) || S_v <= 0 || S_v > 65535) {
                     return false;
                 }
                 for (int i = 0; i < 6; i++) {

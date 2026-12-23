@@ -208,7 +208,7 @@ def verify_source_contracts(sources: dict[str, str]) -> None:
     require(re.search(r"layout\s*\(\s*binding\s*=\s*11\s*\)\s*buffer\s+StateOutBuf\s*\{\s*FLOAT_TYPE\s+data_state_out\[\]\s*;\s*\}\s*;", base) is not None,
             "gated_delta_net.comp must declare StateOutBuf at binding 11")
     require("data_dst[s_off" not in base and "s_off +" not in base, "gated_delta_net.comp snapshot writes must not address the dst tail")
-    require(len(re.findall(r"data_state_out\[state_out_base \+ col \* S_V \+ row_index\(r, lane\)\] = s_shard\[r\];", base)) == 3,
+    require(len(re.findall(r"data_state_out\[state_out_base \+ col \* S_K \+ row_index\(r, lane\)\] = s_shard\[r\];", base)) == 3,
             "gated_delta_net.comp must have 3 state_out snapshot stores")
     require(len(re.findall(r"const uint slot_base = uint\(target_slot\) \* state_size_per_snap \+ state_out_base;", base)) == 2,
             "gated_delta_net.comp slot stores must drop s_off")
@@ -250,21 +250,21 @@ def z3_verify_layout_equivalence() -> None:
     """Prove the fused state_out store lands exactly where the elided cpy would have put it,
     stays in bounds, and never collides across (slot, seq, head, col, row)."""
     s = z3.Solver()
-    S_v, H, n_seqs, n_tokens, K = z3.Ints("S_v H n_seqs n_tokens K")
+    S_k, S_v, H, n_seqs, n_tokens, K = z3.Ints("S_k S_v H n_seqs n_tokens K")
     slot, seq, head, col, row = z3.Ints("slot seq head col row")
-    s.add(S_v >= 1, H >= 1, n_seqs >= 1, n_tokens >= 1, K >= 1)
-    D = S_v * S_v * H
+    s.add(S_k >= 1, S_v >= 1, H >= 1, n_seqs >= 1, n_tokens >= 1, K >= 1)
+    D = S_k * S_v * H
     n_written = z3.If(n_tokens < K, n_tokens, K)
-    state_size = S_v * S_v
+    state_size = S_k * S_v
     state_size_per_snap = state_size * H * n_seqs
     state_out_base = (seq * H + head) * state_size
-    s.add(z3.And(slot >= 0, slot < n_written, seq >= 0, seq < n_seqs, head >= 0, head < H, col >= 0, col < S_v, row >= 0, row < S_v))
+    s.add(z3.And(slot >= 0, slot < n_written, seq >= 0, seq < n_seqs, head >= 0, head < H, col >= 0, col < S_v, row >= 0, row < S_k))
 
     # unfused: tail store, then the cpy's linear remap through the cache view [D, n_seqs, n_written]
-    tail_index = S_v * H * n_tokens * n_seqs + slot * state_size_per_snap + state_out_base + col * S_v + row
-    cache_linear = slot * (D * n_seqs) + seq * D + head * state_size + col * S_v + row
+    tail_index = S_v * H * n_tokens * n_seqs + slot * state_size_per_snap + state_out_base + col * S_k + row
+    cache_linear = slot * (D * n_seqs) + seq * D + head * state_size + col * S_k + row
     # fused: store directly into the cache binding
-    fused_index = slot * state_size_per_snap + state_out_base + col * S_v + row
+    fused_index = slot * state_size_per_snap + state_out_base + col * S_k + row
 
     # P1: address equivalence for every written element
     s.push()
@@ -283,11 +283,11 @@ def z3_verify_layout_equivalence() -> None:
     require(s.check() == z3.unsat, "P2 failed: fused snapshot store escapes the cache view")
     s.pop()
 
-    # P3: injective over (slot, seq, head, col, row) given D = S_v^2 H, i.e. no two written elements collide
+    # P3: injective over (slot, seq, head, col, row) given D = S_k * S_v * H, i.e. no two written elements collide
     s.push()
     slot2, seq2, head2, col2, row2 = z3.Ints("slot2 seq2 head2 col2 row2")
-    s.add(z3.And(slot2 >= 0, slot2 < n_written, seq2 >= 0, seq2 < n_seqs, head2 >= 0, head2 < H, col2 >= 0, col2 < S_v, row2 >= 0, row2 < S_v))
-    s.add(fused_index == slot2 * state_size_per_snap + (seq2 * H + head2) * state_size + col2 * S_v + row2)
+    s.add(z3.And(slot2 >= 0, slot2 < n_written, seq2 >= 0, seq2 < n_seqs, head2 >= 0, head2 < H, col2 >= 0, col2 < S_v, row2 >= 0, row2 < S_k))
+    s.add(fused_index == slot2 * state_size_per_snap + (seq2 * H + head2) * state_size + col2 * S_k + row2)
     s.add(z3.Or(slot != slot2, seq != seq2, head != head2, col != col2, row != row2))
     require(s.check() == z3.unsat, "P3 failed: two distinct snapshot elements map to one cache index")
     s.pop()
@@ -322,7 +322,7 @@ def run_negative_mutation_self_tests(sources: dict[str, str]) -> int:
          lambda t: t.replace("{src_buf[0], src_buf[1], src_buf[2], src_buf[3], src_buf[4], src_buf[5], dst_buf,\n             src_buf[6], src_buf[7], src_buf[8], src_buf[9]},",
                               "{src_buf[0], src_buf[1], src_buf[2], src_buf[3], src_buf[4], src_buf[5], dst_buf,\n             src_buf[6], src_buf[7], src_buf[8], src_buf[9], state_out_buf},")),
         ("tail store restored in base shader", "shader_base",
-         lambda t: t.replace("data_state_out[state_out_base + col * S_V + row_index(r, lane)] = s_shard[r];",
+         lambda t: t.replace("data_state_out[state_out_base + col * S_K + row_index(r, lane)] = s_shard[r];",
                              "data_dst[s_off + state_out_base + col * S_V + row_index(r, lane)] = s_shard[r];", 1)),
     )
     n_ok = 0
