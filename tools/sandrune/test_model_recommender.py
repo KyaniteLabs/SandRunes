@@ -726,5 +726,43 @@ class LatestCatalogTests(unittest.TestCase):
         )
         self.assertEqual(mr.classify_accelerator(m1), "apple_agx_m1")
 
+    def test_compact_quant_tags_without_underscore(self) -> None:
+        self.assertEqual(mr.infer_quant_tag("MiniCPM5-15B-A2.5B-SH-Agent-IQ4XS-Q8Spine-8.0G.gguf"), "IQ4_XS")
+        self.assertEqual(mr.infer_quant_tag("Qwen4-35B-A3B-12GB-IQ2XXS-192E-GGUF"), "IQ2_XXS")
+        self.assertEqual(mr.infer_quant_tag("model-Q4KM.gguf"), "Q4_K_M")
+        self.assertEqual(mr.infer_quant_tag("model-Q80.gguf"), "Q8_0")
+        self.assertEqual(mr.infer_quant_tag("model-IQ1M.gguf"), "Q1_0")
+
+    def test_local_discovery_prefers_attention_key_length_for_head_dim(self) -> None:
+        import importlib.machinery
+        import importlib.util
+
+        loader = importlib.machinery.SourceFileLoader("sr_cli_kd", str(TOOLS_DIR / "sandrune"))
+        spec = importlib.util.spec_from_loader("sr_cli_kd", loader)
+        assert spec is not None and spec.loader is not None
+        cli_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cli_mod)
+
+        with tempfile.TemporaryDirectory() as td:
+            model_file = Path(td) / "MiniCPM5-Test-IQ4XS.gguf"
+            _write_minimal_gguf(model_file, arch="minicpm5_moe", size_pad=1024)
+            fake_meta = {
+                "_version": 3,
+                "general.architecture": "minicpm5_moe",
+                "minicpm5_moe.block_count": 28,
+                "minicpm5_moe.embedding_length": 2048,
+                "minicpm5_moe.attention.head_count": 32,
+                "minicpm5_moe.attention.head_count_kv": 2,
+                "minicpm5_moe.attention.key_length": 128,
+                "minicpm5_moe.expert_count": 160,
+                "minicpm5_moe.expert_used_count": 16,
+            }
+            with mock.patch.object(cli_mod, "read_gguf_metadata", return_value=fake_meta):
+                entries = cli_mod._discover_local_model_entries(models_dir=td)
+            matched = [e for e in entries if e["name"] == "MiniCPM5-Test-IQ4XS.gguf"]
+            self.assertEqual(len(matched), 1)
+            self.assertEqual(matched[0]["head_dim"], 128)
+            self.assertEqual(mr.infer_quant_tag(matched[0]["name"]), "IQ4_XS")
+
 if __name__ == "__main__":
     unittest.main()

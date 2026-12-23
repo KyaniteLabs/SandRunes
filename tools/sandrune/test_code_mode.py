@@ -732,6 +732,43 @@ class CommandLine(unittest.TestCase):
         ):
             self.assertIn(f'"{var}"', cli_src, f"Missing {var} in SANDRUNE_OVERRIDE_VARS")
 
+    def test_import_sr_noop_xml_fallback_and_ceiling_inventory(self):
+        # 1. Reflexive `import sr` / `import mcp` strip cleanly; `import os` and `import sr as s` still fail.
+        rep_ok = cm.execute_code("import sr\nimport mcp\nprint(sr.status()['ok'])", host_handlers={"status": lambda: {"ok": True}})
+        self.assertTrue(rep_ok["ok"], rep_ok)
+        self.assertEqual(rep_ok["stdout"], "True\n")
+        for bad_imp in ("import os", "import sr as s", "from sr import status"):
+            rep_bad = cm.execute_code(bad_imp)
+            self.assertFalse(rep_bad["ok"], bad_imp)
+            self.assertIn("restricted import", rep_bad["error"])
+
+        # 2. OpenBMB XML tool-call fallback in extract_python_blocks / extract_tool_python_blocks.
+        xml_sdk = '<function name="python"><param name="code"><![CDATA[print(sr.status()["coopmat"])]]></param></function>'
+        self.assertEqual(cm.extract_python_blocks(xml_sdk), ['print(sr.status()["coopmat"])'])
+        self.assertEqual(cm.extract_tool_python_blocks(xml_sdk, require_sdk_ref=True), ['print(sr.status()["coopmat"])'])
+        xml_plain = '<function name="python"><param name="code"><![CDATA[print(1 + 2)]]></param></function>'
+        self.assertEqual(cm.extract_python_blocks(xml_plain), ["print(1 + 2)"])
+        self.assertEqual(cm.extract_tool_python_blocks(xml_plain, require_sdk_ref=True), [])
+        fenced_and_xml = "```python\nprint(sr.models())\n```\n" + xml_sdk
+        self.assertEqual(cm.extract_tool_python_blocks(fenced_and_xml, require_sdk_ref=True), ["print(sr.models())"])
+
+        # 3. sr.ceiling rejects arbitrary paths and returns exact ceiling on inventory models.
+        rep_rej = cm.execute_code('sr.ceiling("/etc/passwd")')
+        self.assertFalse(rep_rej["ok"])
+        self.assertIn("sr.models()", rep_rej["error"])
+        fake_path = "/tmp/mock-minicpm5.gguf"
+        fake_cli = cm._script("sandrune")
+        fake_roof = mock.Mock()
+        fake_roof.compute_gguf_ceiling.return_value = {"decode_ceiling_tps": 50.36, "bytes_per_token_gb": 2.026}
+        with mock.patch.object(fake_cli, "_discover_local_model_entries", return_value=[{"path": fake_path, "name": "mock-minicpm5.gguf", "size_gib": 8.03, "arch": "minicpm5_moe"}]), \
+                mock.patch.object(fake_cli, "get_vulkan_summary", return_value={"device": "Apple M4", "coopmat": False, "driver": "Metal", "error": None}), \
+                mock.patch.object(fake_cli, "detect_peak_bw", return_value=102.0), \
+                mock.patch.object(fake_cli, "_roof", fake_roof):
+            rep_ceil = cm.execute_code(f'sr.ceiling("{fake_path}", ctx=16384, kv_type="q8_0")')
+        self.assertTrue(rep_ceil["ok"], rep_ceil)
+        self.assertAlmostEqual(rep_ceil["result"]["decode_ceiling_tps"], 50.36)
+        fake_roof.compute_gguf_ceiling.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

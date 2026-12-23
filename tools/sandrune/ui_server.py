@@ -233,6 +233,11 @@ def default_llama_server_url() -> str:
     return env_url if is_local_http_url(env_url) else CODE_DEFAULT_SERVER_URL
 
 
+def configured_llama_server_url() -> str:
+    env_url = os.environ.get("SANDRUNE_SERVER_URL", "").strip()
+    return env_url if is_local_http_url(env_url) else ""
+
+
 def _validate_code_timeout(value: Any) -> float:
     if value is None:
         return CODE_DEFAULT_TIMEOUT_S
@@ -1882,7 +1887,67 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
                     "version": UI_VERSION,
                     "auth_required": bool(getattr(srv, "allow_tailnet", False) and srv.auth_token),
                     "loopback_client": _is_loopback_peer(self.client_address[0]),
+                    "default_server_url": default_llama_server_url(),
+                    "configured_server_url": configured_llama_server_url(),
                 }, head_only=head_only)
+            elif route == "/api/runner/models":
+                qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
+                raw_url = (qs.get("server_url") or [""])[0].strip() or None
+                try:
+                    target_url = _validate_local_server_url(raw_url, default=default_llama_server_url())
+                except ValueError as exc:
+                    self._send_json(
+                        400,
+                        {"error": "invalid_server_url", "detail": sanitize_text(exc)},
+                        head_only=head_only,
+                    )
+                    return
+                if not target_url:
+                    target_url = default_llama_server_url()
+                base_u = target_url.rstrip("/")
+                if base_u.endswith("/v1"):
+                    base_u = base_u[:-3]
+                parsed_t = urllib.parse.urlsplit(base_u)
+                host_t = parsed_t.hostname or "127.0.0.1"
+                port_t = parsed_t.port or (443 if parsed_t.scheme == "https" else 80)
+                prefix_t = parsed_t.path.rstrip("/")
+                conn_cls = http.client.HTTPSConnection if parsed_t.scheme == "https" else http.client.HTTPConnection
+                conn = conn_cls(host_t, port_t, timeout=3.0)
+                try:
+                    conn.request("GET", f"{prefix_t}/v1/models", headers={"Accept": "application/json", "Connection": "close"})
+                    resp = conn.getresponse()
+                    raw = resp.read(256 * 1024 + 1)
+                    if len(raw) > 256 * 1024:
+                        raise ValueError("upstream_response_too_large")
+                    if resp.status != 200:
+                        self._send_json(
+                            502,
+                            {"error": "runner_http_error", "detail": f"HTTP {resp.status}"},
+                            head_only=head_only,
+                        )
+                        return
+                    payload = json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant)
+                    if not isinstance(payload, dict):
+                        raise ValueError("upstream_not_object")
+                    if "data" not in payload and isinstance(payload.get("models"), list):
+                        payload["data"] = [
+                            {"id": str(m.get("model") or m.get("name") or "")}
+                            for m in payload["models"]
+                            if isinstance(m, dict) and (m.get("model") or m.get("name"))
+                        ]
+                except Exception as exc:
+                    self._send_json(
+                        502,
+                        {"error": "runner_unreachable", "detail": sanitize_text(type(exc).__name__)},
+                        head_only=head_only,
+                    )
+                    return
+                finally:
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
+                self._send_json(200, payload, head_only=head_only)
             elif route == "/api/sessions":
                 ss_mod = _load_session_store()
                 if ss_mod is None:
@@ -2111,7 +2176,7 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
             405,
             {
                 "error": "method_not_allowed",
-                "detail": "Only /api/chat/stream, /api/peers, /api/mcp, /api/code/exec, /api/code/agent and /api/stt/* accept POST",
+                "detail": "Only /api/chat/stream, /api/runner/models, /api/peers, /api/mcp, /api/code/exec, /api/code/agent and /api/stt/* accept POST",
             },
             extra_headers={"Allow": "GET, HEAD"},
         )
@@ -2635,6 +2700,80 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(exc.status_code, exc.payload)
         except (ValueError, RuntimeError) as exc:
             self._send_json(400, {"error": "invalid_request", "detail": sanitize_text(str(exc))})
+
+    def _handle_runner_models_post(self) -> None:
+        if not _is_loopback_peer(self.client_address[0]):
+            self.close_connection = True
+            self._send_json(403, {"error": "loopback_only"})
+            return
+        try:
+            self._require_same_origin_json_post()
+            auth_err = self._check_tailnet_auth()
+            if auth_err is not None:
+                raise _RequestError(auth_err[0], auth_err[1]["error"], auth_err[1]["detail"])
+            body = self._read_json_object(CODE_MAX_BODY_BYTES)
+            _reject_unknown_fields(body, frozenset({"server_url", "action", "model"}))
+            raw_action = body.get("action")
+            action = str(raw_action or "").strip().lower()
+            if action not in ("load", "unload"):
+                raise ValueError("action must be 'load' or 'unload'")
+            model = _validate_code_model(body.get("model"))
+            if not model:
+                raise ValueError("model is required")
+            target_url = (
+                _validate_local_server_url(body.get("server_url"), default=default_llama_server_url())
+                or default_llama_server_url()
+            )
+            base_u = target_url.rstrip("/")
+            if base_u.endswith("/v1"):
+                base_u = base_u[:-3]
+            parsed_t = urllib.parse.urlsplit(base_u)
+            host_t = parsed_t.hostname or "127.0.0.1"
+            port_t = parsed_t.port or (443 if parsed_t.scheme == "https" else 80)
+            prefix_t = parsed_t.path.rstrip("/")
+            conn_cls = http.client.HTTPSConnection if parsed_t.scheme == "https" else http.client.HTTPConnection
+            conn = conn_cls(host_t, port_t, timeout=15.0)
+            req_bytes = json.dumps({"model": model}).encode("utf-8")
+            try:
+                conn.request(
+                    "POST",
+                    f"{prefix_t}/models/{action}",
+                    body=req_bytes,
+                    headers={
+                        "Content-Type": "application/json",
+                        "Accept": "application/json",
+                        "Content-Length": str(len(req_bytes)),
+                        "Connection": "close",
+                    },
+                )
+                resp = conn.getresponse()
+                raw = resp.read(256 * 1024 + 1)
+                if len(raw) > 256 * 1024:
+                    raise ValueError("upstream_response_too_large")
+                if resp.status not in (200, 202):
+                    self._send_json(
+                        502,
+                        {"error": "runner_http_error", "detail": f"HTTP {resp.status}"},
+                    )
+                    return
+                if raw.strip():
+                    payload = json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant)
+                    if not isinstance(payload, dict):
+                        raise ValueError("upstream_not_object")
+                else:
+                    payload = {}
+            finally:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+            self._send_json(200, {"ok": True, "action": action, "model": model, "upstream": payload})
+        except _RequestError as exc:
+            self._send_json(exc.status_code, exc.payload)
+        except ValueError as exc:
+            self._send_json(400, {"error": "invalid_request", "detail": sanitize_text(str(exc))})
+        except (OSError, http.client.HTTPException) as exc:
+            self._send_json(502, {"error": "runner_unreachable", "detail": sanitize_text(type(exc).__name__)})
 
     def _handle_mcp_post(self) -> None:
         if not _is_loopback_peer(self.client_address[0]):
@@ -3395,6 +3534,9 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
             return
         if route.startswith("/api/sessions/"):
             self._handle_sessions_post(route)
+            return
+        if route == "/api/runner/models":
+            self._handle_runner_models_post()
             return
         if route == "/api/mcp":
             self._handle_mcp_post()

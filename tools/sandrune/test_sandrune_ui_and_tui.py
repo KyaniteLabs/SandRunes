@@ -919,6 +919,138 @@ class TestV62ShiftLeftGuardrails(unittest.TestCase):
                 httpd.server_close()
                 thread.join(timeout=3)
 
+    def test_health_default_server_url_and_runner_models_proxy(self) -> None:
+        import http.server as _hs
+        import os as _os
+        import socket as _sock
+        from unittest import mock as _mock
+
+        class _MockModels(_hs.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def do_POST(self):
+                if self.path not in ("/models/load", "/models/unload"):
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                origin = self.headers.get("Origin")
+                if origin:
+                    self.send_response(403)
+                    self.end_headers()
+                    return
+                ln = int(self.headers.get("Content-Length") or "0")
+                req_obj = json.loads(self.rfile.read(ln).decode("utf-8"))
+                body = json.dumps({"success": True, "path": self.path, "model": req_obj.get("model")}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                if self.path != "/v1/models":
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                body = json.dumps({"models": [{"name": "mock-minicpm5", "model": "mock-minicpm5"}]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        mock_srv = _hs.HTTPServer(("127.0.0.1", 0), _MockModels)
+        mock_port = mock_srv.server_address[1]
+        mock_thread = threading.Thread(target=mock_srv.serve_forever, daemon=True)
+        mock_thread.start()
+
+        with _sock.socket() as _s:
+            _s.bind(("127.0.0.1", 0))
+            dead_port = _s.getsockname()[1]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            prefix = str(Path(tmp) / "ui-proxy")
+            ui_server.ui_install(prefix=prefix)
+            httpd, _ = ui_server.create_ui_server(
+                host="127.0.0.1", port=0, prefix=prefix, allow_ephemeral_port=True
+            )
+            port = httpd.server_address[1]
+            thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            thread.start()
+            base = f"http://127.0.0.1:{port}"
+            try:
+                with _mock.patch.dict(_os.environ, {"SANDRUNE_SERVER_URL": ""}, clear=False):
+                    with urllib.request.urlopen(f"{base}/api/health", timeout=5) as r:
+                        hl_unset = json.loads(r.read().decode("utf-8"))
+                    self.assertEqual(hl_unset.get("default_server_url"), ui_server.CODE_DEFAULT_SERVER_URL)
+                    self.assertEqual(hl_unset.get("configured_server_url"), "")
+
+                with _mock.patch.dict(_os.environ, {"SANDRUNE_SERVER_URL": f"http://127.0.0.1:{mock_port}"}):
+                    with urllib.request.urlopen(f"{base}/api/health", timeout=5) as r:
+                        hl = json.loads(r.read().decode("utf-8"))
+                    self.assertEqual(hl.get("default_server_url"), f"http://127.0.0.1:{mock_port}")
+                    self.assertEqual(hl.get("configured_server_url"), f"http://127.0.0.1:{mock_port}")
+                    with urllib.request.urlopen(f"{base}/api/runner/models", timeout=5) as r:
+                        self.assertEqual(r.status, 200)
+                        rm = json.loads(r.read().decode("utf-8"))
+                    self.assertEqual(rm.get("data"), [{"id": "mock-minicpm5"}])
+
+                with _mock.patch.dict(_os.environ, {"SANDRUNE_SERVER_URL": "http://example.com:8080"}):
+                    with urllib.request.urlopen(f"{base}/api/health", timeout=5) as r:
+                        hl_fb = json.loads(r.read().decode("utf-8"))
+                    self.assertEqual(hl_fb.get("default_server_url"), ui_server.CODE_DEFAULT_SERVER_URL)
+                    self.assertEqual(hl_fb.get("configured_server_url"), "")
+
+                with self.assertRaises(urllib.error.HTTPError) as err_bad:
+                    urllib.request.urlopen(
+                        f"{base}/api/runner/models?server_url=http%3A%2F%2Fexample.com%3A8080", timeout=5
+                    )
+                self.assertEqual(err_bad.exception.code, 400)
+
+                with self.assertRaises(urllib.error.HTTPError) as err_down:
+                    urllib.request.urlopen(
+                        f"{base}/api/runner/models?server_url=http%3A%2F%2F127.0.0.1%3A{dead_port}", timeout=5
+                    )
+                self.assertEqual(err_down.exception.code, 502)
+
+                def _post_rm(payload):
+                    req = urllib.request.Request(
+                        f"{base}/api/runner/models",
+                        data=json.dumps(payload).encode("utf-8"),
+                        headers={"Content-Type": "application/json", "Origin": base},
+                        method="POST",
+                    )
+                    return urllib.request.urlopen(req, timeout=5)
+
+                for act in ("load", "unload"):
+                    with _post_rm({"server_url": f"http://127.0.0.1:{mock_port}", "action": act, "model": "mock-minicpm5"}) as r:
+                        self.assertEqual(r.status, 200)
+                        body = json.loads(r.read().decode("utf-8"))
+                    self.assertTrue(body["ok"])
+                    self.assertEqual(body["action"], act)
+                    self.assertEqual(body["upstream"]["path"], f"/models/{act}")
+
+                for bad_pl in (
+                    {"server_url": f"http://127.0.0.1:{mock_port}", "action": "delete", "model": "mock-minicpm5"},
+                    {"server_url": "http://example.com:8080", "action": "load", "model": "mock-minicpm5"},
+                    {"server_url": f"http://127.0.0.1:{mock_port}", "action": "load", "model": ""},
+                ):
+                    with self.assertRaises(urllib.error.HTTPError) as err_p:
+                        _post_rm(bad_pl)
+                    self.assertEqual(err_p.exception.code, 400)
+
+                with self.assertRaises(urllib.error.HTTPError) as err_pdown:
+                    _post_rm({"server_url": f"http://127.0.0.1:{dead_port}", "action": "unload", "model": "mock-minicpm5"})
+                self.assertEqual(err_pdown.exception.code, 502)
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                thread.join(timeout=3)
+                mock_srv.shutdown()
+                mock_srv.server_close()
+                mock_thread.join(timeout=3)
+
 
 if __name__ == "__main__":
     unittest.main()

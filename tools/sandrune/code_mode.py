@@ -46,6 +46,7 @@ sr.disagg_plan(nodes, request, *, transfer_kv_dtype="q8_0") -> dict  # SV-03 pre
 sr.mesh_parallel_plan(nodes, model, *, strategy="auto") -> dict  # SV-04 pipeline/expert/tensor-parallel plan; read-only planner
 sr.drafter_catalog(target_family=None, *, target_model=None, task_class="code") -> dict  # SP-08 drafter catalog entries plus optional best-fit lookup; read-only
 sr.kloop_plan(task_class="general", prompt_tokens=512, has_code_or_math=False) -> dict  # MO-08 adaptive .kloop plan tier and MINICPM5_LOOP_* env pins; read-only
+sr.ceiling(model_path, ctx=8192, kv_type="auto") -> dict  # exact GGUF active bytes/tok and decode ceiling
 sr.evolve() -> dict  # local telemetry if available
 sr.doctor() -> dict  # health checks and warnings
 sr.serve_cmd(model, ctx=8192, kv_type="auto", host="127.0.0.1", port=8080, cpu_only=False, draft_model=None, spec_type=None) -> dict
@@ -1203,12 +1204,28 @@ def build_default_host_handlers(*, server_url: str | None = None, allow_chat: bo
             config_path=mcp_config_path,
         ), keep_whitespace=True)
 
+    def ceiling(model_path, ctx=8192, kv_type="auto"):
+        path = _label("model_path", model_path)
+        entries = [m for m in models() if m["path"] == path]
+        if not entries:
+            raise ValueError("model_path must be a path from sr.models()")
+        _integer("ctx", ctx, rec.MIN_CTX_TOKENS, rec.MAX_CTX_TOKENS)
+        kv = _label("kv_type", kv_type, 32).strip().lower()
+        if kv != "auto" and kv not in cli.KV_TYPES_VALID:
+            raise ValueError(f"invalid kv_type: {kv}")
+        roof = getattr(cli, "_roof", None)
+        if roof is None:
+            raise RuntimeError("roofline_ceiling unavailable")
+        vk = status()["vulkan"]
+        bw = cli.detect_peak_bw(vk.get("device") or "")
+        return _clean(roof.compute_gguf_ceiling(Path(entries[0]["path"]), bw_gbs=bw, ctx=ctx, kv_type=kv))
+
     handlers = dict(status=status, models=models, recommend=recommend, advise=advise, fleet=fleet,
                     peers=peers, mesh_topology=mesh_topology, mesh_split=mesh_split,
                     compact_context=compact_context, cascade_route=cascade_route,
                     disagg_plan=disagg_plan, mesh_parallel_plan=mesh_parallel_plan,
                     drafter_catalog=drafter_catalog, kloop_plan=kloop_plan,
-                    evolve=evolve, doctor=doctor, serve_cmd=serve_cmd,
+                    ceiling=ceiling, evolve=evolve, doctor=doctor, serve_cmd=serve_cmd,
                     help=lambda: CODE_MODE_SDK_SPEC)
     if allow_mcp:
         handlers["mcp.servers"] = mcp_servers
@@ -1286,6 +1303,18 @@ def _language():
 
 def _compile(code, attrs):
     tree = ast.parse(code, filename="<code-mode>")
+
+    class _StripInjectedSdkImports(ast.NodeTransformer):
+        def visit_Import(self, node):
+            kept = [a for a in node.names if not (a.name in ("sr", "mcp") and a.asname is None)]
+            if not kept:
+                return ast.copy_location(ast.Pass(), node)
+            if len(kept) != len(node.names):
+                node.names = kept
+            return node
+
+    tree = _StripInjectedSdkImports().visit(tree)
+    ast.fix_missing_locations(tree)
     forbidden = {"open", "eval", "exec", "compile", "getattr", "setattr", "delattr", "vars",
                  "dir", "globals", "locals", "input", "breakpoint", "type", "super", "object"}
     for node in ast.walk(tree):
@@ -1737,9 +1766,35 @@ def execute_code(code: str, *, host_handlers: dict[str, Callable] | None = None,
                 session_id=session_id, duration_ms=_elapsed(start))
 
 
+_XML_PY_BLOCK_RE = re.compile(
+    r"<function\s+name=[\"'](?:python|py|code|sandrune[_-]?py)[\"']\s*>"
+    r"(?:(?!<function\b).)*?"
+    r"<param\s+name=[\"']code[\"']\s*>\s*"
+    r"(?:<!\[CDATA\[(.*?)\]\]>|(.*?))\s*</param>.*?</function>",
+    re.S | re.I,
+)
+
+
+def _extract_xml_python_blocks(text: str) -> list[str]:
+    """Fallback extractor for OpenBMB-style XML Python tool calls."""
+    if not text or "<function" not in text.lower():
+        return []
+    sample = text[:65536]
+    out: list[str] = []
+    for m in _XML_PY_BLOCK_RE.finditer(sample):
+        raw = m.group(1) if m.group(1) is not None else (m.group(2) or "")
+        code = raw.strip("\r\n")
+        if code:
+            out.append(code)
+    return out
+
+
 def extract_python_blocks(text: str) -> list[str]:
     blocks = re.finditer(r"^[ \t]*```([^\n]*)\n(.*?)^[ \t]*```[ \t]*\r?$", text, re.M | re.S)
-    return [m[2].strip("\r\n") for m in blocks if m[1].strip().lower() in ("py", "python", "sandrune-py")]
+    out = [m[2].strip("\r\n") for m in blocks if m[1].strip().lower() in ("py", "python", "sandrune-py")]
+    if out:
+        return out
+    return _extract_xml_python_blocks(text)
 
 
 def _code_references_sdk(code: str) -> bool:
@@ -1766,6 +1821,11 @@ def extract_tool_python_blocks(text: str, *, require_sdk_ref: bool = True) -> li
         if not code:
             continue
         if not require_sdk_ref or tag == "sandrune-py" or _code_references_sdk(code):
+            out.append(code)
+    if out:
+        return out
+    for code in _extract_xml_python_blocks(text):
+        if not require_sdk_ref or _code_references_sdk(code):
             out.append(code)
     return out
 

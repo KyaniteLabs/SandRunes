@@ -180,7 +180,7 @@ SERVE_RECIPES: tuple[ServeRecipe, ...] = (
     ServeRecipe(
         id="m1pro-minicpm5-15b-iq4xs-0x6f-f16", version=1, device="m1pro_hk_0x6f", label="lossless",
         models=("minicpm5_15b_a2p5b_iq4_xs",),
-        match=(("minicpm5", "minicpm-5"), ("iq4_xs",)),
+        match=(("minicpm5", "minicpm-5"), ("iq4_xs", "iq4xs")),
         exclude=(),
         quant="IQ4_XS", kv_type="f16", coopmat=True, ctx=16384, ctx_overflow="error",
         parallel=1, batch=None, ubatch=None, draft_vocab_limit=None, moe_cache_mib=None,
@@ -309,6 +309,29 @@ SERVE_RECIPES: tuple[ServeRecipe, ...] = (
     ),
     # --- Apple M4 (Metal / MoltenVK) ---------------------------------------------------------
     ServeRecipe(
+        id="m4-minicpm5-15b-iq4xs-f16", version=1, device="m4_metal", label="lossless",
+        models=("minicpm5_15b_a2p5b_iq4_xs",),
+        match=(("minicpm5", "minicpm-5"), ("iq4_xs", "iq4xs")),
+        exclude=(),
+        quant="IQ4_XS", kv_type="f16", coopmat=False, ctx=32768, ctx_overflow="error",
+        parallel=1, batch=None, ubatch=None, draft_vocab_limit=None, moe_cache_mib=None,
+        moe_cache_cpu_share=None, cache_ram=None, quality=None,
+        throughput=(
+            _tp("bench-m4-air-minicpm5-iq4xs-f16", "M4 Air 24G 2-rep Metal receipt (pp694 / tg127, d=0)", "m4_metal",
+                "MiniCPM5-15B-A2.5B IQ4_XS (Q8_0 spine)", "f16", False, 0, 479.85, 43.83),
+        ),
+        receipt_status={
+            "quant": _st("receipted", "MiniCPM5-15B-A2.5B IQ4_XS 8.03 GiB row (Q8_0 spine, 2-rep M4 Metal)"),
+            "kv": _st("receipted", "lossless f16 KV (0.88 GiB at 32k ctx, 0.44 GiB at 16k ctx)"),
+            "coopmat": _st("not_applicable", "AGX 0x6f cooperative matrix is a Honeykrisp (Linux) path; Metal uses simdgroup_matrix"),
+            "draft": _st("unreceipted", "no drafter / draft-vocab-cap receipt for this model; SV-01 default retained"),
+            "moe_cache": _st("not_applicable", "8.03 GiB fits fully resident in 16-24 GiB UMA"),
+            "slots_batch_ubatch": _st("unreceipted", "SV-01 single-slot default retained (-np 1 avoids MoE active-expert amplification)"),
+            "context": _st("unreceipted", "largest ladder step <= 32768 whose worst-case ctx x slots fits the host budget"),
+        },
+        summary="MiniCPM5-15B-A2.5B IQ4_XS fully resident on M4 Metal with lossless f16 KV (32k on 24 GiB, 16k on 16 GiB).",
+    ),
+    ServeRecipe(
         id="m4-qwen4-35b-a3b-iq3xxs-f16", version=1, device="m4_metal", label="lossless",
         models=("qwen4_35b_a3b_iq2_xxs",),
         match=(("qwen4-35b-a3b",), ("iq3xxs", "iq3_xxs")),
@@ -431,7 +454,7 @@ SERVE_RECIPES: tuple[ServeRecipe, ...] = (
     ServeRecipe(
         id="steamdeck-minicpm5-15b-iq4xs-f16", version=1, device="steamdeck_rdna2", label="lossless",
         models=("minicpm5_15b_a2p5b_iq4_xs",),
-        match=(("minicpm5", "minicpm-5"), ("iq4_xs",)),
+        match=(("minicpm5", "minicpm-5"), ("iq4_xs", "iq4xs")),
         exclude=(),
         quant="IQ4_XS", kv_type="f16", coopmat=False, ctx=16384, ctx_overflow="error",
         parallel=1, batch=None, ubatch=None, draft_vocab_limit=None, moe_cache_mib=None,
