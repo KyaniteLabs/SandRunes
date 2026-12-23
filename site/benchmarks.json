@@ -1,6 +1,6 @@
 {
   "schema": "sandrune.public_benchmarks.v1",
-  "version": "0.10.1",
+  "version": "0.10.2",
   "updated": "2026-12-23",
   "dory2_elastic_recurrence": [
     {
@@ -41,7 +41,7 @@
       "mean_sm_pct": null,
       "peak_sm_pct": null,
       "peak_mem_bw_pct": null,
-      "notes": "SandRunes v0.10.1 static (i, k) conditioning hoist with 126 graphs reused (+6.8% vs 14.33 tok/s without graph reuse, 128-token decode)."
+      "notes": "SandRunes v0.10.2 static (i, k) conditioning hoist with 126 graphs reused (+6.8% vs 14.33 tok/s without graph reuse, 128-token decode)."
     },
     {
       "platform": "NVIDIA GeForce RTX 2060 Max-Q",

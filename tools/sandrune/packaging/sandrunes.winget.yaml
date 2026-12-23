@@ -1,6 +1,6 @@
 # WinGet manifest template for SandRunes (update InstallerSha256 from release .sha256 on tag).
 PackageIdentifier: KyaniteLabs.SandRunes
-PackageVersion: 0.10.1
+PackageVersion: 0.10.2
 PackageLocale: en-US
 Publisher: KyaniteLabs
 PublisherUrl: https://github.com/KyaniteLabs
@@ -15,9 +15,9 @@ Installers:
     InstallerType: zip
     NestedInstallerType: portable
     NestedInstallerFiles:
-      - RelativeFilePath: sandrunes-v0.10.1-windows-x64-vulkan\bin\llama-server.exe
+      - RelativeFilePath: sandrunes-v0.10.2-windows-x64-vulkan\bin\llama-server.exe
         PortableCommandAlias: sandrunes-server
-      - RelativeFilePath: sandrunes-v0.10.1-windows-x64-vulkan\bin\llama-cli.exe
+      - RelativeFilePath: sandrunes-v0.10.2-windows-x64-vulkan\bin\llama-cli.exe
         PortableCommandAlias: sandrunes-cli
-    InstallerUrl: https://github.com/KyaniteLabs/SandRunes/releases/download/v0.10.1/sandrunes-v0.10.1-windows-x64-vulkan.zip
+    InstallerUrl: https://github.com/KyaniteLabs/SandRunes/releases/download/v0.10.2/sandrunes-v0.10.2-windows-x64-vulkan.zip
     InstallerSha256: REPLACE_WITH_RELEASE_SHA256

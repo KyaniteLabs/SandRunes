@@ -9,7 +9,7 @@ on:
       tag:
         description: "Release tag label (dry-run build if not a git tag)"
         required: false
-        default: "v0.10.1"
+        default: "v0.10.2"
       attach_release:
         description: "Attach built archives to the GitHub Release for tag"
         required: false

@@ -1,10 +1,10 @@
 # Homebrew tap formula template for kyanitelabs/tap/sandrunes.
 # Replace each REPLACE_WITH_* placeholder with the matching value from
-# SHA256SUMS.txt after the GitHub Release for v0.10.1 is published.
+# SHA256SUMS.txt after the GitHub Release for v0.10.2 is published.
 class Sandrunes < Formula
   desc "Cross-vendor Apple Silicon, Vulkan, Metal, and CUDA local LLM inference engine"
   homepage "https://github.com/KyaniteLabs/SandRunes"
-  version "0.10.1"
+  version "0.10.2"
   license "MIT"
 
   head do
