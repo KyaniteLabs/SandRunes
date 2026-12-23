@@ -1,0 +1,353 @@
+{
+  "schema": "sandrune.public_benchmarks.v1",
+  "version": "0.10.1",
+  "updated": "2026-12-23",
+  "dory2_elastic_recurrence": [
+    {
+      "platform": "Apple M4",
+      "memory_gib": 24,
+      "backend": "Metal (MTL0)",
+      "model": "NVIDIA-Nemotron-Labs-Dory2.0-4B",
+      "quant": "Q4_K_M",
+      "disk_gib": 2.503,
+      "loops_k": 1,
+      "kv_mode": "last_loop",
+      "ctx_size": 8192,
+      "prompt_tokens": 2437,
+      "prefill_tok_s": 282.18,
+      "decode_tok_s": 28.23,
+      "compute_vram_mib": null,
+      "peak_fb_mib": null,
+      "mean_sm_pct": null,
+      "peak_sm_pct": null,
+      "peak_mem_bw_pct": null,
+      "notes": "Unified memory baseline at k=1 with f16 KV cache and FlashAttention enabled."
+    },
+    {
+      "platform": "Apple M4",
+      "memory_gib": 24,
+      "backend": "Metal (MTL0)",
+      "model": "NVIDIA-Nemotron-Labs-Dory2.0-4B",
+      "quant": "Q4_K_M",
+      "disk_gib": 2.503,
+      "loops_k": 2,
+      "kv_mode": "last_loop",
+      "ctx_size": 8192,
+      "prompt_tokens": null,
+      "prefill_tok_s": null,
+      "decode_tok_s": 15.3,
+      "compute_vram_mib": null,
+      "peak_fb_mib": null,
+      "mean_sm_pct": null,
+      "peak_sm_pct": null,
+      "peak_mem_bw_pct": null,
+      "notes": "SandRunes v0.10.1 static (i, k) conditioning hoist with 126 graphs reused (+6.8% vs 14.33 tok/s without graph reuse, 128-token decode)."
+    },
+    {
+      "platform": "NVIDIA GeForce RTX 2060 Max-Q",
+      "memory_gib": 6,
+      "backend": "CUDA (sm_75)",
+      "model": "NVIDIA-Nemotron-Labs-Dory2.0-4B",
+      "quant": "Q4_K_M",
+      "disk_gib": 2.503,
+      "loops_k": 1,
+      "kv_mode": "last_loop",
+      "ctx_size": 8192,
+      "prompt_tokens": 2437,
+      "prefill_tok_s": 1309.9,
+      "decode_tok_s": 52.44,
+      "compute_vram_mib": 2822,
+      "peak_fb_mib": 2834,
+      "mean_sm_pct": 83.6,
+      "peak_sm_pct": 97.0,
+      "peak_mem_bw_pct": 65.0,
+      "notes": "Exclusive GPU run; 3/4 eval pillars passed within 4096/2048 token caps."
+    },
+    {
+      "platform": "NVIDIA GeForce RTX 2060 Max-Q",
+      "memory_gib": 6,
+      "backend": "CUDA (sm_75)",
+      "model": "NVIDIA-Nemotron-Labs-Dory2.0-4B",
+      "quant": "Q4_K_M",
+      "disk_gib": 2.503,
+      "loops_k": 2,
+      "kv_mode": "last_loop",
+      "ctx_size": 8192,
+      "prompt_tokens": 2437,
+      "prefill_tok_s": 899.93,
+      "decode_tok_s": 37.58,
+      "compute_vram_mib": 2850,
+      "peak_fb_mib": 2862,
+      "mean_sm_pct": 88.2,
+      "peak_sm_pct": 95.0,
+      "peak_mem_bw_pct": 65.0,
+      "notes": "Exclusive GPU run; HTML5 no-think output tokens fell 52% vs k=1."
+    },
+    {
+      "platform": "NVIDIA GeForce RTX 2060 Max-Q",
+      "memory_gib": 6,
+      "backend": "CUDA (sm_75)",
+      "model": "NVIDIA-Nemotron-Labs-Dory2.0-4B",
+      "quant": "Q4_K_M",
+      "disk_gib": 2.503,
+      "loops_k": 2,
+      "kv_mode": "per_loop",
+      "ctx_size": 8192,
+      "prompt_tokens": 2437,
+      "prefill_tok_s": 889.79,
+      "decode_tok_s": 37.21,
+      "compute_vram_mib": 2946,
+      "peak_fb_mib": 2958,
+      "mean_sm_pct": 88.6,
+      "peak_sm_pct": 98.0,
+      "peak_mem_bw_pct": 65.0,
+      "notes": "Exclusive GPU run; per_loop KV cache added 96 MiB over last_loop at 8192 ctx."
+    },
+    {
+      "platform": "NVIDIA GeForce RTX 2060 Max-Q",
+      "memory_gib": 6,
+      "backend": "CUDA (sm_75)",
+      "model": "NVIDIA-Nemotron-Labs-Dory2.0-4B",
+      "quant": "Q4_K_M",
+      "disk_gib": 2.503,
+      "loops_k": 4,
+      "kv_mode": "last_loop",
+      "ctx_size": 8192,
+      "prompt_tokens": 2437,
+      "prefill_tok_s": 545.23,
+      "decode_tok_s": 23.68,
+      "compute_vram_mib": 2902,
+      "peak_fb_mib": 2914,
+      "mean_sm_pct": 92.3,
+      "peak_sm_pct": 99.0,
+      "peak_mem_bw_pct": 65.0,
+      "notes": "Exclusive GPU run; +80 MiB state overhead vs k=1, ~2.8 GiB VRAM headroom, 3/4 eval pillars passed."
+    }
+  ],
+  "physical_ceiling_abba": [
+    {
+      "platform": "Apple M4 (16 GiB, Metal MTL0)",
+      "workload": "Qwen4-35B-A3B IQ2_XXS-192E tg128",
+      "before_tok_s": 34.047,
+      "after_tok_s": 35.289,
+      "gain_pct": 3.65,
+      "gate_summary": "MUL_MAT 2855/2855, MUL_MAT_ID 1278/1278, SSM_SCAN 52/52"
+    },
+    {
+      "platform": "AMD Custom APU 0405 (16 GiB, RDNA2 RADV)",
+      "workload": "Inkling-2-Mini-M4-v2 tg64 (Q2_0 DP4A)",
+      "before_tok_s": 17.059,
+      "after_tok_s": 18.302,
+      "gain_pct": 7.29,
+      "gate_summary": "MUL_MAT 2999/2999, MUL_MAT_ID 1376/1376, FA 6269/6269, SSM_SCAN 47/47"
+    },
+    {
+      "platform": "AMD Custom APU 0405 (16 GiB, RDNA2 RADV)",
+      "workload": "Inkling-2-Mini-M4-v2 pp256 (-ub 512 vs 128)",
+      "before_tok_s": 49.335,
+      "after_tok_s": 51.92,
+      "gain_pct": 5.24,
+      "gate_summary": "Same binary"
+    },
+    {
+      "platform": "Apple M1 Pro (16 GiB, Honeykrisp 0x6f)",
+      "workload": "Cascade-3-30B-A3B tg64 (iq2xs_shmem_grid=0)",
+      "before_tok_s": 29.465,
+      "after_tok_s": 29.671,
+      "gain_pct": 0.7,
+      "gate_summary": "MUL_MAT_ID 1364/1364, FA 6269/6269, SSM_SCAN 47/47"
+    }
+  ],
+  "cross_vendor_scorecard": [
+    {
+      "platform": "Apple M1 Pro Linux (15 GiB, Honeykrisp 0x6f)",
+      "backend": "Vulkan",
+      "model": "Qwen3-4B-Instruct Q4_K_M",
+      "pp512_tok_s": 390.37,
+      "tg64_tok_s": 31.0,
+      "notes": "2.42x pp512 vs stock Mesa"
+    },
+    {
+      "platform": "Apple M1 Pro Linux (15 GiB, Honeykrisp 0x6f)",
+      "backend": "Vulkan",
+      "model": "MiniCPM5-15B-A2.5B IQ4_XS",
+      "pp512_tok_s": 414.81,
+      "tg64_tok_s": 32.67,
+      "notes": "2.17x pp512 vs stock Mesa"
+    },
+    {
+      "platform": "AMD RDNA2 Handheld (14 GiB, RADV)",
+      "backend": "Vulkan",
+      "model": "MiniCPM5-15B-A2.5B IQ4_XS",
+      "pp512_tok_s": 291.14,
+      "tg64_tok_s": 35.57,
+      "notes": "+6.5% tg64 vs v0.7.0"
+    },
+    {
+      "platform": "Apple M4 (16 GiB, Metal MTL0)",
+      "backend": "Metal",
+      "model": "Bonsai-27B Q1_0",
+      "pp512_tok_s": 68.95,
+      "tg64_tok_s": 20.3,
+      "notes": "1-bit 27B at 20.3 tok/s"
+    },
+    {
+      "platform": "NVIDIA Jetson Orin Nano Super (8 GiB, sm_87)",
+      "backend": "CUDA",
+      "model": "F8_E4M3 N=1 micro-kernel",
+      "pp512_tok_s": null,
+      "tg64_tok_s": null,
+      "notes": "+266.6% speedup (worst-vs-best floor +263.3%); Q4_0 N=8 +67.2%, Q5_1 N=8 +70.2%"
+    },
+    {
+      "platform": "NVIDIA GeForce RTX 2060 Max-Q (6 GiB, sm_75)",
+      "backend": "Vulkan",
+      "model": "Q5_K cm1 prefill (n=512)",
+      "pp512_tok_s": null,
+      "tg64_tok_s": null,
+      "notes": "11.38 TFLOPS (+74.3% vs stock Vulkan); Q5_K decode 243.92 GB/s (98.7% DRAM roof)"
+    },
+    {
+      "platform": "Intel UHD Gen9 (ANV non-DP4A)",
+      "backend": "Vulkan",
+      "model": "LFM2.5-1.2B Q8_0",
+      "pp512_tok_s": 105.92,
+      "tg64_tok_s": 8.01,
+      "notes": "+13.1% tg64 vs v0.7.0; Bonsai-27B i915 20s hangcheck resolved"
+    }
+  ],
+  "official_sampling_profiles": [
+    {
+      "family": "Qwen4",
+      "mode": "thinking",
+      "temperature": 1.0,
+      "top_p": 0.95,
+      "top_k": 20,
+      "min_p": 0.0,
+      "presence_penalty": 0.0,
+      "repeat_penalty": 1.0,
+      "source": "unsloth/Qwen4-35B-A3B-GGUF README"
+    },
+    {
+      "family": "Qwen4",
+      "mode": "instruct",
+      "temperature": 0.7,
+      "top_p": 0.8,
+      "top_k": 20,
+      "min_p": 0.0,
+      "presence_penalty": 1.5,
+      "repeat_penalty": 1.0,
+      "source": "unsloth/Qwen4-35B-A3B-GGUF README"
+    },
+    {
+      "family": "Qwen3.5",
+      "mode": "thinking",
+      "temperature": 1.0,
+      "top_p": 0.95,
+      "top_k": 20,
+      "min_p": 0.0,
+      "presence_penalty": 1.5,
+      "repeat_penalty": 1.0,
+      "source": "unsloth/Qwen3.5-*-GGUF README"
+    },
+    {
+      "family": "Qwen3.5",
+      "mode": "coding",
+      "temperature": 0.6,
+      "top_p": 0.95,
+      "top_k": 20,
+      "min_p": 0.0,
+      "presence_penalty": 0.0,
+      "repeat_penalty": 1.0,
+      "source": "unsloth/Qwen3.5-*-GGUF README"
+    },
+    {
+      "family": "Qwen3.5",
+      "mode": "instruct",
+      "temperature": 0.7,
+      "top_p": 0.8,
+      "top_k": 20,
+      "min_p": 0.0,
+      "presence_penalty": 1.5,
+      "repeat_penalty": 1.0,
+      "source": "unsloth/Qwen3.5-*-GGUF README"
+    },
+    {
+      "family": "Gemma4",
+      "mode": "default",
+      "temperature": 1.0,
+      "top_p": 0.95,
+      "top_k": 64,
+      "min_p": 0.0,
+      "presence_penalty": 0.0,
+      "repeat_penalty": 1.0,
+      "source": "unsloth/gemma-4-*-it-GGUF README"
+    },
+    {
+      "family": "MiniCPM5",
+      "mode": "thinking",
+      "temperature": 1.0,
+      "top_p": 0.95,
+      "top_k": 0,
+      "min_p": 0.0,
+      "presence_penalty": 0.0,
+      "repeat_penalty": 1.0,
+      "source": "openbmb/MiniCPM5-15B-A2.5B-GGUF README"
+    },
+    {
+      "family": "MiniCPM5",
+      "mode": "instruct",
+      "temperature": 0.7,
+      "top_p": 0.8,
+      "top_k": 20,
+      "min_p": 0.0,
+      "presence_penalty": 1.5,
+      "repeat_penalty": 1.0,
+      "source": "openbmb/MiniCPM5-15B-A2.5B-GGUF README"
+    },
+    {
+      "family": "Bonsai",
+      "mode": "default",
+      "temperature": 0.7,
+      "top_p": 0.95,
+      "top_k": 20,
+      "min_p": 0.0,
+      "presence_penalty": 0.0,
+      "repeat_penalty": 1.0,
+      "source": "prism-ml/Bonsai-27B-gguf README"
+    },
+    {
+      "family": "LFM3",
+      "mode": "default",
+      "temperature": 0.1,
+      "top_p": 1.0,
+      "top_k": 50,
+      "min_p": 0.0,
+      "presence_penalty": 0.0,
+      "repeat_penalty": 1.1,
+      "source": "LiquidAI/LFM3-1.7B generation_config.json"
+    },
+    {
+      "family": "LFM3",
+      "mode": "thinking",
+      "temperature": 1.0,
+      "top_p": 0.95,
+      "top_k": 20,
+      "min_p": 0.0,
+      "presence_penalty": 0.0,
+      "repeat_penalty": 1.0,
+      "source": "LiquidAI/LFM3-1.7B-GGUF README"
+    },
+    {
+      "family": "Dory2",
+      "mode": "default",
+      "temperature": 1.0,
+      "top_p": 0.95,
+      "top_k": 0,
+      "min_p": 0.0,
+      "presence_penalty": 0.0,
+      "repeat_penalty": 1.0,
+      "source": "nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16 README"
+    }
+  ]
+}
