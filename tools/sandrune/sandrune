@@ -6296,6 +6296,44 @@ def cmd_chat(args):
     def display(value):
         return "".join(c for c in str(value) if c.isprintable() or c in "\n\t")
 
+    def _format_route_attribution(report_obj):
+        rm = report_obj.get("route_meta") if isinstance(report_obj, dict) else None
+        if not isinstance(rm, dict):
+            return ""
+        routed_model = str(rm.get("model") or rm.get("X-Sandrune-Routed-Model") or "").strip()
+        routed_host = str(rm.get("host") or "").strip()
+        task_cls = str(rm.get("task_class") or "").strip()
+        src = str(rm.get("router_source") or "").strip()
+        s1_ms = str(rm.get("systemone_ms") or "").strip()
+        if not routed_model and not routed_host:
+            return ""
+        head = f"{routed_model or 'model'} @ {routed_host or 'local'}"
+        parts = [head]
+        if task_cls:
+            parts.append(task_cls)
+        if src:
+            parts.append(src)
+        if s1_ms:
+            parts.append(f"{s1_ms}ms")
+        return "[" + " | ".join(parts) + "]"
+
+    peer_arg = getattr(args, "peer", None)
+    server_arg = getattr(args, "server", None)
+    if peer_arg is None and server_arg is None:
+        try:
+            import mesh as _mesh_cli
+            saved_cli = _mesh_cli.load_saved_peers()
+            has_fleet = any(
+                sp.get("token") and (int(sp.get("port") or 0) == 8088 or "router" in str(sp.get("name") or "").lower())
+                for sp in saved_cli
+            ) or any(not _mesh_cli.is_utility_chat_node(sp) for sp in saved_cli)
+            if has_fleet:
+                peer_arg = "auto"
+        except (ImportError, OSError, ValueError, RuntimeError):
+            peer_arg = None
+    if server_arg is None:
+        server_arg = "http://127.0.0.1:8080"
+
     auto_code = (not bool(getattr(args, "no_auto_code", False))) and (code_mode.is_code_mode_usable() if hasattr(code_mode, "is_code_mode_usable") else True)
     allow_mcp = bool(auto_code and not getattr(args, "no_mcp", False))
     llm_timeout = args.llm_timeout if getattr(args, "llm_timeout", None) is not None else max(60.0, float(args.timeout))
@@ -6306,8 +6344,8 @@ def cmd_chat(args):
             report = code_mode.run_unified_chat_turn(
                 prompt_arg,
                 system=getattr(args, "system", None),
-                server_url=args.server,
-                peer_id=getattr(args, "peer", None),
+                server_url=server_arg,
+                peer_id=peer_arg,
                 model=getattr(args, "model", None),
                 auto_code=auto_code,
                 max_turns=args.max_turns,
@@ -6322,6 +6360,9 @@ def cmd_chat(args):
         if getattr(args, "json", False):
             print(json.dumps(report, allow_nan=False))
         else:
+            attr_line = _format_route_attribution(report)
+            if attr_line:
+                print(display(attr_line), file=sys.stderr)
             if report.get("steps"):
                 for step in report["steps"]:
                     ex = step.get("execution") or {}
@@ -6357,7 +6398,7 @@ def cmd_chat(args):
         history = []
     is_tty = sys.stdin.isatty()
     had_failure = False
-    target_label = f"peer={args.peer}" if getattr(args, "peer", None) else args.server
+    target_label = f"peer={peer_arg}" if peer_arg else server_arg
     if is_tty and not args.json:
         print(
             f"SandRunes chat | target: {target_label} | session: {session} | "
@@ -6395,8 +6436,8 @@ def cmd_chat(args):
                 text,
                 history=history[-20:],
                 system=getattr(args, "system", None),
-                server_url=args.server,
-                peer_id=getattr(args, "peer", None),
+                server_url=server_arg,
+                peer_id=peer_arg,
                 model=getattr(args, "model", None),
                 auto_code=auto_code,
                 max_turns=args.max_turns,
@@ -6411,6 +6452,9 @@ def cmd_chat(args):
         if getattr(args, "json", False):
             print(json.dumps(report, allow_nan=False))
         else:
+            attr_line = _format_route_attribution(report)
+            if attr_line:
+                print(display(attr_line), file=sys.stderr)
             if report.get("steps"):
                 for step in report["steps"]:
                     ex = step.get("execution") or {}
@@ -6570,8 +6614,8 @@ def main():
 
     pch = sub.add_parser("chat", help="Unified chat with automatic sandboxed Code Mode (sr.* + mcp.*)")
     pch.add_argument("prompt", nargs="?", default=None, help="Single-turn prompt (omit for interactive multi-turn chat)")
-    pch.add_argument("--server", default="http://127.0.0.1:8080", help="Loopback llama-server URL")
-    pch.add_argument("--peer", default=None, help="Fleet mesh peer_id (overrides --server)")
+    pch.add_argument("--server", default=None, help="Loopback llama-server URL (default: fleet auto if saved peers exist, else http://127.0.0.1:8080)")
+    pch.add_argument("--peer", default=None, help="Fleet mesh peer_id or human peer name, or 'auto' (overrides --server)")
     pch.add_argument("--model", default=None, help="Model name override")
     pch.add_argument("--system", default=None, help="Optional system instruction")
     pch.add_argument("--no-auto-code", action="store_true", help="Disable automatic Code Mode tool routing")

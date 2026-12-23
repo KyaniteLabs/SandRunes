@@ -1218,9 +1218,16 @@ class LiveProbeProvider:
             with self._peers_lock:
                 self._cached_peers = list(peers)
                 self._cached_peers_at = time.monotonic()
+        enriched_peers: list[dict[str, Any]] = []
+        for raw_p in peers:
+            p_copy = dict(raw_p)
+            util = _is_utility_chat_node(p_copy)
+            p_copy["is_utility"] = util
+            p_copy["chat_eligible"] = not util
+            enriched_peers.append(p_copy)
         return {
-            "peers": peers,
-            "count": len(peers),
+            "peers": enriched_peers,
+            "count": len(enriched_peers),
             "service_type": mesh_mod.MESH_SERVICE_TYPE,
         }
 
@@ -1314,6 +1321,9 @@ class LiveProbeProvider:
             n_copy["drained"] = nid in disabled
             n_copy["circuit"] = cb_map.get(nid)
             n_copy["perf"] = per_stats.get(nid)
+            util = _is_utility_chat_node(n_copy)
+            n_copy["is_utility"] = util
+            n_copy["chat_eligible"] = not util
             enriched_nodes.append(n_copy)
         topo["nodes"] = enriched_nodes
         topo["control"] = ctrl
@@ -1461,7 +1471,8 @@ class LiveProbeProvider:
         mesh_mod = _load_mesh_module()
         if mesh_mod is None:
             raise ValueError("Mesh module unavailable")
-        if not mesh_mod.is_valid_peer_id(peer_id):
+        validator = getattr(mesh_mod, "is_valid_peer_selector", mesh_mod.is_valid_peer_id)
+        if not validator(peer_id):
             raise ValueError("invalid peer_id")
         peers = self.get_peers(refresh=False).get("peers") or []
         try:
@@ -1477,6 +1488,121 @@ _mesh_split_lock = threading.Lock()
 _mesh_node_lock = threading.Lock()
 _mesh_bridge_lock = threading.Lock()
 _mcp_import_lock = threading.Lock()
+
+
+UTILITY_CHAT_ROLE_TOKENS: tuple[str, ...] = ("d1-", "d1_", "reranker", "bge-reranker", "compaction")
+
+
+def _is_utility_chat_node(node: dict[str, Any]) -> bool:
+    """Return True for utility endpoints (System-1 d1, reranker, compaction) excluded from general chat."""
+    mesh_mod = _load_mesh_module()
+    if mesh_mod is not None and callable(getattr(mesh_mod, "is_utility_chat_node", None)):
+        return bool(mesh_mod.is_utility_chat_node(node))
+    if not isinstance(node, dict):
+        return False
+    if node.get("chat_eligible") is False or node.get("is_utility") is True:
+        return True
+    role_tag = str(node.get("role_tag") or node.get("utility_role") or "").strip().lower()
+    if role_tag in ("utility", "systemone", "reranker", "compaction"):
+        return True
+    name_low = str(node.get("name") or "").strip().lower()
+    active_low = str(node.get("active_model") or "").strip().lower()
+    models = [str(m).strip().lower() for m in (node.get("models") or []) if m]
+    for text in (name_low, active_low):
+        if text and any(tok in text for tok in UTILITY_CHAT_ROLE_TOKENS):
+            return True
+    if models and all(any(tok in m for tok in UTILITY_CHAT_ROLE_TOKENS) for m in models):
+        return True
+    return False
+
+
+def _resolve_smart_router_candidate(
+    mesh_mod: Any,
+    bridge_mod: Any,
+    *,
+    model_name: str,
+    topo_nodes: list[dict[str, Any]],
+    allow_tailnet: bool,
+) -> Any | None:
+    """Resolve an upstream smart fleet router (:8088) candidate for __auto__ chat routing."""
+    req_model = "auto" if str(model_name or "").strip().lower() in ("", "local", "auto", "default") else str(model_name)
+    env_url = (os.environ.get("SANDRUNE_SMART_ROUTER_URL") or "").strip()
+    host = ""
+    port = 8088
+    scheme = "http"
+    token: str | None = None
+    name = "smart-router"
+
+    if env_url:
+        parsed = urllib.parse.urlsplit(env_url)
+        if parsed.hostname:
+            host = parsed.hostname
+            port = int(parsed.port or (443 if parsed.scheme == "https" else 80))
+            scheme = parsed.scheme or "http"
+            tok_path = Path.home() / ".config" / "sandrune" / "router.token"
+            if tok_path.is_file():
+                try:
+                    token = tok_path.read_text(encoding="utf-8").strip() or None
+                except OSError:
+                    token = None
+    else:
+        topo_ids = {str(n.get("id") or "") for n in topo_nodes}
+        saved_peers = mesh_mod.load_saved_peers() if hasattr(mesh_mod, "load_saved_peers") else []
+        for sp in saved_peers:
+            sp_name = str(sp.get("name") or "").lower()
+            if (int(sp.get("port") or 0) == 8088 or "router" in sp_name) and sp.get("token"):
+                if allow_tailnet or sp.get("id") in topo_ids:
+                    host = str(sp.get("host") or "")
+                    port = int(sp.get("port") or 8088)
+                    scheme = str(sp.get("scheme") or "http")
+                    token = str(sp.get("token"))
+                    name = str(sp.get("name") or "smart-router")
+                    break
+        if not host and allow_tailnet:
+            tok_path = Path.home() / ".config" / "sandrune" / "router.token"
+            if tok_path.is_file():
+                try:
+                    tok_val = tok_path.read_text(encoding="utf-8").strip()
+                except OSError:
+                    tok_val = ""
+                if tok_val:
+                    ts_ip = mesh_mod.detect_local_tailnet_ip() if hasattr(mesh_mod, "detect_local_tailnet_ip") else None
+                    host = ts_ip or "127.0.0.1"
+                    port = 8088
+                    scheme = "http"
+                    token = tok_val
+                    name = "smart-router"
+    if not host:
+        return None
+    try:
+        pinned = mesh_mod.resolve_and_pin_mesh_host(host, port, scheme=scheme)
+    except (ValueError, TypeError, OSError):
+        return None
+    pinned["name"] = name
+    pinned["link_mode"] = "self" if host in ("127.0.0.1", "::1", "localhost") else "direct"
+    return bridge_mod.AutoRouteCandidate(
+        pinned=pinned,
+        target=urllib.parse.urlsplit(pinned["base_url"]),
+        token=token,
+        node_id=pinned["id"],
+        name=name,
+        link_mode=pinned["link_mode"],
+        model=req_model,
+    )
+
+
+def _resolve_host_for_model(routed_model: str, topo_nodes: list[dict[str, Any]], fallback_host: str) -> str:
+    """Resolve the physical host label serving a routed model for route_meta attribution."""
+    needle = (routed_model or "").strip().lower()
+    if needle:
+        for n in topo_nodes:
+            if not isinstance(n, dict) or _is_utility_chat_node(n):
+                continue
+            am = str(n.get("active_model") or "").strip().lower()
+            ms = [str(m).strip().lower() for m in (n.get("models") or []) if m]
+            if am == needle or needle in ms:
+                return str(n.get("name") or n.get("host") or fallback_host)
+    return fallback_host
 
 
 @functools.lru_cache(maxsize=1)
@@ -3111,26 +3237,38 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
             local_url: str | None = None
             auto_candidates: list[Any] = []
             auto_primary_name = ""
+            topo_nodes: list[dict[str, Any]] = []
             if raw_peer_id == "__auto__" or (raw_peer_id in (None, "") and raw_route == "auto"):
                 route_label = "auto"
                 if router is None:
                     raise ValueError("Smart fleet router unavailable")
                 topo = srv.provider.get_mesh_topology(refresh=False)
+                topo_nodes = list(topo.get("nodes") or [])
+                mesh_mod = _load_mesh_module()
+                if mesh_mod is None:
+                    raise ValueError("Mesh module unavailable")
                 cands = router.select_candidates(
-                    topo.get("nodes") or [],
+                    [n for n in topo_nodes if not _is_utility_chat_node(n)],
                     messages=messages,
                     requested_model=model_name,
                     route="default",
                 )
-                if not cands:
-                    raise ValueError("No healthy serving mesh nodes available")
-                mesh_mod = _load_mesh_module()
-                if mesh_mod is None:
-                    raise ValueError("Mesh module unavailable")
                 auto_candidates = bridge_mod.build_auto_route_candidates(
                     cands, model_name=model_name, mesh_mod=mesh_mod,
                     trusted_only=True,
                 )
+                smart_cand = _resolve_smart_router_candidate(
+                    mesh_mod,
+                    bridge_mod,
+                    model_name=model_name,
+                    topo_nodes=topo_nodes,
+                    allow_tailnet=bool(getattr(srv, "allow_tailnet", False)),
+                )
+                if smart_cand is not None:
+                    auto_candidates = [
+                        smart_cand,
+                        *[c for c in auto_candidates if c.node_id != smart_cand.node_id],
+                    ]
                 if not auto_candidates:
                     raise ValueError("No eligible trusted serving mesh nodes available")
                 auto_primary_name = auto_candidates[0].name
@@ -3325,6 +3463,42 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
                         streaming = True
                         if auto_code and session_key is not None:
                             self._chat_event({"auto_code": True, "session_id": session_key})
+                    routed_model_hdr = (response.getheader("X-Sandrune-Routed-Model") or "").strip()
+                    routed_host_hdr = (
+                        response.getheader("X-Sandrune-Routed-Host")
+                        or response.getheader("X-Mesh-Node")
+                        or ""
+                    ).strip()
+                    task_class_hdr = (response.getheader("X-Sandrune-Task-Class") or "").strip()
+                    router_src_hdr = (response.getheader("X-Sandrune-Router-Source") or "").strip()
+                    s1_ms_hdr = (response.getheader("X-Sandrune-SystemOne-Ms") or "").strip()
+                    complexity_hdr = (response.getheader("X-Sandrune-Complexity") or "").strip()
+                    eff_model = routed_model_hdr or (
+                        str(resolved_peer.get("active_model") or "") if isinstance(resolved_peer, dict) else ""
+                    ) or model_name
+                    if routed_host_hdr:
+                        eff_host = routed_host_hdr
+                    elif routed_model_hdr:
+                        eff_host = _resolve_host_for_model(routed_model_hdr, topo_nodes, node_name_tel)
+                    else:
+                        eff_host = node_name_tel
+                    if eff_model and eff_model not in ("auto", "local"):
+                        model_name = eff_model
+                    if eff_host:
+                        node_name_tel = eff_host
+                    if route_label != "local" or routed_model_hdr or routed_host_hdr:
+                        self._chat_event({
+                            "route_meta": {
+                                "model": sanitize_text(eff_model),
+                                "host": sanitize_text(eff_host),
+                                "route": route_label,
+                                "task_class": sanitize_text(task_class_hdr),
+                                "router_source": sanitize_text(router_src_hdr),
+                                "systemone_ms": sanitize_text(s1_ms_hdr),
+                                "complexity": sanitize_text(complexity_hdr),
+                                "failover": sanitize_text(failover_label or ""),
+                            }
+                        })
                     while True:
                         if time.monotonic() > stream_deadline:
                             raise ValueError("Chat stream exceeded wall-clock deadline")

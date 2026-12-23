@@ -341,7 +341,7 @@ def _endpoint(url):
 
 def _complete(url, messages, model, max_tokens, temperature, timeout, *,
               allow_private_peer=False, bearer_token=None, pinned_peer=None,
-              return_reasoning=False):
+              return_reasoning=False, meta_out=None):
     import http.client
     import urllib.parse
 
@@ -389,6 +389,32 @@ def _complete(url, messages, model, max_tokens, temperature, timeout, *,
             if len(raw) > 1048576:
                 raise ValueError("completion response too large")
             payload_out = json.loads(raw)
+            if isinstance(meta_out, dict):
+                hdr_model = (response.getheader("X-Sandrune-Routed-Model") or "").strip()
+                hdr_host = (
+                    response.getheader("X-Sandrune-Routed-Host")
+                    or response.getheader("X-Mesh-Node")
+                    or ""
+                ).strip()
+                hdr_class = (response.getheader("X-Sandrune-Task-Class") or "").strip()
+                hdr_src = (response.getheader("X-Sandrune-Router-Source") or "").strip()
+                hdr_s1 = (response.getheader("X-Sandrune-SystemOne-Ms") or "").strip()
+                resp_model = str(payload_out.get("model") or "").strip() if isinstance(payload_out, dict) else ""
+                eff_model = hdr_model or resp_model or (
+                    str(pinned_peer.get("active_model") or "") if isinstance(pinned_peer, dict) else ""
+                ) or str(model or "")
+                eff_host = hdr_host or (
+                    str(pinned_peer.get("name") or pinned_peer.get("host") or "")
+                    if isinstance(pinned_peer, dict)
+                    else ""
+                )
+                meta_out.update({
+                    "model": eff_model,
+                    "host": eff_host,
+                    "task_class": hdr_class,
+                    "router_source": hdr_src,
+                    "systemone_ms": hdr_s1,
+                })
             choices = payload_out.get("choices") if isinstance(payload_out, dict) else None
             if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
                 raise RuntimeError("llama-server returned no completion choices")
@@ -555,14 +581,14 @@ def _systemone_direct(base_url, payload, timeout_val, *, allow_private_peer=Fals
     return _clean(out, keep_whitespace=True)
 
 
-def _complete_auto_routed(messages, model, max_tokens, temperature, timeout_val, *, server_url=None, return_reasoning=False):
+def _complete_auto_routed(messages, model, max_tokens, temperature, timeout_val, *, server_url=None, return_reasoning=False, meta_out=None):
     import http.client
 
     mesh_mod = _mesh_module()
     router_mod = _mesh_router_module()
     if mesh_mod is None or router_mod is None:
         if server_url:
-            return _complete(server_url, messages, model, max_tokens, temperature, timeout_val, return_reasoning=return_reasoning)
+            return _complete(server_url, messages, model, max_tokens, temperature, timeout_val, return_reasoning=return_reasoning, meta_out=meta_out)
         raise RuntimeError("SandRunes mesh routing modules unavailable")
     topo = mesh_mod.discover_mesh_topology(
         include_mdns=True,
@@ -571,18 +597,63 @@ def _complete_auto_routed(messages, model, max_tokens, temperature, timeout_val,
         timeout_s=min(2.0, timeout_val),
         mdns_timeout_s=0.35,
     )
+    topo_nodes = topo.get("nodes") or []
+    saved_peers = mesh_mod.load_saved_peers()
+    saved_by_id = {sp["id"]: sp for sp in saved_peers}
+    # Prefer saved smart fleet router (:8088) when present in discovered topology.
+    topo_hosts = {str(n.get("host") or "") for n in topo_nodes}
+    router_peer = next(
+        (
+            sp for sp in saved_peers
+            if sp.get("token")
+            and (int(sp.get("port") or 0) == 8088 or "router" in str(sp.get("name") or "").lower())
+            and (str(sp.get("host") or "") in topo_hosts or str(sp.get("id") or "") in {str(n.get("id") or "") for n in topo_nodes})
+        ),
+        None,
+    )
+    if router_peer is not None:
+        try:
+            pinned_r = mesh_mod.resolve_and_pin_mesh_host(
+                str(router_peer["host"]),
+                int(router_peer["port"]),
+                scheme=str(router_peer.get("scheme", "http")),
+            )
+            r_tok, quarantined = mesh_mod._token_allowed_for_pinned(router_peer, pinned_r)
+            if not quarantined and r_tok:
+                pinned_r["name"] = str(router_peer.get("name") or router_peer["host"])
+                req_m = model if (model and model not in ("auto", "default", "local")) else "auto"
+                return _complete(
+                    pinned_r["base_url"],
+                    messages,
+                    req_m,
+                    max_tokens,
+                    temperature,
+                    timeout_val,
+                    allow_private_peer=True,
+                    bearer_token=r_tok,
+                    pinned_peer=pinned_r,
+                    return_reasoning=return_reasoning,
+                    meta_out=meta_out,
+                )
+        except (OSError, ValueError, RuntimeError, http.client.HTTPException):
+            pass
+
     router = _get_shared_mesh_router(router_mod)
+    util_fn = getattr(mesh_mod, "is_utility_chat_node", None)
+    trusted_nodes = [
+        n for n in topo_nodes
+        if mesh_mod.is_trusted_mesh_node(n) and not (callable(util_fn) and util_fn(n))
+    ]
     candidates = router.select_candidates(
-        [n for n in (topo.get("nodes") or []) if mesh_mod.is_trusted_mesh_node(n)],
+        trusted_nodes,
         messages=messages,
         requested_model=model or "",
         route="auto",
     )
     if not candidates:
         if server_url:
-            return _complete(server_url, messages, model, max_tokens, temperature, timeout_val, return_reasoning=return_reasoning)
+            return _complete(server_url, messages, model, max_tokens, temperature, timeout_val, return_reasoning=return_reasoning, meta_out=meta_out)
         raise RuntimeError("no healthy serving mesh nodes available")
-    saved_by_id = {sp["id"]: sp for sp in mesh_mod.load_saved_peers()}
     last_err = ""
     for cand in candidates:
         nid = str(cand.get("id") or "")
@@ -593,6 +664,8 @@ def _complete_auto_routed(messages, model, max_tokens, temperature, timeout_val,
                 int(cand["port"]),
                 scheme=str(cand.get("scheme", "http")),
             )
+            pinned["name"] = nname
+            pinned["active_model"] = str(cand.get("active_model") or "")
             token = None
             sp = saved_by_id.get(nid)
             if sp and sp.get("token"):
@@ -611,6 +684,7 @@ def _complete_auto_routed(messages, model, max_tokens, temperature, timeout_val,
                 bearer_token=token,
                 pinned_peer=pinned,
                 return_reasoning=return_reasoning,
+                meta_out=meta_out,
             )
             router.record_success(
                 nid, prefix_hash=router_mod.compute_prefix_hash(messages), model=req_model or "",
@@ -1078,7 +1152,8 @@ def build_default_host_handlers(*, server_url: str | None = None, allow_chat: bo
             mesh_mod = _mesh_module()
             if mesh_mod is None:
                 raise RuntimeError("SandRunes mesh module unavailable")
-            if not mesh_mod.is_valid_peer_id(clean_peer_id):
+            validator = getattr(mesh_mod, "is_valid_peer_selector", mesh_mod.is_valid_peer_id)
+            if not validator(clean_peer_id):
                 raise ValueError("invalid peer_id format")
             discovered = mesh_mod.discover_mesh_peers(
                 include_mdns=True, include_tailnet=True, include_local=True,
@@ -1138,7 +1213,8 @@ def build_default_host_handlers(*, server_url: str | None = None, allow_chat: bo
         mesh_mod = _mesh_module()
         if mesh_mod is None:
             raise RuntimeError("SandRunes mesh module unavailable")
-        if not mesh_mod.is_valid_peer_id(clean_peer):
+        validator = getattr(mesh_mod, "is_valid_peer_selector", mesh_mod.is_valid_peer_id)
+        if not validator(clean_peer):
             raise ValueError("invalid peer_id format")
         discovered = mesh_mod.discover_mesh_peers(
             include_mdns=True,
@@ -2117,7 +2193,8 @@ def run_unified_chat_turn(prompt: str, *, history: list[dict] | None = None,
                 mesh_mod = _mesh_module()
                 if mesh_mod is None:
                     raise RuntimeError("SandRunes mesh module unavailable")
-                if not mesh_mod.is_valid_peer_id(clean_peer_id):
+                validator = getattr(mesh_mod, "is_valid_peer_selector", mesh_mod.is_valid_peer_id)
+                if not validator(clean_peer_id):
                     raise ValueError("invalid peer_id format")
                 discovered = mesh_mod.discover_mesh_peers(
                     include_mdns=True, include_tailnet=True, include_local=True,
@@ -2132,6 +2209,7 @@ def run_unified_chat_turn(prompt: str, *, history: list[dict] | None = None,
 
     session = session_id or secrets.token_hex(16)
     llm_timeout = float(completion_timeout_s) if completion_timeout_s is not None else max(30.0, float(timeout_s))
+    route_meta: dict[str, Any] = {}
 
     def _call_model(msgs: list[dict[str, str]]) -> tuple[str, str]:
         if completion_fn is not None:
@@ -2140,15 +2218,15 @@ def run_unified_chat_turn(prompt: str, *, history: list[dict] | None = None,
         if auto_route:
             return _complete_auto_routed(
                 msgs, model, max_tokens, temperature, llm_timeout,
-                server_url=server_url, return_reasoning=True,
+                server_url=server_url, return_reasoning=True, meta_out=route_meta,
             )
         if resolved_peer is not None:
             return _complete(
                 resolved_peer["base_url"], msgs, model, max_tokens, temperature, llm_timeout,
                 allow_private_peer=True, bearer_token=resolved_peer.get("token"),
-                pinned_peer=resolved_peer, return_reasoning=True,
+                pinned_peer=resolved_peer, return_reasoning=True, meta_out=route_meta,
             )
-        return _complete(target_url, msgs, model, max_tokens, temperature, llm_timeout, return_reasoning=True)
+        return _complete(target_url, msgs, model, max_tokens, temperature, llm_timeout, return_reasoning=True, meta_out=route_meta)
 
     messages: list[dict[str, str]] = []
     if auto_code:
@@ -2242,6 +2320,7 @@ def run_unified_chat_turn(prompt: str, *, history: list[dict] | None = None,
         error=error,
         session_id=session_id,
         compaction=compaction,
+        route_meta=route_meta or None,
     )
 
 
