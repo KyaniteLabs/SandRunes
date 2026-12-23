@@ -9,7 +9,9 @@
 namespace {
 
 bool dory2_read_tensor_f32(const ggml_tensor * t, std::vector<float> & out) {
-    if (!t || !t->buffer || !ggml_is_contiguous(t)) {
+    // common_fit_params probes tensors before allocation (buffer set, data null).
+    ggml_backend_buffer_t buf = t ? (t->view_src ? t->view_src->buffer : t->buffer) : nullptr;
+    if (!t || !buf || !t->data || !ggml_is_contiguous(t)) {
         return false;
     }
     const int64_t n = ggml_nelements(t);
@@ -58,24 +60,20 @@ public:
     }
 
     void set_input(const llama_ubatch * /*ubatch*/) override {
-        if (uploaded) {
-            return;
-        }
+        // Always re-upload: ggml_gallocr may reclaim input slots across reused compute passes.
         for (const auto & e : entries) {
             GGML_ASSERT(e.tensor && e.data);
             ggml_backend_tensor_set(e.tensor, e.data->data(), 0, e.data->size() * sizeof(float));
         }
-        uploaded = true;
     }
 
     bool can_reuse(const llm_graph_params & params) override {
-        return uploaded && params.loras == nullptr;
+        return !params.loras || params.loras->empty();
     }
 
 private:
     std::shared_ptr<const sandrune::dory2::StaticCondCache> cache;
     std::vector<Entry> entries;
-    bool uploaded = false;
 };
 
 } // namespace
