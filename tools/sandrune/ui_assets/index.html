@@ -58,7 +58,7 @@ const CM_TURNS=[1,2,3,4,5,6,8]
 const initThreads=_lT()
 const state={
 dark:readTheme(),
-ws:'runner',
+ws:location.protocol==='file:'?'overview':'runner',
 online:false,
 loading:true,
 lastSync:'',
@@ -206,7 +206,7 @@ btn._copyTimer=setTimeout(()=>{btn.classList.remove('copied');btn.innerHTML=btn.
 }
 }
 function hiCode(raw){
-let s=ST(raw??''),r=/(\/\/[^\n]*|#[^\n]*)|("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')|\b(const|let|var|function|return|if|else|for|while|def|class|import|from|async|await|try|catch|public|private|struct|fn|pub|mut|true|false|null|None)\b|\b(\d+(?:\.\d+)?)\b/g,o='',i=0,m
+let s=String(raw??''),r=/(\/\/[^\n]*|#[^\n]*)|("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')|\b(const|let|var|function|return|if|else|for|while|def|class|import|from|async|await|try|catch|public|private|struct|fn|pub|mut|true|false|null|None)\b|\b(\d+(?:\.\d+)?)\b/g,o='',i=0,m
 while((m=r.exec(s)))(m.index>i&&(o+=esc(s.slice(i,m.index)))),o+='<span class="tok'+(m[1]?'C':m[2]?'S':m[3]?'K':'N')+'">'+esc(m[0])+'</span>',i=r.lastIndex
 return o+esc(s.slice(i))
 }
@@ -1057,6 +1057,7 @@ await syncAll();await rMT(true);_cS()
 }
 async function syncAll(){
 if(location.protocol==='file:'){S.online=false;S.loading=false;paint();return}
+if(hashTok){const t=hashTok;hashTok='';try{await postJson('/api/auth/login',{token:t});S.uiAuthReq=false;S.uiAuthMsg='';S.uiAuthTok=''}catch(e){S.uiAuthReq=true;S.uiAuthMsg=E(e);S.loading=false;paint();return}}
 let sp=0
 try{
 const q=u=>fetchJson(u).catch(()=>null)
@@ -1460,15 +1461,9 @@ if(!m)return ''
 try{history.replaceState(null,'',location.pathname+location.search)}catch(_){}
 try{return decodeURIComponent(m[1]).trim()}catch(_){return m[1].trim()}
 }
-async function bootApp(){
-const tok=extractHashToken();paint()
-if(tok&&location.protocol!=='file:'){
-try{await postJson('/api/auth/login',{token:tok});S.uiAuthReq=false;S.uiAuthMsg='';S.uiAuthTok=''}
-catch(e){S.uiAuthReq=true;S.uiAuthMsg=E(e)}
-}
-await syncAll()
-}
-bootApp()
+let hashTok=extractHashToken()
+paint()
+syncAll()
 })()
 </script>
 </body>
