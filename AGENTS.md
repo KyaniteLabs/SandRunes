@@ -110,56 +110,15 @@ ninja -C build-hk -j 4 && ninja -C build-hk install
 
 ---
 
-## 3. Complete Environment Variable Reference
+## 3. Environment Variables
 
-Full C++ `getenv()` registry (preflight-synced with `SANDRUNE_OVERRIDE_VARS`): [docs/sandrune/ENV-VARS.md](docs/sandrune/ENV-VARS.md).
+Read [docs/sandrune/ENV-VARS.md](docs/sandrune/ENV-VARS.md) before adding, removing, renaming, or debugging any `SANDRUNE_*`, `GGML_VK_*`, `HK_ENABLE_COOPMAT`, `MINICPM5_*`, `LFM2_*`, or `KYANITE_ENGRAM_*` variable.
+`tools/sandrune/preflight_check.py` enforces sync between C++ `getenv()` calls, `SANDRUNE_OVERRIDE_VARS`, and `docs/sandrune/ENV-VARS.md`.
+For standalone guardrail CLIs and operator-journey acceptance checks, read [tools/sandrune/CATALOG.md](tools/sandrune/CATALOG.md).
 
 | Variable | Default | Effect |
 | :--- | :--- | :--- |
-| `HK_ENABLE_COOPMAT` | unset (`0`) | Mesa Honeykrisp opt-in guard exposing `VK_KHR_cooperative_matrix` (`8x8x8` native + `16x16x16` tiled via AGX `0x6f`) |
-| `VK_DRIVER_FILES` | system ICD | Points Vulkan loader at isolated `asahi_icd.aarch64.json` without modifying `/usr` |
-| `SANDRUNE_COOPMAT` / `SANDRUNE_COOPMAT_ICD` | unset (`0`) / CLI fallback | Enables `--coopmat` by default in `sandrune` subcommands / overrides path to isolated Mesa `asahi_icd.aarch64.json` |
-| `SANDRUNE_BIN_DIR` | auto-detect | Directory containing `llama-bench`, `llama-server`, `libggml-vulkan.so` |
-| `SANDRUNE_PRO_KV` | `0` | Enables PRO-KV v2 pre-RoPE key centering + fused in-tile F32 FlashAttention RoPE add-back (MiniCPM5, single-sequence) |
-| `SANDRUNE_PROF` / `SANDRUNE_PROF_FILTER` | `0` / `""` | Hardware GPU timestamp profiling + AGX register/spill stats; substring filter for the pipeline dump (e.g. `mul_mat_vec`) |
-| `SANDRUNE_MODELS_DIR` | unset | Override model directory scanned by `sandrune models` and `sandrune-tui` |
-| `GGML_VK_AGX_ROLL_CM1` | `0` | Forces `ggml_vk_roll_bk_loop` on `0x6f` `cm1` pipelines (`0` keeps unrolled `BK=64`) |
-| `GGML_VK_DISABLE_F16_B_MMV` | `0` | Disables `prefer_f16_b` FP16 B-vector staging on Honeykrisp |
-| `GGML_VK_MOE_VEC_MAX_TPE` | `8` (AGX/non-coopmat) / `2` (discrete `KHR_coopmat`) | Avg tokens/expert threshold for `mul_mat_vec_id` vs `mul_mm_id` |
-| `LFM2_ENGRAM_ADAPTER` | unset | Alternate env alias for `KYANITE_ENGRAM_PATH` |
-| `MINICPM5_LOOP_PASSES` | unset | Loop pass count `T` for MiniCPM5 `.kloop` adapters |
-| `MINICPM5_LAYER_K_SCHEDULE` | unset | Comma-separated per-layer MoE active expert counts `k(l)` (`1..1024`) for MiniCPM5 |
-| `MINICPM5_LOOP_PASS_SPEC` / `MINICPM5_LOOP_PLAN_IDX` | unset | `.kloop` v3 plan selection (`fixed`/`auto`/`easy`/`medium`/`hard`) and its resolved tier index (`sandrune serve --loop-plan`/`--kloop-plan`) |
-| `SANDRUNE_KV_POLICY` | unset | Per-layer KV dtype policy artifact (planned by `sandrune serve --kv-policy` / `roofline_ceiling.py`; SHA-256 + model-geometry verified; refused with `.kloop` v3) |
 | `SANDRUNE_DRAFT_VOCAB_LIMIT` | unset | Lossless draft LM-head vocab tail cap for every full-vocab drafter (SP-09, `sandrune serve --draft-vocab-limit`; floor 256; `QWEN4_MTP_VOCAB_LIMIT` keeps precedence) |
-| `SANDRUNE_ALLOW_UNSANDBOXED_CODE_MODE` | unset | Explicitly allows Code Mode to run unsandboxed when Linux seccomp-BPF is unavailable (default: fail closed) |
-| `SANDRUNE_KV_AUTO_POLICY` | unset | Per-request KV dtype auto-policy (KV-16): a JSON `{kld, ppl_delta_pct, niah}` budget runs the planner per request and applies `-ctk/-ctv`; fails closed to `f16`; explicit `--kv-type` wins |
-| `SANDRUNE_MOE_PREFETCH` | `0` | `1` enables Markov cross-layer expert prefetch in the MoE cache (MO-03, `src/llama-moe-cache-policy.h`) |
-| `SANDRUNE_SPEC_DRAFT_PLACE` | unset | `sandrune serve --spec-draft-place auto|gpu|second-gpu|cpu` drafter placement (SP-07); `-devd` untouched when unset |
-| `GGML_VK_ENABLE_PREFILL_QKV_GATEUP` | `0` | Opt-in prefill QKV/gate-up fusion planner (KE-03, `ggml-vulkan-prefill-fusion.h`); keeps Turing opt-in, BF16 exclusion, and AGX `Q4_K`/`Q5_K` falsification guards |
-| `MINICPM5_LOOP_REPULSION_BETA` | unset (`0`) | Cumulative cross-pass MoE expert repulsion penalty `beta` (`0.0..100.0`) for MiniCPM5 `.kloop` (`T >= 2`) |
-| `LFM2_LOOP_CD_OMEGA` / `LFM2_LOOP_ROUTER_DELTAS` / `LFM2_LOOP_EARLY_EXIT` / `LFM2_LOOP_HALT_THRESH` | unset | Optional `.kloop` v2 residual damping coefficient, per-pass MoE router delta toggle, and adaptive early-exit threshold |
-| `QWEN4_MTP_VOCAB_LIMIT` | unset | Optional vocab cap for Qwen4 MTP speculative head |
-| `KYANITE_ENGRAM_VERIFY_SHA256` | `1` | Enforce SHA-256 verification when loading `.keng` tables |
-| `SANDRUNE_PIPELINE_CACHE` / `SANDRUNE_DISABLE_PIPELINE_CACHE` | `$XDG_CACHE_HOME/sandrune/vk_pipeline_cache_<uuid>.bin` / `0` | Overrides the persistent disk `VkPipelineCache` path / disables its load and save |
-| `SANDRUNE_PUSH_DESCRIPTORS` / `SANDRUNE_DISABLE_PUSH_DESCRIPTORS` | auto on Honeykrisp | Forces `VK_KHR_push_descriptor` on / off |
-| `SANDRUNE_DISABLE_UMA_FADVISE` | `0` | Disables Zero-Bounce UMA `posix_fadvise(POSIX_FADV_DONTNEED)` + `madvise(MADV_DONTNEED)` in the model loader |
-| `GGML_VK_DISABLE_AGX_TUNING` | `0` | Disables Honeykrisp AGX tile/subgroup/MoE `tpe`/`prefer_f16_b` tuning (used by `--compare-stock`) |
-| `GGML_VK_AGX_CORES` | auto | Overrides detected AGX GPU core count for dispatch heuristics |
-| `GGML_VK_AGX_SMALL_M_LARGE` | `1` | Keeps small-M Honeykrisp dispatch heuristic active (`0` for A/B) |
-| `GGML_VK_AGX_ID_BK` | `32` | Honeykrisp MoE `*_warptile_id` K-tile (`32` default; `64` opt-in for A/B) |
-| `GGML_VK_DISABLE_COOPMAT` | `0` | Forces scalar fallback even when `VK_KHR_cooperative_matrix` is advertised |
-| `GGML_VK_DISABLE_MMID_BATCH` / `GGML_VK_ENABLE_MMID_BATCH` | auto on Honeykrisp | Disables / forces the auto-enabled `group_experts_small` MoE batching on Honeykrisp |
-| `GGML_VK_Q1_0_POPCNT` / `GGML_VK_DISABLE_Q1_0_POPCNT` | enabled (`1`) | Controls `Q1_0` Zero-`pcw` Bit-Plane Popcount path (`0` / `1` disables) |
-| `GGML_VK_DISABLE_Q1_0_SB8` | `0` | Disables 8-block Superblock SoA (`144 B`) repacking for `Q1_0` |
-| `GGML_VK_DISABLE_CHUNKED_SOA` | `0` | Disables deferred chunked-upload SoA repacking (streamed `1 MiB`/`64 MiB` weight chunks stay AoS) |
-| `GGML_VK_Q1_0_BITS` | `8` | Activation bit-plane count `B` (`4`, `6`, or `8`; `8` is Z3-proven bit-exact) |
-| `GGML_VK_Q1_0_LUT4` | `0` | Opt-in T-MAC 4-bit LUT TG-SRAM kernel (`2.31x` slower than Popcount on AGX) |
-| `GGML_VK_Q1_0_MM_MIN_N` / `GGML_VK_Q1_0_CM_MIN_N` | `9` (AGX) / `7` (other); `128` (AGX) / `32` (`KHR_coopmat`) | Minimum `n` for `mul_mm_q1_0_pc.comp` / for the `Q1_0_SB8` native `mul_mm` `KHR_coopmat` path |
-| `LFM2_LOOP_ADAPTER` / `MINICPM5_LOOP_ADAPTER` | unset | Path to `.kloop` v2 recurrent loop adapter |
-| `LFM2_LOOP_PASSES` | model default | Number of recurrent loop passes `T` (`2..16`) |
-| `KYANITE_ENGRAM_PATH` | unset | Path to zero-VRAM CPU-resident `.keng` Engram v2 table |
-| `KYANITE_ENGRAM_THREADS` | auto | Worker thread count for CPU Engram v2 lookups |
 
 ---
 
