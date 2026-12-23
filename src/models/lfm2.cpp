@@ -1,4 +1,5 @@
 #include "models.h"
+#include "kloop_moe_route_replay.hpp"
 #define KYANITE_ENGRAM_V2_WITH_GGML
 #include "kyanite_engram_v2.hpp"
 #include "../llama-memory-hybrid-iswa.h"
@@ -212,6 +213,13 @@ llama_model_lfm2::graph<iswa>::graph(const llm_graph_params & params) :
     // Kyanite Engram v2 (qwen4_ple Q8_0) — nullptr & zero overhead unless KYANITE_ENGRAM_PATH is set
     auto * keng_inp = kyanite::engram_v2::attach_graph_input(ctx0, res, &model, ubatch, n_tokens);
 
+    const auto * lfm2moe_rp = dynamic_cast<const llama_model_lfm2moe *>(&model);
+    const bool route_replay_raw = kyanite::kloop_route_replay::parse_env();
+    kyanite::kloop_route_replay::reject_if_conflicting(route_replay_raw, 0.0f, false);
+    const bool route_replay_enabled = route_replay_raw && lfm2moe_rp && lfm2moe_rp->loop_active() && lfm2moe_rp->loop_passes >= 2;
+    std::vector<ggml_tensor *> pass0_router_logits(
+        route_replay_enabled ? (size_t) lfm2moe_rp->loop_n_phys : 0u, nullptr);
+
     auto run_lfm2_layer = [&](ggml_tensor * h_in, int phys_il, int slot, int pass_idx, bool apply_out_ids) -> ggml_tensor * {
         res->t_layer_inp[slot] = h_in;
 
@@ -238,8 +246,23 @@ llama_model_lfm2::graph<iswa>::graph(const llm_graph_params & params) :
         auto * ffn_norm_out = build_norm(h_res, model.layers[slot].ffn_norm, NULL, LLM_NORM_RMS, slot);
         cb(ffn_norm_out, "model.layers.{}.ffn_norm", slot);
 
-        ggml_tensor * ffn_out =
-            is_moe_layer ? build_lfm_moe_ffn(ffn_norm_out, phys_il, slot, pass_idx) : build_lfm_dense_ffn(ffn_norm_out, slot);
+        ggml_tensor * ffn_out = nullptr;
+        if (is_moe_layer) {
+            ggml_tensor * replay_in = nullptr;
+            ggml_tensor ** logits_cap = nullptr;
+            if (route_replay_enabled && lfm2moe_rp &&
+                phys_il >= lfm2moe_rp->loop_core_start && phys_il < lfm2moe_rp->loop_core_end) {
+                if (pass_idx == 0) {
+                    logits_cap = &pass0_router_logits[(size_t) phys_il];
+                } else if (pass0_router_logits[(size_t) phys_il] != nullptr) {
+                    replay_in = pass0_router_logits[(size_t) phys_il];
+                    cb(replay_in, "ffn_moe_logits_replayed", slot);
+                }
+            }
+            ffn_out = build_lfm_moe_ffn(ffn_norm_out, phys_il, slot, pass_idx, replay_in, logits_cap);
+        } else {
+            ffn_out = build_lfm_dense_ffn(ffn_norm_out, slot);
+        }
         cb(ffn_norm_out, "model.layers.{}.ffn_out", slot);
 
         auto * h_out = ggml_add(ctx0, h_res, ffn_out);

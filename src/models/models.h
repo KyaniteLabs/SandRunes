@@ -133,7 +133,9 @@ struct llm_build_lfm_base : public llm_graph_context {
     ggml_tensor * build_lfm_moe_ffn(ggml_tensor * cur,
                                     int phys_il,
                                     int slot,
-                                    int pass_idx);
+                                    int pass_idx,
+                                    ggml_tensor * replay_logits_in = nullptr,
+                                    ggml_tensor ** logits_out = nullptr);
 };
 
 struct llm_build_rwkv6_base : public llm_graph_context {

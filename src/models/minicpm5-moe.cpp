@@ -1,5 +1,6 @@
 #include "models.h"
 #include "kyanite_sha256.hpp"
+#include "kloop_moe_route_replay.hpp"
 #include "kloop_v2_loader.hpp"
 #define KYANITE_ENGRAM_V2_WITH_GGML
 #include "kyanite_engram_v2.hpp"
@@ -347,6 +348,10 @@ void llama_model_minicpm5_moe::load_arch_hparams(llama_model_loader & ml) {
         env_ov.has_halt_thresh      = env_either_nonblank("MINICPM5_LOOP_HALT_THRESH", "LFM2_LOOP_HALT_THRESH");
         env_ov.tls_passes_override  = g_minicpm5_active_passes_override;
         kv3::reject_conflicting_v3_env(env_ov);
+        if (kyanite::kloop_route_replay::parse_env()) {
+            throw std::runtime_error(
+                "SANDRUNE_LOOP_MOE_ROUTE_REPLAY: external route replay env is forbidden with .kloop v3");
+        }
 
         // Reject explicit --override-kv mutations of physical GGUF hyperparameters validated by v3.
         if (!ml.kv_overrides.empty()) {
@@ -2124,6 +2129,11 @@ llama_model_minicpm5_moe::graph::graph(const llm_graph_params & params) : llm_gr
             : mcpm5->loop_passes)
         : 1;
     const bool repulsion_enabled = (repulsion_beta > 0.0f) && (repulsion_eff_passes >= 2);
+    const bool route_replay_raw = kyanite::kloop_route_replay::parse_env();
+    kyanite::kloop_route_replay::reject_if_conflicting(route_replay_raw, repulsion_beta, false);
+    const bool route_replay_enabled = route_replay_raw && (repulsion_eff_passes >= 2);
+    std::vector<ggml_tensor *> pass0_router_logits(
+        route_replay_enabled ? (size_t) mcpm5->loop_n_phys : 0u, nullptr);
     std::vector<ggml_tensor *> prev_repulsion_mask(
         repulsion_enabled ? (size_t) mcpm5->loop_n_phys : 0u, nullptr);
 
@@ -2192,7 +2202,20 @@ llama_model_minicpm5_moe::graph::graph(const llm_graph_params & params) : llm_gr
         if (static_cast<uint32_t>(phys_il) >= hparams.n_layer_dense_lead) {
             // Pass 1 (pass_idx == 0) is STRICTLY bypassed — zero extra graph nodes, bitwise identical to stock.
             ggml_tensor * router_logits_in = nullptr;
-            if (pass_idx >= 1 && mcpm5 && mcpm5->loop_use_router_deltas &&
+            bool replayed_pass0 = false;
+            if (route_replay_enabled && mcpm5 &&
+                phys_il >= mcpm5->loop_core_start && phys_il < mcpm5->loop_core_end) {
+                if (pass_idx == 0) {
+                    router_logits_in = build_lora_mm(model.layers[slot].ffn_gate_inp, h_ffn);
+                    cb(router_logits_in, "ffn_moe_logits", slot);
+                    pass0_router_logits[(size_t) phys_il] = router_logits_in;
+                } else if (pass0_router_logits[(size_t) phys_il] != nullptr) {
+                    router_logits_in = pass0_router_logits[(size_t) phys_il];
+                    cb(router_logits_in, "ffn_moe_logits_replayed", slot);
+                    replayed_pass0 = true;
+                }
+            }
+            if (!replayed_pass0 && pass_idx >= 1 && mcpm5 && mcpm5->loop_use_router_deltas &&
                 mcpm5->loop_router.num_moe_layers > 0 &&
                 phys_il >= 0 && phys_il < (int) mcpm5->loop_router.phys_to_moe_idx.size()) {
                 const int moe_idx = mcpm5->loop_router.phys_to_moe_idx[(size_t) phys_il];

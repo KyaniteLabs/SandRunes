@@ -124,8 +124,46 @@ ggml_tensor * llm_build_lfm_base::build_lfm_moe_ffn(ggml_tensor * cur,
 ggml_tensor * llm_build_lfm_base::build_lfm_moe_ffn(ggml_tensor * cur,
                                                     int phys_il,
                                                     int slot,
-                                                    int pass_idx) {
-    // Pass 1 (pass_idx == 0) is STRICTLY bypassed — zero extra graph nodes, bitwise identical to stock.
+                                                    int pass_idx,
+                                                    ggml_tensor * replay_logits_in,
+                                                    ggml_tensor ** logits_out) {
+    // Opt-in cross-loop MoE route replay reuses pass-0 logits directly on passes >= 1.
+    if (replay_logits_in != nullptr) {
+        if (logits_out != nullptr) {
+            *logits_out = replay_logits_in;
+        }
+        return build_moe_ffn(cur,
+                model.layers[slot].ffn_gate_inp,
+                model.layers[slot].ffn_up_exps,
+                model.layers[slot].ffn_gate_exps,
+                model.layers[slot].ffn_down_exps,
+                model.layers[slot].ffn_exp_probs_b,
+                n_expert, n_expert_used,
+                LLM_FFN_SILU, true,
+                hparams.expert_weights_scale,
+                static_cast<llama_expert_gating_func_type>(hparams.expert_gating_func),
+                slot,
+                replay_logits_in);
+    }
+    // Capture pass-0 logits when caller requests cross-loop MoE route replay.
+    if (logits_out != nullptr && pass_idx == 0) {
+        ggml_tensor * logits = build_lora_mm(model.layers[slot].ffn_gate_inp, cur);
+        cb(logits, "ffn_moe_logits", slot);
+        *logits_out = logits;
+        return build_moe_ffn(cur,
+                model.layers[slot].ffn_gate_inp,
+                model.layers[slot].ffn_up_exps,
+                model.layers[slot].ffn_gate_exps,
+                model.layers[slot].ffn_down_exps,
+                model.layers[slot].ffn_exp_probs_b,
+                n_expert, n_expert_used,
+                LLM_FFN_SILU, true,
+                hparams.expert_weights_scale,
+                static_cast<llama_expert_gating_func_type>(hparams.expert_gating_func),
+                slot,
+                logits);
+    }
+    // Pass 1 (pass_idx == 0) is STRICTLY bypassed -- zero extra graph nodes, bitwise identical to stock.
     if (pass_idx >= 1) {
         const auto * lfm2moe = dynamic_cast<const llama_model_lfm2moe *>(&model);
         if (lfm2moe && lfm2moe->loop_use_router_deltas && lfm2moe->loop_router.num_moe_layers > 0 &&
