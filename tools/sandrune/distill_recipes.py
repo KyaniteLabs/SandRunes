@@ -62,6 +62,7 @@ RECIPE_FAMILIES: tuple[str, ...] = (
     "drafter_dspark",
     "drafter_lilicorr",
     "kloop_adapter",
+    "depth_ladder_opd",
     "lora_merge_export",
 )
 
@@ -136,6 +137,16 @@ FAMILY_SPECS: dict[str, dict[str, Any]] = {
         "target_modules": ("loop_gate", "q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"),
         "teacher_signal": "final_and_step_logits",
     },
+    "depth_ladder_opd": {
+        "mode": "self_teaching_opd",
+        "description": "Anchored self-teaching depth-ladder on-policy distillation (k -> k+1) with frozen top-k anchor.",
+        "requires_teacher_logits": False,
+        "export_format": "kloop",
+        "default_lr": 1e-4,
+        "default_batch_tokens": 16384,
+        "target_modules": ("loop_gate", "q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"),
+        "teacher_signal": "self_depth_token_logprob_delta",
+    },
     "lora_merge_export": {
         "mode": "merge_export",
         "description": "Deterministic LoRA adapter merge into base GGUF and follow-up quantization plan.",
@@ -183,6 +194,16 @@ PREFERENCE_LOSSES: tuple[str, ...] = ("none", "dpo", "apo_zero", "apo_down")
 DEFAULT_WSD_WARMUP_RATIO = 0.05
 DEFAULT_WSD_DECAY_RATIO = 0.15
 DEFAULT_Z_LOSS_WEIGHT = 1e-4
+
+DEFAULT_DEPTH_LADDER_K_MAX = 4
+MIN_DEPTH_LADDER_K_MAX = 2
+MAX_DEPTH_LADDER_K_MAX = 16
+DEFAULT_DEPTH_LADDER_MATH_CODE_RATIO = 0.80
+DEFAULT_DEPTH_LADDER_IF_TOOL_RATIO = 0.20
+MIN_DEPTH_LADDER_IF_TOOL_RATIO = 0.15
+DEFAULT_K1_RANK_OVERRIDE_RATIO = 0.10
+RECOMMENDED_K1_RANK_OVERRIDE_RANGE: tuple[float, float] = (0.10, 0.15)
+DEPTH_LADDER_RATIO_SUM_TOL = 1e-6
 
 
 class DistillRecipeError(ValueError):
@@ -563,6 +584,24 @@ def _estimate_activation_gib(
     return base_act
 
 
+def _estimate_depth_ladder_rollout_act_gib(
+    student_params_b: float,
+    seq_len: int,
+    k_max: int,
+    gradient_checkpointing: bool,
+) -> tuple[float, float]:
+    base_act = _estimate_activation_gib(student_params_b, seq_len, gradient_checkpointing)
+    # On-policy rollouts at k in {1..K_max-1} and stop-grad teacher scoring at k+1.
+    rollout_overhead = (
+        ACT_COEFF_GIB
+        * 0.25
+        * (seq_len / 1024.0)
+        * math.sqrt(max(student_params_b, 0.05))
+        * (k_max / 4.0)
+    )
+    return base_act + rollout_overhead, rollout_overhead
+
+
 def _estimate_offline_cache_disk_gib(dataset_tokens_m: float) -> float:
     total_bytes = dataset_tokens_m * 1e6 * OFFLINE_CACHE_TOPK * OFFLINE_CACHE_BYTES_PER_ENTRY
     return total_bytes / GIB_BYTES
@@ -629,6 +668,78 @@ def _build_vram_candidate(
     }
 
 
+def _build_depth_ladder_vram_candidate(
+    *,
+    strategy: str,
+    student_params_b: float,
+    student_precision: str,
+    lora_rank: int,
+    seq_len: int,
+    gradient_checkpointing: bool,
+    k_max: int,
+    full_param: bool,
+    freeze_top_k_anchor: bool,
+) -> dict[str, Any]:
+    student_bpp = BYTES_PER_PARAM_FP16 if student_precision == "fp16" else BYTES_PER_PARAM_Q4
+    student_vram_gib = _params_b_to_gib(student_params_b, student_bpp)
+    anchor_shares_base = not full_param
+
+    # LoRA/adapter training shares base weights with the frozen top-k anchor;
+    # full-parameter training requires a separate frozen anchor copy.
+    if anchor_shares_base or not freeze_top_k_anchor:
+        anchor_vram_gib = 0.0
+    else:
+        anchor_vram_gib = _params_b_to_gib(student_params_b, BYTES_PER_PARAM_FP16)
+
+    if full_param:
+        trainable_params_b = student_params_b
+        lora_fraction = 1.0
+        lora_weights_gib = 0.0
+    else:
+        trainable_params_b, lora_fraction = _estimate_trainable_params_b(student_params_b, lora_rank)
+        lora_weights_gib = _params_b_to_gib(trainable_params_b, BYTES_PER_PARAM_FP16)
+
+    gradients_gib = _params_b_to_gib(trainable_params_b, BYTES_PER_PARAM_GRAD_FP16)
+    optimizer_gib = _params_b_to_gib(trainable_params_b, BYTES_PER_PARAM_ADAMW_FP32)
+    total_act_gib, rollout_act_gib = _estimate_depth_ladder_rollout_act_gib(
+        student_params_b, seq_len, k_max, gradient_checkpointing
+    )
+    workspace_gib = WORKSPACE_OVERHEAD_GIB
+
+    total_gib = (
+        anchor_vram_gib
+        + student_vram_gib
+        + lora_weights_gib
+        + gradients_gib
+        + optimizer_gib
+        + total_act_gib
+        + workspace_gib
+    )
+    return {
+        "strategy": strategy,
+        "teacher_mode": "self_depth_ladder_anchored" if freeze_top_k_anchor else "self_depth_ladder_unfrozen",
+        "student_precision": student_precision,
+        "gradient_checkpointing": gradient_checkpointing,
+        "offline_teacher_logit_cache": False,
+        "offline_cache_topk": 0,
+        "offline_cache_disk_gib": 0.0,
+        "trainable_params_b": round(trainable_params_b, 6),
+        "lora_trainable_fraction": round(lora_fraction, 6),
+        "teacher_vram_gib": round(anchor_vram_gib, 4),
+        "anchor_vram_gib": round(anchor_vram_gib, 4),
+        "anchor_shares_base_weights": anchor_shares_base,
+        "student_vram_gib": round(student_vram_gib, 4),
+        "lora_weights_gib": round(lora_weights_gib, 4),
+        "gradients_gib": round(gradients_gib, 4),
+        "optimizer_gib": round(optimizer_gib, 4),
+        "activations_gib": round(total_act_gib, 4),
+        "rollout_activations_gib": round(rollout_act_gib, 4),
+        "workspace_gib": round(workspace_gib, 4),
+        "total_vram_gib": round(total_gib, 4),
+        "_raw_total_gib": total_gib,
+    }
+
+
 def _select_training_vram_plan(
     *,
     family: str,
@@ -638,7 +749,68 @@ def _select_training_vram_plan(
     seq_len: int,
     lora_rank: int,
     dataset_tokens_m: float,
+    depth_ladder_k_max: int = DEFAULT_DEPTH_LADDER_K_MAX,
+    depth_ladder_full_param: bool = False,
+    depth_ladder_freeze_top_k: bool = True,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], list[str]]:
+    if family == "depth_ladder_opd":
+        if depth_ladder_full_param:
+            dl_ladder = (
+                ("depth_ladder_full_fp16", "fp16", False),
+                ("depth_ladder_full_fp16_ckpt", "fp16", True),
+            )
+        else:
+            dl_ladder = (
+                ("depth_ladder_lora_fp16", "fp16", False),
+                ("depth_ladder_lora_fp16_ckpt", "fp16", True),
+                ("depth_ladder_qlora_ckpt", "q4", True),
+            )
+        dl_candidates: list[dict[str, Any]] = []
+        dl_selected: dict[str, Any] | None = None
+        for strategy, student_precision, grad_ckpt in dl_ladder:
+            cand = _build_depth_ladder_vram_candidate(
+                strategy=strategy,
+                student_params_b=student_params_b,
+                student_precision=student_precision,
+                lora_rank=lora_rank,
+                seq_len=seq_len,
+                gradient_checkpointing=grad_ckpt,
+                k_max=depth_ladder_k_max,
+                full_param=depth_ladder_full_param,
+                freeze_top_k_anchor=depth_ladder_freeze_top_k,
+            )
+            raw_total = cand.pop("_raw_total_gib")
+            cand["budget_vram_gib"] = round(vram_gib, 4)
+            cand["headroom_gib"] = round(vram_gib - raw_total, 4)
+            cand["fits_vram"] = raw_total <= vram_gib
+            dl_candidates.append(cand)
+            if dl_selected is None and raw_total <= vram_gib:
+                dl_selected = dict(cand)
+        if dl_selected is None:
+            min_req = dl_candidates[-1]["total_vram_gib"]
+            raise DistillRecipeError(
+                ERROR_INFEASIBLE_TRAINING_VRAM,
+                f"depth_ladder_opd requires at least {min_req:.2f} GiB, "
+                f"exceeding budget {vram_gib:.2f} GiB; reduce seq_len/lora_rank/k_max, "
+                f"switch to LoRA base-weight sharing, or increase VRAM",
+            )
+        dl_recs: list[str] = []
+        if depth_ladder_full_param and depth_ladder_freeze_top_k:
+            dl_recs.append(
+                f"Full-parameter depth-ladder OPD reserves a separate frozen top-k (k={depth_ladder_k_max}) "
+                f"anchor copy ({dl_selected['anchor_vram_gib']:.2f} GiB)."
+            )
+        elif depth_ladder_freeze_top_k:
+            dl_recs.append(
+                f"LoRA/adapter depth-ladder OPD shares base weights with the frozen top-k (k={depth_ladder_k_max}) "
+                "anchor checkpoint (0.0 GiB extra base weight copy)."
+            )
+        if dl_selected["gradient_checkpointing"]:
+            dl_recs.append("Enabled gradient checkpointing to stay inside the VRAM budget.")
+        if dl_selected["student_precision"] == "q4":
+            dl_recs.append("Selected 4-bit QLoRA student base weights to minimize training memory footprint.")
+        return dl_selected, dl_candidates, dl_recs
+
     if family == "lora_merge_export":
         student_vram_gib = _params_b_to_gib(student_params_b, BYTES_PER_PARAM_FP16)
         workspace_gib = MERGE_WORKSPACE_OVERHEAD_GIB
@@ -762,7 +934,7 @@ def _build_export_commands(
             "artifact_path": cache_file,
         })
 
-    if family == "kloop_adapter":
+    if family in ("kloop_adapter", "depth_ladder_opd"):
         kloop_path = _join_safe_output(output_dir, "adapter.kloop")
         commands.append({
             "step": "pack_kloop_adapter",
@@ -819,6 +991,13 @@ def build_distillation_recipe(
     preference_loss: str = "none",
     z_loss_weight: float = 0.0,
     exclude_embed_weight_decay: bool = True,
+    k_max: int = DEFAULT_DEPTH_LADDER_K_MAX,
+    freeze_top_k_anchor: bool = True,
+    allow_unfrozen_top_k_anchor: bool = False,
+    math_code_ratio: float = DEFAULT_DEPTH_LADDER_MATH_CODE_RATIO,
+    if_tool_schema_ratio: float = DEFAULT_DEPTH_LADDER_IF_TOOL_RATIO,
+    k1_rank_override_ratio: float = DEFAULT_K1_RANK_OVERRIDE_RATIO,
+    depth_ladder_full_param: bool = False,
 ) -> dict[str, Any]:
     """Build a deterministic distillation, drafter, kloop, or LoRA merge recipe."""
     if not isinstance(family, str) or family not in FAMILY_SPECS:
@@ -877,6 +1056,91 @@ def build_distillation_recipe(
     safe_out_dir = _validate_safe_path(output_dir, "output_dir", reject_symlink=True)
 
     spec = FAMILY_SPECS[family]
+    is_depth_ladder = family == "depth_ladder_opd"
+    depth_ladder_obj: dict[str, Any] | None = None
+    valid_k_max = DEFAULT_DEPTH_LADDER_K_MAX
+    if is_depth_ladder:
+        valid_k_max = _require_int(
+            k_max,
+            "k_max",
+            min_value=MIN_DEPTH_LADDER_K_MAX,
+            max_value=MAX_DEPTH_LADDER_K_MAX,
+        )
+        if not isinstance(freeze_top_k_anchor, bool):
+            raise DistillRecipeError(
+                ERROR_INVALID_INPUT,
+                f"freeze_top_k_anchor must be a bool (got {type(freeze_top_k_anchor).__name__})",
+            )
+        if not isinstance(allow_unfrozen_top_k_anchor, bool):
+            raise DistillRecipeError(
+                ERROR_INVALID_INPUT,
+                f"allow_unfrozen_top_k_anchor must be a bool (got {type(allow_unfrozen_top_k_anchor).__name__})",
+            )
+        if not isinstance(depth_ladder_full_param, bool):
+            raise DistillRecipeError(
+                ERROR_INVALID_INPUT,
+                f"depth_ladder_full_param must be a bool (got {type(depth_ladder_full_param).__name__})",
+            )
+        if not freeze_top_k_anchor and not allow_unfrozen_top_k_anchor:
+            raise DistillRecipeError(
+                ERROR_INVALID_INPUT,
+                "depth_ladder_opd requires freeze_top_k_anchor=True unless allow_unfrozen_top_k_anchor=True",
+            )
+        valid_math_code = _require_bool_free_number(
+            math_code_ratio, "math_code_ratio", min_value=0.0, max_value=1.0
+        )
+        valid_if_tool = _require_bool_free_number(
+            if_tool_schema_ratio, "if_tool_schema_ratio", min_value=0.0, max_value=1.0
+        )
+        if valid_if_tool < MIN_DEPTH_LADDER_IF_TOOL_RATIO:
+            raise DistillRecipeError(
+                ERROR_INVALID_INPUT,
+                f"if_tool_schema_ratio must be >= {MIN_DEPTH_LADDER_IF_TOOL_RATIO} "
+                f"to prevent IFBench regression (got {valid_if_tool!r})",
+            )
+        ratio_sum = valid_math_code + valid_if_tool
+        if abs(ratio_sum - 1.0) > DEPTH_LADDER_RATIO_SUM_TOL:
+            raise DistillRecipeError(
+                ERROR_INVALID_INPUT,
+                f"math_code_ratio + if_tool_schema_ratio must equal 1.0 (got {ratio_sum:.8f})",
+            )
+        valid_k1_override = _require_bool_free_number(
+            k1_rank_override_ratio, "k1_rank_override_ratio", min_value=0.0, max_value=1.0
+        )
+        depth_ladder_obj = {
+            "k_max": valid_k_max,
+            "student_loop_counts": list(range(1, valid_k_max)),
+            "teacher_loop_counts": list(range(2, valid_k_max + 1)),
+            "pairs": [
+                {
+                    "student_k": k,
+                    "teacher_k": k + 1,
+                    "teacher_weights": (
+                        "frozen_top_k_anchor"
+                        if (k + 1 == valid_k_max and freeze_top_k_anchor)
+                        else "live_student"
+                    ),
+                    "stop_gradient": True,
+                }
+                for k in range(1, valid_k_max)
+            ],
+            "advantage_formula": "delta_t^(k) = log p^(k+1)(y_t | q, y_<t) - log p^(k)(y_t | q, y_<t)",
+            "external_teacher_required": False,
+            "reward_model_required": False,
+            "tokenizer_alignment_required": False,
+            "freeze_top_k_anchor": freeze_top_k_anchor,
+            "allow_unfrozen_top_k_anchor": allow_unfrozen_top_k_anchor,
+            "prompt_mix": {
+                "math_code_ratio": round(valid_math_code, 6),
+                "if_tool_schema_ratio": round(valid_if_tool, 6),
+                "min_if_tool_schema_ratio": MIN_DEPTH_LADDER_IF_TOOL_RATIO,
+            },
+            "k1_rank_override_ratio": round(valid_k1_override, 6),
+            "recommended_k1_rank_override_range": list(RECOMMENDED_K1_RANK_OVERRIDE_RANGE),
+            "full_parameter_training": depth_ladder_full_param,
+            "anchor_shares_base_weights": not depth_ladder_full_param,
+        }
+
     vram_plan, candidates, recommendations = _select_training_vram_plan(
         family=family,
         teacher_params_b=t_params,
@@ -885,6 +1149,9 @@ def build_distillation_recipe(
         seq_len=valid_seq_len,
         lora_rank=rank,
         dataset_tokens_m=tokens_m,
+        depth_ladder_k_max=valid_k_max,
+        depth_ladder_full_param=depth_ladder_full_param,
+        depth_ladder_freeze_top_k=freeze_top_k_anchor,
     )
 
     kl_weight = alpha * (temp * temp)
@@ -900,6 +1167,20 @@ def build_distillation_recipe(
             "kl_scale_factor": 0.0,
             "ce_scale_factor": 0.0,
             "teacher_signal": "none",
+        }
+    elif is_depth_ladder:
+        loss_obj = {
+            "formula": (
+                "self-teaching OPD: delta_t^(k) = "
+                "sg(log p^(k+1)(y_t | q, y_<t)) - log p^(k)(y_t | q, y_<t)"
+            ),
+            "temperature": temp,
+            "temperature_squared": round(temp * temp, 6),
+            "alpha_kl": 1.0,
+            "alpha_ce": 0.0,
+            "kl_scale_factor": 1.0,
+            "ce_scale_factor": 0.0,
+            "teacher_signal": spec["teacher_signal"],
         }
     else:
         loss_obj = {
@@ -988,7 +1269,21 @@ def build_distillation_recipe(
             "compression_ratio must be finite",
         )
 
-    return {
+    if is_depth_ladder and depth_ladder_obj is not None:
+        lo_rec, hi_rec = RECOMMENDED_K1_RANK_OVERRIDE_RANGE
+        k1_ov = depth_ladder_obj["k1_rank_override_ratio"]
+        if not (lo_rec <= k1_ov <= hi_rec):
+            recommendations.append(
+                f"k1_rank_override_ratio={k1_ov:.2f} is outside recommended "
+                f"[{lo_rec:.2f}, {hi_rec:.2f}] window."
+            )
+        if not freeze_top_k_anchor:
+            recommendations.append(
+                "WARNING: top-k anchor is unfrozen by explicit override; "
+                "monitor for depth collapse / reward drift."
+            )
+
+    result: dict[str, Any] = {
         "schema": SCHEMA,
         "family": family,
         "mode": spec["mode"],
@@ -1004,7 +1299,7 @@ def build_distillation_recipe(
         "vram_candidates": candidates,
         "loss": {
             **loss_obj,
-            "on_policy_ratio": round(valid_on_policy, 6) if not is_merge else 0.0,
+            "on_policy_ratio": 1.0 if is_depth_ladder else (round(valid_on_policy, 6) if not is_merge else 0.0),
             "preference_loss": "none" if is_merge else preference_loss,
             "z_loss_weight": round(valid_z_loss, 8) if not is_merge else 0.0,
         },
@@ -1030,6 +1325,9 @@ def build_distillation_recipe(
         "recommendations": recommendations,
         "export_commands": export_commands,
     }
+    if depth_ladder_obj is not None:
+        result["depth_ladder"] = depth_ladder_obj
+    return result
 
 
 def _validate_prob_vector(values: Sequence[Any], name: str) -> list[float]:
@@ -1561,6 +1859,13 @@ def _build_parser() -> _StrictArgumentParser:
     p_recipe.add_argument("--preference-loss", default="none")
     p_recipe.add_argument("--z-loss-weight", default="0.0")
     p_recipe.add_argument("--allow-embed-weight-decay", action="store_true")
+    p_recipe.add_argument("--k-max", default=str(DEFAULT_DEPTH_LADDER_K_MAX))
+    p_recipe.add_argument("--unfreeze-top-k-anchor", action="store_true")
+    p_recipe.add_argument("--allow-unfrozen-top-k-anchor", action="store_true")
+    p_recipe.add_argument("--math-code-ratio", default=str(DEFAULT_DEPTH_LADDER_MATH_CODE_RATIO))
+    p_recipe.add_argument("--if-tool-schema-ratio", default=str(DEFAULT_DEPTH_LADDER_IF_TOOL_RATIO))
+    p_recipe.add_argument("--k1-rank-override-ratio", default=str(DEFAULT_K1_RANK_OVERRIDE_RATIO))
+    p_recipe.add_argument("--depth-ladder-full-param", action="store_true")
     p_recipe.add_argument("--json", action="store_true")
 
     p_eval = sub.add_parser("eval", help="Evaluate a distillation checkpoint")
@@ -1608,6 +1913,13 @@ def _run_recipe_cmd(args: argparse.Namespace) -> dict[str, Any]:
             preference_loss=obj.get("preference_loss", "none"),
             z_loss_weight=obj.get("z_loss_weight", 0.0),
             exclude_embed_weight_decay=obj.get("exclude_embed_weight_decay", True),
+            k_max=obj.get("k_max", DEFAULT_DEPTH_LADDER_K_MAX),
+            freeze_top_k_anchor=obj.get("freeze_top_k_anchor", True),
+            allow_unfrozen_top_k_anchor=obj.get("allow_unfrozen_top_k_anchor", False),
+            math_code_ratio=obj.get("math_code_ratio", DEFAULT_DEPTH_LADDER_MATH_CODE_RATIO),
+            if_tool_schema_ratio=obj.get("if_tool_schema_ratio", DEFAULT_DEPTH_LADDER_IF_TOOL_RATIO),
+            k1_rank_override_ratio=obj.get("k1_rank_override_ratio", DEFAULT_K1_RANK_OVERRIDE_RATIO),
+            depth_ladder_full_param=obj.get("depth_ladder_full_param", False),
         )
     missing = [
         flag for flag, val in (
@@ -1648,6 +1960,13 @@ def _run_recipe_cmd(args: argparse.Namespace) -> dict[str, Any]:
         preference_loss=args.preference_loss,
         z_loss_weight=_parse_cli_number(args.z_loss_weight, "z_loss_weight"),
         exclude_embed_weight_decay=not bool(args.allow_embed_weight_decay),
+        k_max=_parse_cli_int(args.k_max, "k_max"),
+        freeze_top_k_anchor=not bool(args.unfreeze_top_k_anchor),
+        allow_unfrozen_top_k_anchor=bool(args.allow_unfrozen_top_k_anchor),
+        math_code_ratio=_parse_cli_number(args.math_code_ratio, "math_code_ratio"),
+        if_tool_schema_ratio=_parse_cli_number(args.if_tool_schema_ratio, "if_tool_schema_ratio"),
+        k1_rank_override_ratio=_parse_cli_number(args.k1_rank_override_ratio, "k1_rank_override_ratio"),
+        depth_ladder_full_param=bool(args.depth_ladder_full_param),
     )
 
 

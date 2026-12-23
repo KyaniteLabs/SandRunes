@@ -10,7 +10,7 @@
 #extension GL_KHR_shader_subgroup_shuffle : enable
 #extension GL_KHR_cooperative_matrix : enable
 
-// Portable VK_KHR_cooperative_matrix V-parallel chunk-16 GATED_DELTA_NET prefill (non-KDA, D = S_V = 128, K = 1).
+// Portable VK_KHR_cooperative_matrix V-parallel chunk-16 GATED_DELTA_NET prefill (non-KDA, D = S_k = 128, S_v % V == 0, K = 1).
 // Uses single-pass K=128 (47,360 B shmem, NSUB=8), balanced 36/36/36/36 subcore HMMA scheduling, inline bitmask
 // SPLIT16 (LO_SCALE=1.0) into single-accumulator PRODUCT() ops, prefix-difference decay exp(G_r - G_c) in [0, 1],
 // and 4-subcore parallel exact FP32 8x8+8x8+8x8 forward substitution.
@@ -150,8 +150,8 @@ void main() {
 
     const uint iq1 = head_id % p.neq1;
     const uint iq3 = seq_id / p.rq3;
-    const uint state_base = (seq_id * p.H + head_id) * (D * D);
-    const uint out_base_head = (seq_id * p.n_tokens * p.H + head_id) * D + v0;
+    const uint state_base = (seq_id * p.H + head_id) * (D * p.S_v);
+    const uint out_base_head = (seq_id * p.n_tokens * p.H + head_id) * p.S_v + v0;
     const uint r_base = sg * TM;
 
     coopmat<float, SG, TM, TN, MACC> state[VT];
@@ -374,7 +374,7 @@ void main() {
                 const uint tr = i / TN;
                 const uint lc = i % TN;
                 if (tr < valid) {
-                    data_dst[out_base_head + (t0 + tr) * (D * p.H) + c_o + lc] = sh_stage_f32[sg * 256u + i];
+                    data_dst[out_base_head + (t0 + tr) * (p.S_v * p.H) + c_o + lc] = sh_stage_f32[sg * 256u + i];
                 }
             }
         }

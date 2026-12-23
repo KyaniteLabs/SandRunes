@@ -10,6 +10,7 @@ layout(push_constant) uniform Parameters {
     uint neq1, rq3;
     float scale;
     uint K;
+    uint S_v;
 #ifdef GDN_REPLAY
     uint n_pend, keep;
     uint spk1, spk2, spk3;
