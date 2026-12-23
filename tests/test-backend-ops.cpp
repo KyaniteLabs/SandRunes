@@ -6245,6 +6245,9 @@ struct test_gated_delta_net : public test_case {
         if (g_min != -20.0f) {
             s += "," + VAR_TO_STR(g_min);
         }
+        if (key_size != head_size) {
+            s += "," + VAR_TO_STR(key_size);
+        }
         return s;
     }
 
