@@ -2,6 +2,17 @@
 
 All notable changes to **SandRunes** (`KyaniteLabs/SandRunes`) are documented in this file.
 
+## [v0.10.2] - 2026-12-23
+
+**NVIDIA Dory 2.0 Architecture, Rectangular Gated DeltaNet Across CPU/CUDA/Metal/Vulkan, Self-Speculative `loop_draft`, Depth-Ladder OPD, Command Deck Operator-Journey Fixes, and Public Release Packaging** (PRs [#320](https://github.com/KyaniteLabs/SandRunes/pull/320), [#322](https://github.com/KyaniteLabs/SandRunes/pull/322), [#323](https://github.com/KyaniteLabs/SandRunes/pull/323), [#324](https://github.com/KyaniteLabs/SandRunes/pull/324)).
+
+### Added & Changed
+
+- **Dory 2.0, Rectangular `GATED_DELTA_NET`, `loop_draft`, `depth_ladder_opd`, and `.kloop` v4 (`src/models/dory2.cpp`, `src/models/dory2_cond_hoist.hpp`, `ggml/src/ggml-vulkan/`, `common/self-spec-draft.h`, `tools/sandrune/distill_recipes.py`, `src/models/kloop_v2_loader.hpp`, [#322](https://github.com/KyaniteLabs/SandRunes/pull/322)):** Added the `dory2` architecture with static `(i, k)` loop-conditioning hoisting (`74/74` `test-dory2-cond-hoist`, `15.30 tok/s` with `126` graphs reused on Apple M4 Metal `Q4_K_M`, guarding unallocated `common_fit_params` probes and always re-uploading hoisted vectors across `ggml_gallocr` passes); generalized `GATED_DELTA_NET` to rectangular `S_k != S_v` across CPU, CUDA, Metal, and all 6 Vulkan shaders (enabling `"Vulkan"` in `ggml_backend_dev_supports_op`, verified `109/109`, `6/6`, and `9/9` on AMD RDNA2 `RADV`); added `loop_draft` self-speculative input-KV sharing (`10/10` test groups), `depth_ladder_opd` (`6/6`), and `.kloop` v4 (`321/321`).
+- **Command Deck Smart-Router `auto` Proxy & Control-Plane Hardening (`tools/sandrune/`, [#323](https://github.com/KyaniteLabs/SandRunes/pull/323)):** Unified smart-router `auto` proxying, `route_meta` model attribution pills, `#token=` hash unlock, `TasteCheck SHIP`, and `exclude_utility=False` routing for embeddings and System-1 endpoints; verified `OPERATOR_JOURNEY_GATE=PASS` `7/7`, `1,823` Python tests, and Playwright Send matrix at `1440x900` and `390x844`.
+- **Operator Guardrails & Tool Catalog (`tools/sandrune/operator_journey_gate.py`, `fleet_ops.py`, `CATALOG.md`, [#320](https://github.com/KyaniteLabs/SandRunes/pull/320)):** Added fail-closed operator journey gates, fleet safety helpers, and reviewer checklist rules.
+- **Release Packaging & Dory 2.0 Receipts (`packaging/homebrew/sandrunes.rb`, `BENCHMARKS.md`, `site/benchmarks.json`, [#324](https://github.com/KyaniteLabs/SandRunes/pull/324)):** Added Homebrew formula template for `kyanitelabs/tap/sandrunes`, strict RFC 8259 `site/benchmarks.json`, and scrubbed Dory 2.0 `4B Q4_K_M` Apple M4 Metal and NVIDIA Turing `sm_75` CUDA receipts.
+
 ## [v0.10.1] - 2026-12-22
 
 **Repository Sanitation, Security & Zero-Flag Serve Fixes, Cross-Surface UX & Durable Harness Parity, Zero-Token System-1 Routing, Physical-Ceiling Kernel Wins, and Atomic 12-Target Release Hardening** (PRs [#276](https://github.com/KyaniteLabs/SandRunes/pull/276) through [#313](https://github.com/KyaniteLabs/SandRunes/pull/313)).

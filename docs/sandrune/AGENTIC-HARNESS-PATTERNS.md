@@ -1,6 +1,6 @@
-# Agentic Harness Patterns (v0.10.1)
+# Agentic Harness Patterns (v0.10.2)
 
-SandRunes v0.10.1 ships a compact, fail-closed set of agentic harness primitives adapted from durable-session and source-attributed trajectory architectures, plus zero-token System-1 decision routing and verified skill compilation.
+SandRunes v0.10.2 ships a compact, fail-closed set of agentic harness primitives adapted from durable-session and source-attributed trajectory architectures, plus zero-token System-1 decision routing and verified skill compilation.
 
 ## 1. Durable Append-Only Sessions (`tools/sandrune/session_store.py`)
 

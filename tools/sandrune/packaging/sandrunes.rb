@@ -1,7 +1,7 @@
 class Sandrunes < Formula
   desc "Cross-vendor Apple Silicon, Vulkan, Metal & CUDA local LLM inference engine"
   homepage "https://github.com/KyaniteLabs/SandRunes"
-  url "https://github.com/KyaniteLabs/SandRunes/archive/refs/tags/v0.10.1.tar.gz"
+  url "https://github.com/KyaniteLabs/SandRunes/archive/refs/tags/v0.10.2.tar.gz"
   license "MIT"
   head "https://github.com/KyaniteLabs/SandRunes.git", branch: "main"
 

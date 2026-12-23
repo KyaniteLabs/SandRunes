@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end UAT journeys for SandRunes v0.10.1 across CLI, TUI, Web GUI, Router, MCP, and SWM."""
+"""End-to-end UAT journeys for SandRunes v0.10.2 across CLI, TUI, Web GUI, Router, MCP, and SWM."""
 
 from __future__ import annotations
 

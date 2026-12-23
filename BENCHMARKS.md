@@ -1,21 +1,21 @@
-# SandRunes Benchmarks (`v0.10.1`, December 2026)
+# SandRunes Benchmarks (`v0.10.2`, December 2026)
 
-**Real speeds for models people actually run, across six machines (seven GPU targets).** Every `v0.10.1` and `v0.8.0` row below comes from uncontended live hardware runs (`08f1c76` vs `v0.7.0` `01875f0`, `llama-bench -ngl 99 -fa 1 -r 3`) with background GPU workloads paused. Every model family also ships with its official manufacturer sampling profile verified from the upstream model card and checked with a live generation smoke test.
+**Real speeds for models people actually run, across six machines (seven GPU targets).** Every `v0.10.2` and `v0.8.0` row below comes from uncontended live hardware runs (`08f1c76` vs `v0.7.0` `01875f0`, `llama-bench -ngl 99 -fa 1 -r 3`) with background GPU workloads paused. Every model family also ships with its official manufacturer sampling profile verified from the upstream model card and checked with a live generation smoke test.
 
-- **Active release line:** `v0.10.1` (prior baseline scorecard: `v0.8.0` `095cad3` / `08f1c76` vs `v0.7.0` `01875f0`)
+- **Active release line:** `v0.10.2` (prior baseline scorecard: `v0.8.0` `095cad3` / `08f1c76` vs `v0.7.0` `01875f0`)
 - **Models tested:** `NVIDIA-Nemotron-Labs-Dory2.0-4B`, `Qwen4-35B-A3B` (`IQ2_XXS-192E` & `GSQ-RCO IQ3_XXS`), `MiniCPM5-15B-A2.5B`, `LFM2.5-24B-A2B`, `Bonsai-27B-Q1_0`, `LFM2.5-8B-A1B`, `Gemma4-E4B-it`, `Qwen3.5-9B`, `Qwen3.5-4B`, `Qwen3-4B`, `kg2-2547`, and `LFM2.5-1.2B`
 - **Reproduce or add your machine:** [`tools/sandrune/bench_matrix.py`](tools/sandrune/bench_matrix.py), [`site/benchmarks.json`](site/benchmarks.json), and `sandrune bench`
 
 ---
 
-## `v0.10.1` Elastic Latent Recurrence: NVIDIA Dory 2.0 4B Receipts (December 2026)
+## `v0.10.2` Elastic Latent Recurrence: NVIDIA Dory 2.0 4B Receipts (December 2026)
 
 Uncontended live silicon measurements for `Xylolabs/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF` (`Q4_K_M`, `2.503 GiB`, `52` physical layers: `14` input / `24` recurrent / `14` output, expanding to `124` effective layers at `k=4`) at `8192` context, `f16` KV cache, FlashAttention enabled, and `0` competing GPU compute processes.
 
 | Platform & Backend | Loops `k` | KV Mode | Compute / Peak FB (MiB) | Mean / Peak SM | Peak Mem BW | Prefill (`2437` tok) | Decode (`tok/s`) | Notes |
 | :--- | :---: | :---: | ---: | ---: | ---: | ---: | ---: | :--- |
 | **Apple M4 (`24 GiB`, macOS Metal `MTL0`)** | `1` | `last_loop` | unified | n/a | n/a | `282.18 tok/s` | `28.23 tok/s` | Upstream `dory2` baseline (`k=1`) |
-| **Apple M4 (`24 GiB`, macOS Metal `MTL0`)** | `2` | `last_loop` | unified | n/a | n/a | n/a | **`15.30 tok/s`** | `SandRunes v0.10.1` hoisted `(i, k)` conditioning + graph reuse (`126` graphs reused, `+6.8%` vs `14.33 tok/s` without reuse) |
+| **Apple M4 (`24 GiB`, macOS Metal `MTL0`)** | `2` | `last_loop` | unified | n/a | n/a | n/a | **`15.30 tok/s`** | `SandRunes v0.10.2` hoisted `(i, k)` conditioning + graph reuse (`126` graphs reused, `+6.8%` vs `14.33 tok/s` without reuse) |
 | **NVIDIA RTX 2060 Max-Q (`6 GiB`, CUDA `sm_75`)** | `1` | `last_loop` | `2822 / 2834` | `83.6% / 97%` | `65%` | `1309.90 tok/s` | `52.44 tok/s` | `3/4` pillars passed inside `4096/2048` cap |
 | **NVIDIA RTX 2060 Max-Q (`6 GiB`, CUDA `sm_75`)** | `2` | `last_loop` | `2850 / 2862` | `88.2% / 95%` | `65%` | `899.93 tok/s` | `37.58 tok/s` | `-52%` HTML5 no-think output tokens vs `k=1` |
 | **NVIDIA RTX 2060 Max-Q (`6 GiB`, CUDA `sm_75`)** | `2` | `per_loop` | `2946 / 2958` | `88.6% / 98%` | `65%` | `889.79 tok/s` | `37.21 tok/s` | `+96 MiB` KV overhead vs `last_loop` at `8192` ctx |
