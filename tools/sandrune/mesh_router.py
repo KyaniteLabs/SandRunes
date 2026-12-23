@@ -2375,7 +2375,21 @@ class MeshRouter:
             override_target = self.route_overrides.get(route.lower()) or self.route_overrides.get("default")
         req_m = requested_model.strip().lower()
         explicit_model = bool(req_m and req_m not in ("auto", "local", "default"))
+        util_tokens = ("d1-", "d1_", "reranker", "bge-reranker", "compaction")
         for node in nodes:
+            if not explicit_model:
+                if node.get("chat_eligible") is False or node.get("is_utility") is True:
+                    continue
+                rtag = str(node.get("role_tag") or node.get("utility_role") or "").strip().lower()
+                if rtag in ("utility", "systemone", "reranker", "compaction"):
+                    continue
+                n_low = str(node.get("name") or "").strip().lower()
+                a_low = str(node.get("active_model") or "").strip().lower()
+                m_list = [str(m).strip().lower() for m in (node.get("models") or []) if m]
+                if any(tok in n_low or tok in a_low for tok in util_tokens):
+                    continue
+                if m_list and all(any(tok in m for tok in util_tokens) for m in m_list):
+                    continue
             sc = self.score_candidate(
                 node,
                 prefix_node_id=prefix_nid,

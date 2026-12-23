@@ -676,6 +676,29 @@ def get_vulkan_info() -> VulkanInfo:
                     pass
                 break
 
+    if vk.device == "unknown":
+        nv_smi = shutil.which(_exe_name("nvidia-smi"))
+        if nv_smi:
+            try:
+                p_nv = subprocess.run(
+                    [nv_smi, "--query-gpu=name,driver_version", "--format=csv,noheader"],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=4,
+                )
+                if p_nv.returncode == 0 and p_nv.stdout.strip():
+                    first_line = p_nv.stdout.strip().splitlines()[0]
+                    parts = [x.strip() for x in first_line.split(",")]
+                    if parts and parts[0]:
+                        vk.device = _sanitize_text(parts[0])
+                        drv = _sanitize_text(parts[1]) if len(parts) > 1 and parts[1] else "CUDA"
+                        vk.driver = f"NVIDIA {drv}"
+                        vk.api = "CUDA"
+                        vk.error = None
+            except (subprocess.SubprocessError, OSError):
+                pass
+
     for chip, bw in DEVICE_SUSTAINED_BW_GBS.items():
         if chip in vk.device:
             vk.sustained_bw_gbs = bw

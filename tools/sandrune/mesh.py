@@ -66,6 +66,8 @@ _ULA_V6 = ipaddress.ip_network("fc00::/7")
 
 _HOST_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
 _PEER_ID_RE = re.compile(r"^peer-[0-9a-f]{12}$")
+_PEER_SELECTOR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+UTILITY_CHAT_ROLE_TOKENS: tuple[str, ...] = ("d1-", "d1_", "reranker", "bge-reranker", "compaction")
 
 
 def _reject_ctrl(value: str, label: str) -> str:
@@ -237,6 +239,36 @@ def is_valid_peer_id(peer_id: Any) -> bool:
     return isinstance(peer_id, str) and bool(_PEER_ID_RE.fullmatch(peer_id))
 
 
+def is_valid_peer_selector(peer_id: Any) -> bool:
+    """Accept canonical hex peer IDs as well as safe human peer names or host labels."""
+    if not isinstance(peer_id, str):
+        return False
+    clean = peer_id.strip()
+    if not clean or ".." in clean:
+        return False
+    return bool(_PEER_ID_RE.fullmatch(clean) or _PEER_SELECTOR_RE.fullmatch(clean))
+
+
+def is_utility_chat_node(node: dict[str, Any]) -> bool:
+    """Return True for utility endpoints (System-1 d1, reranker, compaction) excluded from general chat."""
+    if not isinstance(node, dict):
+        return False
+    if node.get("chat_eligible") is False or node.get("is_utility") is True:
+        return True
+    role_tag = str(node.get("role_tag") or node.get("utility_role") or "").strip().lower()
+    if role_tag in ("utility", "systemone", "reranker", "compaction"):
+        return True
+    name_low = str(node.get("name") or "").strip().lower()
+    active_low = str(node.get("active_model") or "").strip().lower()
+    models = [str(m).strip().lower() for m in (node.get("models") or []) if m]
+    for text in (name_low, active_low):
+        if text and any(tok in text for tok in UTILITY_CHAT_ROLE_TOKENS):
+            return True
+    if models and all(any(tok in m for tok in UTILITY_CHAT_ROLE_TOKENS) for m in models):
+        return True
+    return False
+
+
 def generate_share_token() -> str:
     return f"sr_{secrets.token_urlsafe(24)}"
 
@@ -306,6 +338,11 @@ def load_saved_peers(path: Path | None = None) -> list[dict[str, Any]]:
             rec["control_token"] = clean_ctrl_tok
         if clean_beacon_port is not None:
             rec["beacon_port"] = clean_beacon_port
+        role_tag_raw = item.get("role_tag")
+        if isinstance(role_tag_raw, str) and role_tag_raw.strip():
+            rec["role_tag"] = _sanitize_text(role_tag_raw.strip(), 32)
+        if isinstance(item.get("chat_eligible"), bool):
+            rec["chat_eligible"] = item["chat_eligible"]
         out.append(rec)
     return out
 
@@ -333,6 +370,8 @@ def _serialize_peer(peer: dict[str, Any]) -> dict[str, Any]:
             "control_token": peer.get("control_token"),
             "beacon_port": peer.get("beacon_port"),
             "pinned_ip": peer.get("pinned_ip"),
+            "role_tag": peer.get("role_tag"),
+            "chat_eligible": peer.get("chat_eligible"),
         }.items()
         if v is not None
     }
@@ -2751,15 +2790,51 @@ def resolve_peer_for_chat(
     trusted_only: bool = False,
 ) -> dict[str, Any]:
     """
-    Resolve a `peer_id` against the verified discovered peer list, enforce live
-    online status, and resolve/pin its IP (defense-in-depth SSRF + DNS-rebinding
-    guard). Attaches any saved bearer token strictly when (scheme, pinned_ip)
-    matches the saved entry. When `trusted_only=True`, rejects unauthenticated
-    auto-discovered mDNS peers (allowing only saved, env, or loopback peers).
+    Resolve a `peer_id` (canonical hex ID or human peer name/alias) against the
+    verified discovered peer list, enforce live online status, and resolve/pin
+    its IP (defense-in-depth SSRF + DNS-rebinding guard). Attaches any saved
+    bearer token strictly when (scheme, pinned_ip) matches the saved entry. When
+    `trusted_only=True`, rejects unauthenticated auto-discovered mDNS peers
+    (allowing only saved, env, or loopback peers).
     """
-    if not is_valid_peer_id(peer_id):
+    if not is_valid_peer_selector(peer_id):
         raise ValueError("invalid peer_id format")
-    match = next((p for p in peers if p.get("id") == peer_id), None)
+    clean_sel = peer_id.strip()
+    match: dict[str, Any] | None = None
+    if is_valid_peer_id(clean_sel):
+        match = next((p for p in peers if p.get("id") == clean_sel), None)
+    else:
+        needle = clean_sel.lower()
+        alt_needle = needle[5:] if needle.startswith("peer-") and len(needle) > 5 else None
+        # Case-insensitive exact match on peer name (or legacy peer-<name> alias), then host, then unique prefix.
+        exact_name = [
+            p for p in peers
+            if str(p.get("name") or "").strip().lower() in (needle, alt_needle)
+        ]
+        if exact_name:
+            online_first = [
+                p for p in exact_name
+                if p.get("online") is True or str(p.get("status") or "").lower() == "online"
+            ]
+            match = (online_first or exact_name)[0]
+        if match is None:
+            exact_host = [p for p in peers if str(p.get("host") or "").strip().lower() == needle]
+            if len(exact_host) == 1:
+                match = exact_host[0]
+        if match is None:
+            pref = [
+                p for p in peers
+                if str(p.get("name") or "").strip().lower().startswith(needle)
+            ]
+            if len(pref) == 1:
+                match = pref[0]
+            elif len(pref) > 1:
+                online_pref = [
+                    p for p in pref
+                    if p.get("online") is True or str(p.get("status") or "").lower() == "online"
+                ]
+                if len(online_pref) == 1:
+                    match = online_pref[0]
     if match is None:
         raise ValueError(f"unknown or offline mesh peer: {peer_id}")
     status = str(match.get("status") or "").lower()
@@ -2789,4 +2864,6 @@ def resolve_peer_for_chat(
         **ep,
         "name": match.get("name", ep["host"]),
         "token": token,
+        "active_model": match.get("active_model") or "",
+        "models": list(match.get("models") or []),
     }

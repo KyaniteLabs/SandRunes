@@ -58,7 +58,7 @@ const CM_TURNS=[1,2,3,4,5,6,8]
 const initThreads=_lT()
 const state={
 dark:readTheme(),
-ws:'overview',
+ws:'runner',
 online:false,
 loading:true,
 lastSync:'',
@@ -125,6 +125,7 @@ uiAuthReq:false,
 uiAuthTok:'',
 uiAuthMsg:'',
 selectedPeerId:'',
+liveRouteMeta:null,
 peerAddAddr:'',
 peerAddName:'',
 peerAddTok:'',
@@ -161,23 +162,12 @@ dispose:[]
 }
 const PDG='style="padding:8px 10px 10px;display:grid;gap:6px"',MT0='style="margin-top:10px"',MT8='style="margin-top:8px"',MT6='style="margin-top:6px"',M0='style="margin:0"',RH='class="runnerHead"',BG='class="ghostBtn"',FI='class="fieldInp"',EB='class="emptyBox"',MB='class="metaStrip"',SC='class="statCard"',RB='class="recBadge"',MA='class="metaItem"',SD='class="sdkDrawer"',MG='class="msgActBtn"',C2='class="caption"',SN='class="secNum"',RS='class="recSel"',RC='class="recCtl"',IB='class="iconBtn"',CB='class="copyBtn"',OP2='class="outPre"',BA='class="badge"',CD='class="card"',AL='aria-label="',AA=Array.isArray,MX=Math.max,MN=Math.min,MC=Math.cos,MAB=Math.abs,ST=String,NM=Number,S=state,E=e=>String(e&&e.message||e),BD=(t,c='')=>`<span class="badge${c?' '+c:''}">${t}</span>`,OP=(a,v)=>a.map(o=>`<option value="${esc(o[0])}" ${String(o[0])===String(v)?'selected':''}>${esc(o[1])}</option>`).join(''),GB=(id,act,t,ex='')=>`<button ${F(id)} class="ghostBtn" data-action="${act}"${ex}>${t}</button>`,CA=t=>`<div class="caption">${t}</div>`
 const _fF=[
-{id:'steamdeck',name:'Steam Deck',short:'Steam Deck',device:'RDNA2',is_local:false,roof:84.9,
-records:[{kernel:'f16',bw_gbs:84.6,roof_pct:99.7,slc:false},{kernel:'CPU q8_0',bw_gbs:null,roof_pct:99.4,slc:false}],
-title:'Both kernels clear the floor.',text:'The Steam Deck GPU reaches 99.7% on f16. At 99.4% on q8_0, the CPU sits half a percentage point below the goal.',summary:'RDNA2 \xb7 f16 at 99.7%'},
-{id:'m4air',name:'Apple M4 Air',short:'M4 Air',device:'Apple M4',is_local:false,roof:106.5,
-records:[{kernel:'q4_0',bw_gbs:110.3,roof_pct:null,slc:true},{kernel:'q3_K',bw_gbs:107.8,roof_pct:null,slc:true},{kernel:'CPU',bw_gbs:92.6,roof_pct:null,slc:false}],
-title:'Cache changes the comparison.',text:'The system-level cache assists both quantized kernels above the 106.5 GB/s DRAM reference. The CPU measures 92.6 GB/s.',summary:'DRAM ref 106.5 GB/s \xb7 *SLC'},
-{id:'m1pro',name:'Omarchy M1 Pro',short:'M1 Pro',device:'Apple M1 Pro',is_local:false,roof:162.2,
-records:[{kernel:'f16',bw_gbs:165.4,roof_pct:null,slc:false}],
-title:'The f16 kernel gained 18.5%.',text:'The measured 165.4 GB/s exceeds the 162.2 GB/s reference as effective throughput.',summary:'DRAM ref 162.2 GB/s \xb7 +18.5%'},
-{id:'m1mini',name:'Mac Mini M1',short:'Mac Mini M1',device:'Apple M1',is_local:false,roof:null,
-records:[{kernel:'f16',bw_gbs:62.4,roof_pct:null,slc:false}],
-title:'The M1 measures 62.4 GB/s.',text:'A matching measured memory roof is needed to compute the 99.0% floor margin.',summary:'Apple M1 \xb7 62.4 GB/s'},
-{id:'xps17',name:'Dell XPS 17',short:'XPS 17',device:'RTX 2060',is_local:false,roof:null,
-records:[{kernel:'q6_K',bw_gbs:249.7,roof_pct:null,slc:false}],
-title:'Six of eight quants reach the roof.',text:'The RTX 2060 measures 249.7 GB/s on q6_K across the Vulkan decode suite.',summary:'RTX 2060 \xb7 249.7 GB/s'},
-{id:'orin',name:'Jetson Orin Nano',short:'Orin Nano',device:'Jetson',is_local:false,roof:null,
-records:[{kernel:'f16',bw_gbs:92.9,roof_pct:null,slc:false}],
+{id:'steamdeck',name:'Steam Deck',short:'Steam Deck',device:'RDNA2',is_local:false,roof:84.9,records:[{kernel:'f16',bw_gbs:84.6,roof_pct:99.7,slc:false},{kernel:'CPU q8_0',bw_gbs:null,roof_pct:99.4,slc:false}],title:'Both kernels clear the floor.',text:'Steam Deck GPU hits 99.7% on f16; CPU q8_0 hits 99.4%.',summary:'RDNA2 \xb7 f16 at 99.7%'},
+{id:'m4air',name:'Apple M4 Air',short:'M4 Air',device:'Apple M4',is_local:false,roof:106.5,records:[{kernel:'q4_0',bw_gbs:110.3,roof_pct:null,slc:true},{kernel:'q3_K',bw_gbs:107.8,roof_pct:null,slc:true},{kernel:'CPU',bw_gbs:92.6,roof_pct:null,slc:false}],title:'Cache changes the comparison.',text:'SLC assists quantized kernels past 106.5 GB/s DRAM ref; CPU hits 92.6 GB/s.',summary:'DRAM ref 106.5 GB/s \xb7 *SLC'},
+{id:'m1pro',name:'Omarchy M1 Pro',short:'M1 Pro',device:'Apple M1 Pro',is_local:false,roof:162.2,records:[{kernel:'f16',bw_gbs:165.4,roof_pct:null,slc:false}],title:'The f16 kernel gained 18.5%.',text:'Measured 165.4 GB/s exceeds 162.2 GB/s DRAM ref.',summary:'DRAM ref 162.2 GB/s \xb7 +18.5%'},
+{id:'m1mini',name:'Mac Mini M1',short:'Mac Mini M1',device:'Apple M1',is_local:false,roof:null,records:[{kernel:'f16',bw_gbs:62.4,roof_pct:null,slc:false}],title:'The M1 measures 62.4 GB/s.',text:'Matching DRAM roof needed for 99.0% floor margin.',summary:'Apple M1 \xb7 62.4 GB/s'},
+{id:'xps17',name:'Dell XPS 17',short:'XPS 17',device:'RTX 2060',is_local:false,roof:null,records:[{kernel:'q6_K',bw_gbs:249.7,roof_pct:null,slc:false}],title:'Six of eight quants reach the roof.',text:'RTX 2060 measures 249.7 GB/s on q6_K Vulkan decode.',summary:'RTX 2060 \xb7 249.7 GB/s'},
+{id:'orin',name:'Jetson Orin Nano',short:'Orin Nano',device:'Jetson',is_local:false,roof:null,records:[{kernel:'f16',bw_gbs:92.9,roof_pct:null,slc:false}],
 title:'The Orin Nano measures 92.9 GB/s.',text:'A matching measured memory roof is needed to compute the percentage for this device.',summary:'Jetson \xb7 92.9 GB/s'}
 ]
 function _fM(){
@@ -216,48 +206,34 @@ btn._copyTimer=setTimeout(()=>{btn.classList.remove('copied');btn.innerHTML=btn.
 }
 }
 function hiCode(raw){
-let s=String(raw??''),r=/(\/\/[^\n]*|#[^\n]*)|("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')|\b(const|let|var|function|return|if|else|for|while|def|class|import|from|async|await|try|catch|public|private|struct|fn|pub|mut|true|false|null|None)\b|\b(\d+(?:\.\d+)?)\b/g,o='',i=0,m
+let s=ST(raw??''),r=/(\/\/[^\n]*|#[^\n]*)|("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')|\b(const|let|var|function|return|if|else|for|while|def|class|import|from|async|await|try|catch|public|private|struct|fn|pub|mut|true|false|null|None)\b|\b(\d+(?:\.\d+)?)\b/g,o='',i=0,m
 while((m=r.exec(s)))(m.index>i&&(o+=esc(s.slice(i,m.index)))),o+='<span class="tok'+(m[1]?'C':m[2]?'S':m[3]?'K':'N')+'">'+esc(m[0])+'</span>',i=r.lastIndex
 return o+esc(s.slice(i))
 }
-function mdInline(raw){
-return esc(raw)
-.replace(/`([^`\n]+)`/g,'<code>$1</code>')
-.replace(/\*\*([^*]+)\*\*/g,'<strong>$1</strong>')
-.replace(/\*([^*\n]+)\*/g,'<em>$1</em>')
-}
+function mdInline(raw){return esc(raw).replace(/`([^`\n]+)`/g,'<code>$1</code>').replace(/\*\*([^*]+)\*\*/g,'<strong>$1</strong>').replace(/\*([^*\n]+)\*/g,'<em>$1</em>')}
 function renderMarkdown(raw,idPfx){
-const src=ST(raw||'')
-if(!src)return ''
+const src=ST(raw||'');if(!src)return ''
 if(!/[`#*\-\n>]/.test(src))return `<p>${esc(src)}</p>`
-const blocks=src.split(/```/)
-let html='',cIdx=0
-for(let b=0;b<blocks.length;b++){
+const bl=src.split(/```/);let h='',ci=0
+for(let b=0;b<bl.length;b++){
 if(b%2===1){
-const nl=blocks[b].indexOf('\n')
-const lang=nl>=0?blocks[b].slice(0,nl).trim().slice(0,20):'text'
-const code=nl>=0?blocks[b].slice(nl+1):blocks[b]
-const cid=(idPfx||'c')+'-'+cIdx++
-html+=`<div class="codeBlock"><div class="codeHead"><span>${esc(lang||'code')}</span><button data-focus-id="cp-${esc(cid)}" ${CB} style="min-height:44px" data-copy="${esc(code)}">${icon('copy',13)}<span>Copy</span></button></div><pre><code>${hiCode(code)}</code></pre></div>`
+const nl=bl[b].indexOf('\n'),lg=nl>=0?bl[b].slice(0,nl).trim().slice(0,20):'text',cd=nl>=0?bl[b].slice(nl+1):bl[b],id=(idPfx||'c')+'-'+ci++
+h+=`<div class="codeBlock"><div class="codeHead"><span>${esc(lg||'code')}</span><button ${F('cp-'+esc(id))} ${CB} style="min-height:44px" data-copy="${esc(cd)}">${icon('copy',13)}<span>Copy</span></button></div><pre><code>${hiCode(cd)}</code></pre></div>`
 continue
 }
-const lines=blocks[b].split(/\r?\n/)
-let inUl=false,para=[]
-const flushP=()=>{if(para.length){html+='<p>'+para.map(mdInline).join('<br>')+'</p>';para=[]}}
-const flushUl=()=>{if(inUl){html+='</ul>';inUl=false}}
-for(const ln of lines){
-const mH=ln.match(/^(#{1,4})\s+(.+)$/)
-const mLi=ln.match(/^\s*[-*]\s+(.+)$/)
-const mQ=ln.match(/^>\s?(.*)$/)
-if(!ln.trim()){flushP();flushUl();continue}
-if(mH){flushP();flushUl();const lv=mH[1].length;html+=`<h${lv}>${mdInline(mH[2])}</h${lv}>`;continue}
-if(mLi){flushP();if(!inUl){html+='<ul>';inUl=true}html+=`<li>${mdInline(mLi[1])}</li>`;continue}
-if(mQ){flushP();flushUl();html+=`<blockquote>${mdInline(mQ[1])}</blockquote>`;continue}
-flushUl();para.push(ln)
+const ls=bl[b].split(/\r?\n/);let ul=0,pr=[]
+const fP=()=>{if(pr.length){h+='<p>'+pr.map(mdInline).join('<br>')+'</p>';pr=[]}},fU=()=>{if(ul){h+='</ul>';ul=0}}
+for(const ln of ls){
+const mH=ln.match(/^(#{1,4})\s+(.+)$/),mL=ln.match(/^\s*[-*]\s+(.+)$/),mQ=ln.match(/^>\s?(.*)$/)
+if(!ln.trim()){fP();fU();continue}
+if(mH){fP();fU();const lv=mH[1].length;h+=`<h${lv}>${mdInline(mH[2])}</h${lv}>`;continue}
+if(mL){fP();if(!ul){h+='<ul>';ul=1}h+=`<li>${mdInline(mL[1])}</li>`;continue}
+if(mQ){fP();fU();h+=`<blockquote>${mdInline(mQ[1])}</blockquote>`;continue}
+fU();pr.push(ln)
 }
-flushP();flushUl()
+fP();fU()
 }
-return html||`<p>${esc(src)}</p>`
+return h||`<p>${esc(src)}</p>`
 }
 let paused=false, elapsed=0, curM=2, curN=3
 const isLightTheme=()=>document.documentElement.getAttribute('data-theme')==='light'
@@ -269,83 +245,52 @@ const fastRnd=()=>{rng^=rng<<13;rng^=rng>>>17;rng^=rng<<5;return((rng>>>0)/42949
 for(let i=0;i<N_SAND;i++){su[i]=fastRnd()*1.96;sv[i]=fastRnd()*1.96;sTone[i]=fastRnd()+0.5}
 let burstEnergy=0.0
 function sCS(m,n,dt){
-const PI=Math.PI,mp=m*PI,np=n*PI
-const freqScale=Math.sqrt((m*m+n*n)/34.0)
-const settle=MN(0.24,dt*5.4)
-const micKick=burstEnergy*0.025
-burstEnergy=MX(0,burstEnergy-dt*1.15)
-const damp=MX(0,1-elapsed/6)
+const P=Math.PI,mp=m*P,np=n*P,fs=Math.sqrt((m*m+n*n)/34),st=MN(.24,dt*5.4),mk=burstEnergy*.025
+burstEnergy=MX(0,burstEnergy-dt*1.15);const dp=MX(0,1-elapsed/6)
 for(let i=0;i<N_SAND;i++){
 let u=su[i],v=sv[i]
-const cmU=MC(mp*u),smU=Math.sin(mp*u),cnU=MC(np*u),snU=Math.sin(np*u)
-const cmV=MC(mp*v),smV=Math.sin(mp*v),cnV=MC(np*v),snV=Math.sin(np*v)
-const z=cmU*cnV-cnU*cmV,a=MAB(z)
-const gU=-mp*smU*cnV+np*snU*cmV,gV=-np*cmU*snV+mp*cnU*smV
-const g2=gU*gU+gV*gV+0.55
-const corr=-(z/g2)*settle*(0.45+MN(1.0,a*2.2))
-const vib=(a*0.044*freqScale+micKick)*damp
-u+=gU*corr+fastRnd()*vib;v+=gV*corr+fastRnd()*vib
-if(u<-0.985)u=-0.985+MAB(fastRnd())*0.03;else if(u>0.985)u=0.985-MAB(fastRnd())*0.03
-if(v<-0.985)v=-0.985+MAB(fastRnd())*0.03;else if(v>0.985)v=0.985-MAB(fastRnd())*0.03
+const cmu=MC(mp*u),smu=Math.sin(mp*u),cnu=MC(np*u),snu=Math.sin(np*u),cmv=MC(mp*v),smv=Math.sin(mp*v),cnv=MC(np*v),snv=Math.sin(np*v)
+const z=cmu*cnv-cnu*cmv,a=MAB(z),gu=-mp*smu*cnv+np*snu*cmv,gv=-np*cmu*snv+mp*cnu*smv,cr=-(z/(gu*gu+gv*gv+.55))*st*(.45+MN(1,a*2.2)),vb=(a*.044*fs+mk)*dp
+u+=gu*cr+fastRnd()*vb;v+=gv*cr+fastRnd()*vb
+if(u<-.985)u=-.985+MAB(fastRnd())*.03;else if(u>.985)u=.985-MAB(fastRnd())*.03
+if(v<-.985)v=-.985+MAB(fastRnd())*.03;else if(v>.985)v=.985-MAB(fastRnd())*.03
 su[i]=u;sv[i]=v
 }
 }
-for(let k=0;k<28;k++)sCS(curM,curN,0.035)
+for(let k=0;k<28;k++)sCS(curM,curN,.035)
 const plateBufs={}
-function rPC(key,size,lightPlate,tintRgb,grainCount){
+function rPC(key,sz,lt,rgb,gc){
 let rec=plateBufs[key]
-if(!rec||rec.size!==size){
-const off=document.createElement('canvas');off.width=size;off.height=size
-const octx=off.getContext('2d')
-rec={off,octx,img:octx.createImageData(size,size),acc:new Float32Array(size*size),size}
-plateBufs[key]=rec
+if(!rec||rec.size!==sz){
+const off=document.createElement('canvas');off.width=off.height=sz;const octx=off.getContext('2d')
+rec={off,octx,img:octx.createImageData(sz,sz),acc:new Float32Array(sz*sz),size:sz};plateBufs[key]=rec
 }
 const acc=rec.acc,d=rec.img.data;acc.fill(0)
-const half=(size-2)*0.5,nUse=MN(N_SAND,grainCount)
-for(let i=0;i<nUse;i++){
-const fx=(su[i]+1)*half+0.5,fy=(sv[i]+1)*half+0.5
-const ix=fx|0,iy=fy|0
-if(ix<0||iy<0||ix>=size-1||iy>=size-1)continue
-const tx=fx-ix,ty=fy-iy,idx=iy*size+ix,mass=0.72+sTone[i]*0.55
-acc[idx]+=(1-tx)*(1-ty)*mass;acc[idx+1]+=tx*(1-ty)*mass
-acc[idx+size]+=(1-tx)*ty*mass;acc[idx+size+1]+=tx*ty*mass
+const half=(sz-2)*.5,nU=MN(N_SAND,gc)
+for(let i=0;i<nU;i++){
+const fx=(su[i]+1)*half+.5,fy=(sv[i]+1)*half+.5,ix=fx|0,iy=fy|0
+if(ix<0||iy<0||ix>=sz-1||iy>=sz-1)continue
+const tx=fx-ix,ty=fy-iy,ix0=iy*sz+ix,ms=.72+sTone[i]*.55
+acc[ix0]+=(1-tx)*(1-ty)*ms;acc[ix0+1]+=tx*(1-ty)*ms;acc[ix0+sz]+=(1-tx)*ty*ms;acc[ix0+sz+1]+=tx*ty*ms
 }
-const normScale=size>150?(lightPlate?0.64:0.56):(lightPlate?0.46:0.38)
-for(let py=0;py<size;py++){
-const row=py*size
-for(let px=0;px<size;px++){
-const idx=row+px
-const grid=(px%16===0||py%16===0)?1:0,major=(px%48===0||py%48===0)?1:0
-const raw=acc[idx]*normScale
-const dens=raw>0.01?(1.0-Math.exp(-raw*1.45)):0.0
-const dxG=(px+1<size?acc[idx+1]:0)-(px>0?acc[idx-1]:0)
-const dyG=(py+1<size?acc[idx+size]:0)-(py>0?acc[idx-size]:0)
-const lit=MX(0.62,MN(1.32,0.96-(dxG+dyG)*0.15))
+const ns=sz>150?(lt?.64:.56):(lt?.46:.38)
+for(let py=0;py<sz;py++){
+const rw=py*sz
+for(let px=0;px<sz;px++){
+const ix=rw+px,gr=(px%16===0||py%16===0)?1:0,mj=(px%48===0||py%48===0)?1:0,raw=acc[ix]*ns,dn=raw>.01?(1-Math.exp(-raw*1.45)):0
+const dx=(px+1<sz?acc[ix+1]:0)-(px>0?acc[ix-1]:0),dy=(py+1<sz?acc[ix+sz]:0)-(py>0?acc[ix-sz]:0),li=MX(.62,MN(1.32,.96-(dx+dy)*.15))
 let r,g,b
-if(lightPlate){
-r=250-grid*8-major*14;g=248-grid*9-major*15;b=241-grid*11-major*18
-if(dens>0.02){
-const core=MX(0,(dens-0.5)*1.8)
-const sr=MN(255,MX(58,(tintRgb[0]+core*14)*lit))
-const sg=MN(255,MX(96,(tintRgb[1]+core*26)*lit))
-const sb=MN(255,MX(112,(tintRgb[2]+core*28)*lit))
-r=r*(1-dens)+sr*dens;g=g*(1-dens)+sg*dens;b=b*(1-dens)+sb*dens
-}
+if(lt){
+r=250-gr*8-mj*14;g=248-gr*9-mj*15;b=241-gr*11-mj*18
+if(dn>.02){const c=MX(0,(dn-.5)*1.8);r=r*(1-dn)+MN(255,MX(58,(rgb[0]+c*14)*li))*dn;g=g*(1-dn)+MN(255,MX(96,(rgb[1]+c*26)*li))*dn;b=b*(1-dn)+MN(255,MX(112,(rgb[2]+c*28)*li))*dn}
 }else{
-r=7+grid*9+major*18;g=10+grid*12+major*24;b=13+grid*16+major*32
-if(dens>0.02){
-const crest=MX(0,(dens-0.45)*1.8)
-const sr=MN(255,(tintRgb[0]+22*crest)*lit)
-const sg=MN(255,(tintRgb[1]+34*crest)*lit)
-const sb=MN(255,(tintRgb[2]+48*crest)*lit)
-r=r*(1-dens)+sr*dens;g=g*(1-dens)+sg*dens;b=b*(1-dens)+sb*dens
+r=7+gr*9+mj*18;g=10+gr*12+mj*24;b=13+gr*16+mj*32
+if(dn>.02){const c=MX(0,(dn-.45)*1.8);r=r*(1-dn)+MN(255,(rgb[0]+22*c)*li)*dn;g=g*(1-dn)+MN(255,(rgb[1]+34*c)*li)*dn;b=b*(1-dn)+MN(255,(rgb[2]+48*c)*li)*dn}
+}
+const o=ix*4;d[o]=r;d[o+1]=g;d[o+2]=b;d[o+3]=255
 }
 }
-const o=idx*4;d[o]=r;d[o+1]=g;d[o+2]=b;d[o+3]=255
-}
-}
-rec.octx.putImageData(rec.img,0,0)
-return rec.off
+rec.octx.putImageData(rec.img,0,0);return rec.off
 }
 function dMT(ctx,x0,y0,x1,y1,elbowX,col,pulseCol,phase){
 ctx.strokeStyle=col;ctx.lineWidth=1.1
@@ -434,56 +379,32 @@ c.moveTo(cx,cy-14);c.lineTo(cx,cy-5);c.moveTo(cx,cy+5);c.lineTo(cx,cy+14);c.stro
 const b8=[0,32,8,40,2,34,10,42,48,16,56,24,50,18,58,26,12,44,4,36,14,46,6,38,60,28,52,20,62,30,54,22,3,35,11,43,1,33,9,41,51,19,59,27,49,17,57,25,15,47,7,39,13,45,5,37,63,31,55,23,61,29,53,21]
 const palDark=[[7,10,13],[17,22,29],[33,44,56],[52,70,89],[223,200,150],[234,219,184],[75,194,214]]
 const palLight=[[245,241,230],[234,228,212],[104,122,134],[66,128,140],[62,138,118],[250,248,241],[96,124,62]]
-function _dP(v,frame){
-const x=v.getContext('2d'),light=isLightTheme(),pal=light?palLight:palDark,W=v.width,H=v.height
-const img=x.createImageData(W,H),d=img.data
-const setPx=(x,y,pi)=>{if(x<0||y<0||x>=W||y>=H)return;const o=(y*W+x)*4,c=pal[pi];d[o]=c[0];d[o+1]=c[1];d[o+2]=c[2];d[o+3]=255}
-for(let y=0;y<H;y++)for(let x=0;x<W;x++){
-const th=b8[(y&7)*8+(x&7)]/64.0,dist=Math.hypot(x-144,y-18)
-if(dist<10)setPx(x,y,dist<7?5:4);else setPx(x,y,(y/44)+th*0.45>0.85?1:0)
-const d1=42-MAB(Math.sin(x*0.028+0.4))*12
-if(y>=d1){const sl=MC(x*0.028+0.4)*Math.sign(Math.sin(x*0.028+0.4));setPx(x,y,(y-d1)<1.5&&sl>0?4:(sl>0?3:2))}
-const d2=55-Math.sin(x*0.036+2.2)*10-MC(x*0.072)*3
-if(y>=d2){const sl=MC(x*0.036+2.2);if(y-d2<2)setPx(x,y,5);else if(sl>-0.15)setPx(x,y,(y-d2)/14+th*0.55>0.82?3:4);else setPx(x,y,(y-d2)/12+th*0.5>0.65?(light?2:0):2)}
+function _dP(v,fr){
+const x=v.getContext('2d'),lt=isLightTheme(),pal=lt?palLight:palDark,W=v.width,H=v.height,img=x.createImageData(W,H),d=img.data
+const sp=(px,py,pi)=>{if(px<0||py<0||px>=W||py>=H)return;const o=(py*W+px)*4,c=pal[pi];d[o]=c[0];d[o+1]=c[1];d[o+2]=c[2];d[o+3]=255}
+for(let y=0;y<H;y++)for(let px=0;px<W;px++){
+const th=b8[(y&7)*8+(px&7)]/64,ds=Math.hypot(px-144,y-18)
+if(ds<10)sp(px,y,ds<7?5:4);else sp(px,y,y/44+th*.45>.85?1:0)
+const d1=42-MAB(Math.sin(px*.028+.4))*12
+if(y>=d1){const sl=MC(px*.028+.4)*Math.sign(Math.sin(px*.028+.4));sp(px,y,y-d1<1.5&&sl>0?4:(sl>0?3:2))}
+const d2=55-Math.sin(px*.036+2.2)*10-MC(px*.072)*3
+if(y>=d2){const sl=MC(px*.036+2.2);if(y-d2<2)sp(px,y,5);else if(sl>-.15)sp(px,y,(y-d2)/14+th*.55>.82?3:4);else sp(px,y,(y-d2)/12+th*.5>.65?(lt?2:0):2)}
 if(y>=64){
-const pulseX=(frame*3)%W,isPulse=MAB(x-pulseX)<5&&y===68
-const trace=(y===68&&x>10&&x<170)||(y===72&&x%12<8)||(x%22===0&&y>65)
-if(isPulse)setPx(x,y,light?2:5);else if(trace)setPx(x,y,(x%44<22)?6:(light?3:4));else setPx(x,y,(y===64&&th>0.4)?2:0)
+const ip=MAB(px-(fr*3)%W)<5&&y===68,tr=(y===68&&px>10&&px<170)||(y===72&&px%12<8)||(px%22===0&&y>65)
+if(ip)sp(px,y,lt?2:5);else if(tr)sp(px,y,px%44<22?6:(lt?3:4));else sp(px,y,y===64&&th>.4?2:0)
 }
 }
-for(let y=14;y<=64;y++)for(let x=54;x<=80;x++){
-const border=(x===54||x===80||y===14)
-if(light)setPx(x,y,border?(y===14?6:3):(((x+y)%6===0)?1:5))
-else setPx(x,y,border?(y===14?6:4):(((x+y)%6===0)?1:0))
-}
-const runeCol=light?((frame%18<3)?3:6):((frame%18<3)?6:5)
-[[61,22,12,2],[61,24,2,6],[61,30,12,2],[71,32,2,6],[61,38,12,2]].forEach(([rx,ry,rw,rh])=>{
-for(let y=ry;y<ry+rh;y++)for(let x=rx;x<rx+rw;x++)setPx(x,y,runeCol)
-})
+for(let y=14;y<=64;y++)for(let px=54;px<=80;px++){const b=px===54||px===80||y===14;sp(px,y,lt?(b?(y===14?6:3):((px+y)%6===0?1:5)):(b?(y===14?6:4):((px+y)%6===0?1:0)))}
+const rc=lt?(fr%18<3?3:6):(fr%18<3?6:5)
+[[61,22,12,2],[61,24,2,6],[61,30,12,2],[71,32,2,6],[61,38,12,2]].forEach(([rx,ry,rw,rh])=>{for(let y=ry;y<ry+rh;y++)for(let px=rx;px<rx+rw;px++)sp(px,y,rc)})
 x.putImageData(img,0,0)
 }
-function _dS(light,frame){
-const bg=light?'#FAF8F1':'#070A0D',cu=light?'#3D7E8F':'#4BC2D6',hi=light?'#4A8F7A':'#CBE84E',cy=light?'#587A88':'#EADBB8',dm=light?'#CFC6B2':'#212C38',dm2=light?'#E1DAC7':'#18202A'
-const glint=frame%48
+function _dS(lt,fr){
+const bg=lt?'#FAF8F1':'#070A0D',cu=lt?'#3D7E8F':'#4BC2D6',hi=lt?'#4A8F7A':'#CBE84E',cy=lt?'#587A88':'#EADBB8',dm=lt?'#CFC6B2':'#212C38',d2=lt?'#E1DAC7':'#18202A',gl=fr%48
 const mk=(id,fn)=>{const cv=document.getElementById(id);if(!cv)return;const ctx=cv.getContext('2d');ctx.fillStyle=bg;ctx.fillRect(0,0,32,32);fn((x,y,c)=>{ctx.fillStyle=c;ctx.fillRect(x,y,1,1)})}
-mk('sprAgx',px=>{
-for(let i=6;i<26;i++){px(i,6,cu);px(i,25,cu);px(6,i,cu);px(25,i,cu)}
-for(let i=8;i<24;i+=3){const g=MAB(i-(glint%32))<2?hi:cy;px(i,3,g);px(i,4,cu);px(i,27,cu);px(i,28,g);px(3,i,g);px(4,i,cu);px(27,i,cu);px(28,i,g)}
-for(let y=9;y<23;y++)for(let x=9;x<23;x++)px(x,y,(x===15||x===16||y===15||y===16)?dm:(((x+y)%2===0)?cu:dm2))
-for(let y=14;y<18;y++)for(let x=14;x<18;x++)px(x,y,hi)
-})
-mk('sprDune',px=>{
-for(let y=2;y<30;y++)for(let x=2;x<30;x++){
-const z=chladni((x-15.5)/13.5,(y-15.5)/13.5,curM,curN)
-if(MAB(z)<0.18)px(x,y,MAB(z)<0.07?hi:cu);else if(x===2||x===29||y===2||y===29)px(x,y,dm)
-}
-px(2,2,cy);px(29,2,cy);px(2,29,cy);px(29,29,cy)
-})
-mk('sprRune',px=>{
-for(let i=3;i<=8;i++){px(i,3,cu);px(3,i,cu);px(31-i,3,cu);px(28,i,cu);px(i,28,cu);px(3,31-i,cu);px(31-i,28,cu);px(28,31-i,cu)}
-const r=(x0,y0,w,h,c)=>{for(let y=y0;y<y0+h;y++)for(let x=x0;x<x0+w;x++)px(x,y,MAB((x+y)-glint)<2?cu:c)}
-r(9,7,14,3,hi);r(9,10,3,5,cy);r(9,15,14,3,hi);r(20,18,3,5,cy);r(9,22,14,3,hi)
-})
+mk('sprAgx',px=>{for(let i=6;i<26;i++){px(i,6,cu);px(i,25,cu);px(6,i,cu);px(25,i,cu)}for(let i=8;i<24;i+=3){const g=MAB(i-(gl%32))<2?hi:cy;px(i,3,g);px(i,4,cu);px(i,27,cu);px(i,28,g);px(3,i,g);px(4,i,cu);px(27,i,cu);px(28,i,g)}for(let y=9;y<23;y++)for(let x=9;x<23;x++)px(x,y,(x===15||x===16||y===15||y===16)?dm:(((x+y)%2===0)?cu:d2));for(let y=14;y<18;y++)for(let x=14;x<18;x++)px(x,y,hi)})
+mk('sprDune',px=>{for(let y=2;y<30;y++)for(let x=2;x<30;x++){const z=chladni((x-15.5)/13.5,(y-15.5)/13.5,curM,curN);if(MAB(z)<.18)px(x,y,MAB(z)<.07?hi:cu);else if(x===2||x===29||y===2||y===29)px(x,y,dm)}px(2,2,cy);px(29,2,cy);px(2,29,cy);px(29,29,cy)})
+mk('sprRune',px=>{for(let i=3;i<=8;i++){px(i,3,cu);px(3,i,cu);px(31-i,3,cu);px(28,i,cu);px(i,28,cu);px(3,31-i,cu);px(31-i,28,cu);px(28,31-i,cu)}const r=(x0,y0,w,h,c)=>{for(let y=y0;y<y0+h;y++)for(let x=x0;x<x0+w;x++)px(x,y,MAB(x+y-gl)<2?cu:c)};r(9,7,14,3,hi);r(9,10,3,5,cy);r(9,15,14,3,hi);r(20,18,3,5,cy);r(9,22,14,3,hi)})
 }
 function plateMode(){
 const vk=state.online?state.status?.vulkan:null
@@ -546,30 +467,23 @@ return ()=>{cancelAnimationFrame(frame);wakePlate=()=>{}}
 function _pA(){
 return `<div class="artCard" aria-hidden="true"><canvas id="dunePixel" width="180" height="76"></canvas><div class="sprites">${[['sprAgx','AGX 0x6F'],['sprDune','CHLADNI'],['sprRune','SR RUNE']].map(([id,name])=>`<span><canvas id="${id}" width="32" height="32"></canvas>${name}</span>`).join('')}</div></div>`
 }
-function eCC(canvas){
-const c=canvas.getContext('2d'),dpr=MN(devicePixelRatio||1,2)
-const W=MX(240,canvas.clientWidth||620),H=MX(76,canvas.clientHeight||92)
-canvas.width=Math.round(W*dpr);canvas.height=Math.round(H*dpr)
-c.setTransform(dpr,0,0,dpr,0,0);c.clearRect(0,0,W,H)
-const hist=_rH(),css=getComputedStyle(canvas)
-c.fillStyle=css.getPropertyValue('--well').trim()||'#070A0D'
-c.fillRect(0,0,W,H)
-const cellW=8,cellH=13,cols=Math.floor(W/cellW),rows=Math.floor(H/cellH)
-const ox=Math.floor((W-cols*cellW)/2),oy=Math.floor((H-rows*cellH)/2),sx=cols*2,sy=rows*4
-const yOf=v=>MX(1,MN(sy-2,Math.round((1-(v-97.8)/2.4)*(sy-3))+1))
-const yFloor=yOf(99.0),yGoal=yOf(99.9)
-const cCyan=css.getPropertyValue('--euv-cyan').trim()||'#4BC2D6'
-const cOk=css.getPropertyValue('--roof-ok').trim()||'#56D6B4'
-const cMut=css.getPropertyValue('--ink-muted').trim()||'#AAB6C2'
+function eCC(cv){
+const c=cv.getContext('2d'),dp=MN(devicePixelRatio||1,2),W=MX(240,cv.clientWidth||620),H=MX(76,cv.clientHeight||92)
+cv.width=Math.round(W*dp);cv.height=Math.round(H*dp);c.setTransform(dp,0,0,dp,0,0);c.clearRect(0,0,W,H)
+const hs=_rH(),cs=getComputedStyle(cv),gp=(k,f)=>cs.getPropertyValue(k).trim()||f
+c.fillStyle=gp('--well','#070A0D');c.fillRect(0,0,W,H)
+const cw=8,ch=13,cl=Math.floor(W/cw),rw=Math.floor(H/ch),ox=Math.floor((W-cl*cw)/2),oy=Math.floor((H-rw*ch)/2),sx=cl*2,sy=rw*4
+const yO=v=>MX(1,MN(sy-2,Math.round((1-(v-97.8)/2.4)*(sy-3))+1)),yF=yO(99),yG=yO(99.9)
+const cC=gp('--euv-cyan','#4BC2D6'),cO=gp('--roof-ok','#56D6B4'),cM=gp('--ink-muted','#AAB6C2')
+const dot=(x,y,r,f)=>{c.fillStyle=f;c.beginPath();c.arc(x,y,r,0,6.283);c.fill()}
 for(let x=0;x<sx;x++){
-const fx=(x/MX(1,sx-1))*(hist.length-1),i0=Math.floor(fx),i1=MN(hist.length-1,i0+1),fr=fx-i0
-const yCurve=yOf(hist[i0]*(1-fr)+hist[i1]*fr)
+const fx=(x/MX(1,sx-1))*(hs.length-1),i0=Math.floor(fx),i1=MN(hs.length-1,i0+1),yc=yO(hs[i0]*(1-fx+i0)+hs[i1]*(fx-i0))
 for(let y=0;y<sy;y++){
-const cx=ox+(x>>1)*cellW+((x&1)?5.2:2.2),cy=oy+(y>>2)*cellH+(y&3)*3.0+1.8
-if(y===yGoal&&(x&1)===0){c.fillStyle=cCyan;c.beginPath();c.arc(cx,cy,1.15,0,6.283);c.fill();continue}
-if(y===yFloor&&(x%4)<2){c.fillStyle=cMut;c.beginPath();c.arc(cx,cy,0.95,0,6.283);c.fill();continue}
-if(MAB(y-yCurve)<0.85){c.fillStyle=cOk;c.beginPath();c.arc(cx,cy,1.3,0,6.283);c.fill()}
-else if(y>yCurve&&((x+y)&1)===0){c.fillStyle=isLightTheme()?'rgba(9,88,107,0.18)':'rgba(75,194,214,0.20)';c.beginPath();c.arc(cx,cy,0.9,0,6.283);c.fill()}
+const cx=ox+(x>>1)*cw+((x&1)?5.2:2.2),cy=oy+(y>>2)*ch+(y&3)*3+1.8
+if(y===yG&&(x&1)===0)dot(cx,cy,1.15,cC)
+else if(y===yF&&x%4<2)dot(cx,cy,.95,cM)
+else if(MAB(y-yc)<.85)dot(cx,cy,1.3,cO)
+else if(y>yc&&((x+y)&1)===0)dot(cx,cy,.9,isLightTheme()?'rgba(9,88,107,.18)':'rgba(75,194,214,.2)')
 }
 }
 return ()=>{}
@@ -607,13 +521,13 @@ function _oV(){
 const h=curHost(),r=curRec(),p=r.roof_pct
 const notes=[
 [h.title||'Hardware telemetry',h.text||'Inspect live host hardware, memory budget, and fleet bandwidth measurements.'],
-['What counts as the roof?',p!=null?`The roof is the reference DRAM bandwidth for this device. At ${p.toFixed(1)}%, this kernel is ${(100-p).toFixed(1)} percentage points below reference. Acceptance floor is 99.0% and goal is 99.9%.`:'Divide sustained bandwidth by a matching hardware DRAM reference. System-level cache (*SLC) lifts effective throughput above DRAM without raising the DRAM ceiling.'],
-['Cache-assisted (*SLC) vs DRAM','Entries marked *SLC include system-level cache hits. Always compare *SLC effective bandwidth separately from cold DRAM bandwidth.'],
-['Local diagnostics','Run `sandrunes doctor` for live Vulkan 1.4, subgroup, cooperative matrix, UMA/VRAM, and thermal receipts.']
+['What counts as the roof?',p!=null?`Reference DRAM bandwidth for this device. At ${p.toFixed(1)}%, kernel is ${(100-p).toFixed(1)} pp below ref (floor 99.0%, goal 99.9%).`:'Divide sustained bandwidth by matching DRAM reference; *SLC adds cache hits without raising DRAM ceiling.'],
+['Cache-assisted (*SLC) vs DRAM','*SLC includes system-level cache hits; compare separately from cold DRAM bandwidth.'],
+['Local diagnostics','Run `sandrunes doctor` for live Vulkan, subgroup, coopmat, memory, and thermal receipts.']
 ]
 const curNote=notes[S.reportIdx%notes.length]
 const stats=p!=null?[['Above floor',(p>=99?'+':'')+(p-99).toFixed(1)+' pt'],['To goal',(99.9-p).toFixed(1)+' pt']]:(h.roof?[['DRAM ref',h.roof+' GB/s'],['Tag',r.slc?'*SLC':'DRAM']]:[['Kernel',r.kernel],['Roof','Pending']])
-return `<div class="ovGrid"><div class="ovMain">${_dY()}<div class="quickBar"><input ${F('ov-quick')} data-quick-prompt value="${esc(S.quickPrompt)}" placeholder="Ask your local model or fleet directly (Enter opens Chat)..." ${AL}Quick prompt"><button ${F('ov-quick-go')} class="cta" data-action="quick-send">Ask ${icon('go',14)}</button></div>${_lH()}</div><div class="ovSide"><div ${CD}><div ${SN}>01 // ${S.reportIdx>1?'REFERENCE':'KERNEL ANALYSIS'}</div><div aria-live="polite"><h1>${esc(curNote[0])}</h1><p>${esc(curNote[1])}</p></div><div class="grid2" style="margin-top:12px">${stats.map(([l,v])=>`<div class="well"><small ${C2}>${esc(l)}</small><b style="font:700 18px/1.3 var(--d)">${esc(v)}</b></div>`).join('')}</div><div class="questions">${['Summary','Roof','*SLC vs DRAM','Diagnostics'].map((s,i)=>`<button data-focus-id="report-${i}" aria-pressed="${S.reportIdx===i}" data-report="${i}">${s}</button>`).join('')}</div><div class="dock">${pickHtml('host',_fM().map(d=>d.name),S.activeHost,'Machine')}
+return `<div class="ovGrid"><div class="ovMain">${_dY()}<div class="quickBar"><input ${F('ov-quick')} data-quick-prompt value="${esc(S.quickPrompt)}" placeholder="Ask your local model or fleet directly (Enter opens Chat)..." ${AL}Quick prompt"><button ${F('ov-quick-go')} class="cta" data-action="quick-send">Ask ${icon('go',14)}</button></div>${_lH()}</div><div class="ovSide"><div ${CD}><div ${SN}>01 // ${S.reportIdx>1?'REFERENCE':'KERNEL ANALYSIS'}</div><div aria-live="polite"><h1>${esc(curNote[0])}</h1><p>${esc(curNote[1])}</p></div><div class="grid2" style="margin-top:12px">${stats.map(([l,v])=>`<div class="well"><small ${C2}>${esc(l)}</small><b style="font:700 18px/1.3 var(--d)">${esc(v)}</b></div>`).join('')}</div><div class="questions">${['Summary','Roof','*SLC vs DRAM','Diagnostics'].map((s,i)=>`<button ${F('report-'+i)} aria-pressed="${S.reportIdx===i}" data-report="${i}">${s}</button>`).join('')}</div><div class="dock">${pickHtml('host',_fM().map(d=>d.name),S.activeHost,'Machine')}
 ${pickHtml('kernel',(h.records||[]).map(x=>x.kernel),S.activeKernel,'Kernel')}<div class="push"></div><button ${F('copy-doctor')} ${BG} data-copy="sandrunes doctor">${icon('copy',14)}<span>Doctor</span></button><button ${F('fleet-shortcut')} ${BG} data-ws="fleet">Fleet ${icon('go',14)}</button></div></div>${_pA()}</div></div>`
 }
 function recCtl(label,key,opts){
@@ -739,34 +653,27 @@ if(n.role==='rpc-worker')return 'var(--c)'
 if(n.role==='standby')return 'var(--copper)'
 return 'var(--im)'
 }
-function mTopo(nodes,activeSet,ctrl){
-const clients=nodes.filter(n=>n.role==='client-only')
-const compute=nodes.filter(n=>['serving','rpc-worker','standby'].includes(n.role))
-const other=nodes.filter(n=>n.role==='tailnet-peer')
-const rows=MX(1,clients.length,compute.length),H=MX(200,48+rows*56),rY=H/2-26
-const cbN=Object.keys(ctrl.circuit_breakers||{}).length
-const ovr=ctrl.route_overrides&&ctrl.route_overrides.default?'PIN':'AUTO'
-const box=(x,y,w,h,n,idx)=>{
-const col=meshColor(n,activeSet),sel=S.meshSelId===n.id
-const sub=n.role==='serving'?(n.active_model||'serving'):(n.role==='rpc-worker'?('rpc:'+((n.rpc&&n.rpc.port)||50052)):(n.role==='client-only'?'client-only':n.status))
-const tag=(n.link_mode||'').startsWith('relay:')?'DERP':(n.link_mode==='direct'?'DIR':(n.is_local?'LOC':(n.transport||'').toUpperCase()))
-return `<g class="mNode" role="button" tabindex="0" ${F(`mnode-${idx}`)} data-mnode="${esc(n.id)}" ${AL}${esc(n.name+' '+n.role)}"><rect x="${x}" y="${y}" width="${w}" height="${h}" rx="6" fill="var(--sf)" stroke="${sel?'var(--c)':col}" stroke-width="${sel?2:1.2}"/><rect x="${x}" y="${y}" width="4" height="${h}" rx="2" fill="${col}"/><text x="${x+10}" y="${y+16}" fill="var(--ink)" font-size="11" font-weight="700" font-family="var(--m)">${esc(ST(n.name).slice(0,20))}</text><text x="${x+10}" y="${y+31}" fill="var(--im)" font-size="10" font-family="var(--m)">${esc(ST(sub).slice(0,22))}</text><text x="${x+w-8}" y="${y+16}" text-anchor="end" fill="${col}" font-size="9" font-family="var(--m)">${esc(tag)}</text></g>`
+function mTopo(nd,as,ct){
+const cl=nd.filter(n=>n.role==='client-only'),cp=nd.filter(n=>['serving','rpc-worker','standby'].includes(n.role)),ot=nd.filter(n=>n.role==='tailnet-peer')
+const rw=MX(1,cl.length,cp.length),H=MX(200,48+rw*56),rY=H/2-26,cb=Object.keys(ct.circuit_breakers||{}).length,ov=ct.route_overrides?.default?'PIN':'AUTO'
+const box=(x,y,w,h,n,i)=>{
+const c=meshColor(n,as),sl=S.meshSelId===n.id,sb=n.role==='serving'?(n.active_model||'serving'):(n.role==='rpc-worker'?('rpc:'+(n.rpc?.port||50052)):(n.role==='client-only'?'client-only':n.status)),tg=(n.link_mode||'').startsWith('relay:')?'DERP':(n.link_mode==='direct'?'DIR':(n.is_local?'LOC':(n.transport||'').toUpperCase()))
+return `<g class="mNode" role="button" tabindex="0" ${F('mnode-'+i)} data-mnode="${esc(n.id)}" ${AL}${esc(n.name+' '+n.role)}"><rect x="${x}" y="${y}" width="${w}" height="${h}" rx="6" fill="var(--sf)" stroke="${sl?'var(--c)':c}" stroke-width="${sl?2:1.2}"/><rect x="${x}" y="${y}" width="4" height="${h}" rx="2" fill="${c}"/><text x="${x+10}" y="${y+16}" fill="var(--ink)" font-size="11" font-weight="700" font-family="var(--m)">${esc(ST(n.name).slice(0,20))}</text><text x="${x+10}" y="${y+31}" fill="var(--im)" font-size="10" font-family="var(--m)">${esc(ST(sb).slice(0,22))}</text><text x="${x+w-8}" y="${y+16}" text-anchor="end" fill="${c}" font-size="9" font-family="var(--m)">${esc(tg)}</text></g>`
 }
-let g='',idx=0
-clients.forEach((n,i)=>{const y=24+i*56;g+=`<path d="M188 ${y+21} C225 ${y+21} 230 ${rY+26} 262 ${rY+26}" fill="none" stroke="var(--lh)" stroke-width="1.2"/>`;g+=box(12,y,176,42,n,idx++)})
-if(!clients.length)g+=`<path d="M188 ${rY+26} L262 ${rY+26}" stroke="var(--lh)" stroke-width="1.2"/><rect x="12" y="${rY+5}" width="176" height="42" rx="6" fill="var(--sf)" stroke="var(--l)"/><text x="22" y="${rY+23}" fill="var(--ink)" font-size="11" font-family="var(--m)">CLI / Web / Mobile</text><text x="22" y="${rY+37}" fill="var(--im)" font-size="10" font-family="var(--m)">Clients (P0)</text>`
-g+=`<rect x="262" y="${rY}" width="166" height="52" rx="6" fill="var(--surface-hi)" stroke="var(--c)" stroke-width="1.6"/><text x="272" y="${rY+18}" fill="var(--c)" font-size="11" font-weight="700" font-family="var(--m)">MESH ROUTER</text><text x="272" y="${rY+34}" fill="var(--im)" font-size="10" font-family="var(--m)">${ovr} | ${cbN} open CB</text><text x="272" y="${rY+46}" fill="var(--ok)" font-size="9" font-family="var(--m)">${activeSet.size} active | prefix-LRU</text>`
-compute.forEach((n,i)=>{const y=24+i*56,col=meshColor(n,activeSet),act=activeSet.has(n.id),dash=(n.link_mode||'').startsWith('relay:')?'stroke-dasharray="4 3"':'';g+=`<path d="M428 ${rY+26} C460 ${rY+26} 465 ${y+21} 498 ${y+21}" fill="none" stroke="${col}" stroke-width="${act?2.4:1.3}" ${dash}/>`;g+=box(498,y,210,42,n,idx++)})
-const otLbl=other.length?`Tailnet peers (no beacon): ${other.slice(0,5).map(x=>x.name).join(', ')}${other.length>5?' +'+(other.length-5):''}`:'No non-SandRunes Tailnet peers'
-return `<div class="mTopo"><svg viewBox="0 0 720 ${H}" role="img" ${AL}Live SandRunes mesh topology">${g}</svg><div ${C2} ${MT8}>${esc(otLbl)}</div></div>`
+let g='',ix=0
+cl.forEach((n,i)=>{const y=24+i*56;g+=`<path d="M188 ${y+21} C225 ${y+21} 230 ${rY+26} 262 ${rY+26}" fill="none" stroke="var(--lh)" stroke-width="1.2"/>`+box(12,y,176,42,n,ix++)})
+if(!cl.length)g+=`<path d="M188 ${rY+26} L262 ${rY+26}" stroke="var(--lh)" stroke-width="1.2"/><rect x="12" y="${rY+5}" width="176" height="42" rx="6" fill="var(--sf)" stroke="var(--l)"/><text x="22" y="${rY+23}" fill="var(--ink)" font-size="11" font-family="var(--m)">CLI / Web / Mobile</text><text x="22" y="${rY+37}" fill="var(--im)" font-size="10" font-family="var(--m)">Clients (P0)</text>`
+g+=`<rect x="262" y="${rY}" width="166" height="52" rx="6" fill="var(--surface-hi)" stroke="var(--c)" stroke-width="1.6"/><text x="272" y="${rY+18}" fill="var(--c)" font-size="11" font-weight="700" font-family="var(--m)">MESH ROUTER</text><text x="272" y="${rY+34}" fill="var(--im)" font-size="10" font-family="var(--m)">${ov} | ${cb} open CB</text><text x="272" y="${rY+46}" fill="var(--ok)" font-size="9" font-family="var(--m)">${as.size} active | prefix-LRU</text>`
+cp.forEach((n,i)=>{const y=24+i*56,c=meshColor(n,as),ac=as.has(n.id),ds=(n.link_mode||'').startsWith('relay:')?'stroke-dasharray="4 3"':'';g+=`<path d="M428 ${rY+26} C460 ${rY+26} 465 ${y+21} 498 ${y+21}" fill="none" stroke="${c}" stroke-width="${ac?2.4:1.3}" ${ds}/>`+box(498,y,210,42,n,ix++)})
+const ol=ot.length?`Tailnet peers (no beacon): ${ot.slice(0,5).map(x=>x.name).join(', ')}${ot.length>5?' +'+(ot.length-5):''}`:'No non-SandRunes Tailnet peers'
+return `<div class="mTopo"><svg viewBox="0 0 720 ${H}" role="img" ${AL}Live SandRunes mesh topology">${g}</svg><div ${C2} ${MT8}>${esc(ol)}</div></div>`
 }
 function uiUnlockView(){
 return `<div ${CD}><div ${EB}><b>Tailnet UI locked</b>Enter the bearer token printed by <code>sandrunes ui serve --tailnet</code>.<div ${RH} ${MT0}><input ${F('ui-auth-tok')} ${FI} type="password" data-ui-auth="tok" value="${esc(S.uiAuthTok)}" placeholder="sr_ui_..." ${AL}UI unlock token" style="flex:1"><button ${F('action-ui-unlock')} class="cta" data-action="ui-unlock">Unlock</button></div>${S.uiAuthMsg?`<p>${esc(S.uiAuthMsg)}</p>`:''}</div></div>`
 }
 function _fP(sel){
-const fp=S.fpData,fd=S.fdData,tp=fp&&fp.tensor_parallel_gate,pls=fp&&AA(fp.placements)?fp.placements:[]
-const dropLbl=sel?sel.name:'first node'
-return `<div ${CD}><div ${SN}>03B // FLEET PLANNER &amp; FAILOVER DRILL</div><div ${RH} style="gap:6px"><select ${F('fp-mode')} ${RS} data-fp="mode" ${AL}Fleet mode">${OP([['auto','auto'],['route','route'],['split','split'],['tensor_parallel','tensor_parallel']],S.fpMode)}</select><input ${F('fp-w')} ${FI} style="width:72px" type="number" min="1" max="512" step="1" data-fp="w" value="${esc(S.fpW)}" ${AL}Weights GiB"><button ${F('fp-run')} ${BG} data-action="fleet-plan" ${S.fpBusy?'disabled':''}>${S.fpBusy?'...':'Plan Fleet'}</button><button ${F('fd-run')} ${BG} data-action="failover-drill" ${S.fdBusy?'disabled':''}>${S.fdBusy?'...':'Unplug Drill ('+esc(ST(dropLbl).slice(0,12))+')'}</button></div>${S.fpErr?`<div ${EB} ${MT8}><b>Plan rejected</b>${esc(S.fpErr)}</div>`:(fp?`<div ${MB} ${MT8}>${BD(esc(fp.execution_mode),'cyan')}${BD('TP >=40G: '+(tp&&tp.allowed?'OK':'BLOCKED'),tp&&tp.allowed?'ok':'warn')}${fp.demo_cluster?BD('DEMO'):''}<span ${C2}>act ${NM((fp.telemetry&&fp.telemetry.activation_transfer_ms_per_tok)||0).toFixed(2)}ms/t | ${fp.failover_readiness&&typeof fp.failover_readiness==='object'?(Object.values(fp.failover_readiness).filter(x=>x&&x.feasible).length+'/'+Object.keys(fp.failover_readiness).length+' N-1'):esc(fp.failover_readiness||'n/a')}</span></div>${pls.map(a=>CA(`${esc(a.peer_id||a.node_name||a.node_id)}: L${a.layers_start}-${a.layers_end} (${NM(a.memory_pressure_pct||0).toFixed(0)}%)`)).join('')}`:'<div class="caption" style="margin-top:8px">Plan route/split/TP across live nodes and verify deterministic unplug recovery.</div>')}
+const fp=S.fpData,fd=S.fdData,tp=fp?.tensor_parallel_gate,pls=fp&&AA(fp.placements)?fp.placements:[],dl=sel?sel.name:'first node'
+return `<div ${CD}><div ${SN}>03B // FLEET PLANNER &amp; FAILOVER DRILL</div><div ${RH} style="gap:6px"><select ${F('fp-mode')} ${RS} data-fp="mode" ${AL}Fleet mode">${OP([['auto','auto'],['route','route'],['split','split'],['tensor_parallel','tensor_parallel']],S.fpMode)}</select><input ${F('fp-w')} ${FI} style="width:72px" type="number" min="1" max="512" step="1" data-fp="w" value="${esc(S.fpW)}" ${AL}Weights GiB"><button ${F('fp-run')} ${BG} data-action="fleet-plan" ${S.fpBusy?'disabled':''}>${S.fpBusy?'...':'Plan Fleet'}</button><button ${F('fd-run')} ${BG} data-action="failover-drill" ${S.fdBusy?'disabled':''}>${S.fdBusy?'...':'Unplug ('+esc(ST(dl).slice(0,12))+')'}</button></div>${S.fpErr?`<div ${EB} ${MT8}><b>Plan rejected</b>${esc(S.fpErr)}</div>`:(fp?`<div ${MB} ${MT8}>${BD(esc(fp.execution_mode),'cyan')}${BD('TP >=40G: '+(tp?.allowed?'OK':'BLOCKED'),tp?.allowed?'ok':'warn')}${fp.demo_cluster?BD('DEMO'):''}<span ${C2}>act ${NM(fp.telemetry?.activation_transfer_ms_per_tok||0).toFixed(2)}ms/t | ${fp.failover_readiness&&typeof fp.failover_readiness==='object'?(Object.values(fp.failover_readiness).filter(x=>x?.feasible).length+'/'+Object.keys(fp.failover_readiness).length+' N-1'):esc(fp.failover_readiness||'n/a')}</span></div>${pls.map(a=>CA(`${esc(a.peer_id||a.node_name||a.node_id)}: L${a.layers_start}-${a.layers_end} (${NM(a.memory_pressure_pct||0).toFixed(0)}%)`)).join('')}`:`<div ${C2} ${MT8}>Plan route/split/TP across live nodes and verify unplug recovery.</div>`)}
 ${S.fdErr?`<div ${C2} style="color:var(--ft);margin-top:6px">${esc(S.fdErr)}</div>`:(fd?`<div class="well" ${MT8}><div ${RH}>${BD(esc(fd.outcome),fd.outcome==='RECOVERED'?'ok':'err')}<span ${C2}>${esc(fd.execution_mode_before||'none')} -&gt; ${esc(fd.execution_mode_after||'none')} | ${NM(fd.recovery_ms||0).toFixed(1)}ms | dup ${fd.duplicate_replies??0}</span></div><div ${C2} style="margin-top:4px">FSM: ${esc((fd.fsm_transitions||[]).map(t=>t.to||t).join(' -> '))}</div>${CA(`SHA-256: <code>${esc(ST(fd.receipt_sha256||fd.sha256||'').slice(0,24))}</code>`)}</div>`:'')}</div>`
 }
 async function lFP(force){
@@ -805,9 +712,7 @@ return true
 })
 const selAv=sel&&AA(sel.available_models)?sel.available_models:[]
 if(selAv.length&&!selAv.some(m=>m.name===S.meshModelSel))S.meshModelSel=selAv[0].name
-const selRoleNext=sel&&(sel.role_mode==='client-only'||sel.role==='client-only')?'auto':'client-only'
-const isOvr=sel&&ctrl.route_overrides&&ctrl.route_overrides.default===sel.id
-const sd=S.splitData,rec=sd&&sd.recommended_plan
+const selRoleNext=sel&&(sel.role_mode==='client-only'||sel.role==='client-only')?'auto':'client-only',isOvr=sel&&ctrl.route_overrides?.default===sel.id,sd=S.splitData,rec=sd?.recommended_plan
 return `<div class="sheet"><div ${RH}><div><div ${SN}>03 // FLEET MESH COMMAND DECK</div><span ${C2}>${ts.available?esc((ts.online_count||0)+'/'+(ts.total_count||0)+' Tailnet peers'):'LAN / Local discovery'}</span></div><div class="mAct" ${M0}><span class="pill ${S.meshSse==='live'?'live':'offline'}"><i></i>${S.meshSse==='live'?'LIVE SSE':'POLL'}</span><button ${F('m-refresh')} ${BG} data-action="mesh-refresh">${icon('refresh',14)}<span>Refresh</span></button>${GB('m-clear-cb','mesh-clear-all','Clear CBs')}${GB('m-reset-ovr','mesh-reset','Reset')}</div></div><div class="mKpi"><div ${SC}><small>Fleet Roles</small><b>${c.serving||0} srv \xb7 ${c.standby||0} sby</b><span ${C2}>${c.rpc_worker||0} rpc \xb7 ${c.client_only||0} cli</span></div><div ${SC}><small>Calls (${tot.window_calls||0})</small><b>${okPct}</b><span ${C2}>${act.length} live \xb7 ${tot.failovers||0} fo \xb7 ${tot.errors||0} err</span></div><div ${SC}><small>Throughput</small><b>${tot.latest_tps!=null?tot.latest_tps.toFixed(1)+' t/s':'--'}</b>${mSpk(tot.spark_tps)}</div><div ${SC}><small>Thermal &amp; Slots</small><b>${hot!=null?hot.toFixed(1)+'C':'--'}</b><span ${C2}>${sb}/${st} slots busy</span></div></div>${mTopo(nodes,activeSet,ctrl)}<div class="mSplit"><div ${CD}><div ${SN}>NODE INSPECTOR</div>${sel?`<div><b>${esc(sel.name)}</b> <span class="badge ${sel.role==='serving'?'ok':(sel.role==='client-only'?'':'warn')}">${esc(sel.role)}</span> <span ${BA}>${esc(sel.discovery_mode||'')}</span>${sel.drained?' <span class="badge err">DRAINED</span>':''}${sel.circuit?' <span class="badge err">CB OPEN</span>':''}</div><p ${C2} style="margin:6px 0">${esc(sel.host)}:${esc(sel.port)} \xb7 ${esc(sel.link_mode||'unknown')} \xb7 ${esc(sel.engine||'no engine')}<br>HW: ${esc(sel.gpu||sel.os||'unknown')} ${sel.safe_budget_gib!=null?' \xb7 '+sel.safe_budget_gib+' GiB safe':''} ${sel.thermal_c!=null?' \xb7 '+sel.thermal_c+'C':''}</p><div class="mAct">${sel.role==='serving'?`<button ${F('m-drain')} ${BG} data-action="mesh-drain" data-nid="${esc(sel.id)}" data-dis="${sel.drained?'0':'1'}">${sel.drained?'Enable':'Drain'}</button>`:''}
 ${sel.circuit?`<button ${F('m-cb-one')} ${BG} data-action="mesh-clear-one" data-nid="${esc(sel.id)}">Clear CB</button>`:''}
 ${sel.role==='serving'?`<button ${F('m-pin')} ${BG} data-action="mesh-pin" data-nid="${esc(isOvr?'auto':sel.id)}">${isOvr?'Unpin':'Pin default'}</button><button ${F('m-chat')} class="cta" data-action="mesh-chat" data-nid="${esc(sel.id)}">Chat node</button>`:''}
@@ -820,40 +725,33 @@ return `<tr class="mRow" data-call-idx="${i}"><td>${esc((r.ts||'').slice(11,19))
 }).join(''):'<tr><td colspan="8" class="caption">No calls logged yet. Send a prompt in Chat to illuminate the mesh.</td></tr>'}</tbody></table></div>${S.meshCallIdx>=0&&recent[S.meshCallIdx]?`<div ${EB}><b>Call ${esc(recent[S.meshCallIdx].call_id)}</b> ${esc(recent[S.meshCallIdx].error||recent[S.meshCallIdx].prompt_preview||'')}</div>`:''}</div>`
 }
 function _fW(){
-const all=_fM()
-const items=all.map((m,i)=>[i,m]).filter(([,m])=>{
-if(S.fleetFilter==='f16')return (m.records||[]).some(r=>r.kernel==='f16')
-if(S.fleetFilter==='roof')return (m.records||[]).some(r=>r.roof_pct!=null)
-return true
-})
-const slcNote=(S.fleetData&&S.fleetData.slc_note)||'*SLC marks effective rates assisted by the system-level cache.'
-return `<div class="sheet"><div ${CD}><div ${SN}>04 // VERIFIED FLEET BANDWIDTH (${all.length} MACHINES)</div><h1>Memory bandwidth ledger</h1><div class="filters"><button ${F('ff-all')} data-ff="all" aria-pressed="${S.fleetFilter==='all'}">All (${all.length})</button><button ${F('ff-f16')} data-ff="f16" aria-pressed="${S.fleetFilter==='f16'}">f16 runs</button><button ${F('ff-roof')} data-ff="roof" aria-pressed="${S.fleetFilter==='roof'}">Roof % measured</button></div><div class="list">${items.map(([i,m])=>`<button ${F(`host-${i}`)} data-host="${i}" class="record" aria-pressed="${S.activeHost===i}"><span><b>${esc(m.name)}</b><small>${esc(m.summary||m.device)}</small></span><span>${(m.records||[]).map(r=>`<span class="measurement">${esc(r.kernel)} <b>${esc(_fV(r))}</b></span>`).join('')}</span>${icon('right',15)}</button>`).join('')}</div><p ${MT0}>${esc(slcNote)}</p></div></div>`
+const all=_fM(),items=all.map((m,i)=>[i,m]).filter(([,m])=>S.fleetFilter==='f16'?(m.records||[]).some(r=>r.kernel==='f16'):S.fleetFilter==='roof'?(m.records||[]).some(r=>r.roof_pct!=null):true)
+const sn=(S.fleetData?.slc_note)||'*SLC marks effective rates assisted by the system-level cache.'
+return `<div class="sheet"><div ${CD}><div ${SN}>04 // VERIFIED FLEET BANDWIDTH (${all.length} MACHINES)</div><h1>Memory bandwidth ledger</h1><div class="filters"><button ${F('ff-all')} data-ff="all" aria-pressed="${S.fleetFilter==='all'}">All (${all.length})</button><button ${F('ff-f16')} data-ff="f16" aria-pressed="${S.fleetFilter==='f16'}">f16 runs</button><button ${F('ff-roof')} data-ff="roof" aria-pressed="${S.fleetFilter==='roof'}">Roof % measured</button></div><div class="list">${items.map(([i,m])=>`<button ${F('host-'+i)} data-host="${i}" class="record" aria-pressed="${S.activeHost===i}"><span><b>${esc(m.name)}</b><small>${esc(m.summary||m.device)}</small></span><span>${(m.records||[]).map(r=>`<span class="measurement">${esc(r.kernel)} <b>${esc(_fV(r))}</b></span>`).join('')}</span>${icon('right',15)}</button>`).join('')}</div><p ${MT0}>${esc(sn)}</p></div></div>`
 }
-function _rH(){const hist=S.evolveData?.climb_history;return [...(hist?.length?hist:[98.1,98.5,98.85,99.05,99.3,99.55,99.7]),S.candidate]}
+function _rH(){const h=S.evolveData?.climb_history;return [...(h?.length?h:[98.1,98.5,98.85,99.05,99.3,99.55,99.7]),S.candidate]}
 function _eV(){
-const ev=S.evolveData,hasRuns=Boolean(ev&&ev.has_runs)
-const verdict=S.candidate<99.0?'Below floor':(S.candidate>=99.9?'Goal reached':'Above floor')
-return `<div class="sheet"><div ${CD}><div ${SN}>05 // EVOLVE ROOF CLIMB</div><h1>${hasRuns?'Evolution telemetry':'Simulation (no live receipts yet)'}</h1>${hasRuns?`<div class="grid2"><div ${SC}><small>Receipts</small><b>${ev.receipt_count}</b></div><div ${SC}><small>Archive candidates</small><b>${ev.total_candidates} (${ev.eligible_candidates} ok)</b></div><div ${SC}><small>Parity tests</small><b>${ev.tests_passed} pass / ${ev.tests_failed} fail</b></div><div ${SC}><small>Best ABBA win</small><b>${ev.best_speedup_pct!=null?'+'+ev.best_speedup_pct.toFixed(1)+'%':'n/a'}</b></div></div>`:`<div ${EB}><b>No live receipts found in ~/.cache/sandrune/ or tools/sandrune/evolve/receipts/</b>Run <code>python3 -m tools.sandrune.evolve</code> to populate live generation receipts.</div>`}<canvas ${AL}Roof history, table follows" class="evolveCanvas" data-evolve-wave style="margin-top:12px"></canvas><details ${SD} data-history ${MT0}><summary ${F('history')}>Roof history (${ev?.climb_history?.length?'measured':'simulation'})</summary><table><thead><tr><th>Step</th><th>Roof (%)</th></tr></thead><tbody>${_rH().map((v,i,a)=>`<tr><th scope="row">${i===a.length-1?'Candidate (simulated)':i+1}</th><td ${i===a.length-1?'class="proposed"':''}>${v.toFixed(1)}%</td></tr>`).join('')}</tbody></table></details></div><div class="dichroicFrame"><div class="dichroicIn"><div class="sim" style="padding:14px 16px"><span>Candidate (simulation)</span><b class="proposed" style="font:700 26px var(--d);color:var(--c)">${S.candidate.toFixed(1)}%</b><span class="badge ${S.candidate>=99?'ok':'warn'} verdict">${verdict}</span></div><div class="meter">${scalesHtml(S.candidate)}</div></div></div><div ${CD}><label class="adjust">Candidate roof (%) \u2014 simulation control (measured receipts remain unchanged)
+const ev=S.evolveData,hr=Boolean(ev?.has_runs),vd=S.candidate<99?'Below floor':(S.candidate>=99.9?'Goal reached':'Above floor')
+return `<div class="sheet"><div ${CD}><div ${SN}>05 // EVOLVE ROOF CLIMB</div><h1>${hr?'Evolution telemetry':'Simulation (no live receipts yet)'}</h1>${hr?`<div class="grid2"><div ${SC}><small>Receipts</small><b>${ev.receipt_count}</b></div><div ${SC}><small>Archive candidates</small><b>${ev.total_candidates} (${ev.eligible_candidates} ok)</b></div><div ${SC}><small>Parity tests</small><b>${ev.tests_passed} pass / ${ev.tests_failed} fail</b></div><div ${SC}><small>Best ABBA win</small><b>${ev.best_speedup_pct!=null?'+'+ev.best_speedup_pct.toFixed(1)+'%':'n/a'}</b></div></div>`:`<div ${EB}><b>No live receipts found</b>Run <code>python3 -m tools.sandrune.evolve</code> to populate receipts.</div>`}<canvas ${AL}Roof history, table follows" class="evolveCanvas" data-evolve-wave style="margin-top:12px"></canvas><details ${SD} data-history ${MT0}><summary ${F('history')}>Roof history (${ev?.climb_history?.length?'measured':'simulation'})</summary><table><thead><tr><th>Step</th><th>Roof (%)</th></tr></thead><tbody>${_rH().map((v,i,a)=>`<tr><th scope="row">${i===a.length-1?'Candidate (simulated)':i+1}</th><td ${i===a.length-1?'class="proposed"':''}>${v.toFixed(1)}%</td></tr>`).join('')}</tbody></table></details></div><div class="dichroicFrame"><div class="dichroicIn"><div class="sim" style="padding:14px 16px"><span>Candidate (simulation)</span><b class="proposed" style="font:700 26px var(--d);color:var(--c)">${S.candidate.toFixed(1)}%</b><span class="badge ${S.candidate>=99?'ok':'warn'} verdict">${vd}</span></div><div class="meter">${scalesHtml(S.candidate)}</div></div></div><div ${CD}><label class="adjust">Candidate roof (%) \u2014 simulation control (measured receipts unchanged)
 <input ${F('candidate')} data-candidate type="range" min="98" max="100" step="0.1" value="${S.candidate}" ${AL}Simulated candidate roof"><span class="nums"><span>98.0</span><span>floor 99.0</span><span>goal 99.9</span></span></label></div>${_pA()}
-${hasRuns&&ev.entries&&ev.entries.length?`<div class="list">${ev.entries.slice(0,8).map(e=>`<div class="record" style="cursor:default"><span><b>${esc(e.regime)}</b><small>${esc(e.source)} ${esc(e.note||'')}</small></span><span class="measurement"><b>${e.speedup_pct!=null?'+'+e.speedup_pct.toFixed(1)+'%':(e.roof_pct!=null?e.roof_pct.toFixed(1)+'%':'receipt')}</b></span><span></span></div>`).join('')}</div>`:''}</div>`
+${hr&&ev.entries?.length?`<div class="list">${ev.entries.slice(0,8).map(e=>`<div class="record" style="cursor:default"><span><b>${esc(e.regime)}</b><small>${esc(e.source)} ${esc(e.note||'')}</small></span><span class="measurement"><b>${e.speedup_pct!=null?'+'+e.speedup_pct.toFixed(1)+'%':(e.roof_pct!=null?e.roof_pct.toFixed(1)+'%':'receipt')}</b></span><span></span></div>`).join('')}</div>`:''}</div>`
+}
+function isUtilPeer(p){
+return !p||p.is_utility===true||p.chat_eligible===false||/d1[-_]|reranker|compaction/.test([p.name||'',p.active_model||'',...(AA(p.models)?p.models:[])].join(' ').toLowerCase())
 }
 function activeMeshPeer(){
 const id=S.selectedPeerId
 if(!id||id==='__auto__')return null
-const nodes=meshNodes(),peers=AA(S.meshPeers)?S.meshPeers:[]
-return peers.find(p=>p.id===id)||nodes.find(p=>p.id===id)||null
+return (AA(S.meshPeers)?S.meshPeers:[]).find(p=>p.id===id)||meshNodes().find(p=>p.id===id)||null
 }
 function _aS(){
-const ids=new Set(meshNodes().filter(n=>n.role==='serving'&&n.online&&!n.drained&&!(n.circuit&&!n.circuit.half_open)).map(n=>n.id))
-;(AA(S.meshPeers)?S.meshPeers:[]).forEach(p=>{if(p.online&&!p.is_local)ids.add(p.id)})
+const ids=new Set(meshNodes().filter(n=>n.role==='serving'&&n.online&&!n.drained&&!(n.circuit&&!n.circuit.half_open)&&!isUtilPeer(n)).map(n=>n.id))
+;(AA(S.meshPeers)?S.meshPeers:[]).forEach(p=>{if(p.online&&!isUtilPeer(p))ids.add(p.id)})
 return ids.size
 }
 function pOpts(){
-return meshNodes().filter(p=>p.role==='serving'&&!p.is_local).concat(S.meshPeers.filter(p=>!p.is_local&&!meshNodes().some(n=>n.id===p.id))).map(p=>{
-const mdl=p.active_model||(p.models&&p.models[0])||'no model'
-const lat=p.latency_ms!=null?` \xb7 ${p.latency_ms}ms`:''
-const lk=(p.link_mode||'').startsWith('relay:')?' [DERP]':(p.link_mode==='direct'?' [direct]':'')
-const st=p.online?'':` (${p.status})`
+return meshNodes().filter(p=>p.role==='serving'&&!isUtilPeer(p)).concat((AA(S.meshPeers)?S.meshPeers:[]).filter(p=>!isUtilPeer(p)&&!meshNodes().some(n=>n.id===p.id))).map(p=>{
+const mdl=p.active_model||(p.models&&p.models[0])||'no model',lat=p.latency_ms!=null?` \xb7 ${p.latency_ms}ms`:'',lk=(p.link_mode||'').startsWith('relay:')?' [DERP]':(p.link_mode==='direct'?' [direct]':''),st=p.online?'':` (${p.status})`
 return `<option value="${esc(p.id)}" ${S.selectedPeerId===p.id?'selected':''}>${esc(p.name)} [${esc(p.transport)}]${lk} \xb7 ${esc(mdl)}${esc(lat)}${esc(st)}</option>`
 }).join('')
 }
@@ -868,14 +766,12 @@ function _tC(){
 return `<label>timeout <select ${F('cm-timeout')} ${RS} data-cm="timeout" ${AL}Execution timeout">${CM_TIMEOUTS.map(t=>`<option value="${t}" ${S.cmTimeout===t?'selected':''}>${t} s</option>`).join('')}</select></label>`
 }
 function capLabel(name,idx){const raw=ST(name||('call'+(idx+1)));return raw.indexOf('.')>=0?raw:('sr.'+raw)}
-function codeReceiptHtml(r,compact){
+function codeReceiptHtml(r,cp){
 if(!r)return '<pre class="outPre">(No execution yet)</pre>'
-const ok=!!r.ok,calls=AA(r.calls)?r.calls:[]
-const badges=calls.map((c,i)=>`<span class="audit ${c&&c.ok===false?'err':'ok'}">${esc(capLabel(c&&c.capability,i))} | ${c&&c.ok===false?'ERR':'ok'} | ${NM((c&&c.duration_ms)||0).toFixed(0)} ms</span>`).join('')
-const res=r.result,resultTxt=res!=null?(typeof res==='string'?res:(()=>{try{return JSON.stringify(res,null,2)}catch(_){return ST(res)}})()):''
-const stderr=compact?'':ST(r.stderr||'').trim()
-return `<div ${RH}><span class="statusPill ${ok?'ok':'err'}" role="status"><i></i>${ok?'OK':'ERR'} | ${NM(r.duration_ms||0).toFixed(0)} ms | ${calls.length} call${calls.length===1?'':'s'}</span>${r.truncated?'<span class="badge warn">output truncated</span>':''}${!compact&&r.session_id?`<span ${BA}>session ${esc(ST(r.session_id).slice(0,12))}</span>`:''}</div><div class="auditRow" ${AL}Capability audit">${badges||'<span class="caption">no sr.* or mcp.* calls recorded</span>'}</div>${r.error?`<div ${EB}><b>Error</b>${esc(r.error)}</div>`:''}<pre ${OP2}>${esc(String(r.stdout||'').trim()||'(no stdout)')}</pre>${!compact&&resultTxt?`<div ${C2} ${MT6}>result</div><pre ${OP2}>${esc(resultTxt)}</pre>`:''}
-${stderr?`<div ${C2} ${MT6}>stderr</div><pre ${OP2}>${esc(stderr)}</pre>`:''}`
+const ok=!!r.ok,cs=AA(r.calls)?r.calls:[],bd=cs.map((c,i)=>`<span class="audit ${c?.ok===false?'err':'ok'}">${esc(capLabel(c?.capability,i))} | ${c?.ok===false?'ERR':'ok'} | ${NM(c?.duration_ms||0).toFixed(0)} ms</span>`).join('')
+const rs=r.result,rt=rs!=null?(typeof rs==='string'?rs:(()=>{try{return JSON.stringify(rs,null,2)}catch(_){return ST(rs)}})()):'',se=cp?'':ST(r.stderr||'').trim()
+return `<div ${RH}><span class="statusPill ${ok?'ok':'err'}" role="status"><i></i>${ok?'OK':'ERR'} | ${NM(r.duration_ms||0).toFixed(0)} ms | ${cs.length} call${cs.length===1?'':'s'}</span>${r.truncated?'<span class="badge warn">output truncated</span>':''}${!cp&&r.session_id?`<span ${BA}>session ${esc(ST(r.session_id).slice(0,12))}</span>`:''}</div><div class="auditRow" ${AL}Capability audit">${bd||`<span ${C2}>no sr.* or mcp.* calls recorded</span>`}</div>${r.error?`<div ${EB}><b>Error</b>${esc(r.error)}</div>`:''}<pre ${OP2}>${esc(String(r.stdout||'').trim()||'(no stdout)')}</pre>${!cp&&rt?`<div ${C2} ${MT6}>result</div><pre ${OP2}>${esc(rt)}</pre>`:''}
+${se?`<div ${C2} ${MT6}>stderr</div><pre ${OP2}>${esc(se)}</pre>`:''}`
 }
 function chatStepCardsHtml(steps,pfx){
 if(!AA(steps)||!steps.length)return ''
@@ -990,19 +886,26 @@ const chips=recipes.map((r,i)=>`<button ${F(`recipe-${i}`)} class="chip" data-re
 return `<div style="padding:14px 16px;overflow-y:auto;display:grid;gap:12px">${sdkDrawer()}<div><div ${C2}>Starter recipes (read-only sr.* calls; chip fills editor, Run executes)</div><div class="chips">${chips||`<span ${C2}>${esc(S.sdkError||'No recipes in the SDK manifest yet.')}</span>`}</div></div><div class="runnerGrid"><label><small ${C2}>Python with typed sr SDK (Tab indents, Escape then Tab exits, Ctrl+Enter runs)</small><textarea ${F('cm-code')} class="fieldInp codeEditor" data-cm="code" spellcheck="false" autocomplete="off" autocapitalize="off" ${AL}Python code editor">${esc(S.cmCode)}</textarea></label><div ${RH}><span ${C2}>${S.cmError?esc(S.cmError):'Sandboxed on this host; stdout, result and per-call audit returned.'}</span><div class="cmTools">${_tC()}<button ${F('exec-reset')} ${BG} data-action="cm-reset" ${S.cmSession?'':'disabled'}>Reset session</button><button ${F('action-cm-run')} class="cta" data-action="cm-run" ${S.cmBusy?'disabled':''}>${S.cmBusy?'Running...':'Run code'} ${icon('go',15)}</button></div></div>${codeReceiptHtml(S.cmOutput,false)}</div></div>`
 }
 function _aT(out){return `<div ${OP2}>${esc(out.answer||'(empty answer)')}</div>`}
+function routeMetaPill(rm){
+if(!rm||typeof rm!=='object')return ''
+const m=ST(rm.model||'').trim(),h=ST(rm.host||'').trim()
+if(!m&&!h)return ''
+const t=[rm.task_class,rm.router_source,rm.systemone_ms?rm.systemone_ms+'ms':''].filter(Boolean).join(' | ')
+return `<span class="badge cyan" data-route-meta title="${esc(t)}">${esc(m&&h?`${m} \xb7 ${h}`:(m||h))}</span>`
+}
 function cMsg(m,i){
 const alts=AA(m.alts)&&m.alts.length>1?m.alts:null
 const curAlt=alts?(m.altIdx??alts.length-1):0
 const shown=alts?alts[curAlt]:m
-return `<div class="chatMsg ${m.role==='user'?'user':'assistant'}"><div class="chatRole"><span>${m.role==='user'?'You':'SandRunes'} ${shown.meta?`<span ${BA}>${esc(shown.meta)}</span>`:''}</span><span class="msgActs">${alts?`<button ${F(`alt-prev-${i}`)} ${MG} data-alt-step="-1" data-msg-idx="${i}" ${AL}Previous version">&lt;</button><span ${BA}>${curAlt+1}/${alts.length}</span><button ${F(`alt-next-${i}`)} ${MG} data-alt-step="1" data-msg-idx="${i}" ${AL}Next version">&gt;</button>`:''}<button ${F(`cp-msg-${i}`)} ${MG} data-copy="${esc(shown.content||'')}" ${AL}Copy message">${icon('copy',13)}</button>${m.role==='assistant'?`<button data-focus-id="regen-${i}" ${MG} data-regen="${i}" ${AL}Regenerate reply">${icon('refresh',13)}</button>`:''}</span></div>${shown.trace?`<details class="think-box"><summary ${F(`msg-think-${i}`)}>&lt;THINKING TRACE&gt;</summary><pre ${OP2} style="border:0">${esc(shown.trace)}</pre></details>`:''}
-${m.role==='assistant'&&(shown.trace||shown.meta||(shown.steps&&shown.steps.length))?`<details class="think-box trajBox"><summary ${F(`traj-${i}`)}>TRAJECTORY RECEIPT (${esc(shown.meta||'direct')})</summary><div ${C2}>router: ${esc(shown.route||'local')} | thinking: ${shown.trace?'yes':'no'} | steps: ${(shown.steps||[]).length}</div></details>`:''}${chatStepCardsHtml(shown.steps,'m'+i)}<div class="mdProse">${m.role==='assistant'?renderMarkdown(shown.content,'m'+i):`<p>${esc(shown.content)}</p>`}</div></div>`
+return `<div class="chatMsg ${m.role==='user'?'user':'assistant'}"><div class="chatRole"><span>${m.role==='user'?'You':'SandRunes'} ${routeMetaPill(shown.route_meta)} ${shown.meta?`<span ${BA}>${esc(shown.meta)}</span>`:''}</span><span class="msgActs">${alts?`<button ${F(`alt-prev-${i}`)} ${MG} data-alt-step="-1" data-msg-idx="${i}" ${AL}Previous version">&lt;</button><span ${BA}>${curAlt+1}/${alts.length}</span><button ${F(`alt-next-${i}`)} ${MG} data-alt-step="1" data-msg-idx="${i}" ${AL}Next version">&gt;</button>`:''}<button ${F(`cp-msg-${i}`)} ${MG} data-copy="${esc(shown.content||'')}" ${AL}Copy message">${icon('copy',13)}</button>${m.role==='assistant'?`<button data-focus-id="regen-${i}" ${MG} data-regen="${i}" ${AL}Regenerate reply">${icon('refresh',13)}</button>`:''}</span></div>${shown.trace?`<details class="think-box"><summary ${F(`msg-think-${i}`)}>&lt;THINKING TRACE&gt;</summary><pre ${OP2} style="border:0">${esc(shown.trace)}</pre></details>`:''}
+${m.role==='assistant'&&(shown.trace||shown.meta||shown.route_meta||(shown.steps&&shown.steps.length))?`<details class="think-box trajBox"><summary ${F(`traj-${i}`)}>TRAJECTORY RECEIPT (${esc(shown.meta||'direct')})</summary><div ${C2}>router: ${esc(shown.route||'local')}${shown.route_meta?.model?' | model: '+esc(shown.route_meta.model):''}${shown.route_meta?.host?' | host: '+esc(shown.route_meta.host):''}${shown.route_meta?.task_class?' | class: '+esc(shown.route_meta.task_class):''} | thinking: ${shown.trace?'yes':'no'} | steps: ${(shown.steps||[]).length}</div></details>`:''}${chatStepCardsHtml(shown.steps,'m'+i)}<div class="mdProse">${m.role==='assistant'?renderMarkdown(shown.content,'m'+i):`<p>${esc(shown.content)}</p>`}</div></div>`
 }
 function inspH(){
 const isAuto=S.selectedPeerId==='__auto__',peer=activeMeshPeer(),fleet=isAuto||!!peer
 const autoN=isAuto?_aS():0,peerReady=isAuto?autoN>0:(peer?!!peer.online:S.runnerOnline)
 const statusTxt=isAuto?(autoN?`Smart Fleet \xb7 ${autoN} srv`:'Smart Fleet \xb7 0 srv'):(peer?(peer.online?`Fleet \xb7 ${peer.name}`:`Offline \xb7 ${peer.name}`):(S.runnerOnline?'llama-server online':'llama-server offline'))
 const serveCmd=S.modelsData&&AA(S.modelsData.models)&&S.modelsData.models.length?S.modelsData.models[0].serve_cmd:'sandrunes serve ~/models/model.gguf --alias local-model --port 8080 --foreground --share'
-return `<aside class="wbCol wbInsp" ${AL}Silicon Inspector"><div class="wbHead"><span ${SN} ${M0}>SILICON INSPECTOR</span><span style="display:flex;gap:4px">${_pU()}<button ${F('insp-close')} class="iconBtn drwClose" data-action="insp-close" ${AL}Close inspector">x</button></span></div><div class="inspBody"><div class="inspSec"><div style="display:flex;align-items:center;gap:12px"><canvas id="chatPlate" width="84" height="84" style="border-radius:var(--r-inner);border:1px solid var(--lh)"></canvas><div style="min-width:0;display:grid;gap:5px"><span class="pill ${peerReady?'live':'offline'}" style="min-height:34px;padding:0 9px"><i></i>${esc(statusTxt)}</span><span ${C2}>MODE (${curM},${curN})</span></div></div>${!peerReady?`${CP('copy-endpoint',serveCmd)}`:''}</div><div class="inspSec"><span ${C2}>Target &amp; Endpoint</span>${!peer&&!isAuto?`<input ${F('runner-url')} ${FI} data-runner="url" value="${esc(S.runnerUrl)}" placeholder="http://127.0.0.1:8080" ${AL}Local llama-server endpoint">`:''}<button ${F('action-probe-runner')} ${BG} data-action="probe-runner">${icon('refresh',14)}<span>${fleet?'Refresh mesh':'Check endpoint'}</span></button><details ${SD}><summary ${F('mesh-add-summary')}><span>+ Add Tailnet / LAN peer</span><span ${BA}>${S.meshPeers.filter(p=>!p.is_local&&p.online).length}</span></summary><div ${PDG}><input ${F('mesh-addr')} ${FI} data-mesh-in="addr" value="${esc(S.peerAddAddr)}" placeholder="100.x.y.z:8080" ${AL}Tailnet or LAN peer address"><input ${F('mesh-name')} ${FI} data-mesh-in="name" value="${esc(S.peerAddName)}" placeholder="Label (e.g. M4 Air)" ${AL}Peer label"><input ${F('mesh-tok')} ${FI} type="password" data-mesh-in="token" value="${esc(S.peerAddTok)}" placeholder="Bearer token (optional)" ${AL}Peer bearer token"><input ${F('mesh-uri')} ${FI} data-mesh-in="uri" value="${esc(S.peerAddUri)}" placeholder="Or paste sandrunes://pair?..." ${AL}Pairing URI">${GB('action-mesh-add','mesh-add','Save peer')}${S.peerAddMsg?`<div ${C2}>${esc(S.peerAddMsg)}</div>`:''}</div></details><details ${SD}><summary ${F('mcp-summary')}><span>MCP Bridge</span><span ${BA}>${S.mcpServers.length}</span></summary><div ${PDG}>${S.mcpServers.length?S.mcpServers.map((s,i)=>`<div ${RH}><span><strong>${esc(s.name)}</strong> <span ${BA}>${esc(s.transport)}</span></span><button ${F(`mcp-rm-${i}`)} ${BG} data-action="mcp-remove" data-mcp-name="${esc(s.name)}">Remove</button></div>`).join(''):'<div class="caption">Zero prompt bloat; tools discovered on demand via mcp.tools().</div>'}<input ${F('mcp-name')} ${FI} data-mcp-in="name" value="${esc(S.mcpAddName)}" placeholder="Server name" ${AL}MCP server name"><input ${F('mcp-url')} ${FI} data-mcp-in="url" value="${esc(S.mcpAddUrl)}" placeholder="http://127.0.0.1:3000/mcp" ${AL}MCP HTTP endpoint">${GB('action-mcp-add','mcp-add','Save HTTP MCP')}${S.mcpMsg?`<div ${C2}>${esc(S.mcpMsg)}</div>`:''}</div></details></div><div class="inspSec"><span ${C2}>Sampling &amp; Code Mode</span><label ${RC}>Temperature: <b id="tempLbl">${S.runnerTemp==null?'auto':S.runnerTemp.toFixed(2)}</b><input ${F('inp-temp')} type="range" min="0" max="2" step="0.05" value="${S.runnerTemp??0.6}" data-sample="temp" ${AL}Temperature"></label><label ${RC}>Top-P: <b id="topPLbl">${S.runnerTopP==null?'auto':S.runnerTopP.toFixed(2)}</b><input ${F('inp-topp')} type="range" min="0.1" max="1" step="0.05" value="${S.runnerTopP??0.95}" data-sample="topP" ${AL}Top-P"></label><label ${RC}>Max tokens<input ${F('inp-maxtok')} ${FI} type="number" min="64" max="32768" step="64" value="${S.runnerMaxTok}" data-sample="maxTok" ${AL}Max tokens"></label><label class="autoToggle"><input ${F('chat-auto-code')} type="checkbox" data-chat-opt="autoCode" ${S.autoCode?'checked':''} ${S.loopbackClient?'':'disabled'}><span>Auto Code Mode${S.loopbackClient?'':' (Local host only)'}</span></label>${S.autoCode?`<label class="autoToggle"><input ${F('chat-allow-mcp')} type="checkbox" data-chat-opt="allowMcp" ${S.allowMcp?'checked':''}><span>Allow MCP</span></label>`:''}
+return `<aside class="wbCol wbInsp" ${AL}Silicon Inspector"><div class="wbHead"><span ${SN} ${M0}>SILICON INSPECTOR</span><span style="display:flex;gap:4px">${_pU()}<button ${F('insp-close')} class="iconBtn drwClose" data-action="insp-close" ${AL}Close inspector">x</button></span></div><div class="inspBody"><div class="inspSec"><div style="display:flex;align-items:center;gap:12px"><canvas id="chatPlate" width="84" height="84" style="border-radius:var(--r-inner);border:1px solid var(--lh)"></canvas><div style="min-width:0;display:grid;gap:5px"><span class="pill ${peerReady?'live':'offline'}" style="min-height:34px;padding:0 9px"><i></i>${esc(statusTxt)}</span><span ${C2}>MODE (${curM},${curN})</span></div></div>${!peerReady?`${CP('copy-endpoint',serveCmd)}`:''}</div><div class="inspSec"><span ${C2}>Target &amp; Endpoint</span>${!peer&&!isAuto?`<input ${F('runner-url')} ${FI} data-runner="url" value="${esc(S.runnerUrl)}" placeholder="http://127.0.0.1:8080" ${AL}Local llama-server endpoint">`:''}<button ${F('action-probe-runner')} ${BG} data-action="probe-runner">${icon('refresh',14)}<span>${fleet?'Refresh mesh':'Check endpoint'}</span></button><details ${SD}><summary ${F('mesh-add-summary')}><span>+ Add Tailnet / LAN peer</span><span ${BA}>${S.meshPeers.filter(p=>p.online&&!isUtilPeer(p)).length}</span></summary><div ${PDG}><input ${F('mesh-addr')} ${FI} data-mesh-in="addr" value="${esc(S.peerAddAddr)}" placeholder="100.x.y.z:8080" ${AL}Tailnet or LAN peer address"><input ${F('mesh-name')} ${FI} data-mesh-in="name" value="${esc(S.peerAddName)}" placeholder="Label (e.g. M4 Air)" ${AL}Peer label"><input ${F('mesh-tok')} ${FI} type="password" data-mesh-in="token" value="${esc(S.peerAddTok)}" placeholder="Bearer token (optional)" ${AL}Peer bearer token"><input ${F('mesh-uri')} ${FI} data-mesh-in="uri" value="${esc(S.peerAddUri)}" placeholder="Or paste sandrunes://pair?..." ${AL}Pairing URI">${GB('action-mesh-add','mesh-add','Save peer')}${S.peerAddMsg?`<div ${C2}>${esc(S.peerAddMsg)}</div>`:''}</div></details><details ${SD}><summary ${F('mcp-summary')}><span>MCP Bridge</span><span ${BA}>${S.mcpServers.length}</span></summary><div ${PDG}>${S.mcpServers.length?S.mcpServers.map((s,i)=>`<div ${RH}><span><strong>${esc(s.name)}</strong> <span ${BA}>${esc(s.transport)}</span></span><button ${F(`mcp-rm-${i}`)} ${BG} data-action="mcp-remove" data-mcp-name="${esc(s.name)}">Remove</button></div>`).join(''):'<div class="caption">Zero prompt bloat; tools discovered on demand via mcp.tools().</div>'}<input ${F('mcp-name')} ${FI} data-mcp-in="name" value="${esc(S.mcpAddName)}" placeholder="Server name" ${AL}MCP server name"><input ${F('mcp-url')} ${FI} data-mcp-in="url" value="${esc(S.mcpAddUrl)}" placeholder="http://127.0.0.1:3000/mcp" ${AL}MCP HTTP endpoint">${GB('action-mcp-add','mcp-add','Save HTTP MCP')}${S.mcpMsg?`<div ${C2}>${esc(S.mcpMsg)}</div>`:''}</div></details></div><div class="inspSec"><span ${C2}>Sampling &amp; Code Mode</span><label ${RC}>Temperature: <b id="tempLbl">${S.runnerTemp==null?'auto':S.runnerTemp.toFixed(2)}</b><input ${F('inp-temp')} type="range" min="0" max="2" step="0.05" value="${S.runnerTemp??0.6}" data-sample="temp" ${AL}Temperature"></label><label ${RC}>Top-P: <b id="topPLbl">${S.runnerTopP==null?'auto':S.runnerTopP.toFixed(2)}</b><input ${F('inp-topp')} type="range" min="0.1" max="1" step="0.05" value="${S.runnerTopP??0.95}" data-sample="topP" ${AL}Top-P"></label><label ${RC}>Max tokens<input ${F('inp-maxtok')} ${FI} type="number" min="64" max="32768" step="64" value="${S.runnerMaxTok}" data-sample="maxTok" ${AL}Max tokens"></label><label class="autoToggle"><input ${F('chat-auto-code')} type="checkbox" data-chat-opt="autoCode" ${S.autoCode?'checked':''} ${S.loopbackClient?'':'disabled'}><span>Auto Code Mode${S.loopbackClient?'':' (Local host only)'}</span></label>${S.autoCode?`<label class="autoToggle"><input ${F('chat-allow-mcp')} type="checkbox" data-chat-opt="allowMcp" ${S.allowMcp?'checked':''}><span>Allow MCP</span></label>`:''}
 ${S.autoCode?`<label ${RC}>Code turns<select ${F('cm-turns')} ${RS} data-cm="turns" ${AL}Maximum Code Mode turns">${CM_TURNS.map(t=>`<option value="${t}" ${S.cmTurns===t?'selected':''}>${t}</option>`).join('')}</select></label>`:''}<details ${SD}><summary ${F('sys-summary')}><span>System instruction</span><span ${BA}>edit</span></summary><div style="padding:8px 10px 10px"><input ${F('runner-system')} ${FI} data-runner="system" value="${esc(S.runnerSystem)}" ${AL}System instruction"></div></details></div></div></aside>`
 }
 function codeModeView(){
@@ -1016,8 +919,8 @@ const starters=[
 'Compare Q4_K_M vs IQ4_XS throughput and KV cache footprint at 16k context.',
 'Check active fleet mesh peers and preview a split plan for a 35B MoE model.'
 ]
-return `<div class="${shellCls}"><aside class="wbCol wbThreads" ${AL}Conversations"><div class="wbHead"><span ${SN} ${M0}>THREADS</span><span style="display:flex;gap:4px"><button ${F('chat-sync')} ${BG} data-action="sessions-sync" ${AL}Sync sessions">Sync</button><button ${F('chat-new')} ${BG} data-action="chat-new" ${AL}New chat">${icon('plus',14)}<span>New</span></button><button ${F('side-close')} class="iconBtn drwClose" data-action="side-close" ${AL}Close threads">x</button></span></div><div style="padding:8px 8px 0"><input ${F('thread-search')} ${FI} data-thread-search value="${esc(S.threadSearch)}" placeholder="Filter chats..." ${AL}Filter conversations"></div><div class="threadList">${filteredThreads.map((t,i)=>`<div class="threadRow"><button ${F(`thr-${i}`)} class="threadBtn" data-thread-id="${esc(t.id)}" aria-pressed="${t.id===S.activeThreadId}">${esc(t.title)}</button>${S.threads.length>1?`<button ${F(`thr-del-${i}`)} class="threadDel" data-thread-del="${esc(t.id)}" ${AL}Delete thread">${icon('trash',13)}</button>`:''}</div>`).join('')}</div></aside><section class="wbCol" ${AL}Chat workbench"><div class="wbHead"><div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px"><button ${F('toggle-threads')} ${IB} data-action="toggle-threads" aria-pressed="${S.showThreads}" ${AL}Toggle threads sidebar">${icon('panel',15)}</button>${S.cmMode==='prompt'?`<select ${F('mesh-peer')} ${RS} data-mesh="peer" ${AL}Inference node (local or fleet mesh peer)"><option value="" ${!S.selectedPeerId?'selected':''}>Local (${esc(S.runnerModel||S.runnerUrl.replace(/^https?:\/\//,''))})</option><option value="__auto__" ${S.selectedPeerId==='__auto__'?'selected':''}>Auto (Smart Fleet Router)</option>${pOpts()}</select>`:''}<div class="modeToggle" role="group" ${AL}Chat and Code Mode">${modes.map(m=>`<button ${F(`cm-mode-${m[0]}`)} data-cm-mode="${m[0]}" aria-pressed="${S.cmMode===m[0]}"><span>${esc(m[1])}<small>${esc(m[2])}</small></span></button>`).join('')}</div></div><div style="display:flex;align-items:center;gap:6px"><span id="webStreamStat" class="badge ${S.runnerBusy?'gain':''}" aria-live="polite">${esc(S.runnerStats||'Ready')}</span><button ${F('toggle-insp')} ${IB} data-action="toggle-insp" aria-pressed="${S.showInspector}" ${AL}Toggle Silicon Inspector">${icon('sliders',15)}</button></div></div>${S.cmMode==='exec'?execPane():`<div class="chatScroll" id="chatScroll">${ST(S.runnerStats||'').startsWith('Request failed')?`<div class="chatErrBanner" role="alert"><strong>Request failed.</strong> ${esc(S.runnerStats)} -- verify your endpoint or select an online Mesh peer.</div>`:''}${S.sessionsMsg?`<div ${C2}>${esc(S.sessionsMsg)}</div>`:''}${S.chatMessages.length||showLive?`${S.chatMessages.map(cMsg).join('')}<div class="chatMsg assistant" ${showLive?'':'hidden'}><div class="chatRole"><span>${S.runnerBusy?'SandRunes (streaming)':'Latest reply'} ${S.autoCode?'<span class="badge cyan">Auto Code Mode</span>':''}</span>${S.runnerOutput?`<button ${F('copy-output')} ${MG} data-copy-output ${AL}Copy latest reply">${icon('copy',13)}</button>`:''}</div><details open data-thinking class="think-box" ${S.runnerTrace?'':'hidden'}><summary ${F('thinking')}>&lt;THINKING TRACE&gt; <span id="webThinkMeta" aria-live="polite">${esc(S.traceMeta)}</span></summary><pre id="webThinkTxt">${esc(S.runnerTrace)}</pre></details><div id="webSteps">${chatStepCardsHtml(S.chatSteps,'live')}</div><div class="mdProse" id="webAnsTxt" aria-live="polite">${S.runnerOutput?renderMarkdown(S.runnerOutput,'live'):''}</div></div>`
-:`<div class="chatEmpty"><div ${SN} ${M0}>KYANITE LOCAL WORKBENCH</div><h2>${_pr?'Ready on your silicon.':'Local server offline.'}</h2><p>${_pr?'Streams directly from your local':'Run <code>sandrunes serve model.gguf --foreground</code> or pick an online Mesh peer. Streams directly from your local'} <code>llama-server</code> or LAN/Tailnet mesh peer. Enters sandboxed <code>sr.*</code> + <code>mcp.*</code> Code Mode automatically when hardware or tool receipts are needed.</p><div class="starterGrid">${starters.map((s,i)=>`<button ${F(`starter-${i}`)} class="starterBtn" data-starter="${esc(s)}">${esc(s)}</button>`).join('')}</div></div>`}</div><div class="composerWrap">${S.attachments.length?`<div class="attachRow">${S.attachments.map((a,i)=>`<span class="attachChip">${esc(a.name)} <button ${F(`att-rm-${i}`)} ${MG} style="min-height:44px;min-width:44px" data-att-rm="${i}" ${AL}Remove attachment">x</button></span>`).join('')}</div>`:''}<div class="composerBox"><input ${F('chat-file')} id="chatFileInp" type="file" accept=".txt,.md,.py,.js,.ts,.json,.csv,.log,.cpp,.h,.rs" style="display:none"><button ${F('action-attach')} type="button" ${IB} data-action="attach" ${AL}Attach text or code file">${icon('paperclip',15)}</button><textarea ${F('runner-prompt')} data-runner="prompt" placeholder="Ask anything (Ctrl+Enter or Cmd+Enter to send)..." ${AL}Message input">${esc(S.runnerPrompt)}</textarea>${S.runnerBusy?`<button ${F('action-stop-prompt')} class="cta stopBtn" data-action="stop-prompt" ${AL}Stop generation">${icon('stop',14)}<span>Stop</span></button>`:`<button ${F('action-send-prompt')} class="cta" data-action="send-prompt" ${speech||S.runnerBusy?'disabled':''}>Send ${icon('go',14)}</button>`}</div><div class="composerMeta">${speechTools()}<span ${C2}>${S.autoCode?'Auto Code Mode ON':'Direct stream'} \xb7 T=${S.runnerTemp==null?'auto':S.runnerTemp.toFixed(2)}</span></div></div>`}</section>${inspH()}</div>`
+return `<div class="${shellCls}"><aside class="wbCol wbThreads" ${AL}Conversations"><div class="wbHead"><span ${SN} ${M0}>THREADS</span><span style="display:flex;gap:4px"><button ${F('chat-sync')} ${BG} data-action="sessions-sync" ${AL}Sync sessions">Sync</button><button ${F('chat-new')} ${BG} data-action="chat-new" ${AL}New chat">${icon('plus',14)}<span>New</span></button><button ${F('side-close')} class="iconBtn drwClose" data-action="side-close" ${AL}Close threads">x</button></span></div><div style="padding:8px 8px 0"><input ${F('thread-search')} ${FI} data-thread-search value="${esc(S.threadSearch)}" placeholder="Filter chats..." ${AL}Filter conversations"></div><div class="threadList">${filteredThreads.map((t,i)=>`<div class="threadRow"><button ${F(`thr-${i}`)} class="threadBtn" data-thread-id="${esc(t.id)}" aria-pressed="${t.id===S.activeThreadId}">${esc(t.title)}</button>${S.threads.length>1?`<button ${F(`thr-del-${i}`)} class="threadDel" data-thread-del="${esc(t.id)}" ${AL}Delete thread">${icon('trash',13)}</button>`:''}</div>`).join('')}</div></aside><section class="wbCol" ${AL}Chat workbench"><div class="wbHead"><div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px"><button ${F('toggle-threads')} ${IB} data-action="toggle-threads" aria-pressed="${S.showThreads}" ${AL}Toggle threads sidebar">${icon('panel',15)}</button>${S.cmMode==='prompt'?`<select ${F('mesh-peer')} ${RS} data-mesh="peer" ${AL}Inference node (local or fleet mesh peer)"><option value="" ${!S.selectedPeerId?'selected':''}>Local (${esc(S.runnerModel||S.runnerUrl.replace(/^https?:\/\//,''))})</option><option value="__auto__" ${S.selectedPeerId==='__auto__'?'selected':''}>Auto (Smart Fleet Router)</option>${pOpts()}</select>`:''}<div class="modeToggle" role="group" ${AL}Chat and Code Mode">${modes.map(m=>`<button ${F(`cm-mode-${m[0]}`)} data-cm-mode="${m[0]}" aria-pressed="${S.cmMode===m[0]}"><span>${esc(m[1])}<small>${esc(m[2])}</small></span></button>`).join('')}</div></div><div style="display:flex;align-items:center;gap:6px"><span id="webStreamStat" class="badge ${S.runnerBusy?'gain':''}" aria-live="polite">${esc(S.runnerStats||'Ready')}</span><button ${F('toggle-insp')} ${IB} data-action="toggle-insp" aria-pressed="${S.showInspector}" ${AL}Toggle Silicon Inspector">${icon('sliders',15)}</button></div></div>${S.cmMode==='exec'?execPane():`<div class="chatScroll" id="chatScroll">${ST(S.runnerStats||'').startsWith('Request failed')?`<div class="chatErrBanner" role="alert"><strong>Request failed.</strong> ${esc(S.runnerStats)} -- verify your endpoint or select an online Mesh peer.</div>`:''}${S.sessionsMsg?`<div ${C2}>${esc(S.sessionsMsg)}</div>`:''}${S.chatMessages.length||showLive?`${S.chatMessages.map(cMsg).join('')}<div class="chatMsg assistant" ${showLive?'':'hidden'}><div class="chatRole"><span>${S.runnerBusy?'SandRunes (streaming)':'Latest reply'} <span id="webLiveRouteMeta">${routeMetaPill(S.liveRouteMeta)}</span> ${S.autoCode?'<span class="badge cyan">Auto Code Mode</span>':''}</span>${S.runnerOutput?`<button ${F('copy-output')} ${MG} data-copy-output ${AL}Copy latest reply">${icon('copy',13)}</button>`:''}</div><details open data-thinking class="think-box" ${S.runnerTrace?'':'hidden'}><summary ${F('thinking')}>&lt;THINKING TRACE&gt; <span id="webThinkMeta" aria-live="polite">${esc(S.traceMeta)}</span></summary><pre id="webThinkTxt">${esc(S.runnerTrace)}</pre></details><div id="webSteps">${chatStepCardsHtml(S.chatSteps,'live')}</div><div class="mdProse" id="webAnsTxt" aria-live="polite">${S.runnerOutput?renderMarkdown(S.runnerOutput,'live'):''}</div></div>`
+:`<div class="chatEmpty"><div ${SN} ${M0}>KYANITE LOCAL WORKBENCH</div><h2>${_pr?'Ready on your silicon.':(S.loading?'Connecting to fleet...':'Local server offline.')}</h2><p>${_pr?'Streams directly from your local':'Run <code>sandrunes serve model.gguf --foreground</code> or pick an online Mesh peer. Streams directly from your local'} <code>llama-server</code> or LAN/Tailnet mesh peer. Enters sandboxed <code>sr.*</code> + <code>mcp.*</code> Code Mode automatically when hardware or tool receipts are needed.</p><div class="starterGrid">${starters.map((s,i)=>`<button ${F(`starter-${i}`)} class="starterBtn" data-starter="${esc(s)}">${esc(s)}</button>`).join('')}</div></div>`}</div><div class="composerWrap">${S.attachments.length?`<div class="attachRow">${S.attachments.map((a,i)=>`<span class="attachChip">${esc(a.name)} <button ${F(`att-rm-${i}`)} ${MG} style="min-height:44px;min-width:44px" data-att-rm="${i}" ${AL}Remove attachment">x</button></span>`).join('')}</div>`:''}<div class="composerBox"><input ${F('chat-file')} id="chatFileInp" type="file" accept=".txt,.md,.py,.js,.ts,.json,.csv,.log,.cpp,.h,.rs" style="display:none"><button ${F('action-attach')} type="button" ${IB} data-action="attach" ${AL}Attach text or code file">${icon('paperclip',15)}</button><textarea ${F('runner-prompt')} data-runner="prompt" placeholder="Ask anything (Ctrl+Enter or Cmd+Enter to send)..." ${AL}Message input">${esc(S.runnerPrompt)}</textarea>${S.runnerBusy?`<button ${F('action-stop-prompt')} class="cta stopBtn" data-action="stop-prompt" ${AL}Stop generation">${icon('stop',14)}<span>Stop</span></button>`:`<button ${F('action-send-prompt')} class="cta" data-action="send-prompt" ${speech||S.runnerBusy?'disabled':''}>Send ${icon('go',14)}</button>`}</div><div class="composerMeta">${speechTools()}<span ${C2}>${S.autoCode?'Auto Code Mode ON':'Direct stream'} \xb7 T=${S.runnerTemp==null?'auto':S.runnerTemp.toFixed(2)}</span></div></div>`}</section>${inspH()}</div>`
 }
 function cmdItems(){
 const base=[
@@ -1157,9 +1060,12 @@ if(location.protocol==='file:'){S.online=false;S.loading=false;paint();return}
 let sp=0
 try{
 const q=u=>fetchJson(u).catch(()=>null)
-const st=await fetchJson('/api/status').catch(async e=>{if(E(e).includes('HTTP 401'))throw e;await new Promise(r=>setTimeout(r,400));return fetchJson('/api/status')})
-const [md,fl,ev,pr,mc,hl]=await Promise.all([q('/api/models'),q('/api/fleet'),q('/api/evolve'),q('/api/peers'),q('/api/mcp'),q('/api/health')])
+const [st,pr,tp,hl,md,fl,ev,mc]=await Promise.all([
+fetchJson('/api/status').catch(async e=>{if(E(e).includes('HTTP 401'))throw e;await new Promise(r=>setTimeout(r,400));return fetchJson('/api/status')}),
+q('/api/peers'),q('/api/mesh/topology'),q('/api/health'),q('/api/models'),q('/api/fleet'),q('/api/evolve'),q('/api/mcp')
+])
 S.uiAuthReq=false;S.status=st;if(md)S.modelsData=md;if(fl)S.fleetData=fl;if(ev)S.evolveData=ev
+if(tp){S.meshTopo=tp;if(tp.control)S.meshCtrl=tp.control}
 const lc=hl&&hl.loopback_client
 if(lc===false)S.loopbackClient=S.autoCode=S.allowMcp=false
 else if(lc===true)S.loopbackClient=true
@@ -1167,6 +1073,8 @@ const du=hl&&hl.configured_server_url
 if(du&&!S.runnerOnline){if(S.runnerUrl==='http://127.0.0.1:8080')S.runnerUrl=du;sp=1}
 S.meshPeers=pr&&AA(pr.peers)?pr.peers:[]
 S.mcpServers=mc&&AA(mc.servers)?mc.servers:[]
+if(!S.selectedPeerId&&_aS()>0)S.selectedPeerId='__auto__'
+if(S.selectedPeerId==='__auto__'&&!S.runnerBusy){const n=_aS();S.runnerStats=n?'Smart Fleet \xb7 '+n+' srv':'Ready'}
 if(ev&&typeof ev.best_roof_pct==='number'&&ev.best_roof_pct>=98&&ev.best_roof_pct<=100)S.candidate=NM(ev.best_roof_pct.toFixed(1))
 S.online=true;S.loading=false;S.lastSync='Synced '+new Date().toLocaleTimeString()
 }catch(err){if(E(err).includes('HTTP 401'))S.uiAuthReq=true;S.online=false;S.loading=false}
@@ -1290,12 +1198,12 @@ const useAuto=!!state.autoCode
 const history=Array.isArray(histSrc)?histSrc.slice(-20).map(m=>{const s=Array.isArray(m.alts)?m.alts[m.altIdx??m.alts.length-1]:m;const h={role:m.role,content:s.content??''};if(m.role==='assistant'&&s.trace)h.reasoning_content=s.trace;return h}):[]
 const sid=useAuto?ensureCmSession():null
 const controller=new AbortController();state.chatController=controller
-state.runnerBusy=true;state.runnerOutput=state.runnerTrace=state.traceMeta='';state.chatSteps=[]
+state.runnerBusy=true;state.runnerOutput=state.runnerTrace=state.traceMeta='';state.chatSteps=[];state.liveRouteMeta=null
 const isAuto=state.selectedPeerId==='__auto__',peer=isAuto?null:(typeof activeMeshPeer==='function'?activeMeshPeer():null)
 state.runnerStats=isAuto?'Routing...':(peer?`Waiting for ${peer.name}`:'Waiting for local llama-server')
 paint()
 const start=performance.now()
-let chunks=0,thoughts=0,total=null,done=false,usedCode=false
+let chunks=0,thoughts=0,total=null,done=false,usedCode=false,replyRouteMeta=null
 try{
 const chatBody=isAuto?{peer_id:'__auto__',route:'auto',model:state.runnerModel||'local',system:state.runnerSystem,prompt:fullPrompt}:(peer?{peer_id:peer.id,model:state.runnerModel||peer.active_model||'local',system:state.runnerSystem,prompt:fullPrompt}:{server_url:state.runnerUrl,model:state.runnerModel,system:state.runnerSystem,prompt:fullPrompt})
 if(state.runnerTemp!=null)chatBody.temperature=state.runnerTemp
@@ -1318,6 +1226,7 @@ if(!data)continue
 let delta;try{delta=JSON.parse(data)}catch{continue}
 if(!delta||typeof delta!=='object'||Array.isArray(delta))continue
 if(delta.error)throw new Error(delta.error)
+if(delta.route_meta&&typeof delta.route_meta==='object'){replyRouteMeta=delta.route_meta;state.liveRouteMeta=delta.route_meta;if($('#webLiveRouteMeta')&&typeof routeMetaPill==='function')$('#webLiveRouteMeta').innerHTML=routeMetaPill(delta.route_meta);continue}
 if(delta.session_id)state.cmSession=String(delta.session_id)
 if(delta.status==='running_code'){state.runnerStats='Running Code Mode (step '+delta.turn+')...';continue}
 if(delta.code_step){usedCode=true;state.chatSteps.push(delta.code_step);if($('#webSteps'))$('#webSteps').innerHTML=chatStepCardsHtml(state.chatSteps,'live');continue}
@@ -1343,11 +1252,11 @@ const cs=$('#chatScroll');if(cs)cs.scrollTop=cs.scrollHeight
 }
 }
 state.runnerOnline=true
-const replyObj={role:'assistant',content:String(state.runnerOutput||'').trim().slice(0,16384),trace:state.runnerTrace,steps:state.chatSteps.slice(),route:isAuto?'auto':(peer?peer.name:'local'),meta:usedCode?('Code Mode ('+state.chatSteps.length+')'):'direct'}
+const replyObj={role:'assistant',content:String(state.runnerOutput||'').trim().slice(0,16384),trace:state.runnerTrace,steps:state.chatSteps.slice(),route:isAuto?'auto':(peer?peer.name:'local'),route_meta:replyRouteMeta,meta:usedCode?('Code Mode ('+state.chatSteps.length+')'):'direct'}
 if(typeof regenIdx==='number'&&state.chatMessages[regenIdx]?.role==='assistant'&&replyObj.content){
 const prev=state.chatMessages[regenIdx]
-const alts=Array.isArray(prev.alts)?prev.alts.slice():[{content:prev.content,trace:prev.trace,steps:prev.steps,meta:prev.meta}]
-alts.push({content:replyObj.content,trace:replyObj.trace,steps:replyObj.steps,meta:replyObj.meta})
+const alts=Array.isArray(prev.alts)?prev.alts.slice():[{content:prev.content,trace:prev.trace,steps:prev.steps,meta:prev.meta,route_meta:prev.route_meta}]
+alts.push({content:replyObj.content,trace:replyObj.trace,steps:replyObj.steps,meta:replyObj.meta,route_meta:replyObj.route_meta})
 state.chatMessages[regenIdx]=Object.assign({},prev,replyObj,{alts,altIdx:alts.length-1})
 }else if(Array.isArray(state.chatMessages)){
 if(replyObj.content){if(fullPrompt)state.chatMessages.push({role:'user',content:fullPrompt.slice(0,16384)});state.chatMessages.push(replyObj);if(state.chatMessages.length>40)state.chatMessages=state.chatMessages.slice(-40);state.runnerPrompt='';state.attachments=[]}
@@ -1545,8 +1454,21 @@ if(e.key==='Enter'&&(e.ctrlKey||e.metaKey)){e.preventDefault();if(speech)return;
 })
 motion.addEventListener('change',()=>{if(motion.matches)settlePlate();paint()})
 osTheme.addEventListener('change',()=>{S.dark=readTheme();paint()})
-paint()
-syncAll()
+function extractHashToken(){
+const m=ST(location.hash||'').match(/(?:^#|&)token=([^&]+)/)
+if(!m)return ''
+try{history.replaceState(null,'',location.pathname+location.search)}catch(_){}
+try{return decodeURIComponent(m[1]).trim()}catch(_){return m[1].trim()}
+}
+async function bootApp(){
+const tok=extractHashToken();paint()
+if(tok&&location.protocol!=='file:'){
+try{await postJson('/api/auth/login',{token:tok});S.uiAuthReq=false;S.uiAuthMsg='';S.uiAuthTok=''}
+catch(e){S.uiAuthReq=true;S.uiAuthMsg=E(e)}
+}
+await syncAll()
+}
+bootApp()
 })()
 </script>
 </body>
