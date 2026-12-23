@@ -1169,6 +1169,44 @@ def format_recipe_catalog(registry: dict[str, ServeRecipe] | None = None, *, dev
     return "\n".join(lines)
 
 
+def _recipes_dir() -> Path:
+    return Path(__file__).resolve().parent / "recipes"
+
+
+def load_toml_recipe(name_or_path: str | Path) -> dict[str, Any]:
+    """Parse a documented tools/sandrune/recipes/*.toml preset using stdlib tomllib."""
+    import tomllib
+
+    raw = str(name_or_path).strip()
+    if not raw:
+        raise RecipeError("empty recipe name or path")
+    cand = Path(raw).expanduser()
+    if not cand.is_file():
+        rdir = _recipes_dir()
+        stem = raw.removesuffix(".toml")
+        cand = rdir / f"{stem}.toml"
+    if not cand.is_file():
+        raise RecipeError(f"TOML recipe not found: {name_or_path!r}")
+    try:
+        data = tomllib.loads(cand.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise RecipeError(f"failed to parse TOML recipe {cand.name}: {exc}") from exc
+    if not isinstance(data, dict) or "recipe" not in data:
+        raise RecipeError(f"invalid TOML recipe {cand.name}: missing [recipe] table")
+    return {**data, "_path": str(cand)}
+
+
+def list_toml_recipes(recipes_dir: Path | None = None) -> list[dict[str, Any]]:
+    """List all parseable declarative TOML presets under tools/sandrune/recipes/."""
+    rdir = recipes_dir if recipes_dir is not None else _recipes_dir()
+    if not rdir.is_dir():
+        return []
+    items: list[dict[str, Any]] = []
+    for p in sorted(rdir.glob("*.toml")):
+        items.append(load_toml_recipe(p))
+    return items
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="serve_recipes", description="List SandRunes serve recipes")
     ap.add_argument("--json", action="store_true", help="Emit the full registry as JSON")

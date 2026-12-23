@@ -216,12 +216,9 @@ btn._copyTimer=setTimeout(()=>{btn.classList.remove('copied');btn.innerHTML=btn.
 }
 }
 function hiCode(raw){
-const s=esc(raw)
-return s
-.replace(/(\/\/[^\n]*|#[^\n]*)/g,'<span class="tokC">$1</span>')
-.replace(/(&quot;[^&]*?&quot;|&#39;[^&]*?&#39;)/g,'<span class="tokS">$1</span>')
-.replace(/\b(const|let|var|function|return|if|else|for|while|def|class|import|from|async|await|try|catch|public|private|struct|fn|pub|let|mut|true|false|null|None)\b/g,'<span class="tokK">$1</span>')
-.replace(/\b(\d+(?:\.\d+)?)\b/g,'<span class="tokN">$1</span>')
+let s=String(raw??''),r=/(\/\/[^\n]*|#[^\n]*)|("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')|\b(const|let|var|function|return|if|else|for|while|def|class|import|from|async|await|try|catch|public|private|struct|fn|pub|mut|true|false|null|None)\b|\b(\d+(?:\.\d+)?)\b/g,o='',i=0,m
+while((m=r.exec(s)))(m.index>i&&(o+=esc(s.slice(i,m.index)))),o+='<span class="tok'+(m[1]?'C':m[2]?'S':m[3]?'K':'N')+'">'+esc(m[0])+'</span>',i=r.lastIndex
+return o+esc(s.slice(i))
 }
 function mdInline(raw){
 return esc(raw)
@@ -494,7 +491,7 @@ const roof=state.online?state.evolveData?.best_roof_pct:null
 const agx=vk?.coopmat_live&&/asahi|honeykrisp|apple|agx|0x6f/i.test(vk.driver+' '+vk.device)
 if(agx||roof>=99.9)return [3,7]
 if(roof>=99||(state.runnerBusy&&state.runnerTrace&&!state.runnerOutput))return [4,5]
-if(state.runnerBusy||(state.cmBusy&&state.cmMode==='agent')||(state.runnerOnline&&state.runnerModel))return [3,5]
+if(state.runnerBusy||(state.runnerOnline&&state.runnerModel))return [3,5]
 return [2,3]
 }
 function updatePlateMode(){
@@ -948,10 +945,10 @@ finally{current.busy=false}
 }
 async function startSpeech(){
 if(speech)return
-const agent=state.cmMode==='agent',selector=agent?'[data-cm="goal"]':'[data-runner="prompt"]',field=$(selector)
+const selector='[data-runner="prompt"]',field=$(selector)
 if(!field)return
 const sessionId=++speechGeneration
-const current=speech={sessionId,selector,key:agent?'cmGoal':'runnerPrompt',originalDraft:field.value,start:field.selectionStart,end:field.selectionEnd,finalized:[],queue:[],abort:new AbortController()}
+const current=speech={sessionId,selector,key:'runnerPrompt',originalDraft:field.value,start:field.selectionStart,end:field.selectionEnd,finalized:[],queue:[],abort:new AbortController()}
 speechStatus='Checking local model...';refreshSpeech()
 let failure='Cannot reach the local speech server on 127.0.0.1.'
 try{
@@ -1201,10 +1198,10 @@ paint()
 }
 async function syncSessions(){
 try{
-const j=await fetchJson('/api/sessions')
-const xs=AA(j&&j.sessions)?j.sessions:[]
-S.sessionsMsg='Durable sessions: '+xs.length
-}catch(err){S.sessionsMsg='Session sync failed: '+E(err)}
+const j=await fetchJson('/api/sessions'),xs=AA(j?.sessions)?j.sessions:[],k=new Set(S.threads.map(t=>t.id))
+for(const x of xs)x?.id&&!k.has(x.id)&&(k.add(x.id),S.threads.push({id:''+x.id,title:(''+(x.title||'Session')).slice(0,38),messages:AA(x.messages)?x.messages.slice(-40):[]}))
+saveThreads();S.sessionsMsg='Synced '+xs.length
+}catch(e){S.sessionsMsg='Sync err: '+E(e)}
 paint()
 }
 async function probeRunner(){

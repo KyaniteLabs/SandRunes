@@ -18,12 +18,12 @@ SCHEMA = "sandrune.hermes_local_router.v1"
 DEFAULT_8_SEATS: tuple[dict[str, str], ...] = (
     {"seat": "engineering", "tier": "heavy_code", "model": "qwen4-35b-a3b", "priority": "batch"},
     {"seat": "platform", "tier": "heavy_code", "model": "qwen4-35b-a3b", "priority": "batch"},
-    {"seat": "chief-scientist", "tier": "heavy_code", "model": "cascade-3-30b-a3b", "priority": "batch"},
+    {"seat": "research", "tier": "heavy_code", "model": "cascade-3-30b-a3b", "priority": "batch"},
     {"seat": "security", "tier": "review", "model": "cascade-3-30b-a3b", "priority": "batch"},
     {"seat": "product", "tier": "routine", "model": "cascade-3-30b-a3b", "priority": "batch"},
     {"seat": "design", "tier": "routine", "model": "cascade-3-30b-a3b", "priority": "batch"},
-    {"seat": "growth-comms", "tier": "routine", "model": "cascade-3-30b-a3b", "priority": "batch"},
-    {"seat": "cco", "tier": "routine", "model": "cascade-3-30b-a3b", "priority": "batch"},
+    {"seat": "communications", "tier": "routine", "model": "cascade-3-30b-a3b", "priority": "batch"},
+    {"seat": "operations", "tier": "routine", "model": "cascade-3-30b-a3b", "priority": "batch"},
 )
 
 
@@ -52,7 +52,7 @@ def build_hermes_routing_plan(
             "api_key_env": "SANDRUNE_ROUTER_TOKEN",
             "extra_headers": {
                 "X-Sandrune-Priority": "batch",
-                "X-Mesh-Client": "hermes-batch",
+                "X-Sandrune-Client": "agent-batch",
             },
             "models": {
                 "qwen4-35b-a3b": {"context_length": 32768},

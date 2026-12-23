@@ -110,28 +110,18 @@ SHARED_PREFIX_N_MAX = 8
 CIRCUIT_BASE_TTL_S = 30.0
 CIRCUIT_MAX_TTL_S = 120.0
 PRIORITY_MAP = {"P0": 0, "P1": 1, "P2": 2}
-PRIORITY_ALIASES = {
-    "P0": "P0",
-    "P1": "P1",
-    "P2": "P2",
-    "INTERACTIVE": "P0",
-    "DESK": "P0",
-    "URGENT": "P0",
-    "HIGH": "P0",
-    "NORMAL": "P1",
-    "DEFAULT": "P1",
-    "MEDIUM": "P1",
-    "BATCH": "P2",
-    "BACKGROUND": "P2",
-    "LOW": "P2",
-    "HERMES": "P2",
-}
-
-
-def normalize_priority(raw: str | None) -> str:
-    """Normalize X-Sandrune-Priority / X-Mesh-Priority into P0, P1, or P2."""
-    token = str(raw or "P1").strip().upper()
-    return PRIORITY_ALIASES.get(token, "P1")
+from control_headers import (
+    HDR_CLIENT as _HDR_CLIENT,
+    HDR_PRIORITY as _HDR_PRIORITY,
+    HDR_ROUTE as _HDR_ROUTE,
+    LEGACY_HDR_CLIENT as _LEGACY_HDR_CLIENT,
+    LEGACY_HDR_PRIORITY as _LEGACY_HDR_PRIORITY,
+    LEGACY_HDR_ROUTE as _LEGACY_HDR_ROUTE,
+    PRIORITY_ALIASES as _PRIORITY_ALIASES,
+    normalize_priority,
+    read_header as _read_hdr,
+)
+PRIORITY_ALIASES = _PRIORITY_ALIASES
 TOPOLOGY_CACHE_TTL_S = 5.0
 LAST_GOOD_TOPO_TTL_S = 30.0
 MAX_SSE_SUBSCRIBERS = 32
@@ -5176,7 +5166,7 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
         if path == "/v1/audio/transcriptions":
             # Multipart audio transcription proxy: preserve exact Content-Type boundary & raw bytes.
             topo = srv.get_topology()
-            route = self.headers.get("X-Mesh-Route") or "default"
+            route = _read_hdr(self.headers, _HDR_ROUTE, _LEGACY_HDR_ROUTE) or "default"
             ct_in = self.headers.get("Content-Type") or "application/octet-stream"
             trusted_nodes = [n for n in topo["nodes"] if mesh.is_trusted_mesh_node(n)]
             ranked = srv.router.select_candidates(trusted_nodes, requested_model="", route=route)
@@ -5375,9 +5365,9 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
                 )
                 return
             topo = srv.get_topology()
-            route = self.headers.get("X-Mesh-Route") or "auto"
-            prio = normalize_priority(self.headers.get("X-Sandrune-Priority") or self.headers.get("X-Mesh-Priority"))
-            client = self.headers.get("X-Mesh-Client") or "api"
+            route = _read_hdr(self.headers, _HDR_ROUTE, _LEGACY_HDR_ROUTE) or "auto"
+            prio = normalize_priority(_read_hdr(self.headers, _HDR_PRIORITY, _LEGACY_HDR_PRIORITY))
+            client = _read_hdr(self.headers, _HDR_CLIENT, _LEGACY_HDR_CLIENT) or "api"
             try:
                 res = srv.router.systemone_routed(
                     nodes=topo["nodes"],
@@ -5424,9 +5414,9 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
                 )
                 return
             topo = srv.get_topology()
-            route = self.headers.get("X-Mesh-Route") or "auto"
-            prio = normalize_priority(self.headers.get("X-Sandrune-Priority") or self.headers.get("X-Mesh-Priority"))
-            client = self.headers.get("X-Mesh-Client") or "api"
+            route = _read_hdr(self.headers, _HDR_ROUTE, _LEGACY_HDR_ROUTE) or "auto"
+            prio = normalize_priority(_read_hdr(self.headers, _HDR_PRIORITY, _LEGACY_HDR_PRIORITY))
+            client = _read_hdr(self.headers, _HDR_CLIENT, _LEGACY_HDR_CLIENT) or "api"
             try:
                 res = srv.router.embeddings_routed(
                     nodes=topo["nodes"],
@@ -5452,9 +5442,9 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
             return
         if path == "/v1/completions":
             topo = srv.get_topology()
-            route = self.headers.get("X-Mesh-Route") or "auto"
-            prio = normalize_priority(self.headers.get("X-Sandrune-Priority") or self.headers.get("X-Mesh-Priority"))
-            client = self.headers.get("X-Mesh-Client") or "api"
+            route = _read_hdr(self.headers, _HDR_ROUTE, _LEGACY_HDR_ROUTE) or "auto"
+            prio = normalize_priority(_read_hdr(self.headers, _HDR_PRIORITY, _LEGACY_HDR_PRIORITY))
+            client = _read_hdr(self.headers, _HDR_CLIENT, _LEGACY_HDR_CLIENT) or "api"
             want_stream = bool(body.get("stream", False))
             if want_stream:
                 stream_state = {"sent": False}
@@ -5594,9 +5584,9 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
             return
         if path == "/v1/chat/completions":
             topo = srv.get_topology()
-            route = self.headers.get("X-Mesh-Route") or "auto"
-            prio = normalize_priority(self.headers.get("X-Sandrune-Priority") or self.headers.get("X-Mesh-Priority"))
-            client = self.headers.get("X-Mesh-Client") or "api"
+            route = _read_hdr(self.headers, _HDR_ROUTE, _LEGACY_HDR_ROUTE) or "auto"
+            prio = normalize_priority(_read_hdr(self.headers, _HDR_PRIORITY, _LEGACY_HDR_PRIORITY))
+            client = _read_hdr(self.headers, _HDR_CLIENT, _LEGACY_HDR_CLIENT) or "api"
             want_stream = bool(body.get("stream", False))
             try:
                 escalate, confidence = self._cascade_headers()
@@ -5828,9 +5818,9 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
                 if isinstance(effort, str) and effort.strip():
                     openai_body["reasoning_effort"] = effort.strip()
             topo = srv.get_topology()
-            route = self.headers.get("X-Mesh-Route") or "auto"
-            prio = normalize_priority(self.headers.get("X-Sandrune-Priority") or self.headers.get("X-Mesh-Priority"))
-            client = self.headers.get("X-Mesh-Client") or "api"
+            route = _read_hdr(self.headers, _HDR_ROUTE, _LEGACY_HDR_ROUTE) or "auto"
+            prio = normalize_priority(_read_hdr(self.headers, _HDR_PRIORITY, _LEGACY_HDR_PRIORITY))
+            client = _read_hdr(self.headers, _HDR_CLIENT, _LEGACY_HDR_CLIENT) or "api"
             anth_version = _sanitize_text(self.headers.get("anthropic-version") or ANTHROPIC_VERSION_DEFAULT, 32)
             anth_beta_hdr = self.headers.get("anthropic-beta") or ""
             anth_beta = _sanitize_text(anth_beta_hdr, 160) if anth_beta_hdr else ""
@@ -6149,9 +6139,9 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
             "/tts",
         ):
             topo = srv.get_topology()
-            route = self.headers.get("X-Mesh-Route") or "auto"
-            prio = normalize_priority(self.headers.get("X-Sandrune-Priority") or self.headers.get("X-Mesh-Priority"))
-            client = self.headers.get("X-Mesh-Client") or "api"
+            route = _read_hdr(self.headers, _HDR_ROUTE, _LEGACY_HDR_ROUTE) or "auto"
+            prio = normalize_priority(_read_hdr(self.headers, _HDR_PRIORITY, _LEGACY_HDR_PRIORITY))
+            client = _read_hdr(self.headers, _HDR_CLIENT, _LEGACY_HDR_CLIENT) or "api"
             want_sse = (path == "/v1/responses" and bool(body.get("stream", False)))
             stream_started = {"sent": False}
 
@@ -6239,9 +6229,9 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json(400, {"error": _sanitize_text(exc, 120)})
                 return
             topo = srv.get_topology()
-            route = self.headers.get("X-Mesh-Route") or "auto"
-            prio = normalize_priority(self.headers.get("X-Sandrune-Priority") or self.headers.get("X-Mesh-Priority"))
-            client = self.headers.get("X-Mesh-Client") or "ollama-compat"
+            route = _read_hdr(self.headers, _HDR_ROUTE, _LEGACY_HDR_ROUTE) or "auto"
+            prio = normalize_priority(_read_hdr(self.headers, _HDR_PRIORITY, _LEGACY_HDR_PRIORITY))
+            client = _read_hdr(self.headers, _HDR_CLIENT, _LEGACY_HDR_CLIENT) or "ollama-compat"
             try:
                 res = srv.router.embeddings_routed(
                     nodes=topo["nodes"],
@@ -6273,9 +6263,9 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json(400, {"error": _sanitize_text(exc, 120)})
                 return
             topo = srv.get_topology()
-            route = self.headers.get("X-Mesh-Route") or "auto"
-            prio = normalize_priority(self.headers.get("X-Sandrune-Priority") or self.headers.get("X-Mesh-Priority"))
-            client = self.headers.get("X-Mesh-Client") or "ollama-compat"
+            route = _read_hdr(self.headers, _HDR_ROUTE, _LEGACY_HDR_ROUTE) or "auto"
+            prio = normalize_priority(_read_hdr(self.headers, _HDR_PRIORITY, _LEGACY_HDR_PRIORITY))
+            client = _read_hdr(self.headers, _HDR_CLIENT, _LEGACY_HDR_CLIENT) or "ollama-compat"
             want_stream = bool(oai_req.get("stream", True))
             req_model = str(oai_req.get("model") or "local")
             if want_stream:

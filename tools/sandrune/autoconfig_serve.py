@@ -154,7 +154,8 @@ def _detect_linux_silicon(arch: str, ram_gib: float) -> tuple[str, str, str, flo
             return ("nvidia", f"nvidia_linux_{int(round(ram_gib))}g", f"NVIDIA Linux {arch} {ram_gib:.0f} GiB", 240.0, False)
         if "0x1002" in drm_vendor:
             if "0x163f" in drm_dev or "jupiter" in dmi_prod or "galileo" in dmi_prod:
-                return ("amd", "steamdeck_rdna2", f"AMD Steam Deck RDNA2 {ram_gib:.0f} GiB (UMA)", 84.1, True)
+                from hardware import STEAM_DECK_BW
+                return ("amd", "steamdeck_rdna2", f"AMD Steam Deck RDNA2 {ram_gib:.0f} GiB (UMA)", STEAM_DECK_BW.sustained_roof_gbs, True)
             return ("amd", f"amd_linux_{int(round(ram_gib))}g", f"AMD Radeon Linux {arch} {ram_gib:.0f} GiB", 160.0, False)
         if "0x8086" in drm_vendor:
             # Intel integrated GPUs share host memory (UMA); discrete Arc carries dedicated VRAM.
@@ -175,23 +176,19 @@ def _detect_darwin_apple_chip() -> tuple[str, float]:
         brand = ""
     low = brand.lower()
     # Match longest/most-specific suffix first (Ultra > Max > Pro > base).
+    from hardware import APPLE_PEAK_BW_GBS
     chip_bw_table = (
         ("apple m4 ultra", 819.0),
-        ("apple m4 max", 546.0),
-        ("apple m4 pro", 273.0),
-        ("apple m4", 120.0),
-        ("apple m3 ultra", 800.0),
-        ("apple m3 max", 400.0),
-        ("apple m3 pro", 150.0),
-        ("apple m3", 100.0),
-        ("apple m2 ultra", 800.0),
-        ("apple m2 max", 400.0),
-        ("apple m2 pro", 200.0),
-        ("apple m2", 100.0),
-        ("apple m1 ultra", 800.0),
-        ("apple m1 max", 400.0),
-        ("apple m1 pro", 200.0),
-        ("apple m1", 68.25),
+        *(
+            (f"apple {chip.lower()}", APPLE_PEAK_BW_GBS[chip])
+            for chip in (
+                "M5 Max", "M5 Pro", "M5",
+                "M4 Max", "M4 Pro", "M4",
+                "M3 Ultra", "M3 Max", "M3 Pro", "M3",
+                "M2 Ultra", "M2 Max", "M2 Pro", "M2",
+                "M1 Ultra", "M1 Max", "M1 Pro", "M1",
+            )
+        ),
     )
     for key, bw in chip_bw_table:
         if key in low:

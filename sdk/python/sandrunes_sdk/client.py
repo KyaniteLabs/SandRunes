@@ -5,7 +5,10 @@ from __future__ import annotations
 import json
 import urllib.error
 import urllib.request
+from urllib.parse import urlparse, urlunparse
 from typing import Any, Iterator
+
+_CONTROL_PATH_PREFIXES = ("/v1/mesh/", "/v1/sandrune/")
 
 
 class SandRunesError(RuntimeError):
@@ -24,6 +27,7 @@ class SandRunesClient:
         self,
         base_url: str = "http://127.0.0.1:8080",
         *,
+        control_url: str | None = None,
         api_key: str | None = None,
         timeout: float = 120.0,
         default_priority: str | None = None,
@@ -33,6 +37,14 @@ class SandRunesClient:
         if not (clean.startswith("http://") or clean.startswith("https://")):
             raise ValueError(f"base_url must start with http:// or https://, got {base_url!r}")
         self.base_url = clean
+        if control_url is not None:
+            ctrl = control_url.strip().rstrip("/")
+            if not (ctrl.startswith("http://") or ctrl.startswith("https://")):
+                raise ValueError(f"control_url must start with http:// or https://, got {control_url!r}")
+            self.control_url: str | None = ctrl
+        else:
+            self.control_url = None
+        self._discovered_control_url: str | None = None
         self.api_key = api_key
         self.timeout = float(timeout)
         self.default_priority = default_priority
@@ -56,23 +68,30 @@ class SandRunesClient:
             hdrs["X-Sandrune-Priority"] = prio
         rt = route or self.default_route
         if rt:
-            hdrs["X-Mesh-Route"] = rt
+            hdrs["X-Sandrune-Route"] = rt
         if extra:
             hdrs.update(extra)
         return hdrs
 
-    def _request_json(
+    def _sibling_control_url(self) -> str | None:
+        parsed = urlparse(self.base_url)
+        if parsed.port != 8080 or not parsed.hostname:
+            return None
+        host = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
+        return urlunparse((parsed.scheme, f"{host}:8088", "", "", "", "")).rstrip("/")
+
+    def _do_request_json(
         self,
+        base: str,
         method: str,
         path: str,
-        payload: dict[str, Any] | None = None,
+        data: bytes | None,
         *,
         priority: str | None = None,
         route: str | None = None,
         extra_headers: dict[str, str] | None = None,
     ) -> dict[str, Any]:
-        url = f"{self.base_url}{path}"
-        data = json.dumps(payload).encode("utf-8") if payload is not None else None
+        url = f"{base}{path}"
         req = urllib.request.Request(
             url,
             data=data,
@@ -92,6 +111,33 @@ class SandRunesClient:
             raise SandRunesError(f"HTTP {exc.code} on {method} {path}", status=exc.code, body=err_body) from exc
         except (OSError, ValueError) as exc:
             raise SandRunesError(f"request failed on {method} {path}: {exc}") from exc
+
+    def _request_json(
+        self,
+        method: str,
+        path: str,
+        payload: dict[str, Any] | None = None,
+        *,
+        priority: str | None = None,
+        route: str | None = None,
+        extra_headers: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        data = json.dumps(payload).encode("utf-8") if payload is not None else None
+        is_control = path.startswith(_CONTROL_PATH_PREFIXES)
+        base = (self.control_url or self._discovered_control_url or self.base_url) if is_control else self.base_url
+        try:
+            return self._do_request_json(base, method, path, data, priority=priority, route=route, extra_headers=extra_headers)
+        except SandRunesError as exc:
+            if is_control and exc.status == 404 and self.control_url is None and self._discovered_control_url is None:
+                sibling = self._sibling_control_url()
+                if sibling:
+                    try:
+                        res = self._do_request_json(sibling, method, path, data, priority=priority, route=route, extra_headers=extra_headers)
+                    except SandRunesError:
+                        raise exc
+                    self._discovered_control_url = sibling
+                    return res
+            raise
 
     def health(self) -> dict[str, Any]:
         return self._request_json("GET", "/health")

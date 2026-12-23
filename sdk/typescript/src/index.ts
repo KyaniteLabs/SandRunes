@@ -2,6 +2,7 @@ export type SandRunesPriority = "interactive" | "normal" | "batch" | "P0" | "P1"
 
 export interface SandRunesClientOptions {
   baseUrl?: string;
+  controlUrl?: string;
   apiKey?: string;
   defaultPriority?: SandRunesPriority;
   defaultRoute?: string;
@@ -41,6 +42,8 @@ export class SandRunesError extends Error {
 
 export class SandRunesClient {
   private readonly baseUrl: string;
+  private readonly controlUrl?: string;
+  private discoveredControlUrl?: string;
   private readonly apiKey?: string;
   private readonly defaultPriority?: SandRunesPriority;
   private readonly defaultRoute?: string;
@@ -52,6 +55,13 @@ export class SandRunesClient {
       throw new Error(`baseUrl must start with http:// or https://, got ${raw}`);
     }
     this.baseUrl = raw;
+    if (options.controlUrl !== undefined) {
+      const ctrl = options.controlUrl.trim().replace(/\/+$/, "");
+      if (!ctrl.startsWith("http://") && !ctrl.startsWith("https://")) {
+        throw new Error(`controlUrl must start with http:// or https://, got ${ctrl}`);
+      }
+      this.controlUrl = ctrl;
+    }
     this.apiKey = options.apiKey;
     this.defaultPriority = options.defaultPriority;
     this.defaultRoute = options.defaultRoute;
@@ -71,18 +81,33 @@ export class SandRunesClient {
     const prio = opts?.priority ?? this.defaultPriority;
     if (prio) headers["X-Sandrune-Priority"] = prio;
     const route = opts?.route ?? this.defaultRoute;
-    if (route) headers["X-Mesh-Route"] = route;
+    if (route) headers["X-Sandrune-Route"] = route;
     if (opts?.extra) Object.assign(headers, opts.extra);
     return headers;
   }
 
-  private async requestJson<T = Record<string, unknown>>(
+  private siblingControlUrl(): string | undefined {
+    try {
+      const parsed = new URL(this.baseUrl);
+      if (parsed.port !== "8080") return undefined;
+      parsed.port = "8088";
+      parsed.pathname = "";
+      parsed.search = "";
+      parsed.hash = "";
+      return parsed.toString().replace(/\/+$/, "");
+    } catch {
+      return undefined;
+    }
+  }
+
+  private async doRequestJson<T = Record<string, unknown>>(
+    base: string,
     method: string,
     path: string,
     body?: unknown,
     opts?: { priority?: SandRunesPriority; route?: string; extra?: Record<string, string> },
   ): Promise<T> {
-    const res = await this.fetchImpl(`${this.baseUrl}${path}`, {
+    const res = await this.fetchImpl(`${base}${path}`, {
       method,
       headers: this.buildHeaders(opts),
       body: body !== undefined ? JSON.stringify(body) : undefined,
@@ -98,6 +123,39 @@ export class SandRunesClient {
       throw new SandRunesError(`HTTP ${res.status} on ${method} ${path}`, res.status, parsed);
     }
     return parsed as T;
+  }
+
+  private async requestJson<T = Record<string, unknown>>(
+    method: string,
+    path: string,
+    body?: unknown,
+    opts?: { priority?: SandRunesPriority; route?: string; extra?: Record<string, string> },
+  ): Promise<T> {
+    const isControl = path.startsWith("/v1/mesh/") || path.startsWith("/v1/sandrune/");
+    const base = isControl ? (this.controlUrl ?? this.discoveredControlUrl ?? this.baseUrl) : this.baseUrl;
+    try {
+      return await this.doRequestJson<T>(base, method, path, body, opts);
+    } catch (err) {
+      if (
+        isControl &&
+        err instanceof SandRunesError &&
+        err.status === 404 &&
+        this.controlUrl === undefined &&
+        this.discoveredControlUrl === undefined
+      ) {
+        const sibling = this.siblingControlUrl();
+        if (sibling) {
+          try {
+            const retryRes = await this.doRequestJson<T>(sibling, method, path, body, opts);
+            this.discoveredControlUrl = sibling;
+            return retryRes;
+          } catch {
+            throw err;
+          }
+        }
+      }
+      throw err;
+    }
   }
 
   health() {

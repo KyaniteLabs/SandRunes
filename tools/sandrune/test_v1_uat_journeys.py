@@ -136,12 +136,13 @@ class TestV1UatJourneys(unittest.TestCase):
             os.chmod(fake_srv, 0o755)
             env = {**os.environ, "HOME": tmp, "SANDRUNE_BIN_DIR": str(fake_bin_dir)}
             if sys.platform == "darwin":
-                r_fail = subprocess.run(
+                r_fg = subprocess.run(
                     [sys.executable, str(TOOLS_DIR / "sandrune"), "serve", str(fake_model),
                      "--alias", "tiny", "--no-autoconfig", "--cache-ram", "0", "--port", "49123"],
                     env=env, capture_output=True, text=True, timeout=15,
                 )
-                self.assertNotEqual(r_fail.returncode, 0)
+                self.assertEqual(r_fg.returncode, 0, r_fg.stderr)
+                self.assertIn("--foreground", r_fg.stderr)
                 self.assertFalse((Path(tmp) / ".config" / "systemd" / "user").exists())
                 r_dry = subprocess.run(
                     [sys.executable, str(TOOLS_DIR / "sandrune"), "serve", str(fake_model),

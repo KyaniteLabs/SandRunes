@@ -1342,6 +1342,39 @@ def _compile(code, attrs):
     return compile(tree, "<code-mode>", "exec", dont_inherit=True), assigns_result
 
 
+def sandbox_capabilities(*, allow_unsandboxed: bool | None = None) -> dict[str, Any]:
+    """Report OS syscall sandbox availability without weakening worker fail-closed enforcement."""
+    machine = os.uname().machine if hasattr(os, "uname") else ""
+    seccomp_supported = sys.platform == "linux" and machine in ("x86_64", "aarch64")
+    allow_env = (
+        os.environ.get("SANDRUNE_ALLOW_UNSANDBOXED_CODE_MODE") == "1"
+        if allow_unsandboxed is None
+        else bool(allow_unsandboxed)
+    )
+    if seccomp_supported:
+        tier = "seccomp-bpf"
+        usable = True
+    elif allow_env:
+        tier = "unsandboxed-opt-in"
+        usable = True
+    else:
+        tier = "none"
+        usable = False
+    return {
+        "platform": sys.platform,
+        "arch": machine,
+        "tier": tier,
+        "seccomp_supported": seccomp_supported,
+        "allow_unsandboxed": allow_env,
+        "usable": usable,
+    }
+
+
+def is_code_mode_usable(*, allow_unsandboxed: bool | None = None) -> bool:
+    """Return True when Code Mode can execute inside seccomp-BPF or explicit opt-in."""
+    return bool(sandbox_capabilities(allow_unsandboxed=allow_unsandboxed)["usable"])
+
+
 def _restrict_linux():
     """After imports, allow only worker I/O, memory, time, signals and exit.
 
