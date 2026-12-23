@@ -354,6 +354,7 @@ jobs:
             test-server-mla-latent test-ple-cache test-lazy-cpu-mmap \
             test-qwen4-1m-remediation test-speculative-tree test-common-spec-wiring \
             test-vocab-shortlist test-target-vocab-limit test-self-spec-draft \
+            test-dory2-cond-hoist test-kloop-v4-loader \
             test-dense-early-exit test-layer-skip-runtime test-vk-fp8-guard \
             test-fp8-guard-runtime test-vk-tensor-core-select test-vk-tier13-wiring \
             llama-server
@@ -385,6 +386,8 @@ jobs:
           ./build-asan/bin/test-vocab-shortlist
           ./build-asan/bin/test-target-vocab-limit
           ./build-asan/bin/test-self-spec-draft
+          ./build-asan/bin/test-dory2-cond-hoist
+          ./build-asan/bin/test-kloop-v4-loader
           ./build-asan/bin/test-dense-early-exit
           ./build-asan/bin/test-layer-skip-runtime
           ./build-asan/bin/test-vk-fp8-guard

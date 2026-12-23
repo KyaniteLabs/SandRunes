@@ -63,6 +63,7 @@ class TestRecipeFamiliesAndVram(unittest.TestCase):
             "drafter_dspark",
             "drafter_lilicorr",
             "kloop_adapter",
+            "depth_ladder_opd",
             "lora_merge_export",
         )
         self.assertEqual(dr.RECIPE_FAMILIES, expected)
@@ -782,6 +783,221 @@ class TestCliAndSourceHygiene(unittest.TestCase):
                 with self.assertRaises(dr.DistillRecipeError) as ctx:
                     dr.build_distillation_recipe("logit_kd", **_base_recipe_kwargs(**bad_kwargs))
                 self.assertEqual(ctx.exception.code, dr.ERROR_INVALID_INPUT)
+
+
+class TestDepthLadderOpd(unittest.TestCase):
+    def test_defaults_ladder_structure_and_strict_json(self) -> None:
+        recipe = dr.build_distillation_recipe("depth_ladder_opd", **_base_recipe_kwargs())
+        self.assertEqual(recipe["family"], "depth_ladder_opd")
+        self.assertEqual(recipe["mode"], "self_teaching_opd")
+        self.assertEqual(recipe["export_format"], "kloop")
+        self.assertTrue(any(c["artifact_path"].endswith("adapter.kloop") for c in recipe["export_commands"]))
+
+        dl = recipe["depth_ladder"]
+        self.assertEqual(dl["k_max"], 4)
+        self.assertEqual(dl["student_loop_counts"], [1, 2, 3])
+        self.assertEqual(dl["teacher_loop_counts"], [2, 3, 4])
+        self.assertFalse(dl["external_teacher_required"])
+        self.assertFalse(dl["reward_model_required"])
+        self.assertFalse(dl["tokenizer_alignment_required"])
+        self.assertTrue(dl["freeze_top_k_anchor"])
+        self.assertEqual(dl["prompt_mix"]["math_code_ratio"], 0.80)
+        self.assertEqual(dl["prompt_mix"]["if_tool_schema_ratio"], 0.20)
+        self.assertEqual(dl["prompt_mix"]["min_if_tool_schema_ratio"], 0.15)
+        self.assertEqual(dl["k1_rank_override_ratio"], 0.10)
+        self.assertEqual(dl["recommended_k1_rank_override_range"], [0.10, 0.15])
+        self.assertIn("delta_t^(k)", dl["advantage_formula"])
+
+        pairs = dl["pairs"]
+        self.assertEqual(len(pairs), 3)
+        self.assertEqual(pairs[0]["student_k"], 1)
+        self.assertEqual(pairs[0]["teacher_k"], 2)
+        self.assertEqual(pairs[0]["teacher_weights"], "live_student")
+        self.assertTrue(pairs[0]["stop_gradient"])
+        self.assertEqual(pairs[1]["student_k"], 2)
+        self.assertEqual(pairs[1]["teacher_k"], 3)
+        self.assertEqual(pairs[1]["teacher_weights"], "live_student")
+        self.assertTrue(pairs[1]["stop_gradient"])
+        self.assertEqual(pairs[2]["student_k"], 3)
+        self.assertEqual(pairs[2]["teacher_k"], 4)
+        self.assertEqual(pairs[2]["teacher_weights"], "frozen_top_k_anchor")
+        self.assertTrue(pairs[2]["stop_gradient"])
+
+        self.assertEqual(recipe["loss"]["on_policy_ratio"], 1.0)
+        self.assertEqual(recipe["loss"]["teacher_signal"], "self_depth_token_logprob_delta")
+
+        serialized = dr.dumps_strict_json(recipe)
+        parsed = dr.loads_strict_json(serialized)
+        self.assertEqual(parsed["depth_ladder"]["k_max"], 4)
+
+    def test_frozen_top_k_anchor_enforcement_and_override(self) -> None:
+        with self.assertRaises(dr.DistillRecipeError) as ctx:
+            dr.build_distillation_recipe(
+                "depth_ladder_opd",
+                **_base_recipe_kwargs(freeze_top_k_anchor=False),
+            )
+        self.assertEqual(ctx.exception.code, dr.ERROR_INVALID_INPUT)
+
+        unfrozen = dr.build_distillation_recipe(
+            "depth_ladder_opd",
+            **_base_recipe_kwargs(
+                freeze_top_k_anchor=False,
+                allow_unfrozen_top_k_anchor=True,
+            ),
+        )
+        self.assertFalse(unfrozen["depth_ladder"]["freeze_top_k_anchor"])
+        self.assertTrue(unfrozen["depth_ladder"]["allow_unfrozen_top_k_anchor"])
+        self.assertEqual(unfrozen["depth_ladder"]["pairs"][-1]["teacher_weights"], "live_student")
+        self.assertTrue(any("unfrozen" in r.lower() for r in unfrozen["recommendations"]))
+
+    def test_k_max_prompt_mix_and_nan_inf_fail_closed(self) -> None:
+        bad_cases = (
+            {"k_max": 1},
+            {"k_max": 0},
+            {"k_max": -2},
+            {"k_max": 17},
+            {"k_max": True},
+            {"if_tool_schema_ratio": 0.14, "math_code_ratio": 0.86},
+            {"if_tool_schema_ratio": 0.0, "math_code_ratio": 1.0},
+            {"math_code_ratio": 0.70, "if_tool_schema_ratio": 0.20},
+            {"math_code_ratio": 0.85, "if_tool_schema_ratio": 0.20},
+            {"math_code_ratio": float("nan"), "if_tool_schema_ratio": 0.20},
+            {"math_code_ratio": float("inf"), "if_tool_schema_ratio": 0.20},
+            {"if_tool_schema_ratio": float("nan"), "math_code_ratio": 0.80},
+            {"if_tool_schema_ratio": float("-inf"), "math_code_ratio": 0.80},
+            {"k1_rank_override_ratio": -0.01},
+            {"k1_rank_override_ratio": 1.01},
+            {"k1_rank_override_ratio": float("nan")},
+            {"k1_rank_override_ratio": float("inf")},
+            {"k1_rank_override_ratio": True},
+            {"freeze_top_k_anchor": "yes"},
+            {"allow_unfrozen_top_k_anchor": 1},
+            {"depth_ladder_full_param": "yes"},
+        )
+        for patch in bad_cases:
+            with self.subTest(patch=patch):
+                with self.assertRaises(dr.DistillRecipeError) as ctx:
+                    dr.build_distillation_recipe(
+                        "depth_ladder_opd",
+                        **_base_recipe_kwargs(**patch),
+                    )
+                self.assertEqual(ctx.exception.code, dr.ERROR_INVALID_INPUT)
+
+    def test_vram_accounting_lora_sharing_vs_full_param_anchor(self) -> None:
+        lora_recipe = dr.build_distillation_recipe(
+            "depth_ladder_opd",
+            **_base_recipe_kwargs(student_params_b=1.5, vram_gib=64.0, depth_ladder_full_param=False),
+        )
+        vb_lora = lora_recipe["vram_budget"]
+        self.assertTrue(vb_lora["anchor_shares_base_weights"])
+        self.assertEqual(vb_lora["anchor_vram_gib"], 0.0)
+        self.assertEqual(vb_lora["teacher_vram_gib"], 0.0)
+        self.assertGreater(vb_lora["rollout_activations_gib"], 0.0)
+
+        full_recipe = dr.build_distillation_recipe(
+            "depth_ladder_opd",
+            **_base_recipe_kwargs(student_params_b=1.5, vram_gib=64.0, depth_ladder_full_param=True),
+        )
+        vb_full = full_recipe["vram_budget"]
+        self.assertFalse(vb_full["anchor_shares_base_weights"])
+        self.assertGreater(vb_full["anchor_vram_gib"], 0.0)
+        self.assertEqual(vb_full["teacher_vram_gib"], vb_full["anchor_vram_gib"])
+        self.assertAlmostEqual(vb_full["anchor_vram_gib"], vb_full["student_vram_gib"], places=4)
+        self.assertGreater(vb_full["rollout_activations_gib"], 0.0)
+        self.assertGreater(vb_full["total_vram_gib"], vb_lora["total_vram_gib"])
+
+        with self.assertRaises(dr.DistillRecipeError) as ctx:
+            dr.build_distillation_recipe(
+                "depth_ladder_opd",
+                **_base_recipe_kwargs(student_params_b=32.0, vram_gib=4.0),
+            )
+        self.assertEqual(ctx.exception.code, dr.ERROR_INFEASIBLE_TRAINING_VRAM)
+
+    def test_cli_depth_ladder_opd_json_and_error_cases(self) -> None:
+        rc, out, err = _run_cli([
+            "recipe",
+            "--family", "depth_ladder_opd",
+            "--teacher-id", "looped-4b",
+            "--student-id", "looped-4b",
+            "--teacher-params-b", "4",
+            "--student-params-b", "4",
+            "--vram-gib", "64",
+            "--k-max", "5",
+            "--math-code-ratio", "0.85",
+            "--if-tool-schema-ratio", "0.15",
+            "--k1-rank-override-ratio", "0.12",
+            "--json",
+        ])
+        self.assertEqual(rc, 0, msg=err)
+        parsed = dr.loads_strict_json(out)
+        self.assertEqual(parsed["family"], "depth_ladder_opd")
+        self.assertEqual(parsed["depth_ladder"]["k_max"], 5)
+        self.assertEqual(parsed["depth_ladder"]["student_loop_counts"], [1, 2, 3, 4])
+        self.assertEqual(parsed["depth_ladder"]["prompt_mix"]["if_tool_schema_ratio"], 0.15)
+        self.assertEqual(parsed["depth_ladder"]["k1_rank_override_ratio"], 0.12)
+
+        for bad_cli in (
+            [
+                "recipe", "--family", "depth_ladder_opd",
+                "--teacher-id", "m", "--student-id", "m",
+                "--teacher-params-b", "4", "--student-params-b", "4", "--vram-gib", "64",
+                "--k-max", "1", "--json",
+            ],
+            [
+                "recipe", "--family", "depth_ladder_opd",
+                "--teacher-id", "m", "--student-id", "m",
+                "--teacher-params-b", "4", "--student-params-b", "4", "--vram-gib", "64",
+                "--math-code-ratio", "0.90", "--if-tool-schema-ratio", "0.10", "--json",
+            ],
+            [
+                "recipe", "--family", "depth_ladder_opd",
+                "--teacher-id", "m", "--student-id", "m",
+                "--teacher-params-b", "4", "--student-params-b", "4", "--vram-gib", "64",
+                "--unfreeze-top-k-anchor", "--json",
+            ],
+            [
+                "recipe", "--family", "depth_ladder_opd",
+                "--teacher-id", "m", "--student-id", "m",
+                "--teacher-params-b", "4", "--student-params-b", "4", "--vram-gib", "64",
+                "--k1-rank-override-ratio", "nan", "--json",
+            ],
+        ):
+            with self.subTest(bad_cli=bad_cli):
+                rc_bad, _, err_bad = _run_cli(bad_cli)
+                self.assertEqual(rc_bad, 2)
+                self.assertTrue(err_bad.startswith("ERROR: "), msg=err_bad)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = os.path.join(os.path.realpath(tmp), "dl.json")
+            Path(cfg_path).write_text(
+                json.dumps({
+                    "family": "depth_ladder_opd",
+                    "teacher_id": "m",
+                    "student_id": "m",
+                    "teacher_params_b": 4.0,
+                    "student_params_b": 4.0,
+                    "vram_gib": 96.0,
+                    "k_max": 3,
+                    "math_code_ratio": 0.8,
+                    "if_tool_schema_ratio": 0.2,
+                    "k1_rank_override_ratio": 0.14,
+                    "depth_ladder_full_param": True,
+                }),
+                encoding="utf-8",
+            )
+            rc_in, out_in, err_in = _run_cli(["recipe", "--input", cfg_path, "--json"])
+            self.assertEqual(rc_in, 0, msg=err_in)
+            parsed_in = dr.loads_strict_json(out_in)
+            self.assertEqual(parsed_in["depth_ladder"]["k_max"], 3)
+            self.assertTrue(parsed_in["depth_ladder"]["full_parameter_training"])
+            self.assertFalse(parsed_in["vram_budget"]["anchor_shares_base_weights"])
+
+    def test_k1_rank_override_outside_recommended_window_adds_note(self) -> None:
+        recipe = dr.build_distillation_recipe(
+            "depth_ladder_opd",
+            **_base_recipe_kwargs(k1_rank_override_ratio=0.25),
+        )
+        self.assertTrue(any("k1_rank_override_ratio" in r for r in recipe["recommendations"]))
 
 
 if __name__ == "__main__":

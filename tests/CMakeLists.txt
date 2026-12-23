@@ -537,6 +537,10 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     target_include_directories(test-target-vocab-limit PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/ggml/src)
 endif()
 llama_build_and_test(test-self-spec-draft.cpp LABEL behavior)
+llama_build_and_test(test-dory2-cond-hoist.cpp LABEL behavior)
+target_include_directories(test-dory2-cond-hoist PRIVATE ${PROJECT_SOURCE_DIR}/src/models)
+llama_build_and_test(test-kloop-v4-loader.cpp LABEL behavior)
+target_include_directories(test-kloop-v4-loader PRIVATE ${PROJECT_SOURCE_DIR}/src/models)
 
 # Tier 3 standalone behavior tests
 llama_build_and_test(test-dense-early-exit.cpp LABEL behavior)

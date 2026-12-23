@@ -267,7 +267,7 @@ def verify_cpp_guards(vk_cpp: str) -> None:
     arch = z3.Int("arch")
     ARCH_TURING = 75
     nsm_i, H_i, n_seqs_i = z3.Ints("nsm_i H_i n_seqs_i")
-    ne_g0, S_v_i, ne_q0, K_i, n_tok_i, cm_min_i = z3.Ints("ne_g0 S_v_i ne_q0 K_i n_tok_i cm_min_i")
+    ne_g0, S_k_i, S_v_i, ne_q0, K_i, n_tok_i, cm_min_i = z3.Ints("ne_g0 S_k_i S_v_i ne_q0 K_i n_tok_i cm_min_i")
     use_cm_b, cm_f16_b, keep_b, use_cm2_b, use_v128_b, use_v32_b = z3.Bools(
         "use_cm_b cm_f16_b keep_b use_cm2_b use_v128_b use_v32_b"
     )
@@ -283,6 +283,7 @@ def verify_cpp_guards(vk_cpp: str) -> None:
         "use_cm": use_cm_b,
         "cm_f16": cm_f16_b,
         "SRC_G_NE0": ne_g0,
+        "S_k": S_k_i,
         "S_v": S_v_i,
         "SRC_Q_NE0": ne_q0,
         "K": K_i,
@@ -326,7 +327,7 @@ def verify_cpp_guards(vk_cpp: str) -> None:
     exp_tur = z3.Or(arch != ARCH_TURING, z3.And(nsm_i != 0, 4 * H_i * n_seqs_i <= nsm_i))
     exp_uf16 = z3.And(
         z3.Not(use_cm_b), cm_f16_b, exp_tur,
-        ne_g0 == 1, S_v_i == 128, ne_q0 == 128, K_i == 1, n_tok_i >= cm_min_i, z3.Not(keep_b),
+        ne_g0 == 1, S_k_i == 128, (S_v_i % 32) == 0, K_i == 1, n_tok_i >= cm_min_i, z3.Not(keep_b),
     )
 
     s_disp.push()
@@ -442,8 +443,8 @@ def proof_1_cpp_asts_and_mutations() -> None:
         ("removed !use_cm exclusion in use_cm_f16", "const bool use_cm_f16 = !use_cm && cm_f16 && turing_ok &&",
          "const bool use_cm_f16 = cm_f16 && turing_ok &&"),
         ("dropped K == 1 check in use_cm_f16",
-         "const bool use_cm_f16 = !use_cm && cm_f16 && turing_ok &&\n        src_g->ne[0] == 1 && S_v == 128 && dst->src[0]->ne[0] == 128 && K == 1 && n_tokens >= cm_min_tokens",
-         "const bool use_cm_f16 = !use_cm && cm_f16 && turing_ok &&\n        src_g->ne[0] == 1 && S_v == 128 && dst->src[0]->ne[0] == 128 && n_tokens >= cm_min_tokens"),
+         "const bool use_cm_f16 = !use_cm && cm_f16 && turing_ok &&\n        src_g->ne[0] == 1 && S_k == 128 && (S_v % 32u == 0) && K == 1 && n_tokens >= cm_min_tokens",
+         "const bool use_cm_f16 = !use_cm && cm_f16 && turing_ok &&\n        src_g->ne[0] == 1 && S_k == 128 && (S_v % 32u == 0) && n_tokens >= cm_min_tokens"),
         ("bypassed turing_ok via || true", "ctx->device->architecture != vk_device_architecture::NVIDIA_TURING) ||",
          "ctx->device->architecture != vk_device_architecture::NVIDIA_TURING || true) ||"),
         ("removed uint64_t cast in turing_ok", "uint64_t(4u) * H * n_seqs <= nsm", "4u * H * n_seqs <= nsm"),

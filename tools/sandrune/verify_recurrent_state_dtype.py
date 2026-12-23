@@ -174,7 +174,7 @@ def check_kernel_audit() -> list[str]:
     if "if (dst->type != GGML_TYPE_F32" not in metal_fusion[metal_fusion.find("ggml_metal_fusion_check_gdn_cache") :][:1800]:
         errs.append("ggml-metal-fusion.cpp: gdn_cache fusion must still reject non-F32 dst")
     gdn_get_pipe = vk_cpp[vk_cpp.find("case GGML_OP_GATED_DELTA_NET:") :][:400]
-    gdn_supports = vk_cpp[vk_cpp.rfind("case GGML_OP_GATED_DELTA_NET:") :][:500]
+    gdn_supports = vk_cpp[vk_cpp.rfind("case GGML_OP_GATED_DELTA_NET:") :][:700]
     if "src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32" not in gdn_get_pipe:
         errs.append("ggml-vulkan.cpp: GATED_DELTA_NET get_pipeline F32 guard missing")
     if "op->src[i]->type != GGML_TYPE_F32" not in gdn_supports:

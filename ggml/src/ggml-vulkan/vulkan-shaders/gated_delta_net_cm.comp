@@ -11,7 +11,7 @@
 #extension GL_KHR_cooperative_matrix : enable
 #extension GL_EXT_cooperative_matrix_maintenance1 : enable
 
-// Chunked gated-delta-net prefill (non-KDA, S_v == D == 128, K == 1), port of CUDA PR 29353.
+// Chunked gated-delta-net prefill (non-KDA, D == S_k == 128, S_v % V == 0, K == 1), port of CUDA PR 29353.
 // State in register tiles, mirrored ([D x V]) for the projections.
 // bf16 hi/lo 3x products for ~fp32 accuracy.
 #define OPD bfloat16_t
@@ -157,7 +157,7 @@ float SplitRowSO(const in uint32_t r, const in uint32_t c, const in float elem, 
 float StoreOut(const in uint32_t r, const in uint32_t c, const in float elem,
                const in uint32_t out_base, const in uint32_t valid) {
     if (r < valid) {
-        data_dst[out_base + r * (D * p.H) + c] = elem;
+        data_dst[out_base + r * (p.S_v * p.H) + c] = elem;
     }
     return elem;
 }
@@ -346,7 +346,7 @@ void main() {
     const uint iq1 = head_id % p.neq1;
     const uint iq3 = seq_id / p.rq3;
 
-    const uint state_base = (seq_id * p.H + head_id) * (D * D);
+    const uint state_base = (seq_id * p.H + head_id) * (D * p.S_v);
 
 #ifdef GMEM_MIRROR
     const uint mir_stride = uint(LDP) * V;
@@ -455,7 +455,7 @@ void main() {
             coopMatLoad(svh, sh_soh, c_o, V, ROW);
             coopMatLoad(svl, sh_sol, c_o, V, ROW);
             PRODUCT(O, ph, pl, svh, svl);
-            const uint out_base = (seq_id * p.n_tokens * p.H + head_id) * D + v0 + c_o + t0 * (D * p.H);
+            const uint out_base = (seq_id * p.n_tokens * p.H + head_id) * p.S_v + v0 + c_o + t0 * (p.S_v * p.H);
             coopMatPerElementEXT(O, O, StoreOut, out_base, valid);
         }
         // delta2 = solved * carry -> sh_dh/dl (all threads)

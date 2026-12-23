@@ -18620,11 +18620,11 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const 
         return nullptr;
     case GGML_OP_GATED_DELTA_NET:
         if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
-            const uint32_t S_v = dst->src[2]->ne[0];
-            const uint32_t kda = (dst->src[3]->ne[0] == (int64_t)S_v) ? 1 : 0;
+            const uint32_t S_k = dst->src[0]->ne[0];
+            const uint32_t kda = (dst->src[3]->ne[0] == (int64_t)S_k) ? 1 : 0;
             const uint32_t rep = dst->src[6] != nullptr ? 1 : 0;
             uint32_t si;
-            switch (S_v) {
+            switch (S_k) {
                 case 16:  si = 0; break;
                 case 32:  si = 1; break;
                 case 64:  si = 2; break;
@@ -19846,12 +19846,13 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, 
 
     GGML_ASSERT(dst->buffer != nullptr);
 
+    const uint32_t S_k      = (uint32_t)src_q->ne[0];
     const uint32_t S_v      = (uint32_t)src_v->ne[0];
     const uint32_t H        = (uint32_t)src_v->ne[1];
     const uint32_t n_tokens = (uint32_t)src_v->ne[2];
     const uint32_t n_seqs   = (uint32_t)src_v->ne[3];
 
-    // K (snapshot slot count) is an op param; state holds s0 only [S_v, S_v, H, n_seqs].
+    // K (snapshot slot count) is an op param; state holds s0 only [S_k, S_v, H, n_seqs].
     const uint32_t K = (uint32_t)ggml_get_op_params_i32(dst, 0);
 
     const uint32_t s_off = S_v * H * n_tokens * n_seqs;
@@ -19866,26 +19867,29 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, 
     const bool rdna3 = ctx->device->architecture == AMD_RDNA3;
     // RDNA3: the scan is faster below ~4k tokens
     const uint32_t cm_min_tokens = rdna3 ? 4096u : 64u;
-    const bool use_cm = (cm || cm_v32 || cm_v128) &&
-        src_g->ne[0] == 1 && S_v == 128 && dst->src[0]->ne[0] == 128 && K == 1 && n_tokens >= cm_min_tokens && !keep;
+    const bool cm_v64_ok = cm && (S_v % GGML_VK_GDN_CM_V == 0);
+    const bool cm_v32_ok = cm_v32 && (S_v % 32u == 0);
+    const bool cm_v128_ok = cm_v128 && (S_v % 128u == 0);
+    const bool use_cm = (cm_v64_ok || cm_v32_ok || cm_v128_ok) &&
+        src_g->ne[0] == 1 && S_k == 128 && (S_v % 32u == 0) && K == 1 && n_tokens >= cm_min_tokens && !keep;
     const uint32_t nsm = ctx->device->shader_core_count;
     // Consumer Turing runs f16->f32 HMMA at 2x FP32; 3x hi/lo chunk-16 wins when WGs under-fill SMs.
     const bool turing_ok = (ctx->device->architecture != vk_device_architecture::NVIDIA_TURING) ||
                            (nsm != 0 && uint64_t(4u) * H * n_seqs <= nsm);
     const bool use_cm_f16 = !use_cm && cm_f16 && turing_ok &&
-        src_g->ne[0] == 1 && S_v == 128 && dst->src[0]->ne[0] == 128 && K == 1 && n_tokens >= cm_min_tokens && !keep;
+        src_g->ne[0] == 1 && S_k == 128 && (S_v % 32u == 0) && K == 1 && n_tokens >= cm_min_tokens && !keep;
 
     const bool use_cm2 = use_cm && ctx->device->coopmat2;
-    const bool have_v64 = cm != nullptr;
-    bool use_v32  = use_cm && !use_cm2 && !have_v64 && cm_v32 != nullptr;
+    const bool have_v64 = cm_v64_ok;
+    bool use_v32  = use_cm && !use_cm2 && !have_v64 && cm_v32_ok;
     bool use_v128 = use_cm && !use_cm2 && !have_v64 && !use_v32;
     if (use_cm && !use_cm2 && have_v64 && nsm != 0) {
-        const uint32_t wg64 = 2u * H * n_seqs;
+        const uint32_t wg64 = (S_v / GGML_VK_GDN_CM_V) * H * n_seqs;
         // V=32 only pays off while V=64 leaves at least half the cores idle
-        use_v32 = cm_v32 != nullptr && 2u * wg64 <= nsm;
+        use_v32 = cm_v32_ok && 2u * wg64 <= nsm;
         // Strix Halo favors V=64 at equal CU fill.
-        if (!rdna3 && !use_v32 && cm_v128 != nullptr) {
-            const uint32_t wg128 = H * n_seqs;
+        if (!rdna3 && !use_v32 && cm_v128_ok) {
+            const uint32_t wg128 = (S_v / 128u) * H * n_seqs;
             const uint32_t waves64  = (wg64  + nsm - 1) / nsm;
             const uint32_t waves128 = (wg128 + nsm - 1) / nsm;
             // prefer v128 when occupancy (wgs / (waves * nsm)) is at least as good
@@ -19948,7 +19952,7 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, 
     const uint32_t neq1 = (uint32_t)src_q->ne[1];
     const uint32_t rq3  = (uint32_t)(src_v->ne[3] / src_q->ne[3]);
 
-    const float scale = 1.0f / sqrtf((float)S_v);
+    const float scale = 1.0f / sqrtf((float)S_k);
     const vk_op_gated_delta_net_push_constants pc = {
         H, n_tokens, n_seqs, s_off,
         sq1, sq2, sq3,
@@ -19958,6 +19962,7 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, 
         neq1, rq3,
         scale,
         K,
+        S_v,
         src_pk  ? (uint32_t)ggml_get_op_params_i32(dst, 1) : 0u,
         src_pk  ? (uint32_t)ggml_get_op_params_i32(dst, 2) : 0u,
         src_pk  ? (uint32_t)(src_pk->nb[1]  / sizeof(float)) : 0u,
@@ -20255,13 +20260,14 @@ void ggml_vk_gated_delta_net_prologue(ggml_backend_vk_context * ctx, vk_context&
     const ggml_tensor * beta  = nd[8]->src[0];
     const ggml_tensor * state = gdn->src[5];
 
+    const uint32_t S_k      = (uint32_t)q_raw->ne[0];
     const uint32_t S_v      = (uint32_t)v->ne[0];
     const uint32_t H        = (uint32_t)v->ne[1];
     const uint32_t n_tokens = (uint32_t)v->ne[2];
     const uint32_t n_seqs   = (uint32_t)v->ne[3];
     const uint32_t s_off    = S_v * H * n_tokens * n_seqs;
 
-    const int si = S_v == 16u ? 0 : (S_v == 32u ? 1 : (S_v == 64u ? 2 : 3));
+    const int si = S_k == 16u ? 0 : (S_k == 32u ? 1 : (S_k == 64u ? 2 : 3));
     vk_pipeline pipeline = ctx->device->pipeline_gated_delta_net_prologue[si];
     GGML_ASSERT(pipeline != nullptr);
     ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
@@ -20292,7 +20298,7 @@ void ggml_vk_gated_delta_net_prologue(ggml_backend_vk_context * ctx, vk_context&
         (uint32_t)(beta->nb[1]  / sizeof(float)), (uint32_t)(beta->nb[2]  / sizeof(float)), (uint32_t)(beta->nb[3]  / sizeof(float)),
         (uint32_t)q_raw->ne[1],
         (uint32_t)(v->ne[3] / q_raw->ne[3]),
-        1.0f / sqrtf((float)S_v),
+        1.0f / sqrtf((float)S_k),
         ggml_get_op_params_f32(nd[0], 0),
         ggml_get_op_params_f32(nd[1], 0),
         (uint32_t)(get_misalign_bytes(ctx, q_raw) / sizeof(float)),
@@ -20305,6 +20311,7 @@ void ggml_vk_gated_delta_net_prologue(ggml_backend_vk_context * ctx, vk_context&
         (uint32_t)(get_misalign_bytes(ctx, dt)    / sizeof(float)),
         (uint32_t)(get_misalign_bytes(ctx, a)     / sizeof(float)),
         state_out_off,
+        S_v,
     };
 
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
@@ -26193,15 +26200,16 @@ static bool ggml_vk_can_fuse_gdn_prologue(const ggml_backend_vk_context * ctx, c
         }
     }
 
+    const int64_t S_k      = q_raw->ne[0];
     const int64_t S_v      = v->ne[0];
     const int64_t H        = v->ne[1];
     const int64_t n_tokens = v->ne[2];
     const int64_t n_seqs   = v->ne[3];
 
-    if (S_v != 16 && S_v != 32 && S_v != 64 && S_v != 128) {
+    if ((S_k != 16 && S_k != 32 && S_k != 64 && S_k != 128) || S_v < 1 || S_v > 256) {
         return false;
     }
-    const int si = S_v == 16 ? 0 : (S_v == 32 ? 1 : (S_v == 64 ? 2 : 3));
+    const int si = S_k == 16 ? 0 : (S_k == 32 ? 1 : (S_k == 64 ? 2 : 3));
     if (ctx->device->pipeline_gated_delta_net_prologue[si] == nullptr) {
         return false;
     }
@@ -26209,7 +26217,7 @@ static bool ggml_vk_can_fuse_gdn_prologue(const ggml_backend_vk_context * ctx, c
     // Do not bypass chunked coopmat GDN prefill on long prompts.
     const bool rdna3 = ctx->device->architecture == AMD_RDNA3;
     const int64_t cm_min_tokens = rdna3 ? 4096 : 64;
-    if (S_v == 128 && n_tokens >= cm_min_tokens &&
+    if (S_k == 128 && (S_v % 32 == 0) && n_tokens >= cm_min_tokens &&
         (ctx->device->pipeline_gated_delta_net_cm[0] ||
          ctx->device->pipeline_gated_delta_net_cm_v32[0] ||
          ctx->device->pipeline_gated_delta_net_cm_v128[0] ||
@@ -26231,7 +26239,7 @@ static bool ggml_vk_can_fuse_gdn_prologue(const ggml_backend_vk_context * ctx, c
         return false;
     }
 
-    if (q_raw->ne[0] != S_v || !ggml_are_same_shape(q_raw, nd[1]) || !ggml_are_same_shape(k_raw, nd[3]) ||
+    if (k_raw->ne[0] != S_k || !ggml_are_same_shape(q_raw, nd[1]) || !ggml_are_same_shape(k_raw, nd[3]) ||
         !ggml_are_same_stride(q_raw, k_raw) ||
         ggml_get_op_params_f32(nd[0], 0) != ggml_get_op_params_f32(nd[2], 0) ||
         ggml_get_op_params_f32(nd[1], 0) != ggml_get_op_params_f32(nd[3], 0) ||
@@ -26293,6 +26301,7 @@ static bool ggml_vk_can_fuse_gdn_cache(const ggml_backend_vk_context * ctx, cons
         return false;
     }
 
+    const int64_t S_k      = gdn->src[0]->ne[0];
     const int64_t S_v      = gdn->src[2]->ne[0];
     const int64_t H        = gdn->src[2]->ne[1];
     const int64_t n_tokens = gdn->src[2]->ne[2];
@@ -26300,7 +26309,7 @@ static bool ggml_vk_can_fuse_gdn_cache(const ggml_backend_vk_context * ctx, cons
     const int64_t K        = ggml_get_op_params_i32(gdn, 0);
     const size_t  tail_off = ggml_row_size(GGML_TYPE_F32, S_v * H * n_tokens * n_seqs);
 
-    const int64_t D         = S_v * S_v * H;
+    const int64_t D         = S_k * S_v * H;
     const int64_t n_written = std::min<int64_t>(n_tokens, K);
 
     const ggml_tensor * src = cpy->src[0]; // gdn snapshot tail view
@@ -30872,8 +30881,10 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
             }
         case GGML_OP_GATED_DELTA_NET:
             {
-                const uint32_t S_v = op->src[2]->ne[0];
-                if (S_v != 16 && S_v != 32 && S_v != 64 && S_v != 128) {
+                const int64_t S_k = op->src[0]->ne[0];
+                const int64_t S_v = op->src[2]->ne[0];
+                if ((S_k != 16 && S_k != 32 && S_k != 64 && S_k != 128) || S_v < 1 || S_v > 256 ||
+                    op->src[1]->ne[0] != S_k || (op->src[3]->ne[0] != 1 && op->src[3]->ne[0] != S_k)) {
                     return false;
                 }
                 for (int i = 0; i < 6; i++) {
