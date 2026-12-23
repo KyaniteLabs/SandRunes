@@ -1558,6 +1558,7 @@ class ModelSpec:
     lm_head_gib_estimate: float
     measured_tg_tps: float | None = None
     measured_source: str = ""
+    active_weight_gb_exact: float | None = None
 
 
 _MODEL_REQUIRED_FIELDS = (
@@ -1599,6 +1600,12 @@ def parse_model_spec(raw: Any, *, where: str = "model") -> ModelSpec:
         raise RoofModelError(f"{where}: active_params_b must be > 0 (got {active!r})")
     swa_raw = raw.get("swa_window")
     swa = int(swa_raw) if swa_raw else None
+    exact_w_raw = raw.get("active_weight_gb_exact")
+    exact_w: float | None = None
+    if exact_w_raw is not None:
+        exact_w = _num("active_weight_gb_exact")
+        if not (exact_w > 0.0):
+            raise RoofModelError(f"{where}: active_weight_gb_exact must be > 0 (got {exact_w!r})")
     return ModelSpec(
         id=str(raw["id"]).strip(),
         name=str(raw["name"]).strip(),
@@ -1617,6 +1624,7 @@ def parse_model_spec(raw: Any, *, where: str = "model") -> ModelSpec:
         lm_head_gib_estimate=float(raw.get("lm_head_gib_estimate") or 0.0),
         measured_tg_tps=(float(raw["measured_tg_tps"]) if raw.get("measured_tg_tps") is not None else None),
         measured_source=str(raw.get("measured_source") or "").strip(),
+        active_weight_gb_exact=exact_w,
     )
 
 
@@ -1701,10 +1709,19 @@ def load_model_spec_from_gguf(
         raise RoofModelError(f"{p.name}: GGUF has no vocabulary dimension on lm_head/token_embd")
 
     file_bytes = p.stat().st_size if p.is_file() else 0
+    exact_w_gb: float | None = None
+    eff_lm_head_gib = float(lm_head_gib_estimate)
     if quant_gib is not None:
         qgib = float(quant_gib)
     elif file_bytes > 0:
         qgib = file_bytes / GIB
+        if tensors:
+            ceil_info = compute_gguf_ceiling(p, ctx=0)
+            cand_w_gb = float(ceil_info["dense_gb"] + ceil_info["moe_active_gb"] + ceil_info["lm_head_gb"])
+            if cand_w_gb > 0.0:
+                exact_w_gb = cand_w_gb
+            if eff_lm_head_gib == 0.0 and float(ceil_info["lm_head_gb"]) > 0.0:
+                eff_lm_head_gib = float(ceil_info["lm_head_gb"]) * GB / GIB
     else:
         raise RoofModelError(f"{p.name}: quant_gib unavailable (empty file and none supplied)")
 
@@ -1723,7 +1740,8 @@ def load_model_spec_from_gguf(
         n_embd=n_embd,
         vocab=vocab,
         act_mb_per_token=float(act_mb_per_token),
-        lm_head_gib_estimate=float(lm_head_gib_estimate),
+        lm_head_gib_estimate=eff_lm_head_gib,
+        active_weight_gb_exact=exact_w_gb,
     )
 
 
@@ -1738,6 +1756,8 @@ def model_bits_per_weight(model: ModelSpec) -> float:
 
 def active_weight_gb(model: ModelSpec) -> float:
     """Active weight bytes read per token, in GB."""
+    if model.active_weight_gb_exact is not None and model.active_weight_gb_exact > 0.0:
+        return float(model.active_weight_gb_exact)
     return (model.active_params_b * 1e9 * model_bits_per_weight(model) / 8.0) / GB
 
 

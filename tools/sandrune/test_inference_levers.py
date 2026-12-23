@@ -1935,6 +1935,40 @@ class TestCeilingAndCatalogP0Fixes(unittest.TestCase):
         self.assertGreater(kv_gib, 0.20)
         self.assertLess(kv_gib, 0.35)
 
+    def test_load_model_spec_from_gguf_uses_exact_active_bytes_for_mixed_precision_moe(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            model_p = Path(td) / "Mixed-Spine-Q8-Exps-IQ4XS.gguf"
+            # Q8_0 (type 8): 32 el -> 34 B; IQ4_XS (type 23): 256 el -> 136 B
+            _write_synthetic_gguf(
+                model_p,
+                meta=[
+                    ("general.architecture", 8, "minicpm5_moe"),
+                    ("minicpm5_moe.block_count", 4, 28),
+                    ("minicpm5_moe.embedding_length", 4, 2048),
+                    ("minicpm5_moe.attention.head_count", 4, 32),
+                    ("minicpm5_moe.attention.head_count_kv", 4, 2),
+                    ("minicpm5_moe.attention.key_length", 4, 128),
+                    ("minicpm5_moe.expert_count", 4, 160),
+                    ("minicpm5_moe.expert_used_count", 4, 16),
+                ],
+                tensors=[
+                    # High-precision spine (Q8_0) + lm_head (Q8_0)
+                    ("blk.0.ffn_gate.weight", (2048, 8192), 8),
+                    ("output.weight", (2048, 130560), 8),
+                    # Low-precision routed experts (IQ4_XS)
+                    ("blk.1.ffn_gate_exps.weight", (2048, 512, 160), 23),
+                ],
+            )
+            ceil = rc.compute_gguf_ceiling(model_p, ctx=0)
+            spec = rc.load_model_spec_from_gguf(model_p, active_params_b=2.5, total_params_b=15.0)
+            expected_w = ceil["dense_gb"] + ceil["moe_active_gb"] + ceil["lm_head_gb"]
+            self.assertIsNotNone(spec.active_weight_gb_exact)
+            self.assertAlmostEqual(rc.active_weight_gb(spec), expected_w, places=6)
+            self.assertGreater(spec.lm_head_gib_estimate, 0.2)
+            # Uniform-bpw fallback would have severely undercounted the Q8_0 spine.
+            uniform_w = (spec.active_params_b * 1e9 * rc.model_bits_per_weight(spec) / 8.0) / rc.GB
+            self.assertGreater(rc.active_weight_gb(spec), uniform_w * 5.0)
+
 
 if __name__ == "__main__":
     unittest.main()

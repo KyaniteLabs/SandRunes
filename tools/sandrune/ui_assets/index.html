@@ -19,29 +19,7 @@ html,body{margin:0;min-height:100%;background:var(--bg);color:var(--ink);overflo
 const limit=(x,l,h)=>Math.max(l,Math.min(h,x))
 const motion=matchMedia('(prefers-reduced-motion: reduce)')
 const osTheme=matchMedia('(prefers-color-scheme: dark)')
-const icons={
-logo:'<path d="M2 7V2H7M17 2H22V7M22 17V22H17M7 22H2V17" stroke="var(--euv-cyan)" stroke-width="1.6"/><path d="M18 6H8L6 8V11L8 12H16L18 13V16L16 18H6" stroke="var(--dune-ochre)" stroke-width="2" stroke-linecap="square"/><circle cx="18" cy="6" r="1.6" fill="var(--copper)" stroke="none"/><circle cx="6" cy="18" r="1.6" fill="var(--roof-ok)" stroke="none"/>',
-sun:'<circle cx="12" cy="12" r="4.1"/><path d="M12 1v3m0 16v3M1 12h3m16 0h3M4 4l2.3 2.3m11.4 11.4L20 20M4 20l2.3-2.3M17.7 6.3 20 4"/>',
-moon:'<path d="M20.8 14.5A9.3 9.3 0 0 1 9.5 3.2a9.3 9.3 0 1 0 11.3 11.3Z"/>',
-overview:'<path d="M2 12h4l3-9 5.2 18 3.1-12 1.8 3H22"/>',
-models:'<path d="m2 7 10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5"/>',
-fleet:'<rect x="8" y="2" width="8" height="6" rx="1.4"/><rect x="2" y="16" width="7" height="6" rx="1.4"/><rect x="15" y="16" width="7" height="6" rx="1.4"/><path d="M12 8v4m-6.5 4v-4h13v4"/>',
-mesh:'<circle cx="5" cy="12" r="2.5"/><circle cx="19" cy="6" r="2.5"/><circle cx="19" cy="18" r="2.5"/><path d="M7.5 11l9-4M7.5 13l9 4M19 8.5v7"/>',
-evolve:'<path d="M3 17 10 10l4 4 7-8m-6 0h6v6"/><circle cx="3" cy="17" r="1.5"/>',
-runner:'<path d="M4 5h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2Z"/><path d="m7 10 3 2-3 2m5 0h5"/>',
-right:'<path d="m9 6 6 6-6 6"/>',
-go:'<path d="M4 12h16m-7-7 7 7-7 7"/>',
-check:'<path d="m4 12 5 5L20 6"/>',
-cpu:'<rect x="5" y="5" width="14" height="14" rx="2"/><path d="M9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3"/><rect x="9" y="9" width="6" height="6" rx=".8"/>',
-copy:'<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>',
-refresh:'<path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><path d="M21 3v5h-5"/>',
-stop:'<rect x="6" y="6" width="12" height="12" rx="1.5" fill="currentColor" stroke="none"/>',
-plus:'<path d="M12 5v14M5 12h14"/>',
-paperclip:'<path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/>',
-sliders:'<path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6"/>',
-panel:'<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/>',
-trash:'<path d="M3 6h18M8 6V4h8v2m-7 4v6m4-6v6M5 6l1 14h12l1-14"/>'
-}
+const icons={logo:'<path d="M2 7V2H7M17 2H22V7M22 17V22H17M7 22H2V17" stroke="var(--euv-cyan)" stroke-width="1.6"/><path d="M18 6H8L6 8V11L8 12H16L18 13V16L16 18H6" stroke="var(--dune-ochre)" stroke-width="2" stroke-linecap="square"/><circle cx="18" cy="6" r="1.6" fill="var(--copper)" stroke="none"/><circle cx="6" cy="18" r="1.6" fill="var(--roof-ok)" stroke="none"/>',sun:'<circle cx="12" cy="12" r="4.1"/><path d="M12 1v3m0 16v3M1 12h3m16 0h3M4 4l2.3 2.3m11.4 11.4L20 20M4 20l2.3-2.3M17.7 6.3 20 4"/>',moon:'<path d="M20.8 14.5A9.3 9.3 0 0 1 9.5 3.2a9.3 9.3 0 1 0 11.3 11.3Z"/>',overview:'<path d="M2 12h4l3-9 5.2 18 3.1-12 1.8 3H22"/>',models:'<path d="m2 7 10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5"/>',fleet:'<rect x="8" y="2" width="8" height="6" rx="1.4"/><rect x="2" y="16" width="7" height="6" rx="1.4"/><rect x="15" y="16" width="7" height="6" rx="1.4"/><path d="M12 8v4m-6.5 4v-4h13v4"/>',mesh:'<circle cx="5" cy="12" r="2.5"/><circle cx="19" cy="6" r="2.5"/><circle cx="19" cy="18" r="2.5"/><path d="M7.5 11l9-4M7.5 13l9 4M19 8.5v7"/>',evolve:'<path d="M3 17 10 10l4 4 7-8m-6 0h6v6"/><circle cx="3" cy="17" r="1.5"/>',runner:'<path d="M4 5h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2Z"/><path d="m7 10 3 2-3 2m5 0h5"/>',right:'<path d="m9 6 6 6-6 6"/>',go:'<path d="M4 12h16m-7-7 7 7-7 7"/>',check:'<path d="m4 12 5 5L20 6"/>',cpu:'<rect x="5" y="5" width="14" height="14" rx="2"/><path d="M9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3"/><rect x="9" y="9" width="6" height="6" rx=".8"/>',copy:'<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>',refresh:'<path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><path d="M21 3v5h-5"/>',stop:'<rect x="6" y="6" width="12" height="12" rx="1.5" fill="currentColor" stroke="none"/>',plus:'<path d="M12 5v14M5 12h14"/>',paperclip:'<path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/>',sliders:'<path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6"/>',panel:'<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/>',trash:'<path d="M3 6h18M8 6V4h8v2m-7 4v6m4-6v6M5 6l1 14h12l1-14"/>'}
 const icon=(id,size=16)=>`<svg aria-hidden="true" width="${size}" height="${size}" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" fill="none">${icons[id]||''}</svg>`
 const esc=s=>String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))
 const $=s=>document.querySelector(s),F=s=>`data-focus-id="${s}"`,CP=(id,c,l='Copy')=>`<div class="cmdRow"><code>${esc(c)}</code><button ${F(id)} class="copyBtn" data-copy="${esc(c)}">${icon('copy',13)}<span>${l}</span></button></div>`,$$=s=>[...document.querySelectorAll(s)]
@@ -61,13 +39,13 @@ return [{id:'t-'+Date.now().toString(36),title:'New conversation',messages:[]}]
 }
 function saveThreads(){
 try{
-const cur=state.threads.find(t=>t.id===state.activeThreadId)
+const cur=S.threads.find(t=>t.id===S.activeThreadId)
 if(cur){
-cur.messages=state.chatMessages.slice(-40)
+cur.messages=S.chatMessages.slice(-40)
 const firstUser=cur.messages.find(m=>m.role==='user')
 if(firstUser)cur.title=firstUser.content.slice(0,38)+(firstUser.content.length>38?'...':'')
 }
-localStorage.setItem(THREAD_KEY,JSON.stringify(state.threads.slice(0,30)))
+localStorage.setItem(THREAD_KEY,JSON.stringify(S.threads.slice(0,30)))
 }catch(_){}
 }
 const tabsMap={overview:'Overview',runner:'Chat',models:'Models',mesh:'Mesh',fleet:'Fleet',evolve:'Evolve'}
@@ -1188,8 +1166,8 @@ S.uiAuthReq=false;S.status=st;if(md)S.modelsData=md;if(fl)S.fleetData=fl;if(ev)S
 const lc=hl&&hl.loopback_client
 if(lc===false)S.loopbackClient=S.autoCode=S.allowMcp=false
 else if(lc===true)S.loopbackClient=true
-const du=hl&&hl.default_server_url
-if(du&&S.runnerUrl==='http://127.0.0.1:8080'&&!S.runnerOnline){S.runnerUrl=du;sp=1}
+const du=hl&&hl.configured_server_url
+if(du&&!S.runnerOnline){if(S.runnerUrl==='http://127.0.0.1:8080')S.runnerUrl=du;sp=1}
 S.meshPeers=pr&&AA(pr.peers)?pr.peers:[]
 S.mcpServers=mc&&AA(mc.servers)?mc.servers:[]
 if(ev&&typeof ev.best_roof_pct==='number'&&ev.best_roof_pct>=98&&ev.best_roof_pct<=100)S.candidate=NM(ev.best_roof_pct.toFixed(1))
@@ -1253,11 +1231,9 @@ paint()
 async function routerModelAct(action,modelId){
 const base=S.runnerUrl.replace(/\/+$/,'').replace(/\/v1$/,'')
 try{
-const url=new URL(base)
-if(!['localhost','127.0.0.1','[::1]'].includes(url.hostname))return
-await fetch(base+'/models/'+(action==='unload'?'unload':'load'),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({model:modelId})})
-}catch(_){}
-probeRunner()
+await postJson('/api/runner/models',{server_url:base,action:action==='unload'?'unload':'load',model:modelId})
+await probeRunner()
+}catch(e){S.runnerStats='Router '+action+' failed: '+E(e);paint()}
 }
 async function loadSdk(force){
 if(S.sdkLoading||(S.sdk&&!force))return

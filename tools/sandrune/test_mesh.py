@@ -571,6 +571,57 @@ class TestSandruneMesh(unittest.TestCase):
                             expected_pinned_ip=case["expected_pinned_ip"],
                         )
 
+    def test_discover_mesh_peers_suppresses_offline_mdns_ghost_with_online_tailnet_twin(self) -> None:
+        mdns_twin = {
+            "id": "lan-twin",
+            "host": "192.168.1.75",
+            "port": 46810,
+            "scheme": "http",
+            "transport": "lan",
+            "base_url": "http://192.168.1.75:46810",
+            "name": "Mesh Twin",
+            "tailnet_ip": "100.64.0.42",
+            "source": "mdns",
+        }
+        mdns_solo = {
+            "id": "lan-solo",
+            "host": "192.168.1.99",
+            "port": 46810,
+            "scheme": "http",
+            "transport": "lan",
+            "base_url": "http://192.168.1.99:46810",
+            "name": "Solo Box",
+            "source": "mdns",
+        }
+        ts_online = {
+            "id": "ts-twin",
+            "host": "100.64.0.42",
+            "port": 46796,
+            "scheme": "http",
+            "transport": "tailnet",
+            "base_url": "http://100.64.0.42:46796",
+            "name": "Mesh Twin",
+            "source": "tailnet",
+        }
+
+        def _fake_probe(cand, timeout_s=1.0):
+            out = dict(cand)
+            out["status"] = "online" if cand["host"] == "100.64.0.42" else "offline"
+            out["latency_ms"] = 12.0 if out["status"] == "online" else None
+            return out
+
+        with mock.patch.object(mesh, "load_saved_peers", return_value=[]), \
+                mock.patch.object(mesh, "parse_env_peers", return_value=[]), \
+                mock.patch.object(mesh, "discover_mdns_peers", return_value=[mdns_twin, mdns_solo]), \
+                mock.patch.object(mesh, "discover_tailnet_candidates", return_value=[ts_online]), \
+                mock.patch.object(mesh, "probe_mesh_peer", side_effect=_fake_probe):
+            res = mesh.discover_mesh_peers(include_mdns=True, include_tailnet=True, include_local=False)
+
+        ids = {p["id"] for p in res}
+        self.assertIn("ts-twin", ids)
+        self.assertNotIn("lan-twin", ids)
+        self.assertIn("lan-solo", ids)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2670,6 +2670,34 @@ def discover_mesh_peers(
             if res["status"] in ("online", "auth_required") or res["source"] in ("saved", "mdns", "env"):
                 probed.append(res)
 
+    # Suppress offline LAN mDNS ghosts whose matching Tailnet peer is already online.
+    online_tailnet_ips = {
+        str(p.get("host") or "")
+        for p in probed
+        if p.get("transport") == "tailnet" and p.get("status") in ("online", "auth_required")
+    }
+    online_tailnet_names = {
+        str(p.get("name") or "").strip().lower()
+        for p in probed
+        if p.get("transport") == "tailnet"
+        and p.get("status") in ("online", "auth_required")
+        and str(p.get("name") or "").strip()
+    }
+    if online_tailnet_ips or online_tailnet_names:
+        probed = [
+            p
+            for p in probed
+            if not (
+                p.get("source") == "mdns"
+                and p.get("transport") == "lan"
+                and p.get("status") == "offline"
+                and (
+                    str(p.get("tailnet_ip") or "") in online_tailnet_ips
+                    or str(p.get("name") or "").strip().lower() in online_tailnet_names
+                )
+            )
+        ]
+
     rank_status = {"online": 0, "auth_required": 1, "offline": 2}
     rank_transport = {"loopback": 0, "tailnet": 1, "lan": 2}
     probed.sort(
