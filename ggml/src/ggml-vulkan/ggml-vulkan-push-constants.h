@@ -941,11 +941,13 @@ struct vk_op_gated_delta_net_push_constants {
     uint32_t neq1, rq3;
     float scale;
     uint32_t K;
+    uint32_t S_v;
     uint32_t n_pend, keep;     // replay: pending tokens per seq, write the state after the replay
     uint32_t spk1, spk2, spk3; // replay: pend_k, pend_v and pend_gb strides in floats
     uint32_t spv1, spv2, spv3;
     uint32_t spg1, spg2, spg3;
 };
+static_assert(sizeof(vk_op_gated_delta_net_push_constants) <= 128, "gdn push constants exceed 128B Vulkan limit");
 
 struct vk_op_gated_delta_net_prologue_push_constants {
     uint32_t H;
@@ -972,6 +974,7 @@ struct vk_op_gated_delta_net_prologue_push_constants {
     uint32_t dt_off;
     uint32_t a_off;
     uint32_t state_out_off; // misalign of the state_out binding (snapshot tail, or the fused cache view)
+    uint32_t S_v;
 };
 static_assert(sizeof(vk_op_gated_delta_net_prologue_push_constants) <= 128, "gdn prologue push constants exceed 128B Vulkan limit");
 

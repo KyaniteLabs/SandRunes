@@ -13,13 +13,13 @@
 // Folds RMS_NORM+SCALE on q and k, ADD(alpha,dt)+SOFTPLUS+MUL(a) on g, and SIGMOID on beta
 // directly into the GATED_DELTA_NET kernel across all Vulkan subgroup sizes and S_V values.
 
-layout(constant_id = 0) const uint S_V = 128;
+layout(constant_id = 0) const uint S_K = 128;
 layout(constant_id = 1) const uint SUBGROUP_SIZE = 32;
 layout(constant_id = 2) const uint LANES_PER_COLUMN = 32;
 layout(constant_id = 3) const bool PACKED_ROWS = false;
 
 const uint COLS_PER_WG   = SUBGROUP_SIZE / LANES_PER_COLUMN;
-const uint ROWS_PER_LANE = S_V / LANES_PER_COLUMN;
+const uint ROWS_PER_LANE = S_K / LANES_PER_COLUMN;
 
 uint row_index(uint r, uint lane) {
     if (PACKED_ROWS) {
@@ -56,6 +56,7 @@ layout(push_constant) uniform Parameters {
     uint dt_off;
     uint a_off;
     uint state_out_off;
+    uint S_v;
 };
 
 layout(binding = 0, std430) readonly  buffer QBuf     { float data_q[];     };
@@ -122,10 +123,11 @@ void main() {
     const uint lane    = gl_SubgroupInvocationID % LANES_PER_COLUMN;
     const uint col     = gl_WorkGroupID.z * COLS_PER_WG + (gl_SubgroupInvocationID / LANES_PER_COLUMN);
 
+    const bool col_valid = (col < S_v);
     const uint iq1 = head_id % neq1;
     const uint iq3 = seq_id / rq3;
 
-    const uint state_size = S_V * S_V;
+    const uint state_size = S_K * S_v;
     const uint state_base = (seq_id * H + head_id) * state_size;
 
     const float dt_h = data_dt[dt_off + head_id];
@@ -133,10 +135,10 @@ void main() {
 
     float s_shard[ROWS_PER_LANE];
     [[unroll]] for (uint r = 0u; r < ROWS_PER_LANE; ++r) {
-        s_shard[r] = data_state[state_off + state_base + col * S_V + row_index(r, lane)];
+        s_shard[r] = col_valid ? data_state[state_off + state_base + col * S_K + row_index(r, lane)] : 0.0;
     }
 
-    uint attn_off = (seq_id * n_tokens * H + head_id) * S_V;
+    uint attn_off = (seq_id * n_tokens * H + head_id) * S_v;
 
     for (uint t = 0u; t < n_tokens; ++t) {
         const uint qk_base = iq3 * sq3 + t * sq2 + iq1 * sq1;
@@ -157,8 +159,8 @@ void main() {
             q_sq = fma(qv, qv, q_sq);
         }
 
-        const float scale_k = inversesqrt(reduce_partial(k_sq) / float(S_V) + pro_eps);
-        const float scale_q = inversesqrt(reduce_partial(q_sq) / float(S_V) + pro_eps);
+        const float scale_k = inversesqrt(reduce_partial(k_sq) / float(S_K) + pro_eps);
+        const float scale_q = inversesqrt(reduce_partial(q_sq) / float(S_K) + pro_eps);
         [[unroll]] for (uint r = 0u; r < ROWS_PER_LANE; ++r) {
             k_reg[r] = (k_reg[r] * scale_k) * pro_qk_scale;
             q_reg[r] = (q_reg[r] * scale_q) * pro_qk_scale;
@@ -171,7 +173,7 @@ void main() {
         const float sp_val    = (alpha_val > 20.0) ? alpha_val : log(1.0 + exp(alpha_val));
         const float g_val     = exp(sp_val * a_h);
 
-        const float v_val = data_v[v_base + col];
+        const float v_val = col_valid ? data_v[v_base + col] : 0.0;
 
         float kv_shard = 0.0;
         [[unroll]] for (uint r = 0u; r < ROWS_PER_LANE; ++r) {
@@ -187,14 +189,16 @@ void main() {
         }
         const float attn_col = reduce_partial(attn_partial);
 
-        if (lane == 0u) {
+        if (lane == 0u && col_valid) {
             data_dst[dst_off + attn_off + col] = attn_col * scale;
         }
 
-        attn_off += S_V * H;
+        attn_off += S_v * H;
     }
 
-    [[unroll]] for (uint r = 0u; r < ROWS_PER_LANE; ++r) {
-        data_state_out[state_out_off + state_base + col * S_V + row_index(r, lane)] = s_shard[r];
+    if (col_valid) {
+        [[unroll]] for (uint r = 0u; r < ROWS_PER_LANE; ++r) {
+            data_state_out[state_out_off + state_base + col * S_K + row_index(r, lane)] = s_shard[r];
+        }
     }
 }

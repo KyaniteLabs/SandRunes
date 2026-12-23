@@ -11,7 +11,7 @@
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_NV_cooperative_matrix2 : require
 
-// Chunked gated-delta-net prefill (non-KDA, S_v == D == 128, K == 1).
+// Chunked gated-delta-net prefill (non-KDA, D == S_k == 128, S_v % V == 0, K == 1).
 // BF16 hi/lo products use FP32 accumulators.
 #define OPD bfloat16_t
 
@@ -105,7 +105,7 @@ float ScaleCarry(const in uint32_t r, const in uint32_t c, const in float elem) 
 float StoreOut(const in uint32_t r, const in uint32_t c, const in float elem,
                const in uint32_t out_base, const in uint32_t valid) {
     if (c < valid) {
-        data_dst[out_base + c * (p.H * D) + r] = elem;
+        data_dst[out_base + c * (p.H * p.S_v) + r] = elem;
     }
     return elem;
 }
@@ -238,8 +238,8 @@ void main() {
     const uint k_base = iq3 * p.sk3 + iq1 * p.sk1;
     const uint v_base = seq_id * p.sv3 + head_id * p.sv1 + v0;
     const uint gb_base = seq_id * p.sb3 + head_id * p.sb1;
-    const uint state_base = (seq_id * p.H + head_id) * (D * D) + v0 * D;
-    const uint out_base = (seq_id * p.n_tokens * p.H + head_id) * D + v0;
+    const uint state_base = (seq_id * p.H + head_id) * (D * p.S_v) + v0 * D;
+    const uint out_base = (seq_id * p.n_tokens * p.H + head_id) * p.S_v + v0;
 
     // Transposing the state-side products gives them V=32 rows with C=16 columns.
     // It is kept as one [V x KT] block per K-tile.
@@ -340,7 +340,7 @@ void main() {
             coopMatLoad(pl, sh_pl, 0, C, COL);
             PRODUCT(base_r, xh, xl, ph, pl);
         }
-        coopMatPerElementNV(base_r, base_r, StoreOut, out_base + t0 * (p.H * D), valid);
+        coopMatPerElementNV(base_r, base_r, StoreOut, out_base + t0 * (p.H * p.S_v), valid);
 
         coopmat<OPD, WG, V, C, MUA> xh, xl;
         coopMatLoad(xh, sh_sh, 0, LDP, ROW);

@@ -82,6 +82,7 @@ TEXT_MODEL_MAP: dict[str, str] = {
     "DistilBertForSequenceClassification": "bert",
     "DistilBertModel": "bert",
     "DomynEdgeForCausalLM": "domynedge",
+    "Dory2ForCausalLM": "dory2",
     "Dots1ForCausalLM": "dots1",
     "Dots3NoteForCausalLM": "dots3",
     "Dots3NoteForConditionalGeneration": "dots3",
