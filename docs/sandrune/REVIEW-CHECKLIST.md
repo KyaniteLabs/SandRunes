@@ -49,3 +49,9 @@ When adding or modifying a fused op in `ggml-vulkan.cpp`:
 - **Approved modern benchmark models:** Use `Qwen4-35B`, `Qwen3.8-27B`, or the smaller `Qwen3.5` line for Qwen runs, and latest `Gemma4` for Gemma runs (plus `MiniCPM5-15B-A2.5B`, `Bonsai-27B`, `LFM3`). Use an older Qwen/Gemma generation only when no equivalent size exists in those lines, and state the reason explicitly.
 - **Independent multi-seat verification:** Route critical engine, inference, and harness changes through at least two independent review seats; adjudicate every finding against live code and tests before merging.
 - **Pre-run host verification:** Before remote benchmarks or host troubleshooting, verify live target connectivity, check AC/battery power state on portable hosts so thermal throttling does not skew measurements, and verify local model cache sizes (`du -sh`) rather than assuming metadata directories hold full weights.
+
+## 7. Control-Plane Single Source of Truth and Operator Journey Gates
+
+- **Versioned routing logic:** Keep Auto routing policy, utility-role exclusion, system-turn normalization, concurrency semaphores, and attribution headers inside `tools/sandrune/`. Avoid out-of-tree wrapper scripts exceeding 20 lines that fork routing behavior away from the Web UI, CLI, or TUI.
+- **Operator-journey acceptance:** Treat raw HTTP API probes as insufficient for user-facing changes. Run `python3 tools/sandrune/operator_journey_gate.py` against the Web UI, `sandrune chat`, `sandrune-tui --once`, and deployed host git-SHA parity before claiming readiness.
+- **Safe transfers and cleanup:** Use `python3 tools/sandrune/fleet_ops.py` checks (`check-route` and `safe-rm`) before bulk transfers or staging removals so overlay WAN hairpins, `ssh -n` stdin swallowing, and symlink-targeted deletions fail closed.
