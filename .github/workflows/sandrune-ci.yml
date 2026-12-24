@@ -302,7 +302,7 @@ jobs:
         run: |
           npx -y npm@11.21.3 install --no-audit --no-fund
           npx tsc -p tsconfig.json
-          node --test tests/control-origin.test.mjs
+          npx -y npm@11.21.3 test
 
   chat-ui:
     needs: changes
