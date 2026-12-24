@@ -377,6 +377,8 @@ static vk_buffer ggml_vk_create_buffer_dmabuf(vk_device & device, size_t size,
         vk::MemoryAllocateInfo alloc_info { mem_req.size, memory_type_idx };
         alloc_info.setPNext(&import_info);
         buf->device_memory = device->device.allocateMemory(alloc_info);
+        // A successful Vulkan fd import transfers ownership to the driver.
+        exp.dmabuf_fd = -1;
         buf->memory_property_flags = chosen_flags;
     } catch (const vk::SystemError & e) {
         GGML_LOG_WARN("ggml_vulkan: dma-buf import failed (%s), using fallback\n", e.what());
@@ -385,9 +387,7 @@ static vk_buffer ggml_vk_create_buffer_dmabuf(vk_device & device, size_t size,
         return {};
     }
 
-    // The import owns its own reference; drop exported fds but keep the CPU mapping in exp.
-    ggml_vk_dmabuf::close_fd(exp.dmabuf_fd);
-    exp.dmabuf_fd = -1;
+    // Release our memfd; the imported dma-buf fd now belongs to Vulkan.
     ggml_vk_dmabuf::close_fd(exp.memfd);
     exp.memfd = -1;
 
