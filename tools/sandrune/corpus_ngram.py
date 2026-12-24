@@ -187,6 +187,10 @@ class CorpusNgramCache:
         added = 0
         n_tok = len(clean)
         # Store context prefix of length 1..ngram_max mapped to the following token.
+        # Buckets touched this call that may exceed max_next_per_key are re-checked at the
+        # end, so the trailing prune pass costs O(dirty) per sequence instead of a full
+        # O(len(table)) scan; untouched buckets are already bounded by the previous pass.
+        dirty: set[tuple[int, ...]] = set()
         for pos in range(1, n_tok):
             nxt = clean[pos]
             max_order = min(self.ngram_max, pos)
@@ -199,9 +203,12 @@ class CorpusNgramCache:
                 bucket[nxt] = min(_MAX_INT32, bucket.get(nxt, 0) + 1)
                 if len(bucket) > self.max_next_per_key * 2:
                     self._table[key] = self._prune_next(bucket)
+                elif len(bucket) > self.max_next_per_key:
+                    dirty.add(key)
                 added += 1
-        for key, bucket in list(self._table.items()):
-            if len(bucket) > self.max_next_per_key:
+        for key in dirty:
+            bucket = self._table.get(key)
+            if bucket is not None and len(bucket) > self.max_next_per_key:
                 self._table[key] = self._prune_next(bucket)
         self._prune_table()
         self._sources_ingested += 1
