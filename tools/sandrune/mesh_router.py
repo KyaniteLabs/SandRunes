@@ -6625,8 +6625,6 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
                 self.send_header("X-Sandrune-Node", _sanitize_text(meta.get("node", ""), 64))
                 self.send_header("X-Sandrune-Call-Id", _sanitize_text(meta.get("call_id", ""), 48))
                 self.send_header("X-Sandrune-Link", _sanitize_text(meta.get("link_mode", ""), 24))
-                for hk, hv in policy_hdrs_m.items():
-                    self.send_header(_sanitize_text(hk, 64), _sanitize_text(hv, 160))
                 if meta.get("failover"):
                     self.send_header("X-Sandrune-Failover", _sanitize_text(meta["failover"], 96))
                 self.send_header("Connection", "close")
@@ -6702,11 +6700,6 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json(400, {"error": _sanitize_text(exc, 120)})
                 return
             topo = srv.get_topology()
-            policy_hdrs_o: dict[str, str] = {}
-            if srv.policy_router is not None:
-                oai_req, policy_hdrs_o, req_model_o = srv.policy_router.prepare_request(path, oai_req, topo["nodes"])
-                if req_model_o:
-                    oai_req["model"] = req_model_o
             route = _read_hdr(self.headers, _HDR_ROUTE, _LEGACY_HDR_ROUTE) or "auto"
             prio = normalize_priority(_read_hdr(self.headers, _HDR_PRIORITY, _LEGACY_HDR_PRIORITY))
             client = _read_hdr(self.headers, _HDR_CLIENT, _LEGACY_HDR_CLIENT) or "ollama-compat"
