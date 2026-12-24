@@ -2,6 +2,7 @@ export type SandRunesPriority = "interactive" | "normal" | "batch" | "P0" | "P1"
 
 export interface SandRunesClientOptions {
   baseUrl?: string;
+  /** Explicit trusted control endpoint for split-port setups; never inferred from a 404. */
   controlUrl?: string;
   apiKey?: string;
   defaultPriority?: SandRunesPriority;
@@ -43,7 +44,6 @@ export class SandRunesError extends Error {
 export class SandRunesClient {
   private readonly baseUrl: string;
   private readonly controlUrl?: string;
-  private discoveredControlUrl?: string;
   private readonly apiKey?: string;
   private readonly defaultPriority?: SandRunesPriority;
   private readonly defaultRoute?: string;
@@ -86,20 +86,6 @@ export class SandRunesClient {
     return headers;
   }
 
-  private siblingControlUrl(): string | undefined {
-    try {
-      const parsed = new URL(this.baseUrl);
-      if (parsed.port !== "8080") return undefined;
-      parsed.port = "8088";
-      parsed.pathname = "";
-      parsed.search = "";
-      parsed.hash = "";
-      return parsed.toString().replace(/\/+$/, "");
-    } catch {
-      return undefined;
-    }
-  }
-
   private async doRequestJson<T = Record<string, unknown>>(
     base: string,
     method: string,
@@ -132,30 +118,9 @@ export class SandRunesClient {
     opts?: { priority?: SandRunesPriority; route?: string; extra?: Record<string, string> },
   ): Promise<T> {
     const isControl = path.startsWith("/v1/mesh/") || path.startsWith("/v1/sandrune/");
-    const base = isControl ? (this.controlUrl ?? this.discoveredControlUrl ?? this.baseUrl) : this.baseUrl;
-    try {
-      return await this.doRequestJson<T>(base, method, path, body, opts);
-    } catch (err) {
-      if (
-        isControl &&
-        err instanceof SandRunesError &&
-        err.status === 404 &&
-        this.controlUrl === undefined &&
-        this.discoveredControlUrl === undefined
-      ) {
-        const sibling = this.siblingControlUrl();
-        if (sibling) {
-          try {
-            const retryRes = await this.doRequestJson<T>(sibling, method, path, body, opts);
-            this.discoveredControlUrl = sibling;
-            return retryRes;
-          } catch {
-            throw err;
-          }
-        }
-      }
-      throw err;
-    }
+    // Never infer a different origin from a 404 or replay a control request.
+    const base = isControl ? (this.controlUrl ?? this.baseUrl) : this.baseUrl;
+    return this.doRequestJson<T>(base, method, path, body, opts);
   }
 
   health() {

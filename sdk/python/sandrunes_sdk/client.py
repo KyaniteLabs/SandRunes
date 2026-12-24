@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import urllib.error
 import urllib.request
-from urllib.parse import urlparse, urlunparse
 from typing import Any, Iterator
 
 _CONTROL_PATH_PREFIXES = ("/v1/mesh/", "/v1/sandrune/")
@@ -44,7 +43,6 @@ class SandRunesClient:
             self.control_url: str | None = ctrl
         else:
             self.control_url = None
-        self._discovered_control_url: str | None = None
         self.api_key = api_key
         self.timeout = float(timeout)
         self.default_priority = default_priority
@@ -72,13 +70,6 @@ class SandRunesClient:
         if extra:
             hdrs.update(extra)
         return hdrs
-
-    def _sibling_control_url(self) -> str | None:
-        parsed = urlparse(self.base_url)
-        if parsed.port != 8080 or not parsed.hostname:
-            return None
-        host = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
-        return urlunparse((parsed.scheme, f"{host}:8088", "", "", "", "")).rstrip("/")
 
     def _do_request_json(
         self,
@@ -124,20 +115,10 @@ class SandRunesClient:
     ) -> dict[str, Any]:
         data = json.dumps(payload).encode("utf-8") if payload is not None else None
         is_control = path.startswith(_CONTROL_PATH_PREFIXES)
-        base = (self.control_url or self._discovered_control_url or self.base_url) if is_control else self.base_url
-        try:
-            return self._do_request_json(base, method, path, data, priority=priority, route=route, extra_headers=extra_headers)
-        except SandRunesError as exc:
-            if is_control and exc.status == 404 and self.control_url is None and self._discovered_control_url is None:
-                sibling = self._sibling_control_url()
-                if sibling:
-                    try:
-                        res = self._do_request_json(sibling, method, path, data, priority=priority, route=route, extra_headers=extra_headers)
-                    except SandRunesError:
-                        raise exc
-                    self._discovered_control_url = sibling
-                    return res
-            raise
+        # Never infer a different origin from a 404 or replay a control request.
+        # Callers must explicitly choose a trusted control_url for split-port setups.
+        base = (self.control_url or self.base_url) if is_control else self.base_url
+        return self._do_request_json(base, method, path, data, priority=priority, route=route, extra_headers=extra_headers)
 
     def health(self) -> dict[str, Any]:
         return self._request_json("GET", "/health")
