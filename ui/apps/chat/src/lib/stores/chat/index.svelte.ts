@@ -919,6 +919,10 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 			this.activity.localEnded(convId);
 			this.setChatReasoning(convId, false);
 		}
+		// streamConnectionState is global for the active conversation and is only ever written by
+		// connection callbacks, so it outlives its stream: an ended or fresh pipe must reset it,
+		// or the resume banner renders "Reconnecting..." with no stream attached
+		this.streamConnectionState = StreamConnectionState.STREAMING;
 	}
 
 	setChatReasoning(convId: string, reasoning: boolean): void {

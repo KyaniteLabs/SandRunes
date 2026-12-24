@@ -665,49 +665,7 @@ def check_structural_invariants(errors: list[str], pkg_ver: str | None) -> None:
     # 4. AST-verify loopback-only ENTRY guards in ui_server.py (P2-32: reject dead/late guards)
     ui_srv = REPO / "tools/sandrune/ui_server.py"
     if ui_srv.is_file():
-        tree = ast.parse(ui_srv.read_text(encoding="utf-8"), filename=str(ui_srv))
-        fn_nodes = {
-            node.name: node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)
-        }
-
-        ui_issues: list[str] = []
-        if not _has_entry_guard(
-            fn_nodes.get("create_ui_server"), 6, {"_is_loopback_bind_host"},
-            allow_raise_only=True, require_negated=True,
-        ):
-            ui_issues.append("create_ui_server missing early 'if not _is_loopback_bind_host' raise guard")
-        if not _has_entry_guard(
-            fn_nodes.get("_peer_allowed"), 5, {"_is_loopback_peer"}, require_negated=False,
-        ) or not _has_entry_guard(
-            fn_nodes.get("_peer_allowed"), 5, {"allow_tailnet"}, require_negated=True,
-        ):
-            ui_issues.append("_peer_allowed missing early '_is_loopback_peer' / 'if not allow_tailnet' fail-closed guards")
-        for handler in (
-            "_handle_read",
-            "_handle_code_post",
-            "_handle_chat_stream",
-            "_handle_peers_post",
-            "_handle_mesh_control_post",
-            "_handle_auth_login",
-            "_handle_auth_logout",
-            "_handle_mcp_post",
-            "_handle_sessions_post",
-        ):
-            # Code Mode and the MCP bridge are loopback-ONLY: the tailnet-aware _peer_allowed fallback
-            # must never substitute for the strict _is_loopback_peer gate on these two handlers.
-            loopback_only = handler in ("_handle_code_post", "_handle_mcp_post")
-            targets = {"_is_loopback_peer"} if loopback_only else {"_is_loopback_peer", "_peer_allowed"}
-            label = "_is_loopback_peer" if loopback_only else "_is_loopback_peer/_peer_allowed"
-            if not _has_entry_guard(fn_nodes.get(handler), 1, targets, require_negated=True):
-                ui_issues.append(f"{handler} missing first-statement 'if not {label}' return guard")
-        if not _has_entry_guard(
-            fn_nodes.get("_handle_stt"), 3, {"client_address"}, require_neq=True,
-        ):
-            ui_issues.append("_handle_stt missing early 'client_address != ...' return guard")
-        if ui_issues:
-            fail(errors, "ui_server.py loopback entry-guard check failed: " + "; ".join(ui_issues))
-        else:
-            ok("ui_server.py loopback/tailnet bind & peer entry-guard invariants verified by AST")
+        check_ui_server_entry_guards(ui_srv, errors)
 
     # 5. AST-verify fail-closed ENTRY guards on the Node beacon and router HTTP handlers.
     #    Methods are looked up inside their named class so do_GET/do_POST of different handlers never collide.
@@ -1096,6 +1054,212 @@ def check_ui_v62_semantic_parity(errors: list[str]) -> None:
         ok("UI v6.2 semantic parity, mobile Documents+Engram wiring, and Web GUI endpoint contracts verified")
 
 
+def check_python_hygiene(errors: list[str]) -> None:
+    """CONTRIBUTING.md naming + whitespace rules as executable checks:
+    Python filenames are lowercase underscores; no trailing whitespace in
+    tools/sandrune Python sources (new files included)."""
+    bad_names = [
+        p.name for p in sorted((REPO / "tools/sandrune").rglob("*.py"))
+        if not re.fullmatch(r"[a-z0-9_]+", p.stem)
+    ]
+    if bad_names:
+        fail(errors, "Python filenames must be lowercase underscores: " + ", ".join(bad_names))
+    else:
+        ok("tools/sandrune Python filenames are lowercase underscores")
+
+    trailing: list[str] = []
+    for p in sorted((REPO / "tools/sandrune").rglob("*.py")):
+        try:
+            for i, line in enumerate(p.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+                if line != line.rstrip():
+                    trailing.append(f"{p.relative_to(REPO)}:{i}")
+                    if len(trailing) >= 5:
+                        break
+        except OSError:
+            continue
+        if len(trailing) >= 5:
+            break
+    if trailing:
+        fail(errors, "Trailing whitespace in tools/sandrune Python sources: " + ", ".join(trailing) + " ...")
+    else:
+        ok("tools/sandrune Python sources have no trailing whitespace")
+
+def _has_shared_guard_entry(fn: ast.FunctionDef | None, require_loopback_only: bool = False) -> bool:
+    """Entry via the shared _guard_json_post prologue: either
+    `body = self._guard_json_post(...)` + `if body is None: return`, or
+    `if self._guard_json_post(...) is None: return`. Loopback-strict routes must pass
+    loopback_only=True. The shared guard itself is checked separately below."""
+    if fn is None:
+        return False
+    stmts = _non_doc_body(fn)
+    if not stmts:
+        return False
+    first = stmts[0]
+    if isinstance(first, ast.Assign) and isinstance(first.value, ast.Call) \
+            and isinstance(first.value.func, ast.Attribute) and first.value.func.attr == "_guard_json_post":
+        call = first.value
+        tail = stmts[1] if len(stmts) > 1 else None
+    elif isinstance(first, ast.If) and isinstance(first.test, ast.Compare) \
+            and isinstance(first.test.ops[0], ast.Is) \
+            and isinstance(first.test.comparators[0], ast.Constant) \
+            and first.test.comparators[0].value is None \
+            and isinstance(first.test.left, ast.Call) \
+            and isinstance(first.test.left.func, ast.Attribute) \
+            and first.test.left.func.attr == "_guard_json_post":
+        call = first.test.left
+        tail = first
+    else:
+        return False
+    if require_loopback_only:
+        strict = any(
+            kw.arg == "loopback_only" and isinstance(kw.value, ast.Constant) and kw.value.value is True
+            for kw in call.keywords
+        )
+        if not strict:
+            return False
+    if isinstance(tail, ast.If) and isinstance(tail.test, ast.Compare) \
+            and isinstance(tail.test.ops[0], ast.Is) \
+            and isinstance(tail.test.comparators[0], ast.Constant) \
+            and tail.test.comparators[0].value is None:
+        return _body_exits(tail.body)
+    return False
+
+
+def _first_attr_idx(stmts: list[ast.stmt], attr: str) -> int:
+    """Index of the first statement that touches `.<attr>`, or -1."""
+    for idx, stmt in enumerate(stmts):
+        if any(isinstance(n, ast.Attribute) and n.attr == attr for n in ast.walk(stmt)):
+            return idx
+    return -1
+
+
+def _assigned_names(stmt: ast.stmt) -> set[str]:
+    if isinstance(stmt, ast.Assign):
+        return {t.id for t in stmt.targets if isinstance(t, ast.Name)}
+    if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+        return {stmt.target.id}
+    return set()
+
+
+def _returns_none(stmts: list[ast.stmt]) -> bool:
+    return bool(stmts) and isinstance(stmts[-1], ast.Return) and (
+        stmts[-1].value is None
+        or (isinstance(stmts[-1].value, ast.Constant) and stmts[-1].value.value is None)
+    )
+
+
+def _shared_guard_prologue_issues(fn: ast.FunctionDef) -> list[str]:
+    """Invariants of _guard_json_post itself: `loopback_only` selects the peer gate, a denied peer
+    returns, same-origin is checked before tailnet auth, a failed auth is raised on before the body
+    is read, and a _RequestError is answered and reported as None."""
+    stmts = _non_doc_body(fn)
+    issues: list[str] = []
+    gate = stmts[0].value if stmts and isinstance(stmts[0], ast.Assign) else None
+    gate_ok = (
+        isinstance(gate, ast.IfExp)
+        and isinstance(gate.test, ast.Name)
+        and gate.test.id == "loopback_only"
+        and _has_name_or_attr(gate.body, {"_is_loopback_peer"})
+        and _has_name_or_attr(gate.orelse, {"_peer_allowed"})
+    )
+    if not gate_ok:
+        issues.append("_guard_json_post missing 'loopback_only' choice between _is_loopback_peer and _peer_allowed")
+    elif not _has_entry_guard(fn, 2, {"allowed"}, require_negated=True):
+        issues.append("_guard_json_post missing fail-closed 'if not allowed' return guard")
+    try_idx = next((i for i, s in enumerate(stmts) if isinstance(s, ast.Try)), -1)
+    if try_idx < 0:
+        issues.append("_guard_json_post missing its _RequestError try block")
+        return issues
+    if _first_attr_idx(stmts[:try_idx], "_read_json_object") >= 0:
+        issues.append("_guard_json_post must not read the body before same-origin and tailnet auth")
+    block = stmts[try_idx].body
+    i_origin = _first_attr_idx(block, "_require_same_origin_json_post")
+    i_auth = _first_attr_idx(block, "_check_tailnet_auth")
+    i_read = _first_attr_idx(block, "_read_json_object")
+    if not 0 <= i_origin < i_auth:
+        issues.append("_guard_json_post must call _require_same_origin_json_post before _check_tailnet_auth")
+    i_auth_gate = -1
+    if i_auth >= 0:
+        names = _assigned_names(block[i_auth])
+        i_auth_gate = next(
+            (
+                i
+                for i in range(i_auth + 1, len(block))
+                if isinstance(block[i], ast.If)
+                and _has_name_or_attr(block[i].test, names)
+                and _body_exits(block[i].body)
+            ),
+            -1,
+        )
+    if not i_auth < i_auth_gate < i_read:
+        issues.append("_guard_json_post must raise on a failed _check_tailnet_auth before _read_json_object")
+    caught = [
+        h for h in stmts[try_idx].handlers if h.type is not None and _has_name_or_attr(h.type, {"_RequestError"})
+    ]
+    if not caught:
+        issues.append("_guard_json_post must catch _RequestError")
+    for handler in caught:
+        if _first_attr_idx(handler.body, "_send_json") < 0 or not _returns_none(handler.body):
+            issues.append("_guard_json_post must answer a _RequestError with _send_json and return None")
+    return issues
+
+
+# Every handler whose first statement must be a peer gate. The flag is True for the loopback-ONLY
+# routes (Code Mode, the MCP bridge, the runner-models proxy): there the tailnet-aware
+# _peer_allowed fallback must never substitute for the strict _is_loopback_peer gate.
+_UI_PEER_GATED_HANDLERS: tuple[tuple[str, bool], ...] = (
+    ("_handle_read", False),
+    ("_handle_code_post", True),
+    ("_handle_chat_stream", False),
+    ("_handle_peers_post", False),
+    ("_handle_mesh_control_post", False),
+    ("_handle_auth_login", False),
+    ("_handle_auth_logout", False),
+    ("_handle_mcp_post", True),
+    ("_handle_sessions_post", False),
+    ("_handle_failover_drill_post", False),
+    ("_handle_runner_models_post", True),
+)
+
+
+def check_ui_server_entry_guards(ui_srv: Path, errors: list[str]) -> None:
+    """AST-verify the loopback/tailnet ENTRY guards in one ui_server.py (P2-32: reject dead/late guards)."""
+    tree = ast.parse(ui_srv.read_text(encoding="utf-8"), filename=str(ui_srv))
+    fn_nodes = {node.name: node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)}
+
+    ui_issues: list[str] = []
+    if not _has_entry_guard(
+        fn_nodes.get("create_ui_server"), 6, {"_is_loopback_bind_host"},
+        allow_raise_only=True, require_negated=True,
+    ):
+        ui_issues.append("create_ui_server missing early 'if not _is_loopback_bind_host' raise guard")
+    if not _has_entry_guard(
+        fn_nodes.get("_peer_allowed"), 5, {"_is_loopback_peer"}, require_negated=False,
+    ) or not _has_entry_guard(
+        fn_nodes.get("_peer_allowed"), 5, {"allow_tailnet"}, require_negated=True,
+    ):
+        ui_issues.append("_peer_allowed missing early '_is_loopback_peer' / 'if not allow_tailnet' fail-closed guards")
+    for handler, loopback_only in _UI_PEER_GATED_HANDLERS:
+        targets = {"_is_loopback_peer"} if loopback_only else {"_is_loopback_peer", "_peer_allowed"}
+        label = "_is_loopback_peer" if loopback_only else "_is_loopback_peer/_peer_allowed"
+        if not (
+            _has_entry_guard(fn_nodes.get(handler), 1, targets, require_negated=True)
+            or _has_shared_guard_entry(fn_nodes.get(handler), require_loopback_only=loopback_only)
+        ):
+            ui_issues.append(f"{handler} missing first-statement 'if not {label}' return guard")
+    shared_guard = fn_nodes.get("_guard_json_post")
+    if shared_guard is not None:
+        ui_issues.extend(_shared_guard_prologue_issues(shared_guard))
+    if not _has_entry_guard(
+        fn_nodes.get("_handle_stt"), 3, {"client_address"}, require_neq=True,
+    ):
+        ui_issues.append("_handle_stt missing early 'client_address != ...' return guard")
+    if ui_issues:
+        fail(errors, "ui_server.py loopback entry-guard check failed: " + "; ".join(ui_issues))
+    else:
+        ok("ui_server.py loopback/tailnet bind & peer entry-guard invariants verified by AST")
+
+
 def check_git_diff_and_ascii(errors: list[str], base: str) -> None:
     ref_res = run(["git", "rev-parse", "--verify", "--quiet", f"{base}^{{commit}}"])
     if ref_res.returncode != 0:
@@ -1441,6 +1605,7 @@ def main() -> int:
     check_ui_v62_semantic_parity(errors)
     check_ci_unit_coverage(errors)
     check_shift_left_v1_guardrails(errors)
+    check_python_hygiene(errors)
     check_git_diff_and_ascii(errors, args.base)
 
     if errors:
