@@ -85,4 +85,9 @@ struct llama_cparams {
     std::array<uint8_t, 32> kloop_v3_plan_digest = {}; // SHA-256 binding adapter + model + plan + role + scoring + RoPE
     uint8_t                 kloop_v3_role        = 0;  // 0 = production, 1 = probe
     uint32_t                kloop_v3_score_mode  = 0;  // 0 = fixed, 1 = entropy+margin, 2 = halt_head
+
+    // Dory 2.0 active loop count (0 = model.n_loops) and recurrent state types.
+    uint32_t       dory2_active_loops = 0;
+    enum ggml_type type_r             = GGML_TYPE_F32;
+    enum ggml_type type_s             = GGML_TYPE_F32;
 };

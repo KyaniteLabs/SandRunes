@@ -66,6 +66,7 @@ SERVE_BOOL_FLAG_ENVS = (
     ("--kv-crosslayer", "SANDRUNE_KV_CROSSLAYER"),
     ("--spec-tree", "SANDRUNE_SPEC_TREE"),
     ("--self-spec", "SANDRUNE_SELF_SPEC"),
+    ("--loop-draft", "SANDRUNE_LOOP_DRAFT"),
     ("--vocab-shortlist", "SANDRUNE_VOCAB_SHORTLIST"),
     ("--dense-early-exit", "SANDRUNE_DENSE_EARLY_EXIT"),
     ("--vk-tc-select", "SANDRUNE_VK_TC_SELECT"),
@@ -233,7 +234,7 @@ class TestPlanRegistry(unittest.TestCase):
 class TestServeTier13Flags(unittest.TestCase):
     def setUp(self) -> None:
         self._td = tempfile.TemporaryDirectory()
-        self.root = Path(self._td.name)
+        self.root = Path(self._td.name).resolve()
         self.model = self.root / "Qwen3-4B-Q4_K_M.gguf"
         _write_minimal_gguf(self.model)
         self.bdir = _make_fake_bin_dir(self.root, ("llama-server", "llama-bench"))
@@ -382,7 +383,7 @@ class TestRouterChatCodeFlags(unittest.TestCase):
     def test_cmd_router_validates_and_exports_cascade_config(self) -> None:
         cli = _load_cli()
         with tempfile.TemporaryDirectory() as td:
-            cfg = Path(td) / "cascade.json"
+            cfg = Path(td).resolve() / "cascade.json"
             cfg.write_text("{}", encoding="utf-8")
             link = Path(td) / "cascade_link.json"
             link.symlink_to(cfg)

@@ -13,7 +13,9 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cerrno>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iomanip>
@@ -76,6 +78,8 @@ const std::map<std::string, common_speculative_type> common_speculative_type_fro
     {"draft-simple",   COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE},
     {"draft-eagle3",   COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3},
     {"draft-mtp",      COMMON_SPECULATIVE_TYPE_DRAFT_MTP},
+    {"loop-draft",     COMMON_SPECULATIVE_TYPE_DRAFT_LOOP},
+    {"loop_draft",     COMMON_SPECULATIVE_TYPE_DRAFT_LOOP},
     {"draft-dflash",   COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH},
     {"draft-dspark",   COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK},
     {"draft-dflash2",  COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2},
@@ -3556,8 +3560,314 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
     }
 };
 
+static bool common_speculative_parse_loop_draft_k(
+        const char * raw,
+        uint32_t & out,
+        std::string & err) {
+    out = 1;
+    if (raw == nullptr || raw[0] == '\0') {
+        return true;
+    }
+    for (const char * p = raw; *p != '\0'; ++p) {
+        if (*p < '0' || *p > '9') {
+            err = std::string("invalid value for SANDRUNE_LOOP_DRAFT_K: expected integer in [1, 31], got '") + raw + "'";
+            return false;
+        }
+    }
+    char * endp = nullptr;
+    errno = 0;
+    const unsigned long val = std::strtoul(raw, &endp, 10);
+    if (endp == raw || *endp != '\0' || errno != 0 || val < 1ul || val > 31ul) {
+        err = std::string("invalid value for SANDRUNE_LOOP_DRAFT_K: expected integer in [1, 31], got '") + raw + "'";
+        return false;
+    }
+    out = static_cast<uint32_t>(val);
+    return true;
+}
+
+// Dory 2.0 self-speculative loop_draft (SP-02): drafts k_draft < k_verify using the
+// target model's weights and shares device Input-Block I outputs with ctx_tgt.
+struct common_speculative_impl_draft_loop : public common_speculative_impl {
+    common_params_speculative_draft params;
+    common_batch batch;
+    std::vector<common_sampler_ptr> smpls;
+    std::vector<common_params_sampling> smpls_cfg;
+    std::vector<self_spec_loop_controller> ctls;
+    std::vector<std::vector<int32_t>> last_draft_tokens;
+    uint32_t n_in = 0;
+    uint32_t n_rec = 0;
+    uint32_t n_out = 0;
+    uint32_t k_draft = 1;
+    uint32_t k_verify = 1;
+    bool last_loop_kv = false;
+
+    common_speculative_impl_draft_loop(const common_params_speculative & params, uint32_t n_seq)
+        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_LOOP, n_seq,
+                std::max<int32_t>(1, params.draft.n_max > 0 ? params.draft.n_max : 4))
+        , params(params.draft)
+    {
+        auto * ctx_tgt = this->params.ctx_tgt;
+        auto * ctx_dft = this->params.ctx_dft;
+        GGML_ASSERT(ctx_tgt && ctx_dft && "loop-draft requires ctx_tgt and ctx_dft");
+
+        const bool is_d2 = llama_model_dory2_params(
+                llama_get_model(ctx_tgt), &n_in, &n_rec, &n_out, &k_verify, &last_loop_kv);
+        GGML_ASSERT(is_d2 && k_verify >= 2 && "loop-draft requires a Dory 2.0 model with n_loops >= 2");
+
+        std::string k_err;
+        if (!common_speculative_parse_loop_draft_k(std::getenv("SANDRUNE_LOOP_DRAFT_K"), k_draft, k_err)) {
+            throw std::runtime_error(k_err);
+        }
+        if (k_draft >= k_verify) {
+            throw std::runtime_error("SANDRUNE_LOOP_DRAFT_K must be strictly less than model n_loops");
+        }
+        this->params.n_max = std::min<int32_t>(this->n_max, self_spec_loop_config::k_max_draft_len);
+        this->n_max = this->params.n_max;
+
+        batch = common_batch(ctx_dft);
+
+        smpls.resize(n_seq);
+        for (auto & smpl : smpls) {
+            common_params_sampling sparams;
+            sparams.no_perf  = false;
+            sparams.top_k    = 10;
+            sparams.samplers.assign(1, COMMON_SAMPLER_TYPE_TOP_K);
+            smpl.reset(common_sampler_init(llama_get_model(ctx_dft), sparams));
+        }
+
+        ctls.resize(n_seq);
+        last_draft_tokens.resize(n_seq);
+        for (auto & ctl : ctls) {
+            self_spec_loop_config lcfg;
+            lcfg.input_layers     = static_cast<int32_t>(n_in);
+            lcfg.recurrent_layers = static_cast<int32_t>(n_rec);
+            lcfg.output_layers    = static_cast<int32_t>(n_out);
+            lcfg.k_draft          = static_cast<int32_t>(k_draft);
+            lcfg.k_verify         = static_cast<int32_t>(k_verify);
+            lcfg.draft_len        = this->n_max;
+            lcfg.min_draft_len    = 1;
+            lcfg.max_draft_len    = this->n_max;
+            lcfg.kv_mode          = last_loop_kv ? self_spec_loop_kv_mode::LAST_LOOP : self_spec_loop_kv_mode::PER_LOOP;
+            const self_spec_status st = ctl.init(lcfg);
+            GGML_ASSERT(st == self_spec_status::OK);
+        }
+
+        SPC_INF("loop-draft enabled (k_draft=%u, k_verify=%u, n_max=%d, last_loop_kv=%d)\n",
+                k_draft, k_verify, this->n_max, last_loop_kv ? 1 : 0);
+    }
+
+    void begin(llama_seq_id seq_id, const llama_tokens & /*prompt*/) override {
+        common_sampler_reset(smpls[seq_id].get());
+        last_draft_tokens[seq_id].clear();
+        (void) ctls[seq_id].reset(0);
+        llama_dory2_loop_draft_reset(params.ctx_dft);
+    }
+
+    bool process(const common_batch & batch_in) override {
+        auto * ctx_dft = params.ctx_dft;
+        llama_dory2_loop_draft_reset(ctx_dft);
+        batch.clear();
+        const int32_t n_tokens = batch_in.size();
+        for (int32_t k = 0; k < n_tokens; ++k) {
+            const auto & t = batch_in.tokens[k];
+            const bool output = (k == n_tokens - 1);
+            if (t.id != LLAMA_TOKEN_NULL) {
+                const int32_t idx = batch.add(t.id, t.pos[0], t.seq_id, output);
+                if (t.embd.data) {
+                    batch.set_embd(idx, t.embd);
+                }
+            } else {
+                batch.add_embd(t.embd, t.pos.data(), t.seq_id, output);
+            }
+        }
+        if (batch.size() == 0) {
+            return true;
+        }
+        const int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        if (ret != 0) {
+            SPC_ERR("loop-draft process decode failed, ret = %d\n", ret);
+            return false;
+        }
+        return true;
+    }
+
+    void draft(common_speculative_draft_params_vec & dparams) override {
+        auto * ctx_dft = params.ctx_dft;
+        int n_drafting = 0;
+        std::vector<bool> drafting(n_seq, false);
+        std::vector<int32_t> planned_n(n_seq, 0);
+        std::vector<common_speculative_confidence_tracker> conf(
+                n_seq, common_speculative_confidence_tracker(params.p_min, params.p_cum_min));
+
+        llama_seq_id sole_seq = -1;
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            auto & dp = dparams[seq_id];
+            if (!dp.drafting) {
+                continue;
+            }
+            n_drafting++;
+            sole_seq = seq_id;
+            drafting[seq_id] = true;
+            last_draft_tokens[seq_id].clear();
+            if (!params.probabilistic) {
+                dp.result_q = nullptr;
+            }
+            if (dp.result_q) {
+                spec_retune(smpls, smpls_cfg, llama_get_model(ctx_dft), seq_id, dp.temp, dp.seed);
+            } else {
+                common_sampler_reset(smpls[seq_id].get());
+            }
+            const int32_t cap = std::min<int32_t>(
+                    dp.n_max > 0 ? dp.n_max : this->n_max,
+                    std::min<int32_t>(this->n_max, self_spec_loop_config::k_max_draft_len));
+            planned_n[seq_id] = std::max<int32_t>(1, cap);
+            auto & ctl = ctls[seq_id];
+            if (ctl.is_draft_pending()) {
+                (void) ctl.abort_draft();
+            }
+            if (ctl.committed_pos() != (int64_t) dp.pos0) {
+                (void) ctl.reset((int64_t) dp.pos0);
+            }
+            (void) ctl.plan_draft_step(planned_n[seq_id]);
+        }
+
+        if (n_drafting == 0) {
+            return;
+        }
+        const bool share_ok = (n_drafting == 1 && sole_seq >= 0 &&
+                llama_dory2_loop_draft_begin(ctx_dft, sole_seq, dparams[sole_seq].pos0));
+
+        batch.clear();
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            if (!drafting[seq_id]) {
+                continue;
+            }
+            const auto & dp = dparams[seq_id];
+            if (share_ok) {
+                llama_dory2_loop_draft_set_step(ctx_dft, 0, dp.id_last, dp.pos0);
+            }
+            batch.add(dp.id_last, dp.pos0, seq_id, true);
+        }
+
+        int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        if (ret != 0) {
+            SPC_ERR("loop-draft anchor decode returned %d\n", ret);
+            if (share_ok) {
+                llama_dory2_loop_draft_reset(ctx_dft);
+            }
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                if (drafting[seq_id]) {
+                    (void) ctls[seq_id].abort_draft();
+                }
+            }
+            return;
+        }
+
+        int i = 0;
+        while (n_drafting > 0) {
+            int i_batch = 0;
+            batch.clear();
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                if (!drafting[seq_id]) {
+                    continue;
+                }
+                auto * smpl = smpls[seq_id].get();
+                const llama_token id_sampled = common_sampler_sample(smpl, ctx_dft, i_batch, true);
+                ++i_batch;
+                const auto * cur_p = common_sampler_get_candidates(smpl, true);
+                auto & dp = dparams[seq_id];
+                const llama_token id = dp.result_q ? id_sampled : cur_p->data[0].id;
+                if (!conf[seq_id].step(cur_p->data[0].p)) {
+                    drafting[seq_id] = false;
+                    n_drafting--;
+                    continue;
+                }
+                common_sampler_accept(smpl, id, true);
+                dp.result->push_back(id);
+                last_draft_tokens[seq_id].push_back(static_cast<int32_t>(id));
+                if (dp.result_q) {
+                    dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
+                }
+                if ((int32_t) dp.result->size() >= planned_n[seq_id]) {
+                    drafting[seq_id] = false;
+                    n_drafting--;
+                    continue;
+                }
+                if (share_ok) {
+                    llama_dory2_loop_draft_set_step(ctx_dft, i + 1, id, dp.pos0 + i + 1);
+                }
+                batch.add(id, dp.pos0 + i + 1, seq_id, true);
+            }
+            if (batch.size() == 0) {
+                break;
+            }
+            ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+            if (ret != 0) {
+                SPC_ERR("loop-draft step %d decode returned %d\n", i, ret);
+                if (share_ok) {
+                    llama_dory2_loop_draft_reset(ctx_dft);
+                }
+                break;
+            }
+            ++i;
+        }
+
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            auto & dp = dparams[seq_id];
+            if (!dp.drafting) {
+                continue;
+            }
+            if (dp.result->size() < (size_t) params.n_min || dp.result->empty()) {
+                dp.result->clear();
+                last_draft_tokens[seq_id].clear();
+                (void) ctls[seq_id].abort_draft();
+                if (share_ok && seq_id == sole_seq) {
+                    llama_dory2_loop_draft_reset(ctx_dft);
+                }
+                continue;
+            }
+            const int32_t d_actual = static_cast<int32_t>(dp.result->size());
+            if (d_actual != planned_n[seq_id]) {
+                (void) ctls[seq_id].abort_draft();
+                (void) ctls[seq_id].plan_draft_step(d_actual);
+            }
+            if (share_ok && seq_id == sole_seq) {
+                (void) llama_dory2_loop_draft_finalize(
+                        ctx_dft, dp.result->back(), dp.pos0 + d_actual, seq_id);
+            }
+        }
+    }
+
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
+        if (is_other || seq_id < 0 || static_cast<size_t>(seq_id) >= ctls.size()) {
+            return;
+        }
+        auto & ctl = ctls[seq_id];
+        auto & drafted = last_draft_tokens[seq_id];
+        if (!ctl.is_draft_pending() || drafted.empty()) {
+            return;
+        }
+        const size_t d = drafted.size();
+        const size_t m = std::min<size_t>(n_accepted, d);
+        std::vector<int32_t> target(d + 1, 0);
+        for (size_t i = 0; i < m; ++i) {
+            target[i] = drafted[i];
+        }
+        if (m < d) {
+            target[m] = drafted[m] == 0 ? 1 : drafted[m] - 1;
+        }
+        const auto vplan = ctl.plan_verify_and_rollback(drafted, target);
+        if (vplan.status == self_spec_status::OK) {
+            (void) ctl.commit_verify(vplan);
+        } else {
+            (void) ctl.abort_draft();
+        }
+        drafted.clear();
+    }
+};
+
 static bool common_speculative_type_is_lookup(common_speculative_type type) {
-    static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 14);
+    static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 15);
     switch (type) {
         case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:
         case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K:
@@ -3572,11 +3882,12 @@ static bool common_speculative_type_is_lookup(common_speculative_type type) {
 }
 
 static bool common_speculative_type_is_model(common_speculative_type type) {
-    static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 14);
+    static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 15);
     switch (type) {
         case COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE:
         case COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3:
         case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:
+        case COMMON_SPECULATIVE_TYPE_DRAFT_LOOP:
         case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:
         case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
         case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:
@@ -3714,6 +4025,7 @@ std::string common_speculative_type_to_str(common_speculative_type type) {
         case COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE:   return "draft-simple";
         case COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3:   return "draft-eagle3";
         case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:      return "draft-mtp";
+        case COMMON_SPECULATIVE_TYPE_DRAFT_LOOP:     return "loop-draft";
         case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:   return "draft-dflash";
         case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:   return "draft-dspark";
         case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:  return "draft-dflash2";
@@ -3806,6 +4118,7 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
             case COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE:
             case COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3:
             case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:
+            case COMMON_SPECULATIVE_TYPE_DRAFT_LOOP:
             case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:
             case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
             case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:
@@ -4019,6 +4332,9 @@ common_speculative_init_result::common_speculative_init_result(
     const bool spec_mtp = std::find(params.speculative.types.begin(),
                                     params.speculative.types.end(),
                                     COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
+    const bool spec_loop = std::find(params.speculative.types.begin(),
+                                     params.speculative.types.end(),
+                                     COMMON_SPECULATIVE_TYPE_DRAFT_LOOP) != params.speculative.types.end();
 
     auto mparams = common_model_params_to_llama(params);
     auto cparams = common_context_params_to_llama(params);
@@ -4079,6 +4395,31 @@ common_speculative_init_result::common_speculative_init_result(
             return;
         }
 
+        pimpl->context.reset(ctx_dft);
+    } else if (spec_loop) {
+        uint32_t d2_loops = 0;
+        if (!llama_model_dory2_params(model_tgt, nullptr, nullptr, nullptr, &d2_loops, nullptr) || d2_loops < 2) {
+            LOG_ERR("%s: loop-draft requires a Dory 2.0 target model with n_loops >= 2\n", __func__);
+            return;
+        }
+        uint32_t k_draft = 1;
+        std::string k_err;
+        if (!common_speculative_parse_loop_draft_k(std::getenv("SANDRUNE_LOOP_DRAFT_K"), k_draft, k_err) ||
+            k_draft >= d2_loops) {
+            LOG_ERR("%s: invalid SANDRUNE_LOOP_DRAFT_K=%u for n_loops=%u (%s)\n",
+                    __func__, k_draft, d2_loops, k_err.c_str());
+            return;
+        }
+        cparams.ctx_type           = LLAMA_CONTEXT_TYPE_LOOP_DRAFT;
+        cparams.dory2_active_loops = k_draft;
+        cparams.ctx_other          = ctx_tgt;
+        LOG_INF("%s: creating Dory 2.0 loop-draft context (k_draft=%u, k_verify=%u)\n",
+                __func__, k_draft, d2_loops);
+        llama_context * ctx_dft = llama_init_from_model(model_tgt, cparams);
+        if (ctx_dft == nullptr) {
+            LOG_ERR("%s: failed to create loop-draft context\n", __func__);
+            return;
+        }
         pimpl->context.reset(ctx_dft);
     } else if (spec_mtp) {
         if (mtp_cells != 0) {
@@ -4160,6 +4501,8 @@ bool common_speculative_load_tier23_config_with_getenv(
     common_speculative_tier23_config parsed;
     if (!common_speculative_parse_tier23_flag("SANDRUNE_SPEC_TREE", getenv_fn("SANDRUNE_SPEC_TREE"), parsed.spec_tree, err) ||
         !common_speculative_parse_tier23_flag("SANDRUNE_SELF_SPEC", getenv_fn("SANDRUNE_SELF_SPEC"), parsed.self_spec, err) ||
+        !common_speculative_parse_tier23_flag("SANDRUNE_LOOP_DRAFT", getenv_fn("SANDRUNE_LOOP_DRAFT"), parsed.loop_draft, err) ||
+        !common_speculative_parse_loop_draft_k(getenv_fn("SANDRUNE_LOOP_DRAFT_K"), parsed.loop_draft_k, err) ||
         !common_speculative_parse_tier23_flag("SANDRUNE_VOCAB_SHORTLIST", getenv_fn("SANDRUNE_VOCAB_SHORTLIST"), parsed.vocab_shortlist, err) ||
         !common_speculative_parse_tier23_flag("SANDRUNE_DENSE_EARLY_EXIT", getenv_fn("SANDRUNE_DENSE_EARLY_EXIT"), parsed.dense_early_exit, err)) {
         out = common_speculative_tier23_config{};
@@ -4262,7 +4605,7 @@ common_speculative * common_speculative_init_with_getenv(
         };
 
         // when adding a new type - update here the logic above
-        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 14);
+        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 15);
 
         // this list here defines the priority of the speculators
         // the one with highest priority are listed first
@@ -4276,6 +4619,7 @@ common_speculative * common_speculative_init_with_getenv(
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3,   params.draft.ctx_dft != nullptr);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_MTP,      params.draft.ctx_dft != nullptr);
+        add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_LOOP,     params.draft.ctx_dft != nullptr);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH,   params.draft.ctx_dft != nullptr);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK,   params.draft.ctx_dft != nullptr);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2,  params.draft.ctx_dft != nullptr);
@@ -4298,6 +4642,10 @@ common_speculative * common_speculative_init_with_getenv(
             }
             case COMMON_SPECULATIVE_TYPE_DRAFT_MTP: {
                 impls.push_back(std::make_unique<common_speculative_impl_draft_mtp>(config.params, n_seq));
+                break;
+            }
+            case COMMON_SPECULATIVE_TYPE_DRAFT_LOOP: {
+                impls.push_back(std::make_unique<common_speculative_impl_draft_loop>(config.params, n_seq));
                 break;
             }
             case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:
@@ -4973,6 +5321,9 @@ void common_speculative_draft(common_speculative * spec) {
 
             if (spec->tier23_cfg.self_spec) {
                 (void) common_speculative_record_self_spec_draft(spec, seq_id, dp, result);
+            } else if (winner->type == COMMON_SPECULATIVE_TYPE_DRAFT_LOOP) {
+                std::lock_guard<std::mutex> lock(spec->tier23_stats_mu);
+                common_speculative_sat_add_u64(spec->tier23_stats.self_spec_draft_plans, 1);
             }
 
             if (spec->tier23_cfg.dense_early_exit) {
@@ -5167,6 +5518,10 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
 
         impl->accept(seq_id, n_accepted, false);
         impl->n_call_accept++;
+        if (impl->type == COMMON_SPECULATIVE_TYPE_DRAFT_LOOP) {
+            std::lock_guard<std::mutex> lock(spec->tier23_stats_mu);
+            common_speculative_sat_add_u64(spec->tier23_stats.self_spec_commits, 1);
+        }
     }
 
     // accept with the rest of the implementations, using is_other == true

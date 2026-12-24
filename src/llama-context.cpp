@@ -10,6 +10,7 @@
 #include "llama-memory-hybrid-idx.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
+#include "models/models.h"
 #include "llama-moe-cache.h"
 #include "llama-ext.h"
 #include "llama-sampler.h"
@@ -138,8 +139,9 @@ static void llama_verify_hadamard_graph(
 
 static llm_graph_type ctx_type_to_graph_type(llama_context_type ctx_type) {
     switch (ctx_type) {
-        case LLAMA_CONTEXT_TYPE_DEFAULT: return LLM_GRAPH_TYPE_DEFAULT;
-        case LLAMA_CONTEXT_TYPE_MTP    : return LLM_GRAPH_TYPE_DECODER_MTP;
+        case LLAMA_CONTEXT_TYPE_DEFAULT   : return LLM_GRAPH_TYPE_DEFAULT;
+        case LLAMA_CONTEXT_TYPE_MTP       : return LLM_GRAPH_TYPE_DECODER_MTP;
+        case LLAMA_CONTEXT_TYPE_LOOP_DRAFT: return LLM_GRAPH_TYPE_DEFAULT;
     }
     throw std::runtime_error("Unsupported ctx type");
 }
@@ -251,9 +253,12 @@ llama_context::llama_context(
     cparams.ctx_state_src            = nullptr;
     embd_layer_inp.resize(hparams.n_layer() + 1);
 
-    cparams.ctx_type          = params.ctx_type;
-    cparams.rope_scaling_type = params.rope_scaling_type;
-    cparams.pooling_type      = params.pooling_type;
+    cparams.ctx_type           = params.ctx_type;
+    cparams.rope_scaling_type  = params.rope_scaling_type;
+    cparams.pooling_type       = params.pooling_type;
+    cparams.dory2_active_loops = params.dory2_active_loops;
+    cparams.type_r             = params.type_r;
+    cparams.type_s             = params.type_s;
 
     cparams.n_ctx            = params.n_ctx           == 0    ? hparams.n_ctx_train           : params.n_ctx;
     cparams.rope_freq_base   = params.rope_freq_base  == 0.0f ? hparams.rope_freq_base_train  : params.rope_freq_base;
@@ -291,6 +296,22 @@ llama_context::llama_context(
         }
         cparams.ctx_other = params.ctx_other;
         LLAMA_LOG_INFO("%s: Qwen4 MTP reusing target token_embd.weight\n", __func__);
+    }
+
+    if (params.ctx_type == LLAMA_CONTEXT_TYPE_LOOP_DRAFT) {
+        if (model.arch != LLM_ARCH_DORY2) {
+            throw std::runtime_error("LLAMA_CONTEXT_TYPE_LOOP_DRAFT requires LLM_ARCH_DORY2");
+        }
+        const auto & d2 = static_cast<const llama_model_dory2 &>(model);
+        if (d2.n_loops < 2 || params.dory2_active_loops == 0 || params.dory2_active_loops >= d2.n_loops) {
+            throw std::runtime_error("LLAMA_CONTEXT_TYPE_LOOP_DRAFT requires n_loops >= 2 and 1 <= dory2_active_loops < n_loops");
+        }
+        if (params.ctx_other == nullptr) {
+            throw std::runtime_error("LLAMA_CONTEXT_TYPE_LOOP_DRAFT requires ctx_other (target context)");
+        }
+        cparams.ctx_other = params.ctx_other;
+        LLAMA_LOG_INFO("%s: Dory 2.0 loop_draft context active_loops=%u (target n_loops=%u)\n",
+                __func__, params.dory2_active_loops, d2.n_loops);
     }
 
     if (model.arch == LLM_ARCH_EAGLE3 || model.arch == LLM_ARCH_DFLASH) {
@@ -2260,7 +2281,52 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     // the new graph parameters
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
-    const auto gparams = graph_params(res, ubatch, mctx, gtype);
+    auto gparams = graph_params(res, ubatch, mctx, gtype);
+    bool dory2_disarm_on_exit = false;
+    bool dory2_counted_skip   = false;
+    if (model.arch == LLM_ARCH_DORY2) {
+        if (dory2_mode_cur == LLAMA_DORY2_MODE_RECORD_DRAFT ||
+            dory2_mode_cur == LLAMA_DORY2_MODE_RECORD_INPUT_ONLY) {
+            if (cparams.ctx_other && cparams.ctx_other->dory2_share_cache.allocated) {
+                gparams.dory2_mode       = dory2_mode_cur;
+                gparams.dory2_record_col = &dory2_record_col_cur;
+                gparams.dory2_share      = &cparams.ctx_other->dory2_share_cache;
+            }
+        } else if (dory2_share_cache.armed) {
+            bool match =
+                dory2_share_cache.allocated &&
+                ubatch.n_seqs == 1 &&
+                ubatch.embd == nullptr &&
+                ubatch.token != nullptr &&
+                (int32_t) ubatch.n_tokens == dory2_share_cache.n_cached &&
+                ubatch.seq_id != nullptr &&
+                ubatch.n_seq_id != nullptr &&
+                ubatch.n_seq_id[0] == 1 &&
+                ubatch.seq_id[0][0] == dory2_share_cache.seq_id &&
+                ubatch.pos != nullptr &&
+                ubatch.pos[0] == dory2_share_cache.base_pos;
+            if (match) {
+                for (uint32_t j = 0; j < ubatch.n_tokens; ++j) {
+                    if (ubatch.n_seq_id[j] != 1 ||
+                        ubatch.seq_id[j][0] != dory2_share_cache.seq_id ||
+                        ubatch.pos[j] != dory2_share_cache.base_pos + (llama_pos) j ||
+                        ubatch.token[j] != dory2_share_cache.tokens[j]) {
+                        match = false;
+                        break;
+                    }
+                }
+            }
+            dory2_disarm_on_exit = true;
+            if (match) {
+                gparams.dory2_mode  = LLAMA_DORY2_MODE_VERIFY_SKIP_INPUT;
+                gparams.dory2_share = &dory2_share_cache;
+                dory2_counted_skip  = true;
+            } else {
+                dory2_share_cache.disarm();
+                dory2_disarm_on_exit = false;
+            }
+        }
+    }
 
     // waits for the partner context if it used the shared compute buffers last,
     // the graph is no longer allocated if the partner reallocated them
@@ -2309,6 +2375,12 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     }
 
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+    if (dory2_disarm_on_exit) {
+        dory2_share_cache.disarm();
+        if (dory2_counted_skip && status == GGML_STATUS_SUCCESS) {
+            dory2_share_cache.n_skips.fetch_add(1, std::memory_order_acq_rel);
+        }
+    }
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
@@ -3964,6 +4036,9 @@ llm_graph_params llama_context::graph_params(
         /*.n_outputs   =*/ n_outputs,
         /*.kloop_probe_masked =*/ kloop_probe_masked_active,
         /*.kloop_probe_mask   =*/ &kloop_probe_row_mask,
+        /*.dory2_mode         =*/ LLAMA_DORY2_MODE_FULL,
+        /*.dory2_record_col   =*/ nullptr,
+        /*.dory2_share        =*/ nullptr,
         /*.cb          =*/ graph_get_cb(),
         /*.res         =*/ res,
     };
@@ -5348,6 +5423,7 @@ llama_context_params llama_context_default_params() {
         /*.kv_policy_path              =*/ nullptr,
         /*.type_r                      =*/ GGML_TYPE_F32,
         /*.type_s                      =*/ GGML_TYPE_F32,
+        /*.dory2_active_loops          =*/ 0,
     };
 
     return result;
@@ -5578,6 +5654,20 @@ static llama_context * llama_init_from_model_impl(
         (model->hparams.n_layer_nextn == 0 || model->hparams.router_layer >= 0)) {
         LLAMA_LOG_WARN("%s: context type MTP requested but model doesn't contain MTP layers\n", __func__);
         return nullptr;
+    }
+
+    if (params.ctx_type == LLAMA_CONTEXT_TYPE_LOOP_DRAFT) {
+        if (model->arch != LLM_ARCH_DORY2) {
+            LLAMA_LOG_WARN("%s: context type LOOP_DRAFT requires Dory 2.0 model\n", __func__);
+            return nullptr;
+        }
+        const auto & d2 = static_cast<const llama_model_dory2 &>(*model);
+        if (d2.n_loops < 2 || params.dory2_active_loops == 0 || params.dory2_active_loops >= d2.n_loops ||
+            params.ctx_other == nullptr) {
+            LLAMA_LOG_WARN("%s: context type LOOP_DRAFT invalid config (n_loops=%u, active=%u, ctx_other=%p)\n",
+                    __func__, d2.n_loops, params.dory2_active_loops, (const void *) params.ctx_other);
+            return nullptr;
+        }
     }
 
     try {
@@ -6347,4 +6437,218 @@ llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * c
 
 llama_context * llama_get_ctx_other(struct llama_context * ctx) {
     return ctx->get_cparams().ctx_other;
+}
+
+bool llama_context::dory2_share_cache_alloc() {
+    if (model.arch != LLM_ARCH_DORY2) {
+        return false;
+    }
+    if (dory2_share_cache.allocated) {
+        return true;
+    }
+    synchronize();
+
+    const auto & d2 = static_cast<const llama_model_dory2 &>(model);
+    const uint32_t n_in = d2.n_input;
+    size_t n_tensors = 1; // input_h
+    for (uint32_t il = 0; il < n_in; ++il) {
+        const char kind = d2.pattern[il];
+        if (kind == '*' || kind == 'M') {
+            n_tensors += 2;
+        }
+    }
+
+    ggml_init_params params = {
+        /*.mem_size   =*/ n_tensors * ggml_tensor_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    dory2_share_cache.ctx.reset(ggml_init(params));
+    dory2_share_cache.input_k.assign(n_in, nullptr);
+    dory2_share_cache.input_v.assign(n_in, nullptr);
+    dory2_share_cache.input_r.assign(n_in, nullptr);
+    dory2_share_cache.input_s.assign(n_in, nullptr);
+
+    const int64_t max_cols = llama_dory2_input_share_cache::k_max_cols;
+    dory2_share_cache.input_h = ggml_new_tensor_2d(
+            dory2_share_cache.ctx.get(), GGML_TYPE_F32, model.hparams.n_embd, max_cols);
+    ggml_set_name(dory2_share_cache.input_h, "dory2_share_input_h");
+
+    for (uint32_t il = 0; il < n_in; ++il) {
+        const char kind = d2.pattern[il];
+        if (kind == '*') {
+            dory2_share_cache.input_k[il] = ggml_new_tensor_2d(
+                    dory2_share_cache.ctx.get(), GGML_TYPE_F32, model.hparams.n_embd_k_gqa(il), max_cols);
+            dory2_share_cache.input_v[il] = ggml_new_tensor_2d(
+                    dory2_share_cache.ctx.get(), GGML_TYPE_F32, model.hparams.n_embd_v_gqa(il), max_cols);
+            ggml_format_name(dory2_share_cache.input_k[il], "dory2_share_k_%u", il);
+            ggml_format_name(dory2_share_cache.input_v[il], "dory2_share_v_%u", il);
+        } else if (kind == 'M') {
+            dory2_share_cache.input_r[il] = ggml_new_tensor_2d(
+                    dory2_share_cache.ctx.get(), cparams.type_r, model.hparams.n_embd_r(), 1);
+            dory2_share_cache.input_s[il] = ggml_new_tensor_2d(
+                    dory2_share_cache.ctx.get(), cparams.type_s, model.hparams.n_embd_s(), 1);
+            ggml_format_name(dory2_share_cache.input_r[il], "dory2_share_r_%u", il);
+            ggml_format_name(dory2_share_cache.input_s[il], "dory2_share_s_%u", il);
+        }
+    }
+
+    ggml_backend_dev_t dev = model.dev_output();
+    ggml_backend_buffer_type_t buft = dev ? ggml_backend_dev_buffer_type(dev) : ggml_backend_cpu_buffer_type();
+    dory2_share_cache.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(dory2_share_cache.ctx.get(), buft));
+    if (!dory2_share_cache.buf) {
+        LLAMA_LOG_WARN("%s: failed to allocate Dory 2.0 input-share cache; falling back to FULL verify\n", __func__);
+        dory2_share_cache.ctx.reset();
+        dory2_share_cache.input_h = nullptr;
+        dory2_share_cache.input_k.clear();
+        dory2_share_cache.input_v.clear();
+        dory2_share_cache.input_r.clear();
+        dory2_share_cache.input_s.clear();
+        return false;
+    }
+
+    dory2_share_cache.dev       = dev;
+    dory2_share_cache.allocated = true;
+    dory2_share_cache.disarm();
+    LLAMA_LOG_INFO("%s: %10s Dory 2.0 input-share buffer size = %8.2f MiB (max_cols=%d)\n",
+            __func__,
+            ggml_backend_buffer_name(dory2_share_cache.buf.get()),
+            ggml_backend_buffer_get_size(dory2_share_cache.buf.get()) / 1024.0 / 1024.0,
+            (int) max_cols);
+    return true;
+}
+
+bool llama_context::dory2_loop_draft_begin(llama_seq_id seq_id, llama_pos base_pos) {
+    if (cparams.ctx_type != LLAMA_CONTEXT_TYPE_LOOP_DRAFT ||
+        model.arch != LLM_ARCH_DORY2 ||
+        cparams.ctx_other == nullptr ||
+        seq_id < 0 || base_pos < 0) {
+        return false;
+    }
+    auto * tgt = cparams.ctx_other;
+    if (!tgt->dory2_share_cache_alloc()) {
+        return false;
+    }
+    auto & sc = tgt->dory2_share_cache;
+    sc.disarm();
+    sc.recording = true;
+    sc.seq_id    = seq_id;
+    sc.base_pos  = base_pos;
+    sc.tokens.reserve(llama_dory2_input_share_cache::k_max_cols);
+    dory2_mode_cur       = LLAMA_DORY2_MODE_FULL;
+    dory2_record_col_cur = 0;
+    return true;
+}
+
+void llama_context::dory2_loop_draft_set_step(int32_t col, llama_token id, llama_pos pos) {
+    if (cparams.ctx_type != LLAMA_CONTEXT_TYPE_LOOP_DRAFT || cparams.ctx_other == nullptr) {
+        return;
+    }
+    auto & sc = cparams.ctx_other->dory2_share_cache;
+    if (!sc.recording || col < 0 || col >= llama_dory2_input_share_cache::k_max_cols ||
+        pos != sc.base_pos + (llama_pos) col || col != sc.n_cached) {
+        sc.disarm();
+        dory2_mode_cur = LLAMA_DORY2_MODE_FULL;
+        return;
+    }
+    sc.tokens.push_back(id);
+    sc.n_cached          = col + 1;
+    dory2_record_col_cur = col;
+    dory2_mode_cur       = LLAMA_DORY2_MODE_RECORD_DRAFT;
+}
+
+bool llama_context::dory2_loop_draft_finalize(llama_token last_draft_id, llama_pos pos, llama_seq_id seq_id) {
+    if (cparams.ctx_type != LLAMA_CONTEXT_TYPE_LOOP_DRAFT || cparams.ctx_other == nullptr) {
+        return false;
+    }
+    auto & sc = cparams.ctx_other->dory2_share_cache;
+    if (!sc.recording || !sc.allocated || seq_id != sc.seq_id ||
+        sc.n_cached <= 0 || sc.n_cached >= llama_dory2_input_share_cache::k_max_cols ||
+        pos != sc.base_pos + (llama_pos) sc.n_cached) {
+        sc.disarm();
+        dory2_mode_cur = LLAMA_DORY2_MODE_FULL;
+        return false;
+    }
+
+    const int32_t col = sc.n_cached;
+    sc.tokens.push_back(last_draft_id);
+    sc.n_cached = col + 1;
+
+    struct mode_guard {
+        llama_dory2_graph_mode & m;
+        ~mode_guard() { m = LLAMA_DORY2_MODE_FULL; }
+    } guard{ dory2_mode_cur };
+
+    dory2_record_col_cur = col;
+    dory2_mode_cur       = LLAMA_DORY2_MODE_RECORD_INPUT_ONLY;
+
+    llama_token    tok   = last_draft_id;
+    llama_pos      p     = pos;
+    int32_t        n_s   = 1;
+    llama_seq_id   s0    = seq_id;
+    llama_seq_id * s_ptr = &s0;
+    int8_t         lg    = 0;
+    llama_batch    b     = { 1, &tok, nullptr, &p, &n_s, &s_ptr, &lg };
+    const int32_t  rc    = decode(b);
+    if (rc != 0) {
+        sc.disarm();
+        return false;
+    }
+    synchronize();
+    sc.recording = false;
+    sc.armed     = true;
+    return true;
+}
+
+void llama_context::dory2_loop_draft_reset() {
+    dory2_mode_cur       = LLAMA_DORY2_MODE_FULL;
+    dory2_record_col_cur = 0;
+    if (cparams.ctx_other != nullptr && cparams.ctx_type == LLAMA_CONTEXT_TYPE_LOOP_DRAFT) {
+        cparams.ctx_other->dory2_share_cache.disarm();
+    } else {
+        dory2_share_cache.disarm();
+    }
+}
+
+bool llama_model_dory2_params(
+        const struct llama_model * model,
+        uint32_t * n_input,
+        uint32_t * n_recurrent,
+        uint32_t * n_output,
+        uint32_t * n_loops,
+        bool * last_loop_kv) {
+    if (!model || model->arch != LLM_ARCH_DORY2) {
+        return false;
+    }
+    const auto & d2 = static_cast<const llama_model_dory2 &>(*model);
+    if (n_input)      { *n_input      = d2.n_input; }
+    if (n_recurrent)  { *n_recurrent  = d2.n_recurrent; }
+    if (n_output)     { *n_output     = d2.n_output; }
+    if (n_loops)      { *n_loops      = d2.n_loops; }
+    if (last_loop_kv) { *last_loop_kv = d2.is_last_loop_kv; }
+    return true;
+}
+
+bool llama_dory2_loop_draft_begin(struct llama_context * ctx_dft, llama_seq_id seq_id, llama_pos base_pos) {
+    return ctx_dft ? ctx_dft->dory2_loop_draft_begin(seq_id, base_pos) : false;
+}
+
+void llama_dory2_loop_draft_set_step(struct llama_context * ctx_dft, int32_t col, llama_token id, llama_pos pos) {
+    if (ctx_dft) {
+        ctx_dft->dory2_loop_draft_set_step(col, id, pos);
+    }
+}
+
+bool llama_dory2_loop_draft_finalize(struct llama_context * ctx_dft, llama_token last_draft_id, llama_pos pos, llama_seq_id seq_id) {
+    return ctx_dft ? ctx_dft->dory2_loop_draft_finalize(last_draft_id, pos, seq_id) : false;
+}
+
+void llama_dory2_loop_draft_reset(struct llama_context * ctx_dft) {
+    if (ctx_dft) {
+        ctx_dft->dory2_loop_draft_reset();
+    }
+}
+
+uint64_t llama_dory2_get_input_block_skips(const struct llama_context * ctx) {
+    return ctx ? ctx->dory2_get_input_block_skips() : 0;
 }

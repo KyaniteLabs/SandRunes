@@ -8,6 +8,7 @@
 // note: almost all graphs require at least sqrtf, so include cmath globally
 #include <cmath>
 #include <map>
+#include <unordered_map>
 
 class llama_memory_hybrid_idx_context;
 
@@ -200,6 +201,7 @@ struct llama_model_dory2 : public llama_model_base {
     uint32_t n_input = 0, n_recurrent = 0, n_output = 0, n_loops = 0;
     uint32_t n_cond = 0, max_loops = 0, adapter_rank = 0;
     bool input_mixing = false;
+    bool is_last_loop_kv = false;
     std::string pattern;
     std::vector<uint32_t> physical;
     std::vector<uint32_t> cache_layer;
@@ -209,9 +211,12 @@ struct llama_model_dory2 : public llama_model_base {
     ggml_tensor * state_alpha = nullptr;
 
     mutable std::mutex static_cond_mutex;
-    mutable std::shared_ptr<const sandrune::dory2::StaticCondCache> static_cond_cache;
+    mutable std::unordered_map<uint32_t, std::shared_ptr<const sandrune::dory2::StaticCondCache>> static_cond_caches;
 
-    std::shared_ptr<const sandrune::dory2::StaticCondCache> get_static_cond_cache() const;
+    std::shared_ptr<const sandrune::dory2::StaticCondCache> get_static_cond_cache(uint32_t active_loops) const;
+    std::shared_ptr<const sandrune::dory2::StaticCondCache> get_static_cond_cache() const {
+        return get_static_cond_cache(n_loops);
+    }
 
     uint32_t graph_nodes_per_tensor() const override { return 64; }
     uint32_t n_layer_physical() const override { return pattern.size(); }
@@ -223,6 +228,7 @@ struct llama_model_dory2 : public llama_model_base {
 
     struct graph : public llm_build_delta_net_base {
         const llama_model_dory2 & model;
+        uint32_t active_loops = 0;
         std::shared_ptr<const sandrune::dory2::StaticCondCache> hoisted_cond;
         std::vector<ggml_tensor *> hoisted_entry_scale;
         std::vector<ggml_tensor *> hoisted_entry_beta;
@@ -232,11 +238,12 @@ struct llama_model_dory2 : public llama_model_base {
         std::vector<ggml_tensor *> hoisted_layer_beta;
         std::vector<ggml_tensor *> hoisted_layer_gate;
         std::vector<ggml_tensor *> hoisted_layer_adapter_gate;
+        ggml_tensor * dory2_col_idx = nullptr;
 
         graph(const llama_model_dory2 & model, const llm_graph_params & params);
         ggml_tensor * build_linear(const linear & layer, ggml_tensor * cur);
         ggml_tensor * build_condition(float progress, float budget);
-        ggml_tensor * build_layer(llm_graph_input_mem_hybrid * inp, ggml_tensor * cur, ggml_tensor * condition, int il);
+        ggml_tensor * build_layer(llm_graph_input_mem_hybrid * inp, ggml_tensor * cur, ggml_tensor * condition, int il, int cond_il);
         ggml_tensor * build_gdp(llm_graph_input_rs * inp, ggml_tensor * cur, int il);
     };
 };

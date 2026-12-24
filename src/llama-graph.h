@@ -5,6 +5,7 @@
 #include "llama-hparams.h"
 #include "llama-adapter.h"
 
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <vector>
@@ -911,6 +912,47 @@ using llm_graph_cb = std::function<void(const llama_ubatch & ubatch, ggml_tensor
 
 class llm_graph_result;
 
+// Device-resident Dory 2.0 Input-Block I cache shared between a loop-draft context
+// and its target context so batched verification skips Input-Block compute.
+enum llama_dory2_graph_mode : uint8_t {
+    LLAMA_DORY2_MODE_FULL              = 0,
+    LLAMA_DORY2_MODE_RECORD_DRAFT      = 1,
+    LLAMA_DORY2_MODE_RECORD_INPUT_ONLY = 2,
+    LLAMA_DORY2_MODE_VERIFY_SKIP_INPUT = 3,
+};
+
+struct llama_dory2_input_share_cache {
+    static constexpr int32_t k_max_cols = 33; // k_max_draft_len (32) + 1 anchor token
+
+    ggml_context_ptr        ctx;
+    ggml_backend_buffer_ptr buf;
+    ggml_backend_dev_t      dev = nullptr;
+
+    ggml_tensor * input_h = nullptr;      // F32 [n_embd, k_max_cols]
+    std::vector<ggml_tensor *> input_k;   // [n_input] F32 [n_head_kv*n_embd_head_k, k_max_cols]
+    std::vector<ggml_tensor *> input_v;   // [n_input] F32 [n_head_kv*n_embd_head_v, k_max_cols]
+    std::vector<ggml_tensor *> input_r;   // [n_input] type_r [n_embd_r, 1]
+    std::vector<ggml_tensor *> input_s;   // [n_input] type_s [n_embd_s, 1]
+
+    bool                     allocated = false;
+    bool                     recording = false;
+    bool                     armed     = false;
+    llama_seq_id             seq_id    = -1;
+    llama_pos                base_pos  = -1;
+    int32_t                  n_cached  = 0;
+    std::vector<llama_token> tokens;
+    std::atomic<uint64_t>    n_skips{0};
+
+    void disarm() {
+        recording = false;
+        armed     = false;
+        seq_id    = -1;
+        base_pos  = -1;
+        n_cached  = 0;
+        tokens.clear();
+    }
+};
+
 struct llm_graph_params {
     const llama_model * model = nullptr;
 
@@ -956,6 +998,11 @@ struct llm_graph_params {
 
     bool                       kloop_probe_masked = false;
     const std::vector<float> * kloop_probe_mask   = nullptr;
+
+    // Dory 2.0 loop_draft mode and shared device Input-Block cache.
+    llama_dory2_graph_mode                dory2_mode       = LLAMA_DORY2_MODE_FULL;
+    const int64_t *                       dory2_record_col = nullptr;
+    const llama_dory2_input_share_cache * dory2_share      = nullptr;
 
     llm_graph_cb cb;
 
@@ -1029,7 +1076,10 @@ struct llm_graph_params {
             cparams.kloop_v3_role        != other.cparams.kloop_v3_role       ||
             cparams.kloop_v3_score_mode  != other.cparams.kloop_v3_score_mode ||
             cparams.kloop_v3_plan_digest != other.cparams.kloop_v3_plan_digest ||
-            kloop_probe_masked           != other.kloop_probe_masked) {
+            kloop_probe_masked           != other.kloop_probe_masked           ||
+            cparams.dory2_active_loops   != other.cparams.dory2_active_loops   ||
+            dory2_mode                   != other.dory2_mode                   ||
+            dory2_share                  != other.dory2_share) {
             return false;
         }
 
@@ -1235,6 +1285,10 @@ struct llm_graph_context {
 
     bool                       kloop_probe_masked = false;
     const std::vector<float> * kloop_probe_mask   = nullptr;
+
+    llama_dory2_graph_mode                dory2_mode       = LLAMA_DORY2_MODE_FULL;
+    const int64_t *                       dory2_record_col = nullptr;
+    const llama_dory2_input_share_cache * dory2_share      = nullptr;
 
     // MO-01: opt-in dynamic per-token MoE expert-k confidence gating (disabled when <= 0)
     float                      moe_k_conf_thresh  = 0.0f;
@@ -1520,6 +1574,13 @@ struct llm_graph_context {
             ggml_tensor * sinks, // [n_head_q]
             ggml_tensor * v_mla, // [n_embd_head_v_mla, n_embd_head_v, n_head_v] // TODO: remove
                   float   kq_scale,
+                    int   il) const;
+
+    // Store pre-computed K/V into the attention cache without computing Q*K^T (used by Dory 2.0 loop_draft).
+    void build_attn_store_kv_only(
+            llm_graph_input_attn_kv * inp,
+            ggml_tensor * k_cur, // [n_embd_head_k, n_head_kv, n_tokens]
+            ggml_tensor * v_cur, // [n_embd_head_v, n_head_kv, n_tokens]
                     int   il) const;
 
     llm_graph_input_attn_k  * build_attn_inp_k() const;

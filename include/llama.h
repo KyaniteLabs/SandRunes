@@ -224,8 +224,9 @@ extern "C" {
     };
 
     enum llama_context_type {
-        LLAMA_CONTEXT_TYPE_DEFAULT = 0,
-        LLAMA_CONTEXT_TYPE_MTP     = 1,
+        LLAMA_CONTEXT_TYPE_DEFAULT    = 0,
+        LLAMA_CONTEXT_TYPE_MTP        = 1,
+        LLAMA_CONTEXT_TYPE_LOOP_DRAFT = 2,
     };
 
     // the head on the block of a DFlash draft model
@@ -452,6 +453,9 @@ extern "C" {
         // data type for recurrent/hybrid-recurrent state caches (default: GGML_TYPE_F32; allowed: F32, BF16, F16)
         enum ggml_type type_r; // conv state (R)
         enum ggml_type type_s; // recurrent state (S)
+
+        // Dory 2.0 active recurrent loop count for loop-draft contexts (0 = use model default n_loops)
+        uint32_t dory2_active_loops;
     };
 
     struct llama_model_tensor_override {
@@ -1311,6 +1315,36 @@ extern "C" {
 
     // The paired context (llama_context_params::ctx_other), e.g. the target context of a draft context; may be nullptr
     LLAMA_API struct llama_context * llama_get_ctx_other(struct llama_context * ctx);
+
+    // Dory 2.0 self-speculative loop_draft metadata and device Input-Block I sharing.
+    LLAMA_API bool llama_model_dory2_params(
+            const struct llama_model * model,
+            uint32_t * n_input,
+            uint32_t * n_recurrent,
+            uint32_t * n_output,
+            uint32_t * n_loops,
+            bool * last_loop_kv);
+
+    LLAMA_API bool llama_dory2_loop_draft_begin(
+            struct llama_context * ctx_dft,
+            llama_seq_id seq_id,
+            llama_pos base_pos);
+
+    LLAMA_API void llama_dory2_loop_draft_set_step(
+            struct llama_context * ctx_dft,
+            int32_t col,
+            llama_token id,
+            llama_pos pos);
+
+    LLAMA_API bool llama_dory2_loop_draft_finalize(
+            struct llama_context * ctx_dft,
+            llama_token last_draft_id,
+            llama_pos pos,
+            llama_seq_id seq_id);
+
+    LLAMA_API void llama_dory2_loop_draft_reset(struct llama_context * ctx_dft);
+
+    LLAMA_API uint64_t llama_dory2_get_input_block_skips(const struct llama_context * ctx);
 
     //
     // backend sampling API [EXPERIMENTAL]
