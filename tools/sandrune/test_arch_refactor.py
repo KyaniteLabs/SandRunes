@@ -193,55 +193,31 @@ class TestCodeModeCapabilities(unittest.TestCase):
         self.assertTrue(code_mode.is_code_mode_usable(allow_unsandboxed=True))
 
 
-class TestPythonSdkControlFallback(unittest.TestCase):
-    def test_sibling_404_retry_and_caching(self) -> None:
+class TestPythonSdkControlOrigin(unittest.TestCase):
+    def test_control_404_does_not_discover_or_replay(self) -> None:
         client = SandRunesClient("http://127.0.0.1:8080", default_route="coding")
         calls: list[tuple[str, str, str, dict[str, str]]] = []
 
         def fake_do(base, method, path, data, *, priority=None, route=None, extra_headers=None):
             hdrs = client._headers(priority=priority, route=route, extra=extra_headers)
             calls.append((base, method, path, hdrs))
-            if base == "http://127.0.0.1:8080" and path == "/v1/mesh/topology":
-                raise SandRunesError("not found", status=404)
-            if base == "http://127.0.0.1:8088" and path == "/v1/mesh/topology":
-                return {"nodes": []}
-            if path == "/v1/models":
-                raise SandRunesError("not found", status=404)
-            return {"ok": True}
+            raise SandRunesError("original 404", status=404)
 
         client._do_request_json = fake_do  # type: ignore[method-assign]
-        res1 = client._request_json("GET", "/v1/mesh/topology")
-        self.assertEqual(res1, {"nodes": []})
-        self.assertEqual(client._discovered_control_url, "http://127.0.0.1:8088")
+        for method, path, payload in (
+            ("GET", "/v1/mesh/topology", None),
+            ("POST", "/v1/sandrune/fleet/plan", {"test": True}),
+            ("GET", "/v1/models", None),
+        ):
+            with self.assertRaises(SandRunesError) as ctx:
+                client._request_json(method, path, payload)
+            self.assertEqual(ctx.exception.status, 404)
+            self.assertIn("original 404", str(ctx.exception))
+        self.assertEqual([c[0] for c in calls], ["http://127.0.0.1:8080"] * 3)
         self.assertEqual(calls[0][3]["X-Sandrune-Route"], "coding")
         self.assertNotIn("X-Mesh-Route", calls[0][3])
 
-        # Cached discovery goes directly to :8088 on the second call.
-        client._request_json("GET", "/v1/mesh/topology")
-        self.assertEqual(calls[-1][0], "http://127.0.0.1:8088")
-
-        # Non-control 404 never retries :8088.
-        with self.assertRaises(SandRunesError) as ctx:
-            client._request_json("GET", "/v1/models")
-        self.assertEqual(ctx.exception.status, 404)
-        self.assertEqual(calls[-1][0], "http://127.0.0.1:8080")
-
-    def test_sibling_failure_reraises_original_404(self) -> None:
-        client = SandRunesClient("http://127.0.0.1:8080")
-
-        def fake_do(base, method, path, data, *, priority=None, route=None, extra_headers=None):
-            if base.endswith(":8080"):
-                raise SandRunesError("original 404", status=404)
-            raise SandRunesError("control down", status=502)
-
-        client._do_request_json = fake_do  # type: ignore[method-assign]
-        with self.assertRaises(SandRunesError) as ctx:
-            client._request_json("GET", "/v1/sandrune/status")
-        self.assertEqual(ctx.exception.status, 404)
-        self.assertIn("original 404", str(ctx.exception))
-        self.assertIsNone(client._discovered_control_url)
-
-    def test_explicit_control_url_skips_retry(self) -> None:
+    def test_explicit_control_url_keeps_inference_separate(self) -> None:
         client = SandRunesClient("http://127.0.0.1:8080", control_url="http://127.0.0.1:9099")
         seen: list[str] = []
 
@@ -251,7 +227,9 @@ class TestPythonSdkControlFallback(unittest.TestCase):
 
         client._do_request_json = fake_do  # type: ignore[method-assign]
         client._request_json("GET", "/v1/mesh/topology")
-        self.assertEqual(seen, ["http://127.0.0.1:9099"])
+        client._request_json("POST", "/v1/sandrune/fleet/plan", {"test": True})
+        client.models()
+        self.assertEqual(seen, ["http://127.0.0.1:9099", "http://127.0.0.1:9099", "http://127.0.0.1:8080"])
 
 
 class TestUiIndexHtml(unittest.TestCase):

@@ -350,7 +350,7 @@ jobs:
             test-moe-cache-policy test-sandrune-multiplier-fsm test-server-kv-evict \
             test-server-cache-sched test-server-kv-head-alloc test-server-kv-crosslayer \
             test-server-prefix-index test-server-prefix-snapshot test-server-radix-tree \
-            test-server-slot-sched-wiring test-server-spec-sched test-server-block-sparse-attn \
+            test-server-result-cache test-server-slot-sched-wiring test-server-spec-sched test-server-block-sparse-attn \
             test-server-mla-latent test-ple-cache test-lazy-cpu-mmap \
             test-qwen4-1m-remediation test-speculative-tree test-common-spec-wiring \
             test-vocab-shortlist test-target-vocab-limit test-self-spec-draft \
@@ -374,6 +374,7 @@ jobs:
           ./build-asan/bin/test-server-prefix-index
           ./build-asan/bin/test-server-prefix-snapshot
           ./build-asan/bin/test-server-radix-tree
+          ./build-asan/bin/test-server-result-cache
           ./build-asan/bin/test-server-slot-sched-wiring
           ./build-asan/bin/test-server-spec-sched
           ./build-asan/bin/test-server-block-sparse-attn

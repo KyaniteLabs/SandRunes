@@ -156,6 +156,40 @@ static bool sandrune_parse_snapshot_max_mib_env(size_t & out_bytes, std::string 
     return true;
 }
 
+// SV-10: strict digits-only size env parser (value in [1, max_value]).
+static bool sandrune_parse_svr10_size_env(
+        const char * name, size_t default_value, size_t max_value, size_t & out, std::string & err) {
+    out = default_value;
+    const char * raw = std::getenv(name);
+    if (raw == nullptr) {
+        return true;
+    }
+    const std::string s(raw);
+    if (s.empty() || sandrune_has_control_chars(s)) {
+        err = std::string("invalid ") + name + " (must be a positive integer)";
+        return false;
+    }
+    for (char c : s) {
+        if (c < '0' || c > '9') {
+            err = std::string("invalid ") + name + "='" + s + "' (expected digits only)";
+            return false;
+        }
+    }
+    unsigned long long parsed = 0;
+    try {
+        parsed = std::stoull(s);
+    } catch (const std::exception &) {
+        err = std::string("invalid ") + name + "='" + s + "'";
+        return false;
+    }
+    if (parsed < 1 || parsed > max_value) {
+        err = std::string("invalid ") + name + "='" + s + "' (expected 1.." + std::to_string(max_value) + ")";
+        return false;
+    }
+    out = static_cast<size_t>(parsed);
+    return true;
+}
+
 #ifndef _WIN32
 static bool sandrune_check_dir_file_nonblocking(int dir_fd, const char * filename, std::string & err) {
     int fd = -1;
@@ -9261,6 +9295,36 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         return res;
     }
 
+    // SV-10: opt-in deterministic result cache, native non-stream completions
+    // only (no OAI wrappers, no files/media, no chat-template session). The
+    // policy gate in sv10_prepare_result_cache guarantees the request is
+    // greedy; sampled requests never touch the cache.
+    std::string sv10_key;
+    bool sv10_store_pending = false;
+    if (result_cache.is_enabled() &&
+        type == SERVER_TASK_TYPE_COMPLETION &&
+        res_type == TASK_RESPONSE_TYPE_NONE &&
+        files.empty() &&
+        !chat_session.has_template()) {
+        sv10_store_pending = sv10_prepare_result_cache(data, sv10_key);
+        if (!sv10_key.empty()) {
+            std::string sv10_payload;
+            if (result_cache.lookup(sv10_key, sv10_payload)) {
+                json sv10_cached = nullptr;
+                try {
+                    sv10_cached = json::parse(sv10_payload);
+                } catch (const std::exception & e) {
+                    SRV_WRN("SV-10 result cache: dropping corrupt entry: %s\n", e.what());
+                }
+                if (!sv10_cached.is_null()) {
+                    SRV_INF("SV-10 result cache hit (%zu bytes served)\n", sv10_payload.size());
+                    res->ok(sv10_cached);
+                    return res;
+                }
+            }
+        }
+    }
+
     int32_t sse_ping_interval = params.sse_ping_interval;
 
     try {
@@ -9355,6 +9419,14 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             if (arr.size() == 1) {
                 // if single request, return single object instead of array
                 res->ok(arr[0]);
+                // SV-10: cache the completed deterministic response (exactly
+                // one input and one completion reached this branch)
+                if (sv10_store_pending) {
+                    const std::string sv10_payload = arr[0].dump();
+                    if (result_cache.store(sv10_key, sv10_payload)) {
+                        SRV_INF("SV-10 result cache store (%zu bytes)\n", sv10_payload.size());
+                    }
+                }
             } else if (res_type == TASK_RESPONSE_TYPE_OAI_CHAT || res_type == TASK_RESPONSE_TYPE_OAI_CMPL) {
                 // if multiple results in OAI format, we need to re-format them
                 json & usage   = arr[0]["usage"];
@@ -9526,11 +9598,157 @@ std::unique_ptr<server_res_generator> server_routes::create_response(bool bypass
     return std::make_unique<server_res_generator>(queue_tasks, queue_results, params.sleep_idle_seconds, bypass_sleep);
 }
 
+// SV-10: opt-in deterministic result cache configuration.
+// OFF unless SANDRUNE_RESULT_CACHE=1. Invalid sizes fail closed (cache
+// disabled with a loud log) instead of blocking server startup.
+void server_routes::init_result_cache() {
+    bool enabled_raw = false;
+    std::string err;
+    if (!sandrune_parse_strict_bool01_env("SANDRUNE_RESULT_CACHE", enabled_raw, err)) {
+        SRV_ERR("%s\n", err.c_str());
+        result_cache.set_enabled(false);
+        return;
+    }
+    if (!enabled_raw) {
+        result_cache.set_enabled(false);
+        return;
+    }
+
+    if (!params.lora_adapters.empty()) {
+        // The key carries the model identity, not adapter scales, and
+        // POST /lora-adapters can change those at runtime. Fail closed.
+        SRV_WRN("SV-10 result cache disabled: %zu LoRA adapter(s) loaded; adapter scales can change at runtime\n",
+                params.lora_adapters.size());
+        result_cache.set_enabled(false);
+        return;
+    }
+
+    sv10_result_cache::config cfg;
+    size_t entries = 0;
+    size_t mib = 0;
+    size_t value_kib = 0;
+    const bool ok_entries    = sandrune_parse_svr10_size_env("SANDRUNE_RESULT_CACHE_MAX_ENTRIES", 256, 100000, entries, err);
+    const bool ok_mib        = ok_entries && sandrune_parse_svr10_size_env("SANDRUNE_RESULT_CACHE_MAX_MIB", 64, 65536, mib, err);
+    const bool ok_value_kib  = ok_mib && sandrune_parse_svr10_size_env("SANDRUNE_RESULT_CACHE_MAX_VALUE_KIB", 2048, 65536, value_kib, err);
+    if (!ok_value_kib) {
+        SRV_ERR("%s (SV-10 result cache disabled)\n", err.c_str());
+        result_cache.set_enabled(false);
+        return;
+    }
+
+    cfg.max_entries     = entries;
+    cfg.max_bytes       = mib * 1024ull * 1024ull;
+    cfg.max_value_bytes = value_kib * 1024ull;
+    result_cache.apply_config(cfg);
+    result_cache.set_enabled(true);
+    SRV_INF("SV-10 result cache enabled: max_entries=%zu max_bytes=%zu max_value_bytes=%zu\n",
+            cfg.max_entries, cfg.max_bytes, cfg.max_value_bytes);
+}
+
+// SV-10: resolves the effective generation policy for a native completion
+// request (request override, else server default; the same resolution order
+// as server-schema.cpp) and builds the cache key over the model identity and
+// the canonical request bytes. Requests whose sampling chain ends in
+// dist(seed) (anything non-greedy) are never cached.
+bool server_routes::sv10_prepare_result_cache(const json & data, std::string & key_out) {
+    key_out.clear();
+    if (json_value(data, "stream", false)) {
+        return false;
+    }
+
+    // effective sampling values (mirrors the schema defaults and aliases)
+    sv10_generation_policy policy;
+    policy.temperature      = json_value(data, "temperature", params.sampling.temp);
+    policy.dynatemp_range   = json_value(data, "dynatemp_range", params.sampling.dynatemp_range);
+    policy.mirostat         = json_value(data, "mirostat", params.sampling.mirostat);
+    policy.top_k            = json_value(data, "top_k", params.sampling.top_k);
+    policy.backend_sampling = json_value(data, "backend_sampling", params.sampling.backend_sampling);
+    policy.stream           = false;
+
+    if (data.contains("n_probs") && data.at("n_probs").is_number_integer()) {
+        policy.n_probs = data.at("n_probs").get<int32_t>();
+    } else if (data.contains("logprobs") && data.at("logprobs").is_number_integer()) {
+        policy.n_probs = data.at("logprobs").get<int32_t>(); // schema alias
+    } else if (data.contains("n_probs") || data.contains("logprobs")) {
+        policy.n_probs = 1; // non-integer override: fail closed to sampled
+    } else {
+        policy.n_probs = params.sampling.n_probs;
+    }
+
+    if (data.contains("n_cmpl") && data.at("n_cmpl").is_number_integer()) {
+        policy.n_cmpl = data.at("n_cmpl").get<int32_t>();
+    } else if (data.contains("n") && data.at("n").is_number_integer()) {
+        policy.n_cmpl = data.at("n").get<int32_t>(); // schema alias
+    } else if (data.contains("n_cmpl") || data.contains("n")) {
+        policy.n_cmpl = 2; // non-integer override: fail closed to sampled
+    } else {
+        policy.n_cmpl = 1; // task_params default when the request omits n/n_cmpl
+    }
+
+    // last sampler of the effective chain (request override or server default)
+    const auto hint_of = [](common_sampler_type t) {
+        switch (t) {
+            case COMMON_SAMPLER_TYPE_TEMPERATURE: return sv10_sampler_hint::temperature;
+            case COMMON_SAMPLER_TYPE_TOP_K:       return sv10_sampler_hint::top_k;
+            default:                              return sv10_sampler_hint::other;
+        }
+    };
+    if (data.contains("samplers") && !data.at("samplers").is_null()) {
+        std::vector<common_sampler_type> types;
+        try {
+            const auto & samplers = data.at("samplers");
+            if (samplers.is_array()) {
+                types = common_sampler_types_from_names(samplers.get<std::vector<std::string>>());
+            } else if (samplers.is_string()) {
+                types = common_sampler_types_from_chars(samplers.get<std::string>());
+            }
+        } catch (const std::exception &) {
+            return false; // malformed override: let the normal path surface it
+        }
+        if (types.empty()) {
+            policy.samplers_last = sv10_sampler_hint::none;
+        } else {
+            policy.samplers_last = hint_of(types.back());
+        }
+    } else if (!params.sampling.samplers.empty()) {
+        policy.samplers_last = hint_of(params.sampling.samplers.back());
+    } else {
+        policy.samplers_last = sv10_sampler_hint::none;
+    }
+
+    if (!policy.is_deterministic()) {
+        return false; // sampled request: never cache, never serve from cache
+    }
+
+    // stable model identity (path + size + n_params + ftype)
+    std::string model_identity = meta->model_path;
+    model_identity += "|size:" + std::to_string(meta->model_size);
+    model_identity += "|n_params:" + std::to_string(meta->model_n_params);
+    model_identity += "|ftype:" + meta->model_ftype;
+
+    // canonical request bytes: the full request minus fields that cannot
+    // affect output (denylist direction: a forgotten field causes extra
+    // misses, never a wrong hit)
+    json canonical = data;
+    for (const char * field : { "stream", "id_slot", "cache_prompt", "return_progress", "timings_per_token" }) {
+        canonical.erase(field);
+    }
+    const std::string canonical_bytes = canonical.dump();
+
+    const sv10_request_fingerprint fingerprint{ model_identity, canonical_bytes };
+    if (!fingerprint.is_valid()) {
+        return false;
+    }
+    key_out = sv10_compute_result_key(fingerprint);
+    return true;
+}
+
 server_routes::server_routes(const common_params & params, server_context & ctx_server)
         : params(params),
           ctx_server(*ctx_server.impl),
           queue_tasks(ctx_server.impl->queue_tasks),
           queue_results(ctx_server.impl->queue_results) {
+    init_result_cache();
     init_routes();
 
     // note: this must be registered before load_model()
@@ -9798,6 +10016,15 @@ void server_routes::init_routes() {
         }
 
         res->ok(res_task->to_json());
+        return res;
+    };
+
+    // SV-10: hit / miss / byte metrics for the opt-in result cache. Reads the
+    // thread-safe component directly (no task round-trip) so it works during
+    // sleep and stays cheap even when the queue is busy.
+    this->get_result_cache_stats = [this](const server_http_req & req) {
+        auto res = create_response(true);
+        res->ok(json::parse(result_cache.stats_json()));
         return res;
     };
 
@@ -10794,12 +11021,48 @@ std::unique_ptr<server_res_generator> server_routes::handle_embeddings_impl(cons
         }
     }
 
+    // SV-10: opt-in embedding dedup. Identical text inputs inside one request
+    // are computed once and fanned out (exact binary token identities, so the
+    // fan-out is numerically identical to the uncached path). Media-bearing
+    // inputs skip dedup entirely.
+    sv10_dedup_plan sv10_plan;
+    bool use_sv10_dedup = false;
+    if (result_cache.is_enabled() && tokenized_prompts.size() > 1) {
+        std::vector<std::string> sv10_identities;
+        sv10_identities.reserve(tokenized_prompts.size());
+        use_sv10_dedup = true;
+        for (const auto & tokens : tokenized_prompts) {
+            if (tokens.n_media() > 0) {
+                use_sv10_dedup = false;
+                break;
+            }
+            const auto & raw = tokens.get_tokens();
+            sv10_identities.push_back(sv10_sha256_bytes(raw.data(), raw.size() * sizeof(llama_token)));
+        }
+        if (use_sv10_dedup) {
+            sv10_plan = plan_embedding_dedup(sv10_identities);
+            if (sv10_plan.compute_slots.size() == tokenized_prompts.size()) {
+                use_sv10_dedup = false; // all inputs distinct: nothing to dedup
+            }
+        }
+    }
+
     // create and queue the task
     json responses = json::array();
     auto & rd = res->rd;
     {
         std::vector<server_task> tasks;
-        for (size_t i = 0; i < tokenized_prompts.size(); i++) {
+        // schedule order: compute slots only under dedup, else every input
+        std::vector<size_t> sv10_sched;
+        if (use_sv10_dedup) {
+            sv10_sched = sv10_plan.compute_slots;
+        } else {
+            sv10_sched.resize(tokenized_prompts.size());
+            for (size_t i = 0; i < sv10_sched.size(); i++) {
+                sv10_sched[i] = i;
+            }
+        }
+        for (const size_t i : sv10_sched) {
             server_task task = server_task(SERVER_TASK_TYPE_EMBEDDING);
 
             task.id     = rd.get_new_id();
@@ -10810,6 +11073,10 @@ std::unique_ptr<server_res_generator> server_routes::handle_embeddings_impl(cons
             task.params.embd_normalize = embd_normalize;
 
             tasks.push_back(std::move(task));
+        }
+        if (use_sv10_dedup) {
+            SRV_INF("SV-10 embedding dedup: %zu inputs -> %zu compute slots\n",
+                    tokenized_prompts.size(), sv10_plan.compute_slots.size());
         }
         rd.post_tasks(std::move(tasks));
     }
@@ -10824,9 +11091,21 @@ std::unique_ptr<server_res_generator> server_routes::handle_embeddings_impl(cons
         res->error(all_results.error->to_json());
         return res;
     } else {
+        // results arrive in posted order: one per compute slot under dedup
+        std::vector<json> slot_results;
+        slot_results.reserve(all_results.results.size());
         for (auto & res : all_results.results) {
             GGML_ASSERT(dynamic_cast<server_task_result_embd*>(res.get()) != nullptr);
-            responses.push_back(res->to_json());
+            slot_results.push_back(res->to_json());
+        }
+        if (use_sv10_dedup) {
+            GGML_ASSERT(slot_results.size() == sv10_plan.compute_slots.size());
+            for (size_t i = 0; i < tokenized_prompts.size(); i++) {
+                responses.push_back(slot_results[sv10_plan.slot_of[i]]);
+            }
+        } else {
+            GGML_ASSERT(slot_results.size() == tokenized_prompts.size());
+            responses = std::move(slot_results);
         }
     }
 
