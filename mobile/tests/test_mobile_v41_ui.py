@@ -588,7 +588,7 @@ class TestBridgePreservationProjectRefsAndHygiene(unittest.TestCase):
 
     def test_strict_ascii_and_zero_law4_leaks_across_mobile_tree(self) -> None:
         leak_pat = re.compile(r"(?:/home/|/Users/|\bWave\s+[0-9]+[A-Z]?\b)", re.IGNORECASE)
-        skip_dirs = {"build", ".gradle", ".build", "__pycache__", ".swiftpm", ".git"}
+        skip_dirs = {"build", ".cxx", ".gradle", ".build", "__pycache__", ".swiftpm", ".git"}
         source_exts = {
             ".swift", ".kt", ".kts", ".xml", ".py", ".md", ".properties",
             ".sh", ".h", ".hpp", ".c", ".cc", ".cpp", ".m", ".mm",
