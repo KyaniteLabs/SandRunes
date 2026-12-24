@@ -32,8 +32,10 @@ ui/
   harness. CMake builds it into llama-server (see `scripts/ui-assets.cmake`), and it is published to npm as
   `@ggml-org/llama-chat` (with `llama-chat` as its short name), so `npx llama-chat` runs it against any llama-server.
 
-Each folder is its own npm package with its own `package-lock.json`: run `npm ci` in the one you work on. Building,
-checking and testing `apps/chat` needs no install in `lib/ui`, `lib/voice`, `lib/harness` or `lib/demo`.
+Each folder is its own npm package with its own `package-lock.json`: run `npm ci` in the one you work on. Building and
+testing `apps/chat` needs no install in `lib/ui`, `lib/voice`, `lib/harness` or `lib/demo`. `npm run check` does need an
+install in `lib/demo`: the chat app's e2e tests import its demo helpers, and the Playwright types resolve from
+`lib/demo/node_modules`.
 
 The split between library and app is not finished. Llama Chat takes its tokens, fonts, surfaces and base components
 from `lib/ui`, but still has its own versions of what the library holds above those (ActionIcon, SearchInput, Logo,
