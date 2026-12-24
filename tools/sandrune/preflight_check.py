@@ -1527,13 +1527,13 @@ def check_tp07_dmabuf_contract(errors: list[str]) -> None:
     else:
         ok(f"{rel} creates the memfd with MFD_CLOEXEC")
 
+    m_flag = re.search(r"create\.flags\s*=\s*UDMABUF_FLAGS_CLOEXEC\s*;", txt)
     m_ioctl = re.search(r"UDMABUF_CREATE, &create", txt)
-    m_setfd = re.search(r"fcntl\(dmabuf_fd, F_SETFD, FD_CLOEXEC\)", txt)
     m_assign = re.search(r"out\.dmabuf_fd = dmabuf_fd", txt)
-    if not m_ioctl or not m_setfd or not m_assign or not (m_ioctl.start() < m_setfd.start() < m_assign.start()):
-        fail(errors, f"{rel} does not set FD_CLOEXEC on the UDMABUF_CREATE descriptor before publishing it")
+    if not m_flag or not m_ioctl or not m_assign or not (m_flag.start() < m_ioctl.start() < m_assign.start()):
+        fail(errors, f"{rel} does not request CLOEXEC atomically in UDMABUF_CREATE")
     else:
-        ok(f"{rel} sets FD_CLOEXEC on the UDMABUF_CREATE descriptor before publishing it")
+        ok(f"{rel} requests CLOEXEC atomically in UDMABUF_CREATE")
 
 
 def check_world_b_fleet_leaks(errors: list[str]) -> None:
