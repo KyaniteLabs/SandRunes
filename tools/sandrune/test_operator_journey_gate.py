@@ -33,7 +33,7 @@ class TestOperatorJourneyGate(unittest.TestCase):
             good_html = d / "good.html"
             good_srv = d / "good_srv.py"
             good_html.write_text(
-                "const _loopHost=true; S.selectedPeerId = '__auto__'; // #token= history.replaceState; route_meta badge; referrerPolicy:'same-origin'; state.autoCode&&state.loopbackClient",
+                "const _loopHost=true; S.selectedPeerId = '__auto__'; // #token= history.replaceState; route_meta badge; referrerPolicy:'same-origin'; state.autoCode&&state.loopbackClient; if(S.loading)return; S.runnerUrl==='http://127.0.0.1:8080'",
                 encoding="utf-8",
             )
             good_srv.write_text(

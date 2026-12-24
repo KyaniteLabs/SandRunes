@@ -1062,6 +1062,8 @@ class TestV62ShiftLeftGuardrails(unittest.TestCase):
         self.assertIn("loopbackClient:_loopHost", html)
         self.assertIn("autoCode:_loopHost", html)
         self.assertIn("state.autoCode&&state.loopbackClient", html)
+        self.assertIn("if(S.loading)return", html)
+        self.assertIn("!S.loopbackClient&&!S.selectedPeerId&&S.runnerUrl==='http://127.0.0.1:8080'", html)
         self.assertLess(len(html.encode("ascii")), 150 * 1024)
 
         chrome = shutil.which("chromium") or shutil.which("google-chrome")
@@ -1069,8 +1071,9 @@ class TestV62ShiftLeftGuardrails(unittest.TestCase):
             checks = r"""
 ;(async()=>{
  const check=(ok,label)=>{if(!ok)throw Error(label)}
- const seen=[]
+ const seen=[], urls=[]
  window.fetch=async(url,opts)=>{
+  urls.push(String(url))
   if(url==='/api/chat/stream'){
    seen.push(JSON.parse(opts.body))
    return new Response('data: {"content":"ok","done":true}\n\n',{headers:{'Content-Type':'text/event-stream'}})
@@ -1078,7 +1081,12 @@ class TestV62ShiftLeftGuardrails(unittest.TestCase):
   return new Response('{"data":[]}')
  }
  check(state.loopbackClient===false&&state.autoCode===false,'initial non-loopback state')
+ state.loading=true
+ await probeRunner()
+ state.loading=false
  $('[data-ws="runner"]').click()
+ await new Promise(r=>setTimeout(r,20))
+ check(!urls.some(u=>u.startsWith('/api/runner/models')),'unexpected runner probe: '+urls.join(','))
  const cb=$('[data-chat-opt="autoCode"]')
  check(cb&&!cb.checked&&cb.disabled,'checkbox unchecked and disabled')
  state.autoCode=true
