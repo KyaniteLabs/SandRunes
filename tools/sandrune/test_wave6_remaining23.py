@@ -148,6 +148,21 @@ class TestTP07TP09AsahiUdmabufProbe(unittest.TestCase):
         with self.assertRaises(ValueError):
             udm_probe.probe_host(fixture=bad_fixture)
 
+    def test_vulkan_dmabuf_runtime_wiring_contract(self) -> None:
+        header = (_REPO_ROOT / "ggml/src/ggml-vulkan/ggml-vulkan-dmabuf-import.h").read_text(encoding="utf-8")
+        buffers = (_REPO_ROOT / "ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp").read_text(encoding="utf-8")
+        vk_cpp = (_REPO_ROOT / "ggml/src/ggml-vulkan/ggml-vulkan.cpp").read_text(encoding="utf-8")
+        self.assertIn('getenv("GGML_VK_DISABLE_DMABUF_IMPORT")', header)
+        self.assertIn("UDMABUF_CREATE", header)
+        self.assertIn("F_SEAL_SHRINK", header)
+        self.assertIn("ggml_vk_create_buffer_dmabuf", buffers)
+        self.assertIn("ImportMemoryFdInfoKHR", buffers)
+        self.assertIn("eDmaBufEXT", buffers)
+        self.assertIn("mmap_backed", buffers)
+        self.assertIn("VK_EXT_external_memory_dma_buf", vk_cpp)
+        self.assertIn("VK_KHR_external_memory_fd", vk_cpp)
+        self.assertIn("external_memory_dma_buf", vk_cpp)
+
 
 class TestMO07EngramQuantBench(unittest.TestCase):
     def test_keng_preamble_parser_valid_and_bad_magic(self) -> None:

@@ -1,5 +1,7 @@
 #include "ggml-vulkan-common.h"
+#include "ggml-vulkan-dmabuf-import.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <mutex>
@@ -292,6 +294,127 @@ static size_t ggml_vk_host_allocation_find(const void * ptr) {
     return SIZE_MAX;
 }
 
+#if defined(GGML_VK_DMABUF_SYSCALLS) && defined(VK_EXT_external_memory_dma_buf) && defined(VK_KHR_external_memory_fd)
+static vk_buffer ggml_vk_create_buffer_dmabuf(vk_device & device, size_t size,
+        const std::initializer_list<vk::MemoryPropertyFlags> & req_flags_list,
+        ggml_vk_dmabuf::host_export & exp) {
+    if (size == 0 || size > device->max_buffer_size) {
+        return {};
+    }
+
+    vk_buffer buf = std::make_shared<vk_buffer_struct>();
+
+    vk::BufferUsageFlags usage_flags = vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eTransferSrc | vk::BufferUsageFlagBits::eTransferDst;
+    if (device->buffer_device_address) {
+        usage_flags |= vk::BufferUsageFlagBits::eShaderDeviceAddress;
+    }
+
+    vk::ExternalMemoryBufferCreateInfo external_memory_bci;
+    external_memory_bci.handleTypes = vk::ExternalMemoryHandleTypeFlagBits::eDmaBufEXT;
+    vk::BufferCreateInfo buffer_create_info {
+        vk::BufferCreateFlags(), size, usage_flags, vk::SharingMode::eExclusive, 0, nullptr,
+    };
+    buffer_create_info.setPNext(&external_memory_bci);
+
+    try {
+        buf->buffer = device->device.createBuffer(buffer_create_info);
+    } catch (const vk::SystemError &) {
+        return {};
+    }
+
+    const vk::MemoryRequirements mem_req = device->device.getBufferMemoryRequirements(buf->buffer);
+    if (!ggml_vk_dmabuf::create_host_export(std::max<size_t>(size, mem_req.size), exp)) {
+        device->device.destroyBuffer(buf->buffer);
+        return {};
+    }
+
+    try {
+        const vk::MemoryFdPropertiesKHR fd_props = device->device.getMemoryFdPropertiesKHR(
+            vk::ExternalMemoryHandleTypeFlagBits::eDmaBufEXT, exp.dmabuf_fd);
+        const vk::PhysicalDeviceMemoryProperties mem_props = device->physical_device.getMemoryProperties();
+        const uint32_t allowed_bits = fd_props.memoryTypeBits & mem_req.memoryTypeBits;
+
+        uint32_t memory_type_idx = 32;
+        vk::MemoryPropertyFlags chosen_flags {};
+        for (const auto & req_flags : req_flags_list) {
+            for (uint32_t i = 0; i < mem_props.memoryTypeCount; ++i) {
+                if (!(allowed_bits & (1u << i))) {
+                    continue;
+                }
+                if ((mem_props.memoryTypes[i].propertyFlags & req_flags) == req_flags) {
+                    memory_type_idx = i;
+                    chosen_flags = mem_props.memoryTypes[i].propertyFlags;
+                    break;
+                }
+            }
+            if (memory_type_idx < 32) {
+                break;
+            }
+        }
+        if (memory_type_idx == 32) {
+            GGML_LOG_WARN("ggml_vulkan: No host-visible memory type for dma-buf import (size=%zu)\n", size);
+            ggml_vk_dmabuf::close_export(exp);
+            device->device.destroyBuffer(buf->buffer);
+            return {};
+        }
+
+        vk::MemoryAllocateFlagsInfo mem_flags_info {};
+        mem_flags_info.flags = vk::MemoryAllocateFlagBits::eDeviceAddress;
+        vk::MemoryPriorityAllocateInfoEXT mem_priority_info { 1.0f };
+        vk::ImportMemoryFdInfoKHR import_info {};
+        import_info.handleType = vk::ExternalMemoryHandleTypeFlagBits::eDmaBufEXT;
+        import_info.fd = exp.dmabuf_fd;
+        if (device->buffer_device_address) {
+            import_info.setPNext(&mem_flags_info);
+        }
+        if (device->memory_priority) {
+            if (device->buffer_device_address) {
+                mem_flags_info.setPNext(&mem_priority_info);
+            } else {
+                import_info.setPNext(&mem_priority_info);
+            }
+        }
+        vk::MemoryAllocateInfo alloc_info { mem_req.size, memory_type_idx };
+        alloc_info.setPNext(&import_info);
+        buf->device_memory = device->device.allocateMemory(alloc_info);
+        buf->memory_property_flags = chosen_flags;
+    } catch (const vk::SystemError & e) {
+        GGML_LOG_WARN("ggml_vulkan: dma-buf import failed (%s), using fallback\n", e.what());
+        ggml_vk_dmabuf::close_export(exp);
+        device->device.destroyBuffer(buf->buffer);
+        return {};
+    }
+
+    // The import owns its own reference; drop exported fds but keep the CPU mapping in exp.
+    ggml_vk_dmabuf::close_fd(exp.dmabuf_fd);
+    exp.dmabuf_fd = -1;
+    ggml_vk_dmabuf::close_fd(exp.memfd);
+    exp.memfd = -1;
+
+    buf->ptr = exp.ptr;
+    buf->device = device;
+    buf->size = size;
+
+    try {
+        device->device.bindBufferMemory(buf->buffer, buf->device_memory, 0);
+
+        if (device->buffer_device_address) {
+            const vk::BufferDeviceAddressInfo addressInfo(buf->buffer);
+            buf->bda_addr = device->device.getBufferAddress(addressInfo);
+        }
+
+        device->memory_logger->log_allocation(buf, size);
+    } catch (const vk::SystemError & e) {
+        GGML_LOG_WARN("ggml_vulkan: dma-buf bind failed (%s), using fallback\n", e.what());
+        buf.reset();
+        ggml_vk_dmabuf::unmap_host(exp.ptr, exp.mapped_size);
+        return {};
+    }
+
+    return buf;
+}
+#endif
+
 void * ggml_vk_host_malloc(size_t size) {
     VK_LOG_MEMORY("ggml_vk_host_malloc(" << size << ")");
 
@@ -316,6 +439,24 @@ void * ggml_vk_host_malloc(size_t size) {
 
     vk_device dev0 = ggml_vk_get_device(0);
     vk_buffer buf;
+#if defined(GGML_VK_DMABUF_SYSCALLS) && defined(VK_EXT_external_memory_dma_buf) && defined(VK_KHR_external_memory_fd)
+    if (dev0->external_memory_dma_buf) {
+        ggml_vk_dmabuf::host_export exp;
+        buf = ggml_vk_create_buffer_dmabuf(dev0, size,
+            {vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent | vk::MemoryPropertyFlagBits::eHostCached,
+             vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent}, exp);
+        if (buf) {
+            vk_host_allocation entry;
+            entry.base = exp.ptr;
+            entry.size = exp.mapped_size;
+            entry.mmap_backed = true;
+            entry.views[dev0->idx] = buf;
+            std::unique_lock<std::shared_mutex> guard(vk_instance.host_allocations_mutex);
+            vk_instance.host_allocations.push_back(std::move(entry));
+            return exp.ptr;
+        }
+    }
+#endif
     try {
         buf = ggml_vk_create_buffer(dev0, size,
             {vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent | vk::MemoryPropertyFlagBits::eHostCached,
@@ -361,6 +502,12 @@ void ggml_vk_host_free(void * ptr) {
     for (auto & view : entry.views) {
         ggml_vk_destroy_buffer(view);
     }
+#if defined(GGML_VK_DMABUF_SYSCALLS)
+    if (entry.mmap_backed) {
+        ggml_vk_dmabuf::unmap_host(entry.base, entry.size);
+        return;
+    }
+#endif
     if (vk_instance.multi_device) {
         portable_aligned_free(entry.base);
     }

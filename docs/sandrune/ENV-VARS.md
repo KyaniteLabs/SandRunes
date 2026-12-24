@@ -74,6 +74,7 @@ Checked automatically by `tools/sandrune/preflight_check.py` (`Closes #291`).
 | `GGML_VK_DISABLE_COOPMAT2_DECODE_VECTOR` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Disable coopmat2 decode vector path |
 | `GGML_VK_DISABLE_COOPMAT_MAINTENANCE1` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Disable cooperative matrix maintenance1 features |
 | `GGML_VK_DISABLE_DESCRIPTOR_REUSE` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Disable descriptor set reuse cache |
+| `GGML_VK_DISABLE_DMABUF_IMPORT` | `ggml/src/ggml-vulkan/ggml-vulkan-dmabuf-import.h` | Disable TP-07 Plan B zero-copy host memory via udmabuf/dma-buf import on Linux |
 | `GGML_VK_DISABLE_DOT2` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Disable `fp16` dot2 paths |
 | `GGML_VK_DISABLE_F16` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Disable FP16 storage/arithmetic pipelines |
 | `GGML_VK_DISABLE_FA_FP8` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Disable native FP8 (`F8_E4M3`) FlashAttention coopmat path |
