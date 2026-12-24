@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""In-place Q8_0 LoRA merger using gguf-py (zero file bloat, exact GGUF size preserved).
+"""Transactional Q8_0 LoRA merger using gguf-py (exact final GGUF size preserved).
+
+Choose a new --out file or explicitly request --in-place. Both stage a full
+copy on the destination filesystem before publication; temporary free space
+equal to the original model size is required. Existing output files are never
+overwritten, and failed staging leaves the original model untouched.
 
 Only modifies Q8_0 base tensors targeted by the LoRA adapter, adding
     (alpha / rank) * (lora_b @ lora_a)
@@ -12,7 +17,9 @@ import argparse
 import gc
 import os
 import shutil
+import stat
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -68,6 +75,8 @@ def merge_inplace(
     lora_scale: float = 1.0,
     expected_pairs: int = 224,
     out_path: Path | None = None,
+    *,
+    in_place: bool = False,
 ) -> dict[str, int | float]:
     t0 = time.monotonic()
     if not base_path.is_file():
@@ -75,9 +84,23 @@ def merge_inplace(
     if not lora_path.is_file():
         raise FileNotFoundError(f"LoRA GGUF not found: {lora_path}")
 
-    orig_size = base_path.stat().st_size
-    write_in_place = out_path is None or out_path.resolve() == base_path.resolve()
-    target_path = base_path if write_in_place else out_path
+    if (out_path is not None) == in_place:
+        raise ValueError("Choose explicit --out (new file) or --in-place, not both")
+    base_path = base_path.resolve(strict=True)
+    lora_path = lora_path.resolve(strict=True)
+    if base_path.samefile(lora_path):
+        raise ValueError("Base and LoRA adapter must be different files")
+    base_before = base_path.stat()
+    orig_size = base_before.st_size
+    if in_place:
+        target_path = base_path
+    else:
+        assert out_path is not None
+        # Check the path itself as well as its resolved target. Do not silently
+        # overwrite an existing symlink, hardlink, source, adapter, or output.
+        if out_path.exists() or out_path.is_symlink():
+            raise FileExistsError(f"Output already exists: {out_path}")
+        target_path = out_path.parent.resolve() / out_path.name
     tmp_path: Path | None = None
 
     # 1. Load LoRA tensors into detached float32 arrays.
@@ -153,21 +176,19 @@ def merge_inplace(
     del base_map, base_reader
     gc.collect()
 
-    # 3. Stage atomic temp file when --out != --base, then merge Q8_0 tensors in-place.
-    if not write_in_place:
-        assert target_path is not None
-        target_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = target_path.parent / f".{target_path.name}.tmp.{os.getpid()}"
-        shutil.copyfile(base_path, tmp_path)
-        write_path = tmp_path
-    else:
-        write_path = base_path
-
+    # 3. Always stage in the destination filesystem. The original is not
+    # opened for writing, even for explicit in-place replacement. mkstemp
+    # reserves a unique private file; all failures clean up only this file.
+    target_path.parent.mkdir(parents=True, exist_ok=True)
     total_bytes = 0
     max_delta_abs = 0.0
     max_quant_err = 0.0
     try:
-        with write_path.open("r+b") as f:
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{target_path.name}.tmp.", dir=target_path.parent)
+        tmp_path = Path(tmp_name)
+        with os.fdopen(fd, "r+b") as f:
+            with base_path.open("rb") as original:
+                shutil.copyfileobj(original, f)
             for idx, (name, offset, n_bytes, ne0, ne1, a, b) in enumerate(targets, 1):
                 rank = int(b.shape[1])
                 scale = (lora_scale * alpha / float(rank)) if alpha != 0.0 else lora_scale
@@ -199,19 +220,31 @@ def merge_inplace(
                 total_bytes += n_bytes
 
             f.flush()
+            final_size = os.fstat(f.fileno()).st_size
+            if final_size != orig_size:
+                raise RuntimeError(f"Staged merge changed file size: {final_size} != {orig_size}")
+            if in_place:
+                os.chmod(tmp_path, stat.S_IMODE(base_before.st_mode) & 0o777)
             os.fsync(f.fileno())
-        if tmp_path is not None:
-            assert target_path is not None
+
+        # Never publish a result computed from an observably changed source.
+        # This is not a concurrent-writer lock: operators must still ensure
+        # the base model is not being updated while an explicit merge runs.
+        current = base_path.stat()
+        def identity(st):
+            return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+        if identity(current) != identity(base_before):
+            raise RuntimeError("Base changed during merge; refusing publication")
+        if in_place:
             os.replace(tmp_path, target_path)
             tmp_path = None
+        else:
+            # link() publishes the finished file atomically without replacing
+            # a destination that appeared after the preflight exists check.
+            os.link(tmp_path, target_path)
     finally:
-        if tmp_path is not None and tmp_path.exists():
+        if tmp_path is not None:
             tmp_path.unlink(missing_ok=True)
-
-    assert target_path is not None
-    final_size = target_path.stat().st_size
-    if final_size != orig_size:
-        raise RuntimeError(f"File size changed after in-place merge: {final_size} != {orig_size}")
 
     dt = time.monotonic() - t0
     print(
@@ -229,11 +262,13 @@ def merge_inplace(
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Merge a LoRA GGUF adapter into Q8_0 base tensors with zero file bloat.")
+    ap = argparse.ArgumentParser(description="Merge a LoRA GGUF adapter into Q8_0 base tensors with exact final file size.")
     ap.add_argument("--self-test", action="store_true", help="Run synthetic Q8_0 round-trip numerical self-test")
     ap.add_argument("--base", type=Path, help="Base GGUF path")
     ap.add_argument("--lora", type=Path, help="LoRA adapter GGUF path")
-    ap.add_argument("--out", type=Path, default=None, help="Optional output GGUF path (atomic write; defaults to in-place)")
+    output = ap.add_mutually_exclusive_group()
+    output.add_argument("--out", type=Path, help="New output GGUF path (atomic no-clobber write)")
+    output.add_argument("--in-place", action="store_true", help="Explicitly replace base only after a successful staged merge (requires free space for a full copy)")
     ap.add_argument("--scale", type=float, default=1.0, help="Additional multiplier on LoRA delta (default: 1.0)")
     ap.add_argument("--expected-pairs", type=int, default=224, help="Expected lora_a/lora_b pair count (0 disables check)")
     args = ap.parse_args()
@@ -243,12 +278,15 @@ def main() -> int:
         return 0
     if args.base is None or args.lora is None:
         ap.error("--base and --lora are required unless --self-test is given")
+    if args.out is None and not args.in_place:
+        ap.error("choose --out NEW_PATH or explicitly --in-place")
     merge_inplace(
         args.base,
         args.lora,
         lora_scale=args.scale,
         expected_pairs=args.expected_pairs,
         out_path=args.out,
+        in_place=args.in_place,
     )
     return 0
 
