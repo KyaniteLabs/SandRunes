@@ -1,4 +1,4 @@
-import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 // node env unit project has no DOM, install a minimal localStorage backed by a Map
 beforeAll(() => {
@@ -22,6 +22,7 @@ beforeAll(() => {
 });
 
 import { STREAM_RESUME_LOCALSTORAGE_KEY_PREFIX } from '#lib/constants/index.ts';
+import { StreamConnectionState } from '#lib/enums/chat.enums.ts';
 import { ChatService } from '#lib/services/chat.service.ts';
 
 describe('ChatService stream resume', () => {
@@ -187,6 +188,123 @@ describe('ChatService stream resume', () => {
 			expect(
 				ChatService.resumeStreamIdentity('conv-a', ChatService.getStreamState('conv-a'), 'dropdown')
 			).toBe('conv-a::dropdown');
+		});
+	});
+
+	describe('connection state', () => {
+		// the banner shows "Reconnecting..." while the state is RESUMING, so every way out of a
+		// reconnect must report a state other than RESUMING
+		const { STREAMING, RESUMING, LOST } = StreamConnectionState;
+		const sse = (payload: unknown) => new TextEncoder().encode(`data: ${JSON.stringify(payload)}\n\n`);
+		const text = (content: string) => sse({ choices: [{ delta: { content } }] });
+		const DONE = new TextEncoder().encode('data: [DONE]\n\n');
+		const wire = (...frames: Uint8Array[]) =>
+			new Response(
+				new ReadableStream<Uint8Array>({
+					start(controller) {
+						for (const frame of frames) controller.enqueue(frame);
+						controller.close();
+					}
+				}),
+				{ status: 200 }
+			);
+		// the stream ends after one chunk and no [DONE], which is what a dropped socket looks like
+		const droppedAfter = (content: string) => wire(text(content));
+		// private waits: reached loosely so no test waits on a network or a backoff timer
+		const internals = ChatService as unknown as {
+			waitUntilReachable: (signal?: AbortSignal) => Promise<void>;
+		};
+		// the throttled-save tracker is module state, so every test names its own conversation
+		let counter = 0;
+
+		async function statesOf(
+			response: Response,
+			signal: AbortSignal,
+			hooks: { onChunk?: (chunk: string) => void; onError?: (error: Error) => void } = {}
+		): Promise<StreamConnectionState[]> {
+			const states: StreamConnectionState[] = [];
+			await ChatService.handleStreamResponse(
+				response,
+				hooks.onChunk,
+				undefined,
+				hooks.onError,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				`conv-connection-state-${++counter}`,
+				signal,
+				(state) => states.push(state)
+			);
+			return states;
+		}
+
+		afterEach(() => {
+			vi.restoreAllMocks();
+		});
+
+		it('a healthy stream that is aborted never reports RESUMING', async () => {
+			const controller = new AbortController();
+
+			const states = await statesOf(droppedAfter('par'), controller.signal, {
+				onChunk: () => controller.abort()
+			});
+
+			expect(states).toEqual([STREAMING]);
+		});
+
+		it('an abort during the reconnect request leaves RESUMING', async () => {
+			const controller = new AbortController();
+			vi.spyOn(internals, 'waitUntilReachable').mockResolvedValue(undefined);
+			vi.spyOn(ChatService, 'resumeStream').mockImplementation(async () => {
+				controller.abort();
+				return new Response(null, { status: 200 });
+			});
+
+			const states = await statesOf(droppedAfter('par'), controller.signal);
+
+			expect(states).toEqual([STREAMING, RESUMING, STREAMING]);
+		});
+
+		it('an abort while waiting for the network leaves RESUMING and skips the request', async () => {
+			const controller = new AbortController();
+			vi.spyOn(internals, 'waitUntilReachable').mockImplementation(async () => {
+				controller.abort();
+			});
+			const resume = vi.spyOn(ChatService, 'resumeStream');
+
+			const states = await statesOf(droppedAfter('par'), controller.signal);
+
+			expect(states).toEqual([STREAMING, RESUMING, STREAMING]);
+			expect(resume).not.toHaveBeenCalled();
+		});
+
+		it('a session the server no longer has ends LOST with an error', async () => {
+			const errors: Error[] = [];
+			vi.spyOn(internals, 'waitUntilReachable').mockResolvedValue(undefined);
+			vi.spyOn(ChatService, 'resumeStream').mockResolvedValue(new Response(null, { status: 404 }));
+
+			const states = await statesOf(droppedAfter('par'), new AbortController().signal, {
+				onError: (error) => errors.push(error)
+			});
+
+			expect(states).toEqual([STREAMING, RESUMING, LOST]);
+			expect(errors.map((error) => error.message)).toEqual([
+				'Stream connection lost and its session is gone'
+			]);
+		});
+
+		it('a reconnect that delivers data reports STREAMING again, on every reconnect', async () => {
+			vi.spyOn(internals, 'waitUntilReachable').mockResolvedValue(undefined);
+			vi.spyOn(ChatService, 'resumeStream')
+				.mockResolvedValueOnce(wire(text('tial')))
+				.mockResolvedValueOnce(wire(DONE));
+
+			const states = await statesOf(droppedAfter('par'), new AbortController().signal);
+
+			// the second RESUMING is the short segment ending before [DONE] arrives
+			expect(states).toEqual([STREAMING, RESUMING, STREAMING, RESUMING, STREAMING]);
 		});
 	});
 });

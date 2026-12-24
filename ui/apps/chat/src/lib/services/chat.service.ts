@@ -793,7 +793,12 @@ export class ChatService {
 					}
 				}
 
-				if (abortSignal?.aborted) break;
+				if (abortSignal?.aborted) {
+					// stopping mid-reconnect is intentional, not a lost connection, and this break is
+					// the last thing the stream ever reports: leave RESUMING here
+					onConnectionState?.(StreamConnectionState.STREAMING);
+					break;
+				}
 
 				if (!resumeResp) {
 					onConnectionState?.(StreamConnectionState.LOST);
