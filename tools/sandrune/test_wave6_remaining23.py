@@ -163,6 +163,18 @@ class TestTP07TP09AsahiUdmabufProbe(unittest.TestCase):
         self.assertIn("VK_KHR_external_memory_fd", vk_cpp)
         self.assertIn("external_memory_dma_buf", vk_cpp)
 
+    def test_vulkan_dmabuf_fd_ownership_transfers_on_success(self) -> None:
+        buffers = (_REPO_ROOT / "ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp").read_text(encoding="utf-8")
+        import_fn = buffers.split("static vk_buffer ggml_vk_create_buffer_dmabuf(", 1)[1].split("\n#endif", 1)[0]
+        after_alloc = import_fn.split("buf->device_memory = device->device.allocateMemory(alloc_info);", 1)[1]
+        success, failure = after_alloc.split("} catch (const vk::SystemError & e)", 1)
+        # Successful VkImportMemoryFdInfoKHR import consumes the descriptor.
+        self.assertIn("exp.dmabuf_fd = -1;", success)
+        self.assertNotIn("close_fd(exp.dmabuf_fd)", after_alloc)
+        # On failed import, ownership remains with the exporter.
+        self.assertIn("ggml_vk_dmabuf::close_export(exp);", failure)
+        self.assertIn("ggml_vk_dmabuf::close_fd(exp.memfd);", failure)
+
 
 class TestMO07EngramQuantBench(unittest.TestCase):
     def test_keng_preamble_parser_valid_and_bad_magic(self) -> None:
