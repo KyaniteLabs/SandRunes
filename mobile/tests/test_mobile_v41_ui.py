@@ -570,7 +570,7 @@ class TestBridgePreservationProjectRefsAndHygiene(unittest.TestCase):
         for tok in (
             'namespace = "tech.kyanitelabs.sandrune"',
             "compose = true",
-            'kotlinCompilerExtensionVersion = "1.5.14"',
+            'id("org.jetbrains.kotlin.plugin.compose")',
             "androidx.compose:compose-bom:",
             "androidx.compose.material3:material3",
             'manifest.srcFile("src/main/AndroidManifest.xml")',

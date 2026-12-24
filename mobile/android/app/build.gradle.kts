@@ -5,7 +5,7 @@ plugins {
 
 android {
     namespace = "tech.kyanitelabs.sandrune.app"
-    compileSdk = 36
+    compileSdk = 37
 
     defaultConfig {
         applicationId = "tech.kyanitelabs.sandrune"
