@@ -1086,7 +1086,7 @@ if(!S.selectedPeerId&&_aS()>0)S.selectedPeerId='__auto__'
 if(S.selectedPeerId==='__auto__'&&!S.runnerBusy){const n=_aS();S.runnerStats=n?'Smart Fleet \xb7 '+n+' srv':'Ready'}
 S.online=true;S.loading=false;S.lastSync='Synced '+new Date().toLocaleTimeString()
 }catch(err){if(E(err).includes('HTTP 401'))S.uiAuthReq=true;S.online=false;S.loading=false}
-paint();if(sp)probeRunner()
+paint();if(sp||(S.ws==='runner'&&S.cmMode!=='exec'))probeRunner()
 }
 async function _rP(force){
 try{
@@ -1121,17 +1121,19 @@ saveThreads();S.sessionsMsg='Synced '+xs.length
 paint()
 }
 async function probeRunner(){
+if(S.loading)return
 if(S.selectedPeerId==='__auto__'){
 await rMT(true);const n=_aS()
 if(!S.runnerBusy)S.runnerStats=n?'Smart Fleet \xb7 '+n+' srv':'Smart Fleet \xb7 0 srv'
 paint();return
 }
 if(activeMeshPeer()){await _rP(true);return}
+if(!S.loopbackClient&&!S.selectedPeerId&&S.runnerUrl==='http://127.0.0.1:8080')return
 const generation=++S.probeGeneration,base=S.runnerUrl.replace(/\/+$/,'').replace(/\/v1$/,'')
 try{
 const url=new URL(base)
 if(!['localhost','127.0.0.1','[::1]'].includes(url.hostname)||!['http:','https:'].includes(url.protocol))throw new Error('Local endpoints only')
-const j=await fetchJson('/api/runner/models'+'?server_url='+encodeURIComponent(base));if(generation!==S.probeGeneration)return
+const j=await fetchJson('/api/runner/models?server_url='+encodeURIComponent(base));if(generation!==S.probeGeneration)return
 const d=AA(j&&j.data)?j.data:[]
 S.runnerOnline=true;S.routerModels=d;S.runnerModels=d.map(x=>x.id).filter(Boolean);S.runnerModel=S.runnerModels[0]||''
 if(!S.runnerBusy)S.runnerStats='Connected \xb7 '+(S.runnerModel||'local')

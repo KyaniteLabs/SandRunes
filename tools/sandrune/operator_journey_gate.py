@@ -18,6 +18,7 @@ import pathlib
 import re
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -59,6 +60,8 @@ def check_ui_static_contracts(
         issues.append("ui_assets/index.html missing referrerPolicy:'same-origin' on same-origin POST fetch calls")
     if "_loopHost" not in html or "state.autoCode&&state.loopbackClient" not in html.replace(" ", ""):
         issues.append("ui_assets/index.html missing non-loopback _loopHost default or autoCode&&loopbackClient clamp")
+    if "if(S.loading)return" not in html or "S.runnerUrl==='http://127.0.0.1:8080'" not in html:
+        issues.append("ui_assets/index.html missing probeRunner startup/non-loopback :8080 guard")
     return issues
 
 
@@ -122,7 +125,12 @@ def run_playwright_journey(ui_url: str, ui_token_file: str | None, timeout_ms: i
                     lambda msg: console_errors.append(msg.text) if msg.type == "error" else None,
                 )
                 page.goto(target_url, wait_until="domcontentloaded", timeout=timeout_ms)
-                page.wait_for_timeout(1200)
+                page.wait_for_timeout(300)
+                sync_deadline = time.monotonic() + 2.7
+                while time.monotonic() < sync_deadline:
+                    if page.locator("#bar .pill.live").count() > 0:
+                        break
+                    page.wait_for_timeout(150)
                 cur_url = page.url
                 if "#token=" in cur_url:
                     issues.append(f"{label}: URL still exposes #token= hash (replaceState scrub missing)")
