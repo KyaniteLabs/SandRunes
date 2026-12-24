@@ -160,12 +160,19 @@ public struct SandruneModelItem: Identifiable, Equatable, Sendable {
     }
 
     public static func userDocumentsDirectory(fileManager: FileManager = .default) -> URL? {
-        try? fileManager.url(
-            for: .documentDirectory,
-            in: .userDomainMask,
-            appropriateFor: nil,
-            create: false
-        )
+        let url: URL?
+        do {
+            url = try fileManager.url(
+                for: .documentDirectory,
+                in: .userDomainMask,
+                appropriateFor: nil,
+                create: false
+            )
+        } catch {
+            NSLog("[SandRunes] documents directory resolution failed: %@", error.localizedDescription)
+            url = nil
+        }
+        return url
     }
 
     /// Resolves a non-symlink sibling `.keng` Engram v2 table alongside `modelURL` (matching stem first,
@@ -180,11 +187,15 @@ public struct SandruneModelItem: Identifiable, Equatable, Sendable {
         if isRegularNonSymlinkEngram(exact, fileManager: fileManager) {
             return exact
         }
-        guard let entries = try? fileManager.contentsOfDirectory(
-            at: dir,
-            includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey],
-            options: [.skipsHiddenFiles]
-        ) else {
+        let entries: [URL]
+        do {
+            entries = try fileManager.contentsOfDirectory(
+                at: dir,
+                includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey],
+                options: [.skipsHiddenFiles]
+            )
+        } catch {
+            NSLog("[SandRunes] engram directory scan failed (%@): %@", dir.path, error.localizedDescription)
             return nil
         }
         let kengFiles = entries
@@ -305,11 +316,15 @@ public struct SandruneModelItem: Identifiable, Equatable, Sendable {
         var seenPaths = Set<String>()
         var seenIDs = Set<String>()
         for dir in directories {
-            guard let entries = try? fileManager.contentsOfDirectory(
-                at: dir,
-                includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
-                options: [.skipsHiddenFiles]
-            ) else {
+            let entries: [URL]
+            do {
+                entries = try fileManager.contentsOfDirectory(
+                    at: dir,
+                    includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
+                    options: [.skipsHiddenFiles]
+                )
+            } catch {
+                NSLog("[SandRunes] model directory scan failed (%@): %@", dir.path, error.localizedDescription)
                 continue
             }
             for entry in entries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {

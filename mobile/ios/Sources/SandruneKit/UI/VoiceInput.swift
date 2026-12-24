@@ -37,7 +37,11 @@ import Sandrune
                 let session = AVAudioSession.sharedInstance()
                 try? session.setActive(false, options: .notifyOthersOnDeactivation)
                 if let (category, mode, options) = saved {
-                    try? session.setCategory(category, mode: mode, options: options)
+                    do {
+                        try session.setCategory(category, mode: mode, options: options)
+                    } catch {
+                        NSLog("[SandRunes] audio session category restore failed: %@", error.localizedDescription)
+                    }
                 }
             }
         }
@@ -213,7 +217,11 @@ import Sandrune
         if activated { try? session.setActive(false, options: .notifyOthersOnDeactivation) }
         activated = false
         if let (category, mode, options) = oldSession {
-            try? session.setCategory(category, mode: mode, options: options)
+            do {
+                try session.setCategory(category, mode: mode, options: options)
+            } catch {
+                NSLog("[SandRunes] audio session category restore failed: %@", error.localizedDescription)
+            }
         }
         oldSession = nil
     }

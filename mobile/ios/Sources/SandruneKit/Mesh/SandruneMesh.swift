@@ -170,28 +170,42 @@ public extension SandruneMeshValidator {
             let delegate = SandruneNoRedirectDelegate()
             let session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
             defer { session.invalidateAndCancel() }
-            guard let (bytes, resp) = try? await session.bytes(for: req),
-                  let httpResp = resp as? HTTPURLResponse,
-                  httpResp.statusCode == 200 else {
+            let streamPair: (URLSession.AsyncBytes, URLResponse)
+            do {
+                streamPair = try await session.bytes(for: req)
+            } catch {
+                NSLog("[SandRunes] node manifest stream failed (%@:%d): %@", resolved.canonicalHost, port, error.localizedDescription)
+                return nil
+            }
+            guard let httpResp = streamPair.1 as? HTTPURLResponse, httpResp.statusCode == 200 else {
                 return nil
             }
             var buffered = Data()
             buffered.reserveCapacity(16384)
             do {
-                for try await byte in bytes {
+                for try await byte in streamPair.0 {
                     buffered.append(byte)
                     if buffered.count > 262_144 {
                         return nil
                     }
                 }
             } catch {
+                NSLog("[SandRunes] node manifest stream read failed (%@:%d): %@", resolved.canonicalHost, port, error.localizedDescription)
                 return nil
             }
             data = buffered
         }
-        guard data.count <= 262_144,
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              (obj["service"] as? String) == "sandrune-node" else {
+        guard data.count <= 262_144 else {
+            return nil
+        }
+        let obj: [String: Any]
+        do {
+            obj = (try JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+        } catch {
+            NSLog("[SandRunes] node manifest JSON parse failed (%@:%d): %@", resolved.canonicalHost, port, error.localizedDescription)
+            return nil
+        }
+        guard (obj["service"] as? String) == "sandrune-node" else {
             return nil
         }
         func clean(_ raw: String?) -> String {
@@ -242,10 +256,19 @@ public extension SandruneMeshValidator {
         guard (1...65535).contains(port) else { return [] }
         let cleanScheme = scheme.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard cleanScheme == "http" || cleanScheme == "https" else { return [] }
-        guard let resolved = try? await resolveAndPinEndpointAsync(scheme: cleanScheme, host: host, port: port) else {
+        let resolved: (url: URL, hostHeader: String?, pinnedIP: String, canonicalHost: String, scheme: String)
+        do {
+            resolved = try await resolveAndPinEndpointAsync(scheme: cleanScheme, host: host, port: port)
+        } catch {
+            NSLog("[SandRunes] topology resolve failed (%@:%d): %@", host, port, error.localizedDescription)
             return []
         }
-        let cleanToken = try? SandruneRemoteChatClient.sanitizeBearerToken(token)
+        let cleanToken: String?
+        do {
+            cleanToken = try SandruneRemoteChatClient.sanitizeBearerToken(token)
+        } catch {
+            NSLog("[SandRunes] topology token sanitization failed (%@:%d)", host, port)
+        }
         var reqHeaders: [String: String] = ["Accept": "application/json"]
         if let tok = cleanToken {
             reqHeaders["Authorization"] = "Bearer \(tok)"
@@ -254,17 +277,24 @@ public extension SandruneMeshValidator {
         for topoPath in ["/v1/sandrune/topology", "/v1/mesh/topology"] {
             if cleanScheme == "https" && resolved.pinnedIP != resolved.canonicalHost {
                 #if canImport(Network) && canImport(Security)
-                if let (code, body) = try? await SandruneRemoteChatClient.sendPinnedHTTPSRequest(
-                    pinnedIP: resolved.pinnedIP,
-                    port: port,
-                    sniHost: resolved.canonicalHost,
-                    method: "GET",
-                    path: topoPath,
-                    hostHeader: resolved.hostHeader ?? resolved.canonicalHost,
-                    headers: reqHeaders,
-                    body: nil,
-                    timeoutSeconds: timeoutSeconds
-                ), code == 200, body.count <= 262_144 {
+                let pinnedPair: (code: Int, body: Data)?
+                do {
+                    pinnedPair = try await SandruneRemoteChatClient.sendPinnedHTTPSRequest(
+                        pinnedIP: resolved.pinnedIP,
+                        port: port,
+                        sniHost: resolved.canonicalHost,
+                        method: "GET",
+                        path: topoPath,
+                        hostHeader: resolved.hostHeader ?? resolved.canonicalHost,
+                        headers: reqHeaders,
+                        body: nil,
+                        timeoutSeconds: timeoutSeconds
+                    )
+                } catch {
+                    NSLog("[SandRunes] topology HTTPS fetch failed (%@:%d): %@", host, port, error.localizedDescription)
+                    pinnedPair = nil
+                }
+                if let (code, body) = pinnedPair, code == 200, body.count <= 262_144 {
                     data = body
                     break
                 }
@@ -282,7 +312,14 @@ public extension SandruneMeshValidator {
                 let delegate = SandruneNoRedirectDelegate()
                 let session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
                 defer { session.invalidateAndCancel() }
-                if let (bytes, resp) = try? await session.bytes(for: req),
+                let streamPair: (URLSession.AsyncBytes, URLResponse)?
+                do {
+                    streamPair = try await session.bytes(for: req)
+                } catch {
+                    NSLog("[SandRunes] topology stream failed (%@:%d): %@", host, port, error.localizedDescription)
+                    streamPair = nil
+                }
+                if let (bytes, resp) = streamPair,
                    let httpResp = resp as? HTTPURLResponse,
                    httpResp.statusCode == 200 {
                     var buffered = Data()
@@ -306,9 +343,17 @@ public extension SandruneMeshValidator {
                 }
             }
         }
-        guard let body = data,
-              let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
-              let rawNodes = obj["nodes"] as? [[String: Any]] else {
+        guard let body = data else {
+            return []
+        }
+        let obj: [String: Any]
+        do {
+            obj = (try JSONSerialization.jsonObject(with: body)) as? [String: Any] ?? [:]
+        } catch {
+            NSLog("[SandRunes] topology JSON parse failed (%@:%d): %@", host, port, error.localizedDescription)
+            return []
+        }
+        guard let rawNodes = obj["nodes"] as? [[String: Any]] else {
             return []
         }
         func clean(_ raw: String?) -> String {
@@ -1059,9 +1104,15 @@ public struct SandruneSSEDelta: Equatable, Sendable {
         if payload == "[DONE]" {
             return SandruneSSEDelta(content: "", reasoningContent: "", completionTokens: nil, isDone: true)
         }
-        guard let data = payload.data(using: .utf8),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        else { return nil }
+        guard let data = payload.data(using: .utf8) else { return nil }
+        let parsed: Any
+        do {
+            parsed = try JSONSerialization.jsonObject(with: data)
+        } catch {
+            NSLog("[SandRunes] SSE delta JSON parse failed: %@", error.localizedDescription)
+            return nil
+        }
+        guard let obj = parsed as? [String: Any] else { return nil }
         let choices = obj["choices"] as? [[String: Any]]
         let firstChoice = choices?.first
         let delta = firstChoice?["delta"] as? [String: Any]
@@ -1359,7 +1410,14 @@ public final class SandruneRemoteChatClient: NSObject, URLSessionTaskDelegate, @
             // Attach saved token only when peer is pinned to the verified IP (or literal IP/loopback).
             let pinVerified = (peer.pinnedIP == nil && resolved.pinnedIP == resolved.canonicalHost)
                 || (peer.pinnedIP == resolved.pinnedIP)
-            if pinVerified, let tok = try? Self.sanitizeBearerToken(token) {
+            let modelsToken: String?
+            do {
+                modelsToken = try Self.sanitizeBearerToken(token)
+            } catch {
+                NSLog("[SandRunes] peer token sanitization failed (%@:%d)", peer.host, peer.port)
+                modelsToken = nil
+            }
+            if pinVerified, let tok = modelsToken {
                 modelsReq.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization")
             }
             do {
@@ -1424,21 +1482,45 @@ public final class SandruneRemoteChatClient: NSObject, URLSessionTaskDelegate, @
         }
         updated.isOnline = true
         var mHeaders: [String: String] = ["Accept": "application/json"]
-        if peer.pinnedIP == resolved.pinnedIP, let tok = try? Self.sanitizeBearerToken(token) {
+        let mTok: String?
+        do {
+            mTok = try Self.sanitizeBearerToken(token)
+        } catch {
+            NSLog("[SandRunes] peer token sanitization failed (%@:%d)", resolved.canonicalHost, peer.port)
+            mTok = nil
+        }
+        if peer.pinnedIP == resolved.pinnedIP, let tok = mTok {
             mHeaders["Authorization"] = "Bearer \(tok)"
         }
-        if let (mCode, mData) = try? await SandruneRemoteChatClient.sendPinnedHTTPSRequest(
-            pinnedIP: resolved.pinnedIP,
-            port: peer.port,
-            sniHost: resolved.canonicalHost,
-            method: "GET",
-            path: "/v1/models",
-            hostHeader: hostHdr,
-            headers: mHeaders,
-            body: nil,
-            timeoutSeconds: 2.5
-        ), mCode == 200,
-           let obj = try? JSONSerialization.jsonObject(with: mData) as? [String: Any],
+        let pinnedModels: (code: Int, body: Data)?
+        do {
+            pinnedModels = try await SandruneRemoteChatClient.sendPinnedHTTPSRequest(
+                pinnedIP: resolved.pinnedIP,
+                port: peer.port,
+                sniHost: resolved.canonicalHost,
+                method: "GET",
+                path: "/v1/models",
+                hostHeader: hostHdr,
+                headers: mHeaders,
+                body: nil,
+                timeoutSeconds: 2.5
+            )
+        } catch {
+            NSLog("[SandRunes] peer pinned /v1/models probe failed (%@:%d): %@", resolved.canonicalHost, peer.port, error.localizedDescription)
+            pinnedModels = nil
+        }
+        let modelsObj: [String: Any]?
+        if let modelsBody = pinnedModels?.body {
+            do {
+                modelsObj = try JSONSerialization.jsonObject(with: modelsBody) as? [String: Any]
+            } catch {
+                NSLog("[SandRunes] peer pinned /v1/models JSON parse failed (%@:%d): %@", resolved.canonicalHost, peer.port, error.localizedDescription)
+                modelsObj = nil
+            }
+        } else {
+            modelsObj = nil
+        }
+        if let mCode = pinnedModels?.code, mCode == 200, let obj = modelsObj,
            let list = obj["data"] as? [[String: Any]] {
             let ids = list.compactMap { $0["id"] as? String }.filter { !$0.isEmpty }
             if !ids.isEmpty {
