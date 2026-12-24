@@ -215,6 +215,8 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     target_include_directories(test-server-radix-tree PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     llama_build_and_test(test-server-prefix-snapshot.cpp LABEL behavior LINK Threads::Threads)
     target_include_directories(test-server-prefix-snapshot PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+    llama_build_and_test(test-server-result-cache.cpp LABEL behavior LINK Threads::Threads)
+    target_include_directories(test-server-result-cache PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     llama_build_and_test(test-json-schema-to-grammar.cpp  LABEL behavior)
 
     if (NOT GGML_BACKEND_DL)

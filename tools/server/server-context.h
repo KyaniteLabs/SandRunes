@@ -1,6 +1,7 @@
 #pragma once
 
 #include "server-http.h"
+#include "server-result-cache.h"
 #include "server-task.h"
 #include "server-queue.h"
 
@@ -144,6 +145,7 @@ struct server_routes {
     server_http_context::handler_t post_systemone;
     server_http_context::handler_t get_lora_adapters;
     server_http_context::handler_t post_lora_adapters;
+    server_http_context::handler_t get_result_cache_stats;
 
     // to be used in router mode
     json get_model_info() const;
@@ -183,4 +185,13 @@ private:
     bool           should_reset_buckets = false;
     // call right before sleep to update the cached responses
     void update_cached_responses(bool is_sleeping);
+
+    // SV-10: opt-in deterministic result dedup cache (thread-safe component)
+    sv10_result_cache result_cache;
+    void init_result_cache();
+
+    // SV-10: builds the cache key for a native non-stream completion request
+    // and checks the deterministic-generation policy. Returns true and sets
+    // key_out when the completed response should be stored.
+    bool sv10_prepare_result_cache(const json & data, std::string & key_out);
 };

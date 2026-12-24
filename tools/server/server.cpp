@@ -230,6 +230,9 @@ static void server_register_routes(server_http_context & ctx_http, server_routes
     ctx_http.get ("/slots",                    ex_wrapper(routes.get_slots));
     ctx_http.post("/slots/:id_slot",           ex_wrapper(routes.post_slots));
 
+    // SV-10 opt-in deterministic result cache stats
+    ctx_http.get ("/result-cache/stats",       ex_wrapper(routes.get_result_cache_stats));
+
     // Google Cloud Platform (Vertex AI) compat
     ctx_http.register_gcp_compat();
 }

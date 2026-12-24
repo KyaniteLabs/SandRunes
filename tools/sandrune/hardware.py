@@ -89,6 +89,7 @@ DEVICE_SUSTAINED_BW_GBS: dict[str, float] = {
     "RADV VANGOGH": STEAM_DECK_BW.sustained_roof_gbs,
     "Custom GPU 0405": STEAM_DECK_BW.sustained_roof_gbs,
     "RTX 2060": 247.12,
+    "GTX 1060": 192.2,
     "Orin": 102.0,
 }
 
@@ -159,6 +160,19 @@ REFERENCE_FLEET: tuple[dict[str, object], ...] = (
         "roof_gbs": None,
         "slc": False,
         "note": "Measured bandwidth; matching DRAM roof pending",
+    },
+    {
+        "name": "GTX 1060 6GB",
+        "short": "GTX 1060",
+        "device": "GTX 1060",
+        "kernel": "q4_K",
+        "bw_gbs": 192.2,
+        "roof_pct": None,
+        "roof_gbs": None,
+        "slc": False,
+        "note": "Datasheet peak 192.2 GB/s GDDR5 (sustained roof unmeasured); 6 GiB VRAM; "
+                "INT8 DP4A 4:1, no coopmat, no tensor cores (Pascal GP106 sm_61); "
+                "2026-12-23 trial receipts: CUDA0 tg128 16.43 t/s, Vulkan0 tg128 12.84 t/s on 4B Q4_K_M",
     },
 )
 

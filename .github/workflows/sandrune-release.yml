@@ -53,7 +53,9 @@ jobs:
             runner: ubuntu-24.04
             needs_vulkan: false
             verify_no_vulkan: true
-            cmake_args: -DGGML_VULKAN=OFF -DGGML_RPC=ON -DBUILD_SHARED_LIBS=ON -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF
+            # GGML_NATIVE=OFF: a native build carries the CI host ISA (AVX-512) and SIGILLs on pre-AVX-512 CPUs (e.g. Skylake).
+            # With NATIVE off, ggml builds the portable SSE4.2/AVX/AVX2/BMI2/FMA/F16C baseline (no AVX-512).
+            cmake_args: -DGGML_NATIVE=OFF -DGGML_VULKAN=OFF -DGGML_RPC=ON -DBUILD_SHARED_LIBS=ON -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF
             ext: tar.gz
           - target: linux-arm64-cpu
             runner: ubuntu-24.04-arm
@@ -290,7 +292,7 @@ jobs:
           ln -sf /usr/local/cuda/lib64/stubs/libcuda.so /usr/local/cuda/lib64/stubs/libcuda.so.1
           cmake -B build-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DGGML_NATIVE=OFF -DGGML_CUDA=ON -DGGML_RPC=ON -DBUILD_SHARED_LIBS=ON \
-            -DCMAKE_CUDA_ARCHITECTURES="75;80;86;89;90" \
+            -DCMAKE_CUDA_ARCHITECTURES="61;75;80;86;89;90" \
             -DCMAKE_EXE_LINKER_FLAGS="-Wl,-rpath-link,/usr/local/cuda/lib64/stubs" \
             -DCMAKE_SHARED_LINKER_FLAGS="-Wl,-rpath-link,/usr/local/cuda/lib64/stubs" \
             -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF
