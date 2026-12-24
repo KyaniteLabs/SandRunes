@@ -59,10 +59,10 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Set up Gradle 8.9
+      - name: Set up Gradle 9.6.0
         uses: gradle/actions/setup-gradle@017a9effdb900e5b5b2fddfb590a105619dca3c3 # v4.4.2
         with:
-          gradle-version: "8.9"
+          gradle-version: "9.6.0"
 
       - name: Verify build_android.sh syntax and dry-run
         run: |
@@ -149,13 +149,25 @@ jobs:
           fi
           export ANDROID_HOME="${SDK_ROOT}"
           export ANDROID_SDK_ROOT="${SDK_ROOT}"
-          if [[ ! -d "${SDK_ROOT}/platforms/android-34" ]] && [[ -x "${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" ]]; then
+          if [[ ! -d "${SDK_ROOT}/platforms/android-37.1" ]] && [[ -x "${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" ]]; then
             yes | "${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
-            "${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34" "build-tools;34.0.0"
+            "${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.1" "build-tools;36.0.0" "cmake;3.22.1"
           fi
           gradle -p mobile/android --no-daemon --stacktrace \
             -Psandrune.skipNativeBuild=true \
-            :compileDebugKotlin :app:compileDebugKotlin :testDebugUnitTest
+            :compileDebugKotlin :app:compileDebugKotlin :testDebugUnitTest :app:assembleDebug
+
+      # The release workflow runs the same command without the native-skip
+      # property, so the library module's externalNativeBuild is configured
+      # under AGP 9 on every pull request instead of first appearing at a tag.
+      - name: Package the debug APK with the release command
+        run: |
+          set -euo pipefail
+          export ANDROID_HOME="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          export ANDROID_SDK_ROOT="${ANDROID_HOME}"
+          gradle -p mobile/android --no-daemon --stacktrace :app:assembleDebug
+          test -f mobile/android/app/build/outputs/apk/debug/app-debug.apk
+          unzip -l mobile/android/app/build/outputs/apk/debug/app-debug.apk | grep "lib/arm64-v8a/libsandrune_jni.so"
 
       - name: Run Android portability tests under python3 and python3 -O
         env:
