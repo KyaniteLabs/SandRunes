@@ -1,4 +1,5 @@
 #include "ggml-vulkan-common.h"
+#include "ggml-vulkan-dmabuf-import.h"
 #include "ggml-vulkan-prefill-fusion.h"
 #include "ggml-vulkan-tensor-core-select.h"
 #include "ggml-vulkan-fp8-guard.h"
@@ -10174,6 +10175,8 @@ vk_device ggml_vk_get_device(size_t idx) {
         bool workgroup_memory_explicit_layout_support = false;
         bool shader_clock_support = false;
         bool physical_device_drm = false;
+        bool external_memory_dma_buf_ext = false;
+        bool external_memory_fd_ext = false;
 
         for (const auto& properties : ext_props) {
             if (strcmp("VK_KHR_maintenance4", properties.extensionName) == 0) {
@@ -10246,6 +10249,10 @@ vk_device ggml_vk_get_device(size_t idx) {
                 device->memory_priority = true;
             } else if (strcmp("VK_EXT_external_memory_host", properties.extensionName) == 0) {
                 device->external_memory_host = true;
+            } else if (strcmp("VK_EXT_external_memory_dma_buf", properties.extensionName) == 0) {
+                external_memory_dma_buf_ext = true;
+            } else if (strcmp("VK_KHR_external_memory_fd", properties.extensionName) == 0) {
+                external_memory_fd_ext = true;
             } else if (strcmp("VK_KHR_external_semaphore_fd", properties.extensionName) == 0) {
                 device->external_semaphore = true;
 #if defined(VK_EXT_shader_64bit_indexing)
@@ -10339,6 +10346,16 @@ vk_device ggml_vk_get_device(size_t idx) {
                                      ggml_vk_drm_kernel_driver(drm_props.renderMajor, drm_props.renderMinor) == "i915";
 
         device->external_memory_host = device->external_memory_host && ggml_vk_external_memory_host_usable(device->driver_id);
+        device->external_memory_dma_buf = ggml_vk_dmabuf::import_usable(
+#if defined(GGML_VK_DMABUF_SYSCALLS) && defined(VK_EXT_external_memory_dma_buf) && defined(VK_KHR_external_memory_fd)
+            true,
+#else
+            false,
+#endif
+            external_memory_dma_buf_ext,
+            external_memory_fd_ext,
+            ggml_vk_dmabuf::udmabuf_device_openable(),
+            ggml_vk_dmabuf::env_disabled());
 
         // Implementing the async backend interfaces seems broken on older Intel HW,
         // see https://github.com/ggml-org/llama.cpp/issues/17302.
@@ -10665,6 +10682,12 @@ vk_device ggml_vk_get_device(size_t idx) {
         if (device->external_memory_host) {
             device_extensions.push_back("VK_EXT_external_memory_host");
         }
+#if defined(GGML_VK_DMABUF_SYSCALLS) && defined(VK_EXT_external_memory_dma_buf) && defined(VK_KHR_external_memory_fd)
+        if (device->external_memory_dma_buf) {
+            device_extensions.push_back("VK_EXT_external_memory_dma_buf");
+            device_extensions.push_back("VK_KHR_external_memory_fd");
+        }
+#endif
         if (device->external_semaphore) {
             device_extensions.push_back("VK_KHR_external_semaphore_fd");
         }

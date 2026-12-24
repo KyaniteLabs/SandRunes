@@ -1,4 +1,5 @@
 #include "../ggml/src/ggml-vulkan/ggml-vulkan-autotune-hook.h"
+#include "../ggml/src/ggml-vulkan/ggml-vulkan-dmabuf-import.h"
 #include "../ggml/src/ggml-vulkan/ggml-vulkan-fp8-guard.h"
 #include "../ggml/src/ggml-vulkan/ggml-vulkan-tensor-core-select.h"
 
@@ -620,6 +621,28 @@ void test_tc_and_fp8_wired_matrix(test_state & st) {
     CHECK(d_ada_dec.reason == ggml_vk_fp8::fallback_reason_t::DECODE_BATCH_TOO_SMALL);
 }
 
+void test_dmabuf_import_truth_table(test_state & st) {
+    // TP-07 Plan B: all prerequisites are required, and the env kill-switch wins.
+    CHECK(ggml_vk_dmabuf::import_usable(true, true, true, true, false));
+    CHECK(!ggml_vk_dmabuf::import_usable(false, true, true, true, false));
+    CHECK(!ggml_vk_dmabuf::import_usable(true, false, true, true, false));
+    CHECK(!ggml_vk_dmabuf::import_usable(true, true, false, true, false));
+    CHECK(!ggml_vk_dmabuf::import_usable(true, true, true, false, false));
+    CHECK(!ggml_vk_dmabuf::import_usable(true, true, true, true, true));
+
+    CHECK(ggml_vk_dmabuf::align_up(0u, 16384u) == 0u);
+    CHECK(ggml_vk_dmabuf::align_up(1u, 16384u) == 16384u);
+    CHECK(ggml_vk_dmabuf::align_up(16384u, 16384u) == 16384u);
+    CHECK(ggml_vk_dmabuf::align_up(16385u, 16384u) == 32768u);
+
+#if !defined(GGML_VK_DMABUF_SYSCALLS)
+    ggml_vk_dmabuf::host_export exp;
+    CHECK(!ggml_vk_dmabuf::create_host_export(4096u, exp));
+    CHECK(exp.ptr == nullptr);
+    CHECK(!ggml_vk_dmabuf::udmabuf_device_openable());
+#endif
+}
+
 void test_real_python_fixture_if_provided(test_state & st, const char * fixture_path) {
     if (fixture_path == nullptr || fixture_path[0] == '\0') {
         return;
@@ -661,6 +684,7 @@ int main(int argc, char ** argv) {
     test_autotune_fail_closed_files(st);
 #endif
     test_tc_and_fp8_wired_matrix(st);
+    test_dmabuf_import_truth_table(st);
 
     if (argc >= 3 && std::strcmp(argv[1], "--fixture") == 0) {
         test_real_python_fixture_if_provided(st, argv[2]);
