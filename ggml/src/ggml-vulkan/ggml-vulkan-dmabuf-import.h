@@ -92,6 +92,13 @@ inline void close_fd(int fd) {
     }
 }
 
+// Seals for the exported memfd, applied after the final ftruncate: the size is
+// final at that point, so growth and resealing are frozen from there on, before
+// the udmabuf export pins the pages. F_SEAL_WRITE stays off on purpose: the
+// udmabuf driver rejects write-class seals, and the host maps the memfd
+// PROT_READ | PROT_WRITE after export.
+inline constexpr int k_host_seals = F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL;
+
 // Create a sealed page-aligned memfd, export it as a udmabuf dma-buf, and map it.
 inline bool create_host_export(size_t size, host_export & out) {
     out = host_export{};
@@ -111,7 +118,7 @@ inline bool create_host_export(size_t size, host_export & out) {
         close_export(out);
         return false;
     }
-    if (::fcntl(memfd, F_ADD_SEALS, F_SEAL_SHRINK) != 0) {
+    if (::fcntl(memfd, F_ADD_SEALS, k_host_seals) != 0) {
         close_export(out);
         return false;
     }
@@ -129,6 +136,12 @@ inline bool create_host_export(size_t size, host_export & out) {
     const int dmabuf_fd = static_cast<int>(::ioctl(udev, UDMABUF_CREATE, &create));
     ::close(udev);
     if (dmabuf_fd < 0) {
+        close_export(out);
+        return false;
+    }
+    // Close-on-exec: a fork+exec must not inherit the exported dma-buf fd.
+    if (::fcntl(dmabuf_fd, F_SETFD, FD_CLOEXEC) != 0) {
+        ::close(dmabuf_fd);
         close_export(out);
         return false;
     }

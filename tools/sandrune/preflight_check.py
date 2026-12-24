@@ -1507,6 +1507,35 @@ def check_shift_left_v1_guardrails(errors: list[str]) -> None:
         ok("Explicit server-context multiplier FSM wired with C++ ASan test and Z3/BFS formal verifier")
 
 
+def check_tp07_dmabuf_contract(errors: list[str]) -> None:
+    """Pin the TP-07 dmabuf hardening contract in the import header source."""
+    rel = "ggml/src/ggml-vulkan/ggml-vulkan-dmabuf-import.h"
+    path = REPO / rel
+    if not path.is_file():
+        fail(errors, f"Missing {rel}")
+        return
+    txt = path.read_text(encoding="utf-8", errors="replace")
+
+    seal_mask = "F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL"
+    if seal_mask not in txt or "F_ADD_SEALS, k_host_seals" not in txt:
+        fail(errors, f"{rel} does not seal the exported memfd with {seal_mask}")
+    else:
+        ok(f"{rel} seals the exported memfd with {seal_mask}")
+
+    if "MFD_CLOEXEC | MFD_ALLOW_SEALING" not in txt:
+        fail(errors, f"{rel} does not create the memfd with MFD_CLOEXEC")
+    else:
+        ok(f"{rel} creates the memfd with MFD_CLOEXEC")
+
+    m_ioctl = re.search(r"UDMABUF_CREATE, &create", txt)
+    m_setfd = re.search(r"fcntl\(dmabuf_fd, F_SETFD, FD_CLOEXEC\)", txt)
+    m_assign = re.search(r"out\.dmabuf_fd = dmabuf_fd", txt)
+    if not m_ioctl or not m_setfd or not m_assign or not (m_ioctl.start() < m_setfd.start() < m_assign.start()):
+        fail(errors, f"{rel} does not set FD_CLOEXEC on the UDMABUF_CREATE descriptor before publishing it")
+    else:
+        ok(f"{rel} sets FD_CLOEXEC on the UDMABUF_CREATE descriptor before publishing it")
+
+
 def check_world_b_fleet_leaks(errors: list[str]) -> None:
     """Enforce the public repo vs private fleet firewall on ALL non-binary tracked text files."""
     ls_res = run(["git", "ls-files"])
@@ -1599,6 +1628,7 @@ def main() -> int:
     formal_count = check_formal(errors, args.skip_formal)
     check_readme_dashes(errors)
     check_doc_sync(errors, pkg_ver, formal_count)
+    check_tp07_dmabuf_contract(errors)
     check_world_b_fleet_leaks(errors)
     check_structural_invariants(errors, pkg_ver)
     check_cross_layer_invariants(errors, strict_invariants=args.strict_invariants)

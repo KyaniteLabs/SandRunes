@@ -643,6 +643,34 @@ void test_dmabuf_import_truth_table(test_state & st) {
 #endif
 }
 
+#if defined(__linux__) && defined(GGML_VK_DMABUF_SYSCALLS)
+void test_dmabuf_seal_contract(test_state & st) {
+    // Pin the TP-07 seal mask: growth and resealing frozen, write-class seals
+    // off. udmabuf_create requires F_SEAL_SHRINK and rejects F_SEAL_WRITE and
+    // F_SEAL_FUTURE_WRITE; the host maps the memfd writable after export.
+    CHECK(ggml_vk_dmabuf::k_host_seals == (F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL));
+    CHECK((ggml_vk_dmabuf::k_host_seals & F_SEAL_WRITE) == 0);
+#ifdef F_SEAL_FUTURE_WRITE
+    CHECK((ggml_vk_dmabuf::k_host_seals & F_SEAL_FUTURE_WRITE) == 0);
+#endif
+
+    const int memfd = static_cast<int>(::syscall(SYS_memfd_create, "sandrune-seal-test", MFD_CLOEXEC | MFD_ALLOW_SEALING));
+    CHECK(memfd >= 0);
+    if (memfd < 0) {
+        return;
+    }
+    CHECK(::ftruncate(memfd, 4096) == 0);
+    CHECK(::fcntl(memfd, F_ADD_SEALS, ggml_vk_dmabuf::k_host_seals) == 0);
+    CHECK(::fcntl(memfd, F_GET_SEALS, 0) == ggml_vk_dmabuf::k_host_seals);
+    CHECK(::ftruncate(memfd, 8192) != 0);  // F_SEAL_GROW holds.
+    CHECK(::ftruncate(memfd, 2048) != 0);  // F_SEAL_SHRINK holds.
+    CHECK(::fcntl(memfd, F_ADD_SEALS, F_SEAL_WRITE) != 0);  // F_SEAL_SEAL holds.
+    ::close(memfd);
+}
+#else
+void test_dmabuf_seal_contract(test_state &) {}
+#endif
+
 void test_real_python_fixture_if_provided(test_state & st, const char * fixture_path) {
     if (fixture_path == nullptr || fixture_path[0] == '\0') {
         return;
@@ -685,6 +713,9 @@ int main(int argc, char ** argv) {
 #endif
     test_tc_and_fp8_wired_matrix(st);
     test_dmabuf_import_truth_table(st);
+#if defined(__linux__) && defined(GGML_VK_DMABUF_SYSCALLS)
+    test_dmabuf_seal_contract(st);
+#endif
 
     if (argc >= 3 && std::strcmp(argv[1], "--fixture") == 0) {
         test_real_python_fixture_if_provided(st, argv[2]);
