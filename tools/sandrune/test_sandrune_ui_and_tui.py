@@ -1052,6 +1052,85 @@ class TestV62ShiftLeftGuardrails(unittest.TestCase):
                 mock_srv.server_close()
                 mock_thread.join(timeout=3)
 
+    def test_tailnet_autocode_clamp_and_explicit_token_not_logged(self) -> None:
+        import contextlib
+        import io
+        from unittest import mock as _mock
+
+        html = (TOOLS_DIR / "ui_assets/index.html").read_text(encoding="ascii")
+        self.assertIn("_loopHost", html)
+        self.assertIn("loopbackClient:_loopHost", html)
+        self.assertIn("autoCode:_loopHost", html)
+        self.assertIn("state.autoCode&&state.loopbackClient", html)
+        self.assertLess(len(html.encode("ascii")), 150 * 1024)
+
+        chrome = shutil.which("chromium") or shutil.which("google-chrome")
+        if chrome:
+            checks = r"""
+;(async()=>{
+ const check=(ok,label)=>{if(!ok)throw Error(label)}
+ const seen=[]
+ window.fetch=async(url,opts)=>{
+  if(url==='/api/chat/stream'){
+   seen.push(JSON.parse(opts.body))
+   return new Response('data: {"content":"ok","done":true}\n\n',{headers:{'Content-Type':'text/event-stream'}})
+  }
+  return new Response('{"data":[]}')
+ }
+ check(state.loopbackClient===false&&state.autoCode===false,'initial non-loopback state')
+ $('[data-ws="runner"]').click()
+ const cb=$('[data-chat-opt="autoCode"]')
+ check(cb&&!cb.checked&&cb.disabled,'checkbox unchecked and disabled')
+ state.autoCode=true
+ state.runnerPrompt='hi'
+ await sendPrompt()
+ check(seen.length===1&&!seen[0].auto_code,'auto_code clamped off')
+ document.body.dataset.tailnetResult='pass'
+})().catch(err=>document.body.dataset.tailnetResult=String(err))
+"""
+            with tempfile.TemporaryDirectory() as tmp:
+                page = Path(tmp) / "tailnet.html"
+                page.write_text(html.replace("\nsyncAll()\n})()", "\nsyncAll()\n" + checks + "\n})()"))
+                result = subprocess.run(
+                    [chrome, "--headless", "--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu",
+                     "--disable-background-networking", "--force-prefers-reduced-motion",
+                     "--virtual-time-budget=3000", f"--user-data-dir={tmp}/profile", "--dump-dom", page.as_uri()],
+                    capture_output=True, text=True, timeout=60, check=True,
+                )
+                match = re.search(r'data-tailnet-result="([^"]*)"', result.stdout)
+                self.assertIsNotNone(match, result.stderr[-500:])
+                self.assertEqual(match.group(1), "pass")
+
+        for supplied, expect_logged in (
+            ("explicit-caller-tok-value", False),
+            ("auto", True),
+            (None, True),
+        ):
+            with self.subTest(supplied=supplied):
+                fake_httpd = _mock.Mock()
+                fake_httpd.server_address = ("100.64.0.1", 8090)
+                fake_httpd.auth_token = "generated-ephemeral-tok" if supplied in ("auto", None) else supplied
+                out_buf, err_buf = io.StringIO(), io.StringIO()
+                with (
+                    _mock.patch.object(
+                        ui_server,
+                        "create_ui_server",
+                        return_value=(fake_httpd, {"version": "0.10.2", "bundle_bytes": 1000}),
+                    ),
+                    contextlib.redirect_stdout(out_buf),
+                    contextlib.redirect_stderr(err_buf),
+                ):
+                    rc = ui_server.serve_ui(
+                        host="100.64.0.1", port=8090, allow_tailnet=True, auth_token=supplied
+                    )
+                self.assertEqual(rc, 0)
+                if expect_logged:
+                    self.assertIn(f"Tailnet UI unlock token: {fake_httpd.auth_token}", err_buf.getvalue())
+                else:
+                    self.assertNotIn("Tailnet UI unlock token:", err_buf.getvalue())
+                    self.assertNotIn(supplied, err_buf.getvalue())
+                    self.assertNotIn(supplied, out_buf.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

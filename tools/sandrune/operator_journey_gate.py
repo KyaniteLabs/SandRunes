@@ -19,6 +19,7 @@ import re
 import subprocess
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any
 
@@ -56,6 +57,8 @@ def check_ui_static_contracts(
         issues.append("ui_server.py lacks explicit utility-role exclusion for chat routing")
     if "referrerPolicy:'same-origin'" not in html and 'referrerPolicy: "same-origin"' not in html:
         issues.append("ui_assets/index.html missing referrerPolicy:'same-origin' on same-origin POST fetch calls")
+    if "_loopHost" not in html or "state.autoCode&&state.loopbackClient" not in html.replace(" ", ""):
+        issues.append("ui_assets/index.html missing non-loopback _loopHost default or autoCode&&loopbackClient clamp")
     return issues
 
 
@@ -101,6 +104,8 @@ def run_playwright_journey(ui_url: str, ui_token_file: str | None, timeout_ms: i
         token = tp.read_text(encoding="utf-8").strip()
 
     target_url = f"{ui_url.rstrip('/')}/#token={token}" if token else ui_url
+    parsed_host = (urllib.parse.urlsplit(ui_url).hostname or "").strip().lower()
+    is_loopback = parsed_host in ("127.0.0.1", "localhost", "::1")
     issues: list[str] = []
     console_errors: list[str] = []
     page_errors: list[str] = []
@@ -136,6 +141,14 @@ def run_playwright_journey(ui_url: str, ui_token_file: str | None, timeout_ms: i
                 bad_opts = [o.strip() for o in opts if is_utility_model_name(o)]
                 if bad_opts:
                     issues.append(f"{label}: utility model(s) exposed in chat dropdown: {bad_opts[:5]}")
+                if not is_loopback:
+                    chat_btn = page.locator('[data-ws="runner"]')
+                    if chat_btn.count() > 0:
+                        chat_btn.first.click()
+                        page.wait_for_timeout(300)
+                    auto_cb = page.locator('[data-chat-opt="autoCode"]')
+                    if auto_cb.count() > 0 and auto_cb.first.is_checked():
+                        issues.append(f"{label}: autoCode checkbox checked on non-loopback host {parsed_host}")
                 ctx.close()
             browser.close()
     except (OSError, RuntimeError, TimeoutError, ValueError) as exc:

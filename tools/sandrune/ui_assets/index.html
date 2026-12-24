@@ -61,6 +61,7 @@ const REC_KVS=[['auto','Auto'],['f16','f16'],['q8_0','q8_0'],['iq4_nl','iq4_nl']
 const CM_TIMEOUTS=[5,10,20,30,60]
 const CM_TURNS=[1,2,3,4,5,6,8]
 const initThreads=_lT()
+const _loopHost=['127.0.0.1','localhost','::1','[::1]'].includes(location.hostname)
 const state={
 dark:readTheme(),
 ws:'overview',
@@ -99,7 +100,7 @@ showThreads:true,
 showInspector:true,
 sideOpen:false,
 inspOpen:false,
-loopbackClient:true,
+loopbackClient:_loopHost,
 cmdSel:0,
 sessionsMsg:'',
 threadSearch:'',
@@ -146,7 +147,7 @@ runnerPrompt:'',
 runnerOutput:'',runnerTrace:'',traceMeta:'',
 runnerStats:'',
 runnerBusy:false,
-autoCode:true,
+autoCode:_loopHost,
 chatMessages:Array.isArray(initThreads[0].messages)?initThreads[0].messages.slice():[],
 chatSteps:[],
 probeGeneration:0,
@@ -854,7 +855,7 @@ const current=speech={sessionId,selector,key:'runnerPrompt',originalDraft:field.
 speechStatus='Checking local model...';refreshSpeech()
 let failure='Cannot reach the local speech server on 127.0.0.1.'
 try{
-if(!['127.0.0.1','localhost','[::1]'].includes(location.hostname))throw new Error()
+if(!_loopHost)throw new Error()
 const {session}=await speechPost('start')
 if(speech?.sessionId!==sessionId){closeSpeech(session);return}
 current.token=session;failure='Allow microphone access and check your local audio device.'
@@ -1201,7 +1202,7 @@ histSrc=state.chatMessages.slice(0,regenIdx-1)
 const attachText=state.attachments.length?'\n\n'+state.attachments.map(a=>`[File: ${a.name}]\n\`\`\`\n${a.text}\n\`\`\``).join('\n\n'):''
 const fullPrompt=(promptText+attachText).trim()
 state.probeGeneration++
-const useAuto=!!state.autoCode
+const useAuto=!!(state.autoCode&&state.loopbackClient)
 const history=Array.isArray(histSrc)?histSrc.slice(-20).map(m=>{const s=Array.isArray(m.alts)?m.alts[m.altIdx??m.alts.length-1]:m;const h={role:m.role,content:s.content??''};if(m.role==='assistant'&&s.trace)h.reasoning_content=s.trace;return h}):[]
 const sid=useAuto?ensureCmSession():null
 const controller=new AbortController();state.chatController=controller
