@@ -54,6 +54,8 @@ def check_ui_static_contracts(
         issues.append("ui_assets/index.html filters !p.is_local in peer selector (hides local/tunneled chat peers)")
     if not any(tok in srv.lower() for tok in ("utility", "reranker", "compaction")):
         issues.append("ui_server.py lacks explicit utility-role exclusion for chat routing")
+    if "referrerPolicy:'same-origin'" not in html and 'referrerPolicy: "same-origin"' not in html:
+        issues.append("ui_assets/index.html missing referrerPolicy:'same-origin' on same-origin POST fetch calls")
     return issues
 
 

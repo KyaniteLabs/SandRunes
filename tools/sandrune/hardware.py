@@ -13,6 +13,7 @@ import glob
 import json
 import math
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -699,6 +700,29 @@ def get_vulkan_info() -> VulkanInfo:
             except (subprocess.SubprocessError, OSError):
                 pass
 
+    if vk.device == "unknown" and sys.platform == "darwin":
+        chip_name = ""
+        try:
+            p_sys = subprocess.run(
+                ["sysctl", "-n", "machdep.cpu.brand_string"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=2,
+            )
+            if p_sys.returncode == 0:
+                chip_name = p_sys.stdout.strip()
+        except (subprocess.SubprocessError, OSError):
+            chip_name = ""
+        if not chip_name and platform.machine().lower() in ("arm64", "aarch64"):
+            chip_name = "Apple Silicon"
+        if chip_name:
+            vk.device = _sanitize_text(chip_name)
+            vk.driver = "MTL0"
+            vk.api = "Metal"
+            vk.subgroup_size = 32
+            vk.error = None
+
     for chip, bw in DEVICE_SUSTAINED_BW_GBS.items():
         if chip in vk.device:
             vk.sustained_bw_gbs = bw
@@ -743,12 +767,23 @@ def get_systemd_units() -> list[ServiceUnit]:
                         if "llama-server" in cmd_s and "grep" not in cmd_s:
                             port_m = re.search(r"--port\s+(\d+)", cmd_s)
                             label = f"llama-server:{port_m.group(1)}" if port_m else f"llama-server (pid {pid_s})"
+                            desc_parts: list[str] = []
+                            alias_m = re.search(r"--alias\s+(\S+)", cmd_s)
+                            if alias_m:
+                                desc_parts.append(f"alias={alias_m.group(1)}")
+                            model_m = re.search(r"(?:--model|-m)\s+(\S+)", cmd_s)
+                            if model_m:
+                                desc_parts.append(Path(model_m.group(1)).name)
+                            ctx_m = re.search(r"(?:--ctx-size|-c)\s+(\d+)", cmd_s)
+                            if ctx_m:
+                                desc_parts.append(f"ctx={ctx_m.group(1)}")
+                            safe_desc = ", ".join(desc_parts) if desc_parts else "local inference server"
                             units_fb.append(ServiceUnit(
                                 name=_sanitize_text(label),
                                 load="process",
                                 active="active",
                                 sub="running",
-                                description=_sanitize_text(cmd_s[:80]),
+                                description=_sanitize_text(safe_desc[:80]),
                             ))
             except (subprocess.SubprocessError, OSError):
                 return []

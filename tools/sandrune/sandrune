@@ -6593,13 +6593,67 @@ def cmd_plan(args):
     raise SystemExit(_dispatch_plan_argv(raw_args))
 
 
+_MESH_SUBVERBS = ("node", "router", "rpc", "split", "fleet", "pair", "peers")
+_LAB_VERBS = (
+    "plan", "advise", "recommend", "ceiling", "recipes", "pull", "run",
+    "discover", "ps", "load", "unload", "rm", "launch", "code", "mcp",
+    "prof", "autotune", "optimize", "prove", "receipt", "evolve",
+    "bootstrap", "baremetal", "waybar", "preload",
+)
+
+
+def _print_mesh_help(prog_name: str) -> None:
+    print(
+        f"usage: {prog_name} mesh [<subcommand> | <peers-flags>]\n\n"
+        "Mesh namespace & topology summary (all legacy peers flags still work):\n"
+        "  peers   Discover, add, or remove LAN/Tailnet inference peers\n"
+        "  node    Run or inspect the lightweight mesh node beacon\n"
+        "  router  Run the Smart Fleet Router (prefix-affinity + SSE hub)\n"
+        "  rpc     Start a local ggml-rpc-server worker for layer splitting\n"
+        "  split   Preview or launch distributed layer splitting across nodes\n"
+        "  fleet   Heterogeneous fleet planner (route/split/tp) and failover drill\n"
+        "  pair    Generate a 2-role sandrunes://pair URI (chat or admin)\n\n"
+        f"Run '{prog_name} <subcommand> --help' or '{prog_name} mesh <subcommand> --help'."
+    )
+
+
+def _print_lab_help(prog_name: str) -> None:
+    print(
+        f"usage: {prog_name} lab <command> [args...]\n\n"
+        "Advanced planners, profiling, receipts, and R&D commands (also callable directly):\n"
+        "  Inspect   : advise, recommend, ceiling, recipes, discover, waybar\n"
+        "  Lifecycle : pull, run, ps, load, unload, rm, launch\n"
+        "  Agent     : code, mcp, plan\n"
+        "  Lab & Ops : prof, autotune, optimize, prove, receipt, evolve, bootstrap, baremetal, preload\n\n"
+        f"Run '{prog_name} <command> --help' or '{prog_name} lab <command> --help'."
+    )
+
+
 def main():
-    if sys.argv[1:2] == ["evolve"]:
-        cmd_evolve()
-    if sys.argv[1:2] == ["plan"]:
-        raise SystemExit(_dispatch_plan_argv(sys.argv[2:]))
     invoked = Path(sys.argv[0]).name if sys.argv else "sandrunes"
     prog_name = invoked if invoked in ("sandrunes", "sandrune") else "sandrunes"
+    raw_argv = list(sys.argv[1:])
+    if raw_argv[:1] == ["mesh"]:
+        if len(raw_argv) >= 2 and raw_argv[1] in _MESH_SUBVERBS:
+            raw_argv = raw_argv[1:]
+        elif raw_argv[1:] in (["-h"], ["--help"]):
+            _print_mesh_help(prog_name)
+            return
+        else:
+            raw_argv = ["peers", *raw_argv[1:]]
+    elif raw_argv[:1] == ["lab"]:
+        if len(raw_argv) >= 2 and raw_argv[1] in _LAB_VERBS:
+            raw_argv = raw_argv[1:]
+        elif len(raw_argv) == 1 or raw_argv[1] in ("-h", "--help", "list"):
+            _print_lab_help(prog_name)
+            return
+        else:
+            print(f"ERROR: unknown lab command {raw_argv[1]!r}", file=sys.stderr)
+            raise SystemExit(2)
+    if raw_argv[:1] == ["evolve"]:
+        cmd_evolve()
+    if raw_argv[:1] == ["plan"]:
+        raise SystemExit(_dispatch_plan_argv(raw_argv[1:]))
     ap = argparse.ArgumentParser(
         prog=prog_name,
         description="SandRunes - Multi-Vendor Local AI Inference Control Plane (CLI: sandrunes; alias: sandrune)",
@@ -6609,16 +6663,17 @@ def main():
             "  Start     : discover, pull, run, serve, chat, ui\n"
             "  Inspect   : doctor, models, recommend, advise, ceiling\n"
             "  Mesh      : node, router, peers (mesh), pair, split, rpc, fleet\n"
-            "  Lab & Ops : bench, prof, quantize, optimize, prove, evolve, baremetal\n"
+            "  Lab & Ops : bench, prof, quantize, optimize, prove, evolve, baremetal, waybar, preload, bootstrap\n\n"
+            f"Run '{prog_name} lab' or '{prog_name} <command> --help' for all advanced commands.\n"
         ),
     )
-    sub = ap.add_subparsers(dest="subcmd", required=True)
-    sub.add_parser("evolve", help="Discover a compute backend and run native kernel search").set_defaults(fn=cmd_evolve)
-    pplan = sub.add_parser("plan", help="Unified Tier 1-3 planner registry and dispatcher (list | <name> [args...])")
+    sub = ap.add_subparsers(dest="subcmd", required=True, metavar="<command>")
+    sub.add_parser("evolve").set_defaults(fn=cmd_evolve)
+    pplan = sub.add_parser("plan")
     pplan.add_argument("plan_args", nargs=argparse.REMAINDER)
     pplan.set_defaults(fn=cmd_plan)
 
-    pc = sub.add_parser("code", help="Run restricted Python locally, or start a REPL")
+    pc = sub.add_parser("code")
     action = pc.add_mutually_exclusive_group()
     action.add_argument("--sdk", action="store_true", help="Print SDK reference (JSON includes starter recipes)")
     action.add_argument("--exec", dest="source", metavar="CODE", help="Run a Python snippet")
@@ -6635,7 +6690,7 @@ def main():
     pc.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
     pc.set_defaults(fn=cmd_code)
 
-    pch = sub.add_parser("chat", help="Unified chat with automatic sandboxed Code Mode (sr.* + mcp.*)")
+    pch = sub.add_parser("chat", help="Unified chat with automatic Fleet routing and sandboxed Code Mode")
     pch.add_argument("prompt", nargs="?", default=None, help="Single-turn prompt (omit for interactive multi-turn chat)")
     pch.add_argument("--server", default=None, help="Loopback llama-server URL (default: fleet auto if saved peers exist, else http://127.0.0.1:8080)")
     pch.add_argument("--peer", default=None, help="Fleet mesh peer_id or human peer name, or 'auto' (overrides --server)")
@@ -6652,7 +6707,7 @@ def main():
     pch.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
     pch.set_defaults(fn=cmd_chat)
 
-    pmcp = sub.add_parser("mcp", help="Manage host-mediated MCP servers exposed to Code Mode (mcp.*)")
+    pmcp = sub.add_parser("mcp")
     mcp_sub = pmcp.add_subparsers(dest="mcp_cmd", required=True)
 
     pmcp_ls = mcp_sub.add_parser("list", help="List configured MCP servers (public metadata, zero secrets)")
@@ -6698,7 +6753,7 @@ def main():
     pm.set_defaults(fn=cmd_models)
 
     tasks = list(_model_rec.VALID_TASKS) if _model_rec else []
-    pr = sub.add_parser("recommend", help="Recommend the best latest fast model for this machine's hardware")
+    pr = sub.add_parser("recommend")
     pr.add_argument("--device", default="auto", help="Select GPU device (auto, Vulkan0, Vulkan1, MTL0, CPU)")
     pr.add_argument("--task", default="general", choices=tasks, help="Target workload focus")
     pr.add_argument("--min-tps", type=float, default=15.0, help="Minimum interactive decode speed floor in tokens/sec (default: 15)")
@@ -6712,7 +6767,7 @@ def main():
     pr.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
     pr.set_defaults(fn=cmd_recommend)
 
-    pa = sub.add_parser("advise", help="Inspect a GGUF model against host memory and bandwidth (or recommend when omitted)")
+    pa = sub.add_parser("advise")
     pa.add_argument("model", nargs="?", default=None, help="GGUF model to inspect (omit to recommend best latest model for this machine)")
     pa.add_argument("--device", default="auto", help="Select GPU device (auto, Vulkan0, Vulkan1, MTL0, CPU)")
     pa.add_argument("--task", default="general", choices=tasks, help="Target workload when recommending without a model")
@@ -6727,7 +6782,7 @@ def main():
     pa.add_argument("--json", action="store_true", help="Emit machine-readable JSON when recommending")
     pa.set_defaults(fn=cmd_advise)
 
-    pq = sub.add_parser("quantize", help="QT-02 opt-in: llama-quantize wrapper with imatrix calibration and a fail-closed KLD gate")
+    pq = sub.add_parser("quantize", help="Quantize GGUF with imatrix calibration and fail-closed quality gates")
     pq.add_argument("model", help="Input F16/F32 GGUF model")
     pq.add_argument("out", help="Output quantized GGUF path")
     pq.add_argument("--type", default="Q4_K_M", help="GGUF quant type (default: Q4_K_M)")
@@ -6753,7 +6808,7 @@ def main():
     pq.add_argument("--rotate-awq", action="store_true", help="Run QT-03 rotation_quant FWHT+AWQ pre-check advisory before quantizing")
     pq.set_defaults(fn=cmd_quantize)
 
-    pceil = sub.add_parser("ceiling", help="Exact GGUF tensor-level decode & speculative roofline ceiling")
+    pceil = sub.add_parser("ceiling")
     pceil.add_argument("model", help="GGUF model path")
     pceil.add_argument("--device", default="auto", help="Select GPU device for bandwidth lookup (auto, Vulkan0, MTL0)")
     pceil.add_argument("--ctx", type=int, default=8192, help="Target context window for mid-context KV bytes (default: 8192)")
@@ -6765,7 +6820,7 @@ def main():
     pceil.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
     pceil.set_defaults(fn=cmd_ceiling)
 
-    pw = sub.add_parser("waybar", help="Emit live Waybar JSON HUD status (active server, UMA, power)")
+    pw = sub.add_parser("waybar")
     pw.set_defaults(fn=cmd_waybar)
 
     pb = sub.add_parser("bench", help="Benchmark llama-bench throughput with optional --compare-stock and ABBA gates")
@@ -6788,7 +6843,7 @@ def main():
     pb.add_argument("--coopmat", action="store_true", help="Enable SandRunes Mesa Honeykrisp AGX 0x6f matrix cores")
     pb.set_defaults(fn=cmd_bench)
 
-    pp = sub.add_parser("prof", help="Profile GPU kernel timestamps and shader register stats (SANDRUNE_PROF=1)")
+    pp = sub.add_parser("prof")
     pp.add_argument("model")
     pp.add_argument("--device", default="auto", help="Select GPU device (auto, Vulkan0, Vulkan1, MTL0)")
     pp.add_argument("--pp", type=int, default=64)
@@ -6798,7 +6853,9 @@ def main():
     pp.add_argument("--coopmat", action="store_true")
     pp.set_defaults(fn=cmd_prof)
 
-    ps = sub.add_parser("serve", help="Serve a GGUF model with auto-tuned llama-server (use --foreground or --status/--stop)")
+    show_adv_serve = (raw_argv[:1] == ["serve"] and "--help-advanced" in raw_argv[1:])
+    _sadv = (lambda h: h) if show_adv_serve else (lambda _h: argparse.SUPPRESS)
+    ps = sub.add_parser("serve", help="Serve a GGUF model with auto-tuned llama-server (--foreground, --status, --stop)")
     ps_basic = ps.add_argument_group("Basic & Lifecycle")
     ps_basic.add_argument("model", nargs="?", default=None)
     ps_basic.add_argument("--status", action="store_true", help="Check status of a SandRunes foreground daemon recorded for --port")
@@ -6811,48 +6868,48 @@ def main():
         "--sampling",
         choices=["auto", "thinking", "coding", "instruct", "official", "off"],
         default="auto",
-        help="Apply model sampling flags (default: auto; 'official' restores raw vendor flags such as Cascade-3 --top-k 0)",
+        help=_sadv("Apply model sampling flags (default: auto; 'official' restores raw vendor flags such as Cascade-3 --top-k 0)"),
     )
     ps_basic.add_argument(
         "--chat-template-file",
         default=None,
         metavar="PATH",
-        help="Override GGUF embedded Jinja chat template (auto-discovers <stem>.jinja or minicpm5_official_chat_template.jinja when present)",
+        help=_sadv("Override GGUF embedded Jinja chat template (auto-discovers <stem>.jinja or minicpm5_official_chat_template.jinja when present)"),
     )
     ps_basic.add_argument(
         "--reasoning-format",
         choices=["deepseek", "none", "auto"],
         default=None,
-        help="Reasoning extraction format passed to llama-server (--reasoning-format)",
+        help=_sadv("Reasoning extraction format passed to llama-server (--reasoning-format)"),
     )
     ps_basic.add_argument(
         "--reasoning-budget",
         type=int,
         default=None,
         metavar="TOKENS",
-        help="Max thinking tokens per turn (-1 = unrestricted, 0 = disable, >0 = cap; prevents unbounded <think> KV growth)",
+        help=_sadv("Max thinking tokens per turn (-1 = unrestricted, 0 = disable, >0 = cap; prevents unbounded <think> KV growth)"),
     )
-    ps_basic.add_argument("--profile", choices=["auto", "ac", "battery"], default="auto")
-    ps_basic.add_argument("--coopmat", action="store_true", help="Enable SandRunes Mesa Honeykrisp AGX 0x6f matrix cores")
+    ps_basic.add_argument("--profile", choices=["auto", "ac", "battery"], default="auto", help=_sadv("Power profile (auto, ac, battery)"))
+    ps_basic.add_argument("--coopmat", action="store_true", help=_sadv("Enable SandRunes Mesa Honeykrisp AGX 0x6f matrix cores"))
     ps_basic.add_argument(
         "--recipe", default="off",
         help="Opt-in receipt-backed recipe auto-config (TP-05/SV-13): off (default), auto (look up this model on this device), or a recipe id; explicit flags win; see `sandrunes recipes`",
     )
-    ps_basic.add_argument("--force", action="store_true", help="Overwrite existing unit/launcher without creating .bak")
+    ps_basic.add_argument("--force", action="store_true", help=_sadv("Overwrite existing unit/launcher without creating .bak"))
     ps_basic.add_argument("--dry-run", action="store_true")
     ps_basic.add_argument("--start", action="store_true")
-    ps_basic.add_argument("--launchd", action="store_true", help="Write/manage a macOS LaunchAgent plist instead of a Linux systemd unit")
+    ps_basic.add_argument("--launchd", action="store_true", help=_sadv("Write/manage a macOS LaunchAgent plist instead of a Linux systemd unit"))
     ps_basic.add_argument("--foreground", action="store_true", help="Run llama-server directly in the foreground")
-    ps_basic.add_argument("--autoconfig", dest="autoconfig_explicit", action="store_true", help="Require live host & GGUF autoconfig (default: enabled automatically)")
-    ps_basic.add_argument("--no-autoconfig", action="store_true", help="Disable automatic SV-13 host & GGUF self-tuning")
+    ps_basic.add_argument("--autoconfig", dest="autoconfig_explicit", action="store_true", help=_sadv("Require live host & GGUF autoconfig (default: enabled automatically)"))
+    ps_basic.add_argument("--no-autoconfig", action="store_true", help=_sadv("Disable automatic SV-13 host & GGUF self-tuning"))
 
     ps_mem = ps.add_argument_group("Memory, Context & KV")
     ps_mem.add_argument("--router", action="store_true", help="Start llama-server in multi-model LRU router mode (--models-dir/--models-max)")
     ps_mem.add_argument("--models-dir", default=None, metavar="DIR", help="Model directory for --router mode")
-    ps_mem.add_argument("--models-max", type=int, default=4, help="Max simultaneously loaded models in --router mode (default: 4)")
-    ps_mem.add_argument("--models-preset", default=None, metavar="PATH", help="INI preset file for --router mode")
-    ps_mem.add_argument("--models-memory-margin", type=int, default=None, metavar="MIB", help="Free VRAM/RAM margin per device in --router mode")
-    ps_mem.add_argument("--sleep-idle-seconds", type=int, default=None, metavar="SEC", help="Unload idle models after N seconds in --router mode")
+    ps_mem.add_argument("--models-max", type=int, default=4, help=_sadv("Max simultaneously loaded models in --router mode (default: 4)"))
+    ps_mem.add_argument("--models-preset", default=None, metavar="PATH", help=_sadv("INI preset file for --router mode"))
+    ps_mem.add_argument("--models-memory-margin", type=int, default=None, metavar="MIB", help=_sadv("Free VRAM/RAM margin per device in --router mode"))
+    ps_mem.add_argument("--sleep-idle-seconds", type=int, default=None, metavar="SEC", help=_sadv("Unload idle models after N seconds in --router mode"))
     ps_mem.add_argument("--ctx", type=int, default=16384)
     ps_mem.add_argument(
         "--kv-type", default="auto",
@@ -6860,66 +6917,67 @@ def main():
              "set SANDRUNE_KV_AUTO_POLICY='{\"kld\":..,\"ppl_delta_pct\":..,\"niah\":..}' to auto-policy "
              "q4_0/iq4_nl/SPH/SKVP behind that quality budget)",
     )
-    ps_mem.add_argument("--mmproj", default=None, help="Optional multimodal projector GGUF")
+    ps_mem.add_argument("--mmproj", default=None, help=_sadv("Optional multimodal projector GGUF"))
     ps_mem.add_argument("--parallel", "-np", type=int, default=1, help="Server slots 1..16 (default 1). --ctx is the TOTAL context, split across slots; fails closed if weights + KV do not fit")
-    ps_mem.add_argument("--batch-size", "-b", type=int, default=None, help="Logical batch size (default: 512 on AC, 256 on battery)")
-    ps_mem.add_argument("--ubatch-size", "-ub", type=int, default=None, help="Physical micro-batch (default 128); raises the KV/SWA estimate and is fit-checked")
-    ps_mem.add_argument("--cache-ram", default="auto", help="Host prompt-cache MiB: 'auto' (default; half of remaining safe headroom, max 2048, off if < 256), 0 = off, or MiB. Unbounded (-1) is refused on UMA")
-    ps_mem.add_argument("--cache-reuse", type=int, default=None, help="Min chunk size (tokens) to reuse from the cache via KV shifting (server default when omitted)")
-    ps_mem.add_argument("--cache-idle-slots", action=argparse.BooleanOptionalAction, default=None, help="Save idle slots to the prompt cache (requires --cache-ram > 0)")
-    ps_mem.add_argument("--ctx-checkpoints", type=int, default=None, help="Max context checkpoints per slot, 0..64 (server default when omitted)")
-    ps_mem.add_argument("--ctx-overflow", choices=["error", "shift"], default=None, help="When the prompt reaches --ctx: 'error' (default, explicit API error, history never silently dropped) or 'shift' (opt-in context shift)")
-    ps_mem.add_argument("--ctx-shift", action="store_true", help="Alias for --ctx-overflow shift (silently drops the oldest tokens)")
-    ps_mem.add_argument("--kv-policy", default=None, help="Per-layer KV policy file (SANDRUNE_KV_POLICY)")
-    ps_mem.add_argument("--moe-cache-mib", type=int, default=None, help="GPU cache MiB for MoE experts kept on the CPU (MoE GGUF only)")
-    ps_mem.add_argument("--moe-cache-cpu-share", type=float, default=None, help="Share 0..1 of MoE cache misses computed on the CPU (MoE GGUF only)")
-    ps_mem.add_argument("--prefix-index-dir", default=None, metavar="DIR", help="Persistent prefix index directory (SANDRUNE_PREFIX_INDEX_DIR)")
-    ps_mem.add_argument("--autotune-db", default=None, metavar="PATH", help="Autotune database path (SANDRUNE_AUTOTUNE_DB)")
+    ps_mem.add_argument("--batch-size", "-b", type=int, default=None, help=_sadv("Logical batch size (default: 512 on AC, 256 on battery)"))
+    ps_mem.add_argument("--ubatch-size", "-ub", type=int, default=None, help=_sadv("Physical micro-batch (default 128); raises the KV/SWA estimate and is fit-checked"))
+    ps_mem.add_argument("--cache-ram", default="auto", help=_sadv("Host prompt-cache MiB: 'auto' (default; half of remaining safe headroom, max 2048, off if < 256), 0 = off, or MiB. Unbounded (-1) is refused on UMA"))
+    ps_mem.add_argument("--cache-reuse", type=int, default=None, help=_sadv("Min chunk size (tokens) to reuse from the cache via KV shifting (server default when omitted)"))
+    ps_mem.add_argument("--cache-idle-slots", action=argparse.BooleanOptionalAction, default=None, help=_sadv("Save idle slots to the prompt cache (requires --cache-ram > 0)"))
+    ps_mem.add_argument("--ctx-checkpoints", type=int, default=None, help=_sadv("Max context checkpoints per slot, 0..64 (server default when omitted)"))
+    ps_mem.add_argument("--ctx-overflow", choices=["error", "shift"], default=None, help=_sadv("When the prompt reaches --ctx: 'error' (default, explicit API error, history never silently dropped) or 'shift' (opt-in context shift)"))
+    ps_mem.add_argument("--ctx-shift", action="store_true", help=_sadv("Alias for --ctx-overflow shift (silently drops the oldest tokens)"))
+    ps_mem.add_argument("--kv-policy", default=None, help=_sadv("Per-layer KV policy file (SANDRUNE_KV_POLICY)"))
+    ps_mem.add_argument("--moe-cache-mib", type=int, default=None, help=_sadv("GPU cache MiB for MoE experts kept on the CPU (MoE GGUF only)"))
+    ps_mem.add_argument("--moe-cache-cpu-share", type=float, default=None, help=_sadv("Share 0..1 of MoE cache misses computed on the CPU (MoE GGUF only)"))
+    ps_mem.add_argument("--prefix-index-dir", default=None, metavar="DIR", help=_sadv("Persistent prefix index directory (SANDRUNE_PREFIX_INDEX_DIR)"))
+    ps_mem.add_argument("--autotune-db", default=None, metavar="PATH", help=_sadv("Autotune database path (SANDRUNE_AUTOTUNE_DB)"))
 
     ps_spec = ps.add_argument_group("Speculative & Adapters")
-    ps_spec.add_argument("--spec-draft-n-max", type=int, default=None, help="Max drafted tokens per round (requires --draft-model)")
-    ps_spec.add_argument("--spec-draft-n-min", type=int, default=None, help="Min drafted tokens per round (requires --draft-model)")
-    ps_spec.add_argument("--spec-draft-p-min", type=float, default=None, help="Min draft token probability 0..1 (requires --draft-model)")
-    ps_spec.add_argument("--spec-draft-ubatch", type=int, default=None, help="Draft context micro-batch (requires --draft-model)")
-    ps_spec.add_argument("--spec-draft-threads", type=int, default=None, help="Draft CPU threads (requires --draft-model)")
+    ps_spec.add_argument("--spec-draft-n-max", type=int, default=None, help=_sadv("Max drafted tokens per round (requires --draft-model)"))
+    ps_spec.add_argument("--spec-draft-n-min", type=int, default=None, help=_sadv("Min drafted tokens per round (requires --draft-model)"))
+    ps_spec.add_argument("--spec-draft-p-min", type=float, default=None, help=_sadv("Min draft token probability 0..1 (requires --draft-model)"))
+    ps_spec.add_argument("--spec-draft-ubatch", type=int, default=None, help=_sadv("Draft context micro-batch (requires --draft-model)"))
+    ps_spec.add_argument("--spec-draft-threads", type=int, default=None, help=_sadv("Draft CPU threads (requires --draft-model)"))
     ps_spec.add_argument("--spec-draft-place", default=None, choices=list(SERVE_SPEC_DRAFT_PLACEMENTS),
-                         help="Opt-in SP-07 draft placement: gpu (target device), second-gpu, cpu, auto "
-                              "(second-gpu if it fits, else cpu for small drafters); env SANDRUNE_SPEC_DRAFT_PLACE")
+                         help=_sadv("Opt-in SP-07 draft placement: gpu (target device), second-gpu, cpu, auto "
+                              "(second-gpu if it fits, else cpu for small drafters); env SANDRUNE_SPEC_DRAFT_PLACE"))
     ps_spec.add_argument("--draft-model", "-md", default=None, help="Optional speculative / DFlash-2 draft model GGUF")
-    ps_spec.add_argument("--draft-vocab-limit", type=int, default=None, help="Optional lossless draft LM-head top-M vocab cap for every full-vocab drafter (DFlash-2, EAGLE-3, DSpark, Qwen4 MTP; SANDRUNE_DRAFT_VOCAB_LIMIT)")
+    ps_spec.add_argument("--draft-vocab-limit", type=int, default=None, help=_sadv("Optional lossless draft LM-head top-M vocab cap for every full-vocab drafter (DFlash-2, EAGLE-3, DSpark, Qwen4 MTP; SANDRUNE_DRAFT_VOCAB_LIMIT)"))
     ps_spec.add_argument("--spec-type", default=None, help="Optional speculative type override (default: inferred from draft GGUF metadata)")
-    ps_spec.add_argument("--moe-k", type=int, default=None, help="Override MoE active experts per token (width scaling k=n)")
-    ps_spec.add_argument("--moe-k-schedule", default=None, help="Per-layer MiniCPM5-MoE k(l) CSV schedule (MINICPM5_LAYER_K_SCHEDULE)")
+    ps_spec.add_argument("--moe-k", type=int, default=None, help=_sadv("Override MoE active experts per token (width scaling k=n)"))
+    ps_spec.add_argument("--moe-k-schedule", default=None, help=_sadv("Per-layer MiniCPM5-MoE k(l) CSV schedule (MINICPM5_LAYER_K_SCHEDULE)"))
     ps_spec.add_argument("--loop", default=None, help="Attach .kloop v2/v3 looped-depth adapter")
     ps_spec.add_argument(
         "--loop-plan", "--kloop-plan", "--loop-pass-spec",
         dest="loop_plan", default=None,
-        help="Select .kloop v3 plan (fixed, auto, 0/easy/tier=0, 1/medium/tier=1, 2/hard/tier=2; maps to MINICPM5_LOOP_PASS_SPEC)",
+        help=_sadv("Select .kloop v3 plan (fixed, auto, 0/easy/tier=0, 1/medium/tier=1, 2/hard/tier=2; maps to MINICPM5_LOOP_PASS_SPEC)"),
     )
-    ps_spec.add_argument("--loop-passes", type=int, default=None, help="Number of recurrent loop passes T (1..16)")
-    ps_spec.add_argument("--loop-repulsion-beta", type=float, default=None, help="Cumulative cross-pass MoE expert repulsion beta (MINICPM5_LOOP_REPULSION_BETA)")
-    ps_spec.add_argument("--loop-moe-route-replay", action="store_true", help="Replay pass-0 MoE router logits across recurrent passes (SANDRUNE_LOOP_MOE_ROUTE_REPLAY=1)")
+    ps_spec.add_argument("--loop-passes", type=int, default=None, help=_sadv("Number of recurrent loop passes T (1..16)"))
+    ps_spec.add_argument("--loop-repulsion-beta", type=float, default=None, help=_sadv("Cumulative cross-pass MoE expert repulsion beta (MINICPM5_LOOP_REPULSION_BETA)"))
+    ps_spec.add_argument("--loop-moe-route-replay", action="store_true", help=_sadv("Replay pass-0 MoE router logits across recurrent passes (SANDRUNE_LOOP_MOE_ROUTE_REPLAY=1)"))
     ps_spec.add_argument("--engram", default=None, help="Attach zero-VRAM CPU-resident .keng Engram v2 table")
 
     ps_mesh = ps.add_argument_group("Mesh, RPC & Security")
-    ps_mesh.add_argument("--cors-origins", default=None, help="Comma-separated allowed CORS origins passed to llama-server (default: 'localhost' for loopback binds, which enables the DNS-rebinding and CSRF guards; '*', the upstream default, disables them)")
+    ps_mesh.add_argument("--cors-origins", default=None, help=_sadv("Comma-separated allowed CORS origins passed to llama-server (default: 'localhost' for loopback binds, which enables the DNS-rebinding and CSRF guards; '*', the upstream default, disables them)"))
     ps_mesh.add_argument("--share", action="store_true", help="Share this inference server over Tailnet/LAN and advertise _sandrune._tcp")
-    ps_mesh.add_argument("--share-scope", choices=["tailnet", "lan"], default="tailnet", help="Network scope for --share (default: tailnet)")
+    ps_mesh.add_argument("--share-scope", choices=["tailnet", "lan"], default="tailnet", help=_sadv("Network scope for --share (default: tailnet)"))
     ps_mesh.add_argument("--share-token", default=None, help="Bearer API key for --share (pass 'auto' to generate a token via LLAMA_API_KEY)")
-    ps_mesh.add_argument("--share-name", default=None, help="Display name advertised on the SandRunes mesh")
-    ps_mesh.add_argument("--no-mdns", action="store_true", help="Disable automatic LAN _sandrune._tcp mDNS advertisement")
+    ps_mesh.add_argument("--share-name", default=None, help=_sadv("Display name advertised on the SandRunes mesh"))
+    ps_mesh.add_argument("--no-mdns", action="store_true", help=_sadv("Disable automatic LAN _sandrune._tcp mDNS advertisement"))
     ps_mesh.add_argument("--mesh-split", action="store_true", help="Auto-split model layers across eligible mesh nodes via ggml-rpc")
-    ps_mesh.add_argument("--split-strategy", choices=["auto", "min-latency", "balanced-pipeline", "memory-weighted"], default="auto", help="Partitioning strategy for --mesh-split")
-    ps_mesh.add_argument("--rpc-nodes", default=None, help="Explicit comma-separated LAN/Tailnet ggml-rpc worker endpoints")
-    ps_mesh.add_argument("--tensor-split", default=None, help="Explicit comma-separated --tensor-split weights matching --rpc-nodes")
-    ps_mesh.add_argument("--allow-derp", action="store_true", help="Permit DERP-relayed nodes in --mesh-split (slow)")
+    ps_mesh.add_argument("--split-strategy", choices=["auto", "min-latency", "balanced-pipeline", "memory-weighted"], default="auto", help=_sadv("Partitioning strategy for --mesh-split"))
+    ps_mesh.add_argument("--rpc-nodes", default=None, help=_sadv("Explicit comma-separated LAN/Tailnet ggml-rpc worker endpoints"))
+    ps_mesh.add_argument("--tensor-split", default=None, help=_sadv("Explicit comma-separated --tensor-split weights matching --rpc-nodes"))
+    ps_mesh.add_argument("--allow-derp", action="store_true", help=_sadv("Permit DERP-relayed nodes in --mesh-split (slow)"))
 
     ps_exp = ps.add_argument_group("Experimental Kernel Toggles")
     for _flag, _dest, _env_var in SERVE_TIER13_BOOL_FLAGS:
-        ps_exp.add_argument(_flag, dest=_dest, action="store_true", help=f"Enable {_env_var}=1")
+        ps_exp.add_argument(_flag, dest=_dest, action="store_true", help=_sadv(f"Enable {_env_var}=1"))
+    ps_exp.add_argument("--help-advanced", action="store_true", help="Show all advanced memory, speculative, router, and Tier 1-3 kernel tuning flags")
     ps.set_defaults(fn=cmd_serve)
 
-    pat = sub.add_parser("autotune", help="Run or preview local KE-05/QT-07 hardware autotune into default cache DB")
+    pat = sub.add_parser("autotune")
     pat.add_argument("--profile", default="apple_agx_m1", help="Vendor seed profile (e.g. apple_agx_m1, amd_rdna2, nvidia_turing, intel_xe2)")
     pat.add_argument("--db", default=None, metavar="PATH", help="Target autotune DB path (default: $XDG_CACHE_HOME/sandrune/autotune_db.json)")
     pat.add_argument("--probe-bin", default=None, metavar="PATH", help="Path to test-backend-ops or llama-bench binary")
@@ -6929,20 +6987,20 @@ def main():
     pat.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
     pat.set_defaults(fn=cmd_autotune)
 
-    prc = sub.add_parser("receipt", aliases=["silicon-receipt"], help="Emit or validate a leak-scrubbed Universal Silicon Capability Receipt JSON")
+    prc = sub.add_parser("receipt", aliases=["silicon-receipt"])
     prc.add_argument("--json", action="store_true", help="Emit compact single-line JSON")
     prc.add_argument("--out", default=None, metavar="PATH", help="Write sanitized receipt JSON to file")
     prc.add_argument("--validate", default=None, metavar="PATH", help="Validate a community receipt JSON file (fail-closed)")
     prc.set_defaults(fn=cmd_receipt)
 
-    ppull = sub.add_parser("pull", help="Pull a GGUF model by short alias (e.g. qwen3:4b) or hf.co/org/repo[:QUANT]")
+    ppull = sub.add_parser("pull")
     ppull.add_argument("model")
     ppull.add_argument("--models-dir", default=None, metavar="DIR", help="Override target model cache directory")
     ppull.add_argument("--dry-run", action="store_true", help="Print resolved download command without executing")
     ppull.add_argument("--json", action="store_true", help="Output JSON")
     ppull.set_defaults(fn=cmd_pull)
 
-    prun = sub.add_parser("run", help="One-command zero-copy discover/pull + auto-configured run for a model alias, HF spec, or local GGUF")
+    prun = sub.add_parser("run")
     prun.add_argument("model")
     prun.add_argument("-p", "--prompt", default=None, help="Single-turn prompt (default: interactive conversation)")
     prun.add_argument("--ctx", type=int, default=None, help="Context window override (default: auto-fit via host probe)")
@@ -6952,7 +7010,7 @@ def main():
     prun.add_argument("--json", action="store_true", help="Output JSON")
     prun.set_defaults(fn=cmd_run)
 
-    pdisc = sub.add_parser("discover", help="Universal format-first zero-copy discovery of every compatible GGUF, sidecar, and convertible model on disk")
+    pdisc = sub.add_parser("discover")
     pdisc.add_argument("--source", choices=["all", "ollama", "lmstudio", "hf", "apps", "local", "custom"], default="all")
     pdisc.add_argument("--dir", action="append", default=None, metavar="PATH", help="Additional directory to scan (repeatable)")
     pdisc.add_argument("--no-convertible", action="store_true", help="Exclude convertible Hugging Face SafeTensors directories")
@@ -6961,7 +7019,7 @@ def main():
     pdisc.add_argument("--json", action="store_true", help="Output JSON")
     pdisc.set_defaults(fn=cmd_discover)
 
-    popt = sub.add_parser("optimize", help="Universal ABBA self-optimizing silicon loop with thermal-drift guard and instant rollback")
+    popt = sub.add_parser("optimize")
     popt.add_argument("model", nargs="?", default=None, help="Model path or tag to optimize")
     popt.add_argument("--backend", default="auto", help="Backend family (auto|vulkan|metal|cuda|rocm|cpu)")
     popt.add_argument("--profiles-path", default=None, metavar="PATH", help="Override saved self-optimization profiles path")
@@ -6971,7 +7029,7 @@ def main():
     popt.add_argument("--json", action="store_true", help="Compact JSON output")
     popt.set_defaults(fn=cmd_optimize)
 
-    pprove = sub.add_parser("prove", help="Generate a reproducible, leak-scrubbed Silicon Receipt or Constrained-Hardware Proof JSON + PNG card")
+    pprove = sub.add_parser("prove")
     pprove.add_argument("model", nargs="?", default=None, help="Local GGUF path or discovered model tag")
     pprove.add_argument("--pp", type=int, default=512, help="Prompt-eval tokens (default: 512)")
     pprove.add_argument("--tg", type=int, default=64, help="Token-generation tokens (default: 64)")
@@ -6999,7 +7057,7 @@ def main():
     pprove.add_argument("--json", action="store_true", help="Compact JSON output")
     pprove.set_defaults(fn=cmd_prove)
 
-    pfleet = sub.add_parser("fleet", help="Heterogeneous multi-device fleet planner (route/split/tensor_parallel) and unplug failover drill")
+    pfleet = sub.add_parser("fleet")
     pfleet_sub = pfleet.add_subparsers(dest="fleet_action", required=True)
     pf_plan = pfleet_sub.add_parser("plan", help="Plan execution across route, split, or tensor_parallel")
     pf_plan.add_argument("--spec", default=None, help="Optional cluster+model JSON spec")
@@ -7015,27 +7073,27 @@ def main():
     pf_drill.add_argument("--json", action="store_true")
     pf_drill.set_defaults(fn=cmd_fleet)
 
-    pps = sub.add_parser("ps", help="List loaded models on a running local SandRunes server")
+    pps = sub.add_parser("ps")
     pps.add_argument("--url", default="http://127.0.0.1:8080", help="Loopback server URL (default: http://127.0.0.1:8080)")
     pps.add_argument("--token", default=None, help="Optional bearer API key")
     pps.add_argument("--json", action="store_true", help="Output JSON")
     pps.set_defaults(fn=cmd_ps)
 
-    pload = sub.add_parser("load", help="Load a model on a running llama-server router instance")
+    pload = sub.add_parser("load")
     pload.add_argument("model")
     pload.add_argument("--url", default="http://127.0.0.1:8080")
     pload.add_argument("--token", default=None)
     pload.add_argument("--json", action="store_true")
     pload.set_defaults(fn=cmd_model_lifecycle, lifecycle_action="load")
 
-    punload = sub.add_parser("unload", help="Unload a model on a running llama-server router instance")
+    punload = sub.add_parser("unload")
     punload.add_argument("model")
     punload.add_argument("--url", default="http://127.0.0.1:8080")
     punload.add_argument("--token", default=None)
     punload.add_argument("--json", action="store_true")
     punload.set_defaults(fn=cmd_model_lifecycle, lifecycle_action="unload")
 
-    prm = sub.add_parser("rm", help="Safely remove a local GGUF file inside models_dir")
+    prm = sub.add_parser("rm")
     prm.add_argument("model")
     prm.add_argument("--models-dir", default=None, metavar="DIR")
     prm.add_argument("-y", "--yes", action="store_true", help="Skip interactive confirmation prompt")
@@ -7043,7 +7101,7 @@ def main():
     prm.add_argument("--json", action="store_true")
     prm.set_defaults(fn=cmd_rm)
 
-    plaunch = sub.add_parser("launch", help="Print or exec client env wiring (claude, codex, opencode, cline, aider, openwebui)")
+    plaunch = sub.add_parser("launch")
     plaunch.add_argument("tool", choices=["claude", "codex", "opencode", "cline", "aider", "openwebui"])
     plaunch.add_argument("--url", default="http://127.0.0.1:8080", help="SandRunes server/router base URL")
     plaunch.add_argument("--model", default="local", help="Model name/alias to pass to the client")
@@ -7053,7 +7111,7 @@ def main():
     plaunch.add_argument("--json", action="store_true")
     plaunch.set_defaults(fn=cmd_launch)
 
-    pnode = sub.add_parser("node", help="Run or inspect the lightweight SandRunes mesh node beacon")
+    pnode = sub.add_parser("node")
     pnode.add_argument("--role", choices=["auto", "client-only"], default="auto", help="Node role mode (default: auto)")
     pnode.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1; use --tailnet for Tailnet IP)")
     pnode.add_argument("--port", type=int, default=7331, help="Beacon HTTP port (default: 7331)")
@@ -7068,7 +7126,7 @@ def main():
     pnode.add_argument("--json", action="store_true", help="Output JSON")
     pnode.set_defaults(fn=cmd_node)
 
-    prouter = sub.add_parser("router", help="Run the SandRunes Smart Fleet Router (prefix-affinity + SSE hub)")
+    prouter = sub.add_parser("router")
     prouter.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
     prouter.add_argument("--port", type=int, default=8088, help="Router HTTP port (default: 8088)")
     prouter.add_argument("--tailnet", action="store_true", help="Bind to active Tailnet IPv4 and require bearer auth")
@@ -7079,7 +7137,7 @@ def main():
     prouter.add_argument("--json", action="store_true", help="Output JSON")
     prouter.set_defaults(fn=cmd_router)
 
-    prpc = sub.add_parser("rpc", help="Start a local ggml-rpc-server worker for distributed layer splitting")
+    prpc = sub.add_parser("rpc")
     prpc.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
     prpc.add_argument("--port", type=int, default=50052, help="RPC port (default: 50052)")
     prpc.add_argument("--tailnet", action="store_true", help="Bind to active Tailnet IPv4")
@@ -7089,7 +7147,7 @@ def main():
     prpc.add_argument("--dry-run", action="store_true", help="Print exact ggml-rpc-server command without starting")
     prpc.set_defaults(fn=cmd_rpc)
 
-    psplit = sub.add_parser("split", help="Preview optimal distributed layer splitting across mesh nodes (ggml-rpc)")
+    psplit = sub.add_parser("split")
     psplit.add_argument("model", nargs="?", default=None, help="GGUF path, model name, or size (e.g. 40G)")
     psplit.add_argument("--weights-gib", type=float, default=None, help="Explicit model weights size in GiB")
     psplit.add_argument("--layers", type=int, default=None, help="Explicit transformer layer count")
@@ -7111,12 +7169,14 @@ def main():
     psplit.add_argument("--json", action="store_true", help="Output JSON")
     psplit.set_defaults(fn=cmd_split)
 
-    prec = sub.add_parser("recipes", help="List receipt-backed per-model/per-device serve recipes (for `serve --recipe`)")
+    prec = sub.add_parser("recipes")
     prec.add_argument("--json", action="store_true", help="Emit the full recipe registry as JSON")
     prec.add_argument("--device", default=None, help="Restrict the table to one device profile")
     prec.set_defaults(fn=cmd_recipes)
 
-    pm = sub.add_parser("peers", aliases=["mesh"], help="Discover, add, or remove LAN/Tailnet SandRunes inference peers")
+    sub.add_parser("mesh", help="Mesh namespace & topology summary (peers, node, router, rpc, split, fleet, pair)")
+    sub.add_parser("lab", help="Advanced planners, profiling, receipts, and R&D tools (plan, advise, prof, ...)")
+    pm = sub.add_parser("peers", help="Discover, add, or remove LAN/Tailnet SandRunes inference peers")
     pm.add_argument("--json", action="store_true", help="Output JSON")
     pm.add_argument("--add", default=None, help="Save a Tailnet/LAN peer (host:port or http://host:port)")
     pm.add_argument("--name", default=None, help="Display name for --add")
@@ -7134,7 +7194,7 @@ def main():
     pm.add_argument("--timeout", type=float, default=1.2, help="Per-peer probe timeout in seconds (default: 1.2)")
     pm.set_defaults(fn=cmd_peers)
 
-    ppair = sub.add_parser("pair", help="Generate a 2-role sandrunes://pair URI (chat or admin) for Web/Mobile onboarding")
+    ppair = sub.add_parser("pair")
     ppair.add_argument("--host", default="127.0.0.1", help="Target host or IP (default: 127.0.0.1)")
     ppair.add_argument("--tailnet", action="store_true", help="Use this machine's active Tailnet IPv4 when --host is loopback")
     ppair.add_argument("--port", type=int, default=8090, help="Target port (default: 8090)")
@@ -7145,12 +7205,12 @@ def main():
     ppair.add_argument("--json", action="store_true", help="Output JSON")
     ppair.set_defaults(fn=cmd_pair)
 
-    pl = sub.add_parser("preload", help="Run any GGML command with SandRunes shared library and environment")
+    pl = sub.add_parser("preload")
     pl.add_argument("--coopmat", action="store_true", help="Enable SandRunes Mesa Honeykrisp AGX 0x6f matrix cores")
     pl.add_argument("cmd", nargs=argparse.REMAINDER)
     pl.set_defaults(fn=cmd_preload)
 
-    pbs = sub.add_parser("bootstrap", help="Probe unseen hardware and emit a verified sandrunes.device_profile.v1 JSON")
+    pbs = sub.add_parser("bootstrap")
     pbs.add_argument("--probe-json", default=None, help="Load raw unseen-chip probe JSON")
     pbs.add_argument(
         "--fixture",
@@ -7165,7 +7225,7 @@ def main():
     pbs.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
     pbs.set_defaults(fn=cmd_bootstrap)
 
-    pbm = sub.add_parser("baremetal", help="Bootable x86-64 / ARM64 UEFI OS-less bare-metal mode")
+    pbm = sub.add_parser("baremetal")
     bm_sub = pbm.add_subparsers(dest="bm_cmd", required=True)
 
     pbm_doc = bm_sub.add_parser("doctor", help="Check bare-metal toolchain and QEMU/UEFI availability")
@@ -7213,7 +7273,7 @@ def main():
     pbm_pf.add_argument("--out", required=True)
     pbm_pf.set_defaults(fn=cmd_baremetal)
 
-    pui = sub.add_parser("ui", help="Strictly opt-in local Web GUI (< 280 KB, zero Electron)")
+    pui = sub.add_parser("ui", help="Opt-in local Web GUI (< 150 KB, zero Electron: install, serve, status)")
     ui_sub = pui.add_subparsers(dest="ui_cmd", required=True)
 
     pui_st = ui_sub.add_parser("status", help="Check whether the opt-in Web GUI is installed and verified")
@@ -7241,7 +7301,10 @@ def main():
     pui_sv.add_argument("--open", action="store_true", help="Open the UI URL in the default browser")
     pui_sv.set_defaults(fn=cmd_ui)
 
-    argv = sys.argv[1:]
+    argv = raw_argv
+    if argv[:1] == ["serve"] and "--help-advanced" in argv[1:]:
+        print(ps.format_help(), end="")
+        raise SystemExit(0)
     if argv and argv[0] in ("bench", "prof"):
         if "--" in argv:
             sep = argv.index("--")

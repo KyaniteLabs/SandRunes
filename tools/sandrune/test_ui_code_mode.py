@@ -1068,7 +1068,7 @@ class TestWebGuiBundle(unittest.TestCase):
         self.assertNotRegex(text, r"innerHTML=\$\{[^}]*r\.(stdout|error|result)")
         self.assertNotRegex(text, r"innerHTML=\$\{[^}]*out\.answer")
         # Existing v4.1 features remain
-        for token in ("Overview", "Fleet", "Evolve", "/api/status", "data-theme", "data-silicon", "98\\u2013100%"):
+        for token in ("Silicon & Mesh", "Fleet", "Evolve", "/api/status", "data-theme", "data-silicon", "98\\u2013100%"):
             self.assertIn(token, text)
 
     def test_no_bare_asserts_and_ascii_in_production_python(self) -> None:
