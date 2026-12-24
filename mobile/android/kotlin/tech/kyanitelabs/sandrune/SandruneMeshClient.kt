@@ -651,7 +651,7 @@ class SandruneMeshClient(context: Context? = null) {
         val pinned = runCatching {
             SandruneMeshValidator.resolveAndPinEndpoint(host = host, port = port, scheme = scheme)
         }.onFailure { err ->
-            System.err.println("[SandRunes] probeNodeManifest resolve failed ($host:$port): ${err.javaClass.simpleName}")
+            System.err.println("[SandRunes] probeNodeManifest resolve failed: ${err.javaClass.simpleName}")
         }.getOrNull() ?: return null
         val ipUrlHost = if (pinned.pinnedIp.contains(':')) "[${pinned.pinnedIp}]" else pinned.pinnedIp
         val targetUrl = URL("${pinned.scheme}://$ipUrlHost:${pinned.port}/v1/node/manifest")
@@ -759,12 +759,12 @@ class SandruneMeshClient(context: Context? = null) {
         timeoutMs: Int = 3000
     ): List<MeshPeer> {
         val cleanToken = runCatching { SandruneMeshValidator.validateToken(token) }
-            .onFailure { System.err.println("[SandRunes] mesh token validation failed ($host:$port)") }
+            .onFailure { System.err.println("[SandRunes] mesh token validation failed") }
             .getOrNull()
         val pinned = runCatching {
             SandruneMeshValidator.resolveAndPinEndpoint(host = host, port = port, scheme = scheme)
         }.onFailure {
-            System.err.println("[SandRunes] topology resolve failed ($host:$port): ${it.message}")
+            System.err.println("[SandRunes] topology resolve failed: ${it.javaClass.simpleName}")
         }.getOrNull() ?: return emptyList()
         val ipUrlHost = if (pinned.pinnedIp.contains(':')) "[${pinned.pinnedIp}]" else pinned.pinnedIp
         var rawJson: String? = null
@@ -810,7 +810,7 @@ class SandruneMeshClient(context: Context? = null) {
         }
         val body = rawJson ?: return emptyList()
         val obj = runCatching { JSONObject(body) }
-            .onFailure { System.err.println("[SandRunes] topology JSON parse failed: ${it.message}") }
+            .onFailure { System.err.println("[SandRunes] topology JSON parse failed: ${it.javaClass.simpleName}") }
             .getOrNull() ?: return emptyList()
         val nodes = obj.optJSONArray("nodes") ?: return emptyList()
         val result = mutableListOf<MeshPeer>()
@@ -972,7 +972,7 @@ class SandruneMeshClient(context: Context? = null) {
                     val data = line.substring(5).trim()
                     if (data == "[DONE]") break
                     val obj = runCatching { JSONObject(data) }
-                        .onFailure { System.err.println("[SandRunes] stream line JSON parse failed: ${it.message}") }
+                        .onFailure { System.err.println("[SandRunes] stream line JSON parse failed: ${it.javaClass.simpleName}") }
                         .getOrNull() ?: continue
                     val choices = obj.optJSONArray("choices") ?: continue
                     if (choices.length() == 0) continue
