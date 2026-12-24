@@ -289,6 +289,21 @@ jobs:
           print("ALL_DOCS_AND_RECIPES_OK")
           EOF
 
+      # The TypeScript SDK ships to users, and sdk/typescript has no lockfile:
+      # install from package.json and run its build + node test suite inside the
+      # required job, pinned to the same Node 22 / npm 11.21.3 toolchain as the
+      # chat-ui job.
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+
+      - name: Build and test the TypeScript SDK
+        working-directory: sdk/typescript
+        run: |
+          npx -y npm@11.21.3 install --no-audit --no-fund
+          npx tsc -p tsconfig.json
+          node --test tests/control-origin.test.mjs
+
   chat-ui:
     needs: changes
     if: github.event_name == 'push' || needs.changes.outputs.chat == 'true'
