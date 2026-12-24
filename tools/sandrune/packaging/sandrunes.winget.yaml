@@ -20,4 +20,4 @@ Installers:
       - RelativeFilePath: sandrunes-v0.10.2-windows-x64-vulkan\bin\llama-cli.exe
         PortableCommandAlias: sandrunes-cli
     InstallerUrl: https://github.com/KyaniteLabs/SandRunes/releases/download/v0.10.2/sandrunes-v0.10.2-windows-x64-vulkan.zip
-    InstallerSha256: REPLACE_WITH_RELEASE_SHA256
+    InstallerSha256: D0F54860128535EEC3A858FC8D7EAE043026DD93F6F97F22404E7172F0B10CD4
