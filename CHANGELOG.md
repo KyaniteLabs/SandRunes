@@ -21,6 +21,7 @@ All notable changes to **SandRunes** (`KyaniteLabs/SandRunes`) are documented in
 - **Pascal Release Fixes ([#337](https://github.com/KyaniteLabs/SandRunes/pull/337)):** Release builds now produce `sm_61` CUDA cubins (Pascal cards run without a PTX JIT detour), the `-cpu` target builds a portable x86-64 binary with `GGML_NATIVE` off, and `tools/sandrune/hardware.py` gained a Pascal profile.
 - **Shared POST Prologue, N-Gram Prune, Reconnect Banner ([#338](https://github.com/KyaniteLabs/SandRunes/pull/338)):** One shared JSON-POST prologue (`_guard_json_post`) for six server handlers with a preflight AST check, an n-gram prune that visits only touched buckets, the chat-UI reconnect-banner exit fix, and tightened entry-guard preflight checks.
 - **Chat App CI ([#340](https://github.com/KyaniteLabs/SandRunes/pull/340)):** New `chat-ui` CI job type-checks and unit-tests the chat app (installs `ui/lib/demo`, npm `11.21.3`); advisory, not a required check.
+- **Android Gradle Plugin and TypeScript SDK Bumps ([#342](https://github.com/KyaniteLabs/SandRunes/pull/342)):** AGP `8.5.2` to `8.7.3` for the Android modules and TypeScript `^5.7.0` to `^7.1.2` for the TypeScript SDK; the Compose BOM, coroutines, Kotlin and AGP 9 bumps are deferred to a Gradle 9 and Kotlin 2 migration.
 
 ## [v0.10.2] - 2026-12-23
 
