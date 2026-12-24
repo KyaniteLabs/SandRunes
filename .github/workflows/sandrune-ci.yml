@@ -20,6 +20,7 @@ jobs:
       cpp: ${{ steps.f.outputs.cpp }}
       m3: ${{ steps.f.outputs.m3 }}
       ui: ${{ steps.f.outputs.ui }}
+      chat: ${{ steps.f.outputs.chat }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -49,6 +50,11 @@ jobs:
             echo "ui=true" >> "$GITHUB_OUTPUT"
           else
             echo "ui=false" >> "$GITHUB_OUTPUT"
+          fi
+          if grep -E '^(ui/|\.github/workflows/sandrune-ci\.yml$)' /tmp/changed.txt >/dev/null; then
+            echo "chat=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "chat=false" >> "$GITHUB_OUTPUT"
           fi
           cat /tmp/changed.txt
 
@@ -282,6 +288,48 @@ jobs:
                   assert target.exists(), f"Broken local link in {f}: {u}"
           print("ALL_DOCS_AND_RECIPES_OK")
           EOF
+
+  chat-ui:
+    needs: changes
+    if: github.event_name == 'push' || needs.changes.outputs.chat == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 1
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: |
+            ui/apps/chat/package-lock.json
+            ui/lib/demo/package-lock.json
+
+      # Each ui/ folder installs on its own; the chat app links lib/demo without its dependencies.
+      # apps/chat/package-lock.json installs with npm 11.7 or newer only: two nested `runed`
+      # packages peer on @sveltejs/kit 2, and older npm stops on that. Node 22 ships npm 10.
+      - name: Install the chat app without browser downloads
+        working-directory: ui/apps/chat
+        env:
+          PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: "1"
+        run: npx -y npm@11.21.3 ci
+
+      # svelte-check reaches lib/demo through the chat app's e2e tests, and lib/demo's Playwright
+      # types resolve from its own node_modules.
+      - name: Install the demo library the chat app's tests import
+        working-directory: ui/lib/demo
+        env:
+          PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: "1"
+        run: npm ci
+
+      - name: Type-check the chat app
+        working-directory: ui/apps/chat
+        run: npm run check
+
+      - name: Run the chat app unit tests
+        working-directory: ui/apps/chat
+        run: npm run test:unit -- --run
 
   cpp-sanitizers:
     needs: changes
