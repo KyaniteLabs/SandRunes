@@ -59,10 +59,10 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Set up Gradle 8.9
+      - name: Set up Gradle 9.6.0
         uses: gradle/actions/setup-gradle@017a9effdb900e5b5b2fddfb590a105619dca3c3 # v4.4.2
         with:
-          gradle-version: "8.9"
+          gradle-version: "9.6.0"
 
       - name: Verify build_android.sh syntax and dry-run
         run: |
@@ -149,13 +149,13 @@ jobs:
           fi
           export ANDROID_HOME="${SDK_ROOT}"
           export ANDROID_SDK_ROOT="${SDK_ROOT}"
-          if [[ ! -d "${SDK_ROOT}/platforms/android-34" ]] && [[ -x "${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" ]]; then
+          if [[ ! -d "${SDK_ROOT}/platforms/android-36" ]] && [[ -x "${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" ]]; then
             yes | "${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
-            "${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34" "build-tools;34.0.0"
+            "${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0"
           fi
           gradle -p mobile/android --no-daemon --stacktrace \
             -Psandrune.skipNativeBuild=true \
-            :compileDebugKotlin :app:compileDebugKotlin :testDebugUnitTest
+            :compileDebugKotlin :app:compileDebugKotlin :testDebugUnitTest :app:assembleDebug
 
       - name: Run Android portability tests under python3 and python3 -O
         env:
