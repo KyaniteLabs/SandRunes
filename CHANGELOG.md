@@ -2,6 +2,12 @@
 
 All notable changes to **SandRunes** (`KyaniteLabs/SandRunes`) are documented in this file.
 
+## [Unreleased]
+
+### Added & Changed
+
+- **SV-10 Server-Side Result Dedup Cache (`tools/server/server-result-cache.h`, `tools/server/server-context.{h,cpp}`, `tools/server/server.cpp`, `tools/sandrune/result_cache.py`, `tools/sandrune/verify_result_cache.py`):** Added the opt-in (`SANDRUNE_RESULT_CACHE=1`) deterministic result dedup cache for native non-stream `/completion` requests: SHA-256-keyed (`model path + size + n_params + ftype` over canonical request bytes with a fail-safe denylist) bounded thread-safe LRU with dual entry/byte budgets and per-entry caps (`SANDRUNE_RESULT_CACHE_MAX_ENTRIES`/`_MAX_MIB`/`_MAX_VALUE_KIB`, invalid values fail closed), exact hit/miss/byte metrics at `GET /result-cache/stats`, byte-identical replay of the stored greedy response, and a `cache_salt` request field as the documented bypass; sampled requests (any chain ending in `dist(seed)`: nonzero temperature, dynamic temperature, mirostat, `n_probs`/logprobs, `n > 1`, streaming, backend sampling) are never cached, mirroring the `common/sampling.cpp` greedy predicate. The cache stays off when LoRA adapters are loaded, since `POST /lora-adapters` can rescale them at runtime and the key does not carry them. Added opt-in SV-10 embedding dedup for identical text inputs inside one `/v1/embeddings` request (exact token-identity fan-out, media-bearing inputs skip dedup), a pure-stdlib mirror planner with unit tests (`python3 -m tools.sandrune.result_cache`), a standalone ASan/UBSan test (`tests/test-server-result-cache.cpp`, `534` checks), and a `Z3`/`BFS`/`Hypothesis` verifier (`tools/sandrune/verify_result_cache.py`, standalone verifier #27).
+
 ## [v0.10.2] - 2026-12-23
 
 **NVIDIA Dory 2.0 Architecture, Rectangular Gated DeltaNet Across CPU/CUDA/Metal/Vulkan, Self-Speculative `loop_draft`, Depth-Ladder OPD, Command Deck Operator-Journey Fixes, and Public Release Packaging** (PRs [#320](https://github.com/KyaniteLabs/SandRunes/pull/320), [#322](https://github.com/KyaniteLabs/SandRunes/pull/322), [#323](https://github.com/KyaniteLabs/SandRunes/pull/323), [#324](https://github.com/KyaniteLabs/SandRunes/pull/324)).
