@@ -2365,7 +2365,9 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
             raise _RequestError(400, "truncated_body", "Request body is shorter than Content-Length")
         try:
             body = json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant)
-        except (UnicodeDecodeError, ValueError) as exc:
+        # RecursionError: the JSON scanner still recurses on interpreters before 3.15, so a
+        # deeply nested body raises instead of returning.
+        except (UnicodeDecodeError, ValueError, RecursionError) as exc:
             raise _RequestError(400, "invalid_json", f"Body is not valid JSON ({sanitize_text(str(exc))})") from exc
         if not isinstance(body, dict):
             raise _RequestError(400, "invalid_body", "JSON body must be an object")
@@ -2630,22 +2632,36 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
         cookie = "sr_ui_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"
         self._send_json(200, {"ok": True, "authenticated": False}, extra_headers={"Set-Cookie": cookie})
 
-    def _handle_mesh_control_post(self) -> None:
-        if not self._peer_allowed():
+    def _guard_json_post(self, max_bytes: int, *, loopback_only: bool, read_body: bool = True) -> dict[str, Any] | None:
+        """Shared prologue for JSON POST routes: peer gate, same-origin check, tailnet auth and
+        the object body read (skipped when read_body is False, for routes that must classify the
+        URL before touching the body). Denials are answered here and reported as None; callers
+        then handle only their own domain errors."""
+        allowed = _is_loopback_peer(self.client_address[0]) if loopback_only else self._peer_allowed()
+        if not allowed:
             self.close_connection = True
             self._send_json(403, {"error": "loopback_only"})
-            return
+            return None
         try:
             self._require_same_origin_json_post()
             auth_err = self._check_tailnet_auth()
             if auth_err is not None:
                 raise _RequestError(auth_err[0], auth_err[1]["error"], auth_err[1]["detail"])
-            body = self._read_json_object(16 * 1024)
+            if read_body:
+                return self._read_json_object(max_bytes)
+        except _RequestError as exc:
+            self._send_json(exc.status_code, exc.payload)
+            return None
+        return {}
+
+    def _handle_mesh_control_post(self) -> None:
+        body = self._guard_json_post(16 * 1024, loopback_only=False)
+        if body is None:
+            return
+        try:
             srv: _SandruneUIHTTPServer = self.server  # type: ignore[assignment]
             code, payload = srv.provider.apply_mesh_control(body)
             self._send_json(code, payload)
-        except _RequestError as exc:
-            self._send_json(exc.status_code, exc.payload)
         except (ValueError, RuntimeError) as exc:
             self._send_json(400, {"error": "invalid_request", "detail": sanitize_text(str(exc))})
 
@@ -2695,16 +2711,10 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
         return norm, False
 
     def _handle_failover_drill_post(self) -> None:
-        if not self._peer_allowed():
-            self.close_connection = True
-            self._send_json(403, {"error": "loopback_only"})
+        body = self._guard_json_post(16 * 1024, loopback_only=False)
+        if body is None:
             return
         try:
-            self._require_same_origin_json_post()
-            auth_err = self._check_tailnet_auth()
-            if auth_err is not None:
-                raise _RequestError(auth_err[0], auth_err[1]["error"], auth_err[1]["detail"])
-            body = self._read_json_object(16 * 1024)
             _reject_unknown_fields(body, frozenset({"drop_peer_id", "weights_gib", "mode", "demo"}))
             drop_peer = str(body.get("drop_peer_id") or "").strip()
             mode_q = str(body.get("mode") or "auto").strip().lower()
@@ -2734,23 +2744,15 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
                 requested_mode=mode_q,
             )
             self._send_json(200, rec)
-        except _RequestError as exc:
-            self._send_json(exc.status_code, exc.payload)
         except (ValueError, TypeError, RuntimeError, OverflowError) as exc:
             self._send_json(400, {"error": "invalid_failover_drill", "detail": sanitize_text(str(exc))})
         except ImportError as exc:
             self._send_json(503, {"error": "fleet_planner_unavailable", "detail": sanitize_text(str(exc))})
 
     def _handle_sessions_post(self, route: str) -> None:
-        if not self._peer_allowed():
-            self.close_connection = True
-            self._send_json(403, {"error": "loopback_only"})
+        if self._guard_json_post(0, loopback_only=False, read_body=False) is None:
             return
         try:
-            self._require_same_origin_json_post()
-            auth_err = self._check_tailnet_auth()
-            if auth_err is not None:
-                raise _RequestError(auth_err[0], auth_err[1]["error"], auth_err[1]["detail"])
             ss_mod = _load_session_store()
             if ss_mod is None:
                 self._send_json(503, {"error": "session_store_unavailable"})
@@ -2775,16 +2777,10 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(400, {"error": "invalid_request", "detail": sanitize_text(str(exc))})
 
     def _handle_peers_post(self) -> None:
-        if not self._peer_allowed():
-            self.close_connection = True
-            self._send_json(403, {"error": "loopback_only"})
+        body = self._guard_json_post(CODE_MAX_BODY_BYTES, loopback_only=False)
+        if body is None:
             return
         try:
-            self._require_same_origin_json_post()
-            auth_err = self._check_tailnet_auth()
-            if auth_err is not None:
-                raise _RequestError(auth_err[0], auth_err[1]["error"], auth_err[1]["detail"])
-            body = self._read_json_object(CODE_MAX_BODY_BYTES)
             _reject_unknown_fields(
                 body,
                 frozenset({"action", "address", "name", "token", "control_token", "beacon_port", "target", "pairing_uri"}),
@@ -2831,22 +2827,14 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json(200, {"ok": True, "action": "removed", "removed": removed})
                 return
             raise ValueError("action must be 'add' or 'remove'")
-        except _RequestError as exc:
-            self._send_json(exc.status_code, exc.payload)
         except (ValueError, RuntimeError) as exc:
             self._send_json(400, {"error": "invalid_request", "detail": sanitize_text(str(exc))})
 
     def _handle_runner_models_post(self) -> None:
-        if not _is_loopback_peer(self.client_address[0]):
-            self.close_connection = True
-            self._send_json(403, {"error": "loopback_only"})
+        body = self._guard_json_post(CODE_MAX_BODY_BYTES, loopback_only=True)
+        if body is None:
             return
         try:
-            self._require_same_origin_json_post()
-            auth_err = self._check_tailnet_auth()
-            if auth_err is not None:
-                raise _RequestError(auth_err[0], auth_err[1]["error"], auth_err[1]["detail"])
-            body = self._read_json_object(CODE_MAX_BODY_BYTES)
             _reject_unknown_fields(body, frozenset({"server_url", "action", "model"}))
             raw_action = body.get("action")
             action = str(raw_action or "").strip().lower()
@@ -2903,24 +2891,16 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
                 except OSError:
                     pass
             self._send_json(200, {"ok": True, "action": action, "model": model, "upstream": payload})
-        except _RequestError as exc:
-            self._send_json(exc.status_code, exc.payload)
         except ValueError as exc:
             self._send_json(400, {"error": "invalid_request", "detail": sanitize_text(str(exc))})
         except (OSError, http.client.HTTPException) as exc:
             self._send_json(502, {"error": "runner_unreachable", "detail": sanitize_text(type(exc).__name__)})
 
     def _handle_mcp_post(self) -> None:
-        if not _is_loopback_peer(self.client_address[0]):
-            self.close_connection = True
-            self._send_json(403, {"error": "loopback_only"})
+        body = self._guard_json_post(CODE_MAX_BODY_BYTES, loopback_only=True)
+        if body is None:
             return
         try:
-            self._require_same_origin_json_post()
-            auth_err = self._check_tailnet_auth()
-            if auth_err is not None:
-                raise _RequestError(auth_err[0], auth_err[1]["error"], auth_err[1]["detail"])
-            body = self._read_json_object(CODE_MAX_BODY_BYTES)
             _reject_unknown_fields(
                 body,
                 frozenset({
