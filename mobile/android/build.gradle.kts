@@ -13,7 +13,11 @@ val skipNativeBuild = providers.gradleProperty("sandrune.skipNativeBuild")
 
 android {
     namespace = "tech.kyanitelabs.sandrune"
-    compileSdk = 37
+    compileSdk {
+        version = release(37) {
+            minorApiLevel = 1
+        }
+    }
 
     defaultConfig {
         minSdk = 28
