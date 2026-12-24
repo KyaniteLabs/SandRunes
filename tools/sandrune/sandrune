@@ -5066,11 +5066,17 @@ def cmd_router(args):
     if bool(getattr(args, "no_mdns", False)):
         router_kwargs["advertise_mdns"] = False
     raw_rp = getattr(args, "routing_policy", None)
+    if raw_rp is None:
+        env_rp = os.environ.get("SANDRUNE_ROUTING_POLICY", "").strip()
+        if env_rp:
+            raw_rp = env_rp
     if raw_rp is not None:
         if raw_rp == "auto":
-            auto_rp = Path.home() / ".config" / "sandrune" / "worldb_routing_policy.json"
+            auto_rp = Path.home() / ".config" / "sandrune" / "routing_policy.json"
             if auto_rp.is_file():
-                router_kwargs["routing_policy_path"] = str(auto_rp)
+                router_kwargs["routing_policy_path"] = _validate_safe_path(
+                    str(auto_rp), "--routing-policy", reject_symlink=True
+                )
         else:
             router_kwargs["routing_policy_path"] = _validate_safe_path(
                 str(raw_rp), "--routing-policy", reject_symlink=True
@@ -7132,7 +7138,7 @@ def main():
     prouter.add_argument("--tailnet", action="store_true", help="Bind to active Tailnet IPv4 and require bearer auth")
     prouter.add_argument("--auth-token", default=None, help="Bearer token ('auto' to generate)")
     prouter.add_argument("--cascade-config", default=None, metavar="PATH", help="SV-09 cascade router config path (SANDRUNE_CASCADE_CONFIG)")
-    prouter.add_argument("--routing-policy", default=None, metavar="PATH", help="Opt-in World-B routing policy JSON path (or 'auto' for ~/.config/sandrune/worldb_routing_policy.json)")
+    prouter.add_argument("--routing-policy", default=None, metavar="PATH", help="Opt-in routing policy JSON path, or 'auto' for ~/.config/sandrune/routing_policy.json (env: SANDRUNE_ROUTING_POLICY)")
     prouter.add_argument("--no-mdns", action="store_true", help="Disable automatic LAN _sandrune._tcp mDNS hub advertisement")
     prouter.add_argument("--json", action="store_true", help="Output JSON")
     prouter.set_defaults(fn=cmd_router)

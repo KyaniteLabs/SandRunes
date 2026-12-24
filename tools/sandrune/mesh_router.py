@@ -4623,8 +4623,8 @@ class MeshRouter:
         self.pool.close_all()
 
 
-AUTO_ROUTE_ALIASES = frozenset({"auto", "sandrunes-auto", "worldb-auto"})
-DEFAULT_SINGLE_SLOT_MODELS = frozenset({"qwen4-35b-a3b", "cascade-3-30b-a3b", "inkling-2-mini"})
+AUTO_ROUTE_ALIASES = frozenset({"auto", "sandrunes-auto"})
+DEFAULT_SINGLE_SLOT_MODELS: frozenset[str] = frozenset()
 _UTILITY_MODEL_TOKENS = ("d1-", "reranker", "compaction")
 
 
@@ -4694,6 +4694,17 @@ class PolicyAutoRouter:
             except (OSError, ValueError):
                 pass
             return dict(self._policy_cache[1])
+
+    def auto_route_aliases(self, policy: dict[str, Any] | None = None) -> frozenset[str]:
+        pol = policy if policy is not None else self.load_policy()
+        aliases = set(AUTO_ROUTE_ALIASES)
+        raw = pol.get("auto_aliases")
+        if isinstance(raw, list):
+            for item in raw:
+                val = str(item).strip().lower()
+                if val:
+                    aliases.add(val)
+        return frozenset(aliases)
 
     def single_slot_models(self, policy: dict[str, Any] | None = None) -> frozenset[str]:
         pol = policy if policy is not None else self.load_policy()
@@ -4891,13 +4902,22 @@ class PolicyAutoRouter:
         for mid in cands:
             if mid in clean_live and not _is_utility_model_id(mid):
                 return str(mid)
-        for mid in ("qwen4-35b-a3b", "cascade-3-30b-a3b", "minicpm5-15b-a2.5b", "inkling-2-mini"):
-            if mid in clean_live:
-                return mid
         return clean_live[0] if clean_live else None
 
-    def normalize_chat_body(self, model_id: str, path: str, body_obj: dict[str, Any]) -> tuple[dict[str, Any], bool]:
-        if path in ("/v1/chat/completions", "/api/chat") and model_id == "inkling-2-mini":
+    def normalize_chat_body(
+        self,
+        model_id: str,
+        path: str,
+        body_obj: dict[str, Any],
+        policy: dict[str, Any] | None = None,
+    ) -> tuple[dict[str, Any], bool]:
+        pol = policy if policy is not None else self.load_policy()
+        req_sys = {
+            str(x).strip()
+            for x in (pol.get("require_system_turn_models") or [])
+            if str(x).strip()
+        }
+        if path in ("/v1/chat/completions", "/api/chat") and model_id in req_sys:
             msgs = body_obj.get("messages")
             if isinstance(msgs, list) and msgs and not any(isinstance(m, dict) and m.get("role") == "system" for m in msgs):
                 updated = dict(body_obj)
@@ -4915,7 +4935,7 @@ class PolicyAutoRouter:
         req_model = str(body_obj.get("model") or "").strip()
         extra_hdrs: dict[str, str] = {}
         out_body = body_obj
-        if req_model.lower() in AUTO_ROUTE_ALIASES or (not req_model and path in ("/v1/chat/completions", "/v1/messages", "/api/chat")):
+        if req_model.lower() in self.auto_route_aliases(policy) or (not req_model and path in ("/v1/chat/completions", "/v1/messages", "/api/chat")):
             text = _extract_prompt_text_for_policy(body_obj)
             jc, cx, s1_ms, src = self.classify(text, policy)
             live_models, host_by_model = self.eligible_models_and_hosts(nodes, policy)
@@ -4930,7 +4950,7 @@ class PolicyAutoRouter:
                 extra_hdrs["X-Sandrune-Complexity"] = _sanitize_text(cx, 32)
                 extra_hdrs["X-Sandrune-SystemOne-Ms"] = f"{s1_ms:.1f}"
                 extra_hdrs["X-Sandrune-Router-Source"] = _sanitize_text(src, 48)
-        out_body, normalized = self.normalize_chat_body(req_model, path, out_body)
+        out_body, normalized = self.normalize_chat_body(req_model, path, out_body, policy=policy)
         if normalized:
             extra_hdrs["X-Sandrune-System-Normalized"] = "1"
         return out_body, extra_hdrs, req_model
@@ -5441,6 +5461,11 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
             ids: list[str] = []
             if srv.policy_router is not None:
                 ids.extend(["auto", "sandrunes-auto"])
+                pol = srv.policy_router.load_policy()
+                for extra in pol.get("auto_aliases") or []:
+                    alias = str(extra).strip().lower()
+                    if alias and alias not in ids:
+                        ids.append(alias)
             for n in topo["nodes"]:
                 if n["role"] == "serving" and n["online"]:
                     for m in n.get("models") or []:

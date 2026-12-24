@@ -110,7 +110,7 @@
 		recommended = RECOMMENDED
 	}: Props = $props();
 
-	const host = $derived(network ? '100.101.42.7:9931' : 'localhost:9931');
+	const host = $derived(network ? '192.0.2.7:9931' : 'localhost:9931');
 </script>
 
 {#snippet title(row: Row)}

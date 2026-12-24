@@ -34,21 +34,31 @@ class TestPreflightMutations(unittest.TestCase):
         self.assertNotIn("verify_formal.py", names)
         self.assertNotIn("verify_kill_gate.py", names)
 
-    def test_world_b_ip_and_user_path_leak_caught(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            doc = root / "docs/sandrune/SAMPLE.md"
-            doc.parent.mkdir(parents=True)
-            sample_ref = "forgejo" + "-r2"
-            sample_path = "/" + "home/" + "simon/sample"
-            doc.write_text(f"See {sample_ref} and {sample_path}\n", encoding="utf-8")
-            fake_ls = mock.Mock(returncode=0, stdout="docs/sandrune/SAMPLE.md\n", stderr="")
-            errors: list[str] = []
-            with mock.patch.object(self.pf, "REPO", root), \
-                 mock.patch.object(self.pf, "PUBLIC_DOCS", [doc]), \
-                 mock.patch.object(self.pf, "run", return_value=fake_ls):
-                self.pf.check_world_b_fleet_leaks(errors)
-            self.assertTrue(errors, "expected World-B leak gate to fail on private IP and user path")
+    def test_private_fleet_leaks_caught_across_repo(self) -> None:
+        cases = [
+            ("docs/sandrune/SAMPLE.md", "forgejo" + "-r2"),
+            ("docs/sandrune/SAMPLE.md", "/" + "home/" + "simon/sample"),
+            ("src/models/demo.cpp", "world" + "b_routing_policy.json"),
+            ("common/demo.h", "world" + "b-auto"),
+            ("tests/demo.cpp", "100." + "88.1.2"),
+            ("tools/sandrune/test_demo.py", "100." + "88.1.2"),
+            ("src/demo.cpp", "192.168." + "68.74"),
+            ("common/demo.cpp", "swm" + "-noca"),
+        ]
+        for rel, token in cases:
+            with self.subTest(rel=rel, token=token), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                target = root / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(f"// sample {token}\n", encoding="utf-8")
+                fake_ls = mock.Mock(returncode=0, stdout=f"{rel}\n", stderr="")
+                errors: list[str] = []
+                pub = [target] if rel.startswith("docs/") else []
+                with mock.patch.object(self.pf, "REPO", root), \
+                     mock.patch.object(self.pf, "PUBLIC_DOCS", pub), \
+                     mock.patch.object(self.pf, "run", return_value=fake_ls):
+                    self.pf.check_world_b_fleet_leaks(errors)
+                self.assertTrue(errors, f"expected fleet leak gate to fail on {rel}: {token}")
 
     def test_readme_em_dash_caught(self) -> None:
         with tempfile.TemporaryDirectory() as td:

@@ -14,7 +14,7 @@ import operator_journey_gate as gate  # noqa: E402
 
 class TestOperatorJourneyGate(unittest.TestCase):
     def test_utility_model_detection(self) -> None:
-        self.assertTrue(gate.is_utility_model_name("jetson-d1-2b"))
+        self.assertTrue(gate.is_utility_model_name("router-d1-2b"))
         self.assertTrue(gate.is_utility_model_name("bge-reranker-v2-m3"))
         self.assertTrue(gate.is_utility_model_name("compaction gemma-4-E4B"))
         self.assertFalse(gate.is_utility_model_name("qwen4-35b-a3b"))

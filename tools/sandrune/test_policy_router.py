@@ -107,7 +107,7 @@ class _MockBackendHandler(http.server.BaseHTTPRequestHandler):
                 self.__class__._active -= 1
 
 
-class TestWorldBPolicyRouter(unittest.TestCase):
+class TestPolicyRouter(unittest.TestCase):
     def setUp(self) -> None:
         _MockBackendHandler.last_bodies = []
         _MockBackendHandler.max_concurrent = 0
@@ -123,16 +123,18 @@ class TestWorldBPolicyRouter(unittest.TestCase):
         threading.Thread(target=self.be_srv.serve_forever, daemon=True).start()
 
         self.td = tempfile.TemporaryDirectory()
-        self.policy_path = Path(self.td.name) / "worldb_routing_policy.json"
+        self.policy_path = Path(self.td.name) / "routing_policy.json"
         policy = {
             "systemone_endpoints": [
-                {"url": f"http://127.0.0.1:{self.s1_port}/v1/systemone", "source": "mock_d1", "timeout_s": 1.0}
+                {"url": f"http://127.0.0.1:{self.s1_port}/v1/systemone", "source": "mock_s1", "timeout_s": 1.0}
             ],
+            "auto_aliases": ["custom-auto"],
             "routes": {
-                "code_polyglot": ["qwen4-35b-a3b", "inkling-2-mini"],
-                "fast_interactive": ["inkling-2-mini", "qwen4-35b-a3b"],
+                "code_polyglot": ["coder-32b", "fast-4b"],
+                "fast_interactive": ["fast-4b", "coder-32b"],
             },
-            "single_slot_models": ["qwen4-35b-a3b", "inkling-2-mini"],
+            "single_slot_models": ["coder-32b", "fast-4b"],
+            "require_system_turn_models": ["fast-4b"],
         }
         self.policy_path.write_text(json.dumps(policy), encoding="utf-8")
 
@@ -166,8 +168,8 @@ class TestWorldBPolicyRouter(unittest.TestCase):
                     "slots_total": 4,
                     "slots_busy": 0,
                     "latency_ms": 1.0,
-                    "active_model": "compaction-e4b",
-                    "models": ["compaction-e4b", "d1-2b"],
+                    "active_model": "compaction-4b",
+                    "models": ["compaction-4b", "router-s1"],
                 },
                 {
                     "id": "peer-000000000002",
@@ -185,8 +187,8 @@ class TestWorldBPolicyRouter(unittest.TestCase):
                     "slots_total": 4,
                     "slots_busy": 0,
                     "latency_ms": 1.0,
-                    "active_model": "qwen4-35b-a3b",
-                    "models": ["qwen4-35b-a3b", "inkling-2-mini"],
+                    "active_model": "coder-32b",
+                    "models": ["coder-32b", "fast-4b"],
                 },
             ],
         }
@@ -218,11 +220,12 @@ class TestWorldBPolicyRouter(unittest.TestCase):
         mids = [m["id"] for m in models["data"]]
         self.assertIn("auto", mids)
         self.assertIn("sandrunes-auto", mids)
+        self.assertIn("custom-auto", mids)
 
         st, _, fstat = self._req("GET", "/v1/fleet/status")
         self.assertEqual(st, 200)
         self.assertTrue(fstat["policy_router_enabled"])
-        self.assertIn("qwen4-35b-a3b", fstat["single_slot_queues"])
+        self.assertIn("coder-32b", fstat["single_slot_queues"])
 
         st, _, exp = self._req("POST", "/v1/route/explain", {
             "model": "auto",
@@ -230,11 +233,11 @@ class TestWorldBPolicyRouter(unittest.TestCase):
         })
         self.assertEqual(st, 200)
         self.assertEqual(exp["job_class"], "code_polyglot")
-        self.assertEqual(exp["routed_model"], "qwen4-35b-a3b")
+        self.assertEqual(exp["routed_model"], "coder-32b")
         self.assertEqual(exp["routed_host"], "code-box")
-        self.assertEqual(exp["router_source"], "mock_d1")
-        self.assertNotIn("compaction-e4b", exp["eligible_live_models"])
-        self.assertNotIn("d1-2b", exp["eligible_live_models"])
+        self.assertEqual(exp["router_source"], "mock_s1")
+        self.assertNotIn("compaction-4b", exp["eligible_live_models"])
+        self.assertNotIn("router-s1", exp["eligible_live_models"])
 
         # Fallback to heuristic when System-1 endpoint returns 503.
         _MockSystemOneHandler.mode = "down"
@@ -244,11 +247,11 @@ class TestWorldBPolicyRouter(unittest.TestCase):
         })
         self.assertEqual(st, 200)
         self.assertEqual(exp2["router_source"], "heuristic_fb")
-        self.assertEqual(exp2["routed_model"], "inkling-2-mini")
+        self.assertEqual(exp2["routed_model"], "fast-4b")
 
-    def test_auto_attribution_inkling_normalization_and_semaphore(self) -> None:
+    def test_auto_attribution_system_normalization_and_semaphore(self) -> None:
         st, hdrs, resp = self._req("POST", "/v1/chat/completions", {
-            "model": "inkling-2-mini",
+            "model": "fast-4b",
             "messages": [{"role": "user", "content": "Say OK"}],
         })
         self.assertEqual(st, 200)
@@ -256,13 +259,13 @@ class TestWorldBPolicyRouter(unittest.TestCase):
         self.assertEqual(_MockBackendHandler.last_bodies[-1]["messages"][0]["role"], "system")
         self.assertEqual(resp["choices"][0]["message"]["content"], "OK")
 
-        # Concurrent auto calls to single-slot qwen4-35b-a3b must serialize via Semaphore(1).
+        # Concurrent custom-auto calls to single-slot coder-32b must serialize via Semaphore(1).
         results: list[tuple[int, dict[str, str]]] = []
         lock = threading.Lock()
 
         def _worker() -> None:
             s, h, _ = self._req("POST", "/v1/chat/completions", {
-                "model": "auto",
+                "model": "custom-auto",
                 "messages": [{"role": "user", "content": "Refactor python function"}],
             })
             with lock:
@@ -277,10 +280,10 @@ class TestWorldBPolicyRouter(unittest.TestCase):
         self.assertEqual(len(results), 2)
         for s, h in results:
             self.assertEqual(s, 200)
-            self.assertEqual(h.get("X-Sandrune-Routed-Model"), "qwen4-35b-a3b")
+            self.assertEqual(h.get("X-Sandrune-Routed-Model"), "coder-32b")
             self.assertEqual(h.get("X-Sandrune-Routed-Host"), "code-box")
             self.assertEqual(h.get("X-Sandrune-Task-Class"), "code_polyglot")
-            self.assertIn(h.get("X-Sandrune-Router-Source"), ("mock_d1", "mock_d1_cache"))
+            self.assertIn(h.get("X-Sandrune-Router-Source"), ("mock_s1", "mock_s1_cache"))
             self.assertIsNotNone(h.get("X-Sandrune-SystemOne-Ms"))
         self.assertEqual(_MockBackendHandler.max_concurrent, 1)
 
