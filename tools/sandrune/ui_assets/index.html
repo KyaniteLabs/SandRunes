@@ -855,7 +855,7 @@ const current=speech={sessionId,selector,key:'runnerPrompt',originalDraft:field.
 speechStatus='Checking local model...';refreshSpeech()
 let failure='Cannot reach the local speech server on 127.0.0.1.'
 try{
-if(!_loopHost)throw new Error()
+if(!['127.0.0.1','localhost','::1','[::1]'].includes(location.hostname))throw new Error()
 const {session}=await speechPost('start')
 if(speech?.sessionId!==sessionId){closeSpeech(session);return}
 current.token=session;failure='Allow microphone access and check your local audio device.'
