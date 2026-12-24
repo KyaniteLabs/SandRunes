@@ -130,18 +130,13 @@ inline bool create_host_export(size_t size, host_export & out) {
     }
     struct udmabuf_create create {};
     create.memfd = static_cast<uint32_t>(memfd);
-    create.flags = 0;
+    // Request CLOEXEC at fd creation; a later fcntl cannot close a concurrent fork/exec race.
+    create.flags = UDMABUF_FLAGS_CLOEXEC;
     create.offset = 0;
     create.size = alloc_size;
     const int dmabuf_fd = static_cast<int>(::ioctl(udev, UDMABUF_CREATE, &create));
     ::close(udev);
     if (dmabuf_fd < 0) {
-        close_export(out);
-        return false;
-    }
-    // Close-on-exec: a fork+exec must not inherit the exported dma-buf fd.
-    if (::fcntl(dmabuf_fd, F_SETFD, FD_CLOEXEC) != 0) {
-        ::close(dmabuf_fd);
         close_export(out);
         return false;
     }
