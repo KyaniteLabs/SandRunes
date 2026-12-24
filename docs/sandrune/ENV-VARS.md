@@ -35,6 +35,10 @@ Checked automatically by `tools/sandrune/preflight_check.py` (`Closes #291`).
 | `SANDRUNE_PREFIX_SNAPSHOT_MAX_MIB` | `tools/server/server-context.cpp` | Size cap (MiB) for prefix-cache snapshot files |
 | `SANDRUNE_PROF_FILTER` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Substring filter for `SANDRUNE_PROF=1` Vulkan pipeline timestamp dump |
 | `SANDRUNE_PRO_KV` | `src/llama-kv-cache.cpp` | Enable PRO-KV v2 pre-RoPE key centering + fused RoPE add-back |
+| `SANDRUNE_RESULT_CACHE` | `tools/server/server-context.cpp` | Enable SV-10 deterministic result cache (`SANDRUNE_RESULT_CACHE=1`; off unless explicitly set). Greedy-only requests are cached and replayed byte-identically; sampled requests are never cached; a `cache_salt` request field is the bypass; stays disabled when LoRA adapters are loaded, because `POST /lora-adapters` can rescale them at runtime |
+| `SANDRUNE_RESULT_CACHE_MAX_ENTRIES` | `tools/server/server-context.cpp` | SV-10 LRU entry-count budget (`256`, `1..100000`) |
+| `SANDRUNE_RESULT_CACHE_MAX_MIB` | `tools/server/server-context.cpp` | SV-10 total payload byte budget in MiB (`64`, `1..65536`); invalid values fail closed with the cache disabled |
+| `SANDRUNE_RESULT_CACHE_MAX_VALUE_KIB` | `tools/server/server-context.cpp` | SV-10 per-entry payload cap in KiB (`2048`, `1..65536`) |
 | `SANDRUNE_ROUTING_POLICY` | `tools/sandrune/sandrune` | Opt-in routing policy JSON path (or `'auto'` for `~/.config/sandrune/routing_policy.json`) |
 | `SANDRUNE_SELF_SPEC` | `common/common.cpp` | Enable self-speculative drafting (auto-selects Dory 2.0 `loop_draft` when `n_loops >= 2`, `0` or `1`, fail-closed) |
 | `SANDRUNE_TARGET_VOCAB_LIMIT` | `src/llama-graph.cpp` | Lossless target LM-head vocabulary tail cap (QT-14) |
