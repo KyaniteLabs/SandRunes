@@ -33,7 +33,7 @@ class TestOperatorJourneyGate(unittest.TestCase):
             good_html = d / "good.html"
             good_srv = d / "good_srv.py"
             good_html.write_text(
-                "S.selectedPeerId = '__auto__'; // #token= history.replaceState; route_meta badge",
+                "S.selectedPeerId = '__auto__'; // #token= history.replaceState; route_meta badge; referrerPolicy:'same-origin'",
                 encoding="utf-8",
             )
             good_srv.write_text(

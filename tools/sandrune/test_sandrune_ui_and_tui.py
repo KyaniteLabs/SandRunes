@@ -137,6 +137,7 @@ class TestProductionHygiene(unittest.TestCase):
             "data-silicon",
         ):
             self.assertIn(token, text, f"Missing expected v6 GUI marker: {token}")
+        self.assertGreaterEqual(text.count("referrerPolicy:'same-origin'"), 3)
 
 
     def test_web_theme_contract(self) -> None:
@@ -185,7 +186,7 @@ class TestProductionHygiene(unittest.TestCase):
  const streams=[]
  window.fetch=async(url,opts)=>{
   if(url!=='/api/chat/stream')return new Response('{"data":[]}')
-  check(opts.mode==='same-origin'&&opts.redirect==='error','fetch policy')
+  check(opts.mode==='same-origin'&&opts.referrerPolicy==='same-origin'&&opts.redirect==='error','fetch policy')
   return new Response(new ReadableStream({start(c){streams.push({c,signal:opts.signal})}}))
  }
  const flush=()=>new Promise(resolve=>setTimeout(resolve,0))
