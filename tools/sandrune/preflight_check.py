@@ -1344,18 +1344,30 @@ def check_shift_left_v1_guardrails(errors: list[str]) -> None:
 
 
 def check_world_b_fleet_leaks(errors: list[str]) -> None:
-    """Enforce the World-A (public repo) vs World-B (private fleet) firewall on tracked text files."""
+    """Enforce the public repo vs private fleet firewall on ALL non-binary tracked text files."""
     ls_res = run(["git", "ls-files"])
     if ls_res.returncode != 0:
-        fail(errors, f"git ls-files failed in World-B leak check: {ls_res.stderr.strip()}")
+        fail(errors, f"git ls-files failed in fleet leak check: {ls_res.stderr.strip()}")
         return
 
-    world_b_pat = re.compile(
-        r"100\.97\.231\.117|100\.74\.110\.12|100\.99\.3\.87|100\.115\.175\.18|"
-        r"100\.108\.124\.22|100\.75\.187\.127|192\.168\.68\.63|"
+    cgnat_pat = re.compile(r"\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b")
+    cgnat_low_test_pat = re.compile(r"^100\.64\.(?:0|1|2|10)\.\d{1,2}$")
+    cgnat_test_allowlist = frozenset({
+        "tests/mesh_ssrf_vectors.json",
+        "tools/sandrune/verify_formal.py",
+        "tools/sandrune/harvest_calib_corpus.py",
+        "mobile/ios/Tests/SandruneKitTests/SandruneKitTests.swift",
+        "tools/server/tests/unit/test_proxy.py",
+    })
+    private_pat = re.compile(
+        r"192\.168\.68\.\d{1,3}|"
         r"simon-xps|omarchymbp|simongonzalez|/home/simon|/Users/simon|"
         r"g2-worker|\bg2:/|\bg2:~/|nucbox|desk\s+pi|t3_thread|t3-code|"
-        r"org-bus|kyanite-inbox|forgejo-r2",
+        r"org-bus|kyanite-inbox|forgejo-r2|"
+        r"\bworld[-_]?b\b|worldb_routing_policy|worldb-auto|"
+        r"minicpm5-15b-omarchy\.service|"
+        r"\bswm[-_]noca\b|\bhermes[-_]8seat\b|\bcerafica\b|\bs1ntr\b|\bk1ln\b|"
+        r"\bipad8g_manifest\b|\bjetson-d1\b|:46810\b|:46850\b",
         re.IGNORECASE,
     )
     doc_extra_pat = re.compile(r"\btask-\d{3,}\b|\bLane\s+[ABC][12]\b|\bhiggsfield\b", re.IGNORECASE)
@@ -1370,28 +1382,43 @@ def check_world_b_fleet_leaks(errors: list[str]) -> None:
     for rel in ls_res.stdout.splitlines():
         if rel == "tools/sandrune/preflight_check.py" or rel.startswith("docs/sandrune/patches/"):
             continue
-        is_root_doc = "/" not in rel and (rel.endswith(".md") or rel == "llms.txt")
-        if not (is_root_doc or any(rel.startswith(pfx) for pfx in ("docs/", "tools/sandrune/", "mobile/", "sdk/", ".github/"))):
-            continue
         if rel.lower().endswith(binary_suffixes):
             continue
         path = REPO / rel
         if not path.is_file():
             continue
+        raw = path.read_bytes()
+        if b"\x00" in raw[:8192]:
+            continue
         scanned += 1
-        txt = path.read_text(encoding="utf-8", errors="ignore")
-        m = world_b_pat.search(txt)
+        txt = raw.decode("utf-8", errors="ignore")
+        m = private_pat.search(txt)
         if m:
             hits.append(f"{rel}: '{m.group(0)}'")
+            continue
+        is_cgnat_test_file = rel in cgnat_test_allowlist or (
+            rel.startswith("tools/sandrune/test_") and rel.endswith(".py")
+        )
+        cgnat_hit = None
+        for cm in cgnat_pat.finditer(txt):
+            ip = cm.group(0)
+            if ip == "100.64.0.0":
+                continue
+            if is_cgnat_test_file and (cgnat_low_test_pat.match(ip) or ip == "100.127.255.254"):
+                continue
+            cgnat_hit = ip
+            break
+        if cgnat_hit:
+            hits.append(f"{rel}: '{cgnat_hit}'")
             continue
         if rel in pub_doc_rels:
             m2 = doc_extra_pat.search(txt)
             if m2:
                 hits.append(f"{rel}: '{m2.group(0)}'")
     if hits:
-        fail(errors, "World-B private fleet leak(s) detected:\n  " + "\n  ".join(hits[:15]))
+        fail(errors, "Private fleet leak(s) detected:\n  " + "\n  ".join(hits[:15]))
     else:
-        ok(f"World-A repo leak gate clean ({scanned} tracked files scanned)")
+        ok(f"Public repo leak gate clean ({scanned} tracked files scanned)")
 
 
 def main() -> int:

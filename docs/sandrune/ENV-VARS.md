@@ -35,6 +35,7 @@ Checked automatically by `tools/sandrune/preflight_check.py` (`Closes #291`).
 | `SANDRUNE_PREFIX_SNAPSHOT_MAX_MIB` | `tools/server/server-context.cpp` | Size cap (MiB) for prefix-cache snapshot files |
 | `SANDRUNE_PROF_FILTER` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Substring filter for `SANDRUNE_PROF=1` Vulkan pipeline timestamp dump |
 | `SANDRUNE_PRO_KV` | `src/llama-kv-cache.cpp` | Enable PRO-KV v2 pre-RoPE key centering + fused RoPE add-back |
+| `SANDRUNE_ROUTING_POLICY` | `tools/sandrune/sandrune` | Opt-in routing policy JSON path (or `'auto'` for `~/.config/sandrune/routing_policy.json`) |
 | `SANDRUNE_SELF_SPEC` | `common/common.cpp` | Enable self-speculative drafting (auto-selects Dory 2.0 `loop_draft` when `n_loops >= 2`, `0` or `1`, fail-closed) |
 | `SANDRUNE_TARGET_VOCAB_LIMIT` | `src/llama-graph.cpp` | Lossless target LM-head vocabulary tail cap (QT-14) |
 | `SANDRUNE_VIT_TOKEN_MERGE_STRIDE` | `tools/mtmd/mtmd-graph.cpp` | ViT spatial token-merge stride for multimodal prefill (KE-13) |

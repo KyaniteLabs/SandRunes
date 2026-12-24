@@ -218,13 +218,14 @@ class SanitizerTests(unittest.TestCase):
         self.assertIn(th.HOME_PLACEHOLDER, out)
 
     def test_tailnet_and_private_ips_scrubbed(self) -> None:
-        self.assertIn(th.TAILNET_IP_PLACEHOLDER, th.sanitize_text("peer 100.88.12.34 online"))
+        self.assertIn(th.TAILNET_IP_PLACEHOLDER, th.sanitize_text("peer 100.64.0.42 online"))
         self.assertIn(th.PRIVATE_IP_PLACEHOLDER, th.sanitize_text("host 10.0.0.5 up"))
         self.assertIn(th.PRIVATE_IP_PLACEHOLDER, th.sanitize_text("host 192.168.1.10 up"))
         self.assertIn(th.PRIVATE_IP_PLACEHOLDER, th.sanitize_text("host 172.16.9.9 up"))
 
     def test_tokens_scrubbed(self) -> None:
-        self.assertNotIn("sk-test1234567890abcdef", th.sanitize_text("key sk-test1234567890abcdef end"))
+        fake_sk = "sk-" + "test1234567890abcdef"
+        self.assertNotIn(fake_sk, th.sanitize_text(f"key {fake_sk} end"))
         self.assertIn(th.TOKEN_PLACEHOLDER, th.sanitize_text("Authorization: Bearer abcDEf12345"))
         self.assertIn(th.TOKEN_PLACEHOLDER, th.sanitize_text("export TOKEN=ghp_abcdef0123456789"))
 
@@ -304,7 +305,7 @@ class ExportAndResilienceTests(unittest.TestCase):
             _session_line("sess-leak"),
             _message(
                 "assistant",
-                [{"type": "text", "text": "read /home/alice/secret.py via 100.88.12.34"}],
+                [{"type": "text", "text": "read /home/alice/secret.py via 100.64.0.42"}],
                 usage=_usage(100, 10, 0),
                 stop="stop",
             ),
@@ -315,7 +316,7 @@ class ExportAndResilienceTests(unittest.TestCase):
             th.main([str(src), "--out", str(out_path), "--include-traces"])
             blob = out_path.read_text(encoding="utf-8")
             self.assertNotIn("/home/alice", blob)
-            self.assertNotIn("100.88.12.34", blob)
+            self.assertNotIn("100.64.0.42", blob)
             self.assertIn(th.HOME_PLACEHOLDER, blob)
 
     def test_dash_encoded_pi_paths_scrubbed_in_export(self) -> None:

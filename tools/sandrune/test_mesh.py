@@ -578,7 +578,7 @@ class TestSandruneMesh(unittest.TestCase):
             "port": 46810,
             "scheme": "http",
             "transport": "lan",
-            "base_url": "http://192.168.1.75:46810",
+            "base_url": "http://192.168.1.75:18080",
             "name": "Mesh Twin",
             "tailnet_ip": "100.64.0.42",
             "source": "mdns",
@@ -586,10 +586,10 @@ class TestSandruneMesh(unittest.TestCase):
         mdns_solo = {
             "id": "lan-solo",
             "host": "192.168.1.99",
-            "port": 46810,
+            "port": 18080,
             "scheme": "http",
             "transport": "lan",
-            "base_url": "http://192.168.1.99:46810",
+            "base_url": "http://192.168.1.99:18080",
             "name": "Solo Box",
             "source": "mdns",
         }

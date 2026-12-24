@@ -161,7 +161,7 @@ Every row below comes from live hardware runs on `main` (PRs `#263`, `#266`, `#2
 | **Intel UHD Gen9** (Dell XPS 17, Mesa `ANV`) | `LFM3-1.7B Q4_K_M` | 1.02 GiB | `f16` / `d=0` | **37.45 t/s** | **10.79 t/s** | `0:0` GRF spills (non-DP4A iGPU) |
 | **NVIDIA RTX 2060 Max-Q** (Dell XPS 17, 6 GB) | `Q5_K` `n=512` `cm1` / `n=1` decode* | kernel* | N/A | **11.38 TFLOPS** | **243.92 GB/s** | `v0.7.0` receipt (`98.7%` DRAM roof, `0` spills) |
 
-*\*Notes: `Qwen4-35B-A3B-GSQ-RCO` is a two-shard GSQ-RCO build (distinct from the standalone `unsloth/Qwen4-35B-A3B-GGUF` catalog weights) where shard 2 (`20.27 GiB`) holds CPU-mmap Engram tables while active weights stay in 24 GB UMA. Intel UHD Gen9 and NVIDIA RTX 2060 Max-Q are dual GPUs in the same Dell XPS 17; the RTX 2060 Max-Q row cites our verified `v0.7.0` kernel receipts because that GPU hosts an active 5.4 GiB production container we intentionally left running.*
+*\*Notes: `Qwen4-35B-A3B-GSQ-RCO` is a two-shard GSQ-RCO build (distinct from the standalone `unsloth/Qwen4-35B-A3B-GGUF` catalog weights) where shard 2 (`20.27 GiB`) holds CPU-mmap Engram tables while active weights stay in 24 GB UMA. Intel UHD Gen9 and NVIDIA RTX 2060 Max-Q are dual GPUs in the same Dell XPS 17; the RTX 2060 Max-Q row cites verified `v0.7.0` kernel receipts because the GPU was otherwise allocated during the `e3b5c8f` sweep.*
 
 ---
 
@@ -260,7 +260,7 @@ At depth 0 (`f16` KV), native Metal leads prompt processing (with high run-to-ru
 
 ### Verified `v0.7.0` Large-Model Receipts on the Same M1 Pro (`-ngl 99 -fa 1 -r 3`)
 
-*(Kept from `v0.7.0` because our M1 Pro runs an active 8.03 GiB `minicpm5-15b-omarchy.service` on port `46810`, leaving ~5 GiB free GPU GEM during the `e3b5c8f` sweep.)*
+*(Kept from `v0.7.0`; host RAM was partially allocated during the `e3b5c8f` sweep, leaving ~5 GiB free GPU GEM.)*
 
 | Model | Quant | Size | Stock Mesa (`pp512` / `tg64`) | `0x6f` `--coopmat` (`pp512` / `tg64`) | Notes |
 | :--- | :---: | ---: | ---: | ---: | :--- |
@@ -299,7 +299,7 @@ All three models passed their official manufacturer sampling smoke tests (`Qwen3
 
 ## NVIDIA RTX 2060 Max-Q (Dell XPS 17, 6 GB, Turing `DP4A` + `KHR_coopmat`)
 
-Verified `v0.7.0` hardware receipts on our Dell XPS 17 `Vulkan1` (`247.12 GB/s` empirical DRAM roof; fresh `e3b5c8f` end-to-end model runs deferred while the GPU hosts an active 5.4 GiB container):
+Verified `v0.7.0` hardware receipts on Dell XPS 17 `Vulkan1` (`247.12 GB/s` empirical DRAM roof; fresh `e3b5c8f` end-to-end model runs deferred while the GPU was otherwise allocated):
 
 | Workload (`4096xNx14336`) | Stock Vulkan | SandRunes | Gain / Roof |
 | :--- | ---: | ---: | :--- |
