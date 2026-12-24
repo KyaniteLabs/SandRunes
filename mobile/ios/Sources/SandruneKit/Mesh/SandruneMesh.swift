@@ -268,6 +268,7 @@ public extension SandruneMeshValidator {
             cleanToken = try SandruneRemoteChatClient.sanitizeBearerToken(token)
         } catch {
             NSLog("[SandRunes] topology token sanitization failed (%@:%d)", host, port)
+            cleanToken = nil
         }
         var reqHeaders: [String: String] = ["Accept": "application/json"]
         if let tok = cleanToken {
