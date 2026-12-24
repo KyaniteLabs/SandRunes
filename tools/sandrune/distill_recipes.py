@@ -1057,8 +1057,30 @@ def build_distillation_recipe(
 
     spec = FAMILY_SPECS[family]
     is_depth_ladder = family == "depth_ladder_opd"
+    is_kloop_adapter = family == "kloop_adapter"
     depth_ladder_obj: dict[str, Any] | None = None
+    loop_training_obj: dict[str, Any] | None = None
     valid_k_max = DEFAULT_DEPTH_LADDER_K_MAX
+    if is_kloop_adapter:
+        valid_k_max = _require_int(
+            k_max,
+            "k_max",
+            min_value=MIN_DEPTH_LADDER_K_MAX,
+            max_value=MAX_DEPTH_LADDER_K_MAX,
+        )
+        valid_k1_override = _require_bool_free_number(
+            k1_rank_override_ratio, "k1_rank_override_ratio", min_value=0.0, max_value=1.0
+        )
+        loop_training_obj = {
+            "k_max": valid_k_max,
+            "k1_rank_override_ratio": round(valid_k1_override, 6),
+            "recommended_k1_rank_override_range": list(RECOMMENDED_K1_RANK_OVERRIDE_RANGE),
+            "within_step_k1_mixing": {
+                "enabled": valid_k1_override > 0.0,
+                "mode": "rotating_dp_rank_subset",
+                "synchronized_step_time_multiplier": 1.0,
+            },
+        }
     if is_depth_ladder:
         valid_k_max = _require_int(
             k_max,
@@ -1269,6 +1291,14 @@ def build_distillation_recipe(
             "compression_ratio must be finite",
         )
 
+    if is_kloop_adapter and loop_training_obj is not None:
+        lo_rec, hi_rec = RECOMMENDED_K1_RANK_OVERRIDE_RANGE
+        k1_ov = loop_training_obj["k1_rank_override_ratio"]
+        if not (lo_rec <= k1_ov <= hi_rec):
+            recommendations.append(
+                f"k1_rank_override_ratio={k1_ov:.2f} is outside recommended "
+                f"[{lo_rec:.2f}, {hi_rec:.2f}] window."
+            )
     if is_depth_ladder and depth_ladder_obj is not None:
         lo_rec, hi_rec = RECOMMENDED_K1_RANK_OVERRIDE_RANGE
         k1_ov = depth_ladder_obj["k1_rank_override_ratio"]
@@ -1327,7 +1357,154 @@ def build_distillation_recipe(
     }
     if depth_ladder_obj is not None:
         result["depth_ladder"] = depth_ladder_obj
+    if loop_training_obj is not None:
+        result["loop_training"] = loop_training_obj
     return result
+
+
+def plan_grpo_loop_routing(
+    prompts: Sequence[Mapping[str, Any]],
+    *,
+    k_values: Sequence[int] = (1, 2, 3, 4),
+    target_ratios: Sequence[int] = (4, 1, 1, 1),
+    q_weight: float = 0.3,
+    u_weight: float = 0.7,
+) -> dict[str, Any]:
+    """Difficulty-quantile async GRPO loop router (Dory 2.0 arXiv:2610.12582)."""
+    if isinstance(prompts, (str, bytes)) or not isinstance(prompts, Sequence) or len(prompts) == 0:
+        raise DistillRecipeError(ERROR_INVALID_INPUT, "prompts must be a non-empty list")
+    if isinstance(k_values, (str, bytes)) or not isinstance(k_values, Sequence) or len(k_values) == 0:
+        raise DistillRecipeError(ERROR_INVALID_INPUT, "k_values must be a non-empty sequence of positive ints")
+    if isinstance(target_ratios, (str, bytes)) or not isinstance(target_ratios, Sequence) or len(target_ratios) != len(k_values):
+        raise DistillRecipeError(ERROR_INVALID_INPUT, "target_ratios must match k_values length")
+    ks = [_require_int(k, f"k_values[{i}]", min_value=1, max_value=MAX_DEPTH_LADDER_K_MAX) for i, k in enumerate(k_values)]
+    if len(set(ks)) != len(ks):
+        raise DistillRecipeError(ERROR_INVALID_INPUT, "k_values must contain unique loop counts")
+    ratios = [_require_int(r, f"target_ratios[{i}]", min_value=1, max_value=1000) for i, r in enumerate(target_ratios)]
+    qw = _require_bool_free_number(q_weight, "q_weight", min_value=0.0, max_value=1.0)
+    uw = _require_bool_free_number(u_weight, "u_weight", min_value=0.0, max_value=1.0)
+    if abs((qw + uw) - 1.0) > DEPTH_LADDER_RATIO_SUM_TOL:
+        raise DistillRecipeError(
+            ERROR_INVALID_INPUT,
+            f"q_weight + u_weight must equal 1.0 (got {qw + uw:.8f})",
+        )
+
+    seen_ids: set[str] = set()
+    zero_ids: list[str] = []
+    perfect_ids: list[str] = []
+    retained: list[dict[str, Any]] = []
+    for idx, item in enumerate(prompts):
+        if not isinstance(item, Mapping):
+            raise DistillRecipeError(ERROR_INVALID_INPUT, f"prompts[{idx}] must be an object")
+        pid = _validate_identifier(item.get("id"), f"prompts[{idx}].id")
+        if pid in seen_ids:
+            raise DistillRecipeError(ERROR_INVALID_INPUT, f"duplicate prompt id {pid!r}")
+        seen_ids.add(pid)
+        mean_r = _require_bool_free_number(
+            item.get("mean_k1_reward"), f"prompts[{idx}].mean_k1_reward", min_value=0.0, max_value=1.0
+        )
+        if mean_r <= 0.0:
+            zero_ids.append(pid)
+            continue
+        if mean_r >= 1.0:
+            perfect_ids.append(pid)
+            continue
+        u_raw = item.get("reward_uncertainty")
+        rollouts = item.get("rollout_rewards")
+        if u_raw is not None:
+            u_val = _require_bool_free_number(
+                u_raw, f"prompts[{idx}].reward_uncertainty", min_value=0.0, max_value=1.0
+            )
+        elif rollouts is not None:
+            if isinstance(rollouts, (str, bytes)) or not isinstance(rollouts, Sequence) or len(rollouts) == 0:
+                raise DistillRecipeError(ERROR_INVALID_INPUT, f"prompts[{idx}].rollout_rewards must be a non-empty list")
+            rvals = [
+                _require_bool_free_number(v, f"prompts[{idx}].rollout_rewards[{j}]", min_value=0.0, max_value=1.0)
+                for j, v in enumerate(rollouts)
+            ]
+            mu = sum(rvals) / float(len(rvals))
+            var = sum((v - mu) ** 2 for v in rvals) / float(len(rvals))
+            u_val = min(1.0, max(0.0, 4.0 * var))
+        else:
+            u_val = min(1.0, max(0.0, 4.0 * mean_r * (1.0 - mean_r)))
+        retained.append({"id": pid, "mean_k1_reward": mean_r, "difficulty": 1.0 - mean_r, "u_j": u_val})
+
+    n_ret = len(retained)
+    ratio_sum = sum(ratios)
+    if n_ret == 0:
+        return {
+            "schema": "sandrune.grpo_loop_routing.v1",
+            "total_prompts": len(prompts),
+            "retained_count": 0,
+            "filtered_zero_reward_ids": sorted(zero_ids),
+            "filtered_perfect_reward_ids": sorted(perfect_ids),
+            "k_values": ks,
+            "target_ratios": ratios,
+            "q_weight": round(qw, 6),
+            "u_weight": round(uw, 6),
+            "bucket_counts": {str(k): 0 for k in ks},
+            "assignments": [],
+            "rlvr_hyperparameters": {
+                "tis_clip_range": [0.2, 5.0],
+                "max_prob_divergence_ratio": 2.0,
+                "kl_penalty": 0.0,
+            },
+        }
+
+    # Rank retained prompts by ascending difficulty (1 - mean_k1_reward) for quantile q_j in [0, 1].
+    retained.sort(key=lambda d: (d["difficulty"], d["id"]))
+    for rank_i, row in enumerate(retained):
+        q_j = 0.0 if n_ret == 1 else float(rank_i) / float(n_ret - 1)
+        row["q_j"] = q_j
+        row["rho_j"] = qw * q_j + uw * row["u_j"]
+
+    # Allocate exact bucket sizes matching target_ratios using largest-remainder rounding.
+    exact = [float(n_ret * r) / float(ratio_sum) for r in ratios]
+    counts = [int(math.floor(x)) for x in exact]
+    rem = n_ret - sum(counts)
+    order = sorted(range(len(ratios)), key=lambda i: (-(exact[i] - counts[i]), i))
+    for i in order[:rem]:
+        counts[i] += 1
+
+    # Route ascending rho_j across ascending k_values buckets.
+    retained.sort(key=lambda d: (d["rho_j"], d["id"]))
+    k_order = sorted(range(len(ks)), key=lambda i: ks[i])
+    assignments: list[dict[str, Any]] = []
+    bucket_counts: dict[str, int] = {str(k): 0 for k in ks}
+    cursor = 0
+    for bi in k_order:
+        k_val = ks[bi]
+        sz = counts[bi]
+        for row in retained[cursor : cursor + sz]:
+            assignments.append({
+                "id": row["id"],
+                "assigned_k": k_val,
+                "mean_k1_reward": round(row["mean_k1_reward"], 6),
+                "q_j": round(row["q_j"], 6),
+                "u_j": round(row["u_j"], 6),
+                "rho_j": round(row["rho_j"], 6),
+            })
+            bucket_counts[str(k_val)] += 1
+        cursor += sz
+
+    return {
+        "schema": "sandrune.grpo_loop_routing.v1",
+        "total_prompts": len(prompts),
+        "retained_count": n_ret,
+        "filtered_zero_reward_ids": sorted(zero_ids),
+        "filtered_perfect_reward_ids": sorted(perfect_ids),
+        "k_values": ks,
+        "target_ratios": ratios,
+        "q_weight": round(qw, 6),
+        "u_weight": round(uw, 6),
+        "bucket_counts": bucket_counts,
+        "assignments": assignments,
+        "rlvr_hyperparameters": {
+            "tis_clip_range": [0.2, 5.0],
+            "max_prob_divergence_ratio": 2.0,
+            "kl_penalty": 0.0,
+        },
+    }
 
 
 def _validate_prob_vector(values: Sequence[Any], name: str) -> list[float]:
@@ -1888,6 +2065,10 @@ def _build_parser() -> _StrictArgumentParser:
     p_lock.add_argument("--mode", default="lock_and_entangle")
     p_lock.add_argument("--json", action="store_true")
 
+    p_grpo = sub.add_parser("grpo-route", help="Route prompts across k=1..K for async GRPO RLVR using rho_j = q_weight*q_j + u_weight*u_j")
+    p_grpo.add_argument("--input", dest="input_path", required=True)
+    p_grpo.add_argument("--json", action="store_true")
+
     return parser
 
 
@@ -2029,6 +2210,21 @@ def _run_lock_cmd(args: argparse.Namespace) -> dict[str, Any]:
     )
 
 
+def _run_grpo_route_cmd(args: argparse.Namespace) -> dict[str, Any]:
+    raw = load_strict_json_file(args.input_path)
+    if isinstance(raw, list):
+        return plan_grpo_loop_routing(raw)
+    if not isinstance(raw, Mapping) or "prompts" not in raw:
+        raise DistillRecipeError(ERROR_INVALID_INPUT, "grpo-route input JSON must be a list or an object with 'prompts'")
+    return plan_grpo_loop_routing(
+        raw["prompts"],
+        k_values=raw.get("k_values", (1, 2, 3, 4)),
+        target_ratios=raw.get("target_ratios", (4, 1, 1, 1)),
+        q_weight=raw.get("q_weight", 0.3),
+        u_weight=raw.get("u_weight", 0.7),
+    )
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     try:
         parser = _build_parser()
@@ -2041,6 +2237,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             result = _run_merge_cmd(args)
         elif args.command == "lock":
             result = _run_lock_cmd(args)
+        elif args.command == "grpo-route":
+            result = _run_grpo_route_cmd(args)
         else:
             raise DistillRecipeError(ERROR_INVALID_INPUT, f"unknown command {args.command!r}")
 
@@ -2063,6 +2261,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"schema={result['schema']} mode={result['mode']} "
                 f"loop_passes={result['loop_passes']} locked={result['locked_params']}/{result['total_params']} "
                 f"({result['actual_lock_fraction']:.4f}) pairs={len(result['coupled_swiglu_pairs'])}"
+            )
+        elif args.command == "grpo-route":
+            print(
+                f"schema={result['schema']} retained={result['retained_count']}/{result['total_prompts']} "
+                f"buckets={json.dumps(result['bucket_counts'], sort_keys=True)}"
             )
         else:
             print(

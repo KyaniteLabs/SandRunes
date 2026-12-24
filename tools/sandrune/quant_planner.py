@@ -167,6 +167,7 @@ CLASS_FLOOR: dict[str, str] = {
     "attn_o": "q5_k",
     "norm": "f16",
     "router": "q8_0",
+    "loop_cond": "iq2_xs",
     "ffn": "iq2_xs",
     "other": "q8_0",
 }
@@ -180,6 +181,7 @@ CLASS_PRIOR: dict[str, float] = {
     "attn_o": 0.9,
     "norm": 1.0,
     "router": 1.5,
+    "loop_cond": 0.25,
     "ffn": 0.5,
     "other": 1.0,
 }
@@ -189,6 +191,7 @@ _CLASS_PATTERNS: tuple[tuple[str, str], ...] = (
     ("output", r"(?:^|\.)output\.weight$|(?:^|\.)lm_head\.weight$"),
     ("norm", r"(?:^|\.)[a-z0-9_]*norm\.weight$"),
     ("router", r"(?:^|\.)ffn_gate_inp\.weight$"),
+    ("loop_cond", r"(?:^|\.)(?:loop_cond|cond_proj|c_gamma|c_beta|c_gate|exit_gate|adaln_proj|loop_gate|loop_adapter)(?:\.[A-Za-z0-9_]+)*\.weight$"),
     ("attn_q", r"(?:^|\.)attn_q\.weight$"),
     ("attn_k", r"(?:^|\.)attn_k\.weight$"),
     ("attn_v", r"(?:^|\.)attn_v\.weight$"),
@@ -204,7 +207,9 @@ _MOE_EXPERT_RE = re.compile(r"(?:^|\.)ffn_(?:gate|up|down|gate_up)(?:_exps|\.\d+
 _SPEC_KEYS = frozenset({"schema", "model", "device", "quality_track", "budget", "sensitivity", "tensors"})
 _TENSOR_KEYS = frozenset({"name", "shape", "n_params", "dtype", "sensitivity"})
 _BUDGET_KEYS = frozenset({"max_model_gib", "target_bpw"})
-_SENSITIVITY_KEYS = frozenset({"format", "entries"})
+_SENSITIVITY_KEYS = frozenset({
+    "format", "entries", "per_loop_entries", "loop_k_max", "domain_mix", "windows_per_loop", "seq_len",
+})
 _MODEL_KEYS = frozenset({
     "id", "name", "arch", "active_params_b", "n_layers", "full_attn_frac", "n_kv_heads",
     "head_dim", "swa_window", "n_embd", "vocab", "act_mb_per_token", "lm_head_gib_estimate",
@@ -389,6 +394,69 @@ def _parse_tensor(raw: Any, idx: int) -> tuple[str, str, int, tuple[int, ...], A
     return name, dtype, n_params, shape, raw.get("sensitivity")
 
 
+def build_multiloop_calibration_schedule(
+    *,
+    k_max: int = 4,
+    total_windows: int = 576,
+    seq_len: int = 1024,
+    general_ratio: float = 1.0 / 3.0,
+    chat_ratio: float = 1.0 / 3.0,
+    on_policy_ratio: float = 1.0 / 3.0,
+) -> dict[str, Any]:
+    """Build a balanced multi-loop GPTQ/imatrix calibration schedule (Dory 2.0 recipe)."""
+    valid_k = _positive_int(k_max, "k_max")
+    valid_total = _positive_int(total_windows, "total_windows")
+    valid_seq = _positive_int(seq_len, "seq_len")
+    if valid_total < valid_k or valid_total % valid_k != 0:
+        raise QuantPlanError(
+            ERROR_INVALID_SPEC,
+            f"total_windows ({valid_total}) must be a positive multiple of k_max ({valid_k})",
+        )
+    r_gen = _non_negative_float(general_ratio, "general_ratio")
+    r_chat = _non_negative_float(chat_ratio, "chat_ratio")
+    r_onp = _non_negative_float(on_policy_ratio, "on_policy_ratio")
+    r_sum = r_gen + r_chat + r_onp
+    if abs(r_sum - 1.0) > 1e-6:
+        raise QuantPlanError(
+            ERROR_INVALID_SPEC,
+            f"domain ratios must sum to 1.0 (got {r_sum:.8f})",
+        )
+    w_per_loop = valid_total // valid_k
+    gen_per_loop = int(round(w_per_loop * r_gen))
+    chat_per_loop = int(round(w_per_loop * r_chat))
+    onp_per_loop = w_per_loop - gen_per_loop - chat_per_loop
+    if onp_per_loop < 0:
+        raise QuantPlanError(
+            ERROR_INVALID_SPEC,
+            f"domain rounding produced negative on_policy_replies windows for w_per_loop={w_per_loop}",
+        )
+    loops = [
+        {
+            "k": k,
+            "windows": w_per_loop,
+            "general_text": gen_per_loop,
+            "chat": chat_per_loop,
+            "on_policy_replies": onp_per_loop,
+            "tokens": w_per_loop * valid_seq,
+        }
+        for k in range(1, valid_k + 1)
+    ]
+    return {
+        "schema": "sandrune.multiloop_calib_schedule.v1",
+        "k_max": valid_k,
+        "total_windows": valid_total,
+        "windows_per_loop": w_per_loop,
+        "seq_len": valid_seq,
+        "total_tokens": valid_total * valid_seq,
+        "domain_mix": {
+            "general_text": round(r_gen, 6),
+            "chat": round(r_chat, 6),
+            "on_policy_replies": round(r_onp, 6),
+        },
+        "loops": loops,
+    }
+
+
 def _parse_sensitivity_table(
     raw: Any,
     known_names: frozenset[str],
@@ -397,7 +465,47 @@ def _parse_sensitivity_table(
     fmt = block.get("format")
     if fmt not in ("imatrix", "kld"):
         raise QuantPlanError(ERROR_INVALID_SPEC, f"sensitivity.format must be 'imatrix' or 'kld' (got {fmt!r})")
+    per_loop_raw = block.get("per_loop_entries")
     entries = block.get("entries")
+    if per_loop_raw is not None and entries is not None:
+        raise QuantPlanError(
+            ERROR_INVALID_SPEC,
+            "sensitivity must specify either 'entries' or 'per_loop_entries', not both",
+        )
+    if per_loop_raw is not None:
+        if not isinstance(per_loop_raw, dict) or not per_loop_raw:
+            raise QuantPlanError(ERROR_INVALID_SPEC, "sensitivity.per_loop_entries must be a non-empty object")
+        loop_k_raw = block.get("loop_k_max")
+        expected_k = _positive_int(loop_k_raw, "sensitivity.loop_k_max") if loop_k_raw is not None else len(per_loop_raw)
+        expected_keys = [str(k) for k in range(1, expected_k + 1)]
+        if sorted(per_loop_raw.keys()) != sorted(expected_keys):
+            raise QuantPlanError(
+                ERROR_INVALID_SPEC,
+                f"sensitivity.per_loop_entries must cover exactly loops 1..{expected_k} (got {sorted(per_loop_raw.keys())})",
+            )
+        ref_names: frozenset[str] | None = None
+        sums: dict[str, float] = {}
+        for lk in expected_keys:
+            lmap = per_loop_raw[lk]
+            if not isinstance(lmap, dict) or not lmap:
+                raise QuantPlanError(
+                    ERROR_INVALID_SPEC,
+                    f"sensitivity.per_loop_entries[{lk!r}] must be a non-empty object",
+                )
+            cur_names = frozenset(lmap.keys())
+            if ref_names is None:
+                ref_names = cur_names
+            elif cur_names != ref_names:
+                raise QuantPlanError(
+                    ERROR_INVALID_SPEC,
+                    f"sensitivity.per_loop_entries[{lk!r}] must cover the exact same tensors across every loop",
+                )
+            for name, value in lmap.items():
+                where = f"sensitivity.per_loop_entries[{lk!r}][{name!r}]"
+                if not isinstance(name, str) or name not in known_names:
+                    raise QuantPlanError(ERROR_INVALID_SPEC, f"{where} names a tensor that is not in the spec")
+                sums[name] = sums.get(name, 0.0) + _non_negative_float(value, where)
+        return {name: total / float(expected_k) for name, total in sums.items()}
     out: dict[str, float] = {}
     if isinstance(entries, dict):
         for name, value in entries.items():
@@ -1264,6 +1372,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--target-bpw", type=float, default=None, help="target bits-per-weight budget (overrides spec.budget)")
     parser.add_argument("--quality-track", default=None, help="QUALITY_GATE_REGISTRY track (overrides spec)")
     parser.add_argument("--device", default=None, help="roof_device_anchors id (overrides spec.device)")
+    parser.add_argument("--multiloop-calib-k", type=int, default=None, help="include balanced multi-loop calibration schedule for k=1..K")
+    parser.add_argument("--calib-windows", type=int, default=576, help="total calibration windows for --multiloop-calib-k (default: 576)")
+    parser.add_argument("--calib-seq-len", type=int, default=1024, help="window sequence length for --multiloop-calib-k (default: 1024)")
     parser.add_argument("--json", action="store_true", help="print the JSON receipt instead of the summary")
     parser.add_argument("--out", default=None, help="also write the JSON receipt to this path (atomic)")
     args = parser.parse_args(argv)
@@ -1275,6 +1386,12 @@ def main(argv: list[str] | None = None) -> int:
             quality_track=args.quality_track,
             device=args.device,
         )
+        if args.multiloop_calib_k is not None:
+            receipt["calibration_schedule"] = build_multiloop_calibration_schedule(
+                k_max=args.multiloop_calib_k,
+                total_windows=args.calib_windows,
+                seq_len=args.calib_seq_len,
+            )
         output_json = json.dumps(receipt, indent=2, sort_keys=True, allow_nan=False) if args.json else None
         if args.out:
             try:

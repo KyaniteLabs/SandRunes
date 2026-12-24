@@ -38,7 +38,7 @@ import stat
 import sys
 import threading
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 _HERE = Path(__file__).resolve().parent
 if str(_HERE) not in sys.path:
@@ -4623,6 +4623,382 @@ class MeshRouter:
         self.pool.close_all()
 
 
+AUTO_ROUTE_ALIASES = frozenset({"auto", "sandrunes-auto", "worldb-auto"})
+DEFAULT_SINGLE_SLOT_MODELS = frozenset({"qwen4-35b-a3b", "cascade-3-30b-a3b", "inkling-2-mini"})
+_UTILITY_MODEL_TOKENS = ("d1-", "reranker", "compaction")
+
+
+def _is_utility_model_id(model_id: str) -> bool:
+    low = str(model_id or "").strip().lower()
+    return any(tok in low for tok in _UTILITY_MODEL_TOKENS)
+
+
+def _extract_prompt_text_for_policy(body_obj: dict[str, Any]) -> str:
+    parts: list[str] = []
+    if isinstance(body_obj.get("system"), str):
+        parts.append(body_obj["system"])
+    for m in body_obj.get("messages") or []:
+        if not isinstance(m, dict):
+            continue
+        c = m.get("content")
+        if isinstance(c, str):
+            parts.append(c)
+        elif isinstance(c, list):
+            for it in c:
+                if isinstance(it, dict) and isinstance(it.get("text"), str):
+                    parts.append(it["text"])
+    if isinstance(body_obj.get("prompt"), str):
+        parts.append(body_obj["prompt"])
+    return "\n".join(parts)
+
+
+def _heuristic_policy_classify(text: str) -> tuple[str, str]:
+    low = text.lower()
+    if any(k in low for k in ("tool_call", "function", "delegate", "orchestrat", "canary", ".env", "secret", "precondition", "state_hash", "ast", "abstain")):
+        return "tool_delegation_safety", "deep_s2"
+    if any(k in low for k in ("espanol", "spanish", "exactamente", "siempre", "no uses", "bullet", "word count", "lowercase", "uppercase", "sin comas", "constraint", "json schema")):
+        return "constraints_bilingual", "routine_s1"
+    if any(k in low for k in ("c++", "cpp", "python", "javascript", "typescript", "sql", "bash", "segfault", "pytest", "jest", "cmake", "vulkan", "def ", "class ", "function ", "refactor", "bug")):
+        return "code_polyglot", "deep_s2"
+    return "fast_interactive", "routine_s1"
+
+
+class PolicyAutoRouter:
+    """Opt-in policy-driven System-1 smart auto-router loaded from JSON config."""
+
+    def __init__(self, policy_path: str | Path, *, s1_cooldown_s: float = 15.0, slot_timeout_s: float = 240.0) -> None:
+        self.policy_path = Path(policy_path).expanduser()
+        self.s1_cooldown_s = float(s1_cooldown_s)
+        self.slot_timeout_s = float(slot_timeout_s)
+        self._policy_lock = threading.Lock()
+        self._policy_cache: tuple[float, dict[str, Any]] = (-1.0, {})
+        self._s1_cache_lock = threading.Lock()
+        self._s1_cache: OrderedDict[str, tuple[str, str, str]] = OrderedDict()
+        self._s1_dead_lock = threading.Lock()
+        self._s1_dead_until: dict[str, float] = {}
+        self._sem_lock = threading.Lock()
+        self._sems: dict[str, threading.Semaphore] = {}
+        self._slot_waiting: dict[str, int] = {}
+        self._slot_active: dict[str, int] = {}
+
+    def load_policy(self) -> dict[str, Any]:
+        with self._policy_lock:
+            if not self.policy_path.is_file():
+                return {}
+            try:
+                mt = self.policy_path.stat().st_mtime
+                if mt != self._policy_cache[0]:
+                    data = json.loads(self.policy_path.read_text(encoding="utf-8"))
+                    if isinstance(data, dict):
+                        self._policy_cache = (mt, data)
+            except (OSError, ValueError):
+                pass
+            return dict(self._policy_cache[1])
+
+    def single_slot_models(self, policy: dict[str, Any] | None = None) -> frozenset[str]:
+        pol = policy if policy is not None else self.load_policy()
+        raw = pol.get("single_slot_models")
+        if isinstance(raw, list) and raw:
+            return frozenset(str(x).strip() for x in raw if str(x).strip())
+        return DEFAULT_SINGLE_SLOT_MODELS
+
+    def _systemone_endpoints(self, policy: dict[str, Any]) -> list[dict[str, Any]]:
+        raw = policy.get("systemone_endpoints")
+        if isinstance(raw, list) and raw:
+            eps = [e for e in raw if isinstance(e, dict) and e.get("url")]
+            if eps:
+                return eps
+        single = policy.get("systemone_endpoint")
+        if isinstance(single, str) and single.strip():
+            return [{"url": single.strip(), "source": "systemone_primary", "timeout_s": 2.5}]
+        return []
+
+    def classify(self, text: str, policy: dict[str, Any] | None = None) -> tuple[str, str, float, str]:
+        import urllib.parse  # noqa: PLC0415
+        import urllib.request  # noqa: PLC0415
+
+        pol = policy if policy is not None else self.load_policy()
+        t0 = time.monotonic()
+        char_thr = int((pol.get("context_thresholds") or {}).get("long_context_32k_chars") or 48000)
+        if len(text) > char_thr:
+            return "long_context_32k_plus", "deep_s2", 0.0, "ctx_gate"
+
+        endpoints = self._systemone_endpoints(pol)
+        rank_by_src = {str(ep.get("source") or f"d1_{idx}"): idx for idx, ep in enumerate(endpoints)}
+        now = time.monotonic()
+        key = hashlib.sha256(text[:1600].encode("utf-8", errors="replace")).hexdigest()
+        with self._s1_cache_lock:
+            cached = self._s1_cache.get(key)
+            if cached is not None:
+                jc, cx, csrc = cached
+                crank = rank_by_src.get(csrc, len(endpoints))
+                can_reuse = crank == 0 or not endpoints
+                if not can_reuse:
+                    with self._s1_dead_lock:
+                        can_reuse = all(
+                            now < self._s1_dead_until.get(str(endpoints[idx]["url"]), 0.0)
+                            for idx in range(min(crank, len(endpoints)))
+                        )
+                if can_reuse:
+                    self._s1_cache.move_to_end(key)
+                    return jc, cx, (time.monotonic() - t0) * 1000.0, f"{csrc}_cache"
+
+        payload_bytes = json.dumps({
+            "model": "d1-2b",
+            "state": f"Classify this LLM request for routing:\n{text[:1400]}",
+            "questions": {
+                "job_class": {
+                    "type": "choice",
+                    "instructions": "Select the primary task class for routing this request.",
+                    "criteria": {
+                        "code_polyglot": "Coding, debugging, refactoring, SQL, bash, C++, Python, JS",
+                        "tool_delegation_safety": "Tool calling, delegation, secrets, safety, state verification",
+                        "constraints_bilingual": "Formatting constraints, strict JSON schema, Spanish or English rules",
+                        "long_context_16k": "Long document recall, memory retrieval, multi-session summary",
+                    },
+                },
+                "complexity": {
+                    "type": "choice",
+                    "instructions": "Select routine (System 1) or deep reasoning (System 2).",
+                    "criteria": {
+                        "routine_s1": "Simple lookup, short formatting, direct single-step answer",
+                        "deep_s2": "Multi-step debugging, architecture, careful verification",
+                    },
+                },
+            },
+        }).encode("utf-8")
+
+        jc: str | None = None
+        cx: str | None = None
+        src = "heuristic_fb"
+        chosen_rank = len(endpoints)
+        valid_classes = ("code_polyglot", "tool_delegation_safety", "constraints_bilingual", "long_context_16k")
+
+        for idx, ep in enumerate(endpoints):
+            ep_url = str(ep["url"])
+            ep_src = str(ep.get("source") or f"d1_{idx}")
+            ep_timeout = float(ep.get("timeout_s") or 2.5)
+            is_last = idx == len(endpoints) - 1
+            now = time.monotonic()
+            if not is_last:
+                with self._s1_dead_lock:
+                    if now < self._s1_dead_until.get(ep_url, 0.0):
+                        continue
+            try:
+                if ep_timeout <= 0.5:
+                    parsed = urllib.parse.urlparse(ep_url)
+                    if parsed.hostname:
+                        sock = socket.create_connection(
+                            (parsed.hostname, parsed.port or (443 if parsed.scheme == "https" else 80)),
+                            timeout=ep_timeout,
+                        )
+                        sock.close()
+                req = urllib.request.Request(
+                    ep_url,
+                    data=payload_bytes,
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=max(ep_timeout, 0.5)) as resp:
+                    obj = json.loads(resp.read().decode("utf-8"))
+                ans = obj.get("answers") or obj.get("decisions") or {}
+                cand_jc = ans.get("job_class")
+                cand_cx = ans.get("complexity")
+                if isinstance(cand_jc, dict):
+                    cand_jc = cand_jc.get("choice") or cand_jc.get("value") or cand_jc.get("answer")
+                if isinstance(cand_cx, dict):
+                    cand_cx = cand_cx.get("choice") or cand_cx.get("value") or cand_cx.get("answer")
+                if cand_jc in valid_classes:
+                    jc = str(cand_jc)
+                    cx = str(cand_cx) if cand_cx in ("routine_s1", "deep_s2") else "routine_s1"
+                    src = ep_src
+                    chosen_rank = idx
+                    with self._s1_dead_lock:
+                        self._s1_dead_until.pop(ep_url, None)
+                    break
+            except Exception:
+                with self._s1_dead_lock:
+                    self._s1_dead_until[ep_url] = time.monotonic() + self.s1_cooldown_s
+
+        if jc is None:
+            jc, cx = _heuristic_policy_classify(text)
+            src = "heuristic_fb"
+
+        with self._s1_cache_lock:
+            if chosen_rank < len(endpoints):
+                stale_keys = [
+                    k for k, (_, _, csrc) in self._s1_cache.items()
+                    if rank_by_src.get(csrc, len(endpoints)) > chosen_rank
+                ]
+                for k in stale_keys:
+                    self._s1_cache.pop(k, None)
+            self._s1_cache[key] = (jc, cx or "routine_s1", src)
+            while len(self._s1_cache) > 256:
+                self._s1_cache.popitem(last=False)
+        return jc, cx or "routine_s1", (time.monotonic() - t0) * 1000.0, src
+
+    def _burst_model_healthy(self, model_id: str, policy: dict[str, Any]) -> bool:
+        import urllib.error  # noqa: PLC0415
+        import urllib.request  # noqa: PLC0415
+
+        burst_map = policy.get("burst_health_urls")
+        if not isinstance(burst_map, dict):
+            return True
+        urls = burst_map.get(model_id)
+        if not isinstance(urls, list) or not urls:
+            return True
+        for url in urls:
+            try:
+                with urllib.request.urlopen(str(url), timeout=0.25) as r:
+                    if r.status == 200:
+                        return True
+            except (OSError, urllib.error.URLError, ValueError):
+                continue
+        return False
+
+    def eligible_models_and_hosts(self, nodes: Sequence[dict[str, Any]], policy: dict[str, Any]) -> tuple[list[str], dict[str, str]]:
+        live_models: list[str] = []
+        host_by_model: dict[str, str] = {}
+        for n in nodes:
+            if n.get("role") != "serving" or not n.get("online"):
+                continue
+            if n.get("chat_eligible") is False or n.get("is_utility") is True:
+                continue
+            rtag = str(n.get("role_tag") or n.get("utility_role") or "").strip().lower()
+            if rtag in ("utility", "systemone", "reranker", "compaction"):
+                continue
+            node_label = str(n.get("name") or n.get("host") or n.get("id") or "unknown")
+            for mid in n.get("models") or []:
+                m_str = str(mid).strip()
+                if not m_str or _is_utility_model_id(m_str):
+                    continue
+                if m_str not in live_models:
+                    live_models.append(m_str)
+                    host_by_model[m_str] = node_label
+            am = n.get("active_model")
+            if am:
+                m_str = str(am).strip()
+                if m_str and not _is_utility_model_id(m_str) and m_str not in live_models:
+                    live_models.append(m_str)
+                    host_by_model[m_str] = node_label
+        filtered = [m for m in live_models if self._burst_model_healthy(m, policy)]
+        return filtered, {m: host_by_model[m] for m in filtered if m in host_by_model}
+
+    def select_model(self, job_class: str, live_models: Sequence[str], policy: dict[str, Any]) -> str | None:
+        clean_live = [m for m in live_models if not _is_utility_model_id(m)]
+        routes = policy.get("routes") or {}
+        cands = list(routes.get(job_class) or routes.get("fast_interactive") or [])
+        for mid in cands:
+            if mid in clean_live and not _is_utility_model_id(mid):
+                return str(mid)
+        for mid in ("qwen4-35b-a3b", "cascade-3-30b-a3b", "minicpm5-15b-a2.5b", "inkling-2-mini"):
+            if mid in clean_live:
+                return mid
+        return clean_live[0] if clean_live else None
+
+    def normalize_chat_body(self, model_id: str, path: str, body_obj: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+        if path in ("/v1/chat/completions", "/api/chat") and model_id == "inkling-2-mini":
+            msgs = body_obj.get("messages")
+            if isinstance(msgs, list) and msgs and not any(isinstance(m, dict) and m.get("role") == "system" for m in msgs):
+                updated = dict(body_obj)
+                updated["messages"] = [{"role": "system", "content": "You are a concise, accurate assistant."}] + list(msgs)
+                return updated, True
+        return body_obj, False
+
+    def prepare_request(
+        self,
+        path: str,
+        body_obj: dict[str, Any],
+        nodes: Sequence[dict[str, Any]],
+    ) -> tuple[dict[str, Any], dict[str, str], str]:
+        policy = self.load_policy()
+        req_model = str(body_obj.get("model") or "").strip()
+        extra_hdrs: dict[str, str] = {}
+        out_body = body_obj
+        if req_model.lower() in AUTO_ROUTE_ALIASES or (not req_model and path in ("/v1/chat/completions", "/v1/messages", "/api/chat")):
+            text = _extract_prompt_text_for_policy(body_obj)
+            jc, cx, s1_ms, src = self.classify(text, policy)
+            live_models, host_by_model = self.eligible_models_and_hosts(nodes, policy)
+            chosen = self.select_model(jc, live_models, policy)
+            if chosen:
+                out_body = dict(body_obj)
+                out_body["model"] = chosen
+                req_model = chosen
+                extra_hdrs["X-Sandrune-Routed-Model"] = _sanitize_text(chosen, 64)
+                extra_hdrs["X-Sandrune-Routed-Host"] = _sanitize_text(host_by_model.get(chosen, "unknown"), 64)
+                extra_hdrs["X-Sandrune-Task-Class"] = _sanitize_text(jc, 48)
+                extra_hdrs["X-Sandrune-Complexity"] = _sanitize_text(cx, 32)
+                extra_hdrs["X-Sandrune-SystemOne-Ms"] = f"{s1_ms:.1f}"
+                extra_hdrs["X-Sandrune-Router-Source"] = _sanitize_text(src, 48)
+        out_body, normalized = self.normalize_chat_body(req_model, path, out_body)
+        if normalized:
+            extra_hdrs["X-Sandrune-System-Normalized"] = "1"
+        return out_body, extra_hdrs, req_model
+
+    def explain(self, body_obj: dict[str, Any], nodes: Sequence[dict[str, Any]]) -> dict[str, Any]:
+        policy = self.load_policy()
+        text = _extract_prompt_text_for_policy(body_obj)
+        jc, cx, s1_ms, src = self.classify(text, policy)
+        live_models, host_by_model = self.eligible_models_and_hosts(nodes, policy)
+        chosen = self.select_model(jc, live_models, policy)
+        routes = policy.get("routes") or {}
+        policy_cands = [str(m) for m in (routes.get(jc) or routes.get("fast_interactive") or [])]
+        return {
+            "job_class": jc,
+            "complexity": cx,
+            "routed_model": chosen,
+            "routed_host": host_by_model.get(chosen) if chosen else None,
+            "router_source": src,
+            "systemone_ms": round(s1_ms, 2),
+            "candidates": policy_cands,
+            "eligible_live_models": live_models,
+        }
+
+    def acquire_slot(self, model_id: str) -> threading.Semaphore | None:
+        if model_id not in self.single_slot_models():
+            return None
+        with self._sem_lock:
+            sem = self._sems.get(model_id)
+            if sem is None:
+                sem = threading.Semaphore(1)
+                self._sems[model_id] = sem
+            self._slot_waiting[model_id] = self._slot_waiting.get(model_id, 0) + 1
+        acquired = False
+        try:
+            acquired = sem.acquire(timeout=self.slot_timeout_s)
+            if acquired:
+                with self._sem_lock:
+                    self._slot_waiting[model_id] = max(0, self._slot_waiting.get(model_id, 1) - 1)
+                    self._slot_active[model_id] = self._slot_active.get(model_id, 0) + 1
+                return sem
+            with self._sem_lock:
+                self._slot_waiting[model_id] = max(0, self._slot_waiting.get(model_id, 1) - 1)
+            raise TimeoutError(f"slot_queue_timeout:{model_id}")
+        except BaseException:
+            if not acquired:
+                with self._sem_lock:
+                    self._slot_waiting[model_id] = max(0, self._slot_waiting.get(model_id, 1) - 1)
+            raise
+
+    def release_slot(self, model_id: str, sem: threading.Semaphore | None) -> None:
+        if sem is None:
+            return
+        with self._sem_lock:
+            self._slot_active[model_id] = max(0, self._slot_active.get(model_id, 1) - 1)
+        sem.release()
+
+    def slot_queue_snapshot(self) -> dict[str, dict[str, int]]:
+        with self._sem_lock:
+            models = sorted(set(self.single_slot_models()) | set(self._slot_waiting) | set(self._slot_active))
+            return {
+                m: {
+                    "active": int(self._slot_active.get(m, 0)),
+                    "waiting": int(self._slot_waiting.get(m, 0)),
+                }
+                for m in models
+            }
+
+
 class SandruneRouterHTTPServer(http.server.ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
@@ -4634,11 +5010,15 @@ class SandruneRouterHTTPServer(http.server.ThreadingHTTPServer):
         *,
         auth_token: str | None = None,
         tailnet_only: bool = False,
+        routing_policy_path: str | Path | None = None,
     ) -> None:
         self.address_family = socket.AF_INET6 if ":" in str(server_address[0]) else socket.AF_INET
         self.router = router
         self.auth_token = auth_token
         self.tailnet_only = bool(tailnet_only)
+        self.policy_router: PolicyAutoRouter | None = (
+            PolicyAutoRouter(routing_policy_path) if routing_policy_path else None
+        )
         self.auth_throttle = mesh.AuthFailureThrottle()
         self.tailnet_dns_name: str | None = mesh.detect_self_tailnet_dns() if self.tailnet_only else None
         self._dns_lock = threading.Lock()
@@ -5034,9 +5414,33 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
                 "shared_prefix_n_branches": srv.router.shared_prefix_n_stats()["branches"],
             })
             return
+        if path == "/v1/fleet/status":
+            topo = dict(srv.get_topology())
+            peers_out: list[dict[str, Any]] = []
+            for n in topo.get("nodes") or []:
+                peers_out.append({
+                    "id": n.get("id"),
+                    "name": n.get("name"),
+                    "role": n.get("role"),
+                    "role_tag": n.get("role_tag") or n.get("utility_role"),
+                    "chat_eligible": n.get("chat_eligible", True),
+                    "is_utility": bool(n.get("is_utility", False)),
+                    "online": bool(n.get("online", False)),
+                    "active_model": n.get("active_model"),
+                    "models": list(n.get("models") or []),
+                })
+            self._send_json(200, {
+                "status": "ok",
+                "policy_router_enabled": srv.policy_router is not None,
+                "peers": peers_out,
+                "single_slot_queues": srv.policy_router.slot_queue_snapshot() if srv.policy_router is not None else {},
+            })
+            return
         if path == "/v1/models":
             topo = srv.get_topology()
             ids: list[str] = []
+            if srv.policy_router is not None:
+                ids.extend(["auto", "sandrunes-auto"])
             for n in topo["nodes"]:
                 if n["role"] == "serving" and n["online"]:
                     for m in n.get("models") or []:
@@ -5142,6 +5546,7 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
             "/v1/sandrune/constrained-plan",
             "/v1/sandrune/fleet/plan",
             "/v1/sandrune/fleet/failover-drill",
+            "/v1/route/explain",
         ):
             body_limit = MAX_INFERENCE_BODY_BYTES
         elif path == "/v1/mesh/control":
@@ -5600,175 +6005,209 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
                 extra["X-Sandrune-Result-Cache"] = "MISS"
             self._send_bytes(200, payload_bytes, extra=extra)
             return
+        if path == "/v1/route/explain":
+            topo = srv.get_topology()
+            if srv.policy_router is not None:
+                self._send_json(200, srv.policy_router.explain(body, topo["nodes"]))
+            else:
+                req_m = str(body.get("model") or "").strip()
+                cands = srv.router.select_candidates(topo["nodes"], requested_model=req_m, route="auto")
+                chosen = cands[0] if cands else None
+                self._send_json(200, {
+                    "job_class": "default",
+                    "complexity": "routine_s1",
+                    "routed_model": (chosen.get("active_model") or (chosen.get("models") or [None])[0]) if chosen else None,
+                    "routed_host": (chosen.get("name") or chosen.get("host")) if chosen else None,
+                    "router_source": "mesh_router",
+                    "systemone_ms": 0.0,
+                    "candidates": [str(n.get("name") or n.get("id")) for n in cands],
+                })
+            return
         if path == "/v1/chat/completions":
             topo = srv.get_topology()
-            route = _read_hdr(self.headers, _HDR_ROUTE, _LEGACY_HDR_ROUTE) or "auto"
-            prio = normalize_priority(_read_hdr(self.headers, _HDR_PRIORITY, _LEGACY_HDR_PRIORITY))
-            client = _read_hdr(self.headers, _HDR_CLIENT, _LEGACY_HDR_CLIENT) or "api"
-            want_stream = bool(body.get("stream", False))
-            try:
-                escalate, confidence = self._cascade_headers()
-            except ValueError as exc:
-                self._send_json(400, {"error": _sanitize_text(exc, 120)})
-                return
-            if want_stream:
-                # Defer the 200 until the first real chunk so a pre-first-byte
-                # failure can still answer with an honest HTTP 503 JSON body.
-                stream_state = {"sent": False}
-
-                def _ensure_sse_headers() -> None:
-                    if stream_state["sent"]:
-                        return
-                    self.send_response(200)
-                    self.send_header("Content-Type", "text/event-stream")
-                    self.send_header("Cache-Control", "no-store")
-                    self.send_header("Connection", "close")
-                    self.end_headers()
-                    stream_state["sent"] = True
-
-                def _emit(delta: dict[str, Any]) -> None:
-                    _ensure_sse_headers()
-                    chunk = {"choices": [{"index": 0, "delta": delta}]}
-                    self.wfile.write(b"data: " + json.dumps(chunk).encode("utf-8") + b"\n\n")
-                    self.wfile.flush()
-
+            policy_hdrs: dict[str, str] = {}
+            slot_model = ""
+            slot_sem: threading.Semaphore | None = None
+            if srv.policy_router is not None:
+                body, policy_hdrs, slot_model = srv.policy_router.prepare_request(path, body, topo["nodes"])
                 try:
-                    stream_res = srv.router.stream_chat_routed(
+                    slot_sem = srv.policy_router.acquire_slot(slot_model)
+                except TimeoutError:
+                    self._send_json(503, {"error": "slot_queue_timeout", "model": slot_model}, extra=policy_hdrs)
+                    return
+            try:
+                route = _read_hdr(self.headers, _HDR_ROUTE, _LEGACY_HDR_ROUTE) or "auto"
+                prio = normalize_priority(_read_hdr(self.headers, _HDR_PRIORITY, _LEGACY_HDR_PRIORITY))
+                client = _read_hdr(self.headers, _HDR_CLIENT, _LEGACY_HDR_CLIENT) or "api"
+                want_stream = bool(body.get("stream", False))
+                try:
+                    escalate, confidence = self._cascade_headers()
+                except ValueError as exc:
+                    self._send_json(400, {"error": _sanitize_text(exc, 120)}, extra=policy_hdrs)
+                    return
+                if want_stream:
+                    # Defer the 200 until the first real chunk so a pre-first-byte
+                    # failure can still answer with an honest HTTP 503 JSON body.
+                    stream_state = {"sent": False}
+
+                    def _ensure_sse_headers() -> None:
+                        if stream_state["sent"]:
+                            return
+                        self.send_response(200)
+                        self.send_header("Content-Type", "text/event-stream")
+                        self.send_header("Cache-Control", "no-store")
+                        for hk, hv in policy_hdrs.items():
+                            self.send_header(_sanitize_text(hk, 64), _sanitize_text(hv, 160))
+                        self.send_header("Connection", "close")
+                        self.end_headers()
+                        stream_state["sent"] = True
+
+                    def _emit(delta: dict[str, Any]) -> None:
+                        _ensure_sse_headers()
+                        chunk = {"choices": [{"index": 0, "delta": delta}]}
+                        self.wfile.write(b"data: " + json.dumps(chunk).encode("utf-8") + b"\n\n")
+                        self.wfile.flush()
+
+                    try:
+                        stream_res = srv.router.stream_chat_routed(
+                            nodes=topo["nodes"],
+                            body=body,
+                            route=route,
+                            priority=prio,
+                            client=client,
+                            on_event=_emit,
+                            escalate=escalate,
+                            confidence=confidence,
+                        )
+                    except RuntimeError as exc:
+                        if not stream_state["sent"]:
+                            self._send_json(503, {"error": _sanitize_text(exc, 160)}, extra=policy_hdrs)
+                            return
+                        try:
+                            self.wfile.write(b"data: " + json.dumps({"error": _sanitize_text(exc, 120)}).encode("utf-8") + b"\n\n")
+                            self.wfile.flush()
+                        except OSError:
+                            pass
+                        return
+                    except OSError:
+                        if not stream_state["sent"]:
+                            self._send_json(503, {"error": "stream_failed"}, extra=policy_hdrs)
+                        return
+                    if stream_res.get("client_disconnected"):
+                        return
+                    _ensure_sse_headers()
+                    try:
+                        term_fr = stream_res.get("finish_reason") or ("tool_calls" if stream_res.get("tool_calls") else "stop")
+                        term_chunk: dict[str, Any] = {
+                            "choices": [{"index": 0, "delta": {}, "finish_reason": term_fr}],
+                        }
+                        if isinstance(stream_res.get("usage"), dict):
+                            term_chunk["usage"] = stream_res["usage"]
+                        self.wfile.write(b"data: " + json.dumps(term_chunk).encode("utf-8") + b"\n\n")
+                        self.wfile.write(b"data: [DONE]\n\n")
+                        self.wfile.flush()
+                    except OSError:
+                        return
+                    return
+                cache_key, cached_bytes = srv.router.result_cache_lookup("/v1/chat/completions", body)
+                if cached_bytes is not None:
+                    hit_extra = dict(policy_hdrs)
+                    hit_extra["X-Sandrune-Result-Cache"] = "HIT"
+                    self._send_bytes(200, cached_bytes, extra=hit_extra)
+                    return
+                if srv.router._shared_prefix_n_enabled():
+                    try:
+                        n_branches = _parse_shared_prefix_n(body)
+                    except ValueError as exc:
+                        self._send_json(400, {"error": _sanitize_text(exc, 120)}, extra=policy_hdrs)
+                        return
+                    if n_branches is not None:
+                        try:
+                            spn_res = srv.router.shared_prefix_n_routed(
+                                endpoint="/v1/chat/completions",
+                                nodes=topo["nodes"],
+                                body=body,
+                                n_branches=n_branches,
+                                route=route,
+                                priority=prio,
+                                client=client,
+                            )
+                        except RuntimeError as exc:
+                            self._send_json(503, {"error": _sanitize_text(exc, 160)}, extra=policy_hdrs)
+                            return
+                        extra = dict(policy_hdrs)
+                        extra.update({
+                            "X-Sandrune-Node": _sanitize_text(spn_res["node"], 64),
+                            "X-Sandrune-Call-Id": _sanitize_text(spn_res["call_id"], 48),
+                            "X-Sandrune-Link": _sanitize_text(spn_res["link_mode"], 24),
+                            "X-Sandrune-Shared-Prefix-N": str(n_branches),
+                        })
+                        payload_bytes = json.dumps(
+                            spn_res["response"], sort_keys=True, ensure_ascii=True, allow_nan=False
+                        ).encode("utf-8")
+                        if cache_key is not None:
+                            srv.router.result_cache_store(cache_key, payload_bytes, model=spn_res["model"])
+                            extra["X-Sandrune-Result-Cache"] = "MISS"
+                        self._send_bytes(200, payload_bytes, extra=extra)
+                        return
+                try:
+                    res = srv.router.stream_chat_routed(
                         nodes=topo["nodes"],
                         body=body,
                         route=route,
                         priority=prio,
                         client=client,
-                        on_event=_emit,
                         escalate=escalate,
                         confidence=confidence,
                     )
                 except RuntimeError as exc:
-                    if not stream_state["sent"]:
-                        self._send_json(503, {"error": _sanitize_text(exc, 160)})
-                        return
-                    try:
-                        self.wfile.write(b"data: " + json.dumps({"error": _sanitize_text(exc, 120)}).encode("utf-8") + b"\n\n")
-                        self.wfile.flush()
-                    except OSError:
-                        pass
+                    self._send_json(503, {"error": _sanitize_text(exc, 160)}, extra=policy_hdrs)
                     return
-                except OSError:
-                    if not stream_state["sent"]:
-                        self._send_json(503, {"error": "stream_failed"})
-                    return
-                if stream_res.get("client_disconnected"):
-                    return
-                _ensure_sse_headers()
-                try:
-                    term_fr = stream_res.get("finish_reason") or ("tool_calls" if stream_res.get("tool_calls") else "stop")
-                    term_chunk: dict[str, Any] = {
-                        "choices": [{"index": 0, "delta": {}, "finish_reason": term_fr}],
-                    }
-                    if isinstance(stream_res.get("usage"), dict):
-                        term_chunk["usage"] = stream_res["usage"]
-                    self.wfile.write(b"data: " + json.dumps(term_chunk).encode("utf-8") + b"\n\n")
-                    self.wfile.write(b"data: [DONE]\n\n")
-                    self.wfile.flush()
-                except OSError:
-                    return
+                extra = dict(policy_hdrs)
+                extra.update({
+                    "X-Sandrune-Node": _sanitize_text(res["node"], 64),
+                    "X-Sandrune-Call-Id": _sanitize_text(res["call_id"], 48),
+                    "X-Sandrune-Link": _sanitize_text(res["link_mode"], 24),
+                })
+                if res.get("failover"):
+                    extra["X-Sandrune-Failover"] = _sanitize_text(res["failover"], 96)
+                cascade_info = res.get("cascade")
+                if isinstance(cascade_info, dict):
+                    extra["X-Sandrune-Cascade"] = _sanitize_text(cascade_info.get("tier"), 64)
+                    extra["X-Sandrune-Escalated"] = "true" if cascade_info.get("escalated") else "false"
+                kloop_info = res.get("kloop_plan")
+                if isinstance(kloop_info, dict) and kloop_info.get("plan_name"):
+                    extra["X-Sandrune-Kloop-Plan"] = _sanitize_text(kloop_info.get("plan_name"), 32)
+                disagg_info = res.get("disagg_pd")
+                if isinstance(disagg_info, dict) and disagg_info.get("mode"):
+                    extra["X-Sandrune-Disagg-Mode"] = _sanitize_text(disagg_info.get("mode"), 32)
+                    if disagg_info.get("prefill_node"):
+                        extra["X-Sandrune-Prefill-Node"] = _sanitize_text(disagg_info.get("prefill_node"), 64)
+                msg: dict[str, Any] = {"role": "assistant", "content": res["content"]}
+                if res.get("reasoning_content"):
+                    msg["reasoning_content"] = res["reasoning_content"]
+                if res.get("tool_calls"):
+                    msg["tool_calls"] = res["tool_calls"]
+                resp_obj = {
+                    "id": res["call_id"],
+                    "object": "chat.completion",
+                    "model": res["model"],
+                    "choices": [{
+                        "index": 0,
+                        "message": msg,
+                        "finish_reason": res["finish_reason"] or ("tool_calls" if res.get("tool_calls") else "stop"),
+                    }],
+                    "usage": res["usage"],
+                }
+                payload_bytes = json.dumps(resp_obj, sort_keys=True, ensure_ascii=True, allow_nan=False).encode("utf-8")
+                if cache_key is not None:
+                    srv.router.result_cache_store(cache_key, payload_bytes, model=res["model"])
+                    extra["X-Sandrune-Result-Cache"] = "MISS"
+                self._send_bytes(200, payload_bytes, extra=extra)
                 return
-            cache_key, cached_bytes = srv.router.result_cache_lookup("/v1/chat/completions", body)
-            if cached_bytes is not None:
-                self._send_bytes(
-                    200,
-                    cached_bytes,
-                    extra={"X-Sandrune-Result-Cache": "HIT"},
-                )
-                return
-            if srv.router._shared_prefix_n_enabled():
-                try:
-                    n_branches = _parse_shared_prefix_n(body)
-                except ValueError as exc:
-                    self._send_json(400, {"error": _sanitize_text(exc, 120)})
-                    return
-                if n_branches is not None:
-                    try:
-                        spn_res = srv.router.shared_prefix_n_routed(
-                            endpoint="/v1/chat/completions",
-                            nodes=topo["nodes"],
-                            body=body,
-                            n_branches=n_branches,
-                            route=route,
-                            priority=prio,
-                            client=client,
-                        )
-                    except RuntimeError as exc:
-                        self._send_json(503, {"error": _sanitize_text(exc, 160)})
-                        return
-                    extra = {
-                        "X-Sandrune-Node": _sanitize_text(spn_res["node"], 64),
-                        "X-Sandrune-Call-Id": _sanitize_text(spn_res["call_id"], 48),
-                        "X-Sandrune-Link": _sanitize_text(spn_res["link_mode"], 24),
-                        "X-Sandrune-Shared-Prefix-N": str(n_branches),
-                    }
-                    payload_bytes = json.dumps(
-                        spn_res["response"], sort_keys=True, ensure_ascii=True, allow_nan=False
-                    ).encode("utf-8")
-                    if cache_key is not None:
-                        srv.router.result_cache_store(cache_key, payload_bytes, model=spn_res["model"])
-                        extra["X-Sandrune-Result-Cache"] = "MISS"
-                    self._send_bytes(200, payload_bytes, extra=extra)
-                    return
-            try:
-                res = srv.router.stream_chat_routed(
-                    nodes=topo["nodes"],
-                    body=body,
-                    route=route,
-                    priority=prio,
-                    client=client,
-                    escalate=escalate,
-                    confidence=confidence,
-                )
-            except RuntimeError as exc:
-                self._send_json(503, {"error": _sanitize_text(exc, 160)})
-                return
-            extra = {
-                "X-Sandrune-Node": _sanitize_text(res["node"], 64),
-                "X-Sandrune-Call-Id": _sanitize_text(res["call_id"], 48),
-                "X-Sandrune-Link": _sanitize_text(res["link_mode"], 24),
-            }
-            if res.get("failover"):
-                extra["X-Sandrune-Failover"] = _sanitize_text(res["failover"], 96)
-            cascade_info = res.get("cascade")
-            if isinstance(cascade_info, dict):
-                extra["X-Sandrune-Cascade"] = _sanitize_text(cascade_info.get("tier"), 64)
-                extra["X-Sandrune-Escalated"] = "true" if cascade_info.get("escalated") else "false"
-            kloop_info = res.get("kloop_plan")
-            if isinstance(kloop_info, dict) and kloop_info.get("plan_name"):
-                extra["X-Sandrune-Kloop-Plan"] = _sanitize_text(kloop_info.get("plan_name"), 32)
-            disagg_info = res.get("disagg_pd")
-            if isinstance(disagg_info, dict) and disagg_info.get("mode"):
-                extra["X-Sandrune-Disagg-Mode"] = _sanitize_text(disagg_info.get("mode"), 32)
-                if disagg_info.get("prefill_node"):
-                    extra["X-Sandrune-Prefill-Node"] = _sanitize_text(disagg_info.get("prefill_node"), 64)
-            msg: dict[str, Any] = {"role": "assistant", "content": res["content"]}
-            if res.get("reasoning_content"):
-                msg["reasoning_content"] = res["reasoning_content"]
-            if res.get("tool_calls"):
-                msg["tool_calls"] = res["tool_calls"]
-            resp_obj = {
-                "id": res["call_id"],
-                "object": "chat.completion",
-                "model": res["model"],
-                "choices": [{
-                    "index": 0,
-                    "message": msg,
-                    "finish_reason": res["finish_reason"] or ("tool_calls" if res.get("tool_calls") else "stop"),
-                }],
-                "usage": res["usage"],
-            }
-            payload_bytes = json.dumps(resp_obj, sort_keys=True, ensure_ascii=True, allow_nan=False).encode("utf-8")
-            if cache_key is not None:
-                srv.router.result_cache_store(cache_key, payload_bytes, model=res["model"])
-                extra["X-Sandrune-Result-Cache"] = "MISS"
-            self._send_bytes(200, payload_bytes, extra=extra)
-            return
+            finally:
+                if srv.policy_router is not None:
+                    srv.policy_router.release_slot(slot_model, slot_sem)
         if path == "/v1/messages":
             # Anthropic Messages API ingress: translate the request to the same
             # OpenAI chat pipeline used by /v1/chat/completions (auth, 512 KiB
@@ -5836,6 +6275,14 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
                 if isinstance(effort, str) and effort.strip():
                     openai_body["reasoning_effort"] = effort.strip()
             topo = srv.get_topology()
+            policy_hdrs_m: dict[str, str] = {}
+            if srv.policy_router is not None:
+                openai_body, policy_hdrs_m, slot_m = srv.policy_router.prepare_request(path, openai_body, topo["nodes"])
+                if slot_m:
+                    body = dict(body)
+                    body["model"] = slot_m
+                    model = slot_m
+                    raw = json.dumps(body).encode("utf-8")
             route = _read_hdr(self.headers, _HDR_ROUTE, _LEGACY_HDR_ROUTE) or "auto"
             prio = normalize_priority(_read_hdr(self.headers, _HDR_PRIORITY, _LEGACY_HDR_PRIORITY))
             client = _read_hdr(self.headers, _HDR_CLIENT, _LEGACY_HDR_CLIENT) or "api"
@@ -5858,6 +6305,8 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
                 self.send_header("X-Sandrune-Node", _sanitize_text(meta.get("node", ""), 64))
                 self.send_header("X-Sandrune-Call-Id", _sanitize_text(meta.get("call_id", ""), 48))
                 self.send_header("X-Sandrune-Link", _sanitize_text(meta.get("link_mode", ""), 24))
+                for hk, hv in policy_hdrs_m.items():
+                    self.send_header(_sanitize_text(hk, 64), _sanitize_text(hv, 160))
                 if meta.get("failover"):
                     self.send_header("X-Sandrune-Failover", _sanitize_text(meta["failover"], 96))
                 self.send_header("Connection", "close")
@@ -5931,12 +6380,13 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
                 if native_res.get("streaming"):
                     return
                 native_hdrs = native_res.get("headers") or {}
-                extra_native = {
+                extra_native = dict(policy_hdrs_m)
+                extra_native.update({
                     "anthropic-version": _sanitize_text(native_hdrs.get("anthropic-version") or anth_version, 32),
                     "X-Sandrune-Node": _sanitize_text(native_res["node"], 64),
                     "X-Sandrune-Call-Id": _sanitize_text(native_res["call_id"], 48),
                     "X-Sandrune-Link": _sanitize_text(native_res["link_mode"], 24),
-                }
+                })
                 if native_hdrs.get("anthropic-beta") or anth_beta:
                     extra_native["anthropic-beta"] = _sanitize_text(
                         native_hdrs.get("anthropic-beta") or anth_beta, 160
@@ -5984,12 +6434,13 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
                         "input": parsed_in,
                     })
                 usage = res["usage"]
-                extra = {
+                extra = dict(policy_hdrs_m)
+                extra.update({
                     "anthropic-version": anth_version,
                     "X-Sandrune-Node": _sanitize_text(res["node"], 64),
                     "X-Sandrune-Call-Id": _sanitize_text(res["call_id"], 48),
                     "X-Sandrune-Link": _sanitize_text(res["link_mode"], 24),
-                }
+                })
                 if res.get("failover"):
                     extra["X-Sandrune-Failover"] = _sanitize_text(res["failover"], 96)
                 self._send_json(200, {
@@ -6024,6 +6475,8 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("anthropic-version", anth_version)
+                for hk, hv in policy_hdrs_m.items():
+                    self.send_header(_sanitize_text(hk, 64), _sanitize_text(hv, 160))
                 self.send_header("Connection", "close")
                 self.end_headers()
                 _sse("message_start", {
@@ -6281,6 +6734,11 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json(400, {"error": _sanitize_text(exc, 120)})
                 return
             topo = srv.get_topology()
+            policy_hdrs_o: dict[str, str] = {}
+            if srv.policy_router is not None:
+                oai_req, policy_hdrs_o, req_model_o = srv.policy_router.prepare_request(path, oai_req, topo["nodes"])
+                if req_model_o:
+                    oai_req["model"] = req_model_o
             route = _read_hdr(self.headers, _HDR_ROUTE, _LEGACY_HDR_ROUTE) or "auto"
             prio = normalize_priority(_read_hdr(self.headers, _HDR_PRIORITY, _LEGACY_HDR_PRIORITY))
             client = _read_hdr(self.headers, _HDR_CLIENT, _LEGACY_HDR_CLIENT) or "ollama-compat"
@@ -6296,6 +6754,8 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
                     self.send_response(200)
                     self.send_header("Content-Type", "application/x-ndjson")
                     self.send_header("Cache-Control", "no-store")
+                    for hk, hv in policy_hdrs_o.items():
+                        self.send_header(_sanitize_text(hk, 64), _sanitize_text(hv, 160))
                     self.send_header("Connection", "close")
                     self.end_headers()
                     stream_state["sent"] = True
@@ -6426,6 +6886,7 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(
                 200,
                 ollama_compat.openai_chat_to_ollama_response(oai_obj, model=res["model"], is_generate=is_gen),
+                extra=policy_hdrs_o,
             )
             return
         self._send_json(404, {"error": "not_found"})
@@ -6438,6 +6899,7 @@ def serve_router(
     auth_token: str | None = None,
     tailnet_only: bool = False,
     advertise_mdns: bool = True,
+    routing_policy_path: str | Path | None = None,
 ) -> int:
     canon_host = mesh.resolve_bind_host_ip(host, tailnet_only=tailnet_only)
     tok = auth_token
@@ -6445,7 +6907,13 @@ def serve_router(
         tok = mesh.generate_share_token()
         print(f"Generated SandRunes router bearer token: {tok}", file=sys.stderr)
     router = MeshRouter(control_state_path=Path.home() / ".config" / "sandrune" / "mesh_control.json")
-    httpd = SandruneRouterHTTPServer((canon_host, int(port)), router, auth_token=tok, tailnet_only=tailnet_only)
+    httpd = SandruneRouterHTTPServer(
+        (canon_host, int(port)),
+        router,
+        auth_token=tok,
+        tailnet_only=tailnet_only,
+        routing_policy_path=routing_policy_path,
+    )
     bound_h, bound_p = httpd.server_address[:2]
     advertiser: mesh.MeshAdvertiser | None = None
     if advertise_mdns:

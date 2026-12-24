@@ -155,6 +155,7 @@ SANDRUNE_OVERRIDE_VARS = (
     "SANDRUNE_PIPELINE_CACHE",
     "SANDRUNE_KV_POLICY",
     "SANDRUNE_KV_AUTO_POLICY",
+    "SANDRUNE_LOOP_MOE_ROUTE_REPLAY",
     "SANDRUNE_PRO_KV",
     "SANDRUNE_SPEC_DRAFT_PLACE",
     "KYANITE_ENGRAM_PATH",
@@ -3720,6 +3721,11 @@ def cmd_serve(args):
     rep_beta = _validate_repulsion_beta(args.loop_repulsion_beta) if getattr(args, "loop_repulsion_beta", None) is not None else None
     if rep_beta is not None and loop_path is None:
         raise SystemExit("ERROR: --loop-repulsion-beta requires --loop <adapter.kloop>")
+    route_replay = bool(getattr(args, "loop_moe_route_replay", False))
+    if route_replay and loop_path is None:
+        raise SystemExit("ERROR: --loop-moe-route-replay requires --loop <adapter.kloop>")
+    if route_replay and rep_beta is not None and float(rep_beta) > 0.0:
+        raise SystemExit("ERROR: --loop-moe-route-replay conflicts with --loop-repulsion-beta > 0")
     loop_plan = _validate_loop_plan(args.loop_plan) if getattr(args, "loop_plan", None) is not None else None
     if loop_plan is not None and loop_path is None:
         raise SystemExit("ERROR: --loop-plan requires --loop <adapter.kloop>")
@@ -4225,6 +4231,8 @@ def cmd_serve(args):
                 raise SystemExit("ERROR: --loop-passes is forbidden with .kloop v3 (adapter file owns the pass schedule)")
             if rep_beta is not None:
                 raise SystemExit("ERROR: --loop-repulsion-beta is forbidden with .kloop v3 (adapter file owns repulsion policy)")
+            if route_replay:
+                raise SystemExit("ERROR: --loop-moe-route-replay is forbidden with .kloop v3 (adapter file owns routing policy)")
             if args.moe_k is not None:
                 raise SystemExit("ERROR: --moe-k is forbidden with .kloop v3 (adapter file owns per-pass expert budgets)")
             if moe_k_sched is not None:
@@ -4260,6 +4268,8 @@ def cmd_serve(args):
                 extra_serve_env[f"{loop_prefix}_PASSES"] = str(args.loop_passes)
             if rep_beta is not None:
                 extra_serve_env["MINICPM5_LOOP_REPULSION_BETA"] = rep_beta
+            if route_replay:
+                extra_serve_env["SANDRUNE_LOOP_MOE_ROUTE_REPLAY"] = "1"
     if levers["kv_policy"] is not None:
         if loop_path is not None and _inspect_kloop_v3_header(loop_path)[0]:
             raise SystemExit("ERROR: --kv-policy is forbidden with .kloop v3 (SANDRUNE_KV_POLICY is rejected by the runtime)")
@@ -5052,6 +5062,16 @@ def cmd_router(args):
     }
     if bool(getattr(args, "no_mdns", False)):
         router_kwargs["advertise_mdns"] = False
+    raw_rp = getattr(args, "routing_policy", None)
+    if raw_rp is not None:
+        if raw_rp == "auto":
+            auto_rp = Path.home() / ".config" / "sandrune" / "worldb_routing_policy.json"
+            if auto_rp.is_file():
+                router_kwargs["routing_policy_path"] = str(auto_rp)
+        else:
+            router_kwargs["routing_policy_path"] = _validate_safe_path(
+                str(raw_rp), "--routing-policy", reject_symlink=True
+            )
     rc = rmod.serve_router(**router_kwargs)
     if rc != 0:
         raise SystemExit(rc)
@@ -6875,6 +6895,7 @@ def main():
     )
     ps_spec.add_argument("--loop-passes", type=int, default=None, help="Number of recurrent loop passes T (1..16)")
     ps_spec.add_argument("--loop-repulsion-beta", type=float, default=None, help="Cumulative cross-pass MoE expert repulsion beta (MINICPM5_LOOP_REPULSION_BETA)")
+    ps_spec.add_argument("--loop-moe-route-replay", action="store_true", help="Replay pass-0 MoE router logits across recurrent passes (SANDRUNE_LOOP_MOE_ROUTE_REPLAY=1)")
     ps_spec.add_argument("--engram", default=None, help="Attach zero-VRAM CPU-resident .keng Engram v2 table")
 
     ps_mesh = ps.add_argument_group("Mesh, RPC & Security")
@@ -7050,6 +7071,7 @@ def main():
     prouter.add_argument("--tailnet", action="store_true", help="Bind to active Tailnet IPv4 and require bearer auth")
     prouter.add_argument("--auth-token", default=None, help="Bearer token ('auto' to generate)")
     prouter.add_argument("--cascade-config", default=None, metavar="PATH", help="SV-09 cascade router config path (SANDRUNE_CASCADE_CONFIG)")
+    prouter.add_argument("--routing-policy", default=None, metavar="PATH", help="Opt-in World-B routing policy JSON path (or 'auto' for ~/.config/sandrune/worldb_routing_policy.json)")
     prouter.add_argument("--no-mdns", action="store_true", help="Disable automatic LAN _sandrune._tcp mDNS hub advertisement")
     prouter.add_argument("--json", action="store_true", help="Output JSON")
     prouter.set_defaults(fn=cmd_router)

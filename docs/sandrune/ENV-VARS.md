@@ -19,6 +19,7 @@ Checked automatically by `tools/sandrune/preflight_check.py` (`Closes #291`).
 | `SANDRUNE_KLOOP_AUTO_POOL_BUDGET_MB` | `tools/server/server-context.cpp` | Memory pool budget (MiB) for adaptive `.kloop` auto-tier scheduler |
 | `SANDRUNE_KV_CALIB_OUT` | `tools/perplexity/perplexity.cpp` | Output path for per-layer KV calibration stats from `llama-perplexity` |
 | `SANDRUNE_KV_POLICY` | `src/llama-context.cpp` | Per-layer KV dtype policy JSON artifact (SHA-256 + geometry verified) |
+| `SANDRUNE_LOOP_MOE_ROUTE_REPLAY` | `src/models/minicpm5-moe.cpp` | Replay pass-0 MoE router logits and expert weights across recurrent passes 1..T-1 (`1`) |
 | `SANDRUNE_MOE_K_CONF_THRESH` | `src/llama-graph.cpp` | Router confidence threshold for MO-01 dynamic active-expert `k` pruning |
 | `SANDRUNE_MOE_K_MIN` | `src/llama-graph.cpp` | Minimum active experts floor for MO-01 dynamic `k` pruning |
 | `SANDRUNE_MOE_PREFETCH` | `src/llama-moe-cache.cpp` | Enable MO-03 Markov cross-layer expert prefetch (`1`) |
