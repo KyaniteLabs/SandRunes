@@ -5,7 +5,7 @@ plugins {
 
 android {
     namespace = "tech.kyanitelabs.sandrune.app"
-    compileSdk = 36
+    compileSdk = 34
 
     defaultConfig {
         applicationId = "tech.kyanitelabs.sandrune"
@@ -45,7 +45,7 @@ android {
 
 dependencies {
     implementation(project(":"))
-    val composeBom = platform("androidx.compose:compose-bom:2026.12.00")
+    val composeBom = platform("androidx.compose:compose-bom:2024.06.00")
     implementation(composeBom)
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.material3:material3")

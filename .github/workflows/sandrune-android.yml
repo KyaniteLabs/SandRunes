@@ -149,9 +149,9 @@ jobs:
           fi
           export ANDROID_HOME="${SDK_ROOT}"
           export ANDROID_SDK_ROOT="${SDK_ROOT}"
-          if [[ ! -d "${SDK_ROOT}/platforms/android-36" ]] && [[ -x "${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" ]]; then
+          if [[ ! -d "${SDK_ROOT}/platforms/android-34" ]] && [[ -x "${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" ]]; then
             yes | "${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
-            "${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0"
+            "${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34" "build-tools;34.0.0"
           fi
           gradle -p mobile/android --no-daemon --stacktrace \
             -Psandrune.skipNativeBuild=true \
