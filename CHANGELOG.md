@@ -23,6 +23,7 @@ All notable changes to **SandRunes** (`KyaniteLabs/SandRunes`) are documented in
 - **Chat App CI ([#340](https://github.com/KyaniteLabs/SandRunes/pull/340)):** New `chat-ui` CI job type-checks and unit-tests the chat app (installs `ui/lib/demo`, npm `11.21.3`); advisory, not a required check.
 - **Android Gradle Plugin and TypeScript SDK Bumps ([#342](https://github.com/KyaniteLabs/SandRunes/pull/342)):** AGP `8.5.2` to `8.7.3` for the Android modules and TypeScript `^5.7.0` to `^7.1.2` for the TypeScript SDK; the Compose BOM, coroutines, Kotlin and AGP 9 bumps are deferred to a Gradle 9 and Kotlin 2 migration.
 - **TP-07 dma-buf Export Hardening ([#343](https://github.com/KyaniteLabs/SandRunes/pull/343)):** `FD_CLOEXEC` on the `UDMABUF_CREATE` descriptor and `F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL` on the exported memfd, with a Linux seal test and a preflight source contract; not yet exercised on real Asahi hardware.
+- **Atomic Close-on-Exec for the dma-buf Export ([#344](https://github.com/KyaniteLabs/SandRunes/pull/344)):** The exported descriptor is now created with `UDMABUF_FLAGS_CLOEXEC` in the `UDMABUF_CREATE` call, which closes the fork-and-exec window left by the later `fcntl`; the preflight contract requires the atomic flag.
 - **TypeScript SDK CI ([#345](https://github.com/KyaniteLabs/SandRunes/pull/345)):** The required `verify` job now builds (`tsc -p tsconfig.json`) and unit-tests (`npm test`) `sdk/typescript`, pinned to the same Node 22 / npm 11.21.3 toolchain as the chat UI job; no lockfile is added.
 
 ## [v0.10.2] - 2026-12-23
