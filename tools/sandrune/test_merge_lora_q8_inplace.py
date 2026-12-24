@@ -5,9 +5,12 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 try:
@@ -76,6 +79,17 @@ class TestMergeLoraQ8Inplace(unittest.TestCase):
             lw.close()
 
             base_bytes = base_path.read_bytes()
+            # Omission must never silently turn a normal merge into an
+            # irreversible mutation of the original model.
+            with self.assertRaisesRegex(ValueError, "explicit.*--out|--in-place"):
+                ml.merge_inplace(base_path, lora_path, expected_pairs=1)
+            self.assertEqual(base_path.read_bytes(), base_bytes)
+            # The source and adapter cannot be used as an accidental output.
+            for forbidden in (base_path, lora_path):
+                with self.subTest(forbidden=forbidden.name):
+                    with self.assertRaises((ValueError, FileExistsError)):
+                        ml.merge_inplace(base_path, lora_path, expected_pairs=1, out_path=forbidden)
+            self.assertEqual(base_path.read_bytes(), base_bytes)
             stats = ml.merge_inplace(
                 base_path,
                 lora_path,
@@ -101,6 +115,57 @@ class TestMergeLoraQ8Inplace(unittest.TestCase):
             w_out = gguf.quants.dequantize(q_out, gguf.GGMLQuantizationType.Q8_0).astype(np.float32)
             w_expected = w0_deq + scale * (lora_b @ lora_a)
             self.assertLess(float(np.max(np.abs(w_out - w_expected))), 2e-3)
+
+            # An existing destination and a racing newly created destination
+            # are both preserved; atomic no-clobber publication wins or fails.
+            with self.assertRaises(FileExistsError):
+                ml.merge_inplace(base_path, lora_path, expected_pairs=1, out_path=out_path)
+            self.assertEqual(out_path.read_bytes(), merged_bytes)
+
+            race_path = root / "race.gguf"
+            real_link = ml.os.link
+            def race_link(src, dst):
+                Path(dst).write_bytes(b"another writer")
+                return real_link(src, dst)
+            with mock.patch.object(ml.os, "link", side_effect=race_link):
+                with self.assertRaises(FileExistsError):
+                    ml.merge_inplace(base_path, lora_path, expected_pairs=1, out_path=race_path)
+            self.assertEqual(race_path.read_bytes(), b"another writer")
+            self.assertEqual(base_path.read_bytes(), base_bytes)
+            self.assertEqual(list(root.glob(".*.tmp.*")), [])
+
+            # CLI must reject omitted destination too, before loading or
+            # writing any model; exercise the actual command entry point.
+            cli = THIS_DIR / "merge_lora_q8_inplace.py"
+            missing = subprocess.run(
+                [sys.executable, str(cli), "--base", str(base_path), "--lora", str(lora_path)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(missing.returncode, 2)
+            self.assertIn("choose --out", missing.stderr)
+            self.assertEqual(base_path.read_bytes(), base_bytes)
+
+            # An explicit in-place operation must not alter the original
+            # even when quantization fails after a temporary copy was made.
+            with mock.patch.object(ml.gguf.quants, "quantize", side_effect=RuntimeError("injected quant failure")):
+                with self.assertRaisesRegex(RuntimeError, "injected quant failure"):
+                    ml.merge_inplace(base_path, lora_path, expected_pairs=1, in_place=True)
+            self.assertEqual(base_path.read_bytes(), base_bytes)
+            self.assertEqual(list(root.glob(".*.tmp.*")), [])
+            if os.name != "nt":
+                os.chmod(base_path, 0o640)
+
+            # Even the explicit in-place path is transactional: a failed
+            # publication leaves the original model bytes intact.
+            with mock.patch.object(ml.os, "replace", side_effect=OSError("injected publish failure")):
+                with self.assertRaisesRegex(OSError, "injected publish failure"):
+                    ml.merge_inplace(base_path, lora_path, expected_pairs=1, in_place=True)
+            self.assertEqual(base_path.read_bytes(), base_bytes)
+            self.assertEqual(list(root.glob(".*.tmp.*")), [])
+            ml.merge_inplace(base_path, lora_path, expected_pairs=1, in_place=True)
+            self.assertEqual(base_path.read_bytes(), merged_bytes)
+            if os.name != "nt":
+                self.assertEqual(base_path.stat().st_mode & 0o777, 0o640)
 
 
 if __name__ == "__main__":
