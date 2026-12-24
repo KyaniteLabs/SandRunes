@@ -3848,9 +3848,11 @@ def serve_ui(
     host_disp = f"[{bound_host}]" if ":" in str(bound_host) else str(bound_host)
     url = f"http://{host_disp}:{bound_port}/"
     print(f"SandRunes opt-in Web GUI v{st.get('version', UI_VERSION)} ({st.get('bundle_bytes', 0)} bytes)")
+    ephemeral_token = auth_token is None or auth_token == "auto"
     if allow_tailnet and httpd.auth_token:
         print(f"Serving token-gated Tailnet UI at {url}  (Ctrl+C to stop)")
-        print(f"Tailnet UI unlock token: {httpd.auth_token}", file=sys.stderr)
+        if ephemeral_token:
+            print(f"Tailnet UI unlock token: {httpd.auth_token}", file=sys.stderr)
     else:
         print(f"Serving read-only UI at {url}  (Ctrl+C to stop)")
         print("Code Mode, /api/chat/stream and /api/stt/* POST routes require same-origin loopback access.")
