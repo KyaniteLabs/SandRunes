@@ -65,14 +65,19 @@ BRAILLE_WAVE_MODES: tuple[tuple[int, int], ...] = (
     (4, 5),
     (3, 7),
 )
-VALID_VIEWS: tuple[str, ...] = ("overview", "models", "fleet", "evolve", "mesh")
+VALID_VIEWS: tuple[str, ...] = ("chat", "models", "overview", "mesh", "fleet", "evolve")
 VIEW_TITLES: dict[str, str] = {
-    "overview": "Overview",
+    "chat": "Chat",
     "models": "Models",
+    "overview": "Overview",
+    "mesh": "Mesh",
     "fleet": "Fleet",
     "evolve": "Evolve",
-    "mesh": "Mesh",
 }
+
+
+def _is_metal_vk(vk: VulkanInfo) -> bool:
+    return vk.api == "Metal" or vk.driver.startswith("MTL")
 
 # 2x4 Unicode Braille cell bit weights: [subrow 0..3][subcol 0..1]
 _BRAILLE_BITS: tuple[tuple[int, int], ...] = (
@@ -1722,11 +1727,12 @@ def render_once(
 
     vk = snap.vulkan
     mem = snap.mem
+    is_metal = _is_metal_vk(vk)
     is_apple = _is_apple_device(vk.device, vk.driver)
     power_src, watts_s, fans_s = format_thermal_summary(snap.thermal, is_apple=is_apple)
-    cm_tag = "0x6f" if is_apple else "CM"
-    coop_badge = f"{cm_tag}:{vk.coopmat_status}"
-    if vk.coopmat_status == "ACTIVE":
+    cm_tag = "MTL" if is_metal else ("0x6f" if is_apple else "CM")
+    coop_badge = "MTL:SIMD" if is_metal else f"{cm_tag}:{vk.coopmat_status}"
+    if is_metal or vk.coopmat_status == "ACTIVE":
         coop_styled = ansi("32;1", coop_badge)
     elif vk.coopmat_status == "READY":
         coop_styled = ansi("33;1", coop_badge)
@@ -1736,9 +1742,9 @@ def render_once(
     bw_s = f" ({vk.peak_bw_gbs:.1f} GB/s DRAM)" if vk.peak_bw_gbs else ""
     nav_parts = []
     for idx, vkey in enumerate(VALID_VIEWS, 1):
-        lbl = f"[{idx}] {VIEW_TITLES[vkey]}"
+        lbl = f"[{idx}]{VIEW_TITLES[vkey][:3]}" if compact else f"[{idx}] {VIEW_TITLES[vkey]}"
         nav_parts.append(ansi("33;1", lbl) if vkey == view_norm else lbl)
-    nav_line = "  ".join(nav_parts)
+    nav_line = (" " if compact else "  ").join(nav_parts)
 
     lines: list[str] = []
     if not compact:
@@ -1787,7 +1793,9 @@ def render_once(
         bar = braille_bar(used_ratio * 100.0, 10 if w <= 84 else 20)
         mem_lbl = "UMA Mem  " if is_apple else "Memory   "
         pwr_lbl = "macsmc   " if is_apple else "Thermal  "
-        if vk.error and w <= 84:
+        if is_metal:
+            drv_line = f"  Metal    : {vk.device} ({vk.driver}, simdgroup={vk.subgroup_size})"
+        elif vk.error and w <= 84:
             drv_line = f"  Vulkan   : {vk.driver} (API {vk.api}) [{vk.error}]"
         else:
             drv_line = f"  Vulkan   : {vk.driver} (API {vk.api}, sg={vk.subgroup_size}, push_desc={'on' if vk.push_descriptor else 'off'})"
@@ -1808,7 +1816,12 @@ def render_once(
         lines.append("  " + _recommend_line_for(snap))
 
         lines.append("")
-        lines.append(ansi("33;1", "Services (systemd --user: sandrune-* / llama*)"))
+        svc_hdr = (
+            "Services (launchd / local processes)"
+            if sys.platform == "darwin"
+            else "Services (systemd --user: sandrune-* / llama*)"
+        )
+        lines.append(ansi("33;1", svc_hdr))
         if snap.units:
             for u in snap.units:
                 state = f"{u.active}/{u.sub}"
@@ -1952,9 +1965,20 @@ def render_once(
         lines.append("\u2500" * w)
         lines.append("  Keys: [f] filter [Enter] chat [s] split [x] drain")
 
+    elif view_norm == "chat":
+        peer_env = (os.environ.get("SANDRUNES_MESH_PEER") or os.environ.get("SANDRUNE_MESH_PEER") or "").strip()
+        target = peer_env or (os.environ.get("SANDRUNES_SERVER_URL") or os.environ.get("SANDRUNE_SERVER_URL") or "http://127.0.0.1:8080")
+        lines.append(ansi("33;1", "Chat  Local & Mesh Prompt Workbench"))
+        lines.append(f"  Target   : {target}")
+        lines.append(f"  Services : {len(snap.units)} active  |  Models: {len(snap.models)} local")
+        lines.append("  CLI Chat : sandrunes chat")
+        lines.append("\u2500" * w)
+        lines.append("  Press [Enter] or [i] in interactive mode to open prompt composer.")
+        lines.append("  Keys: [Enter]/[i] prompt  [v] voice  [c] code recipes  [4] Mesh")
+
     lines.append("\u2500" * w)
     lines.append(
-        "Keys: [1-5] view   [p] pause  [c] code  [v] voice  [?] help  [q] quit"
+        "Keys: [1-6] view   [p] pause  [c] code  [v] voice  [?] help  [q] quit"
     )
     return _terminal_text("\n".join(_clip_line(line, w) for line in lines))
 
@@ -2188,6 +2212,8 @@ def draw_dashboard(
     blend: float = 1.0,
     mesh_filter: str = "all",
     drained_ids: set[str] | None = None,
+    cm: CodeModeState | None = None,
+    model_drawer_open: bool = False,
 ) -> int:
     stdscr.erase()
     if wave_mode is None:
@@ -2208,15 +2234,16 @@ def draw_dashboard(
 
     vk = snap.vulkan
     mem = snap.mem
+    is_metal = _is_metal_vk(vk)
     is_apple = _is_apple_device(vk.device, vk.driver)
     power_src, watts_s, fans_s = format_thermal_summary(snap.thermal, is_apple=is_apple)
-    cm_tag = "0x6f" if is_apple else "CM"
+    cm_tag = "MTL" if is_metal else ("0x6f" if is_apple else "CM")
     mn, mm = BRAILLE_WAVE_MODES[int(wave_mode) % len(BRAILLE_WAVE_MODES)]
 
     # -- Row 0: Header Bar ----------------------------------------------------
     bw_s = f" ({vk.peak_bw_gbs:.0f} GB/s)" if (vk.peak_bw_gbs and not compact) else ""
     frame = phase * 6
-    header_y = 5 if not compact and h >= 21 and view_norm == "overview" else 0
+    header_y = 5 if not compact and h > 26 and view_norm == "overview" else 0
     if header_y:
         for y, x, text, pair in banner_spans(frame):
             safe_addstr(stdscr, y, (w - len(WORDMARK[0])) // 2 + x, text, curses.color_pair(pair))
@@ -2224,10 +2251,10 @@ def draw_dashboard(
     title_left = f"\u25c6 SANDRUNES  {dev_s}{bw_s}"
     safe_addstr(stdscr, header_y, 1, title_left, accent_b)
 
-    coop_label = f"[{cm_tag}:{vk.coopmat_status}]"
+    coop_label = "[MTL:SIMD]" if is_metal else f"[{cm_tag}:{vk.coopmat_status}]"
     coop_attr = (
         curses.color_pair(C_OK) | curses.A_BOLD
-        if vk.coopmat_status == "ACTIVE"
+        if (is_metal or vk.coopmat_status == "ACTIVE")
         else (curses.color_pair(C_WARN) | curses.A_BOLD if vk.coopmat_status == "READY" else dim)
     )
     pwr_label = f"[{power_src}]"
@@ -2240,11 +2267,16 @@ def draw_dashboard(
     # -- Row 1: View Navigation Bar -------------------------------------------
     nx = 1
     for idx, vkey in enumerate(VALID_VIEWS, 1):
-        label = f" {idx} {VIEW_TITLES[vkey]} " if not compact else f" {idx}:{VIEW_TITLES[vkey][:4]} "
+        if w < 64:
+            label = f"{idx}:{VIEW_TITLES[vkey][:3]} "
+        elif w < 88:
+            label = f" {idx}:{VIEW_TITLES[vkey][:4]} "
+        else:
+            label = f" {idx} {VIEW_TITLES[vkey]} "
         is_act = vkey == view_norm
         attr = (curses.color_pair(C_SELECT) | curses.A_BOLD) if is_act else dim
         safe_addstr(stdscr, header_y + 1, nx, label, attr)
-        nx += len(label) + 1
+        nx += len(label) + (0 if w < 64 else 1)
     if not compact:
         mode_tag = f"MODE ({mn},{mm})  2x4 Braille"
         if nx + len(mode_tag) + 2 < w:
@@ -2255,59 +2287,70 @@ def draw_dashboard(
     body_h = max(6, body_bot - body_top)
 
     if view_norm == "overview":
-        if not compact and body_h >= 13:
-            wave_h = 7
-            for y, x, text, pair in inspection(w, wave_mode, frame, previous, blend):
-                safe_addstr(stdscr, body_top + y, x, text, curses.color_pair(pair))
-            safe_addstr(stdscr, body_top + 6, 0, meters(snap, w), curses.color_pair(C_OK))
+        if h <= 26:
+            # Compact 80x24 layout: <= 2 header rows + 2 summary rows -> model & peer rows visible.
+            safe_addstr(stdscr, body_top, 0, meters(snap, w), curses.color_pair(C_OK))
+            drv_short = f"{vk.driver} simd=32" if is_metal else (f"{vk.driver} VK {vk.api}" if not vk.error else vk.error)
+            sum_line = f" Mem {mem.available_gib:.1f}/{mem.total_gib:.1f}G (safe ~{mem.safe_budget_gib:.1f}G) | {watts_s} | {drv_short}"
+            safe_addstr(stdscr, body_top + 1, 0, _clip_line(sum_line, w - 1), curses.A_NORMAL)
+            safe_addstr(stdscr, body_top + 2, 1, _clip_line(_recommend_line_for(snap), w - 2), accent)
+            rem_y = body_top + 3
         else:
-            wave_h = 5
-            roof_pct = snap.evolve.best_roof_pct
-            roof = f"Roof {roof_pct:.1f}%" if roof_pct is not None else "Roof pending"
-            footer = f"{roof} | Floor {FLOOR_PCT:.1f}% | Goal {GOAL_PCT:.1f}%"
-            draw_box(stdscr, body_top, 0, wave_h, w, f"Standing Wave  MODE ({mn},{mm})", dim, accent_b)
-            for y, line in enumerate(chladni(w - 4, wave_h - 3, wave_mode, frame, previous, blend)):
-                safe_addstr(stdscr, body_top + 1 + y, 2, line, accent)
-            safe_addstr(stdscr, body_top + wave_h - 2, 2, _clip_line(footer, w - 4), dim)
+            if not compact and body_h >= 13:
+                wave_h = 7
+                for y, x, text, pair in inspection(w, wave_mode, frame, previous, blend):
+                    safe_addstr(stdscr, body_top + y, x, text, curses.color_pair(pair))
+                safe_addstr(stdscr, body_top + 6, 0, meters(snap, w), curses.color_pair(C_OK))
+            else:
+                wave_h = 5
+                roof_pct = snap.evolve.best_roof_pct
+                roof = f"Roof {roof_pct:.1f}%" if roof_pct is not None else "Roof pending"
+                footer = f"{roof} | Floor {FLOOR_PCT:.1f}% | Goal {GOAL_PCT:.1f}%"
+                draw_box(stdscr, body_top, 0, wave_h, w, f"Standing Wave  MODE ({mn},{mm})", dim, accent_b)
+                for y, line in enumerate(chladni(w - 4, wave_h - 3, wave_mode, frame, previous, blend)):
+                    safe_addstr(stdscr, body_top + 1 + y, 2, line, accent)
+                safe_addstr(stdscr, body_top + wave_h - 2, 2, _clip_line(footer, w - 4), dim)
 
-        card_y = body_top + wave_h
-        card_h = 6
-        if compact:
-            draw_box(stdscr, card_y, 0, card_h, w, title="Memory & Power", border_attr=dim, title_attr=accent_b)
-            used_ratio = (mem.used_gib / mem.total_gib) if mem.total_gib > 0 else 0.0
-            bar = braille_bar(used_ratio * 100.0, max(8, w - 28))
-            safe_addstr(stdscr, card_y + 1, 2, f"[{bar}] {mem.available_gib:.1f}/{mem.total_gib:.1f} GiB", curses.A_BOLD)
-            safe_addstr(stdscr, card_y + 2, 2, _clip_line(f"Pwr: {watts_s} | Safe ~{mem.safe_budget_gib:.1f}G", w - 4), curses.A_NORMAL)
-            drv_info = f"{vk.driver} VK {vk.api}" if not vk.error else vk.error
-            safe_addstr(stdscr, card_y + 3, 2, _clip_line(drv_info, w - 4), dim)
-            safe_addstr(stdscr, card_y + 4, 2, _clip_line(_recommend_line_for(snap), w - 4), accent)
-        else:
-            left_w = max(34, ((w - 1) * 56) // 100)
-            right_x = left_w + 1
-            right_w = w - right_x
-            draw_box(stdscr, card_y, 0, card_h, left_w, title=("UMA Memory & Vulkan" if is_apple else "Memory & Vulkan"), border_attr=dim, title_attr=accent_b)
-            used_ratio = (mem.used_gib / mem.total_gib) if mem.total_gib > 0 else 0.0
-            bar_w = max(8, left_w - 30)
-            bar = braille_bar(used_ratio * 100.0, bar_w)
-            mem_attr = (
-                curses.color_pair(C_ERR) | curses.A_BOLD
-                if mem.available_gib < 2.0
-                else (curses.color_pair(C_WARN) if mem.available_gib < 4.0 else curses.color_pair(C_OK))
-            )
-            safe_addstr(stdscr, card_y + 1, 2, f"[{bar}] ", mem_attr)
-            safe_addstr(stdscr, card_y + 1, 2 + len(bar) + 3, f"{mem.available_gib:4.1f}/{mem.total_gib:4.1f} GiB free", curses.A_BOLD)
-            safe_addstr(stdscr, card_y + 2, 2, _clip_line(f"Safe ~{mem.safe_budget_gib:.1f} GiB | Swap {mem.swap_used_gib:.1f}/{mem.swap_total_gib:.1f} GiB", left_w - 4), curses.A_NORMAL)
-            drv_info = f"{vk.driver} (VK {vk.api}, sg={vk.subgroup_size})" if not vk.error else vk.error
-            safe_addstr(stdscr, card_y + 3, 2, _clip_line(f"Driver: {drv_info}", left_w - 4), dim)
-            safe_addstr(stdscr, card_y + 4, 2, _clip_line(_recommend_line_for(snap), left_w - 4), accent)
+            card_y = body_top + wave_h
+            card_h = 6
+            if compact:
+                draw_box(stdscr, card_y, 0, card_h, w, title="Memory & Power", border_attr=dim, title_attr=accent_b)
+                used_ratio = (mem.used_gib / mem.total_gib) if mem.total_gib > 0 else 0.0
+                bar = braille_bar(used_ratio * 100.0, max(8, w - 28))
+                safe_addstr(stdscr, card_y + 1, 2, f"[{bar}] {mem.available_gib:.1f}/{mem.total_gib:.1f} GiB", curses.A_BOLD)
+                safe_addstr(stdscr, card_y + 2, 2, _clip_line(f"Pwr: {watts_s} | Safe ~{mem.safe_budget_gib:.1f}G", w - 4), curses.A_NORMAL)
+                drv_info = f"{vk.driver} simd=32" if is_metal else (f"{vk.driver} VK {vk.api}" if not vk.error else vk.error)
+                safe_addstr(stdscr, card_y + 3, 2, _clip_line(drv_info, w - 4), dim)
+                safe_addstr(stdscr, card_y + 4, 2, _clip_line(_recommend_line_for(snap), w - 4), accent)
+            else:
+                left_w = max(34, ((w - 1) * 56) // 100)
+                right_x = left_w + 1
+                right_w = w - right_x
+                mem_title = "UMA Memory & Metal" if is_metal else ("UMA Memory & Vulkan" if is_apple else "Memory & Vulkan")
+                draw_box(stdscr, card_y, 0, card_h, left_w, title=mem_title, border_attr=dim, title_attr=accent_b)
+                used_ratio = (mem.used_gib / mem.total_gib) if mem.total_gib > 0 else 0.0
+                bar_w = max(8, left_w - 30)
+                bar = braille_bar(used_ratio * 100.0, bar_w)
+                mem_attr = (
+                    curses.color_pair(C_ERR) | curses.A_BOLD
+                    if mem.available_gib < 2.0
+                    else (curses.color_pair(C_WARN) if mem.available_gib < 4.0 else curses.color_pair(C_OK))
+                )
+                safe_addstr(stdscr, card_y + 1, 2, f"[{bar}] ", mem_attr)
+                safe_addstr(stdscr, card_y + 1, 2 + len(bar) + 3, f"{mem.available_gib:4.1f}/{mem.total_gib:4.1f} GiB free", curses.A_BOLD)
+                safe_addstr(stdscr, card_y + 2, 2, _clip_line(f"Safe ~{mem.safe_budget_gib:.1f} GiB | Swap {mem.swap_used_gib:.1f}/{mem.swap_total_gib:.1f} GiB", left_w - 4), curses.A_NORMAL)
+                drv_info = f"{vk.driver} (Metal, simdgroup={vk.subgroup_size})" if is_metal else (f"{vk.driver} (VK {vk.api}, sg={vk.subgroup_size})" if not vk.error else vk.error)
+                safe_addstr(stdscr, card_y + 3, 2, _clip_line(f"Driver: {drv_info}", left_w - 4), dim)
+                safe_addstr(stdscr, card_y + 4, 2, _clip_line(_recommend_line_for(snap), left_w - 4), accent)
 
-            draw_box(stdscr, card_y, right_x, card_h, right_w, title=("macsmc_hwmon" if is_apple else "Power & Thermals"), border_attr=dim, title_attr=accent_b)
-            safe_addstr(stdscr, card_y + 1, right_x + 2, _clip_line(f"Power : {watts_s}", right_w - 4), curses.A_NORMAL)
-            safe_addstr(stdscr, card_y + 2, right_x + 2, _clip_line(f"Fans  : {fans_s}", right_w - 4), curses.A_NORMAL)
-            push_s = "push_desc" if vk.push_descriptor else "std_desc"
-            safe_addstr(stdscr, card_y + 3, right_x + 2, _clip_line(f"Levers: {cm_tag}={vk.coopmat_status.lower()} | {push_s}", right_w - 4), dim)
+                draw_box(stdscr, card_y, right_x, card_h, right_w, title=("macsmc_hwmon" if is_apple else "Power & Thermals"), border_attr=dim, title_attr=accent_b)
+                safe_addstr(stdscr, card_y + 1, right_x + 2, _clip_line(f"Power : {watts_s}", right_w - 4), curses.A_NORMAL)
+                safe_addstr(stdscr, card_y + 2, right_x + 2, _clip_line(f"Fans  : {fans_s}", right_w - 4), curses.A_NORMAL)
+                push_s = "push_desc" if vk.push_descriptor else "std_desc"
+                lev_s = "Levers: metal=simdgroup" if is_metal else f"Levers: {cm_tag}={vk.coopmat_status.lower()} | {push_s}"
+                safe_addstr(stdscr, card_y + 3, right_x + 2, _clip_line(lev_s, right_w - 4), dim)
 
-        rem_y = card_y + card_h
+            rem_y = card_y + card_h
         rem_h = body_bot - rem_y
         if rem_h >= 3:
             svc_rows = min(max(1, len(snap.units)), 2 if rem_h < 9 else 3)
@@ -2348,8 +2391,10 @@ def draw_dashboard(
         safe_addstr(stdscr, body_top + 2, 2, _clip_line(f"Safe budget: ~{mem.safe_budget_gib:.1f} GiB  |  Models: {len(snap.models)}", w - 4), dim)
 
         mod_y = body_top + bud_h
-        mod_h = max(4, body_bot - mod_y)
-        draw_box(stdscr, mod_y, 0, mod_h, w, title=f"Model Inventory ({len(snap.models)}) [z] zero-swap", border_attr=dim, title_attr=accent_b)
+        show_drawer = bool(model_drawer_open and snap.models)
+        drawer_h = min(7, max(4, body_bot - (mod_y + 4))) if show_drawer else 0
+        mod_h = max(4, body_bot - mod_y - drawer_h)
+        draw_box(stdscr, mod_y, 0, mod_h, w, title=f"Model Inventory ({len(snap.models)}) [Enter] actions [z] zero-swap", border_attr=dim, title_attr=accent_b)
         fit_col = "UMA FIT" if is_apple else "MEM FIT"
         safe_addstr(stdscr, mod_y + 1, 3, _clip_line(f"{'SIZE':>10s}  {fit_col:<12s}  MODEL", w - 5), curses.A_BOLD | dim)
         row_y0 = mod_y + 2
@@ -2382,6 +2427,42 @@ def draw_dashboard(
                     safe_addstr(stdscr, y_pos, 29, _clip_line(name_col, max(1, w - 31)), curses.A_NORMAL)
         else:
             safe_addstr(stdscr, row_y0, 2, _clip_line("No models found. Run: sandrunes pull qwen3:4b  or  sandrunes discover", w - 4), dim)
+        if show_drawer and drawer_h >= 4:
+            dr_y = mod_y + mod_h
+            sel_m = snap.models[max(0, min(selected, len(snap.models) - 1))]
+            base_name = Path(sel_m.path).name
+            draw_box(stdscr, dr_y, 0, drawer_h, w, title=f"Action Drawer -- {sel_m.display_name}", border_attr=accent, title_attr=accent_b)
+            safe_addstr(stdscr, dr_y + 1, 2, _clip_line(f"Size: {sel_m.size_gib:.2f} GiB  |  Fit: {sel_m.tag}", w - 4), curses.A_BOLD)
+            if drawer_h >= 5:
+                safe_addstr(stdscr, dr_y + 2, 2, _clip_line(f"sandrunes serve {base_name} --recipe auto --foreground", w - 4), curses.A_NORMAL)
+            if drawer_h >= 6:
+                safe_addstr(stdscr, dr_y + 3, 2, _clip_line("[c] Chat  [a] Advise  [z] Zero-Swap Matrix", w - 4), accent)
+            if drawer_h >= 7:
+                safe_addstr(stdscr, dr_y + 4, 2, _clip_line("[s] Full Serve Cmd  [Esc] Close", w - 4), dim)
+
+    elif view_norm == "chat":
+        peer_name = ""
+        if cm is not None and cm.chat.target_peer:
+            peer_name = str(cm.chat.target_peer.get("name") or "")
+        target = peer_name or (os.environ.get("SANDRUNES_MESH_PEER") or os.environ.get("SANDRUNE_MESH_PEER") or "local :8080")
+        box_h = max(6, body_h)
+        draw_box(stdscr, body_top, 0, box_h, w, title=f"Chat Workbench  target: {target}", border_attr=dim, title_attr=accent_b)
+        row = body_top + 1
+        if row < body_top + box_h - 1:
+            safe_addstr(stdscr, row, 2, _clip_line(f"Target: {target}  |  Services: {len(snap.units)} active  |  Models: {len(snap.models)}", w - 4), curses.A_BOLD)
+            row += 1
+        if cm is not None and row < body_top + box_h - 2:
+            t_lines = cm.chat.ticker(max(4, w - 4))
+            for tl in t_lines:
+                if row >= body_top + box_h - 2:
+                    break
+                safe_addstr(stdscr, row, 2, _clip_line(tl, w - 4), curses.color_pair(C_EUV))
+                row += 1
+        if row < body_top + box_h - 1:
+            safe_addstr(stdscr, row, 2, _clip_line("Press [Enter] or [i] to compose a prompt, [v] for voice, [c] for recipes.", w - 4), dim)
+            row += 1
+        if row < body_top + box_h - 1:
+            safe_addstr(stdscr, row, 2, _clip_line("Tip: switch to [4] Mesh and press [Enter] on an online peer to target it.", w - 4), accent)
 
     elif view_norm == "fleet":
         fleet = snap.fleet
@@ -2548,9 +2629,9 @@ def draw_dashboard(
 
     # -- Bottom Keybind / Status Bar ------------------------------------------
     motion = "resume" if paused else "pause"
-    keys_bar = f" [1-5] [v] mic [p] {motion} [c] code [?] [q] quit"
+    keys_bar = f" [1-6] [v] mic [p] {motion} [c] code [?] [q] quit"
     if not compact:
-        keys_bar = f" [1-5] view [p] {motion} [c] code [v] voice [r] refresh [?] help [q] quit"
+        keys_bar = f" [1-6] view [p] {motion} [c] code [v] voice [r] refresh [?] help [q] quit"
     if w >= 110:
         keys_bar += " [a] advise [d] doctor"
     safe_addstr(stdscr, h - 1, 0, keys_bar, accent)
@@ -2564,14 +2645,14 @@ def draw_dashboard(
 
 HELP_TEXT = """SandRunes TUI Keybindings (Pale Silica Dunes & Kyanite Photolithography v6.2)
 
-  1/2/3/4/5       Switch view: Overview, Models, Fleet, Evolve, Mesh
+  1/2/3/4/5/6     Switch view: Chat, Models, Overview, Mesh, Fleet, Evolve
   z               In Models: Zero-Swap Fit Matrix (Q1_0_SB8 / IQ2_XS / MoE)
   f/s/l/u/x/Ent   In Mesh: filter, split, fleet plan, unplug drill, drain, chat
   p               Pause or resume all artwork
   v / Ctrl-V      Local Vosk mic. Enter stops, Esc cancels. Review before sending.
-  i / /           In Code Mode, type a prompt (Local :8080 or selected Mesh peer)
+  i / /           In Chat or Code Mode, type a prompt (Local :8080 or Mesh peer)
   t               Toggle dark / light theme
-  Enter           On Models: show launch command; on Mesh: chat with node
+  Enter           On Chat: compose; on Models: action drawer; on Mesh: chat peer
   j / k / Up / Dn Move row selection (or nudge Evolve candidate +/-0.1%)
   Space / PgDn    Page down inside popups
   g / G           Jump to top / bottom of list
@@ -2655,6 +2736,7 @@ def _run_dashboard(stdscr, models_dir, interval, initial_view, theme, cm):
     popup_title: str | None = None
     popup_body: str = ""
     popup_scroll: int = 0
+    model_drawer_open = False
     while True:
         if cm.suspend_requested:
             cm.suspend_requested = False
@@ -2694,6 +2776,8 @@ def _run_dashboard(stdscr, models_dir, interval, initial_view, theme, cm):
             blend=min(1.0, (phase - changed) / 1.5),
             mesh_filter=mesh_filter,
             drained_ids=drained_ids,
+            cm=cm,
+            model_drawer_open=model_drawer_open,
         )
         if popup_title is not None:
             popup_scroll = draw_popup(stdscr, popup_title, popup_body, popup_scroll)
@@ -2786,15 +2870,51 @@ def _run_dashboard(stdscr, models_dir, interval, initial_view, theme, cm):
             continue
 
         status_msg = ""
+        if model_drawer_open and view == "models" and snap.models:
+            if ch in (27, ord("q"), ord("Q"), 10, 13, curses.KEY_ENTER):
+                model_drawer_open = False
+                continue
+            elif ch in (ord("s"), ord("S")):
+                model_drawer_open = False
+                model = snap.models[min(selected, len(snap.models) - 1)]
+                popup_title = f"Model Launch -- {model.display_name}"
+                popup_body = (
+                    f"Model:  {model.display_name}\n"
+                    f"Size:   {model.size_gib:.2f} GiB  ({model.tag})\n\n"
+                    f"Serve (auto recipe + sampling):\n"
+                    f"  sandrunes serve {shlex.quote(str(model.path))} --recipe auto --sampling auto --foreground\n\n"
+                    f"Advise (pre-flight memory & flags):\n"
+                    f"  sandrunes advise {shlex.quote(str(model.path))}\n\n"
+                    f"Press [a] on Models view to run live advise, or [c] to open Chat / Code Mode."
+                )
+                popup_scroll = 0
+                continue
+            elif ch in (ord("c"), ord("C")):
+                model_drawer_open = False
+                cm.open = True
+                cm.editing = True
+                if cm.manifest is None:
+                    cm.manifest, cm.error = load_code_mode_manifest()
+                continue
+            elif ch in (ord("a"), ord("A")):
+                model_drawer_open = False
+            elif ch in (ord("z"), ord("Z")):
+                model_drawer_open = False
         if ch in (ord("q"), ord("Q")):
             return
-        elif ch in (ord("1"), ord("2"), ord("3"), ord("4"), ord("5")):
+        elif ch in (ord("1"), ord("2"), ord("3"), ord("4"), ord("5"), ord("6")):
             cm.stop_speech()
             view = VALID_VIEWS[ch - ord("1")]
             selected = 0
             list_offset = 0
+            model_drawer_open = False
             if view == "mesh" and snap.mesh is None:
                 snap.mesh = collect_mesh_snapshot(timeout_s=0.6)
+        elif view == "chat" and ch in (10, 13, curses.KEY_ENTER, ord("i"), ord("/")):
+            cm.open = True
+            cm.editing = True
+            if cm.manifest is None:
+                cm.manifest, cm.error = load_code_mode_manifest()
         elif view == "mesh" and ch in (ord("f"), ord("F")):
             modes = ("all", "sandrune", "serving", "client-only")
             mesh_filter = modes[(modes.index(mesh_filter) + 1) % len(modes)]
@@ -2802,7 +2922,7 @@ def _run_dashboard(stdscr, models_dir, interval, initial_view, theme, cm):
             list_offset = 0
             status_msg = f"filter: {mesh_filter}"
         elif view == "models" and ch in (ord("z"), ord("Z")):
-            popup_title = "02C // Zero-Swap Fit Matrix (Bet #4)"
+            popup_title = "02C // Zero-Swap Fit Matrix"
             popup_body = _run_zero_swap_matrix_text(snap)
             popup_scroll = 0
         elif view == "mesh" and ch in (ord("s"), ord("S")):
@@ -2810,13 +2930,13 @@ def _run_dashboard(stdscr, models_dir, interval, initial_view, theme, cm):
             popup_body = _run_split_preview_text(snap)
             popup_scroll = 0
         elif view == "mesh" and ch in (ord("l"), ord("L")):
-            popup_title = "03B // Fleet Execution Plan (Bet #5)"
+            popup_title = "04B // Fleet Execution Plan"
             popup_body = _run_fleet_plan_text(snap)
             popup_scroll = 0
         elif view == "mesh" and ch in (ord("u"), ord("U")):
             mnodes = _filter_mesh_nodes(snap.mesh, mesh_filter)
             cur_n = mnodes[min(selected, len(mnodes) - 1)] if mnodes else None
-            popup_title = "03B // Unplug Failover Drill (Bet #5)"
+            popup_title = "04B // Unplug Failover Drill"
             popup_body = _run_failover_drill_text(snap, cur_n)
             popup_scroll = 0
         elif view == "mesh" and ch in (ord("x"), ord("X")):
@@ -2848,20 +2968,7 @@ def _run_dashboard(stdscr, models_dir, interval, initial_view, theme, cm):
                     status_msg = "select an online serving node to chat"
         elif view == "models" and ch in (10, 13, curses.KEY_ENTER):
             if snap.models:
-                idx = min(selected, len(snap.models) - 1)
-                model = snap.models[idx]
-                popup_title = f"Model Launch -- {model.display_name}"
-                popup_body = (
-                    f"Model:  {model.display_name}\n"
-                    f"Path:   {model.path}\n"
-                    f"Size:   {model.size_gib:.2f} GiB  ({model.tag})\n\n"
-                    f"Serve (auto recipe + sampling):\n"
-                    f"  sandrunes serve {shlex.quote(str(model.path))} --recipe auto --sampling auto --foreground\n\n"
-                    f"Advise (pre-flight memory & flags):\n"
-                    f"  sandrunes advise {shlex.quote(str(model.path))}\n\n"
-                    f"Press [a] on Models view to run live advise, or [c] to open Chat / Code Mode."
-                )
-                popup_scroll = 0
+                model_drawer_open = not model_drawer_open
             else:
                 status_msg = "no local models discovered"
         elif ch in (ord("t"), ord("T")):
@@ -2931,6 +3038,7 @@ def _run_dashboard(stdscr, models_dir, interval, initial_view, theme, cm):
             snap.mesh = collect_mesh_snapshot(timeout_s=0.6) if view == "mesh" else prev_mesh
             last_refresh = time.monotonic()
             selected = 0
+            model_drawer_open = False
             cm.manifest = None
             cm.result_lines = []
             sys.modules.pop("code_mode", None)
@@ -2974,7 +3082,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         "--view",
         choices=list(VALID_VIEWS),
         default="overview",
-        help="Select view: overview, models, fleet, evolve, or mesh (default: overview)",
+        help="Select view: chat, models, overview, mesh, fleet, or evolve (default: overview)",
     )
     ap.add_argument(
         "--width",

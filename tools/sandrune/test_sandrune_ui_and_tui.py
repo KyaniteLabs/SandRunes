@@ -120,7 +120,7 @@ class TestProductionHygiene(unittest.TestCase):
 
         # Required v6 desktop features
         for token in (
-            "Overview",
+            "Silicon & Mesh",
             "Models",
             "Fleet",
             "Evolve",
@@ -401,7 +401,7 @@ class TestBrailleWaveAndTUI(unittest.TestCase):
             for width in (50, 80, 108):
                 out = sandrune_tui.render_once(snap, use_color=False, view=view, width=width)
                 self.assertIn("SANDRUNES", out)
-                self.assertIn("Overview", out)
+                self.assertIn("Ove" if width < 80 else "Overview", out)
                 if view == "overview":
                     self.assertIn("MODE (3,7)", out)
                     self.assertIn("Floor 99.0%", out)
