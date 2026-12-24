@@ -62,6 +62,8 @@ data class AndroidMemorySnapshot(
                     minHeadroomMiB = obj.optLong("min_headroom_mib", 512L),
                     lowMemory = obj.optBoolean("low_memory", false)
                 )
+            }.onFailure {
+                System.err.println("[SandRunes] memory snapshot parse failed: ${it.message}")
             }.getOrDefault(AndroidMemorySnapshot())
         }
     }

@@ -758,9 +758,13 @@ class SandruneMeshClient(context: Context? = null) {
         token: String? = null,
         timeoutMs: Int = 3000
     ): List<MeshPeer> {
-        val cleanToken = runCatching { SandruneMeshValidator.validateToken(token) }.getOrNull()
+        val cleanToken = runCatching { SandruneMeshValidator.validateToken(token) }
+            .onFailure { System.err.println("[SandRunes] mesh token validation failed ($host:$port)") }
+            .getOrNull()
         val pinned = runCatching {
             SandruneMeshValidator.resolveAndPinEndpoint(host = host, port = port, scheme = scheme)
+        }.onFailure {
+            System.err.println("[SandRunes] topology resolve failed ($host:$port): ${it.message}")
         }.getOrNull() ?: return emptyList()
         val ipUrlHost = if (pinned.pinnedIp.contains(':')) "[${pinned.pinnedIp}]" else pinned.pinnedIp
         var rawJson: String? = null
@@ -805,7 +809,9 @@ class SandruneMeshClient(context: Context? = null) {
             }
         }
         val body = rawJson ?: return emptyList()
-        val obj = runCatching { JSONObject(body) }.getOrNull() ?: return emptyList()
+        val obj = runCatching { JSONObject(body) }
+            .onFailure { System.err.println("[SandRunes] topology JSON parse failed: ${it.message}") }
+            .getOrNull() ?: return emptyList()
         val nodes = obj.optJSONArray("nodes") ?: return emptyList()
         val result = mutableListOf<MeshPeer>()
         for (i in 0 until minOf(nodes.length(), 64)) {
@@ -965,7 +971,9 @@ class SandruneMeshClient(context: Context? = null) {
                     if (!line.startsWith("data:")) continue
                     val data = line.substring(5).trim()
                     if (data == "[DONE]") break
-                    val obj = runCatching { JSONObject(data) }.getOrNull() ?: continue
+                    val obj = runCatching { JSONObject(data) }
+                        .onFailure { System.err.println("[SandRunes] stream line JSON parse failed: ${it.message}") }
+                        .getOrNull() ?: continue
                     val choices = obj.optJSONArray("choices") ?: continue
                     if (choices.length() == 0) continue
                     val choice = choices.optJSONObject(0) ?: continue

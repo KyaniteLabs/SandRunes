@@ -296,6 +296,8 @@ fun SandruneMobileApp(
                         val tok = o.optString("token", "")
                         if (tok.isNotBlank()) loadedTokens[peer.id] = tok
                     }
+                }.onFailure {
+                    System.err.println("[SandRunes] failed to restore saved mesh peers: ${it.message}")
                 }
             }
             updateUiState {
