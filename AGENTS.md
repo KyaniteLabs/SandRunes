@@ -164,6 +164,7 @@ Violating any invariant below causes silent numerical corruption, major regressi
   - Use `Assisted-by: <model>` trailer (never `Co-authored-by:`) when targeting `ggml-org/llama.cpp`.
   - Never open batch/automated PRs or submit Mesa `0x6f` upstream before `dEQP-VK.compute.cooperative_matrix.*` CTS passes cleanly on real hardware.
 - **Note on Jinja:** `llama.cpp` uses its built-in Jinja engine in `common/jinja`, not Minja.
+- **Agent answers to the operator:** Respond in ISO 24495-1:2023 plain language: lead with the result, keep the technical facts, use short active sentences, and cut filler and meta-discourse.
 
 ---
 
