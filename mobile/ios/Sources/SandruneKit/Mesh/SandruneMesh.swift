@@ -277,7 +277,7 @@ public extension SandruneMeshValidator {
         for topoPath in ["/v1/sandrune/topology", "/v1/mesh/topology"] {
             if cleanScheme == "https" && resolved.pinnedIP != resolved.canonicalHost {
                 #if canImport(Network) && canImport(Security)
-                let pinnedPair: (code: Int, body: Data)?
+                let pinnedPair: (statusCode: Int, body: Data)?
                 do {
                     pinnedPair = try await SandruneRemoteChatClient.sendPinnedHTTPSRequest(
                         pinnedIP: resolved.pinnedIP,
@@ -1492,7 +1492,7 @@ public final class SandruneRemoteChatClient: NSObject, URLSessionTaskDelegate, @
         if peer.pinnedIP == resolved.pinnedIP, let tok = mTok {
             mHeaders["Authorization"] = "Bearer \(tok)"
         }
-        let pinnedModels: (code: Int, body: Data)?
+        let pinnedModels: (statusCode: Int, body: Data)?
         do {
             pinnedModels = try await SandruneRemoteChatClient.sendPinnedHTTPSRequest(
                 pinnedIP: resolved.pinnedIP,
@@ -1520,7 +1520,7 @@ public final class SandruneRemoteChatClient: NSObject, URLSessionTaskDelegate, @
         } else {
             modelsObj = nil
         }
-        if let mCode = pinnedModels?.code, mCode == 200, let obj = modelsObj,
+        if let mCode = pinnedModels?.statusCode, mCode == 200, let obj = modelsObj,
            let list = obj["data"] as? [[String: Any]] {
             let ids = list.compactMap { $0["id"] as? String }.filter { !$0.isEmpty }
             if !ids.isEmpty {
