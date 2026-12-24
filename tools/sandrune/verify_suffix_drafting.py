@@ -124,7 +124,7 @@ def check_sources() -> None:
             "common_speculative_impl_ngram_suffix",
             "add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_SUFFIX)",
             "common_speculative_suffix_draft",
-            "static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 14)",
+            "static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 15)",
         ],
         COMMON_H: [
             "COMMON_SPECULATIVE_TYPE_NGRAM_SUFFIX",

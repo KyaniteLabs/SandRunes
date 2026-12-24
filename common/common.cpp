@@ -1250,6 +1250,8 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
     const bool has_draft = params.speculative.has_dft();
     const bool spec_mtp  = std::find(params.speculative.types.begin(), params.speculative.types.end(),
         COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
+    const bool spec_loop = std::find(params.speculative.types.begin(), params.speculative.types.end(),
+        COMMON_SPECULATIVE_TYPE_DRAFT_LOOP) != params.speculative.types.end();
 
     common_params params_dft = common_base_params_to_speculative(params);
 
@@ -1257,6 +1259,9 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
     auto cparams_dft = common_context_params_to_llama(params_dft);
     if (spec_mtp) {
         cparams_dft.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+    } else if (spec_loop) {
+        cparams_dft.ctx_type = LLAMA_CONTEXT_TYPE_LOOP_DRAFT;
+        cparams_dft.dory2_active_loops = 1;
     }
     cparams_dft.n_rs_seq = 0;
 
@@ -1264,7 +1269,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         /*.paths_model  =*/ params_dft.model.get_paths(),
         /*.mparams      =*/ &mparams_dft,
         /*.cparams      =*/ &cparams_dft,
-        /*.shares_model =*/ !has_draft, // an MTP context runs on the weights of the main model
+        /*.shares_model =*/ !has_draft, // an MTP or loop_draft context runs on the weights of the main model
     };
 
     common_fit_params(params.model.get_paths(), &mparams, &cparams,
@@ -1272,7 +1277,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         params.tensor_buft_overrides.data(),
         params.fit_params_target.data(),
         params.fit_params_min_ctx,
-        has_draft || spec_mtp ? &extra : nullptr,
+        has_draft || spec_mtp || spec_loop ? &extra : nullptr,
         params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
 }
 
@@ -1782,6 +1787,14 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.n_ctx             = params.n_ctx;
     cparams.n_seq_max         = params.n_parallel;
     cparams.n_rs_seq          = params.speculative.need_n_rs_seq();
+    if (cparams.n_rs_seq == 0) {
+        const char * env_ld = std::getenv("SANDRUNE_LOOP_DRAFT");
+        const char * env_ss = std::getenv("SANDRUNE_SELF_SPEC");
+        if ((env_ld && std::strcmp(env_ld, "1") == 0) ||
+            (env_ss && std::strcmp(env_ss, "1") == 0)) {
+            cparams.n_rs_seq = std::max<int32_t>(1, params.speculative.draft.n_max);
+        }
+    }
     cparams.n_outputs_max     = std::max(params.n_outputs_max, 0);
     cparams.n_outputs_max_per_seq = std::max(params.n_outputs_max_per_seq, 0);
     cparams.n_batch           = params.n_batch;

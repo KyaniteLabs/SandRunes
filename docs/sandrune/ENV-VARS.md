@@ -19,6 +19,8 @@ Checked automatically by `tools/sandrune/preflight_check.py` (`Closes #291`).
 | `SANDRUNE_KLOOP_AUTO_POOL_BUDGET_MB` | `tools/server/server-context.cpp` | Memory pool budget (MiB) for adaptive `.kloop` auto-tier scheduler |
 | `SANDRUNE_KV_CALIB_OUT` | `tools/perplexity/perplexity.cpp` | Output path for per-layer KV calibration stats from `llama-perplexity` |
 | `SANDRUNE_KV_POLICY` | `src/llama-context.cpp` | Per-layer KV dtype policy JSON artifact (SHA-256 + geometry verified) |
+| `SANDRUNE_LOOP_DRAFT` | `common/speculative.cpp` | Enable Dory 2.0 self-speculative `loop_draft` (`k_draft < k_verify`) with Input-Block sharing (`0` or `1`, fail-closed) |
+| `SANDRUNE_LOOP_DRAFT_K` | `common/speculative.cpp` | Draft loop count `k_draft` for Dory 2.0 `loop_draft` (default `1`, positive integer `< n_loops`) |
 | `SANDRUNE_LOOP_MOE_ROUTE_REPLAY` | `src/models/minicpm5-moe.cpp` | Replay pass-0 MoE router logits and expert weights across recurrent passes 1..T-1 (`1`) |
 | `SANDRUNE_MOE_K_CONF_THRESH` | `src/llama-graph.cpp` | Router confidence threshold for MO-01 dynamic active-expert `k` pruning |
 | `SANDRUNE_MOE_K_MIN` | `src/llama-graph.cpp` | Minimum active experts floor for MO-01 dynamic `k` pruning |
@@ -33,6 +35,7 @@ Checked automatically by `tools/sandrune/preflight_check.py` (`Closes #291`).
 | `SANDRUNE_PREFIX_SNAPSHOT_MAX_MIB` | `tools/server/server-context.cpp` | Size cap (MiB) for prefix-cache snapshot files |
 | `SANDRUNE_PROF_FILTER` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Substring filter for `SANDRUNE_PROF=1` Vulkan pipeline timestamp dump |
 | `SANDRUNE_PRO_KV` | `src/llama-kv-cache.cpp` | Enable PRO-KV v2 pre-RoPE key centering + fused RoPE add-back |
+| `SANDRUNE_SELF_SPEC` | `common/common.cpp` | Enable self-speculative drafting (auto-selects Dory 2.0 `loop_draft` when `n_loops >= 2`, `0` or `1`, fail-closed) |
 | `SANDRUNE_TARGET_VOCAB_LIMIT` | `src/llama-graph.cpp` | Lossless target LM-head vocabulary tail cap (QT-14) |
 | `SANDRUNE_VIT_TOKEN_MERGE_STRIDE` | `tools/mtmd/mtmd-graph.cpp` | ViT spatial token-merge stride for multimodal prefill (KE-13) |
 | `SANDRUNE_VULKAN_LIB` | `tools/sandrune/evolve/vk_runner.cpp` | Explicit `libvulkan` shared library path for Evolve microbench runner |

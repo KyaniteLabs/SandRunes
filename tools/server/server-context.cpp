@@ -4221,7 +4221,10 @@ private:
         const bool spec_mtp = std::find(params_base.speculative.types.begin(),
                                         params_base.speculative.types.end(),
                                         COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params_base.speculative.types.end();
-        const bool has_spec = has_draft || spec_mtp;
+        const bool spec_loop = std::find(params_base.speculative.types.begin(),
+                                         params_base.speculative.types.end(),
+                                         COMMON_SPECULATIVE_TYPE_DRAFT_LOOP) != params_base.speculative.types.end();
+        const bool has_spec = has_draft || spec_mtp || spec_loop;
         const bool has_any_spec = has_spec || params_base.speculative.has_synth() ||
             std::any_of(params_base.speculative.types.begin(),
                         params_base.speculative.types.end(),
@@ -4647,8 +4650,26 @@ private:
 
         add_bos_token = llama_vocab_get_add_bos(vocab);
 
-        if (has_spec) {
-            // spec_mtp doesn't use load a model internally, so we report 0.0 and 1.0 manually
+        bool auto_spec_loop = spec_loop;
+        if (!has_spec && !kloop_v3_auto_active) {
+            common_speculative_tier23_config t23_cfg;
+            std::string t23_err;
+            if (!common_speculative_load_tier23_config(t23_cfg, t23_err)) {
+                SRV_ERR("invalid speculative tier23 env config: %s\n", t23_err.c_str());
+                return false;
+            }
+            if (t23_cfg.loop_draft || t23_cfg.self_spec) {
+                uint32_t d2_loops = 0;
+                if (llama_model_dory2_params(model_tgt, nullptr, nullptr, nullptr, &d2_loops, nullptr) &&
+                    d2_loops >= 2 && t23_cfg.loop_draft_k < d2_loops) {
+                    params_base.speculative.types.push_back(COMMON_SPECULATIVE_TYPE_DRAFT_LOOP);
+                    auto_spec_loop = true;
+                }
+            }
+        }
+
+        if (has_spec || auto_spec_loop) {
+            // spec_mtp and spec_loop share target model weights, so report 0.0 and 1.0 manually
             load_progress_callback(0.0f, &load_progress_spec);
             load_progress_spec.t_last_load_progress_ms = 0;  // reset so internal cbs aren't delayed
 
@@ -4669,7 +4690,7 @@ private:
                 }
 
                 if (ctx_dft == nullptr) {
-                    SRV_ERR("%s", "failed to create MTP context\n");
+                    SRV_ERR("%s", auto_spec_loop ? "failed to create loop_draft context\n" : "failed to create MTP context\n");
                     return false;
                 }
 

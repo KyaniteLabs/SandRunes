@@ -1946,7 +1946,9 @@ int main(int argc, char ** argv) {
                 return 1;
             }
             for (const auto type : params.speculative.types) {
-                if (type != COMMON_SPECULATIVE_TYPE_NONE && type != COMMON_SPECULATIVE_TYPE_DRAFT_MTP) {
+                if (type != COMMON_SPECULATIVE_TYPE_NONE &&
+                    type != COMMON_SPECULATIVE_TYPE_DRAFT_MTP &&
+                    type != COMMON_SPECULATIVE_TYPE_DRAFT_LOOP) {
                     LOG_ERR("%s: speculative type '%s' is not supported with --model-draft/-md (only 'draft-mtp')\n", __func__, common_speculative_type_to_str(type).c_str());
                     return 1;
                 }

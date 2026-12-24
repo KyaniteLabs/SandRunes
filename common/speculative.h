@@ -156,13 +156,15 @@ common_speculative_init_result_ptr common_speculative_init_from_params(common_pa
 // -----------------------------------------------------------------------------
 
 struct common_speculative_tier23_config {
-    bool spec_tree        = false; // SANDRUNE_SPEC_TREE ("0" or "1")
-    bool self_spec        = false; // SANDRUNE_SELF_SPEC ("0" or "1")
-    bool vocab_shortlist  = false; // SANDRUNE_VOCAB_SHORTLIST ("0" or "1")
-    bool dense_early_exit = false; // SANDRUNE_DENSE_EARLY_EXIT ("0" or "1")
+    bool     spec_tree        = false; // SANDRUNE_SPEC_TREE ("0" or "1")
+    bool     self_spec        = false; // SANDRUNE_SELF_SPEC ("0" or "1")
+    bool     loop_draft       = false; // SANDRUNE_LOOP_DRAFT ("0" or "1")
+    uint32_t loop_draft_k     = 1;     // SANDRUNE_LOOP_DRAFT_K (positive integer, default 1)
+    bool     vocab_shortlist  = false; // SANDRUNE_VOCAB_SHORTLIST ("0" or "1")
+    bool     dense_early_exit = false; // SANDRUNE_DENSE_EARLY_EXIT ("0" or "1")
 
     bool any_enabled() const {
-        return spec_tree || self_spec || vocab_shortlist || dense_early_exit;
+        return spec_tree || self_spec || loop_draft || vocab_shortlist || dense_early_exit;
     }
 };
 

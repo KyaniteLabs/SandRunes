@@ -3719,12 +3719,32 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                         filter_recr = [&](uint32_t) { return true; };
                     } else if (arch == LLM_ARCH_NEMOTRON_H || arch == LLM_ARCH_NEMOTRON_H_MOE || arch == LLM_ARCH_DORY2) {
                         filter_attn = [&](uint32_t il) {
-                            if (arch == LLM_ARCH_DORY2 && static_cast<const llama_model_dory2 &>(*this).cache_layer[il] != il) {
-                                return false;
+                            if (arch == LLM_ARCH_DORY2) {
+                                const auto & d2 = static_cast<const llama_model_dory2 &>(*this);
+                                if (d2.cache_layer[il] != il) {
+                                    return false;
+                                }
+                                if (cparams.dory2_active_loops > 0 && cparams.dory2_active_loops < d2.n_loops) {
+                                    const uint32_t active_end = d2.n_input + cparams.dory2_active_loops * d2.n_recurrent;
+                                    const uint32_t full_end   = d2.n_input + d2.n_loops * d2.n_recurrent;
+                                    if (il >= active_end && il < full_end) {
+                                        return false;
+                                    }
+                                }
                             }
                             return !hparams.is_recr(il) && hparams.n_ff(il) == 0;
                         };
                         filter_recr = [&](uint32_t il) {
+                            if (arch == LLM_ARCH_DORY2) {
+                                const auto & d2 = static_cast<const llama_model_dory2 &>(*this);
+                                if (cparams.dory2_active_loops > 0 && cparams.dory2_active_loops < d2.n_loops) {
+                                    const uint32_t active_end = d2.n_input + cparams.dory2_active_loops * d2.n_recurrent;
+                                    const uint32_t full_end   = d2.n_input + d2.n_loops * d2.n_recurrent;
+                                    if (il >= active_end && il < full_end) {
+                                        return false;
+                                    }
+                                }
+                            }
                             return hparams.is_recr(il) && hparams.n_ff(il) == 0;
                         };
                     } else if (arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_CLOVER_MOE || arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_MINIMAX_01 ||

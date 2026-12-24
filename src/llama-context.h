@@ -102,6 +102,14 @@ struct llama_context {
     ggml_tensor * get_layer_inp_dev() const { return layer_inp_dev; }
     ggml_tensor * get_h_nextn_dev()   const { return h_nextn_dev; }
 
+    // Dory 2.0 loop_draft device Input-Block I sharing.
+    bool     dory2_share_cache_alloc();
+    bool     dory2_loop_draft_begin(llama_seq_id seq_id, llama_pos base_pos);
+    void     dory2_loop_draft_set_step(int32_t col, llama_token id, llama_pos pos);
+    bool     dory2_loop_draft_finalize(llama_token last_draft_id, llama_pos pos, llama_seq_id seq_id);
+    void     dory2_loop_draft_reset();
+    uint64_t dory2_get_input_block_skips() const { return dory2_share_cache.n_skips.load(std::memory_order_acquire); }
+
     llama_token * get_sampled_tokens() const;
     llama_token   get_sampled_token_ith(int32_t idx);
 
@@ -534,6 +542,11 @@ private:
     // MiniCPM5 .kloop v3 probe-only transient mask state (used only when cparams.kloop_v3_role == 1)
     bool               kloop_probe_masked_active = false;
     std::vector<float> kloop_probe_row_mask;
+
+    // Dory 2.0 loop_draft shared device Input-Block cache (owned by target context).
+    llama_dory2_input_share_cache dory2_share_cache;
+    llama_dory2_graph_mode        dory2_mode_cur       = LLAMA_DORY2_MODE_FULL;
+    int64_t                       dory2_record_col_cur = 0;
 
     // perf
     mutable int64_t t_start_us  = 0;

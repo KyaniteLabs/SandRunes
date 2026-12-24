@@ -1914,6 +1914,9 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     w_scales         (params.w_scales),
     kloop_probe_masked(params.kloop_probe_masked),
     kloop_probe_mask  (params.kloop_probe_mask),
+    dory2_mode        (params.dory2_mode),
+    dory2_record_col  (params.dory2_record_col),
+    dory2_share       (params.dory2_share),
     samplers         (params.samplers),
     cb_func          (params.cb),
     res              (params.res),
@@ -4214,14 +4217,16 @@ static void apply_pre_attn_equil_rot(
         ggml_tensor * v_equil_inv,
         ggml_tensor * k_rot,
         ggml_tensor * v_rot) {
-    if (q_equil) {
+    if (q_cur && q_equil) {
         q_cur = ggml_mul(ctx0, q_cur, q_equil);
     }
     if (k_cur && k_equil_inv) {
         k_cur = ggml_mul(ctx0, k_cur, k_equil_inv);
     }
     if (k_rot) {
-        q_cur = llama_mul_mat_hadamard(ctx0, q_cur, k_rot);
+        if (q_cur) {
+            q_cur = llama_mul_mat_hadamard(ctx0, q_cur, k_rot);
+        }
         if (k_cur) {
             k_cur = llama_mul_mat_hadamard(ctx0, k_cur, k_rot);
         }
@@ -4246,6 +4251,30 @@ static ggml_tensor * apply_post_attn_rot_equil(
         cur = ggml_mul(ctx0, cur, o_equil);
     }
     return cur;
+}
+
+void llm_graph_context::build_attn_store_kv_only(
+        llm_graph_input_attn_kv * inp,
+        ggml_tensor * k_cur,
+        ggml_tensor * v_cur,
+        int il) const {
+    ggml_tensor * q_null = nullptr;
+    apply_pre_attn_equil_rot(
+            ctx0, q_null, k_cur, v_cur,
+            inp->self_q_equil[il], inp->self_k_equil_inv[il], inp->self_v_equil_inv[il],
+            inp->self_k_rot[il], inp->self_v_rot[il]);
+
+    const auto * mctx_cur = inp->mctx;
+    build_attn_scale_kv_inputs(ctx0, mctx_cur, k_cur, v_cur, il);
+
+    ggml_build_forward_expand(gf, v_cur);
+    ggml_build_forward_expand(gf, k_cur);
+
+    const auto & k_idxs = inp->get_k_idxs();
+    const auto & v_idxs = inp->get_v_idxs();
+
+    ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
+    ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
 }
 
 ggml_tensor * llm_graph_context::build_attn(

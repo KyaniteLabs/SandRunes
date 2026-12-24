@@ -602,7 +602,7 @@ class TestCliAndSourceHygiene(unittest.TestCase):
         self.assertEqual(parsed["family"], "drafter_dspark")
 
         with tempfile.TemporaryDirectory() as tmp:
-            eval_path = os.path.join(tmp, "eval.json")
+            eval_path = os.path.join(os.path.realpath(tmp), "eval.json")
             Path(eval_path).write_text(
                 json.dumps({
                     "teacher_top_probs": [0.6, 0.3],
@@ -616,7 +616,7 @@ class TestCliAndSourceHygiene(unittest.TestCase):
             self.assertEqual(rc, 0, msg=err)
             self.assertEqual(json.loads(out)["verdict"], "PASS")
 
-            recipe_path = os.path.join(tmp, "recipe.json")
+            recipe_path = os.path.join(os.path.realpath(tmp), "recipe.json")
             Path(recipe_path).write_text(
                 json.dumps({
                     "family": "drafter_lilicorr",
@@ -682,14 +682,15 @@ class TestCliAndSourceHygiene(unittest.TestCase):
                 self.assertEqual(len(err.strip().splitlines()), 1)
 
         with tempfile.TemporaryDirectory() as tmp:
-            dup_path = os.path.join(tmp, "dup.json")
+            tmp_real = os.path.realpath(tmp)
+            dup_path = os.path.join(tmp_real, "dup.json")
             Path(dup_path).write_text('{"a": 1, "a": 2}', encoding="utf-8")
             rc, _, err = _run_cli(["eval", "--input", dup_path, "--json"])
             self.assertEqual(rc, 2)
             self.assertTrue(err.startswith("ERROR: "))
             self.assertEqual(len(err.strip().splitlines()), 1)
 
-            bom_path = os.path.join(tmp, "bom.json")
+            bom_path = os.path.join(tmp_real, "bom.json")
             Path(bom_path).write_bytes(b'\xef\xbb\xbf{"teacher_top_probs":[0.5],"student_top_probs":[0.5],"teacher_ppl":5,"student_ppl":5}')
             rc, _, err = _run_cli(["eval", "--input", bom_path, "--json"])
             self.assertEqual(rc, 2)
