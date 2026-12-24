@@ -35,7 +35,8 @@ ui/
 Each folder is its own npm package with its own `package-lock.json`: run `npm ci` in the one you work on. Building and
 testing `apps/chat` needs no install in `lib/ui`, `lib/voice`, `lib/harness` or `lib/demo`. `npm run check` does need an
 install in `lib/demo`: the chat app's e2e tests import its demo helpers, and the Playwright types resolve from
-`lib/demo/node_modules`.
+`lib/demo/node_modules`. `npm ci` in `apps/chat` also needs npm 11.7 or newer: two nested `runed` packages
+declare a peer on `@sveltejs/kit` 2, and older npm stops there.
 
 The split between library and app is not finished. Llama Chat takes its tokens, fonts, surfaces and base components
 from `lib/ui`, but still has its own versions of what the library holds above those (ActionIcon, SearchInput, Logo,

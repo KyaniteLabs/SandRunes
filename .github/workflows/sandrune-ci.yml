@@ -307,11 +307,13 @@ jobs:
             ui/lib/demo/package-lock.json
 
       # Each ui/ folder installs on its own; the chat app links lib/demo without its dependencies.
+      # apps/chat/package-lock.json installs with npm 11.7 or newer only: two nested `runed`
+      # packages peer on @sveltejs/kit 2, and older npm stops on that. Node 22 ships npm 10.
       - name: Install the chat app without browser downloads
         working-directory: ui/apps/chat
         env:
           PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: "1"
-        run: npm ci
+        run: npx -y npm@11.21.3 ci
 
       # svelte-check reaches lib/demo through the chat app's e2e tests, and lib/demo's Playwright
       # types resolve from its own node_modules.
