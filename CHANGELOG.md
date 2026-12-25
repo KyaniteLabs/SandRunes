@@ -2,6 +2,13 @@
 
 All notable changes to **SandRunes** (`KyaniteLabs/SandRunes`) are documented in this file.
 
+## [Unreleased]
+
+### Added & Changed
+
+- **2-Step Onboarding, 7-Target Installers, and Zero-Arg Quickstart (`README.md`, `tools/sandrune/packaging/install.{sh,ps1}`, `tools/sandrune/sandrune`, `tools/sandrune/test_onboarding_installers.py`):** Led `README.md` Quick start with 1-line installs for macOS Homebrew, Linux POSIX `install.sh`, and Windows `install.ps1` (folding alternate package managers and CMake builds into a collapsible block). Upgraded `install.sh` to pure POSIX `sh` with `--dry-run`, `--backend`, `SHA256SUMS.txt` fallback, tar-slip/symlink checks, atomic swap, clean-Mac `openssl@4` guidance, and auto-detection across all 7 Unix targets (Metal, CUDA, ROCm, Vulkan, CPU x86_64/arm64). Upgraded `install.ps1` for Windows ARM64 CPU and x64 Vulkan with `-DryRun`, `-Backend`, and TUI shims. Bare `sandrunes` now prints a starter quickstart card and exits `0`.
+- **v0.10.3 Release Digests & Homebrew Deps (`packaging/homebrew/sandrunes.rb`, `tools/sandrune/packaging/sandrunes.rb`, `tools/sandrune/packaging/sandrunes.winget.yaml`):** Backfilled verified `v0.10.3` SHA-256 digests, added missing `depends_on "openssl@4"` inside `on_macos` (matching `otool -L` linkage on `macos-arm64-metal`), and replaced pinned `python@3.12` with `python@3`.
+
 ## [v0.10.3] - 2026-12-24
 
 **SV-10 Result Dedup Cache, Loop MoE Route Replay & Live `loop_draft`, Asahi TP-07 `dma-buf` Zero-Copy Import & Hardening, Pascal `sm_61` Release Fixes, Android Gradle 9 / AGP 9 Migration, TypeScript SDK & Chat UI CI, iOS/Android Diagnostic Privacy Redaction, and P1 CLI/UI/TUI Craft** (PRs [#326](https://github.com/KyaniteLabs/SandRunes/pull/326) through [#349](https://github.com/KyaniteLabs/SandRunes/pull/349), plus post-`#349` hardening).
