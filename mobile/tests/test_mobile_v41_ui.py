@@ -527,6 +527,32 @@ class TestSilicaReticleDesignParity(unittest.TestCase):
 
 
 class TestBridgePreservationProjectRefsAndHygiene(unittest.TestCase):
+    def test_android_mesh_failure_logs_never_include_input_or_exception_text(self):
+        # Android JSONTokener error messages contain the entire input, including
+        # saved peer credentials or model stream text. Log only fixed labels and
+        # exception class names; never raw host, URL, body, or message.
+        files = {
+            ANDROID_UI_DIR.parent / "SandruneMeshClient.kt": (
+                "probeNodeManifest resolve failed", "mesh token validation failed",
+                "topology resolve failed", "topology JSON parse failed",
+                "stream line JSON parse failed",
+            ),
+            ANDROID_UI_DIR / "SandruneMobileApp.kt": ("failed to restore saved mesh peers",),
+            ANDROID_UI_DIR / "SandruneMobileState.kt": ("memory snapshot parse failed",),
+        }
+        for path, labels in files.items():
+            source = path.read_text(encoding="utf-8")
+            for label in labels:
+                with self.subTest(file=path.name, label=label):
+                    lines = [line.strip() for line in source.splitlines()
+                             if f'System.err.println("[SandRunes] {label}' in line]
+                    self.assertEqual(len(lines), 1)
+                    self.assertRegex(
+                        lines[0],
+                        r'^(?:\.onFailure \{ )?System\.err\.println\("\[SandRunes\] ' + re.escape(label)
+                        + r'(?:: \$\{(?:it|err)\.javaClass\.simpleName\})?"\)(?: \})?$',
+                    )
+
     def test_bridge_apis_preserved_and_bound_cleanly(self) -> None:
         ios_engine = (IOS_DIR / "Sources" / "SandruneKit" / "SandruneEngine.swift").read_text(encoding="utf-8")
         ios_state = (IOS_UI_DIR / "SandruneMobileState.swift").read_text(encoding="utf-8")

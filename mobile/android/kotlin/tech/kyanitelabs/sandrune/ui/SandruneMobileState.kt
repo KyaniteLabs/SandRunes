@@ -63,7 +63,7 @@ data class AndroidMemorySnapshot(
                     lowMemory = obj.optBoolean("low_memory", false)
                 )
             }.onFailure {
-                System.err.println("[SandRunes] memory snapshot parse failed: ${it.message}")
+                System.err.println("[SandRunes] memory snapshot parse failed: ${it.javaClass.simpleName}")
             }.getOrDefault(AndroidMemorySnapshot())
         }
     }
