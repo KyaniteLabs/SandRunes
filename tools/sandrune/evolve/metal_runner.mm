@@ -2,23 +2,17 @@
 #include "../metal_bench.h"
 #import <CommonCrypto/CommonDigest.h>
 using namespace bench;
-struct Shape {
-    unsigned m, n, k, pad;
-};
+struct Shape { unsigned m, n, k, pad; };
 
 struct Variant {
     NSString *sha256;
-    NSDictionary *geometry() const {
-        return @{@"tg": @(tg), @"bm": @(bm), @"bn": @(bn)};
-    }
     Pipeline p;
     unsigned tg, bm, bn;
+    NSDictionary *geometry() const { return @{@"tg": @(tg), @"bm": @(bm), @"bn": @(bn)}; }
     Variant(GPU &gpu, const Args &args, string suffix) {
         NSString *path = [NSString stringWithUTF8String:args.args.at("--source" + suffix).c_str()];
         NSError *error = nil;
-        NSString *source = [NSString stringWithContentsOfFile:path
-                                                     encoding:NSASCIIStringEncoding
-                                                        error:&error];
+        NSString *source = [NSString stringWithContentsOfFile:path encoding:NSASCIIStringEncoding error:&error];
         check(source != nil, error.localizedDescription.UTF8String);
         NSData *data = [source dataUsingEncoding:NSASCIIStringEncoding];
         check(data && data.length <= UINT32_MAX, "invalid source length");
@@ -36,9 +30,9 @@ struct Variant {
         bn = args.number("--bn" + suffix, 1, 1, 256);
     }
 };
+
 template <typename T> static void evaluate(const Args &args) {
-    Shape s = {args.number("--m", 4096, 1, 65536), args.number("--n", 1, 1, 65536),
-               args.number("--k", 4096, 1, 65536), 0};
+    Shape s = {args.number("--m", 4096, 1, 65536), args.number("--n", 1, 1, 65536), args.number("--k", 4096, 1, 65536), 0};
     size_t na = size_t(s.m) * s.k, nb = size_t(s.n) * s.k, nd = size_t(s.m) * s.n;
     size_t payload = na * sizeof(T), stride = (payload + 255) & ~size_t(255);
     size_t target = args.number("--cold-pool-mib", 128, 0, 512) * MiB;
@@ -46,7 +40,7 @@ template <typename T> static void evaluate(const Args &args) {
     unsigned rounds = args.number("--rounds", 11, 2, 1000), iters = args.number("--iters", 10, 1, 10000);
     check(slots <= 10000, "too many cold slots for shape");
     iters = unsigned(((iters + slots - 1) / slots) * slots);
-    size_t bytes = stride * slots + nb * sizeof(T) + nd * 4 * 4;
+    size_t bytes = stride * slots + nb * sizeof(T) + nd * 16;
     GPU gpu(args.number("--device", 0, 0, 31), bytes);
     Variant a(gpu, args, ""), b(gpu, args, "-b");
     Buffer A = gpu.buffer(stride * slots), B = gpu.buffer(nb * sizeof(T)), D = gpu.buffer(nd * 4);
@@ -54,12 +48,10 @@ template <typename T> static void evaluate(const Args &args) {
     mt19937 rng(seed);
     const string &op = args.args.at("--op");
     check(op == "mul_mm_scalar" || op == "mul_mat_vec_fp", "invalid operation");
-    size_t workingSet = payload * slots + nb * sizeof(T) + nd * sizeof(float);
-    size_t slc = slcBytes(gpu.device.name);
+    size_t workingSet = payload * slots + nb * sizeof(T) + nd * sizeof(float), slc = slcBytes(gpu.device.name);
     auto initData = [&](Buffer buf, size_t n) {
         auto values = static_cast<T *>(buf.contents);
-        for (size_t i = 0; i < n; i++)
-            values[i] = T((int(rng() % 200001) - 100000) / 400003.f);
+        for (size_t i = 0; i < n; i++) values[i] = T((int(rng() % 200001) - 100000) / 400003.f);
     };
     initData(A, stride * slots / sizeof(T));
     initData(B, nb);
@@ -81,11 +73,9 @@ template <typename T> static void evaluate(const Args &args) {
     for (unsigned col = 0; col < s.n; col++)
         for (unsigned row = 0; row < s.m; row++) {
             double sum = 0;
-            for (unsigned j = 0; j < s.k; j++)
-                sum += double(x[row * s.k + j]) * double(y[col * s.k + j]);
+            for (unsigned j = 0; j < s.k; j++) sum += double(x[row * s.k + j]) * double(y[col * s.k + j]);
             ref[col * s.m + row] = float(sum);
         }
-    // Detect accidental half rounding on f32 kernels, including reductions.
     constexpr double nmseLimit = sizeof(T) == 4 ? 1e-9 : 1e-5;
     double diff = 0;
     auto validate = [&](const Variant &v, bool baseline) -> NSMutableDictionary * {
@@ -99,20 +89,13 @@ template <typename T> static void evaluate(const Args &args) {
             maxAbs = max(maxAbs, abs(delta));
             error += delta * delta;
             norm += double(ref[i]) * ref[i];
-            if (baseline)
-                first[i] = out[i];
-            else
-                diff = max(diff, abs(double(first[i]) - out[i]));
+            if (baseline) first[i] = out[i];
+            else diff = max(diff, abs(double(first[i]) - out[i]));
         }
         double nmse = error / max(norm, 1e-30);
-        return [@{
-            @"nmse" : @(nmse),
-            @"max_abs_diff" : @(maxAbs),
-            @"parity_ok" : @(maxAbs <= 0.01 && nmse <= nmseLimit),
-            @"nan_inf" : @0,
-            @"shmem_bytes" : @(v.p.staticThreadgroupMemoryLength),
-            @"dispatch_width" : @(v.p.threadExecutionWidth)
-        } mutableCopy];
+        return [@{@"nmse": @(nmse), @"max_abs_diff": @(maxAbs), @"parity_ok": @(maxAbs <= 0.01 && nmse <= nmseLimit),
+                  @"nan_inf": @0, @"shmem_bytes": @(v.p.staticThreadgroupMemoryLength),
+                  @"dispatch_width": @(v.p.threadExecutionWidth)} mutableCopy];
     };
     NSMutableDictionary *ra = validate(a, true), *rb = validate(b, false);
     NSMutableArray *sa = [NSMutableArray new], *sb = [NSMutableArray new];
@@ -120,11 +103,10 @@ template <typename T> static void evaluate(const Args &args) {
     run(b, iters);
     NSDictionary *before = powerState();
     for (unsigned i = 0; i < rounds; i++) {
-        bool reverse = i % 2;
-        double t1 = run(reverse ? b : a, iters), t2 = run(reverse ? a : b, iters);
-        double t3 = run(reverse ? a : b, iters), t4 = run(reverse ? b : a, iters);
-        [(reverse ? sb : sa) addObject:@((t1 + t4) / 2)];
-        [(reverse ? sa : sb) addObject:@((t2 + t3) / 2)];
+        bool rev = i % 2;
+        double t1 = run(rev ? b : a, iters), t2 = run(rev ? a : b, iters), t3 = run(rev ? a : b, iters), t4 = run(rev ? b : a, iters);
+        [(rev ? sb : sa) addObject:@((t1 + t4) / 2)];
+        [(rev ? sa : sb) addObject:@((t2 + t3) / 2)];
     }
     NSDictionary *after = powerState();
     bool throttled = [before[@"thermal_state"] integerValue] >= NSProcessInfoThermalStateSerious ||
@@ -136,80 +118,47 @@ template <typename T> static void evaluate(const Args &args) {
         return us;
     };
     double ta = finish(ra, sa), tb = finish(rb, sb);
-    // Resample whole ABBA round pairs, preserving within-round drift.
     vector<double> speedups, aa(rounds), bb(rounds);
-    auto median = [](vector<double> &v) {
-        sort(v.begin(), v.end());
-        return (v[v.size() / 2] + v[(v.size() - 1) / 2]) / 2;
-    };
+    auto median = [](vector<double> &v) { sort(v.begin(), v.end()); return (v[v.size() / 2] + v[(v.size() - 1) / 2]) / 2; };
     mt19937 bootstrap(1234);
     uniform_int_distribution<unsigned> pick(0, rounds - 1);
     for (unsigned rep = 0; rep < 1000; ++rep) {
-        for (unsigned j = 0; j < rounds; ++j) {
-            unsigned r = pick(bootstrap);
-            aa[j] = [sa[r] doubleValue];
-            bb[j] = [sb[r] doubleValue];
-        }
+        for (unsigned j = 0; j < rounds; ++j) { unsigned r = pick(bootstrap); aa[j] = [sa[r] doubleValue]; bb[j] = [sb[r] doubleValue]; }
         speedups.push_back((median(aa) / median(bb) - 1) * 100);
     }
     sort(speedups.begin(), speedups.end());
     args.write(@{
-        @"generated_at": generatedAt(),
-        @"invocation_id": [NSString stringWithUTF8String:args.args.at("--invocation-id").c_str()],
-        @"op": [NSString stringWithUTF8String:op.c_str()],
-        @"m": @(s.m), @"n": @(s.n), @"k": @(s.k),
-        @"dtype": sizeof(T) == 2 ? @"f16" : @"f32",
-        @"seed": @(seed), @"device_index": @(args.number("--device", 0, 0, 31)),
+        @"generated_at": generatedAt(), @"invocation_id": [NSString stringWithUTF8String:args.args.at("--invocation-id").c_str()],
+        @"op": [NSString stringWithUTF8String:op.c_str()], @"m": @(s.m), @"n": @(s.n), @"k": @(s.k),
+        @"dtype": sizeof(T) == 2 ? @"f16" : @"f32", @"seed": @(seed), @"device_index": @(args.number("--device", 0, 0, 31)),
         @"source_a_sha256": a.sha256, @"source_b_sha256": b.sha256,
         @"dispatch_geometry": @{@"a": a.geometry(), @"b": b.geometry()},
-        @"power_before": before, @"power_after": after,
-        @"throttled": @(throttled),
+        @"power_before": before, @"power_after": after, @"throttled": @(throttled),
         @"low_power": @([before[@"low_power"] boolValue] || [after[@"low_power"] boolValue]),
         @"working_set_bytes": @(workingSet), @"slc_bytes": @(slc),
-        @"ci95_low_pct" : @(speedups[25]),
-        @"ci95_high_pct" : @(speedups[975]),
-        @"ci95_width_pct" : @(speedups[975] - speedups[25]),
-        @"device_name" : gpu.device.name,
-        @"device_uuid" : [NSString stringWithFormat:@"%032llx", (unsigned long long)gpu.device.registryID],
-        @"mode" : @"abba",
-        @"timing_source" : @"gpu_timestamp",
-        @"a" : ra,
-        @"b" : rb,
-        @"ab_parity_ok" : @(diff <= 0.01),
-        @"max_ab_diff" : @(diff),
-        @"samples_a_us" : sa,
-        @"samples_b_us" : sb,
-        @"speedup_pct" : @((ta / tb - 1) * 100),
-        @"effective_iters" : @(iters),
-        @"baab_alternation" : @YES,
-        @"cold_pool_mib" : @(target / MiB),
-        @"cold_pool_bytes" : @(payload * slots),
-        @"cold_pool_visited_slots" : @(slots),
-        @"cold_pool_allocated_bytes" : @(stride * slots),
-        @"cold_pool_slots" : @(slots),
-        @"cache_assisted" : @(workingSet <= slc),
-        @"vram_peak_mib" : @(double(bytes) / MiB)
+        @"ci95_low_pct": @(speedups[25]), @"ci95_high_pct": @(speedups[975]), @"ci95_width_pct": @(speedups[975] - speedups[25]),
+        @"device_name": gpu.device.name,
+        @"device_uuid": [NSString stringWithFormat:@"%032llx", (unsigned long long)gpu.device.registryID],
+        @"mode": @"abba", @"timing_source": @"gpu_timestamp", @"a": ra, @"b": rb,
+        @"ab_parity_ok": @(diff <= 0.01), @"max_ab_diff": @(diff), @"samples_a_us": sa, @"samples_b_us": sb,
+        @"speedup_pct": @((ta / tb - 1) * 100), @"effective_iters": @(iters), @"baab_alternation": @YES,
+        @"cold_pool_mib": @(target / MiB), @"cold_pool_bytes": @(payload * slots), @"cold_pool_visited_slots": @(slots),
+        @"cold_pool_allocated_bytes": @(stride * slots), @"cold_pool_slots": @(slots),
+        @"cache_assisted": @(workingSet <= slc), @"vram_peak_mib": @(double(bytes) / MiB)
     });
 }
 extern "C" int sandrune_metal_abba(int argc, char **argv) {
     @autoreleasepool {
         try {
-            Args args(argc, argv,
-                      {"--invocation-id", "--op", "--device", "--source", "--source-b", "--tg", "--tg-b", "--bm", "--bm-b", "--bn",
-                       "--bn-b", "--m", "--n", "--k", "--quant", "--seed", "--cold-pool-mib", "--rounds",
-                       "--iters", "--simd-width", "--json-out"});
+            Args args(argc, argv, {"--invocation-id", "--op", "--device", "--source", "--source-b", "--tg", "--tg-b", "--bm", "--bm-b",
+                                   "--bn", "--bn-b", "--m", "--n", "--k", "--quant", "--seed", "--cold-pool-mib", "--rounds",
+                                   "--iters", "--simd-width", "--json-out"});
             string quant = args.args.at("--quant");
-            if (quant == "f16")
-                evaluate<_Float16>(args);
-            else if (quant == "f32")
-                evaluate<float>(args);
-            else
-                throw runtime_error("expected f16 or f32");
+            if (quant == "f16") evaluate<_Float16>(args);
+            else if (quant == "f32") evaluate<float>(args);
+            else throw runtime_error("expected f16 or f32");
             return 0;
-        } catch (const exception &e) {
-            fprintf(stderr, "%s\n", e.what());
-            return 1;
-        }
+        } catch (const exception &e) { fprintf(stderr, "%s\n", e.what()); return 1; }
     }
 }
 #ifndef SANDRUNE_EMBEDDED
