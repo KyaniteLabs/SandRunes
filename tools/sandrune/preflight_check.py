@@ -1084,6 +1084,23 @@ def check_python_hygiene(errors: list[str]) -> None:
     else:
         ok("tools/sandrune Python sources have no trailing whitespace")
 
+    ts = REPO / "tools/sandrune"
+    required_dirs = ("verifiers", "receipts", "tests", "lab")
+    missing_dirs = [d for d in required_dirs if not (ts / d).is_dir()]
+    stray_verifiers = sorted(p.name for p in ts.glob("verify_*.py") if p.name != "verify_formal.py")
+    stray_receipts = sorted(p.name for p in ts.glob("*receipt*.json"))
+    if missing_dirs or stray_verifiers or stray_receipts:
+        parts = []
+        if missing_dirs:
+            parts.append(f"missing dirs: {missing_dirs}")
+        if stray_verifiers:
+            parts.append(f"stray root verifiers (move to verifiers/): {stray_verifiers}")
+        if stray_receipts:
+            parts.append(f"stray root receipts (move to receipts/): {stray_receipts}")
+        fail(errors, "tools/sandrune package layout violation: " + "; ".join(parts))
+    else:
+        ok("tools/sandrune package layout contract clean (verifiers/, receipts/, tests/, lab/)")
+
 def _has_shared_guard_entry(fn: ast.FunctionDef | None, require_loopback_only: bool = False) -> bool:
     """Entry via the shared _guard_json_post prologue: either
     `body = self._guard_json_post(...)` + `if body is None: return`, or
