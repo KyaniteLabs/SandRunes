@@ -8,10 +8,6 @@ import stat
 import tempfile
 import unittest
 
-try:
-    from . import _test_support as _ts
-except ImportError:
-    import _test_support as _ts
 
 import code_mode  # noqa: E402
 

@@ -8,10 +8,6 @@ from pathlib import Path
 import tempfile
 import unittest
 
-try:
-    from . import _test_support as _ts
-except ImportError:
-    import _test_support as _ts
 
 import trace_harvester as th  # noqa: E402
 

@@ -8,10 +8,6 @@ import tempfile
 import unittest
 from pathlib import Path
 
-try:
-    from . import _test_support as _ts  # noqa: F401
-except ImportError:
-    import _test_support as _ts  # noqa: F401
 import session_store  # noqa: E402
 
 

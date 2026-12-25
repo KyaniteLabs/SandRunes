@@ -10,10 +10,6 @@ import threading
 import unittest
 from unittest import mock
 
-try:
-    from . import _test_support as _ts
-except ImportError:
-    import _test_support as _ts
 
 from tools.sandrune import code_mode, mesh_router
 

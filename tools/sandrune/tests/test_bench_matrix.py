@@ -11,10 +11,6 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-try:
-    from . import _test_support as _ts  # noqa: F401
-except ImportError:
-    import _test_support as _ts  # noqa: F401
 import bench_matrix as bm  # noqa: E402
 
 SAMPLE_LLAMA_BENCH_JSON = """

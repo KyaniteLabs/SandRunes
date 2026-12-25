@@ -18,10 +18,6 @@ from unittest import mock
 TOOLS_DIR = Path(__file__).resolve().parents[1]
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
-try:
-    from . import _test_support as _ts
-except ImportError:
-    import _test_support as _ts
 import distill_recipes as dr  # noqa: E402
 
 

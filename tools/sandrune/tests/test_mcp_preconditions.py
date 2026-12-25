@@ -9,10 +9,6 @@ import tempfile
 import unittest
 from unittest import mock
 
-try:
-    from . import _test_support as _ts
-except ImportError:
-    import _test_support as _ts
 
 import mcp_bridge  # noqa: E402
 

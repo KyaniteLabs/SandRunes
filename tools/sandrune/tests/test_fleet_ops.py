@@ -12,10 +12,6 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 
-try:
-    from . import _test_support as _ts  # noqa: F401
-except ImportError:
-    import _test_support as _ts  # noqa: F401
 import fleet_ops  # noqa: E402
 
 

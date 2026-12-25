@@ -6,10 +6,6 @@ from __future__ import annotations
 import random
 import unittest
 
-try:
-    from . import _test_support as _ts  # noqa: F401
-except ImportError:
-    import _test_support as _ts  # noqa: F401
 import corpus_ngram as cn  # noqa: E402
 
 

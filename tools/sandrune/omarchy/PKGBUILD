@@ -97,6 +97,9 @@ package() {
   install -dm755 "${pkgdir}/usr/share/sandrune/python/tools/sandrune/m3_geom_kv"
   install -dm755 "${pkgdir}/usr/share/sandrune/python/tools/sandrune/verify_spirv"
   install -Dm644 tools/sandrune/sandrune_common.py "${pkgdir}/usr/share/sandrune/python/tools/sandrune/sandrune_common.py"
+  install -Dm644 tools/sandrune/_core.py "${pkgdir}/usr/share/sandrune/python/tools/sandrune/_core.py"
+  install -Dm644 tools/sandrune/planner_base.py "${pkgdir}/usr/share/sandrune/python/tools/sandrune/planner_base.py"
+  install -Dm644 tools/sandrune/planner_catalogs.json "${pkgdir}/usr/share/sandrune/python/tools/sandrune/planner_catalogs.json"
   install -Dm644 tools/sandrune/model_recommender.py "${pkgdir}/usr/share/sandrune/python/tools/sandrune/model_recommender.py"
   install -Dm644 tools/sandrune/model_catalog.json "${pkgdir}/usr/share/sandrune/python/tools/sandrune/model_catalog.json"
   install -Dm644 tools/sandrune/roofline_ceiling.py "${pkgdir}/usr/share/sandrune/python/tools/sandrune/roofline_ceiling.py"
@@ -131,17 +134,20 @@ package() {
                 vk_roof_probe.cpp evolve/metal_runner.mm evolve/cuda_runner.cu evolve/vk_runner.cpp; do
     install -Dm644 "tools/sandrune/${source}" "${pkgdir}/usr/share/sandrune/python/tools/sandrune/${source}"
   done
-  for pyf in tools/sandrune/evolve/*.py; do
-    [[ "$(basename "$pyf")" == test_* ]] && continue
-    install -Dm644 "$pyf" "${pkgdir}/usr/share/sandrune/python/${pyf}"
+  for dataf in tools/sandrune/evolve/*.py tools/sandrune/evolve/*.json; do
+    [[ -f "$dataf" ]] || continue
+    [[ "$(basename "$dataf")" == test_* ]] && continue
+    install -Dm644 "$dataf" "${pkgdir}/usr/share/sandrune/python/${dataf}"
   done
-  for pyf in tools/sandrune/m3_geom_kv/*.py; do
-    [[ "$(basename "$pyf")" == test_* ]] && continue
-    install -Dm644 "$pyf" "${pkgdir}/usr/share/sandrune/python/${pyf}"
+  for dataf in tools/sandrune/m3_geom_kv/*.py tools/sandrune/m3_geom_kv/*.json; do
+    [[ -f "$dataf" ]] || continue
+    [[ "$(basename "$dataf")" == test_* ]] && continue
+    install -Dm644 "$dataf" "${pkgdir}/usr/share/sandrune/python/${dataf}"
   done
-  for pyf in tools/sandrune/verify_spirv/*.py; do
-    [[ "$(basename "$pyf")" == test_* ]] && continue
-    install -Dm644 "$pyf" "${pkgdir}/usr/share/sandrune/python/${pyf}"
+  for dataf in tools/sandrune/verify_spirv/*.py tools/sandrune/verify_spirv/*.json; do
+    [[ -f "$dataf" ]] || continue
+    [[ "$(basename "$dataf")" == test_* ]] && continue
+    install -Dm644 "$dataf" "${pkgdir}/usr/share/sandrune/python/${dataf}"
   done
 
   for shader in ggml/src/ggml-vulkan/vulkan-shaders/*.{comp,glsl}; do

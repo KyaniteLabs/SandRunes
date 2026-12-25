@@ -11,10 +11,6 @@ import random
 import unittest
 from unittest.mock import patch
 
-try:
-    from . import _test_support as _ts  # noqa: F401
-except ImportError:
-    import _test_support as _ts  # noqa: F401
 
 from tools.sandrune.lab import gdn_state_envelope as gdn  # noqa: E402
 import moe_capacity_flow as moe  # noqa: E402

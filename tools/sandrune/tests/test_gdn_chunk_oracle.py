@@ -8,10 +8,6 @@ import unittest
 
 import numpy as np
 
-try:
-    from . import _test_support as _ts  # noqa: F401
-except ImportError:
-    import _test_support as _ts  # noqa: F401
 from gdn_chunk_oracle import (  # noqa: E402
     GDNInputs,
     _solve_triangular_chunk,

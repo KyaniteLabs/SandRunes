@@ -15,8 +15,12 @@ except ImportError:
     import planner_base as _pb  # type: ignore[no-redef]
 
 SCHEMA = "sandrune.calib_harvest.v1"
-_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = tuple(
-    (re.compile(pat), repl) for pat, repl in _pb.load_planner_catalog("harvest_calib_corpus_secret_patterns")
+_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\b(?:sk|pk|ghp|gho|github_pat|AIza|xoxb|xoxp)[A-Za-z0-9_\-]{12,}\b"), "[REDACTED_TOKEN]"),
+    (re.compile(r"(?i)(api[_-]?key|token|secret|password)\s*[:=]\s*['\"]?[^\s'\",;]{8,}"), r"\1=[REDACTED]"),
+    (re.compile(r"\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b"), "100.64.0.1"),
+    (re.compile(r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b"), "user@example.invalid"),
+    (re.compile(r"/(?:Users|home)/[A-Za-z0-9._\-]+"), "/home/user"),
 )
 
 

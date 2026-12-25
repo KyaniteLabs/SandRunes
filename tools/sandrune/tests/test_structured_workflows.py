@@ -7,10 +7,6 @@ import threading
 import time
 import unittest
 
-try:
-    from . import _test_support as _ts
-except ImportError:
-    import _test_support as _ts
 
 from tools.sandrune import mesh_router
 from tools.sandrune.lab import d1_distiller

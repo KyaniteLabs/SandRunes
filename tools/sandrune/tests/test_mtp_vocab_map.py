@@ -14,10 +14,6 @@ import struct
 import tempfile
 import unittest
 
-try:
-    from . import _test_support as _ts
-except ImportError:
-    import _test_support as _ts
 
 from tools.sandrune.lab import build_mtp_vocab_map as bmv  # noqa: E402
 from tools.sandrune.lab.mtp_tvd_audit import apply_qwen4_vocab_limit_logits, build_prefix_subset, exact_tvd, softmax_1d, speculative_accept_prob, vocab_subset_metrics  # noqa: E402
