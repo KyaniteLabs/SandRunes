@@ -3521,6 +3521,9 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
         if origin_err is not None:
             self._send_json(origin_err[0], {"error": origin_err[1]})
             return
+        if path in ("/.well-known/oecp", "/v1/oecp/capabilities", "/v1/oecp/stats") or path.startswith("/.well-known/oecp/") or path == "/v1/oecp" or path.startswith("/v1/oecp/"):
+            self._handle_oecp(srv, path)
+            return
         if path == "/api/sessions" or path.startswith("/api/sessions/"):
             self._get_sessions(path)
             return
@@ -3653,6 +3656,75 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
         finally:
             srv.router.hub.unsubscribe(sub)
 
+    def _handle_oecp(self, srv: SandruneRouterHTTPServer, path: str) -> None:
+        ns_mod = _load_sibling_module("_sandrune_neuralsplice", "neuralsplice.py")
+        if ns_mod is None:
+            self._send_json(501, {"error": {"code": 1, "name": "OECP_ERR_UNSUPPORTED", "message": "neuralsplice module unavailable"}})
+            return
+        if self.command == "GET" and path in ("/.well-known/oecp", "/v1/oecp/capabilities"):
+            topo = dict(srv.get_topology())
+            nodes = list(topo.get("nodes") or [])
+            ids: list[str] = []
+            if srv.policy_router is not None:
+                ids.extend(["auto", "sandrunes-auto"])
+            for m in self._serving_models(nodes, include_active=False):
+                if m not in ids:
+                    ids.append(m)
+            host_hdr = (self.headers.get("Host") or "").strip()
+            base_url = f"http://{host_hdr}" if host_hdr else f"http://127.0.0.1:{srv.server_address[1]}"
+            self._send_json(200, ns_mod.build_router_oecp_capabilities(base_url, ids, serving_online=_topology_has_serving(topo)))
+            return
+        if self.command == "GET" and path == "/v1/oecp/stats":
+            kpi = srv.router.hub.kpi_summary()
+            self._send_json(200, ns_mod.build_router_oecp_stats(
+                requests_total=int(kpi.get("window_calls") or 0),
+                prefill_tokens_total=int(kpi.get("prompt_tokens") or 0),
+                decode_tokens_total=int(kpi.get("completion_tokens") or 0),
+                prefix_tokens_reused=int(kpi.get("cached_tokens") or 0),
+            ))
+            return
+        self._send_json(501, ns_mod.error_payload(
+            ns_mod.OecpStatus.OECP_ERR_UNSUPPORTED,
+            f"sandrune-router implements OECP-1 L0 only; {self.command} {path} is not supported",
+        ))
+
+    def _reject_unsupported_oecp(self, path: str) -> bool:
+        if not (path == "/.well-known/oecp" or path.startswith("/.well-known/oecp/") or path == "/v1/oecp" or path.startswith("/v1/oecp/")):
+            return False
+        ns_mod = _load_sibling_module("_sandrune_neuralsplice", "neuralsplice.py")
+        if ns_mod is not None:
+            payload = ns_mod.error_payload(
+                ns_mod.OecpStatus.OECP_ERR_UNSUPPORTED,
+                f"sandrune-router implements OECP-1 L0 only; {self.command} {path} is not supported",
+            )
+        else:
+            payload = {"error": {"code": 1, "name": "OECP_ERR_UNSUPPORTED", "message": "unsupported OECP operation"}}
+        self._send_json(501, payload)
+        return True
+
+    def do_PUT(self) -> None:
+        self._do_other_oecp()
+
+    def do_DELETE(self) -> None:
+        self._do_other_oecp()
+
+    def do_PATCH(self) -> None:
+        self._do_other_oecp()
+
+    def _do_other_oecp(self) -> None:
+        if not self._authorized():
+            code, payload = self._last_auth_error or (401, {"error": "unauthorized"})
+            self._send_json(code, payload)
+            return
+        origin_err = self._check_request_origin(is_post=True)
+        if origin_err is not None:
+            self._send_json(origin_err[0], {"error": origin_err[1]})
+            return
+        path = self.path.split("?", 1)[0]
+        if self._reject_unsupported_oecp(path):
+            return
+        self._send_json(405, {"error": "method_not_allowed"})
+
     # ------------------------------------------------------------------ POST handlers
 
     def do_POST(self) -> None:
@@ -3666,6 +3738,8 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
             return
         srv: SandruneRouterHTTPServer = self.server  # type: ignore[assignment]
         path = self.path.split("?", 1)[0]
+        if self._reject_unsupported_oecp(path):
+            return
         raw_len = (self.headers.get("Content-Length") or "").strip()
         if not raw_len.isascii() or not raw_len.isdigit():
             self._send_json(400, {"error": "invalid_content_length"})
