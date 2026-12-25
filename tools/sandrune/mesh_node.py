@@ -354,11 +354,7 @@ def detect_local_interconnects() -> tuple[bool, list[dict[str, str]]]:
                 has_rdma = True
                 lan_ip_ib = mesh.detect_primary_lan_ip()
                 if lan_ip_ib:
-                    interfaces.append({
-                        "kind": "rdma",
-                        "ip": lan_ip_ib,
-                        "label": _sanitize_text(devs[0], 32),
-                    })
+                    interfaces.append({"kind": "rdma", "ip": lan_ip_ib, "label": _sanitize_text(devs[0], 32)})
         except OSError:
             pass
     if platform.system() == "Darwin":
@@ -818,12 +814,7 @@ class NodeRpcManager:
                 if _tcp_port_open(probe_host, port, timeout_s=0.15):
                     alive = True
                     break
-        return {
-            "active": alive,
-            "port": port,
-            "cache_enabled": cache_en,
-            "device": dev,
-        }
+        return {"active": alive, "port": port, "cache_enabled": cache_en, "device": dev}
 
     def start(
         self,
@@ -1364,11 +1355,7 @@ def render_systemd_unit(
     if node_name:
         parts.extend(["--name", _sanitize_text(node_name, 48)])
     exec_line = " ".join(f'"{_systemd_escape(p)}"' for p in parts)
-    service_body = [
-        f"ExecStart={exec_line}\n",
-        "Restart=on-failure\n",
-        "RestartSec=3\n",
-    ]
+    service_body = [f"ExecStart={exec_line}\n", "Restart=on-failure\n", "RestartSec=3\n"]
     # Model/RPC control needs room beyond the 128M beacon-only budget: keep the
     # whole cgroup reachable for clean teardown instead of capping and killing it.
     if allow_control:

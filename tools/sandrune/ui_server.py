@@ -15,6 +15,7 @@ same-origin POSTs on loopback only.
 from __future__ import annotations
 
 import functools
+import gzip
 import hashlib
 import hmac
 import http.client
@@ -62,12 +63,7 @@ CODE_SESSION_ID_MAX_LEN = 128
 CODE_EXEC_FIELDS = frozenset({"code", "timeout_s", "allow_chat", "allow_mcp", "server_url", "session_id"})
 CODE_AGENT_FIELDS = frozenset({"goal", "server_url", "model", "max_turns", "timeout_s", "allow_chat", "allow_mcp", "session_id"})
 CODE_MODULE_FILENAME = "code_mode.py"
-CODE_MODULE_REQUIRED_FUNCS = (
-    "get_sdk_manifest",
-    "build_default_host_handlers",
-    "execute_code",
-    "run_agent_loop",
-)
+CODE_MODULE_REQUIRED_FUNCS = ("get_sdk_manifest", "build_default_host_handlers", "execute_code", "run_agent_loop")
 _CODE_MODULE_FALLBACK_DIRS: tuple[str, ...] = (
     "/usr/share/sandrune/python/tools/sandrune",
     "/opt/sandrune/share/sandrune/python/tools/sandrune",
@@ -1063,12 +1059,7 @@ class LiveProbeProvider:
             "total": float(mem_st.get("total_gib") or 0.0),
             "available": float(mem_st.get("available_gib") or 0.0),
         }
-        vram_guard: dict[str, Any] = {
-            "backend": "uma",
-            "total_gib": None,
-            "free_gib": None,
-            "gtt_free_gib": None,
-        }
+        vram_guard: dict[str, Any] = {"backend": "uma", "total_gib": None, "free_gib": None, "gtt_free_gib": None}
         if mem_st.get("vram_total_gib") is not None:
             vram_guard["backend"] = str(mem_st.get("vram_backend") or "uma")
             vram_guard["total_gib"] = mem_st.get("vram_total_gib")
@@ -1191,10 +1182,7 @@ class LiveProbeProvider:
                     "text": sanitize_text(ref["note"]),
                     "summary": sanitize_text(f"{ref['device']} \u00b7 {ref['note']}"),
                 })
-        return {
-            "machines": machines,
-            "slc_note": "*SLC marks effective rates assisted by the system-level cache.",
-        }
+        return {"machines": machines, "slc_note": "*SLC marks effective rates assisted by the system-level cache."}
 
     def get_peers(self, *, refresh: bool = False) -> dict[str, Any]:
         mesh_mod = _load_mesh_module()
@@ -1225,11 +1213,7 @@ class LiveProbeProvider:
             p_copy["is_utility"] = util
             p_copy["chat_eligible"] = not util
             enriched_peers.append(p_copy)
-        return {
-            "peers": enriched_peers,
-            "count": len(enriched_peers),
-            "service_type": mesh_mod.MESH_SERVICE_TYPE,
-        }
+        return {"peers": enriched_peers, "count": len(enriched_peers), "service_type": mesh_mod.MESH_SERVICE_TYPE}
 
     def add_peer(
         self,
@@ -1730,6 +1714,10 @@ class _SandruneUIHTTPServer(http.server.ThreadingHTTPServer):
         self.stt_lock = threading.Lock()
         self.stt_sessions = {}
         self.index_html = index_html
+        self.index_html_gz = gzip.compress(index_html, compresslevel=6)
+        self.index_etag = '"' + hashlib.sha256(index_html).hexdigest()[:16] + '"'
+        self._api_cache_lock = threading.Lock()
+        self._api_cache: dict[str, tuple[float, bytes]] = {}
         self.provider = provider
         self.allow_tailnet = bool(allow_tailnet)
         self.auth_token = auth_token
@@ -1838,45 +1826,42 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         return
 
-    def _send_bytes(
-        self,
-        status_code: int,
-        content_type: str,
-        body: bytes,
-        head_only: bool = False,
-        extra_headers: dict[str, str] | None = None,
-    ) -> None:
+    def _send_bytes(self, status_code: int, content_type: str, body: bytes, head_only: bool = False, extra_headers: dict[str, str] | None = None) -> None:
         self.send_response(status_code)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Content-Security-Policy", UI_CSP_HEADER)
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("X-Frame-Options", "SAMEORIGIN")
-        self.send_header("Referrer-Policy", "no-referrer")
-        if extra_headers:
-            for k, v in extra_headers.items():
-                self.send_header(k, v)
+        for k, v in (
+            ("Content-Type", content_type), ("Content-Length", str(len(body))), ("Cache-Control", "no-store"),
+            ("Content-Security-Policy", UI_CSP_HEADER), ("X-Content-Type-Options", "nosniff"),
+            ("X-Frame-Options", "SAMEORIGIN"), ("Referrer-Policy", "no-referrer"),
+        ):
+            self.send_header(k, v)
+        for k, v in (extra_headers or {}).items():
+            self.send_header(k, v)
         self.send_header("Connection", "close")
         self.end_headers()
         if not head_only:
             self.wfile.write(body)
 
-    def _send_json(
-        self,
-        status_code: int,
-        obj: Any,
-        head_only: bool = False,
-        extra_headers: dict[str, str] | None = None,
-    ) -> None:
+    def _send_json(self, status_code: int, obj: Any, head_only: bool = False, extra_headers: dict[str, str] | None = None) -> None:
         body = json.dumps(obj, sort_keys=True, ensure_ascii=True, allow_nan=False).encode("utf-8")
-        self._send_bytes(
-            status_code,
-            "application/json; charset=utf-8",
-            body,
-            head_only=head_only,
-            extra_headers=extra_headers,
-        )
+        self._send_bytes(status_code, "application/json; charset=utf-8", body, head_only=head_only, extra_headers=extra_headers)
+
+    def _invalidate_api_cache(self) -> None:
+        srv: _SandruneUIHTTPServer = self.server  # type: ignore[assignment]
+        with srv._api_cache_lock:
+            srv._api_cache.clear()
+
+    def _send_cached_json(self, cache_key: str, builder: Callable[[], Any], head_only: bool = False, ttl_s: float = 1.0) -> None:
+        srv: _SandruneUIHTTPServer = self.server  # type: ignore[assignment]
+        now = time.monotonic()
+        with srv._api_cache_lock:
+            hit = srv._api_cache.get(cache_key)
+            if hit is not None and (now - hit[0]) < ttl_s:
+                self._send_bytes(200, "application/json; charset=utf-8", hit[1], head_only=head_only, extra_headers={"X-Sandrune-Cache": "HIT"})
+                return
+        body = json.dumps(builder(), sort_keys=True, ensure_ascii=True, allow_nan=False).encode("utf-8")
+        with srv._api_cache_lock:
+            srv._api_cache[cache_key] = (now, body)
+        self._send_bytes(200, "application/json; charset=utf-8", body, head_only=head_only, extra_headers={"X-Sandrune-Cache": "MISS"})
 
     def _peer_allowed(self) -> bool:
         srv: _SandruneUIHTTPServer = self.server  # type: ignore[assignment]
@@ -1945,11 +1930,7 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
                 srv.token_store.reset_ip(peer_ip)
                 return None
             srv.token_store.record_failure(peer_ip)
-            return 401, {
-                "error": "auth_required",
-                "auth_required": True,
-                "detail": "UI bearer token required",
-            }
+            return 401, {"error": "auth_required", "auth_required": True, "detail": "UI bearer token required"}
         raw_cookie = self.headers.get("Cookie") or ""
         if raw_cookie:
             jar = http.cookies.SimpleCookie()
@@ -1967,11 +1948,7 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
                 "detail": "Too many failed auth attempts; wait 60s",
                 "auth_required": True,
             }
-        return 401, {
-            "error": "auth_required",
-            "auth_required": True,
-            "detail": "UI bearer token required",
-        }
+        return 401, {"error": "auth_required", "auth_required": True, "detail": "UI bearer token required"}
 
     def _is_tailnet_authenticated(self) -> bool:
         return self._check_tailnet_auth() is None
@@ -2009,7 +1986,13 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
         srv: _SandruneUIHTTPServer = self.server  # type: ignore[assignment]
         try:
             if route in ("/", "/index.html"):
-                self._send_bytes(200, "text/html; charset=utf-8", srv.index_html, head_only=head_only)
+                inm = (self.headers.get("If-None-Match") or "").strip()
+                if inm and inm == srv.index_etag:
+                    self._send_bytes(304, "text/html; charset=utf-8", b"", head_only=True, extra_headers={"ETag": srv.index_etag, "Vary": "Accept-Encoding"})
+                elif "gzip" in (self.headers.get("Accept-Encoding") or "").lower():
+                    self._send_bytes(200, "text/html; charset=utf-8", srv.index_html_gz, head_only=head_only, extra_headers={"Content-Encoding": "gzip", "ETag": srv.index_etag, "Vary": "Accept-Encoding"})
+                else:
+                    self._send_bytes(200, "text/html; charset=utf-8", srv.index_html, head_only=head_only, extra_headers={"ETag": srv.index_etag, "Vary": "Accept-Encoding"})
             elif route == "/api/health":
                 self._send_json(200, {
                     "ok": True,
@@ -2102,11 +2085,13 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
                     return
                 self._send_json(200, data, head_only=head_only)
             elif route == "/api/status":
-                self._send_json(200, srv.provider.get_status(), head_only=head_only)
+                self._send_cached_json("status", srv.provider.get_status, head_only=head_only)
             elif route == "/api/models":
-                self._send_json(200, srv.provider.get_models(), head_only=head_only)
+                self._send_cached_json("models", srv.provider.get_models, head_only=head_only)
             elif route == "/api/fleet":
-                self._send_json(200, srv.provider.get_fleet(), head_only=head_only)
+                self._send_cached_json("fleet", srv.provider.get_fleet, head_only=head_only)
+            elif route == "/api/state":
+                self._send_cached_json("state", lambda: {"status": srv.provider.get_status(), "models": srv.provider.get_models(), "fleet": srv.provider.get_fleet()}, head_only=head_only)
             elif route == "/api/peers":
                 qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
                 refresh = (qs.get("refresh") or ["0"])[0].strip().lower() in ("1", "true", "yes")
@@ -2289,11 +2274,7 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
         try:
             self._send_json(
                 int(code),
-                {
-                    "error": "http_error",
-                    "code": int(code),
-                    "detail": sanitize_text(message or "Request error"),
-                },
+                {"error": "http_error", "code": int(code), "detail": sanitize_text(message or "Request error")},
                 head_only=head_only,
                 extra_headers=extra,
             )
@@ -2324,10 +2305,7 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
             detail = f"{'POST' if is_post else 'Requests'} require a matching Host header for this port"
             raise _RequestError(403, "forbidden_host", detail)
         origin = (self.headers.get("Origin") or "").strip().lower()
-        allowed_origins = {
-            f"http://{host_hdr}",
-            f"http://{_normalize_origin_host('http', host_hdr)}",
-        }
+        allowed_origins = {f"http://{host_hdr}", f"http://{_normalize_origin_host('http', host_hdr)}"}
         if origin and origin not in allowed_origins:
             raise _RequestError(403, "forbidden_origin", f"Cross-origin {label} is not allowed")
         sec_fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
@@ -2658,6 +2636,7 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
         body = self._guard_json_post(16 * 1024, loopback_only=False)
         if body is None:
             return
+        self._invalidate_api_cache()
         try:
             srv: _SandruneUIHTTPServer = self.server  # type: ignore[assignment]
             code, payload = srv.provider.apply_mesh_control(body)
@@ -2752,6 +2731,7 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
     def _handle_sessions_post(self, route: str) -> None:
         if self._guard_json_post(0, loopback_only=False, read_body=False) is None:
             return
+        self._invalidate_api_cache()
         try:
             ss_mod = _load_session_store()
             if ss_mod is None:
@@ -2780,6 +2760,7 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
         body = self._guard_json_post(CODE_MAX_BODY_BYTES, loopback_only=False)
         if body is None:
             return
+        self._invalidate_api_cache()
         try:
             _reject_unknown_fields(
                 body,

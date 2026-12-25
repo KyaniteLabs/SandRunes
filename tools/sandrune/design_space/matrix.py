@@ -1,15 +1,5 @@
 #!/usr/bin/env python3
-"""
-Live MECE Design-Space Matrix & Wave 1 Math Prototype Receipt Builder (Track B.2 / PR #17 Prep).
-
-Builds and validates two deterministic, RFC 8259 strict JSON artifacts:
-  1. wave1_receipt.json: empirical CPU-only benchmarks for all 4 Wave 1 prototypes
-     (#125 dependent_rounding, #325+Crouzeix stability_cert, discrepancy_quant
-      heuristic inspired by #097/DiscQuant, DeepSelect+#131+#113 routing_topk_lab).
-  2. design_space_matrix.json: live MECE ledger of all 8 SandRunes mathematical axes
-     plus PURE_MATH_NON_TRANSFERABLE, tracking implemented PR #14/#15/#16/#17 items,
-     Wave 1 candidates, pre-registered pass/kill gates, and the symmetric Wave 1
-     pairwise Composition Matrix {SYNERGY, ORTHOGONAL, CONFLICT}.
+"""Live MECE Design-Space Matrix & Wave 1 Math Prototype Receipt Builder.
 
 Usage:
   python3 tools/sandrune/design_space/matrix.py --write-artifacts
@@ -30,12 +20,7 @@ if __package__ in (None, ""):
     _REPO_ROOT = Path(__file__).resolve().parents[3]
     if str(_REPO_ROOT) not in sys.path:
         sys.path.insert(0, str(_REPO_ROOT))
-    from tools.sandrune.design_space import (
-        dependent_rounding,
-        discrepancy_quant,
-        routing_topk_lab,
-        stability_cert,
-    )
+    from tools.sandrune.design_space import dependent_rounding, discrepancy_quant, routing_topk_lab, stability_cert
     from tools.sandrune.design_space._common import (
         SCHEMA_VERSION,
         VALID_COMPOSITION_TAGS,
@@ -44,12 +29,7 @@ if __package__ in (None, ""):
     )
 else:
     from . import dependent_rounding, discrepancy_quant, routing_topk_lab, stability_cert
-    from ._common import (
-        SCHEMA_VERSION,
-        VALID_COMPOSITION_TAGS,
-        VALID_VERDICTS,
-        serialize_json_strict,
-    )
+    from ._common import SCHEMA_VERSION, VALID_COMPOSITION_TAGS, VALID_VERDICTS, serialize_json_strict
 
 DEFAULT_DIR = Path(__file__).resolve().parent
 MATRIX_FILENAME = "design_space_matrix.json"
@@ -102,16 +82,55 @@ _PAIRWISE_COMPOSITION_SPECS: dict[tuple[str, str], tuple[str, str]] = {
     ),
 }
 
+_PICK_125 = (
+    "regime", "bits", "pdr_conservation_rate", "pdr_iso_mse_gain_vs_rtn_pct",
+    "pdr_smooth_mse_gain_vs_rtn_pct", "pdr_smooth_mse_gain_vs_isr_pct",
+    "pdr_cos_err_gain_vs_rtn_pct", "pdr_cos_err_gain_vs_isr_pct", "verdict",
+)
+_PICK_325 = (
+    "regime", "W_Phi_lower", "W_Phi_upper", "rho_Phi", "norm_Phi_T1",
+    "is_asymptotically_stable", "is_crouzeix_power_bounded",
+    "is_norm_contractive", "peak_empirical_norm", "verdict",
+)
+_PICK_097 = (
+    "regime", "bits", "gsw_proj_reduction_vs_rtn_pct",
+    "gsw_proj_reduction_vs_greedy_pct", "gsw_l2_ratio_vs_rtn", "verdict",
+)
+
+
+def _it(item_id: str, pr: str, status: str, artifact: str, summary: str) -> dict[str, str]:
+    return {"item_id": item_id, "pr": pr, "status": status, "artifact": artifact, "summary": summary}
+
+
+def _ax(
+    axis_id: str,
+    title: str,
+    domain: str,
+    items: list[dict[str, str]],
+    wave1_candidates: list[str],
+    pre_registered_gate: str,
+) -> dict[str, Any]:
+    return {
+        "axis_id": axis_id,
+        "title": title,
+        "domain": domain,
+        "items": items,
+        "wave1_candidates": wave1_candidates,
+        "pre_registered_gate": pre_registered_gate,
+    }
+
+
+def _pick(row: dict[str, Any], keys: tuple[str, ...]) -> dict[str, Any]:
+    return {k: row[k] for k in keys}
+
 
 def validate_no_nonfinite_recursive(obj: Any, path: str = "root") -> None:
     """Recursively reject NaN or Inf floats anywhere in a JSON-serializable payload."""
-    if isinstance(obj, bool):
+    if isinstance(obj, bool) or isinstance(obj, (int, str)) or obj is None:
         return
     if isinstance(obj, float):
         if not math.isfinite(obj):
             raise ValueError(f"Non-finite float at {path}: {obj!r}")
-        return
-    if isinstance(obj, int) or isinstance(obj, str) or obj is None:
         return
     if isinstance(obj, (list, tuple)):
         for idx, item in enumerate(obj):
@@ -134,27 +153,23 @@ def _sha256_canonical(payload: dict[str, Any]) -> str:
 
 def build_wave1_receipt() -> dict[str, Any]:
     """Run all 4 deterministic CPU-only Wave 1 math prototypes and package receipt."""
-    r125 = dependent_rounding.run_benchmark()
-    r325 = stability_cert.run_benchmark()
-    r097 = discrepancy_quant.run_benchmark()
-    r_moe = routing_topk_lab.run_benchmark()
-
-    prototypes = [r125, r325, r097, r_moe]
+    prototypes = [
+        dependent_rounding.run_benchmark(),
+        stability_cert.run_benchmark(),
+        discrepancy_quant.run_benchmark(),
+        routing_topk_lab.run_benchmark(),
+    ]
     verdict_counts = {
-        "PASS": sum(1 for p in prototypes if p["overall_verdict"] == "PASS"),
-        "MIXED": sum(1 for p in prototypes if p["overall_verdict"] == "MIXED"),
-        "KILL": sum(1 for p in prototypes if p["overall_verdict"] == "KILL"),
+        v: sum(1 for p in prototypes if p["overall_verdict"] == v)
+        for v in ("PASS", "MIXED", "KILL")
     }
-
     body: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "track": "Track B.2 (PR #17 Prep)",
         "base_commit": BASE_COMMIT,
         "execution_mode": "cpu_only_pure_python_stdlib",
         "verdict_counts": verdict_counts,
-        "prototypes": {
-            p["prototype_id"]: p for p in prototypes
-        },
+        "prototypes": {p["prototype_id"]: p for p in prototypes},
     }
     validate_no_nonfinite_recursive(body, "wave1_receipt")
     body["payload_sha256"] = _sha256_canonical(body)
@@ -163,16 +178,11 @@ def build_wave1_receipt() -> dict[str, Any]:
 
 def _build_composition_matrix() -> dict[str, Any]:
     """Construct symmetric 4x4 Wave 1 pairwise Composition Matrix."""
-    matrix: dict[str, dict[str, dict[str, str]]] = {
-        pid: {} for pid in WAVE1_PROTOTYPE_IDS
-    }
+    matrix: dict[str, dict[str, dict[str, str]]] = {pid: {} for pid in WAVE1_PROTOTYPE_IDS}
     for i, pa in enumerate(WAVE1_PROTOTYPE_IDS):
         for j, pb in enumerate(WAVE1_PROTOTYPE_IDS):
             if i == j:
-                matrix[pa][pb] = {
-                    "relation": "ORTHOGONAL",
-                    "rationale": "Self-identity entry (single prototype).",
-                }
+                rel, rationale = "ORTHOGONAL", "Self-identity entry (single prototype)."
             else:
                 key = (pa, pb) if (pa, pb) in _PAIRWISE_COMPOSITION_SPECS else (pb, pa)
                 if key not in _PAIRWISE_COMPOSITION_SPECS:
@@ -180,10 +190,7 @@ def _build_composition_matrix() -> dict[str, Any]:
                 rel, rationale = _PAIRWISE_COMPOSITION_SPECS[key]
                 if rel not in VALID_COMPOSITION_TAGS:
                     raise ValueError(f"Invalid composition relation {rel!r}")
-                matrix[pa][pb] = {
-                    "relation": rel,
-                    "rationale": rationale,
-                }
+            matrix[pa][pb] = {"relation": rel, "rationale": rationale}
     return {
         "prototypes": list(WAVE1_PROTOTYPE_IDS),
         "allowed_relations": sorted(VALID_COMPOSITION_TAGS),
@@ -196,7 +203,6 @@ def _verify_receipt_digest_and_structure(receipt: dict[str, Any]) -> dict[str, A
     if not isinstance(receipt, dict):
         raise ValueError(f"receipt must be a dict, got {type(receipt).__name__}")
     validate_no_nonfinite_recursive(receipt, "receipt")
-
     claimed_sha = receipt.get("payload_sha256")
     if not isinstance(claimed_sha, str) or len(claimed_sha) != 64:
         raise ValueError(f"receipt missing valid 64-char payload_sha256: {claimed_sha!r}")
@@ -206,26 +212,34 @@ def _verify_receipt_digest_and_structure(receipt: dict[str, Any]) -> dict[str, A
         raise ValueError(f"receipt payload_sha256 is not hex: {claimed_sha!r}") from exc
     if claimed_sha != claimed_sha.lower():
         raise ValueError(f"receipt payload_sha256 must be lowercase hex: {claimed_sha!r}")
-
     body = {k: v for k, v in receipt.items() if k != "payload_sha256"}
     expected_sha = _sha256_canonical(body)
     if claimed_sha != expected_sha:
-        raise ValueError(
-            f"receipt payload_sha256 mismatch: claimed={claimed_sha} != expected={expected_sha}"
-        )
-
+        raise ValueError(f"receipt payload_sha256 mismatch: claimed={claimed_sha} != expected={expected_sha}")
     protos = receipt.get("prototypes")
     if not isinstance(protos, dict):
         raise ValueError("receipt.prototypes must be a dict")
     for pid in WAVE1_PROTOTYPE_IDS:
-        if pid not in protos or not isinstance(protos[pid], dict):
+        p_doc = protos.get(pid)
+        if not isinstance(p_doc, dict):
             raise ValueError(f"receipt.prototypes missing valid entry for {pid!r}")
-        p_doc = protos[pid]
         if p_doc.get("overall_verdict") not in VALID_VERDICTS:
             raise ValueError(f"receipt.prototypes[{pid!r}] invalid overall_verdict: {p_doc.get('overall_verdict')!r}")
         if p_doc.get("axis") not in EIGHT_MATH_AXES:
             raise ValueError(f"receipt.prototypes[{pid!r}] invalid axis: {p_doc.get('axis')!r}")
     return protos
+
+
+def _wave1_entry(pid: str, module: str, proto: dict[str, Any], key_metrics: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "prototype_id": pid,
+        "module": module,
+        "axis": proto["axis"],
+        "pr_track": "PR #17 Prep (Track B.2)",
+        "pre_registered_bar": proto["pre_registered_bar"],
+        "verdict": proto["overall_verdict"],
+        "key_metrics": key_metrics,
+    }
 
 
 def _extract_wave1_summary(receipt: dict[str, Any]) -> list[dict[str, Any]]:
@@ -234,89 +248,35 @@ def _extract_wave1_summary(receipt: dict[str, Any]) -> list[dict[str, Any]]:
     p325 = protos["wave1_325_stability_cert"]
     p097 = protos["wave1_097_discrepancy_quant"]
     pmoe = protos["wave1_routing_topk_lab"]
-
     return [
-        {
-            "prototype_id": "wave1_125_dependent_rounding",
-            "module": "tools/sandrune/design_space/dependent_rounding.py",
-            "axis": p125["axis"],
-            "pr_track": "PR #17 Prep (Track B.2)",
-            "pre_registered_bar": p125["pre_registered_bar"],
-            "verdict": p125["overall_verdict"],
-            "key_metrics": {
-                "runs": [
-                    {
-                        "regime": r["regime"],
-                        "bits": r["bits"],
-                        "pdr_conservation_rate": r["pdr_conservation_rate"],
-                        "pdr_iso_mse_gain_vs_rtn_pct": r["pdr_iso_mse_gain_vs_rtn_pct"],
-                        "pdr_smooth_mse_gain_vs_rtn_pct": r["pdr_smooth_mse_gain_vs_rtn_pct"],
-                        "pdr_smooth_mse_gain_vs_isr_pct": r["pdr_smooth_mse_gain_vs_isr_pct"],
-                        "pdr_cos_err_gain_vs_rtn_pct": r["pdr_cos_err_gain_vs_rtn_pct"],
-                        "pdr_cos_err_gain_vs_isr_pct": r["pdr_cos_err_gain_vs_isr_pct"],
-                        "verdict": r["verdict"],
-                    }
-                    for r in p125["runs"]
-                ]
-            },
-        },
-        {
-            "prototype_id": "wave1_325_stability_cert",
-            "module": "tools/sandrune/design_space/stability_cert.py",
-            "axis": p325["axis"],
-            "pr_track": "PR #17 Prep (Track B.2)",
-            "pre_registered_bar": p325["pre_registered_bar"],
-            "verdict": p325["overall_verdict"],
-            "key_metrics": {
+        _wave1_entry(
+            "wave1_125_dependent_rounding",
+            "tools/sandrune/design_space/dependent_rounding.py",
+            p125,
+            {"runs": [_pick(r, _PICK_125) for r in p125["runs"]]},
+        ),
+        _wave1_entry(
+            "wave1_325_stability_cert",
+            "tools/sandrune/design_space/stability_cert.py",
+            p325,
+            {
                 "gdn_contraction_verified": p325["surfaces"][0]["contraction_envelope_verified"],
                 "gdn_blowup_detected": p325["surfaces"][0]["blowup_boundary_detected"],
                 "kloop_crouzeix_violations": p325["surfaces"][1]["crouzeix_bound_violations"],
-                "kloop_regimes": [
-                    {
-                        "regime": reg["regime"],
-                        "W_Phi_lower": reg["W_Phi_lower"],
-                        "W_Phi_upper": reg["W_Phi_upper"],
-                        "rho_Phi": reg["rho_Phi"],
-                        "norm_Phi_T1": reg["norm_Phi_T1"],
-                        "is_asymptotically_stable": reg["is_asymptotically_stable"],
-                        "is_crouzeix_power_bounded": reg["is_crouzeix_power_bounded"],
-                        "is_norm_contractive": reg["is_norm_contractive"],
-                        "peak_empirical_norm": reg["peak_empirical_norm"],
-                        "verdict": reg["verdict"],
-                    }
-                    for reg in p325["surfaces"][1]["regimes"]
-                ],
+                "kloop_regimes": [_pick(reg, _PICK_325) for reg in p325["surfaces"][1]["regimes"]],
             },
-        },
-        {
-            "prototype_id": "wave1_097_discrepancy_quant",
-            "module": "tools/sandrune/design_space/discrepancy_quant.py",
-            "axis": p097["axis"],
-            "pr_track": "PR #17 Prep (Track B.2)",
-            "pre_registered_bar": p097["pre_registered_bar"],
-            "verdict": p097["overall_verdict"],
-            "key_metrics": {
-                "runs": [
-                    {
-                        "regime": r["regime"],
-                        "bits": r["bits"],
-                        "gsw_proj_reduction_vs_rtn_pct": r["gsw_proj_reduction_vs_rtn_pct"],
-                        "gsw_proj_reduction_vs_greedy_pct": r["gsw_proj_reduction_vs_greedy_pct"],
-                        "gsw_l2_ratio_vs_rtn": r["gsw_l2_ratio_vs_rtn"],
-                        "verdict": r["verdict"],
-                    }
-                    for r in p097["runs"]
-                ]
-            },
-        },
-        {
-            "prototype_id": "wave1_routing_topk_lab",
-            "module": "tools/sandrune/design_space/routing_topk_lab.py",
-            "axis": pmoe["axis"],
-            "pr_track": "PR #17 Prep (Track B.2)",
-            "pre_registered_bar": pmoe["pre_registered_bar"],
-            "verdict": pmoe["overall_verdict"],
-            "key_metrics": {
+        ),
+        _wave1_entry(
+            "wave1_097_discrepancy_quant",
+            "tools/sandrune/design_space/discrepancy_quant.py",
+            p097,
+            {"runs": [_pick(r, _PICK_097) for r in p097["runs"]]},
+        ),
+        _wave1_entry(
+            "wave1_routing_topk_lab",
+            "tools/sandrune/design_space/routing_topk_lab.py",
+            pmoe,
+            {
                 "configs": [
                     {
                         "n_experts": cfg["n_experts"],
@@ -328,284 +288,129 @@ def _extract_wave1_summary(receipt: dict[str, Any]) -> list[dict[str, Any]]:
                     for cfg in pmoe["runs"]
                 ]
             },
-        },
+        ),
     ]
 
 
 def build_design_space_matrix(receipt: dict[str, Any]) -> dict[str, Any]:
     """Build the MECE 8-axis + PURE_MATH_NON_TRANSFERABLE ledger linked to verified wave1_receipt."""
     protos = _verify_receipt_digest_and_structure(receipt)
+    wstatus = lambda pid: f"wave1_{protos[pid]['overall_verdict'].lower()}"  # noqa: E731
 
-    mece_axes: list[dict[str, Any]] = [
-        {
-            "axis_id": "AXIS_1_SUB4BIT_QUANT_AND_DISCREPANCY",
-            "title": "Sub-4-Bit Quantization, FWHT Rotation & Discrepancy Rounding",
-            "domain": "1-4 bit block encodings, SoA superblocks, FWHT preconditioning, dependent & discrepancy rounding.",
-            "items": [
-                {
-                    "item_id": "q1_0_sb8_popcnt",
-                    "pr": "PR #4 / v0.5",
-                    "status": "implemented",
-                    "artifact": "ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q1_0_pc.comp",
-                    "summary": "Zero-pcw two's-complement bit-plane popcount matvec on 144B SB8 blocks.",
-                },
-                {
-                    "item_id": "v07_soa_fwht_h64",
-                    "pr": "PR #7 / PR #8 / PR #11",
-                    "status": "implemented",
-                    "artifact": "tools/sandrune/verify_fwht_kq.py",
-                    "summary": (
-                        "Cross-vendor Q4_0_SB8, IQ4_NL_SB8, MXFP4_SB16 SoA + H64 FWHT "
-                        "(binary-transform families #076, #130, #179, #238, #379; not #005 Catalan)."
-                    ),
-                },
-                {
-                    "item_id": "m3_skvp_v1",
-                    "pr": "PR #10",
-                    "status": "implemented",
-                    "artifact": "tools/sandrune/m3_geom_kv/codecs.py",
-                    "summary": "Equilibrated geometric KV SKVP v1 and SPH3/2 codecs.",
-                },
-                {
-                    "item_id": "wave1_125_dependent_rounding",
-                    "pr": "PR #17 Prep (Track B.2)",
-                    "status": f"wave1_{protos['wave1_125_dependent_rounding']['overall_verdict'].lower()}",
-                    "artifact": "tools/sandrune/design_space/dependent_rounding.py",
-                    "summary": "Theorem #125 Paired Pipage Dependent Rounding vs RTN and ISR.",
-                },
-                {
-                    "item_id": "wave1_097_discrepancy_quant",
-                    "pr": "PR #17 Prep (Track B.2)",
-                    "status": f"wave1_{protos['wave1_097_discrepancy_quant']['overall_verdict'].lower()}",
-                    "artifact": "tools/sandrune/design_space/discrepancy_quant.py",
-                    "summary": (
-                        "Deterministic discrepancy-minimization heuristic (regularized LS + minimax pivot step) "
-                        "inspired by #097 / DiscQuant vs RTN and GreedySequential."
-                    ),
-                },
+    mece_axes = [
+        _ax(
+            "AXIS_1_SUB4BIT_QUANT_AND_DISCREPANCY",
+            "Sub-4-Bit Quantization, FWHT Rotation & Discrepancy Rounding",
+            "1-4 bit block encodings, SoA superblocks, FWHT preconditioning, dependent & discrepancy rounding.",
+            [
+                _it("q1_0_sb8_popcnt", "PR #4 / v0.5", "implemented", "ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q1_0_pc.comp", "Zero-pcw two's-complement bit-plane popcount matvec on 144B SB8 blocks."),
+                _it("v07_soa_fwht_h64", "PR #7 / PR #8 / PR #11", "implemented", "tools/sandrune/verify_fwht_kq.py", "Cross-vendor Q4_0_SB8, IQ4_NL_SB8, MXFP4_SB16 SoA + H64 FWHT (binary-transform families #076, #130, #179, #238, #379; not #005 Catalan)."),
+                _it("m3_skvp_v1", "PR #10", "implemented", "tools/sandrune/m3_geom_kv/codecs.py", "Equilibrated geometric KV SKVP v1 and SPH3/2 codecs."),
+                _it("wave1_125_dependent_rounding", "PR #17 Prep (Track B.2)", wstatus("wave1_125_dependent_rounding"), "tools/sandrune/design_space/dependent_rounding.py", "Theorem #125 Paired Pipage Dependent Rounding vs RTN and ISR."),
+                _it("wave1_097_discrepancy_quant", "PR #17 Prep (Track B.2)", wstatus("wave1_097_discrepancy_quant"), "tools/sandrune/design_space/discrepancy_quant.py", "Deterministic discrepancy-minimization heuristic (regularized LS + minimax pivot step) inspired by #097 / DiscQuant vs RTN and GreedySequential."),
             ],
-            "wave1_candidates": ["wave1_125_dependent_rounding", "wave1_097_discrepancy_quant"],
-            "pre_registered_gate": "100% conservation/bounds; >=5% smooth probe MSE gain (#125) and >=25% worst-proj reduction vs RTN (#097).",
-        },
-        {
-            "axis_id": "AXIS_2_LINEAR_RNN_GDN_AND_LOOP_STABILITY",
-            "title": "Linear RNN / GDN / KDA & Recurrent .kloop Stability",
-            "domain": "Gated Delta Net chunked WY solves, Schur contraction certificates, and Crouzeix numerical-radius bounds.",
-            "items": [
-                {
-                    "item_id": "gdn_slm_prefill",
-                    "pr": "PR #12",
-                    "status": "implemented",
-                    "artifact": "ggml/src/ggml-vulkan/vulkan-shaders/gated_delta_net.comp",
-                    "summary": "Beat 3 GDN SLM prefill shader.",
-                },
-                {
-                    "item_id": "gdn_chunk_16_oracle",
-                    "pr": "PR #14",
-                    "status": "implemented",
-                    "artifact": "tools/sandrune/gdn_chunk_oracle.py",
-                    "summary": "Chunk-16 FlashKDA numerical oracle matching AGX 0x6f 8x8x8 tiling.",
-                },
-                {
-                    "item_id": "wave1_325_stability_cert",
-                    "pr": "PR #17 Prep (Track B.2)",
-                    "status": f"wave1_{protos['wave1_325_stability_cert']['overall_verdict'].lower()}",
-                    "artifact": "tools/sandrune/design_space/stability_cert.py",
-                    "summary": "Theorem #325 GDN Schur contraction + Crouzeix W(A) .kloop T-pass diagnostic.",
-                },
+            ["wave1_125_dependent_rounding", "wave1_097_discrepancy_quant"],
+            "100% conservation/bounds; >=5% smooth probe MSE gain (#125) and >=25% worst-proj reduction vs RTN (#097).",
+        ),
+        _ax(
+            "AXIS_2_LINEAR_RNN_GDN_AND_LOOP_STABILITY",
+            "Linear RNN / GDN / KDA & Recurrent .kloop Stability",
+            "Gated Delta Net chunked WY solves, Schur contraction certificates, and Crouzeix numerical-radius bounds.",
+            [
+                _it("gdn_slm_prefill", "PR #12", "implemented", "ggml/src/ggml-vulkan/vulkan-shaders/gated_delta_net.comp", "Beat 3 GDN SLM prefill shader."),
+                _it("gdn_chunk_16_oracle", "PR #14", "implemented", "tools/sandrune/gdn_chunk_oracle.py", "Chunk-16 FlashKDA numerical oracle matching AGX 0x6f 8x8x8 tiling."),
+                _it("wave1_325_stability_cert", "PR #17 Prep (Track B.2)", wstatus("wave1_325_stability_cert"), "tools/sandrune/design_space/stability_cert.py", "Theorem #325 GDN Schur contraction + Crouzeix W(A) .kloop T-pass diagnostic."),
             ],
-            "wave1_candidates": ["wave1_325_stability_cert"],
-            "pre_registered_gate": (
-                "Exact |g|*max(1,|1-beta|) <= 1+tol certification and 0 Crouzeix bound violations "
-                "using certified w_upper across T=1..16."
-            ),
-        },
-        {
-            "axis_id": "AXIS_3_MOE_ROUTING_AND_CAPACITY_BALANCE",
-            "title": "MoE Top-K Routing, Cross-Pass Repulsion & Capacity Balance",
-            "domain": "Sparse gate selection, cumulative loop repulsion, Sinkhorn 2-switch repair, expander masks, and DeepSelect.",
-            "items": [
-                {
-                    "item_id": "minicpm5_loop_repulsion",
-                    "pr": "v0.5 / v0.6",
-                    "status": "implemented",
-                    "artifact": "src/models/minicpm5-moe.cpp",
-                    "summary": "MINICPM5_LOOP_REPULSION_BETA and per-layer MINICPM5_LAYER_K_SCHEDULE.",
-                },
-                {
-                    "item_id": "wave1_routing_topk_lab",
-                    "pr": "PR #17 Prep (Track B.2)",
-                    "status": f"wave1_{protos['wave1_routing_topk_lab']['overall_verdict'].lower()}",
-                    "artifact": "tools/sandrune/design_space/routing_topk_lab.py",
-                    "summary": "4-router Zipf benchmark: topk_baseline vs cumulative_repulsion vs #113 Sinkhorn vs #131+DeepSelect.",
-                },
+            ["wave1_325_stability_cert"],
+            "Exact |g|*max(1,|1-beta|) <= 1+tol certification and 0 Crouzeix bound violations using certified w_upper across T=1..16.",
+        ),
+        _ax(
+            "AXIS_3_MOE_ROUTING_AND_CAPACITY_BALANCE",
+            "MoE Top-K Routing, Cross-Pass Repulsion & Capacity Balance",
+            "Sparse gate selection, cumulative loop repulsion, Sinkhorn 2-switch repair, expander masks, and DeepSelect.",
+            [
+                _it("minicpm5_loop_repulsion", "v0.5 / v0.6", "implemented", "src/models/minicpm5-moe.cpp", "MINICPM5_LOOP_REPULSION_BETA and per-layer MINICPM5_LAYER_K_SCHEDULE."),
+                _it("wave1_routing_topk_lab", "PR #17 Prep (Track B.2)", wstatus("wave1_routing_topk_lab"), "tools/sandrune/design_space/routing_topk_lab.py", "4-router Zipf benchmark: topk_baseline vs cumulative_repulsion vs #113 Sinkhorn vs #131+DeepSelect."),
             ],
-            "wave1_candidates": ["wave1_routing_topk_lab"],
-            "pre_registered_gate": "0 capacity violations + max/mean <= 1.05 + utility >= 0.80 (#113); <0.75x imbalance + k_eff < top_k + utility >= 0.75 (#131+DeepSelect).",
-        },
-        {
-            "axis_id": "AXIS_4_SPECULATIVE_MTP_AND_SCHEDULING",
-            "title": "Speculative Multi-Token Prediction (MTP) & Draft Scheduling",
-            "domain": "TVD rejection-sampling bounds, vocabulary-tail truncation, and variable-length draft tree scheduling.",
-            "items": [
-                {
-                    "item_id": "mtp_varlen_scheduler",
-                    "pr": "PR #14",
-                    "status": "implemented",
-                    "artifact": "tools/sandrune/mtp_varlen_scheduler.py",
-                    "summary": "Variable-length MTP draft scheduler with deterministic replay receipt.",
-                },
-                {
-                    "item_id": "mtp_tvd_vocab_tail_audit",
-                    "pr": "PR #15",
-                    "status": "implemented",
-                    "artifact": "tools/sandrune/mtp_tvd_audit.py",
-                    "summary": "Gemma4 TVD distillation & QWEN4_MTP_VOCAB_LIMIT tail audit (commit 4cfab37).",
-                },
+            ["wave1_routing_topk_lab"],
+            "0 capacity violations + max/mean <= 1.05 + utility >= 0.80 (#113); <0.75x imbalance + k_eff < top_k + utility >= 0.75 (#131+DeepSelect).",
+        ),
+        _ax(
+            "AXIS_4_SPECULATIVE_MTP_AND_SCHEDULING",
+            "Speculative Multi-Token Prediction (MTP) & Draft Scheduling",
+            "TVD rejection-sampling bounds, vocabulary-tail truncation, and variable-length draft tree scheduling.",
+            [
+                _it("mtp_varlen_scheduler", "PR #14", "implemented", "tools/sandrune/mtp_varlen_scheduler.py", "Variable-length MTP draft scheduler with deterministic replay receipt."),
+                _it("mtp_tvd_vocab_tail_audit", "PR #15", "implemented", "tools/sandrune/mtp_tvd_audit.py", "Gemma4 TVD distillation & QWEN4_MTP_VOCAB_LIMIT tail audit (commit 4cfab37)."),
             ],
-            "wave1_candidates": [],
-            "pre_registered_gate": ">= +10.0% relative expected accepted draft tokens across all splits.",
-        },
-        {
-            "axis_id": "AXIS_5_GPU_TILE_LAYOUT_AND_GF2_ALGEBRA",
-            "title": "GPU Cooperative Matrix Tiling, GF(2) Swizzles & Schedule Search",
-            "domain": "AGX 0x6f / KHR_coopmat tile geometry, GF(2) bank-conflict swizzles, and MAP-Elites island search.",
-            "items": [
-                {
-                    "item_id": "evolve_gf2_map_elites",
-                    "pr": "PR #5",
-                    "status": "implemented",
-                    "artifact": "tools/sandrune/evolve/gf2_layout.py",
-                    "summary": "GF(2) layout search, constrained MAP-Elites, and Kill Gate.",
-                },
-                {
-                    "item_id": "sandrune_evolve_islands",
-                    "pr": "PR #14",
-                    "status": "implemented",
-                    "artifact": "tools/sandrune/sandrune_evolve.py",
-                    "summary": "Island evolution archive & deterministic replay receipt.",
-                },
-                {
-                    "item_id": "evolve_v2_unseen_chip_track",
-                    "pr": "PR #16 (Track B.1)",
-                    "status": "planned",
-                    "artifact": "tools/sandrune/sandrune_evolve.py",
-                    "summary": "Reserved Track B.1 unseen-chip schedule bootstrap track preceding PR #17.",
-                },
+            [],
+            ">= +10.0% relative expected accepted draft tokens across all splits.",
+        ),
+        _ax(
+            "AXIS_5_GPU_TILE_LAYOUT_AND_GF2_ALGEBRA",
+            "GPU Cooperative Matrix Tiling, GF(2) Swizzles & Schedule Search",
+            "AGX 0x6f / KHR_coopmat tile geometry, GF(2) bank-conflict swizzles, and MAP-Elites island search.",
+            [
+                _it("evolve_gf2_map_elites", "PR #5", "implemented", "tools/sandrune/evolve/gf2_layout.py", "GF(2) layout search, constrained MAP-Elites, and Kill Gate."),
+                _it("sandrune_evolve_islands", "PR #14", "implemented", "tools/sandrune/sandrune_evolve.py", "Island evolution archive & deterministic replay receipt."),
+                _it("evolve_v2_unseen_chip_track", "PR #16 (Track B.1)", "planned", "tools/sandrune/sandrune_evolve.py", "Reserved Track B.1 unseen-chip schedule bootstrap track preceding PR #17."),
             ],
-            "wave1_candidates": [],
-            "pre_registered_gate": "0 TG-SRAM bank conflicts / spills + verified outperformance over stock tile baseline.",
-        },
-        {
-            "axis_id": "AXIS_6_FORMAL_VERIFICATION_AND_COMPILER_CERTS",
-            "title": "Formal Verification, SPIR-V Symbolic Proofs & Event Order Certs",
-            "domain": "Z3 bit-domain/FP16 equivalence, zero-search SPIR-V certificate checking, and event-order verifiers.",
-            "items": [
-                {
-                    "item_id": "verify_formal_suite",
-                    "pr": "v0.6 / PR #6",
-                    "status": "implemented",
-                    "artifact": "tools/sandrune/verify_formal.py",
-                    "summary": "14/14 formal verification suite (Z3, BFS model checker, SymPy, Hypothesis).",
-                },
-                {
-                    "item_id": "spirv_cert_and_event_verifiers",
-                    "pr": "PR #14",
-                    "status": "implemented",
-                    "artifact": "tools/sandrune/verify_spirv/cert_checker.py",
-                    "summary": "Standalone SPIR-V proof-record checker & barrier/event verifier.",
-                },
+            [],
+            "0 TG-SRAM bank conflicts / spills + verified outperformance over stock tile baseline.",
+        ),
+        _ax(
+            "AXIS_6_FORMAL_VERIFICATION_AND_COMPILER_CERTS",
+            "Formal Verification, SPIR-V Symbolic Proofs & Event Order Certs",
+            "Z3 bit-domain/FP16 equivalence, zero-search SPIR-V certificate checking, and event-order verifiers.",
+            [
+                _it("verify_formal_suite", "v0.6 / PR #6", "implemented", "tools/sandrune/verify_formal.py", "14/14 formal verification suite (Z3, BFS model checker, SymPy, Hypothesis)."),
+                _it("spirv_cert_and_event_verifiers", "PR #14", "implemented", "tools/sandrune/verify_spirv/cert_checker.py", "Standalone SPIR-V proof-record checker & barrier/event verifier."),
             ],
-            "wave1_candidates": [],
-            "pre_registered_gate": "Zero-search deterministic pass/fail certificate verification with sound symbolic bounds.",
-        },
-        {
-            "axis_id": "AXIS_7_ATTENTION_SOFTMAX_AND_LONG_CONTEXT",
-            "title": "FlashAttention, Online Softmax Geometry & Offload Tiers",
-            "domain": "FlashAttention cooperative/scalar kernels, geometric KV norms, and zero-VRAM CPU Engram tables.",
-            "items": [
-                {
-                    "item_id": "fa_coopmat_and_scalar",
-                    "pr": "PR #12",
-                    "status": "implemented",
-                    "artifact": "ggml/src/ggml-vulkan/ggml-vulkan.cpp",
-                    "summary": "Honeykrisp coopmat FA + NVIDIA scalar FA improvements.",
-                },
-                {
-                    "item_id": "kyanite_engram_v2_cpu",
-                    "pr": "v0.5",
-                    "status": "implemented",
-                    "artifact": "src/models/kyanite_engram_v2.hpp",
-                    "summary": "Zero-VRAM CPU-resident .keng lookup runtime.",
-                },
+            [],
+            "Zero-search deterministic pass/fail certificate verification with sound symbolic bounds.",
+        ),
+        _ax(
+            "AXIS_7_ATTENTION_SOFTMAX_AND_LONG_CONTEXT",
+            "FlashAttention, Online Softmax Geometry & Offload Tiers",
+            "FlashAttention cooperative/scalar kernels, geometric KV norms, and zero-VRAM CPU Engram tables.",
+            [
+                _it("fa_coopmat_and_scalar", "PR #12", "implemented", "ggml/src/ggml-vulkan/ggml-vulkan.cpp", "Honeykrisp coopmat FA + NVIDIA scalar FA improvements."),
+                _it("kyanite_engram_v2_cpu", "v0.5", "implemented", "src/models/kyanite_engram_v2.hpp", "Zero-VRAM CPU-resident .keng lookup runtime."),
             ],
-            "wave1_candidates": [],
-            "pre_registered_gate": "Exact online softmax invariance and bounded attention relative error.",
-        },
-        {
-            "axis_id": "AXIS_8_SYSTEMS_CONTROL_PLANE_AND_MEMORY_BOUNDS",
-            "title": "Systems Control Plane, UMA Zero-Bounce & Memory Guardrails",
-            "domain": "UMA posix_fadvise streaming, atomic VkPipelineCache, cgroup limits, and pre-PR lint gates.",
-            "items": [
-                {
-                    "item_id": "uma_fadvise_and_atomic_cache",
-                    "pr": "v0.5 / v0.6",
-                    "status": "implemented",
-                    "artifact": "src/llama-model-loader.cpp",
-                    "summary": "POSIX_FADV_DONTNEED zero-bounce UMA and race-free atomic VkPipelineCache.",
-                },
-                {
-                    "item_id": "sandrune_preflight_guardrails",
-                    "pr": "PR #2 / v0.6",
-                    "status": "implemented",
-                    "artifact": "tools/sandrune/preflight_check.py",
-                    "summary": "Pre-PR formal, pyflakes, dash, version, and ASCII checks.",
-                },
+            [],
+            "Exact online softmax invariance and bounded attention relative error.",
+        ),
+        _ax(
+            "AXIS_8_SYSTEMS_CONTROL_PLANE_AND_MEMORY_BOUNDS",
+            "Systems Control Plane, UMA Zero-Bounce & Memory Guardrails",
+            "UMA posix_fadvise streaming, atomic VkPipelineCache, cgroup limits, and pre-PR lint gates.",
+            [
+                _it("uma_fadvise_and_atomic_cache", "v0.5 / v0.6", "implemented", "src/llama-model-loader.cpp", "POSIX_FADV_DONTNEED zero-bounce UMA and race-free atomic VkPipelineCache."),
+                _it("sandrune_preflight_guardrails", "PR #2 / v0.6", "implemented", "tools/sandrune/preflight_check.py", "Pre-PR formal, pyflakes, dash, version, and ASCII checks."),
             ],
-            "wave1_candidates": [],
-            "pre_registered_gate": "55/55 reachable pipeline cache states safe; strict CLI validation and cgroup bounds.",
-        },
-        {
-            "axis_id": NON_TRANSFERABLE_CATEGORY,
-            "title": "Pure-Math Non-Transferable Constructions (Explicitly Excluded)",
-            "domain": "Asymptotic or infinite-precision mathematical constructions that cannot transfer to finite FP16/GPU/UMA hardware.",
-            "items": [
-                {
-                    "item_id": "non_transferable_galactic_matmul",
-                    "pr": "N/A",
-                    "status": "excluded",
-                    "artifact": "N/A",
-                    "summary": "Asymptotic omega<2.372 fast matrix multiplication (galactic constants incompatible with BM<=128 SRAM tiles).",
-                },
-                {
-                    "item_id": "non_transferable_real_ram_exact_pivoting",
-                    "pr": "N/A",
-                    "status": "excluded",
-                    "artifact": "N/A",
-                    "summary": "Infinite-precision real-RAM unguarded pivoting (violates FP16 saturation / GPU subnormal contracts).",
-                },
-                {
-                    "item_id": "non_transferable_uncoalesced_random_lsh",
-                    "pr": "N/A",
-                    "status": "excluded",
-                    "artifact": "N/A",
-                    "summary": "Unstructured pointer-chasing LSH tables (breaks sequential 128-bit uvec4 GPU/UMA coalescing).",
-                },
+            [],
+            "55/55 reachable pipeline cache states safe; strict CLI validation and cgroup bounds.",
+        ),
+        _ax(
+            NON_TRANSFERABLE_CATEGORY,
+            "Pure-Math Non-Transferable Constructions (Explicitly Excluded)",
+            "Asymptotic or infinite-precision mathematical constructions that cannot transfer to finite FP16/GPU/UMA hardware.",
+            [
+                _it("non_transferable_galactic_matmul", "N/A", "excluded", "N/A", "Asymptotic omega<2.372 fast matrix multiplication (galactic constants incompatible with BM<=128 SRAM tiles)."),
+                _it("non_transferable_real_ram_exact_pivoting", "N/A", "excluded", "N/A", "Infinite-precision real-RAM unguarded pivoting (violates FP16 saturation / GPU subnormal contracts)."),
+                _it("non_transferable_uncoalesced_random_lsh", "N/A", "excluded", "N/A", "Unstructured pointer-chasing LSH tables (breaks sequential 128-bit uvec4 GPU/UMA coalescing)."),
             ],
-            "wave1_candidates": [],
-            "pre_registered_gate": "Excluded unless finite-precision stability and O(1)/coalesced hardware memory access are demonstrated.",
-        },
+            [],
+            "Excluded unless finite-precision stability and O(1)/coalesced hardware memory access are demonstrated.",
+        ),
     ]
 
     wave1_summaries = _extract_wave1_summary(receipt)
     composition = _build_composition_matrix()
-
-    # Validate MECE invariants before returning
     axis_ids = [ax["axis_id"] for ax in mece_axes]
     expected_ids = list(EIGHT_MATH_AXES) + [NON_TRANSFERABLE_CATEGORY]
     if axis_ids != expected_ids:
         raise ValueError(f"MECE axes mismatch: {axis_ids} != {expected_ids}")
-
     seen_item_ids: set[str] = set()
     for ax in mece_axes:
         for item in ax["items"]:
@@ -613,7 +418,6 @@ def build_design_space_matrix(receipt: dict[str, Any]) -> dict[str, Any]:
             if iid in seen_item_ids:
                 raise ValueError(f"Duplicate item_id across MECE axes: {iid}")
             seen_item_ids.add(iid)
-
     for summary in wave1_summaries:
         if summary["verdict"] not in VALID_VERDICTS:
             raise ValueError(f"Invalid verdict {summary['verdict']!r} for {summary['prototype_id']}")
@@ -642,76 +446,40 @@ def build_design_space_matrix(receipt: dict[str, Any]) -> dict[str, Any]:
 
 
 def _atomic_write_ascii(target_path: Path, text: str) -> None:
-    """
-    Atomically write strict ASCII text to target_path via shared sandrune_common
-    (mkstemp + fchmod + fsync + os.replace + POSIX directory fsync).
-    """
     try:
         from .. import sandrune_common as _sr_common
     except ImportError:
         import sandrune_common as _sr_common
-
     _sr_common.atomic_write_text(target_path, text, encoding="ascii", mode=0o644, refuse_symlink=True)
 
 
 def write_artifacts(out_dir: Path = DEFAULT_DIR) -> tuple[Path, Path]:
-    """
-    Generate and write wave1_receipt.json and design_space_matrix.json.
-
-    Consistency contract:
-      - Each individual file is replaced atomically via a hidden same-directory
-        temp file (temp + flush + os.fsync + os.replace), preventing torn/partial
-        JSON writes and cleaning up orphan temp files on failure.
-      - Cross-file replacement across wave1_receipt.json and design_space_matrix.json
-        is NOT a cross-file OS atomic transaction: a failure between the two
-        os.replace() calls leaves an inconsistent pair on disk.
-      - Cross-file consistency is authenticated via wave1_receipt_sha256 and
-        detected fail-closed by verify_artifacts() (byte-for-byte pair match),
-        with deterministic recovery by re-running `matrix.py --write-artifacts`.
-    """
+    """Generate and atomically write wave1_receipt.json and design_space_matrix.json."""
     out_dir.mkdir(parents=True, exist_ok=True)
     receipt = build_wave1_receipt()
     matrix_doc = build_design_space_matrix(receipt)
-
-    receipt_text = serialize_json_strict(receipt)
-    matrix_text = serialize_json_strict(matrix_doc)
-
     receipt_path = out_dir / RECEIPT_FILENAME
     matrix_path = out_dir / MATRIX_FILENAME
-    _atomic_write_ascii(receipt_path, receipt_text)
-    _atomic_write_ascii(matrix_path, matrix_text)
+    _atomic_write_ascii(receipt_path, serialize_json_strict(receipt))
+    _atomic_write_ascii(matrix_path, serialize_json_strict(matrix_doc))
     return matrix_path, receipt_path
 
 
 def verify_artifacts(out_dir: Path = DEFAULT_DIR) -> tuple[bool, list[str]]:
-    """
-    Regenerate receipt & matrix in memory and verify exact raw byte-for-byte match
-    against on-disk JSON artifacts (rejecting CRLF or whitespace tampering) plus
-    MECE and composition invariants.
-    """
-    errors: list[str] = []
+    """Verify exact raw byte-for-byte match against on-disk JSON artifacts."""
     receipt_path = out_dir / RECEIPT_FILENAME
     matrix_path = out_dir / MATRIX_FILENAME
-    if not receipt_path.is_file():
-        errors.append(f"Missing artifact: {receipt_path}")
-    if not matrix_path.is_file():
-        errors.append(f"Missing artifact: {matrix_path}")
+    errors = [f"Missing artifact: {p}" for p in (receipt_path, matrix_path) if not p.is_file()]
     if errors:
         return False, errors
-
     expected_receipt = build_wave1_receipt()
     expected_matrix = build_design_space_matrix(expected_receipt)
-    expected_receipt_bytes = serialize_json_strict(expected_receipt).encode("ascii")
-    expected_matrix_bytes = serialize_json_strict(expected_matrix).encode("ascii")
-
-    disk_receipt_bytes = receipt_path.read_bytes()
-    disk_matrix_bytes = matrix_path.read_bytes()
-
-    if disk_receipt_bytes != expected_receipt_bytes:
-        errors.append(f"{RECEIPT_FILENAME} differs byte-for-byte from deterministic regeneration")
-    if disk_matrix_bytes != expected_matrix_bytes:
-        errors.append(f"{MATRIX_FILENAME} differs byte-for-byte from deterministic regeneration")
-
+    for name, path, payload in (
+        (RECEIPT_FILENAME, receipt_path, expected_receipt),
+        (MATRIX_FILENAME, matrix_path, expected_matrix),
+    ):
+        if path.read_bytes() != serialize_json_strict(payload).encode("ascii"):
+            errors.append(f"{name} differs byte-for-byte from deterministic regeneration")
     return len(errors) == 0, errors
 
 
@@ -722,7 +490,6 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument("--verify-only", action="store_true", help="Verify on-disk artifacts byte-for-byte")
     ap.add_argument("--out-dir", type=Path, default=DEFAULT_DIR, help="Target artifact directory")
     args = ap.parse_args(argv)
-
     if args.write_artifacts:
         m_path, r_path = write_artifacts(args.out_dir)
         ok, errs = verify_artifacts(args.out_dir)
@@ -732,7 +499,6 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         print(f"[PASS] Wrote & verified {m_path} and {r_path}")
         return 0
-
     ok, errs = verify_artifacts(args.out_dir)
     if not ok:
         for err in errs:

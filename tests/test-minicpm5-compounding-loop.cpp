@@ -1405,6 +1405,10 @@ void test_legacy_format_boundary() {
     CHECK(kv3::detect_kloop_format(klop_v3, sizeof(klop_v3), &ver) == kv3::KloopFormat::KLOP_V3);
     CHECK(ver == 3u);
 
+    const uint8_t klop_v4[8] = { 'K', 'L', 'O', 'P', 4, 0, 0, 0 };
+    CHECK(kv3::detect_kloop_format(klop_v4, sizeof(klop_v4), &ver) == kv3::KloopFormat::KLOP_V4);
+    CHECK(ver == 4u);
+
     const uint8_t klop_v9[8] = { 'K', 'L', 'O', 'P', 9, 0, 0, 0 };
     CHECK(kv3::detect_kloop_format(klop_v9, sizeof(klop_v9), &ver) == kv3::KloopFormat::KLOP_OTHER);
     CHECK(ver == 9u);
@@ -6318,6 +6322,161 @@ static int run_dump_server_fixtures_cli(int argc, char ** argv) {
 }
 #endif
 
+void test_sparse_mmid_recurrent_copy_callback() {
+    ggml_backend_t cpu_be = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
+    ggml_backend_t gpu_be = nullptr;
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+            gpu_be = ggml_backend_dev_init(dev, nullptr);
+            if (gpu_be != nullptr) {
+                break;
+            }
+        }
+    }
+    if (cpu_be == nullptr || gpu_be == nullptr) {
+        if (gpu_be != nullptr) ggml_backend_free(gpu_be);
+        if (cpu_be != nullptr) ggml_backend_free(cpu_be);
+        return;
+    }
+
+    constexpr int64_t n_embd   = 16;
+    constexpr int64_t n_expert = 4;
+    constexpr int64_t n_used   = 2;
+    constexpr int64_t n_tok    = 40;
+
+    ggml_init_params wp = { ggml_tensor_overhead() * 16 + 1024 * 64, nullptr, true };
+    ggml_context * wctx = ggml_init(wp);
+    ggml_tensor * w = ggml_new_tensor_3d(wctx, GGML_TYPE_F32, n_embd, n_embd, n_expert);
+    ggml_set_name(w, "blk.0.ffn_gate_exps.weight");
+    ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors_from_buft(wctx, ggml_backend_get_default_buffer_type(cpu_be));
+    ggml_backend_buffer_set_usage(wbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+    std::vector<float> wh(static_cast<size_t>(n_embd * n_embd * n_expert), 0.0f);
+    for (int64_t e = 0; e < n_expert; ++e) {
+        for (int64_t r = 0; r < n_embd; ++r) {
+            for (int64_t c = 0; c < n_embd; ++c) {
+                wh[static_cast<size_t>((e * n_embd + r) * n_embd + c)] = (r == c) ? static_cast<float>(e + 1) : 0.0f;
+            }
+        }
+    }
+    ggml_backend_tensor_set(w, wh.data(), 0, wh.size() * sizeof(float));
+
+    ggml_init_params ip = { ggml_tensor_overhead() * 16 + 1024 * 64, nullptr, true };
+    ggml_context * ictx = ggml_init(ip);
+    ggml_tensor * x = ggml_new_tensor_3d(ictx, GGML_TYPE_F32, n_embd, 1, n_tok);
+    ggml_tensor * ids0 = ggml_new_tensor_2d(ictx, GGML_TYPE_I32, n_used, n_tok);
+    ggml_tensor * ids1 = ggml_new_tensor_2d(ictx, GGML_TYPE_I32, n_used, n_tok);
+    ggml_set_input(x);
+    ggml_set_input(ids0);
+    ggml_set_input(ids1);
+    ggml_backend_buffer_t ibuf = ggml_backend_alloc_ctx_tensors_from_buft(ictx, ggml_backend_get_default_buffer_type(cpu_be));
+
+    std::vector<float> xh(static_cast<size_t>(n_embd * n_tok), 1.0f);
+    std::vector<int32_t> i0h(static_cast<size_t>(n_used * n_tok));
+    std::vector<int32_t> i1h(static_cast<size_t>(n_used * n_tok));
+    for (int64_t t = 0; t < n_tok; ++t) {
+        i0h[static_cast<size_t>(t * n_used + 0)] = 0;
+        i0h[static_cast<size_t>(t * n_used + 1)] = 1;
+        i1h[static_cast<size_t>(t * n_used + 0)] = 2;
+        i1h[static_cast<size_t>(t * n_used + 1)] = 3;
+    }
+    ggml_backend_tensor_set(x, xh.data(), 0, xh.size() * sizeof(float));
+    ggml_backend_tensor_set(ids0, i0h.data(), 0, i0h.size() * sizeof(int32_t));
+    ggml_backend_tensor_set(ids1, i1h.data(), 0, i1h.size() * sizeof(int32_t));
+
+    ggml_init_params gp = { ggml_tensor_overhead() * 64 + ggml_graph_overhead_custom(64, false), nullptr, true };
+    ggml_context * gctx = ggml_init(gp);
+    ggml_cgraph * gf = ggml_new_graph_custom(gctx, 64, false);
+
+    // Split 0 (GPU): pass 0 uses experts {0, 1}. Split 1 (CPU): forces a backend boundary.
+    // Split 2 (GPU): pass 1 uses experts {2, 3} on the same host weight tensor.
+    ggml_tensor * y0 = ggml_mul_mat_id(gctx, w, x, ids0);
+    ggml_tensor * y0_cpu = ggml_scale(gctx, y0, 1.0f);
+    ggml_tensor * y1 = ggml_mul_mat_id(gctx, w, x, ids1);
+    ggml_tensor * out = ggml_add(gctx, y0_cpu, y1);
+    ggml_build_forward_expand(gf, out);
+
+    struct CopyState {
+        int calls = 0;
+        std::vector<int32_t> seen_ids;
+        std::vector<float> nan_fill;
+    } cs;
+    cs.nan_fill.assign(static_cast<size_t>(n_embd * n_embd * n_expert), std::numeric_limits<float>::quiet_NaN());
+
+    auto copy_cb = [](ggml_backend_t be, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * ud) -> bool {
+        auto * st = static_cast<CopyState *>(ud);
+        if (ggml_graph_n_nodes(graph) == 0) {
+            return false;
+        }
+        const ggml_tensor * n0 = ggml_graph_node(graph, 0);
+        if (n0->op != GGML_OP_MUL_MAT_ID || n0->src[0] != dst) {
+            return false;
+        }
+        if (st->calls == 0) {
+            ggml_backend_tensor_set(dst, st->nan_fill.data(), 0, st->nan_fill.size() * sizeof(float));
+        }
+        const ggml_tensor * ids = n0->src[2];
+        std::vector<int32_t> buf(static_cast<size_t>(ggml_nbytes(ids) / sizeof(int32_t)));
+        ggml_backend_tensor_get_async(be, ids, buf.data(), 0, ggml_nbytes(ids));
+        ggml_backend_synchronize(be);
+        const size_t esz = src->nb[2];
+        for (int32_t e = 0; e < n_expert; ++e) {
+            bool need = false;
+            for (int32_t v : buf) {
+                if (v == e) {
+                    need = true;
+                    break;
+                }
+            }
+            if (need) {
+                ggml_backend_tensor_set_async(be, dst, static_cast<const uint8_t *>(src->data) + e * esz, e * esz, esz);
+                st->seen_ids.push_back(e);
+            }
+        }
+        ++st->calls;
+        return true;
+    };
+
+    ggml_backend_t backends[2] = { gpu_be, cpu_be };
+    ggml_backend_sched_t sched = ggml_backend_sched_new(backends, nullptr, 2, 64, false, true);
+    ggml_backend_sched_set_copy_callback(sched, copy_cb, &cs);
+    ggml_backend_sched_set_tensor_backend(sched, y0, gpu_be);
+    ggml_backend_sched_set_tensor_backend(sched, y0_cpu, cpu_be);
+    ggml_backend_sched_set_tensor_backend(sched, y1, gpu_be);
+    ggml_backend_sched_set_tensor_backend(sched, out, cpu_be);
+
+    CHECK(ggml_backend_sched_alloc_graph(sched, gf));
+    CHECK(ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS);
+    CHECK(cs.calls >= 2);
+
+    std::vector<float> y1_host(static_cast<size_t>(ggml_nelements(y1)));
+    ggml_backend_tensor_get(y1, y1_host.data(), 0, y1_host.size() * sizeof(float));
+    bool finite_ok = true;
+    bool parity_ok = true;
+    for (int64_t t = 0; t < n_tok; ++t) {
+        for (int64_t u = 0; u < n_used; ++u) {
+            const float expected = static_cast<float>(u == 0 ? 3 : 4);
+            for (int64_t c = 0; c < n_embd; ++c) {
+                const float v = y1_host[static_cast<size_t>((t * n_used + u) * n_embd + c)];
+                if (!std::isfinite(v)) finite_ok = false;
+                if (std::fabs(v - expected) > 1e-4f) parity_ok = false;
+            }
+        }
+    }
+    CHECK(finite_ok);
+    CHECK(parity_ok);
+
+    ggml_backend_sched_free(sched);
+    ggml_free(gctx);
+    ggml_backend_buffer_free(ibuf);
+    ggml_free(ictx);
+    ggml_backend_buffer_free(wbuf);
+    ggml_free(wctx);
+    ggml_backend_free(gpu_be);
+    ggml_backend_free(cpu_be);
+}
+
 } // namespace
 
 int main(int argc, char ** argv) {
@@ -6355,6 +6514,7 @@ int main(int argc, char ** argv) {
     test_patch3_p0_1_hard_exclusion_and_iso_coverage(backends);
     test_patch3_scheduler_and_vk_graph_optimize_status(backends);
     test_patch3_pass2_audit_regressions(backends);
+    test_sparse_mmid_recurrent_copy_callback();
 #ifdef SANDRUNE_TEST_INTERNAL_GRAPH
     test_patch3_variable_k_build_moe_ffn(backends);
     const bool has_gpu_backend = std::any_of(backends.begin(), backends.end(), [](const BackendFixture & bf) {

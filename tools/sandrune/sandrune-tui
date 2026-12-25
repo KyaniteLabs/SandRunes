@@ -59,12 +59,7 @@ except ImportError:
 
 SHARD_RE = re.compile(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
 
-BRAILLE_WAVE_MODES: tuple[tuple[int, int], ...] = (
-    (2, 3),
-    (3, 5),
-    (4, 5),
-    (3, 7),
-)
+BRAILLE_WAVE_MODES: tuple[tuple[int, int], ...] = ((2, 3), (3, 5), (4, 5), (3, 7))
 VALID_VIEWS: tuple[str, ...] = ("chat", "models", "overview", "mesh", "fleet", "evolve")
 VIEW_TITLES: dict[str, str] = {
     "chat": "Chat",
@@ -80,12 +75,7 @@ def _is_metal_vk(vk: VulkanInfo) -> bool:
     return vk.api == "Metal" or vk.driver.startswith("MTL")
 
 # 2x4 Unicode Braille cell bit weights: [subrow 0..3][subcol 0..1]
-_BRAILLE_BITS: tuple[tuple[int, int], ...] = (
-    (0x01, 0x08),
-    (0x02, 0x10),
-    (0x04, 0x20),
-    (0x40, 0x80),
-)
+_BRAILLE_BITS: tuple[tuple[int, int], ...] = ((0x01, 0x08), (0x02, 0x10), (0x04, 0x20), (0x40, 0x80))
 
 
 def _code_mode_search_dirs() -> list[Path]:
@@ -355,11 +345,7 @@ class ChatStream:
                 conn = None
                 try:
                     conn, req_headers, model_name = self._open_conn()
-                    payload_obj: dict[str, Any] = {
-                        "messages": messages,
-                        "stream": True,
-                        "max_tokens": 1024,
-                    }
+                    payload_obj: dict[str, Any] = {"messages": messages, "stream": True, "max_tokens": 1024}
                     if model_name:
                         payload_obj["model"] = model_name
                     body = json.dumps(payload_obj)
@@ -1836,12 +1822,7 @@ def render_once(
         lines.append(ansi("33;1", f"Local Models ({len(snap.models)})") + f"  [{dirs_note}]")
         if snap.models:
             for m in snap.models[:8]:
-                tag_color = {
-                    "FITS_CLEAN": "32",
-                    "TIGHT_CGROUP": "33",
-                    "OOM_RISK": "31",
-                    "ADDON": "35",
-                }.get(m.tag, "37")
+                tag_color = {"FITS_CLEAN": "32", "TIGHT_CGROUP": "33", "OOM_RISK": "31", "ADDON": "35"}.get(m.tag, "37")
                 shard = f" {m.shards_note}" if m.shards_note else ""
                 lines.append(
                     f"  {m.size_gib:6.2f} GiB  {ansi(tag_color, f'{m.tag:12s}')}  {m.display_name}{shard}"

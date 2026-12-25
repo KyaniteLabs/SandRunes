@@ -824,10 +824,7 @@ def probe_rpc_peers(
                 }
                 continue
             raise
-        targets.append({
-            **parsed,
-            "pinned_ip": pinned["pinned_ip"],
-        })
+        targets.append({**parsed, "pinned_ip": pinned["pinned_ip"]})
 
     results_by_key: dict[str, dict[str, Any]] = dict(dns_failures)
     if len(targets) == 1:
@@ -1166,11 +1163,7 @@ def build_parallel_exec_plan(
     if isinstance(n_ctx_raw, int) and not isinstance(n_ctx_raw, bool) and n_ctx_raw >= 1:
         llama_server_argv.extend(["-c", str(n_ctx_raw)])
     if is_split:
-        llama_server_argv.extend([
-            "--rpc", rpc_arg,
-            "--tensor-split", tensor_split_arg,
-            "--split-mode", split_mode,
-        ])
+        llama_server_argv.extend(["--rpc", rpc_arg, "--tensor-split", tensor_split_arg, "--split-mode", split_mode])
 
     allocations: list[dict[str, Any]] = []
     for idx, (st, entry) in enumerate(ordered_pairs):

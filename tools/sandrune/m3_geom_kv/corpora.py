@@ -81,14 +81,15 @@ def _pack_non_overlapping_windows(
     return samples
 
 
-def _load_hf_datasets() -> tuple[Any, Any, Any]:
+def _load_hf_datasets() -> tuple[Any, Any, Any, Any]:
     from datasets import load_dataset
 
-    wt_train = load_dataset("Salesforce/wikitext", "wikitext-2-raw-v1", split="train")
-    wt_test = load_dataset("Salesforce/wikitext", "wikitext-2-raw-v1", split="test")
-    cp_valid = load_dataset("codeparrot/codeparrot-clean-valid", split="train", streaming=True)
-    lb2 = load_dataset("zai-org/LongBench-v2", split="train")
-    return wt_train, wt_test, cp_valid, lb2  # type: ignore[return-value]
+    return (
+        load_dataset("Salesforce/wikitext", "wikitext-2-raw-v1", split="train"),
+        load_dataset("Salesforce/wikitext", "wikitext-2-raw-v1", split="test"),
+        load_dataset("codeparrot/codeparrot-clean-valid", split="train", streaming=True),
+        load_dataset("zai-org/LongBench-v2", split="train"),
+    )
 
 
 def _tokenize_stream(tokenizer: Any, texts: list[str], min_tokens: int) -> list[int]:
@@ -356,12 +357,7 @@ def load_corpus_bundle(
     eval_split: str = "diagnostic",
 ) -> CorpusBundle:
     """Load strictly disjoint calibration & 3-stratum held-out eval datasets from Parquet."""
-    from datasets import load_dataset
-
-    wt_train = load_dataset("Salesforce/wikitext", "wikitext-2-raw-v1", split="train")
-    wt_test = load_dataset("Salesforce/wikitext", "wikitext-2-raw-v1", split="test")
-    cp_valid = load_dataset("codeparrot/codeparrot-clean-valid", split="train", streaming=True)
-    lb2 = load_dataset("zai-org/LongBench-v2", split="train")
+    wt_train, wt_test, cp_valid, lb2 = _load_hf_datasets()
 
     # Partition codeparrot strictly by content SHA-256 parity: even -> calib, odd -> eval.
     cp_calib_texts: list[str] = []

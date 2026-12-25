@@ -4176,40 +4176,68 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     if (ggml_graph_n_nodes(graph) == 0) {
         return false;
     }
-    const ggml_tensor * node = ggml_graph_node(graph, 0);
-    if (node->op != GGML_OP_MUL_MAT_ID || node->src[0] != dst) {
+    const ggml_tensor * node0 = ggml_graph_node(graph, 0);
+    if (node0->op != GGML_OP_MUL_MAT_ID || node0->src[0] != dst) {
         return false;
     }
 
-    // Later loop passes can select different experts from the same device copy.
-    // TODO: copy only the experts needed by each pass (see #32807 and #32809).
-    if (lctx->model.arch == LLM_ARCH_INKLING2_LOOP) {
-        return false;
-    }
-
-    const ggml_tensor * ids = node->src[2];
-    if (ggml_nelements(ids) == 0) {
-        return true;
+    const int n_nodes = ggml_graph_n_nodes(graph);
+    std::vector<const ggml_tensor *> ids_list;
+    ids_list.push_back(node0->src[2]);
+    for (int i = 1; i < n_nodes; ++i) {
+        const ggml_tensor * n = ggml_graph_node(graph, i);
+        if (n->op == GGML_OP_MUL_MAT_ID && n->src[0] == dst && n->src[2] != nullptr) {
+            bool seen = false;
+            for (const ggml_tensor * prev : ids_list) {
+                if (prev == n->src[2]) {
+                    seen = true;
+                    break;
+                }
+            }
+            if (!seen) {
+                ids_list.push_back(n->src[2]);
+            }
+        }
     }
 
     const int64_t n_expert    = src->ne[2];
     const size_t  expert_size = src->nb[2];
 
-    if (ids != st.ids || (int64_t) st.used.size() != n_expert) {
-        st.ids_data.resize(ggml_nbytes(ids)/sizeof(int32_t));
-        ggml_backend_tensor_get_async(backend, ids, st.ids_data.data(), 0, ggml_nbytes(ids));
-        ggml_backend_synchronize(backend);
-
+    const bool can_reuse_cache = ids_list.size() == 1 && ids_list[0] == st.ids && (int64_t) st.used.size() == n_expert;
+    if (!can_reuse_cache) {
         st.used.assign(n_expert, false);
-        for (int64_t i1 = 0; i1 < ids->ne[1]; i1++) {
-            for (int64_t i0 = 0; i0 < ids->ne[0]; i0++) {
-                const int32_t id = st.ids_data[i1*ids->nb[1]/sizeof(int32_t) + i0*ids->nb[0]/sizeof(int32_t)];
-                GGML_ASSERT(id >= 0 && id < n_expert);
-                st.used[id] = true;
+        bool any_non_empty = false;
+        for (const ggml_tensor * ids : ids_list) {
+            if (ggml_nelements(ids) == 0) {
+                continue;
+            }
+            any_non_empty = true;
+            ggml_backend_t ids_backend = lctx->sched ? ggml_backend_sched_get_tensor_backend(lctx->sched.get(), const_cast<ggml_tensor *>(ids)) : nullptr;
+            if (ids_backend == nullptr) {
+                ids_backend = backend;
+            }
+            const size_t ids_bytes = ggml_nbytes(ids);
+            st.ids_data.resize(ids_bytes/sizeof(int32_t));
+            if (ids_backend == backend) {
+                ggml_backend_tensor_get_async(backend, ids, st.ids_data.data(), 0, ids_bytes);
+                ggml_backend_synchronize(backend);
+            } else {
+                ggml_backend_synchronize(ids_backend);
+                ggml_backend_tensor_get(ids, st.ids_data.data(), 0, ids_bytes);
+            }
+            for (int64_t i1 = 0; i1 < ids->ne[1]; i1++) {
+                for (int64_t i0 = 0; i0 < ids->ne[0]; i0++) {
+                    const int32_t id = st.ids_data[i1*ids->nb[1]/sizeof(int32_t) + i0*ids->nb[0]/sizeof(int32_t)];
+                    GGML_ASSERT(id >= 0 && id < n_expert);
+                    st.used[id] = true;
+                }
             }
         }
-
-        st.ids = ids;
+        if (!any_non_empty) {
+            st.ids = ids_list[0];
+            return true;
+        }
+        st.ids = ids_list.size() == 1 ? ids_list[0] : nullptr;
     }
 
     // group consecutive experts and copy them together
