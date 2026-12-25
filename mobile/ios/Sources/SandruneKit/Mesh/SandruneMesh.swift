@@ -77,7 +77,7 @@ public struct SandruneNodeManifest: Equatable, Sendable {
     }
 }
 
-typealias ResolvedMeshEndpoint = (url: URL, hostHeader: String?, pinnedIP: String, canonicalHost: String, scheme: String)
+public typealias ResolvedMeshEndpoint = (url: URL, hostHeader: String?, pinnedIP: String, canonicalHost: String, scheme: String)
 
 private func cleanWireString(_ raw: String?) -> String {
     guard let raw = raw else { return "" }

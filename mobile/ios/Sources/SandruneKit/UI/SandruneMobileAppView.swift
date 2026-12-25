@@ -36,7 +36,7 @@ private func formatOptional(_ value: Double?, _ fmt: String, fallback: String = 
     value.map { String(format: fmt, $0) } ?? fallback
 }
 
-private func liveWaveMode(viewModel: SandruneMobileViewModel, stream: SandruneStreamSnapshot?, voiceListening: Bool) -> ChladniMode {
+@MainActor private func liveWaveMode(viewModel: SandruneMobileViewModel, stream: SandruneStreamSnapshot?, voiceListening: Bool) -> ChladniMode {
     let streamingActive = viewModel.isGenerating && stream?.text.isEmpty == false
     return ChladniMode.live(
         roofPct: viewModel.roofMetrics.roofPercent,
@@ -99,7 +99,7 @@ private extension View {
     }
 }
 
-private func silicaBadge(_ text: String, fg: Color, bg: Color, radius: CGFloat = 5, hPad: CGFloat = 7, vPad: CGFloat = 3, bold: Bool = false) -> some View {
+@MainActor private func silicaBadge(_ text: String, fg: Color, bg: Color, radius: CGFloat = 5, hPad: CGFloat = 7, vPad: CGFloat = 3, bold: Bool = false) -> some View {
     Text(text)
         .font(SilicaTypography.microMono.weight(bold ? .bold : .semibold))
         .foregroundColor(fg)
@@ -109,7 +109,7 @@ private func silicaBadge(_ text: String, fg: Color, bg: Color, radius: CGFloat =
         .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
 }
 
-private func silicaActionButton(_ title: String, theme: SilicaTheme, primary: Bool = true, radius: CGFloat = 8, hPad: CGFloat = 12, expand: Bool = false, disabled: Bool = false, action: @escaping () -> Void) -> some View {
+@MainActor private func silicaActionButton(_ title: String, theme: SilicaTheme, primary: Bool = true, radius: CGFloat = 8, hPad: CGFloat = 12, expand: Bool = false, disabled: Bool = false, action: @escaping () -> Void) -> some View {
     Button(action: action) {
         Text(title)
             .font(SilicaTypography.captionMono.weight(primary && expand ? .bold : .semibold))
@@ -122,7 +122,7 @@ private func silicaActionButton(_ title: String, theme: SilicaTheme, primary: Bo
     .opacity(disabled && expand ? 0.45 : 1.0)
 }
 
-private func silicaKpiTile(_ label: String, _ value: String, accent: Color, theme: SilicaTheme, micro: Bool = false) -> some View {
+@MainActor private func silicaKpiTile(_ label: String, _ value: String, accent: Color, theme: SilicaTheme, micro: Bool = false) -> some View {
     VStack(alignment: .leading, spacing: micro ? 4 : 6) {
         Text(label).font(micro ? SilicaTypography.microMono : SilicaTypography.caption).foregroundColor(theme.textMuted)
         Text(value).font(SilicaTypography.telemetryValue).foregroundColor(accent)
@@ -133,7 +133,7 @@ private func silicaKpiTile(_ label: String, _ value: String, accent: Color, them
     .accessibilityElement(children: .combine)
 }
 
-private func silicaProgressBar(fraction: Double, fill: Color, track: Color, height: CGFloat = 8, radius: CGFloat = 4, minWidth: CGFloat = 0) -> some View {
+@MainActor private func silicaProgressBar(fraction: Double, fill: Color, track: Color, height: CGFloat = 8, radius: CGFloat = 4, minWidth: CGFloat = 0) -> some View {
     let clamped = fraction.isFinite ? max(0.0, min(1.0, fraction)) : 0.0
     return GeometryReader { geo in
         ZStack(alignment: .leading) {
@@ -144,7 +144,7 @@ private func silicaProgressBar(fraction: Double, fill: Color, track: Color, heig
     .frame(height: height)
 }
 
-private func silicaErrorBanner(_ message: String, theme: SilicaTheme, compact: Bool = false) -> some View {
+@MainActor private func silicaErrorBanner(_ message: String, theme: SilicaTheme, compact: Bool = false) -> some View {
     Text(message)
         .font(SilicaTypography.captionMono)
         .foregroundColor(theme.criticalRed)
@@ -153,14 +153,14 @@ private func silicaErrorBanner(_ message: String, theme: SilicaTheme, compact: B
         .silicaBox(fill: compact ? theme.faultSoft : theme.surface, stroke: compact ? theme.criticalRed.opacity(0.45) : theme.borderHairline, cornerRadius: compact ? 6 : 10)
 }
 
-private func silicaTrashButton(_ label: String, theme: SilicaTheme, action: @escaping () -> Void) -> some View {
+@MainActor private func silicaTrashButton(_ label: String, theme: SilicaTheme, action: @escaping () -> Void) -> some View {
     Button(action: action) {
         Image(systemName: "trash").font(.system(size: 13)).foregroundColor(theme.criticalRed).frame(width: 44, height: 44)
     }
     .accessibilityLabel(label)
 }
 
-private func silicaSectionLinkRow(_ title: String, link: String, theme: SilicaTheme, action: @escaping () -> Void) -> some View {
+@MainActor private func silicaSectionLinkRow(_ title: String, link: String, theme: SilicaTheme, action: @escaping () -> Void) -> some View {
     HStack {
         Text(title).sectionKicker(theme)
         Spacer()
@@ -170,7 +170,7 @@ private func silicaSectionLinkRow(_ title: String, link: String, theme: SilicaTh
     }
 }
 
-private func silicaLoadButton(viewModel: SandruneMobileViewModel, item: SandruneModelItem, isLoaded: Bool, theme: SilicaTheme, radius: CGFloat = 6, micro: Bool = false) -> some View {
+@MainActor private func silicaLoadButton(viewModel: SandruneMobileViewModel, item: SandruneModelItem, isLoaded: Bool, theme: SilicaTheme, radius: CGFloat = 6, micro: Bool = false) -> some View {
     Button {
         Task {
             if isLoaded { await viewModel.unloadModel() } else { await viewModel.loadModel(item) }
@@ -284,7 +284,7 @@ private struct SilicaTwoPaneContainer<Primary: View, Secondary: View>: View {
     }
 }
 
-private func labeledField<F: View>(_ label: String, theme: SilicaTheme, @ViewBuilder field: () -> F) -> some View {
+@MainActor private func labeledField<F: View>(_ label: String, theme: SilicaTheme, @ViewBuilder field: () -> F) -> some View {
     VStack(alignment: .leading, spacing: 6) {
         Text(label).sectionKicker(theme, tracking: 0)
         field().foregroundColor(theme.textPrimary).padding(12).silicaInstrumentWell(cornerRadius: 6)

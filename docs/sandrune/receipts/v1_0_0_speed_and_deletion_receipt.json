@@ -1,0 +1,176 @@
+{
+  "schema": "sandrune.v1_0_0_speed_and_deletion_receipt.v1",
+  "target_release": "1.0.0",
+  "release_tag_cut": false,
+  "generated_at_utc": "2026-12-25T10:19:09Z",
+  "baseline_commit": "7785689",
+  "measured_commit": "06b245e9cf721e1ee8bb570da18bf99c4cac634b",
+  "goal_1_speedups": {
+    "sandrunes_fast_cli": {
+      "host_os": "macOS arm64 (Apple M4)",
+      "os_true_spawn_floor_ms": 1.301,
+      "fast_lab_ms": 1.278,
+      "fast_version_ms": 1.295,
+      "fast_help_ms": 1.597,
+      "python_lab_ms": 74.527,
+      "python_help_ms": 79.752,
+      "wall_speedup_lab": 58.3,
+      "wall_speedup_help": 49.9,
+      "note": "Internal execution < 0.30 ms; wall-clock hits the macOS kernel fork+exec spawn floor (1.301 ms)."
+    },
+    "preflight_check": {
+      "baseline_skip_formal_ms": 26047.4,
+      "warm_skip_formal_ms": 88.5,
+      "warm_speedup_x": 294.3,
+      "cold_no_cache_full_with_formal_ms": 3443.0,
+      "cold_speedup_x": 7.6,
+      "pass_warm_ge_100x": true
+    },
+    "keng_mo07_batch_lookup": {
+      "baseline_unbatched_ms_per_tok": 129.7,
+      "batched_us_per_tok": 29.705599,
+      "speedup_vs_baseline_x": 4366.2,
+      "max_abs_diff": 0.0,
+      "cjk_top1_parity_pct": 100.0,
+      "source_receipt": "docs/sandrune/receipts/keng-mo07-batch-lookup-receipt.json"
+    },
+    "ui_server_fast_paths": {
+      "index_html_bytes": 153593,
+      "index_html_gzip_bytes": 49107,
+      "gzip_ratio_x": 3.13,
+      "etag_304_median_ms": 0.231,
+      "api_state_cold_ms": 47.145,
+      "api_state_warm_ttl_median_ms": 0.219,
+      "api_state_speedup_x": 215.5,
+      "pass_ge_100x": true
+    },
+    "mesh_router_fast_paths": {
+      "single_pass_regex_classifier_us": 0.541,
+      "bounded_result_cache_get_us": 0.25,
+      "prefix_hash": "blake2b(digest_size=12)",
+      "sse_replay_tuple_bug_fixed": true
+    },
+    "autoconfig_serve_prefix_kv": {
+      "default_cache_reuse": 64,
+      "scope": "non-hybrid full-KV serve plans when cache_ram_mib > 0"
+    },
+    "physical_ceilings_note": "Software, lookup, cache, validation, and control-plane paths achieve 100x-4,366x speedups. Autoregressive DRAM-bandwidth-bound token decode and OS kernel fork+exec spawn remain governed by physical hardware and kernel floors."
+  },
+  "goal_2_code_deletion": {
+    "methodology": "Non-symlink executable source lines via git ls-tree -r; excludes .json/.md/.txt/.toml/.yaml/.yml/.png/.plist/.xml/.html/.css/.skv/.patch/.conf/.lock/Makefile/PKGBUILD.",
+    "ts_prod": {
+      "baseline_loc": 175577,
+      "final_loc": 94251,
+      "delta_loc": -81326,
+      "reduction_pct": 46.32,
+      "ceiling_loc": 106700,
+      "margin_below_ceiling": 12449,
+      "pass": true
+    },
+    "ts_total": {
+      "baseline_loc": 239442,
+      "final_loc": 123781,
+      "delta_loc": -115661,
+      "reduction_pct": 48.3,
+      "ceiling_loc": 145000,
+      "margin_below_ceiling": 21219,
+      "pass": true
+    },
+    "all_owned": {
+      "baseline_loc": 281769,
+      "final_loc": 155859,
+      "delta_loc": -125910,
+      "reduction_pct": 44.69,
+      "ceiling_loc": 169995,
+      "margin_below_ceiling": 14136,
+      "pass": true
+    },
+    "breakdown": {
+      "tools/sandrune": {
+        "baseline_prod": 175577,
+        "baseline_test": 63865,
+        "final_prod": 94251,
+        "final_test": 29530
+      },
+      "mobile": {
+        "baseline_prod": 20192,
+        "baseline_test": 2796,
+        "final_prod": 13130,
+        "final_test": 1584
+      },
+      "baremetal": {
+        "baseline_prod": 14840,
+        "baseline_test": 3775,
+        "final_prod": 14385,
+        "final_test": 2255
+      },
+      "sdk": {
+        "baseline_prod": 486,
+        "baseline_test": 46,
+        "final_prod": 486,
+        "final_test": 46
+      },
+      "packaging": {
+        "baseline_prod": 192,
+        "baseline_test": 0,
+        "final_prod": 192,
+        "final_test": 0
+      }
+    },
+    "style_invariants": {
+      "semicolon_packing": 0,
+      "single_line_def_bodies_in_c2b": 0,
+      "trailing_whitespace": 0
+    }
+  },
+  "landed_prs": {
+    "pr_376_b1_defects_and_fastcli": "cbf74b836c71dcb8ea27d8165fa2f9598a75b23c",
+    "pr_366_installer_current_pointer": "2f1385a3cc57ee5b3aeeccec5e81d2a25d821640",
+    "pr_377_c3_ui_router_fastpaths": "7a68f8e831b441c9399819a20ab26c6ed4cda0aa",
+    "pr_378_c1_core_preflight_verifiers": "2a685c69f8d5ecb7ff4391cd1332189d9b64c357",
+    "pr_379_c1b_lab_m3_design_dedup": "af1ff42dbcc71592d2d4005a968923c9afb783ef",
+    "pr_380_c2a_evolve_spirv_dedup": "e4ecfa818e5e3fdf6e14d8656eb36772ec478941",
+    "pr_381_c2b_planners_tests_mobile_baremetal_ctrl": "06b245e9cf721e1ee8bb570da18bf99c4cac634b"
+  },
+  "countersign": {
+    "status": "COUNTERSIGNED",
+    "seat": "Independent Speed and Deletion Countersign Seat",
+    "model": "Gemini Helium (High)",
+    "verified_at_utc": "2026-12-25T18:34:39Z",
+    "independent_loc": {
+      "ts_prod": 94251,
+      "ts_total": 123781,
+      "all_owned": 155859,
+      "uncommitted_mobile_delta": 0,
+      "matches_receipt_exact": true,
+      "notes": "Exact match to receipt on all 3 totals and all 5 folder breakdowns via splitlines() (baseline 7785689: ts_prod=175577, ts_test=63865, ts_total=239442, all_owned=281769;HEAD: ts_test=29530). wc-l (\\n count) differs by 4 lines only at baseline due to files without trailing newline; HEAD identical. AST+tokenize confirm 0 semicolon packing, 0 single-line def bodies across tools/sandrune, 0 trailing whitespace. evolve/_test_helpers.py (312 lines) counted in prod at both baseline and HEAD. Uncommitted mobile/ios/ edits (3 files: 1+/1-, 10+/10-, 8+/8-) have 0 net LOC delta."
+    },
+    "independent_speed_checks": {
+      "preflight_warm_skip_formal_median_ms": 170.07,
+      "keng_mo07_receipt_verified": true,
+      "ui_index_bytes": 153593,
+      "ui_index_gzip_bytes": 49107,
+      "ui_etag_304_median_ms": 0.242,
+      "ui_api_state_cold_ms": 42.552,
+      "ui_api_state_warm_ttl_median_ms": 0.25,
+      "ui_api_state_speedup_x": 170.0,
+      "mesh_router_classifier_us": 1.517,
+      "mesh_router_cache_get_us": 0.412,
+      "mesh_router_prefix_hash": "blake2b(digest_size=12)",
+      "autoconfig_cache_reuse_64": true,
+      "fast_cli_c11_present": true
+    },
+    "verified_pr_commits_count": 7,
+    "negative_space_audit": "PASS: release_tag_cut=false and target_release='1.0.0' honestly state no tag is cut; physical DRAM-bandwidth decode and OS kernel fork+exec spawn floors are explicitly disclosed; both receipt copies are byte-identical (sha256 5444f2f41b016b6a27b26984197f2dc7ce62730d59481ddaa64caf328b64e972); all 7 landed_prs SHAs are ancestors of origin/main.",
+    "findings": {
+      "must_cure": [],
+      "non_blocking": [
+        "wc-l (\\n count) differs from splitlines() by 4 lines at baseline 7785689 (ts_prod=175575, ts_test=63863, ts_total=239438, all_owned=281765); HEAD has 0 difference.",
+        "tools/sandrune/evolve/_test_helpers.py (312 lines) is classified as prod by path/prefix rules consistently at both baseline and HEAD.",
+        "mobile/ios/Sources/SandruneKit/UI/SiliconRoofGaugeView.swift (8+/8-, net 0 LOC) appeared modified concurrently during this read-only audit; untouched by this seat.",
+        "Host-load/prompt-mix variance vs receipt points: preflight warm 170.07 ms vs 88.5 ms (still <180 ms and >=100x), _classify_kloop_prompt 1.517 us (4 mixed prompts) vs 0.541 us, BoundedResultCache.get() 0.412 us vs 0.25 us, /api/state speedup 170.0x vs 215.5x (still >=100x), fast_cli --version 3.182 ms vs /usr/bin/true 2.606 ms (receipt: 1.295 ms vs 1.301 ms).",
+        "cold_no_cache_full_with_formal_ms (3443.0 ms) and Python CLI baseline timings (74.527 ms / 79.752 ms) were not re-measured in this pass."
+      ]
+    }
+  }
+}
