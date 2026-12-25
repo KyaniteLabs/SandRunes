@@ -1188,6 +1188,223 @@ static void test_sp05_atomic_ngram_cache_and_cross_slot_pool() {
     fs::remove_all(tmp_dir, ec);
 }
 
+static void test_sp05_no_double_count_and_tail_window_parity() {
+    namespace fs = std::filesystem;
+    const fs::path tmp_dir = fs::temp_directory_path() / "sandrune-sp05-parity-test";
+    std::error_code ec;
+    fs::create_directories(tmp_dir, ec);
+    const fs::path cache_path = tmp_dir / "no_double_count.bin";
+    fs::remove(cache_path, ec);
+
+    // 1. Verify begin() + draft() + next begin() never double-counts prompt n-grams,
+    //    while still folding newly generated tokens once.
+    {
+        scoped_env_var g_live("SANDRUNE_DISABLE_NGRAM_LIVE_SHARE", nullptr);
+        common_params_speculative sparams;
+        sparams.types = { COMMON_SPECULATIVE_TYPE_NGRAM_CACHE };
+        sparams.ngram_cache.lookup_cache_dynamic = cache_path.string();
+
+        common_speculative_ptr spec(common_speculative_init(sparams, /*n_seq*/ 1));
+        CHECK(spec != nullptr);
+
+        std::vector<llama_token> prompt = { 700, 701, 702, 703, 704, 705 };
+        common_speculative_begin(spec.get(), 0, prompt);
+
+        auto & dp = common_speculative_get_draft_params(spec.get(), 0);
+        std::vector<llama_token> out;
+
+        // Decode 3 new tokens: 706, 707, 708.
+        const std::vector<llama_token> gen = { 706, 707, 708 };
+        for (llama_token tok : gen) {
+            out.clear();
+            dp.drafting = true;
+            dp.prompt   = &prompt;
+            dp.id_last  = tok;
+            dp.n_max    = 4;
+            dp.result   = &out;
+            common_speculative_draft(spec.get());
+            prompt.push_back(tok);
+        }
+
+        // Next request triggers merge of slot context into shared dynamic cache.
+        const std::vector<llama_token> prompt2 = { 800, 801, 802, 803 };
+        common_speculative_begin(spec.get(), 0, prompt2);
+
+        spec.reset();
+
+        common_ngram_cache persisted = common_ngram_cache_load(cache_path.string());
+        const llama_token k_prompt[2] = { 701, 702 };
+        const common_ngram ng_prompt(k_prompt, 2);
+        CHECK(persisted.count(ng_prompt) == 1);
+        CHECK(persisted[ng_prompt][703] == 1);
+
+        const llama_token k_gen[2] = { 704, 705 };
+        const common_ngram ng_gen(k_gen, 2);
+        CHECK(persisted.count(ng_gen) == 1);
+        CHECK(persisted[ng_gen][706] == 1);
+
+        const llama_token k_gen2[2] = { 706, 707 };
+        const common_ngram ng_gen2(k_gen2, 2);
+        CHECK(persisted.count(ng_gen2) == 1);
+        CHECK(persisted[ng_gen2][708] == 1);
+    }
+
+    // 2. Verify O(1) tail-window drafting matches full-history reference token-for-token
+    //    across normal decode steps and a context-shift truncation event.
+    {
+        scoped_env_var g_live("SANDRUNE_DISABLE_NGRAM_LIVE_SHARE", "1");
+        common_params_speculative sparams;
+        sparams.types = { COMMON_SPECULATIVE_TYPE_NGRAM_CACHE };
+        common_speculative_ptr spec(common_speculative_init(sparams, /*n_seq*/ 1));
+        CHECK(spec != nullptr);
+
+        // Build a 128-token prompt with repeating motifs separated by unique tokens.
+        std::vector<llama_token> prompt;
+        prompt.reserve(160);
+        for (int i = 0; i < 16; ++i) {
+            prompt.push_back(1000 + i);
+            prompt.push_back(41);
+            prompt.push_back(42);
+            prompt.push_back(43);
+            prompt.push_back(44);
+            prompt.push_back(45);
+            prompt.push_back(46);
+            prompt.push_back(2000 + i);
+        }
+
+        common_speculative_begin(spec.get(), 0, prompt);
+
+        common_ngram_cache ref_ctx;
+        common_ngram_cache ref_dyn;
+        common_ngram_cache ref_stc;
+        size_t ref_cache_size = 0;
+
+        const std::vector<llama_token> stream = {
+            41, 42, 43, 44, 45, 46, 999, 41, 42, 43, 44, 45, 46,
+            3001, 3002, 3003, 3004, 3001, 3002, 3003, 3004, 3001, 3002,
+            41, 42, 43, 44, 45, 46, 3001, 3002, 3003,
+        };
+
+        auto & dp = common_speculative_get_draft_params(spec.get(), 0);
+        for (size_t step = 0; step < stream.size(); ++step) {
+            const llama_token id_last = stream[step];
+
+            // Reference full-history update + draft.
+            std::vector<llama_token> ref_inp = prompt;
+            ref_inp.push_back(id_last);
+            if (ref_cache_size < ref_inp.size()) {
+                const size_t nnew = ref_inp.size() - ref_cache_size;
+                common_ngram_cache_update(
+                        ref_ctx, LLAMA_NGRAM_MIN, LLAMA_NGRAM_MAX,
+                        ref_inp, static_cast<int>(nnew), false);
+                ref_cache_size = ref_inp.size();
+            }
+            std::vector<llama_token> ref_out = { id_last };
+            common_ngram_cache_draft(
+                    ref_inp, ref_out, 8, LLAMA_NGRAM_MIN, LLAMA_NGRAM_MAX,
+                    ref_ctx, ref_dyn, ref_stc);
+            if (!ref_out.empty()) {
+                ref_out.erase(ref_out.begin());
+            }
+
+            // Implementation under test.
+            std::vector<llama_token> got_out;
+            dp.drafting = true;
+            dp.prompt   = &prompt;
+            dp.id_last  = id_last;
+            dp.n_max    = 8;
+            dp.result   = &got_out;
+            common_speculative_draft(spec.get());
+
+            CHECK(got_out == ref_out);
+            prompt.push_back(id_last);
+        }
+
+        // Simulate context-shift truncation (prompt shrinks below previous cache_size)
+        // and verify draft_one recovers cleanly without out-of-bounds access.
+        prompt.erase(prompt.begin(), prompt.begin() + 64);
+        std::vector<llama_token> post_shift_out;
+        dp.drafting = true;
+        dp.prompt   = &prompt;
+        dp.id_last  = 42;
+        dp.n_max    = 4;
+        dp.result   = &post_shift_out;
+        common_speculative_draft(spec.get());
+        CHECK(!post_shift_out.empty());
+        CHECK(post_shift_out[0] == 43);
+    }
+
+    fs::remove_all(tmp_dir, ec);
+}
+
+static void test_sp05_async_persistence_and_clean_join() {
+    namespace fs = std::filesystem;
+    const fs::path tmp_dir = fs::temp_directory_path() / "sandrune-sp05-async-test";
+    std::error_code ec;
+    fs::remove_all(tmp_dir, ec);
+    fs::create_directories(tmp_dir, ec);
+    const fs::path cache_path = tmp_dir / "async_dynamic.bin";
+
+    {
+        scoped_env_var g_live("SANDRUNE_DISABLE_NGRAM_LIVE_SHARE", nullptr);
+        common_params_speculative sparams;
+        sparams.types = { COMMON_SPECULATIVE_TYPE_NGRAM_CACHE };
+        sparams.ngram_cache.lookup_cache_dynamic = cache_path.string();
+
+        common_speculative_ptr spec(common_speculative_init(sparams, /*n_seq*/ 2));
+        CHECK(spec != nullptr);
+
+        // Trigger multiple background checkpoints (>= 256 tokens each) across rounds.
+        for (int round = 0; round < 4; ++round) {
+            std::vector<llama_token> big_prompt;
+            big_prompt.reserve(320);
+            for (int i = 0; i < 64; ++i) {
+                const llama_token base = 10000 + round * 1000 + i * 5;
+                big_prompt.push_back(base + 0);
+                big_prompt.push_back(base + 1);
+                big_prompt.push_back(base + 2);
+                big_prompt.push_back(base + 3);
+                big_prompt.push_back(base + 4);
+            }
+            common_speculative_begin(spec.get(), round % 2, big_prompt);
+        }
+
+        // Add one final small request (< stride) that only the destructor save can flush.
+        const std::vector<llama_token> tail_prompt = { 42001, 42002, 42003, 42004 };
+        common_speculative_begin(spec.get(), 0, tail_prompt);
+
+        // Immediate destruction must join background thread and persist final state.
+        spec.reset();
+    }
+
+    CHECK(fs::exists(cache_path, ec));
+    common_ngram_cache persisted = common_ngram_cache_load(cache_path.string());
+
+    // Early round n-gram must be present.
+    const llama_token k_early[2] = { 10000, 10001 };
+    const common_ngram ng_early(k_early, 2);
+    CHECK(persisted.count(ng_early) == 1);
+    CHECK(persisted[ng_early][10002] == 1);
+
+    // Final tail n-gram must be present (proves authoritative save ran after worker join).
+    const llama_token k_tail[2] = { 42001, 42002 };
+    const common_ngram ng_tail(k_tail, 2);
+    CHECK(persisted.count(ng_tail) == 1);
+    CHECK(persisted[ng_tail][42003] == 1);
+
+    // No stray temporary files left behind.
+    int n_tmp_files = 0;
+    for (const auto & entry : fs::directory_iterator(tmp_dir, ec)) {
+        const std::string fname = entry.path().filename().string();
+        if (fname.find(".tmp") != std::string::npos) {
+            ++n_tmp_files;
+        }
+    }
+    CHECK(n_tmp_files == 0);
+
+    fs::remove_all(tmp_dir, ec);
+}
+
 int main() {
     run_test("tier23_config_defaults_and_fail_closed", test_tier23_config_defaults_and_fail_closed);
     run_test("verify_tree_greedy_prob_and_kv_compaction", test_verify_tree_greedy_prob_and_kv_compaction);
@@ -1199,6 +1416,8 @@ int main() {
     run_test("common_speculative_object_wiring", test_common_speculative_object_wiring);
     run_test("draft_loop_spec_tree_and_vocab_shortlist_wiring", test_draft_loop_spec_tree_and_vocab_shortlist_wiring);
     run_test("sp05_atomic_ngram_cache_and_cross_slot_pool", test_sp05_atomic_ngram_cache_and_cross_slot_pool);
+    run_test("sp05_no_double_count_and_tail_window_parity", test_sp05_no_double_count_and_tail_window_parity);
+    run_test("sp05_async_persistence_and_clean_join", test_sp05_async_persistence_and_clean_join);
 
     std::printf("Summary: %d / %d tests passed (%d failures)\n", g_tests_passed, g_tests, g_failures);
     return g_failures == 0 ? 0 : 1;

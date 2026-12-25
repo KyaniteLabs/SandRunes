@@ -1536,7 +1536,13 @@ static const char * sandrune_getenv_with_legacy(const char * primary, const char
 struct server_context_impl {
     const bool sandrune_spec_prompt_view = [] {
         const char * flag = sandrune_getenv_with_legacy("SANDRUNE_SPEC_PROMPT_VIEW", "QWEN4OP_SPEC_PROMPT_VIEW");
-        return flag && flag[0] == '1' && flag[1] == '\0';
+        if (flag == nullptr || flag[0] == '\0') {
+            return true;
+        }
+        if (flag[0] == '0' && flag[1] == '\0') {
+            return false;
+        }
+        return flag[0] == '1' && flag[1] == '\0';
     }();
     const bool sandrune_spec_prompt_timing = [] {
         const char * flag = sandrune_getenv_with_legacy("SANDRUNE_SPEC_PROMPT_TIMING", "QWEN4OP_SPEC_PROMPT_TIMING");
@@ -7535,7 +7541,14 @@ private:
                 slot.preempt.reset();
 
                 if (slot.state == SLOT_STATE_GENERATING && slot.can_speculate()) {
-                    common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens());
+                    if (!slot.prompt.tokens.has_mtmd) {
+                        slot.spec_prompt_text_only = true;
+                        common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_tokens());
+                    } else {
+                        const llama_tokens prompt_text = slot.prompt.tokens.get_text_tokens();
+                        slot.spec_prompt_text_only = false;
+                        common_speculative_begin(spec.get(), slot.id, prompt_text);
+                    }
                 }
 
                 // to prevent starvation, requests that waited while a request was paused can start again
@@ -8118,9 +8131,6 @@ private:
                                 if (can_cache_reuse && n_cache_reuse > 0) {
                                     GGML_ASSERT(!slot.prompt.tokens.has_mtmd);
 
-                                    size_t head_c = n_past; // cache
-                                    size_t head_p = n_past; // current prompt
-
                                     if (mctx) {
                                         // we should never reach this
                                         GGML_ABORT("not supported by multimodal");
@@ -8128,36 +8138,119 @@ private:
 
                                     SLT_DBG(slot, "trying to reuse chunks with size > %d, n_past = %d\n", n_cache_reuse, n_past);
 
-                                    while (head_c < slot.prompt.tokens.size() &&
-                                           head_p < input_tokens.size()) {
+                                    const size_t W     = static_cast<size_t>(n_cache_reuse);
+                                    const size_t start = static_cast<size_t>(n_past);
+                                    const size_t C     = slot.prompt.tokens.size();
+                                    const size_t P     = input_tokens.size();
 
-                                        size_t n_match = 0;
-                                        while (head_c + n_match < slot.prompt.tokens.size() &&
-                                               head_p + n_match < input_tokens.size()       &&
-                                               slot.prompt.tokens[head_c + n_match] == input_tokens[head_p + n_match]) {
-                                            n_match++;
+                                    if (W > 0 && C >= start && C - start >= W && P >= start && P - start >= W) {
+                                        const auto & cache_toks = slot.prompt.tokens.get_tokens();
+                                        const size_t n_win      = C - start - W + 1;
+
+                                        constexpr uint64_t k_base = 0x9e3779b97f4a7c15ULL | 1ULL;
+                                        const auto tok_hash = [](llama_token t) -> uint64_t {
+                                            return static_cast<uint64_t>(static_cast<uint32_t>(t)) + 1ULL;
+                                        };
+
+                                        uint64_t base_pow = 1ULL;
+                                        {
+                                            uint64_t b = k_base;
+                                            size_t   e = W - 1;
+                                            while (e > 0) {
+                                                if (e & 1u) {
+                                                    base_pow *= b;
+                                                }
+                                                b *= b;
+                                                e >>= 1u;
+                                            }
                                         }
 
-                                        if (n_match >= (size_t) n_cache_reuse) {
-                                            SLT_TRC(slot, "reusing chunk with size %zu, shifting KV cache [%zu, %zu) -> [%zu, %zu)\n", n_match, head_c, head_c + n_match, head_p, head_p + n_match);
-                                            //for (size_t i = head_p; i < head_p + n_match; i++) {
-                                            //    SLT_DBG(slot, "cache token %3zu: %6d '%s'\n", i, prompt_tokens[i], common_token_to_piece(ctx_tgt, prompt_tokens[i]).c_str());
-                                            //}
+                                        // Flat power-of-2 hash table populated in a single reverse rolling-hash pass
+                                        // from C - W down to start so every bucket chain is strictly ascending in c.
+                                        size_t n_buckets = 16;
+                                        const size_t target_buckets = std::min<size_t>(n_win * 2, size_t(1) << 22);
+                                        while (n_buckets < target_buckets) {
+                                            n_buckets <<= 1u;
+                                        }
+                                        const size_t mask = n_buckets - 1;
 
-                                            const int64_t kv_shift = (int64_t) head_p - (int64_t) head_c;
+                                        std::vector<int32_t> bucket_head(n_buckets, -1);
+                                        std::vector<int32_t> next_pos(n_win);
 
-                                            slot.mem.seq_rm (slot.id, head_p, head_c);
-                                            slot.mem.seq_add(slot.id, head_c, head_c + n_match, kv_shift);
+                                        uint64_t h_c = 0;
+                                        for (size_t k = W; k-- > 0;) {
+                                            h_c = h_c * k_base + tok_hash(cache_toks[start + n_win - 1 + k]);
+                                        }
+                                        for (size_t idx = n_win; idx-- > 0;) {
+                                            if (idx + 1 < n_win) {
+                                                h_c = (h_c - tok_hash(cache_toks[start + idx + W]) * base_pow) * k_base
+                                                    + tok_hash(cache_toks[start + idx]);
+                                            }
+                                            const size_t b = static_cast<size_t>(h_c) & mask;
+                                            next_pos[idx]  = bucket_head[b];
+                                            bucket_head[b] = static_cast<int32_t>(idx);
+                                        }
+
+                                        size_t head_c = start; // cache
+                                        size_t head_p = start; // current prompt
+
+                                        while (head_c + W <= C && head_p + W <= P) {
+                                            uint64_t h_p = 0;
+                                            for (size_t k = W; k-- > 0;) {
+                                                h_p = h_p * k_base + tok_hash(input_tokens[head_p + k]);
+                                            }
+
+                                            const size_t min_idx = head_c - start;
+                                            const size_t b       = static_cast<size_t>(h_p) & mask;
+
+                                            // Lazily prune stale chain heads with c < head_c so each entry is
+                                            // discarded at most once (amortized O(C) even under hash collisions).
+                                            while (bucket_head[b] != -1 && static_cast<size_t>(bucket_head[b]) < min_idx) {
+                                                bucket_head[b] = next_pos[bucket_head[b]];
+                                            }
+
+                                            int32_t match_idx = -1;
+                                            for (int32_t idx = bucket_head[b]; idx != -1; idx = next_pos[idx]) {
+                                                const size_t c = start + static_cast<size_t>(idx);
+                                                bool eq = true;
+                                                for (size_t k = 0; k < W; ++k) {
+                                                    if (cache_toks[c + k] != input_tokens[head_p + k]) {
+                                                        eq = false;
+                                                        break;
+                                                    }
+                                                }
+                                                if (eq) {
+                                                    match_idx = idx;
+                                                    break;
+                                                }
+                                            }
+
+                                            if (match_idx == -1) {
+                                                break;
+                                            }
+
+                                            const size_t c = start + static_cast<size_t>(match_idx);
+                                            size_t n_match = W;
+                                            while (c + n_match < C &&
+                                                   head_p + n_match < P &&
+                                                   cache_toks[c + n_match] == input_tokens[head_p + n_match]) {
+                                                n_match++;
+                                            }
+
+                                            SLT_TRC(slot, "reusing chunk with size %zu, shifting KV cache [%zu, %zu) -> [%zu, %zu)\n", n_match, c, c + n_match, head_p, head_p + n_match);
+
+                                            const int64_t kv_shift = (int64_t) head_p - (int64_t) c;
+
+                                            slot.mem.seq_rm (slot.id, head_p, c);
+                                            slot.mem.seq_add(slot.id, c, c + n_match, kv_shift);
 
                                             for (size_t i = 0; i < n_match; i++) {
-                                                slot.prompt.tokens.set_token(head_p + i, slot.prompt.tokens[head_c + i]);
+                                                slot.prompt.tokens.set_token(head_p + i, cache_toks[c + i]);
                                                 n_past++;
                                             }
 
-                                            head_c += n_match;
+                                            head_c = c + n_match;
                                             head_p += n_match;
-                                        } else {
-                                            head_c += 1;
                                         }
                                     }
 
@@ -8959,9 +9052,14 @@ private:
                 slot.state = SLOT_STATE_GENERATING;
 
                 if (slot.can_speculate()) {
-                    const llama_tokens prompt_text = slot.prompt.tokens.get_text_tokens();
-                    slot.spec_prompt_text_only = !slot.prompt.tokens.has_mtmd && prompt_text.size() == slot.prompt.tokens.size();
-                    common_speculative_begin(spec.get(), slot.id, prompt_text);
+                    if (!slot.prompt.tokens.has_mtmd) {
+                        slot.spec_prompt_text_only = true;
+                        common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_tokens());
+                    } else {
+                        const llama_tokens prompt_text = slot.prompt.tokens.get_text_tokens();
+                        slot.spec_prompt_text_only = false;
+                        common_speculative_begin(spec.get(), slot.id, prompt_text);
+                    }
                 }
             } else if (slot.state != SLOT_STATE_GENERATING) {
                 return;
