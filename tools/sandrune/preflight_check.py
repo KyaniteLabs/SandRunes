@@ -145,6 +145,7 @@ CI_ASAN_UNIT_TESTS: tuple[str, ...] = (
     "test-fp8-guard-runtime",
     "test-vk-tensor-core-select",
     "test-vk-tier13-wiring",
+    "test-fitq2-conformance",
 )
 
 
