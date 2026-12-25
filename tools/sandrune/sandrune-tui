@@ -2095,7 +2095,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     ap.add_argument("--once", action="store_true", help="Print a single non-interactive snapshot and exit (headless/CI-safe)")
     ap.add_argument("--view", choices=list(VALID_VIEWS), default="overview", help="Select view: chat, models, overview, mesh, fleet, or evolve (default: overview)")
     ap.add_argument("--width", type=int, default=80, help="Output column width for --once snapshot (default: 80, min: 50)")
-    ap.add_argument("--models-dir", default=None, help="Override local model inventory directory")
+    ap.add_argument("--models-dir", default=None, help="Override local model inventory directory (default: $SANDRUNES_MODELS_DIR, ~/models, $XDG_DATA_HOME/sandrune/models)")
     ap.add_argument("--interval", type=float, default=3.0, help="Auto-refresh interval in seconds for interactive mode (default: 3.0)")
     ap.add_argument("--no-color", action="store_true", help="Disable ANSI color escapes in --once output")
     ap.add_argument("--theme", choices=("auto", "dark", "light"), default=(_sr_env("THEME") or "auto"), help="Terminal palette (default: SANDRUNES_THEME or auto)")

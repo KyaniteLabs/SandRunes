@@ -223,7 +223,7 @@ class CommandLine(unittest.TestCase):
             sc.parent.mkdir(parents=True)
             mods.mkdir(parents=True)
             shutil.copy2(TOOLS / "sandrune", sc)
-            for fn in ("model_recommender.py", "code_mode.py", "hardware.py"):
+            for fn in ("model_recommender.py", "code_mode.py", "hardware.py", "planner_base.py", "planner_catalogs.json", "sandrune_common.py"):
                 shutil.copy2(TOOLS / fn, mods / fn)
             for env in ({}, {"SANDRUNE_PYTHON_DIR": str(mods.parents[1])}):
                 rp = cli("--exec", 'sr.recommend(task="coding", mem_gib=24, bw_gbs=102)["best"]["name"]', "--json", script=sc, cwd=root, env=env)

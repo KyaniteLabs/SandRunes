@@ -26,6 +26,9 @@ import unicodedata
 try:
     from . import planner_base as _pb
 except ImportError:
+    _hw_dir = str(Path(__file__).resolve().parent)
+    if _hw_dir not in sys.path:
+        sys.path.insert(0, _hw_dir)
     import planner_base as _pb  # type: ignore[no-redef]
 
 SHARD_RE = re.compile(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
