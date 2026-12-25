@@ -118,14 +118,143 @@ private func makeEphemeralSession(delegate: URLSessionTaskDelegate, requestTimeo
     return URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
 }
 
+private final class SandruneChunkStreamDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private var responseContinuation: CheckedContinuation<(HTTPURLResponse, AsyncThrowingStream<Data, Error>), Error>?
+    private var streamContinuation: AsyncThrowingStream<Data, Error>.Continuation?
+    private var responseResumed = false
+    private var finished = false
+    private var task: URLSessionTask?
+
+    func start(session: URLSession, request: URLRequest) async throws -> (HTTPURLResponse, AsyncThrowingStream<Data, Error>, URLSessionDataTask) {
+        let dataTask = session.dataTask(with: request)
+        dataTask.delegate = self
+        let (http, stream) = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<(HTTPURLResponse, AsyncThrowingStream<Data, Error>), Error>) in
+                var cancelledEarly = false
+                lock.lock()
+                if finished {
+                    cancelledEarly = true
+                } else {
+                    responseContinuation = cont
+                    task = dataTask
+                }
+                lock.unlock()
+                if cancelledEarly {
+                    cont.resume(throwing: CancellationError())
+                    return
+                }
+                dataTask.resume()
+            }
+        } onCancel: {
+            self.cancel()
+        }
+        return (http, stream, dataTask)
+    }
+
+    func cancel() {
+        lock.lock()
+        guard !finished else {
+            lock.unlock()
+            return
+        }
+        finished = true
+        let rCont = responseContinuation
+        responseContinuation = nil
+        let sCont = streamContinuation
+        streamContinuation = nil
+        let activeTask = task
+        task = nil
+        lock.unlock()
+        activeTask?.cancel()
+        rCont?.resume(throwing: CancellationError())
+        sCont?.finish(throwing: CancellationError())
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        guard let http = response as? HTTPURLResponse else {
+            lock.lock()
+            let rCont = responseContinuation
+            responseContinuation = nil
+            responseResumed = true
+            finished = true
+            task = nil
+            lock.unlock()
+            rCont?.resume(throwing: SandruneMeshError.invalidResponse("non-HTTP response"))
+            completionHandler(.cancel)
+            return
+        }
+        var captured: AsyncThrowingStream<Data, Error>.Continuation!
+        let stream = AsyncThrowingStream<Data, Error> { captured = $0 }
+        lock.lock()
+        if finished || responseResumed {
+            lock.unlock()
+            completionHandler(.cancel)
+            return
+        }
+        responseResumed = true
+        streamContinuation = captured
+        let rCont = responseContinuation
+        responseContinuation = nil
+        lock.unlock()
+        captured.onTermination = { [weak self] termination in
+            if case .cancelled = termination {
+                self?.cancel()
+            }
+        }
+        rCont?.resume(returning: (http, stream))
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        lock.lock()
+        let sCont = finished ? nil : streamContinuation
+        lock.unlock()
+        sCont?.yield(data)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        lock.lock()
+        guard !finished else {
+            lock.unlock()
+            return
+        }
+        finished = true
+        let rCont = responseContinuation
+        responseContinuation = nil
+        let sCont = streamContinuation
+        streamContinuation = nil
+        self.task = nil
+        lock.unlock()
+        if let rCont {
+            rCont.resume(throwing: error ?? SandruneMeshError.invalidResponse("stream closed before HTTP headers"))
+        }
+        if let sCont {
+            if let error {
+                sCont.finish(throwing: error)
+            } else {
+                sCont.finish()
+            }
+        }
+    }
+}
+
 private func streamBoundedBytes(session: URLSession, request: URLRequest, maxBytes: Int) async throws -> (Data, HTTPURLResponse) {
-    let (bytes, response) = try await session.bytes(for: request)
-    guard let http = response as? HTTPURLResponse else { throw SandruneMeshError.invalidResponse("non-HTTP response") }
+    let delegate = SandruneChunkStreamDelegate()
+    let (http, chunks, task) = try await delegate.start(session: session, request: request)
+    defer { task.cancel() }
     var buffered = Data()
     buffered.reserveCapacity(min(maxBytes, 16_384))
-    for try await byte in bytes {
-        buffered.append(byte)
-        if buffered.count > maxBytes { throw SandruneMeshError.invalidResponse("response exceeded \(maxBytes) byte cap") }
+    for try await chunk in chunks {
+        if buffered.count + chunk.count > maxBytes {
+            task.cancel()
+            throw SandruneMeshError.invalidResponse("response exceeded \(maxBytes) byte cap")
+        }
+        buffered.append(chunk)
     }
     return (buffered, http)
 }
@@ -208,13 +337,7 @@ public extension SandruneMeshValidator {
                 if let hh = resolved.hostHeader { req.setValue(hh, forHTTPHeaderField: "Host") }
                 let session = makeEphemeralSession(delegate: SandruneNoRedirectDelegate())
                 defer { session.invalidateAndCancel() }
-                let (bytes, response) = try await session.bytes(for: req)
-                guard let http = response as? HTTPURLResponse else { return nil }
-                var buf = Data()
-                for try await byte in bytes {
-                    buf.append(byte)
-                    if buf.count > 262_144 { return nil }
-                }
+                let (buf, http) = try await streamBoundedBytes(session: session, request: req, maxBytes: 262_144)
                 code = http.statusCode
                 data = buf
             }
@@ -1225,8 +1348,9 @@ public final class SandruneRemoteChatClient: NSObject, URLSessionTaskDelegate, @
         req.httpBody = bodyData
 
         let t0 = Date()
-        let (bytes, response) = try await session.bytes(for: req)
-        guard let http = response as? HTTPURLResponse else { throw SandruneMeshError.invalidResponse("non-HTTP response") }
+        let streamDelegate = SandruneChunkStreamDelegate()
+        let (http, chunks, streamTask) = try await streamDelegate.start(session: session, request: req)
+        defer { streamTask.cancel() }
         if http.statusCode == 401 || http.statusCode == 403 {
             let status = http.statusCode
             NSLog("[SandRunes] chat stream unauthorized (status=%d)", Int(status))
@@ -1242,24 +1366,52 @@ public final class SandruneRemoteChatClient: NSObject, URLSessionTaskDelegate, @
         lineBuffer.reserveCapacity(4096)
         var totalBytes = 0
         var done = false
-        for try await byte in bytes {
-            totalBytes += 1
-            if totalBytes > Self.maxSSETotalBytes { throw SandruneMeshError.invalidResponse("SSE stream exceeded 4 MiB safety cap") }
-            if byte == 0x0A {
-                let trimmed: Data = (lineBuffer.last == 0x0D) ? lineBuffer.dropLast() : lineBuffer
-                lineBuffer.removeAll(keepingCapacity: true)
-                if let line = String(data: trimmed, encoding: .utf8), let delta = SandruneSSEDelta.parse(line: line) {
-                    if delta.isDone {
-                        done = true
-                        break
+        for try await chunk in chunks {
+            totalBytes += chunk.count
+            if totalBytes > Self.maxSSETotalBytes {
+                streamTask.cancel()
+                throw SandruneMeshError.invalidResponse("SSE stream exceeded 4 MiB safety cap")
+            }
+            var cursor = chunk.startIndex
+            while cursor < chunk.endIndex {
+                if let nl = chunk[cursor...].firstIndex(of: 0x0A) {
+                    let segment = chunk[cursor..<nl]
+                    let pendingLen = lineBuffer.count + segment.count
+                    if pendingLen > Self.maxSSELineBytes {
+                        let hasTrailingCR = segment.isEmpty ? (lineBuffer.last == 0x0D) : (segment.last == 0x0D)
+                        if (hasTrailingCR ? pendingLen - 1 : pendingLen) > Self.maxSSELineBytes {
+                            streamTask.cancel()
+                            throw SandruneMeshError.invalidResponse("SSE line exceeded 64 KiB safety cap")
+                        }
                     }
-                    await acc.apply(delta, t0: t0, onToken: onToken)
+                    let lineData: Data
+                    if lineBuffer.isEmpty {
+                        lineData = (segment.last == 0x0D) ? Data(segment.dropLast()) : Data(segment)
+                    } else {
+                        lineBuffer.append(segment)
+                        lineData = (lineBuffer.last == 0x0D) ? lineBuffer.dropLast() : lineBuffer
+                    }
+                    lineBuffer.removeAll(keepingCapacity: true)
+                    if let line = String(data: lineData, encoding: .utf8), let delta = SandruneSSEDelta.parse(line: line) {
+                        if delta.isDone {
+                            done = true
+                            break
+                        }
+                        await acc.apply(delta, t0: t0, onToken: onToken)
+                    }
+                    cursor = chunk.index(after: nl)
+                } else {
+                    lineBuffer.append(chunk[cursor...])
+                    if ((lineBuffer.last == 0x0D) ? lineBuffer.count - 1 : lineBuffer.count) > Self.maxSSELineBytes {
+                        streamTask.cancel()
+                        throw SandruneMeshError.invalidResponse("SSE line exceeded 64 KiB safety cap")
+                    }
+                    break
                 }
-            } else {
-                lineBuffer.append(byte)
-                if ((lineBuffer.last == 0x0D) ? lineBuffer.count - 1 : lineBuffer.count) > Self.maxSSELineBytes {
-                    throw SandruneMeshError.invalidResponse("SSE line exceeded 64 KiB safety cap")
-                }
+            }
+            if done {
+                streamTask.cancel()
+                break
             }
         }
         if !done && lineBuffer.count > Self.maxSSELineBytes {

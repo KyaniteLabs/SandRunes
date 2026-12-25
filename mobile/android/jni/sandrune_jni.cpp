@@ -270,10 +270,26 @@ struct SandruneSession {
     std::vector<llama_token> committed;
     sandrune_mobile_tune_plan_t tune_plan{};
     std::string tune_summary;
+    sandrune_mobile_sampler_params_t last_sparams{};
+    bool has_last_sparams = false;
     bool reuse_history = true;
     int32_t n_ctx = 0;
     int32_t n_batch = 0;
 };
+
+bool sampler_params_equal(
+    const sandrune_mobile_sampler_params_t& a,
+    const sandrune_mobile_sampler_params_t& b) {
+    return a.temperature == b.temperature &&
+           a.top_k == b.top_k &&
+           a.top_p == b.top_p &&
+           a.min_p == b.min_p &&
+           a.penalty_last_n == b.penalty_last_n &&
+           a.repeat_penalty == b.repeat_penalty &&
+           a.frequency_penalty == b.frequency_penalty &&
+           a.presence_penalty == b.presence_penalty &&
+           a.seed == b.seed;
+}
 
 struct RuntimeConfig {
     std::mutex mu;
@@ -460,8 +476,11 @@ Java_tech_kyanitelabs_sandrune_SandruneEngine_nativeInit(
         }
 
         const llama_vocab* vocab = llama_model_get_vocab(session->model.get());
-        session->sampler.reset(sandrune_mobile_build_sampler_chain(vocab ? llama_vocab_n_tokens(vocab) : 0, init_sparams));
+        const sandrune_mobile_sampler_params_t sanitized_init = sandrune_mobile_sanitize_sampler_params(init_sparams);
+        session->sampler.reset(sandrune_mobile_build_sampler_chain(vocab ? llama_vocab_n_tokens(vocab) : 0, sanitized_init));
         if (!session->sampler) return fail_long(env, "java/lang/RuntimeException", "Failed to create llama sampler");
+        session->last_sparams = sanitized_init;
+        session->has_last_sparams = true;
         session->batch.reset(llama_batch_ext_init(session->ctx.get()));
         if (!session->batch) return fail_long(env, "java/lang/RuntimeException", "Failed to create llama batch");
         session->n_ctx = static_cast<int32_t>(llama_n_ctx(session->ctx.get()));
@@ -566,14 +585,21 @@ Java_tech_kyanitelabs_sandrune_SandruneEngine_nativeGenerate(
             sparams = sandrune_mobile_sanitize_sampler_params(runtime_cfg().sampler);
         }
         sparams.seed = LLAMA_DEFAULT_SEED;
-        SamplerPtr turn_sampler(sandrune_mobile_build_sampler_chain(llama_vocab_n_tokens(vocab), sparams));
-        if (!turn_sampler) return fail_str(env, "java/lang/RuntimeException", "Failed to build per-turn anti-loop sampler");
-        sandrune_mobile_accept_prompt_tokens(turn_sampler.get(), prompt_tokens.data(), total_prompt, sparams.penalty_last_n);
+        if (!session->has_last_sparams || !sampler_params_equal(session->last_sparams, sparams)) {
+            SamplerPtr rebuilt(sandrune_mobile_build_sampler_chain(llama_vocab_n_tokens(vocab), sparams));
+            if (!rebuilt) return fail_str(env, "java/lang/RuntimeException", "Failed to build per-turn anti-loop sampler");
+            session->sampler = std::move(rebuilt);
+            session->last_sparams = sparams;
+            session->has_last_sparams = true;
+        } else {
+            llama_sampler_reset(session->sampler.get());
+        }
+        sandrune_mobile_accept_prompt_tokens(session->sampler.get(), prompt_tokens.data(), total_prompt, sparams.penalty_last_n);
 
         std::string generated;
         const int32_t max_steps = std::min<int32_t>(static_cast<int32_t>(maxTokens), session->n_ctx - n_pos);
         for (int32_t step = 0; step < max_steps; ++step) {
-            const llama_token tok = llama_sampler_sample(turn_sampler.get(), ctx, -1);
+            const llama_token tok = llama_sampler_sample(session->sampler.get(), ctx, -1);
             if (llama_vocab_is_eog(vocab, tok)) break;
             char buf[256];
             const int32_t n = llama_token_to_piece(vocab, tok, buf, static_cast<int32_t>(sizeof(buf)), 0, true);

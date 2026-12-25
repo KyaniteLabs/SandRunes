@@ -1194,6 +1194,26 @@ class MeshAdvertiser:
 # ---------------------------------------------------------------------------
 
 
+def _enable_tcp_nodelay(sock: Any) -> None:
+    if sock is None:
+        return
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except OSError:
+        pass
+
+
+def _attach_tcp_nodelay(conn: http.client.HTTPConnection) -> http.client.HTTPConnection:
+    orig_connect = conn.connect
+
+    def _connect_nodelay() -> None:
+        orig_connect()
+        _enable_tcp_nodelay(getattr(conn, "sock", None))
+
+    conn.connect = _connect_nodelay  # type: ignore[method-assign]
+    return conn
+
+
 class _PinnedHTTPSConnection(http.client.HTTPSConnection):
     """HTTPSConnection that connects TCP to a pre-validated IP while keeping SNI for TLS."""
 
@@ -1212,6 +1232,7 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
 
     def connect(self) -> None:
         raw_sock = socket.create_connection((self._pinned_ip, self.port), self.timeout, self.source_address)
+        _enable_tcp_nodelay(raw_sock)
         try:
             self.sock = self._context.wrap_socket(raw_sock, server_hostname=self._sni_host)
         except Exception:
@@ -1345,8 +1366,10 @@ def open_connection_for_pinned(
                 server_hostname=pinned["host"],
                 timeout=timeout_s,
             )
-        return http.client.HTTPSConnection(pinned["pinned_ip"], int(pinned["port"]), timeout=timeout_s)
-    return http.client.HTTPConnection(pinned["pinned_ip"], int(pinned["port"]), timeout=timeout_s)
+        conn: http.client.HTTPConnection = http.client.HTTPSConnection(pinned["pinned_ip"], int(pinned["port"]), timeout=timeout_s)
+        return _attach_tcp_nodelay(conn)
+    conn = http.client.HTTPConnection(pinned["pinned_ip"], int(pinned["port"]), timeout=timeout_s)
+    return _attach_tcp_nodelay(conn)
 
 
 def open_pinned_mesh_connection(

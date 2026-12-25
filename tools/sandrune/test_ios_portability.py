@@ -189,13 +189,13 @@ class TestIOSWorkflowAndContracts(unittest.TestCase):
             self.assertGreaterEqual(len(vectors[key]), minimum)
         mesh_swift = (IOS_DIR / "Sources/SandruneKit/Mesh/SandruneMesh.swift").read_text(encoding="utf-8")
         self.assertNotIn("0xcbf29ce484222325", mesh_swift)
-        for tok in ("private static func sha256Bytes(", '"%"', "validateHTTPRequestFraming(", "public init(from decoder: Decoder) throws", "private enum CodingKeys: String, CodingKey", "let c = try decoder.container(keyedBy: CodingKeys.self)", "try c.decode(String.self, forKey: .host)", "decodeIfPresent(Bool.self, forKey: .rpcActive) ?? false", "decodeIfPresent(Bool.self, forKey: .rdmaCapable) ?? false", "decodeIfPresent(Int.self, forKey: .beaconPort)", "decodeIfPresent(Double.self, forKey: .thermalC)", 'public static let nodeServiceType = "_sandrune-node._tcp"', "_sandrune-node._tcp"):
+        for tok in ("SandruneChunkStreamDelegate", "private static func sha256Bytes(", '"%"', "validateHTTPRequestFraming(", "public init(from decoder: Decoder) throws", "private enum CodingKeys: String, CodingKey", "let c = try decoder.container(keyedBy: CodingKeys.self)", "try c.decode(String.self, forKey: .host)", "decodeIfPresent(Bool.self, forKey: .rpcActive) ?? false", "decodeIfPresent(Bool.self, forKey: .rdmaCapable) ?? false", "decodeIfPresent(Int.self, forKey: .beaconPort)", "decodeIfPresent(Double.self, forKey: .thermalC)", 'public static let nodeServiceType = "_sandrune-node._tcp"', "_sandrune-node._tcp"):
             self.assertIn(tok, mesh_swift)
         self.assertGreaterEqual(mesh_swift.count("decodeIfPresent"), 10)
         self.assertLess(mesh_swift.index("try SandruneMeshValidator.validateHTTPRequestFraming("), mesh_swift.index('var reqText = "\\(method) \\(path) HTTP/1.1'))
         probe = mesh_swift[mesh_swift.index("static func probeNodeManifest"):]
         probe = probe[:probe.index("static func", 20)]
-        for tok in ("session.bytes(for: req)", "262_144", "SandruneRemoteChatClient.sendPinnedHTTPSRequest(", "pinnedIP: resolved.pinnedIP", "sniHost: resolved.canonicalHost", "canImport(Network)", "canImport(Security)"):
+        for tok in ("streamBoundedBytes(session: session, request: req, maxBytes: 262_144)", "262_144", "SandruneRemoteChatClient.sendPinnedHTTPSRequest(", "pinnedIP: resolved.pinnedIP", "sniHost: resolved.canonicalHost", "canImport(Network)", "canImport(Security)"):
             self.assertIn(tok, probe)
         for bad in ("try await session.data(for:", "try? await session.data(for:"):
             self.assertNotIn(bad, probe)

@@ -196,7 +196,7 @@ inline sandrune_mobile_tune_plan_t sandrune_mobile_autotune(
         ? (h.has_apple_gpu_family7_plus && h.has_gpu_offload)
         : (o.early_submit_mode != 0);
     p.reuse_history = (o.reuse_history_mode < 0)
-        ? (!h.is_recurrent_or_hybrid)
+        ? true
         : (o.reuse_history_mode != 0);
 
     if (!p.fits_in_budget) {

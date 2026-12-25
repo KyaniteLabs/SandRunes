@@ -70,7 +70,7 @@ int main() {
         {"16GB tablet auto-fit", make_probe(16, 12, 4, 32, 8, 10, true, true), {}, true, SANDRUNE_MOBILE_KV_Q8_0, 8192, 4, true, true, false, false, false, 0},
         {"tight RAM context downshift", tight, {}, true, SANDRUNE_MOBILE_KV_Q4_0, 2048, 0, false, false, false, false, false, 0},
         {"thermal thread throttle", make_probe(8, 6, 1, 0, 0, 8, false, false, 0, 2), {}, true, -1, 0, 2, false, false, false, false, false, 0},
-        {"recurrent/hybrid + SWA guards", make_probe(8, 6, 1, 0, 0, 0, false, false, 0, 0, 4096, true), {}, true, -1, 0, 0, false, false, true, false, true, 0},
+        {"recurrent/hybrid + SWA guards", make_probe(8, 6, 1, 0, 0, 0, false, false, 0, 0, 4096, true), {}, true, -1, 0, 0, false, false, true, true, true, 0},
         {"override precedence", make_probe(16, 12, 2, 0, 0, 8), ov, true, SANDRUNE_MOBILE_KV_F16, 1024, 3, true, true, true, false, false, 0},
         {"fail-closed OOM + summary", make_probe(4, 1, 2, 0, 0, 0), {}, false, -1, 0, 0, false, false, false, false, false, 0},
     };
