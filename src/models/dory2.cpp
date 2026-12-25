@@ -9,9 +9,10 @@
 namespace {
 
 bool dory2_read_tensor_f32(const ggml_tensor * t, std::vector<float> & out) {
-    // common_fit_params probes tensors before allocation (buffer set, data null).
+    // common_fit_params probes tensors before allocation (buffer set, data null),
+    // and CPU_REPACK / KleidiAI buffers leave iface.get_tensor null.
     ggml_backend_buffer_t buf = t ? (t->view_src ? t->view_src->buffer : t->buffer) : nullptr;
-    if (!t || !buf || !t->data || !ggml_is_contiguous(t)) {
+    if (!t || !buf || !ggml_backend_buffer_supports_get_tensor(buf) || !t->data || !ggml_is_contiguous(t)) {
         return false;
     }
     const int64_t n = ggml_nelements(t);

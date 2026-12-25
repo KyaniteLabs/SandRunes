@@ -66,7 +66,7 @@ build() {
     -DLLAMA_BUILD_EXAMPLES=OFF \
     -DLLAMA_BUILD_SERVER=ON
 
-  cmake --build build-sandrune --target llama-server llama-bench llama-cli llama-mtmd-cli llama-quantize ggml-rpc-server llama-perplexity
+  cmake --build build-sandrune --target llama-server llama-bench llama-cli llama-mtmd-cli llama-quantize ggml-rpc-server llama-perplexity sandrunes-fast
 }
 
 package() {
@@ -81,6 +81,7 @@ package() {
   install -Dm755 build-sandrune/bin/llama-quantize "${pkgdir}/opt/sandrune/bin/llama-quantize"
   install -Dm755 build-sandrune/bin/ggml-rpc-server "${pkgdir}/opt/sandrune/bin/ggml-rpc-server"
   install -Dm755 build-sandrune/bin/llama-perplexity "${pkgdir}/opt/sandrune/bin/llama-perplexity"
+  install -Dm755 build-sandrune/bin/sandrunes-fast  "${pkgdir}/opt/sandrune/bin/sandrunes-fast"
   cp -a build-sandrune/bin/lib*.so* "${pkgdir}/opt/sandrune/lib/"
 
   # SandRunes control plane CLI + zero-dep curses TUI (plus sandrunes* aliases)
@@ -88,6 +89,7 @@ package() {
   install -Dm755 tools/sandrune/sandrune-tui "${pkgdir}/usr/bin/sandrune-tui"
   ln -sf sandrune     "${pkgdir}/usr/bin/sandrunes"
   ln -sf sandrune-tui "${pkgdir}/usr/bin/sandrunes-tui"
+  ln -sf /opt/sandrune/bin/sandrunes-fast "${pkgdir}/usr/bin/sandrunes-fast"
 
   # SandRunes Python runtime modules for `sandrune bootstrap` & `sandrune recommend`
   # (verifiers/, receipts/, tests/, and lab/ stay out of the Arch runtime package)

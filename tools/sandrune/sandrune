@@ -293,6 +293,9 @@ SANDRUNE_OVERRIDE_VARS = (
     "SANDRUNE_TARGET_VOCAB_LIMIT",
     "SANDRUNE_VIT_TOKEN_MERGE_STRIDE",
     "SANDRUNE_VULKAN_LIB",
+    "SANDRUNE_PYTHON_DIR",
+    "SANDRUNE_NO_FAST_CACHE",
+    "SANDRUNE_FAST_CACHE_OUT",
 )
 
 PLAN_REGISTRY: tuple[dict, ...] = (
@@ -7343,7 +7346,59 @@ def main():
         args = ap.parse_args(argv)
     if getattr(args, "fn", None) is cmd_serve:
         args.explicit = _explicit_dests(ps, argv)
-    args.fn(args)
+    cache_out = os.environ.get("SANDRUNE_FAST_CACHE_OUT", "").strip()
+    if cache_out and argv[:1] and argv[0] in ("recipes", "models", "doctor", "recommend", "advise") and len(argv) <= 2 and (len(argv) == 1 or argv[1] == "--json"):
+        _run_with_fast_cache(cache_out, lambda: args.fn(args))
+    else:
+        args.fn(args)
+
+
+def _run_with_fast_cache(cache_out: str, fn) -> None:
+    import io
+    xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
+    cache_root = (Path(xdg) / "sandrune/fast_cli" if xdg.startswith("/") else Path.home() / ".cache/sandrune/fast_cli").resolve()
+    target = Path(cache_out).resolve()
+    if target.parent != cache_root or not target.name.endswith(".cache"):
+        fn()
+        return
+    buf = io.StringIO()
+    orig_stdout = sys.stdout
+    rc = 0
+    try:
+        sys.stdout = buf
+        fn()
+    except SystemExit as exc:
+        rc = int(exc.code) if isinstance(exc.code, int) else (0 if exc.code is None else 1)
+    finally:
+        sys.stdout = orig_stdout
+    payload = buf.getvalue()
+    orig_stdout.write(payload)
+    orig_stdout.flush()
+    if rc == 0 and len(payload.encode("utf-8")) <= 3_500_000:
+        try:
+            def _mns(p: Path) -> int:
+                try:
+                    return p.stat().st_mtime_ns
+                except OSError:
+                    return -1
+            sr_m = _mns(Path(__file__).resolve())
+            cfg_m = _mns(Path.home() / ".config/sandrune")
+            mdl_m = _mns(Path.home() / "models")
+            header = f"SRFC1\n{int(time.time())} {sr_m} {cfg_m} {mdl_m} 0\n".encode("ascii")
+            data = header + payload.encode("utf-8")
+            cache_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+            tmp_path = cache_root / f".{target.name}.tmp.{os.getpid()}"
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(str(tmp_path), flags, 0o600)
+            try:
+                os.write(fd, data)
+            finally:
+                os.close(fd)
+            os.replace(str(tmp_path), str(target))
+        except OSError:
+            pass  # noqa: silent-swallow
+    if rc != 0:
+        raise SystemExit(rc)
 
 
 if __name__ == "__main__":
