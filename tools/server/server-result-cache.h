@@ -248,18 +248,19 @@ enum class sv10_sampler_hint : int32_t {
 };
 
 struct sv10_generation_policy {
-    float              temperature      = 0.0f;
-    float              dynatemp_range   = 0.0f;
-    int32_t            mirostat         = 0;
-    int32_t            n_probs          = 0;
-    int32_t            n_cmpl           = 1;
-    int32_t            top_k            = 0;
-    sv10_sampler_hint  samplers_last    = sv10_sampler_hint::none;
-    bool               backend_sampling = false;
-    bool               stream           = true;
+    float              temperature       = 0.0f;
+    float              dynatemp_range    = 0.0f;
+    int32_t            mirostat          = 0;
+    int32_t            n_probs           = 0;
+    int32_t            n_cmpl            = 1;
+    int32_t            top_k             = 0;
+    sv10_sampler_hint  samplers_last     = sv10_sampler_hint::none;
+    bool               backend_sampling  = false;
+    bool               reasoning_control = false;
+    bool               stream            = true;
 
     bool is_deterministic() const {
-        if (stream || backend_sampling) {
+        if (stream || backend_sampling || reasoning_control) {
             return false;
         }
         if (mirostat != 0 || n_probs != 0 || n_cmpl != 1) {

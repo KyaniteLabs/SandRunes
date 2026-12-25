@@ -163,3 +163,6 @@ AGENTS.local.md
 
 # Local Cloudflare Wrangler cache
 .wrangler/
+
+# Android Gradle native build cache
+.cxx/

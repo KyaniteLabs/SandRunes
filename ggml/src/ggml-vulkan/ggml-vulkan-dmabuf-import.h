@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <limits>
 
 #if defined(__linux__) && defined(__has_include)
 #if __has_include(<linux/memfd.h>) && __has_include(<linux/udmabuf.h>) && __has_include(<sys/syscall.h>)
@@ -42,7 +43,15 @@ inline size_t align_up(size_t value, size_t align) {
     if (align == 0) {
         return value;
     }
-    return (value + align - 1) / align * align;
+    const size_t rem = value % align;
+    if (rem == 0) {
+        return value;
+    }
+    const size_t pad = align - rem;
+    if (value > std::numeric_limits<size_t>::max() - pad) {
+        return 0;
+    }
+    return value + pad;
 }
 
 inline bool env_disabled() {
@@ -108,6 +117,9 @@ inline bool create_host_export(size_t size, host_export & out) {
     const long page = ::sysconf(_SC_PAGESIZE);
     const size_t page_size = page > 0 ? static_cast<size_t>(page) : 4096u;
     const size_t alloc_size = align_up(size, page_size);
+    if (alloc_size < size || alloc_size > static_cast<size_t>(std::numeric_limits<off_t>::max())) {
+        return false;
+    }
 
     const int memfd = static_cast<int>(::syscall(SYS_memfd_create, "sandrune-host", MFD_CLOEXEC | MFD_ALLOW_SEALING));
     if (memfd < 0) {

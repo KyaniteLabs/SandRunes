@@ -553,6 +553,27 @@ class TestBridgePreservationProjectRefsAndHygiene(unittest.TestCase):
                         + r'(?:: \$\{(?:it|err)\.javaClass\.simpleName\})?"\)(?: \})?$',
                     )
 
+    def test_ios_diagnostic_logs_never_include_raw_endpoints_paths_or_error_messages(self):
+        # Apple Unified Logging treats NSLog %@ arguments as public unredacted text.
+        # Only fixed labels and integer error/status codes are permitted.
+        pat = re.compile(
+            r'^NSLog\("\[SandRunes\] [A-Za-z0-9 /_-]+(?: \((?:code=%ld|status=%d)\))?"'
+            r'(?:, \((?:error|err) as NSError\)\.code|, Int\(status\))?\)$'
+        )
+        forbidden = ("%@", "localizedDescription", ".host", "canonicalHost", ".path", "peerID", "model.name")
+        calls = []
+        for path in sorted((IOS_DIR / "Sources").rglob("*.swift")):
+            for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                stripped = line.strip()
+                if "NSLog(" in stripped:
+                    calls.append((path.name, lineno, stripped))
+        self.assertGreaterEqual(len(calls), 27)
+        for name, lineno, stmt in calls:
+            with self.subTest(file=name, line=lineno):
+                for bad in forbidden:
+                    self.assertNotIn(bad, stmt)
+                self.assertRegex(stmt, pat)
+
     def test_bridge_apis_preserved_and_bound_cleanly(self) -> None:
         ios_engine = (IOS_DIR / "Sources" / "SandruneKit" / "SandruneEngine.swift").read_text(encoding="utf-8")
         ios_state = (IOS_UI_DIR / "SandruneMobileState.swift").read_text(encoding="utf-8")

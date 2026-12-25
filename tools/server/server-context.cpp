@@ -9652,18 +9652,19 @@ void server_routes::init_result_cache() {
 // dist(seed) (anything non-greedy) are never cached.
 bool server_routes::sv10_prepare_result_cache(const json & data, std::string & key_out) {
     key_out.clear();
-    if (json_value(data, "stream", false)) {
+    if (!meta || json_value(data, "stream", false)) {
         return false;
     }
 
     // effective sampling values (mirrors the schema defaults and aliases)
     sv10_generation_policy policy;
-    policy.temperature      = json_value(data, "temperature", params.sampling.temp);
-    policy.dynatemp_range   = json_value(data, "dynatemp_range", params.sampling.dynatemp_range);
-    policy.mirostat         = json_value(data, "mirostat", params.sampling.mirostat);
-    policy.top_k            = json_value(data, "top_k", params.sampling.top_k);
-    policy.backend_sampling = json_value(data, "backend_sampling", params.sampling.backend_sampling);
-    policy.stream           = false;
+    policy.temperature       = json_value(data, "temperature", params.sampling.temp);
+    policy.dynatemp_range    = json_value(data, "dynatemp_range", params.sampling.dynatemp_range);
+    policy.mirostat          = json_value(data, "mirostat", params.sampling.mirostat);
+    policy.top_k             = json_value(data, "top_k", params.sampling.top_k);
+    policy.backend_sampling  = json_value(data, "backend_sampling", params.sampling.backend_sampling);
+    policy.reasoning_control = json_value(data, "reasoning_control", params.sampling.reasoning_control);
+    policy.stream            = false;
 
     if (data.contains("n_probs") && data.at("n_probs").is_number_integer()) {
         policy.n_probs = data.at("n_probs").get<int32_t>();
