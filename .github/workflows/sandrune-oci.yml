@@ -1,0 +1,57 @@
+name: SandRunes OCI Multi-Target Dry-Run
+
+on:
+  pull_request:
+    paths:
+      - "Dockerfile"
+      - "packaging/oci/**"
+      - ".github/workflows/sandrune-oci.yml"
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "OCI target to build (all, cpu, vulkan, cuda, rocm)"
+        required: false
+        default: "cpu"
+      tag:
+        description: "Image tag suffix"
+        required: false
+        default: "v0.10.3"
+      push_images:
+        description: "Push built images to GHCR (disabled by default)"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: oci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build-oci:
+    name: Build OCI (${{ matrix.target }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [cpu, vulkan, cuda, rocm]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Build target (dry-run; no GHCR push)
+        if: |
+          github.event_name == 'pull_request' && (matrix.target == 'cpu' || matrix.target == 'vulkan') ||
+          (github.event_name == 'workflow_dispatch' && (inputs.target == 'all' || inputs.target == matrix.target))
+        run: |
+          set -euo pipefail
+          IMAGE="ghcr.io/kyanitelabs/sandrunes:${{ inputs.tag || 'pr' }}-${{ matrix.target }}"
+          docker build --target "${{ matrix.target }}" -t "${IMAGE}" .
+          docker run --rm --entrypoint python3 "${IMAGE}" /opt/sandrunes/tools/sandrune/sandrune --help >/dev/null
+          docker run --rm --entrypoint /opt/sandrunes/bin/llama-server "${IMAGE}" --version >/dev/null
+          echo "OCI_DRYRUN_OK=${IMAGE}"
+          if [ "${{ inputs.push_images || 'false' }}" = "true" ]; then
+            echo "ERROR: GHCR push requires explicit packages: write workflow release authorization" >&2
+            exit 1
+          fi
