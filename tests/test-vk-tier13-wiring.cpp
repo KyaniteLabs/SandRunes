@@ -1,4 +1,5 @@
 #include "../ggml/src/ggml-vulkan/ggml-vulkan-autotune-hook.h"
+#include "../ggml/src/ggml-vulkan/ggml-vulkan-barrier-plan.h"
 #include "../ggml/src/ggml-vulkan/ggml-vulkan-dmabuf-import.h"
 #include "../ggml/src/ggml-vulkan/ggml-vulkan-fp8-guard.h"
 #include "../ggml/src/ggml-vulkan/ggml-vulkan-tensor-core-select.h"
@@ -770,6 +771,38 @@ void test_kv09_fa_autotune_dispatch_and_agx_bans(test_state & st) {
     CHECK(r_bad.split_k_valid && r_bad.split_k == 2u);
 }
 
+void test_ke04_barrier_classifier_truth_table(test_state & st) {
+    using namespace ggml_vk_barrier;
+    // Exhaustively check all 2^7 = 128 hazard flag combinations.
+    for (int mask = 0; mask < 128; ++mask) {
+        hazard_flags h {};
+        h.need_raw           = (mask & 1) != 0;
+        h.need_waw           = (mask & 2) != 0;
+        h.need_war           = (mask & 4) != 0;
+        h.unsynced_transfer  = (mask & 8) != 0;
+        h.cur_uses_transfer  = (mask & 16) != 0;
+        h.disable_tight      = (mask & 32) != 0;
+        h.perf_logger_active = (mask & 64) != 0;
+
+        const barrier_decision d = classify_graph_barrier(h);
+        const bool any_h = h.need_raw || h.need_waw || h.need_war;
+        if (!any_h) {
+            CHECK(d.kind == barrier_kind::NONE);
+            CHECK(!d.clear_unsynced_reads && !d.clear_unsynced_writes && !d.clear_prealloc_flags);
+        } else if (h.disable_tight || h.perf_logger_active || h.unsynced_transfer || h.cur_uses_transfer) {
+            CHECK(d.kind == barrier_kind::FULL_TRANSFER_AND_COMPUTE);
+            CHECK(d.clear_unsynced_reads && d.clear_unsynced_writes && d.clear_prealloc_flags);
+        } else if (h.need_raw || h.need_waw) {
+            CHECK(d.kind == barrier_kind::COMPUTE_MEMORY);
+            CHECK(d.clear_unsynced_reads && d.clear_unsynced_writes && d.clear_prealloc_flags);
+        } else {
+            // Pure compute WAR: execution-only barrier preserves unsynced writes and prealloc flags!
+            CHECK(d.kind == barrier_kind::COMPUTE_WAR_EXEC_ONLY);
+            CHECK(d.clear_unsynced_reads && !d.clear_unsynced_writes && !d.clear_prealloc_flags);
+        }
+    }
+}
+
 int main(int argc, char ** argv) {
     test_state st {};
     test_helpers_and_identity(st);
@@ -785,6 +818,7 @@ int main(int argc, char ** argv) {
     test_dmabuf_seal_contract(st);
 #endif
     test_kv09_fa_autotune_dispatch_and_agx_bans(st);
+    test_ke04_barrier_classifier_truth_table(st);
 
     if (argc >= 3 && std::strcmp(argv[1], "--fixture") == 0) {
         test_real_python_fixture_if_provided(st, argv[2]);
