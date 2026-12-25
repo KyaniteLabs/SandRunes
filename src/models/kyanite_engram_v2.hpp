@@ -658,6 +658,74 @@ struct LayerKVCache {
     std::vector<float> value; // [n_tokens, H]      -> GGML contiguous [H, n_tokens]!
 };
 
+// MO-07 (arxiv:2612.38926): O(1) flat epoch-stamped membership/dedup indexer.
+// Avoids per-token memset, hash-sets, and sorting across batched .keng lookups.
+struct EpochDedupIndexer {
+    static constexpr int64_t MAX_FLAT_ROWS = (1LL << 25); // 33.5M rows max (256 MiB host cap)
+
+    std::vector<uint32_t> epoch_stamp;   // [total_rows], monotonic epoch tag per row
+    std::vector<uint32_t> unique_slot;   // [total_rows], dense slot when epoch_stamp[r] == cur_epoch
+    std::vector<int32_t>  unique_rows;   // [n_unique], unique table row IDs in first-seen order
+    std::vector<uint32_t> scatter_idx;   // [n_lookups], dense index into unique_rows
+    std::vector<float>    unique_buf;    // [n_unique * head_dim], dequantized unique rows
+    uint32_t              cur_epoch           = 0;
+    uint64_t              epoch_wraps         = 0;
+    uint64_t              last_total_lookups  = 0;
+    uint64_t              last_unique_lookups = 0;
+
+    bool index_batch(const int32_t * ids, size_t n_lookups, int64_t total_rows) {
+        if (!ids || total_rows <= 0 || total_rows > MAX_FLAT_ROWS) {
+            return false;
+        }
+        const size_t n_rows = static_cast<size_t>(total_rows);
+        if (epoch_stamp.size() != n_rows) {
+            epoch_stamp.assign(n_rows, 0u);
+            unique_slot.resize(n_rows);
+            cur_epoch = 0u;
+        }
+        ++cur_epoch;
+        if (cur_epoch == 0u) {
+            // Wrap reset once every 2^32 - 1 batches so stale stamps can never alias.
+            std::fill(epoch_stamp.begin(), epoch_stamp.end(), 0u);
+            cur_epoch = 1u;
+            ++epoch_wraps;
+        }
+
+        unique_rows.clear();
+        const size_t max_u = std::min(n_lookups, n_rows);
+        if (unique_rows.capacity() < max_u) {
+            unique_rows.reserve(max_u);
+        }
+        scatter_idx.resize(n_lookups);
+
+        uint32_t * __restrict stamps = epoch_stamp.data();
+        uint32_t * __restrict slots  = unique_slot.data();
+        uint32_t * __restrict sc     = scatter_idx.data();
+        const uint32_t ep            = cur_epoch;
+        const uint32_t n_rows_u32    = static_cast<uint32_t>(total_rows);
+
+        for (size_t i = 0; i < n_lookups; ++i) {
+            const int32_t r = ids[i];
+            const uint32_t ur = static_cast<uint32_t>(r);
+            if (r < 0 || ur >= n_rows_u32) {
+                return false;
+            }
+            if (stamps[ur] != ep) {
+                stamps[ur] = ep;
+                const uint32_t u = static_cast<uint32_t>(unique_rows.size());
+                slots[ur] = u;
+                unique_rows.push_back(r);
+                sc[i] = u;
+            } else {
+                sc[i] = slots[ur];
+            }
+        }
+        last_total_lookups  = static_cast<uint64_t>(n_lookups);
+        last_unique_lookups = static_cast<uint64_t>(unique_rows.size());
+        return true;
+    }
+};
+
 struct PassKVCache {
     int64_t                   n_tokens = 0;
     std::vector<int32_t>      hash_ids; // [n_tokens, n_heads]
@@ -665,6 +733,7 @@ struct PassKVCache {
     std::vector<float>        shared_emb; // [n_tokens, embed_dim] scratch
     std::vector<float>        mid_buf;    // [ple_rank] scratch
     std::vector<LayerKVCache> layers;     // indexed by hooked layer slot `m`
+    EpochDedupIndexer         dedup;      // MO-07 persistent O(1) epoch-stamped dedup state
 };
 
 // ----------------------------------------------------------------------------
@@ -1565,6 +1634,120 @@ public:
         }
     }
 
+    // MO-07: Batched CPU-resident shared table gather using O(1) epoch-stamped dedup.
+    // Bit-exact (0 ULP, max_abs_diff == 0.0f) against gather_shared_table().
+    void gather_shared_table_batched(
+        const int32_t *     ids,
+        int64_t             n_tokens,
+        float *             emb_out,
+        EpochDedupIndexer & indexer
+    ) const {
+        if (n_tokens <= 0 || n_heads <= 0) {
+            return;
+        }
+        const size_t n_lookups = static_cast<size_t>(n_tokens) * static_cast<size_t>(n_heads);
+        if (!indexer.index_batch(ids, n_lookups, total_rows)) {
+            gather_shared_table(ids, n_tokens, emb_out);
+            return;
+        }
+        lookup_count.fetch_add(1, std::memory_order_relaxed);
+
+        const size_t n_unique = indexer.unique_rows.size();
+        const size_t hd       = static_cast<size_t>(head_dim);
+        indexer.unique_buf.resize(n_unique * hd);
+        float * __restrict ubuf = indexer.unique_buf.data();
+        const int32_t * __restrict urows = indexer.unique_rows.data();
+
+        if (table_is_q8_0) {
+            const float * __restrict lut = fp16_to_fp32_lut();
+            const int blocks_per_row     = head_dim / KENG_Q8_0_BLOCK_SIZE;
+            auto dequant_chunk = [&](size_t u_begin, size_t u_end) {
+                for (size_t u = u_begin; u < u_end; ++u) {
+#if defined(__GNUC__) || defined(__clang__)
+                    if (u + 4 < u_end) {
+                        const int64_t pf_row = static_cast<int64_t>(urows[u + 4]);
+                        __builtin_prefetch(
+                            table_q8 + static_cast<size_t>(pf_row) * static_cast<size_t>(blocks_per_row),
+                            0, 1);
+                    }
+#endif
+                    const int64_t row         = static_cast<int64_t>(urows[u]);
+                    const KengBlockQ8_0 * blk = table_q8 + static_cast<size_t>(row) * static_cast<size_t>(blocks_per_row);
+                    float * dst               = ubuf + u * hd;
+                    for (int b = 0; b < blocks_per_row; ++b) {
+                        const float scale            = lut[blk[b].d];
+                        const int8_t * __restrict qs = blk[b].qs;
+                        float * __restrict out_b     = dst + static_cast<size_t>(b) * KENG_Q8_0_BLOCK_SIZE;
+                        for (int j = 0; j < KENG_Q8_0_BLOCK_SIZE; ++j) {
+                            out_b[j] = scale * static_cast<float>(qs[j]);
+                        }
+                    }
+                }
+            };
+            constexpr size_t kUniqueTile = 64u;
+            if (n_unique >= 256u) {
+                const size_t n_tiles = (n_unique + kUniqueTile - 1u) / kUniqueTile;
+                detail::KengWorkerPool::global().parallel_for(n_tiles, [&](size_t ti) {
+                    const size_t ub = ti * kUniqueTile;
+                    const size_t ue = std::min(ub + kUniqueTile, n_unique);
+                    dequant_chunk(ub, ue);
+                });
+            } else {
+                dequant_chunk(0u, n_unique);
+            }
+        } else {
+            const size_t row_bytes = hd * sizeof(float);
+            auto copy_chunk = [&](size_t u_begin, size_t u_end) {
+                for (size_t u = u_begin; u < u_end; ++u) {
+#if defined(__GNUC__) || defined(__clang__)
+                    if (u + 4 < u_end) {
+                        const int64_t pf_row = static_cast<int64_t>(urows[u + 4]);
+                        __builtin_prefetch(table_f32 + static_cast<size_t>(pf_row) * hd, 0, 1);
+                    }
+#endif
+                    const int64_t row = static_cast<int64_t>(urows[u]);
+                    std::memcpy(ubuf + u * hd, table_f32 + static_cast<size_t>(row) * hd, row_bytes);
+                }
+            };
+            constexpr size_t kUniqueTile = 64u;
+            if (n_unique >= 256u) {
+                const size_t n_tiles = (n_unique + kUniqueTile - 1u) / kUniqueTile;
+                detail::KengWorkerPool::global().parallel_for(n_tiles, [&](size_t ti) {
+                    const size_t ub = ti * kUniqueTile;
+                    const size_t ue = std::min(ub + kUniqueTile, n_unique);
+                    copy_chunk(ub, ue);
+                });
+            } else {
+                copy_chunk(0u, n_unique);
+            }
+        }
+
+        // Scatter dequantized unique rows into emb_out (L2-warm sequential writes).
+        const uint32_t * __restrict sc = indexer.scatter_idx.data();
+        const size_t row_bytes         = hd * sizeof(float);
+        auto scatter_tokens = [&](int64_t t_begin, int64_t t_end) {
+            for (int64_t t = t_begin; t < t_end; ++t) {
+                const size_t base = static_cast<size_t>(t) * static_cast<size_t>(n_heads);
+                float * t_dst     = emb_out + static_cast<size_t>(t) * static_cast<size_t>(embed_dim);
+                for (int h = 0; h < n_heads; ++h) {
+                    const uint32_t u = sc[base + static_cast<size_t>(h)];
+                    std::memcpy(t_dst + static_cast<size_t>(h) * hd, ubuf + static_cast<size_t>(u) * hd, row_bytes);
+                }
+            }
+        };
+        if (n_tokens >= 32 && n_lookups >= 1024u) {
+            constexpr int64_t kTokTile = 16;
+            const size_t n_tiles = static_cast<size_t>((n_tokens + kTokTile - 1) / kTokTile);
+            detail::KengWorkerPool::global().parallel_for(n_tiles, [&](size_t ti) {
+                const int64_t tb = static_cast<int64_t>(ti) * kTokTile;
+                const int64_t te = std::min(tb + kTokTile, n_tokens);
+                scatter_tokens(tb, te);
+            });
+        } else {
+            scatter_tokens(0, n_tokens);
+        }
+    }
+
     // Prepare cached `(keys [hc, n_tokens, H], value [n_tokens, H])` ONCE per token batch across ALL hooked layers.
     // When `outer_pass0_only` is true, outer preamble/coda layers (`layer_id < core_start || layer_id >= core_end`)
     // only project key slot 0 + value (skipping unused pass>=1 keys for 25% lower bandwidth at zero accuracy loss).
@@ -1611,10 +1794,13 @@ public:
         cache.shared_emb.resize((size_t) n_tokens * (size_t) embed_dim);
         cache.mid_buf.resize((size_t) ple_rank);
 
-        // Single CPU shared-table gather model-wide!
-        gather_shared_table(cache.hash_ids.data(), n_tokens, cache.shared_emb.data());
+        // Single CPU shared-table gather model-wide (MO-07 batched epoch dedup for n_tokens > 1).
+        if (n_tokens > 1) {
+            gather_shared_table_batched(cache.hash_ids.data(), n_tokens, cache.shared_emb.data(), cache.dedup);
+        } else {
+            gather_shared_table(cache.hash_ids.data(), n_tokens, cache.shared_emb.data());
+        }
 
-        const int kv_out_dim     = (max_passes + 1) * hidden_size;
         const int keys_dim       = max_passes * hidden_size;
         const int emb_q8_blocks  = embed_dim / KENG_Q8_0_BLOCK_SIZE;
         const int rank_q8_blocks = ple_rank / KENG_Q8_0_BLOCK_SIZE;
@@ -1632,12 +1818,28 @@ public:
                 emb_q8_heap.resize(need);
                 emb_q8_all = emb_q8_heap.data();
             }
-            for (int64_t t = 0; t < n_tokens; ++t) {
-                detail::quantize_act_q8_0(
-                    cache.shared_emb.data() + (size_t) t * (size_t) embed_dim,
-                    emb_q8_all + (size_t) t * (size_t) emb_q8_blocks,
-                    emb_q8_blocks
-                );
+            if (n_tokens >= 16) {
+                constexpr int64_t kQTile = 8;
+                const size_t n_qtiles = static_cast<size_t>((n_tokens + kQTile - 1) / kQTile);
+                detail::KengWorkerPool::global().parallel_for(n_qtiles, [&](size_t ti) {
+                    const int64_t tb = static_cast<int64_t>(ti) * kQTile;
+                    const int64_t te = std::min(tb + kQTile, n_tokens);
+                    for (int64_t t = tb; t < te; ++t) {
+                        detail::quantize_act_q8_0(
+                            cache.shared_emb.data() + (size_t) t * (size_t) embed_dim,
+                            emb_q8_all + (size_t) t * (size_t) emb_q8_blocks,
+                            emb_q8_blocks
+                        );
+                    }
+                });
+            } else {
+                for (int64_t t = 0; t < n_tokens; ++t) {
+                    detail::quantize_act_q8_0(
+                        cache.shared_emb.data() + (size_t) t * (size_t) embed_dim,
+                        emb_q8_all + (size_t) t * (size_t) emb_q8_blocks,
+                        emb_q8_blocks
+                    );
+                }
             }
         }
 
@@ -1736,14 +1938,33 @@ public:
             return;
         }
 
-        auto project_one_layer = [&](size_t m) {
-            const auto & lv = layers[m];
-            auto & lkv      = cache.layers[m];
-            const int hc_proj = effective_pass_count(m, outer_pass0_only);
+        // MO-07: Shard (layer, token_tile) across all worker threads and write each key/value slice
+        // directly into cache.layers[m] with zero temporary kv_tok allocation and bit-exact order.
+        struct BatchLayerTile {
+            size_t  m;
+            int64_t t_begin;
+            int64_t t_end;
+        };
+        const int64_t tok_tile = (n_tokens >= 64) ? 16 : std::max<int64_t>(1, (n_tokens + 3) / 4);
+        std::vector<BatchLayerTile> tiles;
+        tiles.reserve(n_layers * static_cast<size_t>((n_tokens + tok_tile - 1) / tok_tile));
+        for (size_t m = 0; m < n_layers; ++m) {
+            if (effective_pass_count(m, outer_pass0_only) <= 0) {
+                continue;
+            }
+            for (int64_t tb = 0; tb < n_tokens; tb += tok_tile) {
+                tiles.push_back(BatchLayerTile{ m, tb, std::min(tb + tok_tile, n_tokens) });
+            }
+        }
+
+        auto project_tile = [&](size_t tile_idx) {
+            const auto & tile = tiles[tile_idx];
+            const auto & lv   = layers[tile.m];
+            auto & lkv        = cache.layers[tile.m];
+            const int hc_proj = effective_pass_count(tile.m, outer_pass0_only);
             if (hc_proj <= 0) {
                 return;
             }
-            const int  layer_keys_dim = hc_proj * hidden_size;
             // Zero-alloc stack buffers for common ple_rank <= 512
             float mid_stack[512];
             std::vector<float> mid_heap;
@@ -1759,12 +1980,8 @@ public:
                 mid_q8_heap.resize((size_t) rank_q8_blocks);
                 mid_q8 = mid_q8_heap.data();
             }
-            std::vector<float> kv_tok;
-            if (n_tokens > 1) {
-                kv_tok.resize((size_t) kv_out_dim);
-            }
 
-            for (int64_t t = 0; t < n_tokens; ++t) {
+            for (int64_t t = tile.t_begin; t < tile.t_end; ++t) {
                 const float * emb_t = cache.shared_emb.data() + (size_t) t * (size_t) embed_dim;
 
                 // 1. low-rank down_proj: [ple_rank, embed_dim] @ [embed_dim] -> [ple_rank]
@@ -1791,60 +2008,55 @@ public:
                     detail::quantize_act_q8_0(mid, mid_q8, rank_q8_blocks);
                 }
 
-                // 3. up_kv: [(hc + 1) * H, ple_rank] @ [ple_rank] -> [(hc + 1) * H]
-                if (n_tokens == 1) {
-                    // Zero-copy direct write into contiguous keys [hc, 1, H] and value [1, H]
-                    if (lv.dense_dtype == KengDenseDtype::Q8_0) {
-                        const auto * up_q8 = static_cast<const KengBlockQ8_0 *>(lv.up_kv_ptr);
-                        detail::matvec_4row_q8_0(up_q8, mid_q8, lkv.keys.data(), layer_keys_dim, rank_q8_blocks, lut);
-                        detail::matvec_4row_q8_0(up_q8 + (size_t) keys_dim * (size_t) rank_q8_blocks,
-                                                 mid_q8, lkv.value.data(), hidden_size, rank_q8_blocks, lut);
-                    } else if (lv.dense_dtype == KengDenseDtype::F16) {
-                        const auto * up_f16 = static_cast<const uint16_t *>(lv.up_kv_ptr);
-                        detail::matvec_4row_f16(up_f16, mid, lkv.keys.data(), layer_keys_dim, ple_rank, lut);
-                        detail::matvec_4row_f16(up_f16 + (size_t) keys_dim * (size_t) ple_rank,
-                                                mid, lkv.value.data(), hidden_size, ple_rank, lut);
-                    } else {
-                        const auto * up_f32 = static_cast<const float *>(lv.up_kv_ptr);
-                        detail::matvec_4row_f32(up_f32, mid, lkv.keys.data(), layer_keys_dim, ple_rank);
-                        detail::matvec_4row_f32(up_f32 + (size_t) keys_dim * (size_t) ple_rank,
-                                                mid, lkv.value.data(), hidden_size, ple_rank);
-                    }
-                } else {
-                    if (lv.dense_dtype == KengDenseDtype::Q8_0) {
-                        const auto * up_q8 = static_cast<const KengBlockQ8_0 *>(lv.up_kv_ptr);
-                        detail::matvec_4row_q8_0(up_q8, mid_q8, kv_tok.data(), layer_keys_dim, rank_q8_blocks, lut);
-                        detail::matvec_4row_q8_0(up_q8 + (size_t) keys_dim * (size_t) rank_q8_blocks,
-                                                 mid_q8, kv_tok.data() + (size_t) keys_dim, hidden_size, rank_q8_blocks, lut);
-                    } else if (lv.dense_dtype == KengDenseDtype::F16) {
-                        const auto * up_f16 = static_cast<const uint16_t *>(lv.up_kv_ptr);
-                        detail::matvec_4row_f16(up_f16, mid, kv_tok.data(), layer_keys_dim, ple_rank, lut);
-                        detail::matvec_4row_f16(up_f16 + (size_t) keys_dim * (size_t) ple_rank,
-                                                mid, kv_tok.data() + (size_t) keys_dim, hidden_size, ple_rank, lut);
-                    } else {
-                        const auto * up_f32 = static_cast<const float *>(lv.up_kv_ptr);
-                        detail::matvec_4row_f32(up_f32, mid, kv_tok.data(), layer_keys_dim, ple_rank);
-                        detail::matvec_4row_f32(up_f32 + (size_t) keys_dim * (size_t) ple_rank,
-                                                mid, kv_tok.data() + (size_t) keys_dim, hidden_size, ple_rank);
-                    }
-                    const size_t h_bytes = (size_t) hidden_size * sizeof(float);
+                // 3. up_kv: write each pass key slice [hidden_size] and value [hidden_size] directly
+                // (exact same per-slice row offsets and M=hidden_size as n_tokens == 1 -> 0 ULP bit-exact!)
+                if (lv.dense_dtype == KengDenseDtype::Q8_0) {
+                    const auto * up_q8 = static_cast<const KengBlockQ8_0 *>(lv.up_kv_ptr);
                     for (int slot = 0; slot < hc_proj; ++slot) {
-                        std::memcpy(
+                        detail::matvec_4row_q8_0(
+                            up_q8 + (size_t) (slot * hidden_size) * (size_t) rank_q8_blocks,
+                            mid_q8,
                             lkv.keys.data() + ((size_t) slot * (size_t) n_tokens + (size_t) t) * (size_t) hidden_size,
-                            kv_tok.data() + (size_t) slot * (size_t) hidden_size,
-                            h_bytes
-                        );
+                            hidden_size, rank_q8_blocks, lut);
                     }
-                    std::memcpy(
+                    detail::matvec_4row_q8_0(
+                        up_q8 + (size_t) keys_dim * (size_t) rank_q8_blocks,
+                        mid_q8,
                         lkv.value.data() + (size_t) t * (size_t) hidden_size,
-                        kv_tok.data() + (size_t) max_passes * (size_t) hidden_size,
-                        h_bytes
-                    );
+                        hidden_size, rank_q8_blocks, lut);
+                } else if (lv.dense_dtype == KengDenseDtype::F16) {
+                    const auto * up_f16 = static_cast<const uint16_t *>(lv.up_kv_ptr);
+                    for (int slot = 0; slot < hc_proj; ++slot) {
+                        detail::matvec_4row_f16(
+                            up_f16 + (size_t) (slot * hidden_size) * (size_t) ple_rank,
+                            mid,
+                            lkv.keys.data() + ((size_t) slot * (size_t) n_tokens + (size_t) t) * (size_t) hidden_size,
+                            hidden_size, ple_rank, lut);
+                    }
+                    detail::matvec_4row_f16(
+                        up_f16 + (size_t) keys_dim * (size_t) ple_rank,
+                        mid,
+                        lkv.value.data() + (size_t) t * (size_t) hidden_size,
+                        hidden_size, ple_rank, lut);
+                } else {
+                    const auto * up_f32 = static_cast<const float *>(lv.up_kv_ptr);
+                    for (int slot = 0; slot < hc_proj; ++slot) {
+                        detail::matvec_4row_f32(
+                            up_f32 + (size_t) (slot * hidden_size) * (size_t) ple_rank,
+                            mid,
+                            lkv.keys.data() + ((size_t) slot * (size_t) n_tokens + (size_t) t) * (size_t) hidden_size,
+                            hidden_size, ple_rank);
+                    }
+                    detail::matvec_4row_f32(
+                        up_f32 + (size_t) keys_dim * (size_t) ple_rank,
+                        mid,
+                        lkv.value.data() + (size_t) t * (size_t) hidden_size,
+                        hidden_size, ple_rank);
                 }
             }
         };
 
-        detail::KengWorkerPool::global().parallel_for(n_layers, project_one_layer);
+        detail::KengWorkerPool::global().parallel_for(tiles.size(), project_tile);
     }
 
     // Apply cached `(k_p, v)` for `(layer_id, pass_idx)` with exact DeepSeek-V4.1 signed-sqrt gate (0 extra table reads!)
