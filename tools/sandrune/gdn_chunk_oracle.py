@@ -41,7 +41,7 @@ from typing import Any
 
 import numpy as np
 
-DEFAULT_RECEIPT_PATH = Path(__file__).resolve().with_name("gdn_chunk_oracle_receipt.json")
+DEFAULT_RECEIPT_PATH = Path(__file__).resolve().parent / "receipts" / "gdn_chunk_oracle_receipt.json"
 
 VALID_REGIMES = (
     "fp64_chunk",

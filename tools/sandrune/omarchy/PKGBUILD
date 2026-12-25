@@ -90,6 +90,7 @@ package() {
   ln -sf sandrune-tui "${pkgdir}/usr/bin/sandrunes-tui"
 
   # SandRunes Python runtime modules for `sandrune bootstrap` & `sandrune recommend`
+  # (verifiers/, receipts/, tests/, and lab/ stay out of the Arch runtime package)
   install -dm755 "${pkgdir}/usr/share/sandrune/python/tools/sandrune/evolve"
   install -dm755 "${pkgdir}/usr/share/sandrune/python/tools/sandrune/m3_geom_kv"
   install -dm755 "${pkgdir}/usr/share/sandrune/python/tools/sandrune/verify_spirv"

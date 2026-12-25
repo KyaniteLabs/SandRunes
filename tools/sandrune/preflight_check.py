@@ -320,7 +320,7 @@ def _run_formal_script(args: tuple[str, list[str], str]) -> tuple[str, int, floa
 
 def discover_formal_scripts(repo_root: Path = REPO) -> list[Path]:
     return sorted(
-        p for p in (repo_root / "tools/sandrune").glob("verify_*.py")
+        p for p in (repo_root / "tools/sandrune/verifiers").glob("verify_*.py")
         if p.is_file() and p.name != "verify_formal.py"
     )
 
@@ -390,6 +390,20 @@ def check_doc_sync(errors: list[str], pkg_ver: str | None, formal_count: int | N
             if ver_tag not in txt:
                 fail(errors, f"{rel} missing current release tag {ver_tag}")
         ok(f"Release version {ver_tag} synced across primary docs")
+        pypi_pp = REPO / "packaging/pypi/pyproject.toml"
+        if pypi_pp.is_file():
+            ptxt = pypi_pp.read_text(encoding="utf-8")
+            if f'version = "{pkg_ver}"' not in ptxt:
+                fail(errors, f"packaging/pypi/pyproject.toml version out of sync with PKGBUILD ({pkg_ver})")
+            else:
+                ok(f"packaging/pypi/pyproject.toml version {pkg_ver} synced with PKGBUILD")
+        rb_py = REPO / "tools/sandrune/runtime_bootstrap.py"
+        if rb_py.is_file():
+            rtxt = rb_py.read_text(encoding="utf-8")
+            if f'DEFAULT_VERSION = "{ver_tag}"' not in rtxt:
+                fail(errors, f"tools/sandrune/runtime_bootstrap.py DEFAULT_VERSION out of sync with PKGBUILD ({ver_tag})")
+            else:
+                ok(f"tools/sandrune/runtime_bootstrap.py DEFAULT_VERSION {ver_tag} synced with PKGBUILD")
 
     # Formal check count sync
     if formal_count is not None:
@@ -815,7 +829,7 @@ def check_cross_layer_invariants(errors: list[str], strict_invariants: bool = Fa
 
     # 3. Hard gate: Virtual MmTypeA ID parity across ggml_type_ids.glsl, verify_agx_pipeline.py, ggml-vulkan-types.h, and ggml-vulkan.cpp (D1-04/D7-01)
     ids_glsl = REPO / "ggml/src/ggml-vulkan/vulkan-shaders/ggml_type_ids.glsl"
-    agx_ver = REPO / "tools/sandrune/verify_agx_pipeline.py"
+    agx_ver = REPO / "tools/sandrune/verifiers/verify_agx_pipeline.py"
     vk_cpp = REPO / "ggml/src/ggml-vulkan/ggml-vulkan.cpp"
     vk_types = REPO / "ggml/src/ggml-vulkan/ggml-vulkan-types.h"
     if ids_glsl.is_file() and agx_ver.is_file() and vk_cpp.is_file():
@@ -1083,6 +1097,23 @@ def check_python_hygiene(errors: list[str]) -> None:
         fail(errors, "Trailing whitespace in tools/sandrune Python sources: " + ", ".join(trailing) + " ...")
     else:
         ok("tools/sandrune Python sources have no trailing whitespace")
+
+    ts = REPO / "tools/sandrune"
+    required_dirs = ("verifiers", "receipts", "tests", "lab")
+    missing_dirs = [d for d in required_dirs if not (ts / d).is_dir()]
+    stray_verifiers = sorted(p.name for p in ts.glob("verify_*.py") if p.name != "verify_formal.py")
+    stray_receipts = sorted(p.name for p in ts.glob("*receipt*.json"))
+    if missing_dirs or stray_verifiers or stray_receipts:
+        parts = []
+        if missing_dirs:
+            parts.append(f"missing dirs: {missing_dirs}")
+        if stray_verifiers:
+            parts.append(f"stray root verifiers (move to verifiers/): {stray_verifiers}")
+        if stray_receipts:
+            parts.append(f"stray root receipts (move to receipts/): {stray_receipts}")
+        fail(errors, "tools/sandrune package layout violation: " + "; ".join(parts))
+    else:
+        ok("tools/sandrune package layout contract clean (verifiers/, receipts/, tests/, lab/)")
 
 def _has_shared_guard_entry(fn: ast.FunctionDef | None, require_loopback_only: bool = False) -> bool:
     """Entry via the shared _guard_json_post prologue: either
@@ -1590,7 +1621,8 @@ def check_world_b_fleet_leaks(errors: list[str]) -> None:
             hits.append(f"{rel}: '{m.group(0)}'")
             continue
         is_cgnat_test_file = rel in cgnat_test_allowlist or (
-            rel.startswith("tools/sandrune/test_") and rel.endswith(".py")
+            (rel.startswith("tools/sandrune/test_") or rel.startswith("tools/sandrune/tests/test_"))
+            and rel.endswith(".py")
         )
         cgnat_hit = None
         for cm in cgnat_pat.finditer(txt):
