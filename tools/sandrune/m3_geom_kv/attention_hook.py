@@ -87,26 +87,19 @@ class CalibrationCollector:
         acc.rope_energy_k += r_e
         acc.nope_energy_k += n_e
 
-        if acc.q2_sum is None:
-            acc.q2_sum = q2
-            acc.k2_sum = k2
-            acc.v2_sum = v2
-            acc.k4_sum = k4
-            acc.v4_sum = v4
-            acc.k_norm2_sum = k_norm2.sum(dim=(0, 2)).cpu()
-            acc.v_norm2_sum = v_norm2.sum(dim=(0, 2)).cpu()
-            acc.wh_dc_energy_k = wh_dc
-            acc.rht_dc_energy_k = rht_dc
-        else:
-            acc.q2_sum += q2
-            acc.k2_sum += k2
-            acc.v2_sum += v2
-            acc.k4_sum += k4
-            acc.v4_sum += v4
-            acc.k_norm2_sum += k_norm2.sum(dim=(0, 2)).cpu()
-            acc.v_norm2_sum += v_norm2.sum(dim=(0, 2)).cpu()
-            acc.wh_dc_energy_k += wh_dc
-            acc.rht_dc_energy_k += rht_dc
+        fields = (
+            ("q2_sum", q2), ("k2_sum", k2), ("v2_sum", v2),
+            ("k4_sum", k4), ("v4_sum", v4),
+            ("k_norm2_sum", k_norm2.sum(dim=(0, 2)).cpu()),
+            ("v_norm2_sum", v_norm2.sum(dim=(0, 2)).cpu()),
+            ("wh_dc_energy_k", wh_dc), ("rht_dc_energy_k", rht_dc),
+        )
+        for fname, val in fields:
+            cur = getattr(acc, fname)
+            if cur is None:
+                setattr(acc, fname, val)
+            else:
+                cur += val
 
     def compute_equilibration_scales(
         self,
@@ -144,13 +137,12 @@ class CalibrationCollector:
             else:
                 dk = torch.sqrt(rms_k / rms_q)
 
-            # Normalize geometric mean per head to keep norm centered near 1.0, then clamp.
-            gm_k = torch.exp(torch.log(dk.clamp_min(1e-6)).mean(dim=-1, keepdim=True))
-            dk = torch.clamp(dk / gm_k, clamp_min, clamp_max)
+            def _gm_norm_clamp(t: torch.Tensor) -> torch.Tensor:
+                gm = torch.exp(torch.log(t.clamp_min(1e-6)).mean(dim=-1, keepdim=True))
+                return torch.clamp(t / gm, clamp_min, clamp_max)
 
-            dv = torch.sqrt(rms_v)
-            gm_v = torch.exp(torch.log(dv.clamp_min(1e-6)).mean(dim=-1, keepdim=True))
-            dv = torch.clamp(dv / gm_v, clamp_min, clamp_max)
+            dk = _gm_norm_clamp(dk)
+            dv = _gm_norm_clamp(torch.sqrt(rms_v))
 
             # Shape [1, H_kv, 1, D] for broadcasting against [B, H_kv, T, D]
             scales_k[il] = dk.unsqueeze(0).unsqueeze(2).contiguous()
