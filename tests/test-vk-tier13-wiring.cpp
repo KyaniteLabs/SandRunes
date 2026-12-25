@@ -1,4 +1,5 @@
 #include "../ggml/src/ggml-vulkan/ggml-vulkan-autotune-hook.h"
+#include "../ggml/src/ggml-vulkan/ggml-vulkan-barrier-plan.h"
 #include "../ggml/src/ggml-vulkan/ggml-vulkan-dmabuf-import.h"
 #include "../ggml/src/ggml-vulkan/ggml-vulkan-fp8-guard.h"
 #include "../ggml/src/ggml-vulkan/ggml-vulkan-tensor-core-select.h"
@@ -711,6 +712,97 @@ void test_real_python_fixture_if_provided(test_state & st, const char * fixture_
 
 } // namespace
 
+void test_kv09_fa_autotune_dispatch_and_agx_bans(test_state & st) {
+    // 1. Valid RDNA2 Q4_0 FA entry overrides Br/Bc and split_k cleanly.
+    const std::string json_ok = make_canonical_db_json(
+        "amd", "0x163f", "26.3.2", "FLASH_ATTN_EXT", "q4_0", "q4_0",
+        512, 4096, 128,
+        "{\"tile_bm\":16,\"tile_bn\":32,\"split_k\":4}");
+    ggml_vk_autotune::ggml_vk_autotune_db db_ok;
+    std::string err;
+    CHECK(db_ok.load_from_json(json_ok, err));
+    ggml_vk_autotune::dispatch_counters ctrs {};
+    const auto r1 = ggml_vk_autotune::select_fa_dispatch_override(
+        db_ok, "amd", "0x163f", "26.3.2", "q4_0", "q4_0",
+        512, 4096, 128,
+        /*is_cm1=*/false, /*is_cm2=*/false, /*is_hk=*/false, /*short_q_agx=*/false,
+        /*def_br=*/8u, /*def_bc=*/64u, /*row_split=*/2u, /*def_sk=*/1u, 32u, &ctrs);
+    CHECK(r1.hit);
+    CHECK(r1.tile_overridden);
+    CHECK(r1.block_rows == 16u && r1.block_cols == 32u);
+    CHECK(r1.split_k_valid && r1.split_k == 4u);
+    CHECK(ctrs.autotune_hits.load() == 1u && ctrs.autotune_applied.load() == 1u);
+
+    // Wrong kv_type isolation: q4_0 / f16 must NOT match q4_0 / q4_0 entry.
+    const auto r_miss = ggml_vk_autotune::select_fa_dispatch_override(
+        db_ok, "amd", "0x163f", "26.3.2", "q4_0", "f16",
+        512, 4096, 128,
+        false, false, false, false, 8u, 64u, 2u, 1u, 32u, &ctrs);
+    CHECK(!r_miss.hit && !r_miss.tile_overridden && r_miss.block_rows == 8u);
+
+    // 2. Honeykrisp AGX bans: coopmat1 Br=32 MUST be rejected, and short-KV split_k > kv_blocks/4 rejected.
+    const std::string json_agx_bad = make_canonical_db_json(
+        "apple", "0x0001", "27.0.0", "FLASH_ATTN_EXT", "f16", "f16",
+        8, 256, 128,
+        "{\"tile_bm\":32,\"tile_bn\":32,\"split_k\":8}");
+    ggml_vk_autotune::ggml_vk_autotune_db db_agx;
+    CHECK(db_agx.load_from_json(json_agx_bad, err));
+    const auto r_agx = ggml_vk_autotune::select_fa_dispatch_override(
+        db_agx, "apple", "0x0001", "27.0.0", "f16", "f16",
+        8, 256, 128,
+        /*is_cm1=*/true, /*is_cm2=*/false, /*is_hk=*/true, /*short_q_agx=*/true,
+        /*def_br=*/16u, /*def_bc=*/32u, /*row_split=*/1u, /*def_sk=*/1u, 32u, &ctrs);
+    CHECK(r_agx.hit);
+    CHECK(!r_agx.tile_overridden && r_agx.block_rows == 16u);
+    CHECK(!r_agx.split_k_valid && r_agx.split_k == 1u);
+
+    // 3. Non-power-of-two tile override fails closed.
+    const std::string json_bad_tile = make_canonical_db_json(
+        "amd", "0x163f", "26.3.2", "FLASH_ATTN_EXT", "q8_0", "q8_0",
+        128, 1024, 128,
+        "{\"tile_bm\":12,\"tile_bn\":48,\"split_k\":2}");
+    ggml_vk_autotune::ggml_vk_autotune_db db_bad;
+    CHECK(db_bad.load_from_json(json_bad_tile, err));
+    const auto r_bad = ggml_vk_autotune::select_fa_dispatch_override(
+        db_bad, "amd", "0x163f", "26.3.2", "q8_0", "q8_0",
+        128, 1024, 128,
+        false, false, false, false, 16u, 32u, 2u, 1u, 32u, &ctrs);
+    CHECK(r_bad.hit && !r_bad.tile_overridden && r_bad.block_rows == 16u && r_bad.block_cols == 32u);
+    CHECK(r_bad.split_k_valid && r_bad.split_k == 2u);
+}
+
+void test_ke04_barrier_classifier_truth_table(test_state & st) {
+    using namespace ggml_vk_barrier;
+    // Exhaustively check all 2^7 = 128 hazard flag combinations.
+    for (int mask = 0; mask < 128; ++mask) {
+        hazard_flags h {};
+        h.need_raw           = (mask & 1) != 0;
+        h.need_waw           = (mask & 2) != 0;
+        h.need_war           = (mask & 4) != 0;
+        h.unsynced_transfer  = (mask & 8) != 0;
+        h.cur_uses_transfer  = (mask & 16) != 0;
+        h.disable_tight      = (mask & 32) != 0;
+        h.perf_logger_active = (mask & 64) != 0;
+
+        const barrier_decision d = classify_graph_barrier(h);
+        const bool any_h = h.need_raw || h.need_waw || h.need_war;
+        if (!any_h) {
+            CHECK(d.kind == barrier_kind::NONE);
+            CHECK(!d.clear_unsynced_reads && !d.clear_unsynced_writes && !d.clear_prealloc_flags);
+        } else if (h.disable_tight || h.perf_logger_active || h.unsynced_transfer || h.cur_uses_transfer) {
+            CHECK(d.kind == barrier_kind::FULL_TRANSFER_AND_COMPUTE);
+            CHECK(d.clear_unsynced_reads && d.clear_unsynced_writes && d.clear_prealloc_flags);
+        } else if (h.need_raw || h.need_waw) {
+            CHECK(d.kind == barrier_kind::COMPUTE_MEMORY);
+            CHECK(d.clear_unsynced_reads && d.clear_unsynced_writes && d.clear_prealloc_flags);
+        } else {
+            // Pure compute WAR: execution-only barrier preserves unsynced writes and prealloc flags!
+            CHECK(d.kind == barrier_kind::COMPUTE_WAR_EXEC_ONLY);
+            CHECK(d.clear_unsynced_reads && !d.clear_unsynced_writes && !d.clear_prealloc_flags);
+        }
+    }
+}
+
 int main(int argc, char ** argv) {
     test_state st {};
     test_helpers_and_identity(st);
@@ -725,6 +817,8 @@ int main(int argc, char ** argv) {
 #if defined(__linux__) && defined(GGML_VK_DMABUF_SYSCALLS)
     test_dmabuf_seal_contract(st);
 #endif
+    test_kv09_fa_autotune_dispatch_and_agx_bans(st);
+    test_ke04_barrier_classifier_truth_table(st);
 
     if (argc >= 3 && std::strcmp(argv[1], "--fixture") == 0) {
         test_real_python_fixture_if_provided(st, argv[2]);

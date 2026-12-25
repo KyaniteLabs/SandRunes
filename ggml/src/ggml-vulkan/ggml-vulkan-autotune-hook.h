@@ -1585,4 +1585,156 @@ inline uint32_t select_split_k_override(
     return hit->config.split_k;
 }
 
+// KV-09: Fail-closed FlashAttention (FLASH_ATTN_EXT) autotune override selector.
+// Enforces power-of-two tile geometry, coopmat1/scalar alignment, Honeykrisp AGX
+// register-spill bans (Br <= 16 on coopmat1, short-KV split_k clamp), and non-empty
+// KV splits. Caller additionally verifies exact device shared-memory support.
+struct fa_dispatch_override {
+    bool     hit              = false;
+    bool     tile_overridden  = false;
+    uint32_t block_rows       = 0u;
+    uint32_t block_cols       = 0u;
+    bool     has_split_k      = false;
+    bool     split_k_valid    = false;
+    uint32_t split_k          = 1u;
+    double   speedup_pct      = 0.0;
+};
+
+inline bool is_pow2_u32(uint32_t v) noexcept {
+    return v != 0u && (v & (v - 1u)) == 0u;
+}
+
+inline bool is_safe_fa_tile_override(
+    uint32_t tile_br,
+    uint32_t tile_bc,
+    bool     is_coopmat1,
+    bool     is_coopmat2,
+    bool     is_honeykrisp,
+    uint32_t n_rows,
+    uint32_t row_split) noexcept {
+    if (!is_pow2_u32(tile_br) || !is_pow2_u32(tile_bc)) {
+        return false;
+    }
+    if (tile_bc < 16u || tile_bc > 64u) {
+        return false;
+    }
+    if (is_coopmat2) {
+        return (tile_br == 32u || tile_br == 64u) && (tile_bc == 32u || tile_bc == 64u);
+    }
+    if (is_coopmat1) {
+        // AGX 0x6f coopmat1 Br=32 spills registers (AGENTS.md Section 5); cap at Br=16.
+        if (is_honeykrisp && tile_br > 16u) {
+            return false;
+        }
+        return (tile_br == 16u || tile_br == 32u) && (tile_bc == 16u || tile_bc == 32u || tile_bc == 64u);
+    }
+    // Scalar path: Br in [1, 16], Bc in {32, 64}, Br >= max(1, row_split) for n_rows > 1.
+    if (n_rows <= 1u) {
+        return tile_br == 1u && (tile_bc == 32u || tile_bc == 64u);
+    }
+    const uint32_t min_br = std::max(1u, row_split);
+    return tile_br >= min_br && tile_br <= 16u && (tile_bc == 32u || tile_bc == 64u);
+}
+
+inline bool is_valid_fa_split_k_override(
+    uint32_t split_k,
+    uint32_t n_kv,
+    uint32_t block_cols,
+    uint32_t max_split_k,
+    bool     is_honeykrisp,
+    bool     is_short_q_agx) noexcept {
+    if (split_k < 1u || split_k > max_split_k || block_cols == 0u || n_kv == 0u) {
+        return false;
+    }
+    if (split_k == 1u) {
+        return true;
+    }
+    const uint32_t kv_blocks = (n_kv + block_cols - 1u) / block_cols;
+    if (split_k > kv_blocks) {
+        return false;
+    }
+    if (is_honeykrisp && is_short_q_agx) {
+        const uint32_t useful_splits = std::max(1u, kv_blocks / 4u);
+        if (split_k > useful_splits) {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline fa_dispatch_override select_fa_dispatch_override(
+    const ggml_vk_autotune_db & db,
+    const std::string &         vendor_slug,
+    const std::string &         device_id_hex,
+    const std::string &         driver_version_str,
+    const char *                k_type_name,
+    const char *                v_type_name,
+    int64_t                     n_rows,
+    int64_t                     n_kv,
+    int64_t                     hsk,
+    bool                        is_coopmat1,
+    bool                        is_coopmat2,
+    bool                        is_honeykrisp,
+    bool                        is_short_q_agx,
+    uint32_t                    default_br,
+    uint32_t                    default_bc,
+    uint32_t                    row_split,
+    uint32_t                    default_split_k,
+    uint32_t                    max_split_k = 32u,
+    dispatch_counters *         counters    = nullptr) {
+    fa_dispatch_override res {};
+    res.block_rows = default_br;
+    res.block_cols = default_bc;
+    res.split_k    = default_split_k;
+
+    if (!db.is_loaded() || k_type_name == nullptr || v_type_name == nullptr ||
+        n_rows <= 0 || n_kv <= 0 || hsk <= 0) {
+        return res;
+    }
+
+    const db_entry * hit = db.lookup_with_op_fallback(
+        vendor_slug, device_id_hex, driver_version_str,
+        "FLASH_ATTN_EXT", "flash_attn",
+        k_type_name, v_type_name,
+        n_rows, n_kv, hsk);
+    if (hit == nullptr) {
+        return res;
+    }
+
+    res.hit         = true;
+    res.speedup_pct = hit->speedup_pct;
+    if (counters != nullptr) {
+        counters->autotune_hits.fetch_add(1u, std::memory_order_relaxed);
+    }
+
+    if (hit->config.has_tile_bm && hit->config.has_tile_bn &&
+        is_safe_fa_tile_override(
+            hit->config.tile_bm, hit->config.tile_bn,
+            is_coopmat1, is_coopmat2, is_honeykrisp,
+            static_cast<uint32_t>(n_rows), row_split)) {
+        res.block_rows      = hit->config.tile_bm;
+        res.block_cols      = hit->config.tile_bn;
+        res.tile_overridden = (res.block_rows != default_br || res.block_cols != default_bc);
+    }
+
+    if (hit->config.has_split_k) {
+        res.has_split_k = true;
+        if (is_valid_fa_split_k_override(
+                hit->config.split_k,
+                static_cast<uint32_t>(n_kv),
+                res.block_cols,
+                max_split_k,
+                is_honeykrisp,
+                is_short_q_agx)) {
+            res.split_k_valid = true;
+            res.split_k       = hit->config.split_k;
+        }
+    }
+
+    if (counters != nullptr && (res.tile_overridden || (res.split_k_valid && res.split_k != default_split_k))) {
+        counters->autotune_applied.fetch_add(1u, std::memory_order_relaxed);
+    }
+    return res;
+}
+
 } // namespace ggml_vk_autotune
