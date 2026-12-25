@@ -88,6 +88,9 @@ _KLOOP_MATH_MARKERS = (
     "calculate", "derive",
 )
 _KLOOP_SUMMARY_MARKERS = ("summarize", "summary", "translate", "tldr", "tl;dr")
+_KLOOP_CODE_RE = re.compile("|".join(re.escape(m) for m in _KLOOP_CODE_MARKERS))
+_KLOOP_MATH_RE = re.compile("|".join(re.escape(m) for m in _KLOOP_MATH_MARKERS))
+_KLOOP_SUMMARY_RE = re.compile("|".join(re.escape(m) for m in _KLOOP_SUMMARY_MARKERS))
 _DISAGG_MODULE_KEY = "_sandrune_mesh_router_disagg_pd"
 _DISAGG_ENV = "SANDRUNE_ROUTER_DISAGG_PD"
 _DISAGG_MIN_CHARS_ENV = "SANDRUNE_ROUTER_DISAGG_MIN_CHARS"
@@ -526,21 +529,17 @@ def _completions_prompt_text(prompt: Any) -> str:
 
 
 def _classify_kloop_prompt(text: str) -> dict[str, Any]:
-    """Bounded O(1) classifier mapping prompt text to MO-08 kloop_adaptive features."""
+    """Bounded O(1) single-pass classifier mapping prompt text to MO-08 kloop_adaptive features."""
     prompt_tokens = estimate_prompt_tokens(text) if text else 0
     sample = text[:_KLOOP_SAMPLE_LIMIT].lower()
-    if any(marker in sample for marker in _KLOOP_CODE_MARKERS):
-        task_class = "code"
-        has_code_or_math = True
-    elif any(marker in sample for marker in _KLOOP_MATH_MARKERS):
-        task_class = "math"
-        has_code_or_math = True
-    elif any(marker in sample for marker in _KLOOP_SUMMARY_MARKERS):
-        task_class = "summarization"
-        has_code_or_math = False
+    if _KLOOP_CODE_RE.search(sample):
+        task_class, has_code_or_math = "code", True
+    elif _KLOOP_MATH_RE.search(sample):
+        task_class, has_code_or_math = "math", True
+    elif _KLOOP_SUMMARY_RE.search(sample):
+        task_class, has_code_or_math = "summarization", False
     else:
-        task_class = "chat"
-        has_code_or_math = False
+        task_class, has_code_or_math = "chat", False
     return {
         "task_class": task_class,
         "prompt_tokens": min(prompt_tokens, 10_000_000),
@@ -1041,7 +1040,7 @@ def compute_prefix_hash(
             parts.append(f"tools:{tools_s}")
     if not parts:
         return ""
-    return hashlib.sha256("\n".join(parts).encode("utf-8", "replace")).hexdigest()[:24]
+    return hashlib.blake2b("\n".join(parts).encode("utf-8", "replace"), digest_size=12).hexdigest()
 
 
 def _merge_anthropic_usage(usage: Any, state: dict[str, int]) -> None:
@@ -1126,10 +1125,7 @@ def anthropic_messages_to_openai(body: dict[str, Any]) -> list[dict[str, Any]]:
                     tool_calls_out.append({
                         "id": str(block.get("id") or f"toolu_{idx_b}"),
                         "type": "function",
-                        "function": {
-                            "name": str(block.get("name") or ""),
-                            "arguments": args_str,
-                        },
+                        "function": {"name": str(block.get("name") or ""), "arguments": args_str},
                     })
                 elif btype == "tool_result" and role == "user":
                     tr_content = _anthropic_flat_text(block.get("content"))
@@ -1434,12 +1430,7 @@ class MeshTelemetryHub:
         with self._lock:
             active = [{k: v for k, v in c.items() if k != "started_at"} for c in self.active_calls.values()]
             recent = list(self.recent_calls)
-        return {
-            "server_time": _utc_iso(),
-            "active": active,
-            "recent": recent,
-            "totals": self.kpi_summary(),
-        }
+        return {"server_time": _utc_iso(), "active": active, "recent": recent, "totals": self.kpi_summary()}
 
 
 class _UpstreamProxyStatusError(RuntimeError):
@@ -1511,12 +1502,7 @@ class MeshRouter:
             "tier_counts": {"easy": 0, "medium": 0, "hard": 0},
             "errors": 0,
         }
-        self._disagg_stats: dict[str, int] = {
-            "evaluated": 0,
-            "disaggregated": 0,
-            "colocated": 0,
-            "fallbacks": 0,
-        }
+        self._disagg_stats: dict[str, int] = {"evaluated": 0, "disaggregated": 0, "colocated": 0, "fallbacks": 0}
         # SV-10 / SV-07: opt-in deterministic result cache and shared-prefix Best-of-N fan-out.
         self._result_cache_override = result_cache
         self._result_cache_max_override = result_cache_max
@@ -1527,11 +1513,7 @@ class MeshRouter:
         )
         self._result_cache_errors = 0
         self._shared_prefix_n_override = shared_prefix_n
-        self._shared_prefix_n_stats: dict[str, int] = {
-            "calls": 0,
-            "branches": 0,
-            "errors": 0,
-        }
+        self._shared_prefix_n_stats: dict[str, int] = {"calls": 0, "branches": 0, "errors": 0}
         # SV-09: optional cheap-first cascade tiers; fail closed on a missing/symlink/corrupt config.
         self.cascade_tiers: tuple[Any, ...] | None = None
         self.cascade_config_path: Path | None = self._load_cascade_tiers(cascade_config_path)
@@ -1758,11 +1740,7 @@ class MeshRouter:
         if not p_nid or not d_nid or p_nid == d_nid or p_nid not in by_id or d_nid not in by_id:
             self._inc_disagg_stat("fallbacks")
             return None
-        return {
-            "prefill_node": by_id[p_nid],
-            "decode_node": by_id[d_nid],
-            "receipt": receipt,
-        }
+        return {"prefill_node": by_id[p_nid], "decode_node": by_id[d_nid], "receipt": receipt}
 
     def _try_slot_kv_transfer(
         self,
@@ -1793,11 +1771,7 @@ class MeshRouter:
             resp: http.client.HTTPResponse | None = None
             try:
                 conn = mesh.open_connection_for_pinned(pinned, timeout_s=slot_timeout)
-                hdrs = {
-                    "Content-Type": "application/json",
-                    "Content-Length": str(len(payload)),
-                    "Connection": "close",
-                }
+                hdrs = {"Content-Type": "application/json", "Content-Length": str(len(payload)), "Connection": "close"}
                 if pinned["pinned_ip"] != pinned["host"]:
                     hdrs["Host"] = pinned["host_header"]
                 if token:
@@ -2048,10 +2022,7 @@ class MeshRouter:
             return
         with self._persist_lock:
             with self._lock:
-                payload = {
-                    "disabled_nodes": sorted(self.disabled_nodes),
-                    "route_overrides": dict(self.route_overrides),
-                }
+                payload = {"disabled_nodes": sorted(self.disabled_nodes), "route_overrides": dict(self.route_overrides)}
             try:
                 sandrune_common.atomic_write_json(
                     path,
@@ -3054,22 +3025,11 @@ class MeshRouter:
                         error="client_disconnected",
                     )
                     return {
-                        "ok": False,
-                        "client_disconnected": True,
-                        "call_id": call_id,
-                        "node_id": nid,
-                        "node": nname,
-                        "model": model_use,
-                        "link_mode": link_mode,
-                        "failover": failover_tag,
-                        "content": "",
-                        "reasoning_content": "".join(reasoning_parts),
+                        "ok": False, "client_disconnected": True, "call_id": call_id, "node_id": nid,
+                        "node": nname, "model": model_use, "link_mode": link_mode, "failover": failover_tag,
+                        "content": "", "reasoning_content": "".join(reasoning_parts),
                         "finish_reason": upstream_finish,
-                        "usage": {
-                            "prompt_tokens": prompt_toks,
-                            "completion_tokens": comp_toks or eff_toks,
-                            "cached_tokens": cached_toks,
-                        },
+                        "usage": {"prompt_tokens": prompt_toks, "completion_tokens": comp_toks or eff_toks, "cached_tokens": cached_toks},
                         "telemetry": finished,
                     }
                 except (OSError, http.client.HTTPException, ValueError) as exc:
@@ -3178,12 +3138,7 @@ class MeshRouter:
                 stream_bytes = 0
                 usage_counts = {"prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0}
                 emitted_any = False
-                meta = {
-                    "call_id": call_id,
-                    "node": nname,
-                    "link_mode": link_mode,
-                    "failover": failover_tag,
-                }
+                meta = {"call_id": call_id, "node": nname, "link_mode": link_mode, "failover": failover_tag}
                 conn: http.client.HTTPConnection | None = None
                 resp: http.client.HTTPResponse | None = None
                 pinned: dict[str, Any] | None = None
@@ -3932,87 +3887,24 @@ class MeshRouter:
         max_bytes: int = MAX_STREAM_BYTES,
     ) -> tuple[int, bytes, dict[str, Any] | None]:
         """POST JSON to a pinned mesh peer via the keep-alive pool and return (status, raw_bytes, parsed_dict)."""
-        nid = str(cand.get("id") or cand.get("node_id") or "")
-        pinned = mesh.resolve_and_pin_mesh_host(
-            str(cand["host"]),
-            int(cand["port"]),
-            scheme=str(cand.get("scheme", "http")),
+        status_code, _ctype, raw_out = self._post_peer_raw(
+            cand=cand,
+            endpoint=endpoint,
+            payload_obj=payload_obj,
+            saved_by_id=saved_by_id,
+            timeout_s=timeout_s,
+            accept="application/json",
+            extra_headers=extra_headers,
+            max_bytes=max_bytes,
         )
-        token = None
-        sp = saved_by_id.get(nid)
-        if sp and sp.get("token"):
-            token, quarantined = mesh._token_allowed_for_pinned(sp, pinned)
-            if quarantined:
-                raise ValueError("saved bearer token quarantined due to IP/scheme mismatch")
-        raw_payload = json.dumps(payload_obj, ensure_ascii=True, allow_nan=False).encode("utf-8")
-        headers = {
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-            "Content-Length": str(len(raw_payload)),
-            "Connection": "keep-alive",
-        }
-        if extra_headers:
-            for k, v in extra_headers.items():
-                headers[_sanitize_text(k, 64)] = _sanitize_text(v, 160)
-        if pinned["pinned_ip"] != pinned["host"]:
-            headers["Host"] = pinned["host_header"]
-        if token:
-            headers["Authorization"] = f"Bearer {token}"
-        conn: http.client.HTTPConnection | None = None
-        resp: http.client.HTTPResponse | None = None
-        from_pool = False
+        parsed: dict[str, Any] | None = None
         try:
-            conn, from_pool = self.pool.acquire_ex(pinned, timeout_s=timeout_s)
-            try:
-                conn.request("POST", endpoint, body=raw_payload, headers=headers)
-                resp = conn.getresponse()
-            except (OSError, http.client.HTTPException):
-                if not from_pool:
-                    raise
-                self.pool.discard(conn)
-                conn = mesh.open_connection_for_pinned(pinned, timeout_s=timeout_s)
-                from_pool = False
-                conn.request("POST", endpoint, body=raw_payload, headers=headers)
-                resp = conn.getresponse()
-            status_code = resp.status
-            if status_code >= 500:
-                resp.close()
-                resp = None
-                raise OSError(f"upstream HTTP {status_code}")
-            buf = bytearray()
-            while True:
-                chunk = resp.read(65536)
-                if not chunk:
-                    break
-                buf.extend(chunk)
-                if len(buf) > max_bytes:
-                    raise OSError("response byte limit exceeded")
-            mesh.drain_and_release_pooled_conn(
-                self.pool,
-                pinned,
-                conn,
-                resp,
-                reusable=(200 <= status_code < 400),
-            )
-            conn = None
-            resp = None
-            raw_out = bytes(buf)
-            parsed: dict[str, Any] | None = None
-            try:
-                obj = json.loads(raw_out.decode("utf-8"))
-                if isinstance(obj, dict):
-                    parsed = obj
-            except (UnicodeDecodeError, ValueError):
-                parsed = None
-            return status_code, raw_out, parsed
-        finally:
-            if resp is not None:
-                try:
-                    resp.close()
-                except OSError:
-                    pass
-            if conn is not None:
-                self.pool.discard(conn)
+            obj = json.loads(raw_out.decode("utf-8"))
+            if isinstance(obj, dict):
+                parsed = obj
+        except (UnicodeDecodeError, ValueError):
+            parsed = None
+        return status_code, raw_out, parsed
 
     def shared_prefix_n_routed(
         self,
@@ -4074,14 +3966,7 @@ class MeshRouter:
         try:
             saved_by_id = {sp["id"]: sp for sp in mesh.load_saved_peers(saved_path)}
             # Stage 1: warm shared prefix once on the chosen peer.
-            warm_body = {
-                **body,
-                "model": model_use,
-                "n": 1,
-                "max_tokens": 1,
-                "stream": False,
-                "cache_prompt": True,
-            }
+            warm_body = {**body, "model": model_use, "n": 1, "max_tokens": 1, "stream": False, "cache_prompt": True}
             w_status, _w_raw, w_parsed = self._post_peer_json(
                 cand=cand,
                 endpoint=endpoint,
@@ -4095,13 +3980,7 @@ class MeshRouter:
 
             # Stage 2: fan out n parallel n=1 completions to the same warm peer.
             def _run_branch(idx: int) -> tuple[int, dict[str, Any]]:
-                branch_body = {
-                    **body,
-                    "model": model_use,
-                    "n": 1,
-                    "stream": False,
-                    "cache_prompt": True,
-                }
+                branch_body = {**body, "model": model_use, "n": 1, "stream": False, "cache_prompt": True}
                 b_status, _b_raw, b_parsed = self._post_peer_json(
                     cand=cand,
                     endpoint=endpoint,
@@ -5011,10 +4890,7 @@ class PolicyAutoRouter:
         with self._sem_lock:
             models = sorted(set(self.single_slot_models()) | set(self._slot_waiting) | set(self._slot_active))
             return {
-                m: {
-                    "active": int(self._slot_active.get(m, 0)),
-                    "waiting": int(self._slot_waiting.get(m, 0)),
-                }
+                m: {"active": int(self._slot_active.get(m, 0)), "waiting": int(self._slot_waiting.get(m, 0))}
                 for m in models
             }
 
@@ -6071,9 +5947,28 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
                     self._send_json(400, {"error": _sanitize_text(exc, 120)}, extra=policy_hdrs)
                     return
                 if want_stream:
+                    sse_cache_key: str | None = None
+                    if not body.get("tools") and _is_zero_temperature(body) and srv.router._configure_result_cache_from_env():
+                        sse_body = dict(body)
+                        sse_body["stream"] = False
+                        sse_cache_key = compute_result_cache_key("/v1/chat/completions#sse", sse_body)
+                        cached_sse = srv.router._result_cache.get(sse_cache_key)
+                        if cached_sse is not None:
+                            self.send_response(200)
+                            self.send_header("Content-Type", "text/event-stream")
+                            self.send_header("Cache-Control", "no-store")
+                            self.send_header("X-Sandrune-Result-Cache", "HIT")
+                            for hk, hv in policy_hdrs.items():
+                                self.send_header(_sanitize_text(hk, 64), _sanitize_text(hv, 160))
+                            self.send_header("Connection", "close")
+                            self.end_headers()
+                            self.wfile.write(cached_sse)
+                            self.wfile.flush()
+                            return
                     # Defer the 200 until the first real chunk so a pre-first-byte
                     # failure can still answer with an honest HTTP 503 JSON body.
                     stream_state = {"sent": False}
+                    sse_rec: bytearray | None = bytearray() if sse_cache_key is not None else None
 
                     def _ensure_sse_headers() -> None:
                         if stream_state["sent"]:
@@ -6081,6 +5976,8 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
                         self.send_response(200)
                         self.send_header("Content-Type", "text/event-stream")
                         self.send_header("Cache-Control", "no-store")
+                        if sse_cache_key is not None:
+                            self.send_header("X-Sandrune-Result-Cache", "MISS")
                         for hk, hv in policy_hdrs.items():
                             self.send_header(_sanitize_text(hk, 64), _sanitize_text(hv, 160))
                         self.send_header("Connection", "close")
@@ -6090,7 +5987,12 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
                     def _emit(delta: dict[str, Any]) -> None:
                         _ensure_sse_headers()
                         chunk = {"choices": [{"index": 0, "delta": delta}]}
-                        self.wfile.write(b"data: " + json.dumps(chunk).encode("utf-8") + b"\n\n")
+                        raw_ev = b"data: " + json.dumps(chunk).encode("utf-8") + b"\n\n"
+                        if sse_rec is not None and len(sse_rec) + len(raw_ev) <= RESULT_CACHE_MAX_ENTRY_BYTES:
+                            sse_rec.extend(raw_ev)
+                        elif sse_rec is not None:
+                            sse_rec.clear()
+                        self.wfile.write(raw_ev)
                         self.wfile.flush()
 
                     try:
@@ -6128,9 +6030,12 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
                         }
                         if isinstance(stream_res.get("usage"), dict):
                             term_chunk["usage"] = stream_res["usage"]
-                        self.wfile.write(b"data: " + json.dumps(term_chunk).encode("utf-8") + b"\n\n")
-                        self.wfile.write(b"data: [DONE]\n\n")
+                        tail_ev = b"data: " + json.dumps(term_chunk).encode("utf-8") + b"\n\ndata: [DONE]\n\n"
+                        self.wfile.write(tail_ev)
                         self.wfile.flush()
+                        if sse_cache_key is not None and sse_rec and not stream_res.get("tool_calls") and len(sse_rec) + len(tail_ev) <= RESULT_CACHE_MAX_ENTRY_BYTES:
+                            sse_rec.extend(tail_ev)
+                            srv.router._result_cache.put(sse_cache_key, bytes(sse_rec), model=stream_res.get("model", ""))
                     except OSError:
                         return
                     return
@@ -6925,13 +6830,17 @@ def serve_router(
     tailnet_only: bool = False,
     advertise_mdns: bool = True,
     routing_policy_path: str | Path | None = None,
+    result_cache: bool | None = True,
 ) -> int:
     canon_host = mesh.resolve_bind_host_ip(host, tailnet_only=tailnet_only)
     tok = auth_token
     if tailnet_only and not tok:
         tok = mesh.generate_share_token()
         print(f"Generated SandRunes router bearer token: {tok}", file=sys.stderr)
-    router = MeshRouter(control_state_path=Path.home() / ".config" / "sandrune" / "mesh_control.json")
+    env_rc = os.environ.get(_RESULT_CACHE_ENV, "").strip().lower()
+    if env_rc in ("0", "false", "no", "off"):
+        result_cache = False
+    router = MeshRouter(control_state_path=Path.home() / ".config" / "sandrune" / "mesh_control.json", result_cache=result_cache)
     httpd = SandruneRouterHTTPServer(
         (canon_host, int(port)),
         router,
