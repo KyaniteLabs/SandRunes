@@ -2572,6 +2572,11 @@ private struct CodeReceiptsWorkspaceView: View {
                             Text(peer.displaySubtitle)
                                 .font(SilicaTypography.microMono)
                                 .foregroundColor(theme.textMuted)
+                            if let probeErr = peer.modelProbeError, !probeErr.isEmpty {
+                                Text(probeErr)
+                                    .font(SilicaTypography.microMono)
+                                    .foregroundColor(theme.slcAmber)
+                            }
                         }
                         Spacer()
                         Button {
