@@ -1001,7 +1001,7 @@ def collect_evolve_summary(
         except OSError:
             continue
 
-    top_receipt = script_dir / "sandrune_evolve_receipt.json"
+    top_receipt = script_dir / "receipts" / "sandrune_evolve_receipt.json"
     if evolve_dir is None and top_receipt.is_file():
         json_candidates.append(top_receipt)
 
