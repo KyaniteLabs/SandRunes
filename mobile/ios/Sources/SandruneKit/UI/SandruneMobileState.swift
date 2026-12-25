@@ -169,7 +169,7 @@ public struct SandruneModelItem: Identifiable, Equatable, Sendable {
                 create: false
             )
         } catch {
-            NSLog("[SandRunes] documents directory resolution failed: %@", error.localizedDescription)
+            NSLog("[SandRunes] documents directory resolution failed (code=%ld)", (error as NSError).code)
             url = nil
         }
         return url
@@ -195,7 +195,7 @@ public struct SandruneModelItem: Identifiable, Equatable, Sendable {
                 options: [.skipsHiddenFiles]
             )
         } catch {
-            NSLog("[SandRunes] engram directory scan failed (%@): %@", dir.path, error.localizedDescription)
+            NSLog("[SandRunes] engram directory scan failed (code=%ld)", (error as NSError).code)
             return nil
         }
         let kengFiles = entries
@@ -324,7 +324,7 @@ public struct SandruneModelItem: Identifiable, Equatable, Sendable {
                     options: [.skipsHiddenFiles]
                 )
             } catch {
-                NSLog("[SandRunes] model directory scan failed (%@): %@", dir.path, error.localizedDescription)
+                NSLog("[SandRunes] model directory scan failed (code=%ld)", (error as NSError).code)
                 continue
             }
             for entry in entries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
@@ -809,7 +809,7 @@ public final class SandruneMobileViewModel: ObservableObject {
         attrs[kSecValueData as String] = data
         let status = SecItemAdd(attrs as CFDictionary, nil)
         if status != errSecSuccess {
-            NSLog("[SandRunes] Keychain save fallback (%d) for peer %@", Int(status), peerID)
+            NSLog("[SandRunes] Keychain save fallback (status=%d)", Int(status))
         }
         #endif
     }
@@ -981,7 +981,7 @@ public final class SandruneMobileViewModel: ObservableObject {
         do {
             decoded = try JSONDecoder().decode([SandruneMeshPeer].self, from: data)
         } catch {
-            NSLog("[SandRunes] failed to decode saved mesh peers: %@", error.localizedDescription)
+            NSLog("[SandRunes] failed to decode saved mesh peers (code=%ld)", (error as NSError).code)
             return
         }
         for var p in decoded {
@@ -1007,7 +1007,7 @@ public final class SandruneMobileViewModel: ObservableObject {
             let encoded = try JSONEncoder().encode(saved)
             UserDefaults.standard.set(encoded, forKey: Self.savedPeersDefaultsKey)
         } catch {
-            NSLog("[SandRunes] failed to persist saved mesh peers: %@", error.localizedDescription)
+            NSLog("[SandRunes] failed to persist saved mesh peers (code=%ld)", (error as NSError).code)
         }
     }
 
@@ -1024,7 +1024,7 @@ public final class SandruneMobileViewModel: ObservableObject {
                     )
                     return
                 } catch {
-                    NSLog("[SandRunes] live memoryBudget probe failed for %@: %@", model.name, error.localizedDescription)
+                    NSLog("[SandRunes] live memoryBudget probe failed (code=%ld)", (error as NSError).code)
                 }
             }
             let phys = ProcessInfo.processInfo.physicalMemory

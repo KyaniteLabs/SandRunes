@@ -147,6 +147,11 @@ class _MockStreamingLlamaHandler(http.server.BaseHTTPRequestHandler):
 
 class TestUnifiedChatAndMcpBridge(unittest.TestCase):
     def setUp(self):
+        env_patch = {} if sys.platform == "linux" else {"SANDRUNE_ALLOW_UNSANDBOXED_CODE_MODE": "1"}
+        patcher = mock.patch.dict(os.environ, env_patch)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
         self.tmp = tempfile.TemporaryDirectory()
         self.tmp_path = Path(self.tmp.name)
         self.mcp_cfg = self.tmp_path / "mcp_servers.json"

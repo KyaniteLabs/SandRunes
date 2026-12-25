@@ -2,7 +2,9 @@
 
 All notable changes to **SandRunes** (`KyaniteLabs/SandRunes`) are documented in this file.
 
-## [Unreleased]
+## [v0.10.3] - 2026-12-24
+
+**SV-10 Result Dedup Cache, Loop MoE Route Replay & Live `loop_draft`, Asahi TP-07 `dma-buf` Zero-Copy Import & Hardening, Pascal `sm_61` Release Fixes, Android Gradle 9 / AGP 9 Migration, TypeScript SDK & Chat UI CI, iOS/Android Diagnostic Privacy Redaction, and P1 CLI/UI/TUI Craft** (PRs [#326](https://github.com/KyaniteLabs/SandRunes/pull/326) through [#349](https://github.com/KyaniteLabs/SandRunes/pull/349), plus post-`#349` hardening).
 
 ### Added & Changed
 
@@ -28,6 +30,8 @@ All notable changes to **SandRunes** (`KyaniteLabs/SandRunes`) are documented in
 - **Android Toolchain Migration ([#346](https://github.com/KyaniteLabs/SandRunes/pull/346)):** AGP `8.7.3` to `9.5.3` on Gradle `9.6.0`, Kotlin through AGP 9 built-in Kotlin (KGP `2.2.10`), the Compose compiler via `org.jetbrains.kotlin.plugin.compose`, Compose BOM `2024.06.00` to `2026.12.00`, kotlinx-coroutines `1.11.0`, `compileSdk` 37, and `:app:assembleDebug` in android CI; the deferred Compose BOM, coroutines, Kotlin and AGP 9 bumps land with it.
 - **iOS Silent-Failure Visibility ([#347](https://github.com/KyaniteLabs/SandRunes/pull/347)):** 17 silent `try?` failure sites in `SandruneKit` (mesh probe/topology paths, model and engram directory scans, dictation audio-session restore) now log one line each through the kit's NSLog facility; token-sanitization sites log the failure only; no control flow changed.
 - **Android Silent-Failure Logging ([#348](https://github.com/KyaniteLabs/SandRunes/pull/348)):** 6 silent failure sites in the Android mesh client and model state (topology resolve, mesh token validation, topology and stream JSON parsing, saved-peer restore, memory snapshot parse) now log one line each through the standard error log; results pass through unchanged, so no control flow changed.
+- **Android Mesh Diagnostic Privacy ([#349](https://github.com/KyaniteLabs/SandRunes/pull/349)):** Replaced raw endpoint hosts, ports, and exception messages in Android mesh failure diagnostics with fixed labels and exception class names, preventing `JSONTokener` syntax errors from echoing peer tokens or stream text.
+- **Post-v0.10.2 Hardening Pass (iOS Diagnostics, SV-10, TP-07, macOS Test Parity):** Removed dynamic `%@` arguments (hosts, ports, paths, peer/model names, and `localizedDescription`) from all 27 `NSLog` calls in `SandruneKit`, logging fixed labels and integer error/status codes with a source regression test; rejected `reasoning_control` requests and null `meta` in SV-10 `sv10_prepare_result_cache` (C++ and Python mirror) so live `POST /control` `reasoning_end` truncation cannot poison cached greedy responses; added `size_t` and `off_t` overflow guards in `ggml_vk_dmabuf::align_up` and `create_host_export`; scoped `SANDRUNE_ALLOW_UNSANDBOXED_CODE_MODE=1` on non-Linux hosts in `test_ui_code_mode.py` and `test_unified_chat_and_mcp.py`; and added `.cxx/` to `.gitignore`.
 
 ## [v0.10.2] - 2026-12-23
 

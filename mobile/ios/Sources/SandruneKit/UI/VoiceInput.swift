@@ -40,7 +40,7 @@ import Sandrune
                     do {
                         try session.setCategory(category, mode: mode, options: options)
                     } catch {
-                        NSLog("[SandRunes] audio session category restore failed: %@", error.localizedDescription)
+                        NSLog("[SandRunes] audio session category restore failed (code=%ld)", (error as NSError).code)
                     }
                 }
             }
@@ -220,7 +220,7 @@ import Sandrune
             do {
                 try session.setCategory(category, mode: mode, options: options)
             } catch {
-                NSLog("[SandRunes] audio session category restore failed: %@", error.localizedDescription)
+                NSLog("[SandRunes] audio session category restore failed (code=%ld)", (error as NSError).code)
             }
         }
         oldSession = nil

@@ -127,6 +127,7 @@ class GenerationPolicy:
     samplers_last: str
     backend_sampling: bool
     stream: bool
+    reasoning_control: bool = False
 
     def is_deterministic(self) -> bool:
         """Greedy-only cacheability, mirroring common/sampling.cpp.
@@ -136,7 +137,7 @@ class GenerationPolicy:
         temp == 0.0 and dynatemp_range == 0.0, or TOP_K with top_k == 1.
         Everything else ends in dist(seed): never cacheable.
         """
-        if self.stream or self.backend_sampling:
+        if self.stream or self.backend_sampling or self.reasoning_control:
             return False
         if self.mirostat != 0 or self.n_probs != 0 or self.n_cmpl != 1:
             return False
@@ -165,6 +166,8 @@ def resolve_effective_policy(request: dict[str, Any], defaults: dict[str, Any]) 
         request.get("top_k", defaults.get("top_k", 40)), "top_k")
     backend_sampling = _reject_bool(
         request.get("backend_sampling", defaults.get("backend_sampling", False)), "backend_sampling")
+    reasoning_control = _reject_bool(
+        request.get("reasoning_control", defaults.get("reasoning_control", False)), "reasoning_control")
 
     if "n_probs" in request:
         n_probs = _reject_int(request["n_probs"], "n_probs")
@@ -207,6 +210,7 @@ def resolve_effective_policy(request: dict[str, Any], defaults: dict[str, Any]) 
         samplers_last=samplers_last,
         backend_sampling=backend_sampling,
         stream=stream,
+        reasoning_control=reasoning_control,
     )
 
 
@@ -391,6 +395,7 @@ SERVER_DEFAULTS = {
     "n_cmpl": 1,
     "top_k": 40,
     "backend_sampling": False,
+    "reasoning_control": False,
     "samplers": DEFAULT_SERVER_SAMPLERS,
 }
 

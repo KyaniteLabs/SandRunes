@@ -114,6 +114,7 @@ class TestPolicy(unittest.TestCase):
             (dict(greedy, n_cmpl=2), False),
             (dict(greedy, n=3), False),
             (dict(greedy, backend_sampling=True), False),
+            (dict(greedy, reasoning_control=True), False),
             (dict(greedy), True),
             ({"samplers": ["top_k"], "top_k": 1}, True),
             ({"samplers": ["top_k"], "top_k": 40}, False),
@@ -135,6 +136,11 @@ class TestPolicy(unittest.TestCase):
     def test_temperature_exact_zero_only(self):
         p = resolve_effective_policy({"temperature": 0.0001}, SERVER_DEFAULTS)
         self.assertFalse(p.is_deterministic())
+
+    def test_reasoning_control_default_blocks_cache(self):
+        defaults = dict(SERVER_DEFAULTS, reasoning_control=True)
+        self.assertFalse(is_cacheable({"temperature": 0}, defaults))
+        self.assertTrue(is_cacheable({"temperature": 0, "reasoning_control": False}, defaults))
 
 
 class TestBoundedResultCache(unittest.TestCase):

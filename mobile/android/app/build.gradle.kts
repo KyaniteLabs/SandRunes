@@ -15,8 +15,8 @@ android {
         applicationId = "tech.kyanitelabs.sandrune"
         minSdk = 28
         targetSdk = 34
-        versionCode = 102
-        versionName = "0.10.2"
+        versionCode = 103
+        versionName = "0.10.3"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

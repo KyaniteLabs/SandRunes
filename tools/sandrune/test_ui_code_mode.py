@@ -519,17 +519,19 @@ class TestCodeModeHttpRoutes(unittest.TestCase):
 
     def test_real_all_manifest_recipes_via_web_exec_and_get_host_guard(self) -> None:
         # Cross-surface contract test: every real starter recipe must execute cleanly via HTTP /api/code/exec.
+        env_patch = {} if sys.platform == "linux" else {"SANDRUNE_ALLOW_UNSANDBOXED_CODE_MODE": "1"}
         status, _h, manifest = _http("GET", self.fx.port, "/api/code/sdk")
         self.assertEqual(status, 200)
         self.assertGreaterEqual(len(manifest["recipes"]), 4)
-        for rec in manifest["recipes"]:
-            with self.subTest(recipe=rec["id"]):
-                payload = {"code": rec["code"], "timeout_s": 10.0}
-                if rec["id"] == "mcp":
-                    payload["allow_mcp"] = True
-                st, _h, body = _post_json(self.fx.port, "/api/code/exec", payload)
-                self.assertEqual(st, 200, body)
-                self.assertTrue(body["ok"], f"recipe {rec['id']} failed: {body}")
+        with mock.patch.dict(os.environ, env_patch):
+            for rec in manifest["recipes"]:
+                with self.subTest(recipe=rec["id"]):
+                    payload = {"code": rec["code"], "timeout_s": 10.0}
+                    if rec["id"] == "mcp":
+                        payload["allow_mcp"] = True
+                    st, _h, body = _post_json(self.fx.port, "/api/code/exec", payload)
+                    self.assertEqual(st, 200, body)
+                    self.assertTrue(body["ok"], f"recipe {rec['id']} failed: {body}")
         # DNS-rebinding Host guard must apply to GET routes too (GLM M4)
         raw_get = b"GET /api/models HTTP/1.1\r\nHost: evil.example\r\n\r\n"
         st, _h, body = _raw_request(self.fx.port, raw_get)

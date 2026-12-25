@@ -1,7 +1,7 @@
 {
   "schema": "sandrune.public_benchmarks.v1",
-  "version": "0.10.2",
-  "updated": "2026-12-23",
+  "version": "0.10.3",
+  "updated": "2026-12-24",
   "dory2_elastic_recurrence": [
     {
       "platform": "Apple M4",

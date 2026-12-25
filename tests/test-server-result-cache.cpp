@@ -155,6 +155,11 @@ static void test_generation_policy() {
         CHECK(!p.is_deterministic());
     }
     {
+        // POST /control reasoning_end can mutate live slots mid-generation.
+        auto p = make_greedy_policy(); p.reasoning_control = true;
+        CHECK(!p.is_deterministic());
+    }
+    {
         auto p = make_greedy_policy(); p.samplers_last = sv10_sampler_hint::none;
         CHECK(!p.is_deterministic());
     }

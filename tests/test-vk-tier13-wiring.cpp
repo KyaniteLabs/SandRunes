@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <string>
 #include <vector>
@@ -634,6 +635,14 @@ void test_dmabuf_import_truth_table(test_state & st) {
     CHECK(ggml_vk_dmabuf::align_up(1u, 16384u) == 16384u);
     CHECK(ggml_vk_dmabuf::align_up(16384u, 16384u) == 16384u);
     CHECK(ggml_vk_dmabuf::align_up(16385u, 16384u) == 32768u);
+    CHECK(ggml_vk_dmabuf::align_up(4096u, 4096u) == 4096u);
+    CHECK(ggml_vk_dmabuf::align_up(4097u, 4096u) == 8192u);
+    CHECK(ggml_vk_dmabuf::align_up(std::numeric_limits<size_t>::max(), 4096u) == 0u);
+    CHECK(ggml_vk_dmabuf::align_up(std::numeric_limits<size_t>::max() - 10u, 4096u) == 0u);
+
+    ggml_vk_dmabuf::host_export overflow_exp;
+    CHECK(!ggml_vk_dmabuf::create_host_export(std::numeric_limits<size_t>::max(), overflow_exp));
+    CHECK(overflow_exp.ptr == nullptr);
 
 #if !defined(GGML_VK_DMABUF_SYSCALLS)
     ggml_vk_dmabuf::host_export exp;
