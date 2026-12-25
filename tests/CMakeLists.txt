@@ -545,6 +545,8 @@ llama_build_and_test(test-dory2-loop-draft.cpp LABEL behavior LINK llama-common 
 target_include_directories(test-dory2-loop-draft PRIVATE ${PROJECT_SOURCE_DIR}/src/models)
 llama_build_and_test(test-kloop-v4-loader.cpp LABEL behavior)
 target_include_directories(test-kloop-v4-loader PRIVATE ${PROJECT_SOURCE_DIR}/src/models)
+llama_build_and_test(test-keng-batch-lookup.cpp LABEL behavior LINK Threads::Threads)
+target_include_directories(test-keng-batch-lookup PRIVATE ${PROJECT_SOURCE_DIR}/src/models)
 
 # Tier 3 standalone behavior tests
 llama_build_and_test(test-dense-early-exit.cpp LABEL behavior)
