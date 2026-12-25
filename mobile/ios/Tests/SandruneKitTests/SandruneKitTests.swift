@@ -854,6 +854,59 @@ final class SandruneKitTests: XCTestCase {
         vm.removeMeshPeer(id: peer.id)
         XCTAssertFalse(vm.hasActiveInferenceTarget)
     }
+
+    @MainActor
+    func testMeshSurfacesTopologyAndModelProbeFailures() async throws {
+        // Site 1: topology fetch throws typed errors on invalid/forbidden endpoints instead of returning [].
+        let badPort = await SandruneMeshValidator.fetchTopologyResult(host: "100.64.1.9", port: 0)
+        if case .success = badPort {
+            XCTFail("Expected invalid port to fail closed")
+        }
+        let badHost = await SandruneMeshValidator.fetchTopologyResult(host: "8.8.8.8", port: 8080)
+        if case .success = badHost {
+            XCTFail("Expected forbidden public host to fail closed")
+        }
+        XCTAssertThrowsError(try SandruneMeshValidator.parseTopologyPeersJSON(Data("{bad".utf8)))
+        XCTAssertThrowsError(try SandruneMeshValidator.parseTopologyPeersJSON(Data("{}".utf8)))
+        let parsedTopo = try SandruneMeshValidator.parseTopologyPeersJSON(
+            Data(#"{"nodes":[{"name":"node-a","ip":"100.64.1.9","port":8081,"online":true,"models":["demo-q4"]}]}"#.utf8)
+        )
+        XCTAssertEqual(parsedTopo.count, 1)
+        XCTAssertEqual(parsedTopo[0].activeModel, "demo-q4")
+
+        // Sites 2 & 3: /v1/models JSON parse errors throw and peer modelProbeError surfaces in UI state.
+        XCTAssertThrowsError(try SandruneRemoteChatClient.parseModelsJSON(Data("not-json".utf8)))
+        XCTAssertThrowsError(try SandruneRemoteChatClient.parseModelsJSON(Data("{\"ok\":true}".utf8)))
+        let parsedModels = try SandruneRemoteChatClient.parseModelsJSON(
+            Data(#"{"data":[{"id":"model-a"},{"id":"model-b"}]}"#.utf8)
+        )
+        XCTAssertEqual(parsedModels, ["model-a", "model-b"])
+
+        var peer = SandruneMeshPeer(
+            name: "Pinned Node",
+            host: "100.64.1.10",
+            port: 8443,
+            scheme: "https",
+            transport: .tailnet,
+            isOnline: true,
+            modelProbeError: "Model list parse failed"
+        )
+        XCTAssertTrue(peer.displaySubtitle.contains("Model list parse failed"))
+
+        // Codable backward compatibility when legacy JSON omits modelProbeError.
+        let encoded = try JSONEncoder().encode(peer)
+        let decoded = try JSONDecoder().decode(SandruneMeshPeer.self, from: encoded)
+        XCTAssertEqual(decoded.modelProbeError, "Model list parse failed")
+
+        let vm = SandruneMobileViewModel(models: [])
+        vm.upsertDiscoveredPeer(peer)
+        XCTAssertEqual(vm.meshPeers.first?.modelProbeError, "Model list parse failed")
+        peer.models = ["model-a"]
+        peer.activeModel = "model-a"
+        peer.modelProbeError = nil
+        vm.upsertDiscoveredPeer(peer)
+        XCTAssertNil(vm.meshPeers.first?.modelProbeError)
+    }
 #endif
 
 #if canImport(Sandrune)

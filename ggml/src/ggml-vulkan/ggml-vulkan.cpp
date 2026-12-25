@@ -9118,12 +9118,14 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         GGML_UNUSED(gdn_shmem);
     }
 
-    // Pad 96 states to a 128-thread workgroup for 32- and 64-lane subgroups.
+    // Pad 64/96 states to a 128-thread workgroup for 32- and 64-lane subgroups.
     if (device->subgroup_arithmetic && device->subgroup_require_full_support) {
+        ggml_vk_create_pipeline(device, device->pipeline_ssm_scan_f32_d64, "ssm_scan_64_f32", ssm_scan_subgroup_f32_len, ssm_scan_subgroup_f32_data, "main", 8, sizeof(vk_op_ssm_scan_push_constants), {1, 1, 1}, {128, device->subgroup_size, 64}, 1, true, true);
         ggml_vk_create_pipeline(device, device->pipeline_ssm_scan_f32_d96, "ssm_scan_96_f32", ssm_scan_subgroup_f32_len, ssm_scan_subgroup_f32_data, "main", 8, sizeof(vk_op_ssm_scan_push_constants), {1, 1, 1}, {128, device->subgroup_size, 96}, 1, true, true);
         ggml_vk_create_pipeline(device, device->pipeline_ssm_scan_f32_d128, "ssm_scan_128_f32", ssm_scan_subgroup_f32_len, ssm_scan_subgroup_f32_data, "main", 8, sizeof(vk_op_ssm_scan_push_constants), {1, 1, 1}, {128, device->subgroup_size, 128}, 1, true, true);
         ggml_vk_create_pipeline(device, device->pipeline_ssm_scan_f32_d256, "ssm_scan_256_f32", ssm_scan_subgroup_f32_len, ssm_scan_subgroup_f32_data, "main", 8, sizeof(vk_op_ssm_scan_push_constants), {1, 1, 1}, {256, device->subgroup_size, 256}, 1, true, true);
     } else {
+        ggml_vk_create_pipeline(device, device->pipeline_ssm_scan_f32_d64, "ssm_scan_64_f32", ssm_scan_f32_len, ssm_scan_f32_data, "main", 8, sizeof(vk_op_ssm_scan_push_constants), {1, 1, 1}, {128, device->subgroup_size, 64}, 1, true, true);
         ggml_vk_create_pipeline(device, device->pipeline_ssm_scan_f32_d96, "ssm_scan_96_f32", ssm_scan_f32_len, ssm_scan_f32_data, "main", 8, sizeof(vk_op_ssm_scan_push_constants), {1, 1, 1}, {128, device->subgroup_size, 96}, 1, true, true);
         ggml_vk_create_pipeline(device, device->pipeline_ssm_scan_f32_d128, "ssm_scan_128_f32", ssm_scan_f32_len, ssm_scan_f32_data, "main", 8, sizeof(vk_op_ssm_scan_push_constants), {1, 1, 1}, {128, device->subgroup_size, 128}, 1, true, true);
         ggml_vk_create_pipeline(device, device->pipeline_ssm_scan_f32_d256, "ssm_scan_256_f32", ssm_scan_f32_len, ssm_scan_f32_data, "main", 8, sizeof(vk_op_ssm_scan_push_constants), {1, 1, 1}, {256, device->subgroup_size, 256}, 1, true, true);
@@ -9136,6 +9138,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         device->properties.limits.maxComputeWorkGroupInvocations >= GGML_VK_SSM_PREFILL_WG_SIZE &&
         device->properties.limits.maxComputeWorkGroupSize[0] >= GGML_VK_SSM_PREFILL_WG_SIZE) {
         const uint32_t max_shmem = device->properties.limits.maxComputeSharedMemorySize;
+        if (ggml_vk_ssm_scan_prefill_shmem_size<64>() <= max_shmem) {
+            ggml_vk_create_pipeline(device, device->pipeline_ssm_scan_prefill_f32_d64, "ssm_scan_prefill_d64_f32", ssm_scan_prefill_f32_len, ssm_scan_prefill_f32_data, "main", 8, sizeof(vk_op_ssm_scan_push_constants), {1, 1, 1},
+                {GGML_VK_SSM_PREFILL_WG_SIZE, 64, ggml_vk_ssm_scan_prefill_tokens(64), ggml_vk_ssm_scan_prefill_lpr(64), GGML_VK_SSM_PREFILL_R}, 1, true, true);
+        }
         if (ggml_vk_ssm_scan_prefill_shmem_size<96>() <= max_shmem) {
             ggml_vk_create_pipeline(device, device->pipeline_ssm_scan_prefill_f32_d96, "ssm_scan_prefill_d96_f32", ssm_scan_prefill_f32_len, ssm_scan_prefill_f32_data, "main", 8, sizeof(vk_op_ssm_scan_push_constants), {1, 1, 1},
                 {GGML_VK_SSM_PREFILL_WG_SIZE, 96, ggml_vk_ssm_scan_prefill_tokens(96), ggml_vk_ssm_scan_prefill_lpr(96), GGML_VK_SSM_PREFILL_R}, 1, true, true);
@@ -18664,7 +18670,9 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const 
     case GGML_OP_SSM_SCAN:
         if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
             const uint32_t d_state = src0->ne[0];
-            if (d_state == 96) {
+            if (d_state == 64) {
+                return ctx->device->pipeline_ssm_scan_f32_d64;
+            } else if (d_state == 96) {
                 return ctx->device->pipeline_ssm_scan_f32_d96;
             } else if (d_state == 128) {
                 return ctx->device->pipeline_ssm_scan_f32_d128;
@@ -20085,7 +20093,8 @@ void ggml_vk_ssm_scan(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_te
     if (vec4 && K <= 1 && n_tok >= 8) {
         vk_pipeline cm2 = d_state == 96  ? ctx->device->pipeline_ssm_scan_cm2_f32_d96 :
                           d_state == 128 ? ctx->device->pipeline_ssm_scan_cm2_f32_d128 : nullptr;
-        vk_pipeline prefill = d_state == 96  ? ctx->device->pipeline_ssm_scan_prefill_f32_d96 :
+        vk_pipeline prefill = d_state == 64  ? ctx->device->pipeline_ssm_scan_prefill_f32_d64 :
+                              d_state == 96  ? ctx->device->pipeline_ssm_scan_prefill_f32_d96 :
                               d_state == 128 ? ctx->device->pipeline_ssm_scan_prefill_f32_d128 :
                               d_state == 256 ? ctx->device->pipeline_ssm_scan_prefill_f32_d256 : nullptr;
         if (n_tok >= GGML_VK_SSM_CM2_T && cm2) {
@@ -20119,7 +20128,8 @@ void ggml_vk_ssm_scan(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_te
     if (prefill_rows) {
         elements = { CEIL_DIV(head_dim, prefill_rows), n_head, n_seq };
     } else {
-        const uint32_t num_subgroups = (d_state == 96 ? 128 : d_state) / ctx->device->subgroup_size;
+        const uint32_t block_size = d_state == 256 ? 256 : 128;
+        const uint32_t num_subgroups = block_size / ctx->device->subgroup_size;
         elements = { CEIL_DIV(n_head * head_dim, num_subgroups), n_seq, 1 };
     }
 
@@ -30939,11 +30949,11 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                     return false;
                 }
 
-                if ((d_state != 96 && d_state != 128 && d_state != 256) || head_dim % 16 != 0) {
+                if ((d_state != 64 && d_state != 96 && d_state != 128 && d_state != 256) || head_dim % 16 != 0) {
                     return false;
                 }
 
-                size_t shmem_size = (d_state == 96 ? 128 : d_state) * sizeof(float);
+                size_t shmem_size = (d_state == 256 ? 256 : 128) * sizeof(float);
 
                 if (shmem_size > device->properties.limits.maxComputeSharedMemorySize) {
                     return false;
