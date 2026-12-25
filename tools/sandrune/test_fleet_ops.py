@@ -3,10 +3,15 @@
 
 from __future__ import annotations
 
+import argparse
+import io
+import json
+import os
 import pathlib
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import fleet_ops  # noqa: E402
@@ -64,6 +69,73 @@ class TestFleetOps(unittest.TestCase):
 
             ok_empty, _ = fleet_ops.verify_safe_to_remove([], [], [])
             self.assertFalse(ok_empty)
+
+    def test_parity_dereferences_symlinked_config_modes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            cfg_dir = root / "cfg"
+            cfg_dir.mkdir()
+
+            target_ok = cfg_dir / "target_routing_policy.json"
+            target_ok.write_text("{}", encoding="utf-8")
+            os.chmod(target_ok, 0o600)
+            link_ok = cfg_dir / "routing_policy.json"
+            link_ok.symlink_to(target_ok.name)
+
+            target_wide = cfg_dir / "target_open_policy.json"
+            target_wide.write_text("{}", encoding="utf-8")
+            os.chmod(target_wide, 0o644)
+            link_wide = cfg_dir / "open_policy.json"
+            link_wide.symlink_to(target_wide.name)
+
+            broken = cfg_dir / "broken_policy.json"
+            broken.symlink_to("does_not_exist.json")
+
+            row = fleet_ops.probe_host(
+                {"name": "local-test", "ssh_target": "local", "config_dir": str(cfg_dir)},
+                ["routing_policy.json", "open_policy.json", "broken_policy.json"],
+            )
+            self.assertTrue(row["ok"], row)
+            tokens = dict(tok.split(":", 1) for tok in row["cfg"].split() if ":" in tok)
+            self.assertEqual(tokens["routing_policy.json"], "600")
+            self.assertEqual(tokens["open_policy.json"], "644")
+            self.assertEqual(tokens["broken_policy.json"], "MISSING")
+
+            topo_ok = root / "topo_ok.json"
+            topo_ok.write_text(
+                json.dumps(
+                    {
+                        "expected_git_sha": "",
+                        "required_client_configs": ["routing_policy.json"],
+                        "hosts": [{"name": "local-test", "ssh_target": "local", "config_dir": str(cfg_dir)}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = fleet_ops.cmd_parity(argparse.Namespace(topology=str(topo_ok), json=True))
+            self.assertEqual(rc, 0, buf.getvalue())
+            self.assertTrue(json.loads(buf.getvalue())["ok"])
+
+            topo_bad = root / "topo_bad.json"
+            topo_bad.write_text(
+                json.dumps(
+                    {
+                        "expected_git_sha": "",
+                        "required_client_configs": ["open_policy.json"],
+                        "hosts": [{"name": "local-test", "ssh_target": "local", "config_dir": str(cfg_dir)}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            buf_bad = io.StringIO()
+            with redirect_stdout(buf_bad):
+                rc_bad = fleet_ops.cmd_parity(argparse.Namespace(topology=str(topo_bad), json=True))
+            self.assertEqual(rc_bad, 1, buf_bad.getvalue())
+            payload_bad = json.loads(buf_bad.getvalue())
+            self.assertFalse(payload_bad["ok"])
+            self.assertTrue(any("open_policy.json mode 644" in f for f in payload_bad["failures"]))
 
 
 if __name__ == "__main__":

@@ -137,7 +137,7 @@ def probe_host(host: dict[str, Any], req_configs: list[str]) -> dict[str, Any]:
             fp = f"{cfg_dir}/{c}"
             parts.append(
                 f"if [ -f '{fp}' ]; then "
-                f"m=$(stat -c '%a' '{fp}' 2>/dev/null || stat -f '%Lp' '{fp}' 2>/dev/null || echo ERR); "
+                f"m=$(stat -Lc '%a' '{fp}' 2>/dev/null || stat -Lf '%Lp' '{fp}' 2>/dev/null || echo ERR); "
                 f"echo '{c}:'\"$m\"; "
                 f"else echo '{c}:MISSING'; fi"
             )
