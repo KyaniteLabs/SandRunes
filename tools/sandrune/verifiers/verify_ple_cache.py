@@ -22,7 +22,7 @@ import re
 from collections import OrderedDict
 from pathlib import Path
 
-REPO = Path(__file__).resolve().parents[2]
+REPO = Path(__file__).resolve().parents[3]
 
 UINT64_MAX = (1 << 64) - 1
 PLE_INVALID_SLOT = (1 << 32) - 1

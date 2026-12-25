@@ -44,7 +44,7 @@ import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
+REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
 SHADERS = os.path.join(REPO, "ggml", "src", "ggml-vulkan", "vulkan-shaders")
 HOST = os.path.join(REPO, "ggml", "src", "ggml-vulkan", "ggml-vulkan.cpp")
 TESTS = os.path.join(REPO, "tests", "test-backend-ops.cpp")

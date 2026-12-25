@@ -29,7 +29,7 @@ import sys
 
 import z3
 
-REPO = pathlib.Path(__file__).resolve().parents[2]
+REPO = pathlib.Path(__file__).resolve().parents[3]
 
 
 def require(cond: bool, msg: str) -> None:

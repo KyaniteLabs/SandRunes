@@ -23,7 +23,7 @@ import re
 import sys
 from pathlib import Path
 
-REPO = Path(__file__).resolve().parents[2]
+REPO = Path(__file__).resolve().parents[3]
 CLI = REPO / "tools/sandrune/sandrune"
 PREFLIGHT = REPO / "tools/sandrune/preflight_check.py"
 

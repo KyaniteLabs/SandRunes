@@ -23,7 +23,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-REPO = Path(__file__).resolve().parents[2]
+REPO = Path(__file__).resolve().parents[3]
 
 POLICY_H = "common/speculative-policy.h"
 SPEC_CPP = "common/speculative.cpp"

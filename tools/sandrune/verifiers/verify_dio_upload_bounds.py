@@ -28,7 +28,7 @@ and grounds the fix against the live source files.
 import sys
 from pathlib import Path
 
-REPO = Path(__file__).resolve().parents[2]
+REPO = Path(__file__).resolve().parents[3]
 
 # keep in sync with src/llama-mmap.h (LLAMA_DIRECT_IO_BUFFER_SIZE)
 DIRECT_IO_BUFFER_SIZE = 64 * 1024 * 1024

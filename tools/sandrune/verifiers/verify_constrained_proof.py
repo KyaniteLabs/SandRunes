@@ -20,7 +20,7 @@ from pathlib import Path
 from hypothesis import given, settings, strategies as st
 import z3
 
-_HERE = Path(__file__).resolve().parent
+_HERE = Path(__file__).resolve().parents[1]
 if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 

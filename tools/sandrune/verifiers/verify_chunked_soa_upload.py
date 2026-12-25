@@ -30,7 +30,7 @@ import re
 import sys
 from pathlib import Path
 
-REPO = Path(__file__).resolve().parents[2]
+REPO = Path(__file__).resolve().parents[3]
 VK_CPP = REPO / "ggml" / "src" / "ggml-vulkan" / "ggml-vulkan.cpp"
 VK_TYPES = REPO / "ggml" / "src" / "ggml-vulkan" / "ggml-vulkan-types.h"
 

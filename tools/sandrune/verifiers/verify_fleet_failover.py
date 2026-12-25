@@ -20,7 +20,7 @@ from pathlib import Path
 import sys
 import z3
 
-_HERE = Path(__file__).resolve().parent
+_HERE = Path(__file__).resolve().parents[1]
 if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 

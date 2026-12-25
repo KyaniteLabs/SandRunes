@@ -21,7 +21,7 @@ import re
 import sys
 import z3
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from verify_batch3 import (  # noqa: E402
     _as_arith,
     _as_bool,
@@ -37,7 +37,7 @@ from verify_batch3 import (  # noqa: E402
     strip_c_comments,
 )
 
-REPO = Path(__file__).resolve().parents[2]
+REPO = Path(__file__).resolve().parents[3]
 SH_PATH = REPO / "ggml/src/ggml-vulkan/vulkan-shaders/gated_delta_net_cm_f16.comp"
 VK_CPP_PATH = REPO / "ggml/src/ggml-vulkan/ggml-vulkan.cpp"
 GEN_CPP_PATH = REPO / "ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp"

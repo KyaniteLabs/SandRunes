@@ -24,7 +24,7 @@ except ImportError as exc:  # pragma: no cover
     raise RuntimeError(f"z3-solver is required: {exc}") from exc
 
 
-REPO = pathlib.Path(__file__).resolve().parents[2]
+REPO = pathlib.Path(__file__).resolve().parents[3]
 
 MAX_EXPERTS = 8
 BLOCK_SIZE = 64

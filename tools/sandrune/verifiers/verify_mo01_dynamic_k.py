@@ -29,7 +29,7 @@ from pathlib import Path
 import z3
 from hypothesis import given, settings, strategies as st
 
-REPO = Path(__file__).resolve().parents[2]
+REPO = Path(__file__).resolve().parents[3]
 GRAPH_CPP = REPO / "src" / "llama-graph.cpp"
 GRAPH_H   = REPO / "src" / "llama-graph.h"
 CPU_DIR   = REPO / "ggml" / "src" / "ggml-cpu"

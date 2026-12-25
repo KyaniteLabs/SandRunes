@@ -399,7 +399,7 @@ def proof_4_k8_and_q8_1_p128():
 
 def proof_0_shader_source_grounding():
     print("[0/4] Grounding Q4_0_SB8 layout constants against real GLSL shader source...")
-    repo = Path(__file__).resolve().parents[2]
+    repo = Path(__file__).resolve().parents[3]
     dq_src = (repo / "ggml/src/ggml-vulkan/vulkan-shaders/dequant_funcs.glsl").read_text(encoding="utf-8")
     for token in ("struct block_q4_0_sb8_bytes", "uint8_t   qs[128];", "float16_t d[8];", "bi * 16u + iqs"):
         assert token in dq_src, f"dequant_funcs.glsl missing grounded Q4_0_SB8 token: {token}"

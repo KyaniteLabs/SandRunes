@@ -246,7 +246,7 @@ def prove_kq_fp16_exactness():
 
 
 def verify_shader_source_grounding():
-    repo = Path(__file__).resolve().parents[2]
+    repo = Path(__file__).resolve().parents[3]
     fwht_src = (repo / "ggml/src/ggml-vulkan/vulkan-shaders/fwht.comp").read_text(encoding="utf-8")
     for token in ("USE_VEC4 != 0u", "FWHT_SHMEM", "FWHT_MUL", "tid ^ s", "i * BLOCK_SIZE + tid", "v.x + v.y, v.x - v.y"):
         assert token in fwht_src, f"fwht.comp missing grounded token: {token}"

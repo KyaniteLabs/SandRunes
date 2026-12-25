@@ -14,7 +14,7 @@ except ImportError as exc:
     raise RuntimeError(f"z3-solver is required: {exc}") from exc
 
 
-REPO = pathlib.Path(__file__).resolve().parents[2]
+REPO = pathlib.Path(__file__).resolve().parents[3]
 
 
 def require(cond: bool, msg: str) -> None:

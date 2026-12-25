@@ -31,7 +31,7 @@ from pathlib import Path
 
 import z3
 
-REPO = Path(__file__).resolve().parents[2]
+REPO = Path(__file__).resolve().parents[3]
 
 SHADER = REPO / "ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_iq2_xs.comp"
 

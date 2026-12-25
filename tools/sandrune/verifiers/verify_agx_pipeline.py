@@ -45,7 +45,7 @@ from typing import Any, Callable
 from hypothesis import given, settings, strategies as st
 import z3
 
-REPO = Path(__file__).resolve().parents[2]
+REPO = Path(__file__).resolve().parents[3]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 

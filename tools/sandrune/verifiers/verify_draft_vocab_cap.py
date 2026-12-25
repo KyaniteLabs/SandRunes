@@ -24,7 +24,7 @@ import struct
 import sys
 from pathlib import Path
 
-REPO = Path(__file__).resolve().parents[2]
+REPO = Path(__file__).resolve().parents[3]
 
 GRAPH_H = "src/llama-graph.h"
 GRAPH_CPP = "src/llama-graph.cpp"

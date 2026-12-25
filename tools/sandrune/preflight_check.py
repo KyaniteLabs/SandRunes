@@ -320,7 +320,7 @@ def _run_formal_script(args: tuple[str, list[str], str]) -> tuple[str, int, floa
 
 def discover_formal_scripts(repo_root: Path = REPO) -> list[Path]:
     return sorted(
-        p for p in (repo_root / "tools/sandrune").glob("verify_*.py")
+        p for p in (repo_root / "tools/sandrune/verifiers").glob("verify_*.py")
         if p.is_file() and p.name != "verify_formal.py"
     )
 
@@ -815,7 +815,7 @@ def check_cross_layer_invariants(errors: list[str], strict_invariants: bool = Fa
 
     # 3. Hard gate: Virtual MmTypeA ID parity across ggml_type_ids.glsl, verify_agx_pipeline.py, ggml-vulkan-types.h, and ggml-vulkan.cpp (D1-04/D7-01)
     ids_glsl = REPO / "ggml/src/ggml-vulkan/vulkan-shaders/ggml_type_ids.glsl"
-    agx_ver = REPO / "tools/sandrune/verify_agx_pipeline.py"
+    agx_ver = REPO / "tools/sandrune/verifiers/verify_agx_pipeline.py"
     vk_cpp = REPO / "ggml/src/ggml-vulkan/ggml-vulkan.cpp"
     vk_types = REPO / "ggml/src/ggml-vulkan/ggml-vulkan-types.h"
     if ids_glsl.is_file() and agx_ver.is_file() and vk_cpp.is_file():

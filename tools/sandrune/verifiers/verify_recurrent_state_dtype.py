@@ -21,7 +21,7 @@ import re
 import struct
 import sys
 
-REPO = pathlib.Path(__file__).resolve().parents[2]
+REPO = pathlib.Path(__file__).resolve().parents[3]
 
 
 def read(rel: str) -> str:

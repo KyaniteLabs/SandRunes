@@ -14,7 +14,7 @@ from pathlib import Path
 import re
 import z3
 
-REPO = Path(__file__).resolve().parents[2]
+REPO = Path(__file__).resolve().parents[3]
 
 
 def require(cond: bool, msg: str) -> None:

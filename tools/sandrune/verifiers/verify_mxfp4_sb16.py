@@ -257,7 +257,7 @@ def proof_6_dp4a_q8_1_scale_order():
 
 def proof_0_shader_source_grounding():
     print("[0/6] Grounding MXFP4_SB16 structs & LUT against live GLSL source...")
-    repo = Path(__file__).resolve().parents[2]
+    repo = Path(__file__).resolve().parents[3]
     types_src = (repo / "ggml/src/ggml-vulkan/vulkan-shaders/types.glsl").read_text(encoding="utf-8")
     m = re.search(r"const int8_t kvalues_mxfp4_const\[16\]\s*=\s*\{([^}]+)\};", types_src, re.S)
     assert m, "types.glsl missing kvalues_mxfp4_const[16]"

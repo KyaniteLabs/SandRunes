@@ -34,7 +34,7 @@ import hypothesis
 import hypothesis.strategies as st
 import z3
 
-REPO = Path(__file__).resolve().parents[2]
+REPO = Path(__file__).resolve().parents[3]
 
 HEADER = "tools/server/server-result-cache.h"
 TEST_CPP = "tests/test-server-result-cache.cpp"

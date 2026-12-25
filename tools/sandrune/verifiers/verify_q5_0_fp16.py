@@ -111,7 +111,7 @@ def proof_3_z3_symbolic_bounds():
 
 def proof_0_shader_source_grounding():
     print("[0/3] Grounding Q5_0 zero-i2f constants against mul_mat_vec.comp...")
-    repo = Path(__file__).resolve().parents[2]
+    repo = Path(__file__).resolve().parents[3]
     mmv_src = (repo / "ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec.comp").read_text(encoding="utf-8")
     for token in (
         "defined(DATA_A_Q5_0)",

@@ -8,7 +8,7 @@ import struct
 import numpy as np
 import z3
 
-REPO = Path(__file__).resolve().parents[2]
+REPO = Path(__file__).resolve().parents[3]
 
 
 def parse_u32_grid(tmpl_text: str, name: str, expected_len: int) -> list[int]:
