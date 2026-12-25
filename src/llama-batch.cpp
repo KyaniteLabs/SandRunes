@@ -56,6 +56,7 @@ bool llama_batch_allocr::init(
     this->n_embd       = batch_inp.n_embd > 0 ? batch_inp.n_embd : batch_inp.n_embd_inp;
     this->n_embd_state = batch_inp.n_embd_state;
     this->n_seq_max    = batch_inp.n_seq_max;
+    this->allow_pos_repeat = batch_inp.allow_pos_repeat;
 
     const int32_t n_tok = (int32_t) batch_inp.tokens.size();
 
@@ -496,7 +497,9 @@ bool llama_batch_allocr::init(
             if (p0 >= 0) {
                 bool ok = true;
 
-                if (seq_pos_min(s) != p0 + 1) {
+                if (batch_inp.allow_pos_repeat) {
+                    ok = seq_pos_min(s) <= p0 + 1;
+                } else if (seq_pos_min(s) != p0 + 1) {
                     ok = false;
                 }
 
@@ -638,6 +641,8 @@ llama_ubatch llama_batch_allocr::ubatch_reserve(uint32_t n_seq_tokens, uint32_t 
         /*.attn_scope   =*/ nullptr,
         /*.data         =*/ std::move(udata),
     };
+
+    res.allow_pos_repeat = allow_pos_repeat;
 
     return res;
 }
@@ -1109,6 +1114,8 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
         /*.data         =*/ std::move(udata),
     };
 
+    res.allow_pos_repeat = allow_pos_repeat;
+
     if (debug > 0) {
         LLAMA_LOG_DEBUG("%s: added ubatch to split:\n", __func__);
 
@@ -1531,6 +1538,12 @@ bool llama_batch_ext::set_attn_scope(int32_t idx, int32_t scope) {
 
 llama_batch_ext * llama_batch_ext_init(llama_context * ctx) {
     return new llama_batch_ext(ctx);
+}
+
+void llama_ls_set_pos_repeat(llama_batch_ext * batch, bool allow) {
+    if (batch) {
+        batch->allow_pos_repeat = allow;
+    }
 }
 
 void llama_batch_ext_free(llama_batch_ext * batch) {

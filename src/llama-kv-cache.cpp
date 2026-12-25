@@ -1722,6 +1722,24 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
 
         const auto & cells = v_cells[seq_to_stream[seq_id]];
 
+        if (ubatch.allow_pos_repeat) {
+            const auto & sp = cells.seq_pos_get(seq_id);
+            bool reused = true;
+            for (uint32_t i = 0; i < n_tokens; ++i) {
+                const llama_pos pos_i = ubatch.pos[s*n_tokens + i];
+                const auto it = sp.lower_bound({ pos_i, 0 });
+                if (it == sp.end() || it->first != pos_i) {
+                    reused = false;
+                    break;
+                }
+                res.idxs[s].push_back(it->second);
+            }
+            if (reused) {
+                continue;
+            }
+            res.idxs[s].clear();
+        }
+
         uint32_t head_cur = v_heads[seq_to_stream[seq_id]];
 
         // if we have enough unused cells before the current head ->
@@ -1858,6 +1876,20 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
             const auto idx = sinfo.idxs[s][ii];
 
             if (!cells.is_empty(idx)) {
+                if (ubatch.allow_pos_repeat &&
+                    cells.pos_get(idx) == ubatch.pos[i] &&
+                    (int32_t) cells.seq_count(idx) == ubatch.n_seq_id[i]) {
+                    bool all_match = true;
+                    for (int32_t q = 0; q < ubatch.n_seq_id[i]; ++q) {
+                        if (!cells.seq_has(idx, ubatch.seq_id[i][q])) {
+                            all_match = false;
+                            break;
+                        }
+                    }
+                    if (all_match) {
+                        continue;
+                    }
+                }
                 // the cell can be shared by several sequences (see find_slot)
                 const auto &    seq_set = cells.seq_get_all(idx);
                 const llama_pos pos     = cells.pos_get(idx);
@@ -1986,12 +2018,101 @@ std::vector<uint32_t> llama_kv_cache::get_layer_ids() const {
 }
 
 ggml_tensor * llama_kv_cache::get_k_storage(int32_t il) const {
+    if (il < 0) {
+        return nullptr;
+    }
     const auto it = map_layer_ids.find(il);
     if (it == map_layer_ids.end()) {
         return nullptr;
     }
 
     return layers[it->second].k;
+}
+
+ggml_tensor * llama_kv_cache::get_v_storage(int32_t il) const {
+    if (il < 0) {
+        return nullptr;
+    }
+    const auto it = map_layer_ids.find(il);
+    if (it == map_layer_ids.end()) {
+        return nullptr;
+    }
+
+    return layers[it->second].v;
+}
+
+bool llama_kv_cache::has_kv_layer(int32_t il) const {
+    return il >= 0 && map_layer_ids.find(il) != map_layer_ids.end();
+}
+
+int32_t llama_kv_cache::first_kv_layer() const {
+    return layers.empty() ? -1 : layers.front().il;
+}
+
+bool llama_kv_cache::ls_import(int32_t il, const float * k_src,
+                               const float * v_src, int32_t n_pos,
+                               llama_seq_id seq_id) {
+    if (!k_src || !v_src || n_pos <= 0 || seq_id < 0 || (size_t) seq_id >= seq_to_stream.size()) {
+        return false;
+    }
+    auto * k = get_k_storage(il);
+    auto * v = get_v_storage(il);
+    if (!k || !v || k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16) {
+        return false;
+    }
+    const int32_t egqa = (int32_t) k->ne[0];
+    const int32_t kvsize = (int32_t) k->ne[1];
+    const int32_t nhkv = hparams.n_head_kv(il);
+    if (nhkv <= 0 || egqa <= 0 || egqa % nhkv != 0 || n_pos > kvsize) {
+        return false;
+    }
+    const int32_t hd = egqa / nhkv;
+    const uint32_t strm = seq_to_stream[seq_id];
+    auto & cells = v_cells[strm];
+
+    if (il == first_kv_layer()) {
+        seq_rm(seq_id, 0, -1);
+        for (int32_t i = 0; i < n_pos; ++i) {
+            cells.pos_set(i, (llama_pos) i);
+            cells.seq_add(i, seq_id);
+        }
+        v_heads[strm] = 0;
+    }
+
+    std::vector<ggml_fp16_t> raw((size_t) egqa * n_pos);
+    for (int32_t s = 0; s < n_pos; ++s) {
+        for (int32_t h = 0; h < nhkv; ++h) {
+            for (int32_t d = 0; d < hd; ++d) {
+                raw[(size_t) s * egqa + (size_t) h * hd + d] =
+                    ggml_fp32_to_fp16(k_src[((size_t) h * n_pos + s) * hd + d]);
+            }
+        }
+    }
+    ggml_backend_tensor_set(k, raw.data(), 0, raw.size() * sizeof(ggml_fp16_t));
+
+    if (!v_trans) {
+        for (int32_t s = 0; s < n_pos; ++s) {
+            for (int32_t h = 0; h < nhkv; ++h) {
+                for (int32_t d = 0; d < hd; ++d) {
+                    raw[(size_t) s * egqa + (size_t) h * hd + d] =
+                        ggml_fp32_to_fp16(v_src[((size_t) h * n_pos + s) * hd + d]);
+                }
+            }
+        }
+        ggml_backend_tensor_set(v, raw.data(), 0, raw.size() * sizeof(ggml_fp16_t));
+    } else {
+        for (int32_t h = 0; h < nhkv; ++h) {
+            for (int32_t d = 0; d < hd; ++d) {
+                for (int32_t s = 0; s < n_pos; ++s) {
+                    raw[s] = ggml_fp32_to_fp16(v_src[((size_t) h * n_pos + s) * hd + d]);
+                }
+                ggml_backend_tensor_set(v, raw.data(),
+                        ((size_t) (h * hd + d) * kvsize) * sizeof(ggml_fp16_t),
+                        (size_t) n_pos * sizeof(ggml_fp16_t));
+            }
+        }
+    }
+    return true;
 }
 
 const llama_kv_cells & llama_kv_cache::get_cells(llama_seq_id seq_id) const {

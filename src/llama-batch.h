@@ -87,6 +87,9 @@ struct llama_ubatch {
 
     // the llama_ubatch pointers above point to this data if set. otherwise - point to external non-owning data
     std::shared_ptr<data_t> data;
+
+    // layersplice hop mode: same positions recur across per-layer ubatches
+    bool allow_pos_repeat = false;
 };
 
 // a span of a ubatch, see llama_batch_ext_set_pool_span()
@@ -119,6 +122,7 @@ struct llama_batch_ext {
     const size_t n_embd_state;     // state embd row width, 0 if the context takes no state
     const llama_seq_id n_seq_max;  // max number of sequences
     llama_memory_i * mem;          // memory for position inference
+    bool allow_pos_repeat = false; // layersplice hop mode: same positions recur across per-layer ubatches
     const llama_token n_vocab;     // max token ID that we accept
     const size_t n_pos_per_embd;
 
@@ -195,6 +199,8 @@ public:
 
     bool     has_spans()   const;
     uint32_t get_n_spans() const;
+
+    bool     allow_pos_repeat = false;
 
     // the array of output indices in the order they were encountered during the ubatch splitting
     std::vector<int32_t> & get_out_ids();
