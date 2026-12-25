@@ -14,7 +14,7 @@ _THIS_DIR = Path(__file__).resolve().parents[1]
 if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
 
-from mtp_varlen_scheduler import (  # noqa: E402
+from tools.sandrune.lab.mtp_varlen_scheduler import (  # noqa: E402
     MtpBatchState,
     clamp_confidence,
     compute_cumulative_probs,

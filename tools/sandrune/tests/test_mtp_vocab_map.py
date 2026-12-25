@@ -34,8 +34,8 @@ _THIS_DIR = Path(__file__).resolve().parents[1]
 if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
 
-import build_mtp_vocab_map as bmv  # noqa: E402
-from mtp_tvd_audit import (  # noqa: E402
+from tools.sandrune.lab import build_mtp_vocab_map as bmv  # noqa: E402
+from tools.sandrune.lab.mtp_tvd_audit import (  # noqa: E402
     apply_qwen4_vocab_limit_logits,
     build_prefix_subset,
     exact_tvd,
@@ -43,7 +43,7 @@ from mtp_tvd_audit import (  # noqa: E402
     speculative_accept_prob,
     vocab_subset_metrics,
 )
-from mtp_varlen_scheduler import MtpBatchState  # noqa: E402
+from tools.sandrune.lab.mtp_varlen_scheduler import MtpBatchState  # noqa: E402
 
 
 class TestFreqSortAndValidation(unittest.TestCase):

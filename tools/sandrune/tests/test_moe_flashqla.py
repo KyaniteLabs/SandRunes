@@ -21,7 +21,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-import gdn_state_envelope as gdn  # noqa: E402
+from tools.sandrune.lab import gdn_state_envelope as gdn  # noqa: E402
 import moe_capacity_flow as moe  # noqa: E402
 
 

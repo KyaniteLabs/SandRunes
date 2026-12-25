@@ -30,7 +30,7 @@ _THIS_DIR = Path(__file__).resolve().parents[1]
 if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
 
-import mtp_tvd_audit as mta  # noqa: E402
+from tools.sandrune.lab import mtp_tvd_audit as mta  # noqa: E402
 
 
 def _rand_prob(rng: random.Random, vocab_size: int, spread: float = 2.0) -> list[float]:

@@ -7,7 +7,8 @@ import pathlib
 import tempfile
 import unittest
 
-from tools.sandrune import harvest_calib_corpus, hermes_local_router, prq_moonshot_eval
+from tools.sandrune import harvest_calib_corpus, hermes_local_router
+from tools.sandrune.lab import prq_moonshot_eval
 
 
 class TestRadarAndPlatformTools(unittest.TestCase):

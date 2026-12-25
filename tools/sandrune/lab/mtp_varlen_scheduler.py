@@ -1045,7 +1045,7 @@ def _format_summary(receipt: dict[str, object]) -> str:
 
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint: run deterministic trace-replay benchmark and write receipt."""
-    repo_root = Path(__file__).resolve().parents[2]
+    repo_root = Path(__file__).resolve().parents[3]
     default_out = repo_root / DEFAULT_RECEIPT_REL
 
     ap = argparse.ArgumentParser(

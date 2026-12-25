@@ -30,7 +30,7 @@ if str(_HERE) not in sys.path:
 import autoconfig_serve  # noqa: E402
 import corpus_ngram  # noqa: E402
 import mesh_router  # noqa: E402
-import workload_harness  # noqa: E402
+from tools.sandrune.lab import workload_harness  # noqa: E402
 
 
 def _gguf_str(text: str) -> bytes:

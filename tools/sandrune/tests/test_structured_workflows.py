@@ -7,7 +7,8 @@ import threading
 import time
 import unittest
 
-from tools.sandrune import d1_distiller, mesh_router
+from tools.sandrune import mesh_router
+from tools.sandrune.lab import d1_distiller
 
 
 class TestStructuredWorkflows(unittest.TestCase):

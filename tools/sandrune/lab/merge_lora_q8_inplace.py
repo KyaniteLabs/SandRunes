@@ -25,7 +25,7 @@ from pathlib import Path
 
 import numpy as np
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+REPO_ROOT = Path(__file__).resolve().parents[3]
 GGUF_PY = str(REPO_ROOT / "gguf-py")
 if GGUF_PY not in sys.path:
     sys.path.insert(0, GGUF_PY)

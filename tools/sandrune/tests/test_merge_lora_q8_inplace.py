@@ -32,7 +32,7 @@ if GGUF_PY not in sys.path:
 @unittest.skipIf(np is None or not _HAS_YAML, "numpy and pyyaml are required for merge_lora_q8_inplace tests")
 class TestMergeLoraQ8Inplace(unittest.TestCase):
     def test_self_test_round_trip(self) -> None:
-        import merge_lora_q8_inplace as ml
+        from tools.sandrune.lab import merge_lora_q8_inplace as ml
 
         res = ml.run_self_test()
         self.assertLess(res["max_err"], 1e-3)
@@ -40,7 +40,7 @@ class TestMergeLoraQ8Inplace(unittest.TestCase):
 
     def test_synthetic_gguf_atomic_merge_preserves_size_and_matches_delta(self) -> None:
         import gguf
-        import merge_lora_q8_inplace as ml
+        from tools.sandrune.lab import merge_lora_q8_inplace as ml
 
         rng = np.random.default_rng(7)
         ne1, ne0, rank = 64, 64, 4
@@ -136,7 +136,7 @@ class TestMergeLoraQ8Inplace(unittest.TestCase):
 
             # CLI must reject omitted destination too, before loading or
             # writing any model; exercise the actual command entry point.
-            cli = THIS_DIR / "merge_lora_q8_inplace.py"
+            cli = THIS_DIR / "lab" / "merge_lora_q8_inplace.py"
             missing = subprocess.run(
                 [sys.executable, str(cli), "--base", str(base_path), "--lora", str(lora_path)],
                 capture_output=True, text=True, check=False,
