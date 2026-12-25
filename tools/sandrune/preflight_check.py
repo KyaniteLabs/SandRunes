@@ -390,6 +390,20 @@ def check_doc_sync(errors: list[str], pkg_ver: str | None, formal_count: int | N
             if ver_tag not in txt:
                 fail(errors, f"{rel} missing current release tag {ver_tag}")
         ok(f"Release version {ver_tag} synced across primary docs")
+        pypi_pp = REPO / "packaging/pypi/pyproject.toml"
+        if pypi_pp.is_file():
+            ptxt = pypi_pp.read_text(encoding="utf-8")
+            if f'version = "{pkg_ver}"' not in ptxt:
+                fail(errors, f"packaging/pypi/pyproject.toml version out of sync with PKGBUILD ({pkg_ver})")
+            else:
+                ok(f"packaging/pypi/pyproject.toml version {pkg_ver} synced with PKGBUILD")
+        rb_py = REPO / "tools/sandrune/runtime_bootstrap.py"
+        if rb_py.is_file():
+            rtxt = rb_py.read_text(encoding="utf-8")
+            if f'DEFAULT_VERSION = "{ver_tag}"' not in rtxt:
+                fail(errors, f"tools/sandrune/runtime_bootstrap.py DEFAULT_VERSION out of sync with PKGBUILD ({ver_tag})")
+            else:
+                ok(f"tools/sandrune/runtime_bootstrap.py DEFAULT_VERSION {ver_tag} synced with PKGBUILD")
 
     # Formal check count sync
     if formal_count is not None:
