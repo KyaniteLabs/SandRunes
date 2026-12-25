@@ -1590,7 +1590,8 @@ def check_world_b_fleet_leaks(errors: list[str]) -> None:
             hits.append(f"{rel}: '{m.group(0)}'")
             continue
         is_cgnat_test_file = rel in cgnat_test_allowlist or (
-            rel.startswith("tools/sandrune/test_") and rel.endswith(".py")
+            (rel.startswith("tools/sandrune/test_") or rel.startswith("tools/sandrune/tests/test_"))
+            and rel.endswith(".py")
         )
         cgnat_hit = None
         for cm in cgnat_pat.finditer(txt):
