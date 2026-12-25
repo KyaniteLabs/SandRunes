@@ -4,6 +4,7 @@
 #include "ggml-vulkan-tensor-core-select.h"
 #include "ggml-vulkan-fp8-guard.h"
 #include "ggml-vulkan-autotune-hook.h"
+#include "ggml-vulkan-barrier-plan.h"
 #include "ggml-qsa.h"
 #include <charconv>
 #include <cinttypes>
@@ -2024,6 +2025,7 @@ void ggml_vk_sync_buffers(ggml_backend_vk_context* ctx, vk_context& subctx) {
 
     if (ctx) {
         ctx->prealloc_x_need_sync = ctx->prealloc_y_need_sync = ctx->prealloc_split_k_need_sync = false;
+        ctx->unsynced_has_transfer = false;
     }
 
     subctx->s->buffer->buf.pipelineBarrier(
@@ -2037,6 +2039,40 @@ void ggml_vk_sync_buffers(ggml_backend_vk_context* ctx, vk_context& subctx) {
         {},
         {}
     );
+}
+
+// KE-04: Tight compute-only barrier (memory barrier for RAW/WAW, execution-only for pure WAR).
+static void ggml_vk_sync_compute_tight(ggml_backend_vk_context * ctx, vk_context & subctx, bool memory_barrier) {
+    VK_LOG_DEBUG("ggml_vk_sync_compute_tight(mem=" << memory_barrier << ")");
+
+    if (memory_barrier) {
+        if (ctx) {
+            ctx->prealloc_x_need_sync = ctx->prealloc_y_need_sync = ctx->prealloc_split_k_need_sync = false;
+            ctx->unsynced_has_transfer = false;
+        }
+        subctx->s->buffer->buf.pipelineBarrier(
+            vk::PipelineStageFlagBits::eComputeShader,
+            vk::PipelineStageFlagBits::eComputeShader,
+            {},
+            { {
+              { vk::AccessFlagBits::eShaderWrite },
+              { vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite }
+            } },
+            {},
+            {}
+        );
+    } else {
+        // Pure WAR execution-only barrier: orders subsequent compute writes after prior compute reads
+        // without flushing or invalidating GPU caches. Preserves prealloc_*_need_sync flags.
+        subctx->s->buffer->buf.pipelineBarrier(
+            vk::PipelineStageFlagBits::eComputeShader,
+            vk::PipelineStageFlagBits::eComputeShader,
+            {},
+            {},
+            {},
+            {}
+        );
+    }
 }
 
 static void ggml_vk_reset_event(vk_context& ctx, vk::Event& event) {
@@ -22647,13 +22683,13 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
         // there is no auxiliary memory use, it shouldn't be necessary to call ggml_vk_sync_buffers
         // outside of this logic. When a node uses one of the prealloc buffers for something like
         // dequantization or split_k, additional synchronization is needed between those passes.
-        bool need_sync = false;
+        // Check whether "node" requires synchronization, classifying RAW, WAW, and pure WAR hazards.
+        static const bool disable_tight_barriers = ggml_vk_barrier::is_tight_barriers_disabled_by_env();
+        ggml_vk_barrier::hazard_flags hflags {};
+        hflags.unsynced_transfer  = ctx->unsynced_has_transfer;
+        hflags.disable_tight      = disable_tight_barriers;
+        hflags.perf_logger_active = vk_perf_logger_enabled;
 
-        // Check whether "node" requires synchronization. The node requires synchronization if it
-        // overlaps in memory with another unsynchronized node and at least one of them is a write.
-        // Destination nodes are checked against both the written/read lists. Source nodes are only
-        // checked against the written list. Two nodes overlap in memory if they come from the same
-        // buffer and the tensor or view ranges overlap.
         auto const &overlaps_unsynced = [&](const ggml_tensor *node, const std::vector<const ggml_tensor *> &unsynced_nodes) -> bool {
             if (unsynced_nodes.size() == 0) {
                 return false;
@@ -22678,48 +22714,65 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
             return false;
         };
 
-        // For all fused ops, check if the destination node or any of the source
-        // nodes require synchronization.
-        for (int32_t i = 0; i < ctx->num_additional_fused_ops + 1 && !need_sync; ++i) {
+        // For all fused ops, classify RAW, WAW, WAR, and transfer-op hazards.
+        for (int32_t i = 0; i < ctx->num_additional_fused_ops + 1; ++i) {
             const ggml_tensor *cur_node = cgraph->nodes[node_idx + i];
-            // If the node actually writes to memory, then check if it needs to sync
+            if (cur_node->op == GGML_OP_CONV_3D && cur_node->src[0] && ggml_is_empty(cur_node->src[0])) {
+                hflags.cur_uses_transfer = true;
+            }
             if (ctx->fused_ops_write_mask & (1 << i)) {
-                if (overlaps_unsynced(cur_node, ctx->unsynced_nodes_read) || overlaps_unsynced(cur_node, ctx->unsynced_nodes_written)) {
-                    need_sync = true;
-                    break;
+                if (!hflags.need_war && overlaps_unsynced(cur_node, ctx->unsynced_nodes_read)) {
+                    hflags.need_war = true;
+                }
+                if (!hflags.need_waw && overlaps_unsynced(cur_node, ctx->unsynced_nodes_written)) {
+                    hflags.need_waw = true;
                 }
             }
             if (cur_node->op == GGML_OP_CHECKED_FINITE && cur_node->src[1]) {
-                if (overlaps_unsynced(cur_node->src[1], ctx->unsynced_nodes_read) ||
-                    overlaps_unsynced(cur_node->src[1], ctx->unsynced_nodes_written)) {
-                    need_sync = true;
-                    break;
+                if (!hflags.need_war && overlaps_unsynced(cur_node->src[1], ctx->unsynced_nodes_read)) {
+                    hflags.need_war = true;
+                }
+                if (!hflags.need_waw && overlaps_unsynced(cur_node->src[1], ctx->unsynced_nodes_written)) {
+                    hflags.need_waw = true;
                 }
             }
-            for (uint32_t j = 0; j < GGML_MAX_SRC; ++j) {
+            for (uint32_t j = 0; j < GGML_MAX_SRC && !hflags.need_raw; ++j) {
                 if (!cur_node->src[j]) {
                     continue;
                 }
                 if (overlaps_unsynced(cur_node->src[j], ctx->unsynced_nodes_written)) {
-                    need_sync = true;
-                    break;
+                    hflags.need_raw = true;
                 }
             }
         }
 
-        if (need_sync) {
+        const ggml_vk_barrier::barrier_decision bdec = ggml_vk_barrier::classify_graph_barrier(hflags);
+        if (bdec.kind != ggml_vk_barrier::barrier_kind::NONE) {
             if (vk_enable_sync_logger) {
                 std::cerr <<  "sync" << std::endl;
             }
-            ctx->unsynced_nodes_written.clear();
-            ctx->unsynced_nodes_read.clear();
-            ggml_vk_sync_buffers(ctx, compute_ctx);
+            if (bdec.clear_unsynced_writes) {
+                ctx->unsynced_nodes_written.clear();
+            }
+            if (bdec.clear_unsynced_reads) {
+                ctx->unsynced_nodes_read.clear();
+            }
+            if (bdec.kind == ggml_vk_barrier::barrier_kind::COMPUTE_WAR_EXEC_ONLY) {
+                ggml_vk_sync_compute_tight(ctx, compute_ctx, /*memory_barrier=*/false);
+            } else if (bdec.kind == ggml_vk_barrier::barrier_kind::COMPUTE_MEMORY) {
+                ggml_vk_sync_compute_tight(ctx, compute_ctx, /*memory_barrier=*/true);
+            } else {
+                ggml_vk_sync_buffers(ctx, compute_ctx);
+            }
 
             if (vk_perf_logger_enabled && vk_perf_logger_concurrent) {
                 ctx->query_node_idx[ctx->query_idx] = node_idx;
                 compute_ctx->s->buffer->buf.writeTimestamp(vk::PipelineStageFlagBits::eAllCommands, ctx->query_pool, ctx->query_idx++);
                 ggml_vk_sync_buffers(ctx, compute_ctx);
             }
+        }
+        if (hflags.cur_uses_transfer) {
+            ctx->unsynced_has_transfer = true;
         }
         // Add all fused nodes to the unsynchronized lists.
         for (int32_t i = 0; i < ctx->num_additional_fused_ops + 1; ++i) {
@@ -23379,6 +23432,7 @@ void ggml_vk_graph_cleanup(ggml_backend_vk_context * ctx) {
 
     ctx->unsynced_nodes_written.clear();
     ctx->unsynced_nodes_read.clear();
+    ctx->unsynced_has_transfer = false;
     ctx->prealloc_x_need_sync = ctx->prealloc_y_need_sync = ctx->prealloc_split_k_need_sync = false;
 
     ggml_vk_command_pool_cleanup(ctx->device, ctx->compute_cmd_pool);

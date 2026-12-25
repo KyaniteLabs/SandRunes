@@ -103,6 +103,7 @@ Checked automatically by `tools/sandrune/preflight_check.py` (`Closes #291`).
 | `GGML_VK_DISABLE_OCP_FP4` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Disable OCP FP4 / MXFP4 hardware path |
 | `GGML_VK_DISABLE_RDNA2_SHORT_K_Q2` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Disable RDNA2 short-`K` (`k >= 512`) wave64 DP4A `MMVQ` routing for `Q2_0`, `Q2_K`, and `Q3_K` |
 | `GGML_VK_DISABLE_SHADER_CLOCK` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Disable `VK_KHR_shader_clock` instrumentation |
+| `GGML_VK_DISABLE_TIGHT_BARRIERS` | `ggml/src/ggml-vulkan/ggml-vulkan-barrier-plan.h` | Disable KE-04 tight compute-only and execution-only WAR Vulkan graph barriers |
 | `GGML_VK_ENABLE_FUSE_GDN_CACHE` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Enable/toggle `GDN_CACHE` fusion (`GGML_VK_DISABLE_FUSE_GDN_CACHE` opts out) |
 | `GGML_VK_ENABLE_MEMORY_PRIORITY` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Enable `VK_EXT_memory_priority` on allocations |
 | `GGML_VK_FORCE_FA_FLIP` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Force FlashAttention cm1 flip mode for A/B experiments |
