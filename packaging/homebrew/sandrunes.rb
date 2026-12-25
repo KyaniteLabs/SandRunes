@@ -54,7 +54,8 @@ class Sandrunes < Formula
       system "cmake", "-S", ".", "-B", "build", *cmake_args
       system "cmake", "--build", "build", "--target",
              "llama-server", "llama-bench", "llama-cli", "llama-quantize",
-             "ggml-rpc-server", "llama-perplexity", "llama-mtmd-cli"
+             "ggml-rpc-server", "llama-perplexity", "llama-mtmd-cli",
+             "sandrunes-fast"
 
       (libexec/"bin").install Dir["build/bin/*"]
     else
@@ -63,11 +64,16 @@ class Sandrunes < Formula
 
     (libexec/"tools/sandrune").install Dir["tools/sandrune/*"]
 
-    (bin/"sandrunes").write_env_script(
-      libexec/"tools/sandrune/sandrune",
-      SANDRUNE_BIN_DIR: libexec/"bin",
-      SANDRUNES_BIN_DIR: libexec/"bin",
-    )
+    (bin/"sandrunes").write <<~EOS
+      #!/bin/sh
+      export SANDRUNE_BIN_DIR="#{libexec}/bin"
+      export SANDRUNES_BIN_DIR="#{libexec}/bin"
+      if [ -x "#{libexec}/bin/sandrunes-fast" ]; then
+        exec "#{libexec}/bin/sandrunes-fast" "$@"
+      fi
+      exec python3 "#{libexec}/tools/sandrune/sandrune" "$@"
+    EOS
+    chmod 0755, bin/"sandrunes"
     (bin/"sandrunes-tui").write_env_script(
       libexec/"tools/sandrune/sandrune-tui",
       SANDRUNE_BIN_DIR: libexec/"bin",

@@ -537,6 +537,9 @@ python3 -c 'import os, sys; os.replace(sys.argv[1], sys.argv[2])' "$NEXT_LINK" "
 cat > "${BIN_DIR}/sandrunes" <<EOF
 #!/bin/sh
 export SANDRUNES_BIN_DIR="${CURRENT_LINK}/bin"
+if [ -x "${CURRENT_LINK}/bin/sandrunes-fast" ]; then
+  exec "${CURRENT_LINK}/bin/sandrunes-fast" "\$@"
+fi
 exec python3 "${CURRENT_LINK}/tools/sandrune/sandrune" "\$@"
 EOF
 chmod 0755 "${BIN_DIR}/sandrunes"

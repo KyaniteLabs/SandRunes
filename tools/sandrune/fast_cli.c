@@ -37,6 +37,8 @@
 #define FAST_CACHE_TTL_SEC 60
 #define FAST_CACHE_MAX_BYTES (4u * 1024u * 1024u)
 
+static const char * g_argv0 = NULL;
+
 static int reject_control_chars(int argc, char ** argv) {
     for (int i = 0; i < argc; ++i) {
         const unsigned char * p = (const unsigned char *) argv[i];
@@ -144,75 +146,128 @@ static void print_lab_help(const char * prog) {
         prog, prog, prog);
 }
 
-static int get_exe_dir(char * out, size_t cap) {
+static int get_self_real(char * out, size_t cap) {
     char exe[PATH_MAX];
+    int have_exe = 0;
 #if defined(__APPLE__)
     uint32_t sz = (uint32_t) sizeof(exe);
-    if (_NSGetExecutablePath(exe, &sz) != 0) {
-        return -1;
+    if (_NSGetExecutablePath(exe, &sz) == 0) {
+        have_exe = 1;
     }
 #else
     ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
-    if (n <= 0) {
+    if (n > 0) {
+        exe[n] = '\0';
+        have_exe = 1;
+    }
+#endif
+    if (!have_exe) {
+        if (g_argv0 == NULL || g_argv0[0] == '\0') {
+            return -1;
+        }
+        int wn = snprintf(exe, sizeof(exe), "%s", g_argv0);
+        if (wn <= 0 || (size_t) wn >= sizeof(exe)) {
+            return -1;
+        }
+    }
+    char rp[PATH_MAX];
+    const char * src = realpath(exe, rp) ? rp : exe;
+    size_t len = strlen(src);
+    if (len >= cap) {
         return -1;
     }
-    exe[n] = '\0';
-#endif
-    char real_exe[PATH_MAX];
-    const char * src = realpath(exe, real_exe) ? real_exe : exe;
-    const char * slash = strrchr(src, '/');
+    memcpy(out, src, len + 1);
+    return 0;
+}
+
+static int get_exe_dir(char * out, size_t cap) {
+    char self_real[PATH_MAX];
+    if (get_self_real(self_real, sizeof(self_real)) != 0) {
+        return -1;
+    }
+    const char * slash = strrchr(self_real, '/');
     if (slash == NULL) {
         return -1;
     }
-    size_t len = (size_t) (slash - src);
+    size_t len = (size_t) (slash - self_real);
     if (len == 0) {
         len = 1;
     }
     if (len >= cap) {
         return -1;
     }
-    memcpy(out, src, len);
+    memcpy(out, self_real, len);
     out[len] = '\0';
     return 0;
 }
 
-static int is_executable_file(const char * path) {
+static int is_python_cli_script(const char * candidate, const char * self_real) {
     struct stat st;
-    return path != NULL && path[0] != '\0' && stat(path, &st) == 0 && S_ISREG(st.st_mode);
+    if (candidate == NULL || candidate[0] == '\0' || stat(candidate, &st) != 0 || !S_ISREG(st.st_mode)) {
+        return 0;
+    }
+    char cand_real[PATH_MAX];
+    if (self_real != NULL && self_real[0] != '\0' && realpath(candidate, cand_real) != NULL &&
+        strcmp(cand_real, self_real) == 0) {
+        return 0;
+    }
+    int fd = open(candidate, O_RDONLY);
+    if (fd < 0) {
+        return 0;
+    }
+    unsigned char buf[4];
+    ssize_t n;
+    do {
+        n = read(fd, buf, sizeof(buf));
+    } while (n < 0 && errno == EINTR);
+    close(fd);
+    /* Reject ELF/Mach-O binaries so python3 is never invoked on sandrunes-fast. */
+    return n >= 2 && buf[0] == '#' && buf[1] == '!';
 }
 
 static int resolve_python_cli(char * out, size_t cap) {
+    char self_real[PATH_MAX];
+    if (get_self_real(self_real, sizeof(self_real)) != 0) {
+        self_real[0] = '\0';
+    }
     const char * env_dir = getenv("SANDRUNES_PYTHON_DIR");
     if (env_dir == NULL || env_dir[0] == '\0') {
         env_dir = getenv("SANDRUNE_PYTHON_DIR");
     }
     if (env_dir != NULL && env_dir[0] == '/') {
         int n = snprintf(out, cap, "%s/tools/sandrune/sandrune", env_dir);
-        if (n > 0 && (size_t) n < cap && is_executable_file(out)) {
+        if (n > 0 && (size_t) n < cap && is_python_cli_script(out, self_real)) {
             return 0;
         }
         n = snprintf(out, cap, "%s/sandrune", env_dir);
-        if (n > 0 && (size_t) n < cap && is_executable_file(out)) {
+        if (n > 0 && (size_t) n < cap && is_python_cli_script(out, self_real)) {
             return 0;
         }
     }
     char exe_dir[PATH_MAX];
     if (get_exe_dir(exe_dir, sizeof(exe_dir)) == 0) {
         static const char * const rels[] = {
-            "%s/sandrune",
             "%s/sandrune-py",
+            "%s/sandrune",
+            "%s/tools/sandrune/sandrune",
             "%s/../tools/sandrune/sandrune",
             "%s/../../tools/sandrune/sandrune",
             "%s/../share/sandrune/python/tools/sandrune/sandrune",
         };
         for (size_t i = 0; i < sizeof(rels) / sizeof(rels[0]); ++i) {
             int n = snprintf(out, cap, rels[i], exe_dir);
-            if (n > 0 && (size_t) n < cap && is_executable_file(out)) {
+            if (n > 0 && (size_t) n < cap && is_python_cli_script(out, self_real)) {
                 return 0;
             }
         }
     }
-    if (is_executable_file("tools/sandrune/sandrune")) {
+    if (is_python_cli_script("/usr/share/sandrune/python/tools/sandrune/sandrune", self_real)) {
+        int n = snprintf(out, cap, "/usr/share/sandrune/python/tools/sandrune/sandrune");
+        if (n > 0 && (size_t) n < cap) {
+            return 0;
+        }
+    }
+    if (is_python_cli_script("tools/sandrune/sandrune", self_real)) {
         int n = snprintf(out, cap, "tools/sandrune/sandrune");
         if (n > 0 && (size_t) n < cap) {
             return 0;
@@ -395,6 +450,7 @@ static void exec_python_cli(char * cli_path, int argc, char ** argv) {
 }
 
 int main(int argc, char ** argv) {
+    g_argv0 = (argc > 0) ? argv[0] : NULL;
     if (reject_control_chars(argc, argv) != 0) {
         return 2;
     }

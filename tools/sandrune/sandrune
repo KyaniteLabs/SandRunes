@@ -65,15 +65,60 @@ for _d in reversed(_MOD_SEARCH_DIRS):
             sys.path.remove(_d)
         sys.path.insert(0, _d)
 
-try:
-    from . import planner_base as _pb  # noqa: E402
-except (ImportError, ModuleNotFoundError):
-    try:
-        if str(_TOOL_DIR) not in sys.path:
-            sys.path.insert(0, str(_TOOL_DIR))
-        import planner_base as _pb  # type: ignore[no-redef]  # noqa: E402
-    except (ImportError, ModuleNotFoundError):
-        _pb = None
+_LAZY_MODS = {
+    "_pb": "planner_base",
+    "_model_rec": "model_recommender",
+    "_roof": "roofline_ceiling",
+    "_recipes": "serve_recipes",
+}
+
+
+def _lazy_mod(attr_name: str):
+    if attr_name in globals():
+        return globals()[attr_name]
+    mod_name = _LAZY_MODS[attr_name]
+    mod = None
+    if attr_name == "_pb":
+        try:
+            from . import planner_base as mod  # noqa: E402
+        except (ImportError, ModuleNotFoundError):
+            try:
+                if str(_TOOL_DIR) not in sys.path:
+                    sys.path.insert(0, str(_TOOL_DIR))
+                import planner_base as mod  # type: ignore[no-redef]  # noqa: E402
+            except (ImportError, ModuleNotFoundError):
+                mod = None
+    elif attr_name == "_model_rec":
+        try:
+            import model_recommender as mod  # noqa: E402
+        except ModuleNotFoundError as exc:
+            # A standalone bootstrap installation carries only evolve and verify_spirv.
+            if exc.name != mod_name or sys.argv[1:2] != ["bootstrap"]:
+                raise
+            mod = None
+    elif attr_name == "_roof":
+        try:
+            import roofline_ceiling as mod  # noqa: E402
+        except ModuleNotFoundError as exc:
+            if exc.name != mod_name:
+                raise
+            mod = None
+    elif attr_name == "_recipes":
+        try:
+            import serve_recipes as mod  # noqa: E402
+        except ModuleNotFoundError as exc:
+            if exc.name != mod_name:
+                raise
+            mod = None
+    globals()[attr_name] = mod
+    return mod
+
+
+def __getattr__(name: str):
+    if name in _LAZY_MODS:
+        return _lazy_mod(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 try:
     from sandrune_common import get_sandrunes_env as _get_sr_env, normalize_sandrunes_env as _normalize_sr_env  # noqa: E402
@@ -95,28 +140,6 @@ except ModuleNotFoundError:
                     env[legacy] = v
         return env
 
-try:
-    import model_recommender as _model_rec  # noqa: E402
-except ModuleNotFoundError as exc:
-    # A standalone bootstrap installation carries only evolve and verify_spirv.
-    if exc.name != "model_recommender" or sys.argv[1:2] != ["bootstrap"]:
-        raise
-    _model_rec = None
-
-try:
-    import roofline_ceiling as _roof  # noqa: E402
-except ModuleNotFoundError as exc:
-    if exc.name != "roofline_ceiling":
-        raise
-    _roof = None
-
-try:
-    import serve_recipes as _recipes  # noqa: E402
-except ModuleNotFoundError as exc:
-    if exc.name != "serve_recipes":
-        raise
-    _recipes = None
-
 SANDRUNE_BIN_FALLBACKS = [
     str(Path.cwd() / "build-sandrune/bin"),
     str(_REPO_ROOT / "build-sandrune/bin"),
@@ -130,8 +153,62 @@ MODEL_DIRS_DEFAULT = [
     str(Path.home() / "models"),
 ]
 
+
+class _LazyGpuBwDict(dict):
+    def __init__(self) -> None:
+        super().__init__()
+        self._loaded = False
+
+    def _load(self) -> None:
+        if not self._loaded:
+            self._loaded = True
+            mr = _lazy_mod("_model_rec")
+            if mr is not None:
+                self.update(mr.GPU_BANDWIDTH_GBS)
+
+    def __getitem__(self, key):
+        self._load()
+        return super().__getitem__(key)
+
+    def get(self, key, default=None):
+        self._load()
+        return super().get(key, default)
+
+    def __contains__(self, key) -> bool:
+        self._load()
+        return super().__contains__(key)
+
+    def __iter__(self):
+        self._load()
+        return super().__iter__()
+
+    def __len__(self) -> int:
+        self._load()
+        return super().__len__()
+
+    def items(self):
+        self._load()
+        return super().items()
+
+    def keys(self):
+        self._load()
+        return super().keys()
+
+    def values(self):
+        self._load()
+        return super().values()
+
+    def copy(self):
+        self._load()
+        return super().copy()
+
+    def __bool__(self) -> bool:
+        self._load()
+        return super().__bool__()
+
+
 # Measured / spec sustained memory bandwidth (GB/s) for roofline reporting
-KNOWN_GPU_BW_GBS = _model_rec.GPU_BANDWIDTH_GBS if _model_rec else {}
+KNOWN_GPU_BW_GBS = _LazyGpuBwDict()
 APPLE_SUSTAINED_BW_GBS = KNOWN_GPU_BW_GBS
 
 AB_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,127}\Z")
@@ -360,9 +437,10 @@ SERVE_TIER13_BOOL_FLAGS: tuple[tuple[str, str, str], ...] = (
 
 
 def reject_control_chars(value: str, label: str) -> str:
-    if _pb is not None:
+    pb = _lazy_mod("_pb")
+    if pb is not None:
         try:
-            return _pb.reject_control_chars(value, label, error_cls=ValueError)
+            return pb.reject_control_chars(value, label, error_cls=ValueError)
         except ValueError:
             raise SystemExit(f"ERROR: {label} contains disallowed control characters")
     if any(ord(c) < 32 or ord(c) == 127 for c in value):
@@ -378,8 +456,9 @@ def _die(msg: str, code: int | None = None) -> None:
 
 
 def _jdump(obj, *, indent: int | None = None, sort_keys: bool = False, ensure_ascii: bool = True) -> str:
-    if _pb is not None:
-        return _pb.dumps_strict_json(obj, indent=indent, sort_keys=sort_keys, ensure_ascii=ensure_ascii)
+    pb = _lazy_mod("_pb")
+    if pb is not None:
+        return pb.dumps_strict_json(obj, indent=indent, sort_keys=sort_keys, ensure_ascii=ensure_ascii)
     return json.dumps(obj, indent=indent, sort_keys=sort_keys, ensure_ascii=ensure_ascii, allow_nan=False)
 
 
@@ -1267,7 +1346,7 @@ def get_vulkan_summary(env: dict | None = None, device_selector: str = "auto") -
 
 
 def detect_peak_bw(device_name: str) -> float | None:
-    bw, _ = _model_rec.lookup_gpu_bandwidth(device_name)
+    bw, _ = _lazy_mod("_model_rec").lookup_gpu_bandwidth(device_name)
     return bw
 
 
@@ -1557,7 +1636,8 @@ def cmd_doctor(args):
     default_icd = find_default_coopmat_icd()
     if sys.platform == "darwin" and is_apple:
         print("  Metal Backend                        : ACTIVE (Apple Silicon macOS)")
-        iogpu = _roof.get_macos_iogpu_wired_limit(mem["total"]) if _roof is not None else None
+        roof = _lazy_mod("_roof")
+        iogpu = roof.get_macos_iogpu_wired_limit(mem["total"]) if roof is not None else None
         if iogpu is not None:
             mode_s = "default ~75% RAM" if iogpu["is_default"] else "custom sysctl"
             print(f"  macOS iogpu.wired_limit_mb           : {iogpu['configured_mb']} MB (effective ~{iogpu['effective_gib']:.2f} GiB, {mode_s})")
@@ -1572,8 +1652,9 @@ def cmd_doctor(args):
         print(f"  VK_KHR_cooperative_matrix            : {'YES (native hardware matrix cores)' if vk['coopmat'] else 'NO'}")
     print(f"  VK_EXT_external_memory_host          : {'YES' if vk['external_memory_host'] else 'NO (using zero-bounce UMA loader)'}")
     try:
-        hw_prof = _model_rec.build_hardware_profile(vk=vk, mem=mem, vram_guard=vram_guard, platform_name=sys.platform, coopmat_icd_ready=(default_icd is not None), device_selector=dev_sel)
-        rec_res = _model_rec.recommend_models(hw_prof, task="general", min_tps=15.0, ctx=8192, kv_type="auto", top=1)
+        model_rec = _lazy_mod("_model_rec")
+        hw_prof = model_rec.build_hardware_profile(vk=vk, mem=mem, vram_guard=vram_guard, platform_name=sys.platform, coopmat_icd_ready=(default_icd is not None), device_selector=dev_sel)
+        rec_res = model_rec.recommend_models(hw_prof, task="general", min_tps=15.0, ctx=8192, kv_type="auto", top=1)
         rec_top = rec_res.get("best")
         if rec_top is not None:
             print(f"Recommended Model: {rec_top['name']} ({rec_top['quant']}, KV={rec_top['kv_type']}) -- ~{rec_top['est_tg_tps']:.0f} t/s est, {rec_top['total_footprint_gib']:.1f} GiB total (run `sandrunes recommend` for details)")
@@ -1582,7 +1663,8 @@ def cmd_doctor(args):
     except Exception as exc:  # noqa: silent-swallow
         print(f"Recommended Model: unavailable ({type(exc).__name__})", file=sys.stderr)
     model_arg = getattr(args, "model", None)
-    if model_arg and _roof is not None:
+    roof = _lazy_mod("_roof") if model_arg else None
+    if model_arg and roof is not None:
         mpath = Path(str(model_arg)).expanduser()
         if not mpath.is_file():
             print(f"Model Admission : FAIL (file not found: {mpath})", file=sys.stderr)
@@ -1598,7 +1680,7 @@ def cmd_doctor(args):
             print(f"Model Admission : FAIL (incomplete split GGUF: only {present_sh}/{expected_sh} shards present for {mpath.name})", file=sys.stderr)
             raise SystemExit(1)
         ctx_val = int(getattr(args, "ctx", 16384) or 16384)
-        ceil = _roof.compute_gguf_ceiling(mpath, bw_gbs=peak_bw, ctx=ctx_val, kv_type="auto")
+        ceil = roof.compute_gguf_ceiling(mpath, bw_gbs=peak_bw, ctx=ctx_val, kv_type="auto")
         if not ceil.get("valid_gguf"):
             print(f"Model Admission : FAIL (invalid or corrupt GGUF header: {mpath})", file=sys.stderr)
             raise SystemExit(1)
@@ -1628,8 +1710,9 @@ def _sanitize_terminal_text(val: object, max_len: int = 256) -> str:
 
 def _atomic_write_bytes_0600(path: Path, payload: bytes, mode: int = 0o600) -> None:
     """Atomic symlink-safe durable binary write via planner_base / sandrune_common."""
-    if _pb is not None:
-        _pb.atomic_write_bytes(path, payload, mode=mode)
+    pb = _lazy_mod("_pb")
+    if pb is not None:
+        pb.atomic_write_bytes(path, payload, mode=mode)
         return
     if str(_TOOL_DIR) not in sys.path:
         sys.path.insert(0, str(_TOOL_DIR))
@@ -1756,8 +1839,9 @@ _GGUF_SCALARS = {0: ("<B", 1), 1: ("<b", 1), 2: ("<H", 2), 3: ("<h", 2), 4: ("<I
 
 def read_gguf_metadata(path: Path, max_kv: int = 512) -> dict:
     """Zero-dependency safe GGUF v2/v3 metadata header reader for sandrune advise/serve."""
-    if _roof is not None:
-        return _roof.read_gguf_header_and_tensors(path, max_kv=max_kv)[0]
+    roof = _lazy_mod("_roof")
+    if roof is not None:
+        return roof.read_gguf_header_and_tensors(path, max_kv=max_kv)[0]
     meta: dict = {}
     try:
         with path.open("rb") as fh:
@@ -1876,17 +1960,18 @@ def _discover_local_model_entries(models_dir: str | Path | None = None) -> list[
             if meta.get("_version") not in (2, 3):
                 continue
             arch = str(meta.get("general.architecture") or "unknown")
-            n_heads = _model_rec._safe_int(meta.get(f"{arch}.attention.head_count"), 0)
-            n_embd = _model_rec._safe_int(meta.get(f"{arch}.embedding_length"), 0)
-            key_len = _model_rec._safe_int(meta.get(f"{arch}.attention.key_length"), 0)
+            model_rec = _lazy_mod("_model_rec")
+            n_heads = model_rec._safe_int(meta.get(f"{arch}.attention.head_count"), 0)
+            n_embd = model_rec._safe_int(meta.get(f"{arch}.embedding_length"), 0)
+            key_len = model_rec._safe_int(meta.get(f"{arch}.attention.key_length"), 0)
             head_dim = key_len if key_len > 0 else ((n_embd // n_heads) if (n_embd > 0 and n_heads > 0 and n_embd % n_heads == 0) else 128)
             out.append({
                 "path": str(target_path), "name": target_name, "size_gib": total_b / (1024.0 ** 3), "arch": arch,
-                "n_layers": _model_rec._safe_int(meta.get(f"{arch}.block_count"), 32),
-                "n_kv_heads": _model_rec._safe_int(meta.get(f"{arch}.attention.head_count_kv"), n_heads or 4),
+                "n_layers": model_rec._safe_int(meta.get(f"{arch}.block_count"), 32),
+                "n_kv_heads": model_rec._safe_int(meta.get(f"{arch}.attention.head_count_kv"), n_heads or 4),
                 "head_dim": head_dim,
-                "n_experts": _model_rec._safe_int(meta.get(f"{arch}.expert_count"), 0),
-                "k_used": _model_rec._safe_int(meta.get(f"{arch}.expert_used_count"), 0),
+                "n_experts": model_rec._safe_int(meta.get(f"{arch}.expert_count"), 0),
+                "k_used": model_rec._safe_int(meta.get(f"{arch}.expert_used_count"), 0),
             })
     return out
 
@@ -1902,7 +1987,8 @@ def _recommend_data(args, local_entries=None):
             _die(f"{flag} must be a finite number > 0")
     if not math.isfinite(min_tps) or min_tps <= 0:
         _die("--min-tps must be a finite number > 0")
-    _check_int(ctx, "--ctx", _model_rec.MIN_CTX_TOKENS, _model_rec.MAX_CTX_TOKENS)
+    model_rec = _lazy_mod("_model_rec")
+    _check_int(ctx, "--ctx", model_rec.MIN_CTX_TOKENS, model_rec.MAX_CTX_TOKENS)
     _check_int(top, "--top", 1, 50)
     if kv_type != "auto" and kv_type not in KV_TYPES_VALID:
         _die(f"invalid --kv-type {kv_type!r} (valid: auto, {', '.join(sorted(KV_TYPES_VALID))})")
@@ -1913,16 +1999,16 @@ def _recommend_data(args, local_entries=None):
     else:
         vk = get_vulkan_summary(env=_configure_vulkan_driver_env(os.environ.copy(), coopmat=getattr(args, "coopmat", False), allow_env_coopmat=True), device_selector=dev_sel)
         vram_guard, icd_ready = get_live_vram_guard_gib(preferred_device=vk["device"]), (find_default_coopmat_icd() is not None)
-    hw = _model_rec.build_hardware_profile(vk=vk, mem=mem, vram_guard=vram_guard, platform_name=sys.platform, coopmat_icd_ready=icd_ready, mem_gib_override=mem_ov, bw_gbs_override=bw_ov, cpu_only=cpu_only, device_selector=dev_sel)
+    hw = model_rec.build_hardware_profile(vk=vk, mem=mem, vram_guard=vram_guard, platform_name=sys.platform, coopmat_icd_ready=icd_ready, mem_gib_override=mem_ov, bw_gbs_override=bw_ov, cpu_only=cpu_only, device_selector=dev_sel)
     try:
-        result = _model_rec.recommend_models(hw, task=task, min_tps=min_tps, ctx=ctx, kv_type=kv_type, top=top)
+        result = model_rec.recommend_models(hw, task=task, min_tps=min_tps, ctx=ctx, kv_type=kv_type, top=top)
     except ValueError as exc:
         _die(str(exc))
     local_best = None
     if mem_ov is None and bw_ov is None:
         ents = _discover_local_model_entries() if local_entries is None else local_entries
         if ents:
-            local_best = _model_rec.rank_local_models(ents, hw, min_tps=min_tps, ctx=ctx, kv_type=kv_type)
+            local_best = model_rec.rank_local_models(ents, hw, min_tps=min_tps, ctx=ctx, kv_type=kv_type)
     result["local_best"] = local_best
     return result
 
@@ -1932,7 +2018,7 @@ def cmd_recommend(args):
     if getattr(args, "json", False):
         _jprint(result, indent=2, sort_keys=True)
     else:
-        print(_model_rec.format_recommendations_text(result, local_best=result["local_best"]))
+        print(_lazy_mod("_model_rec").format_recommendations_text(result, local_best=result["local_best"]))
 
 
 def cmd_advise(args):
@@ -1963,12 +2049,13 @@ def cmd_advise(args):
     print(f"Memory Fit   : {fit} (safe budget ~{safe_budget:.1f} GiB on {mem_desc})")
     if vram_guard["free_gib"] is not None and model_gb > vram_guard["free_gib"]:
         print(f"Live Warning : model ({model_gb:.2f} GiB) > current live free GPU memory ({vram_guard['free_gib']:.2f} GiB); check co-resident services: {vram_guard['active_llm_units'] or vram_guard['active_llm_pids']}")
-    iogpu = _roof.get_macos_iogpu_wired_limit(mem["total"]) if (_roof is not None and sys.platform == "darwin") else None
+    roof = _lazy_mod("_roof")
+    iogpu = roof.get_macos_iogpu_wired_limit(mem["total"]) if (roof is not None and sys.platform == "darwin") else None
     if iogpu is not None:
         print(f"macOS Metal  : iogpu.wired_limit_mb={iogpu['configured_mb']} MB (effective ~{iogpu['effective_gib']:.2f} GiB)")
         if model_gb > iogpu["effective_gib"] and iogpu["recommended_max_mb"] > 0:
             print(f"Live Warning : model ({model_gb:.2f} GiB) exceeds macOS wired GPU limit ({iogpu['effective_gib']:.2f} GiB); raise temporarily with 'sudo sysctl iogpu.wired_limit_mb={iogpu['recommended_max_mb']}' or drop layers (-ngl).")
-    ceiling_info = _roof.compute_gguf_ceiling(model_path, bw_gbs=peak_bw, ctx=getattr(args, "ctx", 8192), kv_type=getattr(args, "kv_type", "auto")) if _roof is not None else None
+    ceiling_info = roof.compute_gguf_ceiling(model_path, bw_gbs=peak_bw, ctx=getattr(args, "ctx", 8192), kv_type=getattr(args, "kv_type", "auto")) if roof is not None else None
     adv_est_tps = None
     if ceiling_info is not None and ceiling_info.get("decode_ceiling_tps") is not None:
         ceil_tps = ceiling_info["decode_ceiling_tps"]
@@ -1981,7 +2068,7 @@ def cmd_advise(args):
         print(f"Est. Decode  : ~{adv_est_tps:.0f} t/s roofline estimate on {vk['device']} (~{peak_bw:.0f} GB/s)")
     print("Recommendations:")
     is_1bit = any(t in model_path.name.upper() for t in ("IQ1_", "Q1_0"))
-    rec_kv, _, rec_kv_reason = _roof.recommend_serve_kv_type(meta, model_gb, getattr(args, "ctx", 8192), safe_budget, requested_kv="auto") if _roof is not None else ("q8_0", 0.0, "auto_q8_0")
+    rec_kv, _, rec_kv_reason = roof.recommend_serve_kv_type(meta, model_gb, getattr(args, "ctx", 8192), safe_budget, requested_kv="auto") if roof is not None else ("q8_0", 0.0, "auto_q8_0")
     kv_flag_s = f"-ctk {rec_kv} -ctv {rec_kv}" + (" (lossless tiny-KV auto)" if rec_kv_reason == "auto_tiny_kv_f16" else "")
     if fit == "OOM_RISK":
         print(f"  [QUANT] Model ({model_gb:.1f} GiB) exceeds safe budget ({safe_budget:.1f} GiB) " + ("even at 1-bit -> use a smaller parameter class or partial CPU offload (-ngl)." if is_1bit else "-> drop to IQ2_XXS / Q2_0 / Q1_0 (1-bit popcount) or UD-IQ1_M."))
@@ -2096,7 +2183,8 @@ def _advise_cpu_vec_hint(n_exp: int) -> None:
 
 
 def cmd_ceiling(args):
-    if _roof is None:
+    roof = _lazy_mod("_roof")
+    if roof is None:
         _die("roofline_ceiling module unavailable")
     dev_sel = validate_device_arg(getattr(args, "device", "auto"))
     _check_int(args.ctx, "--ctx", 1, 1048576)
@@ -2114,7 +2202,7 @@ def cmd_ceiling(args):
     if bw_gbs is None:
         device_name = get_vulkan_summary(device_selector=dev_sel).get("device") or "unknown"
         bw_gbs = detect_peak_bw(device_name)
-    res = _roof.compute_gguf_ceiling(model_path, bw_gbs=bw_gbs, ctx=args.ctx, kv_type=args.kv_type,
+    res = roof.compute_gguf_ceiling(model_path, bw_gbs=bw_gbs, ctx=args.ctx, kv_type=args.kv_type,
                                      draft_path=draft_path, accept_len=args.accept_len, draft_vocab_limit=args.draft_vocab_limit)
     res["device"] = device_name
     if getattr(args, "json", False):
@@ -2359,7 +2447,8 @@ def cmd_quantize(args):
     gate: dict | None = None
     kld, ppl_delta_pct = args.kld, args.ppl_delta_pct
     if args.kld_gate and rejected is None:
-        if _roof is None:
+        roof = _lazy_mod("_roof")
+        if roof is None:
             _die("--kld-gate needs the roofline_ceiling module")
         if kld is None or ppl_delta_pct is None:
             if not args.eval_data:
@@ -2384,8 +2473,8 @@ def cmd_quantize(args):
                 if kld is None:
                     _die("llama-perplexity reported no 'Mean KLD' line")
         try:
-            gate = _roof.evaluate_quality_gate(args.track, kld=kld, ppl_delta_pct=ppl_delta_pct, niah=args.niah)
-        except _roof.RoofModelError as exc:
+            gate = roof.evaluate_quality_gate(args.track, kld=kld, ppl_delta_pct=ppl_delta_pct, niah=args.niah)
+        except roof.RoofModelError as exc:
             gate = {"track": args.track, "verdict": "FAIL_UNKNOWN_TRACK", "error": str(exc)}
         rejected = gate["verdict"] if gate["verdict"] != "PASS" else None
         receipt["quality_gate"] = gate
@@ -2397,9 +2486,10 @@ def cmd_quantize(args):
     receipt_path.parent.mkdir(parents=True, exist_ok=True)
     receipt_path.write_text(_jdump(receipt, indent=2, sort_keys=True, ensure_ascii=False) + "\n", encoding="utf-8")
     if args.ledger and gate is not None:
+        roof = _lazy_mod("_roof")
         ledger = Path(args.ledger).expanduser()
         reject_control_chars(str(ledger), "--ledger")
-        abba = _roof.build_abba_receipt(
+        abba = roof.build_abba_receipt(
             receipt_id=f"qt02-{out_path.name}-{qtype}-{out_bytes}-{gate['verdict']}",
             baseline_commit="unspecified", device="unspecified", driver="unspecified",
             model=model_path.name, quant=qtype, context=int(args.ctx), kv_policy="n/a",
@@ -2409,9 +2499,9 @@ def cmd_quantize(args):
             receipt_path=str(receipt_path), quality_gate=gate,
         )
         try:
-            if all(str(e.get("id")) != abba["id"] for e in _roof.load_abba_ledger(ledger)):
-                _roof.append_abba_receipt(ledger, abba)
-        except _roof.RoofModelError as exc:
+            if all(str(e.get("id")) != abba["id"] for e in roof.load_abba_ledger(ledger)):
+                roof.append_abba_receipt(ledger, abba)
+        except roof.RoofModelError as exc:
             _die(f"ABBA ledger write failed: {exc}")
     if rejected is not None:
         if not args.keep_on_fail and out_path.exists():
@@ -2486,7 +2576,8 @@ def cmd_bench(args):
     arch = meta.get("general.architecture", "unknown")
     n_exp, k_used = int(meta.get(f"{arch}.expert_count") or 0), int(meta.get(f"{arch}.expert_used_count") or 0)
     active_frac = min(1.0, (k_used / n_exp) + 0.08) if (n_exp > 1 and k_used > 0) else 1.0
-    exact_ceiling = _roof.compute_gguf_ceiling(model_path, bw_gbs=peak_bw) if _roof is not None else None
+    roof = _lazy_mod("_roof")
+    exact_ceiling = roof.compute_gguf_ceiling(model_path, bw_gbs=peak_bw) if roof is not None else None
     exact_bpt_gb = (exact_ceiling["bytes_per_token"] / 1e9) if exact_ceiling is not None else (total_b * active_frac / 1e9)
     exact_ceil_tps = exact_ceiling["decode_ceiling_tps"] if exact_ceiling is not None else None
     params_raw = meta.get("general.parameter_count")
@@ -2578,7 +2669,7 @@ def cmd_bench(args):
     if not (0.0 <= max_reg_pct <= 100.0) or not math.isfinite(max_reg_pct):
         _die("--max-regression-pct must be in 0..100")
     if getattr(args, "abba", False):
-        if _roof is None:
+        if roof is None:
             _die("roofline_ceiling module unavailable for --abba")
         if len(arms) != 2:
             _die("--abba requires exactly 2 arms (combine with --baseline-bin, --ablate, or --compare-stock)")
@@ -2589,7 +2680,7 @@ def cmd_bench(args):
             m_b1 = run_once(cand_arm["bdir"], f"B1 {cand_arm['label']}", cand_arm["env"], cand_arm["coopmat"], cand_arm["allow_env_cm"])
             m_b2 = run_once(cand_arm["bdir"], f"B2 {cand_arm['label']}", cand_arm["env"], cand_arm["coopmat"], cand_arm["allow_env_cm"])
             m_a2 = run_once(ctrl_arm["bdir"], f"A2 {ctrl_arm['label']}", ctrl_arm["env"], ctrl_arm["coopmat"], ctrl_arm["allow_env_cm"])
-        abba_res = _roof.evaluate_abba_dominance(m_a1, m_b1, m_b2, m_a2, max_regression_pct=max_reg_pct)
+        abba_res = roof.evaluate_abba_dominance(m_a1, m_b1, m_b2, m_a2, max_regression_pct=max_reg_pct)
         print(f"\n=== ABBA DOMINANCE GATE ({ctrl_arm['name']} vs {cand_arm['name']}) ===")
         for k, row in abba_res["metrics"].items():
             print(f"  {k:6s} | A1={row['a1']:.2f} B1={row['b1']:.2f} B2={row['b2']:.2f} A2={row['a2']:.2f} | med {row['base_med']:.2f} -> {row['cand_med']:.2f} t/s ({row['delta_pct']:+.2f}%, drift={row['drift_pct']:+.2f}%) | beats_both={row['beats_both_controls']} | {row['status']}")
@@ -2782,12 +2873,13 @@ def _apply_serve_recipe(args, *, recipe_mode: str, explicit: set[str], model_pat
                         draft_path: Path | None, vk: dict, mem: dict, vram_guard: dict,
                         dev_sel: str, budget_gib: float, default_batch: int):
     """TP-05 / SV-13 opt-in recipe auto-config: receipt-backed levers, explicit CLI flags always win."""
-    if _recipes is None or _model_rec is None or _roof is None:
+    recipes, model_rec, roof = _lazy_mod("_recipes"), _lazy_mod("_model_rec"), _lazy_mod("_roof")
+    if recipes is None or model_rec is None or roof is None:
         _die("--recipe needs the serve_recipes, model_recommender and roofline_ceiling modules")
-    device_id = _recipes.detect_recipe_device(_model_rec.build_hardware_profile(vk=vk, mem=mem, vram_guard=vram_guard, platform_name=sys.platform).backend)
+    device_id = recipes.detect_recipe_device(model_rec.build_hardware_profile(vk=vk, mem=mem, vram_guard=vram_guard, platform_name=sys.platform).backend)
     merged = argparse.Namespace(**vars(args))
     try:
-        selection = _recipes.select_recipe(model_path.name, device_id, mode="auto" if recipe_mode == "auto" else "explicit", recipe_id=None if recipe_mode == "auto" else recipe_mode)
+        selection = recipes.select_recipe(model_path.name, device_id, mode="auto" if recipe_mode == "auto" else "explicit", recipe_id=None if recipe_mode == "auto" else recipe_mode)
         recipe = selection.recipe
         if recipe is not None:
             for attr, val, skip_if_none in (
@@ -2810,26 +2902,26 @@ def _apply_serve_recipe(args, *, recipe_mode: str, explicit: set[str], model_pat
         draft_gb = total_model_size_bytes(draft_path)[0] / (1024.0 ** 3) if draft_path else 0.0
         device_anchor = model_spec = None
         try:
-            anchors, catalog = _roof.load_device_anchors(required_ids=_recipes.RECIPE_DEVICE_IDS), _roof.load_model_catalog()
+            anchors, catalog = roof.load_device_anchors(required_ids=recipes.RECIPE_DEVICE_IDS), roof.load_model_catalog()
             device_anchor = anchors.get(device_id) if device_id else None
             model_spec = next((catalog[mid] for mid in recipe.models if mid in catalog), None) if recipe is not None else None
-        except _roof.RoofModelError:
+        except roof.RoofModelError:
             pass
-        plan = _recipes.plan_serve_recipe(
+        plan = recipes.plan_serve_recipe(
             selection, meta, base_model_gb, ctx=int(merged.ctx), parallel=int(merged.parallel), kv_type=str(merged.kv_type),
-            budget_gib=float(budget_gib), ubatch=int(merged.ubatch_size) if getattr(merged, "ubatch_size", None) is not None else _recipes.DEFAULT_UBATCH,
+            budget_gib=float(budget_gib), ubatch=int(merged.ubatch_size) if getattr(merged, "ubatch_size", None) is not None else recipes.DEFAULT_UBATCH,
             draft_gib=draft_gb, moe_cache_mib=int(merged.moe_cache_mib) if getattr(merged, "moe_cache_mib", None) is not None else 0,
-            coopmat=bool(merged.coopmat), vendor=_roof.deduce_kv_vendor(str(vk.get("driver") or vk.get("device") or "")),
+            coopmat=bool(merged.coopmat), vendor=roof.deduce_kv_vendor(str(vk.get("driver") or vk.get("device") or "")),
             is_metal=_device_is_metal(vk, dev_sel), ctx_fixed=("ctx" in explicit) or recipe is None, kv_fixed="kv_type" in explicit,
             batch=int(merged.batch_size) if getattr(merged, "batch_size", None) is not None else int(default_batch),
             device_anchor=device_anchor, model_spec=model_spec, model_filename=str(model_path),
         )
-    except (_recipes.RecipeError, _roof.RoofModelError) as exc:
+    except (recipes.RecipeError, roof.RoofModelError) as exc:
         _die(str(exc))
     merged.ctx = int(plan["ctx"])
     if plan["kv_plan"] is not None and "kv_type" not in explicit:
         merged.kv_type = str(plan["kv_plan"]["kv_type"])
-    print(_recipes.format_recipe_plan(plan), file=sys.stderr)
+    print(recipes.format_recipe_plan(plan), file=sys.stderr)
     return merged
 
 
@@ -3365,28 +3457,29 @@ def cmd_serve(args):
         print(f"WARN: local weights ({local_model_gb:.2f} GiB of {model_gb:.2f} GiB) > live free GPU memory ({vram_guard['free_gib']:.2f} GiB via {vram_guard['backend']}); co-resident LLMs: {vram_guard['active_llm_units'] or vram_guard['active_llm_pids']}", file=sys.stderr)
     est_kv_gib, kv_auto_quality, _kv_auto_plan = None, None, None
     kv_extra = {**({"ubatch": levers["ubatch"]} if levers["ubatch_explicit"] else {}), **({"n_seq": levers["parallel"]} if levers["parallel"] > 1 else {})}
-    if _roof is not None:
+    roof = _lazy_mod("_roof")
+    if roof is not None:
         try:
-            kv_auto_quality = _roof.parse_kv_auto_policy_env(os.environ.get(_roof.KV_AUTO_POLICY_ENV))
-        except _roof.RoofModelError as exc:
+            kv_auto_quality = roof.parse_kv_auto_policy_env(os.environ.get(roof.KV_AUTO_POLICY_ENV))
+        except roof.RoofModelError as exc:
             _die(str(exc))
         if kv_auto_quality is not None and args.kv_type != "auto":
-            print(f"WARN: explicit --kv-type {args.kv_type} wins over {_roof.KV_AUTO_POLICY_ENV}; auto-policy not applied", file=sys.stderr)
+            print(f"WARN: explicit --kv-type {args.kv_type} wins over {roof.KV_AUTO_POLICY_ENV}; auto-policy not applied", file=sys.stderr)
             kv_auto_quality = None
-        effective_kv_type, est_kv_gib, _kv_reason = _roof.recommend_serve_kv_type(meta, local_model_gb, args.ctx, safe_serve_budget, requested_kv=args.kv_type, **kv_extra)
+        effective_kv_type, est_kv_gib, _kv_reason = roof.recommend_serve_kv_type(meta, local_model_gb, args.ctx, safe_serve_budget, requested_kv=args.kv_type, **kv_extra)
         if kv_auto_quality is not None:
             try:
-                _kv_auto_plan = _roof.plan_serve_kv_policy(meta, local_model_gb, args.ctx, safe_serve_budget, requested_kv="auto",
-                                                           vendor=_roof.deduce_kv_vendor(str(vk.get("driver") or vk.get("device") or "")),
-                                                           is_metal=metal_device, quality=kv_auto_quality, skv_artifact=levers["kv_policy"],
-                                                           ubatch=levers["ubatch"], n_seq=levers["parallel"])
-                _plan_type, _plan_gib = _roof.serve_kv_type_from_plan(_kv_auto_plan)
-            except _roof.RoofModelError as exc:
+                _kv_auto_plan = roof.plan_serve_kv_policy(meta, local_model_gb, args.ctx, safe_serve_budget, requested_kv="auto",
+                                                          vendor=roof.deduce_kv_vendor(str(vk.get("driver") or vk.get("device") or "")),
+                                                          is_metal=metal_device, quality=kv_auto_quality, skv_artifact=levers["kv_policy"],
+                                                          ubatch=levers["ubatch"], n_seq=levers["parallel"])
+                _plan_type, _plan_gib = roof.serve_kv_type_from_plan(_kv_auto_plan)
+            except roof.RoofModelError as exc:
                 _die(str(exc))
-            print(_roof.format_serve_kv_policy_plan(_kv_auto_plan), file=sys.stderr)
-            print(f"INFO: KV-16 auto-policy ({_roof.KV_AUTO_POLICY_ENV}): {effective_kv_type} -> {_plan_type} ({_kv_auto_plan['reason']})", file=sys.stderr)
+            print(roof.format_serve_kv_policy_plan(_kv_auto_plan), file=sys.stderr)
+            print(f"INFO: KV-16 auto-policy ({roof.KV_AUTO_POLICY_ENV}): {effective_kv_type} -> {_plan_type} ({_kv_auto_plan['reason']})", file=sys.stderr)
             effective_kv_type, est_kv_gib = _plan_type, _plan_gib
-        iogpu = _roof.get_macos_iogpu_wired_limit(total) if sys.platform == "darwin" else None
+        iogpu = roof.get_macos_iogpu_wired_limit(total) if sys.platform == "darwin" else None
         if iogpu is not None:
             est_needed = local_model_gb + est_kv_gib + max(0.35, min(1.5, local_model_gb * 0.05))
             if est_needed > iogpu["effective_gib"] and iogpu["recommended_max_mb"] > 0:
@@ -3396,14 +3489,14 @@ def cmd_serve(args):
     if metal_device and effective_kv_type in ("sph3_kv", "sph2_kv"):
         print(f"WARN: {effective_kv_type} KV has no SPH kernel path on Metal; falling back to f16", file=sys.stderr)
         effective_kv_type = "f16"
-    if _roof is not None and levers["kv_policy"] is not None and _kv_auto_plan is None:
+    if roof is not None and levers["kv_policy"] is not None and _kv_auto_plan is None:
         try:
-            print(_roof.format_serve_kv_policy_plan(_roof.plan_serve_kv_policy(
+            print(roof.format_serve_kv_policy_plan(roof.plan_serve_kv_policy(
                 meta, model_gb, args.ctx, safe_serve_budget, requested_kv=args.kv_type,
-                vendor=_roof.deduce_kv_vendor(str(vk.get("driver") or vk.get("device") or "")),
+                vendor=roof.deduce_kv_vendor(str(vk.get("driver") or vk.get("device") or "")),
                 is_metal=metal_device, skv_artifact=levers["kv_policy"], ubatch=levers["ubatch"], n_seq=levers["parallel"],
             )), file=sys.stderr)
-        except _roof.RoofModelError as exc:
+        except roof.RoofModelError as exc:
             _die(str(exc))
     draft_disabled = str(getattr(args, "spec_type", "") or "").strip().lower() == "none"
     _ac_plan: dict | None = None
@@ -3427,19 +3520,19 @@ def cmd_serve(args):
                 _die(f"serve autoconfig admission failed: {exc}")
             print(f"WARN: SV-13 universal autoconfig skipped: {exc}", file=sys.stderr)
     eff_resident_model_gb = max(0.0625, local_model_gb + float(_ac_ple.get("resident_delta_gib") or 0.0)) + float(_sd_pol.get("resident_gib") or 0.0)
-    if _roof is None:
+    if roof is None:
         if levers["parallel"] != 1 or levers["cache_ram_request"] not in ("auto", "0"):
             _die("roofline_ceiling module unavailable (needed to size --parallel / --cache-ram)")
         cache_ram_mib, cache_reason = 0, "roof_unavailable"
     else:
         if est_kv_gib is not None:
-            need = eff_resident_model_gb + est_kv_gib + _roof.serve_overhead_gib(local_model_gb)
+            need = eff_resident_model_gb + est_kv_gib + roof.serve_overhead_gib(local_model_gb)
             _qt05_pol = ((_ac_plan or {}).get("policies") or {}).get("qt05") or {}
             if not nvidia_vram and not ((not is_cpu_only) and bool(_qt05_pol.get("offload_needed")) and bool(_qt05_pol.get("fits_after_offload"))) and need > safe_serve_budget:
                 _die(f"--parallel {levers['parallel']} / --ubatch-size {levers['ubatch']} need ~{need:.2f} GiB (weights {local_model_gb:.2f} + KV {est_kv_gib:.2f} + overhead) > safe budget {safe_serve_budget:.2f} GiB; lower --ctx/--parallel/--ubatch-size or use a smaller --kv-type")
-        headroom = _roof.serve_headroom_gib(eff_resident_model_gb, est_kv_gib or 0.0, float(mem_high) if nvidia_vram else safe_serve_budget, host_only_budget=nvidia_vram)
+        headroom = roof.serve_headroom_gib(eff_resident_model_gb, est_kv_gib or 0.0, float(mem_high) if nvidia_vram else safe_serve_budget, host_only_budget=nvidia_vram)
         try:
-            cache_ram_mib, cache_reason = _roof.plan_serve_cache_ram(headroom, levers["cache_ram_request"])
+            cache_ram_mib, cache_reason = roof.plan_serve_cache_ram(headroom, levers["cache_ram_request"])
         except ValueError as exc:
             _die(str(exc))
     if levers["cache_idle_slots"] is True and cache_ram_mib == 0:
@@ -3514,10 +3607,11 @@ def cmd_serve(args):
         exec_args.extend([spec_flag, spec_val])
     sampling_mode = getattr(args, "sampling", "auto")
     if sampling_mode != "off":
+        model_rec = _lazy_mod("_model_rec")
         try:
-            samp_spec = _model_rec.lookup_sampling_profile(model_path.name, mode=sampling_mode, strict_mode=(sampling_mode != "auto"))
+            samp_spec = model_rec.lookup_sampling_profile(model_path.name, mode=sampling_mode, strict_mode=(sampling_mode != "auto"))
             if samp_spec is None and arch:
-                samp_spec = _model_rec.lookup_sampling_profile(arch, mode=sampling_mode, strict_mode=(sampling_mode != "auto"))
+                samp_spec = model_rec.lookup_sampling_profile(arch, mode=sampling_mode, strict_mode=(sampling_mode != "auto"))
         except ValueError as exc:
             _die(str(exc))
         if samp_spec is not None:
@@ -3597,17 +3691,18 @@ def cmd_serve(args):
 
 
 def cmd_recipes(args):
-    if _recipes is None:
+    recipes = _lazy_mod("_recipes")
+    if recipes is None:
         raise SystemExit("ERROR: serve_recipes module unavailable")
     device = getattr(args, "device", None)
-    if device is not None and device not in _recipes.RECIPE_DEVICE_IDS:
+    if device is not None and device not in recipes.RECIPE_DEVICE_IDS:
         raise SystemExit(
-            f"ERROR: unknown --device {device!r} (valid: {', '.join(_recipes.RECIPE_DEVICE_IDS)})"
+            f"ERROR: unknown --device {device!r} (valid: {', '.join(recipes.RECIPE_DEVICE_IDS)})"
         )
     if getattr(args, "json", False):
-        print(json.dumps(_recipes.registry_to_dict(), indent=2, sort_keys=True))
+        print(json.dumps(recipes.registry_to_dict(), indent=2, sort_keys=True))
     else:
-        print(_recipes.format_recipe_catalog(device=device))
+        print(recipes.format_recipe_catalog(device=device))
 
 
 def cmd_preload(args):
@@ -4478,7 +4573,8 @@ def cmd_code(args):
                 lines.clear()
             report = None
     except (OSError, ValueError, RuntimeError, SystemExit) as exc:
-        report = {"ok": False, "error": _model_rec.sanitize_display_text(str(exc))}
+        model_rec = _lazy_mod("_model_rec")
+        report = {"ok": False, "error": model_rec.sanitize_display_text(str(exc)) if model_rec else str(exc)}
     if report is None:
         if had_failure and not is_tty:
             raise SystemExit(1)
@@ -4553,7 +4649,8 @@ def cmd_mcp(args):
             return
         raise ValueError(f"unknown mcp subcommand {sub!r}")
     except (OSError, ValueError, RuntimeError, TypeError) as exc:
-        _emit_err(_model_rec.sanitize_display_text(str(exc)) if _model_rec else str(exc), json_out=as_json)
+        model_rec = _lazy_mod("_model_rec")
+        _emit_err(model_rec.sanitize_display_text(str(exc)) if model_rec else str(exc), json_out=as_json)
 
 
 def _format_route_attribution(report_obj) -> str:
@@ -4615,7 +4712,8 @@ def cmd_chat(args):
         try:
             return code_mode.run_unified_chat_turn(text, **kw)
         except (OSError, ValueError, RuntimeError, TypeError) as exc:
-            return {"ok": False, "error": _model_rec.sanitize_display_text(str(exc)) if _model_rec else str(exc)}
+            model_rec = _lazy_mod("_model_rec")
+            return {"ok": False, "error": model_rec.sanitize_display_text(str(exc)) if model_rec else str(exc)}
 
     prompt_arg = getattr(args, "prompt", None)
     if prompt_arg is not None:
@@ -5452,7 +5550,11 @@ def main():
     sub = ap.add_subparsers(dest='subcmd', required=True, metavar='<command>')
     show_adv_serve = raw_argv[:1] == ['serve'] and '--help-advanced' in raw_argv[1:]
     _sadv = (lambda h: h) if show_adv_serve else (lambda _h: argparse.SUPPRESS)
-    tasks = list(_model_rec.VALID_TASKS) if _model_rec else []
+    if raw_argv[:1] in (['recommend'], ['advise']):
+        model_rec = _lazy_mod('_model_rec')
+        tasks = list(model_rec.VALID_TASKS) if model_rec else []
+    else:
+        tasks = None
     ps = _build_cli_commands(sub, _sadv, tasks)
     argv = raw_argv
     if argv[:1] == ['serve'] and '--help-advanced' in argv[1:]:
