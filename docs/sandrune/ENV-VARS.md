@@ -46,6 +46,10 @@ Checked automatically by `tools/sandrune/preflight_check.py` (`Closes #291`).
 | `SANDRUNE_SELF_SPEC` | `common/common.cpp` | Enable self-speculative drafting (auto-selects Dory 2.0 `loop_draft` when `n_loops >= 2`, `0` or `1`, fail-closed) |
 | `SANDRUNE_TARGET_VOCAB_LIMIT` | `src/llama-graph.cpp` | Lossless target LM-head vocabulary tail cap (QT-14) |
 | `SANDRUNE_VIT_TOKEN_MERGE_STRIDE` | `tools/mtmd/mtmd-graph.cpp` | ViT spatial token-merge stride for multimodal prefill (KE-13) |
+| `SANDRUNE_FAST_CACHE_OUT` | `tools/sandrune/fast_cli.c` | Atomic `0600` cache target path under `$XDG_CACHE_HOME/sandrune/fast_cli` populated on read-only CLI misses |
+| `SANDRUNE_NO_FAST_CACHE` | `tools/sandrune/fast_cli.c` | Bypass `sandrunes-fast` stat-validated `TTL=60s` CLI output cache (`1`) |
+| `SANDRUNE_PYTHON_DIR` | `tools/sandrune/fast_cli.c` | Override directory holding `tools/sandrune/sandrune` for `sandrunes-fast` (`SANDRUNES_PYTHON_DIR` alias) |
+| `SANDRUNES_PYTHON_DIR` | `tools/sandrune/fast_cli.c` | Plural alias for `SANDRUNE_PYTHON_DIR` |
 | `SANDRUNE_VULKAN_LIB` | `tools/sandrune/evolve/vk_runner.cpp` | Explicit `libvulkan` shared library path for Evolve microbench runner |
 | `SANDRUNES_DISABLE_DFLASH2_GRAMMAR` | `common/speculative.cpp` | Plural alias for `SANDRUNE_DISABLE_DFLASH2_GRAMMAR` |
 | `SANDRUNES_DISABLE_LLG_JSON` | `common/chat-auto-parser-generator.cpp` | Plural alias for `SANDRUNE_DISABLE_LLG_JSON` |

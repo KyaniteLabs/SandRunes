@@ -328,6 +328,10 @@ bool ggml_backend_buffer_is_host(ggml_backend_buffer_t buffer) {
     return ggml_backend_buft_is_host(ggml_backend_buffer_get_type(buffer));
 }
 
+bool ggml_backend_buffer_supports_get_tensor(ggml_backend_buffer_t buffer) {
+    return buffer != NULL && buffer->iface.get_tensor != NULL;
+}
+
 void ggml_backend_buffer_set_usage(ggml_backend_buffer_t buffer, enum ggml_backend_buffer_usage usage) {
     GGML_ASSERT(buffer);
     buffer->usage = usage;
@@ -559,6 +563,7 @@ void ggml_backend_tensor_get(const struct ggml_tensor * tensor, void * data, siz
 
     GGML_ASSERT(tensor->data != NULL && "tensor not allocated");
     GGML_ASSERT(offset + size <= ggml_nbytes(tensor) && "tensor read out of bounds");
+    GGML_ASSERT(buf->iface.get_tensor != NULL && "tensor buffer does not support get_tensor");
 
     buf->iface.get_tensor(buf, tensor, data, offset, size);
 }
@@ -1845,6 +1850,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
         bool split_has_nodes = false;
         std::unordered_map<const struct ggml_tensor *, int> mutated_root_version;
         std::unordered_map<uint64_t, int> copy_version;
+        std::unordered_map<uint64_t, const struct ggml_tensor *> copy_mmid_ids;
         for (; i < graph->n_nodes; i++) {
             struct ggml_tensor * node = graph->nodes[i];
 
@@ -1926,6 +1932,13 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                         }
                     }
                     const uint64_t copy_key = (uint64_t(src_id) << 8) | uint64_t(cur_backend_id);
+                    const bool is_sparse_mmid_host_weight =
+                        sched->callback_copy != NULL &&
+                        node->op == GGML_OP_MUL_MAT_ID &&
+                        j == 0 &&
+                        src->buffer != NULL &&
+                        ggml_backend_buffer_get_usage(src->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
+                        ggml_backend_buffer_is_host(src->buffer);
                     bool need_split_input = false;
                     if (tensor_id_copy(src_id, cur_backend_id, 0) == NULL) {
                         ggml_backend_t backend = sched->backends[cur_backend_id];
@@ -1940,6 +1953,17 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                             SET_CAUSE(tensor_copy, "4.cpy");
                         }
                         need_split_input = true;
+                        if (is_sparse_mmid_host_weight) {
+                            copy_mmid_ids[copy_key] = node->src[2];
+                        }
+                    } else if (is_sparse_mmid_host_weight) {
+                        // A recurrent pass can route the same host expert tensor with a new ids tensor.
+                        // Re-emit split->inputs so callback_copy uploads the newly selected experts.
+                        auto mm_it = copy_mmid_ids.find(copy_key);
+                        if (mm_it == copy_mmid_ids.end() || mm_it->second != node->src[2]) {
+                            need_split_input = true;
+                            copy_mmid_ids[copy_key] = node->src[2];
+                        }
                     } else if (root_ver > 0) {
                         int cur_ver = 0;
                         auto cv_it = copy_version.find(copy_key);
