@@ -15,13 +15,16 @@
 #include <cassert>
 #include <cerrno>
 #include <cmath>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <map>
 #include <mutex>
 #include <random>
+#include <thread>
 #include <cinttypes>
 
 #define SPC_DBG(fmt, ...) LOG_DBG("spec %12.*s: " fmt, 12, __func__, __VA_ARGS__)
@@ -3420,15 +3423,61 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
     common_ngram_cache shared_ngram_cache_dynamic;
     common_ngram_cache shared_ngram_cache_static;
 
+    // Lazy background persistence worker so checkpoint saves never stall begin().
+    std::mutex              persist_mu;
+    std::condition_variable persist_cv;
+    std::thread             persist_thread;
+    common_ngram_cache      persist_snapshot;
+    bool                    persist_pending = false;
+    bool                    persist_busy    = false;
+    bool                    persist_stop    = false;
+
     struct seq_info {
         size_t cache_size = 0; // number of tokens in n-gram cache
 
         common_ngram_cache ngram_cache_context;
         common_ngram_cache ngram_cache_dynamic;
         common_ngram_cache ngram_cache_static;
+
+        // Reusable O(1) sliding tail buffer for draft_one().
+        llama_tokens tail_tokens;
     };
 
     std::vector<seq_info> sinfos;
+
+    void persist_worker() {
+        for (;;) {
+            common_ngram_cache local_snapshot;
+            {
+                std::unique_lock<std::mutex> lock(persist_mu);
+                persist_cv.wait(lock, [this]() {
+                    return persist_pending || persist_stop;
+                });
+                if (persist_stop) {
+                    // Destructor performs the final authoritative save after joining;
+                    // discard any intermediate snapshot and exit promptly.
+                    persist_snapshot.clear();
+                    persist_pending = false;
+                    persist_busy    = false;
+                    break;
+                }
+                local_snapshot = std::move(persist_snapshot);
+                persist_snapshot.clear();
+                persist_pending = false;
+            }
+
+            try {
+                common_ngram_cache_save(local_snapshot, params.lookup_cache_dynamic);
+            } catch (...) {
+                // Never allow exceptions to escape the background saver thread.
+            }
+
+            {
+                std::lock_guard<std::mutex> lock(persist_mu);
+                persist_busy = false;
+            }
+        }
+    }
 
     static bool is_live_share_disabled() {
         const char * raw = std::getenv("SANDRUNE_DISABLE_NGRAM_LIVE_SHARE");
@@ -3505,6 +3554,15 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
     }
 
     ~common_speculative_impl_ngram_cache() override {
+        {
+            std::lock_guard<std::mutex> lock(persist_mu);
+            persist_stop = true;
+        }
+        persist_cv.notify_all();
+        if (persist_thread.joinable()) {
+            persist_thread.join();
+        }
+
         if (params.lookup_cache_dynamic.empty() || sinfos.empty()) {
             return;
         }
@@ -3545,12 +3603,43 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
                         prompt_copy, static_cast<int>(prompt_copy.size()), false);
                 pending_persist_tokens += prompt_copy.size();
             }
+            // Mark prompt tokens already indexed so draft_one() only inserts newly
+            // generated tokens into ngram_cache_context and never double-counts prompt.
+            sinfo.cache_size = prompt.size();
+
             if (!params.lookup_cache_dynamic.empty() && pending_persist_tokens >= k_persist_token_stride) {
-                common_ngram_cache_save(shared_ngram_cache_dynamic, params.lookup_cache_dynamic);
-                pending_persist_tokens = 0;
+                bool start_thread = false;
+                bool queued       = false;
+                {
+                    std::lock_guard<std::mutex> lock(persist_mu);
+                    if (!persist_busy && !persist_stop) {
+                        persist_snapshot       = shared_ngram_cache_dynamic;
+                        persist_pending        = true;
+                        persist_busy           = true;
+                        pending_persist_tokens = 0;
+                        start_thread           = !persist_thread.joinable();
+                        queued                 = true;
+                    }
+                }
+                if (start_thread) {
+                    try {
+                        persist_thread = std::thread(&common_speculative_impl_ngram_cache::persist_worker, this);
+                    } catch (...) {
+                        std::lock_guard<std::mutex> lock(persist_mu);
+                        persist_snapshot.clear();
+                        persist_pending = false;
+                        persist_busy    = false;
+                        queued          = false;
+                    }
+                }
+                if (queued) {
+                    persist_cv.notify_one();
+                }
             }
+        } else {
+            sinfo.ngram_cache_context.clear();
+            sinfo.cache_size = 0;
         }
-        sinfo.cache_size = 0;
     }
 
     void draft_one(
@@ -3560,26 +3649,37 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
         auto & result = *dparams.result;
 
         const auto & prompt = *dparams.prompt;
+        const size_t total_len = prompt.size() + 1;
 
-        llama_tokens inp;
-        inp.reserve(prompt.size() + 1);
-        for (size_t j = 0; j < prompt.size(); ++j) {
-            inp.push_back(prompt[j]);
+        if (sinfo.cache_size > total_len) {
+            // Context shift or truncation shrank the logical sequence.
+            sinfo.cache_size = 0;
         }
-        inp.push_back(dparams.id_last);
+        const size_t nnew = total_len - sinfo.cache_size;
 
-        if (sinfo.cache_size < inp.size()) {
-            const size_t nnew = inp.size() - sinfo.cache_size;
-            // Update context ngram cache with the full history so n-grams
-            // ending at the new tokens have their preceding context.
+        // Keep only the trailing window needed for n-gram updates and drafting
+        // (at most nnew + LLAMA_NGRAM_MAX prefix tokens from prompt plus id_last),
+        // turning per-step O(T) copies into O(1) during normal decode.
+        const size_t need_prefix = std::min(prompt.size(), nnew + static_cast<size_t>(LLAMA_NGRAM_MAX));
+        const size_t prefix_off  = prompt.size() - need_prefix;
+
+        sinfo.tail_tokens.clear();
+        sinfo.tail_tokens.reserve(need_prefix + 1);
+        sinfo.tail_tokens.insert(
+                sinfo.tail_tokens.end(),
+                prompt.begin() + static_cast<std::ptrdiff_t>(prefix_off),
+                prompt.end());
+        sinfo.tail_tokens.push_back(dparams.id_last);
+
+        if (nnew > 0) {
             common_ngram_cache_update(
                     sinfo.ngram_cache_context,
                     LLAMA_NGRAM_MIN, LLAMA_NGRAM_MAX,
-                    inp, static_cast<int>(nnew), false);
+                    sinfo.tail_tokens, static_cast<int>(nnew), false);
             if (live_share_enabled) {
                 pending_persist_tokens += nnew;
             }
-            sinfo.cache_size = inp.size();
+            sinfo.cache_size = total_len;
         }
 
         result.push_back(dparams.id_last);
@@ -3588,7 +3688,7 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
         common_ngram_cache & stc_ref = live_share_enabled ? shared_ngram_cache_static  : sinfo.ngram_cache_static;
 
         common_ngram_cache_draft(
-                inp, result, n_draft, LLAMA_NGRAM_MIN, LLAMA_NGRAM_MAX,
+                sinfo.tail_tokens, result, n_draft, LLAMA_NGRAM_MIN, LLAMA_NGRAM_MAX,
                 sinfo.ngram_cache_context,
                 dyn_ref,
                 stc_ref);

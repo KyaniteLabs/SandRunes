@@ -10,6 +10,7 @@ Checked automatically by `tools/sandrune/preflight_check.py` (`Closes #291`).
 | :--- | :--- | :--- |
 | `SANDRUNE_ANDROID_MIN_MEM_MIB` | `mobile/android/jni/sandrune_jni.cpp` | Minimum free RAM headroom floor (MiB, clamped 128..4096) before Android JNI load/generate |
 | `SANDRUNE_AUTOTUNE_DB` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Path to KE-05 `autotune_db.json` (defaults to user cache or shipped seeded DB) |
+| `SANDRUNE_DENSE_EARLY_EXIT` | `src/llama-graph.cpp` | Enable MO-11 dense early-exit drafting (`1`; defaults draft contexts to `3/4` depth when `SANDRUNE_EARLY_EXIT_LAYERS` is unset) |
 | `SANDRUNE_DISABLE_AUTOTUNE_DB` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Disable KE-05 Vulkan autotune DB lookup |
 | `SANDRUNE_DISABLE_DFLASH2_GRAMMAR` | `common/speculative.cpp` | Disable native LLGuidance grammar routing inside DFlash-2 (`SANDRUNES_DISABLE_DFLASH2_GRAMMAR` alias) |
 | `SANDRUNE_DISABLE_KV_PAGED_OFFLOAD` | `tools/server/server-kv-paged-offload.h` | Disable KV-06 3-tier paged KV NVMe swap demotion/promotion under `SANDRUNE_PREFIX_SNAPSHOTS=1` |
@@ -44,8 +45,10 @@ Checked automatically by `tools/sandrune/preflight_check.py` (`Closes #291`).
 | `SANDRUNE_RESULT_CACHE_MAX_VALUE_KIB` | `tools/server/server-context.cpp` | SV-10 per-entry payload cap in KiB (`2048`, `1..65536`) |
 | `SANDRUNE_ROUTING_POLICY` | `tools/sandrune/sandrune` | Opt-in routing policy JSON path (or `'auto'` for `~/.config/sandrune/routing_policy.json`) |
 | `SANDRUNE_SELF_SPEC` | `common/common.cpp` | Enable self-speculative drafting (auto-selects Dory 2.0 `loop_draft` when `n_loops >= 2`, `0` or `1`, fail-closed) |
+| `SANDRUNE_SPEC_PROMPT_VIEW` | `tools/server/server-context.cpp` | Zero-copy borrowed prompt view for text-only speculative drafting (default ON; set `0` to force per-round copy) |
 | `SANDRUNE_TARGET_VOCAB_LIMIT` | `src/llama-graph.cpp` | Lossless target LM-head vocabulary tail cap (QT-14) |
 | `SANDRUNE_VIT_TOKEN_MERGE_STRIDE` | `tools/mtmd/mtmd-graph.cpp` | ViT spatial token-merge stride for multimodal prefill (KE-13) |
+| `SANDRUNE_VOCAB_SHORTLIST` | `src/llama-graph.cpp` | Enable draft LM-head vocabulary shortlist (`1`; defaults draft LM head to 32768 + special tail when `SANDRUNE_DRAFT_VOCAB_LIMIT` is unset) |
 | `SANDRUNE_FAST_CACHE_OUT` | `tools/sandrune/fast_cli.c` | Atomic `0600` cache target path under `$XDG_CACHE_HOME/sandrune/fast_cli` populated on read-only CLI misses |
 | `SANDRUNE_NO_FAST_CACHE` | `tools/sandrune/fast_cli.c` | Bypass `sandrunes-fast` stat-validated `TTL=60s` CLI output cache (`1`) |
 | `SANDRUNE_PYTHON_DIR` | `tools/sandrune/fast_cli.c` | Override directory holding `tools/sandrune/sandrune` for `sandrunes-fast` (`SANDRUNES_PYTHON_DIR` alias) |

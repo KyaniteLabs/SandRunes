@@ -275,6 +275,7 @@ llama_context::llama_context(
 
     // kept for every architecture, cparams.ctx_other only for the ones that read the partner's state
     ctx_partner = params.ctx_other;
+    cparams.is_draft = (params.ctx_other != nullptr);
 
     // TODO: more generic
     if (model.arch == LLM_ARCH_GEMMA4_ASSISTANT) {

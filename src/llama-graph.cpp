@@ -2029,49 +2029,62 @@ ggml_tensor * llm_graph_context::build_lora_mm(
     ggml_tensor * w_tail_view  = nullptr;
     int64_t       tail_start   = 0;
 
-    // KV-11: opt-in target lm_head vocab row-shortlist via zero-copy ggml_view_2d.
+    // KV-11 / SP-09: opt-in target or draft lm_head vocab row-shortlist via zero-copy ggml_view_2d.
     // Padding back to full vocab happens in build_logits() so post-head transforms
     // (softcapping, sigmoid capping, logit scaling) run only on active rows and do
     // not unmask the -INFINITY tail. If EOG/control special tokens (e.g., <|im_end|>,
     // <think>, <tool_call> on Qwen/Llama-3) live in a compact tail slab [tail_start, n_vocab_full),
     // compute that tiny slab too so chat/tool stopping stays intact.
+    const int64_t n_vocab_full = (int64_t) model.vocab.n_tokens();
+    int64_t       vocab_cap    = 0;
+    bool          is_draft_cap = false;
     if (can_cap_target_lm_head(w)) {
-        const int64_t n_vocab_full = (int64_t) model.vocab.n_tokens();
-        const int64_t vocab_cap    = target_vocab_cap(n_vocab_full);
-        if (vocab_cap > 0) {
-            w_mm = ggml_view_2d(ctx0, w, w->ne[0], vocab_cap, w->nb[1], 0);
-            target_lm_head_cap        = vocab_cap;
-            target_lm_head_tail_start = 0;
-            target_lm_head_res        = nullptr;
-            target_lm_head_tail       = nullptr;
+        vocab_cap = target_vocab_cap(n_vocab_full);
+    } else if (can_cap_draft_lm_head(w)) {
+        vocab_cap = draft_vocab_cap(n_vocab_full);
+        if (vocab_cap == 0 && n_vocab_full > 32768) {
+            const char * vs_env = std::getenv("SANDRUNE_VOCAB_SHORTLIST");
+            if (vs_env != nullptr && vs_env[0] == '1' && vs_env[1] == '\0') {
+                vocab_cap = 32768;
+            }
+        }
+        is_draft_cap = vocab_cap > 0;
+    }
 
-            // Locate lowest EOG/control special token at or above vocab_cap.
-            static constexpr int64_t kMaxSpecialTailRows = 4096;
-            int64_t first_special = n_vocab_full;
-            for (int64_t tid = vocab_cap; tid < n_vocab_full; ++tid) {
-                if (model.vocab.is_eog((llama_token) tid) || model.vocab.is_control((llama_token) tid)) {
-                    first_special = tid;
-                    break;
-                }
-            }
-            const int64_t n_tail_rows = n_vocab_full - first_special;
-            if (n_tail_rows > 0 && n_tail_rows <= kMaxSpecialTailRows) {
-                w_tail_view = ggml_view_2d(
-                        ctx0, w, w->ne[0], n_tail_rows, w->nb[1],
-                        (size_t) first_special * w->nb[1]);
-                tail_start = first_special;
-            }
+    if (vocab_cap > 0) {
+        w_mm = ggml_view_2d(ctx0, w, w->ne[0], vocab_cap, w->nb[1], 0);
+        target_lm_head_cap        = vocab_cap;
+        target_lm_head_tail_start = 0;
+        target_lm_head_res        = nullptr;
+        target_lm_head_tail       = nullptr;
 
-            static std::atomic<int64_t> logged_cap{0};
-            int64_t prev = logged_cap.load(std::memory_order_relaxed);
-            if (prev != vocab_cap && logged_cap.compare_exchange_strong(prev, vocab_cap, std::memory_order_relaxed)) {
-                const int64_t kept_rows = vocab_cap + (w_tail_view != nullptr ? (n_vocab_full - tail_start) : 0);
-                const double pct_saved = 100.0 * (double) (n_vocab_full - kept_rows) / (double) n_vocab_full;
-                LLAMA_LOG_INFO("%s: KV-11 target lm_head vocab cap active: %lld + %lld special tail / %lld rows (%.1f%% skipped, gap masked to -inf)\n",
-                        __func__, (long long) vocab_cap,
-                        (long long) (w_tail_view != nullptr ? (n_vocab_full - tail_start) : 0),
-                        (long long) n_vocab_full, pct_saved);
+        // Locate lowest EOG/control special token at or above vocab_cap.
+        static constexpr int64_t kMaxSpecialTailRows = 4096;
+        int64_t first_special = n_vocab_full;
+        for (int64_t tid = vocab_cap; tid < n_vocab_full; ++tid) {
+            if (model.vocab.is_eog((llama_token) tid) || model.vocab.is_control((llama_token) tid)) {
+                first_special = tid;
+                break;
             }
+        }
+        const int64_t n_tail_rows = n_vocab_full - first_special;
+        if (n_tail_rows > 0 && n_tail_rows <= kMaxSpecialTailRows) {
+            w_tail_view = ggml_view_2d(
+                    ctx0, w, w->ne[0], n_tail_rows, w->nb[1],
+                    (size_t) first_special * w->nb[1]);
+            tail_start = first_special;
+        }
+
+        static std::atomic<int64_t> logged_cap{0};
+        const int64_t log_key = is_draft_cap ? -vocab_cap : vocab_cap;
+        int64_t prev = logged_cap.load(std::memory_order_relaxed);
+        if (prev != log_key && logged_cap.compare_exchange_strong(prev, log_key, std::memory_order_relaxed)) {
+            const int64_t kept_rows = vocab_cap + (w_tail_view != nullptr ? (n_vocab_full - tail_start) : 0);
+            const double pct_saved = 100.0 * (double) (n_vocab_full - kept_rows) / (double) n_vocab_full;
+            LLAMA_LOG_INFO("%s: %s lm_head vocab cap active: %lld + %lld special tail / %lld rows (%.1f%% skipped, gap masked to -inf)\n",
+                    __func__, is_draft_cap ? "draft" : "KV-11 target", (long long) vocab_cap,
+                    (long long) (w_tail_view != nullptr ? (n_vocab_full - tail_start) : 0),
+                    (long long) n_vocab_full, pct_saved);
         }
     }
 
@@ -2209,20 +2222,25 @@ int32_t llm_graph_context::dense_exit_layer_cap(int32_t n_layer_arg) const {
     if (n_layer_arg <= 1) {
         return n_layer_arg;
     }
+    int32_t cap = n_layer_arg;
     const char * env = std::getenv("SANDRUNE_EARLY_EXIT_LAYERS");
-    if (env == nullptr || env[0] == '\0') {
-        return n_layer_arg;
-    }
-    bool invalid = false;
-    const int32_t cap = parse_early_exit_layers(env, n_layer_arg, &invalid);
-    if (invalid) {
-        static std::atomic<bool> warned_invalid{false};
-        bool expected = false;
-        if (warned_invalid.compare_exchange_strong(expected, true, std::memory_order_relaxed)) {
-            LLAMA_LOG_WARN("%s: ignoring SANDRUNE_EARLY_EXIT_LAYERS '%s' (expected 1 <= L < %d); executing full depth\n",
-                    __func__, env, n_layer_arg);
+    if (env != nullptr && env[0] != '\0') {
+        bool invalid = false;
+        cap = parse_early_exit_layers(env, n_layer_arg, &invalid);
+        if (invalid) {
+            static std::atomic<bool> warned_invalid{false};
+            bool expected = false;
+            if (warned_invalid.compare_exchange_strong(expected, true, std::memory_order_relaxed)) {
+                LLAMA_LOG_WARN("%s: ignoring SANDRUNE_EARLY_EXIT_LAYERS '%s' (expected 1 <= L < %d); executing full depth\n",
+                        __func__, env, n_layer_arg);
+            }
+            return n_layer_arg;
         }
-        return n_layer_arg;
+    } else if (cparams.is_draft || cparams.ctx_other != nullptr) {
+        const char * ee_env = std::getenv("SANDRUNE_DENSE_EARLY_EXIT");
+        if (ee_env != nullptr && ee_env[0] == '1' && ee_env[1] == '\0') {
+            cap = std::max<int32_t>(1, (3 * n_layer_arg) / 4);
+        }
     }
     if (cap == n_layer_arg) {
         return n_layer_arg;
@@ -2336,13 +2354,53 @@ bool llm_graph_context::can_cap_target_lm_head(ggml_tensor * w) const {
     if (model.d2t != nullptr || model.output_b != nullptr || kloop_probe_masked) {
         return false;
     }
-    if (cparams.ctx_other != nullptr) {
+    if (cparams.is_draft || cparams.ctx_other != nullptr) {
         return false;
     }
     if (cparams.embeddings && pooling_type != LLAMA_POOLING_TYPE_NONE) {
         return false;
     }
     // Skip drafter architectures and models that slice logits past n_vocab_unpadded.
+    if (model.arch == LLM_ARCH_DFLASH ||
+            model.arch == LLM_ARCH_EAGLE3 ||
+            model.arch == LLM_ARCH_INKLING2 ||
+            model.arch == LLM_ARCH_INKLING2_LOOP) {
+        return false;
+    }
+    const int64_t n_vocab_full = (int64_t) model.vocab.n_tokens();
+    if (w->ne[0] <= 0 || w->ne[1] != n_vocab_full || w->ne[2] != 1 || w->ne[3] != 1 || w->nb[1] == 0) {
+        return false;
+    }
+    if (!ggml_is_contiguous(w)) {
+        return false;
+    }
+    if (get_weight_scale(w) != nullptr || get_input_scale(w) != nullptr) {
+        return false;
+    }
+    if (loras != nullptr) {
+        for (const auto & lora : *loras) {
+            if (lora.first != nullptr && lora.first->get_weight(w) != nullptr) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool llm_graph_context::can_cap_draft_lm_head(ggml_tensor * w) const {
+    if (w == nullptr || w != model.output) {
+        return false;
+    }
+    if (model.d2t != nullptr || model.output_b != nullptr || kloop_probe_masked) {
+        return false;
+    }
+    if (!cparams.is_draft && cparams.ctx_other == nullptr) {
+        return false;
+    }
+    if (cparams.embeddings && pooling_type != LLAMA_POOLING_TYPE_NONE) {
+        return false;
+    }
+    // Skip specialized drafter architectures that manage their own lm_head/d2t slicing.
     if (model.arch == LLM_ARCH_DFLASH ||
             model.arch == LLM_ARCH_EAGLE3 ||
             model.arch == LLM_ARCH_INKLING2 ||

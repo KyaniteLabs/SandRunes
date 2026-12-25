@@ -1376,6 +1376,10 @@ struct llm_graph_context {
     // True when `w` is an eligible target LM head that can be sliced by SANDRUNE_TARGET_VOCAB_LIMIT.
     bool can_cap_target_lm_head(ggml_tensor * w) const;
 
+    // True when `w` is an eligible draft LM head that can be sliced by
+    // SANDRUNE_DRAFT_VOCAB_LIMIT or SANDRUNE_VOCAB_SHORTLIST.
+    bool can_cap_draft_lm_head(ggml_tensor * w) const;
+
     // Pad truncated target logits [cap, ...] back to [n_vocab_full, ...] with -INFINITY so
     // downstream samplers and host logit reads never see uninitialized memory or read out of bounds.
     ggml_tensor * pad_target_logits(
