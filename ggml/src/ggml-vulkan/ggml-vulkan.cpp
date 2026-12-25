@@ -2773,6 +2773,24 @@ static uint32_t ggml_vk_gated_delta_net_cm_f16_shmem_size(uint32_t nsub) {
     return qk + smir + stage + delta + lower + pmat + vecs;
 }
 
+static uint32_t ggml_vk_gated_delta_net_cm_f16_8x8_shmem_size(uint32_t nsub) {
+    const uint32_t C = 16;
+    const uint32_t D = 128;
+    const uint32_t V = 16;
+    const uint32_t LDP = D + 8;
+    const uint32_t f16_sz = sizeof(ggml_fp16_t);
+    const uint32_t f32_sz = sizeof(float);
+
+    const uint32_t qk    = 4u * C * LDP * f16_sz;
+    const uint32_t smir  = 2u * V * LDP * f16_sz;
+    const uint32_t stage = nsub * 64u * f32_sz;
+    const uint32_t delta = C * V * f32_sz;
+    const uint32_t lower = C * C * f32_sz;
+    const uint32_t pmat  = 2u * C * C * f16_sz;
+    const uint32_t vecs  = 4u * C * f32_sz;
+    return qk + smir + stage + delta + lower + pmat + vecs;
+}
+
 // Specialization constants of ssm_scan_cm2.comp and ssm_scan_prefill.comp.
 static constexpr uint32_t GGML_VK_SSM_CM2_T = 32;
 static constexpr uint32_t GGML_VK_SSM_CM2_ROWS = 32;
@@ -9202,11 +9220,33 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             if (sg32_ok && cm_f16_nsub * cm_f16_sg <= chunk16_max_invoc &&
                 gdn_shmem >= ggml_vk_gated_delta_net_cm_f16_shmem_size(cm_f16_nsub)) {
                 const std::vector<uint32_t> cm_f16_spec = { cm_f16_nsub * cm_f16_sg };
+                device->gdn_cm_f16_v = 32u;
                 ggml_vk_create_pipeline(device, device->pipeline_gated_delta_net_cm_f16[0],
                     "gated_delta_net_f32_f16_cm1", gated_delta_net_f32_f16_cm1_len, gated_delta_net_f32_f16_cm1_data,
                     "main", 8, sizeof(vk_op_gated_delta_net_push_constants), {1, 1, 1}, cm_f16_spec, 1, true, true, cm_f16_sg);
                 ggml_vk_create_pipeline(device, device->pipeline_gated_delta_net_cm_f16[1],
                     "gated_delta_net_f32_f16_cm1_rep", gated_delta_net_f32_f16_cm1_rep_len, gated_delta_net_f32_f16_cm1_rep_data,
+                    "main", 11, sizeof(vk_op_gated_delta_net_push_constants), {1, 1, 1}, cm_f16_spec, 1, true, true, cm_f16_sg);
+            }
+        }
+        if (gdn_chunked && gdn_chunk16 && !device->pipeline_gated_delta_net_cm[0] && !device->pipeline_gated_delta_net_cm_f16[0] &&
+            device->coopmat_support && device->coopmat_acc_f32_support &&
+            device->coopmat_m == 8u && device->coopmat_n == 8u && device->coopmat_k == 8u && device->fp16 &&
+            device->subgroup_arithmetic && device->subgroup_shuffle && device->subgroup_require_full_support) {
+            const uint32_t cm_f16_sg = 32u;
+            const bool sg32_ok = device->subgroup_size_control
+                ? (device->subgroup_min_size <= cm_f16_sg && cm_f16_sg <= device->subgroup_max_size)
+                : (device->subgroup_size == cm_f16_sg);
+            const uint32_t cm_f16_nsub = 8u;
+            if (sg32_ok && cm_f16_nsub * cm_f16_sg <= chunk16_max_invoc &&
+                gdn_shmem >= ggml_vk_gated_delta_net_cm_f16_8x8_shmem_size(cm_f16_nsub)) {
+                const std::vector<uint32_t> cm_f16_spec = { cm_f16_nsub * cm_f16_sg };
+                device->gdn_cm_f16_v = 16u;
+                ggml_vk_create_pipeline(device, device->pipeline_gated_delta_net_cm_f16[0],
+                    "gated_delta_net_f32_f16_8x8_cm1", gated_delta_net_f32_f16_8x8_cm1_len, gated_delta_net_f32_f16_8x8_cm1_data,
+                    "main", 8, sizeof(vk_op_gated_delta_net_push_constants), {1, 1, 1}, cm_f16_spec, 1, true, true, cm_f16_sg);
+                ggml_vk_create_pipeline(device, device->pipeline_gated_delta_net_cm_f16[1],
+                    "gated_delta_net_f32_f16_8x8_cm1_rep", gated_delta_net_f32_f16_8x8_cm1_rep_len, gated_delta_net_f32_f16_8x8_cm1_rep_data,
                     "main", 11, sizeof(vk_op_gated_delta_net_push_constants), {1, 1, 1}, cm_f16_spec, 1, true, true, cm_f16_sg);
             }
         }
@@ -20121,8 +20161,9 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, 
     // Consumer Turing runs f16->f32 HMMA at 2x FP32; 3x hi/lo chunk-16 wins when WGs under-fill SMs.
     const bool turing_ok = (ctx->device->architecture != vk_device_architecture::NVIDIA_TURING) ||
                            (nsm != 0 && uint64_t(4u) * H * n_seqs <= nsm);
+    const uint32_t cm_f16_V = ctx->device->gdn_cm_f16_v;
     const bool use_cm_f16 = !use_cm && cm_f16 && turing_ok &&
-        src_g->ne[0] == 1 && S_k == 128 && (S_v % 32u == 0) && K == 1 && n_tokens >= cm_min_tokens && !keep;
+        src_g->ne[0] == 1 && S_k == 128 && (S_v % cm_f16_V == 0) && K == 1 && n_tokens >= cm_min_tokens && !keep;
 
     const bool use_cm2 = use_cm && ctx->device->coopmat2;
     const bool have_v64 = cm_v64_ok;
@@ -20142,7 +20183,7 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, 
         }
     }
 
-    const uint32_t cm_V = use_cm2 ? GGML_VK_GDN_CM2_V : (use_cm_f16 ? 32u : (use_v128 ? 128u : (use_v32 ? 32u : GGML_VK_GDN_CM_V)));
+    const uint32_t cm_V = use_cm2 ? GGML_VK_GDN_CM2_V : (use_cm_f16 ? cm_f16_V : (use_v128 ? 128u : (use_v32 ? 32u : GGML_VK_GDN_CM_V)));
 
     vk_pipeline pipeline = use_v128
         ? cm_v128
@@ -26483,7 +26524,8 @@ static bool ggml_vk_can_fuse_gdn_prologue(const ggml_backend_vk_context * ctx, c
     // Do not bypass chunked coopmat GDN prefill on long prompts.
     const bool rdna3 = ctx->device->architecture == AMD_RDNA3;
     const int64_t cm_min_tokens = rdna3 ? 4096 : 64;
-    if (S_k == 128 && (S_v % 32 == 0) && n_tokens >= cm_min_tokens &&
+    const int64_t cm_sv_align = ctx->device->pipeline_gated_delta_net_cm_f16[0] ? (int64_t)ctx->device->gdn_cm_f16_v : 32;
+    if (S_k == 128 && (S_v % cm_sv_align == 0) && n_tokens >= cm_min_tokens &&
         (ctx->device->pipeline_gated_delta_net_cm[0] ||
          ctx->device->pipeline_gated_delta_net_cm_v32[0] ||
          ctx->device->pipeline_gated_delta_net_cm_v128[0] ||

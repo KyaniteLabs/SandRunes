@@ -1569,6 +1569,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_gated_delta_net_cm_v32[2];
     vk_pipeline pipeline_gated_delta_net_cm_v128[2];
     vk_pipeline pipeline_gated_delta_net_cm_f16[2];
+    uint32_t    gdn_cm_f16_v = 32u;
     vk_pipeline pipeline_ssm_scan_f32_d64;
     vk_pipeline pipeline_ssm_scan_f32_d96;
     vk_pipeline pipeline_ssm_scan_f32_d128;

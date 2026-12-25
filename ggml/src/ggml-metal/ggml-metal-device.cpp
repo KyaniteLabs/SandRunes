@@ -761,19 +761,61 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net(
     char base[256];
     char name[256];
 
-    // v is src[2], dimensions: S_v = ne[0], H = ne[1]
+    // v is src[2], dimensions: S_v = ne[0], H = ne[1], n_tokens = ne[2]
     const int ne20 = op->src[2]->ne[0]; // S_v
     const int ne21 = op->src[2]->ne[1]; // H
+    const int ne22 = op->src[2]->ne[2]; // n_tokens
     const int ne30 = op->src[3]->ne[0]; // G
     // state is src[5], 4D [S_k, S_v, H_v, n_seqs] (s0 only); K is op param 0.
     const int K = ggml_get_op_params_i32(op, 0);
     // replay of pending tokens, see ggml_gated_delta_net_ext
     const bool replay = op->src[6] != nullptr;
+    const bool keep   = replay && ggml_get_op_params_i32(op, 2) != 0;
 
-    const int nsg = op->src[0]->ne[0]/32;
+    const ggml_metal_device_props * props_dev = ggml_metal_device_get_props(ggml_metal_library_get_device(lib));
+    constexpr size_t k_chunk16_smem = 13824;
+
+    const bool use_chunk16 =
+        props_dev->has_simdgroup_mm &&
+        props_dev->max_theadgroup_memory_size >= k_chunk16_smem &&
+        op->src[0]->type == GGML_TYPE_F32 &&
+        op->src[0]->ne[0] == 128 &&
+        (ne20 % 16) == 0 &&
+        ne30 == 1 &&
+        K == 1 &&
+        ne22 >= 32 &&
+        !keep;
 
     GGML_ASSERT(op->src[5]->type == GGML_TYPE_F32);
     GGML_ASSERT(op->ne[0] == ne20 * ne21);
+
+    if (use_chunk16) {
+        snprintf(base, 256, "kernel_gated_delta_net_chunk16_f32");
+        snprintf(name, 256, "%s_ne20=%d_rep=%d", base, ne20, replay ? 1 : 0);
+
+        ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+        if (!res.pipeline) {
+            ggml_metal_cv_t cv = ggml_metal_cv_init();
+
+            ggml_metal_cv_set_int16(cv, ne20,   FC_GATED_DELTA_NET + 0);
+            ggml_metal_cv_set_int16(cv, ne30,   FC_GATED_DELTA_NET + 1);
+            ggml_metal_cv_set_int16(cv, K,      FC_GATED_DELTA_NET + 2);
+            ggml_metal_cv_set_bool (cv, replay, FC_GATED_DELTA_NET + 3);
+
+            res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+
+            ggml_metal_cv_free(cv);
+        }
+
+        res.nsg  = 8;
+        res.nr0  = 16;
+        res.smem = k_chunk16_smem;
+
+        return res;
+    }
+
+    const int nsg = op->src[0]->ne[0]/32;
+
     GGML_ASSERT(nsg > 0 && ne20 % nsg == 0);
 
     snprintf(base, 256, "kernel_gated_delta_net_%s_%d", ggml_type_name(op->src[0]->type), nsg);
@@ -793,7 +835,9 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net(
         ggml_metal_cv_free(cv);
     }
 
-    res.nsg = nsg;
+    res.nsg  = nsg;
+    res.nr0  = nsg;
+    res.smem = 0;
 
     return res;
 }
