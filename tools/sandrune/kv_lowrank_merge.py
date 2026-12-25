@@ -16,9 +16,12 @@ import math
 import sys
 from typing import Any
 
+from pathlib import Path
 try:
     from . import planner_base as _pb
 except ImportError:
+    if str(Path(__file__).resolve().parent) not in sys.path:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
     import planner_base as _pb  # type: ignore[no-redef]
 
 SCHEMA = "sandrune.kv_lowrank_merge_kv14.v1"

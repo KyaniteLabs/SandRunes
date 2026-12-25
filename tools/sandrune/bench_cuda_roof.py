@@ -21,6 +21,8 @@ import uuid
 try:
     from . import bench_memory_roof as roof, planner_base as _pb
 except ImportError:
+    if str(Path(__file__).resolve().parent) not in sys.path:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
     import bench_memory_roof as roof  # type: ignore[no-redef]
     import planner_base as _pb  # type: ignore[no-redef]
 

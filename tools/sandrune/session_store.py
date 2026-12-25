@@ -15,9 +15,12 @@ import time
 from typing import Any
 import urllib.parse
 
+import sys
 try:
     from . import planner_base as _pb
 except ImportError:
+    if str(Path(__file__).resolve().parent) not in sys.path:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
     import planner_base as _pb  # type: ignore[no-redef]
 
 SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")

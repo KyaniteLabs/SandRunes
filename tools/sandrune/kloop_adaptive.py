@@ -12,9 +12,12 @@ import math
 import sys
 from typing import Any
 
+from pathlib import Path
 try:
     from . import planner_base as _pb
 except ImportError:
+    if str(Path(__file__).resolve().parent) not in sys.path:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
     import planner_base as _pb  # type: ignore[no-redef]
 
 SCHEMA = "sandrune.kloop_adaptive_mo08.v1"

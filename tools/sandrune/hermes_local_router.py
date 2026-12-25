@@ -6,9 +6,13 @@ import argparse
 import os
 from typing import Any
 
+from pathlib import Path
+import sys
 try:
     from . import planner_base as _pb
 except ImportError:
+    if str(Path(__file__).resolve().parent) not in sys.path:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
     import planner_base as _pb  # type: ignore[no-redef]
 
 SCHEMA = "sandrune.hermes_local_router.v1"

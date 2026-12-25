@@ -17,6 +17,8 @@ from typing import Any
 try:
     from . import planner_base as _pb
 except ImportError:
+    if str(Path(__file__).resolve().parent) not in sys.path:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
     import planner_base as _pb  # type: ignore[no-redef]
 
 TOOLS_DIR = Path(__file__).resolve().parent

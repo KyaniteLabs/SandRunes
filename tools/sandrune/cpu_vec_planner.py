@@ -16,6 +16,8 @@ from typing import Any, Mapping, Optional, Sequence, Tuple
 try:
     from . import planner_base as _pb
 except ImportError:
+    if str(Path(__file__).resolve().parent) not in sys.path:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
     import planner_base as _pb  # type: ignore[no-redef]
 
 SCHEMA = "sandrune.cpu_vec_planner_ke11.v1"

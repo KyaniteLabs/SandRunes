@@ -9,9 +9,12 @@ import random
 import sys
 from typing import Any, Sequence
 
+from pathlib import Path
 try:
     from . import planner_base as _pb
 except ImportError:
+    if str(Path(__file__).resolve().parent) not in sys.path:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
     import planner_base as _pb  # type: ignore[no-redef]
 
 SCHEMA_VERSION = "sandrune.rotation_quant_qt03.v1"

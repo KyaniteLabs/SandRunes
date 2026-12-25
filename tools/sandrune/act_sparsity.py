@@ -17,6 +17,8 @@ try:
     from . import planner_base as _pb
     from .roofline_ceiling import read_gguf_header_and_tensors
 except ImportError:
+    if str(Path(__file__).resolve().parent) not in sys.path:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
     import planner_base as _pb  # type: ignore[no-redef]
     from roofline_ceiling import read_gguf_header_and_tensors  # type: ignore[no-redef]
 
