@@ -841,13 +841,7 @@ def discover_tailnet_candidates(
                 ep = validate_mesh_endpoint(v4_ip, port)
             except ValueError:
                 continue
-            out.append({
-                **ep,
-                "name": host_name,
-                "dns_name": dns_name,
-                "os": peer_os,
-                "source": "tailnet",
-            })
+            out.append({**ep, "name": host_name, "dns_name": dns_name, "os": peer_os, "source": "tailnet"})
     return out
 
 
@@ -858,13 +852,7 @@ def inspect_tailnet_peers(ts_status: dict[str, Any] | None = None) -> dict[str, 
     """
     status = ts_status if ts_status is not None else detect_tailscale_status()
     if not isinstance(status, dict):
-        return {
-            "available": False,
-            "self_ip": None,
-            "online_count": 0,
-            "total_count": 0,
-            "peers": [],
-        }
+        return {"available": False, "self_ip": None, "online_count": 0, "total_count": 0, "peers": []}
 
     def _extract_ips(info: dict[str, Any]) -> tuple[str | None, str | None]:
         v4_ip: str | None = None
@@ -1313,11 +1301,7 @@ def resolve_and_pin_mesh_host(
     default_port = 443 if ep["scheme"] == "https" else 80
     host_part = f"[{canon}]" if ":" in canon else canon
     host_header = host_part if ep["port"] == default_port else f"{host_part}:{ep['port']}"
-    return {
-        **ep,
-        "pinned_ip": pinned_ip,
-        "host_header": host_header,
-    }
+    return {**ep, "pinned_ip": pinned_ip, "host_header": host_header}
 
 
 def resolve_bind_host_ip(host: str, tailnet_only: bool = False) -> str:
@@ -1468,12 +1452,7 @@ class PinnedConnectionPool:
 
     @staticmethod
     def _key(pinned: dict[str, Any]) -> tuple[str, int, str, str]:
-        return (
-            str(pinned["pinned_ip"]),
-            int(pinned["port"]),
-            str(pinned["scheme"]),
-            str(pinned["host_header"]),
-        )
+        return (str(pinned["pinned_ip"]), int(pinned["port"]), str(pinned["scheme"]), str(pinned["host_header"]))
 
     @staticmethod
     def _idle_socket_readable(conn: http.client.HTTPConnection) -> bool:
@@ -1698,11 +1677,7 @@ def _http_post_json_pinned(
 ) -> tuple[int, dict[str, Any] | None]:
     conn = open_connection_for_pinned(pinned, timeout_s=timeout_s)
     raw = json.dumps(payload, ensure_ascii=True, allow_nan=False).encode("utf-8")
-    headers = {
-        "Content-Type": "application/json",
-        "Accept": "application/json",
-        "Content-Length": str(len(raw)),
-    }
+    headers = {"Content-Type": "application/json", "Accept": "application/json", "Content-Length": str(len(raw))}
     if pinned["pinned_ip"] != pinned["host"]:
         headers["Host"] = pinned["host_header"]
     if token:
@@ -1747,13 +1722,7 @@ def probe_llama_details(
     timeout_s: float = 0.8,
 ) -> dict[str, Any]:
     """Best-effort agentless enrichment on /props and /slots (never fails a peer probe)."""
-    out: dict[str, Any] = {
-        "build_info": "",
-        "engine": "llama.cpp",
-        "n_ctx": 0,
-        "slots_total": 0,
-        "slots_busy": 0,
-    }
+    out: dict[str, Any] = {"build_info": "", "engine": "llama.cpp", "n_ctx": 0, "slots_total": 0, "slots_busy": 0}
     try:
         p_code, p_body = _http_get_json_pinned(pinned, "/props", token=token, timeout_s=timeout_s)
         if p_code == 200 and isinstance(p_body, dict):
@@ -1864,11 +1833,7 @@ def _sanitize_beacon_manifest(raw: dict[str, Any], ep: dict[str, Any], latency_m
         kind = _sanitize_text(iface.get("kind", "lan"), 16).lower()
         if kind not in ("rdma", "thunderbolt", "lan", "tailnet", "loopback"):
             kind = "lan"
-        rpc_ifaces.append({
-            "kind": kind,
-            "ip": canon_ip,
-            "label": _sanitize_text(iface.get("label", kind), 32),
-        })
+        rpc_ifaces.append({"kind": kind, "ip": canon_ip, "label": _sanitize_text(iface.get("label", kind), 32)})
     rpc = {
         "active": bool(rpc_in.get("active", False)),
         "port": rpc_port if isinstance(rpc_port, int) and not isinstance(rpc_port, bool) and 1 <= rpc_port <= 65535 else 50052,
