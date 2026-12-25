@@ -2,12 +2,21 @@
 #include "common.h"
 #include "log.h"
 
+#include <atomic>
 #include <cinttypes>
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
+#include <limits>
 #include <thread>
 #include <algorithm>
+
+#if defined(_WIN32)
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 
 void common_ngram_cache_update(common_ngram_cache & ngram_cache, int ngram_min, int ngram_max,
                               std::vector<llama_token> & inp, int nnew, bool print_progress) {
@@ -196,24 +205,60 @@ void common_ngram_cache_draft(
 }
 
 void common_ngram_cache_save(common_ngram_cache & ngram_cache, const std::string & filename) {
-    std::ofstream file_out(filename, std::ios::binary);
-    for (std::pair<common_ngram, common_ngram_cache_part> item : ngram_cache) {
-        const common_ngram      ngram        = item.first;
-        common_ngram_cache_part token_counts = item.second;
-        GGML_ASSERT(!token_counts.empty());
-        const int32_t ntokens = token_counts.size();
-        GGML_ASSERT(ntokens > 0);
+    if (filename.empty()) {
+        return;
+    }
 
-        file_out.write(reinterpret_cast<const char *>(&ngram),   sizeof(common_ngram));
-        file_out.write(reinterpret_cast<const char *>(&ntokens), sizeof(int32_t));
-        for (std::pair<llama_token, int32_t> item2 : token_counts) {
-            const llama_token token = item2.first;
-            const int32_t     count = item2.second;
-            GGML_ASSERT(count > 0);
+    static std::atomic<uint64_t> s_save_seq { 0 };
+    const uint64_t seq = s_save_seq.fetch_add(1, std::memory_order_relaxed);
+#if defined(_WIN32)
+    const unsigned long pid = static_cast<unsigned long>(_getpid());
+#else
+    const unsigned long pid = static_cast<unsigned long>(getpid());
+#endif
+    const std::string tmp_filename = filename + ".tmp." + std::to_string(pid) + "." + std::to_string(seq);
 
-            file_out.write(reinterpret_cast<const char *>(&token), sizeof(llama_token));
-            file_out.write(reinterpret_cast<const char *>(&count), sizeof(int32_t));
+    bool ok = false;
+    {
+        std::ofstream file_out(tmp_filename, std::ios::binary | std::ios::trunc);
+        if (file_out) {
+            for (const auto & item : ngram_cache) {
+                const common_ngram & ngram = item.first;
+                const common_ngram_cache_part & token_counts = item.second;
+                if (token_counts.empty()) {
+                    continue;
+                }
+                const int32_t ntokens = static_cast<int32_t>(token_counts.size());
+                GGML_ASSERT(ntokens > 0);
+
+                file_out.write(reinterpret_cast<const char *>(&ngram), sizeof(common_ngram));
+                file_out.write(reinterpret_cast<const char *>(&ntokens), sizeof(int32_t));
+                for (const auto & item2 : token_counts) {
+                    const llama_token token = item2.first;
+                    const int32_t count = item2.second;
+                    GGML_ASSERT(count > 0);
+
+                    file_out.write(reinterpret_cast<const char *>(&token), sizeof(llama_token));
+                    file_out.write(reinterpret_cast<const char *>(&count), sizeof(int32_t));
+                }
+            }
+            file_out.flush();
+            ok = file_out.good();
         }
+    }
+
+    std::error_code ec;
+    if (!ok) {
+        std::filesystem::remove(tmp_filename, ec);
+        LOG_WRN("%s: failed to write temporary ngram cache '%s'\n", __func__, tmp_filename.c_str());
+        return;
+    }
+
+    std::filesystem::rename(tmp_filename, filename, ec);
+    if (ec) {
+        std::error_code rm_ec;
+        std::filesystem::remove(tmp_filename, rm_ec);
+        LOG_WRN("%s: failed to publish ngram cache '%s': %s\n", __func__, filename.c_str(), ec.message().c_str());
     }
 }
 
@@ -233,32 +278,43 @@ common_ngram_cache common_ngram_cache_load(const std::string & filename) {
     char * ntokensc = reinterpret_cast<char*>(&ntokens);
     char * tokenc   = reinterpret_cast<char*>(&token);
     char * countc   = reinterpret_cast<char*>(&count);
-    while(hashmap_file.read(ngramc, sizeof(common_ngram))) {
-        GGML_ASSERT(!hashmap_file.eof());
-        GGML_ASSERT(hashmap_file.read(ntokensc, sizeof(int32_t)));
-        GGML_ASSERT(ntokens > 0);
-        common_ngram_cache_part token_counts;
 
-        for (int i = 0; i < ntokens; ++i) {
-            GGML_ASSERT(!hashmap_file.eof());
-            GGML_ASSERT(hashmap_file.read(tokenc, sizeof(llama_token)));
-            GGML_ASSERT(!hashmap_file.eof());
-            GGML_ASSERT(hashmap_file.read(countc, sizeof(int32_t)));
-            GGML_ASSERT(count > 0);
+    static constexpr int32_t k_max_ntokens_per_ngram = 1000000;
+
+    while (true) {
+        hashmap_file.read(ngramc, sizeof(common_ngram));
+        const std::streamsize got = hashmap_file.gcount();
+        if (got == 0 && hashmap_file.eof()) {
+            break;
+        }
+        if (got != static_cast<std::streamsize>(sizeof(common_ngram))) {
+            throw std::ifstream::failure("Truncated ngram key in " + filename);
+        }
+        if (!hashmap_file.read(ntokensc, sizeof(int32_t)) || ntokens <= 0 || ntokens > k_max_ntokens_per_ngram) {
+            throw std::ifstream::failure("Invalid ngram token count in " + filename);
+        }
+        common_ngram_cache_part token_counts;
+        token_counts.reserve(static_cast<size_t>(ntokens));
+
+        for (int32_t i = 0; i < ntokens; ++i) {
+            if (!hashmap_file.read(tokenc, sizeof(llama_token)) ||
+                !hashmap_file.read(countc, sizeof(int32_t)) ||
+                count <= 0) {
+                throw std::ifstream::failure("Corrupt ngram entry in " + filename);
+            }
             token_counts.emplace(token, count);
         }
 
-        ngram_cache.emplace(ngram, token_counts);
+        ngram_cache.emplace(ngram, std::move(token_counts));
     }
-    GGML_ASSERT(hashmap_file.eof());
 
     return ngram_cache;
 }
 
 void common_ngram_cache_merge(common_ngram_cache & ngram_cache_target, common_ngram_cache & ngram_cache_add) {
-    for (std::pair<common_ngram, common_ngram_cache_part> ngram_part : ngram_cache_add) {
-        const common_ngram      ngram = ngram_part.first;
-        common_ngram_cache_part  part = ngram_part.second;
+    for (const auto & ngram_part : ngram_cache_add) {
+        const common_ngram & ngram = ngram_part.first;
+        const common_ngram_cache_part & part = ngram_part.second;
 
         common_ngram_cache::iterator part_merged_it = ngram_cache_target.find(ngram);
         if (part_merged_it == ngram_cache_target.end()) {
@@ -266,10 +322,12 @@ void common_ngram_cache_merge(common_ngram_cache & ngram_cache_target, common_ng
             continue;
         }
 
-        for (std::pair<llama_token, int32_t> token_count : part) {
+        for (const auto & token_count : part) {
             const llama_token token = token_count.first;
             const int32_t     count = token_count.second;
-            GGML_ASSERT(count > 0);
+            if (count <= 0) {
+                continue;
+            }
 
             common_ngram_cache_part::iterator token_count_merged_it = part_merged_it->second.find(token);
             if (token_count_merged_it == part_merged_it->second.end()) {
@@ -277,7 +335,10 @@ void common_ngram_cache_merge(common_ngram_cache & ngram_cache_target, common_ng
                 continue;
             }
 
-            token_count_merged_it->second += count;
+            const int64_t sum = static_cast<int64_t>(token_count_merged_it->second) + static_cast<int64_t>(count);
+            token_count_merged_it->second = sum > std::numeric_limits<int32_t>::max()
+                ? std::numeric_limits<int32_t>::max()
+                : static_cast<int32_t>(sum);
         }
     }
 }

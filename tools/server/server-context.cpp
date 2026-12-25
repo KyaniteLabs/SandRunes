@@ -15,9 +15,11 @@
 #include "server-kv-crosslayer.h"
 #include "server-kv-evict.h"
 #include "server-kv-head-alloc.h"
+#include "server-kv-paged-offload.h"
 #include "server-mla-latent.h"
 #include "server-prefix-index.h"
 #include "server-sandrune-fsm.h"
+#include "server-shared-prefix.h"
 #include "server-slot-sched.h"
 #include "server-spec-sched.h"
 #include "server-stream.h"
@@ -1608,7 +1610,30 @@ public:
 
     json get_sandrune_multipliers() const {
         std::lock_guard<std::mutex> lock(sandrune_props_mtx);
-        return sandrune_multipliers_snapshot;
+        json out = sandrune_multipliers_snapshot;
+        out["counters"]["sv07_groups_coalesced"]             = sandrune_sv07_groups_coalesced.load(std::memory_order_relaxed);
+        out["counters"]["sv07_children_attached"]            = sandrune_sv07_children_attached.load(std::memory_order_relaxed);
+        out["counters"]["sv07_saved_prefill_tokens"]         = sandrune_sv07_saved_prefill_tokens.load(std::memory_order_relaxed);
+        out["counters"]["spec_sched_batches"]                = sandrune_spec_sched_batches.load(std::memory_order_relaxed);
+        out["counters"]["spec_sched_verify_groups"]          = sandrune_spec_sched_verify_groups.load(std::memory_order_relaxed);
+        out["counters"]["spec_sched_clamped_slots"]          = sandrune_spec_sched_clamped_slots.load(std::memory_order_relaxed);
+        out["counters"]["spec_sched_tokens_clamped"]         = sandrune_spec_sched_tokens_clamped.load(std::memory_order_relaxed);
+        out["counters"]["spec_sched_verify_batches_ordered"] = sandrune_spec_sched_verify_batches_ordered.load(std::memory_order_relaxed);
+        out["counters"]["spec_sched_ubatch_splits_avoided"]  = sandrune_spec_sched_ubatch_splits_avoided.load(std::memory_order_relaxed);
+        const auto kv06 = sandrune_kv_paged_offload.stats();
+        out["counters"]["kv_paged_demotions_to_nvme"]        = kv06.demotions_to_nvme;
+        out["counters"]["kv_paged_promotions_from_nvme"]     = kv06.promotions_from_nvme;
+        out["counters"]["kv_paged_nvme_bytes_written"]       = kv06.nvme_bytes_written;
+        out["counters"]["kv_paged_nvme_bytes_read"]          = kv06.nvme_bytes_read;
+        out["counters"]["kv_paged_nvme_evictions"]           = kv06.nvme_evictions;
+        out["counters"]["kv_paged_nvme_entries"]             = kv06.nvme_entries;
+        return out;
+    }
+
+    void sandrune_record_sv07(size_t groups, size_t children, size_t saved_tokens) {
+        sandrune_sv07_groups_coalesced.fetch_add(groups, std::memory_order_relaxed);
+        sandrune_sv07_children_attached.fetch_add(children, std::memory_order_relaxed);
+        sandrune_sv07_saved_prefill_tokens.fetch_add(saved_tokens, std::memory_order_relaxed);
     }
 
 private:
@@ -1752,6 +1777,7 @@ private:
     uint64_t sandrune_snapshot_restored_tokens = 0;
     std::list<sandrune_kv_snapshot_entry> sandrune_snapshot_lru;
     std::unordered_map<sandrune_kv_snapshot_key, std::list<sandrune_kv_snapshot_entry>::iterator, sandrune_kv_snapshot_key_hash> sandrune_snapshot_map;
+    server_kv_paged_offload               sandrune_kv_paged_offload;
 
     mutable std::mutex sandrune_props_mtx;
     json               sandrune_multipliers_snapshot = sandrune_default_multipliers_json();
@@ -1818,10 +1844,16 @@ private:
 
     bool                                        sandrune_spec_sched_active = false;
     server_spec_batch_scheduler                 sandrune_spec_sched;
-    uint64_t                                    sandrune_spec_sched_batches        = 0;
-    uint64_t                                    sandrune_spec_sched_verify_groups  = 0;
-    uint64_t                                    sandrune_spec_sched_clamped_slots  = 0;
-    uint64_t                                    sandrune_spec_sched_tokens_clamped = 0;
+    std::atomic<uint64_t>                       sandrune_spec_sched_batches        { 0 };
+    std::atomic<uint64_t>                       sandrune_spec_sched_verify_groups  { 0 };
+    std::atomic<uint64_t>                       sandrune_spec_sched_clamped_slots  { 0 };
+    std::atomic<uint64_t>                       sandrune_spec_sched_tokens_clamped { 0 };
+    std::atomic<uint64_t>                       sandrune_spec_sched_verify_batches_ordered { 0 };
+    std::atomic<uint64_t>                       sandrune_spec_sched_ubatch_splits_avoided  { 0 };
+
+    std::atomic<uint64_t>                       sandrune_sv07_groups_coalesced     { 0 };
+    std::atomic<uint64_t>                       sandrune_sv07_children_attached    { 0 };
+    std::atomic<uint64_t>                       sandrune_sv07_saved_prefill_tokens { 0 };
 
     bool                                             sandrune_kv_head_alloc_active    = false;
     server_kv_head_alloc::online_kv_stats_tracker    sandrune_kv_head_tracker;
@@ -1909,12 +1941,15 @@ private:
         sandrune_snapshot_restored_tokens = 0;
         sandrune_snapshot_map.clear();
         sandrune_snapshot_lru.clear();
+        sandrune_kv_paged_offload.shutdown_cleanup();
 
-        sandrune_spec_sched_active         = false;
-        sandrune_spec_sched_batches        = 0;
-        sandrune_spec_sched_verify_groups  = 0;
-        sandrune_spec_sched_clamped_slots  = 0;
-        sandrune_spec_sched_tokens_clamped = 0;
+        sandrune_spec_sched_active = false;
+        sandrune_spec_sched_batches.store(0, std::memory_order_relaxed);
+        sandrune_spec_sched_verify_groups.store(0, std::memory_order_relaxed);
+        sandrune_spec_sched_clamped_slots.store(0, std::memory_order_relaxed);
+        sandrune_spec_sched_tokens_clamped.store(0, std::memory_order_relaxed);
+        sandrune_spec_sched_verify_batches_ordered.store(0, std::memory_order_relaxed);
+        sandrune_spec_sched_ubatch_splits_avoided.store(0, std::memory_order_relaxed);
 
         sandrune_kv_head_alloc_active    = false;
         sandrune_kv_head_tracker         = {};
@@ -2118,6 +2153,32 @@ private:
             slot_sched.recurrent_state_tag = arch.empty() ? "recurrent" : arch;
         } else {
             slot_sched.recurrent_state_tag.clear();
+        }
+
+        // KV-06: 3-tier Paged KV Swap (GPU -> Host RAM -> NVMe) when KV-08 snapshots are active.
+        if (sandrune_opt_prefix_snapshots && !server_kv_paged_offload::is_disabled_by_env()) {
+            std::filesystem::path swap_dir;
+            bool own_swap_dir = false;
+            if (!sandrune_prefix_index_dir.empty()) {
+                swap_dir = std::filesystem::path(sandrune_prefix_index_dir) / "kv-swap";
+            } else {
+                std::error_code tmp_ec;
+                const auto tmp_root = std::filesystem::temp_directory_path(tmp_ec);
+                if (!tmp_ec && !tmp_root.empty()) {
+                    swap_dir = tmp_root / ("sandrune-kvswap-" + std::to_string(server_kv_paged_detail::get_pid_u64()));
+                    own_swap_dir = true;
+                }
+            }
+            const size_t k_min_nvme_bytes = 256ull * 1024ull * 1024ull;
+            const size_t k_max_nvme_bytes = 4ull * 1024ull * 1024ull * 1024ull;
+            const size_t scaled_bytes = (sandrune_snapshot_max_bytes <= k_max_nvme_bytes / 4ull)
+                    ? (sandrune_snapshot_max_bytes * 4ull)
+                    : k_max_nvme_bytes;
+            const size_t nvme_budget = std::min(k_max_nvme_bytes, std::max(k_min_nvme_bytes, scaled_bytes));
+            if (!swap_dir.empty() && sandrune_kv_paged_offload.init(swap_dir, nvme_budget, own_swap_dir)) {
+                SRV_INF("KV-06 3-tier paged KV NVMe offload active (max_nvme_mib=%zu)\n",
+                        static_cast<size_t>(nvme_budget / (1024ull * 1024ull)));
+            }
         }
 
         // SV-06: Disk-persisted content-addressed prefix index.
@@ -2547,10 +2608,12 @@ private:
             { "prefix_index_entries",         sandrune_prefix_index ? sandrune_prefix_index->size() : static_cast<size_t>(0) },
             { "prefix_index_hits",            sandrune_prefix_index_hits },
             { "prefix_index_restored_tokens", sandrune_prefix_index_restored_tokens },
-            { "spec_sched_batches",           sandrune_spec_sched_batches },
-            { "spec_sched_verify_groups",     sandrune_spec_sched_verify_groups },
-            { "spec_sched_clamped_slots",     sandrune_spec_sched_clamped_slots },
-            { "spec_sched_tokens_clamped",    sandrune_spec_sched_tokens_clamped },
+            { "spec_sched_batches",           sandrune_spec_sched_batches.load(std::memory_order_relaxed) },
+            { "spec_sched_verify_groups",     sandrune_spec_sched_verify_groups.load(std::memory_order_relaxed) },
+            { "spec_sched_clamped_slots",     sandrune_spec_sched_clamped_slots.load(std::memory_order_relaxed) },
+            { "spec_sched_tokens_clamped",    sandrune_spec_sched_tokens_clamped.load(std::memory_order_relaxed) },
+            { "spec_sched_verify_batches_ordered", sandrune_spec_sched_verify_batches_ordered.load(std::memory_order_relaxed) },
+            { "spec_sched_ubatch_splits_avoided",  sandrune_spec_sched_ubatch_splits_avoided.load(std::memory_order_relaxed) },
             { "kv_evict_blocks_evicted",      sandrune_kv_evict_blocks_evicted },
             { "block_sparse_evals",           sandrune_block_sparse_evals },
             { "block_sparse_pages_selected",  sandrune_block_sparse_pages_selected },
@@ -2562,6 +2625,9 @@ private:
             { "mla_latent_est_saved_bytes",   sandrune_mla_est_saved_bytes },
             { "kv_crosslayer_evals",          sandrune_kv_crosslayer_evals },
             { "kv_crosslayer_est_saved_bytes", sandrune_kv_crosslayer_est_saved_bytes },
+            { "sv07_groups_coalesced",        sandrune_sv07_groups_coalesced.load(std::memory_order_relaxed) },
+            { "sv07_children_attached",       sandrune_sv07_children_attached.load(std::memory_order_relaxed) },
+            { "sv07_saved_prefill_tokens",    sandrune_sv07_saved_prefill_tokens.load(std::memory_order_relaxed) },
         };
 
         return json {
@@ -2902,16 +2968,10 @@ private:
             return;
         }
         const size_t total_sz = size_tgt + size_dft;
-        if (sandrune_snapshot_max_bytes == 0 || total_sz > sandrune_snapshot_max_bytes) {
+        const bool fits_ram  = (sandrune_snapshot_max_bytes > 0 && total_sz <= sandrune_snapshot_max_bytes);
+        const bool fits_nvme = (sandrune_kv_paged_offload.active() && total_sz <= sandrune_kv_paged_offload.max_bytes());
+        if (!fits_ram && !fits_nvme) {
             return;
-        }
-
-        while (!sandrune_snapshot_lru.empty() &&
-               sandrune_snapshot_cur_bytes > sandrune_snapshot_max_bytes - total_sz) {
-            const auto & victim = sandrune_snapshot_lru.back();
-            sandrune_snapshot_cur_bytes -= victim.byte_size;
-            sandrune_snapshot_map.erase(victim.key);
-            sandrune_snapshot_lru.pop_back();
         }
 
         sandrune_kv_snapshot_entry entry;
@@ -2939,6 +2999,32 @@ private:
             return;
         }
 
+        if (!fits_ram) {
+            // Snapshot exceeds Tier-1 RAM budget; demote directly to Tier-2 NVMe swap.
+            if (sandrune_kv_paged_offload.demote_to_nvme(
+                    entry.tokens, entry.key.policy_fingerprint,
+                    entry.kloop_plan_index, entry.kloop_plan_digest,
+                    entry.data_tgt, entry.data_dft) != 0) {
+                SLT_INF(slot, "KV-06 direct NVMe offload: n_tokens=%zu bytes=%zu nvme_entries=%zu\n",
+                        n_tok, total_sz, sandrune_kv_paged_offload.size());
+            }
+            return;
+        }
+
+        while (!sandrune_snapshot_lru.empty() &&
+               sandrune_snapshot_cur_bytes > sandrune_snapshot_max_bytes - total_sz) {
+            const auto & victim = sandrune_snapshot_lru.back();
+            if (sandrune_kv_paged_offload.active()) {
+                sandrune_kv_paged_offload.demote_to_nvme(
+                        victim.tokens, victim.key.policy_fingerprint,
+                        victim.kloop_plan_index, victim.kloop_plan_digest,
+                        victim.data_tgt, victim.data_dft);
+            }
+            sandrune_snapshot_cur_bytes -= victim.byte_size;
+            sandrune_snapshot_map.erase(victim.key);
+            sandrune_snapshot_lru.pop_back();
+        }
+
         sandrune_snapshot_lru.push_front(std::move(entry));
         sandrune_snapshot_map[key] = sandrune_snapshot_lru.begin();
         sandrune_snapshot_cur_bytes += total_sz;
@@ -2949,12 +3035,13 @@ private:
                 n_tok, total_sz, sandrune_snapshot_lru.size());
     }
 
-    // KV-08: restore a matching in-RAM KV byte snapshot when strictly longer than slot's own LCP.
+    // KV-08 + KV-06: restore longest matching KV prefix from Tier-1 RAM or Tier-2 NVMe swap.
     bool sandrune_try_snapshot_restore(
             server_slot &                                 slot,
             const server_task &                           task,
             const std::vector<common_adapter_lora_info> & task_loras) {
-        if (!sandrune_opt_prefix_snapshots || sandrune_snapshot_lru.empty()) {
+        if (!sandrune_opt_prefix_snapshots ||
+            (sandrune_snapshot_lru.empty() && sandrune_kv_paged_offload.size() == 0)) {
             return false;
         }
         if (task.type != SERVER_TASK_TYPE_COMPLETION || !task.params.cache_prompt || task.is_stateless()) {
@@ -3026,19 +3113,43 @@ private:
             best_lcp = static_cast<int>(lcp);
         }
 
-        if (best_it == sandrune_snapshot_lru.end() || best_lcp < static_cast<int>(k_sandrune_min_auto_prefix_tokens)) {
+        // KV-06: check Tier-2 NVMe swap if it strictly beats both slot_own_lcp and Tier-1 RAM best_lcp.
+        const size_t min_lcp_excl = static_cast<size_t>(std::max(slot_own_lcp, best_lcp));
+        const size_t max_lcp_cap  = slot.n_ctx > 0 ? static_cast<size_t>(slot.n_ctx - 1) : 0;
+        const auto nvme_cand = sandrune_kv_paged_offload.find_best_match(
+                req_toks, req_policy_fp, task.kloop_plan_index, task.kloop_plan_digest,
+                slot.ctx_dft != nullptr, k_sandrune_min_auto_prefix_tokens, min_lcp_excl, max_lcp_cap);
+
+        std::vector<int32_t> promoted_tokens;
+        std::vector<uint8_t> promoted_tgt;
+        std::vector<uint8_t> promoted_dft;
+        bool using_nvme = false;
+
+        if (nvme_cand.swap_id != 0 && static_cast<int>(nvme_cand.lcp) > best_lcp) {
+            if (sandrune_kv_paged_offload.promote_from_nvme(
+                    nvme_cand.swap_id, promoted_tokens, promoted_tgt, promoted_dft)) {
+                best_lcp   = static_cast<int>(nvme_cand.lcp);
+                using_nvme = true;
+            }
+        }
+
+        if (!using_nvme && (best_it == sandrune_snapshot_lru.end() || best_lcp < static_cast<int>(k_sandrune_min_auto_prefix_tokens))) {
             return false;
         }
 
+        const std::vector<int32_t> & src_tokens = using_nvme ? promoted_tokens : best_it->tokens;
+        const std::vector<uint8_t> & src_tgt    = using_nvme ? promoted_tgt    : best_it->data_tgt;
+        const std::vector<uint8_t> & src_dft    = using_nvme ? promoted_dft    : best_it->data_dft;
+
         llama_memory_seq_rm(mem_tgt, slot.id, -1, -1);
         const size_t n_tgt = llama_state_seq_set_data_ext(
-                slot.ctx_tgt, best_it->data_tgt.data(), best_it->data_tgt.size(), slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
-        if (n_tgt != best_it->data_tgt.size()) {
+                slot.ctx_tgt, src_tgt.data(), src_tgt.size(), slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
+        if (n_tgt != src_tgt.size()) {
             llama_memory_seq_rm(mem_tgt, slot.id, -1, -1);
             slot.prompt.clear();
             return false;
         }
-        if (best_lcp < static_cast<int>(best_it->tokens.size())) {
+        if (best_lcp < static_cast<int>(src_tokens.size())) {
             if (!llama_memory_seq_rm(mem_tgt, slot.id, best_lcp, -1)) {
                 llama_memory_seq_rm(mem_tgt, slot.id, -1, -1);
                 slot.prompt.clear();
@@ -3055,14 +3166,14 @@ private:
         if (mem_dft != nullptr) {
             llama_memory_seq_rm(mem_dft, slot.id, -1, -1);
             const size_t n_dft = llama_state_seq_set_data_ext(
-                    slot.ctx_dft, best_it->data_dft.data(), best_it->data_dft.size(), slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
-            if (n_dft != best_it->data_dft.size()) {
+                    slot.ctx_dft, src_dft.data(), src_dft.size(), slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
+            if (n_dft != src_dft.size()) {
                 llama_memory_seq_rm(mem_tgt, slot.id, -1, -1);
                 llama_memory_seq_rm(mem_dft, slot.id, -1, -1);
                 slot.prompt.clear();
                 return false;
             }
-            if (best_lcp < static_cast<int>(best_it->tokens.size())) {
+            if (best_lcp < static_cast<int>(src_tokens.size())) {
                 if (!llama_memory_seq_rm(mem_dft, slot.id, best_lcp, -1)) {
                     llama_memory_seq_rm(mem_tgt, slot.id, -1, -1);
                     llama_memory_seq_rm(mem_dft, slot.id, -1, -1);
@@ -3080,18 +3191,21 @@ private:
         }
 
         slot.prompt.clear();
-        llama_tokens restored_prefix(best_it->tokens.begin(), best_it->tokens.begin() + best_lcp);
+        llama_tokens restored_prefix(src_tokens.begin(), src_tokens.begin() + best_lcp);
         slot.prompt.tokens.insert(restored_prefix);
         slot.prompt.lora              = task_loras;
         slot.prompt.kloop_plan_index  = task.kloop_plan_index;
         slot.prompt.kloop_plan_digest = task.kloop_plan_digest;
 
-        sandrune_snapshot_lru.splice(sandrune_snapshot_lru.begin(), sandrune_snapshot_lru, best_it);
+        if (!using_nvme) {
+            sandrune_snapshot_lru.splice(sandrune_snapshot_lru.begin(), sandrune_snapshot_lru, best_it);
+        }
         slot_sched.snapshot_hits++;
         sandrune_snapshot_restored_tokens += static_cast<uint64_t>(best_lcp);
         sandrune_refresh_multipliers_snapshot();
 
-        SLT_INF(slot, "KV-08 snapshot restored: slot=%d lcp=%d\n", slot.id, best_lcp);
+        SLT_INF(slot, "%s snapshot restored: slot=%d lcp=%d\n",
+                using_nvme ? "KV-06 NVMe" : "KV-08 RAM", slot.id, best_lcp);
         return true;
     }
 
@@ -7619,7 +7733,13 @@ private:
                     s->sandrune_spec_draft_cap = -1;
                 }
             }
-            if (sandrune_spec_sched_active) {
+            // Pre-draft clamping saves draft-model compute when a neural draft context is active
+            // and preserves single-slot SV-05 clamping. For multi-slot zero-GPU-cost drafters
+            // (n-gram / lookup), defer exact trimming to post-draft SP-06 so hot slots are not
+            // pessimistically starved when sibling slots emit shorter drafts.
+            const bool run_pre_draft_sv05 =
+                sandrune_spec_sched_active && (ctx_dft != nullptr || drafting.size() == 1);
+            if (run_pre_draft_sv05) {
                 std::vector<server_spec_slot> spec_slots;
                 std::vector<int32_t>          req_ids;
                 spec_slots.reserve(drafting.size());
@@ -7642,13 +7762,14 @@ private:
                 if (!spec_slots.empty()) {
                     const auto splan = sandrune_spec_sched.schedule(spec_slots);
                     if (splan.ok) {
-                        sandrune_spec_sched_batches++;
-                        sandrune_spec_sched_verify_groups += static_cast<uint64_t>(splan.verify_groups.size());
-                        sandrune_spec_sched_clamped_slots += static_cast<uint64_t>(splan.clamped_draft_slots.size());
+                        sandrune_spec_sched_batches.fetch_add(1, std::memory_order_relaxed);
+                        sandrune_spec_sched_verify_groups.fetch_add(static_cast<uint64_t>(splan.verify_groups.size()), std::memory_order_relaxed);
+                        sandrune_spec_sched_clamped_slots.fetch_add(static_cast<uint64_t>(splan.clamped_draft_slots.size()), std::memory_order_relaxed);
                         for (const auto & e : splan.entries) {
                             if (e.clamped && e.requested_draft > e.scheduled_draft) {
-                                sandrune_spec_sched_tokens_clamped +=
-                                        static_cast<uint64_t>(e.requested_draft - e.scheduled_draft);
+                                sandrune_spec_sched_tokens_clamped.fetch_add(
+                                        static_cast<uint64_t>(e.requested_draft - e.scheduled_draft),
+                                        std::memory_order_relaxed);
                             }
                         }
                         const auto decisions = sandrune_apply_spec_sched_plan(req_ids, splan);
@@ -7683,7 +7804,6 @@ private:
                             active_drafting.push_back(s);
                         }
                         drafting = std::move(active_drafting);
-                        sandrune_refresh_multipliers_snapshot();
                     }
                 }
             }
@@ -7764,6 +7884,44 @@ private:
                 }
             }
         });
+
+        // SP-06: Group multi-slot speculative verify batches by aligned verify length and
+        // trim excess draft tokens proportionally so verify batches fit inside one ubatch.
+        if (sandrune_spec_sched_active && generating.size() >= 2) {
+            std::vector<server_spec_batch_scheduler::post_draft_slot> post_slots;
+            post_slots.reserve(generating.size());
+            for (const server_slot * s : generating) {
+                server_spec_batch_scheduler::post_draft_slot ps;
+                ps.slot_id   = s != nullptr ? s->id : -1;
+                ps.draft_len = s != nullptr ? static_cast<int32_t>(s->spec_draft.size()) : 0;
+                post_slots.push_back(ps);
+            }
+            const int32_t verify_ubatch = llama_n_ubatch(ctx_tgt);
+            const auto vplan = sandrune_spec_sched.plan_post_draft_verify_batch(post_slots, verify_ubatch);
+            if (vplan.ok && vplan.ordered_indices.size() == generating.size()) {
+                std::vector<server_slot *> ordered_gen;
+                ordered_gen.reserve(generating.size());
+                for (size_t idx : vplan.ordered_indices) {
+                    server_slot * s = generating[idx];
+                    if (s != nullptr && vplan.trimmed_draft_lens[idx] >= 0 &&
+                        s->spec_draft.size() > static_cast<size_t>(vplan.trimmed_draft_lens[idx])) {
+                        s->spec_draft.resize(static_cast<size_t>(vplan.trimmed_draft_lens[idx]));
+                    }
+                    ordered_gen.push_back(s);
+                }
+                generating = std::move(ordered_gen);
+                sandrune_spec_sched_verify_batches_ordered.fetch_add(1, std::memory_order_relaxed);
+                if (ctx_dft == nullptr) {
+                    sandrune_spec_sched_batches.fetch_add(1, std::memory_order_relaxed);
+                    sandrune_spec_sched_verify_groups.fetch_add(
+                            static_cast<uint64_t>(vplan.verify_group_count), std::memory_order_relaxed);
+                }
+                if (vplan.ubatch_split_avoided) {
+                    sandrune_spec_sched_ubatch_splits_avoided.fetch_add(1, std::memory_order_relaxed);
+                    sandrune_spec_sched_tokens_clamped.fetch_add(static_cast<uint64_t>(vplan.tokens_trimmed), std::memory_order_relaxed);
+                }
+            }
+        }
 
         // update the batch with the sampled/drafted tokens
         iterate(generating, [&](server_slot & slot) {
@@ -9391,6 +9549,63 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             }
 
             tasks.push_back(std::move(task));
+        }
+
+        // SV-07: coalesce multi-prompt batches sharing a common token prefix so the
+        // shared prefix prefills once on the parent slot and clones via seq_cp to children.
+        const char * sv07_prokv = std::getenv("SANDRUNE_PRO_KV");
+        const bool sv07_prokv_on = (sv07_prokv != nullptr && sv07_prokv[0] != '\0' && !(sv07_prokv[0] == '0' && sv07_prokv[1] == '\0'));
+        if (tasks.size() > 1 &&
+            params.n_parallel > 1 &&
+            files.empty() &&
+            !sv07_prokv_on &&
+            !sandrune::sv07::is_disabled_by_env()) {
+            std::vector<std::vector<int32_t>> prompt_vecs;
+            std::vector<bool> eligible;
+            prompt_vecs.reserve(tasks.size());
+            eligible.reserve(tasks.size());
+            for (const auto & t : tasks) {
+                const bool ok = !t.tokens.has_mtmd &&
+                                t.params.cache_prompt &&
+                                !t.is_stateless() &&
+                                t.params.n_cmpl == 1 &&
+                                t.id_slot < 0 &&
+                                t.child_tasks.empty() &&
+                                t.tokens.size() > sandrune::sv07::kDefaultMinSharedTokens;
+                eligible.push_back(ok);
+                if (ok) {
+                    prompt_vecs.push_back(t.tokens.get_tokens());
+                } else {
+                    prompt_vecs.emplace_back();
+                }
+            }
+            const auto sv07_plan = sandrune::sv07::plan_shared_prefix_groups(
+                    prompt_vecs,
+                    eligible,
+                    static_cast<size_t>(params.n_parallel),
+                    sandrune::sv07::kDefaultMinSharedTokens);
+            if (sv07_plan.coalesced_groups > 0) {
+                std::vector<server_task> grouped;
+                grouped.reserve(sv07_plan.groups.size());
+                for (const auto & grp : sv07_plan.groups) {
+                    server_task parent = std::move(tasks[grp.parent_idx]);
+                    if (!grp.child_indices.empty()) {
+                        parent.n_tokens_shared = static_cast<int32_t>(grp.shared_tokens);
+                        for (size_t cid : grp.child_indices) {
+                            tasks[cid].id_parent = parent.id;
+                            parent.child_tasks.push_back(std::move(tasks[cid]));
+                        }
+                    }
+                    grouped.push_back(std::move(parent));
+                }
+                tasks = std::move(grouped);
+                ctx_server.sandrune_record_sv07(
+                        sv07_plan.coalesced_groups,
+                        sv07_plan.total_children,
+                        sv07_plan.saved_prefill_tokens);
+                SRV_INF("SV-07 coalesced %zu group(s), %zu child(ren), saved %zu prefill token(s)\n",
+                        sv07_plan.coalesced_groups, sv07_plan.total_children, sv07_plan.saved_prefill_tokens);
+            }
         }
 
         rd.post_tasks(std::move(tasks), chat_session);
