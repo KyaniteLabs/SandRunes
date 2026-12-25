@@ -420,6 +420,7 @@ jobs:
             test-dory2-cond-hoist test-dory2-loop-draft test-kloop-v4-loader test-keng-batch-lookup \
             test-dense-early-exit test-layer-skip-runtime test-vk-fp8-guard \
             test-fp8-guard-runtime test-vk-tensor-core-select test-vk-tier13-wiring \
+            test-fitq2-conformance \
             llama-server
 
           ./build-asan/bin/test-kv-cache
@@ -460,6 +461,7 @@ jobs:
           ./build-asan/bin/test-fp8-guard-runtime
           ./build-asan/bin/test-vk-tensor-core-select
           ./build-asan/bin/test-vk-tier13-wiring
+          ./build-asan/bin/test-fitq2-conformance
       - name: Show ccache stats (after)
         run: ccache -s || true
 
