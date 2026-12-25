@@ -28,11 +28,14 @@ def _base_env_with_stubs(stub_dir: Path, os_name: str, arch_name: str) -> dict[s
         # Rely on /usr/bin and /bin after stub_dir.
         _ = tool
     _make_stub(stub_dir, "uname", f'case "$1" in -s) echo {os_name};; -m) echo {arch_name};; *) echo unknown;; esac')
+    sysroot = stub_dir / "sysroot"
+    sysroot.mkdir(exist_ok=True)
     return {
         "HOME": str(stub_dir / "home"),
         "PATH": f"{stub_dir}:/usr/bin:/bin",
         "SANDRUNES_PREFIX": "/tmp/sandrunes-test-opt",
         "SANDRUNES_BIN_DIR_INSTALL": "/tmp/sandrunes-test-bin",
+        "SANDRUNES_SYSROOT": str(sysroot),
     }
 
 
@@ -74,6 +77,37 @@ class TestOnboardingAndInstallers(unittest.TestCase):
                     self.assertIn(f"target:       {expected_target}", r.stdout)
                     self.assertIn(f"sandrunes-v0.10.3-{expected_target}.tar.gz", r.stdout)
                     self.assertIn("SHA256SUMS.txt", r.stdout)
+
+    def test_install_sh_scopes_libvulkan_by_target_arch(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            stub_dir = Path(td)
+            (stub_dir / "home").mkdir()
+            env = _base_env_with_stubs(stub_dir, "Linux", "aarch64")
+            x86_vk = stub_dir / "sysroot" / "usr" / "lib" / "x86_64-linux-gnu" / "libvulkan.so.1"
+            x86_vk.parent.mkdir(parents=True)
+            x86_vk.write_text("", encoding="utf-8")
+            r_cpu = subprocess.run(
+                ["sh", str(INSTALL_SH), "--version", "v0.10.3", "--dry-run"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(r_cpu.returncode, 0, r_cpu.stderr)
+            self.assertIn("target:       linux-arm64-cpu", r_cpu.stdout)
+
+            arm_vk = stub_dir / "sysroot" / "usr" / "lib" / "aarch64-linux-gnu" / "libvulkan.so.1"
+            arm_vk.parent.mkdir(parents=True)
+            arm_vk.write_text("", encoding="utf-8")
+            r_vk = subprocess.run(
+                ["sh", str(INSTALL_SH), "--version", "v0.10.3", "--dry-run"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(r_vk.returncode, 0, r_vk.stderr)
+            self.assertIn("target:       linux-arm64-vulkan", r_vk.stdout)
 
     def test_install_sh_rejects_traversal_and_system_paths(self) -> None:
         for flag, bad_val in (

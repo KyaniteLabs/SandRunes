@@ -12,6 +12,7 @@ BACKEND="${SANDRUNES_BACKEND:-auto}"
 PREFIX="${SANDRUNES_PREFIX:-${SANDRUNE_INSTALL_PREFIX:-${HOME:-}/.local/opt/sandrunes}}"
 BIN_DIR="${SANDRUNES_BIN_DIR_INSTALL:-${SANDRUNE_BIN_DIR_INSTALL:-${HOME:-}/.local/bin}}"
 PINNED_SHA256="${SANDRUNES_INSTALL_SHA256:-${SANDRUNE_INSTALL_SHA256:-}}"
+SYSROOT="${SANDRUNES_SYSROOT:-}"
 DRY_RUN=0
 
 usage() {
@@ -194,12 +195,12 @@ if [ -n "$PINNED_SHA256" ]; then
 fi
 
 has_cuda() {
-  command -v nvidia-smi >/dev/null 2>&1 || [ -e /dev/nvidiactl ]
+  command -v nvidia-smi >/dev/null 2>&1 || [ -e "${SYSROOT}/dev/nvidiactl" ]
 }
 
 has_rocm() {
-  if [ -e /dev/kfd ]; then
-    if command -v rocminfo >/dev/null 2>&1 || command -v hipconfig >/dev/null 2>&1 || [ -d /opt/rocm ]; then
+  if [ -e "${SYSROOT}/dev/kfd" ]; then
+    if command -v rocminfo >/dev/null 2>&1 || command -v hipconfig >/dev/null 2>&1 || [ -d "${SYSROOT}/opt/rocm" ]; then
       return 0
     fi
   fi
@@ -210,23 +211,28 @@ has_rocm() {
 }
 
 has_vulkan() {
+  v_arch="$1"
   if command -v vulkaninfo >/dev/null 2>&1; then
     return 0
   fi
-  if command -v ldconfig >/dev/null 2>&1; then
+  if [ -z "$SYSROOT" ] && command -v ldconfig >/dev/null 2>&1; then
     if ldconfig -p 2>/dev/null | grep -q 'libvulkan\.so\.1'; then
       return 0
     fi
   fi
   for cand in \
-    /usr/lib/libvulkan.so.1 \
-    /usr/lib64/libvulkan.so.1 \
-    /usr/lib/x86_64-linux-gnu/libvulkan.so.1 \
-    /usr/lib/aarch64-linux-gnu/libvulkan.so.1; do
+    "${SYSROOT}/usr/lib/libvulkan.so.1" \
+    "${SYSROOT}/usr/lib64/libvulkan.so.1"; do
     if [ -e "$cand" ]; then
       return 0
     fi
   done
+  if [ "$v_arch" = "x86_64" ] && [ -e "${SYSROOT}/usr/lib/x86_64-linux-gnu/libvulkan.so.1" ]; then
+    return 0
+  fi
+  if [ "$v_arch" = "arm64" ] && [ -e "${SYSROOT}/usr/lib/aarch64-linux-gnu/libvulkan.so.1" ]; then
+    return 0
+  fi
   return 1
 }
 
@@ -273,7 +279,7 @@ detect_target() {
         printf 'linux-x86_64-cuda'
       elif has_rocm; then
         printf 'linux-x86_64-rocm'
-      elif has_vulkan; then
+      elif has_vulkan "$arch"; then
         printf 'linux-x86_64-vulkan'
       else
         printf 'linux-x86_64-cpu'
@@ -286,7 +292,7 @@ detect_target() {
       printf 'linux-arm64-cpu'
       ;;
     linux:arm64:auto)
-      if has_vulkan; then
+      if has_vulkan "$arch"; then
         printf 'linux-arm64-vulkan'
       else
         printf 'linux-arm64-cpu'
