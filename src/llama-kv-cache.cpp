@@ -581,24 +581,6 @@ llama_kv_cache::llama_kv_cache(
         const uint32_t n_embd_k_gqa =            hparams.n_embd_k_gqa(il);
         const uint32_t n_embd_v_gqa = !v_trans ? hparams.n_embd_v_gqa(il) : hparams.n_embd_v_gqa_max();
 
-        const char * dev_name = "CPU";
-
-        ggml_backend_buffer_type_t buft = ggml_backend_cpu_buffer_type();
-
-        if (offload) {
-            auto * dev = model.dev_layer(il);
-            buft = ggml_backend_dev_buffer_type(dev);
-
-            dev_name = ggml_backend_dev_name(dev);
-        }
-
-        LLAMA_LOG_DEBUG("%s: layer %3d: dev = %s\n", __func__, il, dev_name);
-
-        ggml_context * ctx = ctx_for_buft(buft);
-        if (!ctx) {
-            throw std::runtime_error("failed to create ggml context for kv cache");
-        }
-
         const bool has_k = true;
         const bool has_v = !is_mla;
 
@@ -636,8 +618,79 @@ llama_kv_cache::llama_kv_cache(
             }
         }
 
-        ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, layer_type_k, n_embd_k_gqa, kv_size, n_stream) : nullptr;
-        ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx, layer_type_v, n_embd_v_gqa, kv_size, n_stream) : nullptr;
+        const auto dev_supports_kv_set_rows = [](ggml_backend_dev_t dev, ggml_type dst_type, int64_t ne0) -> bool {
+            if (dev == nullptr || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+                return true;
+            }
+            ggml_tensor src0 {};
+            src0.type  = GGML_TYPE_F32;
+            src0.ne[0] = ne0; src0.ne[1] = 1; src0.ne[2] = 1; src0.ne[3] = 1;
+            src0.nb[0] = ggml_type_size(GGML_TYPE_F32);
+            src0.nb[1] = src0.nb[0] * (size_t) ne0;
+            src0.nb[2] = src0.nb[1];
+            src0.nb[3] = src0.nb[2];
+
+            ggml_tensor src1 {};
+            src1.type  = GGML_TYPE_I64;
+            src1.ne[0] = 1; src1.ne[1] = 1; src1.ne[2] = 1; src1.ne[3] = 1;
+            src1.nb[0] = ggml_type_size(GGML_TYPE_I64);
+            src1.nb[1] = src1.nb[0];
+            src1.nb[2] = src1.nb[1];
+            src1.nb[3] = src1.nb[2];
+
+            ggml_tensor op {};
+            op.op      = GGML_OP_SET_ROWS;
+            op.type    = dst_type;
+            op.ne[0]   = ne0; op.ne[1] = 1; op.ne[2] = 1; op.ne[3] = 1;
+            op.nb[0]   = ggml_type_size(dst_type);
+            op.nb[1]   = ggml_row_size(dst_type, ne0);
+            op.nb[2]   = op.nb[1];
+            op.nb[3]   = op.nb[2];
+            op.src[0]  = &src0;
+            op.src[1]  = &src1;
+
+            return ggml_backend_dev_supports_op(dev, &op);
+        };
+
+        const char * dev_name = "CPU";
+
+        ggml_backend_buffer_type_t buft_k = ggml_backend_cpu_buffer_type();
+        ggml_backend_buffer_type_t buft_v = ggml_backend_cpu_buffer_type();
+
+        if (offload) {
+            auto * dev = model.dev_layer(il);
+            ggml_backend_buffer_type_t dev_buft = ggml_backend_dev_buffer_type(dev);
+            dev_name = ggml_backend_dev_name(dev);
+
+            if (dev_supports_kv_set_rows(dev, layer_type_k, (int64_t) n_embd_k_gqa)) {
+                buft_k = dev_buft;
+            } else {
+                LLAMA_LOG_WARN("%s: layer %3u: K cache type %s is not supported by %s SET_ROWS; placing K cache on CPU\n",
+                        __func__, il, ggml_type_name(layer_type_k), dev_name);
+            }
+
+            if (has_v) {
+                const int64_t v_set_rows_ne0 = v_trans ? 1 : (int64_t) n_embd_v_gqa;
+                if (dev_supports_kv_set_rows(dev, layer_type_v, v_set_rows_ne0)) {
+                    buft_v = dev_buft;
+                } else {
+                    LLAMA_LOG_WARN("%s: layer %3u: V cache type %s is not supported by %s SET_ROWS; placing V cache on CPU\n",
+                            __func__, il, ggml_type_name(layer_type_v), dev_name);
+                }
+            }
+        }
+
+        LLAMA_LOG_DEBUG("%s: layer %3d: dev = %s (k=%s, v=%s)\n", __func__, il, dev_name,
+                ggml_backend_buft_name(buft_k), ggml_backend_buft_name(buft_v));
+
+        ggml_context * ctx_k = ctx_for_buft(buft_k);
+        ggml_context * ctx_v = has_v ? ctx_for_buft(buft_v) : nullptr;
+        if (!ctx_k || (has_v && !ctx_v)) {
+            throw std::runtime_error("failed to create ggml context for kv cache");
+        }
+
+        ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx_k, layer_type_k, n_embd_k_gqa, kv_size, n_stream) : nullptr;
+        ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx_v, layer_type_v, n_embd_v_gqa, kv_size, n_stream) : nullptr;
 
         has_k && ggml_format_name(k, "cache_%sk_l%d", name_tag, il);
         has_v && ggml_format_name(v, "cache_%sv_l%d", name_tag, il);
@@ -646,13 +699,13 @@ llama_kv_cache::llama_kv_cache(
         std::vector<ggml_tensor *> v_stream;
 
         for (uint32_t s = 0; s < n_stream; ++s) {
-            k_stream.push_back(has_k ? ggml_view_2d(ctx, k, n_embd_k_gqa, kv_size, k->nb[1], s*k->nb[2]) : nullptr);
-            v_stream.push_back(has_v ? ggml_view_2d(ctx, v, n_embd_v_gqa, kv_size, v->nb[1], s*v->nb[2]) : nullptr);
+            k_stream.push_back(has_k ? ggml_view_2d(ctx_k, k, n_embd_k_gqa, kv_size, k->nb[1], s*k->nb[2]) : nullptr);
+            v_stream.push_back(has_v ? ggml_view_2d(ctx_v, v, n_embd_v_gqa, kv_size, v->nb[1], s*v->nb[2]) : nullptr);
         }
 
         ggml_tensor * k_prokv_mu = nullptr;
         if (prokv_enabled && has_k) {
-            k_prokv_mu = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hparams.n_embd_head_k(il), hparams.n_head_kv(il));
+            k_prokv_mu = ggml_new_tensor_2d(ctx_k, GGML_TYPE_F32, hparams.n_embd_head_k(il), hparams.n_head_kv(il));
             ggml_format_name(k_prokv_mu, "cache_%sk_prokv_mu_l%d", name_tag, il);
         }
 

@@ -108,6 +108,12 @@ SANDRUNE_IOS_API sandrune_ios_sampler_config_t sandrune_ios_default_sampler_conf
 /* Configure process-local anti-loop sampler parameters (NULL resets to safe defaults). */
 SANDRUNE_IOS_API void sandrune_ios_set_sampler_config(const sandrune_ios_sampler_config_t * config);
 
+/* Returns default reasoning token budget (-1 = unlimited, 0 = disabled, > 0 = cap). */
+SANDRUNE_IOS_API int32_t sandrune_ios_default_reasoning_budget(void);
+
+/* Configure process-local <think>...</think> reasoning token budget (-1 = unlimited). */
+SANDRUNE_IOS_API void sandrune_ios_set_reasoning_budget(int32_t max_reasoning_tokens);
+
 /* Copy the last auto-tuned runtime plan summary into out_buffer (NUL-terminated). */
 SANDRUNE_IOS_API size_t sandrune_ios_last_tune_summary(
     const sandrune_ios_ctx_t * ctx,
@@ -115,8 +121,9 @@ SANDRUNE_IOS_API size_t sandrune_ios_last_tune_summary(
     size_t                     out_buffer_size);
 
 /*
- * Format a conversation using the loaded GGUF's native llama_model_chat_template()
- * with ChatML fallback. Works for every GGUF (MiniCPM5, Qwen, Gemma, Llama, Lira).
+ * Format a conversation using the loaded GGUF's native chat template via the
+ * built-in Jinja engine (respecting reasoning budget enable_thinking), with
+ * llama_chat_apply_template() and ChatML fallbacks.
  */
 SANDRUNE_IOS_API sandrune_ios_status_t sandrune_ios_format_chat(
     const sandrune_ios_ctx_t          * ctx,
