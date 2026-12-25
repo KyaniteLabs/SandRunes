@@ -18,6 +18,7 @@
 #include "server-mla-latent.h"
 #include "server-prefix-index.h"
 #include "server-sandrune-fsm.h"
+#include "server-shared-prefix.h"
 #include "server-slot-sched.h"
 #include "server-spec-sched.h"
 #include "server-stream.h"
@@ -1608,7 +1609,17 @@ public:
 
     json get_sandrune_multipliers() const {
         std::lock_guard<std::mutex> lock(sandrune_props_mtx);
-        return sandrune_multipliers_snapshot;
+        json out = sandrune_multipliers_snapshot;
+        out["counters"]["sv07_groups_coalesced"]     = sandrune_sv07_groups_coalesced.load(std::memory_order_relaxed);
+        out["counters"]["sv07_children_attached"]    = sandrune_sv07_children_attached.load(std::memory_order_relaxed);
+        out["counters"]["sv07_saved_prefill_tokens"] = sandrune_sv07_saved_prefill_tokens.load(std::memory_order_relaxed);
+        return out;
+    }
+
+    void sandrune_record_sv07(size_t groups, size_t children, size_t saved_tokens) {
+        sandrune_sv07_groups_coalesced.fetch_add(groups, std::memory_order_relaxed);
+        sandrune_sv07_children_attached.fetch_add(children, std::memory_order_relaxed);
+        sandrune_sv07_saved_prefill_tokens.fetch_add(saved_tokens, std::memory_order_relaxed);
     }
 
 private:
@@ -1822,6 +1833,10 @@ private:
     uint64_t                                    sandrune_spec_sched_verify_groups  = 0;
     uint64_t                                    sandrune_spec_sched_clamped_slots  = 0;
     uint64_t                                    sandrune_spec_sched_tokens_clamped = 0;
+
+    std::atomic<uint64_t>                       sandrune_sv07_groups_coalesced     { 0 };
+    std::atomic<uint64_t>                       sandrune_sv07_children_attached    { 0 };
+    std::atomic<uint64_t>                       sandrune_sv07_saved_prefill_tokens { 0 };
 
     bool                                             sandrune_kv_head_alloc_active    = false;
     server_kv_head_alloc::online_kv_stats_tracker    sandrune_kv_head_tracker;
@@ -2562,6 +2577,9 @@ private:
             { "mla_latent_est_saved_bytes",   sandrune_mla_est_saved_bytes },
             { "kv_crosslayer_evals",          sandrune_kv_crosslayer_evals },
             { "kv_crosslayer_est_saved_bytes", sandrune_kv_crosslayer_est_saved_bytes },
+            { "sv07_groups_coalesced",        sandrune_sv07_groups_coalesced.load(std::memory_order_relaxed) },
+            { "sv07_children_attached",       sandrune_sv07_children_attached.load(std::memory_order_relaxed) },
+            { "sv07_saved_prefill_tokens",    sandrune_sv07_saved_prefill_tokens.load(std::memory_order_relaxed) },
         };
 
         return json {
@@ -9391,6 +9409,63 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             }
 
             tasks.push_back(std::move(task));
+        }
+
+        // SV-07: coalesce multi-prompt batches sharing a common token prefix so the
+        // shared prefix prefills once on the parent slot and clones via seq_cp to children.
+        const char * sv07_prokv = std::getenv("SANDRUNE_PRO_KV");
+        const bool sv07_prokv_on = (sv07_prokv != nullptr && sv07_prokv[0] != '\0' && !(sv07_prokv[0] == '0' && sv07_prokv[1] == '\0'));
+        if (tasks.size() > 1 &&
+            params.n_parallel > 1 &&
+            files.empty() &&
+            !sv07_prokv_on &&
+            !sandrune::sv07::is_disabled_by_env()) {
+            std::vector<std::vector<int32_t>> prompt_vecs;
+            std::vector<bool> eligible;
+            prompt_vecs.reserve(tasks.size());
+            eligible.reserve(tasks.size());
+            for (const auto & t : tasks) {
+                const bool ok = !t.tokens.has_mtmd &&
+                                t.params.cache_prompt &&
+                                !t.is_stateless() &&
+                                t.params.n_cmpl == 1 &&
+                                t.id_slot < 0 &&
+                                t.child_tasks.empty() &&
+                                t.tokens.size() > sandrune::sv07::kDefaultMinSharedTokens;
+                eligible.push_back(ok);
+                if (ok) {
+                    prompt_vecs.push_back(t.tokens.get_tokens());
+                } else {
+                    prompt_vecs.emplace_back();
+                }
+            }
+            const auto sv07_plan = sandrune::sv07::plan_shared_prefix_groups(
+                    prompt_vecs,
+                    eligible,
+                    static_cast<size_t>(params.n_parallel),
+                    sandrune::sv07::kDefaultMinSharedTokens);
+            if (sv07_plan.coalesced_groups > 0) {
+                std::vector<server_task> grouped;
+                grouped.reserve(sv07_plan.groups.size());
+                for (const auto & grp : sv07_plan.groups) {
+                    server_task parent = std::move(tasks[grp.parent_idx]);
+                    if (!grp.child_indices.empty()) {
+                        parent.n_tokens_shared = static_cast<int32_t>(grp.shared_tokens);
+                        for (size_t cid : grp.child_indices) {
+                            tasks[cid].id_parent = parent.id;
+                            parent.child_tasks.push_back(std::move(tasks[cid]));
+                        }
+                    }
+                    grouped.push_back(std::move(parent));
+                }
+                tasks = std::move(grouped);
+                ctx_server.sandrune_record_sv07(
+                        sv07_plan.coalesced_groups,
+                        sv07_plan.total_children,
+                        sv07_plan.saved_prefill_tokens);
+                SRV_INF("SV-07 coalesced %zu group(s), %zu child(ren), saved %zu prefill token(s)\n",
+                        sv07_plan.coalesced_groups, sv07_plan.total_children, sv07_plan.saved_prefill_tokens);
+            }
         }
 
         rd.post_tasks(std::move(tasks), chat_session);
