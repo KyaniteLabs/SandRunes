@@ -796,4 +796,153 @@ struct server_spec_batch_scheduler {
         plan.ok = true;
         return plan;
     }
+
+    // SP-06: Post-draft multi-slot speculative verify batch grouping and ubatch-fit trimming.
+    // Groups ready generating slots by aligned verify-length buckets (eliminating interleaved
+    // pocket batches) and trims excess draft tokens proportionally when total verify tokens
+    // would overflow ubatch_budget into a ragged second weight-load pass.
+    struct post_draft_slot {
+        int32_t slot_id   = -1;
+        int32_t draft_len = 0;
+    };
+
+    struct post_draft_verify_plan {
+        bool                 ok                    = false;
+        std::vector<size_t>  ordered_indices;      // bijection of [0, slots.size())
+        std::vector<int32_t> trimmed_draft_lens;   // aligned to original input index
+        int32_t              verify_group_count    = 0;
+        int32_t              tokens_before         = 0;
+        int32_t              tokens_after          = 0;
+        int32_t              tokens_trimmed        = 0;
+        bool                 ubatch_split_avoided  = false;
+    };
+
+    post_draft_verify_plan plan_post_draft_verify_batch(
+            const std::vector<post_draft_slot> & slots,
+            int32_t                              ubatch_budget_override = 0) const {
+        post_draft_verify_plan out;
+        const size_t n = slots.size();
+        if (n == 0) {
+            out.ok = true;
+            return out;
+        }
+
+        const int32_t budget = ubatch_budget_override > 0 ? ubatch_budget_override : config.ubatch_budget;
+        const int32_t width  = std::max<int32_t>(1, config.verify_bucket_width);
+        if (budget <= 0) {
+            return out;
+        }
+
+        out.trimmed_draft_lens.resize(n, 0);
+        int64_t total_before = 0;
+        int64_t total_draft  = 0;
+        for (size_t i = 0; i < n; ++i) {
+            const int32_t d = std::max<int32_t>(0, slots[i].draft_len);
+            out.trimmed_draft_lens[i] = d;
+            total_before += 1 + static_cast<int64_t>(d);
+            total_draft  += static_cast<int64_t>(d);
+        }
+        out.tokens_before = static_cast<int32_t>(
+            std::min<int64_t>(total_before, std::numeric_limits<int32_t>::max()));
+
+        // Trim only ragged overflow above the largest exact multiple of ubatch_budget
+        // (0 < tail_rem <= ub / 2), eliminating a low-occupancy trailing ubatch weight load
+        // without discarding a mostly-full ubatch of accepted draft tokens.
+        const int64_t ub        = static_cast<int64_t>(budget);
+        const int64_t ubatches  = total_before / ub;
+        const int64_t tail_rem  = total_before % ub;
+        const int64_t target_ub = ubatches * ub;
+        if (total_before > ub &&
+            tail_rem > 0 &&
+            tail_rem <= (ub / 2) &&
+            static_cast<int64_t>(n) <= target_ub &&
+            total_draft > 0) {
+            const int64_t avail_draft = target_ub - static_cast<int64_t>(n);
+            int64_t assigned = 0;
+            struct rem_slot {
+                size_t  idx;
+                int64_t rem;
+                int32_t slot_id;
+            };
+            std::vector<rem_slot> rems;
+            rems.reserve(n);
+            for (size_t i = 0; i < n; ++i) {
+                const int64_t req = static_cast<int64_t>(out.trimmed_draft_lens[i]);
+                if (req <= 0) {
+                    continue;
+                }
+                int64_t rem = 0;
+                int64_t share = server_spec_sched_detail::mul_div_rem_nonneg(req, avail_draft, total_draft, rem);
+                if (share > req) {
+                    share = req;
+                    rem = 0;
+                }
+                out.trimmed_draft_lens[i] = static_cast<int32_t>(share);
+                assigned += share;
+                if (share < req) {
+                    rems.push_back({ i, rem, slots[i].slot_id });
+                }
+            }
+            int64_t leftover = avail_draft - assigned;
+            if (leftover > 0 && !rems.empty()) {
+                std::sort(rems.begin(), rems.end(), [](const rem_slot & a, const rem_slot & b) {
+                    if (a.rem != b.rem) {
+                        return a.rem > b.rem;
+                    }
+                    return a.slot_id < b.slot_id;
+                });
+                for (size_t k = 0; k < rems.size() && leftover > 0; ++k) {
+                    out.trimmed_draft_lens[rems[k].idx] += 1;
+                    --leftover;
+                }
+            }
+        }
+
+        int64_t total_after = 0;
+        for (size_t i = 0; i < n; ++i) {
+            total_after += 1 + static_cast<int64_t>(out.trimmed_draft_lens[i]);
+        }
+        out.tokens_after = static_cast<int32_t>(
+            std::min<int64_t>(total_after, std::numeric_limits<int32_t>::max()));
+        out.tokens_trimmed = std::max<int32_t>(0, out.tokens_before - out.tokens_after);
+        const int64_t ubatches_before = (total_before + ub - 1) / ub;
+        const int64_t ubatches_after  = (total_after + ub - 1) / ub;
+        out.ubatch_split_avoided      = (ubatches_after < ubatches_before);
+
+        // Group verify slots by aligned verify-length bucket (verify_len = 1 + draft_len).
+        out.ordered_indices.resize(n);
+        for (size_t i = 0; i < n; ++i) {
+            out.ordered_indices[i] = i;
+        }
+        auto bucket_of = [&](size_t idx) -> int32_t {
+            const int32_t d = out.trimmed_draft_lens[idx];
+            if (d <= 0) {
+                return -1; // plain 1-token decode grouped together after spec-verify buckets
+            }
+            return d / width; // (1 + d - 1) / width
+        };
+        std::sort(out.ordered_indices.begin(), out.ordered_indices.end(), [&](size_t a, size_t b) {
+            const int32_t ba = bucket_of(a);
+            const int32_t bb = bucket_of(b);
+            if (ba != bb) {
+                return ba > bb; // spec-verify buckets (desc) before plain decode (-1)
+            }
+            if (out.trimmed_draft_lens[a] != out.trimmed_draft_lens[b]) {
+                return out.trimmed_draft_lens[a] > out.trimmed_draft_lens[b];
+            }
+            return slots[a].slot_id < slots[b].slot_id;
+        });
+
+        int32_t prev_bucket = -2;
+        for (size_t idx : out.ordered_indices) {
+            const int32_t b = bucket_of(idx);
+            if (b >= 0 && b != prev_bucket) {
+                out.verify_group_count += 1;
+                prev_bucket = b;
+            }
+        }
+
+        out.ok = true;
+        return out;
+    }
 };
