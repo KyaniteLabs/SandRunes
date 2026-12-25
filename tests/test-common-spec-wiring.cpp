@@ -1,10 +1,13 @@
 #include "speculative.h"
+#include "ngram-cache.h"
 
 #include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <map>
 #include <string>
@@ -1077,6 +1080,114 @@ void test_draft_loop_spec_tree_and_vocab_shortlist_wiring() {
     }
 }
 
+static void test_sp05_atomic_ngram_cache_and_cross_slot_pool() {
+    namespace fs = std::filesystem;
+    const fs::path tmp_dir = fs::temp_directory_path() / "sandrune-sp05-test";
+    std::error_code ec;
+    fs::create_directories(tmp_dir, ec);
+    const fs::path cache_path = tmp_dir / "dynamic_ngram.bin";
+    const fs::path bad_path   = tmp_dir / "corrupt_ngram.bin";
+    fs::remove(cache_path, ec);
+    fs::remove(bad_path, ec);
+
+    // 1. Atomic save + reload round-trip and clean rejection of truncated/corrupt files.
+    common_ngram_cache nc;
+    std::vector<llama_token> corpus;
+    for (int rep = 0; rep < 6; ++rep) {
+        corpus.push_back(101);
+        corpus.push_back(102);
+        corpus.push_back(103);
+        corpus.push_back(104);
+        corpus.push_back(105);
+    }
+    common_ngram_cache_update(nc, LLAMA_NGRAM_MIN, LLAMA_NGRAM_MAX, corpus, static_cast<int>(corpus.size()), false);
+    common_ngram_cache_save(nc, cache_path.string());
+    CHECK(fs::exists(cache_path, ec));
+
+    common_ngram_cache loaded = common_ngram_cache_load(cache_path.string());
+    CHECK(loaded.size() == nc.size());
+
+    {
+        std::ofstream bad_out(bad_path, std::ios::binary | std::ios::trunc);
+        const char junk[7] = { 1, 2, 3, 4, 5, 6, 7 };
+        bad_out.write(junk, sizeof(junk));
+    }
+    bool threw_corrupt = false;
+    try {
+        (void) common_ngram_cache_load(bad_path.string());
+    } catch (const std::ifstream::failure &) {
+        threw_corrupt = true;
+    }
+    CHECK(threw_corrupt);
+
+    // 2. Overflow-safe saturating merge (no signed int32 UB).
+    common_ngram_cache lhs;
+    common_ngram_cache rhs;
+    const llama_token key_toks[2] = { 77, 88 };
+    const common_ngram ng(key_toks, 2);
+    lhs[ng][99] = std::numeric_limits<int32_t>::max() - 2;
+    rhs[ng][99] = 10;
+    common_ngram_cache_merge(lhs, rhs);
+    CHECK(lhs[ng][99] == std::numeric_limits<int32_t>::max());
+
+    // 3. Cross-slot live sharing in common_speculative_impl_ngram_cache (slot 0 teaches, slot 1 drafts).
+    {
+        common_params_speculative sparams;
+        sparams.types = { COMMON_SPECULATIVE_TYPE_NGRAM_CACHE };
+        sparams.ngram_cache.lookup_cache_dynamic = (tmp_dir / "shared_session.bin").string();
+        fs::remove(sparams.ngram_cache.lookup_cache_dynamic, ec);
+
+        common_speculative_ptr spec(common_speculative_init(sparams, /*n_seq*/ 2));
+        CHECK(spec != nullptr);
+
+        // Slot 0 observes a repeating 5-token domain pattern via begin() (exact server request entry).
+        std::vector<llama_token> slot0_prompt;
+        for (int rep = 0; rep < 6; ++rep) {
+            slot0_prompt.push_back(501);
+            slot0_prompt.push_back(502);
+            slot0_prompt.push_back(503);
+            slot0_prompt.push_back(504);
+            slot0_prompt.push_back(505);
+        }
+        common_speculative_begin(spec.get(), 0, slot0_prompt);
+        std::vector<llama_token> slot0_out;
+        auto & dp0 = common_speculative_get_draft_params(spec.get(), 0);
+        dp0.drafting = true;
+        dp0.prompt   = &slot0_prompt;
+        dp0.id_last  = 501;
+        dp0.n_max    = 3;
+        dp0.result   = &slot0_out;
+        auto & dp1 = common_speculative_get_draft_params(spec.get(), 1);
+        dp1.drafting = false;
+        common_speculative_draft(spec.get());
+
+        // Slot 1 has a brand-new short prompt ending with [501, 502] (zero local repetitions),
+        // yet immediately drafts [503, 504, 505] from the shared live dynamic n-gram pool!
+        std::vector<llama_token> slot1_prompt = { 901, 902, 501 };
+        common_speculative_begin(spec.get(), 1, slot1_prompt);
+        std::vector<llama_token> slot1_out;
+        dp0.drafting = false;
+        dp1.drafting = true;
+        dp1.prompt   = &slot1_prompt;
+        dp1.id_last  = 502;
+        dp1.n_max    = 3;
+        dp1.result   = &slot1_out;
+        common_speculative_draft(spec.get());
+
+        CHECK(slot1_out.size() >= 2);
+        CHECK(slot1_out[0] == 503);
+        CHECK(slot1_out[1] == 504);
+
+        // Destructor atomically persists shared_session.bin.
+        spec.reset();
+        CHECK(fs::exists(sparams.ngram_cache.lookup_cache_dynamic, ec));
+        common_ngram_cache persisted = common_ngram_cache_load(sparams.ngram_cache.lookup_cache_dynamic);
+        CHECK(!persisted.empty());
+    }
+
+    fs::remove_all(tmp_dir, ec);
+}
+
 int main() {
     run_test("tier23_config_defaults_and_fail_closed", test_tier23_config_defaults_and_fail_closed);
     run_test("verify_tree_greedy_prob_and_kv_compaction", test_verify_tree_greedy_prob_and_kv_compaction);
@@ -1087,6 +1198,7 @@ int main() {
     run_test("tier23_stats_saturation_and_atomicity", test_tier23_stats_saturation_and_atomicity);
     run_test("common_speculative_object_wiring", test_common_speculative_object_wiring);
     run_test("draft_loop_spec_tree_and_vocab_shortlist_wiring", test_draft_loop_spec_tree_and_vocab_shortlist_wiring);
+    run_test("sp05_atomic_ngram_cache_and_cross_slot_pool", test_sp05_atomic_ngram_cache_and_cross_slot_pool);
 
     std::printf("Summary: %d / %d tests passed (%d failures)\n", g_tests_passed, g_tests, g_failures);
     return g_failures == 0 ? 0 : 1;

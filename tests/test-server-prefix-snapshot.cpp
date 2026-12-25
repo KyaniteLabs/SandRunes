@@ -1,4 +1,5 @@
 #include "server-prefix-snapshot.h"
+#include "server-kv-paged-offload.h"
 #include "testing.h"
 
 #include <algorithm>
@@ -443,6 +444,81 @@ static void test_fuzz_1500_steps(testing & t) {
     t.assert_true("invariants hold after teardown", store.verify_invariants());
 }
 
+static void test_kv06_paged_offload_tiering_and_fail_closed(testing & t) {
+    const std::filesystem::path dir =
+        std::filesystem::temp_directory_path() /
+        ("sandrune-kv06-test-" + std::to_string(server_kv_paged_detail::get_pid_u64()));
+    {
+        server_kv_paged_offload offload;
+        t.assert_true("kv06 init succeeds", offload.init(dir, 2048, true));
+
+        const std::vector<int32_t> tok_a(32, 7);
+        const std::vector<int32_t> tok_b(32, 9);
+        const std::vector<int32_t> tok_c(32, 11);
+        const std::vector<uint8_t> tgt_a(700, 0xA5);
+        const std::vector<uint8_t> dft_a(100, 0x3C);
+        const std::vector<uint8_t> tgt_b(900, 0x5A);
+        const std::vector<uint8_t> tgt_c(900, 0xCC);
+
+        const std::array<uint8_t, 32> empty_digest {};
+        const uint64_t id_a = offload.demote_to_nvme(tok_a, "pol-1", -1, empty_digest, tgt_a, dft_a);
+        t.assert_true("demote A succeeds", id_a != 0);
+        t.assert_equal("cur bytes after A", static_cast<size_t>(800), offload.current_bytes());
+
+        const uint64_t id_b = offload.demote_to_nvme(tok_b, "pol-1", -1, empty_digest, tgt_b, {});
+        t.assert_true("demote B succeeds", id_b != 0);
+        t.assert_equal("cur bytes after A+B", static_cast<size_t>(1700), offload.current_bytes());
+
+        // Policy / draft isolation: wrong policy or wrong has_draft must not match.
+        auto miss_pol = offload.find_best_match(tok_a, "pol-2", -1, empty_digest, true, 16, 0, 0);
+        t.assert_equal("wrong policy rejected", static_cast<uint64_t>(0), miss_pol.swap_id);
+        auto miss_dft = offload.find_best_match(tok_a, "pol-1", -1, empty_digest, false, 16, 0, 0);
+        t.assert_equal("wrong has_draft rejected", static_cast<uint64_t>(0), miss_dft.swap_id);
+
+        // Exact match promotes A and verifies byte-for-byte integrity.
+        auto hit_a = offload.find_best_match(tok_a, "pol-1", -1, empty_digest, true, 16, 0, 0);
+        t.assert_equal("hit A swap_id", id_a, hit_a.swap_id);
+        t.assert_equal("hit A lcp", static_cast<size_t>(32), hit_a.lcp);
+
+        std::vector<int32_t> out_tok;
+        std::vector<uint8_t> out_tgt, out_dft;
+        t.assert_true("promote A succeeds", offload.promote_from_nvme(id_a, out_tok, out_tgt, out_dft));
+        t.assert_true("promoted tgt matches", out_tgt == tgt_a);
+        t.assert_true("promoted dft matches", out_dft == dft_a);
+
+        // Promoting A moved A to MRU; demoting C (900 B) must evict B (LRU) and keep A!
+        const uint64_t id_c = offload.demote_to_nvme(tok_c, "pol-1", -1, empty_digest, tgt_c, {});
+        t.assert_true("demote C succeeds", id_c != 0);
+        t.assert_true("budget respected after LRU eviction", offload.current_bytes() <= 2048);
+        t.assert_equal("evicted count == 1", static_cast<uint64_t>(1), offload.stats().nvme_evictions);
+        t.assert_equal("A survived LRU eviction", id_a,
+                       offload.find_best_match(tok_a, "pol-1", -1, empty_digest, true, 16, 0, 0).swap_id);
+        t.assert_equal("B was evicted", static_cast<uint64_t>(0),
+                       offload.find_best_match(tok_b, "pol-1", -1, empty_digest, false, 16, 0, 0).swap_id);
+
+        // Corrupt swap file for C on disk -> promote must fail closed and drop entry.
+        const std::filesystem::path c_path = dir / ("kvswap_" + std::to_string(id_c) + ".bin");
+        FILE * fp = std::fopen(c_path.string().c_str(), "r+b");
+        t.assert_true("corrupt target opened", fp != nullptr);
+        if (fp != nullptr) {
+            std::fseek(fp, 40, SEEK_SET);
+            const uint8_t flipped = 0x00;
+            std::fwrite(&flipped, 1, 1, fp);
+            std::fclose(fp);
+        }
+        t.assert_true("corrupt promote fails closed", !offload.promote_from_nvme(id_c, out_tok, out_tgt, out_dft));
+        t.assert_equal("corrupt drop recorded", static_cast<uint64_t>(1), offload.stats().nvme_corrupt_drops);
+
+        // Oversized entry > max_nvme_bytes fails closed cleanly.
+        const std::vector<uint8_t> huge(4096, 0xFF);
+        t.assert_equal("oversized demote rejected", static_cast<uint64_t>(0),
+                       offload.demote_to_nvme(tok_b, "pol-1", -1, empty_digest, huge, {}));
+    }
+    // Destructor must clean up the owned swap directory.
+    std::error_code ec;
+    t.assert_true("owned swap dir cleaned on teardown", !std::filesystem::exists(dir, ec));
+}
+
 int main() {
     testing t;
     t.test("agent_tool_loop_branching_and_restore", test_agent_tool_loop_branching_and_restore);
@@ -450,5 +526,6 @@ int main() {
     t.test("cow_refcount_reclamation", test_cow_refcount_reclamation);
     t.test("eviction_preserves_branches_and_ancestors", test_eviction_preserves_branches_and_ancestors);
     t.test("fuzz_1500_steps", test_fuzz_1500_steps);
+    t.test("kv06_paged_offload_tiering_and_fail_closed", test_kv06_paged_offload_tiering_and_fail_closed);
     return t.summary();
 }
