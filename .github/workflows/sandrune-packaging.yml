@@ -1,0 +1,60 @@
+name: SandRunes Python Wheel Dry-Run
+
+on:
+  pull_request:
+    paths:
+      - "packaging/pypi/**"
+      - "tools/sandrune/runtime_bootstrap.py"
+      - "tools/sandrune/test_runtime_bootstrap.py"
+      - ".github/workflows/sandrune-packaging.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: packaging-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  wheel-dry-run:
+    name: Build & smoke-test wheel (no PyPI upload)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+
+      - name: Build wheel from packaging/pypi
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip setuptools wheel
+          python -m pip wheel --no-deps --no-build-isolation packaging/pypi -w dist-pypi
+          ls -lh dist-pypi/
+
+      - name: Verify zero test_*.py in wheel and smoke-test in clean venv
+        run: |
+          set -euo pipefail
+          WHEEL="$(ls dist-pypi/sandrunes-*.whl)"
+          python - <<PY
+          import zipfile
+          with zipfile.ZipFile("${WHEEL}") as zf:
+              bad = [n for n in zf.namelist() if n.split("/")[-1].startswith("test_") and n.endswith(".py")]
+              assert not bad, f"Wheel contains test files: {bad}"
+              assert any("ui_assets/index.html" in n for n in zf.namelist()), "Missing ui_assets/index.html"
+              assert any("runtime_bootstrap.py" in n for n in zf.namelist()), "Missing runtime_bootstrap.py"
+          print("WHEEL_CONTENTS_OK")
+          PY
+          python -m venv /tmp/sr-wheel-venv
+          /tmp/sr-wheel-venv/bin/pip install --no-deps "${WHEEL}"
+          /tmp/sr-wheel-venv/bin/sandrunes --help >/dev/null
+          /tmp/sr-wheel-venv/bin/sandrunes receipt --json >/dev/null
+          /tmp/sr-wheel-venv/bin/sandrunes recipes --json >/dev/null
+          /tmp/sr-wheel-venv/bin/sandrunes-bootstrap manifest >/dev/null
+          /tmp/sr-wheel-venv/bin/sandrunes-bootstrap --backend cuda --os linux --arch x86_64 --dry-run --json | grep -F "linux-x86_64-cuda"
+          echo "WHEEL_SMOKE_OK"
+
+      - name: Run runtime bootstrap unit tests
+        run: python -m unittest tools/sandrune/test_runtime_bootstrap.py -v
