@@ -4,6 +4,7 @@
 #include "ggml-vulkan-tensor-core-select.h"
 #include "ggml-vulkan-fp8-guard.h"
 #include "ggml-vulkan-autotune-hook.h"
+#include "ggml-vulkan-barrier-plan.h"
 #include "ggml-qsa.h"
 #include <charconv>
 #include <cinttypes>
@@ -2024,6 +2025,7 @@ void ggml_vk_sync_buffers(ggml_backend_vk_context* ctx, vk_context& subctx) {
 
     if (ctx) {
         ctx->prealloc_x_need_sync = ctx->prealloc_y_need_sync = ctx->prealloc_split_k_need_sync = false;
+        ctx->unsynced_has_transfer = false;
     }
 
     subctx->s->buffer->buf.pipelineBarrier(
@@ -2037,6 +2039,40 @@ void ggml_vk_sync_buffers(ggml_backend_vk_context* ctx, vk_context& subctx) {
         {},
         {}
     );
+}
+
+// KE-04: Tight compute-only barrier (memory barrier for RAW/WAW, execution-only for pure WAR).
+static void ggml_vk_sync_compute_tight(ggml_backend_vk_context * ctx, vk_context & subctx, bool memory_barrier) {
+    VK_LOG_DEBUG("ggml_vk_sync_compute_tight(mem=" << memory_barrier << ")");
+
+    if (memory_barrier) {
+        if (ctx) {
+            ctx->prealloc_x_need_sync = ctx->prealloc_y_need_sync = ctx->prealloc_split_k_need_sync = false;
+            ctx->unsynced_has_transfer = false;
+        }
+        subctx->s->buffer->buf.pipelineBarrier(
+            vk::PipelineStageFlagBits::eComputeShader,
+            vk::PipelineStageFlagBits::eComputeShader,
+            {},
+            { {
+              { vk::AccessFlagBits::eShaderWrite },
+              { vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite }
+            } },
+            {},
+            {}
+        );
+    } else {
+        // Pure WAR execution-only barrier: orders subsequent compute writes after prior compute reads
+        // without flushing or invalidating GPU caches. Preserves prealloc_*_need_sync flags.
+        subctx->s->buffer->buf.pipelineBarrier(
+            vk::PipelineStageFlagBits::eComputeShader,
+            vk::PipelineStageFlagBits::eComputeShader,
+            {},
+            {},
+            {},
+            {}
+        );
+    }
 }
 
 static void ggml_vk_reset_event(vk_context& ctx, vk::Event& event) {
@@ -2158,7 +2194,9 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
         device->subgroup_size_control && device->subgroup_min_size <= 32 &&
         n_rows >= 64 && (hsk == 64 || hsk == 128) && hsv == hsk &&
         ((k_type == GGML_TYPE_F16 && v_type == GGML_TYPE_F16) ||
-         (k_type == GGML_TYPE_Q8_0 && v_type == GGML_TYPE_Q8_0))) {
+         (k_type == GGML_TYPE_Q8_0 && v_type == GGML_TYPE_Q8_0) ||
+         (k_type == GGML_TYPE_Q4_0 && v_type == GGML_TYPE_Q4_0) ||
+         (k_type == GGML_TYPE_IQ4_NL && v_type == GGML_TYPE_IQ4_NL))) {
         result.subgroup_size = 32;
         result.row_split = 2;
         result.workgroup_size = 64;
@@ -9168,12 +9206,14 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         GGML_UNUSED(gdn_shmem);
     }
 
-    // Pad 96 states to a 128-thread workgroup for 32- and 64-lane subgroups.
+    // Pad 64/96 states to a 128-thread workgroup for 32- and 64-lane subgroups.
     if (device->subgroup_arithmetic && device->subgroup_require_full_support) {
+        ggml_vk_create_pipeline(device, device->pipeline_ssm_scan_f32_d64, "ssm_scan_64_f32", ssm_scan_subgroup_f32_len, ssm_scan_subgroup_f32_data, "main", 8, sizeof(vk_op_ssm_scan_push_constants), {1, 1, 1}, {128, device->subgroup_size, 64}, 1, true, true);
         ggml_vk_create_pipeline(device, device->pipeline_ssm_scan_f32_d96, "ssm_scan_96_f32", ssm_scan_subgroup_f32_len, ssm_scan_subgroup_f32_data, "main", 8, sizeof(vk_op_ssm_scan_push_constants), {1, 1, 1}, {128, device->subgroup_size, 96}, 1, true, true);
         ggml_vk_create_pipeline(device, device->pipeline_ssm_scan_f32_d128, "ssm_scan_128_f32", ssm_scan_subgroup_f32_len, ssm_scan_subgroup_f32_data, "main", 8, sizeof(vk_op_ssm_scan_push_constants), {1, 1, 1}, {128, device->subgroup_size, 128}, 1, true, true);
         ggml_vk_create_pipeline(device, device->pipeline_ssm_scan_f32_d256, "ssm_scan_256_f32", ssm_scan_subgroup_f32_len, ssm_scan_subgroup_f32_data, "main", 8, sizeof(vk_op_ssm_scan_push_constants), {1, 1, 1}, {256, device->subgroup_size, 256}, 1, true, true);
     } else {
+        ggml_vk_create_pipeline(device, device->pipeline_ssm_scan_f32_d64, "ssm_scan_64_f32", ssm_scan_f32_len, ssm_scan_f32_data, "main", 8, sizeof(vk_op_ssm_scan_push_constants), {1, 1, 1}, {128, device->subgroup_size, 64}, 1, true, true);
         ggml_vk_create_pipeline(device, device->pipeline_ssm_scan_f32_d96, "ssm_scan_96_f32", ssm_scan_f32_len, ssm_scan_f32_data, "main", 8, sizeof(vk_op_ssm_scan_push_constants), {1, 1, 1}, {128, device->subgroup_size, 96}, 1, true, true);
         ggml_vk_create_pipeline(device, device->pipeline_ssm_scan_f32_d128, "ssm_scan_128_f32", ssm_scan_f32_len, ssm_scan_f32_data, "main", 8, sizeof(vk_op_ssm_scan_push_constants), {1, 1, 1}, {128, device->subgroup_size, 128}, 1, true, true);
         ggml_vk_create_pipeline(device, device->pipeline_ssm_scan_f32_d256, "ssm_scan_256_f32", ssm_scan_f32_len, ssm_scan_f32_data, "main", 8, sizeof(vk_op_ssm_scan_push_constants), {1, 1, 1}, {256, device->subgroup_size, 256}, 1, true, true);
@@ -9186,6 +9226,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         device->properties.limits.maxComputeWorkGroupInvocations >= GGML_VK_SSM_PREFILL_WG_SIZE &&
         device->properties.limits.maxComputeWorkGroupSize[0] >= GGML_VK_SSM_PREFILL_WG_SIZE) {
         const uint32_t max_shmem = device->properties.limits.maxComputeSharedMemorySize;
+        if (ggml_vk_ssm_scan_prefill_shmem_size<64>() <= max_shmem) {
+            ggml_vk_create_pipeline(device, device->pipeline_ssm_scan_prefill_f32_d64, "ssm_scan_prefill_d64_f32", ssm_scan_prefill_f32_len, ssm_scan_prefill_f32_data, "main", 8, sizeof(vk_op_ssm_scan_push_constants), {1, 1, 1},
+                {GGML_VK_SSM_PREFILL_WG_SIZE, 64, ggml_vk_ssm_scan_prefill_tokens(64), ggml_vk_ssm_scan_prefill_lpr(64), GGML_VK_SSM_PREFILL_R}, 1, true, true);
+        }
         if (ggml_vk_ssm_scan_prefill_shmem_size<96>() <= max_shmem) {
             ggml_vk_create_pipeline(device, device->pipeline_ssm_scan_prefill_f32_d96, "ssm_scan_prefill_d96_f32", ssm_scan_prefill_f32_len, ssm_scan_prefill_f32_data, "main", 8, sizeof(vk_op_ssm_scan_push_constants), {1, 1, 1},
                 {GGML_VK_SSM_PREFILL_WG_SIZE, 96, ggml_vk_ssm_scan_prefill_tokens(96), ggml_vk_ssm_scan_prefill_lpr(96), GGML_VK_SSM_PREFILL_R}, 1, true, true);
@@ -9539,9 +9583,10 @@ struct ggml_vk_tier13_stats {
 };
 
 struct ggml_vk_tier13_device_state {
-    bool tc_select_enabled = false;
-    bool fp8_guard_enabled = false;
-    bool autotune_loaded   = false;
+    bool tc_select_enabled   = false;
+    bool fp8_guard_enabled   = false;
+    bool autotune_loaded     = false;
+    bool fa_autotune_enabled = true;
     ggml_vk_tc::tc_device_caps tc_caps {};
     ggml_vk_fp8::device_caps_t fp8_caps {};
     std::string vendor_slug;
@@ -9837,6 +9882,9 @@ static void ggml_vk_tier13_init_device(
                 db_path.c_str(), err.c_str());
         }
     }
+
+    const char * fa_at_disable = std::getenv("GGML_VK_DISABLE_FA_AUTOTUNE");
+    state->fa_autotune_enabled = !(fa_at_disable != nullptr && fa_at_disable[0] == '1' && fa_at_disable[1] == '\0');
 
     if (state->tc_select_enabled || state->fp8_guard_enabled || state->autotune_loaded) {
         std::lock_guard<std::mutex> lock(g_vk_tier13_mtx);
@@ -10163,6 +10211,63 @@ static const char * ggml_vk_tier13_query_mmv(
             hit->speedup_pct);
     }
     return hit->config.pipeline_name.empty() ? nullptr : hit->config.pipeline_name.c_str();
+}
+
+static ggml_vk_autotune::fa_dispatch_override ggml_vk_tier13_query_fa_override(
+        const vk_device &           device,
+        const vk_fa_tuning_params & cur,
+        ggml_type                   k_type,
+        ggml_type                   v_type,
+        uint32_t                    n_rows,
+        uint32_t                    n_kv,
+        uint32_t                    hsk,
+        bool                        is_short_q_agx,
+        uint32_t                    default_split_k,
+        uint32_t                    max_split_k) {
+    ggml_vk_autotune::fa_dispatch_override out {};
+    out.block_rows = cur.block_rows;
+    out.block_cols = cur.block_cols;
+    out.split_k    = default_split_k;
+
+    const auto state = ggml_vk_tier13_get_state(device->idx);
+    if (!state || !state->autotune_loaded || !state->fa_autotune_enabled) {
+        return out;
+    }
+
+    const bool is_hk = ggml_vk_is_honeykrisp(device->driver_id);
+    out = ggml_vk_autotune::select_fa_dispatch_override(
+        state->autotune_db,
+        state->vendor_slug,
+        state->device_id_hex,
+        state->driver_version_str,
+        ggml_type_name(k_type),
+        ggml_type_name(v_type),
+        static_cast<int64_t>(n_rows),
+        static_cast<int64_t>(n_kv),
+        static_cast<int64_t>(hsk),
+        cur.path == FA_COOPMAT1,
+        cur.path == FA_COOPMAT2,
+        is_hk,
+        is_short_q_agx,
+        cur.block_rows,
+        cur.block_cols,
+        cur.row_split,
+        default_split_k,
+        max_split_k,
+        &state->autotune_counters);
+
+    if (out.hit && (out.tile_overridden || (out.split_k_valid && out.split_k != default_split_k))) {
+        const std::string key = "atfa:" + std::string(ggml_type_name(k_type)) + ":" +
+                                std::string(ggml_type_name(v_type)) + ":" +
+                                std::to_string(n_rows) + "x" + std::to_string(n_kv) + "x" + std::to_string(hsk);
+        if (ggml_vk_tier13_log_once(state, key)) {
+            GGML_LOG_INFO("ggml_vulkan: KV-09 SANDRUNE_AUTOTUNE_DB apply FA Br=%u->%u Bc=%u->%u split_k=%u->%u kv=%s/%s shape=%ux%ux%u\n",
+                cur.block_rows, out.block_rows, cur.block_cols, out.block_cols,
+                default_split_k, out.split_k,
+                ggml_type_name(k_type), ggml_type_name(v_type), n_rows, n_kv, hsk);
+        }
+    }
+    return out;
 }
 
 vk_device ggml_vk_get_device(size_t idx) {
@@ -17302,6 +17407,32 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         aligned = fa_aligned(tuning_params);
     }
 
+    // KV-09: Fail-closed FlashAttention autotune DB tile override (guarded by device shmem support).
+    ggml_vk_autotune::fa_dispatch_override fa_at_override {};
+    if (!use_sparse && !use_prokv && fp8.mode == FA_FP8_NONE && !tuning_params.flip) {
+        fa_at_override = ggml_vk_tier13_query_fa_override(
+            ctx->device, tuning_params, k_type_eff, v_type_eff,
+            N, KV, HSK, N <= max_gqa, 1u, 32u);
+        if (fa_at_override.tile_overridden) {
+            vk_fa_tuning_params cand = tuning_params;
+            cand.block_rows = fa_at_override.block_rows;
+            cand.block_cols = fa_at_override.block_cols;
+            bool shmem_ok = false;
+            if (cand.path == FA_SCALAR) {
+                shmem_ok = ggml_vk_flash_attn_scalar_shmem_support(ctx->device, cand, HSK, HSV, f32acc, k_type_eff, v_type_eff);
+            } else if (cand.path == FA_COOPMAT1) {
+                shmem_ok = ggml_vk_flash_attn_coopmat_shmem_support(ctx->device, cand, HSK, HSV, f32acc, k_type_eff, v_type_eff);
+            } else if (cand.path == FA_COOPMAT2) {
+                shmem_ok = true;
+            }
+            if (shmem_ok) {
+                tuning_params = cand;
+                alignment = tuning_params.block_cols;
+                aligned = fa_aligned(tuning_params);
+            }
+        }
+    }
+
     // Need to use the coopmat2 variant that clamps loads when HSK/HSV aren't sufficiently aligned.
     if (((HSK | HSV) % 16) != 0 && tuning_params.path == FA_COOPMAT2) {
         aligned = false;
@@ -17442,6 +17573,10 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         if (total_wgs_no_split < shader_core_count * 2) {
             split_k = shader_core_count * 2 / total_wgs_no_split;
         }
+    }
+
+    if (!use_sparse && fa_at_override.split_k_valid && !xe_fa_opt) {
+        split_k = fa_at_override.split_k;
     }
 
     if (!use_sparse && split_k > 1 && N <= max_gqa &&
@@ -18738,7 +18873,9 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const 
     case GGML_OP_SSM_SCAN:
         if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
             const uint32_t d_state = src0->ne[0];
-            if (d_state == 96) {
+            if (d_state == 64) {
+                return ctx->device->pipeline_ssm_scan_f32_d64;
+            } else if (d_state == 96) {
                 return ctx->device->pipeline_ssm_scan_f32_d96;
             } else if (d_state == 128) {
                 return ctx->device->pipeline_ssm_scan_f32_d128;
@@ -20159,7 +20296,8 @@ void ggml_vk_ssm_scan(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_te
     if (vec4 && K <= 1 && n_tok >= 8) {
         vk_pipeline cm2 = d_state == 96  ? ctx->device->pipeline_ssm_scan_cm2_f32_d96 :
                           d_state == 128 ? ctx->device->pipeline_ssm_scan_cm2_f32_d128 : nullptr;
-        vk_pipeline prefill = d_state == 96  ? ctx->device->pipeline_ssm_scan_prefill_f32_d96 :
+        vk_pipeline prefill = d_state == 64  ? ctx->device->pipeline_ssm_scan_prefill_f32_d64 :
+                              d_state == 96  ? ctx->device->pipeline_ssm_scan_prefill_f32_d96 :
                               d_state == 128 ? ctx->device->pipeline_ssm_scan_prefill_f32_d128 :
                               d_state == 256 ? ctx->device->pipeline_ssm_scan_prefill_f32_d256 : nullptr;
         if (n_tok >= GGML_VK_SSM_CM2_T && cm2) {
@@ -20193,7 +20331,8 @@ void ggml_vk_ssm_scan(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_te
     if (prefill_rows) {
         elements = { CEIL_DIV(head_dim, prefill_rows), n_head, n_seq };
     } else {
-        const uint32_t num_subgroups = (d_state == 96 ? 128 : d_state) / ctx->device->subgroup_size;
+        const uint32_t block_size = d_state == 256 ? 256 : 128;
+        const uint32_t num_subgroups = block_size / ctx->device->subgroup_size;
         elements = { CEIL_DIV(n_head * head_dim, num_subgroups), n_seq, 1 };
     }
 
@@ -22618,13 +22757,13 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
         // there is no auxiliary memory use, it shouldn't be necessary to call ggml_vk_sync_buffers
         // outside of this logic. When a node uses one of the prealloc buffers for something like
         // dequantization or split_k, additional synchronization is needed between those passes.
-        bool need_sync = false;
+        // Check whether "node" requires synchronization, classifying RAW, WAW, and pure WAR hazards.
+        static const bool disable_tight_barriers = ggml_vk_barrier::is_tight_barriers_disabled_by_env();
+        ggml_vk_barrier::hazard_flags hflags {};
+        hflags.unsynced_transfer  = ctx->unsynced_has_transfer;
+        hflags.disable_tight      = disable_tight_barriers;
+        hflags.perf_logger_active = vk_perf_logger_enabled;
 
-        // Check whether "node" requires synchronization. The node requires synchronization if it
-        // overlaps in memory with another unsynchronized node and at least one of them is a write.
-        // Destination nodes are checked against both the written/read lists. Source nodes are only
-        // checked against the written list. Two nodes overlap in memory if they come from the same
-        // buffer and the tensor or view ranges overlap.
         auto const &overlaps_unsynced = [&](const ggml_tensor *node, const std::vector<const ggml_tensor *> &unsynced_nodes) -> bool {
             if (unsynced_nodes.size() == 0) {
                 return false;
@@ -22649,48 +22788,65 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
             return false;
         };
 
-        // For all fused ops, check if the destination node or any of the source
-        // nodes require synchronization.
-        for (int32_t i = 0; i < ctx->num_additional_fused_ops + 1 && !need_sync; ++i) {
+        // For all fused ops, classify RAW, WAW, WAR, and transfer-op hazards.
+        for (int32_t i = 0; i < ctx->num_additional_fused_ops + 1; ++i) {
             const ggml_tensor *cur_node = cgraph->nodes[node_idx + i];
-            // If the node actually writes to memory, then check if it needs to sync
+            if (cur_node->op == GGML_OP_CONV_3D && cur_node->src[0] && ggml_is_empty(cur_node->src[0])) {
+                hflags.cur_uses_transfer = true;
+            }
             if (ctx->fused_ops_write_mask & (1 << i)) {
-                if (overlaps_unsynced(cur_node, ctx->unsynced_nodes_read) || overlaps_unsynced(cur_node, ctx->unsynced_nodes_written)) {
-                    need_sync = true;
-                    break;
+                if (!hflags.need_war && overlaps_unsynced(cur_node, ctx->unsynced_nodes_read)) {
+                    hflags.need_war = true;
+                }
+                if (!hflags.need_waw && overlaps_unsynced(cur_node, ctx->unsynced_nodes_written)) {
+                    hflags.need_waw = true;
                 }
             }
             if (cur_node->op == GGML_OP_CHECKED_FINITE && cur_node->src[1]) {
-                if (overlaps_unsynced(cur_node->src[1], ctx->unsynced_nodes_read) ||
-                    overlaps_unsynced(cur_node->src[1], ctx->unsynced_nodes_written)) {
-                    need_sync = true;
-                    break;
+                if (!hflags.need_war && overlaps_unsynced(cur_node->src[1], ctx->unsynced_nodes_read)) {
+                    hflags.need_war = true;
+                }
+                if (!hflags.need_waw && overlaps_unsynced(cur_node->src[1], ctx->unsynced_nodes_written)) {
+                    hflags.need_waw = true;
                 }
             }
-            for (uint32_t j = 0; j < GGML_MAX_SRC; ++j) {
+            for (uint32_t j = 0; j < GGML_MAX_SRC && !hflags.need_raw; ++j) {
                 if (!cur_node->src[j]) {
                     continue;
                 }
                 if (overlaps_unsynced(cur_node->src[j], ctx->unsynced_nodes_written)) {
-                    need_sync = true;
-                    break;
+                    hflags.need_raw = true;
                 }
             }
         }
 
-        if (need_sync) {
+        const ggml_vk_barrier::barrier_decision bdec = ggml_vk_barrier::classify_graph_barrier(hflags);
+        if (bdec.kind != ggml_vk_barrier::barrier_kind::NONE) {
             if (vk_enable_sync_logger) {
                 std::cerr <<  "sync" << std::endl;
             }
-            ctx->unsynced_nodes_written.clear();
-            ctx->unsynced_nodes_read.clear();
-            ggml_vk_sync_buffers(ctx, compute_ctx);
+            if (bdec.clear_unsynced_writes) {
+                ctx->unsynced_nodes_written.clear();
+            }
+            if (bdec.clear_unsynced_reads) {
+                ctx->unsynced_nodes_read.clear();
+            }
+            if (bdec.kind == ggml_vk_barrier::barrier_kind::COMPUTE_WAR_EXEC_ONLY) {
+                ggml_vk_sync_compute_tight(ctx, compute_ctx, /*memory_barrier=*/false);
+            } else if (bdec.kind == ggml_vk_barrier::barrier_kind::COMPUTE_MEMORY) {
+                ggml_vk_sync_compute_tight(ctx, compute_ctx, /*memory_barrier=*/true);
+            } else {
+                ggml_vk_sync_buffers(ctx, compute_ctx);
+            }
 
             if (vk_perf_logger_enabled && vk_perf_logger_concurrent) {
                 ctx->query_node_idx[ctx->query_idx] = node_idx;
                 compute_ctx->s->buffer->buf.writeTimestamp(vk::PipelineStageFlagBits::eAllCommands, ctx->query_pool, ctx->query_idx++);
                 ggml_vk_sync_buffers(ctx, compute_ctx);
             }
+        }
+        if (hflags.cur_uses_transfer) {
+            ctx->unsynced_has_transfer = true;
         }
         // Add all fused nodes to the unsynchronized lists.
         for (int32_t i = 0; i < ctx->num_additional_fused_ops + 1; ++i) {
@@ -23350,6 +23506,7 @@ void ggml_vk_graph_cleanup(ggml_backend_vk_context * ctx) {
 
     ctx->unsynced_nodes_written.clear();
     ctx->unsynced_nodes_read.clear();
+    ctx->unsynced_has_transfer = false;
     ctx->prealloc_x_need_sync = ctx->prealloc_y_need_sync = ctx->prealloc_split_k_need_sync = false;
 
     ggml_vk_command_pool_cleanup(ctx->device, ctx->compute_cmd_pool);
@@ -31013,11 +31170,11 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                     return false;
                 }
 
-                if ((d_state != 96 && d_state != 128 && d_state != 256) || head_dim % 16 != 0) {
+                if ((d_state != 64 && d_state != 96 && d_state != 128 && d_state != 256) || head_dim % 16 != 0) {
                     return false;
                 }
 
-                size_t shmem_size = (d_state == 96 ? 128 : d_state) * sizeof(float);
+                size_t shmem_size = (d_state == 256 ? 256 : 128) * sizeof(float);
 
                 if (shmem_size > device->properties.limits.maxComputeSharedMemorySize) {
                     return false;

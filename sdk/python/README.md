@@ -1,4 +1,4 @@
-# SandRunes Python SDK (`sandrunes`)
+# SandRunes Python SDK (`sandrunes-sdk`)
 
 Zero-dependency Python 3.10+ client for local and Fleet Mesh SandRunes inference servers (OpenAI, Anthropic, Ollama, and Mesh endpoints).
 
