@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import atexit
+from collections import OrderedDict
 import hashlib
 import hmac
 import http.client
@@ -11,6 +13,7 @@ import json
 import math
 import os
 from pathlib import Path
+import queue
 import re
 import signal
 import socket
@@ -42,6 +45,7 @@ except Exception as _mesh_exc:  # noqa: silent-swallow
 
 MCP_PROTOCOL_VERSION = "2025-03-26"
 MCP_MAX_SERVERS, MCP_MAX_TOOLS_RETURN = 32, 64
+MCP_MAX_STDIO_SESSIONS = 16
 MCP_MAX_WIRE_BYTES, MCP_MAX_RESULT_BYTES, MCP_MAX_ARGS_BYTES = 1024 * 1024, 32768, 65536
 MCP_DEFAULT_TIMEOUT_S, MCP_MAX_TIMEOUT_S = 10.0, 60.0
 
@@ -460,52 +464,252 @@ def _extract_rpc_result(msg: dict[str, Any]) -> Any:
     return msg.get("result")
 
 
+_StdioPoolKey = tuple[str, tuple[str, ...], tuple[tuple[str, str], ...]]
+
+
+class _DeadSessionError(RuntimeError):
+    """Raised when a pooled stdio MCP session died before or during an exchange."""
+
+
+def _is_eof_error(exc: BaseException) -> bool:
+    if isinstance(exc, (BrokenPipeError, EOFError)):
+        return True
+    msg = str(exc)
+    return "closed stdout unexpectedly" in msg or "truncated MCP stdio" in msg
+
+
+class _StdioSession:
+    def __init__(self, key: _StdioPoolKey, entry: dict[str, Any], child_env: dict[str, str], pool: _StdioSessionPool) -> None:
+        self._key = key
+        self._name = str(entry["name"])
+        self._pool = pool
+        self._lock = threading.Lock()
+        self._close_lock = threading.Lock()
+        self._closed = False
+        self._initialized = False
+        self._next_id = 2
+        self._queue: queue.Queue[tuple[dict[str, Any] | None, BaseException | None]] = queue.Queue()
+        self._proc = subprocess.Popen(
+            entry["command"],
+            env=child_env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        self._reader = threading.Thread(target=self._reader_loop, daemon=True)
+        self._reader.start()
+
+    def _reader_loop(self) -> None:
+        stdout = self._proc.stdout
+        if stdout is None:
+            self._queue.put((None, RuntimeError("MCP stdio pipes unavailable")))
+            return
+        while not self._closed:
+            try:
+                msg = _read_stdio_jsonrpc_message(stdout)
+            except Exception as exc:  # noqa: silent-swallow
+                self._queue.put((None, exc))
+                return
+            self._queue.put((msg, None))
+
+    def is_alive(self) -> bool:
+        return not self._closed and self._proc.poll() is None
+
+    def is_busy(self) -> bool:
+        return self._lock.locked()
+
+    def close(self) -> None:
+        with self._close_lock:
+            if self._closed:
+                return
+            self._closed = True
+        proc = self._proc
+        if proc.poll() is None:
+            try:
+                if os.name == "posix":
+                    os.killpg(proc.pid, signal.SIGKILL)
+                else:
+                    proc.kill()
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+            try:
+                proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                pass
+        if threading.current_thread() is not self._reader:
+            self._reader.join(timeout=1.0)
+        if proc.stdin is not None:
+            try:
+                proc.stdin.close()
+            except (OSError, ValueError):
+                pass
+        if proc.stdout is not None and not self._reader.is_alive():
+            try:
+                proc.stdout.close()
+            except (OSError, ValueError):
+                pass
+
+    def _fail_and_close(self, exc: Any, secrets_list: list[str], *, as_timeout: bool = False, as_dead: bool = False) -> None:
+        self.close()
+        self._pool.evict(self._key, self)
+        safe = _safe_error_text(exc, secrets_list, 300)
+        if as_dead:
+            raise _DeadSessionError(safe) from None
+        if as_timeout:
+            raise TimeoutError(safe) from None
+        raise RuntimeError(safe) from None
+
+    def _write_json_locked(self, payload: dict[str, Any]) -> None:
+        stdin = self._proc.stdin
+        if stdin is None:
+            raise BrokenPipeError("MCP stdio pipes unavailable")
+        stdin.write((json.dumps(payload) + "\n").encode("utf-8"))
+        stdin.flush()
+
+    def _recv_for_id_locked(self, expected_id: int, deadline: float, secrets_list: list[str], *, dead_on_eof: bool) -> dict[str, Any]:
+        while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                self._fail_and_close(f"MCP stdio server {self._name!r} timed out", secrets_list, as_timeout=True)
+            try:
+                msg, exc = self._queue.get(timeout=rem)
+            except queue.Empty:
+                self._fail_and_close(f"MCP stdio server {self._name!r} timed out", secrets_list, as_timeout=True)
+            if exc is not None:
+                self._fail_and_close(exc, secrets_list, as_dead=dead_on_eof and _is_eof_error(exc))
+            if isinstance(msg, dict) and msg.get("id") == expected_id:
+                return msg
+
+    def _initialize_locked(self, deadline: float, secrets_list: list[str]) -> None:
+        try:
+            self._write_json_locked({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": _init_params()})
+        except (BrokenPipeError, OSError, ValueError) as exc:
+            self._fail_and_close(exc, secrets_list)
+        init_msg = self._recv_for_id_locked(1, deadline, secrets_list, dead_on_eof=False)
+        if "error" in init_msg:
+            self._fail_and_close(f"MCP initialize failed: {init_msg['error']}", secrets_list)
+        try:
+            self._write_json_locked({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}})
+        except (BrokenPipeError, OSError, ValueError) as exc:
+            self._fail_and_close(exc, secrets_list)
+        self._initialized = True
+
+    def _drain_stale_locked(self, secrets_list: list[str]) -> None:
+        while True:
+            try:
+                _msg, exc = self._queue.get_nowait()
+            except queue.Empty:
+                return
+            if exc is not None:
+                self._fail_and_close(exc, secrets_list, as_dead=True)
+
+    def call(self, method: str, params: dict[str, Any], deadline: float, secrets_list: list[str]) -> Any:
+        rem = deadline - time.monotonic()
+        if rem <= 0 or not self._lock.acquire(timeout=rem):
+            raise TimeoutError(_safe_error_text(f"MCP stdio server {self._name!r} timed out", secrets_list, 300))
+        try:
+            if self._closed:
+                raise _DeadSessionError("MCP stdio session closed")
+            if not self._initialized:
+                self._initialize_locked(deadline, secrets_list)
+            else:
+                self._drain_stale_locked(secrets_list)
+            req_id = self._next_id
+            self._next_id += 1
+            try:
+                self._write_json_locked({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
+            except (BrokenPipeError, OSError, ValueError) as exc:
+                self._fail_and_close(exc, secrets_list, as_dead=True)
+            msg = self._recv_for_id_locked(req_id, deadline, secrets_list, dead_on_eof=True)
+            try:
+                return _extract_rpc_result(msg)
+            except Exception as exc:  # noqa: silent-swallow
+                raise RuntimeError(_safe_error_text(exc, secrets_list, 300)) from None
+        finally:
+            self._lock.release()
+
+
+class _StdioSessionPool:
+    def __init__(self, max_sessions: int = MCP_MAX_STDIO_SESSIONS) -> None:
+        self._max_sessions = max_sessions
+        self._lock = threading.Lock()
+        self._sessions: OrderedDict[_StdioPoolKey, _StdioSession] = OrderedDict()
+
+    def acquire(self, key: _StdioPoolKey, entry: dict[str, Any], child_env: dict[str, str]) -> tuple[_StdioSession, bool]:
+        stale: list[_StdioSession] = []
+        with self._lock:
+            existing = self._sessions.get(key)
+            if existing is not None:
+                if existing.is_alive():
+                    self._sessions.move_to_end(key)
+                    return existing, True
+                del self._sessions[key]
+                stale.append(existing)
+        for sess in stale:
+            sess.close()
+
+        candidate = _StdioSession(key, entry, child_env, self)
+        evicted: list[_StdioSession] = []
+        with self._lock:
+            existing = self._sessions.get(key)
+            if existing is not None and existing.is_alive():
+                self._sessions.move_to_end(key)
+                evicted.append(candidate)
+                chosen, reused = existing, True
+            else:
+                if existing is not None:
+                    del self._sessions[key]
+                    evicted.append(existing)
+                while len(self._sessions) >= self._max_sessions:
+                    evict_key = next((k for k, s in self._sessions.items() if not s.is_busy()), next(iter(self._sessions)))
+                    evicted.append(self._sessions.pop(evict_key))
+                self._sessions[key] = candidate
+                chosen, reused = candidate, False
+        for sess in evicted:
+            sess.close()
+        return chosen, reused
+
+    def evict(self, key: _StdioPoolKey, session: _StdioSession) -> None:
+        with self._lock:
+            if self._sessions.get(key) is session:
+                del self._sessions[key]
+
+    def close_all(self) -> None:
+        with self._lock:
+            sessions = list(self._sessions.values())
+            self._sessions.clear()
+        for sess in sessions:
+            sess.close()
+
+
+_STDIO_POOL = _StdioSessionPool()
+
+
+def close_stdio_sessions() -> None:
+    _STDIO_POOL.close_all()
+
+
+atexit.register(close_stdio_sessions)
+
+
 def _stdio_rpc_exchange(entry: dict[str, Any], method: str, params: dict[str, Any], *, timeout_s: float) -> Any:
     secrets_list = _collect_server_secrets(entry)
     child_env = {k: os.environ[k] for k in _SAFE_BASE_ENV_KEYS if k in os.environ}
     child_env.update(entry.get("env") or {})
+    key: _StdioPoolKey = (entry["name"], tuple(entry["command"]), tuple(sorted(child_env.items())))
     deadline = time.monotonic() + max(0.2, min(float(timeout_s), MCP_MAX_TIMEOUT_S))
-    result_box: dict[str, Any] = {}
-    done = threading.Event()
-    with subprocess.Popen(entry["command"], env=child_env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True) as proc:
-        def _worker() -> None:
-            try:
-                if proc.stdin is None or proc.stdout is None:
-                    raise RuntimeError("MCP stdio pipes unavailable")
-                proc.stdin.write((json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": _init_params()}) + "\n").encode("utf-8"))
-                proc.stdin.flush()
-                while (msg := _read_stdio_jsonrpc_message(proc.stdout)).get("id") != 1:
-                    pass
-                if "error" in msg:
-                    raise RuntimeError(f"MCP initialize failed: {msg['error']}")
-                proc.stdin.write((json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}) + "\n").encode("utf-8"))
-                proc.stdin.write((json.dumps({"jsonrpc": "2.0", "id": 2, "method": method, "params": params}) + "\n").encode("utf-8"))
-                proc.stdin.flush()
-                while (msg := _read_stdio_jsonrpc_message(proc.stdout)).get("id") != 2:
-                    pass
-                result_box["result"] = _extract_rpc_result(msg)
-            except Exception as exc:  # noqa: silent-swallow
-                result_box["error"] = _safe_error_text(exc, secrets_list, 300)
-            finally:
-                done.set()
-
-        threading.Thread(target=_worker, daemon=True).start()
+    for attempt in range(2):
+        session, reused = _STDIO_POOL.acquire(key, entry, child_env)
         try:
-            if not done.wait(max(0.05, deadline - time.monotonic())):
-                raise TimeoutError(f"MCP stdio server {entry['name']!r} timed out")
-            if "error" in result_box:
-                raise RuntimeError(result_box["error"])
-            return result_box.get("result")
-        finally:
-            if proc.poll() is None:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL) if os.name == "posix" else proc.kill()
-                except ProcessLookupError:
-                    pass
-                try:
-                    proc.wait(timeout=1.0)
-                except subprocess.TimeoutExpired:
-                    pass
+            return session.call(method, params, deadline, secrets_list)
+        except _DeadSessionError as exc:
+            _STDIO_POOL.evict(key, session)
+            session.close()
+            if reused and attempt == 0:
+                continue
+            raise RuntimeError(_safe_error_text(exc, secrets_list, 300)) from None
+    raise RuntimeError(_safe_error_text("MCP stdio session retry exhausted", secrets_list, 300))
 
 
 def _set_resp_sock_timeout(resp: http.client.HTTPResponse, deadline: float) -> None:
