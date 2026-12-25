@@ -11,7 +11,7 @@ from setuptools.command.build_py import build_py
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[1]
 TOOLS_SRC = REPO_ROOT / "tools" / "sandrune"
-SUBDIRS = ("evolve", "design_space", "recipes", "ui_assets", "packaging")
+SUBDIRS = ("evolve", "design_space", "recipes", "ui_assets", "packaging", "verifiers", "receipts", "lab")
 SCRIPTS = ("sandrune", "sandrunes", "sandrune-tui", "sandrunes-tui")
 
 
