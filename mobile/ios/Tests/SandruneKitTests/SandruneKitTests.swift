@@ -346,7 +346,7 @@ final class SandruneKitTests: XCTestCase {
             XCTAssertTrue(SandruneModelItem.validateGGUFMagic(try SandruneModelItem.readGGUFMagicHeader(from: stagedURL)))
         }
         vm.loadedModelID = imported?.id
-        XCTAssertNil(await vm.importLocalModel(from: symURL))
+        if await vm.importLocalModel(from: symURL) != nil { XCTFail("Expected nil while model loaded") }
         XCTAssertTrue(vm.statusError?.lowercased().contains("unload") == true)
 
         let restartedVM = SandruneMobileViewModel(models: SandruneModelItem.sampleCatalog, modelsDirectory: stagingDir)
@@ -361,7 +361,7 @@ final class SandruneKitTests: XCTestCase {
         let badVM = SandruneMobileViewModel(models: SandruneModelItem.sampleCatalog, modelsDirectory: workDir.appendingPathComponent("staged"))
         let url = workDir.appendingPathComponent("fake-model.gguf")
         try Data("NOT_GGUF_PAYLOAD".utf8).write(to: url)
-        XCTAssertNil(await badVM.importLocalModel(from: url))
+        if await badVM.importLocalModel(from: url) != nil { XCTFail("Expected nil for invalid GGUF magic") }
         XCTAssertTrue(badVM.statusError?.lowercased().contains("magic") == true)
     }
 
@@ -376,11 +376,11 @@ final class SandruneKitTests: XCTestCase {
         for (name, expect) in [("weights.bin", ".gguf"), ("..evil.gguf", "filename")] {
             let url = workDir.appendingPathComponent(name)
             try ggufBytes.write(to: url)
-            XCTAssertNil(await badVM.importLocalModel(from: url))
+            if await badVM.importLocalModel(from: url) != nil { XCTFail("Expected nil for \(name)") }
             XCTAssertTrue(badVM.statusError?.lowercased().contains(expect) == true, name)
         }
         try ggufBytes.write(to: workDir.appendingPathComponent("escape.gguf"))
-        XCTAssertNil(await badVM.importLocalModel(from: URL(fileURLWithPath: "\(nestedDir.path)/../escape.gguf")))
+        if await badVM.importLocalModel(from: URL(fileURLWithPath: "\(nestedDir.path)/../escape.gguf")) != nil { XCTFail("Expected nil for traversal path") }
         XCTAssertTrue(badVM.statusError?.lowercased().contains("traversal") == true)
         for bad in ["../escape.gguf", "..hidden.gguf", "sub/model.gguf", "sub\\model.gguf", "bad\u{0001}model.gguf", ".gguf", "   ", "model.bin"] {
             XCTAssertThrowsError(try SandruneModelItem.sanitizeImportedFilename(bad))
