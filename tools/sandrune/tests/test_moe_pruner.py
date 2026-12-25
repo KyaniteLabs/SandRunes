@@ -1124,7 +1124,7 @@ class TestSourceHygiene(unittest.TestCase):
         self.assertNotIn("def _sinkhorn", text.lower())
         body = text.lower().replace("deepselect expander routing are falsified", "")
         self.assertNotIn("deepselect", body)
-        test_src = (REPO_ROOT / "tools/sandrune/test_moe_pruner.py").read_bytes()
+        test_src = (REPO_ROOT / "tools/sandrune/tests/test_moe_pruner.py").read_bytes()
         self.assertTrue(all(b < 128 for b in test_src))
 
 
