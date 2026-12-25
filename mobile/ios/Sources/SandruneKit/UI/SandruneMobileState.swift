@@ -947,6 +947,7 @@ public final class SandruneMobileViewModel: ObservableObject {
             if !peer.gpu.isEmpty { existing.gpu = peer.gpu }
             if !peer.models.isEmpty { existing.models = peer.models }
             if !peer.activeModel.isEmpty { existing.activeModel = peer.activeModel }
+            existing.modelProbeError = peer.modelProbeError
             existing.latencyMs = peer.latencyMs ?? existing.latencyMs
             existing.isOnline = peer.isOnline
             existing.authRequired = peer.authRequired || existing.authRequired
