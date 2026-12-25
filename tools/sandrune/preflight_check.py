@@ -23,15 +23,42 @@ from __future__ import annotations
 import argparse
 import ast
 import concurrent.futures
+import hashlib
 import os
 import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
+_REAL_REPO = REPO
+_TOOLS_DIR = Path(__file__).resolve().parent
+if str(_TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(_TOOLS_DIR))
+import _core  # noqa: E402
+
+CACHE_PATH = Path.home() / ".cache" / "sandrune" / "preflight_v1.json"
+CACHE_SCHEMA = "sandrune.preflight_cache.v1"
+_AST_CACHE_LOCK = threading.Lock()
+_AST_CACHE: dict[Path, tuple[str, list[str], ast.AST]] = {}
+
+
+def _parse_py_cached(path: Path) -> tuple[str, list[str], ast.AST]:
+    """Read and ast.parse a Python file once per preflight invocation."""
+    key = path.resolve()
+    with _AST_CACHE_LOCK:
+        cached = _AST_CACHE.get(key)
+    if cached is not None:
+        return cached
+    src = path.read_text(encoding="utf-8")
+    tree = ast.parse(src, filename=str(path))
+    entry = (src, src.splitlines(), tree)
+    with _AST_CACHE_LOCK:
+        _AST_CACHE[key] = entry
+    return entry
 # Pre-existing pyflakes deferred cleanup list (kept empty; all files must pass cleanly).
 PYFLAKES_PENDING_CLEANUP: tuple[str, ...] = ()
 
@@ -237,19 +264,22 @@ def _has_assigned_result_guard(fn: ast.FunctionDef | None, max_stmt_idx: int, so
 
 
 def check_python_syntax_and_lint(errors: list[str], require_tools: bool = False, strict: bool = False) -> None:
-    for p in PY_FILES:
-        try:
-            ast.parse(p.read_text(encoding="utf-8"), filename=str(p))
-        except SyntaxError as exc:
-            fail(errors, f"Python syntax error in {p.relative_to(REPO)}: {exc}")
-            return
-    ok(f"Python AST parse ({len(PY_FILES)} auto-discovered files)")
-
     if shutil.which("pyflakes"):
         cmd = ["pyflakes"]
     elif shutil.which("uv"):
         cmd = ["uv", "run", "--no-project", "--with", "pyflakes", "pyflakes"]
     else:
+        parse_errs = []
+        for p in PY_FILES:
+            try:
+                _parse_py_cached(p)
+            except SyntaxError as exc:
+                parse_errs.append(f"Python syntax error in {p.relative_to(REPO)}: {exc}")
+                break
+        if parse_errs:
+            fail(errors, parse_errs[0])
+            return
+        ok(f"Python AST parse ({len(PY_FILES)} auto-discovered files)")
         msg = "pyflakes not available on PATH and uv not found"
         if require_tools:
             fail(errors, msg)
@@ -265,11 +295,22 @@ def check_python_syntax_and_lint(errors: list[str], require_tools: bool = False,
         str(p) for p in PY_FILES
         if not strict and str(p.relative_to(REPO)).replace("\\", "/") in PYFLAKES_PENDING_CLEANUP
     ]
-    res = run([*cmd, *strict_files])
-    if res.returncode != 0:
-        fail(errors, f"pyflakes failed:\n{res.stdout}{res.stderr}".strip())
+    if cmd == ["pyflakes"] and len(strict_files) >= 32:
+        n_shards = min(4, os.cpu_count() or 4)
+        shards = [strict_files[i::n_shards] for i in range(n_shards)]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=n_shards) as pool:
+            results = list(pool.map(lambda sh: run([*cmd, *sh]), shards))
+        bad_out = "\n".join((r.stdout + r.stderr).strip() for r in results if r.returncode != 0).strip()
+        if bad_out:
+            fail(errors, f"pyflakes failed:\n{bad_out}")
+        else:
+            ok(f"Python AST parse & pyflakes clean ({len(strict_files)} files)")
     else:
-        ok(f"pyflakes clean ({len(strict_files)} files)")
+        res = run([*cmd, *strict_files])
+        if res.returncode != 0:
+            fail(errors, f"pyflakes failed:\n{res.stdout}{res.stderr}".strip())
+        else:
+            ok(f"Python AST parse & pyflakes clean ({len(strict_files)} files)")
     if deferred_files:
         dres = run([*cmd, *deferred_files])
         if dres.returncode != 0:
@@ -1425,9 +1466,8 @@ def check_shift_left_v1_guardrails(errors: list[str]) -> None:
     cli_path = REPO / "tools/sandrune/sandrune"
     env_doc = REPO / "docs/sandrune/ENV-VARS.md"
     if cli_path.is_file() and env_doc.is_file():
-        cli_txt = cli_path.read_text(encoding="utf-8")
+        cli_txt, _, cli_ast = _parse_py_cached(cli_path)
         doc_txt = env_doc.read_text(encoding="utf-8")
-        cli_ast = ast.parse(cli_txt, filename=str(cli_path))
         ov_vars: set[str] = set()
         dis_pfx: tuple[str, ...] = ()
         for node in ast.walk(cli_ast):
@@ -1488,6 +1528,7 @@ def check_shift_left_v1_guardrails(errors: list[str]) -> None:
 
     # 7. Zero broad silent exception swallows in ALL non-test Python files under tools/sandrune/ (#289).
     swallow_hits: list[str] = []
+    bare_except_re = re.compile(r"\bexcept\s*:")
     scan_py = sorted((REPO / "tools/sandrune").rglob("*.py")) + [
         REPO / "tools/sandrune/sandrune",
         REPO / "tools/sandrune/sandrune-tui",
@@ -1498,10 +1539,12 @@ def check_shift_left_v1_guardrails(errors: list[str]) -> None:
         rel_pf = str(pf.relative_to(REPO)).replace("\\", "/")
         if "/test_" in f"/{rel_pf}" or pf.name.startswith(("test_", "verify_")):
             continue
-        src_pf = pf.read_text(encoding="utf-8")
-        lines_pf = src_pf.splitlines()
+        # Sound prefilter: any bare/Exception/BaseException handler contains one of these tokens.
+        raw_src = pf.read_text(encoding="utf-8")
+        if "Exception" not in raw_src and "BaseException" not in raw_src and bare_except_re.search(raw_src) is None:
+            continue
         try:
-            tree_pf = ast.parse(src_pf, filename=rel_pf)
+            _, lines_pf, tree_pf = _parse_py_cached(pf)
         except SyntaxError:
             continue
         for node in ast.walk(tree_pf):
@@ -1600,10 +1643,84 @@ def check_world_b_fleet_leaks(errors: list[str]) -> None:
         ".ico", ".woff2", ".ttf", ".pt", ".safetensors",
     )
     pub_doc_rels = {str(p.relative_to(REPO)).replace("\\", "/") for p in PUBLIC_DOCS}
-
+    tracked = ls_res.stdout.splitlines()
+    rg_bin = shutil.which("rg")
     hits: list[str] = []
     scanned = 0
-    for rel in ls_res.stdout.splitlines():
+
+    if rg_bin and REPO == _REAL_REPO and len(tracked) > 200:
+        # Fast SIMD candidate prefilter via rg; exact Python regexes still judge every candidate file.
+        candidate_set: set[str] = set()
+        rg_combined = (
+            r"192\.168\.68\.\d{1,3}|simon-xps|omarchymbp|simongonzalez|/home/simon|/Users/simon|"
+            r"g2-worker|\bg2:/|\bg2:~/|nucbox|desk\s+pi|t3_thread|t3-code|"
+            r"org-bus|kyanite-inbox|forgejo-r2|\bworld[-_]?b\b|worldb_routing_policy|worldb-auto|"
+            r"minicpm5-15b-omarchy\.service|\bswm[-_]noca\b|\bhermes[-_]8seat\b|\bcerafica\b|"
+            r"\bs1ntr\b|\bk1ln\b|\bipad8g_manifest\b|\bjetson-d1\b|:46810\b|:46850\b|"
+            r"\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b|"
+            r"\btask-\d{3,}\b|\bLane\s+[ABC][12]\b|\bhiggsfield\b"
+        )
+        rg_res = subprocess.run(
+            [
+                rg_bin, "--no-config", "-j", "4", "-i", "-l",
+                "-g", "!tools/sandrune/preflight_check.py",
+                "-g", "!docs/sandrune/patches/**",
+                "-g", "!*.{png,jpg,jpeg,gif,webp,gguf,bin,ico,woff2,ttf,pt,safetensors}",
+                "-e", rg_combined, ".",
+            ],
+            cwd=REPO,
+            text=True,
+            capture_output=True,
+        )
+        if rg_res.returncode in (0, 1):
+            for ln in rg_res.stdout.splitlines():
+                candidate_set.add(ln.lstrip("./"))
+            tracked_set = {
+                rel for rel in tracked
+                if rel != "tools/sandrune/preflight_check.py"
+                and not rel.startswith("docs/sandrune/patches/")
+                and not rel.lower().endswith(binary_suffixes)
+            }
+            scanned = len(tracked_set)
+            for rel in sorted(candidate_set & tracked_set):
+                path = REPO / rel
+                if not path.is_file():
+                    continue
+                raw = path.read_bytes()
+                if b"\x00" in raw[:8192]:
+                    continue
+                txt = raw.decode("utf-8", errors="ignore")
+                m = private_pat.search(txt)
+                if m:
+                    hits.append(f"{rel}: '{m.group(0)}'")
+                    continue
+                is_cgnat_test_file = rel in cgnat_test_allowlist or (
+                    (rel.startswith("tools/sandrune/test_") or rel.startswith("tools/sandrune/tests/test_"))
+                    and rel.endswith(".py")
+                )
+                cgnat_hit = None
+                for cm in cgnat_pat.finditer(txt):
+                    ip = cm.group(0)
+                    if ip == "100.64.0.0":
+                        continue
+                    if is_cgnat_test_file and (cgnat_low_test_pat.match(ip) or ip == "100.127.255.254"):
+                        continue
+                    cgnat_hit = ip
+                    break
+                if cgnat_hit:
+                    hits.append(f"{rel}: '{cgnat_hit}'")
+                    continue
+                if rel in pub_doc_rels:
+                    m2 = doc_extra_pat.search(txt)
+                    if m2:
+                        hits.append(f"{rel}: '{m2.group(0)}'")
+            if hits:
+                fail(errors, "Private fleet leak(s) detected:\n  " + "\n  ".join(hits[:15]))
+            else:
+                ok(f"Public repo leak gate clean ({scanned} tracked files scanned)")
+            return
+
+    for rel in tracked:
         if rel == "tools/sandrune/preflight_check.py" or rel.startswith("docs/sandrune/patches/"):
             continue
         if rel.lower().endswith(binary_suffixes):
@@ -1646,34 +1763,127 @@ def check_world_b_fleet_leaks(errors: list[str]) -> None:
         ok(f"Public repo leak gate clean ({scanned} tracked files scanned)")
 
 
+def _compute_cache_key(args: argparse.Namespace) -> str | None:
+    """Compute a content-addressed cache key covering HEAD, index/worktree diff, untracked stats, and flags."""
+    head_res = run(["git", "rev-parse", "HEAD"])
+    status_res = run(["git", "status", "--porcelain", "-z"])
+    if head_res.returncode != 0 or status_res.returncode != 0:
+        return None
+    h = hashlib.sha256()
+    h.update(CACHE_SCHEMA.encode("utf-8"))
+    h.update(f"|base={args.base}|sf={int(args.skip_formal)}|rt={int(args.require_tools)}|si={int(args.strict_invariants)}|".encode("utf-8"))
+    h.update(head_res.stdout.strip().encode("utf-8"))
+    h.update(b"\0")
+    h.update(status_res.stdout.encode("utf-8", errors="replace"))
+    if status_res.stdout:
+        diff_res = subprocess.run(["git", "diff", "HEAD", "--binary"], cwd=REPO, capture_output=True)
+        if diff_res.returncode != 0:
+            return None
+        h.update(b"\0DIFF\0")
+        h.update(hashlib.sha256(diff_res.stdout).digest())
+        for entry in status_res.stdout.split("\0"):
+            if entry.startswith("?? "):
+                rel = entry[3:]
+                fp = REPO / rel
+                try:
+                    st = os.lstat(fp)
+                    h.update(f"\0U:{rel}:{st.st_size}:{st.st_mtime_ns}".encode("utf-8", errors="replace"))
+                except OSError:
+                    h.update(f"\0U:{rel}:MISSING".encode("utf-8", errors="replace"))
+    return h.hexdigest()
+
+
+def _try_replay_cache(cache_key: str) -> bool:
+    if not CACHE_PATH.is_file():
+        return False
+    try:
+        data = _core.read_json_nofollow(CACHE_PATH)
+    except (OSError, ValueError):
+        return False
+    if (
+        isinstance(data, dict)
+        and data.get("schema") == CACHE_SCHEMA
+        and data.get("key") == cache_key
+        and data.get("ok") is True
+        and isinstance(data.get("summary"), str)
+    ):
+        print(data["summary"], end="" if data["summary"].endswith("\n") else "\n")
+        print(f"[PASS] preflight cache hit ({cache_key[:12]})")
+        return True
+    return False
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Sandrune deterministic preflight check")
     ap.add_argument("--skip-formal", action="store_true", help="Skip verify_formal.py")
     ap.add_argument("--base", default="HEAD", help="Git ref for C/C++/ObjC/GLSL ASCII diff check (default: HEAD)")
     ap.add_argument("--require-tools", action="store_true", help="Fail closed if pyflakes/uv is missing")
     ap.add_argument("--strict-invariants", action="store_true", help="Treat cross-PR Wave 1/2B invariants as hard failures")
+    ap.add_argument("--no-cache", action="store_true", help="Bypass git-state preflight memoization cache")
     args = ap.parse_args()
 
+    cache_key: str | None = None
+    if not args.no_cache:
+        cache_key = _compute_cache_key(args)
+        if cache_key and _try_replay_cache(cache_key):
+            return 0
+
+    _AST_CACHE.clear()
     errors: list[str] = []
-    check_python_syntax_and_lint(errors, require_tools=args.require_tools, strict=args.strict_invariants)
     pkg_ver = check_pkgbuild(errors)
-    formal_count = check_formal(errors, args.skip_formal)
     check_readme_dashes(errors)
-    check_doc_sync(errors, pkg_ver, formal_count)
     check_tp07_dmabuf_contract(errors)
-    check_world_b_fleet_leaks(errors)
-    check_structural_invariants(errors, pkg_ver)
-    check_cross_layer_invariants(errors, strict_invariants=args.strict_invariants)
     check_ui_v62_semantic_parity(errors)
     check_ci_unit_coverage(errors)
-    check_shift_left_v1_guardrails(errors)
     check_python_hygiene(errors)
-    check_git_diff_and_ascii(errors, args.base)
+
+    def _run_bucket(fn):
+        local_errs: list[str] = []
+        ret = fn(local_errs)
+        return local_errs, ret
+
+    # Launch subprocess-bound checks first so they execute across CPU cores
+    # with zero Python GIL contention while the main thread runs pure-Python checks.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+        f_lint = pool.submit(_run_bucket, lambda e: check_python_syntax_and_lint(e, require_tools=args.require_tools, strict=args.strict_invariants))
+        f_formal = pool.submit(_run_bucket, lambda e: check_formal(e, args.skip_formal))
+        f_leaks = pool.submit(_run_bucket, check_world_b_fleet_leaks)
+
+        check_shift_left_v1_guardrails(errors)
+        check_cross_layer_invariants(errors, strict_invariants=args.strict_invariants)
+        check_structural_invariants(errors, pkg_ver)
+        check_git_diff_and_ascii(errors, args.base)
+
+        lint_errs, _ = f_lint.result()
+        formal_errs, formal_count = f_formal.result()
+        leak_errs, _ = f_leaks.result()
+        errors.extend(lint_errs)
+        errors.extend(formal_errs)
+        errors.extend(leak_errs)
+
+    check_doc_sync(errors, pkg_ver, formal_count)
 
     if errors:
         print(f"\nPREFLIGHT FAILED ({len(errors)} issue(s))")
         return 1
     print("\n=== SANDRUNE PREFLIGHT: ALL CHECKS PASSED ===")
+    if not args.no_cache and cache_key:
+        try:
+            _core.atomic_write_json(
+                CACHE_PATH,
+                {
+                    "schema": CACHE_SCHEMA,
+                    "key": cache_key,
+                    "ok": True,
+                    "summary": (
+                        f"[PASS] All preflight checks cached (py_files={len(PY_FILES)}, "
+                        f"pkgver={pkg_ver}, skip_formal={args.skip_formal}, strict={args.strict_invariants})"
+                    ),
+                },
+                mode=0o600,
+            )
+        except OSError as exc:
+            print(f"[WARN] failed to write preflight cache: {exc}", file=sys.stderr)
     return 0
 
 
