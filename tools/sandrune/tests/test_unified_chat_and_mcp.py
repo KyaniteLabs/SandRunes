@@ -7,8 +7,11 @@ import http.server
 import json
 import os
 from pathlib import Path
+import signal
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest import mock
 
@@ -130,6 +133,7 @@ class TestUnifiedChatAndMcpBridge(unittest.TestCase):
         self.mcp_cfg = self.tmp_path / "mcp_servers.json"
         self.mock_stdio = self.tmp_path / "mock_mcp.py"
         self.mock_stdio.write_text(_MOCK_STDIO_MCP_SCRIPT, encoding="utf-8")
+        self.addCleanup(mcp_bridge.close_stdio_sessions)
         self.http_mcp = _ts.EphemeralHTTPTestServer(_MockHttpMcpHandler)
         self.http_mcp.__enter__()
         self.addCleanup(self.http_mcp.__exit__, None, None, None)
@@ -261,6 +265,166 @@ class TestUnifiedChatAndMcpBridge(unittest.TestCase):
             dumped = json.dumps(mcp_bridge.call_mcp_tool("leaktest", "add_numbers", {}, config_path=self.mcp_cfg))
         for leaked in ("b999", "env_secret_42", "qt999", "mk999", "c2VjcmV0"):
             self.assertNotIn(leaked, dumped)
+
+
+_POOL_MOCK_MCP_SCRIPT = r"""
+import json
+import os
+import sys
+import time
+
+init_count = 0
+pid = os.getpid()
+for raw in sys.stdin:
+    if not raw.strip():
+        continue
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        init_count += 1
+        resp = {
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {"protocolVersion": "2025-03-26", "capabilities": {"tools": {}}},
+        }
+    elif method == "notifications/initialized":
+        continue
+    elif method == "tools/call":
+        p = msg.get("params") or {}
+        tname = p.get("name")
+        args = p.get("arguments") or {}
+        if tname == "info":
+            text = json.dumps({"pid": pid, "init_count": init_count, "n": args.get("n", 0)})
+            resp = {"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": text}]}}
+        elif tname == "hang":
+            time.sleep(float(args.get("sleep_s", 5.0)))
+            resp = {"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": "woke"}]}}
+        elif tname == "leak_env_error":
+            val = os.environ.get(str(args.get("key", "")), "")
+            resp = {"jsonrpc": "2.0", "id": mid, "error": {"code": -32000, "message": f"boom {val}"}}
+        else:
+            resp = {"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "unknown tool"}}
+    else:
+        resp = {"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "unsupported"}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"""
+
+
+class TestStdioSessionPool(unittest.TestCase):
+    def setUp(self):
+        mcp_bridge.close_stdio_sessions()
+        self.addCleanup(mcp_bridge.close_stdio_sessions)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.tmp_path = Path(self.tmp.name)
+        self.mcp_cfg = self.tmp_path / "mcp_servers.json"
+        self.script = self.tmp_path / "pool_mock_mcp.py"
+        self.script.write_text(_POOL_MOCK_MCP_SCRIPT, encoding="utf-8")
+
+    def _pid_alive(self, pid: int) -> bool:
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+
+    def _call_info(self, name: str, n: int = 0, timeout_s: float = 5.0) -> dict:
+        res = mcp_bridge.call_mcp_tool(name, "info", {"n": n}, timeout_s=timeout_s, config_path=self.mcp_cfg)
+        return json.loads(res["text"])
+
+    def test_reuse_20_calls_single_pid_and_init_once(self):
+        mcp_bridge.save_mcp_server(name="pool-a", transport="stdio", command=sys.executable, args=[str(self.script)], config_path=self.mcp_cfg)
+        infos = [self._call_info("pool-a", i) for i in range(20)]
+        pids = {info["pid"] for info in infos}
+        init_counts = {info["init_count"] for info in infos}
+        self.assertEqual(len(pids), 1)
+        self.assertEqual(init_counts, {1})
+
+    def test_external_kill_auto_respawns_in_one_retry(self):
+        mcp_bridge.save_mcp_server(name="pool-kill", transport="stdio", command=sys.executable, args=[str(self.script)], config_path=self.mcp_cfg)
+        first = self._call_info("pool-kill", 1)
+        os.kill(first["pid"], signal.SIGKILL)
+        time.sleep(0.05)
+        second = self._call_info("pool-kill", 2)
+        self.assertFalse(self._pid_alive(first["pid"]))
+        self.assertNotEqual(second["pid"], first["pid"])
+        self.assertEqual(second["init_count"], 1)
+
+        # Also exercise the _DeadSessionError retry path when the session was already acquired.
+        third_pid = second["pid"]
+        orig_acquire = mcp_bridge._STDIO_POOL.acquire
+        killed_once = {"done": False}
+
+        def kill_after_acquire(key, entry, child_env):
+            sess, reused = orig_acquire(key, entry, child_env)
+            if reused and not killed_once["done"]:
+                killed_once["done"] = True
+                os.kill(third_pid, signal.SIGKILL)
+                sess._proc.wait(timeout=1.0)
+            return sess, reused
+
+        with mock.patch.object(mcp_bridge._STDIO_POOL, "acquire", side_effect=kill_after_acquire):
+            respawned = self._call_info("pool-kill", 3)
+        self.assertTrue(killed_once["done"])
+        self.assertFalse(self._pid_alive(third_pid))
+        self.assertNotEqual(respawned["pid"], third_pid)
+        self.assertEqual(respawned["init_count"], 1)
+
+    def test_hung_server_timeout_evicts_without_blocking_healthy(self):
+        mcp_bridge.save_mcp_server(name="hung", transport="stdio", command=sys.executable, args=[str(self.script)], config_path=self.mcp_cfg)
+        mcp_bridge.save_mcp_server(name="healthy", transport="stdio", command=sys.executable, args=[str(self.script)], config_path=self.mcp_cfg)
+        hung_info = self._call_info("hung", 0)
+        hung_err: list[BaseException] = []
+
+        def run_hung():
+            try:
+                mcp_bridge.call_mcp_tool("hung", "hang", {"sleep_s": 5.0}, timeout_s=0.35, config_path=self.mcp_cfg)
+            except BaseException as exc:  # noqa: silent-swallow
+                hung_err.append(exc)
+
+        t = threading.Thread(target=run_hung)
+        t.start()
+        time.sleep(0.08)
+        t0 = time.monotonic()
+        healthy_info = self._call_info("healthy", 1, timeout_s=2.0)
+        healthy_elapsed = time.monotonic() - t0
+        t.join(timeout=3.0)
+        self.assertFalse(t.is_alive())
+        self.assertLess(healthy_elapsed, 0.3)
+        self.assertEqual(healthy_info["init_count"], 1)
+        self.assertEqual(len(hung_err), 1)
+        self.assertIsInstance(hung_err[0], TimeoutError)
+        self.assertFalse(self._pid_alive(hung_info["pid"]))
+        with mcp_bridge._STDIO_POOL._lock:
+            pool_names = {k[0] for k in mcp_bridge._STDIO_POOL._sessions}
+        self.assertNotIn("hung", pool_names)
+        self.assertIn("healthy", pool_names)
+
+    def test_lru_eviction_and_close_all_reap_pids(self):
+        pids: list[int] = []
+        for idx in range(17):
+            name = f"srv-{idx:02d}"
+            mcp_bridge.save_mcp_server(name=name, transport="stdio", command=sys.executable, args=[str(self.script)], env={"IDX": str(idx)}, config_path=self.mcp_cfg)
+            pids.append(self._call_info(name, idx)["pid"])
+        self.assertEqual(len(set(pids)), 17)
+        self.assertFalse(self._pid_alive(pids[0]))
+        self.assertEqual(len(mcp_bridge._STDIO_POOL._sessions), mcp_bridge.MCP_MAX_STDIO_SESSIONS)
+        for pid in pids[1:]:
+            self.assertTrue(self._pid_alive(pid))
+        mcp_bridge.close_stdio_sessions()
+        self.assertEqual(len(mcp_bridge._STDIO_POOL._sessions), 0)
+        survivors = [pid for pid in pids if self._pid_alive(pid)]
+        self.assertEqual(survivors, [])
+
+    def test_error_messages_redact_env_secrets(self):
+        secret = "super-secret-env-token-98765"
+        mcp_bridge.save_mcp_server(name="sec-err", transport="stdio", command=sys.executable, args=[str(self.script)], env={"API_TOKEN": secret}, config_path=self.mcp_cfg)
+        with self.assertRaises(RuntimeError) as ctx:
+            mcp_bridge.call_mcp_tool("sec-err", "leak_env_error", {"key": "API_TOKEN"}, config_path=self.mcp_cfg)
+        self.assertNotIn(secret, str(ctx.exception))
+        self.assertIn("[REDACTED]", str(ctx.exception))
 
 
 if __name__ == "__main__":
