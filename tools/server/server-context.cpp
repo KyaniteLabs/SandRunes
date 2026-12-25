@@ -1610,9 +1610,15 @@ public:
     json get_sandrune_multipliers() const {
         std::lock_guard<std::mutex> lock(sandrune_props_mtx);
         json out = sandrune_multipliers_snapshot;
-        out["counters"]["sv07_groups_coalesced"]     = sandrune_sv07_groups_coalesced.load(std::memory_order_relaxed);
-        out["counters"]["sv07_children_attached"]    = sandrune_sv07_children_attached.load(std::memory_order_relaxed);
-        out["counters"]["sv07_saved_prefill_tokens"] = sandrune_sv07_saved_prefill_tokens.load(std::memory_order_relaxed);
+        out["counters"]["sv07_groups_coalesced"]             = sandrune_sv07_groups_coalesced.load(std::memory_order_relaxed);
+        out["counters"]["sv07_children_attached"]            = sandrune_sv07_children_attached.load(std::memory_order_relaxed);
+        out["counters"]["sv07_saved_prefill_tokens"]         = sandrune_sv07_saved_prefill_tokens.load(std::memory_order_relaxed);
+        out["counters"]["spec_sched_batches"]                = sandrune_spec_sched_batches.load(std::memory_order_relaxed);
+        out["counters"]["spec_sched_verify_groups"]          = sandrune_spec_sched_verify_groups.load(std::memory_order_relaxed);
+        out["counters"]["spec_sched_clamped_slots"]          = sandrune_spec_sched_clamped_slots.load(std::memory_order_relaxed);
+        out["counters"]["spec_sched_tokens_clamped"]         = sandrune_spec_sched_tokens_clamped.load(std::memory_order_relaxed);
+        out["counters"]["spec_sched_verify_batches_ordered"] = sandrune_spec_sched_verify_batches_ordered.load(std::memory_order_relaxed);
+        out["counters"]["spec_sched_ubatch_splits_avoided"]  = sandrune_spec_sched_ubatch_splits_avoided.load(std::memory_order_relaxed);
         return out;
     }
 
@@ -1829,10 +1835,12 @@ private:
 
     bool                                        sandrune_spec_sched_active = false;
     server_spec_batch_scheduler                 sandrune_spec_sched;
-    uint64_t                                    sandrune_spec_sched_batches        = 0;
-    uint64_t                                    sandrune_spec_sched_verify_groups  = 0;
-    uint64_t                                    sandrune_spec_sched_clamped_slots  = 0;
-    uint64_t                                    sandrune_spec_sched_tokens_clamped = 0;
+    std::atomic<uint64_t>                       sandrune_spec_sched_batches        { 0 };
+    std::atomic<uint64_t>                       sandrune_spec_sched_verify_groups  { 0 };
+    std::atomic<uint64_t>                       sandrune_spec_sched_clamped_slots  { 0 };
+    std::atomic<uint64_t>                       sandrune_spec_sched_tokens_clamped { 0 };
+    std::atomic<uint64_t>                       sandrune_spec_sched_verify_batches_ordered { 0 };
+    std::atomic<uint64_t>                       sandrune_spec_sched_ubatch_splits_avoided  { 0 };
 
     std::atomic<uint64_t>                       sandrune_sv07_groups_coalesced     { 0 };
     std::atomic<uint64_t>                       sandrune_sv07_children_attached    { 0 };
@@ -1925,11 +1933,13 @@ private:
         sandrune_snapshot_map.clear();
         sandrune_snapshot_lru.clear();
 
-        sandrune_spec_sched_active         = false;
-        sandrune_spec_sched_batches        = 0;
-        sandrune_spec_sched_verify_groups  = 0;
-        sandrune_spec_sched_clamped_slots  = 0;
-        sandrune_spec_sched_tokens_clamped = 0;
+        sandrune_spec_sched_active = false;
+        sandrune_spec_sched_batches.store(0, std::memory_order_relaxed);
+        sandrune_spec_sched_verify_groups.store(0, std::memory_order_relaxed);
+        sandrune_spec_sched_clamped_slots.store(0, std::memory_order_relaxed);
+        sandrune_spec_sched_tokens_clamped.store(0, std::memory_order_relaxed);
+        sandrune_spec_sched_verify_batches_ordered.store(0, std::memory_order_relaxed);
+        sandrune_spec_sched_ubatch_splits_avoided.store(0, std::memory_order_relaxed);
 
         sandrune_kv_head_alloc_active    = false;
         sandrune_kv_head_tracker         = {};
@@ -2562,10 +2572,12 @@ private:
             { "prefix_index_entries",         sandrune_prefix_index ? sandrune_prefix_index->size() : static_cast<size_t>(0) },
             { "prefix_index_hits",            sandrune_prefix_index_hits },
             { "prefix_index_restored_tokens", sandrune_prefix_index_restored_tokens },
-            { "spec_sched_batches",           sandrune_spec_sched_batches },
-            { "spec_sched_verify_groups",     sandrune_spec_sched_verify_groups },
-            { "spec_sched_clamped_slots",     sandrune_spec_sched_clamped_slots },
-            { "spec_sched_tokens_clamped",    sandrune_spec_sched_tokens_clamped },
+            { "spec_sched_batches",           sandrune_spec_sched_batches.load(std::memory_order_relaxed) },
+            { "spec_sched_verify_groups",     sandrune_spec_sched_verify_groups.load(std::memory_order_relaxed) },
+            { "spec_sched_clamped_slots",     sandrune_spec_sched_clamped_slots.load(std::memory_order_relaxed) },
+            { "spec_sched_tokens_clamped",    sandrune_spec_sched_tokens_clamped.load(std::memory_order_relaxed) },
+            { "spec_sched_verify_batches_ordered", sandrune_spec_sched_verify_batches_ordered.load(std::memory_order_relaxed) },
+            { "spec_sched_ubatch_splits_avoided",  sandrune_spec_sched_ubatch_splits_avoided.load(std::memory_order_relaxed) },
             { "kv_evict_blocks_evicted",      sandrune_kv_evict_blocks_evicted },
             { "block_sparse_evals",           sandrune_block_sparse_evals },
             { "block_sparse_pages_selected",  sandrune_block_sparse_pages_selected },
@@ -7637,7 +7649,13 @@ private:
                     s->sandrune_spec_draft_cap = -1;
                 }
             }
-            if (sandrune_spec_sched_active) {
+            // Pre-draft clamping saves draft-model compute when a neural draft context is active
+            // and preserves single-slot SV-05 clamping. For multi-slot zero-GPU-cost drafters
+            // (n-gram / lookup), defer exact trimming to post-draft SP-06 so hot slots are not
+            // pessimistically starved when sibling slots emit shorter drafts.
+            const bool run_pre_draft_sv05 =
+                sandrune_spec_sched_active && (ctx_dft != nullptr || drafting.size() == 1);
+            if (run_pre_draft_sv05) {
                 std::vector<server_spec_slot> spec_slots;
                 std::vector<int32_t>          req_ids;
                 spec_slots.reserve(drafting.size());
@@ -7660,13 +7678,14 @@ private:
                 if (!spec_slots.empty()) {
                     const auto splan = sandrune_spec_sched.schedule(spec_slots);
                     if (splan.ok) {
-                        sandrune_spec_sched_batches++;
-                        sandrune_spec_sched_verify_groups += static_cast<uint64_t>(splan.verify_groups.size());
-                        sandrune_spec_sched_clamped_slots += static_cast<uint64_t>(splan.clamped_draft_slots.size());
+                        sandrune_spec_sched_batches.fetch_add(1, std::memory_order_relaxed);
+                        sandrune_spec_sched_verify_groups.fetch_add(static_cast<uint64_t>(splan.verify_groups.size()), std::memory_order_relaxed);
+                        sandrune_spec_sched_clamped_slots.fetch_add(static_cast<uint64_t>(splan.clamped_draft_slots.size()), std::memory_order_relaxed);
                         for (const auto & e : splan.entries) {
                             if (e.clamped && e.requested_draft > e.scheduled_draft) {
-                                sandrune_spec_sched_tokens_clamped +=
-                                        static_cast<uint64_t>(e.requested_draft - e.scheduled_draft);
+                                sandrune_spec_sched_tokens_clamped.fetch_add(
+                                        static_cast<uint64_t>(e.requested_draft - e.scheduled_draft),
+                                        std::memory_order_relaxed);
                             }
                         }
                         const auto decisions = sandrune_apply_spec_sched_plan(req_ids, splan);
@@ -7701,7 +7720,6 @@ private:
                             active_drafting.push_back(s);
                         }
                         drafting = std::move(active_drafting);
-                        sandrune_refresh_multipliers_snapshot();
                     }
                 }
             }
@@ -7782,6 +7800,44 @@ private:
                 }
             }
         });
+
+        // SP-06: Group multi-slot speculative verify batches by aligned verify length and
+        // trim excess draft tokens proportionally so verify batches fit inside one ubatch.
+        if (sandrune_spec_sched_active && generating.size() >= 2) {
+            std::vector<server_spec_batch_scheduler::post_draft_slot> post_slots;
+            post_slots.reserve(generating.size());
+            for (const server_slot * s : generating) {
+                server_spec_batch_scheduler::post_draft_slot ps;
+                ps.slot_id   = s != nullptr ? s->id : -1;
+                ps.draft_len = s != nullptr ? static_cast<int32_t>(s->spec_draft.size()) : 0;
+                post_slots.push_back(ps);
+            }
+            const int32_t verify_ubatch = llama_n_ubatch(ctx_tgt);
+            const auto vplan = sandrune_spec_sched.plan_post_draft_verify_batch(post_slots, verify_ubatch);
+            if (vplan.ok && vplan.ordered_indices.size() == generating.size()) {
+                std::vector<server_slot *> ordered_gen;
+                ordered_gen.reserve(generating.size());
+                for (size_t idx : vplan.ordered_indices) {
+                    server_slot * s = generating[idx];
+                    if (s != nullptr && vplan.trimmed_draft_lens[idx] >= 0 &&
+                        s->spec_draft.size() > static_cast<size_t>(vplan.trimmed_draft_lens[idx])) {
+                        s->spec_draft.resize(static_cast<size_t>(vplan.trimmed_draft_lens[idx]));
+                    }
+                    ordered_gen.push_back(s);
+                }
+                generating = std::move(ordered_gen);
+                sandrune_spec_sched_verify_batches_ordered.fetch_add(1, std::memory_order_relaxed);
+                if (ctx_dft == nullptr) {
+                    sandrune_spec_sched_batches.fetch_add(1, std::memory_order_relaxed);
+                    sandrune_spec_sched_verify_groups.fetch_add(
+                            static_cast<uint64_t>(vplan.verify_group_count), std::memory_order_relaxed);
+                }
+                if (vplan.ubatch_split_avoided) {
+                    sandrune_spec_sched_ubatch_splits_avoided.fetch_add(1, std::memory_order_relaxed);
+                    sandrune_spec_sched_tokens_clamped.fetch_add(static_cast<uint64_t>(vplan.tokens_trimmed), std::memory_order_relaxed);
+                }
+            }
+        }
 
         // update the batch with the sampled/drafted tokens
         iterate(generating, [&](server_slot & slot) {
