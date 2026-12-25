@@ -15,6 +15,7 @@
 #include "server-kv-crosslayer.h"
 #include "server-kv-evict.h"
 #include "server-kv-head-alloc.h"
+#include "server-kv-paged-offload.h"
 #include "server-mla-latent.h"
 #include "server-prefix-index.h"
 #include "server-sandrune-fsm.h"
@@ -1619,6 +1620,13 @@ public:
         out["counters"]["spec_sched_tokens_clamped"]         = sandrune_spec_sched_tokens_clamped.load(std::memory_order_relaxed);
         out["counters"]["spec_sched_verify_batches_ordered"] = sandrune_spec_sched_verify_batches_ordered.load(std::memory_order_relaxed);
         out["counters"]["spec_sched_ubatch_splits_avoided"]  = sandrune_spec_sched_ubatch_splits_avoided.load(std::memory_order_relaxed);
+        const auto kv06 = sandrune_kv_paged_offload.stats();
+        out["counters"]["kv_paged_demotions_to_nvme"]        = kv06.demotions_to_nvme;
+        out["counters"]["kv_paged_promotions_from_nvme"]     = kv06.promotions_from_nvme;
+        out["counters"]["kv_paged_nvme_bytes_written"]       = kv06.nvme_bytes_written;
+        out["counters"]["kv_paged_nvme_bytes_read"]          = kv06.nvme_bytes_read;
+        out["counters"]["kv_paged_nvme_evictions"]           = kv06.nvme_evictions;
+        out["counters"]["kv_paged_nvme_entries"]             = kv06.nvme_entries;
         return out;
     }
 
@@ -1769,6 +1777,7 @@ private:
     uint64_t sandrune_snapshot_restored_tokens = 0;
     std::list<sandrune_kv_snapshot_entry> sandrune_snapshot_lru;
     std::unordered_map<sandrune_kv_snapshot_key, std::list<sandrune_kv_snapshot_entry>::iterator, sandrune_kv_snapshot_key_hash> sandrune_snapshot_map;
+    server_kv_paged_offload               sandrune_kv_paged_offload;
 
     mutable std::mutex sandrune_props_mtx;
     json               sandrune_multipliers_snapshot = sandrune_default_multipliers_json();
@@ -1932,6 +1941,7 @@ private:
         sandrune_snapshot_restored_tokens = 0;
         sandrune_snapshot_map.clear();
         sandrune_snapshot_lru.clear();
+        sandrune_kv_paged_offload.shutdown_cleanup();
 
         sandrune_spec_sched_active = false;
         sandrune_spec_sched_batches.store(0, std::memory_order_relaxed);
@@ -2143,6 +2153,32 @@ private:
             slot_sched.recurrent_state_tag = arch.empty() ? "recurrent" : arch;
         } else {
             slot_sched.recurrent_state_tag.clear();
+        }
+
+        // KV-06: 3-tier Paged KV Swap (GPU -> Host RAM -> NVMe) when KV-08 snapshots are active.
+        if (sandrune_opt_prefix_snapshots && !server_kv_paged_offload::is_disabled_by_env()) {
+            std::filesystem::path swap_dir;
+            bool own_swap_dir = false;
+            if (!sandrune_prefix_index_dir.empty()) {
+                swap_dir = std::filesystem::path(sandrune_prefix_index_dir) / "kv-swap";
+            } else {
+                std::error_code tmp_ec;
+                const auto tmp_root = std::filesystem::temp_directory_path(tmp_ec);
+                if (!tmp_ec && !tmp_root.empty()) {
+                    swap_dir = tmp_root / ("sandrune-kvswap-" + std::to_string(server_kv_paged_detail::get_pid_u64()));
+                    own_swap_dir = true;
+                }
+            }
+            const size_t k_min_nvme_bytes = 256ull * 1024ull * 1024ull;
+            const size_t k_max_nvme_bytes = 4ull * 1024ull * 1024ull * 1024ull;
+            const size_t scaled_bytes = (sandrune_snapshot_max_bytes <= k_max_nvme_bytes / 4ull)
+                    ? (sandrune_snapshot_max_bytes * 4ull)
+                    : k_max_nvme_bytes;
+            const size_t nvme_budget = std::min(k_max_nvme_bytes, std::max(k_min_nvme_bytes, scaled_bytes));
+            if (!swap_dir.empty() && sandrune_kv_paged_offload.init(swap_dir, nvme_budget, own_swap_dir)) {
+                SRV_INF("KV-06 3-tier paged KV NVMe offload active (max_nvme_mib=%zu)\n",
+                        static_cast<size_t>(nvme_budget / (1024ull * 1024ull)));
+            }
         }
 
         // SV-06: Disk-persisted content-addressed prefix index.
@@ -2932,16 +2968,10 @@ private:
             return;
         }
         const size_t total_sz = size_tgt + size_dft;
-        if (sandrune_snapshot_max_bytes == 0 || total_sz > sandrune_snapshot_max_bytes) {
+        const bool fits_ram  = (sandrune_snapshot_max_bytes > 0 && total_sz <= sandrune_snapshot_max_bytes);
+        const bool fits_nvme = (sandrune_kv_paged_offload.active() && total_sz <= sandrune_kv_paged_offload.max_bytes());
+        if (!fits_ram && !fits_nvme) {
             return;
-        }
-
-        while (!sandrune_snapshot_lru.empty() &&
-               sandrune_snapshot_cur_bytes > sandrune_snapshot_max_bytes - total_sz) {
-            const auto & victim = sandrune_snapshot_lru.back();
-            sandrune_snapshot_cur_bytes -= victim.byte_size;
-            sandrune_snapshot_map.erase(victim.key);
-            sandrune_snapshot_lru.pop_back();
         }
 
         sandrune_kv_snapshot_entry entry;
@@ -2969,6 +2999,32 @@ private:
             return;
         }
 
+        if (!fits_ram) {
+            // Snapshot exceeds Tier-1 RAM budget; demote directly to Tier-2 NVMe swap.
+            if (sandrune_kv_paged_offload.demote_to_nvme(
+                    entry.tokens, entry.key.policy_fingerprint,
+                    entry.kloop_plan_index, entry.kloop_plan_digest,
+                    entry.data_tgt, entry.data_dft) != 0) {
+                SLT_INF(slot, "KV-06 direct NVMe offload: n_tokens=%zu bytes=%zu nvme_entries=%zu\n",
+                        n_tok, total_sz, sandrune_kv_paged_offload.size());
+            }
+            return;
+        }
+
+        while (!sandrune_snapshot_lru.empty() &&
+               sandrune_snapshot_cur_bytes > sandrune_snapshot_max_bytes - total_sz) {
+            const auto & victim = sandrune_snapshot_lru.back();
+            if (sandrune_kv_paged_offload.active()) {
+                sandrune_kv_paged_offload.demote_to_nvme(
+                        victim.tokens, victim.key.policy_fingerprint,
+                        victim.kloop_plan_index, victim.kloop_plan_digest,
+                        victim.data_tgt, victim.data_dft);
+            }
+            sandrune_snapshot_cur_bytes -= victim.byte_size;
+            sandrune_snapshot_map.erase(victim.key);
+            sandrune_snapshot_lru.pop_back();
+        }
+
         sandrune_snapshot_lru.push_front(std::move(entry));
         sandrune_snapshot_map[key] = sandrune_snapshot_lru.begin();
         sandrune_snapshot_cur_bytes += total_sz;
@@ -2979,12 +3035,13 @@ private:
                 n_tok, total_sz, sandrune_snapshot_lru.size());
     }
 
-    // KV-08: restore a matching in-RAM KV byte snapshot when strictly longer than slot's own LCP.
+    // KV-08 + KV-06: restore longest matching KV prefix from Tier-1 RAM or Tier-2 NVMe swap.
     bool sandrune_try_snapshot_restore(
             server_slot &                                 slot,
             const server_task &                           task,
             const std::vector<common_adapter_lora_info> & task_loras) {
-        if (!sandrune_opt_prefix_snapshots || sandrune_snapshot_lru.empty()) {
+        if (!sandrune_opt_prefix_snapshots ||
+            (sandrune_snapshot_lru.empty() && sandrune_kv_paged_offload.size() == 0)) {
             return false;
         }
         if (task.type != SERVER_TASK_TYPE_COMPLETION || !task.params.cache_prompt || task.is_stateless()) {
@@ -3056,19 +3113,43 @@ private:
             best_lcp = static_cast<int>(lcp);
         }
 
-        if (best_it == sandrune_snapshot_lru.end() || best_lcp < static_cast<int>(k_sandrune_min_auto_prefix_tokens)) {
+        // KV-06: check Tier-2 NVMe swap if it strictly beats both slot_own_lcp and Tier-1 RAM best_lcp.
+        const size_t min_lcp_excl = static_cast<size_t>(std::max(slot_own_lcp, best_lcp));
+        const size_t max_lcp_cap  = slot.n_ctx > 0 ? static_cast<size_t>(slot.n_ctx - 1) : 0;
+        const auto nvme_cand = sandrune_kv_paged_offload.find_best_match(
+                req_toks, req_policy_fp, task.kloop_plan_index, task.kloop_plan_digest,
+                slot.ctx_dft != nullptr, k_sandrune_min_auto_prefix_tokens, min_lcp_excl, max_lcp_cap);
+
+        std::vector<int32_t> promoted_tokens;
+        std::vector<uint8_t> promoted_tgt;
+        std::vector<uint8_t> promoted_dft;
+        bool using_nvme = false;
+
+        if (nvme_cand.swap_id != 0 && static_cast<int>(nvme_cand.lcp) > best_lcp) {
+            if (sandrune_kv_paged_offload.promote_from_nvme(
+                    nvme_cand.swap_id, promoted_tokens, promoted_tgt, promoted_dft)) {
+                best_lcp   = static_cast<int>(nvme_cand.lcp);
+                using_nvme = true;
+            }
+        }
+
+        if (!using_nvme && (best_it == sandrune_snapshot_lru.end() || best_lcp < static_cast<int>(k_sandrune_min_auto_prefix_tokens))) {
             return false;
         }
 
+        const std::vector<int32_t> & src_tokens = using_nvme ? promoted_tokens : best_it->tokens;
+        const std::vector<uint8_t> & src_tgt    = using_nvme ? promoted_tgt    : best_it->data_tgt;
+        const std::vector<uint8_t> & src_dft    = using_nvme ? promoted_dft    : best_it->data_dft;
+
         llama_memory_seq_rm(mem_tgt, slot.id, -1, -1);
         const size_t n_tgt = llama_state_seq_set_data_ext(
-                slot.ctx_tgt, best_it->data_tgt.data(), best_it->data_tgt.size(), slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
-        if (n_tgt != best_it->data_tgt.size()) {
+                slot.ctx_tgt, src_tgt.data(), src_tgt.size(), slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
+        if (n_tgt != src_tgt.size()) {
             llama_memory_seq_rm(mem_tgt, slot.id, -1, -1);
             slot.prompt.clear();
             return false;
         }
-        if (best_lcp < static_cast<int>(best_it->tokens.size())) {
+        if (best_lcp < static_cast<int>(src_tokens.size())) {
             if (!llama_memory_seq_rm(mem_tgt, slot.id, best_lcp, -1)) {
                 llama_memory_seq_rm(mem_tgt, slot.id, -1, -1);
                 slot.prompt.clear();
@@ -3085,14 +3166,14 @@ private:
         if (mem_dft != nullptr) {
             llama_memory_seq_rm(mem_dft, slot.id, -1, -1);
             const size_t n_dft = llama_state_seq_set_data_ext(
-                    slot.ctx_dft, best_it->data_dft.data(), best_it->data_dft.size(), slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
-            if (n_dft != best_it->data_dft.size()) {
+                    slot.ctx_dft, src_dft.data(), src_dft.size(), slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
+            if (n_dft != src_dft.size()) {
                 llama_memory_seq_rm(mem_tgt, slot.id, -1, -1);
                 llama_memory_seq_rm(mem_dft, slot.id, -1, -1);
                 slot.prompt.clear();
                 return false;
             }
-            if (best_lcp < static_cast<int>(best_it->tokens.size())) {
+            if (best_lcp < static_cast<int>(src_tokens.size())) {
                 if (!llama_memory_seq_rm(mem_dft, slot.id, best_lcp, -1)) {
                     llama_memory_seq_rm(mem_tgt, slot.id, -1, -1);
                     llama_memory_seq_rm(mem_dft, slot.id, -1, -1);
@@ -3110,18 +3191,21 @@ private:
         }
 
         slot.prompt.clear();
-        llama_tokens restored_prefix(best_it->tokens.begin(), best_it->tokens.begin() + best_lcp);
+        llama_tokens restored_prefix(src_tokens.begin(), src_tokens.begin() + best_lcp);
         slot.prompt.tokens.insert(restored_prefix);
         slot.prompt.lora              = task_loras;
         slot.prompt.kloop_plan_index  = task.kloop_plan_index;
         slot.prompt.kloop_plan_digest = task.kloop_plan_digest;
 
-        sandrune_snapshot_lru.splice(sandrune_snapshot_lru.begin(), sandrune_snapshot_lru, best_it);
+        if (!using_nvme) {
+            sandrune_snapshot_lru.splice(sandrune_snapshot_lru.begin(), sandrune_snapshot_lru, best_it);
+        }
         slot_sched.snapshot_hits++;
         sandrune_snapshot_restored_tokens += static_cast<uint64_t>(best_lcp);
         sandrune_refresh_multipliers_snapshot();
 
-        SLT_INF(slot, "KV-08 snapshot restored: slot=%d lcp=%d\n", slot.id, best_lcp);
+        SLT_INF(slot, "%s snapshot restored: slot=%d lcp=%d\n",
+                using_nvme ? "KV-06 NVMe" : "KV-08 RAM", slot.id, best_lcp);
         return true;
     }
 
