@@ -29,58 +29,18 @@ inline sandrune_mobile_sampler_params_t sandrune_mobile_default_sampler_params()
 
 inline sandrune_mobile_sampler_params_t sandrune_mobile_sanitize_sampler_params(
     sandrune_mobile_sampler_params_t p) {
-    if (!std::isfinite(p.temperature) || p.temperature <= 0.0f) {
-        p.temperature = 0.0f;
-    } else if (p.temperature > 5.0f) {
-        p.temperature = 5.0f;
-    }
-
-    if (p.top_k < 0) {
-        p.top_k = 0;
-    } else if (p.top_k > 10000) {
-        p.top_k = 10000;
-    }
-
-    if (!std::isfinite(p.top_p) || p.top_p <= 0.0f || p.top_p > 1.0f) {
-        p.top_p = 0.90f;
-    }
-
-    if (!std::isfinite(p.min_p) || p.min_p < 0.0f) {
-        p.min_p = 0.0f;
-    } else if (p.min_p > 1.0f) {
-        p.min_p = 1.0f;
-    }
-
-    if (p.penalty_last_n < 0) {
-        p.penalty_last_n = 0;
-    } else if (p.penalty_last_n > 4096) {
-        p.penalty_last_n = 4096;
-    }
-
-    if (!std::isfinite(p.repeat_penalty) || p.repeat_penalty <= 0.0f) {
-        p.repeat_penalty = 1.0f;
-    } else if (p.repeat_penalty < 0.5f) {
-        p.repeat_penalty = 0.5f;
-    } else if (p.repeat_penalty > 2.0f) {
-        p.repeat_penalty = 2.0f;
-    }
-
-    if (!std::isfinite(p.frequency_penalty)) {
-        p.frequency_penalty = 0.0f;
-    } else if (p.frequency_penalty < -2.0f) {
-        p.frequency_penalty = -2.0f;
-    } else if (p.frequency_penalty > 2.0f) {
-        p.frequency_penalty = 2.0f;
-    }
-
-    if (!std::isfinite(p.presence_penalty)) {
-        p.presence_penalty = 0.0f;
-    } else if (p.presence_penalty < -2.0f) {
-        p.presence_penalty = -2.0f;
-    } else if (p.presence_penalty > 2.0f) {
-        p.presence_penalty = 2.0f;
-    }
-
+    auto clamp_f = [](float v, float lo, float hi, float non_finite) -> float {
+        return std::isfinite(v) ? std::clamp(v, lo, hi) : non_finite;
+    };
+    p.temperature = (!std::isfinite(p.temperature) || p.temperature <= 0.0f) ? 0.0f : std::min(p.temperature, 5.0f);
+    p.top_k = std::clamp(p.top_k, 0, 10000);
+    p.top_p = (!std::isfinite(p.top_p) || p.top_p <= 0.0f || p.top_p > 1.0f) ? 0.90f : p.top_p;
+    p.min_p = clamp_f(p.min_p, 0.0f, 1.0f, 0.0f);
+    p.penalty_last_n = std::clamp(p.penalty_last_n, 0, 4096);
+    p.repeat_penalty = (!std::isfinite(p.repeat_penalty) || p.repeat_penalty <= 0.0f)
+        ? 1.0f : std::clamp(p.repeat_penalty, 0.5f, 2.0f);
+    p.frequency_penalty = clamp_f(p.frequency_penalty, -2.0f, 2.0f, 0.0f);
+    p.presence_penalty = clamp_f(p.presence_penalty, -2.0f, 2.0f, 0.0f);
     return p;
 }
 
@@ -107,31 +67,19 @@ inline llama_sampler * sandrune_mobile_build_sampler_chain(
     llama_sampler_chain_params sparams = llama_sampler_chain_default_params();
     sparams.no_perf                    = true;
     llama_sampler * chain              = llama_sampler_chain_init(sparams);
-    if (!chain) {
-        return nullptr;
-    }
+    if (!chain) return nullptr;
 
     if (n_vocab > 0 && p.penalty_last_n > 0) {
-        llama_sampler_chain_add(
-            chain,
-            llama_sampler_init_penalties(
-                n_vocab,
-                p.penalty_last_n,
-                p.repeat_penalty,
-                p.frequency_penalty,
-                p.presence_penalty));
+        llama_sampler_chain_add(chain, llama_sampler_init_penalties(
+            n_vocab, p.penalty_last_n, p.repeat_penalty, p.frequency_penalty, p.presence_penalty));
     }
 
     if (p.temperature <= 0.0f) {
         llama_sampler_chain_add(chain, llama_sampler_init_greedy());
     } else {
-        if (p.top_k > 0) {
-            llama_sampler_chain_add(chain, llama_sampler_init_top_k(p.top_k));
-        }
+        if (p.top_k > 0) llama_sampler_chain_add(chain, llama_sampler_init_top_k(p.top_k));
         llama_sampler_chain_add(chain, llama_sampler_init_top_p(p.top_p, 1));
-        if (p.min_p > 0.0f) {
-            llama_sampler_chain_add(chain, llama_sampler_init_min_p(p.min_p, 1));
-        }
+        if (p.min_p > 0.0f) llama_sampler_chain_add(chain, llama_sampler_init_min_p(p.min_p, 1));
         llama_sampler_chain_add(chain, llama_sampler_init_temp(p.temperature));
         llama_sampler_chain_add(chain, llama_sampler_init_dist(p.seed));
     }

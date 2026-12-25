@@ -430,37 +430,22 @@ int bm_rdna2_emit_compute_dispatch(
         desc->num_thread_z
     };
 
-    int rc = bm_rdna2_emit_set_sh_reg(ring, BM_RDNA2_REG_COMPUTE_PGM_LO, pgm_regs, 2u);
-    if (rc != BM_OK) return rc;
-
-    rc = bm_rdna2_emit_set_sh_reg(ring, BM_RDNA2_REG_COMPUTE_PGM_RSRC1, rsrc12_regs, 2u);
-    if (rc != BM_OK) return rc;
-
-    rc = bm_rdna2_emit_set_sh_reg(ring, BM_RDNA2_REG_COMPUTE_PGM_RSRC3, rsrc3_reg, 1u);
-    if (rc != BM_OK) return rc;
-
-    rc = bm_rdna2_emit_set_sh_reg(ring, BM_RDNA2_REG_COMPUTE_NUM_THREAD_X, num_threads, 3u);
-    if (rc != BM_OK) return rc;
-
-    if (desc->n_user_data > 0u) {
-        rc = bm_rdna2_emit_set_sh_reg(
-            ring,
-            BM_RDNA2_REG_COMPUTE_USER_DATA_0,
-            desc->user_data,
-            desc->n_user_data);
+    const struct { uint32_t reg; const uint32_t * vals; uint32_t n; } writes[] = {
+        { BM_RDNA2_REG_COMPUTE_PGM_LO,      pgm_regs,        2u },
+        { BM_RDNA2_REG_COMPUTE_PGM_RSRC1,   rsrc12_regs,     2u },
+        { BM_RDNA2_REG_COMPUTE_PGM_RSRC3,   rsrc3_reg,       1u },
+        { BM_RDNA2_REG_COMPUTE_NUM_THREAD_X, num_threads,    3u },
+        { BM_RDNA2_REG_COMPUTE_USER_DATA_0, desc->user_data, desc->n_user_data },
+    };
+    for (size_t i = 0; i < sizeof(writes) / sizeof(writes[0]); ++i) {
+        if (writes[i].n == 0u) continue;
+        int rc = bm_rdna2_emit_set_sh_reg(ring, writes[i].reg, writes[i].vals, writes[i].n);
         if (rc != BM_OK) return rc;
     }
 
-    rc = bm_rdna2_emit_acquire_mem(ring, desc->gcr_cntl);
+    int rc = bm_rdna2_emit_acquire_mem(ring, desc->gcr_cntl);
     if (rc != BM_OK) return rc;
-
-    rc = bm_rdna2_emit_dispatch_direct(
-        ring,
-        desc->grid_x,
-        desc->grid_y,
-        desc->grid_z,
-        desc->dispatch_initiator);
+    rc = bm_rdna2_emit_dispatch_direct(ring, desc->grid_x, desc->grid_y, desc->grid_z, desc->dispatch_initiator);
     if (rc != BM_OK) return rc;
-
     return bm_rdna2_emit_release_mem_fence(ring, desc->fence_gpu_va, desc->fence_val);
 }

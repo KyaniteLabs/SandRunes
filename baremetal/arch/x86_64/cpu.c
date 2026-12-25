@@ -304,27 +304,28 @@ int bm_cpu_verify_priv_and_state(const struct bm_boot * b) {
     uint64_t efer = read_msr(0xC0000080u);
     if ((efer & (1ull << 10)) == 0ull || (efer & (1ull << 11)) == 0ull) return BM_ERR_MMU;
 
+    const struct { uint64_t addr; int pres, rw, nx, ps2m; } checks[] = {
+        { 0ull,                    0, 0, 0, 0 },
+        { b->stack_guard_phys,     0, 0, 0, 0 },
+        { b->ist_guard_phys,       0, 0, 0, 0 },
+        { b->text_start,           1, 0, 0, 0 },
+        { b->stack_base_phys,      1, 1, 1, 0 },
+        { b->large_leaf_test_phys, 1, 1, 1, 1 },
+    };
     int pres = 0, rw = 0, nx = 0, ps2m = 0;
-    /* Page 0 must be absent */
-    if (!sw_walk_check(b->cr3_phys, 0ull, &pres, &rw, &nx, &ps2m) || pres != 0) return BM_ERR_MMU;
-    /* Guards must be absent */
-    if (!sw_walk_check(b->cr3_phys, b->stack_guard_phys, &pres, &rw, &nx, &ps2m) || pres != 0) return BM_ERR_MMU;
-    if (!sw_walk_check(b->cr3_phys, b->ist_guard_phys, &pres, &rw, &nx, &ps2m) || pres != 0) return BM_ERR_MMU;
-    /* Text must be R-X */
-    if (!sw_walk_check(b->cr3_phys, b->text_start, &pres, &rw, &nx, &ps2m) || !pres || rw || nx) return BM_ERR_MMU;
-    /* Rodata (if non-empty) must be RO-NX */
-    if (b->rodata_end > b->rodata_start) {
-        if (!sw_walk_check(b->cr3_phys, b->rodata_start, &pres, &rw, &nx, &ps2m) || !pres || rw || !nx) return BM_ERR_MMU;
+    for (size_t i = 0; i < sizeof(checks) / sizeof(checks[0]); ++i) {
+        if (!sw_walk_check(b->cr3_phys, checks[i].addr, &pres, &rw, &nx, &ps2m) ||
+            pres != checks[i].pres ||
+            (pres && (rw != checks[i].rw || nx != checks[i].nx || (checks[i].ps2m && !ps2m)))) {
+            return BM_ERR_MMU;
+        }
     }
-    /* Stack must be RW-NX */
-    if (!sw_walk_check(b->cr3_phys, b->stack_base_phys, &pres, &rw, &nx, &ps2m) || !pres || !rw || !nx) return BM_ERR_MMU;
-    /* Large leaf test must span a real 2 MiB leaf */
-    if (!sw_walk_check(b->cr3_phys, b->large_leaf_test_phys, &pres, &rw, &nx, &ps2m) || !pres || !rw || !nx || !ps2m) return BM_ERR_MMU;
-
+    if (b->rodata_end > b->rodata_start &&
+        (!sw_walk_check(b->cr3_phys, b->rodata_start, &pres, &rw, &nx, &ps2m) || !pres || rw || !nx)) {
+        return BM_ERR_MMU;
+    }
     if (b->smp_enabled) {
-        /* Trampoline must be strict W^X (R-X, not writable) */
         if (!sw_walk_check(b->cr3_phys, b->trampoline_phys, &pres, &rw, &nx, &ps2m) || !pres || rw || nx) return BM_ERR_MMU;
-        /* LAPIC MMIO must be RW-NX */
         if (!sw_walk_check(b->cr3_phys, b->madt.lapic_phys, &pres, &rw, &nx, &ps2m) || !pres || !rw || !nx) return BM_ERR_MMU;
         for (uint32_t i = 0; i < b->n_ap_mem && i < BM_MAX_CPUS; ++i) {
             if (!sw_walk_check(b->cr3_phys, b->ap_mem[i].stack_guard_phys, &pres, &rw, &nx, &ps2m) || pres != 0) return BM_ERR_MMU;

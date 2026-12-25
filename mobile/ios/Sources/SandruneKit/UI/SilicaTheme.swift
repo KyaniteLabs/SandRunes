@@ -324,65 +324,28 @@ private struct SilicaAsciiCornerOverlay: View {
     }
 }
 
-private struct SilicaCardModifier: ViewModifier {
+private struct SilicaSurfaceModifier: ViewModifier {
     @Environment(\.colorScheme) private var colorScheme
     let cornerRadius: CGFloat
+    let maxRadius: CGFloat
+    let fillSurface: Bool
+    let isWell: Bool
 
     func body(content: Content) -> some View {
         let theme = SilicaTheme(colorScheme: colorScheme)
-        let r = min(cornerRadius, 10)
-        content
-            .background(
-                RoundedRectangle(cornerRadius: r, style: .continuous)
-                    .fill(theme.surface)
-            )
-            .clipShape(RoundedRectangle(cornerRadius: r, style: .continuous))
+        let r = min(cornerRadius, maxRadius)
+        let shape = RoundedRectangle(cornerRadius: r, style: .continuous)
+        let base = content.background {
+            if fillSurface {
+                shape.fill(isWell ? theme.surfaceWell : theme.surface)
+            }
+        }
+        base
+            .clipShape(shape)
             .overlay(
                 SilicaAsciiCornerOverlay(
                     borderColor: theme.borderHairline,
-                    cornerColor: theme.lineStrong,
-                    cornerRadius: r
-                )
-            )
-    }
-}
-
-private struct SilicaHairlineBorderModifier: ViewModifier {
-    @Environment(\.colorScheme) private var colorScheme
-    let cornerRadius: CGFloat
-
-    func body(content: Content) -> some View {
-        let theme = SilicaTheme(colorScheme: colorScheme)
-        let r = min(cornerRadius, 10)
-        content
-            .clipShape(RoundedRectangle(cornerRadius: r, style: .continuous))
-            .overlay(
-                SilicaAsciiCornerOverlay(
-                    borderColor: theme.borderHairline,
-                    cornerColor: theme.lineStrong,
-                    cornerRadius: r
-                )
-            )
-    }
-}
-
-private struct SilicaInstrumentWellModifier: ViewModifier {
-    @Environment(\.colorScheme) private var colorScheme
-    let cornerRadius: CGFloat
-
-    func body(content: Content) -> some View {
-        let theme = SilicaTheme(colorScheme: colorScheme)
-        let r = min(cornerRadius, 8)
-        content
-            .background(
-                RoundedRectangle(cornerRadius: r, style: .continuous)
-                    .fill(theme.surfaceWell)
-            )
-            .clipShape(RoundedRectangle(cornerRadius: r, style: .continuous))
-            .overlay(
-                SilicaAsciiCornerOverlay(
-                    borderColor: theme.borderHairline,
-                    cornerColor: theme.euvCyan,
+                    cornerColor: isWell ? theme.euvCyan : theme.lineStrong,
                     cornerRadius: r
                 )
             )
@@ -391,54 +354,64 @@ private struct SilicaInstrumentWellModifier: ViewModifier {
 
 public extension View {
     func silicaCard(cornerRadius: CGFloat = 14) -> some View {
-        modifier(SilicaCardModifier(cornerRadius: cornerRadius))
+        modifier(SilicaSurfaceModifier(cornerRadius: cornerRadius, maxRadius: 10, fillSurface: true, isWell: false))
     }
 
     func silicaHairlineBorder(cornerRadius: CGFloat = 12) -> some View {
-        modifier(SilicaHairlineBorderModifier(cornerRadius: cornerRadius))
+        modifier(SilicaSurfaceModifier(cornerRadius: cornerRadius, maxRadius: 10, fillSurface: false, isWell: false))
     }
 
     func silicaInstrumentWell(cornerRadius: CGFloat = 12) -> some View {
-        modifier(SilicaInstrumentWellModifier(cornerRadius: cornerRadius))
+        modifier(SilicaSurfaceModifier(cornerRadius: cornerRadius, maxRadius: 8, fillSurface: true, isWell: true))
     }
 }
 
 /// Tactile feedback helpers for iOS mode switching and model loading.
 public enum SilicaHaptics {
-    @MainActor
-    public static func selectionChanged() {
+    #if canImport(UIKit) && !os(watchOS)
+    @MainActor private static func run(_ body: () -> Void) {
+        body()
+    }
+    #endif
+
+    @MainActor public static func selectionChanged() {
         #if canImport(UIKit) && !os(watchOS)
-        let generator = UISelectionFeedbackGenerator()
-        generator.prepare()
-        generator.selectionChanged()
+        run {
+            let g = UISelectionFeedbackGenerator()
+            g.prepare()
+            g.selectionChanged()
+        }
         #endif
     }
 
-    @MainActor
-    public static func lightImpact() {
+    @MainActor public static func lightImpact() {
         #if canImport(UIKit) && !os(watchOS)
-        let generator = UIImpactFeedbackGenerator(style: .light)
-        generator.prepare()
-        generator.impactOccurred()
+        run {
+            let g = UIImpactFeedbackGenerator(style: .light)
+            g.prepare()
+            g.impactOccurred()
+        }
         #endif
     }
 
-    @MainActor
-    public static func notifySuccess() {
+    @MainActor public static func notifySuccess() {
         #if canImport(UIKit) && !os(watchOS)
-        let generator = UINotificationFeedbackGenerator()
-        generator.prepare()
-        generator.notificationOccurred(.success)
+        notify(.success)
         #endif
     }
 
-    @MainActor
-    public static func notifyWarning() {
+    @MainActor public static func notifyWarning() {
         #if canImport(UIKit) && !os(watchOS)
-        let generator = UINotificationFeedbackGenerator()
-        generator.prepare()
-        generator.notificationOccurred(.warning)
+        notify(.warning)
         #endif
     }
+
+    #if canImport(UIKit) && !os(watchOS)
+    @MainActor private static func notify(_ kind: UINotificationFeedbackGenerator.FeedbackType) {
+        let g = UINotificationFeedbackGenerator()
+        g.prepare()
+        g.notificationOccurred(kind)
+    }
+    #endif
 }
 #endif

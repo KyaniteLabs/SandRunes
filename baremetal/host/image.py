@@ -87,6 +87,29 @@ def _validate_output_path(out_path: Path) -> Path:
     return out_path
 
 
+def _read_gpt_hdr(f, lba: int, exp_cur: int, exp_alt: int, label: str) -> tuple[bytes, bytes, int, int, int, int]:
+    f.seek(lba * SECTOR_SIZE)
+    hdr = bytearray(f.read(512))
+    if len(hdr) != 512 or hdr[0:8] != b"EFI PART":
+        raise ImageError(f"Missing {label} GPT header")
+    hdr_size = struct.unpack_from("<I", hdr, 12)[0]
+    if not (92 <= hdr_size <= 512):
+        raise ImageError(f"Invalid {label} GPT header size: {hdr_size}")
+    stored_crc = struct.unpack_from("<I", hdr, 16)[0]
+    hdr[16:20] = b"\x00\x00\x00\x00"
+    if (zlib.crc32(hdr[:hdr_size]) & 0xFFFFFFFF) != stored_crc:
+        raise ImageError(f"{label} GPT header CRC32 mismatch")
+    cur_lba, alt_lba, first_u, last_u = struct.unpack_from("<QQQQ", hdr, 24)
+    if cur_lba != exp_cur or alt_lba != exp_alt:
+        raise ImageError(f"Unexpected {label} GPT LBA pointers: {cur_lba} / {alt_lba}")
+    part_lba, num_parts, part_sz, part_crc = struct.unpack_from("<QIII", hdr, 72)
+    f.seek(part_lba * SECTOR_SIZE)
+    entries = f.read(num_parts * part_sz)
+    if (zlib.crc32(entries) & 0xFFFFFFFF) != part_crc:
+        raise ImageError(f"{label} GPT partition table CRC32 mismatch")
+    return bytes(hdr), entries, first_u, last_u, num_parts, part_sz
+
+
 def _verify_gpt_copies(img_path: Path, total_sectors: int, esp_end_lba: int) -> None:
     with img_path.open("rb") as f:
         mbr = f.read(512)
@@ -94,56 +117,16 @@ def _verify_gpt_copies(img_path: Path, total_sectors: int, esp_end_lba: int) -> 
             raise ImageError("Invalid protective MBR signature")
         if mbr[450] != 0xEE:
             raise ImageError(f"Expected protective MBR type 0xEE, got 0x{mbr[450]:02x}")
-
-        primary = bytearray(f.read(512))
-        if len(primary) != 512 or primary[0:8] != b"EFI PART":
-            raise ImageError("Missing primary GPT header")
-        hdr_size = struct.unpack_from("<I", primary, 12)[0]
-        if hdr_size < 92 or hdr_size > 512:
-            raise ImageError(f"Invalid primary GPT header size: {hdr_size}")
-        stored_crc = struct.unpack_from("<I", primary, 16)[0]
-        primary[16:20] = b"\x00\x00\x00\x00"
-        calc_crc = zlib.crc32(primary[:hdr_size]) & 0xFFFFFFFF
-        if stored_crc != calc_crc:
-            raise ImageError("Primary GPT header CRC32 mismatch")
-
-        cur_lba, alt_lba, first_u, last_u = struct.unpack_from("<QQQQ", primary, 24)
-        part_lba, num_parts, part_sz, part_crc = struct.unpack_from("<QIII", primary, 72)
-        if cur_lba != 1 or alt_lba != total_sectors - 1:
-            raise ImageError(f"Unexpected primary/backup LBA: {cur_lba} / {alt_lba}")
-
-        f.seek(part_lba * SECTOR_SIZE)
-        entries = f.read(num_parts * part_sz)
-        if (zlib.crc32(entries) & 0xFFFFFFFF) != part_crc:
-            raise ImageError("Primary GPT partition table CRC32 mismatch")
-        first_lba, last_lba = struct.unpack_from("<QQ", entries, 32)
+        p_hdr, p_ent, p_fu, p_lu, p_n, p_sz = _read_gpt_hdr(f, 1, 1, total_sectors - 1, "primary")
+        first_lba, last_lba = struct.unpack_from("<QQ", p_ent, 32)
         if first_lba != ESP_START_LBA or last_lba != esp_end_lba:
             raise ImageError(f"ESP LBA mismatch: got {first_lba}..{last_lba}, expected {ESP_START_LBA}..{esp_end_lba}")
-
-        f.seek((total_sectors - 1) * SECTOR_SIZE)
-        backup = bytearray(f.read(512))
-        if len(backup) != 512 or backup[0:8] != b"EFI PART":
-            raise ImageError("Missing backup GPT header")
-        b_hdr_size = struct.unpack_from("<I", backup, 12)[0]
-        if b_hdr_size < 92 or b_hdr_size > 512:
-            raise ImageError(f"Invalid backup GPT header size: {b_hdr_size}")
-        b_stored_crc = struct.unpack_from("<I", backup, 16)[0]
-        backup[16:20] = b"\x00\x00\x00\x00"
-        if (zlib.crc32(backup[:b_hdr_size]) & 0xFFFFFFFF) != b_stored_crc:
-            raise ImageError("Backup GPT header CRC32 mismatch")
-        b_cur_lba, b_alt_lba, b_first_u, b_last_u = struct.unpack_from("<QQQQ", backup, 24)
-        if b_cur_lba != total_sectors - 1 or b_alt_lba != 1:
-            raise ImageError("Backup GPT LBA pointers invalid")
-        if b_first_u != first_u or b_last_u != last_u or primary[56:72] != backup[56:72]:
+        b_hdr, b_ent, b_fu, b_lu, b_n, b_sz = _read_gpt_hdr(f, total_sectors - 1, total_sectors - 1, 1, "backup")
+        if b_fu != p_fu or b_lu != p_lu or p_hdr[56:72] != b_hdr[56:72]:
             raise ImageError("Primary and backup GPT disk metadata mismatch")
-        b_part_lba, b_num, b_sz, b_pcrc = struct.unpack_from("<QIII", backup, 72)
-        if b_num != num_parts or b_sz != part_sz:
-            raise ImageError(f"Primary and backup GPT entry layout mismatch: ({num_parts},{part_sz}) vs ({b_num},{b_sz})")
-        f.seek(b_part_lba * SECTOR_SIZE)
-        b_entries = f.read(b_num * b_sz)
-        if (zlib.crc32(b_entries) & 0xFFFFFFFF) != b_pcrc:
-            raise ImageError("Backup GPT partition table CRC32 mismatch")
-        if b_entries != entries:
+        if b_n != p_n or b_sz != p_sz:
+            raise ImageError(f"Primary and backup GPT entry layout mismatch: ({p_n},{p_sz}) vs ({b_n},{b_sz})")
+        if b_ent != p_ent:
             raise ImageError("Primary and backup GPT partition entry arrays do not match")
 
 

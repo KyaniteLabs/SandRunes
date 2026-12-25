@@ -24,6 +24,22 @@ import Sandrune
     private var oldSession:
         (AVAudioSession.Category, AVAudioSession.Mode, AVAudioSession.CategoryOptions)?
 
+    private static func restoreAudioSession(
+        _ saved: (AVAudioSession.Category, AVAudioSession.Mode, AVAudioSession.CategoryOptions)?,
+        deactivate: Bool
+    ) {
+        let session = AVAudioSession.sharedInstance()
+        if deactivate {
+            try? session.setActive(false, options: .notifyOthersOnDeactivation)
+        }
+        guard let (category, mode, options) = saved else { return }
+        do {
+            try session.setCategory(category, mode: mode, options: options)
+        } catch {
+            NSLog("[SandRunes] audio session category restore failed (code=%ld)", (error as NSError).code)
+        }
+    }
+
     deinit {
         timer?.cancel()
         for observer in observers { NotificationCenter.default.removeObserver(observer) }
@@ -34,15 +50,7 @@ import Sandrune
         if activated {
             let saved = oldSession
             DispatchQueue.main.async {
-                let session = AVAudioSession.sharedInstance()
-                try? session.setActive(false, options: .notifyOthersOnDeactivation)
-                if let (category, mode, options) = saved {
-                    do {
-                        try session.setCategory(category, mode: mode, options: options)
-                    } catch {
-                        NSLog("[SandRunes] audio session category restore failed (code=%ld)", (error as NSError).code)
-                    }
-                }
+                Self.restoreAudioSession(saved, deactivate: true)
             }
         }
     }
@@ -213,16 +221,8 @@ import Sandrune
         engine = nil
         request?.endAudio()
         request = nil
-        let session = AVAudioSession.sharedInstance()
-        if activated { try? session.setActive(false, options: .notifyOthersOnDeactivation) }
+        Self.restoreAudioSession(oldSession, deactivate: activated)
         activated = false
-        if let (category, mode, options) = oldSession {
-            do {
-                try session.setCategory(category, mode: mode, options: options)
-            } catch {
-                NSLog("[SandRunes] audio session category restore failed (code=%ld)", (error as NSError).code)
-            }
-        }
         oldSession = nil
     }
 

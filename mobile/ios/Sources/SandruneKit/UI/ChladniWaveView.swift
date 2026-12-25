@@ -114,19 +114,18 @@ public struct ChladniWaveView: View {
                 var stepIdx = 1
                 var pos = minorStep
                 while pos < side {
-                    let targetIsMajor = (stepIdx % 3 == 0)
                     let gx = rect.minX + pos
                     let gy = rect.minY + pos
-                    if targetIsMajor {
-                        majorGrid.move(to: CGPoint(x: gx, y: rect.minY))
-                        majorGrid.addLine(to: CGPoint(x: gx, y: rect.maxY))
-                        majorGrid.move(to: CGPoint(x: rect.minX, y: gy))
-                        majorGrid.addLine(to: CGPoint(x: rect.maxX, y: gy))
+                    let seg: (inout Path) -> Void = { p in
+                        p.move(to: CGPoint(x: gx, y: rect.minY))
+                        p.addLine(to: CGPoint(x: gx, y: rect.maxY))
+                        p.move(to: CGPoint(x: rect.minX, y: gy))
+                        p.addLine(to: CGPoint(x: rect.maxX, y: gy))
+                    }
+                    if stepIdx % 3 == 0 {
+                        seg(&majorGrid)
                     } else {
-                        minorGrid.move(to: CGPoint(x: gx, y: rect.minY))
-                        minorGrid.addLine(to: CGPoint(x: gx, y: rect.maxY))
-                        minorGrid.move(to: CGPoint(x: rect.minX, y: gy))
-                        minorGrid.addLine(to: CGPoint(x: rect.maxX, y: gy))
+                        seg(&minorGrid)
                     }
                     pos += minorStep
                     stepIdx += 1
@@ -138,18 +137,15 @@ public struct ChladniWaveView: View {
                 context.stroke(Path(rect), with: .color(theme.lineStrong), lineWidth: 1)
                 let fid = min(10.0, side * 0.08)
                 var fiducials = Path()
-                fiducials.move(to: CGPoint(x: rect.minX, y: rect.minY + fid))
-                fiducials.addLine(to: CGPoint(x: rect.minX, y: rect.minY))
-                fiducials.addLine(to: CGPoint(x: rect.minX + fid, y: rect.minY))
-                fiducials.move(to: CGPoint(x: rect.maxX - fid, y: rect.minY))
-                fiducials.addLine(to: CGPoint(x: rect.maxX, y: rect.minY))
-                fiducials.addLine(to: CGPoint(x: rect.maxX, y: rect.minY + fid))
-                fiducials.move(to: CGPoint(x: rect.minX, y: rect.maxY - fid))
-                fiducials.addLine(to: CGPoint(x: rect.minX, y: rect.maxY))
-                fiducials.addLine(to: CGPoint(x: rect.minX + fid, y: rect.maxY))
-                fiducials.move(to: CGPoint(x: rect.maxX - fid, y: rect.maxY))
-                fiducials.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY))
-                fiducials.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY - fid))
+                for cx in [rect.minX, rect.maxX] {
+                    let sx = (cx == rect.minX) ? fid : -fid
+                    for cy in [rect.minY, rect.maxY] {
+                        let sy = (cy == rect.minY) ? fid : -fid
+                        fiducials.move(to: CGPoint(x: cx, y: cy + sy))
+                        fiducials.addLine(to: CGPoint(x: cx, y: cy))
+                        fiducials.addLine(to: CGPoint(x: cx + sx, y: cy))
+                    }
+                }
                 context.stroke(fiducials, with: .color(theme.euvCyan), lineWidth: 1.4)
 
                 // 3-tier optical grain rendering: buzzing antinodes, settling slopes, luminous piled nodal ridges.

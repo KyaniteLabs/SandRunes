@@ -23,38 +23,25 @@ static const EFI_GUID GUID_ACPI_10 = {
 static const EFI_GUID GUID_FDT = {
     0xb1b621d5u, 0xf19cu, 0x41a5u, {0x83u, 0x0bu, 0xd9u, 0x15u, 0x2cu, 0x69u, 0xaau, 0xe0u}
 };
+#endif
 
-static uint64_t find_fdt_table(const EFI_SYSTEM_TABLE * st) {
+static uint64_t find_cfg_table(const EFI_SYSTEM_TABLE * st, const EFI_GUID * guid) {
     if (!st || !st->ConfigurationTable || st->NumberOfTableEntries == 0u) {
         return 0ull;
     }
     const EFI_CONFIGURATION_TABLE * tbl = (const EFI_CONFIGURATION_TABLE *)st->ConfigurationTable;
     const uintptr_t n = (st->NumberOfTableEntries > 4096u) ? 4096u : st->NumberOfTableEntries;
     for (uintptr_t i = 0; i < n; ++i) {
-        if (bm_memcmp(&tbl[i].VendorGuid, &GUID_FDT, sizeof(EFI_GUID)) == 0 && tbl[i].VendorTable) {
+        if (bm_memcmp(&tbl[i].VendorGuid, guid, sizeof(EFI_GUID)) == 0 && tbl[i].VendorTable) {
             return (uint64_t)(uintptr_t)tbl[i].VendorTable;
         }
     }
     return 0ull;
 }
-#endif
 
 static uint64_t find_acpi_rsdp(const EFI_SYSTEM_TABLE * st) {
-    if (!st || !st->ConfigurationTable || st->NumberOfTableEntries == 0u) {
-        return 0ull;
-    }
-    const EFI_CONFIGURATION_TABLE * tbl = (const EFI_CONFIGURATION_TABLE *)st->ConfigurationTable;
-    uint64_t rsdp1 = 0ull;
-    const uintptr_t n = (st->NumberOfTableEntries > 4096u) ? 4096u : st->NumberOfTableEntries;
-    for (uintptr_t i = 0; i < n; ++i) {
-        if (bm_memcmp(&tbl[i].VendorGuid, &GUID_ACPI_20, sizeof(EFI_GUID)) == 0 && tbl[i].VendorTable) {
-            return (uint64_t)(uintptr_t)tbl[i].VendorTable;
-        }
-        if (bm_memcmp(&tbl[i].VendorGuid, &GUID_ACPI_10, sizeof(EFI_GUID)) == 0 && tbl[i].VendorTable) {
-            rsdp1 = (uint64_t)(uintptr_t)tbl[i].VendorTable;
-        }
-    }
-    return rsdp1;
+    uint64_t p = find_cfg_table(st, &GUID_ACPI_20);
+    return p ? p : find_cfg_table(st, &GUID_ACPI_10);
 }
 
 /* Referenced relocated pointer in boot descriptor */
@@ -71,17 +58,12 @@ static int parse_pe_sections(uint64_t image_base, uint64_t image_size, struct bm
     if (!base || image_size < 0x200u || base[0] != 'M' || base[1] != 'Z') {
         return 0;
     }
-    uint32_t lfanew = 0;
-    bm_memcpy(&lfanew, base + 0x3Cu, 4);
-    if (lfanew > image_size - 24u) {
+    uint32_t lfanew = bm_read_le32(base + 0x3Cu);
+    if (lfanew > image_size - 24u || bm_memcmp(base + lfanew, "PE\0\0", 4u) != 0) {
         return 0;
     }
-    if (base[lfanew] != 'P' || base[lfanew + 1u] != 'E' || base[lfanew + 2u] != 0 || base[lfanew + 3u] != 0) {
-        return 0;
-    }
-    uint16_t num_sections = 0, opt_size = 0;
-    bm_memcpy(&num_sections, base + lfanew + 6u, 2);
-    bm_memcpy(&opt_size, base + lfanew + 20u, 2);
+    uint16_t num_sections = bm_read_le16(base + lfanew + 6u);
+    uint16_t opt_size = bm_read_le16(base + lfanew + 20u);
     uint64_t sec_off = (uint64_t)lfanew + 24ull + (uint64_t)opt_size;
     uint64_t sec_end = 0;
     if (!bm_checked_add_u64(sec_off, (uint64_t)num_sections * 40ull, &sec_end) || sec_end > image_size) {
@@ -104,10 +86,9 @@ static int parse_pe_sections(uint64_t image_base, uint64_t image_size, struct bm
 
     for (uint16_t i = 0; i < num_sections; ++i) {
         const uint8_t * sh = base + sec_off + (size_t)i * 40u;
-        uint32_t vsize = 0, vaddr = 0, chars = 0;
-        bm_memcpy(&vsize, sh + 8u, 4);
-        bm_memcpy(&vaddr, sh + 12u, 4);
-        bm_memcpy(&chars, sh + 36u, 4);
+        uint32_t vsize = bm_read_le32(sh + 8u);
+        uint32_t vaddr = bm_read_le32(sh + 12u);
+        uint32_t chars = bm_read_le32(sh + 36u);
 
         if ((chars & PE_SCN_MEM_EXECUTE) && (chars & PE_SCN_MEM_WRITE)) {
             return 0; /* W+X section forbidden */
@@ -142,8 +123,14 @@ static int parse_pe_sections(uint64_t image_base, uint64_t image_size, struct bm
         ++b->num_sections;
     }
     if (b->text_start >= b->text_end) return 0;
-    if (b->rodata_start == UINT64_MAX) { b->rodata_start = 0; b->rodata_end = 0; }
-    if (b->data_start == UINT64_MAX) { b->data_start = 0; b->data_end = 0; }
+    if (b->rodata_start == UINT64_MAX) {
+        b->rodata_start = 0;
+        b->rodata_end = 0;
+    }
+    if (b->data_start == UINT64_MAX) {
+        b->data_start = 0;
+        b->data_end = 0;
+    }
     return 1;
 }
 
@@ -204,10 +191,11 @@ EFI_STATUS bm_exit_boot(EFI_HANDLE image, struct bm_boot * b) {
         8u);
 }
 
-static EFI_STATUS alloc_loader_pages(uintptr_t pages, uint64_t * out_phys) {
-    EFI_PHYSICAL_ADDRESS phys = 0;
-    EFI_STATUS st = g_st->BootServices->AllocatePages(AllocateAnyPages, EfiLoaderData, pages, &phys);
-    if (st != EFI_SUCCESS || phys == 0ull) {
+static EFI_STATUS alloc_loader_pages_ex(uintptr_t pages, uint64_t max_addr, uint64_t * out_phys) {
+    EFI_PHYSICAL_ADDRESS phys = max_addr;
+    EFI_STATUS st = g_st->BootServices->AllocatePages(
+        max_addr ? AllocateMaxAddress : AllocateAnyPages, EfiLoaderData, pages, &phys);
+    if (st != EFI_SUCCESS || phys == 0ull || (max_addr && phys > max_addr)) {
         return (st != EFI_SUCCESS) ? st : EFI_OUT_OF_RESOURCES;
     }
     bm_memset((void *)(uintptr_t)phys, 0, pages * BM_PAGE_SIZE);
@@ -215,16 +203,13 @@ static EFI_STATUS alloc_loader_pages(uintptr_t pages, uint64_t * out_phys) {
     return EFI_SUCCESS;
 }
 
+static EFI_STATUS alloc_loader_pages(uintptr_t pages, uint64_t * out_phys) {
+    return alloc_loader_pages_ex(pages, 0ull, out_phys);
+}
+
 #if defined(__x86_64__) || defined(_M_X64)
 static EFI_STATUS alloc_loader_pages_below(uintptr_t pages, uint64_t max_addr, uint64_t * out_phys) {
-    EFI_PHYSICAL_ADDRESS phys = max_addr;
-    EFI_STATUS st = g_st->BootServices->AllocatePages(AllocateMaxAddress, EfiLoaderData, pages, &phys);
-    if (st != EFI_SUCCESS || phys == 0ull || phys > max_addr) {
-        return (st != EFI_SUCCESS) ? st : EFI_OUT_OF_RESOURCES;
-    }
-    bm_memset((void *)(uintptr_t)phys, 0, pages * BM_PAGE_SIZE);
-    *out_phys = (uint64_t)phys;
-    return EFI_SUCCESS;
+    return alloc_loader_pages_ex(pages, max_addr, out_phys);
 }
 #endif
 
@@ -246,7 +231,7 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE * st) {
 #if defined(__aarch64__) || defined(_M_ARM64)
     if (st) {
         g_boot.rsdp_phys = find_acpi_rsdp(st);
-        g_boot.fdt_phys = find_fdt_table(st);
+        g_boot.fdt_phys = find_cfg_table(st, &GUID_FDT);
         (void)bm_arm64_discover_topology(g_boot.rsdp_phys, g_boot.fdt_phys, &g_boot.arm64);
         bm_uart_set_base(g_boot.arm64.uart_phys);
     }

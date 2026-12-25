@@ -1,9 +1,5 @@
 #include "amd_rdna2_psp.h"
 
-static inline uint16_t psp_rd_le16(const uint8_t * p) {
-    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
-}
-
 static int psp_fw_type_is_known(uint32_t fw_type) {
     switch (fw_type) {
         case BM_PSP_FW_TYPE_PSP_TOC:
@@ -57,7 +53,7 @@ int bm_rdna2_validate_amd_ucode_hdr(
      */
     const uint32_t size_bytes = bm_read_le32(blob + 0u);
     const uint32_t hdr_size = bm_read_le32(blob + 4u);
-    const uint16_t hdr_ver_major = psp_rd_le16(blob + 8u);
+    const uint16_t hdr_ver_major = bm_read_le16(blob + 8u);
     const uint32_t ucode_ver = bm_read_le32(blob + 16u);
     const uint32_t ucode_size = bm_read_le32(blob + 20u);
     const uint32_t ucode_off = bm_read_le32(blob + 24u);
@@ -347,71 +343,40 @@ int bm_rdna2_psp_stage_bringup(
 
     const struct bm_rdna2_fw_component * toc = bm_rdna2_psp_find_component(bundle, BM_PSP_FW_TYPE_PSP_TOC);
     const struct bm_rdna2_fw_component * asd = bm_rdna2_psp_find_component(bundle, BM_PSP_FW_TYPE_PSP_ASD);
-    const struct bm_rdna2_fw_component * rlc = bm_rdna2_psp_find_component(bundle, BM_PSP_FW_TYPE_RLC_G);
-    const struct bm_rdna2_fw_component * mec1 = bm_rdna2_psp_find_component(bundle, BM_PSP_FW_TYPE_CP_MEC_ME1);
-    const struct bm_rdna2_fw_component * mec2 = bm_rdna2_psp_find_component(bundle, BM_PSP_FW_TYPE_CP_MEC_ME2);
-    const struct bm_rdna2_fw_component * sdma0 = bm_rdna2_psp_find_component(bundle, BM_PSP_FW_TYPE_SDMA0);
-
-    if (!toc || !rlc || !mec1) {
+    const struct bm_rdna2_fw_component * ips[4] = {
+        bm_rdna2_psp_find_component(bundle, BM_PSP_FW_TYPE_RLC_G),
+        bm_rdna2_psp_find_component(bundle, BM_PSP_FW_TYPE_CP_MEC_ME1),
+        bm_rdna2_psp_find_component(bundle, BM_PSP_FW_TYPE_CP_MEC_ME2),
+        bm_rdna2_psp_find_component(bundle, BM_PSP_FW_TYPE_SDMA0),
+    };
+    if (!toc || !ips[0] || !ips[1]) {
         return BM_ERR_GPU;
     }
 
-    /* Count exact number of commands BEFORE mutating ring or command pool */
-    uint32_t needed = 4u; /* LOAD_TOC + SETUP_TMR + RLC_G + CP_MEC_ME1 */
-    if (asd) needed += 1u;
-    if (mec2) needed += 1u;
-    if (sdma0) needed += 1u;
-
+    uint32_t needed = 2u + (asd ? 1u : 0u);
+    for (int i = 0; i < 4; ++i) {
+        if (ips[i]) needed += 1u;
+    }
     if (needed > cmd_pool_cap || bm_rdna2_psp_ring_space(ring) < needed) {
         return BM_ERR_OOM;
     }
 
     uint32_t ci = 0u;
-
-    /* 1. LOAD_TOC (unwraps psp_firmware_header_v1_0 when present) */
-    psp_fill_cmd_addr_size(
-        &cmd_pool[ci],
-        BM_PSP_CMD_LOAD_TOC,
-        (uint64_t)(uintptr_t)(toc->data_ptr + toc->ucode_offset),
-        toc->ucode_size);
+    psp_fill_cmd_addr_size(&cmd_pool[ci], BM_PSP_CMD_LOAD_TOC,
+                           (uint64_t)(uintptr_t)(toc->data_ptr + toc->ucode_offset), toc->ucode_size);
     psp_push_frame(ring, &cmd_pool[ci++]);
-
-    /* 2. SETUP_TMR */
-    psp_fill_cmd_addr_size(
-        &cmd_pool[ci],
-        BM_PSP_CMD_SETUP_TMR,
-        tmr_phys,
-        tmr_size);
+    psp_fill_cmd_addr_size(&cmd_pool[ci], BM_PSP_CMD_SETUP_TMR, tmr_phys, tmr_size);
     psp_push_frame(ring, &cmd_pool[ci++]);
-
-    /* 3. Optional LOAD_ASD (unwraps psp_firmware_header_v1_0 when present) */
     if (asd) {
-        psp_fill_cmd_addr_size(
-            &cmd_pool[ci],
-            BM_PSP_CMD_LOAD_ASD,
-            (uint64_t)(uintptr_t)(asd->data_ptr + asd->ucode_offset),
-            asd->ucode_size);
+        psp_fill_cmd_addr_size(&cmd_pool[ci], BM_PSP_CMD_LOAD_ASD,
+                               (uint64_t)(uintptr_t)(asd->data_ptr + asd->ucode_offset), asd->ucode_size);
         psp_push_frame(ring, &cmd_pool[ci++]);
     }
-
-    /* 4. LOAD_IP_FW(RLC_G) */
-    psp_fill_load_ip_fw(&cmd_pool[ci], rlc);
-    psp_push_frame(ring, &cmd_pool[ci++]);
-
-    /* 5. LOAD_IP_FW(CP_MEC_ME1) */
-    psp_fill_load_ip_fw(&cmd_pool[ci], mec1);
-    psp_push_frame(ring, &cmd_pool[ci++]);
-
-    /* 6. Optional LOAD_IP_FW(CP_MEC_ME2) */
-    if (mec2) {
-        psp_fill_load_ip_fw(&cmd_pool[ci], mec2);
-        psp_push_frame(ring, &cmd_pool[ci++]);
-    }
-
-    /* 7. Optional LOAD_IP_FW(SDMA0) */
-    if (sdma0) {
-        psp_fill_load_ip_fw(&cmd_pool[ci], sdma0);
-        psp_push_frame(ring, &cmd_pool[ci++]);
+    for (int i = 0; i < 4; ++i) {
+        if (ips[i]) {
+            psp_fill_load_ip_fw(&cmd_pool[ci], ips[i]);
+            psp_push_frame(ring, &cmd_pool[ci++]);
+        }
     }
 
     if (out_staged_cmds) {

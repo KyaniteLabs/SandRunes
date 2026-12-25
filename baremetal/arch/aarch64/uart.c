@@ -52,52 +52,6 @@ void bm_uart_putc(char c) {
     *pl011_reg(PL011_DR) = (uint32_t)(uint8_t)c;
 }
 
-void bm_uart_write(const char * s, size_t n) {
-    if (!s) return;
-    for (size_t i = 0; i < n; ++i) {
-        bm_uart_putc(s[i]);
-    }
-}
-
-void bm_uart_puts(const char * s) {
-    if (!s) return;
-    for (size_t i = 0; s[i] != '\0'; ++i) {
-        bm_uart_putc(s[i]);
-    }
-}
-
-void bm_uart_put_u64(uint64_t v) {
-    char buf[24];
-    size_t n = 0;
-    do {
-        buf[n++] = (char)('0' + (v % 10ull));
-        v /= 10ull;
-    } while (v > 0ull);
-    while (n > 0) {
-        bm_uart_putc(buf[--n]);
-    }
-}
-
-void bm_uart_put_hex(uint64_t v) {
-    static const char hex[] = "0123456789abcdef";
-    bm_uart_puts("0x");
-    int started = 0;
-    for (int shift = 60; shift >= 0; shift -= 4) {
-        uint8_t d = (uint8_t)((v >> shift) & 0xfu);
-        if (d != 0u || started || shift == 0) {
-            bm_uart_putc(hex[d]);
-            started = 1;
-        }
-    }
-}
-
-void bm_uart_put_hex32(uint32_t v) {
-    static const char hex[] = "0123456789abcdef";
-    for (int shift = 28; shift >= 0; shift -= 4) {
-        bm_uart_putc(hex[(v >> shift) & 0xfu]);
-    }
-}
-
 #ifdef BM_CI
 _Noreturn void bm_ci_exit(uint32_t code) {
     /* Flush UART and issue PSCI SYSTEM_OFF (0x84000008) via HVC (EL1) or SMC (EL2) */

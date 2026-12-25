@@ -215,14 +215,16 @@ fun ChladniWaveCanvas(
             drawRect(colors.lineStrong, origin, square, style = Stroke(1.dp.toPx()))
             val fid = min(10.dp.toPx(), side * 0.08f)
             val fidStroke = 1.4.dp.toPx()
-            drawLine(colors.euvCyan, Offset(origin.x, origin.y + fid), Offset(origin.x, origin.y), fidStroke)
-            drawLine(colors.euvCyan, Offset(origin.x, origin.y), Offset(origin.x + fid, origin.y), fidStroke)
-            drawLine(colors.euvCyan, Offset(origin.x + side - fid, origin.y), Offset(origin.x + side, origin.y), fidStroke)
-            drawLine(colors.euvCyan, Offset(origin.x + side, origin.y), Offset(origin.x + side, origin.y + fid), fidStroke)
-            drawLine(colors.euvCyan, Offset(origin.x, origin.y + side - fid), Offset(origin.x, origin.y + side), fidStroke)
-            drawLine(colors.euvCyan, Offset(origin.x, origin.y + side), Offset(origin.x + fid, origin.y + side), fidStroke)
-            drawLine(colors.euvCyan, Offset(origin.x + side - fid, origin.y + side), Offset(origin.x + side, origin.y + side), fidStroke)
-            drawLine(colors.euvCyan, Offset(origin.x + side, origin.y + side), Offset(origin.x + side, origin.y + side - fid), fidStroke)
+            for (dx in floatArrayOf(0f, 1f)) {
+                for (dy in floatArrayOf(0f, 1f)) {
+                    val cx = origin.x + dx * side
+                    val cy = origin.y + dy * side
+                    val sx = if (dx == 0f) fid else -fid
+                    val sy = if (dy == 0f) fid else -fid
+                    drawLine(colors.euvCyan, Offset(cx, cy + sy), Offset(cx, cy), fidStroke)
+                    drawLine(colors.euvCyan, Offset(cx, cy), Offset(cx + sx, cy), fidStroke)
+                }
+            }
 
             val buzzColor = (if (colors.isDark) colors.accentCopper else colors.duneOchre).copy(alpha = 0.45f)
             val quartz = (if (colors.isDark) colors.sandGold else colors.accentCopper).copy(alpha = 0.88f)

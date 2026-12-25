@@ -14,15 +14,14 @@ import sys
 import unittest
 from pathlib import Path
 
-HERE = Path(__file__).resolve().parents[1]
-REPO_ROOT = HERE.parent.parent
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
-if str(HERE) not in sys.path:
-    sys.path.insert(0, str(HERE))
-SDK_PY_ROOT = REPO_ROOT / "sdk" / "python"
-if str(SDK_PY_ROOT) not in sys.path:
-    sys.path.insert(0, str(SDK_PY_ROOT))
+try:
+    from . import _test_support as _ts
+except ImportError:
+    import _test_support as _ts
+HERE, REPO_ROOT = _ts.SANDRUNE_DIR, _ts.REPO_ROOT
+for p in (REPO_ROOT, HERE, REPO_ROOT / "sdk" / "python"):
+    if str(p) not in sys.path:
+        sys.path.insert(0, str(p))
 
 import code_mode  # noqa: E402
 import control_headers  # noqa: E402
@@ -36,234 +35,124 @@ import ui_server  # noqa: E402
 from sandrunes_sdk.client import SandRunesClient, SandRunesError  # noqa: E402
 
 
-class TestHardwareModule(unittest.TestCase):
-    def test_bandwidth_split_and_m4_anchor(self) -> None:
-        self.assertEqual(hardware.STEAM_DECK_BW.peak_dram_gbs, 88.0)
-        self.assertEqual(hardware.STEAM_DECK_BW.sustained_roof_gbs, 84.1)
-        self.assertEqual(hardware.APPLE_PEAK_BW_GBS["M4"], 120.0)
-        self.assertEqual(hardware.APPLE_SUSTAINED_BW_GBS["M4"], 106.5)
-        self.assertEqual(model_recommender.APPLE_GPU_BANDWIDTH_GBS["M4"], 106.5)
-        self.assertEqual(
-            hardware.DEVICE_SUSTAINED_BW_GBS["RADV VANGOGH"],
-            hardware.STEAM_DECK_BW.sustained_roof_gbs,
-        )
-
-    def test_zero_curses_dependency(self) -> None:
-        tree = ast.parse((HERE / "hardware.py").read_text(encoding="utf-8"))
-        imported: set[str] = set()
-        for node in ast.walk(tree):
+class TestArchitectureRefactor(unittest.TestCase):
+    def test_hardware_imports_and_isolated_tui_loader(self) -> None:
+        self.assertEqual((hardware.STEAM_DECK_BW.peak_dram_gbs, hardware.STEAM_DECK_BW.sustained_roof_gbs, hardware.APPLE_PEAK_BW_GBS["M4"], hardware.APPLE_SUSTAINED_BW_GBS["M4"], model_recommender.APPLE_GPU_BANDWIDTH_GBS["M4"], hardware.DEVICE_SUSTAINED_BW_GBS["RADV VANGOGH"]),
+                         (88.0, 84.1, 120.0, 106.5, 106.5, hardware.STEAM_DECK_BW.sustained_roof_gbs))
+        imported = set()
+        for node in ast.walk(ast.parse((HERE / "hardware.py").read_text(encoding="utf-8"))):
             if isinstance(node, ast.Import):
-                imported.update(alias.name.split(".")[0] for alias in node.names)
+                imported.update(a.name.split(".")[0] for a in node.names)
             elif isinstance(node, ast.ImportFrom) and node.module:
                 imported.add(node.module.split(".")[0])
         self.assertNotIn("curses", imported)
+        self.assertTrue(not hasattr(ui_server, "_load_tui_probe_module") and ui_server._hardware is not None and ui_server._hardware.APPLE_SUSTAINED_BW_GBS["M4"] == 106.5)
 
-    def test_ui_server_uses_hardware_directly(self) -> None:
-        self.assertFalse(hasattr(ui_server, "_load_tui_probe_module"))
-        self.assertIsNotNone(ui_server._hardware)
-        self.assertEqual(ui_server._hardware.APPLE_SUSTAINED_BW_GBS["M4"], 106.5)
-
-    def test_package_imports_and_no_tui_compact_path_shadow(self) -> None:
         pkg_mr = importlib.import_module("tools.sandrune.model_recommender")
         pkg_ui = importlib.import_module("tools.sandrune.ui_server")
-        pkg_ac = importlib.import_module("tools.sandrune.autoconfig_serve")
-        pkg_rt = importlib.import_module("tools.sandrune.mesh_router")
-        self.assertEqual(pkg_mr.APPLE_GPU_BANDWIDTH_GBS["M4"], 106.5)
-        self.assertIsNotNone(pkg_ui._hardware)
-        self.assertIsNotNone(pkg_ac)
-        self.assertIsNotNone(pkg_rt)
-
-        tui_tree = ast.parse((HERE / "sandrune-tui").read_text(encoding="utf-8"))
-        hw_tree = ast.parse((HERE / "hardware.py").read_text(encoding="utf-8"))
-        hw_defs = {n.name for n in hw_tree.body if isinstance(n, (ast.FunctionDef, ast.ClassDef))}
-        tui_defs = [n.name for n in tui_tree.body if isinstance(n, (ast.FunctionDef, ast.ClassDef))]
+        self.assertTrue(pkg_mr.APPLE_GPU_BANDWIDTH_GBS["M4"] == 106.5 and pkg_ui._hardware is not None)
+        self.assertIsNotNone(importlib.import_module("tools.sandrune.autoconfig_serve"))
+        self.assertIsNotNone(importlib.import_module("tools.sandrune.mesh_router"))
+        hw_defs = {n.name for n in ast.parse((HERE / "hardware.py").read_text(encoding="utf-8")).body if isinstance(n, (ast.FunctionDef, ast.ClassDef))}
+        tui_defs = [n.name for n in ast.parse((HERE / "sandrune-tui").read_text(encoding="utf-8")).body if isinstance(n, (ast.FunctionDef, ast.ClassDef))]
         self.assertEqual(sorted(hw_defs.intersection(tui_defs)), [])
 
-    def test_sandrune_tui_source_loader_without_tools_on_path(self) -> None:
         orig_path = list(sys.path)
         try:
             sys.path = [p for p in sys.path if Path(p or ".").resolve() != HERE]
             loader = importlib.machinery.SourceFileLoader("_sr_tui_isolated_test", str(HERE / "sandrune-tui"))
             spec = importlib.util.spec_from_loader("_sr_tui_isolated_test", loader)
-            assert spec is not None
+            self.assertIsNotNone(spec)
             mod = importlib.util.module_from_spec(spec)
             sys.modules["_sr_tui_isolated_test"] = mod
             loader.exec_module(mod)
-            self.assertEqual(mod.APPLE_PEAK_BW_GBS["M4"], 120.0)
-            self.assertEqual(mod.compact_path(Path.home() / "foo"), "~/foo")
+            self.assertEqual((mod.APPLE_PEAK_BW_GBS["M4"], mod.compact_path(Path.home() / "foo")), (120.0, "~/foo"))
         finally:
             sys.path = orig_path
             sys.modules.pop("_sr_tui_isolated_test", None)
 
-
-class TestControlHeadersAndRouting(unittest.TestCase):
-    def test_headers_and_priority_aliases(self) -> None:
+    def test_headers_routing_serve_plan_recipes_and_code_mode(self) -> None:
         self.assertEqual(control_headers.read_header({"X-Sandrune-Route": "fast", "X-Mesh-Route": "old"}, control_headers.HDR_ROUTE, control_headers.LEGACY_HDR_ROUTE), "fast")
         self.assertEqual(control_headers.read_header({"X-Mesh-Route": "old"}, control_headers.HDR_ROUTE, control_headers.LEGACY_HDR_ROUTE), "old")
-        self.assertEqual(control_headers.normalize_priority("DESK"), "P0")
-        self.assertEqual(control_headers.normalize_priority("URGENT"), "P0")
-        self.assertEqual(control_headers.normalize_priority("CHAT"), "P0")
-        self.assertEqual(control_headers.normalize_priority("AGENT_BATCH"), "P2")
-        self.assertEqual(control_headers.normalize_priority("automation"), "P2")
-        self.assertEqual(control_headers.normalize_priority("HERMES"), "P1")
+        for raw, exp in (("DESK", "P0"), ("URGENT", "P0"), ("CHAT", "P0"), ("AGENT_BATCH", "P2"), ("automation", "P2"), ("HERMES", "P1")):
+            self.assertEqual(control_headers.normalize_priority(raw), exp)
         self.assertIs(mesh_router.PRIORITY_ALIASES, control_headers.PRIORITY_ALIASES)
 
-    def test_hermes_local_router_generic_seats_and_client_header(self) -> None:
         seats = {s["seat"] for s in hermes_local_router.DEFAULT_8_SEATS}
-        self.assertIn("research", seats)
-        self.assertIn("communications", seats)
-        self.assertIn("operations", seats)
-        self.assertNotIn("chief-scientist", seats)
-        self.assertNotIn("growth-comms", seats)
-        self.assertNotIn("cco", seats)
-        plan = hermes_local_router.build_hermes_routing_plan()
-        extra_headers = plan["provider_snippet"]["sandrune-fleet-batch"]["extra_headers"]
-        self.assertEqual(extra_headers["X-Sandrune-Client"], "agent-batch")
-        self.assertNotIn("X-Mesh-Client", extra_headers)
+        self.assertTrue({"research", "communications", "operations"} <= seats and not ({"chief-scientist", "growth-comms", "cco"} & seats))
+        eh = hermes_local_router.build_hermes_routing_plan()["provider_snippet"]["sandrune-fleet-batch"]["extra_headers"]
+        self.assertTrue(eh["X-Sandrune-Client"] == "agent-batch" and "X-Mesh-Client" not in eh)
 
+        for plat, dry, ld, sc, exp in (
+            ("darwin", False, False, False, "foreground"), ("darwin", False, True, False, "launchd"),
+            ("darwin", True, False, False, "systemd"), ("win32", False, False, False, "windows_ps1"),
+            ("linux", False, False, True, "systemd"),
+        ):
+            r = serve_plan.resolve_serve_dispatch_mode(platform=plat, foreground=False, dry_run=dry, launchd=ld, has_systemctl=sc)
+            self.assertEqual(r.mode, exp)
+            if plat == "darwin" and not dry and not ld:
+                self.assertIsNotNone(r.implicit_foreground_note)
 
-class TestServePlanAndTomlRecipes(unittest.TestCase):
-    def test_serve_dispatch_modes(self) -> None:
-        mac_fg = serve_plan.resolve_serve_dispatch_mode(
-            platform="darwin", foreground=False, dry_run=False, launchd=False, has_systemctl=False
-        )
-        self.assertEqual(mac_fg.mode, "foreground")
-        self.assertIsNotNone(mac_fg.implicit_foreground_note)
-
-        mac_launchd = serve_plan.resolve_serve_dispatch_mode(
-            platform="darwin", foreground=False, dry_run=False, launchd=True, has_systemctl=False
-        )
-        self.assertEqual(mac_launchd.mode, "launchd")
-
-        mac_dry = serve_plan.resolve_serve_dispatch_mode(
-            platform="darwin", foreground=False, dry_run=True, launchd=False, has_systemctl=False
-        )
-        self.assertEqual(mac_dry.mode, "systemd")
-
-        win = serve_plan.resolve_serve_dispatch_mode(
-            platform="win32", foreground=False, dry_run=False, launchd=False, has_systemctl=False
-        )
-        self.assertEqual(win.mode, "windows_ps1")
-
-        linux = serve_plan.resolve_serve_dispatch_mode(
-            platform="linux", foreground=False, dry_run=False, launchd=False, has_systemctl=True
-        )
-        self.assertEqual(linux.mode, "systemd")
-
-    def test_toml_recipes_parse_and_merge_plan(self) -> None:
         recipes = serve_recipes.list_toml_recipes()
         ids = {r["recipe"]["id"] for r in recipes}
-        self.assertGreaterEqual(len(recipes), 3)
-        self.assertIn("16gb-mac-coding-moe", ids)
-        self.assertIn("16gb-mac-1bit-27b", ids)
-        self.assertIn("16gb-mac-longctx-64k", ids)
-
+        self.assertTrue(len(recipes) >= 3 and {"16gb-mac-coding-moe", "16gb-mac-1bit-27b", "16gb-mac-longctx-64k"} <= ids)
         moe = serve_recipes.load_toml_recipe("16gb-mac-coding-moe")
-        plan = serve_plan.resolve_serve_plan(
-            platform="darwin",
-            foreground=False,
-            dry_run=False,
-            launchd=False,
-            has_systemctl=False,
-            toml_recipe=moe,
-            requested_ctx=8192,
-        )
-        self.assertEqual(plan["mode"], "foreground")
-        self.assertEqual(plan["ctx"], 8192)
-        self.assertEqual(plan["kv_type"], moe["quant_and_kv"]["kv_cache_k"])
-        self.assertEqual(plan["recipe_id"], "16gb-mac-coding-moe")
+        plan = serve_plan.resolve_serve_plan(platform="darwin", foreground=False, dry_run=False, launchd=False, has_systemctl=False, toml_recipe=moe, requested_ctx=8192)
+        self.assertEqual((plan["mode"], plan["ctx"], plan["kv_type"], plan["recipe_id"]), ("foreground", 8192, moe["quant_and_kv"]["kv_cache_k"], "16gb-mac-coding-moe"))
+        for bad in ("", "nonexistent-preset-xyz"):
+            with self.assertRaises(serve_recipes.RecipeError):
+                serve_recipes.load_toml_recipe(bad)
 
-        with self.assertRaises(serve_recipes.RecipeError):
-            serve_recipes.load_toml_recipe("")
-        with self.assertRaises(serve_recipes.RecipeError):
-            serve_recipes.load_toml_recipe("nonexistent-preset-xyz")
-
-
-class TestCodeModeCapabilities(unittest.TestCase):
-    def test_sandbox_capabilities_explicit_override(self) -> None:
-        caps_off = code_mode.sandbox_capabilities(allow_unsandboxed=False)
-        caps_on = code_mode.sandbox_capabilities(allow_unsandboxed=True)
+        caps_off, caps_on = code_mode.sandbox_capabilities(allow_unsandboxed=False), code_mode.sandbox_capabilities(allow_unsandboxed=True)
         if sys.platform == "linux":
             self.assertIn(caps_off["tier"], ("seccomp-bpf", "none"))
         else:
-            self.assertEqual(caps_off["tier"], "none")
-            self.assertFalse(caps_off["usable"])
-            self.assertFalse(code_mode.is_code_mode_usable(allow_unsandboxed=False))
-        self.assertTrue(caps_on["usable"])
-        self.assertTrue(code_mode.is_code_mode_usable(allow_unsandboxed=True))
+            self.assertTrue(caps_off["tier"] == "none" and not caps_off["usable"] and not code_mode.is_code_mode_usable(allow_unsandboxed=False))
+        self.assertTrue(caps_on["usable"] and code_mode.is_code_mode_usable(allow_unsandboxed=True))
 
-
-class TestPythonSdkControlOrigin(unittest.TestCase):
-    def test_control_404_does_not_discover_or_replay(self) -> None:
+    def test_sdk_control_origin_and_ui_index_html(self) -> None:
         client = SandRunesClient("http://127.0.0.1:8080", default_route="coding")
-        calls: list[tuple[str, str, str, dict[str, str]]] = []
+        calls = []
 
-        def fake_do(base, method, path, data, *, priority=None, route=None, extra_headers=None):
-            hdrs = client._headers(priority=priority, route=route, extra=extra_headers)
-            calls.append((base, method, path, hdrs))
+        def fake_404(base, method, path, data, *, priority=None, route=None, extra_headers=None):
+            calls.append((base, method, path, client._headers(priority=priority, route=route, extra=extra_headers)))
             raise SandRunesError("original 404", status=404)
 
-        client._do_request_json = fake_do  # type: ignore[method-assign]
-        for method, path, payload in (
-            ("GET", "/v1/mesh/topology", None),
-            ("POST", "/v1/sandrune/fleet/plan", {"test": True}),
-            ("GET", "/v1/models", None),
-        ):
+        client._do_request_json = fake_404  # type: ignore[method-assign]
+        for method, path, payload in (("GET", "/v1/mesh/topology", None), ("POST", "/v1/sandrune/fleet/plan", {"test": True}), ("GET", "/v1/models", None)):
             with self.assertRaises(SandRunesError) as ctx:
                 client._request_json(method, path, payload)
-            self.assertEqual(ctx.exception.status, 404)
-            self.assertIn("original 404", str(ctx.exception))
-        self.assertEqual([c[0] for c in calls], ["http://127.0.0.1:8080"] * 3)
-        self.assertEqual(calls[0][3]["X-Sandrune-Route"], "coding")
-        self.assertNotIn("X-Mesh-Route", calls[0][3])
+            self.assertTrue(ctx.exception.status == 404 and "original 404" in str(ctx.exception))
+        self.assertTrue([c[0] for c in calls] == ["http://127.0.0.1:8080"] * 3 and calls[0][3]["X-Sandrune-Route"] == "coding" and "X-Mesh-Route" not in calls[0][3])
 
-    def test_explicit_control_url_keeps_inference_separate(self) -> None:
-        client = SandRunesClient("http://127.0.0.1:8080", control_url="http://127.0.0.1:9099")
-        seen: list[str] = []
+        c2 = SandRunesClient("http://127.0.0.1:8080", control_url="http://127.0.0.1:9099")
+        seen = []
 
-        def fake_do(base, method, path, data, *, priority=None, route=None, extra_headers=None):
+        def fake_ok(base, method, path, data, *, priority=None, route=None, extra_headers=None):
             seen.append(base)
             return {"ok": True}
 
-        client._do_request_json = fake_do  # type: ignore[method-assign]
-        client._request_json("GET", "/v1/mesh/topology")
-        client._request_json("POST", "/v1/sandrune/fleet/plan", {"test": True})
-        client.models()
+        c2._do_request_json = fake_ok  # type: ignore[method-assign]
+        c2._request_json("GET", "/v1/mesh/topology")
+        c2._request_json("POST", "/v1/sandrune/fleet/plan", {"test": True})
+        c2.models()
         self.assertEqual(seen, ["http://127.0.0.1:9099", "http://127.0.0.1:9099", "http://127.0.0.1:8080"])
 
-
-class TestUiIndexHtml(unittest.TestCase):
-    def test_size_ascii_dead_code_and_sync_sessions(self) -> None:
         raw = (HERE / "ui_assets" / "index.html").read_bytes()
-        self.assertLess(len(raw), 150 * 1024)
         text = raw.decode("ascii")
-        self.assertNotIn("cmMode==='agent'", text)
-        self.assertNotIn('[data-cm="goal"]', text)
-        self.assertIn("S.threads.push(", text)
-        self.assertIn("saveThreads()", text)
-
-    def test_hicode_single_pass_lexer_in_node(self) -> None:
+        self.assertTrue(len(raw) < 150 * 1024 and "cmMode==='agent'" not in text and '[data-cm="goal"]' not in text and "S.threads.push(" in text and "saveThreads()" in text)
         node = shutil.which("node")
         if not node:
             self.skipTest("node not installed")
-        text = (HERE / "ui_assets" / "index.html").read_text(encoding="ascii")
-        m_esc = re.search(r"const esc=.*", text)
-        m_hi = re.search(r"function hiCode\(raw\)\{.*?\n\}", text, re.S)
-        self.assertIsNotNone(m_esc)
-        self.assertIsNotNone(m_hi)
-        assert m_esc and m_hi
-        js = (
-            f"{m_esc.group(0)}\n"
-            f"{m_hi.group(0)}\n"
-            "const out = hiCode(\"class Foo:\\n  x = 'hello' # class 42\");\n"
-            "console.log(out);\n"
-            "if (out.includes('<span <span')) process.exit(2);\n"
-            "const opens = (out.match(/<span /g) || []).length;\n"
-            "const closes = (out.match(/<\\/span>/g) || []).length;\n"
-            "if (opens !== closes || opens === 0) process.exit(3);\n"
-            "if (!out.includes('<span class=\"tokS\">&#39;hello&#39;</span>')) process.exit(4);\n"
-            "if (!out.includes('<span class=\"tokC\"># class 42</span>')) process.exit(5);\n"
-        )
+        m_esc, m_hi = re.search(r"const esc=.*", text), re.search(r"function hiCode\(raw\)\{.*?\n\}", text, re.S)
+        self.assertTrue(m_esc is not None and m_hi is not None)
+        js = (f"{m_esc.group(0)}\n{m_hi.group(0)}\n"
+              "const out = hiCode(\"class Foo:\\n  x = 'hello' # class 42\"); console.log(out);\n"
+              "if (out.includes('<span <span')) process.exit(2);\n"
+              "const opens = (out.match(/<span /g) || []).length, closes = (out.match(/<\\/span>/g) || []).length;\n"
+              "if (opens !== closes || opens === 0) process.exit(3);\n"
+              "if (!out.includes('<span class=\"tokS\">&#39;hello&#39;</span>')) process.exit(4);\n"
+              "if (!out.includes('<span class=\"tokC\"># class 42</span>')) process.exit(5);\n")
         proc = subprocess.run([node, "-e", js], capture_output=True, text=True, check=False)
         self.assertEqual(proc.returncode, 0, msg=f"stdout={proc.stdout!r} stderr={proc.stderr!r}")
 

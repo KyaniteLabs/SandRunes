@@ -161,9 +161,59 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     return 0 if report["ready"] else 1
 
 
-def _build_efi(out_dir: Path, ci_mode: bool, arch: str = "x86_64", target: str = "generic") -> Path:
+def _validate_target_arch(arch: str, target: str) -> None:
     if target == "steamdeck" and arch != "x86_64":
         raise SystemExit(f"ERROR: --target steamdeck requires --arch x86_64 (got {arch!r})")
+
+
+def _validate_model_args(model_arg: str, prompt: str, tokens: int, ctx: int) -> Path:
+    model_path = _require_ordinary_file(Path(model_arg).resolve(), "--model")
+    model_size = model_path.stat().st_size
+    if model_size > image.BM_GUEST_MAX_FILE_BYTES:
+        raise SystemExit(
+            f"ERROR: --model exceeds bare-metal guest 512 MiB max file size "
+            f"({image.BM_GUEST_MAX_FILE_BYTES} bytes, got {model_size} bytes): {model_path}"
+        )
+    _reject_ctrl(prompt, "--prompt")
+    if not (1 <= tokens <= 256):
+        raise SystemExit("ERROR: --tokens must be in 1..256")
+    if not (8 <= ctx <= 2048):
+        raise SystemExit("ERROR: --ctx must be in 8..2048")
+    return model_path
+
+
+def _emit_oracle_and_image(
+    ref_bin: Path, efi_path: Path, model_path: Path,
+    prompt: str, ctx: int, tokens: int, out_dir: Path, img_out: Path, arch: str,
+) -> dict[str, object]:
+    run_bin = out_dir / "RUN.BIN"
+    ref_out = out_dir / "ref.bin"
+    _run_checked([
+        str(ref_bin), "--quiet", "--model", str(model_path), "--prompt", prompt,
+        "--ctx", str(ctx), "--tokens", str(tokens),
+        "--run-out", str(run_bin), "--ref-out", str(ref_out),
+    ])
+    return image.build_esp_image(efi_path, model_path, run_bin, img_out, arch=arch)
+
+
+def _write_atomic(path: Path, data: bytes | str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    mode = "wb" if isinstance(data, bytes) else "w"
+    kw = {} if isinstance(data, bytes) else {"encoding": "utf-8"}
+    try:
+        with os.fdopen(fd, mode, **kw) as fh:
+            fh.write(data)
+            fh.flush()
+    except Exception:  # noqa: silent-swallow
+        tmp_path.unlink(missing_ok=True)
+        raise
+    os.replace(tmp_path, path)
+
+
+def _build_efi(out_dir: Path, ci_mode: bool, arch: str = "x86_64", target: str = "generic") -> Path:
+    _validate_target_arch(arch, target)
     sub_out = out_dir / f"efi-{arch}-{'ci' if ci_mode else 'prod'}-{target}"
     sub_out.mkdir(parents=True, exist_ok=True)
     _run_checked([
@@ -199,32 +249,16 @@ def _build_host_oracle(out_dir: Path) -> Path:
 def cmd_build(args: argparse.Namespace) -> int:
     target = getattr(args, "target", "generic")
     arch = args.arch
-    if target == "steamdeck" and arch != "x86_64":
-        raise SystemExit(f"ERROR: --target steamdeck requires --arch x86_64 (got {arch!r})")
+    _validate_target_arch(arch, target)
     model_arg = getattr(args, "model", None)
-    model_path: Path | None = None
     prompt = getattr(args, "prompt", "Once")
     tokens = int(getattr(args, "tokens", 32))
     ctx = int(getattr(args, "ctx", 256))
-    if model_arg is not None:
-        model_path = _require_ordinary_file(Path(model_arg).resolve(), "--model")
-        model_size = model_path.stat().st_size
-        if model_size > image.BM_GUEST_MAX_FILE_BYTES:
-            raise SystemExit(
-                f"ERROR: --model exceeds bare-metal guest 512 MiB max file size "
-                f"({image.BM_GUEST_MAX_FILE_BYTES} bytes, got {model_size} bytes): {model_path}"
-            )
-        _reject_ctrl(prompt, "--prompt")
-        if tokens < 1 or tokens > 256:
-            raise SystemExit("ERROR: --tokens must be in 1..256")
-        if ctx < 8 or ctx > 2048:
-            raise SystemExit("ERROR: --ctx must be in 8..2048")
-
+    model_path = _validate_model_args(model_arg, prompt, tokens, ctx) if model_arg is not None else None
     out_dir = _require_writable_dir(Path(args.out).resolve(), "--out")
     img_out: Path | None = None
     if model_path is not None:
-        img_name = "sandrune-steamdeck.img" if target == "steamdeck" else "sandrune-bm.img"
-        img_out = out_dir / img_name
+        img_out = out_dir / ("sandrune-steamdeck.img" if target == "steamdeck" else "sandrune-bm.img")
         if img_out.exists():
             raise SystemExit(f"ERROR: output image already exists (require fresh output): {img_out}")
 
@@ -233,18 +267,7 @@ def cmd_build(args: argparse.Namespace) -> int:
     ref_bin = _build_host_oracle(out_dir)
 
     if model_path is not None and img_out is not None:
-        run_bin = out_dir / "RUN.BIN"
-        ref_out = out_dir / "ref.bin"
-        _run_checked([
-            str(ref_bin), "--quiet",
-            "--model", str(model_path),
-            "--prompt", prompt,
-            "--ctx", str(ctx),
-            "--tokens", str(tokens),
-            "--run-out", str(run_bin),
-            "--ref-out", str(ref_out),
-        ])
-        image.build_esp_image(efi_prod, model_path, run_bin, img_out, arch=arch)
+        _emit_oracle_and_image(ref_bin, efi_prod, model_path, prompt, ctx, tokens, out_dir, img_out, arch)
 
     if target == "steamdeck":
         manifest = {
@@ -273,41 +296,15 @@ def cmd_build(args: argparse.Namespace) -> int:
 def cmd_image(args: argparse.Namespace) -> int:
     target = getattr(args, "target", "generic")
     arch = args.arch
-    if target == "steamdeck" and arch != "x86_64":
-        raise SystemExit(f"ERROR: --target steamdeck requires --arch x86_64 (got {arch!r})")
-    model_path = _require_ordinary_file(Path(args.model).resolve(), "--model")
-    model_size = model_path.stat().st_size
-    if model_size > image.BM_GUEST_MAX_FILE_BYTES:
-        raise SystemExit(
-            f"ERROR: --model exceeds bare-metal guest 512 MiB max file size "
-            f"({image.BM_GUEST_MAX_FILE_BYTES} bytes, got {model_size} bytes): {model_path}"
-        )
-    _reject_ctrl(args.prompt, "--prompt")
-    if args.tokens < 1 or args.tokens > 256:
-        raise SystemExit("ERROR: --tokens must be in 1..256")
-    if args.ctx < 8 or args.ctx > 2048:
-        raise SystemExit("ERROR: --ctx must be in 8..2048")
+    _validate_target_arch(arch, target)
+    model_path = _validate_model_args(args.model, args.prompt, args.tokens, args.ctx)
     out_dir = _require_writable_dir(Path(args.out).resolve(), "--out")
-
-    img_name = "sandrune-steamdeck.img" if target == "steamdeck" else "sandrune-bm.img"
-    img_out = out_dir / img_name
+    img_out = out_dir / ("sandrune-steamdeck.img" if target == "steamdeck" else "sandrune-bm.img")
     if img_out.exists():
         raise SystemExit(f"ERROR: output image already exists (require fresh output): {img_out}")
-
     efi_path = _build_efi(out_dir, ci_mode=bool(args.ci), arch=arch, target=target)
     ref_bin = _build_host_oracle(out_dir)
-    run_bin = out_dir / "RUN.BIN"
-    ref_out = out_dir / "ref.bin"
-    _run_checked([
-        str(ref_bin), "--quiet",
-        "--model", str(model_path),
-        "--prompt", args.prompt,
-        "--ctx", str(args.ctx),
-        "--tokens", str(args.tokens),
-        "--run-out", str(run_bin),
-        "--ref-out", str(ref_out),
-    ])
-    info = image.build_esp_image(efi_path, model_path, run_bin, img_out, arch=arch)
+    info = _emit_oracle_and_image(ref_bin, efi_path, model_path, args.prompt, args.ctx, args.tokens, out_dir, img_out, arch)
     print(f"IMAGE_READY target={target} arch={arch} path={info['image']} sha256={image.sha256_file(img_out)}")
     return 0
 
@@ -620,21 +617,40 @@ def cmd_test(args: argparse.Namespace) -> int:
     return 0
 
 
-def _validate_amd_common_ucode_hdr(data: bytes, label: str) -> tuple[int, int, int]:
+def _parse_amd_common_ucode_hdr(data: bytes, label: str | None) -> tuple[int, int, int] | None:
     if len(data) < 32:
-        raise SystemExit(f"ERROR: {label} is smaller than 32-byte AMD common_firmware_header ({len(data)} bytes)")
+        if label:
+            raise SystemExit(f"ERROR: {label} is smaller than 32-byte AMD common_firmware_header ({len(data)} bytes)")
+        return None
     size_bytes, hdr_size, hdr_ver_major, _hdr_ver_minor, _ip_maj, _ip_min, ucode_ver, ucode_size, ucode_off, _crc = (
         struct.unpack_from("<IIHHHHIIII", data, 0)
     )
     if hdr_ver_major == 0 or hdr_size < 32:
-        raise SystemExit(f"ERROR: {label} has invalid AMD firmware header (major={hdr_ver_major}, hdr_size={hdr_size})")
+        if label:
+            raise SystemExit(f"ERROR: {label} has invalid AMD firmware header (major={hdr_ver_major}, hdr_size={hdr_size})")
+        return None
     if size_bytes < hdr_size or size_bytes > len(data):
-        raise SystemExit(f"ERROR: {label} size_bytes={size_bytes} exceeds file size={len(data)}")
+        if label:
+            raise SystemExit(f"ERROR: {label} size_bytes={size_bytes} exceeds file size={len(data)}")
+        return None
     if ucode_size == 0 or ucode_off < hdr_size or (ucode_off + ucode_size) > size_bytes:
-        raise SystemExit(
-            f"ERROR: {label} ucode extent [{ucode_off}..{ucode_off + ucode_size}) invalid for size_bytes={size_bytes}"
-        )
+        if label:
+            raise SystemExit(
+                f"ERROR: {label} ucode extent [{ucode_off}..{ucode_off + ucode_size}) invalid for size_bytes={size_bytes}"
+            )
+        return None
     return ucode_off, ucode_size, ucode_ver
+
+
+def _validate_amd_common_ucode_hdr(data: bytes, label: str) -> tuple[int, int, int]:
+    res = _parse_amd_common_ucode_hdr(data, label)
+    if res is None:
+        raise SystemExit(f"ERROR: invalid AMD firmware header for {label}")
+    return res
+
+
+def _try_parse_amd_common_ucode_hdr(data: bytes) -> tuple[int, int, int] | None:
+    return _parse_amd_common_ucode_hdr(data, None)
 
 
 _ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
@@ -665,17 +681,15 @@ def _read_fw_blob(raw_path: Path, label: str, allowed_root: Path | None = None) 
         decompressed: bytes | None = None
         try:
             import zstandard as _zstd_mod  # type: ignore[import-not-found]
-            dctx = _zstd_mod.ZstdDecompressor()
-            with dctx.stream_reader(data) as rdr:
+            with _zstd_mod.ZstdDecompressor().stream_reader(data) as rdr:
                 decompressed = rdr.read(_MAX_FW_DECOMPRESSED_BYTES + 1)
-        except Exception:
+        except Exception:  # noqa: silent-swallow
             decompressed = None
         if decompressed is None:
             try:
                 from compression import zstd as _py_zstd  # type: ignore[import-not-found]
-                decomp = _py_zstd.ZstdDecompressor()
-                decompressed = decomp.decompress(data, max_length=_MAX_FW_DECOMPRESSED_BYTES + 1)
-            except Exception:
+                decompressed = _py_zstd.ZstdDecompressor().decompress(data, max_length=_MAX_FW_DECOMPRESSED_BYTES + 1)
+            except Exception:  # noqa: silent-swallow
                 decompressed = None
         if decompressed is None:
             zstd_bin = shutil.which("zstd")
@@ -688,7 +702,8 @@ def _read_fw_blob(raw_path: Path, label: str, allowed_root: Path | None = None) 
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
             ) as proc:
-                assert proc.stdout is not None and proc.stderr is not None
+                if proc.stdout is None or proc.stderr is None:
+                    raise SystemExit(f"ERROR: failed to open zstd pipes for {label}")
                 decompressed = proc.stdout.read(_MAX_FW_DECOMPRESSED_BYTES + 1)
                 if len(decompressed) > _MAX_FW_DECOMPRESSED_BYTES:
                     proc.kill()
@@ -714,21 +729,6 @@ def _resolve_from_dir(fw_dir: Path, stem: str) -> Path | None:
         if cand.exists() or cand.is_symlink():
             return cand
     return None
-
-
-def _try_parse_amd_common_ucode_hdr(data: bytes) -> tuple[int, int, int] | None:
-    if len(data) < 32:
-        return None
-    size_bytes, hdr_size, hdr_ver_major, _hdr_ver_minor, _ip_maj, _ip_min, ucode_ver, ucode_size, ucode_off, _crc = (
-        struct.unpack_from("<IIHHHHIIII", data, 0)
-    )
-    if hdr_ver_major == 0 or hdr_size < 32:
-        return None
-    if size_bytes < hdr_size or size_bytes > len(data):
-        return None
-    if ucode_size == 0 or ucode_off < hdr_size or (ucode_off + ucode_size) > size_bytes:
-        return None
-    return ucode_off, ucode_size, ucode_ver
 
 
 def cmd_pack_fw(args: argparse.Namespace) -> int:
@@ -818,17 +818,7 @@ def cmd_pack_fw(args: argparse.Namespace) -> int:
     payload_sha = hashlib.sha256(payload).digest()
     srfw_hdr = struct.pack("<IIHHI", 0x57465253, 2, vendor_id, device_id, len(payload)) + payload_sha
     bundle = srfw_hdr + payload
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{out_path.name}.", suffix=".tmp", dir=str(out_path.parent))
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(bundle)
-            fh.flush()
-    except Exception:
-        tmp_path.unlink(missing_ok=True)
-        raise
-    os.replace(tmp_path, out_path)
+    _write_atomic(out_path, bundle)
 
     receipt = {
         "format": "SRFW-v2",
@@ -840,17 +830,7 @@ def cmd_pack_fw(args: argparse.Namespace) -> int:
         "payload_sha256": payload_sha.hex(),
         "components": manifest_entries,
     }
-    manifest_path = out_path.with_suffix(".manifest.json")
-    mfd, mtmp_name = tempfile.mkstemp(prefix=f".{manifest_path.name}.", suffix=".tmp", dir=str(manifest_path.parent))
-    mtmp_path = Path(mtmp_name)
-    try:
-        with os.fdopen(mfd, "w", encoding="utf-8") as fh:
-            fh.write(json.dumps(receipt, indent=2) + "\n")
-            fh.flush()
-    except Exception:
-        mtmp_path.unlink(missing_ok=True)
-        raise
-    os.replace(mtmp_path, manifest_path)
+    _write_atomic(out_path.with_suffix(".manifest.json"), json.dumps(receipt, indent=2) + "\n")
     print(json.dumps(receipt, indent=2))
     return 0
 

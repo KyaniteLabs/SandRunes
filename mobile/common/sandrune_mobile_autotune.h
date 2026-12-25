@@ -81,28 +81,15 @@ inline uint64_t sandrune_mobile_sat_mul(uint64_t a, uint64_t b) {
         : (a * b);
 }
 
-inline uint64_t sandrune_mobile_kv_bytes_for_mode(
-    int32_t  kv_mode,
-    uint64_t kv_elems_per_token) {
+inline uint64_t sandrune_mobile_kv_bytes_for_mode(int32_t kv_mode, uint64_t kv_elems_per_token) {
     if (kv_elems_per_token > 0ULL) {
-        if (kv_mode == SANDRUNE_MOBILE_KV_F16) {
-            return sandrune_mobile_sat_mul(kv_elems_per_token, 2ULL);
-        }
-        if (kv_mode == SANDRUNE_MOBILE_KV_Q8_0) {
-            /* Q8_0 block: 34 bytes per 32 elements. */
-            const uint64_t blocks = sandrune_mobile_sat_add(kv_elems_per_token, 31ULL) / 32ULL;
-            return sandrune_mobile_sat_mul(blocks, 34ULL);
-        }
-        /* Q4_0 block: 18 bytes per 32 elements. */
+        if (kv_mode == SANDRUNE_MOBILE_KV_F16) return sandrune_mobile_sat_mul(kv_elems_per_token, 2ULL);
         const uint64_t blocks = sandrune_mobile_sat_add(kv_elems_per_token, 31ULL) / 32ULL;
-        return sandrune_mobile_sat_mul(blocks, 18ULL);
+        const uint64_t bytes_per_block = (kv_mode == SANDRUNE_MOBILE_KV_Q8_0) ? 34ULL : 18ULL;
+        return sandrune_mobile_sat_mul(blocks, bytes_per_block);
     }
-    if (kv_mode == SANDRUNE_MOBILE_KV_F16) {
-        return 131072ULL;
-    }
-    if (kv_mode == SANDRUNE_MOBILE_KV_Q8_0) {
-        return 69632ULL;
-    }
+    if (kv_mode == SANDRUNE_MOBILE_KV_F16) return 131072ULL;
+    if (kv_mode == SANDRUNE_MOBILE_KV_Q8_0) return 69632ULL;
     return 32768ULL;
 }
 
@@ -156,46 +143,33 @@ inline sandrune_mobile_tune_plan_t sandrune_mobile_autotune(
             : SANDRUNE_MOBILE_KV_Q4_0;
     }
 
-    p.kv_type_k = mode;
-    p.kv_type_v = mode;
-    p.kv_bytes_per_token = sandrune_mobile_kv_bytes_for_mode(mode, kv_elems_per_tok);
-
-    const uint32_t max_auto_ctx = (h.model_n_ctx_train > 0U)
-        ? std::min<uint32_t>(h.model_n_ctx_train, 8192U)
-        : 8192U;
-    const uint32_t target_ctx = (o.requested_ctx > 0U) ? o.requested_ctx : max_auto_ctx;
-
-    auto calc_total = [&](uint32_t ctx_val, uint64_t kv_per_tok) -> uint64_t {
-        const uint64_t kv_b = sandrune_mobile_sat_mul(static_cast<uint64_t>(ctx_val), kv_per_tok);
-        return sandrune_mobile_sat_add(fixed_floor, kv_b);
+    auto apply_kv_mode = [&](int32_t m, uint32_t ctx_val) {
+        p.kv_type_k = m;
+        p.kv_type_v = m;
+        p.n_ctx = ctx_val;
+        p.kv_bytes_per_token = sandrune_mobile_kv_bytes_for_mode(m, kv_elems_per_tok);
+        p.estimated_kv_bytes = sandrune_mobile_sat_mul(static_cast<uint64_t>(ctx_val), p.kv_bytes_per_token);
+        p.estimated_total_bytes = sandrune_mobile_sat_add(fixed_floor, p.estimated_kv_bytes);
     };
 
-    p.n_ctx = target_ctx;
-    p.estimated_kv_bytes = sandrune_mobile_sat_mul(static_cast<uint64_t>(p.n_ctx), p.kv_bytes_per_token);
-    p.estimated_total_bytes = calc_total(p.n_ctx, p.kv_bytes_per_token);
+    const uint32_t max_auto_ctx = (h.model_n_ctx_train > 0U)
+        ? std::min<uint32_t>(h.model_n_ctx_train, 8192U) : 8192U;
+    const uint32_t target_ctx = (o.requested_ctx > 0U) ? o.requested_ctx : max_auto_ctx;
+    apply_kv_mode(mode, target_ctx);
 
     if (limit > 0ULL && p.estimated_total_bytes > limit) {
-        /* If KV mode was auto and Q8_0 overflowed, fall back to Q4_0 before shrinking context. */
         if (o.kv_mode == SANDRUNE_MOBILE_KV_AUTO && mode != SANDRUNE_MOBILE_KV_Q4_0) {
             mode = SANDRUNE_MOBILE_KV_Q4_0;
-            p.kv_type_k = mode;
-            p.kv_type_v = mode;
-            p.kv_bytes_per_token = sandrune_mobile_kv_bytes_for_mode(mode, kv_elems_per_tok);
-            p.estimated_kv_bytes = sandrune_mobile_sat_mul(static_cast<uint64_t>(p.n_ctx), p.kv_bytes_per_token);
-            p.estimated_total_bytes = calc_total(p.n_ctx, p.kv_bytes_per_token);
+            apply_kv_mode(mode, target_ctx);
         }
-        /* Automatically step down context on tight RAM instead of failing when a smaller safe ctx fits. */
         if (p.estimated_total_bytes > limit) {
             const uint32_t ladder[] = { 8192U, 4096U, 2048U, 1024U, 512U };
             for (uint32_t step : ladder) {
-                if (step > target_ctx) {
-                    continue;
-                }
-                const uint64_t cand_total = calc_total(step, p.kv_bytes_per_token);
-                if (cand_total <= limit) {
-                    p.n_ctx = step;
-                    p.estimated_kv_bytes = sandrune_mobile_sat_mul(static_cast<uint64_t>(step), p.kv_bytes_per_token);
-                    p.estimated_total_bytes = cand_total;
+                if (step > target_ctx) continue;
+                const uint64_t cand = sandrune_mobile_sat_add(
+                    fixed_floor, sandrune_mobile_sat_mul(static_cast<uint64_t>(step), p.kv_bytes_per_token));
+                if (cand <= limit) {
+                    apply_kv_mode(mode, step);
                     break;
                 }
             }

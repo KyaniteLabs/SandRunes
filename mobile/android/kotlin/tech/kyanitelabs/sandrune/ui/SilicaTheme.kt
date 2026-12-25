@@ -138,29 +138,13 @@ object SilicaHexTokens {
 
 @Immutable
 data class SilicaColors(
-    val isDark: Boolean,
-    val background: Color,
-    val surface: Color,
-    val surfaceWell: Color,
-    val dieBackground: Color,
-    val diePanelTop: Color,
-    val diePanelBottom: Color,
-    val accentCopper: Color,
-    val accentBright: Color,
-    val roofVerified: Color,
-    val slcAmber: Color,
-    val slcBadgeText: Color,
-    val textPrimary: Color,
-    val textSecondary: Color,
-    val textMuted: Color,
-    val dieTextPrimary: Color,
-    val dieTextSecondary: Color,
-    val dieTextMuted: Color,
-    val borderHairline: Color,
-    val dieDivider: Color,
-    val dieTrackFill: Color,
-    val criticalRed: Color,
-    val onAccent: Color
+    val isDark: Boolean, val background: Color, val surface: Color, val surfaceWell: Color,
+    val dieBackground: Color, val diePanelTop: Color, val diePanelBottom: Color,
+    val accentCopper: Color, val accentBright: Color, val roofVerified: Color,
+    val slcAmber: Color, val slcBadgeText: Color, val textPrimary: Color,
+    val textSecondary: Color, val textMuted: Color, val dieTextPrimary: Color,
+    val dieTextSecondary: Color, val dieTextMuted: Color, val borderHairline: Color,
+    val dieDivider: Color, val dieTrackFill: Color, val criticalRed: Color, val onAccent: Color
 ) {
     val surfaceHi: Color get() = if (isDark) Color(0xFF18202A) else Color(0xFFE1DAC7)
     val lineStrong: Color get() = if (isDark) Color(0xFF344659) else Color(0xFF9C927E)
@@ -236,79 +220,15 @@ val LocalSilicaColors = staticCompositionLocalOf { DarkSilicaColors }
  * Tabular monospace and clean sans typography styles for Pale Silica Dunes & Kyanite Photolithography v6.2.
  */
 object SilicaTextStyles {
-    val heroReading = TextStyle(
-        fontFamily = FontFamily.Monospace,
-        fontWeight = FontWeight.Bold,
-        fontSize = 44.sp,
-        lineHeight = 46.sp,
-        letterSpacing = (-1.6).sp,
-        fontFeatureSettings = "tnum"
-    )
-
-    val bandwidthReading = TextStyle(
-        fontFamily = FontFamily.Monospace,
-        fontWeight = FontWeight.SemiBold,
-        fontSize = 38.sp,
-        lineHeight = 42.sp,
-        letterSpacing = (-1.2).sp,
-        fontFeatureSettings = "tnum"
-    )
-
-    val screenTitle = TextStyle(
-        fontFamily = FontFamily.Monospace,
-        fontWeight = FontWeight.Bold,
-        fontSize = 24.sp,
-        lineHeight = 30.sp,
-        letterSpacing = (-0.4).sp
-    )
-
-    val sectionHeading = TextStyle(
-        fontFamily = FontFamily.Monospace,
-        fontWeight = FontWeight.SemiBold,
-        fontSize = 17.sp,
-        lineHeight = 23.sp
-    )
-
-    val body = TextStyle(
-        fontFamily = FontFamily.SansSerif,
-        fontWeight = FontWeight.Normal,
-        fontSize = 14.sp,
-        lineHeight = 21.sp
-    )
-
-    val telemetryValue = TextStyle(
-        fontFamily = FontFamily.Monospace,
-        fontWeight = FontWeight.Medium,
-        fontSize = 19.sp,
-        lineHeight = 24.sp,
-        fontFeatureSettings = "tnum"
-    )
-
-    val telemetryMono = TextStyle(
-        fontFamily = FontFamily.Monospace,
-        fontWeight = FontWeight.Normal,
-        fontSize = 13.sp,
-        lineHeight = 18.sp,
-        fontFeatureSettings = "tnum"
-    )
-
-    val captionMono = TextStyle(
-        fontFamily = FontFamily.Monospace,
-        fontWeight = FontWeight.Medium,
-        fontSize = 11.sp,
-        lineHeight = 15.sp,
-        letterSpacing = 0.6.sp,
-        fontFeatureSettings = "tnum"
-    )
-
-    val microMono = TextStyle(
-        fontFamily = FontFamily.Monospace,
-        fontWeight = FontWeight.Medium,
-        fontSize = 10.sp,
-        lineHeight = 14.sp,
-        letterSpacing = 0.8.sp,
-        fontFeatureSettings = "tnum"
-    )
+    val heroReading = TextStyle(fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, fontSize = 44.sp, lineHeight = 46.sp, letterSpacing = (-1.6).sp, fontFeatureSettings = "tnum")
+    val bandwidthReading = TextStyle(fontFamily = FontFamily.Monospace, fontWeight = FontWeight.SemiBold, fontSize = 38.sp, lineHeight = 42.sp, letterSpacing = (-1.2).sp, fontFeatureSettings = "tnum")
+    val screenTitle = TextStyle(fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, fontSize = 24.sp, lineHeight = 30.sp, letterSpacing = (-0.4).sp)
+    val sectionHeading = TextStyle(fontFamily = FontFamily.Monospace, fontWeight = FontWeight.SemiBold, fontSize = 17.sp, lineHeight = 23.sp)
+    val body = TextStyle(fontFamily = FontFamily.SansSerif, fontWeight = FontWeight.Normal, fontSize = 14.sp, lineHeight = 21.sp)
+    val telemetryValue = TextStyle(fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Medium, fontSize = 19.sp, lineHeight = 24.sp, fontFeatureSettings = "tnum")
+    val telemetryMono = TextStyle(fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Normal, fontSize = 13.sp, lineHeight = 18.sp, fontFeatureSettings = "tnum")
+    val captionMono = TextStyle(fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Medium, fontSize = 11.sp, lineHeight = 15.sp, letterSpacing = 0.6.sp, fontFeatureSettings = "tnum")
+    val microMono = TextStyle(fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Medium, fontSize = 10.sp, lineHeight = 14.sp, letterSpacing = 0.8.sp, fontFeatureSettings = "tnum")
 }
 
 private val SilicaMaterialTypography = Typography(
@@ -400,52 +320,20 @@ fun SilicaAsciiBackground(modifier: Modifier = Modifier) {
  * Architectural hairline section header (`// TITLE -------- TAG`) mirroring sandrunes-site & iOS.
  */
 @Composable
-fun SilicaAsciiHeaderRail(
-    title: String,
-    rightTag: String? = null,
-    modifier: Modifier = Modifier
-) {
+fun SilicaAsciiHeaderRail(title: String, rightTag: String? = null, modifier: Modifier = Modifier) {
     val colors = LocalSilicaColors.current
-    Row(
-        modifier = modifier.fillMaxWidth().clearAndSetSemantics {},
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
-    ) {
-        Text(
-            text = "// ${title.uppercase()}",
-            style = SilicaTextStyles.microMono.copy(fontWeight = FontWeight.Bold),
-            color = colors.euvCyan,
-            maxLines = 1,
-            overflow = TextOverflow.Clip
-        )
-        Canvas(modifier = Modifier.weight(1f).height(1.dp)) {
-            drawLine(
-                color = colors.borderHairline,
-                start = Offset(0f, size.height * 0.5f),
-                end = Offset(size.width, size.height * 0.5f),
-                strokeWidth = 1.dp.toPx()
-            )
+    Row(modifier.fillMaxWidth().clearAndSetSemantics {}, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text("// ${title.uppercase()}", style = SilicaTextStyles.microMono.copy(fontWeight = FontWeight.Bold), color = colors.euvCyan, maxLines = 1, overflow = TextOverflow.Clip)
+        Canvas(Modifier.weight(1f).height(1.dp)) {
+            drawLine(colors.borderHairline, Offset(0f, size.height * 0.5f), Offset(size.width, size.height * 0.5f), 1.dp.toPx())
         }
         if (!rightTag.isNullOrEmpty()) {
-            Text(
-                text = rightTag.uppercase(),
-                style = SilicaTextStyles.microMono.copy(fontWeight = FontWeight.SemiBold),
-                color = colors.roofVerified,
-                maxLines = 1,
-                overflow = TextOverflow.Clip
-            )
+            Text(rightTag.uppercase(), style = SilicaTextStyles.microMono.copy(fontWeight = FontWeight.SemiBold), color = colors.roofVerified, maxLines = 1, overflow = TextOverflow.Clip)
         }
     }
 }
 
-/**
- * Concentric hairline-ruled container frame (10dp radius) aligned with Pale Silica v6.2 Website.
- */
-fun Modifier.silicaAsciiFrame(
-    borderColor: Color,
-    cornerColor: Color,
-    backgroundColor: Color? = null
-): Modifier {
+fun Modifier.silicaAsciiFrame(borderColor: Color, cornerColor: Color, backgroundColor: Color? = null): Modifier {
     val shape = RoundedCornerShape(10.dp)
     val clipped = this.clip(shape)
     val base = if (backgroundColor != null) clipped.background(backgroundColor, shape) else clipped
@@ -454,19 +342,7 @@ fun Modifier.silicaAsciiFrame(
         val strokePx = 1.dp.toPx()
         val half = strokePx * 0.5f
         val rad = CornerRadius(10.dp.toPx(), 10.dp.toPx())
-        drawRoundRect(
-            color = borderColor,
-            topLeft = Offset(half, half),
-            size = Size(max(0f, size.width - strokePx), max(0f, size.height - strokePx)),
-            cornerRadius = rad,
-            style = Stroke(width = strokePx)
-        )
-        drawRoundRect(
-            color = cornerColor.copy(alpha = 0.20f),
-            topLeft = Offset(strokePx, strokePx),
-            size = Size(max(0f, size.width - strokePx * 2f), max(0f, size.height - strokePx * 2f)),
-            cornerRadius = rad,
-            style = Stroke(width = 0.5.dp.toPx())
-        )
+        drawRoundRect(borderColor, Offset(half, half), Size(max(0f, size.width - strokePx), max(0f, size.height - strokePx)), rad, Stroke(strokePx))
+        drawRoundRect(cornerColor.copy(alpha = 0.20f), Offset(strokePx, strokePx), Size(max(0f, size.width - strokePx * 2f), max(0f, size.height - strokePx * 2f)), rad, Stroke(0.5.dp.toPx()))
     }
 }

@@ -20,8 +20,16 @@ static inline void gpu_dma_rmb(void) {
 #endif
 }
 
-static uint16_t rd_le16(const uint8_t * p) {
-    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+static int pow2_bar_size(uint64_t mask, uint64_t * out_sz) {
+    if (mask == 0ull) {
+        return 0;
+    }
+    uint64_t sz = (~mask) + 1ull;
+    if (sz == 0ull || (sz & (sz - 1ull)) != 0ull) {
+        return 0;
+    }
+    *out_sz = sz;
+    return 1;
 }
 
 int bm_pci_ecam_window(
@@ -132,37 +140,25 @@ int bm_pci_decode_bar(
     }
 
     if ((bar_lo & 1u) != 0u) {
-        /* I/O space BAR */
         uint32_t m = mask_lo & ~0x3u;
-        if (m == 0u) {
-            return BM_ERR_PCI;
-        }
-        uint32_t sz = (~m) + 1u;
-        if (sz == 0u || (sz & (sz - 1u)) != 0u) {
+        uint64_t sz = 0ull;
+        if (!pow2_bar_size((uint64_t)m | 0xFFFFFFFF00000000ull, &sz)) {
             return BM_ERR_PCI;
         }
         out->base = (uint64_t)(bar_lo & ~0x3u);
-        out->size = (uint64_t)sz;
+        out->size = sz;
         out->is_io = 1u;
-        out->is_64bit = 0u;
-        out->prefetchable = 0u;
         out->valid = (out->base != 0ull) ? 1u : 0u;
         return BM_OK;
     }
 
     const uint32_t type = (bar_lo >> 1) & 0x3u;
     out->prefetchable = (bar_lo >> 3) & 1u;
-    out->is_io = 0u;
-
     if (type == 0x2u) {
-        /* 64-bit MMIO BAR */
         uint64_t base = ((uint64_t)bar_hi << 32) | (uint64_t)(bar_lo & ~0xFu);
         uint64_t mask = ((uint64_t)mask_hi << 32) | (uint64_t)(mask_lo & ~0xFu);
-        if (mask == 0ull || (mask_lo == 0xFFFFFFFFu && mask_hi == 0xFFFFFFFFu)) {
-            return BM_ERR_PCI;
-        }
-        uint64_t sz = (~mask) + 1ull;
-        if (sz == 0ull || (sz & (sz - 1ull)) != 0ull) {
+        uint64_t sz = 0ull;
+        if ((mask_lo == 0xFFFFFFFFu && mask_hi == 0xFFFFFFFFu) || !pow2_bar_size(mask, &sz)) {
             return BM_ERR_PCI;
         }
         out->base = base;
@@ -172,19 +168,14 @@ int bm_pci_decode_bar(
         return BM_OK;
     }
     if (type == 0x0u) {
-        /* 32-bit MMIO BAR */
         uint32_t base = bar_lo & ~0xFu;
-        uint32_t mask = mask_lo & ~0xFu;
-        if (mask == 0u || mask_lo == 0xFFFFFFFFu) {
-            return BM_ERR_PCI;
-        }
-        uint32_t sz = (~mask) + 1u;
-        if (sz == 0u || (sz & (sz - 1u)) != 0u) {
+        uint32_t m = mask_lo & ~0xFu;
+        uint64_t sz = 0ull;
+        if (mask_lo == 0xFFFFFFFFu || !pow2_bar_size((uint64_t)m | 0xFFFFFFFF00000000ull, &sz)) {
             return BM_ERR_PCI;
         }
         out->base = (uint64_t)base;
-        out->size = (uint64_t)sz;
-        out->is_64bit = 0u;
+        out->size = sz;
         out->valid = (base != 0u) ? 1u : 0u;
         return BM_OK;
     }
@@ -259,8 +250,8 @@ int bm_gpu_fw_verify(
 
     const uint32_t magic = bm_read_le32(blob + 0u);
     const uint32_t ver = bm_read_le32(blob + 4u);
-    const uint16_t vendor = rd_le16(blob + 8u);
-    const uint16_t device = rd_le16(blob + 10u);
+    const uint16_t vendor = bm_read_le16(blob + 8u);
+    const uint16_t device = bm_read_le16(blob + 10u);
     const uint32_t payload_size = bm_read_le32(blob + 12u);
 
     if (magic != BM_GPU_FW_MAGIC ||

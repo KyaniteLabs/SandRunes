@@ -305,7 +305,7 @@ static int ranges_overlap(uint64_t a0, uint64_t a1, uint64_t b0, uint64_t b1) {
     return a0 < a1 && b0 < b1 && a0 < b1 && b0 < a1;
 }
 
-static int window_overlaps_wb_ram(const struct bm_boot * b, uint64_t w0, uint64_t w1) {
+static int memmap_match(const struct bm_boot * b, uint64_t w0, uint64_t w1, int want_wb, int need_contain) {
     if (!b || !b->memmap.map_phys || b->memmap.desc_size < 40u) {
         return 0;
     }
@@ -314,17 +314,24 @@ static int window_overlaps_wb_ram(const struct bm_boot * b, uint64_t w0, uint64_
     uint64_t count = b->memmap.map_size / stride;
     for (uint64_t i = 0; i < count; ++i) {
         const EFI_MEMORY_DESCRIPTOR * d = (const EFI_MEMORY_DESCRIPTOR *)(base + i * stride);
-        if (!is_wb_ram_type(d->Type)) continue;
-        uint64_t d_bytes = 0, d_end = 0;
+        if (is_wb_ram_type(d->Type) != want_wb) {
+            continue;
+        }
+        uint64_t d_bytes = 0;
+        uint64_t d_end = 0;
         if (!bm_checked_mul_u64(d->NumberOfPages, BM_PAGE_SIZE, &d_bytes) ||
             !bm_checked_add_u64(d->PhysicalStart, d_bytes, &d_end)) {
             continue;
         }
-        if (ranges_overlap(w0, w1, d->PhysicalStart, d_end)) {
+        if (need_contain ? (w0 >= d->PhysicalStart && w1 <= d_end) : ranges_overlap(w0, w1, d->PhysicalStart, d_end)) {
             return 1;
         }
     }
     return 0;
+}
+
+static int window_overlaps_wb_ram(const struct bm_boot * b, uint64_t w0, uint64_t w1) {
+    return memmap_match(b, w0, w1, 1, 0);
 }
 
 static int sw_walk_is_uc_rw_nx(uint64_t cr3_phys, uint64_t addr, uint32_t uc_idx) {
@@ -352,45 +359,15 @@ static int sw_walk_is_uc_rw_nx(uint64_t cr3_phys, uint64_t addr, uint32_t uc_idx
 
 #ifndef BM_HOSTED_TEST
 static int addr_in_wb_ram(const struct bm_boot * b, uint64_t addr, uint64_t size) {
-    const uint8_t * base = (const uint8_t *)(uintptr_t)b->memmap.map_phys;
-    uint64_t stride = b->memmap.desc_size;
-    uint64_t count = b->memmap.map_size / stride;
     uint64_t end = 0;
-    if (!bm_checked_add_u64(addr, size, &end)) return 0;
-
-    for (uint64_t i = 0; i < count; ++i) {
-        const EFI_MEMORY_DESCRIPTOR * d = (const EFI_MEMORY_DESCRIPTOR *)(base + i * stride);
-        if (!is_wb_ram_type(d->Type)) continue;
-        uint64_t d_bytes = 0;
-        uint64_t d_end = 0;
-        if (!bm_checked_mul_u64(d->NumberOfPages, BM_PAGE_SIZE, &d_bytes) ||
-            !bm_checked_add_u64(d->PhysicalStart, d_bytes, &d_end)) {
-            continue;
-        }
-        if (addr >= d->PhysicalStart && end <= d_end) {
-            return 1;
-        }
+    if (!bm_checked_add_u64(addr, size, &end)) {
+        return 0;
     }
-    return 0;
+    return memmap_match(b, addr, end, 1, 1);
 }
 
 static int window_has_non_wb_desc(const struct bm_boot * b, uint64_t w0, uint64_t w1) {
-    const uint8_t * base = (const uint8_t *)(uintptr_t)b->memmap.map_phys;
-    uint64_t stride = b->memmap.desc_size;
-    uint64_t count = b->memmap.map_size / stride;
-    for (uint64_t i = 0; i < count; ++i) {
-        const EFI_MEMORY_DESCRIPTOR * d = (const EFI_MEMORY_DESCRIPTOR *)(base + i * stride);
-        if (is_wb_ram_type(d->Type)) continue;
-        uint64_t d_bytes = 0, d_end = 0;
-        if (!bm_checked_mul_u64(d->NumberOfPages, BM_PAGE_SIZE, &d_bytes) ||
-            !bm_checked_add_u64(d->PhysicalStart, d_bytes, &d_end)) {
-            continue;
-        }
-        if (ranges_overlap(w0, w1, d->PhysicalStart, d_end)) {
-            return 1;
-        }
-    }
-    return 0;
+    return memmap_match(b, w0, w1, 0, 0);
 }
 
 static enum page_class classify_page(const struct bm_boot * b, uint64_t page) {
@@ -601,16 +578,7 @@ int bm_paging_build_and_verify(struct bm_boot * b) {
         int has_fb = ranges_overlap(w0, w1, fb_start, fb_aend);
         int has_ecam_win = has_ecam && ranges_overlap(w0, w1, ecam_start, ecam_end);
         int has_mmio = (lapic_page != 0ull) && ranges_overlap(w0, w1, lapic_page, lapic_page + BM_PAGE_SIZE);
-        int has_wb = 0;
-        for (uint64_t i = 0; i < count; ++i) {
-            const EFI_MEMORY_DESCRIPTOR * d = (const EFI_MEMORY_DESCRIPTOR *)(mb + i * stride);
-            if (!is_wb_ram_type(d->Type)) continue;
-            uint64_t d_end = d->PhysicalStart + d->NumberOfPages * BM_PAGE_SIZE;
-            if (ranges_overlap(w0, w1, d->PhysicalStart, d_end)) {
-                has_wb = 1;
-                break;
-            }
-        }
+        int has_wb = window_overlaps_wb_ram(b, w0, w1);
         if (!has_fb && !has_wb && !has_mmio && !has_ecam_win) continue;
 
         if (has_ecam_win && !has_fb && !has_wb && !has_mmio &&

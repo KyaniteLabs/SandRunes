@@ -54,26 +54,18 @@ def resolve_serve_plan(
     requested_alias: str | None = None,
     requested_port: int | None = None,
 ) -> dict[str, Any]:
-    """Combine dispatch mode with optional TOML recipe defaults without mutating global state."""
+    """Combine dispatch mode with optional TOML recipe defaults."""
     dispatch = resolve_serve_dispatch_mode(
-        platform=platform,
-        foreground=foreground,
-        dry_run=dry_run,
-        launchd=launchd,
-        has_systemctl=has_systemctl,
+        platform=platform, foreground=foreground, dry_run=dry_run, launchd=launchd, has_systemctl=has_systemctl,
     )
-    kv_block = (toml_recipe or {}).get("quant_and_kv", {}) if isinstance(toml_recipe, dict) else {}
-    srv_block = (toml_recipe or {}).get("server", {}) if isinstance(toml_recipe, dict) else {}
-    ctx = requested_ctx if requested_ctx is not None else kv_block.get("ctx_size")
-    kv_type = requested_kv_type if requested_kv_type is not None else kv_block.get("kv_cache_k")
-    alias = requested_alias if requested_alias is not None else srv_block.get("alias")
-    port = requested_port if requested_port is not None else srv_block.get("port")
+    recipe = toml_recipe if isinstance(toml_recipe, dict) else {}
+    kv_block, srv_block = recipe.get("quant_and_kv", {}), recipe.get("server", {})
     return {
         "mode": dispatch.mode,
         "implicit_foreground_note": dispatch.implicit_foreground_note,
-        "ctx": ctx,
-        "kv_type": kv_type,
-        "alias": alias,
-        "port": port,
-        "recipe_id": ((toml_recipe or {}).get("recipe") or {}).get("id") if isinstance(toml_recipe, dict) else None,
+        "ctx": requested_ctx if requested_ctx is not None else kv_block.get("ctx_size"),
+        "kv_type": requested_kv_type if requested_kv_type is not None else kv_block.get("kv_cache_k"),
+        "alias": requested_alias if requested_alias is not None else srv_block.get("alias"),
+        "port": requested_port if requested_port is not None else srv_block.get("port"),
+        "recipe_id": (recipe.get("recipe") or {}).get("id"),
     }
