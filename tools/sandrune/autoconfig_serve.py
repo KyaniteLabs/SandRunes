@@ -627,9 +627,7 @@ def plan_sv11_warm_start(
     cache_ram_mib, cache_reason = roofline_ceiling.plan_serve_cache_ram(headroom_gib, cache_ram_req)
     digest = hashlib.sha256(f"{host.device_id}:{host.vendor}:{geom['arch']}".encode("utf-8")).hexdigest()[:12]
     cache_path = _safe_cache_dir() / f"vk_pipeline_cache_{digest}.bin"
-    env: dict[str, str] = {
-        "SANDRUNE_PIPELINE_CACHE": str(cache_path),
-    }
+    env: dict[str, str] = {"SANDRUNE_PIPELINE_CACHE": str(cache_path)}
     if host.vendor == "honeykrisp":
         env["SANDRUNE_PUSH_DESCRIPTORS"] = "1"
         if host.coopmat_available:
@@ -1021,6 +1019,13 @@ def autoconfig_serve(
     policy_flags.extend(ple["flags"])
     policy_flags.extend(sidecar_draft["flags"])
     policy_flags.extend(sv11["flags"])
+    if (
+        sv11.get("cache_ram_mib", 0) > 0
+        and not geom.get("is_hybrid")
+        and (not geom.get("is_swa") or kv15.get("swa_mode") == "swa_full")
+        and "--cache-reuse" not in policy_flags
+    ):
+        policy_flags.extend(["--cache-reuse", "64"])
 
     argv: list[str] = [
         llama_server_bin,

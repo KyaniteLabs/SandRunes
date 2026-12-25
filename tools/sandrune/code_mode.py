@@ -1467,8 +1467,7 @@ def _restrict_linux():
     arch = os.uname().machine
     if arch == "x86_64":
         audit_arch = 0xC000003E
-        allowed = (0, 1, 3, 5, 8, 9, 10, 11, 12, 13, 14, 15, 16, 25, 28, 39, 60, 96,
-                   158, 186, 202, 228, 231, 318)
+        allowed = (0, 1, 3, 5, 8, 9, 10, 11, 12, 13, 14, 15, 16, 25, 28, 39, 60, 96, 158, 186, 202, 228, 231, 318)
     elif arch == "aarch64":
         audit_arch = 0xC00000B7
         allowed = (29, 57, 62, 63, 64, 80, 93, 94, 98, 113, 134, 135, 139, 169,
@@ -1642,8 +1641,7 @@ def _invoke(handlers, name, params, calls):
         entry["ok"] = True
     except (Exception, SystemExit) as exc:
         entry["error"] = _error(exc)
-        line = _json({"jsonrpc": "2.0", "id": len(calls),
-                      "error": {"code": -32000, "message": entry["error"]}})
+        line = _json({"jsonrpc": "2.0", "id": len(calls), "error": {"code": -32000, "message": entry["error"]}})
     entry["duration_ms"] = _elapsed(start)
     return line
 
@@ -2298,10 +2296,7 @@ def run_unified_chat_turn(prompt: str, *, history: list[dict] | None = None,
             asst_hist: dict[str, str] = {"role": "assistant", "content": text}
             if turn_reasoning:
                 asst_hist["reasoning_content"] = turn_reasoning
-            messages.extend([
-                asst_hist,
-                {"role": "user", "content": format_observation(report)},
-            ])
+            messages.extend([asst_hist, {"role": "user", "content": format_observation(report)}])
     except Exception as exc:
         error = _error(exc)
     finally:
