@@ -63,6 +63,15 @@ class _MockBackendHandler(http.server.BaseHTTPRequestHandler):
             self.__class__._active += 1
             if self.__class__._active > self.__class__.max_concurrent:
                 self.__class__.max_concurrent = self.__class__._active
+        released = False
+
+        def _release_active() -> None:
+            nonlocal released
+            if not released:
+                released = True
+                with self._lock:
+                    self.__class__._active -= 1
+
         try:
             time.sleep(0.08)
             if obj.get("stream"):
@@ -84,6 +93,7 @@ class _MockBackendHandler(http.server.BaseHTTPRequestHandler):
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Content-Length", str(len(body_out)))
                 self.end_headers()
+                _release_active()
                 self.wfile.write(body_out)
                 return
             resp = json.dumps({
@@ -101,10 +111,10 @@ class _MockBackendHandler(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(resp)))
             self.end_headers()
+            _release_active()
             self.wfile.write(resp)
         finally:
-            with self._lock:
-                self.__class__._active -= 1
+            _release_active()
 
 
 class TestPolicyRouter(unittest.TestCase):
