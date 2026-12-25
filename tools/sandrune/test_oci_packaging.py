@@ -33,8 +33,14 @@ class TestOciPackaging(unittest.TestCase):
         self.assertIn("push_images:", wf_text)
         self.assertRegex(wf_text, r"push_images:[\s\S]{0,160}default: false")
         self.assertIn("target: [cpu, vulkan, cuda, rocm]", wf_text)
-        self.assertNotRegex(wf_text, r"(?m)^\s*packages:\s*write\b")
-        self.assertNotIn("docker push", wf_text)
+        build_block, publish_block = wf_text.split("\n  publish-oci:\n", 1)
+        self.assertNotRegex(build_block, r"(?m)^\s*packages:\s*write\b")
+        self.assertNotIn("docker push", build_block)
+        self.assertIn("startsWith(github.ref, 'refs/tags/v')", publish_block)
+        self.assertIn("github.event_name == 'workflow_dispatch' && inputs.push_images", publish_block)
+        self.assertNotIn("pull_request", publish_block)
+        self.assertRegex(publish_block, r"(?m)^\s*packages:\s*write$")
+        self.assertIn("docker logout ghcr.io", publish_block)
 
 
 if __name__ == "__main__":

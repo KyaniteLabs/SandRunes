@@ -1,4 +1,4 @@
-name: SandRunes OCI Multi-Target Dry-Run
+name: SandRunes OCI Multi-Target Build & Publish
 
 on:
   pull_request:
@@ -6,6 +6,9 @@ on:
       - "Dockerfile"
       - "packaging/oci/**"
       - ".github/workflows/sandrune-oci.yml"
+  push:
+    tags:
+      - "v*"
   workflow_dispatch:
     inputs:
       target:
@@ -17,7 +20,7 @@ on:
         required: false
         default: "v0.10.3"
       push_images:
-        description: "Push built images to GHCR (disabled by default)"
+        description: "Publish built images to GHCR using GITHUB_TOKEN (packages: write)"
         required: false
         type: boolean
         default: false
@@ -32,7 +35,12 @@ concurrency:
 jobs:
   build-oci:
     name: Build OCI (${{ matrix.target }})
+    if: |
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'workflow_dispatch' && !inputs.push_images)
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -44,14 +52,84 @@ jobs:
         if: |
           github.event_name == 'pull_request' && (matrix.target == 'cpu' || matrix.target == 'vulkan') ||
           (github.event_name == 'workflow_dispatch' && (inputs.target == 'all' || inputs.target == matrix.target))
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          MATRIX_TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
-          IMAGE="ghcr.io/kyanitelabs/sandrunes:${{ inputs.tag || 'pr' }}-${{ matrix.target }}"
-          docker build --target "${{ matrix.target }}" -t "${IMAGE}" .
+          TAG="${INPUT_TAG:-pr}"
+          if ! [[ "${TAG}" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "ERROR: Invalid image tag '${TAG}'" >&2
+            exit 1
+          fi
+          IMAGE="ghcr.io/kyanitelabs/sandrunes:${TAG}-${MATRIX_TARGET}"
+          docker build --target "${MATRIX_TARGET}" -t "${IMAGE}" .
           docker run --rm --entrypoint python3 "${IMAGE}" /opt/sandrunes/tools/sandrune/sandrune --help >/dev/null
           docker run --rm --entrypoint /opt/sandrunes/bin/llama-server "${IMAGE}" --version >/dev/null
           echo "OCI_DRYRUN_OK=${IMAGE}"
-          if [ "${{ inputs.push_images || 'false' }}" = "true" ]; then
-            echo "ERROR: GHCR push requires explicit packages: write workflow release authorization" >&2
+
+  publish-oci:
+    name: Publish OCI (${{ matrix.target }})
+    if: |
+      startsWith(github.ref, 'refs/tags/v') ||
+      (github.event_name == 'workflow_dispatch' && inputs.push_images)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [cpu, vulkan, cuda, rocm]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Build, smoke-test, and push target to GHCR
+        if: |
+          startsWith(github.ref, 'refs/tags/v') ||
+          inputs.target == 'all' ||
+          inputs.target == matrix.target
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          MATRIX_TARGET: ${{ matrix.target }}
+          GITHUB_ACTOR: ${{ github.actor }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            TAG="${INPUT_TAG:-v0.10.3}"
+          fi
+          if ! [[ "${TAG}" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "ERROR: Invalid image tag '${TAG}'" >&2
             exit 1
           fi
+          REGISTRY="ghcr.io"
+          REPO_IMAGE="${REGISTRY}/kyanitelabs/sandrunes"
+          IMAGE="${REPO_IMAGE}:${TAG}-${MATRIX_TARGET}"
+
+          docker build --target "${MATRIX_TARGET}" -t "${IMAGE}" .
+          docker run --rm --entrypoint python3 "${IMAGE}" /opt/sandrunes/tools/sandrune/sandrune --help >/dev/null
+          docker run --rm --entrypoint /opt/sandrunes/bin/llama-server "${IMAGE}" --version >/dev/null
+
+          printf '%s\n' "${GITHUB_TOKEN}" | docker login "${REGISTRY}" -u "${GITHUB_ACTOR}" --password-stdin
+          docker push "${IMAGE}"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            docker tag "${IMAGE}" "${REPO_IMAGE}:latest-${MATRIX_TARGET}"
+            docker push "${REPO_IMAGE}:latest-${MATRIX_TARGET}"
+            if [[ "${MATRIX_TARGET}" == "vulkan" ]]; then
+              docker tag "${IMAGE}" "${REPO_IMAGE}:${TAG}"
+              docker tag "${IMAGE}" "${REPO_IMAGE}:latest"
+              docker push "${REPO_IMAGE}:${TAG}"
+              docker push "${REPO_IMAGE}:latest"
+            fi
+          fi
+          echo "OCI_PUBLISH_OK=${IMAGE}"
+
+      - name: Logout from GHCR
+        if: always()
+        run: docker logout ghcr.io || true
