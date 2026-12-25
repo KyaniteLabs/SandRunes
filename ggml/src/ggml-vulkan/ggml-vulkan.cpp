@@ -3075,18 +3075,23 @@ static bool ggml_vk_matmul_cm1_int_shmem_support(const vk_device& device, const 
     const uint32_t BN         = warptile[2];
 
     const uint32_t BK      = 32;
-    const uint32_t BK_STEP = mul_mat_id ? 2u : 4u;
-    const uint32_t QPITCH  = BK_STEP * (BK / 4u) + 4u;
+    const bool     xe2     = device->architecture == INTEL_XE2;
+    const uint32_t BK_STEP = mul_mat_id || xe2 ? 2u : 4u;
+    const uint32_t QSIZE   = BK_STEP * (BK / 4u) + (xe2 ? 0u : 4u);
     const uint32_t KSCALES = kscales2 ? 2u : 1u;
 
     uint32_t total = 0;
-    total += BM * QPITCH * (uint32_t)sizeof(uint32_t);   // buf_a_qs
-    total += BN * QPITCH * (uint32_t)sizeof(uint32_t);   // buf_b_qs
-    total += has_dm ? (BM * BK_STEP * 2u * (uint32_t)sizeof(float))   // buf_a_dm (vec2)
+    total += BM * QSIZE * (uint32_t)sizeof(uint32_t);   // buf_a_qs
+    total += BN * QSIZE * (uint32_t)sizeof(uint32_t);   // buf_b_qs
+    total += xe2 && (src0_type == GGML_TYPE_Q4_K || src0_type == GGML_TYPE_Q5_K) ?
+                      (BM * 8u * (uint32_t)sizeof(float))             // buf_a_ds
+           : has_dm ? (BM * BK_STEP * 2u * (uint32_t)sizeof(float))   // buf_a_dm (vec2)
                     : (BM * BK_STEP * KSCALES * (uint32_t)sizeof(float)); // buf_a_d
-    total += BN * BK_STEP * (uint32_t)sizeof(float);     // buf_b_d
-    if (has_dm) {
-        total += BN * BK_STEP * (uint32_t)sizeof(float); // buf_b_s
+    total += BN * (xe2 ? 4u : BK_STEP) * (uint32_t)sizeof(float);     // buf_b_d
+    if (has_dm && xe2) {
+        total += (BM + BN) * 16u * (uint32_t)sizeof(uint16_t);        // buf_a_min, buf_b_min
+    } else if (has_dm) {
+        total += BN * BK_STEP * (uint32_t)sizeof(float);              // buf_b_s
     }
     if (has_kvalues) {
         total += 16u * (uint32_t)sizeof(int8_t);         // cm1_kvalues[16]
@@ -4365,6 +4370,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                           l_warptile_mmq_int, m_warptile_mmq_int, s_warptile_mmq_int,
                           l_warptile_mmq_cm1_int, m_warptile_mmq_cm1_int, s_warptile_mmq_cm1_int,
                           l_warptile_mmq_cm1_int_k, m_warptile_mmq_cm1_int_k, s_warptile_mmq_cm1_int_k,
+                          l_warptile_mmqid_cm1_int, m_warptile_mmqid_cm1_int, s_warptile_mmqid_cm1_int,
+                          l_half_n_warptile_mmq_cm1_int, l_2x_subgroups_warptile_mmq_cm1_int,
                           l_warptile_mmq_int_k, m_warptile_mmq_int_k, s_warptile_mmq_int_k,
                           l_warptile_mmq_k, m_warptile_mmq_k, s_warptile_mmq_k,
                           l_warptile_mmqid, m_warptile_mmqid, s_warptile_mmqid,
@@ -4382,7 +4389,17 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     const bool cm1_use_wave32 = device->vendor_id == VK_VENDOR_ID_AMD &&
                                 device->subgroup_size_control &&
                                 device->subgroup_min_size <= 32 && device->subgroup_max_size >= 32;
-    const uint32_t cm1_sg = cm1_use_wave32 ? 32 : device->subgroup_size;
+    // The int8 shader depends on the Mesa coopmat element order
+    const bool cm1_int_xe2 = device->architecture == INTEL_XE2 && device->driver_id == vk::DriverId::eIntelOpenSourceMESA &&
+                             device->coopmat_support && device->coopmat_int_support &&
+                             device->coopmat_int_n == 16 && device->coopmat_int_k == 32 &&
+                             device->coopmat_acc_f32_support && device->coopmat_m == device->coopmat_int_m &&
+                             device->coopmat_n == 16 && device->coopmat_k == 16 &&
+                             device->subgroup_size_control && device->subgroup_min_size <= 16 && device->subgroup_max_size >= 16 &&
+                             device->properties.limits.maxComputeWorkGroupInvocations >= 1024 &&
+                             device->properties.limits.maxComputeWorkGroupSize[0] >= 1024 &&
+                             device->max_workgroup_subgroups >= 64;
+    const uint32_t cm1_sg = cm1_use_wave32 ? 32 : cm1_int_xe2 ? 16 : device->subgroup_size;
     const bool rdna34 = device->architecture == AMD_RDNA3 || device->architecture == AMD_RDNA4;
 
     vk_pipeline wait_pipeline;
@@ -4641,6 +4658,25 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             }
         }
 
+        if (cm1_int_xe2) {
+            device->cm1_int_xe2 = true;
+            const auto xe2_tile = [&](uint32_t bm, uint32_t bn, uint32_t wm, uint32_t wn) {
+                return std::vector<uint32_t>{ (bm / wm) * (bn / wn) * cm1_sg, bm, bn, 32, wm, wn, 2, itm, itn, itk, cm1_sg, (uint32_t)device->architecture };
+            };
+            l_warptile_mmq_cm1_int = xe2_tile(128, 256, 32, 32);
+            l_half_n_warptile_mmq_cm1_int = xe2_tile(128, 128, 16, 32);
+            l_2x_subgroups_warptile_mmq_cm1_int = xe2_tile(128, 256, 16, 32);
+            m_warptile_mmq_cm1_int = xe2_tile( 64,  64, 16, 16);
+            s_warptile_mmq_cm1_int = xe2_tile( 32,  32, 16, 16);
+            // Few rows per expert, use narrow tiles
+            l_warptile_mmqid_cm1_int = xe2_tile(128, 64, 16, 32);
+            m_warptile_mmqid_cm1_int = xe2_tile(128, 32, 16, 16);
+        } else {
+            l_warptile_mmqid_cm1_int = l_warptile_mmq_cm1_int;
+            m_warptile_mmqid_cm1_int = m_warptile_mmq_cm1_int;
+        }
+        s_warptile_mmqid_cm1_int = s_warptile_mmq_cm1_int;
+
         for (uint32_t i = 0; i < GGML_TYPE_COUNT; ++i) {
             ggml_type t = (ggml_type)i;
             // Disable medium and large matrix multiplication if not enough shared memory is available
@@ -4679,7 +4715,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             // IQ1/IQ2/IQ3_S only have integer-dot shaders, including on RDNA3/4.
             const bool iq_dot = t == GGML_TYPE_IQ1_S || t == GGML_TYPE_IQ1_M || t == GGML_TYPE_IQ2_XXS ||
                                 t == GGML_TYPE_IQ2_XS || t == GGML_TYPE_IQ2_S || t == GGML_TYPE_IQ3_S;
-            const bool use_cm1_int = device->coopmat_support && device->coopmat_int_support && rdna34 && !iq_dot;
+            const bool use_cm1_int = device->coopmat_support && device->coopmat_int_support && (rdna34 || cm1_int_xe2) && !iq_dot;
             const bool is_k_quant = iq_dot || t == GGML_TYPE_Q2_K || t == GGML_TYPE_Q3_K ||
                                     t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q5_K || t == GGML_TYPE_Q6_K;
             const bool cm1_k_tile = (t == GGML_TYPE_Q3_K || t == GGML_TYPE_Q6_K ||
@@ -4691,11 +4727,11 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                                                : (is_k_quant  ? m_warptile_mmq_int_k     : m_warptile_mmq_int);
             const auto & l_int   = use_cm1_int ? (cm1_k_tile ? l_warptile_mmq_cm1_int_k : l_warptile_mmq_cm1_int)
                                                : (is_k_quant  ? l_warptile_mmq_int_k     : l_warptile_mmq_int);
-            const auto & s_intid = use_cm1_int ? (cm1_k_tile ? s_warptile_mmq_cm1_int_k : s_warptile_mmq_cm1_int)
+            const auto & s_intid = use_cm1_int ? (cm1_k_tile ? s_warptile_mmq_cm1_int_k : s_warptile_mmqid_cm1_int)
                                                : (is_k_quant  ? s_warptile_mmqid_int_k   : s_warptile_mmqid_int);
-            const auto & m_intid = use_cm1_int ? (cm1_k_tile ? m_warptile_mmq_cm1_int_k : m_warptile_mmq_cm1_int)
+            const auto & m_intid = use_cm1_int ? (cm1_k_tile ? m_warptile_mmq_cm1_int_k : m_warptile_mmqid_cm1_int)
                                                : (is_k_quant  ? m_warptile_mmqid_int_k   : m_warptile_mmqid_int);
-            const auto & l_intid = use_cm1_int ? (cm1_k_tile ? l_warptile_mmq_cm1_int_k : l_warptile_mmq_cm1_int)
+            const auto & l_intid = use_cm1_int ? (cm1_k_tile ? l_warptile_mmq_cm1_int_k : l_warptile_mmqid_cm1_int)
                                                : (is_k_quant  ? l_warptile_mmqid_int_k   : l_warptile_mmqid_int);
 
             const auto int_shmem_support = [&](const std::vector<uint32_t>& wt, bool id) {
@@ -5648,6 +5684,11 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             spec_fn_t identity = [](const std::vector<uint32_t>& wt, bool) { return wt; };
             auto tc = filter_tc(tc_base, key.type_a, key.mul_mat_id, true);
             if (!tc.empty()) {
+                if (cm1_int_xe2 && !key.mul_mat_id && device->mul_mat_l_int[key.type_a]) {
+                    // same order as vk_xe2_mmq_tile
+                    tc.push_back({l_half_n_warptile_mmq_cm1_int, {l_half_n_warptile_mmq_cm1_int[1], l_half_n_warptile_mmq_cm1_int[2], 1}, l_align});
+                    tc.push_back({l_2x_subgroups_warptile_mmq_cm1_int, {l_2x_subgroups_warptile_mmq_cm1_int[1], l_2x_subgroups_warptile_mmq_cm1_int[2], 1}, l_align});
+                }
                 create_mm_pipelines(key, tc, name, len, data, pc_size, pc, identity, false, false, 0, false, true);
                 if (key.soa_layout == vk_soa_layout::NONE && (key.type_a == GGML_TYPE_Q4_0 || key.type_a == GGML_TYPE_IQ4_NL || key.type_a == GGML_TYPE_IQ4_XS || key.type_a == GGML_TYPE_Q6_K || (key.type_a == GGML_TYPE_MXFP4 && device->fp16 && !device->ocp_fp4))) {
                     vk_matmul_pipeline_key sb_key = key;
@@ -5680,15 +5721,24 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         };
 
         std::vector<vk_tile_config> tc_mmq_cm1_int = {
-            {s_warptile_mmq_cm1_int, s_mmq_wg_denoms, s_align},
-            {m_warptile_mmq_cm1_int, m_mmq_wg_denoms, m_align},
-            {l_warptile_mmq_cm1_int, l_mmq_wg_denoms, l_align},
+            {s_warptile_mmq_cm1_int, {s_warptile_mmq_cm1_int[1], s_warptile_mmq_cm1_int[2], 1}, s_align},
+            {m_warptile_mmq_cm1_int, {m_warptile_mmq_cm1_int[1], m_warptile_mmq_cm1_int[2], 1}, m_align},
+            {l_warptile_mmq_cm1_int, {l_warptile_mmq_cm1_int[1], l_warptile_mmq_cm1_int[2], 1}, l_align},
+        };
+        std::vector<vk_tile_config> tc_mmqid_cm1_int = {
+            {s_warptile_mmqid_cm1_int, {s_warptile_mmqid_cm1_int[1], s_warptile_mmqid_cm1_int[2], 1}, s_align},
+            {m_warptile_mmqid_cm1_int, {m_warptile_mmqid_cm1_int[1], m_warptile_mmqid_cm1_int[2], 1}, m_align},
+            {l_warptile_mmqid_cm1_int, {l_warptile_mmqid_cm1_int[1], l_warptile_mmqid_cm1_int[2], 1}, l_align},
         };
         std::vector<vk_tile_config> tc_mmq_cm1_int_k = {
             {s_warptile_mmq_cm1_int_k, s_mmq_cm1_wg_denoms_k, s_align},
             {m_warptile_mmq_cm1_int_k, m_mmq_cm1_wg_denoms_k, m_align},
             {l_warptile_mmq_cm1_int_k, l_mmq_cm1_wg_denoms_k, l_align},
         };
+        if (cm1_int_xe2) {
+            // A 32 wide K cannot apply the two scales per block of these types
+            tc_mmq_cm1_int_k.clear();
+        }
 
         // Some quants are not performant on RDNA4, those fall back to FP16 matmul
         const bool rdna4 = device->architecture == AMD_RDNA4;
@@ -5779,7 +5829,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         }
 #undef X_CM1
 
-        if (device->coopmat_int_support && rdna34) {
+        if (device->coopmat_int_support && (rdna34 || cm1_int_xe2)) {
             cm1_create_mmq({GGML_TYPE_Q4_0,   GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_q4_0_q8_1",   matmul_q4_0_q8_1_cm1_len,   matmul_q4_0_q8_1_cm1_data,   sizeof(vk_mat_mat_push_constants), 3);
             if (!rdna4) { cm1_create_mmq({GGML_TYPE_Q4_1, GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_q4_1_q8_1",   matmul_q4_1_q8_1_cm1_len,   matmul_q4_1_q8_1_cm1_data,   sizeof(vk_mat_mat_push_constants), 3); }
             cm1_create_mmq({GGML_TYPE_Q5_0,   GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_q5_0_q8_1",   matmul_q5_0_q8_1_cm1_len,   matmul_q5_0_q8_1_cm1_data,   sizeof(vk_mat_mat_push_constants), 3);
@@ -5901,18 +5951,18 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             cm1_create({GGML_TYPE_F8_E4M3, GGML_TYPE_F16, true, false}, tc_mmq_id, "matmul_id_subgroup_f8_e4m3_f16", matmul_id_subgroup_f8_e4m3_f16_cm1_len, matmul_id_subgroup_f8_e4m3_f16_cm1_data, sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
         }
 
-        if (device->coopmat_int_support && rdna34) {
-            cm1_create_mmq({GGML_TYPE_Q4_0,   GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int,   "matmul_id_subgroup_q4_0_q8_1",   matmul_id_subgroup_q4_0_q8_1_cm1_len,   matmul_id_subgroup_q4_0_q8_1_cm1_data,   sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
-            cm1_create_mmq({GGML_TYPE_Q4_1,   GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int,   "matmul_id_subgroup_q4_1_q8_1",   matmul_id_subgroup_q4_1_q8_1_cm1_len,   matmul_id_subgroup_q4_1_q8_1_cm1_data,   sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
-            cm1_create_mmq({GGML_TYPE_Q5_0,   GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int,   "matmul_id_subgroup_q5_0_q8_1",   matmul_id_subgroup_q5_0_q8_1_cm1_len,   matmul_id_subgroup_q5_0_q8_1_cm1_data,   sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
-            cm1_create_mmq({GGML_TYPE_Q5_1,   GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int,   "matmul_id_subgroup_q5_1_q8_1",   matmul_id_subgroup_q5_1_q8_1_cm1_len,   matmul_id_subgroup_q5_1_q8_1_cm1_data,   sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
-            cm1_create_mmq({GGML_TYPE_Q8_0,   GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int,   "matmul_id_subgroup_q8_0_q8_1",   matmul_id_subgroup_q8_0_q8_1_cm1_len,   matmul_id_subgroup_q8_0_q8_1_cm1_data,   sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
-            cm1_create_mmq({GGML_TYPE_IQ4_NL, GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int,   "matmul_id_subgroup_iq4_nl_q8_1", matmul_id_subgroup_iq4_nl_q8_1_cm1_len, matmul_id_subgroup_iq4_nl_q8_1_cm1_data, sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
-            cm1_create_mmq({GGML_TYPE_IQ4_XS, GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int,   "matmul_id_subgroup_iq4_xs_q8_1", matmul_id_subgroup_iq4_xs_q8_1_cm1_len, matmul_id_subgroup_iq4_xs_q8_1_cm1_data, sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
-            cm1_create_mmq({GGML_TYPE_MXFP4,  GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int,   "matmul_id_subgroup_mxfp4_q8_1",  matmul_id_subgroup_mxfp4_q8_1_cm1_len,  matmul_id_subgroup_mxfp4_q8_1_cm1_data,  sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
+        if (device->coopmat_int_support && (rdna34 || cm1_int_xe2)) {
+            cm1_create_mmq({GGML_TYPE_Q4_0,   GGML_TYPE_Q8_1, true, false}, tc_mmqid_cm1_int, "matmul_id_subgroup_q4_0_q8_1",   matmul_id_subgroup_q4_0_q8_1_cm1_len,   matmul_id_subgroup_q4_0_q8_1_cm1_data,   sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
+            cm1_create_mmq({GGML_TYPE_Q4_1,   GGML_TYPE_Q8_1, true, false}, tc_mmqid_cm1_int, "matmul_id_subgroup_q4_1_q8_1",   matmul_id_subgroup_q4_1_q8_1_cm1_len,   matmul_id_subgroup_q4_1_q8_1_cm1_data,   sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
+            cm1_create_mmq({GGML_TYPE_Q5_0,   GGML_TYPE_Q8_1, true, false}, tc_mmqid_cm1_int, "matmul_id_subgroup_q5_0_q8_1",   matmul_id_subgroup_q5_0_q8_1_cm1_len,   matmul_id_subgroup_q5_0_q8_1_cm1_data,   sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
+            cm1_create_mmq({GGML_TYPE_Q5_1,   GGML_TYPE_Q8_1, true, false}, tc_mmqid_cm1_int, "matmul_id_subgroup_q5_1_q8_1",   matmul_id_subgroup_q5_1_q8_1_cm1_len,   matmul_id_subgroup_q5_1_q8_1_cm1_data,   sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
+            cm1_create_mmq({GGML_TYPE_Q8_0,   GGML_TYPE_Q8_1, true, false}, tc_mmqid_cm1_int, "matmul_id_subgroup_q8_0_q8_1",   matmul_id_subgroup_q8_0_q8_1_cm1_len,   matmul_id_subgroup_q8_0_q8_1_cm1_data,   sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
+            cm1_create_mmq({GGML_TYPE_IQ4_NL, GGML_TYPE_Q8_1, true, false}, tc_mmqid_cm1_int, "matmul_id_subgroup_iq4_nl_q8_1", matmul_id_subgroup_iq4_nl_q8_1_cm1_len, matmul_id_subgroup_iq4_nl_q8_1_cm1_data, sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
+            cm1_create_mmq({GGML_TYPE_IQ4_XS, GGML_TYPE_Q8_1, true, false}, tc_mmqid_cm1_int, "matmul_id_subgroup_iq4_xs_q8_1", matmul_id_subgroup_iq4_xs_q8_1_cm1_len, matmul_id_subgroup_iq4_xs_q8_1_cm1_data, sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
+            cm1_create_mmq({GGML_TYPE_MXFP4,  GGML_TYPE_Q8_1, true, false}, tc_mmqid_cm1_int, "matmul_id_subgroup_mxfp4_q8_1",  matmul_id_subgroup_mxfp4_q8_1_cm1_len,  matmul_id_subgroup_mxfp4_q8_1_cm1_data,  sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
             cm1_create_mmq({GGML_TYPE_Q3_K,   GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int_k, "matmul_id_subgroup_q3_k_q8_1",   matmul_id_subgroup_q3_k_q8_1_cm1_len,   matmul_id_subgroup_q3_k_q8_1_cm1_data,   sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
-            cm1_create_mmq({GGML_TYPE_Q4_K,   GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int,   "matmul_id_subgroup_q4_k_q8_1",   matmul_id_subgroup_q4_k_q8_1_cm1_len,   matmul_id_subgroup_q4_k_q8_1_cm1_data,   sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
-            cm1_create_mmq({GGML_TYPE_Q5_K,   GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int,   "matmul_id_subgroup_q5_k_q8_1",   matmul_id_subgroup_q5_k_q8_1_cm1_len,   matmul_id_subgroup_q5_k_q8_1_cm1_data,   sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
+            cm1_create_mmq({GGML_TYPE_Q4_K,   GGML_TYPE_Q8_1, true, false}, tc_mmqid_cm1_int, "matmul_id_subgroup_q4_k_q8_1",   matmul_id_subgroup_q4_k_q8_1_cm1_len,   matmul_id_subgroup_q4_k_q8_1_cm1_data,   sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
+            cm1_create_mmq({GGML_TYPE_Q5_K,   GGML_TYPE_Q8_1, true, false}, tc_mmqid_cm1_int, "matmul_id_subgroup_q5_k_q8_1",   matmul_id_subgroup_q5_k_q8_1_cm1_len,   matmul_id_subgroup_q5_k_q8_1_cm1_data,   sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
             cm1_create_mmq({GGML_TYPE_Q6_K,   GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int_k, "matmul_id_subgroup_q6_k_q8_1",   matmul_id_subgroup_q6_k_q8_1_cm1_len,   matmul_id_subgroup_q6_k_q8_1_cm1_data,   sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
             if (!rdna4) { cm1_create_mmq({GGML_TYPE_NVFP4, GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int_k, "matmul_id_subgroup_nvfp4_q8_1",  matmul_id_subgroup_nvfp4_q8_1_cm1_len,  matmul_id_subgroup_nvfp4_q8_1_cm1_data,  sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count); }
         }
@@ -10789,6 +10839,7 @@ vk_device ggml_vk_get_device(size_t idx) {
         if (device->subgroup_size_control) {
             device->subgroup_min_size = subgroup_size_control_props.minSubgroupSize;
             device->subgroup_max_size = subgroup_size_control_props.maxSubgroupSize;
+            device->max_workgroup_subgroups = subgroup_size_control_props.maxComputeWorkgroupSubgroups;
             device_extensions.push_back("VK_EXT_subgroup_size_control");
         }
 
@@ -13035,10 +13086,30 @@ static uint32_t ggml_vk_select_matmul_cfg_idx(
         ggml_type src0_type = GGML_TYPE_COUNT,
         ggml_type b_type = GGML_TYPE_F16,
         bool f16acc = true,
-        bool count_stats = false) {
+        bool count_stats = false,
+        uint32_t raw_n = 0,
+        uint32_t rows_per_expert = 0) {
     auto& selector = mul_mat_id ? ctx->device->matmul_id_tile_selector : ctx->device->matmul_tile_selector;
     uint32_t idx = selector(m, n, k, ctx->device->shader_core_count, configs);
     if (idx >= configs.size()) idx = (uint32_t)configs.size() - 1;
+    if (ctx->device->cm1_int_xe2 && b_type == GGML_TYPE_Q8_1) {
+        if (!mul_mat_id && idx == XE2_MMQ_TILE_L_2X_SUBGROUPS && configs.size() > XE2_MMQ_TILE_L_2X_SUBGROUPS) {
+            const auto & l = configs[XE2_MMQ_TILE_L].unaligned->wg_denoms;
+            const auto & half = configs[XE2_MMQ_TILE_L_HALF_N].unaligned->wg_denoms;
+            // the last l tile would be half empty, with more columns that costs less than the smaller tile
+            if (n <= 384 && CEIL_DIV(n, half[1]) % 2 == 1) {
+                idx = XE2_MMQ_TILE_L_HALF_N;
+            } else if (CEIL_DIV(m, l[0]) * CEIL_DIV(n, l[1]) <= ctx->device->shader_core_count) {
+                // only one workgroup per core
+                idx = XE2_MMQ_TILE_L_2X_SUBGROUPS;
+            } else {
+                idx = XE2_MMQ_TILE_L;
+            }
+        } else if (mul_mat_id && raw_n > 64 && m > 32 && rows_per_expert <= 16 && configs.size() > XE2_MMQ_TILE_M) {
+            // the l tile would be mostly empty
+            idx = XE2_MMQ_TILE_M;
+        }
+    }
     if (g_vk_tier13_any_enabled.load(std::memory_order_relaxed) && src0_type != GGML_TYPE_COUNT) {
         idx = ggml_vk_tier13_apply_dispatch_overrides(
             ctx->device, configs, idx, m, n, k, mul_mat_id, src0_type, b_type, f16acc, count_stats);
@@ -13052,9 +13123,11 @@ static vk_pipeline ggml_vk_guess_matmul_pipeline_map(ggml_backend_vk_context * c
         ggml_type src0_type = GGML_TYPE_COUNT,
         ggml_type b_type = GGML_TYPE_F16,
         bool f16acc = true,
-        bool count_stats = false) {
+        bool count_stats = false,
+        uint32_t raw_n = 0,
+        uint32_t rows_per_expert = 0) {
     const uint32_t idx = ggml_vk_select_matmul_cfg_idx(
-        ctx, configs, m, n, mul_mat_id, k, src0_type, b_type, f16acc, count_stats);
+        ctx, configs, m, n, mul_mat_id, k, src0_type, b_type, f16acc, count_stats, raw_n, rows_per_expert);
     return (aligned && configs[idx].aligned) ? configs[idx].aligned : configs[idx].unaligned;
 }
 
@@ -15912,7 +15985,8 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
     const bool batch_aligned_b = qy_needs_dequant || (ne12 * ne13 <= 1) || (ggml_vk_batch_stride(src1) % 8) == 0;
     const bool aligned = !quantize_y && ne10 == kpad && ne01 > 8 && nei1 > 8 && batch_aligned_a && batch_aligned_b;
 
-    vk_pipeline pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, *mmp_map, ne01, tile_n_eff, aligned, true, (uint32_t)ne10, mmp_type_a, y_kernel_type, mmp_f16acc, true);
+    const uint32_t rows_per_expert = n_as > 0 ? uint32_t(CEIL_DIV(nei0 * nei1, n_as)) : 0u;
+    vk_pipeline pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, *mmp_map, ne01, tile_n_eff, aligned, true, (uint32_t)ne10, mmp_type_a, y_kernel_type, mmp_f16acc, true, (uint32_t)nei1, rows_per_expert);
 
     const uint32_t bn = pipeline->wg_denoms[1];
     const uint64_t max_tiles = ggml_vk_mul_mat_id_max_tiles(n_as, nei0 * nei1, bn);
