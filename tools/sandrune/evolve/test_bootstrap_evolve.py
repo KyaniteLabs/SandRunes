@@ -283,7 +283,8 @@ class TestRemediationPass1Regressions(unittest.TestCase):
             ubin.mkdir(parents=True)
             scli = ubin / "sandrune"
             shutil.copy2(REPO_ROOT / "tools/sandrune/sandrune", scli)
-            shutil.copy2(REPO_ROOT / "tools/sandrune/sandrune_evolve.py", pyroot / "sandrune_evolve.py")
+            for fn in ("sandrune_evolve.py", "planner_base.py", "planner_catalogs.json", "sandrune_common.py"):
+                shutil.copy2(REPO_ROOT / "tools/sandrune" / fn, pyroot / fn)
             piso = subprocess.run([sys.executable, "-IB", str(scli), "bootstrap", "--fixture", "rabbit_r1_pvr", "--json"], cwd=tempfile.gettempdir(), text=True, capture_output=True, check=False)
             self.assertEqual((piso.returncode, json.loads(piso.stdout)["verified"], json.loads(piso.stdout)["arbitration"]["overall_winner"]), (0, True, "cpu_neon"))
             eb = tdp / "empty_pkg/usr/bin"

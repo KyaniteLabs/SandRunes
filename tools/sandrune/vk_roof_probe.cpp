@@ -794,7 +794,7 @@ struct CmdCtx {
     }
 };
 
-static double dispatch_timed_us(
+[[maybe_unused]] static double dispatch_timed_us(
     VkApi& vk, VkDevice dev, VkQueue q, VkCommandBuffer cmd, VkFence fence,
     VkQueryPool qp, bool use_gpu_ts, uint64_t ts_mask, float ts_period_ns,
     VkPipelineLayout layout, VkPipeline pipe, VkDescriptorSet ds,

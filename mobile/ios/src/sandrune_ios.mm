@@ -7,10 +7,10 @@
 #endif
 
 #include "sandrune_ios.h"
-#include "../../common/sandrune_mobile_autotune.h"
-#include "../../common/sandrune_mobile_sampler.h"
 #include "llama.h"
 #include "llama-ext.h"
+#include "../../common/sandrune_mobile_autotune.h"
+#include "../../common/sandrune_mobile_sampler.h"
 #include "ThermalGate.hpp"
 
 #include <algorithm>
@@ -212,6 +212,7 @@ SANDRUNE_IOS_API int32_t sandrune_ios_heat_wait(void) {
                         try { (void) heat_check(-1); } catch (...) {}
                     }
                 }];
+            (void) observer;
         });
         return heat_check();
     } catch (...) {
