@@ -1,0 +1,53 @@
+{
+  "schema": "sandrune.mo07_keng_batch_receipt.v1",
+  "lever": "MO-07",
+  "paper": "arxiv:2612.38926",
+  "implementation": "src/models/kyanite_engram_v2.hpp",
+  "test_binary": "tests/test-keng-batch-lookup.cpp",
+  "fixture": {
+    "hidden_size": 2048,
+    "n_layers": 4,
+    "max_passes": 3,
+    "n_heads": 24,
+    "head_dim": 64,
+    "embed_dim": 1536,
+    "ple_rank": 128,
+    "total_rows": 196608,
+    "table_dtype": "q8_0",
+    "dense_dtype": "q8_0",
+    "batch_tokens": 256
+  },
+  "dedup": {
+    "algorithm": "O(1) flat uint32_t epoch_stamp with monotonic cur_epoch++ and wrap reset",
+    "total_lookups": 6144,
+    "unique_lookups": 568,
+    "dedup_hit_ratio": 0.907552
+  },
+  "metrics": {
+    "baseline_unbatched_ms_per_tok": 129.700000,
+    "inproc_unbatched_us_per_tok": 80.255154,
+    "inproc_unbatched_ms_per_tok": 0.080255,
+    "batched_us_per_tok": 29.705599,
+    "batched_ms_per_tok": 0.029706,
+    "gather_batched_us_per_tok": 0.296407,
+    "gather_unbatched_us_per_tok": 0.482267,
+    "speedup_vs_129_7ms_baseline": 4366.180286,
+    "speedup_vs_inproc_unbatched": 2.701684,
+    "gather_speedup": 1.627043,
+    "max_abs_diff": 0.000000,
+    "bit_exact_zero_diff": true
+  },
+  "multilingual_cjk_japanese_parity": {
+    "tokens_tested": 256,
+    "top1_matches": 256,
+    "top1_parity_pct": 100.000000,
+    "max_top1_logit_diff": 0.000000
+  },
+  "gates": {
+    "under_0_7_ms_per_tok": true,
+    "speedup_ge_100x": true,
+    "speedup_ge_185x": true,
+    "zero_bit_diff": true,
+    "cjk_top1_100pct": true
+  }
+}
