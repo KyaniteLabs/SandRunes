@@ -233,6 +233,11 @@ static void server_register_routes(server_http_context & ctx_http, server_routes
     // SV-10 opt-in deterministic result cache stats
     ctx_http.get ("/result-cache/stats",       ex_wrapper(routes.get_result_cache_stats));
 
+    // OECP-1.0 Level 0 discovery, capabilities, and live stats (public read-only metadata)
+    ctx_http.get ("/.well-known/oecp",         ex_wrapper(routes.get_oecp_capabilities));
+    ctx_http.get ("/v1/oecp/capabilities",     ex_wrapper(routes.get_oecp_capabilities));
+    ctx_http.get ("/v1/oecp/stats",            ex_wrapper(routes.get_oecp_stats));
+
     // Google Cloud Platform (Vertex AI) compat
     ctx_http.register_gcp_compat();
 }

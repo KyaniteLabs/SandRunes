@@ -132,6 +132,13 @@ struct llama_context {
 
     void set_n_threads(int32_t n_threads, int32_t n_threads_batch);
 
+    void set_layer_range(int32_t layer_lo, int32_t layer_hi);
+    void set_layer_parts(int32_t parts);
+    bool seq_staging_failed() const;
+    int32_t ls_kv_shape(int32_t il, int32_t * n_kv, int32_t * n_pos, int32_t * head_dim) const;
+    int32_t ls_kv_read(int32_t il, float * k_dst, float * v_dst) const;
+    int32_t ls_kv_write(int32_t il, const float * k_src, const float * v_src, int32_t n_pos);
+
     void set_abort_callback(bool (*abort_callback)(void * data), void * abort_callback_data);
 
     void set_embeddings (bool value);
@@ -535,6 +542,11 @@ private:
     std::map<llama_seq_id, llama_memory_buffers> mem_storage;
 
     bool has_evaluated_once = false;
+
+    int32_t ls_layer_lo = 0;
+    int32_t ls_layer_hi = -1;
+    int32_t ls_layer_parts = 0;
+    bool    ls_seq_staging_failed = false;
 
     // env: LLAMA_GRAPH_REUSE_DISABLE
     bool graph_reuse_disable = false;

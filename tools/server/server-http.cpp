@@ -63,6 +63,9 @@ static void log_server_request(const httplib::Request & req, const httplib::Resp
         || req.path == "/v1/models"
         || req.path == "/props"
         || req.path == "/metrics"
+        || req.path == "/.well-known/oecp"
+        || req.path == "/v1/oecp/capabilities"
+        || req.path == "/v1/oecp/stats"
     ) {
         return;
     }
@@ -303,7 +306,30 @@ bool server_http_context::init_listener(const common_params & params) {
         SRV_ERR("got exception: %s\n", message.c_str());
     });
 
-    srv->set_error_handler([](const httplib::Request &, httplib::Response & res) {
+    srv->set_error_handler([prefix = path_prefix](const httplib::Request & req, httplib::Response & res) {
+        std::string path = req.path;
+        if (!prefix.empty() && path.compare(0, prefix.size(), prefix) == 0) {
+            path.erase(0, prefix.size());
+        }
+        const bool is_oecp =
+            path == "/.well-known/oecp" ||
+            path.compare(0, 17, "/.well-known/oecp/") == 0 ||
+            path == "/v1/oecp" ||
+            path.compare(0, 9, "/v1/oecp/") == 0;
+        if (is_oecp && (res.status == 404 || res.status == 405)) {
+            res.status = 501;
+            res.set_content(
+                safe_json_to_str(json {
+                    {"error", {
+                        {"code", 1},
+                        {"name", "OECP_ERR_UNSUPPORTED"},
+                        {"message", "OECP operation is not supported on this HTTP endpoint"}
+                    }}
+                }),
+                "application/json; charset=utf-8"
+            );
+            return;
+        }
         if (res.status == 404) {
             res.set_content(
                 safe_json_to_str(json {
@@ -359,6 +385,9 @@ bool server_http_context::init_listener(const common_params & params) {
         std::unordered_set<std::string> endpoints {
             "/health",
             "/v1/health",
+            "/.well-known/oecp",
+            "/v1/oecp/capabilities",
+            "/v1/oecp/stats",
         };
         endpoints.insert(frontend_paths.begin(), frontend_paths.end());
         return endpoints;

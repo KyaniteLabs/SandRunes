@@ -60,6 +60,18 @@ struct server_context_meta {
     uint64_t model_n_params;
     uint64_t model_size;
     std::string model_ftype;
+
+    // OECP-1.0 Level 0 discovery metadata (precomputed on main thread while server is not ready)
+    std::string oecp_arch;
+    std::string oecp_topology_kind;
+    std::string oecp_vocab_fingerprint;
+    std::vector<int32_t> oecp_eos_ids;
+    std::string oecp_kv_dtype;
+    int32_t oecp_ls_split_support;
+    bool oecp_is_recurrent_or_hybrid;
+    bool oecp_native_speculation;
+    std::vector<std::string> oecp_spec_mechanisms;
+    std::vector<std::string> oecp_draft_sources;
 };
 
 using server_state_callback_t = std::function<void(server_state, json /* payload */)>;
@@ -146,6 +158,8 @@ struct server_routes {
     server_http_context::handler_t get_lora_adapters;
     server_http_context::handler_t post_lora_adapters;
     server_http_context::handler_t get_result_cache_stats;
+    server_http_context::handler_t get_oecp_capabilities;
+    server_http_context::handler_t get_oecp_stats;
 
     // to be used in router mode
     json get_model_info() const;
@@ -180,7 +194,9 @@ private:
     std::mutex     mutex_cache;
     json           cached_models  = nullptr;
     json           cached_props   = nullptr;
+    json           cached_oecp_caps = nullptr;
     server_metrics cached_metrics;
+    std::atomic<uint64_t> oecp_requests_total { 0 };
     // set when a scrape during sleep already reported the throughput buckets
     bool           should_reset_buckets = false;
     // call right before sleep to update the cached responses

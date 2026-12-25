@@ -451,15 +451,19 @@ llama_model_deepseek2::graph::graph(const llm_graph_params & params) :
     }
 
     // inp_pos - contains the positions
-    ggml_tensor * inp_pos = build_inp_pos();
+    ggml_tensor * inp_pos = layer_parts == 2 ? nullptr : build_inp_pos();
 
-    auto * inp_attn_kv = !is_mla ? build_attn_inp_kv() : nullptr;
-    auto * inp_attn_k  =  is_mla ? build_attn_inp_k()  : nullptr;
+    auto * inp_attn_kv = layer_parts != 2 && !is_mla ? build_attn_inp_kv() : nullptr;
+    auto * inp_attn_k  = layer_parts != 2 &&  is_mla ? build_attn_inp_k()  : nullptr;
 
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
-    for (int il = 0; il < n_layer; ++il) {
+    const int32_t hi = layer_end();
+    for (int il = layer_lo; il < hi; ++il) {
         ggml_tensor * inpSA = inpL;
+        ggml_tensor * ffn_inp = inpL;
+
+        if (layer_parts != 2) {
 
         // norm
         cur = build_norm(inpL, model.layers[il].attn_norm, NULL, LLM_NORM_RMS, il);
@@ -625,12 +629,17 @@ llama_model_deepseek2::graph::graph(const llm_graph_params & params) :
                             Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
             }
         }
-        if (il == n_layer - 1 && crop_before_nextn(inp_out_ids)) {
+        if (il == hi - 1 && crop_before_nextn(inp_out_ids)) {
             cur   = ggml_get_rows(ctx0, cur, inp_out_ids);
             inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
         }
-        ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpSA);
+        ffn_inp = ggml_add(ctx0, cur, inpSA);
         cb(ffn_inp, "ffn_inp", il);
+        }
+
+        if (skip_ffn(il, inpL, ffn_inp, inp_out_ids)) {
+            continue;
+        }
 
         cur = build_norm(ffn_inp, model.layers[il].ffn_norm, NULL, LLM_NORM_RMS, il);
         cb(cur, "ffn_norm", il);
@@ -682,6 +691,10 @@ llama_model_deepseek2::graph::graph(const llm_graph_params & params) :
         inpL = cur;
     }
     cur = inpL;
+
+    if (emit_partial(hi, cur)) {
+        return;
+    }
 
     cur = build_norm(cur, model.output_norm, NULL, LLM_NORM_RMS, -1);
 

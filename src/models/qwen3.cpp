@@ -57,11 +57,15 @@ std::unique_ptr<llm_graph_context> llama_model_qwen3::build_arch_graph(const llm
 llama_model_qwen3::graph::graph(const llm_graph_params & params) : llm_graph_context(params) {
     ggml_tensor * cur = build_backbone();
 
-    // lm_head
-    cur = build_lora_mm(model.output, cur);
+    if ((layer_hi >= 0 && layer_hi < n_layer) || layer_parts == 1) {
+        cb(cur, "result_hidden", -1);
+    } else {
+        // lm_head
+        cur = build_lora_mm(model.output, cur);
 
-    cb(cur, "result_output", -1);
-    res->t_logits = cur;
+        cb(cur, "result_output", -1);
+        res->t_logits = cur;
+    }
 }
 
 ggml_tensor * llama_model_qwen3::graph::build_backbone() {
@@ -76,18 +80,23 @@ ggml_tensor * llama_model_qwen3::graph::build_backbone() {
     inpL = build_inp_embd(model.tok_embd);
 
     // inp_pos - contains the positions
-    ggml_tensor * inp_pos = build_inp_pos();
+    ggml_tensor * inp_pos = layer_parts == 2 ? nullptr : build_inp_pos();
 
-    auto * inp_attn = build_attn_inp_kv();
+    auto * inp_attn = layer_parts == 2 ? nullptr : build_attn_inp_kv();
 
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
     const int32_t n_layer_exec = dense_exit_layer_cap(static_cast<int32_t>(n_layer));
+    const int32_t lo = has_layer_slice() ? layer_lo : 0;
+    const int32_t hi = has_layer_slice() ? layer_end() : n_layer_exec;
 
-    for (int il = 0; il < n_layer_exec; ++il) {
+    for (int il = lo; il < hi; ++il) {
         res->t_layer_inp[il] = inpL;
 
         ggml_tensor * inpSA = inpL;
+        ggml_tensor * ffn_inp = inpL;
+
+        if (layer_parts != 2) {
 
         // norm
         cur = build_norm(inpL,
@@ -119,12 +128,17 @@ ggml_tensor * llama_model_qwen3::graph::build_backbone() {
                     model.layers[il].wo, model.layers[il].wo_b,
                     Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, 1.0f/sqrtf(float(n_embd_head)), il);
         }
-        if (il == n_layer_exec - 1 && inp_out_ids) {
+        if (il == hi - 1 && inp_out_ids) {
             cur   = ggml_get_rows(ctx0,   cur, inp_out_ids);
             inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
         }
-        ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpSA);
+        ffn_inp = ggml_add(ctx0, cur, inpSA);
         cb(ffn_inp, "ffn_inp", il);
+        }
+
+        if (skip_ffn(il, inpL, ffn_inp, inp_out_ids)) {
+            continue;
+        }
 
         // feed-forward network
         cur = build_norm(ffn_inp,
@@ -149,6 +163,10 @@ ggml_tensor * llama_model_qwen3::graph::build_backbone() {
         inpL = cur;
     }
     cur = inpL;
+
+    if (emit_partial(hi, cur)) {
+        return cur;
+    }
 
     cur = build_norm(cur,
             model.output_norm, NULL,

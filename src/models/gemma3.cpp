@@ -90,21 +90,27 @@ llama_model_gemma3::graph<iswa>::graph(const llm_graph_params & params) : llm_gr
     cb(inpL, "inp_scaled", -1);
 
     // inp_pos - contains the positions
-    ggml_tensor * inp_pos = build_inp_pos();
+    ggml_tensor * inp_pos = layer_parts == 2 ? nullptr : build_inp_pos();
 
     // TODO: is causal == true correct? might need some changes
     using inp_attn_type = std::conditional_t<iswa, llm_graph_input_attn_kv_iswa, llm_graph_input_attn_kv>;
     inp_attn_type * inp_attn = nullptr;
 
-    if constexpr (iswa) {
-        inp_attn = build_attn_inp_kv_iswa();
-    } else {
-        inp_attn = build_attn_inp_kv();
+    if (layer_parts != 2) {
+        if constexpr (iswa) {
+            inp_attn = build_attn_inp_kv_iswa();
+        } else {
+            inp_attn = build_attn_inp_kv();
+        }
     }
 
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
-    for (int il = 0; il < n_layer; ++il) {
+    const int32_t hi = layer_end();
+    for (int il = layer_lo; il < hi; ++il) {
+        ggml_tensor * sa_out = inpL;
+
+        if (layer_parts != 2) {
         // norm
         cur = build_norm(inpL, model.layers[il].attn_norm, NULL, LLM_NORM_RMS, il);
         cb(cur, "attn_norm", il);
@@ -136,7 +142,7 @@ llama_model_gemma3::graph<iswa>::graph(const llm_graph_params & params) : llm_gr
                     model.layers[il].wo, NULL,
                     Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, 1.0f, il);
         }
-        if (il == n_layer - 1 && inp_out_ids) {
+        if (il == hi - 1 && inp_out_ids) {
             cur  = ggml_get_rows(ctx0,  cur, inp_out_ids);
             inpL = ggml_get_rows(ctx0, inpL, inp_out_ids);
         }
@@ -145,8 +151,13 @@ llama_model_gemma3::graph<iswa>::graph(const llm_graph_params & params) : llm_gr
                 LLM_NORM_RMS, il);
         cb(cur, "attn_post_norm", il);
 
-        ggml_tensor * sa_out = ggml_add(ctx0, cur, inpL);
+        sa_out = ggml_add(ctx0, cur, inpL);
         cb(sa_out, "sa_out", il);
+        }
+
+        if (skip_ffn(il, inpL, sa_out, inp_out_ids)) {
+            continue;
+        }
 
         cur = build_norm(sa_out,
                 model.layers[il].ffn_norm, NULL,
@@ -177,6 +188,10 @@ llama_model_gemma3::graph<iswa>::graph(const llm_graph_params & params) : llm_gr
         inpL = cur;
     }
     cur = inpL;
+
+    if (emit_partial(hi, cur)) {
+        return;
+    }
 
     cur = build_norm(cur,
             model.output_norm, NULL,

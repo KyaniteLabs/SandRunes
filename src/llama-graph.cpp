@@ -1920,6 +1920,9 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     samplers         (params.samplers),
     cb_func          (params.cb),
     res              (params.res),
+    layer_lo         (params.layer_lo),
+    layer_hi         (params.layer_hi),
+    layer_parts      (params.layer_parts),
     ctx0             (res->get_ctx()),
     gf               (res->get_gf()) {
         parse_moe_k_conf_gate_env(moe_k_conf_thresh, moe_k_min, static_cast<int>(n_expert_used));

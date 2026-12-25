@@ -174,6 +174,12 @@ public:
 
     std::vector<uint32_t> get_layer_ids() const;
     ggml_tensor * get_k_storage(int32_t il) const;
+    ggml_tensor * get_v_storage(int32_t il) const;
+    bool has_kv_layer(int32_t il) const;
+    int32_t first_kv_layer() const;
+    bool ls_import(int32_t il, const float * k_src, const float * v_src,
+                   int32_t n_pos, llama_seq_id seq_id);
+    bool get_v_trans() const { return v_trans; }
 
     const llama_kv_cells & get_cells(llama_seq_id seq_id) const;
 

@@ -1008,6 +1008,10 @@ struct llm_graph_params {
 
     llm_graph_result * res;
 
+    int32_t layer_lo = 0;
+    int32_t layer_hi = -1;
+    int32_t layer_parts = 0;
+
     // return true if the "other" params would result in a graph with the same topology as with the current params
     //   having the same topology allows us to reuse the graph in some cases
     bool allow_reuse(const llm_graph_params & other) const {
@@ -1069,6 +1073,10 @@ struct llm_graph_params {
 
         // TODO: https://github.com/ggml-org/llama.cpp/pull/24340#discussion_r3448035248
         if (cparams.nextn_layer_offset != other.cparams.nextn_layer_offset) {
+            return false;
+        }
+
+        if (layer_lo != other.layer_lo || layer_hi != other.layer_hi || layer_parts != other.layer_parts) {
             return false;
         }
 
@@ -1305,6 +1313,37 @@ struct llm_graph_context {
     const llm_graph_cb & cb_func;
 
     llm_graph_result * res;
+
+    const int32_t layer_lo;
+    const int32_t layer_hi;
+    const int32_t layer_parts;
+
+    int32_t layer_end() const {
+        return layer_hi < 0 || layer_hi > n_layer ? (int32_t) n_layer : layer_hi;
+    }
+
+    bool has_layer_slice() const {
+        return layer_lo > 0 || (layer_hi >= 0 && layer_hi < n_layer) || layer_parts != 0;
+    }
+
+    bool skip_ffn(int il, ggml_tensor * & residual, ggml_tensor * & input, ggml_tensor * indices) const {
+        if (layer_parts == 1) {
+            residual = input;
+            return true;
+        }
+        if (layer_parts == 2 && il == layer_end() - 1 && indices) {
+            input = ggml_get_rows(ctx0, input, indices);
+        }
+        return false;
+    }
+
+    bool emit_partial(int32_t hi, ggml_tensor * residual) const {
+        if (hi >= n_layer && layer_parts != 1) {
+            return false;
+        }
+        res->t_embd = residual;
+        return true;
+    }
 
     ggml_context * ctx0 = nullptr;
     ggml_cgraph  * gf   = nullptr;
