@@ -3,9 +3,9 @@
 from collections import OrderedDict
 import json
 import os
+from pathlib import Path
 import queue
 import threading
-from pathlib import Path
 
 UNAVAILABLE = "Install vosk and set SANDRUNE_VOSK_MODEL to an unpacked local model."
 STT_RUNTIME_ERROR = "Offline speech decoder encountered a runtime error."
@@ -14,8 +14,8 @@ MIC_ERROR = "Check the local microphone and install sounddevice."
 
 def merge_draft_and_transcript(original, finalized, interim):
     tail = " ".join(part.strip() for part in [*finalized, interim] if part.strip())
-    separator = " " if tail and original and not original[-1].isspace() else ""
-    return original + separator + tail
+    sep = " " if tail and original and not original[-1].isspace() else ""
+    return original + sep + tail
 
 
 _MAX_CACHED_MODELS = 2
@@ -30,7 +30,7 @@ def clear_model_cache():
 
 class Recognizer:
     def __init__(self):
-        # Never use the language/name constructors, which can fetch models.
+        # Never use language/name constructors, which can fetch models.
         path = os.environ.get("SANDRUNE_VOSK_MODEL")
         if not path or not Path(path).is_dir():
             raise RuntimeError(UNAVAILABLE)
@@ -49,8 +49,8 @@ class Recognizer:
 
     def feed(self, pcm):
         final = bool(self.decoder.AcceptWaveform(pcm))
-        result = self.decoder.Result() if final else self.decoder.PartialResult()
-        return {"final": final, "text": json.loads(result)["text" if final else "partial"]}
+        raw = self.decoder.Result() if final else self.decoder.PartialResult()
+        return {"final": final, "text": json.loads(raw)["text" if final else "partial"]}
 
 
 class Dictation:
@@ -75,6 +75,20 @@ class Dictation:
         with self._lock:
             return self._status
 
+    def _close_stream(self, stream, sid, warn_label=None):
+        try:
+            try:
+                stream.abort()
+            finally:
+                stream.close()
+        except Exception as exc:  # noqa: silent-swallow
+            if warn_label:
+                self.events.put((sid, "warn", f"{warn_label}: {exc}"))
+            else:
+                with self._lock:
+                    if self.session_id == sid:
+                        self._status = MIC_ERROR
+
     def start(self, draft):
         self.stop()
         frames = queue.Queue(maxsize=32)
@@ -87,14 +101,14 @@ class Dictation:
             self.frames = frames
         try:
             threading.Thread(target=self._decode, args=(sid, frames), daemon=True).start()
-        except Exception:
+        except Exception:  # noqa: silent-swallow
             self.stop(sid=sid, error=UNAVAILABLE)
             raise
 
     def _decode(self, sid, frames):
         try:
             recognizer = Recognizer()
-        except Exception:
+        except Exception:  # noqa: silent-swallow
             self.events.put((sid, "error", UNAVAILABLE))
             return
         self.events.put((sid, "ready", None))
@@ -105,7 +119,7 @@ class Dictation:
                 continue
             try:
                 res = recognizer.feed(pcm)
-            except Exception as exc:
+            except Exception as exc:  # noqa: silent-swallow
                 self.events.put((sid, "error", f"{STT_RUNTIME_ERROR} ({type(exc).__name__})"))
                 return
             self.events.put((sid, "result", res))
@@ -128,15 +142,14 @@ class Dictation:
             if sid != self._active or self.stream is not None:
                 return
             frames = self.frames
-        # Construct and start PortAudio outside self._lock so callbacks reading
-        # self.active_session_id cannot deadlock against Pa_StartStream.
+        # Construct and start PortAudio outside self._lock to avoid deadlocks.
         stream = sounddevice.RawInputStream(
             samplerate=16000, channels=1, dtype="int16", blocksize=1600, callback=capture,
             finished_callback=lambda: self.events.put((sid, "error", MIC_ERROR)),
         )
         try:
             stream.start()
-        except Exception:
+        except Exception:  # noqa: silent-swallow
             try:
                 stream.close()
             except (OSError, RuntimeError) as close_exc:
@@ -150,13 +163,7 @@ class Dictation:
                 self.stream = stream
                 self._status = "Listening"
         if discard:
-            try:
-                try:
-                    stream.abort()
-                finally:
-                    stream.close()
-            except (OSError, RuntimeError) as close_exc:
-                self.events.put((sid, "warn", f"discarded stream cleanup failed: {close_exc}"))
+            self._close_stream(stream, sid, warn_label="discarded stream cleanup failed")
 
     def poll(self):
         while not self.events.empty():
@@ -166,7 +173,7 @@ class Dictation:
             if kind == "ready":
                 try:
                     self._listen(sid)
-                except Exception:
+                except Exception:  # noqa: silent-swallow
                     self.stop(sid=sid, error=MIC_ERROR)
             elif kind == "error":
                 self.stop(sid=sid, error=value)
@@ -190,14 +197,6 @@ class Dictation:
             self._status = error
             self.frames = None
             stream, self.stream = self.stream, None
-        # PortAudio may wait for an in-flight callback. Never hold its lock here.
+        # PortAudio may wait for an in-flight callback; never hold its lock here.
         if stream is not None:
-            try:
-                try:
-                    stream.abort()
-                finally:
-                    stream.close()
-            except Exception:
-                with self._lock:
-                    if self.session_id == sid:
-                        self._status = MIC_ERROR
+            self._close_stream(stream, sid)

@@ -2,28 +2,81 @@
 #include "model.h"
 #include "../gpu/gpu.h"
 
+void bm_uart_write(const char * s, size_t n) {
+    if (!s) {
+        return;
+    }
+    for (size_t i = 0; i < n; ++i) {
+        bm_uart_putc(s[i]);
+    }
+}
+
+void bm_uart_puts(const char * s) {
+    if (!s) {
+        return;
+    }
+    for (size_t i = 0; s[i] != '\0'; ++i) {
+        bm_uart_putc(s[i]);
+    }
+}
+
+void bm_uart_put_u64(uint64_t v) {
+    char buf[24];
+    size_t n = 0;
+    do {
+        buf[n++] = (char)('0' + (v % 10ull));
+        v /= 10ull;
+    } while (v > 0ull);
+    while (n > 0) {
+        bm_uart_putc(buf[--n]);
+    }
+}
+
+void bm_uart_put_hex(uint64_t v) {
+    static const char hex[] = "0123456789abcdef";
+    bm_uart_puts("0x");
+    int started = 0;
+    for (int shift = 60; shift >= 0; shift -= 4) {
+        uint8_t d = (uint8_t)((v >> shift) & 0xfu);
+        if (d != 0u || started || shift == 0) {
+            bm_uart_putc(hex[d]);
+            started = 1;
+        }
+    }
+}
+
+void bm_uart_put_hex32(uint32_t v) {
+    static const char hex[] = "0123456789abcdef";
+    for (int shift = 28; shift >= 0; shift -= 4) {
+        bm_uart_putc(hex[(v >> shift) & 0xfu]);
+    }
+}
+
 static void uart_put_hex_byte(uint8_t b) {
     static const char hex[] = "0123456789abcdef";
     bm_uart_putc(hex[(b >> 4) & 0xfu]);
     bm_uart_putc(hex[b & 0xfu]);
 }
 
+static void uart_kv_str(const char * k, const char * v) {
+    bm_uart_puts(k);
+    bm_uart_puts(v);
+}
+
+static void uart_kv_u64(const char * k, uint64_t v) {
+    bm_uart_puts(k);
+    bm_uart_put_u64(v);
+}
+
+static void uart_kv_hex(const char * k, uint64_t v) {
+    bm_uart_puts(k);
+    bm_uart_put_hex(v);
+}
+
 static void uart_put_sha256(const uint8_t sha[32]) {
     for (int i = 0; i < 32; ++i) {
         uart_put_hex_byte(sha[i]);
     }
-}
-
-static uint32_t crc32_bytes(const uint8_t * data, size_t n) {
-    uint32_t crc = 0xffffffffu;
-    for (size_t i = 0; i < n; ++i) {
-        crc ^= data[i];
-        for (int b = 0; b < 8; ++b) {
-            uint32_t mask = (uint32_t)-(int32_t)(crc & 1u);
-            crc = (crc >> 1) ^ (0xedb88320u & mask);
-        }
-    }
-    return ~crc;
 }
 
 static void uart_put_base64(const uint8_t * data, size_t n) {
@@ -81,10 +134,8 @@ static void uart_put_escaped_piece(const uint8_t * p, uint32_t len) {
 }
 
 static _Noreturn void fail_and_exit(const struct bm_boot * b, const char * stage, int err) {
-    bm_uart_puts("BM1 ERROR stage=");
-    bm_uart_puts(stage);
-    bm_uart_puts(" code=");
-    bm_uart_puts(bm_err_name(err));
+    uart_kv_str("BM1 ERROR stage=", stage);
+    uart_kv_str(" code=", bm_err_name(err));
     bm_uart_puts("\n");
 #ifdef BM_CI
     if (b && b->ci_mode) {
@@ -99,7 +150,7 @@ static _Noreturn void fail_and_exit(const struct bm_boot * b, const char * stage
 static void emit_step_logits(uint32_t pos, uint32_t n_vocab, const float * logits) {
     const uint8_t * raw = (const uint8_t *)logits;
     const size_t nbytes = (size_t)n_vocab * sizeof(float);
-    uint32_t crc = crc32_bytes(raw, nbytes);
+    uint32_t crc = bm_crc32_update(0u, raw, nbytes);
     bm_uart_puts("BM1 LOGITS ");
     bm_uart_put_u64(pos);
     bm_uart_putc(' ');
@@ -167,8 +218,7 @@ _Noreturn void bm_main(struct bm_boot * b) {
         fail_and_exit(b, "cpu_state", st_rc);
     }
 
-    bm_uart_puts("BM1 POST_EBS retries=");
-    bm_uart_put_u64(b->ebs_retries);
+    uart_kv_u64("BM1 POST_EBS retries=", b->ebs_retries);
     bm_uart_putc('\n');
 
 #if defined(__aarch64__) || defined(_M_ARM64)
@@ -178,29 +228,20 @@ _Noreturn void bm_main(struct bm_boot * b) {
     const uint32_t use_simd = ((b->cpu_features & (BM_CPU_AVX2 | BM_CPU_FMA)) == (BM_CPU_AVX2 | BM_CPU_FMA)) ? 1u : 0u;
     const char * cpu_path_name = use_simd ? "AVX2_FMA" : "SSE2";
 #endif
-    bm_uart_puts("BM1 CPU_PATH path=");
-    bm_uart_puts(cpu_path_name);
-    bm_uart_puts(" feat=");
-    bm_uart_put_hex(b->cpu_features);
+    uart_kv_str("BM1 CPU_PATH path=", cpu_path_name);
+    uart_kv_hex(" feat=", b->cpu_features);
     bm_uart_putc('\n');
 
-    bm_uart_puts("BM1 MAP_OK cr3=");
-    bm_uart_put_hex(b->cr3_phys);
-    bm_uart_puts(" pat=");
-    bm_uart_put_hex(b->pat_msr);
-    bm_uart_puts(" wb=");
-    bm_uart_put_u64(b->pat_wb_idx);
-    bm_uart_puts(" uc=");
-    bm_uart_put_u64(b->pat_uc_idx);
-    bm_uart_puts(" wc=");
-    bm_uart_put_u64(b->pat_wc_idx);
+    uart_kv_hex("BM1 MAP_OK cr3=", b->cr3_phys);
+    uart_kv_hex(" pat=", b->pat_msr);
+    uart_kv_u64(" wb=", b->pat_wb_idx);
+    uart_kv_u64(" uc=", b->pat_uc_idx);
+    uart_kv_u64(" wc=", b->pat_wc_idx);
     bm_uart_puts(" large_2m=1 guard_ok=1 nx_ok=1 wp_ok=1\n");
 
     const uint32_t n_cores = bm_smp_init(b);
-    bm_uart_puts("BM1 SMP_OK cores=");
-    bm_uart_put_u64(n_cores);
-    bm_uart_puts(" pat_ok=");
-    bm_uart_put_u64(bm_smp_pat_ok());
+    uart_kv_u64("BM1 SMP_OK cores=", n_cores);
+    uart_kv_u64(" pat_ok=", bm_smp_pat_ok());
 #if defined(__aarch64__) || defined(_M_ARM64)
     {
         const char * topo_s = (b->arm64.topo_src == BM_TOPO_SRC_ACPI) ? "acpi"
@@ -209,12 +250,9 @@ _Noreturn void bm_main(struct bm_boot * b) {
         const char * usrc_s = (b->arm64.uart_src == BM_UART_SRC_SPCR) ? "spcr"
                             : (b->arm64.uart_src == BM_UART_SRC_FDT)  ? "fdt"
                             : "default";
-        bm_uart_puts(" topo=");
-        bm_uart_puts(topo_s);
-        bm_uart_puts(" uart=");
-        bm_uart_put_hex(bm_uart_get_base());
-        bm_uart_puts(" uart_src=");
-        bm_uart_puts(usrc_s);
+        uart_kv_str(" topo=", topo_s);
+        uart_kv_hex(" uart=", bm_uart_get_base());
+        uart_kv_str(" uart_src=", usrc_s);
     }
 #endif
     bm_uart_putc('\n');
@@ -227,18 +265,12 @@ _Noreturn void bm_main(struct bm_boot * b) {
     bm_memset(&g_gpu_state, 0, sizeof(g_gpu_state));
 #if defined(__x86_64__) || defined(_M_X64)
     (void)bm_gpu_probe_and_init(b, &arena, &g_gpu_state);
-    bm_uart_puts("BM1 PCI_OK ecam=");
-    bm_uart_put_hex(g_gpu_state.pci.ecam_base);
-    bm_uart_puts(" devs=");
-    bm_uart_put_u64(g_gpu_state.pci.n_devices);
-    bm_uart_puts(" gpus=");
-    bm_uart_put_u64(g_gpu_state.pci.n_gpus);
-    bm_uart_puts(" gpu=");
-    bm_uart_puts(bm_gpu_kind_name(g_gpu_state.selected_gpu_kind));
-    bm_uart_puts(" backend=");
-    bm_uart_puts(g_gpu_state.gpu_ready ? "GPU" : "SMP_CPU");
-    bm_uart_puts(" reason=");
-    bm_uart_puts(g_gpu_state.fallback_reason ? g_gpu_state.fallback_reason : "none");
+    uart_kv_hex("BM1 PCI_OK ecam=", g_gpu_state.pci.ecam_base);
+    uart_kv_u64(" devs=", g_gpu_state.pci.n_devices);
+    uart_kv_u64(" gpus=", g_gpu_state.pci.n_gpus);
+    uart_kv_str(" gpu=", bm_gpu_kind_name(g_gpu_state.selected_gpu_kind));
+    uart_kv_str(" backend=", g_gpu_state.gpu_ready ? "GPU" : "SMP_CPU");
+    uart_kv_str(" reason=", g_gpu_state.fallback_reason ? g_gpu_state.fallback_reason : "none");
     bm_uart_putc('\n');
 #endif
 
@@ -330,26 +362,18 @@ _Noreturn void bm_main(struct bm_boot * b) {
     }
 
     bm_console_puts(&con, "\n");
-    bm_uart_puts("BM1 SMP_STATS cores=");
-    bm_uart_put_u64(n_cores);
-    bm_uart_puts(" cycles=");
-    bm_uart_put_u64(cyc_end - cyc_start);
+    uart_kv_u64("BM1 SMP_STATS cores=", n_cores);
+    uart_kv_u64(" cycles=", cyc_end - cyc_start);
     bm_uart_puts(" rows=");
     for (uint32_t w = 0u; w < n_cores; ++w) {
         if (w > 0u) bm_uart_putc(',');
         bm_uart_put_u64(bm_smp_worker_rows(w));
     }
-    bm_uart_putc('\n');
-    bm_uart_puts("BM1 GOP_DIGEST x=0 y=0 w=128 h=16 crc=");
+    bm_uart_puts("\nBM1 GOP_DIGEST x=0 y=0 w=128 h=16 crc=");
     bm_uart_put_hex32(gop_crc);
-    bm_uart_puts(" sentinel=");
-    bm_uart_puts(sentinel_na ? "NA" : "OK");
-    bm_uart_putc('\n');
-
-    bm_uart_puts("BM1 DONE steps=");
-    bm_uart_put_u64(gen_stats.steps_done);
-    bm_uart_puts(" tokens=");
-    bm_uart_put_u64(gen_stats.tokens_gen);
+    uart_kv_str(" sentinel=", sentinel_na ? "NA" : "OK");
+    uart_kv_u64("\nBM1 DONE steps=", gen_stats.steps_done);
+    uart_kv_u64(" tokens=", gen_stats.tokens_gen);
     bm_uart_putc('\n');
 
 #ifdef BM_CI

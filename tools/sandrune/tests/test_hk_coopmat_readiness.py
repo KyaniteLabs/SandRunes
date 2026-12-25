@@ -8,14 +8,20 @@ import io
 import json
 import math
 import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-from tools.sandrune import hk_coopmat_readiness as mod
+try:
+    from . import _test_support as _ts
+except ImportError:
+    import _test_support as _ts
+if str(_ts.REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ts.REPO_ROOT))
+from tools.sandrune import hk_coopmat_readiness as mod  # noqa: E402
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
-RFC_PATCH_PATH = REPO_ROOT / "docs/sandrune/patches/mesa-honeykrisp-coopmat-rfc.patch"
+RFC_PATCH_PATH = _ts.REPO_ROOT / "docs/sandrune/patches/mesa-honeykrisp-coopmat-rfc.patch"
 
 
 def _full_passing_cts() -> dict[str, dict[str, int]]:
@@ -29,402 +35,173 @@ def _full_passing_cts() -> dict[str, dict[str, int]]:
     }
 
 
-class TestRegalloc(unittest.TestCase):
-    def test_valid_disjoint_f16(self) -> None:
-        res = mod.validate_agx_0x6f_regalloc(0, 2, 2, 2, 4, 2, 6, 2, False, False)
-        self.assertEqual(res["schema"], mod.SCHEMA)
-        self.assertTrue(res["ok"])
-        self.assertEqual(res["verdict"], "PASS")
-        self.assertFalse(res["in_place_c"])
-
-    def test_valid_in_place_killed_c_f32(self) -> None:
-        res = mod.validate_agx_0x6f_regalloc(8, 4, 0, 4, 4, 4, 8, 4, True, True)
-        self.assertTrue(res["ok"])
-        self.assertTrue(res["in_place_c"])
-        self.assertTrue(res["d_overlaps_c"])
-        self.assertTrue(res["c_disjoint_from_ab"])
-
-    def test_reject_d_overlaps_a(self) -> None:
-        res = mod.validate_agx_0x6f_regalloc(0, 4, 2, 4, 8, 4, 12, 4, True, True)
-        self.assertFalse(res["ok"])
-        self.assertTrue(any("D_OVERLAPS_A" in v for v in res["violations"]))
-
-    def test_reject_d_overlaps_b(self) -> None:
-        res = mod.validate_agx_0x6f_regalloc(4, 4, 0, 4, 6, 4, 12, 4, True, True)
-        self.assertFalse(res["ok"])
-        self.assertTrue(any("D_OVERLAPS_B" in v for v in res["violations"]))
-
-    def test_reject_d_overlaps_live_c(self) -> None:
-        res = mod.validate_agx_0x6f_regalloc(8, 4, 0, 4, 4, 4, 8, 4, False, True)
-        self.assertFalse(res["ok"])
-        self.assertTrue(any("D_OVERLAPS_LIVE_C" in v for v in res["violations"]))
-
-    def test_reject_killed_c_overlapping_a(self) -> None:
-        res = mod.validate_agx_0x6f_regalloc(2, 4, 0, 4, 8, 4, 2, 4, True, True)
-        self.assertFalse(res["ok"])
-        self.assertTrue(any("C_NOT_DISJOINT_FROM_AB" in v for v in res["violations"]))
-
-    def test_reject_partial_d_c_overlap(self) -> None:
-        res = mod.validate_agx_0x6f_regalloc(10, 4, 0, 4, 4, 4, 8, 4, True, True)
-        self.assertFalse(res["ok"])
-        self.assertTrue(any("PARTIAL_D_C_OVERLAP" in v for v in res["violations"]))
-
-    def test_reject_odd_f32_alignment_and_count(self) -> None:
-        res = mod.validate_agx_0x6f_regalloc(1, 3, 4, 4, 8, 4, 12, 4, False, True)
-        self.assertFalse(res["ok"])
-        self.assertTrue(any("D_UNALIGNED_F32_PAIR" in v for v in res["violations"]))
-        self.assertTrue(any("D_ODD_F32_COUNT" in v for v in res["violations"]))
-
-    def test_reject_out_of_range_reg(self) -> None:
-        res = mod.validate_agx_0x6f_regalloc(254, 4, 0, 4, 4, 4, 8, 4, False, True)
-        self.assertFalse(res["ok"])
-        self.assertTrue(any("D_OUT_OF_RANGE" in v for v in res["violations"]))
-
-    def test_reject_bool_negative_zero_overflow(self) -> None:
-        with self.assertRaises(ValueError):
-            mod.validate_agx_0x6f_regalloc(True, 2, 2, 2, 4, 2, 6, 2, False, False)  # type: ignore[arg-type]
-        with self.assertRaises(ValueError):
-            mod.validate_agx_0x6f_regalloc(-2, 2, 2, 2, 4, 2, 6, 2, False, False)
-        with self.assertRaises(ValueError):
-            mod.validate_agx_0x6f_regalloc(0, 0, 2, 2, 4, 2, 6, 2, False, False)
-        with self.assertRaises(ValueError):
-            mod.validate_agx_0x6f_regalloc(0, 10**400, 2, 2, 4, 2, 6, 2, False, False)
-        with self.assertRaises(ValueError):
-            mod.validate_agx_0x6f_regalloc(0, 2, 2, 2, 4, 2, 6, 2, 1, False)  # type: ignore[arg-type]
+def _run_main(argv: list[str]) -> tuple[int, str, str]:
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        rc = mod.main(argv)
+    return rc, out.getvalue(), err.getvalue()
 
 
-class TestTileAudit(unittest.TestCase):
-    def test_valid_16warp_128x128_bk64_exact_32kib(self) -> None:
-        res = mod.audit_hk_tile_config(
-            bm=128, bn=128, bk=64, wm=32, wn=32, num_warps=16,
-            elem_bytes=2, is_f32_acc=False, alias_stage=True, has_lut=False, is_bf16=False,
+class TestRegallocAndTiles(unittest.TestCase):
+    def test_regalloc_valid_and_violations(self) -> None:
+        r_ok = mod.validate_agx_0x6f_regalloc(0, 2, 2, 2, 4, 2, 6, 2, False, False)
+        self.assertEqual((r_ok["schema"], r_ok["ok"], r_ok["verdict"], r_ok["in_place_c"]), (mod.SCHEMA, True, "PASS", False))
+        r_ip = mod.validate_agx_0x6f_regalloc(8, 4, 0, 4, 4, 4, 8, 4, True, True)
+        self.assertTrue(r_ip["ok"] and r_ip["in_place_c"] and r_ip["d_overlaps_c"] and r_ip["c_disjoint_from_ab"])
+
+        cases = (
+            ((0, 4, 2, 4, 8, 4, 12, 4, True, True), ("D_OVERLAPS_A",)),
+            ((4, 4, 0, 4, 6, 4, 12, 4, True, True), ("D_OVERLAPS_B",)),
+            ((8, 4, 0, 4, 4, 4, 8, 4, False, True), ("D_OVERLAPS_LIVE_C",)),
+            ((2, 4, 0, 4, 8, 4, 2, 4, True, True), ("C_NOT_DISJOINT_FROM_AB",)),
+            ((10, 4, 0, 4, 4, 4, 8, 4, True, True), ("PARTIAL_D_C_OVERLAP",)),
+            ((1, 3, 4, 4, 8, 4, 12, 4, False, True), ("D_UNALIGNED_F32_PAIR", "D_ODD_F32_COUNT")),
+            ((254, 4, 0, 4, 4, 4, 8, 4, False, True), ("D_OUT_OF_RANGE",)),
         )
-        self.assertTrue(res["ok"])
-        self.assertEqual(res["total_shmem_bytes"], 32768)
-        self.assertTrue(res["alias_stage_effective"])
-        self.assertTrue(res["is_preferred_l_tile"])
-        self.assertEqual(res["wgs_per_core_shmem"], 1)
+        for args, tokens in cases:
+            with self.subTest(tokens=tokens):
+                res = mod.validate_agx_0x6f_regalloc(*args)
+                self.assertFalse(res["ok"])
+                for tok in tokens:
+                    self.assertTrue(any(tok in v for v in res["violations"]), res["violations"])
 
-    def test_valid_4warp_64x64_bk64_16kib_2wg(self) -> None:
-        res = mod.audit_hk_tile_config(
-            bm=64, bn=64, bk=64, wm=32, wn=32, num_warps=4,
-            elem_bytes=2, is_f32_acc=False, alias_stage=True, has_lut=False, is_bf16=False,
+        for bad in ((True, 2, 2, 2, 4, 2, 6, 2, False, False), (-2, 2, 2, 2, 4, 2, 6, 2, False, False),
+                    (0, 0, 2, 2, 4, 2, 6, 2, False, False), (0, 10**400, 2, 2, 4, 2, 6, 2, False, False),
+                    (0, 2, 2, 2, 4, 2, 6, 2, 1, False)):
+            with self.subTest(bad=repr(bad)[:40]), self.assertRaises(ValueError):
+                mod.validate_agx_0x6f_regalloc(*bad)  # type: ignore[arg-type]
+
+    def test_tile_audit_matrix(self) -> None:
+        t16 = mod.audit_hk_tile_config(bm=128, bn=128, bk=64, wm=32, wn=32, num_warps=16, elem_bytes=2, is_f32_acc=False, alias_stage=True, has_lut=False, is_bf16=False)
+        self.assertEqual((t16["ok"], t16["total_shmem_bytes"], t16["alias_stage_effective"], t16["is_preferred_l_tile"], t16["wgs_per_core_shmem"]), (True, 32768, True, True, 1))
+        t4 = mod.audit_hk_tile_config(bm=64, bn=64, bk=64, wm=32, wn=32, num_warps=4, elem_bytes=2, is_f32_acc=False, alias_stage=True, has_lut=False, is_bf16=False)
+        self.assertEqual((t4["ok"], t4["total_shmem_bytes"], t4["wgs_per_core_shmem"]), (True, 16384, 2))
+        tf32_ok = mod.audit_hk_tile_config(bm=128, bn=128, bk=32, wm=32, wn=32, num_warps=16, elem_bytes=2, is_f32_acc=True, alias_stage=False, has_lut=False, is_bf16=False)
+        self.assertEqual((tf32_ok["ok"], tf32_ok["total_shmem_bytes"], tf32_ok["bk_clamped_required"]), (True, 20480, False))
+
+        bad_tiles = (
+            (dict(bm=128, bn=128, bk=32, wm=64, wn=64, num_warps=4, elem_bytes=2, is_f32_acc=False, alias_stage=True, has_lut=False, is_bf16=False), ("SPILLING_4WARP_64X64_TILE",), None),
+            (dict(bm=128, bn=128, bk=32, wm=32, wn=32, num_warps=16, elem_bytes=2, is_f32_acc=False, alias_stage=True, has_lut=False, is_bf16=True), ("BF16_MUL_MAT_L_FORBIDDEN", "BF16_STAGE_ALIAS_FORBIDDEN"), None),
+            (dict(bm=128, bn=128, bk=64, wm=32, wn=32, num_warps=16, elem_bytes=2, is_f32_acc=True, alias_stage=False, has_lut=False, is_bf16=False), ("BK_CLAMP_REQUIRED", "SHMEM_EXCEEDS_32KIB"), 32),
+            (dict(bm=128, bn=128, bk=64, wm=32, wn=32, num_warps=16, elem_bytes=2, is_f32_acc=False, alias_stage=True, has_lut=True, is_bf16=False), ("BK_CLAMP_REQUIRED",), 32),
         )
-        self.assertTrue(res["ok"])
-        self.assertEqual(res["total_shmem_bytes"], 16384)
-        self.assertEqual(res["wgs_per_core_shmem"], 2)
+        for kw, toks, rec_bk in bad_tiles:
+            with self.subTest(toks=toks):
+                res = mod.audit_hk_tile_config(**kw)
+                self.assertFalse(res["ok"])
+                for tok in toks:
+                    self.assertTrue(any(tok in v for v in res["violations"]), res["violations"])
+                if rec_bk is not None:
+                    self.assertEqual(res["recommended_bk"], rec_bk)
+                if kw["is_bf16"]:
+                    self.assertFalse(res["alias_stage_effective"])
+                if kw["is_f32_acc"]:
+                    self.assertGreater(res["total_shmem_bytes"], 32768)
 
-    def test_reject_spilling_4warp_wm64_wn64(self) -> None:
-        res = mod.audit_hk_tile_config(
-            bm=128, bn=128, bk=32, wm=64, wn=64, num_warps=4,
-            elem_bytes=2, is_f32_acc=False, alias_stage=True, has_lut=False, is_bf16=False,
-        )
-        self.assertFalse(res["ok"])
-        self.assertTrue(any("SPILLING_4WARP_64X64_TILE" in v for v in res["violations"]))
-
-    def test_reject_bf16_mul_mat_l_and_alias(self) -> None:
-        res = mod.audit_hk_tile_config(
-            bm=128, bn=128, bk=32, wm=32, wn=32, num_warps=16,
-            elem_bytes=2, is_f32_acc=False, alias_stage=True, has_lut=False, is_bf16=True,
-        )
-        self.assertFalse(res["ok"])
-        self.assertTrue(any("BF16_MUL_MAT_L_FORBIDDEN" in v for v in res["violations"]))
-        self.assertTrue(any("BF16_STAGE_ALIAS_FORBIDDEN" in v for v in res["violations"]))
-        self.assertFalse(res["alias_stage_effective"])
-
-    def test_reject_f32acc_bk64_and_over_32kib(self) -> None:
-        res = mod.audit_hk_tile_config(
-            bm=128, bn=128, bk=64, wm=32, wn=32, num_warps=16,
-            elem_bytes=2, is_f32_acc=True, alias_stage=False, has_lut=False, is_bf16=False,
-        )
-        self.assertFalse(res["ok"])
-        self.assertEqual(res["recommended_bk"], 32)
-        self.assertGreater(res["total_shmem_bytes"], 32768)
-        self.assertTrue(any("BK_CLAMP_REQUIRED" in v for v in res["violations"]))
-        self.assertTrue(any("SHMEM_EXCEEDS_32KIB" in v for v in res["violations"]))
-
-    def test_valid_f32acc_clamped_bk32(self) -> None:
-        res = mod.audit_hk_tile_config(
-            bm=128, bn=128, bk=32, wm=32, wn=32, num_warps=16,
-            elem_bytes=2, is_f32_acc=True, alias_stage=False, has_lut=False, is_bf16=False,
-        )
-        self.assertTrue(res["ok"])
-        self.assertEqual(res["total_shmem_bytes"], 20480)
-        self.assertFalse(res["bk_clamped_required"])
-
-    def test_reject_lut_bk64_requires_clamp(self) -> None:
-        res = mod.audit_hk_tile_config(
-            bm=128, bn=128, bk=64, wm=32, wn=32, num_warps=16,
-            elem_bytes=2, is_f32_acc=False, alias_stage=True, has_lut=True, is_bf16=False,
-        )
-        self.assertFalse(res["ok"])
-        self.assertEqual(res["recommended_bk"], 32)
-        self.assertTrue(any("BK_CLAMP_REQUIRED" in v for v in res["violations"]))
-
-    def test_reject_invalid_elem_bytes_and_bool_dim(self) -> None:
-        with self.assertRaises(ValueError):
-            mod.audit_hk_tile_config(
-                128, 128, 32, 32, 32, 16, 3, False, True, False, False
-            )
-        with self.assertRaises(ValueError):
-            mod.audit_hk_tile_config(
-                True, 128, 32, 32, 32, 16, 2, False, True, False, False  # type: ignore[arg-type]
-            )
+        for args in ((128, 128, 32, 32, 32, 16, 3, False, True, False, False), (True, 128, 32, 32, 32, 16, 2, False, True, False, False)):
+            with self.assertRaises(ValueError):
+                mod.audit_hk_tile_config(*args)  # type: ignore[arg-type]
 
 
-class TestCTSGate(unittest.TestCase):
-    def test_full_pass_ready_for_upstream_mr(self) -> None:
-        res = mod.evaluate_upstream_cts_gate(
-            _full_passing_cts(), {"files_touched": 13, "additions": 588, "deletions": 6}
-        )
-        self.assertTrue(res["ok"])
-        self.assertTrue(res["ready_for_upstream_mr"])
-        self.assertEqual(res["verdict"], "READY_FOR_UPSTREAM_MR")
-        self.assertEqual(res["total_failed"], 0)
-        self.assertEqual(res["spills_detected"], 0)
+class TestCTSICDAndCLI(unittest.TestCase):
+    def test_cts_gate_matrix(self) -> None:
+        ok = mod.evaluate_upstream_cts_gate(_full_passing_cts(), {"files_touched": 13, "additions": 588, "deletions": 6})
+        self.assertEqual((ok["ok"], ok["ready_for_upstream_mr"], ok["verdict"], ok["total_failed"], ok["spills_detected"]), (True, True, "READY_FOR_UPSTREAM_MR", 0, 0))
 
-    def test_hold_on_missing_bucket(self) -> None:
-        cts = _full_passing_cts()
-        del cts["f32_f32"]
-        res = mod.evaluate_upstream_cts_gate(cts, {"files_touched": 13})
-        self.assertFalse(res["ok"])
-        self.assertEqual(res["verdict"], "HOLD_CTS_INCOMPLETE")
-        self.assertEqual(res["missing_buckets"], ["f32_f32"])
+        c_miss = _full_passing_cts()
+        del c_miss["f32_f32"]
+        c_zero = _full_passing_cts()
+        c_zero["khr_8x8x8"] = {"passed": 0, "failed": 0, "skipped": 5}
+        c_fail = _full_passing_cts()
+        c_fail["f16_f32"]["failed"] = 1
+        c_sp = _full_passing_cts()
+        c_sp["register_pressure_zero_spill"]["spills"] = 2
+        for cts, verdict, key, val in (
+            (c_miss, "HOLD_CTS_INCOMPLETE", "missing_buckets", ["f32_f32"]),
+            (c_zero, "HOLD_CTS_INCOMPLETE", "incomplete_buckets", ["khr_8x8x8"]),
+            (c_fail, "HOLD_CTS_FAILURE", "failed_buckets", ["f16_f32"]),
+            (c_sp, "HOLD_SPILLS_DETECTED", "spills_detected", 2),
+        ):
+            with self.subTest(verdict=verdict):
+                res = mod.evaluate_upstream_cts_gate(cts, {"files_touched": 13})
+                self.assertEqual((res["ok"], res["verdict"], res[key]), (False, verdict, val))
 
-    def test_hold_on_zero_passed_bucket(self) -> None:
-        cts = _full_passing_cts()
-        cts["khr_8x8x8"] = {"passed": 0, "failed": 0, "skipped": 5}
-        res = mod.evaluate_upstream_cts_gate(cts, {"files_touched": 13})
-        self.assertFalse(res["ok"])
-        self.assertEqual(res["verdict"], "HOLD_CTS_INCOMPLETE")
-        self.assertEqual(res["incomplete_buckets"], ["khr_8x8x8"])
+        c_bool, c_nan = _full_passing_cts(), _full_passing_cts()
+        c_bool["f16_f16"]["passed"] = True  # type: ignore[assignment]
+        c_nan["extra_metric"] = {"val": math.nan}  # type: ignore[assignment]
+        for bad in (c_bool, c_nan):
+            with self.assertRaises(ValueError):
+                mod.evaluate_upstream_cts_gate(bad, {"files_touched": 13})
 
-    def test_hold_on_cts_failure(self) -> None:
-        cts = _full_passing_cts()
-        cts["f16_f32"]["failed"] = 1
-        res = mod.evaluate_upstream_cts_gate(cts, {"files_touched": 13})
-        self.assertFalse(res["ok"])
-        self.assertEqual(res["verdict"], "HOLD_CTS_FAILURE")
-        self.assertEqual(res["failed_buckets"], ["f16_f32"])
+    def test_icd_audit_and_symlink_guards(self) -> None:
+        m_ok = {"file_format_version": "1.0.1", "ICD": {"library_path": "/opt/sandrune/mesa-hk-coopmat/lib/libvulkan_asahi.so", "api_version": "1.4.363"}}
+        res = mod.audit_preview_icd_manifest(m_ok, "/opt/sandrune/mesa-hk-coopmat")
+        self.assertEqual((res["ok"], res["activation_env"]["VK_DRIVER_FILES"], res["activation_env"]["HK_ENABLE_COOPMAT"]),
+                         (True, "/opt/sandrune/mesa-hk-coopmat/share/vulkan/icd.d/asahi_icd.aarch64.json", "1"))
 
-    def test_hold_on_spills_detected(self) -> None:
-        cts = _full_passing_cts()
-        cts["register_pressure_zero_spill"]["spills"] = 2
-        res = mod.evaluate_upstream_cts_gate(cts, {"files_touched": 13})
-        self.assertFalse(res["ok"])
-        self.assertEqual(res["verdict"], "HOLD_SPILLS_DETECTED")
-        self.assertEqual(res["spills_detected"], 2)
-
-    def test_reject_nan_and_bool_in_cts_stats(self) -> None:
-        cts = _full_passing_cts()
-        cts["f16_f16"]["passed"] = True  # type: ignore[assignment]
-        with self.assertRaises(ValueError):
-            mod.evaluate_upstream_cts_gate(cts, {"files_touched": 13})
-        cts_nan = _full_passing_cts()
-        cts_nan["extra_metric"] = {"val": math.nan}  # type: ignore[assignment]
-        with self.assertRaises(ValueError):
-            mod.evaluate_upstream_cts_gate(cts_nan, {"files_touched": 13})
-
-
-class TestICDAudit(unittest.TestCase):
-    def test_valid_isolated_prefix(self) -> None:
-        manifest = {
-            "file_format_version": "1.0.1",
-            "ICD": {
-                "library_path": "/opt/sandrune/mesa-hk-coopmat/lib/libvulkan_asahi.so",
-                "api_version": "1.4.363",
-            },
-        }
-        res = mod.audit_preview_icd_manifest(manifest, "/opt/sandrune/mesa-hk-coopmat")
-        self.assertTrue(res["ok"])
-        self.assertEqual(
-            res["activation_env"]["VK_DRIVER_FILES"],
-            "/opt/sandrune/mesa-hk-coopmat/share/vulkan/icd.d/asahi_icd.aarch64.json",
-        )
-        self.assertEqual(res["activation_env"]["HK_ENABLE_COOPMAT"], "1")
-
-    def test_reject_system_usr_and_lib_prefixes(self) -> None:
-        manifest = {
-            "file_format_version": "1.0.0",
-            "ICD": {"library_path": "libvulkan_asahi.so", "api_version": "1.4.0"},
-        }
+        base_m = {"file_format_version": "1.0.0", "ICD": {"library_path": "libvulkan_asahi.so", "api_version": "1.4.0"}}
         for bad_prefix in ("/", "//", "/share", "/opt", "/usr", "/usr/local", "/lib", "/lib64", "/bin", "/sbin"):
+            with self.subTest(prefix=bad_prefix), self.assertRaises(ValueError):
+                mod.audit_preview_icd_manifest(base_m, bad_prefix)
+        for manifest, prefix in (
+            ({"file_format_version": "1.0.0", "ICD": {"library_path": "../lib/libvulkan_asahi.so", "api_version": "1.4.0"}}, "/opt/hk"),
+            ({"file_format_version": "1.0.0", "ICD": {"library_path": "../lib/libvulkan_asahi.so", "api_version": "1.4.0"}}, "/opt/hk/../usr"),
+            ({"file_format_version": "1.0.0", "ICD": {"library_path": "libvulkan_asahi.so\n", "api_version": "1.4.0"}}, "/opt/hk"),
+        ):
             with self.assertRaises(ValueError):
-                mod.audit_preview_icd_manifest(manifest, bad_prefix)
+                mod.audit_preview_icd_manifest(manifest, prefix)
 
-    def test_reject_traversal_and_control_chars(self) -> None:
-        manifest_trav = {
-            "file_format_version": "1.0.0",
-            "ICD": {"library_path": "../lib/libvulkan_asahi.so", "api_version": "1.4.0"},
-        }
-        with self.assertRaises(ValueError):
-            mod.audit_preview_icd_manifest(manifest_trav, "/opt/hk")
-        with self.assertRaises(ValueError):
-            mod.audit_preview_icd_manifest(manifest_trav, "/opt/hk/../usr")
-        manifest_ctrl = {
-            "file_format_version": "1.0.0",
-            "ICD": {"library_path": "libvulkan_asahi.so\n", "api_version": "1.4.0"},
-        }
-        with self.assertRaises(ValueError):
-            mod.audit_preview_icd_manifest(manifest_ctrl, "/opt/hk")
-
-    def test_reject_symlink_prefix(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            real_dir = Path(tmp) / "real-prefix"
+            real_dir, link_dir, sys_link = Path(tmp) / "real-prefix", Path(tmp) / "link-prefix", Path(tmp) / "to-usr"
             real_dir.mkdir()
-            link_dir = Path(tmp) / "link-prefix"
             os.symlink(real_dir, link_dir)
-            manifest = {
-                "file_format_version": "1.0.0",
-                "ICD": {"library_path": "libvulkan_asahi.so", "api_version": "1.4.0"},
-            }
-            with self.assertRaises(ValueError):
-                mod.audit_preview_icd_manifest(manifest, str(link_dir))
-
-            sys_link = Path(tmp) / "to-usr"
             os.symlink("/usr", sys_link)
-            with self.assertRaises(ValueError):
-                mod.audit_preview_icd_manifest(manifest, str(sys_link / "local" / "mesa"))
+            os.symlink("/usr/lib", real_dir / "sub")
+            for m, p in (
+                (base_m, str(link_dir)),
+                (base_m, str(sys_link / "local" / "mesa")),
+                ({"file_format_version": "1.0.0", "ICD": {"library_path": str(sys_link / "lib" / "libvulkan_asahi.so"), "api_version": "1.4.0"}}, str(sys_link)),
+                ({"file_format_version": "1.0.0", "ICD": {"library_path": "sub/libvulkan_asahi.so", "api_version": "1.4.0"}}, str(real_dir)),
+                (base_m, str(link_dir / "nested" / "deep")),
+            ):
+                with self.subTest(prefix=p), self.assertRaises(ValueError):
+                    mod.audit_preview_icd_manifest(m, p)
 
-            abs_lib_manifest = {
-                "file_format_version": "1.0.0",
-                "ICD": {"library_path": str(sys_link / "lib" / "libvulkan_asahi.so"), "api_version": "1.4.0"},
-            }
-            with self.assertRaises(ValueError):
-                mod.audit_preview_icd_manifest(abs_lib_manifest, str(sys_link))
-
-            rel_lib_manifest = {
-                "file_format_version": "1.0.0",
-                "ICD": {"library_path": "sub/libvulkan_asahi.so", "api_version": "1.4.0"},
-            }
-            sub_link = real_dir / "sub"
-            os.symlink("/usr/lib", sub_link)
-            with self.assertRaises(ValueError):
-                mod.audit_preview_icd_manifest(rel_lib_manifest, str(real_dir))
-
-            nested_under_link = link_dir / "nested" / "deep"
-            with self.assertRaises(ValueError):
-                mod.audit_preview_icd_manifest(manifest, str(nested_under_link))
-
-
-class TestPatchAndCLI(unittest.TestCase):
-    def test_inspect_real_rfc_patch(self) -> None:
-        if not RFC_PATCH_PATH.is_file():
-            self.skipTest("RFC patch artifact not present")
-        text = RFC_PATCH_PATH.read_text(encoding="utf-8")
-        res = mod.inspect_rfc_patch_text(text)
-        self.assertTrue(res["ok"])
-        self.assertEqual(res["files_touched"], 13)
-        self.assertGreater(res["additions"], 500)
-        self.assertEqual(res["deletions"], 6)
-        self.assertTrue(res["coverage"]["agx_register_allocate"])
-        self.assertTrue(res["coverage"]["hk_physical_device"])
-        self.assertTrue(res["coverage"]["HK_ENABLE_COOPMAT"])
-        self.assertTrue(res["coverage"]["cmat_muladd_agx"])
-        self.assertTrue(res["coverage"]["hk_nir_lower_cooperative_matrix"])
-        self.assertTrue(res["coverage"]["agx_pack_0x6f"])
-        self.assertTrue(res["coverage"]["try_kill_early_sources_guard"])
-
-    def test_reject_nul_in_patch_text_and_nan_json(self) -> None:
+    def test_patch_strict_json_and_cli(self) -> None:
         with self.assertRaises(ValueError):
             mod.inspect_rfc_patch_text("diff --git a/x b/x\x00")
-        with self.assertRaises(ValueError):
-            mod._strict_json_loads('{"x": NaN}')
-        with self.assertRaises(ValueError):
-            mod._strict_json_loads('{"x": Infinity}')
-        with self.assertRaises(ValueError):
-            mod._strict_json_loads('{"x": -Infinity}')
-        with self.assertRaises(ValueError):
-            mod._strict_json_loads('{"x": 1e9999}')
-        with self.assertRaises(ValueError):
-            mod._strict_json_loads('{"x": 1, "x": 2}')
-        with self.assertRaises(ValueError):
-            mod._strict_json_loads("[" * 5000 + "]" * 5000)
+        for raw in ('{"x": NaN}', '{"x": Infinity}', '{"x": -Infinity}', '{"x": 1e9999}', '{"x": 1, "x": 2}', "[" * 5000 + "]" * 5000):
+            with self.subTest(raw=raw[:20]), self.assertRaises(ValueError):
+                mod._strict_json_loads(raw)
 
-    def test_cli_json_roundtrips_and_exit2(self) -> None:
-        buf_out = io.StringIO()
-        buf_err = io.StringIO()
-        with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
-            rc = mod.main([
-                "regalloc",
-                "--d-reg", "8", "--d-count", "4",
-                "--a-reg", "0", "--a-count", "4",
-                "--b-reg", "4", "--b-count", "4",
-                "--c-reg", "8", "--c-count", "4",
-                "--c-killed", "--f32-acc", "--json",
-            ])
-        self.assertEqual(rc, 0)
-        data = json.loads(buf_out.getvalue())
-        self.assertEqual(data["schema"], mod.SCHEMA)
-        self.assertTrue(data["in_place_c"])
+        rc, out, _ = _run_main(["regalloc", "--d-reg", "8", "--d-count", "4", "--a-reg", "0", "--a-count", "4", "--b-reg", "4", "--b-count", "4", "--c-reg", "8", "--c-count", "4", "--c-killed", "--f32-acc", "--json"])
+        self.assertEqual((rc, json.loads(out)["schema"], json.loads(out)["in_place_c"]), (0, mod.SCHEMA, True))
+        rc2, _, err2 = _run_main(["regalloc", "--d-reg", str(10**400), "--d-count", "2", "--a-reg", "0", "--a-count", "2", "--b-reg", "2", "--b-count", "2", "--c-reg", "4", "--c-count", "2", "--json"])
+        self.assertEqual((rc2, err2.startswith("ERROR: "), len(err2.strip().splitlines())), (2, True, 1))
 
-        buf_out2 = io.StringIO()
-        buf_err2 = io.StringIO()
-        with contextlib.redirect_stdout(buf_out2), contextlib.redirect_stderr(buf_err2):
-            rc2 = mod.main([
-                "regalloc",
-                "--d-reg", str(10**400), "--d-count", "2",
-                "--a-reg", "0", "--a-count", "2",
-                "--b-reg", "2", "--b-count", "2",
-                "--c-reg", "4", "--c-count", "2",
-                "--json",
-            ])
-        self.assertEqual(rc2, 2)
-        self.assertTrue(buf_err2.getvalue().startswith("ERROR: "))
-        self.assertEqual(len(buf_err2.getvalue().strip().splitlines()), 1)
-
-    def test_cli_cts_icd_tile_patch(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            cts_file = Path(tmp) / "cts.json"
-            cts_file.write_text(json.dumps(_full_passing_cts()), encoding="utf-8")
-            icd_file = Path(tmp) / "icd.json"
-            icd_file.write_text(
-                json.dumps({
-                    "file_format_version": "1.0.0",
-                    "ICD": {"library_path": "libvulkan_asahi.so", "api_version": "1.4.363"},
-                }),
-                encoding="utf-8",
-            )
-            bad_json = Path(tmp) / "bad.json"
-            bad_json.write_text('{"f16_f16": {"passed": NaN, "failed": 0}}', encoding="utf-8")
+            cts_f, icd_f, bad_f = Path(tmp) / "cts.json", Path(tmp) / "icd.json", Path(tmp) / "bad.json"
+            cts_f.write_text(json.dumps(_full_passing_cts()), encoding="utf-8")
+            icd_f.write_text(json.dumps({"file_format_version": "1.0.0", "ICD": {"library_path": "libvulkan_asahi.so", "api_version": "1.4.363"}}), encoding="utf-8")
+            bad_f.write_text('{"f16_f16": {"passed": NaN, "failed": 0}}', encoding="utf-8")
 
-            out = io.StringIO()
-            with contextlib.redirect_stdout(out):
-                rc = mod.main([
-                    "tile", "--bm", "128", "--bn", "128", "--bk", "64",
-                    "--wm", "32", "--wn", "32", "--num-warps", "16",
-                    "--alias-stage", "--json",
-                ])
-            self.assertEqual(rc, 0)
-            self.assertEqual(json.loads(out.getvalue())["total_shmem_bytes"], 32768)
-
-            out_icd = io.StringIO()
-            with contextlib.redirect_stdout(out_icd):
-                rc_icd = mod.main(["icd", "--manifest", str(icd_file), "--prefix", "/opt/hk", "--json"])
-            self.assertEqual(rc_icd, 0)
-            self.assertEqual(json.loads(out_icd.getvalue())["activation_env"]["HK_ENABLE_COOPMAT"], "1")
-
-            err_root = io.StringIO()
-            with contextlib.redirect_stderr(err_root):
-                rc_root = mod.main(["icd", "--manifest", str(icd_file), "--prefix", "/", "--json"])
-            self.assertEqual(rc_root, 2)
-            self.assertTrue(err_root.getvalue().startswith("ERROR: "))
-
-            err_bad = io.StringIO()
-            with contextlib.redirect_stderr(err_bad):
-                rc_bad = mod.main(["cts", "--cts-json", str(bad_json), "--patch", str(RFC_PATCH_PATH)])
-            self.assertEqual(rc_bad, 2)
-            self.assertTrue(err_bad.getvalue().startswith("ERROR: "))
+            rt, ot, _ = _run_main(["tile", "--bm", "128", "--bn", "128", "--bk", "64", "--wm", "32", "--wn", "32", "--num-warps", "16", "--alias-stage", "--json"])
+            self.assertEqual((rt, json.loads(ot)["total_shmem_bytes"]), (0, 32768))
+            ri, oi, _ = _run_main(["icd", "--manifest", str(icd_f), "--prefix", "/opt/hk", "--json"])
+            self.assertEqual((ri, json.loads(oi)["activation_env"]["HK_ENABLE_COOPMAT"]), (0, "1"))
+            for argv in (["icd", "--manifest", str(icd_f), "--prefix", "/", "--json"], ["cts", "--cts-json", str(bad_f), "--patch", str(RFC_PATCH_PATH)]):
+                rb, _, eb = _run_main(argv)
+                self.assertEqual((rb, eb.startswith("ERROR: ")), (2, True))
 
             if RFC_PATCH_PATH.is_file():
-                out_cts = io.StringIO()
-                with contextlib.redirect_stdout(out_cts):
-                    rc_cts = mod.main([
-                        "cts", "--cts-json", str(cts_file),
-                        "--patch", str(RFC_PATCH_PATH), "--json",
-                    ])
-                self.assertEqual(rc_cts, 0)
-                self.assertEqual(json.loads(out_cts.getvalue())["verdict"], "READY_FOR_UPSTREAM_MR")
+                rp = mod.inspect_rfc_patch_text(RFC_PATCH_PATH.read_text(encoding="utf-8"))
+                self.assertTrue(rp["ok"] and rp["files_touched"] == 13 and rp["additions"] > 500 and rp["deletions"] == 6)
+                for key in ("agx_register_allocate", "hk_physical_device", "HK_ENABLE_COOPMAT", "cmat_muladd_agx", "hk_nir_lower_cooperative_matrix", "agx_pack_0x6f", "try_kill_early_sources_guard"):
+                    self.assertTrue(rp["coverage"][key], key)
+                rcs, ocs, _ = _run_main(["cts", "--cts-json", str(cts_f), "--patch", str(RFC_PATCH_PATH), "--json"])
+                self.assertEqual((rcs, json.loads(ocs)["verdict"]), (0, "READY_FOR_UPSTREAM_MR"))
+            else:
+                self.skipTest("RFC patch artifact not present")
 
 
 if __name__ == "__main__":

@@ -404,7 +404,26 @@ def _patch_mul_mat_vecq_comp(mv_src: str, winners: Dict[str, Tuple[KernelGenome,
             gp = "(defined(DATA_A_Q4_0) && defined(Q4_0_SB8) && !defined(Q4_0_SB8_K8)) || (defined(DATA_A_IQ4_NL) && defined(IQ4_NL_SB8) && !defined(IQ4_NL_SB8_K8))"
             gs = gp + " || (defined(DATA_A_IQ4_NL) && defined(IQ4_NL_SB4))"
             def _mk_ih(q8: bool, g: str, alw: bool) -> str:
-                return f"#if MMVQ_USE_HOIST\n    // Load and unpack the weight block once per row, then reuse it for all columns.\n#if {g}\n    const bool hoist_a = (NUM_COLS > 1u);\n{'#elif defined(DATA_A_Q8_0) && !defined(Q8_0_SB8)\n    const bool hoist_a = (MMVQ_Q8_HOIST != 0u);\n' if q8 else ''}#else\n    const bool hoist_a = true;\n#endif\n    a_tile a_tiles[NUM_ROWS];\n    if ({'hoist_a && MMVQ_ALLOW_HOIST != 0u' if alw else 'hoist_a'}) {{\n        uint ibi = first_row*p.ncols;\n        [[unroll]] for (uint n = 0; n < num_rows; ++n) {{\n            const uint a_block_idx = (ibi + col)/QUANT_K_Q8_1 + a_offset;\n            ibi += p.ncols;\n            a_tiles[n] = load_a_tile(a_block_idx, b_qs_idx);\n        }}\n    }}\n#endif"
+                q8_blk = "#elif defined(DATA_A_Q8_0) && !defined(Q8_0_SB8)\n    const bool hoist_a = (MMVQ_Q8_HOIST != 0u);\n" if q8 else ""
+                cond_expr = "hoist_a && MMVQ_ALLOW_HOIST != 0u" if alw else "hoist_a"
+                return (
+                    f"#if MMVQ_USE_HOIST\n"
+                    f"    // Load and unpack the weight block once per row, then reuse it for all columns.\n"
+                    f"#if {g}\n"
+                    f"    const bool hoist_a = (NUM_COLS > 1u);\n"
+                    f"{q8_blk}#else\n"
+                    f"    const bool hoist_a = true;\n"
+                    f"#endif\n"
+                    f"    a_tile a_tiles[NUM_ROWS];\n"
+                    f"    if ({cond_expr}) {{\n"
+                    f"        uint ibi = first_row*p.ncols;\n"
+                    f"        [[unroll]] for (uint n = 0; n < num_rows; ++n) {{\n"
+                    f"            const uint a_block_idx = (ibi + col)/QUANT_K_Q8_1 + a_offset;\n"
+                    f"            ibi += p.ncols;\n"
+                    f"            a_tiles[n] = load_a_tile(a_block_idx, b_qs_idx);\n"
+                    f"        }}\n"
+                    f"    }}\n#endif"
+                )
             oi, ois, ai, ais, qi, qis = _mk_ih(False, gp, False), _mk_ih(False, gs, False), _mk_ih(False, gp, True), _mk_ih(False, gs, True), _mk_ih(True, gp, True), _mk_ih(True, gs, True)
             if n_q8h and qi not in src and qis not in src:
                 src = _replace_exact(src, *next(((a, b) for a, b in ((ais, qis), (ai, qi), (ois, qis), (oi, qi)) if a in src), (oi, qi)), 1, "iter hoist block in mul_mat_vecq.comp")

@@ -4,28 +4,9 @@ sandrune-tui -- Flagship zero-dependency terminal UI for SandRunes.
 
 Pure Python 3 standard library (curses) -- zero third-party dependencies.
 Lithographic Cymatics visual aesthetic with HiDPI 2x4 Unicode Braille standing-wave
-instrumentation and four focused views:
-  1 Overview   Hardware, 2x4 Braille Chladni wave, memory/thermal & services
-  2 Models     Memory budget meter & local GGUF/kloop/keng inventory
-  3 Fleet      Local & reference memory bandwidth comparison (*SLC vs DRAM)
-  4 Evolve     Magnified 98-100% climb wave & live evolution receipt telemetry
-
-Keybindings:
-  1 / 2 / 3 / 4  Switch view (Overview, Models, Fleet, Evolve)
-  p              Pause / resume artwork
-  v / Ctrl-V     Dictate locally with Vosk, then review before sending
-  j / k / Up/Dn  Move selection (or adjust Evolve candidate)
-  a              Show `sandrunes advise` popup for selected model
-  d              Show `sandrunes doctor` popup
-  c              Toggle Code Mode overlay (typed sr SDK recipes, run in sandbox)
-  r              Refresh hardware, Vulkan, services, models, and receipts
-  ?              Toggle help overlay
-  q / Esc        Close overlay or quit
+instrumentation and six focused views: Chat, Models, Overview, Mesh, Fleet, Evolve.
 
 Supports `--once` for non-interactive headless / CI snapshots without a TTY.
-The Overview also carries a live Recommend line (best latest-catalog model
-for this host via model_recommender) that degrades gracefully when the
-recommender module is unavailable.
 """
 
 from __future__ import annotations
@@ -34,9 +15,10 @@ import argparse
 import http.client
 import importlib.machinery
 import importlib.util
+import ipaddress
+import itertools
 import json
 import math
-import itertools
 import os
 import re
 import shlex
@@ -46,6 +28,7 @@ import sys
 import threading
 import time
 import unicodedata
+import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -58,115 +41,99 @@ except ImportError:
     HAS_CURSES = False
 
 SHARD_RE = re.compile(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
+_ANSI_CSI_RE = re.compile(r"\x1b\[[0-9:;<=>?]*[ -/]*[@-~]")
 
 BRAILLE_WAVE_MODES: tuple[tuple[int, int], ...] = ((2, 3), (3, 5), (4, 5), (3, 7))
 VALID_VIEWS: tuple[str, ...] = ("chat", "models", "overview", "mesh", "fleet", "evolve")
 VIEW_TITLES: dict[str, str] = {
-    "chat": "Chat",
-    "models": "Models",
-    "overview": "Overview",
-    "mesh": "Mesh",
-    "fleet": "Fleet",
-    "evolve": "Evolve",
+    "chat": "Chat", "models": "Models", "overview": "Overview",
+    "mesh": "Mesh", "fleet": "Fleet", "evolve": "Evolve",
 }
+_BRAILLE_BITS: tuple[tuple[int, int], ...] = ((0x01, 0x08), (0x02, 0x10), (0x04, 0x20), (0x40, 0x80))
+_PENDING_CHAT_STREAM: ChatStream | None = None
+
+
+def _sr_env(suffix: str, default: str = "") -> str:
+    return (os.environ.get(f"SANDRUNES_{suffix}") or os.environ.get(f"SANDRUNE_{suffix}") or default).strip()
 
 
 def _is_metal_vk(vk: VulkanInfo) -> bool:
     return vk.api == "Metal" or vk.driver.startswith("MTL")
 
-# 2x4 Unicode Braille cell bit weights: [subrow 0..3][subcol 0..1]
-_BRAILLE_BITS: tuple[tuple[int, int], ...] = ((0x01, 0x08), (0x02, 0x10), (0x04, 0x20), (0x40, 0x80))
-
 
 def _code_mode_search_dirs() -> list[Path]:
-    """Candidate directories containing SandRunes Python modules (repo, relative share, env, system)."""
+    """Candidate directories containing SandRunes Python modules (repo, share, env, system)."""
     here = Path(__file__).resolve().parent
     dirs: list[Path] = [here, here.parent / "share" / "sandrune" / "python" / "tools" / "sandrune"]
-    env_dir = (os.environ.get("SANDRUNES_PYTHON_DIR") or os.environ.get("SANDRUNE_PYTHON_DIR") or "").strip()
+    env_dir = _sr_env("PYTHON_DIR")
     if env_dir:
         base = Path(env_dir).expanduser()
         dirs.extend([base / "tools" / "sandrune", base])
-    dirs.extend([
-        Path("/usr/share/sandrune/python/tools/sandrune"),
-        Path("/opt/sandrune/share/sandrune/python/tools/sandrune"),
-    ])
+    dirs.extend([Path("/usr/share/sandrune/python/tools/sandrune"), Path("/opt/sandrune/share/sandrune/python/tools/sandrune")])
     return dirs
 
 
-def _load_tui_hardware_module() -> Any:
-    try:
-        from . import hardware as _hw
-        return _hw
-    except ImportError:
-        pass
-    try:
-        import hardware as _hw
-        return _hw
-    except ImportError:
-        pass
+def _load_tui_helper_module(filename: str, mod_name: str, *, insert_path: bool = True, register: bool = False) -> Any | None:
     for d in _code_mode_search_dirs():
-        hw_path = d / "hardware.py"
-        if hw_path.is_file():
-            spec = importlib.util.spec_from_file_location("_sandrune_tui_hardware", hw_path)
-            if spec is not None and spec.loader is not None:
-                _hw = importlib.util.module_from_spec(spec)
-                sys.modules.setdefault("_sandrune_tui_hardware", _hw)
-                spec.loader.exec_module(_hw)
-                return _hw
-    raise ImportError(f"cannot locate hardware.py from {__file__}")
+        cand = d / filename
+        if not cand.is_file():
+            continue
+        try:
+            if insert_path and str(d) not in sys.path:
+                sys.path.insert(0, str(d))
+            spec = importlib.util.spec_from_file_location(mod_name, str(cand))
+            if spec and spec.loader:
+                mod = importlib.util.module_from_spec(spec)
+                if register:
+                    sys.modules[mod_name] = mod
+                spec.loader.exec_module(mod)
+                return mod
+        except (ImportError, OSError, SyntaxError, ValueError, RuntimeError):
+            if register:
+                sys.modules.pop(mod_name, None)
+            return None
+    return None
+
+
+def _load_tui_hardware_module() -> Any:
+    for loader in (lambda: __import__(f"{__package__}.hardware", fromlist=["*"]) if __package__ else None,
+                   lambda: __import__("hardware")):
+        try:
+            mod = loader()
+            if mod is not None:
+                return mod
+        except ImportError:
+            pass
+    mod = _load_tui_helper_module("hardware.py", "_sandrune_tui_hardware", insert_path=False, register=True)
+    if mod is None:
+        raise ImportError(f"cannot locate hardware.py from {__file__}")
+    return mod
 
 
 _hw = _load_tui_hardware_module()
 shutil = _hw.shutil
-FLOOR_PCT = _hw.FLOOR_PCT
-GOAL_PCT = _hw.GOAL_PCT
+FLOOR_PCT, GOAL_PCT = _hw.FLOOR_PCT, _hw.GOAL_PCT
 APPLE_PEAK_BW_GBS = _hw.APPLE_PEAK_BW_GBS
 _HW_APPLE_SUSTAINED_BW_GBS = _hw.APPLE_SUSTAINED_BW_GBS
 APPLE_SUSTAINED_BW_GBS = _hw.DEVICE_SUSTAINED_BW_GBS
 REFERENCE_FLEET = _hw.REFERENCE_FLEET
-MemInfo = _hw.MemInfo
-ThermalInfo = _hw.ThermalInfo
-VulkanInfo = _hw.VulkanInfo
-ServiceUnit = _hw.ServiceUnit
-ModelEntry = _hw.ModelEntry
-FleetRecord = _hw.FleetRecord
-EvolveEntry = _hw.EvolveEntry
-EvolveSummary = _hw.EvolveSummary
-_exe_name = _hw._exe_name
-_sanitize_text = _hw._sanitize_text
-read_text = _hw.read_text
-compact_path = _hw.compact_path
+MemInfo, ThermalInfo, VulkanInfo = _hw.MemInfo, _hw.ThermalInfo, _hw.VulkanInfo
+ServiceUnit, ModelEntry, FleetRecord = _hw.ServiceUnit, _hw.ModelEntry, _hw.FleetRecord
+EvolveEntry, EvolveSummary = _hw.EvolveEntry, _hw.EvolveSummary
+_exe_name, _sanitize_text, read_text, compact_path = _hw._exe_name, _hw._sanitize_text, _hw.read_text, _hw.compact_path
 find_sandrune_cli = _hw.find_sandrune_cli
 default_coopmat_icd_candidates = _hw.default_coopmat_icd_candidates
 detect_coopmat_icd = _hw.detect_coopmat_icd
-get_mem_info = _hw.get_mem_info
-_is_ascii_uint = _hw._is_ascii_uint
-_read_amd_gtt_free_gib = _hw._read_amd_gtt_free_gib
-_is_apple_device = _hw._is_apple_device
-get_thermal_info = _hw.get_thermal_info
-_gpu_block_rank = _hw._gpu_block_rank
-_select_vulkan_gpu_block = _hw._select_vulkan_gpu_block
-get_vulkan_info = _hw.get_vulkan_info
-get_systemd_units = _hw.get_systemd_units
-resolve_model_dirs = _hw.resolve_model_dirs
-scan_models = _hw.scan_models
-_safe_float = _hw._safe_float
-_safe_int = _hw._safe_int
-collect_evolve_summary = _hw.collect_evolve_summary
-build_fleet_records = _hw.build_fleet_records
+get_mem_info, get_thermal_info, get_vulkan_info, get_systemd_units = _hw.get_mem_info, _hw.get_thermal_info, _hw.get_vulkan_info, _hw.get_systemd_units
+_is_ascii_uint, _read_amd_gtt_free_gib, _is_apple_device = _hw._is_ascii_uint, _hw._read_amd_gtt_free_gib, _hw._is_apple_device
+_gpu_block_rank, _select_vulkan_gpu_block = _hw._gpu_block_rank, _hw._select_vulkan_gpu_block
+resolve_model_dirs, scan_models = _hw.resolve_model_dirs, _hw.scan_models
+_safe_float, _safe_int = _hw._safe_float, _hw._safe_int
+collect_evolve_summary, build_fleet_records = _hw.collect_evolve_summary, _hw.build_fleet_records
 
 # Color pair IDs (Pale Silica and Kyanite palette, 256-color with 16-color fallback)
-C_EUV = 9
-C_GOLD = 10
-C_DEFAULT = 0
-C_ACCENT = 1        # Pale silica -- primary accent, active tabs, wave core
-C_OK = 2            # Green -- FITS_CLEAN, active service, 0x6f active
-C_WARN = 3          # Chartreuse -- TIGHT_CGROUP, READY, floor/goal ticks
-C_ERR = 4           # Red -- OOM_RISK, low memory, failed unit
-C_META = 5          # Celadon -- ADDON, adapters
-C_DIM = 6           # Muted slate/gray -- hairlines, labels, empty reticle
-C_SELECT = 7        # Inverted kyanite selection bar
-C_WAVE_BRIGHT = 8   # Bright silica/kyanite harmonic ribbon
+C_DEFAULT, C_ACCENT, C_OK, C_WARN, C_ERR = 0, 1, 2, 3, 4
+C_META, C_DIM, C_SELECT, C_WAVE_BRIGHT, C_EUV, C_GOLD = 5, 6, 7, 8, 9, 10
 
 
 @dataclass
@@ -181,9 +148,13 @@ class Snapshot:
     sandrune_cli: Path | None
     evolve: EvolveSummary = field(default_factory=EvolveSummary)
     fleet: list[FleetRecord] = field(default_factory=list)
-    recommend: str = ""  # lazy live Recommend line (best latest-catalog model for this host)
+    recommend: str = ""
     vram: dict[str, Any] | None = None
     mesh: dict[str, Any] | None = None
+
+
+def _reject_nonfinite(name: str) -> Any:
+    raise ValueError(f"non-finite JSON constant {name}")
 
 
 @dataclass
@@ -208,10 +179,8 @@ class ChatStream:
             self.history = []
         self.target_peer = new_peer
 
-    def receive(self, response):
-        # Only the display consumes SSE; raw chunks are buffered for optional auto Code Mode.
-        self._turn_chunks = []
-        self._turn_reasoning_chunks = []
+    def receive(self, response: Any) -> None:
+        self._turn_chunks, self._turn_reasoning_chunks = [], []
         while not self.cancelled.is_set():
             line = response.readline(65537)
             if not line:
@@ -223,7 +192,7 @@ class ChatStream:
             data = line[5:].strip()
             if data == b"[DONE]":
                 return
-            event = json.loads(data, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(f"non-finite JSON constant {c}")))
+            event = json.loads(data, parse_constant=_reject_nonfinite)
             if not isinstance(event, dict):
                 continue
             if event.get("error"):
@@ -234,50 +203,33 @@ class ChatStream:
             if isinstance(tokens, int) and not isinstance(tokens, bool) and tokens >= 0:
                 self.count = tokens
             choices = event.get("choices")
-            if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
-                continue
-            delta = choices[0].get("delta")
+            delta = choices[0].get("delta") if (isinstance(choices, list) and choices and isinstance(choices[0], dict)) else None
             if not isinstance(delta, dict):
                 continue
-            thought = delta.get("reasoning_content")
+            thought, content = delta.get("reasoning_content"), delta.get("content")
             if isinstance(thought, str) and thought:
                 self._turn_reasoning_chunks.append(thought)
                 self.thinking = (self.thinking + _sanitize_text(thought))[-512:]
                 self.count += 1
-            content = delta.get("content")
             if isinstance(content, str) and content:
                 self._turn_chunks.append(content)
                 self.answer = (self.answer + _sanitize_text(content))[-512:]
 
-    def _open_conn(self):
-        raw_url = (os.environ.get("SANDRUNES_SERVER_URL") or os.environ.get("SANDRUNE_SERVER_URL") or "").strip()
-        raw_mesh_peer = (os.environ.get("SANDRUNES_MESH_PEER") or os.environ.get("SANDRUNE_MESH_PEER") or "").strip()
+    def _open_conn(self) -> tuple[http.client.HTTPConnection, dict[str, str], str | None]:
+        raw_url, raw_mesh_peer = _sr_env("SERVER_URL"), _sr_env("MESH_PEER")
         scheme, host, port = "http", "127.0.0.1", 8080
         req_headers = {"Content-Type": "application/json"}
         model_name: str | None = None
         if self.target_peer is not None or raw_mesh_peer:
-            mesh_path = Path(__file__).resolve().parent / "mesh.py"
-            if not mesh_path.is_file():
-                raise ValueError("SandRunes mesh module not found")
-            mspec = importlib.util.spec_from_file_location("_sandrune_tui_mesh", str(mesh_path))
-            if mspec is None or mspec.loader is None:
+            mmod = _load_tui_helper_module("mesh.py", "_sandrune_tui_mesh", insert_path=False)
+            if mmod is None:
                 raise ValueError("SandRunes mesh module unavailable")
-            mmod = importlib.util.module_from_spec(mspec)
-            mspec.loader.exec_module(mmod)
             if self.target_peer is not None:
-                ep = mmod.validate_mesh_endpoint(
-                    str(self.target_peer["host"]),
-                    int(self.target_peer["port"]),
-                    scheme=str(self.target_peer.get("scheme", "http")),
-                )
-                tok = self.target_peer.get("token")
-                model_name = self.target_peer.get("active_model") or None
+                ep = mmod.validate_mesh_endpoint(str(self.target_peer["host"]), int(self.target_peer["port"]), scheme=str(self.target_peer.get("scheme", "http")))
+                tok, model_name = self.target_peer.get("token"), self.target_peer.get("active_model") or None
             else:
-                ep = mmod.parse_mesh_target(raw_mesh_peer)
-                tok = None
-            conn, pinned = mmod.open_pinned_mesh_connection(
-                ep["host"], int(ep["port"]), scheme=ep["scheme"], timeout_s=30
-            )
+                ep, tok = mmod.parse_mesh_target(raw_mesh_peer), None
+            conn, pinned = mmod.open_pinned_mesh_connection(ep["host"], int(ep["port"]), scheme=ep["scheme"], timeout_s=30)
             if not self.target_peer:
                 for sp in mmod.load_saved_peers():
                     if sp["id"] == pinned["id"] and sp.get("token"):
@@ -293,50 +245,36 @@ class ChatStream:
                 req_headers["Authorization"] = f"Bearer {tok}"
             return conn, req_headers, model_name
         if raw_url:
-            import urllib.parse
             p = urllib.parse.urlsplit(raw_url)
             h = (p.hostname or "").strip().lower()
-            if (
-                p.scheme not in ("http", "https")
-                or h not in ("127.0.0.1", "localhost", "::1")
-                or p.username is not None
-                or p.password is not None
-            ):
+            if p.scheme not in ("http", "https") or h not in ("127.0.0.1", "localhost", "::1") or p.username is not None or p.password is not None:
                 raise ValueError("SANDRUNE_SERVER_URL must be a local http(s) loopback URL")
-            scheme = p.scheme
-            host = "127.0.0.1" if h == "localhost" else h
+            scheme, host = p.scheme, ("127.0.0.1" if h == "localhost" else h)
             port = p.port or (443 if scheme == "https" else 80)
             if not 1 <= port <= 65535:
                 raise ValueError("SANDRUNE_SERVER_URL port out of range")
         transport = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
         return transport(host, port, timeout=30), req_headers, model_name
 
-    def request(self, prompt):
-        env_auto = (os.environ.get("SANDRUNES_TUI_AUTO_CODE") or os.environ.get("SANDRUNE_TUI_AUTO_CODE") or "1").strip().lower() not in ("0", "false", "no")
-        use_auto = bool(self.auto_code and env_auto)
-        # Never let an untrusted LAN mDNS peer drive automatic Code Mode.
+    def request(self, prompt: str) -> None:
+        use_auto = bool(self.auto_code and _sr_env("TUI_AUTO_CODE", "1").lower() not in ("0", "false", "no"))
         if use_auto and self.target_peer:
             source = str(self.target_peer.get("source") or "").strip().lower()
-            is_local = bool(self.target_peer.get("is_local"))
-            if not is_local and source not in ("saved", "env", "local"):
+            if not self.target_peer.get("is_local") and source not in ("saved", "env", "local"):
                 use_auto = False
         code_mod = None
         if use_auto:
             try:
-                code_mod = _load_code_mode()
-                if not callable(getattr(code_mod, "extract_python_blocks", None)):
-                    code_mod = None
-            except Exception:
+                loaded = _load_code_mode()
+                code_mod = loaded if callable(getattr(loaded, "extract_python_blocks", None)) else None
+            except Exception:  # noqa: silent-swallow
                 code_mod = None
         messages: list[dict[str, str]] = []
         if code_mod is not None and callable(getattr(code_mod, "build_unified_chat_system_prompt", None)):
             messages.append({"role": "system", "content": code_mod.build_unified_chat_system_prompt(allow_mcp=False)})
-        for h_item in self.history[-20:]:
-            messages.append(dict(h_item))
+        messages.extend(dict(h_item) for h_item in self.history[-20:])
         messages.append({"role": "user", "content": prompt})
-        max_turns = 4 if code_mod is not None else 1
-        steps_run = 0
-        completed = False
+        max_turns, steps_run, completed = (4 if code_mod is not None else 1), 0, False
         try:
             for turn_idx in range(1, max_turns + 1):
                 if self.cancelled.is_set():
@@ -348,15 +286,13 @@ class ChatStream:
                     payload_obj: dict[str, Any] = {"messages": messages, "stream": True, "max_tokens": 1024}
                     if model_name:
                         payload_obj["model"] = model_name
-                    body = json.dumps(payload_obj)
-                    conn.request("POST", "/v1/chat/completions", body, req_headers)
+                    conn.request("POST", "/v1/chat/completions", json.dumps(payload_obj), req_headers)
                     with conn.getresponse() as response:
                         if response.status != 200:
                             err_body = response.read(256).decode(errors="replace")
                             auth_hdr = req_headers.get("Authorization", "")
                             if auth_hdr.startswith("Bearer ") and len(auth_hdr) > 7:
-                                err_body = err_body.replace(auth_hdr[7:], "[REDACTED]")
-                                err_body = re.sub(r"(?i)bearer\s+\S+", "Bearer [REDACTED]", err_body)
+                                err_body = re.sub(r"(?i)bearer\s+\S+", "Bearer [REDACTED]", err_body.replace(auth_hdr[7:], "[REDACTED]"))
                             raise ValueError(f"Chat HTTP {response.status}: {err_body}")
                         self.receive(response)
                 finally:
@@ -366,15 +302,15 @@ class ChatStream:
                     completed = True
                     break
                 turn_text = "".join(self._turn_chunks)
-                if callable(getattr(code_mod, "extract_tool_python_blocks", None)):
-                    blocks = code_mod.extract_tool_python_blocks(turn_text, require_sdk_ref=(steps_run == 0))
-                else:
-                    blocks = code_mod.extract_python_blocks(turn_text)
+                blocks = (
+                    code_mod.extract_tool_python_blocks(turn_text, require_sdk_ref=(steps_run == 0))
+                    if callable(getattr(code_mod, "extract_tool_python_blocks", None))
+                    else code_mod.extract_python_blocks(turn_text)
+                )
                 if not blocks:
                     completed = True
                     break
-                code = "\n".join(blocks)
-                report = code_mod.execute_code(code, timeout_s=15.0, allow_mcp=False, session_id=self.session_id)
+                report = code_mod.execute_code("\n".join(blocks), timeout_s=15.0, allow_mcp=False, session_id=self.session_id)
                 steps_run += 1
                 self.step_lines = format_code_receipt(report, f"auto code step {turn_idx}")
                 obs_msg = (
@@ -382,43 +318,35 @@ class ChatStream:
                     if callable(getattr(code_mod, "format_observation", None))
                     else "Observation\n" + json.dumps(
                         {k: report.get(k) for k in ("error", "stdout", "stderr", "result", "truncated")},
-                        allow_nan=False,
-                        separators=(",", ":"),
+                        allow_nan=False, separators=(",", ":"),
                     )[:8192]
                 )
                 asst_msg: dict[str, str] = {"role": "assistant", "content": turn_text}
                 if self._turn_reasoning_chunks:
                     asst_msg["reasoning_content"] = "".join(self._turn_reasoning_chunks)
-                messages.append(asst_msg)
-                messages.append({"role": "user", "content": obs_msg})
+                messages.extend([asst_msg, {"role": "user", "content": obs_msg}])
                 if turn_idx < max_turns:
                     self.answer = ""
             if not completed and not self.error and not self.cancelled.is_set():
                 self.error = "maximum turns reached"
             elif completed and not self.error and not self.cancelled.is_set():
-                final_txt = "".join(self._turn_chunks)
-                final_rc = "".join(self._turn_reasoning_chunks)
+                final_txt, final_rc = "".join(self._turn_chunks), "".join(self._turn_reasoning_chunks)
                 if final_txt or final_rc:
-                    self.history.append({"role": "user", "content": str(prompt)[:16384]})
-                    stored_asst: dict[str, str] = {"role": "assistant", "content": final_txt[:16384]}
+                    stored: dict[str, str] = {"role": "assistant", "content": final_txt[:16384]}
                     if final_rc:
-                        stored_asst["reasoning_content"] = final_rc[:32768]
-                    self.history.append(stored_asst)
-                    if len(self.history) > 40:
-                        self.history = self.history[-40:]
+                        stored["reasoning_content"] = final_rc[:32768]
+                    self.history.extend([{"role": "user", "content": str(prompt)[:16384]}, stored])
+                    self.history = self.history[-40:]
         except (OSError, http.client.HTTPException, ValueError, AttributeError, TypeError, KeyError, RecursionError) as exc:
             self.error = _sanitize_text(str(exc))
         finally:
             self.busy = False
 
-    def ticker(self, width):
-        thought = f"[THINK {self.count:02d}t] "
-        answer = "[STREAM] "
-
-        def tail(tag, text):
+    def ticker(self, width: int) -> tuple[str, str]:
+        def tail(tag: str, text: str) -> str:
             return (tag + text[max(0, len(text) + len(tag) - width):])[:width]
-        return (tail(thought, self.thinking),
-                tail(answer, self.error or self.answer or ("waiting..." if self.busy else "idle")))
+        return (tail(f"[THINK {self.count:02d}t] ", self.thinking),
+                tail("[STREAM] ", self.error or self.answer or ("waiting..." if self.busy else "idle")))
 
 
 @dataclass
@@ -438,10 +366,10 @@ class CodeModeState:
     suspend_requested: bool = False
 
     @property
-    def listening(self):
+    def listening(self) -> bool:
         return self.speech is not None and self.speech.active_session_id is not None
 
-    def poll_speech(self):
+    def poll_speech(self) -> None:
         if not self.listening:
             return
         before = self.speech.text
@@ -456,13 +384,13 @@ class CodeModeState:
             if self.draft == self.speech.original:
                 self.editing, self.cursor = self.was_editing, self.original_cursor
 
-    def stop_speech(self, cancel=False):
+    def stop_speech(self, cancel: bool = False) -> None:
         if self.listening:
             self.speech.stop(cancel)
             if cancel:
                 self.draft, self.cursor = self.speech.text, self.original_cursor
 
-    def prompt_key(self, ch):
+    def prompt_key(self, ch: int) -> bool:
         if self.listening and ch in (ord("q"), ord("Q"), ord("c"), ord("C")):
             self.stop_speech()
             self.open = self.editing = False
@@ -476,13 +404,10 @@ class CodeModeState:
                 self.stop_speech()
             else:
                 try:
-                    if self.speech is None:
-                        self.speech = _load_dictation()
+                    self.speech = self.speech if self.speech is not None else _load_dictation()
                     self.speech.start(self.draft)
-                    self.was_editing = self.editing
-                    self.original_cursor, self.cursor = self.cursor, None
-                    self.editing = True
-                except Exception:
+                    self.was_editing, self.original_cursor, self.cursor, self.editing = self.editing, self.cursor, None, True
+                except Exception:  # noqa: silent-swallow
                     self.result_lines = ["[ERR] Install the local speech module and vosk."]
         elif ch == 27:
             if self.listening:
@@ -494,18 +419,14 @@ class CodeModeState:
                 self.stop_speech()
             elif self.draft.strip() and not self.chat.busy:
                 global _PENDING_CHAT_STREAM
-                prompt_text = self.draft
-                self.draft = ""
-                self.cursor = 0
-                _PENDING_CHAT_STREAM = self.chat
+                prompt_text, self.draft, self.cursor, _PENDING_CHAT_STREAM = self.draft, "", 0, self.chat
                 try:
                     res_chat = _send_prompt(prompt_text)
                 finally:
                     _PENDING_CHAT_STREAM = None
                 if isinstance(res_chat, ChatStream):
                     self.chat = res_chat
-        elif ch in (curses.KEY_LEFT, curses.KEY_RIGHT, curses.KEY_HOME, curses.KEY_END,
-                    8, 127, curses.KEY_BACKSPACE, curses.KEY_DC) or 32 <= ch < 127:
+        elif ch in (curses.KEY_LEFT, curses.KEY_RIGHT, curses.KEY_HOME, curses.KEY_END, 8, 127, curses.KEY_BACKSPACE, curses.KEY_DC) or 32 <= ch < 127:
             self.stop_speech()
             pos = len(self.draft) if self.cursor is None else self.cursor
             if ch == curses.KEY_LEFT:
@@ -515,43 +436,28 @@ class CodeModeState:
             elif ch in (curses.KEY_END, curses.KEY_HOME):
                 pos = 0 if ch == curses.KEY_HOME else len(self.draft)
             elif ch in (8, 127, curses.KEY_BACKSPACE):
-                self.draft = self.draft[:max(0, pos - 1)] + self.draft[pos:]
-                pos = max(0, pos - 1)
+                self.draft, pos = self.draft[:max(0, pos - 1)] + self.draft[pos:], max(0, pos - 1)
             elif ch == curses.KEY_DC:
                 self.draft = self.draft[:pos] + self.draft[pos + 1:]
             else:
-                self.draft = self.draft[:pos] + chr(ch) + self.draft[pos:]
-                pos += 1
+                self.draft, pos = self.draft[:pos] + chr(ch) + self.draft[pos:], pos + 1
             self.cursor = pos
         return True
 
 
-def _load_dictation():
-    for directory in _code_mode_search_dirs():
-        path = Path(directory) / "local_stt.py"
-        if path.is_file():
-            spec = importlib.util.spec_from_file_location("local_stt", path)
-            if spec and spec.loader:
-                module = importlib.util.module_from_spec(spec)
-                spec.loader.exec_module(module)
-                return module.Dictation()
-    raise RuntimeError("Local speech module unavailable")
+def _load_dictation() -> Any:
+    mod = _load_tui_helper_module("local_stt.py", "local_stt", insert_path=False)
+    if mod is None:
+        raise RuntimeError("Local speech module unavailable")
+    return mod.Dictation()
 
 
-_PENDING_CHAT_STREAM: ChatStream | None = None
-
-
-def _send_prompt(draft):
+def _send_prompt(draft: str) -> ChatStream:
     chat = _PENDING_CHAT_STREAM
     if isinstance(chat, ChatStream):
         chat.cancelled.clear()
-        chat.busy = True
-        chat.error = ""
-        chat.thinking = ""
-        chat.answer = ""
-        chat.count = 0
-        chat._turn_chunks = []
-        chat._turn_reasoning_chunks = []
+        chat.busy, chat.error, chat.thinking, chat.answer, chat.count = True, "", "", "", 0
+        chat._turn_chunks, chat._turn_reasoning_chunks = [], []
     else:
         chat = ChatStream(busy=True, auto_code=True, session_id="tui-chat")
     threading.Thread(target=chat.request, args=(draft,), daemon=True).start()
@@ -559,9 +465,7 @@ def _send_prompt(draft):
 
 
 def live_wave_mode(snap: Snapshot, cm: CodeModeState | None = None) -> int:
-    """Use the highest measured tier. Listening counts as active input."""
-    roof = snap.evolve.best_roof_pct or 0.0
-    vk = snap.vulkan
+    roof, vk = (snap.evolve.best_roof_pct or 0.0), snap.vulkan
     if roof >= GOAL_PCT or (vk.coopmat_status == "ACTIVE" and _is_apple_device(vk.device, vk.driver)):
         return 3
     if roof >= FLOOR_PCT or (cm and cm.chat.busy and cm.chat.thinking and not cm.chat.answer):
@@ -572,22 +476,10 @@ def live_wave_mode(snap: Snapshot, cm: CodeModeState | None = None) -> int:
 
 
 def _load_mesh_module() -> Any | None:
-    for d in _code_mode_search_dirs():
-        cand = d / "mesh.py"
-        if cand.is_file():
-            try:
-                spec = importlib.util.spec_from_file_location("_sandrune_tui_mesh_topo", str(cand))
-                if spec and spec.loader:
-                    mod = importlib.util.module_from_spec(spec)
-                    spec.loader.exec_module(mod)
-                    return mod
-            except (ImportError, OSError, SyntaxError, ValueError, RuntimeError):
-                return None
-    return None
+    return _load_tui_helper_module("mesh.py", "_sandrune_tui_mesh_topo", insert_path=False)
 
 
 def collect_mesh_snapshot(timeout_s: float = 0.6) -> dict[str, Any] | None:
-    """Best-effort lazy Tailnet + LAN beacon topology snapshot."""
     mod = _load_mesh_module()
     if mod is None:
         return None
@@ -602,22 +494,17 @@ def _mesh_control_path() -> Path:
 
 
 def _load_mesh_control_disabled() -> set[str]:
-    """Load the persisted drain set shared with MeshRouter (missing/corrupt file starts clean)."""
     try:
         with open(_mesh_control_path(), "r", encoding="utf-8") as fh:
             saved = json.load(fh)
     except (OSError, ValueError):
         return set()
     dn = saved.get("disabled_nodes") if isinstance(saved, dict) else None
-    if not isinstance(dn, list):
-        return set()
-    return {str(x) for x in dn if isinstance(x, str) and x}
+    return {str(x) for x in dn if isinstance(x, str) and x} if isinstance(dn, list) else set()
 
 
 def _save_mesh_control_disabled(ids: set[str]) -> bool:
-    """Atomically persist the drain set (0600) while preserving other control keys (route_overrides)."""
-    path = _mesh_control_path()
-    saved: dict[str, Any] = {}
+    path, saved = _mesh_control_path(), {}
     try:
         with open(path, "r", encoding="utf-8") as fh:
             loaded = json.load(fh)
@@ -629,8 +516,7 @@ def _save_mesh_control_disabled(ids: set[str]) -> bool:
     tmp = path.with_name(f"{path.name}.tmp.{os.getpid()}")
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as fh:
             json.dump(saved, fh, sort_keys=True)
             fh.flush()
             os.fsync(fh.fileno())
@@ -646,18 +532,11 @@ def _save_mesh_control_disabled(ids: set[str]) -> bool:
 
 
 def _sync_drain_remote(node_id: str, disabled: bool) -> list[str]:
-    """Best-effort 0.5s mesh-validated POST of a drain toggle to the router and UI server control APIs.
-
-    Returns the labels of endpoints that accepted the change; connection errors are ignored.
-    """
-    import ipaddress
-    import urllib.parse
-
     mesh_mod = _load_mesh_module()
     body = json.dumps({"action": "drain", "node_id": node_id, "disabled": bool(disabled)}).encode("utf-8")
     headers = {"Content-Type": "application/json"}
     targets = [
-        ("router", os.environ.get("SANDRUNES_ROUTER_URL") or os.environ.get("SANDRUNE_ROUTER_URL") or "http://127.0.0.1:8088", "/v1/mesh/control"),
+        ("router", _sr_env("ROUTER_URL", "http://127.0.0.1:8088"), "/v1/mesh/control"),
         ("ui", "http://127.0.0.1:8090", "/api/mesh/control"),
     ]
     synced: list[str] = []
@@ -666,13 +545,11 @@ def _sync_drain_remote(node_id: str, disabled: bool) -> list[str]:
         try:
             parts = urllib.parse.urlsplit(base)
             scheme = (parts.scheme or "http").lower()
-            if scheme not in ("http", "https") or parts.username or parts.password or parts.query or parts.fragment:
-                continue
             host = (parts.hostname or "").strip().lower()
-            if not host:
+            if scheme not in ("http", "https") or parts.username or parts.password or parts.query or parts.fragment or not host:
                 continue
             port = parts.port or (443 if scheme == "https" else 80)
-            if not (1 <= port <= 65535):
+            if not 1 <= port <= 65535:
                 continue
             if mesh_mod is not None:
                 pinned_ip = mesh_mod.resolve_bind_host_ip(host)
@@ -683,10 +560,8 @@ def _sync_drain_remote(node_id: str, disabled: bool) -> list[str]:
                 if not ip.is_loopback:
                     continue
                 pinned_ip = str(ip)
-            if scheme == "https":
-                conn = http.client.HTTPSConnection(pinned_ip, port, timeout=0.5)
-            else:
-                conn = http.client.HTTPConnection(pinned_ip, port, timeout=0.5)
+            conn_cls = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
+            conn = conn_cls(pinned_ip, port, timeout=0.5)
             conn.request("POST", parts.path.rstrip("/") + api_path, body, headers)
             resp = conn.getresponse()
             resp.read()
@@ -700,28 +575,17 @@ def _sync_drain_remote(node_id: str, disabled: bool) -> list[str]:
     return synced
 
 
-def _filter_mesh_nodes(
-    mesh_data: dict[str, Any] | None,
-    role_filter: str = "all",
-) -> list[dict[str, Any]]:
+def _filter_mesh_nodes(mesh_data: dict[str, Any] | None, role_filter: str = "all") -> list[dict[str, Any]]:
     nodes = list((mesh_data or {}).get("nodes") or [])
     if role_filter == "sandrune":
         return [n for n in nodes if n.get("sandrune_installed")]
-    if role_filter == "serving":
-        return [n for n in nodes if n.get("role") == "serving"]
-    if role_filter == "client-only":
-        return [n for n in nodes if n.get("role") == "client-only"]
+    if role_filter in ("serving", "client-only"):
+        return [n for n in nodes if n.get("role") == role_filter]
     return nodes
 
 
 def _mesh_role_tag(role: str) -> str:
-    return {
-        "serving": "SRV",
-        "rpc-worker": "RPC",
-        "standby": "SBY",
-        "client-only": "CLI",
-        "tailnet-peer": "TS ",
-    }.get(str(role or ""), "TS ")
+    return {"serving": "SRV", "rpc-worker": "RPC", "standby": "SBY", "client-only": "CLI", "tailnet-peer": "TS "}.get(str(role or ""), "TS ")
 
 
 def _mesh_link_tag(node: dict[str, Any]) -> str:
@@ -732,9 +596,7 @@ def _mesh_link_tag(node: dict[str, Any]) -> str:
         return "DIR "
     if lm == "self" or node.get("is_local"):
         return "LOC "
-    if str(node.get("transport") or "") == "lan":
-        return "LAN "
-    return "UNK "
+    return "LAN " if str(node.get("transport") or "") == "lan" else "UNK "
 
 
 def _run_split_preview_text(snap: Snapshot) -> str:
@@ -742,25 +604,13 @@ def _run_split_preview_text(snap: Snapshot) -> str:
     if not nodes:
         snap.mesh = collect_mesh_snapshot(timeout_s=0.6)
         nodes = list((snap.mesh or {}).get("nodes") or [])
-    smod = None
-    for d in _code_mode_search_dirs():
-        cand = d / "mesh_split.py"
-        if cand.is_file():
-            try:
-                spec = importlib.util.spec_from_file_location("_sandrune_tui_split", str(cand))
-                if spec and spec.loader:
-                    smod = importlib.util.module_from_spec(spec)
-                    spec.loader.exec_module(smod)
-                    break
-            except (ImportError, OSError, SyntaxError, ValueError, RuntimeError):
-                smod = None
+    smod = _load_tui_helper_module("mesh_split.py", "_sandrune_tui_split", insert_path=False)
     if smod is None:
         return "mesh_split.py unavailable."
-    if snap.models:
-        m = snap.models[0]
-        spec = smod.estimate_model_requirements(m.display_name, weights_gib=max(0.5, m.size_gib), model_name=m.display_name)
-    else:
-        spec = smod.estimate_model_requirements("20G", model_name="example-20G")
+    spec = (
+        smod.estimate_model_requirements(snap.models[0].display_name, weights_gib=max(0.5, snap.models[0].size_gib), model_name=snap.models[0].display_name)
+        if snap.models else smod.estimate_model_requirements("20G", model_name="example-20G")
+    )
     res = smod.plan_mesh_split(nodes, spec, strategy="auto", allow_derp=False)
     out = [f"Model: {spec['name']} ({spec['total_gib']:.1f} GiB @ {spec['n_ctx']} ctx, {spec['n_layers']}L)"]
     rec = res.get("recommended_plan")
@@ -770,30 +620,10 @@ def _run_split_preview_text(snap: Snapshot) -> str:
             out.append(f"DERP-relayed nodes blocked: {res['derp_blocked_count']}")
     else:
         out.append(f"Recommended: {rec['strategy']} | est {rec['est_tg_tps']:.1f} t/s | net {rec['network_overhead_pct']:.1f}%")
-        for a in rec.get("allocations") or []:
-            out.append(f"  {a['name'][:18]:18s} L{a['layers_start']}-{a['layers_end']} [{a['link_label']}] {a['mem_delta_gib']:.1f}G")
+        out.extend(f"  {a['name'][:18]:18s} L{a['layers_start']}-{a['layers_end']} [{a['link_label']}] {a['mem_delta_gib']:.1f}G" for a in rec.get("allocations") or [])
         out.append(f"cmd: {rec['serve_cmd']}")
-    for ex in res.get("excluded_nodes") or []:
-        out.append(f"  pruned: {ex['name']} ({ex['reason']})")
+    out.extend(f"  pruned: {ex['name']} ({ex['reason']})" for ex in res.get("excluded_nodes") or [])
     return "\n".join(out)
-
-
-def _load_tui_helper_module(filename: str, mod_name: str) -> Any | None:
-    for d in _code_mode_search_dirs():
-        cand = d / filename
-        if cand.is_file():
-            try:
-                d_str = str(d)
-                if d_str not in sys.path:
-                    sys.path.insert(0, d_str)
-                spec = importlib.util.spec_from_file_location(mod_name, str(cand))
-                if spec and spec.loader:
-                    mod = importlib.util.module_from_spec(spec)
-                    spec.loader.exec_module(mod)
-                    return mod
-            except (ImportError, OSError, SyntaxError, ValueError, RuntimeError):
-                return None
-    return None
 
 
 def _run_zero_swap_matrix_text(snap: Snapshot) -> str:
@@ -802,65 +632,48 @@ def _run_zero_swap_matrix_text(snap: Snapshot) -> str:
         return "constrained_proof.py unavailable."
     acfg = _load_tui_helper_module("autoconfig_serve.py", "_sandrune_tui_autoconfig")
     is_uma = _is_apple_device(snap.vulkan.device, snap.vulkan.driver)
-    hw_label = snap.vulkan.device or "local-host"
-    ram_gib = snap.mem.total_gib if snap.mem.total_gib > 0 else 16.0
+    hw_label, ram_gib = (snap.vulkan.device or "local-host"), (snap.mem.total_gib if snap.mem.total_gib > 0 else 16.0)
     if acfg is not None:
         try:
             hw = acfg.probe_host_profile()
-            is_uma = bool(hw.is_uma)
-            hw_label = str(hw.label or hw_label)
+            is_uma, hw_label = bool(hw.is_uma), str(hw.label or hw_label)
             if getattr(hw, "total_ram_gib", 0):
                 ram_gib = float(hw.total_ram_gib)
         except (OSError, ValueError, TypeError, RuntimeError):
             pass
     try:
-        mat = cp.recommend_constrained_matrix(
-            ram_gib=ram_gib,
-            is_uma=is_uma,
-            n_ctx=8192,
-            kv_type="q8_0",
-            hardware_label=hw_label,
-        )
+        mat = cp.recommend_constrained_matrix(ram_gib=ram_gib, is_uma=is_uma, n_ctx=8192, kv_type="q8_0", hardware_label=hw_label)
     except (ValueError, TypeError, RuntimeError) as exc:
         return f"Zero-Swap matrix error: {_sanitize_text(str(exc))}"
     entries = list(mat.get("entries") or [])
     out = [
         f"Host: {mat.get('hardware_label', hw_label)}  ({ram_gib:.1f} GiB, {'UMA' if is_uma else 'dGPU'})",
         f"Zero-Swap Fits: {mat.get('fitting_count', 0)}/{mat.get('total_count', len(entries))} @ ctx={mat.get('n_ctx', 8192)} KV=q8_0",
-        "",
-        f"{'MODEL':24s} {'QUANT':10s} {'TOTAL':7s} VERDICT",
-        "-" * 68,
+        "", f"{'MODEL':24s} {'QUANT':10s} {'TOTAL':7s} VERDICT", "-" * 68,
     ]
+    verdict_map = {
+        "FITS_IN_VRAM_ZERO_SWAP": "VRAM ZERO-SWAP", "FITS_HYBRID_OFFLOAD_ZERO_SWAP": "HYBRID ZERO-SWAP",
+        "REJECTED_SWAP_THRASH_RISK": "SWAP RISK", "REJECTED_OOM_UNSAFE": "OOM UNSAFE",
+    }
     for e in entries[:10]:
-        mdl = e.get("model") or {}
-        env = e.get("envelope") or {}
+        mdl, env = e.get("model") or {}, e.get("envelope") or {}
         m_name = str(mdl.get("name") or e.get("model_name") or "")
         m_quant = str(mdl.get("quant") or e.get("quant") or "")
         tot = float(env.get("total_footprint_gib") or env.get("total_gib") or 0.0)
         verdict = str(e.get("verdict") or "")
-        short_v = (
-            verdict.replace("FITS_IN_VRAM_ZERO_SWAP", "VRAM ZERO-SWAP")
-            .replace("FITS_HYBRID_OFFLOAD_ZERO_SWAP", "HYBRID ZERO-SWAP")
-            .replace("REJECTED_SWAP_THRASH_RISK", "SWAP RISK")
-            .replace("REJECTED_OOM_UNSAFE", "OOM UNSAFE")
-        )
-        out.append(f"{m_name[:24]:24s} {m_quant[:10]:10s} {tot:5.2f}G  {short_v}")
-    out.append("")
-    out.append("Proof card CLI: sandrunes prove --matrix --tier laptop-16g")
+        out.append(f"{m_name[:24]:24s} {m_quant[:10]:10s} {tot:5.2f}G  {verdict_map.get(verdict, verdict)}")
+    out.extend(["", "Proof card CLI: sandrunes prove --matrix --tier laptop-16g"])
     return "\n".join(out)
 
 
 def _tui_fleet_nodes(snap: Snapshot, fo: Any) -> tuple[list[Any], bool]:
-    raw_nodes = list((snap.mesh or {}).get("nodes") or [])
     norm: list[dict[str, Any]] = []
-    for n in raw_nodes:
+    for n in (snap.mesh or {}).get("nodes") or []:
         if not isinstance(n, dict) or str(n.get("role") or "") not in ("serving", "rpc-worker", "standby"):
             continue
         bud = n.get("safe_budget_gib") or n.get("mem_available_gib") or n.get("ram_gib")
-        if bud is None:
-            continue
         try:
-            bud_f = float(bud)
+            bud_f = float(bud) if bud is not None else -1.0
         except (TypeError, ValueError):
             continue
         if not math.isfinite(bud_f) or bud_f <= 0.0:
@@ -873,16 +686,20 @@ def _tui_fleet_nodes(snap: Snapshot, fo: Any) -> tuple[list[Any], bool]:
         norm.append({
             "id": str(n.get("id") or n.get("node_id") or n.get("name") or "node"),
             "name": str(n.get("name") or n.get("id") or "node"),
-            "safe_budget_gib": bud_f,
-            "mem_bw_gbps": float(n.get("mem_bw_gbps") or n.get("peak_bw_gbs") or 40.0),
+            "safe_budget_gib": bud_f, "mem_bw_gbps": float(n.get("mem_bw_gbps") or n.get("peak_bw_gbs") or 40.0),
             "link_bw_gbps": float(n.get("link_bw_gbps") or 1.0),
             "link_rtt_ms": max(0.0, rtt_f) if math.isfinite(rtt_f) else 1.5,
             "online": bool(n.get("online", True)) and not bool(n.get("drained", False)),
         })
-    if not norm:
-        demo_nodes, _dm = fo._default_demo_cluster()
-        return list(demo_nodes), True
-    return norm, False
+    return (norm, False) if norm else (list(fo._default_demo_cluster()[0]), True)
+
+
+def _fleet_target_weight(snap: Snapshot, nodes: list[Any], demo: bool) -> float:
+    if demo:
+        return 18.0
+    w_gib = round(max(1.0, snap.models[0].size_gib), 1) if snap.models else 18.0
+    tot_bud = sum(float(n.get("safe_budget_gib", 0.0)) for n in nodes if isinstance(n, dict) and n.get("online"))
+    return round(max(1.0, tot_bud * 0.70), 1) if (tot_bud > 0.0 and w_gib > tot_bud * 0.85) else w_gib
 
 
 def _run_fleet_plan_text(snap: Snapshot) -> str:
@@ -890,35 +707,22 @@ def _run_fleet_plan_text(snap: Snapshot) -> str:
     if fo is None:
         return "fleet_orchestrator.py unavailable."
     nodes, demo = _tui_fleet_nodes(snap, fo)
-    if demo:
-        w_gib = 18.0
-    else:
-        w_gib = round(max(1.0, snap.models[0].size_gib), 1) if snap.models else 18.0
-        tot_bud = sum(float(n.get("safe_budget_gib", 0.0)) for n in nodes if isinstance(n, dict) and n.get("online"))
-        if tot_bud > 0.0 and w_gib > tot_bud * 0.85:
-            w_gib = round(max(1.0, tot_bud * 0.70), 1)
+    w_gib = _fleet_target_weight(snap, nodes, demo)
     try:
         plan = fo.plan_fleet_execution(nodes, {"weights_gib": w_gib}, requested_mode="auto")
     except (ValueError, TypeError, RuntimeError) as exc:
         return f"Fleet plan rejected (fail-closed): {_sanitize_text(str(exc))}"
-    tp = plan.get("tensor_parallel_gate") or {}
-    tel = plan.get("telemetry") or {}
-    fr = plan.get("failover_readiness") or {}
+    tp, tel, fr = plan.get("tensor_parallel_gate") or {}, plan.get("telemetry") or {}, plan.get("failover_readiness") or {}
     fr_ok = sum(1 for v in fr.values() if isinstance(v, dict) and v.get("feasible")) if isinstance(fr, dict) else 0
-    fr_tot = len(fr) if isinstance(fr, dict) else 0
     out = [
         f"Cluster : {'DEMO CLUSTER (no live compute nodes)' if demo else f'{len(nodes)} live compute node(s)'}",
         f"Model   : {w_gib:.1f} GiB weights | Mode: {plan.get('execution_mode')} | TP >=40G: {'OK' if tp.get('allowed') else 'BLOCKED'}",
-        f"Transfer: {float(tel.get('activation_transfer_ms_per_tok') or 0.0):.2f} ms/tok | N-1 Ready: {fr_ok}/{fr_tot}",
-        "",
-        "Placements:",
+        f"Transfer: {float(tel.get('activation_transfer_ms_per_tok') or 0.0):.2f} ms/tok | N-1 Ready: {fr_ok}/{len(fr) if isinstance(fr, dict) else 0}",
+        "", "Placements:",
     ]
     for p in plan.get("placements") or []:
         pname = str(p.get("peer_id") or p.get("node_name") or p.get("node_id") or "")
-        out.append(
-            f"  {pname[:20]:20s} "
-            f"L{p.get('layers_start')}-{p.get('layers_end')}  ({float(p.get('memory_pressure_pct') or 0.0):.0f}% mem)"
-        )
+        out.append(f"  {pname[:20]:20s} L{p.get('layers_start')}-{p.get('layers_end')}  ({float(p.get('memory_pressure_pct') or 0.0):.0f}% mem)")
     return "\n".join(out)
 
 
@@ -934,17 +738,8 @@ def _run_failover_drill_text(snap: Snapshot, selected_node: dict[str, Any] | Non
             drop_id = cand_id
     if not drop_id and nodes:
         first = nodes[0]
-        drop_id = str(
-            getattr(first, "peer_id", None)
-            or (first.get("peer_id") or first.get("id") or first.get("name") if isinstance(first, dict) else "")
-        )
-    if demo:
-        w_gib = 18.0
-    else:
-        w_gib = round(max(1.0, snap.models[0].size_gib), 1) if snap.models else 18.0
-        tot_bud = sum(float(n.get("safe_budget_gib", 0.0)) for n in nodes if isinstance(n, dict) and n.get("online"))
-        if tot_bud > 0.0 and w_gib > tot_bud * 0.85:
-            w_gib = round(max(1.0, tot_bud * 0.70), 1)
+        drop_id = str(getattr(first, "peer_id", None) or (first.get("peer_id") or first.get("id") or first.get("name") if isinstance(first, dict) else ""))
+    w_gib = _fleet_target_weight(snap, nodes, demo)
     try:
         rec = fo.run_deterministic_failover_drill(nodes, {"weights_gib": w_gib}, drop_peer_id=drop_id, requested_mode="auto")
     except (ValueError, TypeError, RuntimeError) as exc:
@@ -956,34 +751,19 @@ def _run_failover_drill_text(snap: Snapshot, selected_node: dict[str, Any] | Non
         f"Dropped : {drop_id}  |  Weights: {w_gib:.1f} GiB",
         f"Mode    : {rec.get('execution_mode_before') or 'none'} -> {rec.get('execution_mode_after') or 'none'}",
         f"Recovery: {float(rec.get('recovery_ms') or 0.0):.1f} ms  |  Duplicate replies: {rec.get('duplicate_replies', 0)}",
-        f"FSM     : {fsm}",
-        f"SHA-256 : {digest[:32]}",
+        f"FSM     : {fsm}", f"SHA-256 : {digest[:32]}",
     ])
 
 
-def collect_snapshot(
-    models_dir: str | None,
-    cached_vulkan: VulkanInfo | None = None,
-) -> Snapshot:
-    mem = get_mem_info()
-    thermal = get_thermal_info()
+def collect_snapshot(models_dir: str | None, cached_vulkan: VulkanInfo | None = None) -> Snapshot:
+    mem, thermal = get_mem_info(), get_thermal_info()
     vk = cached_vulkan if cached_vulkan is not None else get_vulkan_info()
-    units = get_systemd_units()
     dirs = resolve_model_dirs(models_dir)
-    models = scan_models(dirs, mem)
     evolve = collect_evolve_summary()
-    fleet = build_fleet_records(vk, evolve)
     return Snapshot(
-        timestamp=time.time(),
-        mem=mem,
-        thermal=thermal,
-        vulkan=vk,
-        units=units,
-        models=models,
-        model_dirs=dirs,
-        sandrune_cli=find_sandrune_cli(),
-        evolve=evolve,
-        fleet=fleet,
+        timestamp=time.time(), mem=mem, thermal=thermal, vulkan=vk, units=get_systemd_units(),
+        models=scan_models(dirs, mem), model_dirs=dirs, sandrune_cli=find_sandrune_cli(),
+        evolve=evolve, fleet=build_fleet_records(vk, evolve),
     )
 
 
@@ -991,42 +771,23 @@ def run_sandrune_subcmd(cli: Path | None, subcmd: list[str], timeout_s: int = 15
     if cli is None:
         return (
             "SandRunes CLI ('sandrune' / 'sandrunes') not found in PATH or ~/.local/bin/sandrune.\n"
-            "Install sandrunes or add its directory to PATH to run `sandrunes "
-            + " ".join(subcmd)
-            + "`."
+            f"Install sandrunes or add its directory to PATH to run `sandrunes {' '.join(subcmd)}`."
         )
     try:
-        cmd_argv = [str(cli), *subcmd]
-        if sys.platform == "win32" and cli.suffix.lower() not in (".exe", ".bat", ".cmd"):
-            cmd_argv = [sys.executable, str(cli), *subcmd]
+        cmd_argv = [sys.executable, str(cli), *subcmd] if (sys.platform == "win32" and cli.suffix.lower() not in (".exe", ".bat", ".cmd")) else [str(cli), *subcmd]
         sub_env = os.environ.copy()
         if sys.platform == "darwin":
             sub_env.setdefault("AGX_RELAX_CDM_CTXSTORE_TIMEOUT", "1")
-        proc = subprocess.run(
-            cmd_argv,
-            env=sub_env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=timeout_s,
-        )
-        out = proc.stdout.strip()
-        err = proc.stderr.strip()
-        if out and err:
-            return f"{out}\n\n--- stderr ---\n{err}"
-        return out or err or f"(exit {proc.returncode}, no output)"
+        proc = subprocess.run(cmd_argv, env=sub_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=timeout_s)
+        out, err = proc.stdout.strip(), proc.stderr.strip()
+        return f"{out}\n\n--- stderr ---\n{err}" if (out and err) else (out or err or f"(exit {proc.returncode}, no output)")
     except subprocess.TimeoutExpired:
         return f"Timed out after {timeout_s}s running: sandrunes {' '.join(subcmd)}"
     except OSError as exc:
         return f"Failed to execute {cli}: {exc}"
 
 
-# -----------------------------------------------------------------------------
-# Live Recommend line & Code Mode (typed sr SDK) overlay
-# -----------------------------------------------------------------------------
-
 def _probe_tui_vram_guard(device_name: str) -> dict[str, Any]:
-    """Query live NVIDIA/AMD VRAM guard when available so discrete GPUs do not fall back to UMA RAM."""
     fallback: dict[str, Any] = {"backend": "uma", "total_gib": None, "free_gib": None, "gtt_free_gib": None}
     cli_path = find_sandrune_cli()
     if cli_path is None:
@@ -1042,42 +803,25 @@ def _probe_tui_vram_guard(device_name: str) -> dict[str, Any]:
             sys.modules["_sandrune_tui_cli_probe"] = mod
             loader.exec_module(mod)
         fn = getattr(mod, "get_live_vram_guard_gib", None)
-        if callable(fn):
-            res = fn(preferred_device=device_name)
-            if isinstance(res, dict):
-                return res
+        res = fn(preferred_device=device_name) if callable(fn) else None
+        return res if isinstance(res, dict) else fallback
     except (ImportError, OSError, SyntaxError, ValueError, RuntimeError, TypeError):
         return fallback
-    return fallback
 
 
 def recommend_summary_line(snap: Snapshot, task: str = "general", ctx: int = 8192, min_tps: float = 15.0) -> str:
-    """Best-fit latest-catalog model for this host via model_recommender; never raises."""
     try:
         for cand_dir in _code_mode_search_dirs():
-            sdir = str(cand_dir)
-            if cand_dir.is_dir() and sdir not in sys.path:
-                sys.path.insert(0, sdir)
+            if cand_dir.is_dir() and str(cand_dir) not in sys.path:
+                sys.path.insert(0, str(cand_dir))
         import model_recommender  # noqa: PLC0415
-
         vk = snap.vulkan
-        vram_guard = _vram(snap)
         hw = model_recommender.build_hardware_profile(
-            vk={
-                "device": vk.device,
-                "driver": vk.driver,
-                "coopmat": vk.coopmat_live,
-                "int_dot": None,
-                "all_devices": [],
-                "selected_id": None,
-            },
+            vk={"device": vk.device, "driver": vk.driver, "coopmat": vk.coopmat_live, "int_dot": None, "all_devices": [], "selected_id": None},
             mem={"total": snap.mem.total_gib, "available": snap.mem.available_gib},
-            vram_guard=vram_guard,
-            platform_name=sys.platform,
-            coopmat_icd_ready=bool(vk.coopmat_icd),
+            vram_guard=_vram(snap), platform_name=sys.platform, coopmat_icd_ready=bool(vk.coopmat_icd),
         )
-        result = model_recommender.recommend_models(hw, task=task, min_tps=min_tps, ctx=ctx, kv_type="auto", top=1)
-        best = result.get("best") if isinstance(result, dict) else None
+        best = model_recommender.recommend_models(hw, task=task, min_tps=min_tps, ctx=ctx, kv_type="auto", top=1).get("best")
         if not isinstance(best, dict):
             return "Rec: no catalog model fits; lower ctx or relax kv"
         return (
@@ -1085,19 +829,17 @@ def recommend_summary_line(snap: Snapshot, task: str = "general", ctx: int = 819
             f"~{float(best.get('est_tg_tps') or 0):.0f} t/s | {float(best.get('total_footprint_gib') or 0):.1f} GiB | "
             f"KV={_sanitize_text(str(best.get('kv_type', '?')))} | {_sanitize_text(str(best.get('fit', '')))}"
         )
-    except Exception as exc:
+    except Exception as exc:  # noqa: silent-swallow
         return f"Rec: unavailable ({type(exc).__name__})"
 
 
 def _recommend_line_for(snap: Snapshot) -> str:
-    """Memoize the Recommend line on the snapshot so the animated dashboard computes it once."""
     if not snap.recommend:
         snap.recommend = recommend_summary_line(snap)
     return snap.recommend
 
 
 def _load_code_mode() -> Any:
-    """Lazily load the optional code_mode SDK module (repo dir, SANDRUNE_PYTHON_DIR, share dirs)."""
     mod = sys.modules.get("code_mode")
     if mod is not None:
         return mod
@@ -1127,63 +869,45 @@ def _load_code_mode() -> Any:
 
 
 def load_code_mode_manifest() -> tuple[dict[str, Any] | None, str]:
-    """Fetch the typed sr SDK manifest; never raises (returns an error string instead)."""
     try:
         manifest = _load_code_mode().get_sdk_manifest()
-        if not isinstance(manifest, dict):
-            return None, "code_mode.get_sdk_manifest() did not return a dict"
-        return manifest, ""
-    except Exception as exc:
+        return (manifest, "") if isinstance(manifest, dict) else (None, "code_mode.get_sdk_manifest() did not return a dict")
+    except Exception as exc:  # noqa: silent-swallow
         return None, f"Code Mode unavailable ({type(exc).__name__}: {_sanitize_text(str(exc))[:80]})"
 
 
 def code_mode_recipes(manifest: dict[str, Any] | None) -> list[dict[str, Any]]:
-    if not isinstance(manifest, dict):
-        return []
-    recipes = manifest.get("recipes")
-    if not isinstance(recipes, list):
-        return []
-    return [r for r in recipes if isinstance(r, dict) and isinstance(r.get("code"), str)][:9]
+    recipes = manifest.get("recipes") if isinstance(manifest, dict) else None
+    return [r for r in recipes if isinstance(r, dict) and isinstance(r.get("code"), str)][:9] if isinstance(recipes, list) else []
 
 
 def format_code_receipt(receipt: dict[str, Any], title: str) -> list[str]:
-    """Render an execute_code() receipt as compact sanitized overlay lines."""
-    ok = bool(receipt.get("ok"))
-    duration_ms = _safe_float(receipt.get("duration_ms")) or 0.0
-    calls_raw = receipt.get("calls")
-    calls = [c for c in calls_raw if isinstance(c, dict)] if isinstance(calls_raw, list) else []
+    ok, duration_ms = bool(receipt.get("ok")), (_safe_float(receipt.get("duration_ms")) or 0.0)
+    calls = [c for c in (receipt.get("calls") or []) if isinstance(c, dict)] if isinstance(receipt.get("calls"), list) else []
     failed = sum(1 for c in calls if c.get("ok") is False)
     head = f"[{'OK' if ok else 'ERR'}] {_sanitize_text(title)} | {duration_ms:.0f} ms | {len(calls)} call(s)"
-    if failed:
-        head += f" | {failed} failed"
-    if receipt.get("truncated"):
-        head += " | truncated"
+    head += (f" | {failed} failed" if failed else "") + (" | truncated" if receipt.get("truncated") else "")
     lines = [head]
     for call in calls[:6]:
         cap = _sanitize_text(str(call.get("capability") or "call"))
-        cap_label = cap if "." in cap else f"sr.{cap}"
-        call_ms = _safe_float(call.get("duration_ms")) or 0.0
-        lines.append(f"  {cap_label}: {'ERR' if call.get('ok') is False else 'ok'} ({call_ms:.0f} ms)")
+        lines.append(f"  {cap if '.' in cap else f'sr.{cap}'}: {'ERR' if call.get('ok') is False else 'ok'} ({_safe_float(call.get('duration_ms')) or 0.0:.0f} ms)")
     stdout = str(receipt.get("stdout") or "").rstrip()
     if stdout:
         lines.extend(f"  {_sanitize_text(ln)}" for ln in stdout.splitlines()[:8])
     elif receipt.get("result") is not None:
         lines.append(f"  result: {_sanitize_text(str(receipt.get('result')))[:96]}")
-    stderr = str(receipt.get("stderr") or "").rstrip()
-    if stderr:
-        lines.append(f"  stderr: {_sanitize_text(stderr.splitlines()[0])[:96]}")
-    err = receipt.get("error")
-    if err:
-        lines.append(f"  error: {_sanitize_text(str(err)).strip()[:96]}")
+    if str(receipt.get("stderr") or "").rstrip():
+        lines.append(f"  stderr: {_sanitize_text(str(receipt['stderr']).rstrip().splitlines()[0])[:96]}")
+    if receipt.get("error"):
+        lines.append(f"  error: {_sanitize_text(str(receipt['error'])).strip()[:96]}")
     return lines
 
 
 def run_code_recipe(recipe: dict[str, Any]) -> list[str]:
-    """Execute one read-only SDK recipe in the sandbox and format the receipt for the overlay."""
     title = _sanitize_text(str(recipe.get("title") or recipe.get("id") or "recipe"))
     try:
         receipt = _load_code_mode().execute_code(str(recipe.get("code") or ""), timeout_s=10.0)
-    except Exception as exc:
+    except Exception as exc:  # noqa: silent-swallow
         return [f"[ERR] {title} | {type(exc).__name__}: {_sanitize_text(str(exc))[:80]}"]
     if not isinstance(receipt, dict):
         return [f"[ERR] {title} | execute_code() returned {type(receipt).__name__}, expected dict"]
@@ -1191,66 +915,46 @@ def run_code_recipe(recipe: dict[str, Any]) -> list[str]:
 
 
 def draw_code_mode_overlay(stdscr: curses.window, cm: CodeModeState) -> None:
-    """Render the Code Mode overlay (SDK status, recipe list, last receipt) within any terminal size."""
     h, w = stdscr.getmaxyx()
-    pw = max(20, min(w - 2, 100))
-    ph = max(6, min(h - 2, 24))
-    px = max(0, (w - pw) // 2)
-    py = max(0, (h - ph) // 2)
+    pw, ph = max(20, min(w - 2, 100)), max(6, min(h - 2, 24))
+    px, py = max(0, (w - pw) // 2), max(0, (h - ph) // 2)
     for r in range(py, py + ph):
         safe_addstr(stdscr, r, px, " " * pw)
-    accent = curses.color_pair(C_ACCENT) | curses.A_BOLD
-    dim = curses.color_pair(C_DIM)
+    accent, dim = (curses.color_pair(C_ACCENT) | curses.A_BOLD), curses.color_pair(C_DIM)
     target_lbl = f"Peer: {_sanitize_text(str(cm.chat.target_peer.get('name') or 'mesh'))}" if cm.chat.target_peer else "Local :8080"
     draw_box(stdscr, py, px, ph, pw, title=f"Code Mode | {target_lbl}", border_attr=accent, title_attr=accent)
-
-    inner_w = max(4, pw - 4)
-    row = py + 1
-    last_row = py + ph - 4
+    inner_w, row, last_row = max(4, pw - 4), py + 1, py + ph - 4
     for offset, line in enumerate(cm.chat.ticker(inner_w)):
         safe_addstr(stdscr, last_row + 1 + offset, px + 2, line, curses.color_pair(C_EUV) if not offset else accent)
     recipes = [] if cm.editing else code_mode_recipes(cm.manifest)
     if cm.editing:
-        pos = len(cm.draft) if cm.cursor is None else cm.cursor
-        width = max(1, inner_w - 8)
+        pos, width = (len(cm.draft) if cm.cursor is None else cm.cursor), max(1, inner_w - 8)
         start = max(0, pos - width + 1)
-        draft = "".join("?" if unicodedata.east_asian_width(c) in ("F", "W")
-                        or unicodedata.category(c).startswith("M") else c for c in _sanitize_text(cm.draft))
-        visible = draft[start:pos] + "|" + draft[pos:]
-        safe_addstr(stdscr, row, px + 2, "Prompt: " + visible[:width], accent)
+        draft = "".join("?" if (unicodedata.east_asian_width(c) in ("F", "W") or unicodedata.category(c).startswith("M")) else c for c in _sanitize_text(cm.draft))
+        safe_addstr(stdscr, row, px + 2, "Prompt: " + (draft[start:pos] + "|" + draft[pos:])[:width], accent)
         row += 1
         if cm.speech and cm.speech.status:
             safe_addstr(stdscr, row, px + 2, _clip_line(cm.speech.status, inner_w), dim)
             row += 1
     elif cm.manifest is None:
-        safe_addstr(
-            stdscr, row, px + 2, _clip_line(_sanitize_text(cm.error or "Code Mode unavailable"), inner_w),
-            curses.color_pair(C_ERR) | curses.A_BOLD,
-        )
+        safe_addstr(stdscr, row, px + 2, _clip_line(_sanitize_text(cm.error or "Code Mode unavailable"), inner_w), curses.color_pair(C_ERR) | curses.A_BOLD)
         row += 1
     else:
-        caps = cm.manifest.get("capabilities")
-        n_caps = len(caps) if isinstance(caps, list) else 0
-        status = f"SDK v{_sanitize_text(str(cm.manifest.get('version') or '?'))} | {n_caps} capabilities | {len(recipes)} recipe(s)"
-        safe_addstr(stdscr, row, px + 2, _clip_line(status, inner_w), curses.color_pair(C_OK) | curses.A_BOLD)
+        n_caps = len(cm.manifest["capabilities"]) if isinstance(cm.manifest.get("capabilities"), list) else 0
+        safe_addstr(stdscr, row, px + 2, _clip_line(f"SDK v{_sanitize_text(str(cm.manifest.get('version') or '?'))} | {n_caps} capabilities | {len(recipes)} recipe(s)", inner_w), curses.color_pair(C_OK) | curses.A_BOLD)
         row += 1
     if row <= last_row and recipes:
         safe_addstr(stdscr, row, px + 2, _clip_line("Read-only recipes (1-9 or Enter runs):", inner_w), dim)
         row += 1
-    max_rec_rows = max(1, (last_row - row + 1) if not cm.result_lines else max(1, (last_row - row + 1) // 2))
-    start_idx = max(0, min(cm.selected - max_rec_rows + 1, max(0, len(recipes) - max_rec_rows)))
-    for idx in range(start_idx, min(len(recipes), start_idx + max_rec_rows)):
+    max_rec = max(1, (last_row - row + 1) if not cm.result_lines else max(1, (last_row - row + 1) // 2))
+    start_idx = max(0, min(cm.selected - max_rec + 1, max(0, len(recipes) - max_rec)))
+    for idx in range(start_idx, min(len(recipes), start_idx + max_rec)):
         if row > last_row:
             break
         rec = recipes[idx]
-        label = f"{'>' if idx == cm.selected else ' '} {idx + 1} {_sanitize_text(str(rec.get('title') or rec.get('id') or 'recipe'))}"
-        if idx == cm.selected:
-            safe_addstr(
-                stdscr, row, px + 2, _clip_line(label, inner_w).ljust(inner_w),
-                curses.color_pair(C_SELECT) | curses.A_BOLD,
-            )
-        else:
-            safe_addstr(stdscr, row, px + 2, _clip_line(label, inner_w), curses.A_NORMAL)
+        lbl = f"{'>' if idx == cm.selected else ' '} {idx + 1} {_sanitize_text(str(rec.get('title') or rec.get('id') or 'recipe'))}"
+        safe_addstr(stdscr, row, px + 2, _clip_line(lbl, inner_w).ljust(inner_w) if idx == cm.selected else _clip_line(lbl, inner_w),
+                    (curses.color_pair(C_SELECT) | curses.A_BOLD) if idx == cm.selected else curses.A_NORMAL)
         row += 1
     if cm.result_lines and row < last_row:
         safe_addstr(stdscr, row, px + 2, "-" * min(inner_w, 12), dim)
@@ -1259,34 +963,16 @@ def draw_code_mode_overlay(stdscr: curses.window, cm: CodeModeState) -> None:
         if row > last_row:
             break
         clean_ln = _sanitize_text(ln)
-        attr = curses.color_pair(C_ERR) | curses.A_BOLD if clean_ln.startswith("[ERR]") else curses.A_NORMAL
-        safe_addstr(stdscr, row, px + 2, _clip_line(clean_ln, inner_w), attr)
+        safe_addstr(stdscr, row, px + 2, _clip_line(clean_ln, inner_w), (curses.color_pair(C_ERR) | curses.A_BOLD) if clean_ln.startswith("[ERR]") else curses.A_NORMAL)
         row += 1
-    footer = " [v] mic  [i] prompt  [1-9/Enter] run  [j/k] select  [Esc/q/c] close "
-    if cm.editing:
-        footer = " [Enter] stop  [Esc] cancel  [q/c] close " if cm.listening else " [Ctrl-V] mic  [Enter] send  [Esc] back "
-    safe_addstr(stdscr, py + ph - 1, px + max(2, pw - len(footer) - 1), footer[: max(0, pw - 4)], dim)
+    footer = (" [Enter] stop  [Esc] cancel  [q/c] close " if cm.listening else " [Ctrl-V] mic  [Enter] send  [Esc] back ") if cm.editing else " [v] mic  [i] prompt  [1-9/Enter] run  [j/k] select  [Esc/q/c] close "
+    safe_addstr(stdscr, py + ph - 1, px + max(2, pw - len(footer) - 1), footer[:max(0, pw - 4)], dim)
 
-
-# -----------------------------------------------------------------------------
-# HiDPI 2x4 Unicode Braille Standing-Wave & Vernier Instruments (v6.2)
-# -----------------------------------------------------------------------------
 
 def braille_bar(pct: float, width: int) -> str:
-    """Render a 2x4 Unicode Braille horizontal meter (full=0x28FF, half=0x2847, empty=0x2800)."""
     w = max(2, width)
-    clamped = max(0.0, min(100.0, pct))
-    dots = int(round(w * 2.0 * clamped / 100.0))
-    chars: list[str] = []
-    for i in range(w):
-        if dots >= 2 * i + 2:
-            bits = 0xFF
-        elif dots == 2 * i + 1:
-            bits = 0x47  # 71: left 4-dot column full
-        else:
-            bits = 0x00
-        chars.append(chr(0x2800 + bits))
-    return "".join(chars)
+    dots = int(round(w * 2.0 * max(0.0, min(100.0, pct)) / 100.0))
+    return "".join(chr(0x2800 + (0xFF if dots >= 2 * i + 2 else (0x47 if dots == 2 * i + 1 else 0))) for i in range(w))
 
 
 WORDMARK = (
@@ -1296,7 +982,6 @@ WORDMARK = (
     '\u2591\u255a\u2550\u2550\u2550\u2588\u2588\u2557\u2588\u2588\u2554\u2550\u2550\u2588\u2588\u2551\u2588\u2588\u2551\u255a\u2588\u2588\u2588\u2588\u2551\u2588\u2588\u2551\u2591\u2591\u2588\u2588\u2551\u2588\u2588\u2554\u2550\u2550\u2588\u2588\u2557\u2588\u2588\u2551\u2591\u2591\u2591\u2588\u2588\u2551\u2588\u2588\u2551\u255a\u2588\u2588\u2588\u2588\u2551\u2588\u2588\u2554\u2550\u2550\u255d\u2591\u2591\u2591\u255a\u2550\u2550\u2550\u2588\u2588\u2557',
     '\u2588\u2588\u2588\u2588\u2588\u2588\u2554\u255d\u2588\u2588\u2551\u2591\u2591\u2588\u2588\u2551\u2588\u2588\u2551\u2591\u255a\u2588\u2588\u2588\u2551\u2588\u2588\u2588\u2588\u2588\u2588\u2554\u255d\u2588\u2588\u2551\u2591\u2591\u2588\u2588\u2551\u255a\u2588\u2588\u2588\u2588\u2588\u2588\u2554\u255d\u2588\u2588\u2551\u2591\u255a\u2588\u2588\u2588\u2551\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2557\u2588\u2588\u2588\u2588\u2588\u2588\u2554\u255d',
 )
-
 QUADRANTS = " \u2598\u259d\u2580\u2596\u258c\u259e\u259b\u2597\u259a\u2590\u259c\u2584\u2599\u259f\u2588"
 BLOCKS = " \u258f\u258e\u258d\u258c\u258b\u258a\u2589\u2588"
 ASCII_MAP = str.maketrans("\u250c\u2510\u2514\u2518\u2500\u2502\u253c\u252c\u2534\u2524\u251c\u25c6\u2591\u2554\u2550\u2557\u255a\u255d\u2551\u2026\u25cf\u2503\u25b8\u2022", "++++-|+++++*.+=+++|.o|>*")
@@ -1326,66 +1011,43 @@ def _vram(snap: Snapshot) -> dict[str, Any]:
 
 def meters(snap: Snapshot, width: int) -> str:
     guard = _vram(snap)
-    total, free = guard.get("total_gib"), guard.get("free_gib")
-    name = "VRAM"
-    if guard.get("backend") == "uma":
-        name, total, free = "RAM", snap.mem.total_gib, snap.mem.available_gib
-    used = 100 * (1 - free / total) if total and free is not None else None
-    inner = max(46, int(width) - 4)
-    cells = max(4, min(26, (inner - 36) // 2))
-
-    def meter(label, pct):
-        if pct is None:
-            return f"{label} pending"
-        return f"{label} [{progress_bar(pct / 100, cells)}] {pct:.1f}%"
-
-    left_s = meter("Silicon Roof", snap.evolve.best_roof_pct)
-    right_s = meter(name, used)
+    name, total, free = ("RAM", snap.mem.total_gib, snap.mem.available_gib) if guard.get("backend") == "uma" else ("VRAM", guard.get("total_gib"), guard.get("free_gib"))
+    used = 100 * (1 - free / total) if (total and free is not None) else None
+    cells = max(4, min(26, (max(46, int(width) - 4) - 36) // 2))
+    fmt = lambda lbl, pct: f"{lbl} pending" if pct is None else f"{lbl} [{progress_bar(pct / 100, cells)}] {pct:.1f}%"
+    left_s, right_s = fmt("Silicon Roof", snap.evolve.best_roof_pct), fmt(name, used)
     pad = "  " if width >= 54 else ""
-    avail = max(len(left_s) + len(right_s) + 1, int(width) - len(pad) * 2)
-    gap = max(1, avail - len(left_s) - len(right_s))
+    gap = max(1, max(len(left_s) + len(right_s) + 1, int(width) - len(pad) * 2) - len(left_s) - len(right_s))
     return pad + left_s + (" " * gap) + right_s
 
 
 def sunlight(x: int, row: int, frame: float) -> int:
-    distance = abs(x - row * 3 - ((frame * 1.4) % 96 - 12))
-    if distance < 2.6:
-        return C_WAVE_BRIGHT
-    if distance < 5.5:
-        return C_EUV
-    return C_GOLD if row < 2 else C_ACCENT if row < 4 else C_DIM
+    dist = abs(x - row * 3 - ((frame * 1.4) % 96 - 12))
+    return C_WAVE_BRIGHT if dist < 2.6 else (C_EUV if dist < 5.5 else (C_GOLD if row < 2 else (C_ACCENT if row < 4 else C_DIM)))
 
 
-def chladni(cols, rows, mode, frame, previous=None, blend=1.0):
-    """Blend plate displacements before thresholding the eight dots per cell."""
-    def axes(index):
+def chladni(cols: int, rows: int, mode: int, frame: float, previous: int | None = None, blend: float = 1.0) -> list[str]:
+    def axes(index: int) -> tuple[list[tuple[float, float]], list[tuple[float, float]]]:
         m, n = BRAILLE_WAVE_MODES[index]
-        def axis(size):
-            return [(math.cos(m * t), math.cos(n * t))
-                    for t in (math.pi * (2 * i / (size - 1) - 1) for i in range(size))]
-        return axis(cols * 2), axis(rows * 4)
-
+        mk = lambda size: [(math.cos(m * t), math.cos(n * t)) for t in (math.pi * (2 * i / (size - 1) - 1) for i in range(size))]
+        return mk(cols * 2), mk(rows * 4)
     xs, ys = axes(mode)
     morph = previous is not None and blend < 1
     if morph:
-        old_x, old_y = axes(previous)
+        old_x, old_y = axes(previous)  # type: ignore[arg-type]
         blend = blend * blend * (3 - 2 * blend)
-    tol = 0.21 + 0.025 * math.sin(frame * 0.1)
-    dots = ((1, 8), (2, 16), (4, 32), (64, 128))
-    grid = [[0] * cols for _ in range(rows)]
+    tol, grid = 0.21 + 0.025 * math.sin(frame * 0.1), [[0] * cols for _ in range(rows)]
     for y, (c, d) in enumerate(ys):
         for x, (a, b) in enumerate(xs):
             z = a * d - b * c
             if morph:
-                a0, b0 = old_x[x]
-                c0, d0 = old_y[y]
-                z = blend * z + (1 - blend) * (a0 * d0 - b0 * c0)
+                z = blend * z + (1 - blend) * (old_x[x][0] * old_y[y][1] - old_x[x][1] * old_y[y][0])
             if abs(z) < tol:
-                grid[y // 4][x // 2] |= dots[y % 4][x % 2]
+                grid[y // 4][x // 2] |= _BRAILLE_BITS[y % 4][x % 2]
     return ["".join(chr(0x2800 + bits) for bits in row) for row in grid]
 
 
-def dunes(cols, frame):
+def dunes(cols: int, frame: float) -> list[str]:
     grid = [[0] * cols for _ in range(4)]
     for x in range(cols * 2):
         crest = 4.6 - 2.2 * math.sin(x * .14 + frame * .0224) - .7 * math.cos(x * .24 - frame * .0128)
@@ -1395,22 +1057,15 @@ def dunes(cols, frame):
     return ["".join(QUADRANTS[mask] for mask in row) for row in grid]
 
 
-def inspection(width, mode, frame, previous=None, blend=1.0):
-    """Yield positioned spans shared by the snapshot and curses renderers."""
+def inspection(width: int, mode: int, frame: float, previous: int | None = None, blend: float = 1.0) -> Any:
     w = max(50, int(width))
-    # Symmetric 3-column framed layout with 2-col outer margins (or 1-col at narrow widths)
     pad = 2 if w >= 84 else 1
     usable = w - pad * 2
-    # Two 3-char vertical gutters (" \u2502 ") between the 3 columns
     die_w = min(24, max(21 if w >= 80 else 16, usable // 4))
     rem = max(24, usable - die_w - 6)
-    l_slot = rem // 2
-    m_slot = rem - l_slot
-    x_l = pad
-    sep1 = x_l + l_slot + 1
-    x_m = x_l + l_slot + 3
-    sep2 = x_m + m_slot + 1
-    x_r = x_m + m_slot + 3
+    l_slot, m_slot = rem // 2, rem - rem // 2
+    x_l, sep1, x_m = pad, pad + l_slot + 1, pad + l_slot + 3
+    sep2, x_r = x_m + m_slot + 1, x_m + m_slot + 3
     r_slot = max(0, w - pad - x_r)
     m, n = BRAILLE_WAVE_MODES[mode]
     yield 0, x_l, f"[ 2x4 CHLADNI ({m},{n}) ]"[:l_slot], C_GOLD
@@ -1426,184 +1081,103 @@ def inspection(width, mode, frame, previous=None, blend=1.0):
         yield y + 1, sep2, "\u2502", C_DIM
     yield 5, x_m, "SiO2  ->  Si  ->  EUV"[:m_slot], C_DIM
     yield 5, sep2, "\u2502", C_DIM
-    die = ("  \u252c \u252c \u252c \u252c \u252c \u252c \u252c", "\u2524\u250c\u2500\u253c\u2500\u253c\u2500\u253c\u2500\u253c\u2500\u253c\u2500\u2510\u251c DRAM", "\u2524\u2502  128x128  \u2502\u251c ROOF",
-           "\u2524\u2514\u2500\u253c\u2500\u253c\u2500\u253c\u2500\u253c\u2500\u253c\u2500\u2518\u251c 0x6F", "  \u2534 \u2534 \u2534 \u2534 \u2534 \u2534 \u2534")
-    die_max = max(len(d) for d in die)
-    die_off = max(0, (r_slot - die_max) // 2)
-    pin = int(frame / 2) % 14
+    die = (
+        "  \u252c \u252c \u252c \u252c \u252c \u252c \u252c",
+        "\u2524\u250c\u2500\u253c\u2500\u253c\u2500\u253c\u2500\u253c\u2500\u253c\u2500\u2510\u251c DRAM",
+        "\u2524\u2502  128x128  \u2502\u251c ROOF",
+        "\u2524\u2514\u2500\u253c\u2500\u253c\u2500\u253c\u2500\u253c\u2500\u253c\u2500\u2518\u251c 0x6F",
+        "  \u2534 \u2534 \u2534 \u2534 \u2534 \u2534 \u2534",
+    )
+    die_off, pin = max(0, (r_slot - max(len(d) for d in die)) // 2), int(frame / 2) % 14
     for y, line in enumerate(die):
-        clipped = line[: max(0, r_slot - die_off)]
-        rx = x_r + die_off
+        clipped, rx = line[:max(0, r_slot - die_off)], x_r + die_off
         if y == (0 if pin < 7 else 4):
-            x = 2 + 2 * min(pin, 13 - pin)
-            if x < len(clipped):
-                if x > 0:
-                    yield y + 1, rx, clipped[:x], C_DIM
-                yield y + 1, rx + x, clipped[x], C_EUV
-                if x + 1 < len(clipped):
-                    yield y + 1, rx + x + 1, clipped[x + 1:], C_DIM
+            px = 2 + 2 * min(pin, 13 - pin)
+            if px < len(clipped):
+                if px > 0:
+                    yield y + 1, rx, clipped[:px], C_DIM
+                yield y + 1, rx + px, clipped[px], C_EUV
+                if px + 1 < len(clipped):
+                    yield y + 1, rx + px + 1, clipped[px + 1:], C_DIM
             else:
                 yield y + 1, rx, clipped, C_DIM
         else:
             yield y + 1, rx, clipped, C_DIM if y in (0, 4) else C_ACCENT
 
 
-def banner_spans(frame):
+def banner_spans(frame: float) -> Any:
     for y, line in enumerate(WORDMARK):
-        def color(x):
-            return C_DIM if line[x] == "\u2591" else sunlight(x, y, frame)
-        for pair, group in itertools.groupby(range(len(line)), color):
+        for pair, group in itertools.groupby(range(len(line)), lambda x, ln=line, ry=y: C_DIM if ln[x] == "\u2591" else sunlight(x, ry, frame)):
             xs = list(group)
             yield y, xs[0], line[xs[0]:xs[-1] + 1], pair
 
 
 def _braille_wave_grid(
-    cols: int,
-    rows: int,
-    mode_idx: int = 1,
-    phase: float = 0.65,
-    pct: float | None = None,
-    kind: str = "compute",
-    history: list[float] | None = None,
-    candidate: float | None = None,
+    cols: int, rows: int, mode_idx: int = 1, phase: float = 0.65, pct: float | None = None,
+    kind: str = "compute", history: list[float] | None = None, candidate: float | None = None,
 ) -> tuple[list[str], list[list[int]]]:
-    """Compute exact 2x4 Unicode Braille dot-matrix lines and per-cell intensity class.
-
-    Intensity class per cell:
-      0 = empty / faint reticle
-      1 = Chladni nodal line / floor reference / dither fill
-      2 = primary harmonic ribbon / climb curve / goal line
-    """
-    c_count = max(4, int(cols))
-    r_count = max(1, int(rows))
-    sx = c_count * 2
-    sy = r_count * 4
-
-    masks = [[0] * c_count for _ in range(r_count)]
-    classes = [[0] * c_count for _ in range(r_count)]
+    c_count, r_count = max(4, int(cols)), max(1, int(rows))
+    sx, sy = c_count * 2, r_count * 4
+    masks, classes = [[0] * c_count for _ in range(r_count)], [[0] * c_count for _ in range(r_count)]
 
     def set_dot(px: int, py: int, cls: int) -> None:
-        if px < 0 or px >= sx or py < 0 or py >= sy:
-            return
-        cx = px >> 1
-        cy = py >> 2
-        masks[cy][cx] |= _BRAILLE_BITS[py & 3][px & 1]
-        if cls > classes[cy][cx]:
-            classes[cy][cx] = cls
+        if 0 <= px < sx and 0 <= py < sy:
+            cx, cy = px >> 1, py >> 2
+            masks[cy][cx] |= _BRAILLE_BITS[py & 3][px & 1]
+            if cls > classes[cy][cx]:
+                classes[cy][cx] = cls
 
     if kind == "evolve":
-        pts: list[float] = []
-        if history:
-            pts = [max(97.8, min(100.1, float(v))) for v in history if math.isfinite(float(v))]
+        pts = [max(97.8, min(100.1, float(v))) for v in (history or []) if math.isfinite(float(v))]
         if candidate is not None and math.isfinite(float(candidate)):
             cv = max(97.8, min(100.1, float(candidate)))
-            if not pts:
-                pts = [98.0, 98.4, 98.8, 99.0, 99.3, 99.5, 99.7, cv]
-            elif abs(pts[-1] - cv) > 1e-6:
-                pts = pts + [cv]
-
-        def y_of(v: float) -> int:
-            norm = (v - 97.8) / 2.4
-            return max(0, min(sy - 1, int(round((1.0 - norm) * max(1, sy - 3))) + 1))
-
-        y_floor = y_of(FLOOR_PCT)
-        y_goal = y_of(GOAL_PCT)
-
+            pts = [98.0, 98.4, 98.8, 99.0, 99.3, 99.5, 99.7, cv] if not pts else (pts + [cv] if abs(pts[-1] - cv) > 1e-6 else pts)
+        y_of = lambda v: max(0, min(sy - 1, int(round((1.0 - (v - 97.8) / 2.4) * max(1, sy - 3))) + 1))
+        y_floor, y_goal = y_of(FLOOR_PCT), y_of(GOAL_PCT)
         for x in range(sx):
             if (x & 1) == 0:
                 set_dot(x, y_goal, 2)
             if (x % 4) < 2:
                 set_dot(x, y_floor, 1)
             if pts:
-                if len(pts) == 1:
-                    val = pts[0]
-                else:
-                    fx = (x / max(1, sx - 1)) * (len(pts) - 1)
-                    i0 = int(math.floor(fx))
-                    i1 = min(len(pts) - 1, i0 + 1)
-                    fr = fx - i0
-                    val = pts[i0] * (1.0 - fr) + pts[i1] * fr
-                y_curve = y_of(val)
-                ripple = math.sin(x * 0.18 - phase * 2.4) * 0.30
+                fx = (x / max(1, sx - 1)) * (len(pts) - 1) if len(pts) > 1 else 0.0
+                i0 = int(math.floor(fx))
+                val = pts[0] if len(pts) == 1 else pts[i0] * (1.0 - (fx - i0)) + pts[min(len(pts) - 1, i0 + 1)] * (fx - i0)
+                y_curve, ripple = y_of(val), math.sin(x * 0.18 - phase * 2.4) * 0.30
                 for y in range(sy):
-                    dist = abs(y - (y_curve + ripple))
-                    if dist < 0.85:
+                    if abs(y - (y_curve + ripple)) < 0.85:
                         set_dot(x, y, 2)
                     elif y > y_curve and ((x + y) & 1) == 0 and (y - y_curve) <= max(3, sy // 3):
                         set_dot(x, y, 1)
     else:
         mn, mm = BRAILLE_WAVE_MODES[int(mode_idx) % len(BRAILLE_WAVE_MODES)]
-        ref_pct = pct if pct is not None else 98.6
-        lock = max(0.0, min(1.0, (ref_pct - 90.0) / 10.0))
-        tol = 0.22 - lock * 0.05
-        sx_den = max(1, sx - 1)
-        sy_den = max(1, sy - 1)
+        tol = 0.22 - max(0.0, min(1.0, ((pct if pct is not None else 98.6) - 90.0) / 10.0)) * 0.05
+        sx_den, sy_den = max(1, sx - 1), max(1, sy - 1)
         for x in range(sx):
             nx = (x / sx_den) * 2.0 - 1.0
-            env = 0.52 + 0.48 * math.cos(nx * 1.35)
-            carrier = (
-                math.sin(nx * math.pi * mn + phase) * 0.32
-                + math.cos(nx * math.pi * (mm * 0.5) - phase * 0.7) * 0.18
-            )
-            y_rib = (sy * 0.5) + carrier * (sy * 0.34) * env
-            c_mn_x = math.cos(mn * math.pi * nx * 0.5 + phase * 0.18)
-            c_mm_x = math.cos(mm * math.pi * nx * 0.5 - phase * 0.14)
+            y_rib = (sy * 0.5) + (math.sin(nx * math.pi * mn + phase) * 0.32 + math.cos(nx * math.pi * (mm * 0.5) - phase * 0.7) * 0.18) * (sy * 0.34) * (0.52 + 0.48 * math.cos(nx * 1.35))
+            c_mn_x, c_mm_x = math.cos(mn * math.pi * nx * 0.5 + phase * 0.18), math.cos(mm * math.pi * nx * 0.5 - phase * 0.14)
             for y in range(sy):
                 ny = (y / sy_den) * 2.0 - 1.0
-                rib_dist = abs(y - y_rib)
-                if rib_dist < 0.92:
+                if abs(y - y_rib) < 0.92:
                     set_dot(x, y, 2)
-                    continue
-                chladni = abs(
-                    c_mn_x * math.cos(mm * math.pi * ny * 0.5)
-                    - c_mm_x * math.cos(mn * math.pi * ny * 0.5)
-                )
-                if chladni < tol:
+                elif abs(c_mn_x * math.cos(mm * math.pi * ny * 0.5) - c_mm_x * math.cos(mn * math.pi * ny * 0.5)) < tol:
                     set_dot(x, y, 1)
-
-    lines = ["".join(chr(0x2800 + m) for m in row) for row in masks]
-    return lines, classes
+    return ["".join(chr(0x2800 + m) for m in row) for row in masks], classes
 
 
 def render_braille_wave(
-    cols: int,
-    rows: int,
-    mode_idx: int = 1,
-    phase: float = 0.65,
-    pct: float | None = None,
-    kind: str = "compute",
-    history: list[float] | None = None,
-    candidate: float | None = None,
+    cols: int, rows: int, mode_idx: int = 1, phase: float = 0.65, pct: float | None = None,
+    kind: str = "compute", history: list[float] | None = None, candidate: float | None = None,
 ) -> list[str]:
-    """Render a 2x4 Unicode Braille Chladni standing wave or 98-100% Evolve climb."""
-    lines, _ = _braille_wave_grid(
-        cols=cols,
-        rows=rows,
-        mode_idx=mode_idx,
-        phase=phase,
-        pct=pct,
-        kind=kind,
-        history=history,
-        candidate=candidate,
-    )
-    return lines
+    return _braille_wave_grid(cols=cols, rows=rows, mode_idx=mode_idx, phase=phase, pct=pct, kind=kind, history=history, candidate=candidate)[0]
 
 
 def render_vernier_line(width: int, pct: float | None) -> str:
-    """Render a crisp 98.0-100.0% vernier scale with floor 99.0% and goal 99.9% ticks."""
     w = max(16, width)
     chars = ["\u2500"] * w
-
-    def idx_of(v: float) -> int:
-        clamped = max(98.0, min(100.0, v))
-        return int(round(((clamped - 98.0) / 2.0) * (w - 1)))
-
-    floor_i = idx_of(FLOOR_PCT)
-    goal_i = idx_of(GOAL_PCT)
-    chars[0] = "\u251c"
-    chars[-1] = "\u2524"
-    chars[floor_i] = "\u2502"
-    chars[goal_i] = "\u2503"
+    idx_of = lambda v: int(round(((max(98.0, min(100.0, v)) - 98.0) / 2.0) * (w - 1)))
+    chars[0], chars[-1], chars[idx_of(FLOOR_PCT)], chars[idx_of(GOAL_PCT)] = "\u251c", "\u2524", "\u2502", "\u2503"
     if pct is not None and 98.0 <= pct <= 100.0:
         chars[idx_of(pct)] = "\u25c6"
     return "".join(chars)
@@ -1614,51 +1188,30 @@ def format_thermal_summary(t: ThermalInfo, is_apple: bool = True) -> tuple[str, 
     sys_s = f"{t.system_w:.1f}W" if t.system_w is not None else "n/a"
     hp_s = f"{t.heatpipe_w:.1f}W" if t.heatpipe_w is not None else "n/a"
     fans_s = ", ".join(f"{r} RPM" for r in t.fan_rpms) if t.fan_rpms else "n/a"
-    gpu_lbl = "heatpipe" if is_apple else "gpu"
-    return power_src, f"sys {sys_s} | {gpu_lbl} {hp_s}", fans_s
+    return power_src, f"sys {sys_s} | {'heatpipe' if is_apple else 'gpu'} {hp_s}", fans_s
 
 
 def _format_fleet_val(rec: FleetRecord) -> str:
     if rec.bw_gbs is not None:
         tag = " *SLC" if rec.slc else " DRAM"
-        if rec.roof_pct is not None:
-            return f"{rec.bw_gbs:.1f} GB/s ({rec.roof_pct:.1f}%){tag}"
-        return f"{rec.bw_gbs:.1f} GB/s{tag}"
-    if rec.roof_pct is not None:
-        return f"{rec.roof_pct:.1f}% Roof"
-    return "n/a"
-
-
-_ANSI_CSI_RE = re.compile(r"\x1b\[[0-9:;<=>?]*[ -/]*[@-~]")
+        return f"{rec.bw_gbs:.1f} GB/s ({rec.roof_pct:.1f}%){tag}" if rec.roof_pct is not None else f"{rec.bw_gbs:.1f} GB/s{tag}"
+    return f"{rec.roof_pct:.1f}% Roof" if rec.roof_pct is not None else "n/a"
 
 
 def _clip_line(line: str, width: int) -> str:
     if width <= 0:
         return ""
     if "\x1b[" not in line:
-        if len(line) <= width:
-            return line
-        if width <= 3:
-            return line[:width]
-        return line[: width - 1] + "\u2026"
-
-    vis_len = len(_ANSI_CSI_RE.sub("", line))
-    if vis_len <= width:
+        return line if len(line) <= width else (line[:width] if width <= 3 else line[:width - 1] + "\u2026")
+    if len(_ANSI_CSI_RE.sub("", line)) <= width:
         return line
-
-    limit = width if width <= 3 else width - 1
-    out: list[str] = []
-    seen_vis = 0
-    sgr_active = False
-    pos = 0
+    limit, out, seen_vis, sgr_active, pos = (width if width <= 3 else width - 1), [], 0, False, 0
     for match in _ANSI_CSI_RE.finditer(line):
         start, end = match.span()
         if start > pos:
-            chunk = line[pos:start]
-            if seen_vis < limit:
-                take = min(len(chunk), limit - seen_vis)
-                out.append(chunk[:take])
-                seen_vis += take
+            take = min(start - pos, limit - seen_vis)
+            out.append(line[pos:pos + take])
+            seen_vis += take
             if seen_vis >= limit:
                 break
         seq = match.group(0)
@@ -1666,13 +1219,8 @@ def _clip_line(line: str, width: int) -> str:
         if seq.endswith("m"):
             sgr_active = seq not in ("\x1b[0m", "\x1b[m")
         pos = end
-
     if seen_vis < limit and pos < len(line):
-        chunk = line[pos:]
-        take = min(len(chunk), limit - seen_vis)
-        out.append(chunk[:take])
-        seen_vis += take
-
+        out.append(line[pos:pos + min(len(line) - pos, limit - seen_vis)])
     if width > 3:
         out.append("\u2026")
     if sgr_active:
@@ -1680,227 +1228,129 @@ def _clip_line(line: str, width: int) -> str:
     return "".join(out)
 
 
-def render_once(
-    snap: Snapshot,
-    use_color: bool = False,
-    view: str = "overview",
-    width: int = 80,
-    theme: str = "auto",
-) -> str:
-    """Render a clean, non-interactive snapshot (works without a TTY)."""
-    use_color = use_color and not os.getenv("NO_COLOR")
-    wave_mode = live_wave_mode(snap)
-    palette = _palette(theme)
+def _clamp_window(sel: int, offset: int, count: int, vis: int) -> tuple[int, int]:
+    sel = max(0, min(sel, max(0, count - 1)))
+    if sel < offset:
+        offset = sel
+    elif sel >= offset + vis:
+        offset = sel - vis + 1
+    return sel, max(0, min(offset, max(0, count - vis)))
 
-    def styled(spans, height):
-        lines = [""] * height
-        offsets = [0] * height
+
+def _mesh_row_fields(n: dict[str, Any], drained: set[str] | None = None, stat_len: int = 8) -> tuple[str, str, str, str]:
+    nid = str(n.get("id") or "")
+    st = "DRAIN" if (drained and nid in drained) else str(n.get("status") or "")[:stat_len]
+    return _mesh_role_tag(str(n.get("role") or "")), _mesh_link_tag(n), st, str(n.get("active_model") or n.get("gpu") or n.get("os") or "--")
+
+
+def render_once(snap: Snapshot, use_color: bool = False, view: str = "overview", width: int = 80, theme: str = "auto") -> str:
+    use_color = use_color and not os.getenv("NO_COLOR")
+    wave_mode, palette = live_wave_mode(snap), _palette(theme)
+
+    def ansi(code: str, text: str) -> str:
+        if code in ("33;1", "32;1", "31;1", "90"):
+            code = f"38;5;{palette[{'33;1': C_ACCENT, '32;1': C_OK, '31;1': C_ERR, '90': C_DIM}[code] - 1]}"
+        return f"\033[{code}m{text}\033[0m" if use_color else text
+
+    def styled(spans: Any, height: int) -> list[str]:
+        lines, offsets = [""] * height, [0] * height
         for y, x, text, pair in spans:
             lines[y] += " " * (x - offsets[y]) + ansi(f"38;5;{palette[pair - 1]}", text)
             offsets[y] = x + len(text)
         return lines
 
-    def ansi(code: str, text: str) -> str:
-        if code in ("33;1", "32;1", "31;1", "90"):
-            pair = {"33;1": C_ACCENT, "32;1": C_OK, "31;1": C_ERR, "90": C_DIM}[code]
-            code = f"38;5;{palette[pair - 1]}"
-        return f"\033[{code}m{text}\033[0m" if use_color else text
-
     w = max(50, int(width))
-    compact = w < 80
-    view_norm = view if view in VALID_VIEWS else "overview"
+    compact, view_norm = (w < 80), (view if view in VALID_VIEWS else "overview")
     mn, mm = BRAILLE_WAVE_MODES[int(wave_mode) % len(BRAILLE_WAVE_MODES)]
-
-    vk = snap.vulkan
-    mem = snap.mem
-    is_metal = _is_metal_vk(vk)
-    is_apple = _is_apple_device(vk.device, vk.driver)
+    vk, mem = snap.vulkan, snap.mem
+    is_metal, is_apple = _is_metal_vk(vk), _is_apple_device(vk.device, vk.driver)
     power_src, watts_s, fans_s = format_thermal_summary(snap.thermal, is_apple=is_apple)
-    cm_tag = "MTL" if is_metal else ("0x6f" if is_apple else "CM")
-    coop_badge = "MTL:SIMD" if is_metal else f"{cm_tag}:{vk.coopmat_status}"
-    if is_metal or vk.coopmat_status == "ACTIVE":
-        coop_styled = ansi("32;1", coop_badge)
-    elif vk.coopmat_status == "READY":
-        coop_styled = ansi("33;1", coop_badge)
-    else:
-        coop_styled = ansi("90", coop_badge)
-
+    coop_badge = "MTL:SIMD" if is_metal else f"{'0x6f' if is_apple else 'CM'}:{vk.coopmat_status}"
+    coop_styled = ansi("32;1", coop_badge) if (is_metal or vk.coopmat_status == "ACTIVE") else ansi("33;1" if vk.coopmat_status == "READY" else "90", coop_badge)
     bw_s = f" ({vk.peak_bw_gbs:.1f} GB/s DRAM)" if vk.peak_bw_gbs else ""
-    nav_parts = []
-    for idx, vkey in enumerate(VALID_VIEWS, 1):
-        lbl = f"[{idx}]{VIEW_TITLES[vkey][:3]}" if compact else f"[{idx}] {VIEW_TITLES[vkey]}"
-        nav_parts.append(ansi("33;1", lbl) if vkey == view_norm else lbl)
-    nav_line = (" " if compact else "  ").join(nav_parts)
-
-    lines: list[str] = []
-    if not compact:
-        lines.extend(styled(banner_spans(20), 5))
-    brand = ansi("33;1", "\u25c6 SANDRUNES")
-    lines.append(
-        f"{brand}  {vk.device}{bw_s}  |  {coop_styled}  |  PWR:{power_src}"
+    nav_line = (" " if compact else "  ").join(
+        ansi("33;1", lbl) if vkey == view_norm else lbl
+        for idx, vkey in enumerate(VALID_VIEWS, 1)
+        for lbl in (f"[{idx}]{VIEW_TITLES[vkey][:3]}" if compact else f"[{idx}] {VIEW_TITLES[vkey]}",)
     )
-    lines.append(nav_line)
-    lines.append("\u2500" * w)
+    lines: list[str] = ([] if compact else styled(banner_spans(20), 5))
+    lines.extend([f"{ansi('33;1', chr(0x25c6) + ' SANDRUNES')}  {vk.device}{bw_s}  |  {coop_styled}  |  PWR:{power_src}", nav_line, "\u2500" * w])
+    used_ratio = (mem.used_gib / mem.total_gib) if mem.total_gib > 0 else 0.0
+    dirs_note = ", ".join(compact_path(d) for d in snap.model_dirs) if snap.model_dirs else "none found"
 
     if view_norm == "overview":
         roof_pct = snap.evolve.best_roof_pct
-        if compact:
-            roof_hdr = (
-                f"Roof {roof_pct:.1f}% | Floor {FLOOR_PCT:.1f}% | Goal {GOAL_PCT:.1f}%"
-                if roof_pct is not None
-                else (
-                    f"{vk.peak_bw_gbs:.1f} GB/s | Floor {FLOOR_PCT:.1f}% | Goal {GOAL_PCT:.1f}%"
-                    if vk.peak_bw_gbs
-                    else f"DRAM | Floor {FLOOR_PCT:.1f}% | Goal {GOAL_PCT:.1f}%"
-                )
-            )
+        if roof_pct is not None:
+            roof_hdr = f"Roof {roof_pct:.1f}% | Floor {FLOOR_PCT:.1f}% | Goal {GOAL_PCT:.1f}%" if compact else f"Roof {roof_pct:.1f}%  |  Floor {FLOOR_PCT:.1f}%  |  Goal {GOAL_PCT:.1f}%  |  DRAM"
+        elif vk.peak_bw_gbs:
+            roof_hdr = f"{vk.peak_bw_gbs:.1f} GB/s | Floor {FLOOR_PCT:.1f}% | Goal {GOAL_PCT:.1f}%" if compact else f"DRAM ref {vk.peak_bw_gbs:.1f} GB/s  |  Floor {FLOOR_PCT:.1f}%  |  Goal {GOAL_PCT:.1f}%"
         else:
-            roof_hdr = (
-                f"Roof {roof_pct:.1f}%  |  Floor {FLOOR_PCT:.1f}%  |  Goal {GOAL_PCT:.1f}%  |  DRAM"
-                if roof_pct is not None
-                else (
-                    f"DRAM ref {vk.peak_bw_gbs:.1f} GB/s  |  Floor {FLOOR_PCT:.1f}%  |  Goal {GOAL_PCT:.1f}%"
-                    if vk.peak_bw_gbs
-                    else f"Roof pending  |  Floor {FLOOR_PCT:.1f}%  |  Goal {GOAL_PCT:.1f}%  |  DRAM"
-                )
-            )
+            roof_hdr = f"DRAM | Floor {FLOOR_PCT:.1f}% | Goal {GOAL_PCT:.1f}%" if compact else f"Roof pending  |  Floor {FLOOR_PCT:.1f}%  |  Goal {GOAL_PCT:.1f}%  |  DRAM"
         lines.append(ansi("33;1", f"Standing Wave  MODE ({mn},{mm})  [2x4 Braille]"))
-        if compact:
-            lines.extend("  " + wl for wl in chladni(w - 4, 3, wave_mode, 20))
-        else:
-            lines.extend(styled(inspection(w, wave_mode, 20), 6))
-        lines.append(meters(snap, w))
-        vernier_w = max(16, w - 18)
-        lines.append(f"  98.0% {render_vernier_line(vernier_w, roof_pct)} 100.0%")
-        lines.append(f"  {roof_hdr}")
-        lines.append("\u2500" * w)
-
-        used_ratio = (mem.used_gib / mem.total_gib) if mem.total_gib > 0 else 0.0
+        lines.extend(("  " + wl for wl in chladni(w - 4, 3, wave_mode, 20)) if compact else styled(inspection(w, wave_mode, 20), 6))
+        lines.extend([meters(snap, w), f"  98.0% {render_vernier_line(max(16, w - 18), roof_pct)} 100.0%", f"  {roof_hdr}", "\u2500" * w])
         bar = braille_bar(used_ratio * 100.0, 10 if w <= 84 else 20)
-        mem_lbl = "UMA Mem  " if is_apple else "Memory   "
-        pwr_lbl = "macsmc   " if is_apple else "Thermal  "
         if is_metal:
             drv_line = f"  Metal    : {vk.device} ({vk.driver}, simdgroup={vk.subgroup_size})"
         elif vk.error and w <= 84:
             drv_line = f"  Vulkan   : {vk.driver} (API {vk.api}) [{vk.error}]"
         else:
-            drv_line = f"  Vulkan   : {vk.driver} (API {vk.api}, sg={vk.subgroup_size}, push_desc={'on' if vk.push_descriptor else 'off'})"
-            if vk.error:
-                drv_line += f" [{vk.error}]"
-        lines.append(drv_line)
-        if w <= 84:
-            lines.append(
-                f"  {mem_lbl}: [{bar}] {mem.available_gib:.2f} / {mem.total_gib:.2f} GiB avail "
-                f"(safe ~{mem.safe_budget_gib:.1f}G)"
-            )
-        else:
-            lines.append(
-                f"  {mem_lbl}: [{bar}] {mem.available_gib:.2f} / {mem.total_gib:.2f} GiB avail "
-                f"(safe ~{mem.safe_budget_gib:.1f} GiB | swap {mem.swap_used_gib:.2f}/{mem.swap_total_gib:.2f} GiB)"
-            )
-        lines.append(f"  {pwr_lbl}: {watts_s}  |  fans: {fans_s}")
-        lines.append("  " + _recommend_line_for(snap))
-
-        lines.append("")
-        svc_hdr = (
-            "Services (launchd / local processes)"
-            if sys.platform == "darwin"
-            else "Services (systemd --user: sandrune-* / llama*)"
-        )
-        lines.append(ansi("33;1", svc_hdr))
+            drv_line = f"  Vulkan   : {vk.driver} (API {vk.api}, sg={vk.subgroup_size}, push_desc={'on' if vk.push_descriptor else 'off'})" + (f" [{vk.error}]" if vk.error else "")
+        swap_s = f" GiB | swap {mem.swap_used_gib:.2f}/{mem.swap_total_gib:.2f} GiB" if w > 84 else "G"
+        lines.extend([
+            drv_line,
+            f"  {'UMA Mem  ' if is_apple else 'Memory   '}: [{bar}] {mem.available_gib:.2f} / {mem.total_gib:.2f} GiB avail (safe ~{mem.safe_budget_gib:.1f}{swap_s})",
+            f"  {'macsmc   ' if is_apple else 'Thermal  '}: {watts_s}  |  fans: {fans_s}",
+            "  " + _recommend_line_for(snap), "",
+            ansi("33;1", "Services (launchd / local processes)" if sys.platform == "darwin" else "Services (systemd --user: sandrune-* / llama*)"),
+        ])
         if snap.units:
             for u in snap.units:
                 state = f"{u.active}/{u.sub}"
                 color = "32" if u.sub == "running" else ("31" if u.active == "failed" else "33")
-                desc = f" -- {u.description}" if u.description else ""
-                lines.append(f"  {ansi(color, f'{state:16s}')} {u.name}{desc}")
+                lines.append(f"  {ansi(color, f'{state:16s}')} {u.name}{' -- ' + u.description if u.description else ''}")
         else:
             lines.append("  (no sandrune-* or llama* systemd user units found)")
-
-        lines.append("")
-        dirs_note = ", ".join(compact_path(d) for d in snap.model_dirs) if snap.model_dirs else "none found"
-        lines.append(ansi("33;1", f"Local Models ({len(snap.models)})") + f"  [{dirs_note}]")
+        lines.extend(["", ansi("33;1", f"Local Models ({len(snap.models)})") + f"  [{dirs_note}]"])
         if snap.models:
+            tag_colors = {"FITS_CLEAN": "32", "TIGHT_CGROUP": "33", "OOM_RISK": "31", "ADDON": "35"}
             for m in snap.models[:8]:
-                tag_color = {"FITS_CLEAN": "32", "TIGHT_CGROUP": "33", "OOM_RISK": "31", "ADDON": "35"}.get(m.tag, "37")
-                shard = f" {m.shards_note}" if m.shards_note else ""
-                lines.append(
-                    f"  {m.size_gib:6.2f} GiB  {ansi(tag_color, f'{m.tag:12s}')}  {m.display_name}{shard}"
-                )
+                lines.append(f"  {m.size_gib:6.2f} GiB  {ansi(tag_colors.get(m.tag, '37'), f'{m.tag:12s}')}  {m.display_name}{' ' + m.shards_note if m.shards_note else ''}")
         else:
             lines.append("  (no .gguf / .kloop / .keng models found)")
-
     elif view_norm == "models":
-        used_ratio = (mem.used_gib / mem.total_gib) if mem.total_gib > 0 else 0.0
-        bar_w = max(14, min(36, w - 34))
-        lines.append(ansi("33;1", "Models  Memory Budget"))
-        lines.append(
-            f"  Available: {mem.available_gib:.2f} / {mem.total_gib:.2f} GiB  "
-            f"(safe budget ~{mem.safe_budget_gib:.1f} GiB)"
-        )
-        lines.append(f"  [{braille_bar(used_ratio * 100.0, bar_w)}] {used_ratio * 100.0:5.1f}% used")
-        dirs_note = ", ".join(compact_path(d) for d in snap.model_dirs) if snap.model_dirs else "none found"
-        lines.append(f"  Dirs: {dirs_note}")
-        lines.append("\u2500" * w)
+        lines.extend([
+            ansi("33;1", "Models  Memory Budget"),
+            f"  Available: {mem.available_gib:.2f} / {mem.total_gib:.2f} GiB  (safe budget ~{mem.safe_budget_gib:.1f} GiB)",
+            f"  [{braille_bar(used_ratio * 100.0, max(14, min(36, w - 34)))}] {used_ratio * 100.0:5.1f}% used",
+            f"  Dirs: {dirs_note}", "\u2500" * w,
+        ])
         if snap.models:
             lines.append(f"  {'SIZE':>9s}  {'FIT':<12s}  MODEL")
-            for m in snap.models:
-                shard = f" {m.shards_note}" if m.shards_note else ""
-                lines.append(f"  {m.size_gib:6.2f} GiB  {m.tag:<12s}  {m.display_name}{shard}")
+            lines.extend(f"  {m.size_gib:6.2f} GiB  {m.tag:<12s}  {m.display_name}{' ' + m.shards_note if m.shards_note else ''}" for m in snap.models)
         else:
-            lines.append("  No .gguf / .kloop / .keng models found.")
-            lines.append("  Set SANDRUNES_MODELS_DIR or pass --models-dir DIR.")
-
+            lines.extend(["  No .gguf / .kloop / .keng models found.", "  Set SANDRUNES_MODELS_DIR or pass --models-dir DIR."])
     elif view_norm == "fleet":
-        lines.append(ansi("33;1", f"Fleet  Memory Bandwidth ({len(snap.fleet)} machines)"))
-        if compact:
-            bar_w = 8
-            lines.append(f"  {'Machine':<12s} {'Kern':<5s} {'0':<1s}{' ' * max(1, bar_w - 4)}{'250':>3s} Rate")
-        else:
-            bar_w = 24
-            lines.append(f"  {'Machine':<16s} {'Kernel':<7s} {'0':<1s}{' ' * max(1, bar_w - 4)}{'250':>3s}  Rate")
-        lines.append("\u2500" * w)
+        bar_w = 8 if compact else 24
+        lines.extend([
+            ansi("33;1", f"Fleet  Memory Bandwidth ({len(snap.fleet)} machines)"),
+            f"  {'Machine':<12s} {'Kern':<5s} {'0':<1s}{' ' * max(1, bar_w - 4)}{'250':>3s} Rate" if compact else f"  {'Machine':<16s} {'Kernel':<7s} {'0':<1s}{' ' * max(1, bar_w - 4)}{'250':>3s}  Rate",
+            "\u2500" * w,
+        ])
         for rec in snap.fleet:
-            pct_bar = min(100.0, (rec.bw_gbs / 250.0) * 100.0) if rec.bw_gbs is not None else 0.0
-            b_str = braille_bar(pct_bar, bar_w)
+            b_str = braille_bar(min(100.0, (rec.bw_gbs / 250.0) * 100.0) if rec.bw_gbs is not None else 0.0, bar_w)
             val_s = _format_fleet_val(rec)
-            if compact:
-                lines.append(f"  {rec.short[:12]:<12s} {rec.kernel[:5]:<5s} {b_str} {val_s}")
-            else:
-                lines.append(f"  {rec.short:<16s} {rec.kernel:<7s} {b_str}  {val_s}")
-        lines.append("\u2500" * w)
-        if compact:
-            lines.append("  *SLC=cache-assisted; DRAM=reference bus.")
-        else:
-            lines.append("  *SLC marks effective rates assisted by system-level cache; DRAM marks reference bus.")
-
+            lines.append(f"  {rec.short[:12]:<12s} {rec.kernel[:5]:<5s} {b_str} {val_s}" if compact else f"  {rec.short:<16s} {rec.kernel:<7s} {b_str}  {val_s}")
+        lines.extend(["\u2500" * w, "  *SLC=cache-assisted; DRAM=reference bus." if compact else "  *SLC marks effective rates assisted by system-level cache; DRAM marks reference bus."])
     elif view_norm == "evolve":
         ev = snap.evolve
         lines.append(ansi("33;1", "Evolve  Magnified 98.0-100.0% Climb"))
-        wave_cols = max(24, w - 4)
-        wave_rows = 4 if not compact else 3
-        wave_lines = render_braille_wave(
-            cols=wave_cols,
-            rows=wave_rows,
-            mode_idx=wave_mode,
-            phase=0.65,
-            pct=ev.best_roof_pct,
-            kind="evolve",
-            history=ev.climb_history if ev.climb_history else None,
-            candidate=ev.best_roof_pct,
-        )
-        lines.extend("  " + wl for wl in wave_lines)
-        vernier_w = max(16, w - 18)
-        lines.append(f"  98.0% {render_vernier_line(vernier_w, ev.best_roof_pct)} 100.0%")
-        lines.append(f"  Floor {FLOOR_PCT:.1f}%  |  Goal {GOAL_PCT:.1f}%  |  2x4 Braille climb")
-        lines.append("\u2500" * w)
+        lines.extend("  " + wl for wl in render_braille_wave(max(24, w - 4), 3 if compact else 4, wave_mode, 0.65, ev.best_roof_pct, "evolve", ev.climb_history or None, ev.best_roof_pct))
+        lines.extend([f"  98.0% {render_vernier_line(max(16, w - 18), ev.best_roof_pct)} 100.0%", f"  Floor {FLOOR_PCT:.1f}%  |  Goal {GOAL_PCT:.1f}%  |  2x4 Braille climb", "\u2500" * w])
         if ev.has_runs:
             lines.append(f"  Receipts : {ev.receipt_count} (latest: {ev.latest_source})")
             if ev.total_candidates > 0:
-                lines.append(
-                    f"  Archive  : {ev.total_candidates} candidates "
-                    f"({ev.eligible_candidates} eligible, {ev.failing_candidates} failing)"
-                )
+                lines.append(f"  Archive  : {ev.total_candidates} candidates ({ev.eligible_candidates} eligible, {ev.failing_candidates} failing)")
             if ev.replay_coverage is not None or ev.held_out_coverage is not None:
                 rc = f"{ev.replay_coverage * 100.0:.1f}%" if ev.replay_coverage is not None else "n/a"
                 hc = f"{ev.held_out_coverage * 100.0:.1f}%" if ev.held_out_coverage is not None else "n/a"
@@ -1910,78 +1360,47 @@ def render_once(
             if ev.best_speedup_pct is not None:
                 lines.append(f"  Best Win : +{ev.best_speedup_pct:.2f}% ({ev.best_regime})")
             if ev.best_roof_pct is not None:
-                delta_floor = ev.best_roof_pct - FLOOR_PCT
-                delta_goal = GOAL_PCT - ev.best_roof_pct
-                lines.append(
-                    f"  Roof     : {ev.best_roof_pct:.2f}% "
-                    f"(floor {delta_floor:+.2f} pt, to goal {delta_goal:.2f} pt)"
-                )
+                lines.append(f"  Roof     : {ev.best_roof_pct:.2f}% (floor {ev.best_roof_pct - FLOOR_PCT:+.2f} pt, to goal {GOAL_PCT - ev.best_roof_pct:.2f} pt)")
             for ent in ev.entries[:5]:
-                sp_s = f"+{ent.speedup_pct:.1f}%" if ent.speedup_pct is not None else (
-                    f"{ent.roof_pct:.1f}%" if ent.roof_pct is not None else ent.note
-                )
+                sp_s = f"+{ent.speedup_pct:.1f}%" if ent.speedup_pct is not None else (f"{ent.roof_pct:.1f}%" if ent.roof_pct is not None else ent.note)
                 lines.append(f"    - {ent.regime}  [{sp_s}] ({ent.source})")
         else:
-            lines.append("  No live evolution receipts found yet.")
-            lines.append("  Checked: ~/.cache/sandrune/ and tools/sandrune/evolve/receipts/")
-            lines.append("  Run `python3 -m tools.sandrune.evolve` to generate receipts.")
-
+            lines.extend(["  No live evolution receipts found yet.", "  Checked: ~/.cache/sandrune/ and tools/sandrune/evolve/receipts/", "  Run `python3 -m tools.sandrune.evolve` to generate receipts."])
     elif view_norm == "mesh":
         md = snap.mesh or {}
-        c = md.get("counts") or {}
-        ts = md.get("tailscale") or {}
-        nodes = _filter_mesh_nodes(md, "all")
-        lines.append(ansi("33;1", f"Mesh  Tailnet {ts.get('online_count',0)}/{ts.get('total_count',0)} | {c.get('serving',0)} srv | {c.get('standby',0)} sby | {c.get('client_only',0)} cli"))
-        lines.append(f"  {'ROLE':4s} {'NAME':14s} {'LINK':4s} {'STATUS':8s} {'MODEL / HW'}")
-        lines.append("\u2500" * w)
+        c, ts, nodes = md.get("counts") or {}, md.get("tailscale") or {}, _filter_mesh_nodes(md, "all")
+        lines.extend([
+            ansi("33;1", f"Mesh  Tailnet {ts.get('online_count',0)}/{ts.get('total_count',0)} | {c.get('serving',0)} srv | {c.get('standby',0)} sby | {c.get('client_only',0)} cli"),
+            f"  {'ROLE':4s} {'NAME':14s} {'LINK':4s} {'STATUS':8s} {'MODEL / HW'}", "\u2500" * w,
+        ])
         if nodes:
             for n in nodes[:12]:
-                rt = _mesh_role_tag(str(n.get("role") or ""))
-                lt = _mesh_link_tag(n)
-                st = str(n.get("status") or "")[:8]
-                det = str(n.get("active_model") or n.get("gpu") or n.get("os") or "--")
+                rt, lt, st, det = _mesh_row_fields(n)
                 lines.append(f"  {rt:<4s} {str(n.get('name',''))[:14]:<14s} {lt:<4s} {st:<8s} {det}")
         else:
             lines.append("  No mesh nodes discovered yet. Start `sandrunes node`.")
-        lines.append("\u2500" * w)
-        lines.append("  Keys: [f] filter [Enter] chat [s] split [x] drain")
-
+        lines.extend(["\u2500" * w, "  Keys: [f] filter [Enter] chat [s] split [x] drain"])
     elif view_norm == "chat":
-        peer_env = (os.environ.get("SANDRUNES_MESH_PEER") or os.environ.get("SANDRUNE_MESH_PEER") or "").strip()
-        target = peer_env or (os.environ.get("SANDRUNES_SERVER_URL") or os.environ.get("SANDRUNE_SERVER_URL") or "http://127.0.0.1:8080")
-        lines.append(ansi("33;1", "Chat  Local & Mesh Prompt Workbench"))
-        lines.append(f"  Target   : {target}")
-        lines.append(f"  Services : {len(snap.units)} active  |  Models: {len(snap.models)} local")
-        lines.append("  CLI Chat : sandrunes chat")
-        lines.append("\u2500" * w)
-        lines.append("  Press [Enter] or [i] in interactive mode to open prompt composer.")
-        lines.append("  Keys: [Enter]/[i] prompt  [v] voice  [c] code recipes  [4] Mesh")
-
-    lines.append("\u2500" * w)
-    lines.append(
-        "Keys: [1-6] view   [p] pause  [c] code  [v] voice  [?] help  [q] quit"
-    )
+        target = _sr_env("MESH_PEER") or _sr_env("SERVER_URL", "http://127.0.0.1:8080")
+        lines.extend([
+            ansi("33;1", "Chat  Local & Mesh Prompt Workbench"), f"  Target   : {target}",
+            f"  Services : {len(snap.units)} active  |  Models: {len(snap.models)} local", "  CLI Chat : sandrunes chat",
+            "\u2500" * w, "  Press [Enter] or [i] in interactive mode to open prompt composer.",
+            "  Keys: [Enter]/[i] prompt  [v] voice  [c] code recipes  [4] Mesh",
+        ])
+    lines.extend(["\u2500" * w, "Keys: [1-6] view   [p] pause  [c] code  [v] voice  [?] help  [q] quit"])
     return _terminal_text("\n".join(_clip_line(line, w) for line in lines))
 
 
-# -----------------------------------------------------------------------------
-# Curses TUI renderer (Lithographic Cymatics aesthetic)
-# -----------------------------------------------------------------------------
-
-def _palette(theme, colors=256):
+def _palette(theme: str, colors: int = 256) -> tuple[int, ...]:
     if theme == "auto":
-        bg = os.getenv("COLORFGBG", "").split(";")[-1]
-        theme = "light" if bg in ("7", "15", "230", "231", "255") else "dark"
+        theme = "light" if os.getenv("COLORFGBG", "").split(";")[-1] in ("7", "15", "230", "231", "255") else "dark"
     if colors < 256:
         return (6, 2, 3, 1, 6, 0, 7, 4, 6, 3) if theme == "light" else (6, 2, 3, 1, 7, 7, 0, 7, 6, 3)
-    if theme == "light":
-        # Sun-Bleached Silica Gypsum & Prussian Kyanite Photomask (distinct OK/WARN/ERR/ACCENT)
-        return (24, 29, 58, 125, 23, 239, 231, 234, 24, 58)
-    # Kyanite Dichroic Obsidian: Petrol (80), Celadon (79), Chartreuse (191), Coral Fault (210), Quartz (187)
-    return (80, 79, 191, 210, 187, 247, 232, 230, 44, 191)
+    return (24, 29, 58, 125, 23, 239, 231, 234, 24, 58) if theme == "light" else (80, 79, 191, 210, 187, 247, 232, 230, 44, 191)
 
 
-def init_colors(theme="auto") -> None:
+def init_colors(theme: str = "auto") -> None:
     if not HAS_CURSES or os.getenv("NO_COLOR") or not curses.has_colors():
         return
     curses.start_color()
@@ -2000,14 +1419,11 @@ def init_colors(theme="auto") -> None:
 
 def safe_addstr(win: curses.window, y: int, x: int, text: str, attr: int = 0) -> None:
     h, w = win.getmaxyx()
-    if y < 0 or y >= h or x < 0 or x >= w:
-        return
     avail = w - x - (1 if y == h - 1 else 0)
-    if avail <= 0:
+    if y < 0 or y >= h or x < 0 or x >= w or avail <= 0:
         return
     clipped = _terminal_text(text[:avail])
     if not clipped.isascii():
-        # A double-width glyph can reach the reserved cell after character clipping.
         for i, char in enumerate(clipped):
             avail -= 2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
             if avail < 0:
@@ -2019,186 +1435,85 @@ def safe_addstr(win: curses.window, y: int, x: int, text: str, attr: int = 0) ->
         pass
 
 
-def draw_box(
-    win: curses.window,
-    y: int,
-    x: int,
-    h: int,
-    w: int,
-    title: str = "",
-    border_attr: int = 0,
-    title_attr: int = 0,
-) -> None:
+def draw_box(win: curses.window, y: int, x: int, h: int, w: int, title: str = "", border_attr: int = 0, title_attr: int = 0) -> None:
     max_h, max_w = win.getmaxyx()
     if h < 2 or w < 4 or y >= max_h or x >= max_w:
         return
-    w = min(w, max_w - x)
-    h = min(h, max_h - y)
+    w, h = min(w, max_w - x), min(h, max_h - y)
     if h < 2 or w < 4:
         return
-
-    top = "\u250c" + "\u2500" * (w - 2) + "\u2510"
-    bot = "\u2514" + "\u2500" * (w - 2) + "\u2518"
-    safe_addstr(win, y, x, top, border_attr)
-    safe_addstr(win, y + h - 1, x, bot, border_attr)
+    safe_addstr(win, y, x, "\u250c" + "\u2500" * (w - 2) + "\u2510", border_attr)
+    safe_addstr(win, y + h - 1, x, "\u2514" + "\u2500" * (w - 2) + "\u2518", border_attr)
     for row in range(y + 1, y + h - 1):
         safe_addstr(win, row, x, "\u2502", border_attr)
         safe_addstr(win, row, x + w - 1, "\u2502", border_attr)
     if title:
-        t = f"[ {title} ]"
-        if len(t) < w - 4:
-            safe_addstr(win, y, x + 2, t, title_attr or border_attr)
-        else:
-            t_short = f" {title} "
-            if len(t_short) < w - 4:
-                safe_addstr(win, y, x + 2, t_short, title_attr or border_attr)
+        for t in (f"[ {title} ]", f" {title} "):
+            if len(t) < w - 4:
+                safe_addstr(win, y, x + 2, t, title_attr or border_attr)
+                break
 
 
 def tag_attr(tag: str) -> int:
     if not HAS_CURSES or curses is None:
         return 0
-    if tag == "FITS_CLEAN":
-        return curses.color_pair(C_OK) | curses.A_BOLD
-    if tag == "TIGHT_CGROUP":
-        return curses.color_pair(C_WARN) | curses.A_BOLD
-    if tag == "OOM_RISK":
-        return curses.color_pair(C_ERR) | curses.A_BOLD
-    if tag == "ADDON":
-        return curses.color_pair(C_META)
-    return curses.A_NORMAL
+    return {
+        "FITS_CLEAN": curses.color_pair(C_OK) | curses.A_BOLD,
+        "TIGHT_CGROUP": curses.color_pair(C_WARN) | curses.A_BOLD,
+        "OOM_RISK": curses.color_pair(C_ERR) | curses.A_BOLD,
+        "ADDON": curses.color_pair(C_META),
+    }.get(tag, curses.A_NORMAL)
 
 
 def draw_popup(stdscr: curses.window, title: str, body: str, scroll: int) -> int:
     h, w = stdscr.getmaxyx()
-    pw = max(30, min(w - 4, 96))
-    ph = max(10, min(h - 4, 28))
-    py = max(1, (h - ph) // 2)
-    px = max(1, (w - pw) // 2)
-
-    inner_w = max(10, pw - 4)
-    inner_h = max(3, ph - 3)
-
-    wrapped: list[str] = []
-    for raw in body.splitlines() or [""]:
-        if len(raw) <= inner_w:
-            wrapped.append(raw)
-        else:
-            pos = 0
-            while pos < len(raw):
-                wrapped.append(raw[pos:pos + inner_w])
-                pos += inner_w
-
-    max_scroll = max(0, len(wrapped) - inner_h)
-    scroll = max(0, min(scroll, max_scroll))
-
+    pw, ph = max(30, min(w - 4, 96)), max(10, min(h - 4, 28))
+    py, px, inner_w, inner_h = max(1, (h - ph) // 2), max(1, (w - pw) // 2), max(10, pw - 4), max(3, ph - 3)
+    wrapped = [raw[pos:pos + inner_w] for raw in (body.splitlines() or [""]) for pos in range(0, max(1, len(raw)), inner_w)]
+    scroll = max(0, min(scroll, max(0, len(wrapped) - inner_h)))
     for r in range(py, py + ph):
         safe_addstr(stdscr, r, px, " " * pw, curses.A_NORMAL)
-
-    draw_box(
-        stdscr,
-        py,
-        px,
-        ph,
-        pw,
-        title=title,
-        border_attr=curses.color_pair(C_ACCENT) | curses.A_BOLD,
-        title_attr=curses.color_pair(C_ACCENT) | curses.A_BOLD,
-    )
-
-    visible = wrapped[scroll:scroll + inner_h]
-    for idx, line in enumerate(visible):
+    accent = curses.color_pair(C_ACCENT) | curses.A_BOLD
+    draw_box(stdscr, py, px, ph, pw, title=title, border_attr=accent, title_attr=accent)
+    for idx, line in enumerate(wrapped[scroll:scroll + inner_h]):
         safe_addstr(stdscr, py + 1 + idx, px + 2, line, curses.A_NORMAL)
-
     footer = f" [j/k] scroll ({scroll + 1}-{min(len(wrapped), scroll + inner_h)}/{len(wrapped)})  [Esc/q] close "
-    safe_addstr(
-        stdscr,
-        py + ph - 1,
-        px + max(2, pw - len(footer) - 2),
-        footer[: max(0, pw - 4)],
-        curses.color_pair(C_DIM),
-    )
+    safe_addstr(stdscr, py + ph - 1, px + max(2, pw - len(footer) - 2), footer[:max(0, pw - 4)], curses.color_pair(C_DIM))
     return scroll
 
 
 def _draw_braille_widget(
-    stdscr: curses.window,
-    y: int,
-    x: int,
-    h: int,
-    w: int,
-    title: str,
-    footer_left: str,
-    footer_right: str,
-    mode_idx: int,
-    phase: float,
-    pct: float | None,
-    kind: str,
-    history: list[float] | None = None,
-    candidate: float | None = None,
+    stdscr: curses.window, y: int, x: int, h: int, w: int, title: str, footer_left: str, footer_right: str,
+    mode_idx: int, phase: float, pct: float | None, kind: str, history: list[float] | None = None, candidate: float | None = None,
 ) -> None:
     if h < 4 or w < 14:
         return
-    dim = curses.color_pair(C_DIM)
-    accent = curses.color_pair(C_ACCENT)
-    bright = curses.color_pair(C_WAVE_BRIGHT) | curses.A_BOLD
+    dim, accent, bright = curses.color_pair(C_DIM), curses.color_pair(C_ACCENT), curses.color_pair(C_WAVE_BRIGHT) | curses.A_BOLD
     draw_box(stdscr, y, x, h, w, title=title, border_attr=dim, title_attr=accent | curses.A_BOLD)
-
     inner_w = max(4, w - 4)
-    wave_rows = max(1, h - 3)
-    wlines, wclasses = _braille_wave_grid(
-        cols=inner_w,
-        rows=wave_rows,
-        mode_idx=mode_idx,
-        phase=phase,
-        pct=pct,
-        kind=kind,
-        history=history,
-        candidate=candidate,
-    )
+    wlines, wclasses = _braille_wave_grid(inner_w, max(1, h - 3), mode_idx, phase, pct, kind, history, candidate)
     for r_idx, line in enumerate(wlines):
-        row_y = y + 1 + r_idx
-        row_cls = wclasses[r_idx]
-        # Draw contiguous runs by class to minimize curses calls
-        start = 0
-        n = len(line)
+        row_cls, start, n = wclasses[r_idx], 0, len(line)
         while start < n:
-            cls = row_cls[start]
-            end = start + 1
+            cls, end = row_cls[start], start + 1
             while end < n and row_cls[end] == cls:
                 end += 1
-            attr = bright if cls == 2 else (accent if cls == 1 else dim)
-            safe_addstr(stdscr, row_y, x + 2 + start, line[start:end], attr)
+            safe_addstr(stdscr, y + 1 + r_idx, x + 2 + start, line[start:end], bright if cls == 2 else (accent if cls == 1 else dim))
             start = end
-
-    foot_y = y + h - 2
-    if foot_y > y:
-        safe_addstr(stdscr, foot_y, x + 2, _clip_line(footer_left, inner_w), dim)
+    if y + h - 2 > y:
+        safe_addstr(stdscr, y + h - 2, x + 2, _clip_line(footer_left, inner_w), dim)
         if footer_right and len(footer_right) + len(footer_left) + 2 < inner_w:
-            rx = x + w - 2 - len(footer_right)
-            safe_addstr(stdscr, foot_y, rx, footer_right, accent)
+            safe_addstr(stdscr, y + h - 2, x + w - 2 - len(footer_right), footer_right, accent)
 
 
 def draw_dashboard(
-    stdscr: curses.window,
-    snap: Snapshot,
-    selected: int,
-    list_offset: int,
-    status_msg: str,
-    view: str = "overview",
-    wave_mode: int | None = None,
-    phase: float = 0.65,
-    candidate_pct: float = 99.7,
-    paused: bool = False,
-    previous: int | None = None,
-    blend: float = 1.0,
-    mesh_filter: str = "all",
-    drained_ids: set[str] | None = None,
-    cm: CodeModeState | None = None,
-    model_drawer_open: bool = False,
+    stdscr: curses.window, snap: Snapshot, selected: int, list_offset: int, status_msg: str,
+    view: str = "overview", wave_mode: int | None = None, phase: float = 0.65, candidate_pct: float = 99.7,
+    paused: bool = False, previous: int | None = None, blend: float = 1.0, mesh_filter: str = "all",
+    drained_ids: set[str] | None = None, cm: CodeModeState | None = None, model_drawer_open: bool = False,
 ) -> int:
     stdscr.erase()
-    if wave_mode is None:
-        wave_mode = live_wave_mode(snap)
+    wave_mode = live_wave_mode(snap) if wave_mode is None else wave_mode
     h, w = stdscr.getmaxyx()
     if h < 14 or w < 50:
         safe_addstr(stdscr, 0, 0, "\u25c6 SANDRUNES -- terminal too small (need >= 50x14)", curses.color_pair(C_WARN))
@@ -2206,74 +1521,52 @@ def draw_dashboard(
         stdscr.refresh()
         return list_offset
 
-    compact = w < 80
-    wide = w >= 100
+    compact, wide = (w < 80), (w >= 100)
     view_norm = view if view in VALID_VIEWS else "overview"
     accent = curses.color_pair(C_ACCENT)
-    accent_b = accent | curses.A_BOLD
-    dim = curses.color_pair(C_DIM)
-
-    vk = snap.vulkan
-    mem = snap.mem
-    is_metal = _is_metal_vk(vk)
-    is_apple = _is_apple_device(vk.device, vk.driver)
+    accent_b, dim = (accent | curses.A_BOLD), curses.color_pair(C_DIM)
+    vk, mem = snap.vulkan, snap.mem
+    is_metal, is_apple = _is_metal_vk(vk), _is_apple_device(vk.device, vk.driver)
     power_src, watts_s, fans_s = format_thermal_summary(snap.thermal, is_apple=is_apple)
     cm_tag = "MTL" if is_metal else ("0x6f" if is_apple else "CM")
     mn, mm = BRAILLE_WAVE_MODES[int(wave_mode) % len(BRAILLE_WAVE_MODES)]
+    used_ratio = (mem.used_gib / mem.total_gib) if mem.total_gib > 0 else 0.0
 
-    # -- Row 0: Header Bar ----------------------------------------------------
+    # Header + View Navigation
     bw_s = f" ({vk.peak_bw_gbs:.0f} GB/s)" if (vk.peak_bw_gbs and not compact) else ""
     frame = phase * 6
-    header_y = 5 if not compact and h > 26 and view_norm == "overview" else 0
+    header_y = 5 if (not compact and h > 26 and view_norm == "overview") else 0
     if header_y:
         for y, x, text, pair in banner_spans(frame):
             safe_addstr(stdscr, y, (w - len(WORDMARK[0])) // 2 + x, text, curses.color_pair(pair))
-    dev_s = _clip_line(vk.device, 14 if compact else (34 if wide else 24))
-    title_left = f"\u25c6 SANDRUNES  {dev_s}{bw_s}"
+    title_left = f"\u25c6 SANDRUNES  {_clip_line(vk.device, 14 if compact else (34 if wide else 24))}{bw_s}"
     safe_addstr(stdscr, header_y, 1, title_left, accent_b)
-
     coop_label = "[MTL:SIMD]" if is_metal else f"[{cm_tag}:{vk.coopmat_status}]"
-    coop_attr = (
-        curses.color_pair(C_OK) | curses.A_BOLD
-        if (is_metal or vk.coopmat_status == "ACTIVE")
-        else (curses.color_pair(C_WARN) | curses.A_BOLD if vk.coopmat_status == "READY" else dim)
-    )
+    coop_attr = (curses.color_pair(C_OK) | curses.A_BOLD) if (is_metal or vk.coopmat_status == "ACTIVE") else ((curses.color_pair(C_WARN) | curses.A_BOLD) if vk.coopmat_status == "READY" else dim)
     pwr_label = f"[{power_src}]"
-    pwr_attr = curses.color_pair(C_OK) if power_src == "AC" else curses.color_pair(C_WARN)
-    right_w_hdr = len(coop_label) + 1 + len(pwr_label)
-    right_x = max(len(title_left) + 2, w - right_w_hdr - 1)
-    safe_addstr(stdscr, header_y, right_x, coop_label, coop_attr)
-    safe_addstr(stdscr, header_y, right_x + len(coop_label) + 1, pwr_label, pwr_attr)
+    rx = max(len(title_left) + 2, w - len(coop_label) - len(pwr_label) - 2)
+    safe_addstr(stdscr, header_y, rx, coop_label, coop_attr)
+    safe_addstr(stdscr, header_y, rx + len(coop_label) + 1, pwr_label, curses.color_pair(C_OK if power_src == "AC" else C_WARN))
 
-    # -- Row 1: View Navigation Bar -------------------------------------------
     nx = 1
     for idx, vkey in enumerate(VALID_VIEWS, 1):
-        if w < 64:
-            label = f"{idx}:{VIEW_TITLES[vkey][:3]} "
-        elif w < 88:
-            label = f" {idx}:{VIEW_TITLES[vkey][:4]} "
-        else:
-            label = f" {idx} {VIEW_TITLES[vkey]} "
-        is_act = vkey == view_norm
-        attr = (curses.color_pair(C_SELECT) | curses.A_BOLD) if is_act else dim
-        safe_addstr(stdscr, header_y + 1, nx, label, attr)
+        label = f"{idx}:{VIEW_TITLES[vkey][:3]} " if w < 64 else (f" {idx}:{VIEW_TITLES[vkey][:4]} " if w < 88 else f" {idx} {VIEW_TITLES[vkey]} ")
+        safe_addstr(stdscr, header_y + 1, nx, label, (curses.color_pair(C_SELECT) | curses.A_BOLD) if vkey == view_norm else dim)
         nx += len(label) + (0 if w < 64 else 1)
     if not compact:
         mode_tag = f"MODE ({mn},{mm})  2x4 Braille"
         if nx + len(mode_tag) + 2 < w:
             safe_addstr(stdscr, header_y + 1, w - len(mode_tag) - 1, mode_tag, dim)
 
-    body_top = header_y + 2
-    body_bot = h - 1
+    body_top, body_bot = header_y + 2, h - 1
     body_h = max(6, body_bot - body_top)
 
     if view_norm == "overview":
+        drv_short = f"{vk.driver} simd=32" if is_metal else (f"{vk.driver} VK {vk.api}" if not vk.error else vk.error)
         if h <= 26:
-            # Compact 80x24 layout: <= 2 header rows + 2 summary rows -> model & peer rows visible.
+            # Compact 80x24 layout: <= 2 header rows + 3 summary rows -> model & service rows visible.
             safe_addstr(stdscr, body_top, 0, meters(snap, w), curses.color_pair(C_OK))
-            drv_short = f"{vk.driver} simd=32" if is_metal else (f"{vk.driver} VK {vk.api}" if not vk.error else vk.error)
-            sum_line = f" Mem {mem.available_gib:.1f}/{mem.total_gib:.1f}G (safe ~{mem.safe_budget_gib:.1f}G) | {watts_s} | {drv_short}"
-            safe_addstr(stdscr, body_top + 1, 0, _clip_line(sum_line, w - 1), curses.A_NORMAL)
+            safe_addstr(stdscr, body_top + 1, 0, _clip_line(f" Mem {mem.available_gib:.1f}/{mem.total_gib:.1f}G (safe ~{mem.safe_budget_gib:.1f}G) | {watts_s} | {drv_short}", w - 1), curses.A_NORMAL)
             safe_addstr(stdscr, body_top + 2, 1, _clip_line(_recommend_line_for(snap), w - 2), accent)
             rem_y = body_top + 3
         else:
@@ -2284,148 +1577,97 @@ def draw_dashboard(
                 safe_addstr(stdscr, body_top + 6, 0, meters(snap, w), curses.color_pair(C_OK))
             else:
                 wave_h = 5
-                roof_pct = snap.evolve.best_roof_pct
-                roof = f"Roof {roof_pct:.1f}%" if roof_pct is not None else "Roof pending"
-                footer = f"{roof} | Floor {FLOOR_PCT:.1f}% | Goal {GOAL_PCT:.1f}%"
+                roof = f"Roof {snap.evolve.best_roof_pct:.1f}%" if snap.evolve.best_roof_pct is not None else "Roof pending"
                 draw_box(stdscr, body_top, 0, wave_h, w, f"Standing Wave  MODE ({mn},{mm})", dim, accent_b)
                 for y, line in enumerate(chladni(w - 4, wave_h - 3, wave_mode, frame, previous, blend)):
                     safe_addstr(stdscr, body_top + 1 + y, 2, line, accent)
-                safe_addstr(stdscr, body_top + wave_h - 2, 2, _clip_line(footer, w - 4), dim)
-
-            card_y = body_top + wave_h
-            card_h = 6
+                safe_addstr(stdscr, body_top + wave_h - 2, 2, _clip_line(f"{roof} | Floor {FLOOR_PCT:.1f}% | Goal {GOAL_PCT:.1f}%", w - 4), dim)
+            card_y, card_h = body_top + wave_h, 6
             if compact:
                 draw_box(stdscr, card_y, 0, card_h, w, title="Memory & Power", border_attr=dim, title_attr=accent_b)
-                used_ratio = (mem.used_gib / mem.total_gib) if mem.total_gib > 0 else 0.0
                 bar = braille_bar(used_ratio * 100.0, max(8, w - 28))
                 safe_addstr(stdscr, card_y + 1, 2, f"[{bar}] {mem.available_gib:.1f}/{mem.total_gib:.1f} GiB", curses.A_BOLD)
                 safe_addstr(stdscr, card_y + 2, 2, _clip_line(f"Pwr: {watts_s} | Safe ~{mem.safe_budget_gib:.1f}G", w - 4), curses.A_NORMAL)
-                drv_info = f"{vk.driver} simd=32" if is_metal else (f"{vk.driver} VK {vk.api}" if not vk.error else vk.error)
-                safe_addstr(stdscr, card_y + 3, 2, _clip_line(drv_info, w - 4), dim)
+                safe_addstr(stdscr, card_y + 3, 2, _clip_line(drv_short, w - 4), dim)
                 safe_addstr(stdscr, card_y + 4, 2, _clip_line(_recommend_line_for(snap), w - 4), accent)
             else:
                 left_w = max(34, ((w - 1) * 56) // 100)
-                right_x = left_w + 1
-                right_w = w - right_x
-                mem_title = "UMA Memory & Metal" if is_metal else ("UMA Memory & Vulkan" if is_apple else "Memory & Vulkan")
-                draw_box(stdscr, card_y, 0, card_h, left_w, title=mem_title, border_attr=dim, title_attr=accent_b)
-                used_ratio = (mem.used_gib / mem.total_gib) if mem.total_gib > 0 else 0.0
-                bar_w = max(8, left_w - 30)
-                bar = braille_bar(used_ratio * 100.0, bar_w)
-                mem_attr = (
-                    curses.color_pair(C_ERR) | curses.A_BOLD
-                    if mem.available_gib < 2.0
-                    else (curses.color_pair(C_WARN) if mem.available_gib < 4.0 else curses.color_pair(C_OK))
-                )
+                right_x, right_w = left_w + 1, w - left_w - 1
+                draw_box(stdscr, card_y, 0, card_h, left_w, title=("UMA Memory & Metal" if is_metal else ("UMA Memory & Vulkan" if is_apple else "Memory & Vulkan")), border_attr=dim, title_attr=accent_b)
+                bar = braille_bar(used_ratio * 100.0, max(8, left_w - 30))
+                mem_attr = (curses.color_pair(C_ERR) | curses.A_BOLD) if mem.available_gib < 2.0 else curses.color_pair(C_WARN if mem.available_gib < 4.0 else C_OK)
                 safe_addstr(stdscr, card_y + 1, 2, f"[{bar}] ", mem_attr)
-                safe_addstr(stdscr, card_y + 1, 2 + len(bar) + 3, f"{mem.available_gib:4.1f}/{mem.total_gib:4.1f} GiB free", curses.A_BOLD)
+                safe_addstr(stdscr, card_y + 1, 5 + len(bar), f"{mem.available_gib:4.1f}/{mem.total_gib:4.1f} GiB free", curses.A_BOLD)
                 safe_addstr(stdscr, card_y + 2, 2, _clip_line(f"Safe ~{mem.safe_budget_gib:.1f} GiB | Swap {mem.swap_used_gib:.1f}/{mem.swap_total_gib:.1f} GiB", left_w - 4), curses.A_NORMAL)
                 drv_info = f"{vk.driver} (Metal, simdgroup={vk.subgroup_size})" if is_metal else (f"{vk.driver} (VK {vk.api}, sg={vk.subgroup_size})" if not vk.error else vk.error)
                 safe_addstr(stdscr, card_y + 3, 2, _clip_line(f"Driver: {drv_info}", left_w - 4), dim)
                 safe_addstr(stdscr, card_y + 4, 2, _clip_line(_recommend_line_for(snap), left_w - 4), accent)
-
                 draw_box(stdscr, card_y, right_x, card_h, right_w, title=("macsmc_hwmon" if is_apple else "Power & Thermals"), border_attr=dim, title_attr=accent_b)
                 safe_addstr(stdscr, card_y + 1, right_x + 2, _clip_line(f"Power : {watts_s}", right_w - 4), curses.A_NORMAL)
                 safe_addstr(stdscr, card_y + 2, right_x + 2, _clip_line(f"Fans  : {fans_s}", right_w - 4), curses.A_NORMAL)
-                push_s = "push_desc" if vk.push_descriptor else "std_desc"
-                lev_s = "Levers: metal=simdgroup" if is_metal else f"Levers: {cm_tag}={vk.coopmat_status.lower()} | {push_s}"
+                lev_s = "Levers: metal=simdgroup" if is_metal else f"Levers: {cm_tag}={vk.coopmat_status.lower()} | {'push_desc' if vk.push_descriptor else 'std_desc'}"
                 safe_addstr(stdscr, card_y + 3, right_x + 2, _clip_line(lev_s, right_w - 4), dim)
-
             rem_y = card_y + card_h
         rem_h = body_bot - rem_y
         if rem_h >= 3:
-            svc_rows = min(max(1, len(snap.units)), 2 if rem_h < 9 else 3)
-            svc_h = min(rem_h, svc_rows + 2)
+            svc_h = min(rem_h, min(max(1, len(snap.units)), 2 if rem_h < 9 else 3) + 2)
             draw_box(stdscr, rem_y, 0, svc_h, w, title=f"Services ({len(snap.units)})", border_attr=dim, title_attr=accent_b)
             if snap.units:
-                for i, u in enumerate(snap.units[: max(1, svc_h - 2)]):
-                    st = f"{u.active}/{u.sub}"
-                    st_attr = (
-                        curses.color_pair(C_OK) | curses.A_BOLD
-                        if u.sub == "running"
-                        else (curses.color_pair(C_ERR) if u.active == "failed" else curses.color_pair(C_WARN))
-                    )
-                    safe_addstr(stdscr, rem_y + 1 + i, 2, f"\u25cf {st:14s}", st_attr)
+                for i, u in enumerate(snap.units[:max(1, svc_h - 2)]):
+                    st_attr = (curses.color_pair(C_OK) | curses.A_BOLD) if u.sub == "running" else curses.color_pair(C_ERR if u.active == "failed" else C_WARN)
+                    safe_addstr(stdscr, rem_y + 1 + i, 2, f"\u25cf {u.active + '/' + u.sub:14s}", st_attr)
                     safe_addstr(stdscr, rem_y + 1 + i, 19, _clip_line(u.name, max(1, w - 21)), curses.A_NORMAL)
             else:
                 safe_addstr(stdscr, rem_y + 1, 2, "No active sandrune-* or llama* units (idle)", dim)
-
-            mod_y = rem_y + svc_h
-            mod_h = body_bot - mod_y
+            mod_y, mod_h = rem_y + svc_h, body_bot - (rem_y + svc_h)
             if mod_h >= 4:
                 draw_box(stdscr, mod_y, 0, mod_h, w, title=f"Local Models ({len(snap.models)})", border_attr=dim, title_attr=accent_b)
-                vis = max(1, mod_h - 2)
                 if snap.models:
-                    for idx, m in enumerate(snap.models[:vis]):
-                        row_text = f"{m.size_gib:6.2f} GiB  {m.tag:<12s}  {m.display_name}"
-                        safe_addstr(stdscr, mod_y + 1 + idx, 2, _clip_line(row_text, w - 4), tag_attr(m.tag) if idx == 0 else curses.A_NORMAL)
+                    for idx, m in enumerate(snap.models[:max(1, mod_h - 2)]):
+                        safe_addstr(stdscr, mod_y + 1 + idx, 2, _clip_line(f"{m.size_gib:6.2f} GiB  {m.tag:<12s}  {m.display_name}", w - 4), tag_attr(m.tag) if idx == 0 else curses.A_NORMAL)
                 else:
                     safe_addstr(stdscr, mod_y + 1, 2, "No models found. Run: sandrunes pull qwen3:4b or sandrunes discover", dim)
-
     elif view_norm == "models":
         bud_h = 4
         draw_box(stdscr, body_top, 0, bud_h, w, title="Memory Budget", border_attr=dim, title_attr=accent_b)
-        used_ratio = (mem.used_gib / mem.total_gib) if mem.total_gib > 0 else 0.0
-        bar_w = max(10, min(42, w - 34))
-        bar = braille_bar(used_ratio * 100.0, bar_w)
-        safe_addstr(stdscr, body_top + 1, 2, f"[{bar}] {mem.available_gib:.2f}/{mem.total_gib:.2f} GiB free", accent_b)
+        safe_addstr(stdscr, body_top + 1, 2, f"[{braille_bar(used_ratio * 100.0, max(10, min(42, w - 34)))}] {mem.available_gib:.2f}/{mem.total_gib:.2f} GiB free", accent_b)
         safe_addstr(stdscr, body_top + 2, 2, _clip_line(f"Safe budget: ~{mem.safe_budget_gib:.1f} GiB  |  Models: {len(snap.models)}", w - 4), dim)
-
-        mod_y = body_top + bud_h
-        show_drawer = bool(model_drawer_open and snap.models)
+        mod_y, show_drawer = body_top + bud_h, bool(model_drawer_open and snap.models)
         drawer_h = min(7, max(4, body_bot - (mod_y + 4))) if show_drawer else 0
         mod_h = max(4, body_bot - mod_y - drawer_h)
         draw_box(stdscr, mod_y, 0, mod_h, w, title=f"Model Inventory ({len(snap.models)}) [Enter] actions [z] zero-swap", border_attr=dim, title_attr=accent_b)
-        fit_col = "UMA FIT" if is_apple else "MEM FIT"
-        safe_addstr(stdscr, mod_y + 1, 3, _clip_line(f"{'SIZE':>10s}  {fit_col:<12s}  MODEL", w - 5), curses.A_BOLD | dim)
-        row_y0 = mod_y + 2
-        visible_rows = max(1, mod_h - 3)
+        safe_addstr(stdscr, mod_y + 1, 3, _clip_line(f"{'SIZE':>10s}  {'UMA FIT' if is_apple else 'MEM FIT':<12s}  MODEL", w - 5), curses.A_BOLD | dim)
+        row_y0, vis = mod_y + 2, max(1, mod_h - 3)
         if snap.models:
-            selected = max(0, min(selected, len(snap.models) - 1))
-            if selected < list_offset:
-                list_offset = selected
-            elif selected >= list_offset + visible_rows:
-                list_offset = selected - visible_rows + 1
-            list_offset = max(0, min(list_offset, max(0, len(snap.models) - visible_rows)))
-
-            for r_i in range(visible_rows):
+            selected, list_offset = _clamp_window(selected, list_offset, len(snap.models), vis)
+            for r_i in range(vis):
                 idx = list_offset + r_i
                 if idx >= len(snap.models):
                     break
                 m = snap.models[idx]
-                y_pos = row_y0 + r_i
-                shard = f" {m.shards_note}" if m.shards_note else ""
-                size_col = f"{m.size_gib:6.2f} GiB"
-                tag_col = f"{m.tag:<12s}"
-                name_col = f"{m.display_name}{shard}"
+                size_col, tag_col, name_col = f"{m.size_gib:6.2f} GiB", f"{m.tag:<12s}", f"{m.display_name}{' ' + m.shards_note if m.shards_note else ''}"
                 if idx == selected:
-                    row_text = f"\u25b8 {size_col}  {tag_col}  {name_col}"
-                    padded = row_text.ljust(max(0, w - 3))[: max(0, w - 3)]
-                    safe_addstr(stdscr, y_pos, 1, padded, curses.color_pair(C_SELECT) | curses.A_BOLD)
+                    safe_addstr(stdscr, row_y0 + r_i, 1, f"\u25b8 {size_col}  {tag_col}  {name_col}".ljust(max(0, w - 3))[:max(0, w - 3)], curses.color_pair(C_SELECT) | curses.A_BOLD)
                 else:
-                    safe_addstr(stdscr, y_pos, 2, f" {size_col}  ", curses.A_NORMAL)
-                    safe_addstr(stdscr, y_pos, 15, tag_col, tag_attr(m.tag))
-                    safe_addstr(stdscr, y_pos, 29, _clip_line(name_col, max(1, w - 31)), curses.A_NORMAL)
+                    safe_addstr(stdscr, row_y0 + r_i, 2, f" {size_col}  ", curses.A_NORMAL)
+                    safe_addstr(stdscr, row_y0 + r_i, 15, tag_col, tag_attr(m.tag))
+                    safe_addstr(stdscr, row_y0 + r_i, 29, _clip_line(name_col, max(1, w - 31)), curses.A_NORMAL)
         else:
             safe_addstr(stdscr, row_y0, 2, _clip_line("No models found. Run: sandrunes pull qwen3:4b  or  sandrunes discover", w - 4), dim)
         if show_drawer and drawer_h >= 4:
-            dr_y = mod_y + mod_h
-            sel_m = snap.models[max(0, min(selected, len(snap.models) - 1))]
-            base_name = Path(sel_m.path).name
+            dr_y, sel_m = mod_y + mod_h, snap.models[max(0, min(selected, len(snap.models) - 1))]
             draw_box(stdscr, dr_y, 0, drawer_h, w, title=f"Action Drawer -- {sel_m.display_name}", border_attr=accent, title_attr=accent_b)
             safe_addstr(stdscr, dr_y + 1, 2, _clip_line(f"Size: {sel_m.size_gib:.2f} GiB  |  Fit: {sel_m.tag}", w - 4), curses.A_BOLD)
-            if drawer_h >= 5:
-                safe_addstr(stdscr, dr_y + 2, 2, _clip_line(f"sandrunes serve {base_name} --recipe auto --foreground", w - 4), curses.A_NORMAL)
-            if drawer_h >= 6:
-                safe_addstr(stdscr, dr_y + 3, 2, _clip_line("[c] Chat  [a] Advise  [z] Zero-Swap Matrix", w - 4), accent)
-            if drawer_h >= 7:
-                safe_addstr(stdscr, dr_y + 4, 2, _clip_line("[s] Full Serve Cmd  [Esc] Close", w - 4), dim)
-
+            for off, txt, attr in (
+                (2, f"sandrunes serve {Path(sel_m.path).name} --recipe auto --foreground", curses.A_NORMAL),
+                (3, "[c] Chat  [a] Advise  [z] Zero-Swap Matrix", accent),
+                (4, "[s] Full Serve Cmd  [Esc] Close", dim),
+            ):
+                if drawer_h >= off + 3:
+                    safe_addstr(stdscr, dr_y + off, 2, _clip_line(txt, w - 4), attr)
     elif view_norm == "chat":
-        peer_name = ""
-        if cm is not None and cm.chat.target_peer:
-            peer_name = str(cm.chat.target_peer.get("name") or "")
-        target = peer_name or (os.environ.get("SANDRUNES_MESH_PEER") or os.environ.get("SANDRUNE_MESH_PEER") or "local :8080")
+        peer_name = str(cm.chat.target_peer.get("name") or "") if (cm is not None and cm.chat.target_peer) else ""
+        target = peer_name or _sr_env("MESH_PEER") or "local :8080"
         box_h = max(6, body_h)
         draw_box(stdscr, body_top, 0, box_h, w, title=f"Chat Workbench  target: {target}", border_attr=dim, title_attr=accent_b)
         row = body_top + 1
@@ -2433,150 +1675,80 @@ def draw_dashboard(
             safe_addstr(stdscr, row, 2, _clip_line(f"Target: {target}  |  Services: {len(snap.units)} active  |  Models: {len(snap.models)}", w - 4), curses.A_BOLD)
             row += 1
         if cm is not None and row < body_top + box_h - 2:
-            t_lines = cm.chat.ticker(max(4, w - 4))
-            for tl in t_lines:
+            for tl in cm.chat.ticker(max(4, w - 4)):
                 if row >= body_top + box_h - 2:
                     break
                 safe_addstr(stdscr, row, 2, _clip_line(tl, w - 4), curses.color_pair(C_EUV))
                 row += 1
-        if row < body_top + box_h - 1:
-            safe_addstr(stdscr, row, 2, _clip_line("Press [Enter] or [i] to compose a prompt, [v] for voice, [c] for recipes.", w - 4), dim)
-            row += 1
-        if row < body_top + box_h - 1:
-            safe_addstr(stdscr, row, 2, _clip_line("Tip: switch to [4] Mesh and press [Enter] on an online peer to target it.", w - 4), accent)
-
+        for txt, attr in (("Press [Enter] or [i] to compose a prompt, [v] for voice, [c] for recipes.", dim),
+                          ("Tip: switch to [4] Mesh and press [Enter] on an online peer to target it.", accent)):
+            if row < body_top + box_h - 1:
+                safe_addstr(stdscr, row, 2, _clip_line(txt, w - 4), attr)
+                row += 1
     elif view_norm == "fleet":
-        fleet = snap.fleet
-        list_h = max(6, body_h - 4)
+        fleet, list_h = snap.fleet, max(6, body_h - 4)
         draw_box(stdscr, body_top, 0, list_h, w, title=f"Fleet Bandwidth ({len(fleet)} machines)", border_attr=dim, title_attr=accent_b)
         bar_w = 10 if compact else (28 if wide else 18)
-        hdr = f"  {'Machine':<14s} {'Kernel':<6s} {'0':<1s}{' ' * max(1, bar_w - 4)}{'250':>3s}  Rate"
-        safe_addstr(stdscr, body_top + 1, 1, _clip_line(hdr, w - 3), curses.A_BOLD | dim)
+        safe_addstr(stdscr, body_top + 1, 1, _clip_line(f"  {'Machine':<14s} {'Kernel':<6s} {'0':<1s}{' ' * max(1, bar_w - 4)}{'250':>3s}  Rate", w - 3), curses.A_BOLD | dim)
         vis = max(1, list_h - 3)
-        sel_f = max(0, min(selected, max(0, len(fleet) - 1)))
-        if sel_f < list_offset:
-            list_offset = sel_f
-        elif sel_f >= list_offset + vis:
-            list_offset = sel_f - vis + 1
-        list_offset = max(0, min(list_offset, max(0, len(fleet) - vis)))
+        sel_f, list_offset = _clamp_window(selected, list_offset, len(fleet), vis)
         for r_i in range(vis):
             idx = list_offset + r_i
             if idx >= len(fleet):
                 break
             rec = fleet[idx]
-            pct_b = min(100.0, (rec.bw_gbs / 250.0) * 100.0) if rec.bw_gbs is not None else 0.0
-            b_str = braille_bar(pct_b, bar_w)
+            b_str = braille_bar(min(100.0, (rec.bw_gbs / 250.0) * 100.0) if rec.bw_gbs is not None else 0.0, bar_w)
             rate_s = f"{rec.bw_gbs:5.1f}{'*' if rec.slc else ' '}" if rec.bw_gbs is not None else "  n/a "
-            pointer = "\u25b8" if idx == sel_f else " "
-            line = f"{pointer} {rec.short:<14s} {rec.kernel:<6s} {b_str}  {rate_s}"
+            ptr = "\u25b8" if idx == sel_f else " "
+            line = f"{ptr} {rec.short:<14s} {rec.kernel:<6s} {b_str}  {rate_s}"
             attr = (curses.color_pair(C_SELECT) | curses.A_BOLD) if idx == sel_f else (accent if rec.is_local else curses.A_NORMAL)
             safe_addstr(stdscr, body_top + 2 + r_i, 1, _clip_line(line.ljust(w - 3) if idx == sel_f else line, w - 3), attr)
-
-        det_y = body_top + list_h
-        det_h = max(3, body_bot - det_y)
+        det_y, det_h = body_top + list_h, max(3, body_bot - (body_top + list_h))
         draw_box(stdscr, det_y, 0, det_h, w, title="Machine Detail (*SLC = cache-assisted)", border_attr=dim, title_attr=accent_b)
         if fleet:
             cur = fleet[sel_f]
             safe_addstr(stdscr, det_y + 1, 2, _clip_line(f"{cur.name} / {cur.device}  --  {_format_fleet_val(cur)}", w - 4), accent_b)
             if det_h >= 4:
                 safe_addstr(stdscr, det_y + 2, 2, _clip_line(cur.note, w - 4), curses.A_NORMAL)
-
     elif view_norm == "evolve":
-        ev = snap.evolve
-        wave_h = 6 if (body_h >= 14 and not compact) else 5
+        ev, wave_h = snap.evolve, (6 if (body_h >= 14 and not compact) else 5)
         disp_pct = ev.best_roof_pct if ev.best_roof_pct is not None else candidate_pct
         _draw_braille_widget(
-            stdscr,
-            y=body_top,
-            x=0,
-            h=wave_h,
-            w=w,
-            title="Evolve Climb  98.0-100.0%",
-            footer_left=f"--- floor {FLOOR_PCT:.1f}%",
-            footer_right=f"... goal {GOAL_PCT:.1f}%  ({disp_pct:.1f}%)",
-            mode_idx=wave_mode,
-            phase=phase,
-            pct=disp_pct,
-            kind="evolve",
-            history=ev.climb_history if ev.climb_history else None,
-            candidate=disp_pct,
+            stdscr, body_top, 0, wave_h, w, "Evolve Climb  98.0-100.0%", f"--- floor {FLOOR_PCT:.1f}%",
+            f"... goal {GOAL_PCT:.1f}%  ({disp_pct:.1f}%)", wave_mode, phase, disp_pct, "evolve", ev.climb_history or None, disp_pct,
         )
         ver_y = body_top + wave_h
         safe_addstr(stdscr, ver_y, 2, f"98.0% {render_vernier_line(max(16, w - 18), disp_pct)} 100.0%", accent)
-
-        info_y = ver_y + 1
-        info_h = max(4, body_bot - info_y)
-        draw_box(
-            stdscr,
-            info_y,
-            0,
-            info_h,
-            w,
-            title=f"Evolution Receipts ({ev.receipt_count})" if ev.has_runs else "Evolution Receipts (empty)",
-            border_attr=dim,
-            title_attr=accent_b,
-        )
+        info_y, info_h = ver_y + 1, max(4, body_bot - (ver_y + 1))
+        draw_box(stdscr, info_y, 0, info_h, w, title=f"Evolution Receipts ({ev.receipt_count})" if ev.has_runs else "Evolution Receipts (empty)", border_attr=dim, title_attr=accent_b)
         if ev.has_runs:
             row = info_y + 1
             if row < info_y + info_h - 1:
-                safe_addstr(
-                    stdscr,
-                    row,
-                    2,
-                    _clip_line(
-                        f"Latest: {ev.latest_source}  |  Candidates: {ev.total_candidates} "
-                        f"({ev.eligible_candidates} eligible)  |  Parity: {ev.tests_passed} pass/{ev.tests_failed} fail",
-                        w - 4,
-                    ),
-                    curses.A_BOLD,
-                )
+                safe_addstr(stdscr, row, 2, _clip_line(f"Latest: {ev.latest_source}  |  Candidates: {ev.total_candidates} ({ev.eligible_candidates} eligible)  |  Parity: {ev.tests_passed} pass/{ev.tests_failed} fail", w - 4), curses.A_BOLD)
                 row += 1
             if row < info_y + info_h - 1 and ev.best_speedup_pct is not None:
-                safe_addstr(
-                    stdscr,
-                    row,
-                    2,
-                    _clip_line(f"Best Win: +{ev.best_speedup_pct:.2f}% on {ev.best_regime}", w - 4),
-                    curses.color_pair(C_OK) | curses.A_BOLD,
-                )
+                safe_addstr(stdscr, row, 2, _clip_line(f"Best Win: +{ev.best_speedup_pct:.2f}% on {ev.best_regime}", w - 4), curses.color_pair(C_OK) | curses.A_BOLD)
                 row += 1
             for ent in ev.entries:
                 if row >= info_y + info_h - 1:
                     break
-                sp_s = f"+{ent.speedup_pct:.1f}%" if ent.speedup_pct is not None else (
-                    f"{ent.roof_pct:.1f}%" if ent.roof_pct is not None else ent.note
-                )
+                sp_s = f"+{ent.speedup_pct:.1f}%" if ent.speedup_pct is not None else (f"{ent.roof_pct:.1f}%" if ent.roof_pct is not None else ent.note)
                 safe_addstr(stdscr, row, 2, _clip_line(f"\u2022 {ent.regime}  [{sp_s}]  ({ent.source})", w - 4), curses.A_NORMAL)
                 row += 1
         else:
             safe_addstr(stdscr, info_y + 1, 2, _clip_line("No evolution receipts found in ~/.cache/sandrune/ or tools/sandrune/evolve/.", w - 4), dim)
             if info_h >= 4:
                 verdict = "Goal reached" if candidate_pct >= GOAL_PCT else ("Above floor" if candidate_pct >= FLOOR_PCT else "Below floor")
-                safe_addstr(
-                    stdscr,
-                    info_y + 2,
-                    2,
-                    _clip_line(f"Candidate sim: {candidate_pct:.1f}% ({verdict})  --  press j/k to adjust +/-0.1%", w - 4),
-                    accent,
-                )
-
+                safe_addstr(stdscr, info_y + 2, 2, _clip_line(f"Candidate sim: {candidate_pct:.1f}% ({verdict})  --  press j/k to adjust +/-0.1%", w - 4), accent)
     elif view_norm == "mesh":
-        md = snap.mesh or {}
-        c = md.get("counts") or {}
-        ts = md.get("tailscale") or {}
-        nodes = _filter_mesh_nodes(md, mesh_filter)
-        drained = drained_ids or set()
+        md, drained = (snap.mesh or {}), (drained_ids or set())
+        c, ts, nodes = md.get("counts") or {}, md.get("tailscale") or {}, _filter_mesh_nodes(md, mesh_filter)
         list_h = max(6, body_h - 4)
         title = f"Mesh [{mesh_filter}]  {c.get('serving',0)} srv / {c.get('standby',0)} sby / {c.get('client_only',0)} cli  TS:{ts.get('online_count',0)}/{ts.get('total_count',0)}"
         draw_box(stdscr, body_top, 0, list_h, w, title=title, border_attr=dim, title_attr=accent_b)
         safe_addstr(stdscr, body_top + 1, 2, _clip_line(f"  {'ROLE':4s} {'NAME':14s} {'LINK':4s} {'STAT':7s} {'MODEL / HW'}", w - 4), curses.A_BOLD | dim)
         vis = max(1, list_h - 3)
-        sel_m = max(0, min(selected, max(0, len(nodes) - 1)))
-        if sel_m < list_offset:
-            list_offset = sel_m
-        elif sel_m >= list_offset + vis:
-            list_offset = sel_m - vis + 1
-        list_offset = max(0, min(list_offset, max(0, len(nodes) - vis)))
+        sel_m, list_offset = _clamp_window(selected, list_offset, len(nodes), vis)
         if nodes:
             for r_i in range(vis):
                 idx = list_offset + r_i
@@ -2584,21 +1756,13 @@ def draw_dashboard(
                     break
                 n = nodes[idx]
                 nid = str(n.get("id") or "")
-                rt = _mesh_role_tag(str(n.get("role") or ""))
-                lt = _mesh_link_tag(n)
-                st = "DRAIN" if nid in drained else str(n.get("status") or "")[:7]
-                det = str(n.get("active_model") or n.get("gpu") or n.get("os") or "--")
-                ptr = ">" if idx == sel_m else " "
-                line = f"{ptr} {rt:<4s} {str(n.get('name',''))[:14]:<14s} {lt:<4s} {st:<7s} {det}"
-                attr = (curses.color_pair(C_SELECT) | curses.A_BOLD) if idx == sel_m else (
-                    curses.color_pair(C_WARN) if nid in drained else (curses.color_pair(C_OK) if n.get("role") == "serving" else curses.A_NORMAL)
-                )
+                rt, lt, st, det = _mesh_row_fields(n, drained, stat_len=7)
+                line = f"{'>' if idx == sel_m else ' '} {rt:<4s} {str(n.get('name',''))[:14]:<14s} {lt:<4s} {st:<7s} {det}"
+                attr = (curses.color_pair(C_SELECT) | curses.A_BOLD) if idx == sel_m else (curses.color_pair(C_WARN) if nid in drained else (curses.color_pair(C_OK) if n.get("role") == "serving" else curses.A_NORMAL))
                 safe_addstr(stdscr, body_top + 2 + r_i, 1, _clip_line(line.ljust(w - 3) if idx == sel_m else line, w - 3), attr)
         else:
             safe_addstr(stdscr, body_top + 2, 2, _clip_line("No nodes match filter. Press [r] refresh or [f] filter.", w - 4), dim)
-
-        det_y = body_top + list_h
-        det_h = max(3, body_bot - det_y)
+        det_y, det_h = body_top + list_h, max(3, body_bot - (body_top + list_h))
         draw_box(stdscr, det_y, 0, det_h, w, title="Node Detail ([Enter] chat [f] filter [s] split [l] plan [u] drill [x] drain)", border_attr=dim, title_attr=accent_b)
         if nodes:
             cur = nodes[sel_m]
@@ -2608,19 +1772,14 @@ def draw_dashboard(
             if det_h >= 4:
                 safe_addstr(stdscr, det_y + 2, 2, _clip_line(f"role={cur.get('role')} mode={cur.get('discovery_mode')} eng={cur.get('engine','')} slots={cur.get('slots_busy',0)}/{cur.get('slots_total',0)} safe={cur.get('safe_budget_gib')}G", w - 4), curses.A_NORMAL)
 
-    # -- Bottom Keybind / Status Bar ------------------------------------------
     motion = "resume" if paused else "pause"
-    keys_bar = f" [1-6] [v] mic [p] {motion} [c] code [?] [q] quit"
-    if not compact:
-        keys_bar = f" [1-6] view [p] {motion} [c] code [v] voice [r] refresh [?] help [q] quit"
+    keys_bar = f" [1-6] [v] mic [p] {motion} [c] code [?] [q] quit" if compact else f" [1-6] view [p] {motion} [c] code [v] voice [r] refresh [?] help [q] quit"
     if w >= 110:
         keys_bar += " [a] advise [d] doctor"
     safe_addstr(stdscr, h - 1, 0, keys_bar, accent)
     if status_msg:
         msg = f" {status_msg} "
-        sx = max(len(keys_bar) + 1, w - len(msg) - 1)
-        safe_addstr(stdscr, h - 1, sx, msg, curses.color_pair(C_WARN))
-
+        safe_addstr(stdscr, h - 1, max(len(keys_bar) + 1, w - len(msg) - 1), msg, curses.color_pair(C_WARN))
     return list_offset
 
 
@@ -2652,22 +1811,20 @@ To install the optional web GUI (< 150 KB):
 """
 
 
-def run_tui(
-    stdscr: curses.window,
-    models_dir: str | None,
-    interval: float,
-    initial_view: str = "overview",
-    theme: str = "auto",
-) -> None:
-    cm = CodeModeState()
-    suspend = getattr(signal, "SIGTSTP", None)
+def _active_list_len(view: str, snap: Snapshot, mesh_filter: str) -> int:
+    if view == "mesh":
+        return len(_filter_mesh_nodes(snap.mesh, mesh_filter))
+    if view == "fleet":
+        return len(snap.fleet)
+    return len(snap.models)
+
+
+def run_tui(stdscr: curses.window, models_dir: str | None, interval: float, initial_view: str = "overview", theme: str = "auto") -> None:
+    cm, suspend = CodeModeState(), getattr(signal, "SIGTSTP", None)
     if suspend and threading.current_thread() is threading.main_thread():
         previous = signal.getsignal(suspend)
-
-        def on_suspend(signum, frame):
-            # A signal may arrive inside the audio lock. Suspend at the next UI tick.
+        def on_suspend(signum: int, frame: Any) -> None:
             cm.suspend_requested = True
-
         signal.signal(suspend, on_suspend)
     else:
         suspend = None
@@ -2683,41 +1840,42 @@ def run_tui(
                 signal.signal(suspend, previous)
 
 
-def _run_dashboard(stdscr, models_dir, interval, initial_view, theme, cm):
+def _run_dashboard(stdscr: Any, models_dir: str | None, interval: float, initial_view: str, theme: str, cm: CodeModeState) -> None:
     try:
         curses.curs_set(0)
     except curses.error:
         pass
     stdscr.keypad(True)
     stdscr.timeout(180)
-    cur_theme = theme
-    if cur_theme == "auto":
-        bg = os.getenv("COLORFGBG", "").split(";")[-1]
-        cur_theme = "light" if bg in ("7", "15", "230", "231", "255") else "dark"
+    cur_theme = ("light" if os.getenv("COLORFGBG", "").split(";")[-1] in ("7", "15", "230", "231", "255") else "dark") if theme == "auto" else theme
     init_colors(theme)
 
     snap = collect_snapshot(models_dir, cached_vulkan=None)
-    last_refresh = time.monotonic()
-    last_tick = last_refresh
-    phase = 0.0
-    previous = None
-    changed = -2.0
+    last_refresh = last_tick = time.monotonic()
+    phase, previous, changed = 0.0, None, -2.0
     view = initial_view if initial_view in VALID_VIEWS else "overview"
-    wave_mode = live_wave_mode(snap, cm)
-    wave_paused = False
+    wave_mode, wave_paused = live_wave_mode(snap, cm), False
     candidate_pct = snap.evolve.best_roof_pct if snap.evolve.best_roof_pct is not None else 99.7
-    selected = 0
-    list_offset = 0
-    status_msg = ""
-    mesh_filter = "all"
+    selected, list_offset, status_msg, mesh_filter = 0, 0, "", "all"
     drained_ids: set[str] = _load_mesh_control_disabled()
     if view == "mesh" and snap.mesh is None:
         snap.mesh = collect_mesh_snapshot(timeout_s=0.6)
-
     popup_title: str | None = None
-    popup_body: str = ""
-    popup_scroll: int = 0
-    model_drawer_open = False
+    popup_body, popup_scroll, model_drawer_open = "", 0, False
+
+    def paint(msg: str | None = None, *, with_cm: bool = False) -> int:
+        return draw_dashboard(
+            stdscr, snap, selected, list_offset, status_msg if msg is None else msg,
+            view=view, wave_mode=wave_mode, phase=phase, candidate_pct=candidate_pct,
+            paused=wave_paused, previous=previous, blend=min(1.0, (phase - changed) / 1.5),
+            mesh_filter=mesh_filter, drained_ids=drained_ids, cm=cm if with_cm else None,
+            model_drawer_open=model_drawer_open if with_cm else False,
+        )
+
+    def ensure_cm_manifest() -> None:
+        if cm.manifest is None:
+            cm.manifest, cm.error = load_code_mode_manifest()
+
     while True:
         if cm.suspend_requested:
             cm.suspend_requested = False
@@ -2730,36 +1888,16 @@ def _run_dashboard(stdscr, models_dir, interval, initial_view, theme, cm):
             snap = collect_snapshot(models_dir, cached_vulkan=snap.vulkan)
             snap.mesh = collect_mesh_snapshot(timeout_s=0.6) if view == "mesh" else prev_mesh
             last_refresh = now
-            if view == "models" and snap.models:
-                selected = min(selected, len(snap.models) - 1)
-            elif view == "fleet" and snap.fleet:
-                selected = min(selected, len(snap.fleet) - 1)
-
+            cnt = _active_list_len(view, snap, mesh_filter)
+            if view in ("models", "fleet") and cnt:
+                selected = min(selected, cnt - 1)
         if not wave_paused:
             phase += now - last_tick
             mode = live_wave_mode(snap, cm)
             if mode != wave_mode:
-                previous, changed = wave_mode, phase
-                wave_mode = mode
+                previous, changed, wave_mode = wave_mode, phase, mode
         last_tick = now
-        list_offset = draw_dashboard(
-            stdscr,
-            snap,
-            selected,
-            list_offset,
-            status_msg,
-            view=view,
-            wave_mode=wave_mode,
-            phase=phase,
-            candidate_pct=candidate_pct,
-            paused=wave_paused,
-            previous=previous,
-            blend=min(1.0, (phase - changed) / 1.5),
-            mesh_filter=mesh_filter,
-            drained_ids=drained_ids,
-            cm=cm,
-            model_drawer_open=model_drawer_open,
-        )
+        list_offset = paint(with_cm=True)
         if popup_title is not None:
             popup_scroll = draw_popup(stdscr, popup_title, popup_body, popup_scroll)
         elif cm.open:
@@ -2767,32 +1905,24 @@ def _run_dashboard(stdscr, models_dir, interval, initial_view, theme, cm):
         stdscr.refresh()
 
         ch = stdscr.getch()
-        if ch == -1:
+        if ch in (-1, curses.KEY_RESIZE):
             continue
-        if ch == curses.KEY_RESIZE:
-            continue
-
         if popup_title is not None:
             if ch in (27, ord("q"), ord("Q"), ord("?"), 10, 13):
-                popup_title = None
-                popup_body = ""
-                popup_scroll = 0
-            elif ch == ord(" "):
+                popup_title, popup_body, popup_scroll = None, "", 0
+            elif ch in (ord(" "), curses.KEY_NPAGE):
                 popup_scroll += 10
+            elif ch == curses.KEY_PPAGE:
+                popup_scroll = max(0, popup_scroll - 10)
             elif ch in (ord("j"), curses.KEY_DOWN):
                 popup_scroll += 1
             elif ch in (ord("k"), curses.KEY_UP):
                 popup_scroll = max(0, popup_scroll - 1)
-            elif ch == curses.KEY_NPAGE:
-                popup_scroll += 10
-            elif ch == curses.KEY_PPAGE:
-                popup_scroll = max(0, popup_scroll - 10)
             continue
 
         if not cm.open and ch in (22, ord("v"), ord("V")):
             cm.open = True
-            if cm.manifest is None:
-                cm.manifest, cm.error = load_code_mode_manifest()
+            ensure_cm_manifest()
             cm.prompt_key(22)
             continue
         if cm.open:
@@ -2804,50 +1934,32 @@ def _run_dashboard(stdscr, models_dir, interval, initial_view, theme, cm):
                 if cm.chat.busy:
                     cm.chat.cancelled.set()
                     cm.chat.busy = False
-                cm.open = False
-                status_msg = ""
+                cm.open, status_msg = False, ""
             elif recipes and ch in (ord("j"), curses.KEY_DOWN):
                 cm.selected = min(len(recipes) - 1, cm.selected + 1)
             elif recipes and ch in (ord("k"), curses.KEY_UP):
                 cm.selected = max(0, cm.selected - 1)
             else:
-                pick: int | None = None
-                if ord("1") <= ch <= ord("9"):
-                    pick = ch - ord("1")
-                elif ch in (10, 13, curses.KEY_ENTER) and recipes:
-                    pick = cm.selected
+                pick = (ch - ord("1")) if (ord("1") <= ch <= ord("9")) else (cm.selected if (ch in (10, 13, curses.KEY_ENTER) and recipes) else None)
                 if pick is not None and 0 <= pick < len(recipes):
-                    cm.selected = pick
-                    cm.result_lines = ["[RUN] executing recipe in sandbox ... (Esc cancels wait)"]
-                    draw_dashboard(
-                        stdscr, snap, selected, list_offset, status_msg,
-                        view=view, wave_mode=wave_mode, phase=phase, candidate_pct=candidate_pct,
-                        paused=wave_paused, previous=previous, blend=min(1.0, (phase - changed) / 1.5),
-                        mesh_filter=mesh_filter, drained_ids=drained_ids,
-                    )
+                    cm.selected, cm.result_lines = pick, ["[RUN] executing recipe in sandbox ... (Esc cancels wait)"]
+                    paint()
                     draw_code_mode_overlay(stdscr, cm)
                     stdscr.refresh()
                     holder: dict[str, list[str]] = {}
-                    done_ev = threading.Event()
-                    rec_target = recipes[pick]
-
+                    done_ev, rec_target = threading.Event(), recipes[pick]
                     def _exec_bg() -> None:
                         try:
                             holder["lines"] = run_code_recipe(rec_target)
                         finally:
                             done_ev.set()
-
                     threading.Thread(target=_exec_bg, daemon=True).start()
                     cancelled = False
                     while not done_ev.wait(0.05):
-                        k = stdscr.getch()
-                        if k == 27:
+                        if stdscr.getch() == 27:
                             cancelled = True
                             break
-                    if cancelled:
-                        cm.result_lines = ["[ERR] wait cancelled (sandbox worker still bounded by timeout)"]
-                    else:
-                        cm.result_lines = holder.get("lines") or ["[ERR] recipe returned no output"]
+                    cm.result_lines = ["[ERR] wait cancelled (sandbox worker still bounded by timeout)"] if cancelled else (holder.get("lines") or ["[ERR] recipe returned no output"])
             continue
 
         status_msg = ""
@@ -2855,96 +1967,66 @@ def _run_dashboard(stdscr, models_dir, interval, initial_view, theme, cm):
             if ch in (27, ord("q"), ord("Q"), 10, 13, curses.KEY_ENTER):
                 model_drawer_open = False
                 continue
-            elif ch in (ord("s"), ord("S")):
+            if ch in (ord("s"), ord("S")):
                 model_drawer_open = False
                 model = snap.models[min(selected, len(snap.models) - 1)]
-                popup_title = f"Model Launch -- {model.display_name}"
+                popup_title, popup_scroll = f"Model Launch -- {model.display_name}", 0
                 popup_body = (
-                    f"Model:  {model.display_name}\n"
-                    f"Size:   {model.size_gib:.2f} GiB  ({model.tag})\n\n"
-                    f"Serve (auto recipe + sampling):\n"
-                    f"  sandrunes serve {shlex.quote(str(model.path))} --recipe auto --sampling auto --foreground\n\n"
-                    f"Advise (pre-flight memory & flags):\n"
-                    f"  sandrunes advise {shlex.quote(str(model.path))}\n\n"
-                    f"Press [a] on Models view to run live advise, or [c] to open Chat / Code Mode."
+                    f"Model:  {model.display_name}\nSize:   {model.size_gib:.2f} GiB  ({model.tag})\n\n"
+                    f"Serve (auto recipe + sampling):\n  sandrunes serve {shlex.quote(str(model.path))} --recipe auto --sampling auto --foreground\n\n"
+                    f"Advise (pre-flight memory & flags):\n  sandrunes advise {shlex.quote(str(model.path))}\n\n"
+                    "Press [a] on Models view to run live advise, or [c] to open Chat / Code Mode."
                 )
-                popup_scroll = 0
                 continue
-            elif ch in (ord("c"), ord("C")):
-                model_drawer_open = False
-                cm.open = True
-                cm.editing = True
-                if cm.manifest is None:
-                    cm.manifest, cm.error = load_code_mode_manifest()
+            if ch in (ord("c"), ord("C")):
+                model_drawer_open, cm.open, cm.editing = False, True, True
+                ensure_cm_manifest()
                 continue
-            elif ch in (ord("a"), ord("A")):
+            if ch in (ord("a"), ord("A"), ord("z"), ord("Z")):
                 model_drawer_open = False
-            elif ch in (ord("z"), ord("Z")):
-                model_drawer_open = False
+
         if ch in (ord("q"), ord("Q")):
             return
-        elif ch in (ord("1"), ord("2"), ord("3"), ord("4"), ord("5"), ord("6")):
+        if ch in (ord("1"), ord("2"), ord("3"), ord("4"), ord("5"), ord("6")):
             cm.stop_speech()
-            view = VALID_VIEWS[ch - ord("1")]
-            selected = 0
-            list_offset = 0
-            model_drawer_open = False
+            view, selected, list_offset, model_drawer_open = VALID_VIEWS[ch - ord("1")], 0, 0, False
             if view == "mesh" and snap.mesh is None:
                 snap.mesh = collect_mesh_snapshot(timeout_s=0.6)
         elif view == "chat" and ch in (10, 13, curses.KEY_ENTER, ord("i"), ord("/")):
-            cm.open = True
-            cm.editing = True
-            if cm.manifest is None:
-                cm.manifest, cm.error = load_code_mode_manifest()
+            cm.open = cm.editing = True
+            ensure_cm_manifest()
         elif view == "mesh" and ch in (ord("f"), ord("F")):
             modes = ("all", "sandrune", "serving", "client-only")
-            mesh_filter = modes[(modes.index(mesh_filter) + 1) % len(modes)]
-            selected = 0
-            list_offset = 0
+            mesh_filter, selected, list_offset = modes[(modes.index(mesh_filter) + 1) % len(modes)], 0, 0
             status_msg = f"filter: {mesh_filter}"
         elif view == "models" and ch in (ord("z"), ord("Z")):
-            popup_title = "02C // Zero-Swap Fit Matrix"
-            popup_body = _run_zero_swap_matrix_text(snap)
-            popup_scroll = 0
+            popup_title, popup_body, popup_scroll = "02C // Zero-Swap Fit Matrix", _run_zero_swap_matrix_text(snap), 0
         elif view == "mesh" and ch in (ord("s"), ord("S")):
-            popup_title = "Distributed Layer Split Preview (ggml-rpc)"
-            popup_body = _run_split_preview_text(snap)
-            popup_scroll = 0
+            popup_title, popup_body, popup_scroll = "Distributed Layer Split Preview (ggml-rpc)", _run_split_preview_text(snap), 0
         elif view == "mesh" and ch in (ord("l"), ord("L")):
-            popup_title = "04B // Fleet Execution Plan"
-            popup_body = _run_fleet_plan_text(snap)
-            popup_scroll = 0
+            popup_title, popup_body, popup_scroll = "04B // Fleet Execution Plan", _run_fleet_plan_text(snap), 0
         elif view == "mesh" and ch in (ord("u"), ord("U")):
             mnodes = _filter_mesh_nodes(snap.mesh, mesh_filter)
-            cur_n = mnodes[min(selected, len(mnodes) - 1)] if mnodes else None
-            popup_title = "04B // Unplug Failover Drill"
-            popup_body = _run_failover_drill_text(snap, cur_n)
-            popup_scroll = 0
+            popup_title, popup_body, popup_scroll = "04B // Unplug Failover Drill", _run_failover_drill_text(snap, mnodes[min(selected, len(mnodes) - 1)] if mnodes else None), 0
         elif view == "mesh" and ch in (ord("x"), ord("X")):
             mnodes = _filter_mesh_nodes(snap.mesh, mesh_filter)
             if mnodes:
                 cur_n = mnodes[min(selected, len(mnodes) - 1)]
                 nid = str(cur_n.get("id") or "")
                 is_now_drained = nid not in drained_ids
-                if nid in drained_ids:
-                    drained_ids.discard(nid)
-                elif nid:
-                    drained_ids.add(nid)
+                drained_ids.discard(nid) if nid in drained_ids else (drained_ids.add(nid) if nid else None)
                 if nid:
-                    saved = _save_mesh_control_disabled(drained_ids)
-                    synced = bool(_sync_drain_remote(nid, is_now_drained))
+                    saved, synced = _save_mesh_control_disabled(drained_ids), bool(_sync_drain_remote(nid, is_now_drained))
                     note = " (synced)" if synced else (" (saved locally)" if saved else " (not saved)")
-                    status_msg = ("drained " if is_now_drained else "enabled ") + f"{cur_n.get('name')}{note}"
+                    status_msg = f"{'drained' if is_now_drained else 'enabled'} {cur_n.get('name')}{note}"
         elif view == "mesh" and ch in (10, 13, curses.KEY_ENTER):
             mnodes = _filter_mesh_nodes(snap.mesh, mesh_filter)
             if mnodes:
                 cur_n = mnodes[min(selected, len(mnodes) - 1)]
                 if cur_n.get("role") == "serving" and cur_n.get("online"):
                     cm.chat.set_peer(cur_n)
-                    cm.open = True
-                    if cm.manifest is None:
-                        cm.manifest, cm.error = load_code_mode_manifest()
-                    status_msg = f"target: {cur_n.get('name')}"
+                    cm.open, status_msg = True, f"target: {cur_n.get('name')}"
+                    ensure_cm_manifest()
                 else:
                     status_msg = "select an online serving node to chat"
         elif view == "models" and ch in (10, 13, curses.KEY_ENTER):
@@ -2960,140 +2042,67 @@ def _run_dashboard(stdscr, models_dir, interval, initial_view, theme, cm):
             wave_paused = not wave_paused
             status_msg = "wave paused" if wave_paused else "wave live"
         elif ch in (ord("c"), ord("C")):
-            cm.open = True
-            cm.selected = 0
+            cm.open, cm.selected = True, 0
             if cm.manifest is None:
-                status_msg = "loading code mode sdk..."
-                draw_dashboard(
-                    stdscr, snap, selected, list_offset, status_msg,
-                    view=view, wave_mode=wave_mode, phase=phase, candidate_pct=candidate_pct,
-                    paused=wave_paused, previous=previous, blend=min(1.0, (phase - changed) / 1.5),
-                    mesh_filter=mesh_filter, drained_ids=drained_ids,
-                )
+                paint("loading code mode sdk...")
                 stdscr.refresh()
                 cm.manifest, cm.error = load_code_mode_manifest()
-                status_msg = ""
         elif ch == ord("?"):
-            popup_title = "SandRunes TUI Help"
-            popup_body = HELP_TEXT
-            popup_scroll = 0
-        elif ch in (ord("j"), curses.KEY_DOWN):
+            popup_title, popup_body, popup_scroll = "SandRunes TUI Help", HELP_TEXT, 0
+        elif ch in (ord("j"), curses.KEY_DOWN, ord("k"), curses.KEY_UP):
+            step = 1 if ch in (ord("j"), curses.KEY_DOWN) else -1
             if view == "evolve":
-                candidate_pct = max(98.0, min(100.0, round(candidate_pct - 0.1, 1)))
-            elif view == "mesh":
-                mnodes = _filter_mesh_nodes(snap.mesh, mesh_filter)
-                if mnodes:
-                    selected = min(len(mnodes) - 1, selected + 1)
-            elif view == "fleet" and snap.fleet:
-                selected = min(len(snap.fleet) - 1, selected + 1)
-            elif snap.models:
-                selected = min(len(snap.models) - 1, selected + 1)
-        elif ch in (ord("k"), curses.KEY_UP):
-            if view == "evolve":
-                candidate_pct = max(98.0, min(100.0, round(candidate_pct + 0.1, 1)))
-            elif view == "mesh":
-                mnodes = _filter_mesh_nodes(snap.mesh, mesh_filter)
-                if mnodes:
-                    selected = max(0, selected - 1)
-            elif view == "fleet" and snap.fleet:
-                selected = max(0, selected - 1)
-            elif snap.models:
-                selected = max(0, selected - 1)
+                candidate_pct = max(98.0, min(100.0, round(candidate_pct - 0.1 * step, 1)))
+            else:
+                cnt = _active_list_len(view, snap, mesh_filter)
+                if cnt:
+                    selected = max(0, min(cnt - 1, selected + step))
         elif ch == ord("g"):
             selected = 0
         elif ch == ord("G"):
-            if view == "mesh":
-                mnodes = _filter_mesh_nodes(snap.mesh, mesh_filter)
-                if mnodes:
-                    selected = len(mnodes) - 1
-            elif view == "fleet" and snap.fleet:
-                selected = len(snap.fleet) - 1
-            elif snap.models:
-                selected = len(snap.models) - 1
+            cnt = _active_list_len(view, snap, mesh_filter)
+            if cnt:
+                selected = cnt - 1
         elif ch in (ord("r"), ord("R")):
-            status_msg = "refreshing..."
-            draw_dashboard(stdscr, snap, selected, list_offset, status_msg, view=view, wave_mode=wave_mode, phase=phase, candidate_pct=candidate_pct, paused=wave_paused, previous=previous, blend=min(1.0, (phase - changed) / 1.5), mesh_filter=mesh_filter, drained_ids=drained_ids)
+            paint("refreshing...")
             stdscr.refresh()
             prev_mesh = snap.mesh
             snap = collect_snapshot(models_dir, cached_vulkan=None)
             snap.mesh = collect_mesh_snapshot(timeout_s=0.6) if view == "mesh" else prev_mesh
-            last_refresh = time.monotonic()
-            selected = 0
-            model_drawer_open = False
-            cm.manifest = None
-            cm.result_lines = []
+            last_refresh, selected, model_drawer_open, cm.manifest, cm.result_lines = time.monotonic(), 0, False, None, []
             sys.modules.pop("code_mode", None)
             status_msg = "refreshed"
         elif ch in (ord("a"), ord("A")):
             if not snap.models:
                 status_msg = "no model selected"
             else:
-                idx = min(selected, len(snap.models) - 1)
-                model = snap.models[idx]
-                status_msg = f"running sandrunes advise {model.display_name}..."
-                draw_dashboard(stdscr, snap, selected, list_offset, status_msg, view=view, wave_mode=wave_mode, phase=phase, candidate_pct=candidate_pct, paused=wave_paused, previous=previous, blend=min(1.0, (phase - changed) / 1.5), mesh_filter=mesh_filter, drained_ids=drained_ids)
+                model = snap.models[min(selected, len(snap.models) - 1)]
+                paint(f"running sandrunes advise {model.display_name}...")
                 stdscr.refresh()
-                popup_title = f"sandrunes advise -- {model.display_name}"
-                popup_body = run_sandrune_subcmd(snap.sandrune_cli, ["advise", str(model.path)])
-                popup_scroll = 0
-                status_msg = ""
+                popup_title, popup_body, popup_scroll = f"sandrunes advise -- {model.display_name}", run_sandrune_subcmd(snap.sandrune_cli, ["advise", str(model.path)]), 0
         elif ch in (ord("d"), ord("D")):
-            status_msg = "running sandrunes doctor..."
-            draw_dashboard(stdscr, snap, selected, list_offset, status_msg, view=view, wave_mode=wave_mode, phase=phase, candidate_pct=candidate_pct, paused=wave_paused, previous=previous, blend=min(1.0, (phase - changed) / 1.5), mesh_filter=mesh_filter, drained_ids=drained_ids)
+            paint("running sandrunes doctor...")
             stdscr.refresh()
-            popup_title = "sandrunes doctor"
-            popup_body = run_sandrune_subcmd(snap.sandrune_cli, ["doctor"])
-            popup_scroll = 0
-            status_msg = ""
+            popup_title, popup_body, popup_scroll = "sandrunes doctor", run_sandrune_subcmd(snap.sandrune_cli, ["doctor"]), 0
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
     invoked = Path(sys.argv[0]).name if sys.argv else "sandrunes-tui"
-    prog_name = invoked if invoked in ("sandrunes-tui", "sandrune-tui") else "sandrunes-tui"
     ap = argparse.ArgumentParser(
-        prog=prog_name,
+        prog=invoked if invoked in ("sandrunes-tui", "sandrune-tui") else "sandrunes-tui",
         description="Zero-dependency Lithographic Cymatics terminal UI for SandRunes (CLI: sandrune-tui / sandrunes-tui)",
     )
-    ap.add_argument(
-        "--once",
-        action="store_true",
-        help="Print a single non-interactive snapshot and exit (headless/CI-safe)",
-    )
-    ap.add_argument(
-        "--view",
-        choices=list(VALID_VIEWS),
-        default="overview",
-        help="Select view: chat, models, overview, mesh, fleet, or evolve (default: overview)",
-    )
-    ap.add_argument(
-        "--width",
-        type=int,
-        default=80,
-        help="Output column width for --once snapshot (default: 80, min: 50)",
-    )
-    ap.add_argument(
-        "--models-dir",
-        default=None,
-        help="Override local model inventory directory (default: $SANDRUNES_MODELS_DIR, ~/models, $XDG_DATA_HOME/sandrune/models)",
-    )
-    ap.add_argument(
-        "--interval",
-        type=float,
-        default=3.0,
-        help="Auto-refresh interval in seconds for interactive mode (default: 3.0)",
-    )
-    ap.add_argument(
-        "--no-color",
-        action="store_true",
-        help="Disable ANSI color escapes in --once output",
-    )
-    ap.add_argument("--theme", choices=("auto", "dark", "light"),
-                    default=(os.getenv("SANDRUNES_THEME") or os.getenv("SANDRUNE_THEME") or "auto"), help="Terminal palette (default: SANDRUNES_THEME or auto)")
+    ap.add_argument("--once", action="store_true", help="Print a single non-interactive snapshot and exit (headless/CI-safe)")
+    ap.add_argument("--view", choices=list(VALID_VIEWS), default="overview", help="Select view: chat, models, overview, mesh, fleet, or evolve (default: overview)")
+    ap.add_argument("--width", type=int, default=80, help="Output column width for --once snapshot (default: 80, min: 50)")
+    ap.add_argument("--models-dir", default=None, help="Override local model inventory directory (default: $SANDRUNES_MODELS_DIR, ~/models, $XDG_DATA_HOME/sandrune/models)")
+    ap.add_argument("--interval", type=float, default=3.0, help="Auto-refresh interval in seconds for interactive mode (default: 3.0)")
+    ap.add_argument("--no-color", action="store_true", help="Disable ANSI color escapes in --once output")
+    ap.add_argument("--theme", choices=("auto", "dark", "light"), default=(_sr_env("THEME") or "auto"), help="Terminal palette (default: SANDRUNES_THEME or auto)")
     return ap.parse_args(argv)
 
 
 def _safe_stdout_print(text: str) -> None:
-    """Print UTF-8 text safely even on legacy Windows cp1252 consoles."""
     reconfigure = getattr(sys.stdout, "reconfigure", None)
     if callable(reconfigure):
         try:
@@ -3104,8 +2113,7 @@ def _safe_stdout_print(text: str) -> None:
         print(text)
     except UnicodeEncodeError:
         enc = getattr(sys.stdout, "encoding", None) or "ascii"
-        safe = text.encode(enc, errors="replace").decode(enc, errors="replace")
-        print(safe)
+        print(text.encode(enc, errors="replace").decode(enc, errors="replace"))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -3116,31 +2124,16 @@ def main(argv: list[str] | None = None) -> int:
     if args.width < 50:
         print("ERROR: --width must be >= 50", file=sys.stderr)
         return 2
-
-    # Curses itself writes cursor escapes, so NO_COLOR needs a plain snapshot.
     plain = not os.getenv("TERM") or os.getenv("TERM") == "dumb" or bool(os.getenv("NO_COLOR"))
     if args.once or plain or not HAS_CURSES or not (sys.stdin.isatty() and sys.stdout.isatty()):
         snap = collect_snapshot(args.models_dir, cached_vulkan=None)
         if args.view == "mesh":
             snap.mesh = collect_mesh_snapshot(timeout_s=0.6)
         use_color = not plain and (not args.no_color) and sys.stdout.isatty() and not os.environ.get("NO_COLOR")
-        _safe_stdout_print(
-            render_once(
-                snap,
-                use_color=use_color,
-                view=args.view,
-                width=args.width,
-                theme=args.theme,
-            )
-        )
+        _safe_stdout_print(render_once(snap, use_color=use_color, view=args.view, width=args.width, theme=args.theme))
         if not HAS_CURSES and not args.once and sys.stdin.isatty() and sys.stdout.isatty():
-            print(
-                "\nNOTE: Python 'curses' is unavailable on this platform; printed static snapshot. "
-                "Install 'windows-curses' for interactive TUI mode.",
-                file=sys.stderr,
-            )
+            print("\nNOTE: Python 'curses' is unavailable on this platform; printed static snapshot. Install 'windows-curses' for interactive TUI mode.", file=sys.stderr)
         return 0
-
     try:
         curses.wrapper(run_tui, args.models_dir, args.interval, args.view, args.theme)
     except KeyboardInterrupt:

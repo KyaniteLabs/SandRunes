@@ -214,40 +214,38 @@ static int a64_ranges_overlap(uint64_t a0, uint64_t a1, uint64_t b0, uint64_t b1
     return a0 < a1 && b0 < b1 && a0 < b1 && b0 < a1;
 }
 
-static int a64_in_wb_ram(const struct bm_boot * b, uint64_t addr, uint64_t size) {
+static int a64_memmap_match(const struct bm_boot * b, uint64_t w0, uint64_t w1, int want_wb, int need_contain) {
     const uint8_t * base = (const uint8_t *)(uintptr_t)b->memmap.map_phys;
     uint64_t stride = b->memmap.desc_size;
     uint64_t count = b->memmap.map_size / stride;
-    uint64_t end = 0ull;
-    if (!bm_checked_add_u64(addr, size, &end)) return 0;
     for (uint64_t i = 0; i < count; ++i) {
         const EFI_MEMORY_DESCRIPTOR * d = (const EFI_MEMORY_DESCRIPTOR *)(base + i * stride);
-        if (!a64_is_wb_ram(d->Type)) continue;
-        uint64_t bytes = 0ull, d_end = 0ull;
+        if (a64_is_wb_ram(d->Type) != want_wb) {
+            continue;
+        }
+        uint64_t bytes = 0ull;
+        uint64_t d_end = 0ull;
         if (!bm_checked_mul_u64(d->NumberOfPages, BM_PAGE_SIZE, &bytes) ||
             !bm_checked_add_u64(d->PhysicalStart, bytes, &d_end)) {
             continue;
         }
-        if (addr >= d->PhysicalStart && end <= d_end) return 1;
+        if (need_contain ? (w0 >= d->PhysicalStart && w1 <= d_end) : a64_ranges_overlap(w0, w1, d->PhysicalStart, d_end)) {
+            return 1;
+        }
     }
     return 0;
 }
 
-static int a64_has_non_wb(const struct bm_boot * b, uint64_t w0, uint64_t w1) {
-    const uint8_t * base = (const uint8_t *)(uintptr_t)b->memmap.map_phys;
-    uint64_t stride = b->memmap.desc_size;
-    uint64_t count = b->memmap.map_size / stride;
-    for (uint64_t i = 0; i < count; ++i) {
-        const EFI_MEMORY_DESCRIPTOR * d = (const EFI_MEMORY_DESCRIPTOR *)(base + i * stride);
-        if (a64_is_wb_ram(d->Type)) continue;
-        uint64_t bytes = 0ull, d_end = 0ull;
-        if (!bm_checked_mul_u64(d->NumberOfPages, BM_PAGE_SIZE, &bytes) ||
-            !bm_checked_add_u64(d->PhysicalStart, bytes, &d_end)) {
-            continue;
-        }
-        if (a64_ranges_overlap(w0, w1, d->PhysicalStart, d_end)) return 1;
+static int a64_in_wb_ram(const struct bm_boot * b, uint64_t addr, uint64_t size) {
+    uint64_t end = 0ull;
+    if (!bm_checked_add_u64(addr, size, &end)) {
+        return 0;
     }
-    return 0;
+    return a64_memmap_match(b, addr, end, 1, 1);
+}
+
+static int a64_has_non_wb(const struct bm_boot * b, uint64_t w0, uint64_t w1) {
+    return a64_memmap_match(b, w0, w1, 0, 0);
 }
 
 enum a64_pg_cls {
@@ -439,16 +437,7 @@ int bm_paging_build_and_verify(struct bm_boot * b) {
         uint64_t w1 = w0 + BM_LARGE_PAGE_SIZE;
         int has_fb = a64_ranges_overlap(w0, w1, fb_start, fb_aend);
         int has_uart = a64_ranges_overlap(w0, w1, uart_page, uart_page + BM_PAGE_SIZE);
-        int has_wb = 0;
-        for (uint64_t i = 0; i < count; ++i) {
-            const EFI_MEMORY_DESCRIPTOR * d = (const EFI_MEMORY_DESCRIPTOR *)(mb + i * stride);
-            if (!a64_is_wb_ram(d->Type)) continue;
-            uint64_t d_end = d->PhysicalStart + d->NumberOfPages * BM_PAGE_SIZE;
-            if (a64_ranges_overlap(w0, w1, d->PhysicalStart, d_end)) {
-                has_wb = 1;
-                break;
-            }
-        }
+        int has_wb = a64_memmap_match(b, w0, w1, 1, 0);
         if (!has_fb && !has_wb && !has_uart) continue;
 
         if (a64_window_2m_wb(b, w0, max_pa)) {
@@ -495,9 +484,10 @@ int bm_paging_build_and_verify(struct bm_boot * b) {
             return BM_ERR_MMU;
         }
     }
-    if (!a64_walk(b->cr3_phys, 0ull, el2_non_vhe, &pres, &ro, &nx, &is2m) || pres) return BM_ERR_MMU;
-    if (!a64_walk(b->cr3_phys, b->stack_guard_phys, el2_non_vhe, &pres, &ro, &nx, &is2m) || pres) return BM_ERR_MMU;
-    if (!a64_walk(b->cr3_phys, b->ist_guard_phys, el2_non_vhe, &pres, &ro, &nx, &is2m) || pres) return BM_ERR_MMU;
+    const uint64_t absent[] = { 0ull, b->stack_guard_phys, b->ist_guard_phys };
+    for (size_t i = 0; i < sizeof(absent) / sizeof(absent[0]); ++i) {
+        if (!a64_walk(b->cr3_phys, absent[i], el2_non_vhe, &pres, &ro, &nx, &is2m) || pres) return BM_ERR_MMU;
+    }
     if (b->smp_enabled) {
         for (uint32_t i = 0; i < b->n_ap_mem && i < BM_MAX_CPUS; ++i) {
             if (!a64_walk(b->cr3_phys, b->ap_mem[i].stack_guard_phys, el2_non_vhe, &pres, &ro, &nx, &is2m) || pres) return BM_ERR_MMU;
@@ -506,9 +496,8 @@ int bm_paging_build_and_verify(struct bm_boot * b) {
         }
     }
     if (!a64_walk(b->cr3_phys, b->text_start, el2_non_vhe, &pres, &ro, &nx, &is2m) || !pres || !ro || nx) return BM_ERR_MMU;
-    if (b->rodata_end > b->rodata_start) {
-        if (!a64_walk(b->cr3_phys, b->rodata_start, el2_non_vhe, &pres, &ro, &nx, &is2m) || !pres || !ro || !nx) return BM_ERR_MMU;
-    }
+    if (b->rodata_end > b->rodata_start &&
+        (!a64_walk(b->cr3_phys, b->rodata_start, el2_non_vhe, &pres, &ro, &nx, &is2m) || !pres || !ro || !nx)) return BM_ERR_MMU;
     if (!a64_walk(b->cr3_phys, b->stack_base_phys, el2_non_vhe, &pres, &ro, &nx, &is2m) || !pres || ro || !nx) return BM_ERR_MMU;
     if (!a64_walk(b->cr3_phys, b->large_leaf_test_phys, el2_non_vhe, &pres, &ro, &nx, &is2m) || !pres || ro || !nx || !is2m) return BM_ERR_MMU;
 

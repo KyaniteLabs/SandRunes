@@ -47,37 +47,38 @@ class QemuError(RuntimeError):
     """Raised when QEMU execution, exit code, or deadline fails."""
 
 
-def find_ovmf_pair() -> tuple[Path, Path]:
-    ovmf_dir = os.environ.get("SANDRUNE_OVMF_DIR", "").strip()
-    if ovmf_dir:
-        d = Path(ovmf_dir)
-        code = next((d / n for n in ("OVMF_CODE_4M.fd", "OVMF_CODE.fd", "OVMF_CODE.4m.fd") if (d / n).is_file()), None)
-        vars_p = next((d / n for n in ("OVMF_VARS_4M.fd", "OVMF_VARS.fd", "OVMF_VARS.4m.fd") if (d / n).is_file()), None)
+def _find_fw_pair(env_var: str, code_names: tuple[str, ...], vars_names: tuple[str, ...],
+                  code_cands: tuple[str, ...], vars_cands: tuple[str, ...], label: str) -> tuple[Path, Path]:
+    fw_dir = os.environ.get(env_var, "").strip()
+    if fw_dir:
+        d = Path(fw_dir)
+        code = next((d / n for n in code_names if (d / n).is_file()), None)
+        vars_p = next((d / n for n in vars_names if (d / n).is_file()), None)
         if code is not None and vars_p is not None:
             return code, vars_p
-    code = next((Path(p) for p in OVMF_CODE_CANDIDATES if Path(p).is_file()), None)
-    vars_p = next((Path(p) for p in OVMF_VARS_CANDIDATES if Path(p).is_file()), None)
+    code = next((Path(p) for p in code_cands if Path(p).is_file()), None)
+    vars_p = next((Path(p) for p in vars_cands if Path(p).is_file()), None)
     if code is None or vars_p is None:
-        raise QemuError("OVMF firmware files (OVMF_CODE_4M.fd / OVMF_VARS_4M.fd) not found")
+        raise QemuError(f"{label} firmware files not found")
     return code, vars_p
+
+
+def find_ovmf_pair() -> tuple[Path, Path]:
+    return _find_fw_pair(
+        "SANDRUNE_OVMF_DIR",
+        ("OVMF_CODE_4M.fd", "OVMF_CODE.fd", "OVMF_CODE.4m.fd"),
+        ("OVMF_VARS_4M.fd", "OVMF_VARS.fd", "OVMF_VARS.4m.fd"),
+        OVMF_CODE_CANDIDATES, OVMF_VARS_CANDIDATES, "OVMF",
+    )
 
 
 def find_aavmf_pair() -> tuple[Path, Path]:
-    aavmf_dir = os.environ.get("SANDRUNE_AAVMF_DIR", "").strip()
-    if aavmf_dir:
-        d = Path(aavmf_dir)
-        code = next(
-            (d / n for n in ("AAVMF_CODE.fd", "AAVMF_CODE.no-secboot.fd", "QEMU_EFI.fd") if (d / n).is_file()),
-            None,
-        )
-        vars_p = next((d / n for n in ("AAVMF_VARS.fd", "vars-template-pflash.raw") if (d / n).is_file()), None)
-        if code is not None and vars_p is not None:
-            return code, vars_p
-    code = next((Path(p) for p in AAVMF_CODE_CANDIDATES if Path(p).is_file()), None)
-    vars_p = next((Path(p) for p in AAVMF_VARS_CANDIDATES if Path(p).is_file()), None)
-    if code is None or vars_p is None:
-        raise QemuError("AAVMF firmware files (AAVMF_CODE.fd / AAVMF_VARS.fd) not found")
-    return code, vars_p
+    return _find_fw_pair(
+        "SANDRUNE_AAVMF_DIR",
+        ("AAVMF_CODE.fd", "AAVMF_CODE.no-secboot.fd", "QEMU_EFI.fd"),
+        ("AAVMF_VARS.fd", "vars-template-pflash.raw"),
+        AAVMF_CODE_CANDIDATES, AAVMF_VARS_CANDIDATES, "AAVMF",
+    )
 
 
 def run_qemu_and_verify(
@@ -127,42 +128,22 @@ def run_qemu_and_verify(
                 if bd:
                     cmd.extend(["-L", bd])
 
-        if arch == "x86_64":
-            cmd.extend([
-                "-machine", "q35,accel=tcg",
-                "-cpu", cpu,
-                "-m", f"{mem_mb}M",
-                "-smp", str(smp),
-                "-drive", f"if=pflash,format=raw,unit=0,readonly=on,file={fw_code}",
-                "-drive", f"if=pflash,format=raw,unit=1,file={vars_copy}",
-                "-drive", f"if=none,id=esp,format=raw,readonly=on,file={img_path}",
-                "-device", "virtio-blk-pci,drive=esp,bootindex=1",
-                "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
-                "-vga", "std",
-                "-display", "none",
-                "-serial", f"file:{serial_log}",
-                "-monitor", "none",
-                "-nic", "none",
-                "-no-reboot",
-            ])
-        else:
-            virt_opt = "on" if virtualization else "off"
-            cmd.extend([
-                "-machine", f"virt,accel=tcg,gic-version=3,virtualization={virt_opt}",
-                "-cpu", cpu,
-                "-m", f"{mem_mb}M",
-                "-smp", str(smp),
-                "-drive", f"if=pflash,format=raw,unit=0,readonly=on,file={fw_code}",
-                "-drive", f"if=pflash,format=raw,unit=1,file={vars_copy}",
-                "-drive", f"if=none,id=esp,format=raw,readonly=on,file={img_path}",
-                "-device", "virtio-blk-pci,drive=esp,bootindex=1",
-                "-device", "ramfb",
-                "-display", "none",
-                "-serial", f"file:{serial_log}",
-                "-monitor", "none",
-                "-nic", "none",
-                "-no-reboot",
-            ])
+        machine = "q35,accel=tcg" if arch == "x86_64" else f"virt,accel=tcg,gic-version=3,virtualization={'on' if virtualization else 'off'}"
+        arch_args = (
+            ["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04", "-vga", "std"]
+            if arch == "x86_64"
+            else ["-device", "ramfb"]
+        )
+        cmd.extend([
+            "-machine", machine, "-cpu", cpu, "-m", f"{mem_mb}M", "-smp", str(smp),
+            "-drive", f"if=pflash,format=raw,unit=0,readonly=on,file={fw_code}",
+            "-drive", f"if=pflash,format=raw,unit=1,file={vars_copy}",
+            "-drive", f"if=none,id=esp,format=raw,readonly=on,file={img_path}",
+            "-device", "virtio-blk-pci,drive=esp,bootindex=1",
+            *arch_args,
+            "-display", "none", "-serial", f"file:{serial_log}",
+            "-monitor", "none", "-nic", "none", "-no-reboot",
+        ])
 
         milestones: dict[str, float] = {}
         stop_watch = threading.Event()

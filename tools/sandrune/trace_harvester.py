@@ -1,27 +1,5 @@
 #!/usr/bin/env python3
-"""
-Read-only Pi / SandRunes session trace harvester.
-
-Parses Pi v3 session ``.jsonl`` transcripts into privacy-sanitized, per-session
-regression metrics so that agent quality problems (KV-cache drops after
-compaction, budget-cutoff empty stops, thinking bloat, tool errors, aborts) are
-measured automatically instead of being noticed by hand, and exports structured
-JSONL records ready for future evaluation or LoRA data mining.
-
-Design invariants:
-  * Pure Python standard library only (no third-party imports).
-  * Strictly read-only on every input session file.
-  * Every exported string field is scrubbed of private home paths, Tailnet /
-    RFC-6598 and RFC-1918 addresses, ``.ts.net`` hostnames and bearer / ``sk-``
-    / ``ghp_`` / ``gho_`` tokens before it leaves this module.
-  * Malformed or truncated JSONL lines are skipped, never fatal, so a live
-    session file can be harvested while it is still being written.
-  * ``--out`` exports are written atomically via ``tmp + os.replace``.
-
-Session line ``type`` values handled:
-  ``session`` | ``model_change`` | ``thinking_level_change`` | ``compaction`` |
-  ``message`` (``message.role`` in ``user | assistant | toolResult``).
-"""
+"""Read-only Pi / SandRunes session trace harvester (privacy-sanitized JSONL)."""
 
 from __future__ import annotations
 
@@ -35,132 +13,84 @@ import re
 import sys
 from typing import Any, Iterable
 
-HOME_PLACEHOLDER = "<HOME>"
-TAILNET_IP_PLACEHOLDER = "<TAILNET_IP>"
-PRIVATE_IP_PLACEHOLDER = "<PRIVATE_IP>"
-TAILNET_HOST_PLACEHOLDER = "<TAILNET_HOST>"
-TOKEN_PLACEHOLDER = "<REDACTED_TOKEN>"
+try:
+    from . import planner_base as _pb
+except ImportError:
+    if str(Path(__file__).resolve().parent) not in sys.path:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import planner_base as _pb  # type: ignore[no-redef]
 
-MIN_KV_DROP_INPUT = 4096
-MAX_TRACE_TEXT_CHARS = 4000
-
+HOME_PLACEHOLDER, TAILNET_IP_PLACEHOLDER, PRIVATE_IP_PLACEHOLDER = "<HOME>", "<TAILNET_IP>", "<PRIVATE_IP>"
+TAILNET_HOST_PLACEHOLDER, TOKEN_PLACEHOLDER = "<TAILNET_HOST>", "<REDACTED_TOKEN>"
+MIN_KV_DROP_INPUT, MAX_TRACE_TEXT_CHARS = 4096, 4000
 ABORTED_STOP_REASONS = ("aborted", "abort", "cancelled", "canceled", "interrupted")
-ERROR_STOP_REASONS = ("error",)
-PASS_STOP_REASONS = ("stop", "end", "endturn")
-
-_HOME_RE = re.compile(r"/(?:home|Users)/[^/\s\"'`]+")
-# Pi encodes session directory names with dashes for path separators, e.g.
-# "--home-alice-.t3-worktrees-proj--" / "--Users-bob-src--", so the leading
-# "/home/<user>" is gone and _HOME_RE cannot see it. Scrub the dash-encoded
-# form too: "--(?:home|Users)-<user>-" -> "--<HOME>-".
-_DASH_HOME_RE = re.compile(r"--(?:home|Users)-[^/\s-]+-")
-_TOKEN_RE = re.compile(
-    r"Bearer\s+[A-Za-z0-9._\-]+"
-    r"|\bsk-[A-Za-z0-9._\-]{8,}"
-    r"|\bghp_[A-Za-z0-9._\-]{8,}"
-    r"|\bgho_[A-Za-z0-9._\-]{8,}",
+ERROR_STOP_REASONS, PASS_STOP_REASONS = ("error",), ("stop", "end", "endturn")
+TAG_COMPACTION_KV_DROP, TAG_KV_DROP, TAG_BUDGET_EMPTY_STOP, TAG_TOOL_ERROR, TAG_ABORTED = (
+    "compaction_kv_drop", "kv_drop", "budget_empty_stop", "tool_error", "aborted",
 )
+_HOME_RE = re.compile(r"/(?:home|Users)/[^/\s\"'`]+")
+_DASH_HOME_RE = re.compile(r"--(?:home|Users)-[^/\s-]+-")
+_TOKEN_RE = re.compile(r"Bearer\s+[A-Za-z0-9._\-]+|\bsk-[A-Za-z0-9._\-]{8,}|\bghp_[A-Za-z0-9._\-]{8,}|\bgho_[A-Za-z0-9._\-]{8,}")
 _IPV4_RE = re.compile(r"\b(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\b")
 _TSNET_RE = re.compile(r"\b[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*\.ts\.net\b")
 
-TAG_COMPACTION_KV_DROP = "compaction_kv_drop"
-TAG_KV_DROP = "kv_drop"
-TAG_BUDGET_EMPTY_STOP = "budget_empty_stop"
-TAG_TOOL_ERROR = "tool_error"
-TAG_ABORTED = "aborted"
-
 
 def _ipv4_repl(match: re.Match[str]) -> str:
-    a, b, c, d = (int(part) for part in match.groups())
-    if not all(0 <= value <= 255 for value in (a, b, c, d)):
+    a, b, c, d = (int(p) for p in match.groups())
+    if not all(0 <= v <= 255 for v in (a, b, c, d)):
         return match.group(0)
     if a == 100 and 64 <= b <= 127:
         return TAILNET_IP_PLACEHOLDER
-    if a == 10:
-        return PRIVATE_IP_PLACEHOLDER
-    if a == 172 and 16 <= b <= 31:
-        return PRIVATE_IP_PLACEHOLDER
-    if a == 192 and b == 168:
+    if a == 10 or (a == 172 and 16 <= b <= 31) or (a == 192 and b == 168):
         return PRIVATE_IP_PLACEHOLDER
     return match.group(0)
 
 
 def sanitize_text(text: Any) -> Any:
-    """Scrub privacy-sensitive substrings from one string value.
-
-    Non-string input is returned unchanged so this can be applied to a whole
-    parsed record without a pre-pass.
-    """
     if not isinstance(text, str):
         return text
     out = _TOKEN_RE.sub(TOKEN_PLACEHOLDER, text)
-    out = _DASH_HOME_RE.sub("--" + HOME_PLACEHOLDER + "-", out)
+    out = _DASH_HOME_RE.sub(f"--{HOME_PLACEHOLDER}-", out)
     out = _HOME_RE.sub(HOME_PLACEHOLDER, out)
-    out = _IPV4_RE.sub(_ipv4_repl, out)
-    out = _TSNET_RE.sub(TAILNET_HOST_PLACEHOLDER, out)
-    return out
+    return _TSNET_RE.sub(TAILNET_HOST_PLACEHOLDER, _IPV4_RE.sub(_ipv4_repl, out))
 
 
 def _sanitize_obj(obj: Any) -> Any:
     if isinstance(obj, str):
         return sanitize_text(obj)
     if isinstance(obj, dict):
-        return {key: _sanitize_obj(value) for key, value in obj.items()}
-    if isinstance(obj, list):
-        return [_sanitize_obj(item) for item in obj]
-    return obj
+        return {k: _sanitize_obj(v) for k, v in obj.items()}
+    return [_sanitize_obj(i) for i in obj] if isinstance(obj, list) else obj
 
 
 def _first(mapping: Any, *keys: str) -> Any:
     if not isinstance(mapping, dict):
         return None
-    for key in keys:
-        value = mapping.get(key)
-        if value not in (None, ""):
-            return value
-    return None
+    return next((mapping[k] for k in keys if mapping.get(k) not in (None, "")), None)
 
 
 def _as_int(value: Any) -> int:
     if isinstance(value, bool):
         return 0
     if isinstance(value, (int, float)):
-        return int(value)
+        return int(value) if math.isfinite(float(value)) else 0
     if isinstance(value, str):
-        text = value.strip()
         try:
-            parsed = float(text)
-        except (ValueError, OverflowError):
-            return 0
-        if not math.isfinite(parsed):
-            return 0
-        try:
-            return int(parsed)
+            p = float(value.strip())
+            return int(p) if math.isfinite(p) else 0
         except (ValueError, OverflowError):
             return 0
     return 0
 
 
-def _as_blocks(content: Any) -> list[dict[str, Any]]:
-    if isinstance(content, list):
-        return [block for block in content if isinstance(block, dict)]
-    return []
-
-
 def _block_text(block: dict[str, Any]) -> str:
-    for key in ("text", "content", "thinking", "value"):
-        value = block.get(key)
-        if isinstance(value, str):
-            return value
-    return ""
+    return next((block[k] for k in ("text", "content", "thinking", "value") if isinstance(block.get(k), str)), "")
 
 
 def _tool_result_is_error(block: dict[str, Any], message: dict[str, Any]) -> bool:
-    for source in (block, message):
-        if source.get("isError") or source.get("is_error") or source.get("error"):
-            return True
-    text = _block_text(block).strip().lower()
-    return text.startswith(("error:", "error ", "traceback"))
+    if any(src.get(k) for src in (block, message) for k in ("isError", "is_error", "error")):
+        return True
+    return _block_text(block).strip().lower().startswith(("error:", "error ", "traceback"))
 
 
 @dataclass
@@ -208,14 +138,9 @@ class SessionSummary:
 
 
 def _parse_lines(lines: Iterable[str], fallback_id: str = "") -> tuple[SessionSummary, list[Turn]]:
-    session_id = ""
-    started_at = ""
-    provider = ""
-    model = ""
-    api = ""
+    session_id = started_at = provider = model = api = ""
     compaction_count = 0
     turns: list[Turn] = []
-
     for raw in lines:
         line = raw.strip()
         if not line:
@@ -226,331 +151,168 @@ def _parse_lines(lines: Iterable[str], fallback_id: str = "") -> tuple[SessionSu
             continue
         if not isinstance(obj, dict):
             continue
-
-        line_type = obj.get("type")
-
-        if line_type == "session":
-            info = obj.get("session") if isinstance(obj.get("session"), dict) else obj
+        lt = obj.get("type")
+        if lt == "session":
+            info = obj["session"] if isinstance(obj.get("session"), dict) else obj
             session_id = session_id or str(_first(info, "id", "sessionId", "session_id") or "")
-            started_at = started_at or str(
-                _first(info, "timestamp", "startedAt", "started_at", "time") or ""
-            )
+            started_at = started_at or str(_first(info, "timestamp", "startedAt", "started_at", "time") or "")
             provider = provider or str(_first(info, "provider", "providerId") or "")
             model = model or str(_first(info, "model", "modelId") or "")
             api = api or str(_first(info, "api", "apiType") or "")
-        elif line_type == "model_change":
+        elif lt == "model_change":
             model = str(_first(obj, "model", "modelId", "to") or model)
             provider = str(_first(obj, "provider") or provider)
             api = str(_first(obj, "api") or api)
-        elif line_type == "thinking_level_change":
-            continue
-        elif line_type == "compaction":
+        elif lt == "compaction":
             compaction_count += 1
-        elif line_type == "message":
-            message = obj.get("message") if isinstance(obj.get("message"), dict) else obj
-            role = str(_first(message, "role") or _first(obj, "role") or "").strip()
+        elif lt == "message":
+            msg = obj["message"] if isinstance(obj.get("message"), dict) else obj
+            role = str(_first(msg, "role") or _first(obj, "role") or "").strip()
             if not role:
                 continue
-            if not started_at:
-                started_at = str(_first(obj, "timestamp", "time", "startedAt") or "")
-            if not provider:
-                provider = str(_first(message, "provider") or "")
-            if not model:
-                model = str(_first(message, "model") or "")
-            if not api:
-                api = str(_first(message, "api") or "")
-
-            usage = message.get("usage") if isinstance(message.get("usage"), dict) else {}
-            if not usage and isinstance(message.get("tokens"), dict):
-                usage = message["tokens"]
-
-            blocks = _as_blocks(message.get("content"))
-            thinking_chars = 0
-            text_chars = 0
-            has_thinking = False
-            has_text = False
-            tool_calls: list[str] = []
-            thinking_parts: list[str] = []
-            text_parts: list[str] = []
-            result_chars = 0
-            result_error = False
-
-            for block in blocks:
-                block_type = str(block.get("type") or "").strip()
-                if block_type == "thinking":
-                    has_thinking = True
-                    body = _block_text(block)
-                    thinking_chars += len(body)
-                    thinking_parts.append(body)
-                elif block_type == "toolCall":
-                    name = str(_first(block, "name", "toolName", "tool") or "")
-                    tool_calls.append(name)
-                elif block_type == "toolResult":
-                    body = _block_text(block)
-                    result_chars += len(body)
-                    if _tool_result_is_error(block, message):
-                        result_error = True
+            started_at = started_at or str(_first(obj, "timestamp", "time", "startedAt") or "")
+            provider = provider or str(_first(msg, "provider") or "")
+            model = model or str(_first(msg, "model") or "")
+            api = api or str(_first(msg, "api") or "")
+            usage = msg["usage"] if isinstance(msg.get("usage"), dict) else (msg["tokens"] if isinstance(msg.get("tokens"), dict) else {})
+            blocks = [b for b in msg.get("content", []) if isinstance(b, dict)] if isinstance(msg.get("content"), list) else []
+            th_c = tx_c = 0
+            has_th = has_tx = res_err = False
+            tcs, th_p, tx_p = [], [], []
+            for blk in blocks:
+                bt = str(blk.get("type") or "").strip()
+                body = _block_text(blk)
+                if bt == "thinking":
+                    has_th, th_c = True, th_c + len(body)
+                    th_p.append(body)
+                elif bt == "toolCall":
+                    tcs.append(str(_first(blk, "name", "toolName", "tool") or ""))
+                elif bt == "toolResult":
+                    if _tool_result_is_error(blk, msg):
+                        res_err = True
                 else:
-                    body = _block_text(block)
                     if body.strip():
-                        has_text = True
-                    text_chars += len(body)
-                    text_parts.append(body)
-
-            if role == "toolResult" and not blocks:
-                body = _block_text(message)
-                result_chars += len(body)
-                if _tool_result_is_error({}, message):
-                    result_error = True
-
-            stop_reason = str(_first(message, "stopReason", "stop_reason") or "").strip()
-            error = str(_first(message, "errorMessage", "error", "error_message") or "")
-
-            turn = Turn(
-                role=role,
-                stop_reason=stop_reason,
+                        has_tx = True
+                    tx_c += len(body)
+                    tx_p.append(body)
+            if role == "toolResult" and not blocks and _tool_result_is_error({}, msg):
+                res_err = True
+            err = str(_first(msg, "errorMessage", "error", "error_message") or "")
+            turns.append(Turn(
+                role=role, stop_reason=str(_first(msg, "stopReason", "stop_reason") or "").strip(),
                 input_tokens=_as_int(_first(usage, "input", "inputTokens", "prompt")),
                 output_tokens=_as_int(_first(usage, "output", "outputTokens", "completion")),
                 cache_read=_as_int(_first(usage, "cacheRead", "cache_read", "cache_read_tokens")),
                 cache_write=_as_int(_first(usage, "cacheWrite", "cache_write", "cache_write_tokens")),
                 total_tokens=_as_int(_first(usage, "totalTokens", "total", "total_tokens")),
-                thinking_chars=thinking_chars,
-                text_chars=text_chars,
-                has_thinking=has_thinking,
-                has_text=has_text,
-                tool_calls=tool_calls,
-                error=error,
-                text="".join(text_parts),
-                thinking="".join(thinking_parts),
-            )
-            if result_error:
-                turn.tool_calls = list(turn.tool_calls)
-                turn.error = turn.error or "tool_error"
-            turns.append(turn)
-
-    summary = _summarize(
-        session_id=session_id or fallback_id,
-        started_at=started_at,
-        provider=provider,
-        model=model,
-        api=api,
-        compaction_count=compaction_count,
-        turns=turns,
-    )
-    return summary, turns
-
-
-def _summarize(
-    *,
-    session_id: str,
-    started_at: str,
-    provider: str,
-    model: str,
-    api: str,
-    compaction_count: int,
-    turns: list[Turn],
-) -> SessionSummary:
-    assistant_turns = [turn for turn in turns if turn.role == "assistant"]
-    tool_result_turns = [turn for turn in turns if turn.role == "toolResult"]
-
-    tool_calls = sum(len(turn.tool_calls) for turn in assistant_turns)
-    tool_errors = sum(1 for turn in tool_result_turns if turn.error)
-    tool_result_chars = sum(len(turn.text) for turn in tool_result_turns)
-
-    empty_stops = 0
-    kv_drops = 0
-    aborted_turns = 0
-    for index, turn in enumerate(assistant_turns):
-        if (
-            turn.stop_reason == "stop"
-            and turn.has_thinking
-            and not turn.tool_calls
-            and not turn.has_text
-        ):
-            empty_stops += 1
-        if index >= 1 and turn.cache_read == 0 and turn.input_tokens >= MIN_KV_DROP_INPUT:
-            kv_drops += 1
-        if turn.stop_reason.lower() in ABORTED_STOP_REASONS:
-            aborted_turns += 1
-
-    max_total_tokens = 0
-    total_output_tokens = 0
-    thinking_chars = 0
-    text_chars = 0
-    for turn in assistant_turns:
-        total = turn.total_tokens or (turn.input_tokens + turn.output_tokens)
-        max_total_tokens = max(max_total_tokens, total)
-        total_output_tokens += turn.output_tokens
-        thinking_chars += turn.thinking_chars
-        text_chars += turn.text_chars
-
-    ratios = []
-    for turn in assistant_turns[1:]:
-        denom = turn.cache_read + turn.input_tokens
-        if denom > 0:
-            ratios.append(turn.cache_read / denom)
-    cache_hit_ratio = sum(ratios) / len(ratios) if ratios else 0.0
-
-    outcome = _classify_outcome(assistant_turns, turns)
-
-    failure_tags: list[str] = []
-    if compaction_count > 0 and kv_drops > 0:
-        failure_tags.append(TAG_COMPACTION_KV_DROP)
-    elif kv_drops > 0:
-        failure_tags.append(TAG_KV_DROP)
-    if empty_stops > 0:
-        failure_tags.append(TAG_BUDGET_EMPTY_STOP)
-    if tool_errors > 0:
-        failure_tags.append(TAG_TOOL_ERROR)
-    if aborted_turns > 0:
-        failure_tags.append(TAG_ABORTED)
-
-    return SessionSummary(
-        session_id=session_id,
-        started_at=started_at,
-        provider=provider,
-        model=model,
-        api=api,
-        turns=len(assistant_turns),
-        tool_calls=tool_calls,
-        tool_errors=tool_errors,
-        compaction_count=compaction_count,
-        empty_stops=empty_stops,
-        kv_drops=kv_drops,
-        aborted_turns=aborted_turns,
-        max_total_tokens=max_total_tokens,
-        total_output_tokens=total_output_tokens,
-        thinking_chars=thinking_chars,
-        text_chars=text_chars,
-        tool_result_chars=tool_result_chars,
-        cache_hit_ratio=round(cache_hit_ratio, 6),
-        outcome=outcome,
-        failure_tags=failure_tags,
-    )
+                thinking_chars=th_c, text_chars=tx_c, has_thinking=has_th, has_text=has_tx,
+                tool_calls=tcs, error=err or ("tool_error" if res_err else ""),
+                text="".join(tx_p), thinking="".join(th_p),
+            ))
+    return _summarize(session_id=session_id or fallback_id, started_at=started_at, provider=provider, model=model, api=api, compaction_count=compaction_count, turns=turns), turns
 
 
 def _classify_outcome(assistant_turns: list[Turn], turns: list[Turn]) -> str:
     if not assistant_turns:
         return "stalled_in_tool" if any(t.role == "toolResult" for t in turns) else "empty_stop"
-
-    final = assistant_turns[-1]
-    stop = final.stop_reason.lower()
+    fin = assistant_turns[-1]
+    stop = fin.stop_reason.lower()
     if stop in ABORTED_STOP_REASONS:
         return "aborted"
-    if stop in ERROR_STOP_REASONS or final.error:
+    if stop in ERROR_STOP_REASONS or fin.error:
         return "error"
-    if final.has_text and stop in PASS_STOP_REASONS:
+    if fin.has_text and stop in PASS_STOP_REASONS:
         return "pass"
-    if final.has_thinking and not final.tool_calls and not final.has_text:
+    if fin.has_thinking and not fin.tool_calls and not fin.has_text:
         return "empty_stop"
-    if final.tool_calls and stop not in PASS_STOP_REASONS:
+    if fin.tool_calls and stop not in PASS_STOP_REASONS:
         return "stalled_in_tool"
-    if any(turn.stop_reason.lower() in ABORTED_STOP_REASONS for turn in assistant_turns):
-        return "aborted"
-    return "empty_stop"
+    return "aborted" if any(t.stop_reason.lower() in ABORTED_STOP_REASONS for t in assistant_turns) else "empty_stop"
+
+
+def _summarize(*, session_id: str, started_at: str, provider: str, model: str, api: str, compaction_count: int, turns: list[Turn]) -> SessionSummary:
+    at = [t for t in turns if t.role == "assistant"]
+    tt = [t for t in turns if t.role == "toolResult"]
+    empty_stops = sum(1 for t in at if t.stop_reason == "stop" and t.has_thinking and not t.tool_calls and not t.has_text)
+    kv_drops = sum(1 for i, t in enumerate(at) if i >= 1 and t.cache_read == 0 and t.input_tokens >= MIN_KV_DROP_INPUT)
+    aborted = sum(1 for t in at if t.stop_reason.lower() in ABORTED_STOP_REASONS)
+    tool_errors = sum(1 for t in tt if t.error)
+    ratios = [t.cache_read / (t.cache_read + t.input_tokens) for t in at[1:] if (t.cache_read + t.input_tokens) > 0]
+    tags: list[str] = []
+    if kv_drops > 0:
+        tags.append(TAG_COMPACTION_KV_DROP if compaction_count > 0 else TAG_KV_DROP)
+    if empty_stops > 0:
+        tags.append(TAG_BUDGET_EMPTY_STOP)
+    if tool_errors > 0:
+        tags.append(TAG_TOOL_ERROR)
+    if aborted > 0:
+        tags.append(TAG_ABORTED)
+    return SessionSummary(
+        session_id=session_id, started_at=started_at, provider=provider, model=model, api=api,
+        turns=len(at), tool_calls=sum(len(t.tool_calls) for t in at), tool_errors=tool_errors,
+        compaction_count=compaction_count, empty_stops=empty_stops, kv_drops=kv_drops, aborted_turns=aborted,
+        max_total_tokens=max((t.total_tokens or (t.input_tokens + t.output_tokens) for t in at), default=0),
+        total_output_tokens=sum(t.output_tokens for t in at), thinking_chars=sum(t.thinking_chars for t in at),
+        text_chars=sum(t.text_chars for t in at), tool_result_chars=sum(len(t.text) for t in tt),
+        cache_hit_ratio=round(sum(ratios) / len(ratios), 6) if ratios else 0.0,
+        outcome=_classify_outcome(at, turns), failure_tags=tags,
+    )
 
 
 def summarize_file(path: str | os.PathLike[str]) -> tuple[SessionSummary, list[Turn]]:
-    """Summarize one session .jsonl file (read-only, resilient to truncation)."""
-    file_path = Path(path)
+    fp = Path(path)
     try:
-        with file_path.open("r", encoding="utf-8", errors="replace") as handle:
-            lines = handle.readlines()
+        lines = fp.open("r", encoding="utf-8", errors="replace").readlines()
     except OSError:
         lines = []
-    summary, turns = _parse_lines(lines, fallback_id=file_path.stem)
-    summary.source_path = str(file_path)
+    summary, turns = _parse_lines(lines, fallback_id=fp.stem)
+    summary.source_path = str(fp)
     return summary, turns
 
 
 def summarize_text(text: str, fallback_id: str = "") -> SessionSummary:
-    """Summarize an in-memory session blob (newline-separated JSONL)."""
-    summary, _ = _parse_lines(text.splitlines(), fallback_id=fallback_id)
-    return summary
+    return _parse_lines(text.splitlines(), fallback_id=fallback_id)[0]
 
 
-def collect_session_files(
-    paths: Iterable[str] | None = None,
-    sessions_dir: str | os.PathLike[str] | None = None,
-) -> list[Path]:
-    found: list[Path] = []
-    seen: set[str] = set()
-    if sessions_dir:
-        base = Path(sessions_dir)
-        if base.is_dir():
-            for candidate in sorted(base.rglob("*.jsonl")):
-                key = str(candidate.resolve())
-                if key not in seen:
-                    seen.add(key)
-                    found.append(candidate)
+def collect_session_files(paths: Iterable[str] | None = None, sessions_dir: str | os.PathLike[str] | None = None) -> list[Path]:
+    found: dict[str, Path] = {}
+    if sessions_dir and (base := Path(sessions_dir)).is_dir():
+        for c in sorted(base.rglob("*.jsonl")):
+            found.setdefault(str(c.resolve()), c)
     for raw in paths or []:
-        candidate = Path(raw)
-        if candidate.is_file():
-            key = str(candidate.resolve())
-            if key not in seen:
-                seen.add(key)
-                found.append(candidate)
-    return found
+        if (c := Path(raw)).is_file():
+            found.setdefault(str(c.resolve()), c)
+    return list(found.values())
 
 
 def _trace_record(summary: SessionSummary, turns: list[Turn]) -> dict[str, Any]:
-    entries: list[dict[str, Any]] = []
-    for index, turn in enumerate(turns):
-        entries.append(
+    return {
+        "session_id": summary.session_id,
+        "turns": [
             {
-                "index": index,
-                "role": turn.role,
-                "stop_reason": turn.stop_reason,
-                "input_tokens": turn.input_tokens,
-                "output_tokens": turn.output_tokens,
-                "cache_read": turn.cache_read,
-                "cache_write": turn.cache_write,
-                "thinking_chars": turn.thinking_chars,
-                "text_chars": turn.text_chars,
-                "tools": list(turn.tool_calls),
-                "error": turn.error,
-                "text": turn.text[:MAX_TRACE_TEXT_CHARS],
+                "index": i, "role": t.role, "stop_reason": t.stop_reason, "input_tokens": t.input_tokens,
+                "output_tokens": t.output_tokens, "cache_read": t.cache_read, "cache_write": t.cache_write,
+                "thinking_chars": t.thinking_chars, "text_chars": t.text_chars, "tools": list(t.tool_calls),
+                "error": t.error, "text": t.text[:MAX_TRACE_TEXT_CHARS],
             }
-        )
-    return {"session_id": summary.session_id, "turns": entries}
+            for i, t in enumerate(turns)
+        ],
+    }
 
 
 def _write_jsonl_atomic(path: str | os.PathLike[str], records: list[dict[str, Any]]) -> None:
-    target = Path(path)
-    if target.parent and str(target.parent) not in ("", "."):
-        target.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = target.with_name(f"{target.name}.tmp.{os.getpid()}")
-    try:
-        with tmp_path.open("w", encoding="utf-8") as handle:
-            for record in records:
-                handle.write(json.dumps(record, ensure_ascii=True, sort_keys=True))
-                handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_path, target)
-    except BaseException:
-        try:
-            tmp_path.unlink()
-        except OSError:
-            pass
-        raise
+    content = "".join(json.dumps(r, ensure_ascii=True, sort_keys=True) + "\n" for r in records)
+    _pb.atomic_write_text(Path(path), content)
 
 
-def harvest(
-    paths: Iterable[str] | None = None,
-    sessions_dir: str | os.PathLike[str] | None = None,
-    model_filter: str | None = None,
-) -> list[dict[str, Any]]:
-    """Return sanitized per-session summary records for every matching file."""
-    records: list[dict[str, Any]] = []
+def harvest(paths: Iterable[str] | None = None, sessions_dir: str | os.PathLike[str] | None = None, model_filter: str | None = None) -> list[dict[str, Any]]:
     needle = model_filter.lower() if model_filter else None
-    for file_path in collect_session_files(paths, sessions_dir):
-        summary, _ = summarize_file(file_path)
-        if needle and needle not in summary.model.lower():
-            continue
-        record = _sanitize_obj(asdict(summary))
-        records.append(record)
-    return records
+    out = []
+    for fp in collect_session_files(paths, sessions_dir):
+        summary, _ = summarize_file(fp)
+        if not needle or needle in summary.model.lower():
+            out.append(_sanitize_obj(asdict(summary)))
+    return out
 
 
 def _is_regression(record: dict[str, Any]) -> bool:
@@ -558,79 +320,36 @@ def _is_regression(record: dict[str, Any]) -> bool:
 
 
 def _format_human(records: list[dict[str, Any]]) -> str:
-    lines: list[str] = []
-    total = len(records)
-    regressions = sum(1 for record in records if _is_regression(record))
-    lines.append(f"sessions: {total}  regressions: {regressions}")
-    for record in records:
-        tags = ",".join(record.get("failure_tags") or []) or "-"
-        lines.append(
-            f"  {record.get('session_id') or '?'}  model={record.get('model') or '?'}  "
-            f"turns={record.get('turns')}  outcome={record.get('outcome')}  "
-            f"cache_hit={record.get('cache_hit_ratio'):.3f}  tags={tags}"
-        )
+    lines = [f"sessions: {len(records)}  regressions: {sum(1 for r in records if _is_regression(r))}"]
+    lines.extend(
+        f"  {r.get('session_id') or '?'}  model={r.get('model') or '?'}  turns={r.get('turns')}  outcome={r.get('outcome')}  cache_hit={r.get('cache_hit_ratio'):.3f}  tags={','.join(r.get('failure_tags') or []) or '-'}"
+        for r in records
+    )
     return "\n".join(lines)
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(
-        description="Harvest sanitized regression metrics from Pi session .jsonl traces.",
-    )
-    parser.add_argument("paths", nargs="*", help="Explicit Pi session .jsonl files.")
-    parser.add_argument(
-        "--sessions-dir",
-        default=None,
-        help="Directory recursively scanned for *.jsonl session files.",
-    )
-    parser.add_argument(
-        "--model-filter",
-        default=None,
-        help="Only include sessions whose model contains this substring (case-insensitive).",
-    )
-    parser.add_argument(
-        "--out",
-        default=None,
-        help="Atomically export sanitized per-session records to this JSONL file.",
-    )
-    parser.add_argument(
-        "--include-traces",
-        action="store_true",
-        help="Also export sanitized turn-level trajectories to --out.",
-    )
-    parser.add_argument("--json", action="store_true", help="Print records as JSON to stdout.")
-    parser.add_argument(
-        "--fail-on-regressions",
-        action="store_true",
-        help="Exit non-zero when any session has failure tags or a non-pass outcome.",
-    )
-    args = parser.parse_args(argv)
-
-    files = collect_session_files(args.paths, args.sessions_dir)
+    ap = argparse.ArgumentParser(description="Harvest sanitized regression metrics from Pi session .jsonl traces.")
+    ap.add_argument("paths", nargs="*")
+    for flag, kw in (
+        ("--sessions-dir", {"default": None}), ("--model-filter", {"default": None}), ("--out", {"default": None}),
+        ("--include-traces", {"action": "store_true"}), ("--json", {"action": "store_true"}), ("--fail-on-regressions", {"action": "store_true"}),
+    ):
+        ap.add_argument(flag, **kw)
+    args = ap.parse_args(argv)
     needle = args.model_filter.lower() if args.model_filter else None
-
-    records: list[dict[str, Any]] = []
-    trace_records: list[dict[str, Any]] = []
-    for file_path in files:
-        summary, turns = summarize_file(file_path)
+    records, trace_recs = [], []
+    for fp in collect_session_files(args.paths, args.sessions_dir):
+        summary, turns = summarize_file(fp)
         if needle and needle not in summary.model.lower():
             continue
         records.append(_sanitize_obj(asdict(summary)))
         if args.include_traces:
-            trace_records.append(_sanitize_obj(_trace_record(summary, turns)))
-
+            trace_recs.append(_sanitize_obj(_trace_record(summary, turns)))
     if args.out:
-        export: list[dict[str, Any]] = list(records)
-        export.extend(trace_records)
-        _write_jsonl_atomic(args.out, export)
-
-    if args.json:
-        print(json.dumps(records, ensure_ascii=True, sort_keys=True, indent=2))
-    else:
-        print(_format_human(records))
-
-    if args.fail_on_regressions and any(_is_regression(record) for record in records):
-        return 1
-    return 0
+        _write_jsonl_atomic(args.out, records + trace_recs)
+    print(json.dumps(records, ensure_ascii=True, sort_keys=True, indent=2) if args.json else _format_human(records))
+    return 1 if (args.fail_on_regressions and any(_is_regression(r) for r in records)) else 0
 
 
 if __name__ == "__main__":

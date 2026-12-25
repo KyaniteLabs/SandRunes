@@ -18,18 +18,6 @@ static uint32_t unpack_canonical_rgbx(uint32_t fmt, uint32_t raw) {
     return (uint32_t)r | ((uint32_t)g << 8) | ((uint32_t)b << 16);
 }
 
-static uint32_t crc32_update(uint32_t crc, const uint8_t * data, size_t n) {
-    crc = ~crc;
-    for (size_t i = 0; i < n; ++i) {
-        crc ^= data[i];
-        for (int b = 0; b < 8; ++b) {
-            uint32_t mask = (uint32_t)-(int32_t)(crc & 1u);
-            crc = (crc >> 1) ^ (0xedb88320u & mask);
-        }
-    }
-    return ~crc;
-}
-
 static void wc_fence(void) {
 #if defined(__x86_64__) || defined(_M_X64)
     __asm__ __volatile__("sfence" ::: "memory");
@@ -164,7 +152,7 @@ uint32_t bm_console_region_digest(const struct bm_console * con, uint32_t rx, ui
                 (uint8_t)((canon >> 16) & 0xffu),
                 0u
             };
-            crc = crc32_update(crc, b, 4);
+            crc = bm_crc32_update(crc, b, 4);
         }
     }
     return crc;

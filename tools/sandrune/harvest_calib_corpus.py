@@ -1,27 +1,23 @@
 #!/usr/bin/env python3
-"""Scrubbed local coding-transcript harvester for custom imatrix & d1-2b LoRA datasets.
-
-Collects assistant/user coding turns from local JSONL session logs (Pi, Codex,
-or custom JSONL files), redacts secrets/emails/host IPs/local home paths, and
-writes:
-  1. Plain-text calibration corpus (`imatrix_corpus.txt`) for `llama-imatrix`
-     (Qwen4 / Cascade-3 / Inkling GSQ-RCO calibration), and
-  2. Structured `(input -> decision)` JSONL (`d1_routing_samples.jsonl`) for
-     fine-tuning a Jetson `d1-2b` task LoRA.
-
-Pure stdlib Python, fail-closed on symlinks, zero network calls.
-"""
+"""Scrubbed local coding-transcript harvester for custom imatrix & d1-2b LoRA datasets."""
 from __future__ import annotations
 
 import argparse
 import hashlib
 import json
-import re
 from pathlib import Path
+import re
 from typing import Any
 
-SCHEMA = "sandrune.calib_harvest.v1"
+import sys
+try:
+    from . import planner_base as _pb
+except ImportError:
+    if str(Path(__file__).resolve().parent) not in sys.path:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import planner_base as _pb  # type: ignore[no-redef]
 
+SCHEMA = "sandrune.calib_harvest.v1"
 _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\b(?:sk|pk|ghp|gho|github_pat|AIza|xoxb|xoxp)[A-Za-z0-9_\-]{12,}\b"), "[REDACTED_TOKEN]"),
     (re.compile(r"(?i)(api[_-]?key|token|secret|password)\s*[:=]\s*['\"]?[^\s'\",;]{8,}"), r"\1=[REDACTED]"),
@@ -39,9 +35,7 @@ def scrub_text(text: str) -> str:
 
 
 def _extract_messages_from_jsonl(path: Path, max_bytes: int = 8 * 1024 * 1024) -> list[dict[str, str]]:
-    if path.is_symlink() or not path.is_file():
-        return []
-    if path.stat().st_size > max_bytes:
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > max_bytes:
         return []
     out: list[dict[str, str]] = []
     for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
@@ -54,32 +48,27 @@ def _extract_messages_from_jsonl(path: Path, max_bytes: int = 8 * 1024 * 1024) -
             continue
         if not isinstance(obj, dict):
             continue
-        role = str(obj.get("role") or obj.get("type") or "").lower()
         content = obj.get("content") or obj.get("text") or ""
         if isinstance(content, list):
-            parts = []
-            for item in content:
-                if isinstance(item, dict):
-                    parts.append(str(item.get("text") or item.get("thinking") or ""))
-                else:
-                    parts.append(str(item))
+            parts = [str(x.get("text") or x.get("thinking") or "") if isinstance(x, dict) else str(x) for x in content]
             content = "\n".join(p for p in parts if p)
         text = scrub_text(str(content)).strip()
         if len(text) >= 24:
-            out.append({"role": role or "text", "text": text})
+            out.append({"role": str(obj.get("role") or obj.get("type") or "").lower() or "text", "text": text})
     return out
 
 
 def classify_d1_action(text: str) -> str:
     low = text.lower()
-    if any(k in low for k in ("error:", "undefined reference", "syntaxerror", "fatal:")):
-        return "fail_compile"
-    if any(k in low for k in ("assertionerror", "failed (", "test failed", "fail:")):
-        return "fail_test"
-    if any(k in low for k in ("timeout", "connection refused", "oom", "no space left")):
-        return "fail_infra"
-    if any(k in low for k in ("passed", "all checks passed", "ok (")):
-        return "pass"
+    rules = (
+        ("fail_compile", ("error:", "undefined reference", "syntaxerror", "fatal:")),
+        ("fail_test", ("assertionerror", "failed (", "test failed", "fail:")),
+        ("fail_infra", ("timeout", "connection refused", "oom", "no space left")),
+        ("pass", ("passed", "all checks passed", "ok (")),
+    )
+    for label, keywords in rules:
+        if any(k in low for k in keywords):
+            return label
     return "code_edit"
 
 
@@ -95,12 +84,10 @@ def harvest_corpus(
     chunks: list[str] = []
     d1_rows: list[dict[str, Any]] = []
     files_scanned = 0
-
     for root in input_dirs:
         if not root.exists():
             continue
-        candidates = [root] if root.is_file() else sorted(root.rglob("*.jsonl"))
-        for fp in candidates:
+        for fp in ([root] if root.is_file() else sorted(root.rglob("*.jsonl"))):
             if len(chunks) >= max_chunks:
                 break
             files_scanned += 1
@@ -113,18 +100,12 @@ def harvest_corpus(
                     continue
                 seen_hashes.add(h)
                 chunks.append(piece)
-                d1_rows.append({
-                    "state": {"excerpt": piece[:600], "role": msg["role"]},
-                    "action": classify_d1_action(piece),
-                })
+                d1_rows.append({"state": {"excerpt": piece[:600], "role": msg["role"]}, "action": classify_d1_action(piece)})
 
     imatrix_path = output_dir / "imatrix_corpus.txt"
     d1_path = output_dir / "d1_routing_samples.jsonl"
-    imatrix_path.write_text("\n\n<|sandrune_chunk|>\n\n".join(chunks) + ("\n" if chunks else ""), encoding="utf-8")
-    d1_path.write_text(
-        "\n".join(json.dumps(r, ensure_ascii=True, sort_keys=True) for r in d1_rows) + ("\n" if d1_rows else ""),
-        encoding="utf-8",
-    )
+    _pb.atomic_write_text(imatrix_path, "\n\n<|sandrune_chunk|>\n\n".join(chunks) + ("\n" if chunks else ""))
+    _pb.atomic_write_text(d1_path, "\n".join(_pb.dumps_strict_json(r, indent=None) for r in d1_rows) + ("\n" if d1_rows else ""))
     return {
         "schema": SCHEMA,
         "files_scanned": files_scanned,
@@ -144,7 +125,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--max-chunks", type=int, default=2000)
     args = ap.parse_args(argv)
     res = harvest_corpus([Path(p).expanduser() for p in args.in_dir], Path(args.out_dir).expanduser(), max_chunks=args.max_chunks)
-    print(json.dumps(res, indent=2, sort_keys=True))
+    print(_pb.dumps_strict_json(res))
     return 0
 
 

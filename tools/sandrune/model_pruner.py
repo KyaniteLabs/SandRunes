@@ -1,12 +1,5 @@
 #!/usr/bin/env python3
-"""QT-10 offline model pruning planner: depth layer-drop and width/head
-pruning with a healing/distillation KLD gate.
-
-Pure Python stdlib, strictly ASCII, fail-closed input validation. Input is a
-single JSON document describing either a depth-pruning request
-(`layer_importances`) or a width-pruning request (`head_importances` +
-`n_kv_heads`), plus optional plan knobs. Emits strict `allow_nan=False` JSON.
-"""
+"""QT-10 offline model pruning planner: depth layer-drop and width/head pruning."""
 
 from __future__ import annotations
 
@@ -18,29 +11,18 @@ import stat
 import sys
 from typing import Any, Sequence
 
+from pathlib import Path
+try:
+    from . import planner_base as _pb
+except ImportError:
+    if str(Path(__file__).resolve().parent) not in sys.path:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import planner_base as _pb  # type: ignore[no-redef]
+
 SCHEMA = "sandrune.model_pruner_qt10.v1"
-
 MAX_MAGNITUDE = 1e12
-
-_DEPTH_KEYS = frozenset(
-    {
-        "layer_importances",
-        "target_keep_ratio",
-        "protect_first",
-        "protect_last",
-        "layer_bytes",
-        "shared_bytes",
-        "kld_measured",
-        "kld_max",
-    }
-)
-_WIDTH_KEYS = frozenset(
-    {
-        "head_importances",
-        "n_kv_heads",
-        "target_head_keep_ratio",
-    }
-)
+_DEPTH_KEYS = frozenset(_pb.load_planner_catalog("model_pruner_depth_keys"))
+_WIDTH_KEYS = frozenset(_pb.load_planner_catalog("model_pruner_width_keys"))
 
 
 class PruneError(ValueError):
@@ -48,54 +30,37 @@ class PruneError(ValueError):
 
 
 def _check_finite_float(value: Any, name: str) -> float:
-    """Return `value` as a finite float within +-MAX_MAGNITUDE, else raise."""
-    if isinstance(value, bool):
-        raise PruneError("%s must be a number, not a bool" % name)
-    if isinstance(value, int):
-        try:
-            f = float(value)  # e.g. 10**400 raises OverflowError
-        except OverflowError:
-            raise PruneError("%s overflows the float range" % name) from None
-    elif isinstance(value, float):
-        f = value
-    else:
-        raise PruneError("%s must be a finite number" % name)
-    if math.isnan(f) or math.isinf(f):
-        raise PruneError("%s must be finite (got NaN/Inf)" % name)
+    try:
+        f = _pb.require_finite_float(value, name, error_cls=PruneError)
+    except OverflowError:
+        raise PruneError(f"{name} overflows the float range") from None
     if f > MAX_MAGNITUDE or f < -MAX_MAGNITUDE:
-        raise PruneError("%s must satisfy |x| <= %g" % (name, MAX_MAGNITUDE))
+        raise PruneError(f"{name} must satisfy |x| <= {MAX_MAGNITUDE:g}")
     return f
 
 
 def _check_pos_int(value: Any, name: str) -> int:
-    """Return `value` as a strictly positive int, rejecting bools."""
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise PruneError("%s must be a positive integer" % name)
-    if value <= 0:
-        raise PruneError("%s must be positive (got %d)" % (name, value))
-    return value
+    return _pb.require_int(value, name, min_value=1, error_cls=PruneError)
 
 
 def _check_ratio(value: Any, name: str) -> float:
-    """Return `value` as a float in (0, 1]."""
     f = _check_finite_float(value, name)
     if f <= 0.0 or f > 1.0:
-        raise PruneError("%s must lie in (0, 1] (got %r)" % (name, f))
+        raise PruneError(f"{name} must lie in (0, 1] (got {f!r})")
     return f
 
 
 def _check_importances(values: Any, name: str) -> list[float]:
-    """Validate a non-empty sequence of finite non-negative importances."""
     if isinstance(values, bool) or not isinstance(values, (list, tuple)):
-        raise PruneError("%s must be a list of importances" % name)
+        raise PruneError(f"{name} must be a list of importances")
     seq = list(values)
     if not seq:
-        raise PruneError("%s must not be empty" % name)
+        raise PruneError(f"{name} must not be empty")
     out: list[float] = []
     for i, v in enumerate(seq):
-        f = _check_finite_float(v, "%s[%d]" % (name, i))
+        f = _check_finite_float(v, f"{name}[{i}]")
         if f < 0.0:
-            raise PruneError("%s[%d] must be non-negative" % (name, i))
+            raise PruneError(f"{name}[{i}] must be non-negative")
         out.append(f)
     return out
 
@@ -114,13 +79,10 @@ def plan_depth_pruning(
     """Plan deterministic depth layer-dropping with first/last protection."""
     imps = _check_importances(layer_importances, "layer_importances")
     ratio = _check_ratio(target_keep_ratio, "target_keep_ratio")
-    for name, v in (("protect_first", protect_first), ("protect_last", protect_last)):
-        if isinstance(v, bool) or not isinstance(v, int) or v < 0:
-            raise PruneError("%s must be a non-negative integer" % name)
+    _pb.require_int(protect_first, "protect_first", min_value=0, error_cls=PruneError)
+    _pb.require_int(protect_last, "protect_last", min_value=0, error_cls=PruneError)
     if protect_first + protect_last >= len(imps):
-        raise PruneError(
-            "protect_first + protect_last must leave at least one droppable layer"
-        )
+        raise PruneError("protect_first + protect_last must leave at least one droppable layer")
     lb = _check_pos_int(layer_bytes, "layer_bytes")
     _check_pos_int(shared_bytes, "shared_bytes")
     kld_limit = _check_finite_float(kld_max, "kld_max")
@@ -136,30 +98,18 @@ def plan_depth_pruning(
     protected = set(range(protect_first)) | set(range(n - protect_last, n))
     middle = [i for i in range(n) if i not in protected]
     min_keep = protect_first + protect_last
-    target_keep = max(max(1, min_keep), int(math.floor(n * ratio)))
-    target_keep = min(target_keep, n)
+    target_keep = min(n, max(max(1, min_keep), int(math.floor(n * ratio))))
     n_drop = len(middle) - (target_keep - min_keep)
-    # Drop lowest-importance middle layers; deterministic ascending-index
-    # tie-break for equal importances.
     order = sorted(middle, key=lambda i: (imps[i], i))
     dropped = sorted(order[:n_drop])
     kept = sorted(i for i in range(n) if i not in dropped)
 
-    total_bytes = shared_bytes + n * lb
-    kept_bytes = shared_bytes + len(kept) * lb
-    compression_ratio = total_bytes / kept_bytes
+    compression_ratio = (shared_bytes + n * lb) / (shared_bytes + len(kept) * lb)
     est_speedup = max(1.0, n / len(kept))
     total_imp = sum(imps)
-    kept_imp = sum(imps[i] for i in kept)
-    retained_ratio = 1.0 if total_imp <= 0.0 else kept_imp / total_imp
+    retained_ratio = 1.0 if total_imp <= 0.0 else sum(imps[i] for i in kept) / total_imp
 
-    if kld is None:
-        gate = "HOLD_UNVERIFIED"
-    elif kld <= kld_limit:
-        gate = "PASS"
-    else:
-        gate = "FAIL_KLD_EXCEEDED"
-
+    gate = "HOLD_UNVERIFIED" if kld is None else ("PASS" if kld <= kld_limit else "FAIL_KLD_EXCEEDED")
     if not dropped:
         healing = 0
     elif gate == "FAIL_KLD_EXCEEDED":
@@ -187,12 +137,7 @@ def plan_width_pruning(
     n_kv_heads: int,
     target_head_keep_ratio: float = 0.75,
 ) -> dict:
-    """Plan GQA-divisible width pruning, dropping Q heads evenly per KV group.
-
-    Assumes contiguous grouped Q-head layout where KV group ``g`` owns Q-head
-    indices ``[g * groups_total, (g + 1) * groups_total)`` with
-    ``groups_total = len(head_importances) // n_kv_heads``.
-    """
+    """Plan GQA-divisible width pruning, dropping Q heads evenly per KV group."""
     imps = _check_importances(head_importances, "head_importances")
     n_kv = _check_pos_int(n_kv_heads, "n_kv_heads")
     ratio = _check_ratio(target_head_keep_ratio, "target_head_keep_ratio")
@@ -200,57 +145,30 @@ def plan_width_pruning(
     if n_q % n_kv != 0:
         raise PruneError("head_importances length must be divisible by n_kv_heads")
     groups_total = n_q // n_kv
-    groups_keep = max(1, int(math.floor(groups_total * ratio)))
-    groups_keep = min(groups_keep, groups_total)
-    drop_per_group = groups_total - groups_keep
-
+    drop_per_group = groups_total - min(groups_total, max(1, int(math.floor(groups_total * ratio))))
     kept: list[int] = []
     dropped: list[int] = []
     for g in range(n_kv):
         group = list(range(g * groups_total, (g + 1) * groups_total))
-        # Drop lowest-importance heads within each KV group; ascending-index
-        # tie-break keeps the result deterministic.
-        order = sorted(group, key=lambda h: (imps[h], h))
-        g_drop = set(order[:drop_per_group])
+        g_drop = set(sorted(group, key=lambda h: (imps[h], h))[:drop_per_group])
         for h in group:
-            if h in g_drop:
-                dropped.append(h)
-            else:
-                kept.append(h)
-
+            (dropped if h in g_drop else kept).append(h)
     kept.sort()
     dropped.sort()
-    reduction = (n_q - len(kept)) / n_q
     return {
         "schema": SCHEMA,
         "kept_heads": kept,
         "dropped_heads": dropped,
-        "head_reduction_ratio": round(reduction, 6),
+        "head_reduction_ratio": round((n_q - len(kept)) / n_q, 6),
         "gqa_valid": len(kept) % n_kv == 0 and len(kept) >= n_kv,
     }
 
 
-def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict:
-    """object_pairs_hook that rejects duplicate JSON keys (fail-closed)."""
-    out: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in out:
-            raise PruneError("duplicate JSON key %r" % key)
-        out[key] = value
-    return out
-
-
 def _strict_parse_float(text: str) -> float:
-    """parse_float that turns 1e400-style overflow into ValueError, not inf."""
     f = float(text)
     if math.isinf(f) or math.isnan(f):
-        raise ValueError("non-finite float literal %r" % text)
+        raise ValueError(f"non-finite float literal {text!r}")
     return f
-
-
-def _reject_constant(name: str) -> float:
-    """parse_constant that rejects NaN/Infinity/-Infinity literals."""
-    raise ValueError("non-finite JSON constant %r" % name)
 
 
 def load_plan(payload: str) -> dict:
@@ -258,60 +176,41 @@ def load_plan(payload: str) -> dict:
     try:
         doc = json.loads(
             payload,
-            object_pairs_hook=_reject_duplicate_keys,
+            object_pairs_hook=_pb.reject_duplicate_json_keys,
             parse_float=_strict_parse_float,
-            parse_constant=_reject_constant,
+            parse_constant=_pb.reject_json_constant,
         )
     except RecursionError:
         raise PruneError("input JSON nesting is too deep") from None
+    except ValueError as exc:
+        raise PruneError(str(exc)) from None
     if not isinstance(doc, dict):
         raise PruneError("input JSON must be an object")
-    has_depth = "layer_importances" in doc
-    has_width = "head_importances" in doc
+    has_depth, has_width = "layer_importances" in doc, "head_importances" in doc
     if has_depth and has_width:
-        raise PruneError(
-            "input must specify either layer_importances or head_importances, not both"
-        )
+        raise PruneError("input must specify either layer_importances or head_importances, not both")
     if has_depth:
         unknown = sorted(set(doc) - _DEPTH_KEYS)
         if unknown:
-            raise PruneError(
-                "unknown key(s) for depth pruning: %s" % ", ".join(unknown)
-            )
-        kwargs = {
-            k: doc[k]
-            for k in (
-                "target_keep_ratio",
-                "protect_first",
-                "protect_last",
-                "layer_bytes",
-                "shared_bytes",
-                "kld_measured",
-                "kld_max",
-            )
-            if k in doc
-        }
+            raise PruneError(f"unknown key(s) for depth pruning: {', '.join(unknown)}")
+        kwargs = {k: doc[k] for k in _DEPTH_KEYS - {"layer_importances"} if k in doc}
         return plan_depth_pruning(doc["layer_importances"], **kwargs)
     if has_width:
         unknown = sorted(set(doc) - _WIDTH_KEYS)
         if unknown:
-            raise PruneError(
-                "unknown key(s) for width pruning: %s" % ", ".join(unknown)
-            )
+            raise PruneError(f"unknown key(s) for width pruning: {', '.join(unknown)}")
         if "n_kv_heads" not in doc:
             raise PruneError("width pruning requires n_kv_heads")
         kwargs = {"n_kv_heads": doc["n_kv_heads"]}
         if "target_head_keep_ratio" in doc:
             kwargs["target_head_keep_ratio"] = doc["target_head_keep_ratio"]
         return plan_width_pruning(doc["head_importances"], **kwargs)
-    raise PruneError(
-        "input must contain layer_importances or head_importances + n_kv_heads"
-    )
+    raise PruneError("input must contain layer_importances or head_importances + n_kv_heads")
 
 
 def dumps_strict(plan: dict) -> str:
     """Serialize a plan to strict JSON (no NaN/Infinity allowed)."""
-    return json.dumps(plan, allow_nan=False, sort_keys=True)
+    return _pb.dumps_strict_json(plan, indent=None)
 
 
 def _read_regular_file(path: str) -> str:
@@ -319,8 +218,7 @@ def _read_regular_file(path: str) -> str:
     flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
     fd = os.open(path, flags)
     try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise PruneError("input path must be a regular file")
         fh = os.fdopen(fd, "r", encoding="utf-8")
     except BaseException:
@@ -336,42 +234,23 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--json", action="store_true", help="emit strict JSON")
     args = parser.parse_args(argv)
     try:
-        payload = _read_regular_file(args.inp)
-        plan = load_plan(payload)
-    except (
-        ValueError,
-        OSError,
-        UnicodeDecodeError,
-        OverflowError,
-        RecursionError,
-        ZeroDivisionError,
-    ) as e:
-        sys.stderr.write("ERROR: %s\n" % e)
+        plan = load_plan(_read_regular_file(args.inp))
+    except (ValueError, OSError, UnicodeDecodeError, OverflowError, RecursionError, ZeroDivisionError) as exc:
+        sys.stderr.write(f"ERROR: {exc}\n")
         return 2
     if args.json:
         print(dumps_strict(plan))
+    elif "kept_layers" in plan:
+        print(
+            f"depth pruning: kept {len(plan['kept_layers'])} layers, dropped {len(plan['dropped_layers'])}, "
+            f"compression {plan['compression_ratio']:.3f}x, speedup {plan['est_speedup']:.3f}x, "
+            f"kld gate {plan['kld_gate']}"
+        )
     else:
-        if "kept_layers" in plan:
-            print(
-                "depth pruning: kept %d layers, dropped %d, compression %.3fx, "
-                "speedup %.3fx, kld gate %s"
-                % (
-                    len(plan["kept_layers"]),
-                    len(plan["dropped_layers"]),
-                    plan["compression_ratio"],
-                    plan["est_speedup"],
-                    plan["kld_gate"],
-                )
-            )
-        else:
-            print(
-                "width pruning: kept %d heads, dropped %d, reduction %.3f"
-                % (
-                    len(plan["kept_heads"]),
-                    len(plan["dropped_heads"]),
-                    plan["head_reduction_ratio"],
-                )
-            )
+        print(
+            f"width pruning: kept {len(plan['kept_heads'])} heads, dropped {len(plan['dropped_heads'])}, "
+            f"reduction {plan['head_reduction_ratio']:.3f}"
+        )
     return 0
 
 

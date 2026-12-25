@@ -4,18 +4,9 @@
 #define GGUF_VERSION_3 3u
 
 enum {
-    GGUF_T_UINT8   = 0,
-    GGUF_T_INT8    = 1,
-    GGUF_T_UINT16  = 2,
-    GGUF_T_INT16   = 3,
-    GGUF_T_UINT32  = 4,
-    GGUF_T_INT32   = 5,
-    GGUF_T_FLOAT32 = 6,
-    GGUF_T_BOOL    = 7,
-    GGUF_T_STRING  = 8,
-    GGUF_T_ARRAY   = 9,
-    GGUF_T_UINT64  = 10,
-    GGUF_T_INT64   = 11,
+    GGUF_T_UINT8 = 0, GGUF_T_INT8 = 1, GGUF_T_UINT16 = 2, GGUF_T_INT16 = 3,
+    GGUF_T_UINT32 = 4, GGUF_T_INT32 = 5, GGUF_T_FLOAT32 = 6, GGUF_T_BOOL = 7,
+    GGUF_T_STRING = 8, GGUF_T_ARRAY = 9, GGUF_T_UINT64 = 10, GGUF_T_INT64 = 11,
     GGUF_T_FLOAT64 = 12
 };
 
@@ -41,9 +32,17 @@ static int rd_bytes(struct cursor * c, void * out, size_t n) {
     return 1;
 }
 
-static int rd_u32(struct cursor * c, uint32_t * out) { return rd_bytes(c, out, 4); }
-static int rd_u64(struct cursor * c, uint64_t * out) { return rd_bytes(c, out, 8); }
-static int rd_f32(struct cursor * c, float * out) { return rd_bytes(c, out, 4); }
+static int rd_u32(struct cursor * c, uint32_t * out) {
+    return rd_bytes(c, out, 4);
+}
+
+static int rd_u64(struct cursor * c, uint64_t * out) {
+    return rd_bytes(c, out, 8);
+}
+
+static int rd_f32(struct cursor * c, float * out) {
+    return rd_bytes(c, out, 4);
+}
 
 static int rd_str(struct cursor * c, const uint8_t ** ptr, uint32_t * len) {
     uint64_t l64 = 0;
@@ -86,43 +85,37 @@ static int skip_scalar(struct cursor * c, uint32_t t, int depth) {
     if (depth > 2) {
         return 0;
     }
-    switch (t) {
-        case GGUF_T_UINT8:
-        case GGUF_T_INT8:
-        case GGUF_T_BOOL:
-            return rd_bytes(c, NULL, 1);
-        case GGUF_T_UINT16:
-        case GGUF_T_INT16:
-            return rd_bytes(c, NULL, 2);
-        case GGUF_T_UINT32:
-        case GGUF_T_INT32:
-        case GGUF_T_FLOAT32:
-            return rd_bytes(c, NULL, 4);
-        case GGUF_T_UINT64:
-        case GGUF_T_INT64:
-        case GGUF_T_FLOAT64:
-            return rd_bytes(c, NULL, 8);
-        case GGUF_T_STRING: {
-            const uint8_t * p = NULL;
-            uint32_t n = 0;
-            return rd_str(c, &p, &n);
+    if (t <= GGUF_T_INT8 || t == GGUF_T_BOOL) {
+        return rd_bytes(c, NULL, 1);
+    }
+    if (t == GGUF_T_UINT16 || t == GGUF_T_INT16) {
+        return rd_bytes(c, NULL, 2);
+    }
+    if (t >= GGUF_T_UINT32 && t <= GGUF_T_FLOAT32) {
+        return rd_bytes(c, NULL, 4);
+    }
+    if (t >= GGUF_T_UINT64 && t <= GGUF_T_FLOAT64) {
+        return rd_bytes(c, NULL, 8);
+    }
+    if (t == GGUF_T_STRING) {
+        const uint8_t * p = NULL;
+        uint32_t n = 0;
+        return rd_str(c, &p, &n);
+    }
+    if (t == GGUF_T_ARRAY) {
+        uint32_t et = 0;
+        uint64_t cnt = 0;
+        if (!rd_u32(c, &et) || !rd_u64(c, &cnt) || cnt > BM_MAX_ARRLEN || et == GGUF_T_ARRAY) {
+            return 0;
         }
-        case GGUF_T_ARRAY: {
-            uint32_t et = 0;
-            uint64_t cnt = 0;
-            if (!rd_u32(c, &et) || !rd_u64(c, &cnt) || cnt > BM_MAX_ARRLEN || et == GGUF_T_ARRAY) {
+        for (uint64_t i = 0; i < cnt; ++i) {
+            if (!skip_scalar(c, et, depth + 1)) {
                 return 0;
             }
-            for (uint64_t i = 0; i < cnt; ++i) {
-                if (!skip_scalar(c, et, depth + 1)) {
-                    return 0;
-                }
-            }
-            return 1;
         }
-        default:
-            return 0;
+        return 1;
     }
+    return 0;
 }
 
 struct raw_str {
@@ -146,103 +139,53 @@ static int compute_tensor_bytes(uint32_t dtype, uint32_t n_dims, const uint64_t 
     }
     uint64_t n_rows = 1u;
     for (uint32_t d = 0; d < n_dims; ++d) {
-        if (ne[d] == 0u) {
+        if (ne[d] == 0u || (d > 0u && !bm_checked_mul_u64(n_rows, ne[d], &n_rows))) {
             return BM_ERR_SHAPE;
         }
-        if (d > 0u) {
-            if (!bm_checked_mul_u64(n_rows, ne[d], &n_rows)) {
-                return BM_ERR_SHAPE;
-            }
-        }
     }
-    uint64_t row_bytes = 0;
+    uint64_t qk = 1ull;
+    uint64_t elem_sz = 0ull;
     switch (dtype) {
-        case BM_TYPE_F32:
-            if (!bm_checked_mul_u64(ne[0], 4ull, &row_bytes)) return BM_ERR_SHAPE;
-            break;
-        case BM_TYPE_F16:
-            if (!bm_checked_mul_u64(ne[0], 2ull, &row_bytes)) return BM_ERR_SHAPE;
-            break;
-        case BM_TYPE_Q4_0:
-            if ((ne[0] % BM_QK_32) != 0ull) return BM_ERR_SHAPE;
-            if (!bm_checked_mul_u64(ne[0] / BM_QK_32, sizeof(struct bm_block_q4_0), &row_bytes)) return BM_ERR_SHAPE;
-            break;
-        case BM_TYPE_Q8_0:
-            if ((ne[0] % BM_QK_32) != 0ull) return BM_ERR_SHAPE;
-            if (!bm_checked_mul_u64(ne[0] / BM_QK_32, sizeof(struct bm_block_q8_0), &row_bytes)) return BM_ERR_SHAPE;
-            break;
-        case BM_TYPE_Q4_K:
-            if ((ne[0] % BM_QK_K) != 0ull) return BM_ERR_SHAPE;
-            if (!bm_checked_mul_u64(ne[0] / BM_QK_K, sizeof(struct bm_block_q4_K), &row_bytes)) return BM_ERR_SHAPE;
-            break;
-        case BM_TYPE_Q6_K:
-            if ((ne[0] % BM_QK_K) != 0ull) return BM_ERR_SHAPE;
-            if (!bm_checked_mul_u64(ne[0] / BM_QK_K, sizeof(struct bm_block_q6_K), &row_bytes)) return BM_ERR_SHAPE;
-            break;
-        default:
-            return BM_ERR_TYPE;
+        case BM_TYPE_F32:  elem_sz = 4ull; break;
+        case BM_TYPE_F16:  elem_sz = 2ull; break;
+        case BM_TYPE_Q4_0: qk = BM_QK_32; elem_sz = sizeof(struct bm_block_q4_0); break;
+        case BM_TYPE_Q8_0: qk = BM_QK_32; elem_sz = sizeof(struct bm_block_q8_0); break;
+        case BM_TYPE_Q4_K: qk = BM_QK_K;  elem_sz = sizeof(struct bm_block_q4_K); break;
+        case BM_TYPE_Q6_K: qk = BM_QK_K;  elem_sz = sizeof(struct bm_block_q6_K); break;
+        default: return BM_ERR_TYPE;
     }
-    uint64_t total = 0;
-    if (!bm_checked_mul_u64(n_rows, row_bytes, &total) || total > SIZE_MAX) {
+    uint64_t row_bytes = 0ull;
+    uint64_t total = 0ull;
+    if ((ne[0] % qk) != 0ull ||
+        !bm_checked_mul_u64(ne[0] / qk, elem_sz, &row_bytes) ||
+        !bm_checked_mul_u64(n_rows, row_bytes, &total) || total > SIZE_MAX) {
         return BM_ERR_SHAPE;
     }
     *out_bytes = (size_t)total;
     return BM_OK;
 }
 
-static int find_raw_tensor(
-    const struct raw_tensor * ts,
-    uint32_t n_tensors,
-    const char * name,
-    const struct raw_tensor ** out)
-{
+static const struct raw_tensor * find_raw_tensor(const struct raw_tensor * ts, uint32_t n_tensors, const char * name) {
     size_t nl = bm_strlen(name);
     for (uint32_t i = 0; i < n_tensors; ++i) {
         if (ts[i].name_len == nl && bm_memcmp(ts[i].name, name, nl) == 0) {
-            *out = &ts[i];
-            return 1;
+            return &ts[i];
         }
     }
-    return 0;
+    return NULL;
 }
 
-static int bind_tensor_1d(
-    const struct raw_tensor * ts,
-    uint32_t n_tensors,
-    const uint8_t * data_base,
-    const char * name,
-    uint64_t d0,
-    struct bm_tensor_view * out)
+static int bind_tensor(
+    const struct raw_tensor * ts, uint32_t n_tensors, const uint8_t * data_base,
+    const char * name, uint32_t n_dims, uint64_t d0, uint64_t d1, struct bm_tensor_view * out)
 {
-    const struct raw_tensor * rt = NULL;
-    if (!find_raw_tensor(ts, n_tensors, name, &rt)) {
+    const struct raw_tensor * rt = find_raw_tensor(ts, n_tensors, name);
+    if (!rt) {
         return BM_ERR_GGUF;
     }
-    if (rt->n_dims != 1u || rt->ne[0] != d0 || rt->dtype != BM_TYPE_F32) {
-        return BM_ERR_SHAPE;
-    }
-    out->data = data_base + rt->offset;
-    out->dtype = rt->dtype;
-    out->n_dims = rt->n_dims;
-    bm_memcpy(out->ne, rt->ne, sizeof(out->ne));
-    out->nbytes = rt->nbytes;
-    return BM_OK;
-}
-
-static int bind_tensor_2d(
-    const struct raw_tensor * ts,
-    uint32_t n_tensors,
-    const uint8_t * data_base,
-    const char * name,
-    uint64_t d0,
-    uint64_t d1,
-    struct bm_tensor_view * out)
-{
-    const struct raw_tensor * rt = NULL;
-    if (!find_raw_tensor(ts, n_tensors, name, &rt)) {
-        return BM_ERR_GGUF;
-    }
-    if (rt->n_dims != 2u || rt->ne[0] != d0 || rt->ne[1] != d1) {
+    if (rt->n_dims != n_dims || rt->ne[0] != d0 ||
+        (n_dims == 1u && rt->dtype != BM_TYPE_F32) ||
+        (n_dims == 2u && rt->ne[1] != d1)) {
         return BM_ERR_SHAPE;
     }
     out->data = data_base + rt->offset;
@@ -283,7 +226,6 @@ int bm_gguf_open(struct bm_span file, struct bm_model * m, struct bm_arena * a) 
         return BM_ERR_TRUNCATED;
     }
     bm_memset(m, 0, sizeof(*m));
-
     struct cursor c = { file.data, file.size, 0 };
     uint32_t magic = 0, version = 0;
     uint64_t n_tensors64 = 0, n_kv64 = 0;
@@ -291,17 +233,13 @@ int bm_gguf_open(struct bm_span file, struct bm_model * m, struct bm_arena * a) 
         !rd_u64(&c, &n_tensors64) || !rd_u64(&c, &n_kv64)) {
         return BM_ERR_TRUNCATED;
     }
-    if (magic != GGUF_MAGIC_U32 || version != GGUF_VERSION_3) {
-        return BM_ERR_GGUF;
-    }
-    if (n_tensors64 == 0u || n_tensors64 > BM_MAX_TENSORS || n_kv64 > BM_MAX_KV) {
+    if (magic != GGUF_MAGIC_U32 || version != GGUF_VERSION_3 ||
+        n_tensors64 == 0u || n_tensors64 > BM_MAX_TENSORS || n_kv64 > BM_MAX_KV) {
         return BM_ERR_GGUF;
     }
 
     const uint32_t n_tensors = (uint32_t)n_tensors64;
     const uint32_t n_kv = (uint32_t)n_kv64;
-
-    /* Scratch temporary arrays in arena? Save used and restore after parsing metadata/tensors */
     size_t scratch_mark = a->used;
     struct raw_str * seen_keys = (struct raw_str *)bm_arena_alloc(a, (size_t)n_kv * sizeof(struct raw_str), 8);
     struct raw_tensor * raw_ts = (struct raw_tensor *)bm_arena_alloc(a, (size_t)n_tensors * sizeof(struct raw_tensor), 8);
@@ -310,15 +248,25 @@ int bm_gguf_open(struct bm_span file, struct bm_model * m, struct bm_arena * a) 
     }
 
     uint32_t alignment = 32u;
+    uint32_t n_vocab_from_tokens = 0u;
     int has_arch = 0;
-    uint32_t n_vocab_from_tokens = 0;
     m->rms_eps = 1e-5f;
     m->rope_freq_base = 10000.0f;
 
+    const struct { const char * key; uint32_t * dst; } u32_kvs[] = {
+        { "llama.vocab_size",              &m->n_vocab },
+        { "llama.context_length",          &m->n_ctx_train },
+        { "llama.embedding_length",        &m->n_embd },
+        { "llama.feed_forward_length",     &m->n_ff },
+        { "llama.attention.head_count",    &m->n_head },
+        { "llama.attention.head_count_kv", &m->n_head_kv },
+        { "llama.block_count",             &m->n_layer },
+        { "llama.rope.dimension_count",    &m->n_rot },
+    };
+
     for (uint32_t i = 0; i < n_kv; ++i) {
         const uint8_t * kptr = NULL;
-        uint32_t klen = 0;
-        uint32_t vtype = 0;
+        uint32_t klen = 0, vtype = 0;
         if (!rd_str(&c, &kptr, &klen) || !rd_u32(&c, &vtype)) {
             return BM_ERR_TRUNCATED;
         }
@@ -327,8 +275,21 @@ int bm_gguf_open(struct bm_span file, struct bm_model * m, struct bm_arena * a) 
                 return BM_ERR_GGUF;
             }
         }
-        seen_keys[i].ptr = kptr;
-        seen_keys[i].len = klen;
+        seen_keys[i] = (struct raw_str){ kptr, klen };
+
+        int handled = 0;
+        for (size_t k = 0; k < sizeof(u32_kvs) / sizeof(u32_kvs[0]); ++k) {
+            if (str_eq_c(kptr, klen, u32_kvs[k].key)) {
+                if (vtype != GGUF_T_UINT32 || !rd_u32(&c, u32_kvs[k].dst)) {
+                    return BM_ERR_GGUF;
+                }
+                handled = 1;
+                break;
+            }
+        }
+        if (handled) {
+            continue;
+        }
 
         if (str_eq_c(kptr, klen, "general.architecture")) {
             const uint8_t * vp = NULL;
@@ -337,15 +298,15 @@ int bm_gguf_open(struct bm_span file, struct bm_model * m, struct bm_arena * a) 
             if (!str_eq_c(vp, vl, "llama")) return BM_ERR_TYPE;
             has_arch = 1;
         } else if (str_eq_c(kptr, klen, "general.alignment")) {
-            if (vtype != GGUF_T_UINT32 || !rd_u32(&c, &alignment)) return BM_ERR_GGUF;
-            if (alignment == 0u || (alignment & (alignment - 1u)) != 0u || alignment > 4096u) {
+            if (vtype != GGUF_T_UINT32 || !rd_u32(&c, &alignment) ||
+                alignment == 0u || (alignment & (alignment - 1u)) != 0u || alignment > 4096u) {
                 return BM_ERR_GGUF;
             }
         } else if (str_eq_c(kptr, klen, "tokenizer.ggml.tokens")) {
-            if (vtype != GGUF_T_ARRAY) return BM_ERR_GGUF;
             uint32_t et = 0;
             uint64_t cnt = 0;
-            if (!rd_u32(&c, &et) || !rd_u64(&c, &cnt) || et != GGUF_T_STRING || cnt > BM_MAX_ARRLEN) {
+            if (vtype != GGUF_T_ARRAY || !rd_u32(&c, &et) || !rd_u64(&c, &cnt) ||
+                et != GGUF_T_STRING || cnt > BM_MAX_ARRLEN) {
                 return BM_ERR_GGUF;
             }
             n_vocab_from_tokens = (uint32_t)cnt;
@@ -354,28 +315,12 @@ int bm_gguf_open(struct bm_span file, struct bm_model * m, struct bm_arena * a) 
                 uint32_t tl = 0;
                 if (!rd_str(&c, &tp, &tl)) return BM_ERR_TRUNCATED;
             }
-        } else if (str_eq_c(kptr, klen, "llama.vocab_size")) {
-            if (vtype != GGUF_T_UINT32 || !rd_u32(&c, &m->n_vocab)) return BM_ERR_GGUF;
-        } else if (str_eq_c(kptr, klen, "llama.context_length")) {
-            if (vtype != GGUF_T_UINT32 || !rd_u32(&c, &m->n_ctx_train)) return BM_ERR_GGUF;
-        } else if (str_eq_c(kptr, klen, "llama.embedding_length")) {
-            if (vtype != GGUF_T_UINT32 || !rd_u32(&c, &m->n_embd)) return BM_ERR_GGUF;
-        } else if (str_eq_c(kptr, klen, "llama.feed_forward_length")) {
-            if (vtype != GGUF_T_UINT32 || !rd_u32(&c, &m->n_ff)) return BM_ERR_GGUF;
-        } else if (str_eq_c(kptr, klen, "llama.attention.head_count")) {
-            if (vtype != GGUF_T_UINT32 || !rd_u32(&c, &m->n_head)) return BM_ERR_GGUF;
-        } else if (str_eq_c(kptr, klen, "llama.attention.head_count_kv")) {
-            if (vtype != GGUF_T_UINT32 || !rd_u32(&c, &m->n_head_kv)) return BM_ERR_GGUF;
-        } else if (str_eq_c(kptr, klen, "llama.block_count")) {
-            if (vtype != GGUF_T_UINT32 || !rd_u32(&c, &m->n_layer)) return BM_ERR_GGUF;
-        } else if (str_eq_c(kptr, klen, "llama.rope.dimension_count")) {
-            if (vtype != GGUF_T_UINT32 || !rd_u32(&c, &m->n_rot)) return BM_ERR_GGUF;
-        } else if (str_eq_c(kptr, klen, "llama.attention.layer_norm_rms_epsilon")) {
-            if (vtype != GGUF_T_FLOAT32 || !rd_f32(&c, &m->rms_eps)) return BM_ERR_GGUF;
-            if (!is_f32_finite(m->rms_eps) || m->rms_eps <= 0.0f) return BM_ERR_GGUF;
-        } else if (str_eq_c(kptr, klen, "llama.rope.freq_base")) {
-            if (vtype != GGUF_T_FLOAT32 || !rd_f32(&c, &m->rope_freq_base)) return BM_ERR_GGUF;
-            if (!is_f32_finite(m->rope_freq_base) || m->rope_freq_base <= 0.0f) return BM_ERR_GGUF;
+        } else if (str_eq_c(kptr, klen, "llama.attention.layer_norm_rms_epsilon") ||
+                   str_eq_c(kptr, klen, "llama.rope.freq_base")) {
+            float * dst = str_eq_c(kptr, klen, "llama.rope.freq_base") ? &m->rope_freq_base : &m->rms_eps;
+            if (vtype != GGUF_T_FLOAT32 || !rd_f32(&c, dst) || !is_f32_finite(*dst) || *dst <= 0.0f) {
+                return BM_ERR_GGUF;
+            }
         } else if (str_eq_c(kptr, klen, "llama.expert_count")) {
             uint32_t exp_cnt = 0;
             if (vtype != GGUF_T_UINT32 || !rd_u32(&c, &exp_cnt)) return BM_ERR_GGUF;
@@ -391,17 +336,14 @@ int bm_gguf_open(struct bm_span file, struct bm_model * m, struct bm_arena * a) 
             if (vtype != GGUF_T_FLOAT32 || !rd_f32(&c, &factor)) return BM_ERR_GGUF;
             if (!is_f32_finite(factor) || factor != 1.0f) return BM_ERR_TYPE;
         } else if (str_starts_with_c(kptr, klen, "llama.rope.scaling.")) {
-            if (!skip_scalar(&c, vtype, 0)) return BM_ERR_GGUF;
-            return BM_ERR_TYPE;
+            return skip_scalar(&c, vtype, 0) ? BM_ERR_TYPE : BM_ERR_GGUF;
         } else if (str_eq_c(kptr, klen, "llama.attention.key_length") ||
                    str_eq_c(kptr, klen, "llama.attention.value_length")) {
             uint32_t kv_len = 0;
             if (vtype != GGUF_T_UINT32 || !rd_u32(&c, &kv_len)) return BM_ERR_GGUF;
             if (kv_len == 0u) return BM_ERR_SHAPE;
-        } else {
-            if (!skip_scalar(&c, vtype, 0)) {
-                return BM_ERR_GGUF;
-            }
+        } else if (!skip_scalar(&c, vtype, 0)) {
+            return BM_ERR_GGUF;
         }
     }
 
@@ -411,11 +353,8 @@ int bm_gguf_open(struct bm_span file, struct bm_model * m, struct bm_arena * a) 
     if (m->n_vocab == 0u) {
         m->n_vocab = n_vocab_from_tokens;
     }
-    if (m->n_vocab == 0u || m->n_embd == 0u || m->n_ff == 0u ||
-        m->n_head == 0u || m->n_head_kv == 0u || m->n_layer == 0u || m->n_ctx_train == 0u) {
-        return BM_ERR_SHAPE;
-    }
-    if ((m->n_embd % m->n_head) != 0u || (m->n_head % m->n_head_kv) != 0u) {
+    if (!m->n_vocab || !m->n_embd || !m->n_ff || !m->n_head || !m->n_head_kv ||
+        !m->n_layer || !m->n_ctx_train || (m->n_embd % m->n_head) || (m->n_head % m->n_head_kv)) {
         return BM_ERR_SHAPE;
     }
     m->head_dim = m->n_embd / m->n_head;
@@ -429,7 +368,9 @@ int bm_gguf_open(struct bm_span file, struct bm_model * m, struct bm_arena * a) 
     for (uint32_t i = 0; i < n_tensors; ++i) {
         struct raw_tensor * rt = &raw_ts[i];
         bm_memset(rt, 0, sizeof(*rt));
-        for (int d = 0; d < 4; ++d) rt->ne[d] = 1ull;
+        for (int d = 0; d < 4; ++d) {
+            rt->ne[d] = 1ull;
+        }
         if (!rd_str(&c, &rt->name, &rt->name_len) || !rd_u32(&c, &rt->n_dims)) {
             return BM_ERR_TRUNCATED;
         }
@@ -437,9 +378,7 @@ int bm_gguf_open(struct bm_span file, struct bm_model * m, struct bm_arena * a) 
             return BM_ERR_SHAPE;
         }
         for (uint32_t d = 0; d < rt->n_dims; ++d) {
-            if (!rd_u64(&c, &rt->ne[d])) {
-                return BM_ERR_TRUNCATED;
-            }
+            if (!rd_u64(&c, &rt->ne[d])) return BM_ERR_TRUNCATED;
         }
         if (!rd_u32(&c, &rt->dtype) || !rd_u64(&c, &rt->offset)) {
             return BM_ERR_TRUNCATED;
@@ -472,45 +411,36 @@ int bm_gguf_open(struct bm_span file, struct bm_model * m, struct bm_arena * a) 
 
     const size_t data_len = file.size - data_off;
     for (uint32_t i = 0; i < n_tensors; ++i) {
-        uint64_t abs_off = 0;
+        uint64_t abs_off = 0, end_i = 0;
         if (!bm_checked_add_u64((uint64_t)data_off, raw_ts[i].offset, &abs_off) ||
             (abs_off & (uint64_t)align_mask) != 0ull) {
             return BM_ERR_GGUF;
         }
-        uint64_t end_i = 0;
         if (!bm_checked_add_u64(raw_ts[i].offset, raw_ts[i].nbytes, &end_i) || end_i > data_len) {
             return BM_ERR_TRUNCATED;
         }
         for (uint32_t j = 0; j < i; ++j) {
-            uint64_t s_i = raw_ts[i].offset;
-            uint64_t e_i = s_i + raw_ts[i].nbytes;
-            uint64_t s_j = raw_ts[j].offset;
-            uint64_t e_j = s_j + raw_ts[j].nbytes;
-            if (s_i < e_j && s_j < e_i) {
+            if (raw_ts[i].offset < raw_ts[j].offset + raw_ts[j].nbytes &&
+                raw_ts[j].offset < raw_ts[i].offset + raw_ts[i].nbytes) {
                 return BM_ERR_GGUF;
             }
         }
     }
 
     const uint8_t * data_base = file.data + data_off;
-
-    /* Copy layer descriptors into permanent arena after freeing scratch */
-    /* First duplicate raw_ts? No, keep raw_ts until binding completes, then reset only if needed. */
-    /* Actually raw_ts is small (~3 KiB); allocate layers after raw_ts is fine, or bind first. */
     m->layers = (struct bm_layer *)bm_arena_alloc(a, (size_t)m->n_layer * sizeof(struct bm_layer), 8);
     if (!m->layers) {
         a->used = scratch_mark;
         return BM_ERR_OOM;
     }
 
-    int rc = bind_tensor_2d(raw_ts, n_tensors, data_base, "token_embd.weight", m->n_embd, m->n_vocab, &m->tok_embd);
+    int rc = bind_tensor(raw_ts, n_tensors, data_base, "token_embd.weight", 2u, m->n_embd, m->n_vocab, &m->tok_embd);
     if (rc != BM_OK) return rc;
-    rc = bind_tensor_1d(raw_ts, n_tensors, data_base, "output_norm.weight", m->n_embd, &m->output_norm);
+    rc = bind_tensor(raw_ts, n_tensors, data_base, "output_norm.weight", 1u, m->n_embd, 0u, &m->output_norm);
     if (rc != BM_OK) return rc;
 
-    const struct raw_tensor * out_rt = NULL;
-    if (find_raw_tensor(raw_ts, n_tensors, "output.weight", &out_rt)) {
-        rc = bind_tensor_2d(raw_ts, n_tensors, data_base, "output.weight", m->n_embd, m->n_vocab, &m->output);
+    if (find_raw_tensor(raw_ts, n_tensors, "output.weight")) {
+        rc = bind_tensor(raw_ts, n_tensors, data_base, "output.weight", 2u, m->n_embd, m->n_vocab, &m->output);
         if (rc != BM_OK) return rc;
         m->tied_embeddings = 0u;
     } else {
@@ -519,47 +449,26 @@ int bm_gguf_open(struct bm_span file, struct bm_model * m, struct bm_arena * a) 
     }
 
     const uint64_t kv_dim = (uint64_t)m->n_head_kv * (uint64_t)m->head_dim;
-    const uint64_t q_dim  = (uint64_t)m->n_head * (uint64_t)m->head_dim;
-
+    const uint64_t q_dim = (uint64_t)m->n_head * (uint64_t)m->head_dim;
     for (uint32_t l = 0; l < m->n_layer; ++l) {
-        char name[64];
         struct bm_layer * ly = &m->layers[l];
-
-        fmt_layer_tensor(name, sizeof(name), l, "attn_norm.weight");
-        rc = bind_tensor_1d(raw_ts, n_tensors, data_base, name, m->n_embd, &ly->attn_norm);
-        if (rc != BM_OK) return rc;
-
-        fmt_layer_tensor(name, sizeof(name), l, "attn_q.weight");
-        rc = bind_tensor_2d(raw_ts, n_tensors, data_base, name, m->n_embd, q_dim, &ly->wq);
-        if (rc != BM_OK) return rc;
-
-        fmt_layer_tensor(name, sizeof(name), l, "attn_k.weight");
-        rc = bind_tensor_2d(raw_ts, n_tensors, data_base, name, m->n_embd, kv_dim, &ly->wk);
-        if (rc != BM_OK) return rc;
-
-        fmt_layer_tensor(name, sizeof(name), l, "attn_v.weight");
-        rc = bind_tensor_2d(raw_ts, n_tensors, data_base, name, m->n_embd, kv_dim, &ly->wv);
-        if (rc != BM_OK) return rc;
-
-        fmt_layer_tensor(name, sizeof(name), l, "attn_output.weight");
-        rc = bind_tensor_2d(raw_ts, n_tensors, data_base, name, q_dim, m->n_embd, &ly->wo);
-        if (rc != BM_OK) return rc;
-
-        fmt_layer_tensor(name, sizeof(name), l, "ffn_norm.weight");
-        rc = bind_tensor_1d(raw_ts, n_tensors, data_base, name, m->n_embd, &ly->ffn_norm);
-        if (rc != BM_OK) return rc;
-
-        fmt_layer_tensor(name, sizeof(name), l, "ffn_gate.weight");
-        rc = bind_tensor_2d(raw_ts, n_tensors, data_base, name, m->n_embd, m->n_ff, &ly->w_gate);
-        if (rc != BM_OK) return rc;
-
-        fmt_layer_tensor(name, sizeof(name), l, "ffn_up.weight");
-        rc = bind_tensor_2d(raw_ts, n_tensors, data_base, name, m->n_embd, m->n_ff, &ly->w_up);
-        if (rc != BM_OK) return rc;
-
-        fmt_layer_tensor(name, sizeof(name), l, "ffn_down.weight");
-        rc = bind_tensor_2d(raw_ts, n_tensors, data_base, name, m->n_ff, m->n_embd, &ly->w_down);
-        if (rc != BM_OK) return rc;
+        const struct { const char * suf; uint32_t nd; uint64_t d0, d1; struct bm_tensor_view * dst; } spec[] = {
+            { "attn_norm.weight",   1u, m->n_embd, 0u,        &ly->attn_norm },
+            { "attn_q.weight",      2u, m->n_embd, q_dim,     &ly->wq },
+            { "attn_k.weight",      2u, m->n_embd, kv_dim,    &ly->wk },
+            { "attn_v.weight",      2u, m->n_embd, kv_dim,    &ly->wv },
+            { "attn_output.weight", 2u, q_dim,     m->n_embd, &ly->wo },
+            { "ffn_norm.weight",    1u, m->n_embd, 0u,        &ly->ffn_norm },
+            { "ffn_gate.weight",    2u, m->n_embd, m->n_ff,   &ly->w_gate },
+            { "ffn_up.weight",      2u, m->n_embd, m->n_ff,   &ly->w_up },
+            { "ffn_down.weight",    2u, m->n_ff,   m->n_embd, &ly->w_down },
+        };
+        char name[64];
+        for (size_t s = 0; s < sizeof(spec) / sizeof(spec[0]); ++s) {
+            fmt_layer_tensor(name, sizeof(name), l, spec[s].suf);
+            rc = bind_tensor(raw_ts, n_tensors, data_base, name, spec[s].nd, spec[s].d0, spec[s].d1, spec[s].dst);
+            if (rc != BM_OK) return rc;
+        }
     }
 
     m->max_cols = (m->n_embd > m->n_ff) ? m->n_embd : m->n_ff;
@@ -573,58 +482,41 @@ int bm_run_parse(
     uint32_t expected_vocab,
     struct bm_run * out)
 {
-    const size_t hdr_size = 56u; /* 4 magic + 4 ver + 32 sha + 4 ctx + 4 nprompt + 4 ngen + 4 nvocab */
+    const size_t hdr_size = 56u;
     if (!file.data || file.size < hdr_size || !expected_sha || !out) {
         return BM_ERR_TRUNCATED;
     }
     bm_memset(out, 0, sizeof(*out));
-
-    uint32_t magic = 0, version = 0;
-    bm_memcpy(&magic, file.data + 0, 4);
-    bm_memcpy(&version, file.data + 4, 4);
-    if (magic != BM_RUN_MAGIC || version != BM_RUN_VERSION) {
+    if (bm_read_le32(file.data) != BM_RUN_MAGIC || bm_read_le32(file.data + 4u) != BM_RUN_VERSION) {
         return BM_ERR_ARG;
     }
-    bm_memcpy(out->model_sha256, file.data + 8, 32);
-    if (bm_memcmp(out->model_sha256, expected_sha, 32) != 0) {
+    bm_memcpy(out->model_sha256, file.data + 8u, 32u);
+    if (bm_memcmp(out->model_sha256, expected_sha, 32u) != 0) {
         return BM_ERR_HASH;
     }
-    bm_memcpy(&out->n_ctx, file.data + 40, 4);
-    bm_memcpy(&out->n_prompt, file.data + 44, 4);
-    bm_memcpy(&out->n_gen, file.data + 48, 4);
-    bm_memcpy(&out->n_vocab, file.data + 52, 4);
+    out->n_ctx = bm_read_le32(file.data + 40u);
+    out->n_prompt = bm_read_le32(file.data + 44u);
+    out->n_gen = bm_read_le32(file.data + 48u);
+    out->n_vocab = bm_read_le32(file.data + 52u);
 
-    if (out->n_ctx == 0u || out->n_ctx > max_ctx) {
-        return BM_ERR_CTX;
-    }
-    if (out->n_vocab == 0u || out->n_vocab != expected_vocab) {
-        return BM_ERR_SHAPE;
-    }
-    if (out->n_prompt == 0u || out->n_gen == 0u) {
-        return BM_ERR_ARG;
-    }
-    uint64_t total_steps = (uint64_t)out->n_prompt + (uint64_t)out->n_gen - 1ull;
-    if (total_steps > out->n_ctx) {
-        return BM_ERR_CTX;
-    }
+    if (out->n_ctx == 0u || out->n_ctx > max_ctx) return BM_ERR_CTX;
+    if (out->n_vocab == 0u || out->n_vocab != expected_vocab) return BM_ERR_SHAPE;
+    if (out->n_prompt == 0u || out->n_gen == 0u) return BM_ERR_ARG;
+    if ((uint64_t)out->n_prompt + (uint64_t)out->n_gen - 1ull > out->n_ctx) return BM_ERR_CTX;
 
-    size_t off = hdr_size;
-    size_t prompt_bytes = 0;
-    size_t eog_bytes = 0;
-    size_t offs_bytes = 0;
+    size_t prompt_bytes = 0, eog_bytes = 0, offs_bytes = 0, need = 0;
     if (!bm_checked_mul_sz(out->n_prompt, 4u, &prompt_bytes) ||
         !bm_checked_mul_sz(out->n_vocab, 1u, &eog_bytes) ||
         !bm_checked_mul_sz((size_t)out->n_vocab + 1u, 4u, &offs_bytes)) {
         return BM_ERR_SHAPE;
     }
-    size_t need = 0;
-    if (!bm_checked_add_sz(off, prompt_bytes, &need) ||
+    if (!bm_checked_add_sz(hdr_size, prompt_bytes, &need) ||
         !bm_checked_add_sz(need, eog_bytes, &need) ||
-        !bm_checked_add_sz(need, offs_bytes, &need) ||
-        need > file.size) {
+        !bm_checked_add_sz(need, offs_bytes, &need) || need > file.size) {
         return BM_ERR_TRUNCATED;
     }
 
+    size_t off = hdr_size;
     out->prompt_ids = file.data + off;
     off += prompt_bytes;
     out->eog_table = file.data + off;
@@ -634,26 +526,16 @@ int bm_run_parse(
     out->piece_bytes = file.data + off;
 
     for (uint32_t i = 0; i < out->n_prompt; ++i) {
-        uint32_t tid = bm_read_le32(out->prompt_ids + (size_t)i * 4u);
-        if (tid >= out->n_vocab) {
-            return BM_ERR_ARG;
-        }
+        if (bm_read_le32(out->prompt_ids + (size_t)i * 4u) >= out->n_vocab) return BM_ERR_ARG;
     }
-
     uint32_t prev_off = bm_read_le32(out->piece_offsets);
-    if (prev_off != 0u) {
-        return BM_ERR_ARG;
-    }
+    if (prev_off != 0u) return BM_ERR_ARG;
     for (uint32_t i = 1; i <= out->n_vocab; ++i) {
         uint32_t cur_off = bm_read_le32(out->piece_offsets + (size_t)i * 4u);
-        if (cur_off < prev_off || cur_off > file.size - off) {
-            return BM_ERR_TRUNCATED;
-        }
+        if (cur_off < prev_off || cur_off > file.size - off) return BM_ERR_TRUNCATED;
         prev_off = cur_off;
     }
-    if (off + prev_off != file.size) {
-        return BM_ERR_TRUNCATED;
-    }
+    if (off + prev_off != file.size) return BM_ERR_TRUNCATED;
     out->piece_bytes_len = prev_off;
     return BM_OK;
 }

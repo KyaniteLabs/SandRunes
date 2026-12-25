@@ -260,11 +260,44 @@ struct bm_trap_frame {
     uint64_t ss;
 };
 
+static inline uint16_t bm_read_le16(const uint8_t * p) {
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
 static inline uint32_t bm_read_le32(const uint8_t * p) {
-    return (uint32_t)p[0] |
-           ((uint32_t)p[1] << 8) |
-           ((uint32_t)p[2] << 16) |
-           ((uint32_t)p[3] << 24);
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static inline uint64_t bm_read_le64(const uint8_t * p) {
+    return (uint64_t)bm_read_le32(p) | ((uint64_t)bm_read_le32(p + 4u) << 32);
+}
+
+static inline uint32_t bm_read_be32(const uint8_t * p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+static inline uint64_t bm_read_be64(const uint8_t * p) {
+    return ((uint64_t)bm_read_be32(p) << 32) | (uint64_t)bm_read_be32(p + 4u);
+}
+
+static inline uint8_t bm_acpi_sum(const uint8_t * p, size_t n) {
+    uint8_t s = 0u;
+    for (size_t i = 0; i < n; ++i) {
+        s = (uint8_t)(s + p[i]);
+    }
+    return s;
+}
+
+static inline uint32_t bm_crc32_update(uint32_t crc, const uint8_t * data, size_t n) {
+    crc = ~crc;
+    for (size_t i = 0; i < n; ++i) {
+        crc ^= data[i];
+        for (int b = 0; b < 8; ++b) {
+            uint32_t mask = (uint32_t)-(int32_t)(crc & 1u);
+            crc = (crc >> 1) ^ (0xedb88320u & mask);
+        }
+    }
+    return ~crc;
 }
 
 /* Memory & overflow helpers */

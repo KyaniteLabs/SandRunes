@@ -26,6 +26,12 @@ class SandruneMeshSsrfVectorsTest {
             while (pos < src.length && src[pos].isWhitespace()) pos++
         }
 
+        private fun literal(lit: String, value: Any?): Any? {
+            if (!src.startsWith(lit, pos)) throw IllegalStateException("expected $lit at $pos")
+            pos += lit.length
+            return value
+        }
+
         private fun parseVal(): Any? {
             skipWs()
             if (pos >= src.length) throw IllegalStateException("unexpected EOF")
@@ -33,43 +39,35 @@ class SandruneMeshSsrfVectorsTest {
                 '{' -> parseObj()
                 '[' -> parseArr()
                 '"' -> parseStr()
-                't' -> { expect("true"); true }
-                'f' -> { expect("false"); false }
-                'n' -> { expect("null"); null }
+                't' -> literal("true", true)
+                'f' -> literal("false", false)
+                'n' -> literal("null", null)
                 else -> parseNum()
             }
         }
 
-        private fun expect(lit: String) {
-            if (!src.startsWith(lit, pos)) throw IllegalStateException("expected $lit at $pos")
-            pos += lit.length
-        }
-
         private fun parseStr(): String {
-            pos++ // '"'
+            pos++
             val sb = StringBuilder()
             while (pos < src.length) {
                 val c = src[pos++]
                 if (c == '"') return sb.toString()
-                if (c == '\\') {
-                    if (pos >= src.length) throw IllegalStateException("truncated escape")
-                    when (val e = src[pos++]) {
-                        '"', '\\', '/' -> sb.append(e)
-                        'b' -> sb.append('\b')
-                        'f' -> sb.append('\u000c')
-                        'n' -> sb.append('\n')
-                        'r' -> sb.append('\r')
-                        't' -> sb.append('\t')
-                        'u' -> {
-                            val hex = src.substring(pos, pos + 4)
-                            pos += 4
-                            sb.append(hex.toInt(16).toChar())
-                        }
-                        else -> sb.append(e)
-                    }
-                } else {
+                if (c != '\\') {
                     sb.append(c)
+                    continue
                 }
+                if (pos >= src.length) throw IllegalStateException("truncated escape")
+                val e = src[pos++]
+                val decoded = when (e) {
+                    'b' -> '\b'
+                    'f' -> '\u000c'
+                    'n' -> '\n'
+                    'r' -> '\r'
+                    't' -> '\t'
+                    'u' -> src.substring(pos, pos + 4).toInt(16).toChar().also { pos += 4 }
+                    else -> e
+                }
+                sb.append(decoded)
             }
             throw IllegalStateException("unterminated string")
         }
@@ -81,51 +79,42 @@ class SandruneMeshSsrfVectorsTest {
             return src.substring(start, pos).toLong()
         }
 
-        private fun parseArr(): List<Any?> {
-            pos++ // '['
-            val out = mutableListOf<Any?>()
+        private inline fun parseSeq(close: Char, onItem: () -> Unit) {
+            pos++
             skipWs()
-            if (src[pos] == ']') { pos++; return out }
+            if (src[pos] == close) {
+                pos++
+                return
+            }
             while (true) {
-                out.add(parseVal())
+                onItem()
                 skipWs()
                 when (src[pos++]) {
-                    ']' -> return out
+                    close -> return
                     ',' -> Unit
-                    else -> throw IllegalStateException("expected ',' or ']'")
+                    else -> throw IllegalStateException("expected ',' or '$close'")
                 }
             }
         }
 
-        private fun parseObj(): Map<String, Any?> {
-            pos++ // '{'
-            val out = linkedMapOf<String, Any?>()
-            skipWs()
-            if (src[pos] == '}') { pos++; return out }
-            while (true) {
+        private fun parseArr(): List<Any?> = mutableListOf<Any?>().also { out ->
+            parseSeq(']') { out.add(parseVal()) }
+        }
+
+        private fun parseObj(): Map<String, Any?> = linkedMapOf<String, Any?>().also { out ->
+            parseSeq('}') {
                 skipWs()
                 val k = parseStr()
                 skipWs()
                 if (src[pos++] != ':') throw IllegalStateException("expected ':'")
                 out[k] = parseVal()
-                skipWs()
-                when (src[pos++]) {
-                    '}' -> return out
-                    ',' -> Unit
-                    else -> throw IllegalStateException("expected ',' or '}'")
-                }
             }
         }
     }
 
     private fun locateVectorsFile(): File {
-        val candidates = listOf(
-            File("tests/mesh_ssrf_vectors.json"),
-            File("../tests/mesh_ssrf_vectors.json"),
-            File("../../tests/mesh_ssrf_vectors.json"),
-            File("../../../tests/mesh_ssrf_vectors.json")
-        )
-        return candidates.firstOrNull { it.isFile }
+        val prefixes = listOf("", "../", "../../", "../../../")
+        return prefixes.map { File("${it}tests/mesh_ssrf_vectors.json") }.firstOrNull { it.isFile }
             ?: error("Could not locate tests/mesh_ssrf_vectors.json from ${File(".").absolutePath}")
     }
 
@@ -138,16 +127,10 @@ class SandruneMeshSsrfVectorsTest {
         assertFalse("allowed_hosts must be non-empty", allowed.isEmpty())
         for (entry in allowed) {
             val input = entry["input"] as String
-            val expectedCanon = entry["canonical"] as String
-            val expectedTransport = entry["transport"] as String
             val (actualCanon, actualTransport) = SandruneMeshValidator.classifyHost(input)
-            assertEquals("canonical mismatch for $input", expectedCanon, actualCanon)
-            val transportName = when (actualTransport) {
-                MeshTransport.LOOPBACK -> "loopback"
-                MeshTransport.LAN -> "lan"
-                MeshTransport.TAILNET -> "tailnet"
-            }
-            assertEquals("transport mismatch for $input", expectedTransport, transportName)
+            assertEquals("canonical mismatch for $input", entry["canonical"] as String, actualCanon)
+            val transportName = actualTransport.name.lowercase()
+            assertEquals("transport mismatch for $input", entry["transport"] as String, transportName)
         }
 
         val rejected = root["rejected_hosts"] as List<String>
@@ -166,8 +149,7 @@ class SandruneMeshSsrfVectorsTest {
         for (entry in peerIds) {
             val host = entry["host"] as String
             val port = (entry["port"] as Long).toInt()
-            val expected = entry["expected"] as String
-            assertEquals("peerId mismatch for $host:$port", expected, SandruneMeshValidator.peerId(host, port))
+            assertEquals("peerId mismatch for $host:$port", entry["expected"] as String, SandruneMeshValidator.peerId(host, port))
         }
     }
 }

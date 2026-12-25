@@ -96,31 +96,36 @@ static EFI_STATUS read_esp_file(
     return read_esp_file_ex(root, path, out_phys, out_size, NULL);
 }
 
+static EFI_STATUS efi_err(const char * stage, int err, EFI_STATUS st) {
+    bm_uart_puts("BM1 ERROR stage=");
+    bm_uart_puts(stage);
+    bm_uart_puts(" code=");
+    bm_uart_puts(bm_err_name(err));
+    bm_uart_putc('\n');
+    return st;
+}
+
 EFI_STATUS bm_read_inputs(EFI_HANDLE image, struct bm_boot * b) {
     if (!g_st || !g_st->BootServices || !b) {
-        bm_uart_puts("BM1 ERROR stage=read_inputs_arg code=BM_ERR_ARG\n");
-        return EFI_INVALID_PARAMETER;
+        return efi_err("read_inputs_arg", BM_ERR_ARG, EFI_INVALID_PARAMETER);
     }
 
     EFI_LOADED_IMAGE_PROTOCOL * li = NULL;
     EFI_STATUS st = g_st->BootServices->HandleProtocol(image, &GUID_LOADED_IMAGE, (void **)&li);
     if (st != EFI_SUCCESS || !li || !li->DeviceHandle) {
-        bm_uart_puts("BM1 ERROR stage=loaded_image code=BM_ERR_IO\n");
-        return (st != EFI_SUCCESS) ? st : EFI_NOT_FOUND;
+        return efi_err("loaded_image", BM_ERR_IO, (st != EFI_SUCCESS) ? st : EFI_NOT_FOUND);
     }
 
     EFI_SIMPLE_FILE_SYSTEM_PROTOCOL * sfs = NULL;
     st = g_st->BootServices->HandleProtocol(li->DeviceHandle, &GUID_SIMPLE_FS, (void **)&sfs);
     if (st != EFI_SUCCESS || !sfs) {
-        bm_uart_puts("BM1 ERROR stage=simple_fs code=BM_ERR_IO\n");
-        return (st != EFI_SUCCESS) ? st : EFI_NOT_FOUND;
+        return efi_err("simple_fs", BM_ERR_IO, (st != EFI_SUCCESS) ? st : EFI_NOT_FOUND);
     }
 
     EFI_FILE_PROTOCOL * root = NULL;
     st = sfs->OpenVolume(sfs, &root);
     if (st != EFI_SUCCESS || !root) {
-        bm_uart_puts("BM1 ERROR stage=open_volume code=BM_ERR_IO\n");
-        return (st != EFI_SUCCESS) ? st : EFI_DEVICE_ERROR;
+        return efi_err("open_volume", BM_ERR_IO, (st != EFI_SUCCESS) ? st : EFI_DEVICE_ERROR);
     }
 
     static const uint16_t path_model[] = { '\\','M','O','D','E','L','.','G','G','U','F', 0 };
@@ -130,15 +135,13 @@ EFI_STATUS bm_read_inputs(EFI_HANDLE image, struct bm_boot * b) {
     st = read_esp_file(root, path_model, &b->model_phys, &b->model_size);
     if (st != EFI_SUCCESS) {
         root->Close(root);
-        bm_uart_puts("BM1 ERROR stage=read_model code=BM_ERR_IO\n");
-        return st;
+        return efi_err("read_model", BM_ERR_IO, st);
     }
 
     st = read_esp_file(root, path_run, &b->run_phys, &b->run_size);
     if (st != EFI_SUCCESS) {
         root->Close(root);
-        bm_uart_puts("BM1 ERROR stage=read_run code=BM_ERR_IO\n");
-        return st;
+        return efi_err("read_run", BM_ERR_IO, st);
     }
 
     /* Optional GPU firmware blob (ESP:\SANDRUNE\FW\GPU.BIN); missing/invalid blob falls back to SMP CPU */
@@ -149,15 +152,13 @@ EFI_STATUS bm_read_inputs(EFI_HANDLE image, struct bm_boot * b) {
     }
     root->Close(root);
 
-    /* Validate GGUF, RUN.BIN, and exact combined arena plan BEFORE ExitBootServices */
     bm_sha256((const uint8_t *)(uintptr_t)b->model_phys, (size_t)b->model_size, b->model_sha256);
 
-    const uintptr_t tmp_pages = 256u; /* 1 MiB scratch validation */
+    const uintptr_t tmp_pages = 256u;
     EFI_PHYSICAL_ADDRESS tmp_phys = 0;
     st = g_st->BootServices->AllocatePages(AllocateAnyPages, EfiLoaderData, tmp_pages, &tmp_phys);
     if (st != EFI_SUCCESS) {
-        bm_uart_puts("BM1 ERROR stage=pre_alloc_tmp code=BM_ERR_OOM\n");
-        return st;
+        return efi_err("pre_alloc_tmp", BM_ERR_OOM, st);
     }
 
     struct bm_arena tmp_arena = { (uint8_t *)(uintptr_t)tmp_phys, tmp_pages * BM_PAGE_SIZE, 0u };
@@ -168,10 +169,7 @@ EFI_STATUS bm_read_inputs(EFI_HANDLE image, struct bm_boot * b) {
         &tmp_arena);
     if (mrc != BM_OK) {
         g_st->BootServices->FreePages(tmp_phys, tmp_pages);
-        bm_uart_puts("BM1 ERROR stage=pre_gguf code=");
-        bm_uart_puts(bm_err_name(mrc));
-        bm_uart_putc('\n');
-        return EFI_LOAD_ERROR;
+        return efi_err("pre_gguf", mrc, EFI_LOAD_ERROR);
     }
 
     struct bm_run tmp_run;
@@ -183,30 +181,23 @@ EFI_STATUS bm_read_inputs(EFI_HANDLE image, struct bm_boot * b) {
         &tmp_run);
     if (rrc != BM_OK) {
         g_st->BootServices->FreePages(tmp_phys, tmp_pages);
-        bm_uart_puts("BM1 ERROR stage=pre_run code=");
-        bm_uart_puts(bm_err_name(rrc));
-        bm_uart_putc('\n');
-        return EFI_LOAD_ERROR;
+        return efi_err("pre_run", rrc, EFI_LOAD_ERROR);
     }
 
-    size_t scratch_need = bm_ctx_scratch_bytes(&tmp_model, tmp_run.n_ctx);
-    size_t logits_need = (size_t)tmp_model.n_vocab * sizeof(float);
-    size_t meta_need = 1024u * 1024u;
     size_t total_arena = 0;
-    if (!bm_checked_add_sz(scratch_need, logits_need, &total_arena) ||
-        !bm_checked_add_sz(total_arena, meta_need, &total_arena)) {
-        g_st->BootServices->FreePages(tmp_phys, tmp_pages);
-        bm_uart_puts("BM1 ERROR stage=arena_size code=BM_ERR_OOM\n");
-        return EFI_OUT_OF_RESOURCES;
-    }
+    int sz_ok = bm_checked_add_sz(bm_ctx_scratch_bytes(&tmp_model, tmp_run.n_ctx),
+                                  (size_t)tmp_model.n_vocab * sizeof(float), &total_arena) &&
+                bm_checked_add_sz(total_arena, 1024u * 1024u, &total_arena);
     g_st->BootServices->FreePages(tmp_phys, tmp_pages);
+    if (!sz_ok) {
+        return efi_err("arena_size", BM_ERR_OOM, EFI_OUT_OF_RESOURCES);
+    }
 
     size_t arena_pages = (total_arena + BM_PAGE_SIZE - 1u) / BM_PAGE_SIZE;
     EFI_PHYSICAL_ADDRESS arena_phys = 0;
     st = g_st->BootServices->AllocatePages(AllocateAnyPages, EfiLoaderData, arena_pages, &arena_phys);
     if (st != EFI_SUCCESS || arena_phys == 0ull) {
-        bm_uart_puts("BM1 ERROR stage=alloc_arena code=BM_ERR_OOM\n");
-        return (st != EFI_SUCCESS) ? st : EFI_OUT_OF_RESOURCES;
+        return efi_err("alloc_arena", BM_ERR_OOM, (st != EFI_SUCCESS) ? st : EFI_OUT_OF_RESOURCES);
     }
     b->arena_phys = arena_phys;
     b->arena_size = (uint64_t)arena_pages * BM_PAGE_SIZE;
