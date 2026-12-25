@@ -1223,6 +1223,7 @@ class _SandruneUIHTTPServer(http.server.ThreadingHTTPServer):
 class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     timeout = 30
+    disable_nagle_algorithm = True
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         return

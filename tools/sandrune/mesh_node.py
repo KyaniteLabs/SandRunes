@@ -1088,6 +1088,7 @@ class SandruneNodeServer(http.server.ThreadingHTTPServer):
 class _NodeRequestHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     timeout = 15
+    disable_nagle_algorithm = True
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         return

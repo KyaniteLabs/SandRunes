@@ -310,6 +310,12 @@ def http_request_pinned(
     cls = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
     conn = cls(pinned_ip, port, timeout=timeout_s)
     try:
+        conn.connect()
+        if conn.sock is not None:
+            try:
+                conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
         conn.request(method.upper(), path, body=body, headers=req_headers)
         resp = conn.getresponse()
         data = resp.read(max_bytes + 1)

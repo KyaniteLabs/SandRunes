@@ -2,12 +2,24 @@
 
 from __future__ import annotations
 
+import http.client
 import json
+import socket
+import threading
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any, Iterator
 
 _CONTROL_PATH_PREFIXES = ("/v1/mesh/", "/v1/sandrune/")
+_ORIG_URLOPEN = urllib.request.urlopen
+_RECONNECT_EXCS = (
+    http.client.RemoteDisconnected,
+    BrokenPipeError,
+    ConnectionResetError,
+    http.client.BadStatusLine,
+)
+_MAX_IDLE_PER_ORIGIN = 4
 
 
 class SandRunesError(RuntimeError):
@@ -47,6 +59,84 @@ class SandRunesClient:
         self.timeout = float(timeout)
         self.default_priority = default_priority
         self.default_route = default_route
+        self._pool_lock = threading.Lock()
+        self._conns: dict[tuple[str, str, int], list[http.client.HTTPConnection]] = {}
+
+    def __enter__(self) -> SandRunesClient:
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.close()
+
+    def close(self) -> None:
+        with self._pool_lock:
+            buckets = list(self._conns.values())
+            self._conns.clear()
+        for bucket in buckets:
+            for conn in bucket:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+
+    def _acquire_conn(self, key: tuple[str, str, int]) -> tuple[http.client.HTTPConnection, bool]:
+        scheme, host, port = key
+        with self._pool_lock:
+            bucket = self._conns.get(key)
+            if bucket:
+                conn = bucket.pop()
+                if not bucket:
+                    del self._conns[key]
+                conn.timeout = self.timeout
+                return conn, True
+        cls = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
+        conn = cls(host, port, timeout=self.timeout)
+        conn.connect()
+        if conn.sock is not None:
+            try:
+                conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+        return conn, False
+
+    def _release_conn(self, key: tuple[str, str, int], conn: http.client.HTTPConnection, reusable: bool) -> None:
+        if not reusable:
+            conn.close()
+            return
+        evict: http.client.HTTPConnection | None = None
+        with self._pool_lock:
+            bucket = self._conns.setdefault(key, [])
+            if len(bucket) < _MAX_IDLE_PER_ORIGIN:
+                bucket.append(conn)
+            else:
+                evict = conn
+        if evict is not None:
+            evict.close()
+
+    @staticmethod
+    def _split_origin(url: str) -> tuple[tuple[str, str, int], str]:
+        parsed = urllib.parse.urlsplit(url)
+        scheme = parsed.scheme.lower()
+        host = parsed.hostname or ""
+        port = parsed.port or (443 if scheme == "https" else 80)
+        path = parsed.path or "/"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
+        return (scheme, host, port), path
+
+    @staticmethod
+    def _resp_keep_alive(resp: http.client.HTTPResponse) -> bool:
+        if resp.will_close or resp.version < 11:
+            return False
+        conn_hdr = (resp.getheader("Connection") or "").lower()
+        return "close" not in conn_hdr
+
+    @staticmethod
+    def _parse_error_body(raw: str) -> Any:
+        try:
+            return json.loads(raw) if raw.strip() else raw
+        except ValueError:
+            return raw
 
     def _headers(
         self,
@@ -83,25 +173,50 @@ class SandRunesClient:
         extra_headers: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         url = f"{base}{path}"
-        req = urllib.request.Request(
-            url,
-            data=data,
-            headers=self._headers(priority=priority, route=route, extra=extra_headers),
-            method=method,
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                raw = resp.read().decode("utf-8", errors="replace")
-                return json.loads(raw) if raw.strip() else {}
-        except urllib.error.HTTPError as exc:
-            err_raw = exc.read().decode("utf-8", errors="replace") if exc.fp else ""
+        hdrs = self._headers(priority=priority, route=route, extra=extra_headers)
+        if urllib.request.urlopen is not _ORIG_URLOPEN:
+            req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
             try:
-                err_body = json.loads(err_raw) if err_raw.strip() else err_raw
-            except ValueError:
-                err_body = err_raw
-            raise SandRunesError(f"HTTP {exc.code} on {method} {path}", status=exc.code, body=err_body) from exc
-        except (OSError, ValueError) as exc:
-            raise SandRunesError(f"request failed on {method} {path}: {exc}") from exc
+                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                    raw = resp.read().decode("utf-8", errors="replace")
+                    return json.loads(raw) if raw.strip() else {}
+            except urllib.error.HTTPError as exc:
+                err_raw = exc.read().decode("utf-8", errors="replace") if exc.fp else ""
+                raise SandRunesError(f"HTTP {exc.code} on {method} {path}", status=exc.code, body=self._parse_error_body(err_raw)) from exc
+            except (OSError, ValueError) as exc:
+                raise SandRunesError(f"request failed on {method} {path}: {exc}") from exc
+
+        hdrs["Connection"] = "keep-alive"
+        key, req_path = self._split_origin(url)
+        for attempt in range(2):
+            conn: http.client.HTTPConnection | None = None
+            reused = False
+            try:
+                conn, reused = self._acquire_conn(key)
+                conn.request(method, req_path, body=data, headers=hdrs)
+                resp = conn.getresponse()
+                raw_bytes = resp.read()
+                keep = self._resp_keep_alive(resp)
+                self._release_conn(key, conn, keep)
+                conn = None
+            except _RECONNECT_EXCS as exc:
+                if conn is not None:
+                    conn.close()
+                if attempt == 0 and reused:
+                    continue
+                raise SandRunesError(f"request failed on {method} {path}: {exc}") from exc
+            except (OSError, http.client.HTTPException, ValueError) as exc:
+                if conn is not None:
+                    conn.close()
+                raise SandRunesError(f"request failed on {method} {path}: {exc}") from exc
+            raw = raw_bytes.decode("utf-8", errors="replace")
+            if resp.status >= 400:
+                raise SandRunesError(f"HTTP {resp.status} on {method} {path}", status=resp.status, body=self._parse_error_body(raw))
+            try:
+                return json.loads(raw) if raw.strip() else {}
+            except ValueError as exc:
+                raise SandRunesError(f"request failed on {method} {path}: {exc}") from exc
+        raise SandRunesError(f"request failed on {method} {path}: connection closed")
 
     def _request_json(
         self,
@@ -201,25 +316,77 @@ class SandRunesClient:
             body["max_tokens"] = max_tokens
         if extra:
             body.update(extra)
-        req = urllib.request.Request(
-            f"{self.base_url}/v1/chat/completions",
-            data=json.dumps(body).encode("utf-8"),
-            headers=self._headers(priority=priority, route=route, extra={"Accept": "text/event-stream"}),
-            method="POST",
-        )
+        payload_bytes = json.dumps(body).encode("utf-8")
+        hdrs = self._headers(priority=priority, route=route, extra={"Accept": "text/event-stream"})
+        if urllib.request.urlopen is not _ORIG_URLOPEN:
+            req = urllib.request.Request(
+                f"{self.base_url}/v1/chat/completions",
+                data=payload_bytes,
+                headers=hdrs,
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                    for raw_line in resp:
+                        line = raw_line.decode("utf-8", errors="replace").strip()
+                        if not line.startswith("data:"):
+                            continue
+                        payload = line[5:].strip()
+                        if payload == "[DONE]":
+                            break
+                        yield json.loads(payload)
+            except urllib.error.HTTPError as exc:
+                err_raw = exc.read().decode("utf-8", errors="replace") if exc.fp else ""
+                raise SandRunesError(f"HTTP {exc.code} on POST /v1/chat/completions", status=exc.code, body=err_raw) from exc
+            return
+
+        hdrs["Connection"] = "keep-alive"
+        key, req_path = self._split_origin(f"{self.base_url}/v1/chat/completions")
+        conn: http.client.HTTPConnection | None = None
+        resp: http.client.HTTPResponse | None = None
+        for attempt in range(2):
+            reused = False
+            try:
+                conn, reused = self._acquire_conn(key)
+                conn.request("POST", req_path, body=payload_bytes, headers=hdrs)
+                resp = conn.getresponse()
+                break
+            except _RECONNECT_EXCS as exc:
+                if conn is not None:
+                    conn.close()
+                    conn = None
+                if attempt == 0 and reused:
+                    continue
+                raise SandRunesError(f"request failed on POST /v1/chat/completions: {exc}") from exc
+            except (OSError, http.client.HTTPException) as exc:
+                if conn is not None:
+                    conn.close()
+                raise SandRunesError(f"request failed on POST /v1/chat/completions: {exc}") from exc
+        if conn is None or resp is None:
+            raise SandRunesError("request failed on POST /v1/chat/completions: connection closed")
+        clean_end = False
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                for raw_line in resp:
-                    line = raw_line.decode("utf-8", errors="replace").strip()
-                    if not line.startswith("data:"):
-                        continue
-                    payload = line[5:].strip()
-                    if payload == "[DONE]":
-                        break
-                    yield json.loads(payload)
-        except urllib.error.HTTPError as exc:
-            err_raw = exc.read().decode("utf-8", errors="replace") if exc.fp else ""
-            raise SandRunesError(f"HTTP {exc.code} on POST /v1/chat/completions", status=exc.code, body=err_raw) from exc
+            if resp.status >= 400:
+                err_raw = resp.read().decode("utf-8", errors="replace")
+                clean_end = True
+                raise SandRunesError(f"HTTP {resp.status} on POST /v1/chat/completions", status=resp.status, body=err_raw)
+            while True:
+                raw_line = resp.readline()
+                if not raw_line:
+                    clean_end = True
+                    break
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line.startswith("data:"):
+                    continue
+                payload = line[5:].strip()
+                if payload == "[DONE]":
+                    if not resp.chunked and resp.length is not None and 0 < resp.length <= 2:
+                        resp.read(resp.length)
+                    clean_end = (not resp.chunked and resp.length == 0)
+                    break
+                yield json.loads(payload)
+        finally:
+            self._release_conn(key, conn, clean_end and self._resp_keep_alive(resp))
 
     def responses(self, *, model: str = "local", input: Any, **kwargs: Any) -> dict[str, Any]:
         body: dict[str, Any] = {"model": model, "input": input, **kwargs}

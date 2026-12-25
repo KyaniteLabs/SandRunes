@@ -3305,6 +3305,7 @@ class SandruneRouterHTTPServer(http.server.ThreadingHTTPServer):
 class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     timeout = 60
+    disable_nagle_algorithm = True
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         return
