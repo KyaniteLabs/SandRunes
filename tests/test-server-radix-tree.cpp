@@ -1,4 +1,5 @@
 #include "server-radix-tree.h"
+#include "server-shared-prefix.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -662,6 +663,93 @@ void test_fuzz_2000_steps() {
     (void) final_freed;
 }
 
+void test_sv07_shared_prefix_coalescing() {
+    using namespace sandrune::sv07;
+
+    // 4-way batch sharing a 64-token prefix with distinct suffixes under n_parallel=4.
+    std::vector<std::vector<int32_t>> prompts;
+    for (int i = 0; i < 4; ++i) {
+        std::vector<int32_t> p(64);
+        for (int t = 0; t < 64; ++t) {
+            p[t] = 1000 + t;
+        }
+        p.push_back(9000 + i);
+        p.push_back(9100 + i);
+        prompts.push_back(std::move(p));
+    }
+    const std::vector<bool> all_ok(4, true);
+    const auto plan4 = plan_shared_prefix_groups(prompts, all_ok, 4, 16);
+    CHECK(verify_plan_invariants(prompts, all_ok, 4, 16, plan4));
+    CHECK(plan4.groups.size() == 1);
+    CHECK(plan4.coalesced_groups == 1);
+    CHECK(plan4.total_children == 3);
+    CHECK(plan4.groups[0].shared_tokens == 64);
+    CHECK(plan4.saved_prefill_tokens == 3 * 64);
+
+    // Respects max_group_size=2 (splits into 2 independent groups of 2).
+    const auto plan2 = plan_shared_prefix_groups(prompts, all_ok, 2, 16);
+    CHECK(verify_plan_invariants(prompts, all_ok, 2, 16, plan2));
+    CHECK(plan2.groups.size() == 2);
+    CHECK(plan2.coalesced_groups == 2);
+    CHECK(plan2.total_children == 2);
+    CHECK(plan2.saved_prefill_tokens == 2 * 64);
+
+    // Identical prompts keep >= 1 token unshared (shared_tokens == len - 1).
+    std::vector<std::vector<int32_t>> identical = { prompts[0], prompts[0], prompts[0] };
+    const std::vector<bool> ok3(3, true);
+    const auto plan_id = plan_shared_prefix_groups(identical, ok3, 4, 16);
+    CHECK(verify_plan_invariants(identical, ok3, 4, 16, plan_id));
+    CHECK(plan_id.groups.size() == 1);
+    CHECK(plan_id.groups[0].shared_tokens == prompts[0].size() - 1);
+
+    // Ineligible middle prompt splits runs cleanly without reordering.
+    const std::vector<bool> mid_off = { true, false, true, true };
+    const auto plan_mid = plan_shared_prefix_groups(prompts, mid_off, 4, 16);
+    CHECK(verify_plan_invariants(prompts, mid_off, 4, 16, plan_mid));
+    CHECK(plan_mid.groups.size() == 3);
+    CHECK(plan_mid.groups[0].child_indices.empty());
+    CHECK(plan_mid.groups[1].parent_idx == 1 && plan_mid.groups[1].child_indices.empty());
+    CHECK(plan_mid.groups[2].parent_idx == 2 && plan_mid.groups[2].child_indices.size() == 1);
+
+    // Two disjoint shared prefixes in one batch form two separate coalesced runs.
+    std::vector<std::vector<int32_t>> two_runs = { prompts[0], prompts[1] };
+    for (int i = 0; i < 2; ++i) {
+        std::vector<int32_t> q(32);
+        for (int t = 0; t < 32; ++t) {
+            q[t] = 5000 + t;
+        }
+        q.push_back(7000 + i);
+        two_runs.push_back(std::move(q));
+    }
+    const auto plan_runs = plan_shared_prefix_groups(two_runs, all_ok, 4, 16);
+    CHECK(verify_plan_invariants(two_runs, all_ok, 4, 16, plan_runs));
+    CHECK(plan_runs.groups.size() == 2);
+    CHECK(plan_runs.groups[0].shared_tokens == 64);
+    CHECK(plan_runs.groups[1].shared_tokens == 32);
+    CHECK(plan_runs.saved_prefill_tokens == 64 + 32);
+
+    // Randomized fuzz (500 cases) verifying all invariants.
+    std::mt19937 rng(0x5A07CAFEu);
+    for (int step = 0; step < 500; ++step) {
+        const size_t n = 1u + (rng() % 12u);
+        const size_t cap = 1u + (rng() % 6u);
+        const size_t min_tok = 1u + (rng() % 8u);
+        std::vector<std::vector<int32_t>> fp(n);
+        std::vector<bool> fe(n);
+        for (size_t idx = 0; idx < n; ++idx) {
+            fe[idx] = (rng() % 5u) != 0u;
+            const size_t len = rng() % 24u;
+            fp[idx].resize(len);
+            const int32_t family = static_cast<int32_t>(rng() % 3u);
+            for (size_t t = 0; t < len; ++t) {
+                fp[idx][t] = (t < 10u) ? (family * 100 + static_cast<int32_t>(t)) : static_cast<int32_t>(rng() % 50u);
+            }
+        }
+        const auto fp_plan = plan_shared_prefix_groups(fp, fe, cap, min_tok);
+        CHECK(verify_plan_invariants(fp, fe, cap, min_tok, fp_plan));
+    }
+}
+
 } // namespace
 
 int main() {
@@ -674,6 +762,7 @@ int main() {
     test_intra_block_divergence_repro();
     test_fuzz_small_alphabet_1000_steps();
     test_fuzz_2000_steps();
+    test_sv07_shared_prefix_coalescing();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "FAILED: %d / %d checks failed\n", g_failures, g_checks);

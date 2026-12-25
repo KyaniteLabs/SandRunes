@@ -3411,6 +3411,14 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
     common_params_speculative_ngram_cache params;
 
     uint16_t n_draft;
+    bool live_share_enabled = true;
+    size_t pending_persist_tokens = 0;
+    static constexpr size_t k_persist_token_stride = 256;
+
+    // SP-05: single shared static + dynamic n-gram pool across all n_seq slots
+    // instead of duplicating O(n_seq) copies per slot.
+    common_ngram_cache shared_ngram_cache_dynamic;
+    common_ngram_cache shared_ngram_cache_static;
 
     struct seq_info {
         size_t cache_size = 0; // number of tokens in n-gram cache
@@ -3422,6 +3430,14 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
 
     std::vector<seq_info> sinfos;
 
+    static bool is_live_share_disabled() {
+        const char * raw = std::getenv("SANDRUNE_DISABLE_NGRAM_LIVE_SHARE");
+        if (raw == nullptr || raw[0] == '\0') {
+            return false;
+        }
+        return !(raw[0] == '0' && raw[1] == '\0');
+    }
+
     common_speculative_impl_ngram_cache(
             const common_params_speculative & params,
             uint32_t n_seq,
@@ -3429,14 +3445,16 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_NGRAM_CACHE, n_seq, n_draft)
         , params(params.ngram_cache)
         , n_draft(n_draft)
+        , live_share_enabled(!is_live_share_disabled())
     {
         const auto & ngram = params.ngram_cache;
 
         SPC_TRC("%s", "adding speculative implementation 'ngram-cache'\n");
-        SPC_TRC("- n_draft=%d, cache_static=%s, cache_dynamic=%s\n",
+        SPC_TRC("- n_draft=%d, cache_static=%s, cache_dynamic=%s, live_share=%d\n",
                 n_draft,
                 ngram.lookup_cache_static.empty() ? "none" : ngram.lookup_cache_static.c_str(),
-                ngram.lookup_cache_dynamic.empty() ? "none" : ngram.lookup_cache_dynamic.c_str());
+                ngram.lookup_cache_dynamic.empty() ? "none" : ngram.lookup_cache_dynamic.c_str(),
+                live_share_enabled ? 1 : 0);
 
         sinfos.resize(n_seq);
 
@@ -3444,8 +3462,12 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
             try {
                 auto ngram_cache_static = common_ngram_cache_load(ngram.lookup_cache_static);
 
-                for (auto & sinfo : sinfos) {
-                    sinfo.ngram_cache_static = ngram_cache_static;
+                if (live_share_enabled) {
+                    shared_ngram_cache_static = std::move(ngram_cache_static);
+                } else {
+                    for (auto & sinfo : sinfos) {
+                        sinfo.ngram_cache_static = ngram_cache_static;
+                    }
                 }
             } catch (const std::ifstream::failure &) {
                 SPC_ERR("failed to open static lookup cache: %s\n", ngram.lookup_cache_static.c_str());
@@ -3457,15 +3479,22 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
             try {
                 auto ngram_cache_dynamic = common_ngram_cache_load(ngram.lookup_cache_dynamic);
 
-                for (auto & sinfo : sinfos) {
-                    sinfo.ngram_cache_dynamic = ngram_cache_dynamic;
+                if (live_share_enabled) {
+                    shared_ngram_cache_dynamic = std::move(ngram_cache_dynamic);
+                } else {
+                    for (auto & sinfo : sinfos) {
+                        sinfo.ngram_cache_dynamic = ngram_cache_dynamic;
+                    }
                 }
             } catch (const std::ifstream::failure &) {
                 std::error_code ec;
                 const bool exists = std::filesystem::exists(ngram.lookup_cache_dynamic, ec);
                 if (!exists && !ec) {
-                    // missing file is created on destruction
+                    // missing file is created on checkpoint or destruction
                     SPC_WRN("dynamic lookup cache file does not exist: %s, starting with empty cache\n",
+                            ngram.lookup_cache_dynamic.c_str());
+                } else if (live_share_enabled) {
+                    SPC_WRN("corrupt or unreadable dynamic lookup cache: %s, resetting to empty cache\n",
                             ngram.lookup_cache_dynamic.c_str());
                 } else {
                     SPC_ERR("failed to open dynamic lookup cache: %s\n", ngram.lookup_cache_dynamic.c_str());
@@ -3480,17 +3509,48 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
             return;
         }
 
-        auto & dynamic_cache = sinfos.front().ngram_cache_dynamic;
-        for (auto & sinfo : sinfos) {
-            common_ngram_cache_merge(dynamic_cache, sinfo.ngram_cache_context);
+        if (live_share_enabled) {
+            for (auto & sinfo : sinfos) {
+                if (!sinfo.ngram_cache_context.empty()) {
+                    common_ngram_cache_merge(shared_ngram_cache_dynamic, sinfo.ngram_cache_context);
+                }
+            }
+            SPC_INF("saving dynamic lookup cache at %s\n", params.lookup_cache_dynamic.c_str());
+            common_ngram_cache_save(shared_ngram_cache_dynamic, params.lookup_cache_dynamic);
+        } else {
+            auto & dynamic_cache = sinfos.front().ngram_cache_dynamic;
+            for (auto & sinfo : sinfos) {
+                common_ngram_cache_merge(dynamic_cache, sinfo.ngram_cache_context);
+            }
+            SPC_INF("saving dynamic lookup cache at %s\n", params.lookup_cache_dynamic.c_str());
+            common_ngram_cache_save(dynamic_cache, params.lookup_cache_dynamic);
         }
-
-        SPC_INF("saving dynamic lookup cache at %s\n", params.lookup_cache_dynamic.c_str());
-        common_ngram_cache_save(dynamic_cache, params.lookup_cache_dynamic);
     }
 
-    void begin(llama_seq_id seq_id, const llama_tokens & /*prompt*/) override {
-        sinfos[seq_id].cache_size = 0;
+    void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
+        auto & sinfo = sinfos[seq_id];
+        if (live_share_enabled) {
+            // SP-05: fold completed session context n-grams and the new request's prompt
+            // into the shared cross-slot dynamic pool at request boundaries (zero extra
+            // hash-map or disk I/O work inside the token-decode hot path).
+            if (!sinfo.ngram_cache_context.empty()) {
+                common_ngram_cache_merge(shared_ngram_cache_dynamic, sinfo.ngram_cache_context);
+                sinfo.ngram_cache_context.clear();
+            }
+            if (!prompt.empty()) {
+                llama_tokens prompt_copy = prompt;
+                common_ngram_cache_update(
+                        shared_ngram_cache_dynamic,
+                        LLAMA_NGRAM_MIN, LLAMA_NGRAM_MAX,
+                        prompt_copy, static_cast<int>(prompt_copy.size()), false);
+                pending_persist_tokens += prompt_copy.size();
+            }
+            if (!params.lookup_cache_dynamic.empty() && pending_persist_tokens >= k_persist_token_stride) {
+                common_ngram_cache_save(shared_ngram_cache_dynamic, params.lookup_cache_dynamic);
+                pending_persist_tokens = 0;
+            }
+        }
+        sinfo.cache_size = 0;
     }
 
     void draft_one(
@@ -3509,22 +3569,29 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
         inp.push_back(dparams.id_last);
 
         if (sinfo.cache_size < inp.size()) {
+            const size_t nnew = inp.size() - sinfo.cache_size;
             // Update context ngram cache with the full history so n-grams
-            // ending at the new tokens have their preceding context
+            // ending at the new tokens have their preceding context.
             common_ngram_cache_update(
                     sinfo.ngram_cache_context,
                     LLAMA_NGRAM_MIN, LLAMA_NGRAM_MAX,
-                    inp, inp.size() - sinfo.cache_size, false);
+                    inp, static_cast<int>(nnew), false);
+            if (live_share_enabled) {
+                pending_persist_tokens += nnew;
+            }
             sinfo.cache_size = inp.size();
         }
 
         result.push_back(dparams.id_last);
 
+        common_ngram_cache & dyn_ref = live_share_enabled ? shared_ngram_cache_dynamic : sinfo.ngram_cache_dynamic;
+        common_ngram_cache & stc_ref = live_share_enabled ? shared_ngram_cache_static  : sinfo.ngram_cache_static;
+
         common_ngram_cache_draft(
                 inp, result, n_draft, LLAMA_NGRAM_MIN, LLAMA_NGRAM_MAX,
                 sinfo.ngram_cache_context,
-                sinfo.ngram_cache_dynamic,
-                sinfo.ngram_cache_static);
+                dyn_ref,
+                stc_ref);
 
         if (result.size() > 0) {
             // delete first token in result (which is the id_last token)
