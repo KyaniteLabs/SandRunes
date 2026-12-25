@@ -57,6 +57,7 @@ static void llama_sampler_accept(llama_sampler * smpl, llama_token tok) {
 }
 
 #include "../common/sandrune_mobile_sampler.h"
+#include "../common/sandrune_mobile_reasoning_budget.h"
 
 static void check(bool ok, const char * label) {
     if (!ok) {
@@ -175,5 +176,71 @@ int main() {
     delete mp;
 
     std::cout << "6/6 mobile anti-loop sampler cases passed\n";
+
+    // Reasoning budget controller (<think> ... </think>) tests.
+    {
+        // Case 1: budget < 0 is disabled.
+        sandrune_mobile_reasoning_budget_t rb;
+        rb.init(-1, {{100}}, {{101}}, {200, 101, 200});
+        check(!rb.enabled && !rb.is_forcing(), "budget=-1 disables controller");
+        rb.accept_prompt_token(100);
+        check(!rb.is_forcing(), "budget=-1 ignores prompt <think>");
+    }
+    {
+        // Case 2: budget == 0 immediately forces close sequence when prompt opens <think>.
+        sandrune_mobile_reasoning_budget_t rb;
+        rb.init(0, {{100}}, {{101}}, {200, 101, 200});
+        check(rb.enabled && !rb.is_forcing(), "budget=0 starts IDLE");
+        rb.accept_prompt_token(10);
+        rb.accept_prompt_token(100);
+        check(rb.is_forcing() && rb.next_forced_token() == 200, "budget=0 forces first close token");
+        rb.accept_generated_token(200, true);
+        check(rb.is_forcing() && rb.next_forced_token() == 101, "budget=0 forces </think>");
+        rb.accept_generated_token(101, true);
+        // Matching end_matcher transitions cleanly to DONE.
+        check(!rb.is_forcing() && rb.state == SANDRUNE_REASONING_DONE, "budget=0 completes on </think>");
+    }
+    {
+        // Case 3: budget == 2 counts 2 generated tokens, waits for split UTF-8 CJK char, then forces close.
+        sandrune_mobile_reasoning_budget_t rb;
+        rb.init(2, {{100}}, {{101}}, {200, 101});
+        rb.accept_prompt_token(100);
+        check(rb.state == SANDRUNE_REASONING_COUNTING, "budget=2 enters COUNTING on prompt <think>");
+        std::string buf = "ok";
+        rb.accept_generated_token(11, sandrune_mobile_utf8_tail_is_complete(buf.data(), buf.size()));
+        check(rb.state == SANDRUNE_REASONING_COUNTING && !rb.is_forcing(), "token 1 stays COUNTING");
+        // Append incomplete 3-byte UTF-8 lead + 1st continuation byte of U+4E2D.
+        buf.push_back(static_cast<char>(0xE4));
+        buf.push_back(static_cast<char>(0xB8));
+        check(!sandrune_mobile_utf8_tail_is_complete(buf.data(), buf.size()), "split 3-byte UTF-8 detected incomplete");
+        rb.accept_generated_token(12, sandrune_mobile_utf8_tail_is_complete(buf.data(), buf.size()));
+        check(rb.state == SANDRUNE_REASONING_WAITING_UTF8 && !rb.is_forcing(), "waits on split UTF-8 boundary");
+        // Final continuation byte completes U+4E2D.
+        buf.push_back(static_cast<char>(0xAD));
+        check(sandrune_mobile_utf8_tail_is_complete(buf.data(), buf.size()), "completed 3-byte UTF-8 detected complete");
+        rb.accept_generated_token(13, sandrune_mobile_utf8_tail_is_complete(buf.data(), buf.size()));
+        check(rb.is_forcing() && rb.next_forced_token() == 200, "transitions to FORCING after UTF-8 completes");
+        rb.accept_generated_token(200, true);
+        check(rb.is_forcing() && rb.next_forced_token() == 101, "forces </think> token");
+        rb.accept_generated_token(101, true);
+        check(rb.state == SANDRUNE_REASONING_DONE && !rb.is_forcing(), "DONE after forced close");
+        // Re-arms cleanly if model opens a second <think> block.
+        rb.accept_generated_token(100, true);
+        check(rb.state == SANDRUNE_REASONING_COUNTING && rb.remaining == 2, "re-arms on second <think>");
+    }
+    {
+        // Case 4: natural </think> before budget exhausts does not force.
+        sandrune_mobile_reasoning_budget_t rb;
+        rb.init(5, {{100}}, {{101}}, {200, 101});
+        rb.accept_generated_token(100, true);
+        rb.accept_generated_token(11, true);
+        rb.accept_generated_token(101, true);
+        check(rb.state == SANDRUNE_REASONING_DONE && !rb.is_forcing(), "natural </think> finishes cleanly");
+        // Malformed trailing byte never deadlocks UTF-8 check.
+        const char bad_utf8[2] = {'a', static_cast<char>(0xFF)};
+        check(sandrune_mobile_utf8_tail_is_complete(bad_utf8, 2), "malformed UTF-8 fail-safe");
+    }
+
+    std::cout << "4/4 mobile reasoning budget cases passed\n";
     return 0;
 }

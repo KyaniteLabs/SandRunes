@@ -407,6 +407,54 @@ static bool ggml_cuda_should_fuse_rms_norm_mul_rope(const ggml_tensor * rms_norm
     return true;
 }
 
+// Return true if any node in cgraph other than cpy_node (and tail_view itself) reads from
+// op_node's snapshot tail (bytes >= tail_off) or from tail_view. When true, the fused kernel
+// must not elide writing the snapshot tail into op_node's own output buffer.
+static bool ggml_cuda_snapshot_tail_has_other_reader(
+        const ggml_cgraph * cgraph,
+        int                 node_idx,
+        const ggml_tensor * op_node,
+        const ggml_tensor * tail_view,
+        size_t              tail_off,
+        const ggml_tensor * cpy_node) {
+    const auto reads_tail = [&](const ggml_tensor * t) -> bool {
+        if (t == nullptr) {
+            return false;
+        }
+        if (t == tail_view) {
+            return true;
+        }
+        if (t->op == GGML_OP_VIEW && t->view_src == op_node) {
+            const size_t nbytes = ggml_nbytes(t);
+            return nbytes > 0 && t->view_offs + nbytes > tail_off;
+        }
+        return false;
+    };
+
+    for (int k = node_idx + 1; k < cgraph->n_nodes; ++k) {
+        const ggml_tensor * n = cgraph->nodes[k];
+        if (n == nullptr || n == tail_view || n == cpy_node) {
+            continue;
+        }
+        if (n->op == GGML_OP_VIEW) {
+            if (n->view_src == tail_view || reads_tail(n)) {
+                return true;
+            }
+            continue;
+        }
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            const ggml_tensor * src = n->src[s];
+            if (src == nullptr) {
+                continue;
+            }
+            if (src == op_node || reads_tail(src)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 // match gated_delta_net + the strided cpy that scatters its state snapshots into the cache
 // (slot i -> rollback group i, slot 0 newest), so the kernel can write them and skip the cpy.
 static int ggml_cuda_try_gdn_cache_fusion(
@@ -455,6 +503,12 @@ static int ggml_cuda_try_gdn_cache_fusion(
     // src must be this gdn's snapshot tail (contiguous, at the tail offset)
     if (src->op != GGML_OP_VIEW || src->view_src != gdn || src->view_offs != tail_off ||
         !ggml_is_contiguous(src)) {
+        return 0;
+    }
+
+    // Do not elide writing the gdn snapshot tail if any later node also reads it
+    // (e.g. Dory 2.0 RECORD_INPUT_ONLY copying the state tail into dory2_share->input_s).
+    if (ggml_cuda_snapshot_tail_has_other_reader(cgraph, node_idx, gdn, src, tail_off, cpy)) {
         return 0;
     }
 
@@ -570,6 +624,10 @@ static int ggml_cuda_try_ssm_scan_cache_fusion(
     // src must be this scan's snapshot tail (contiguous, at the tail offset)
     if (src->op != GGML_OP_VIEW || src->view_src != ssm || src->view_offs != tail_off ||
         !ggml_is_contiguous(src)) {
+        return 0;
+    }
+
+    if (ggml_cuda_snapshot_tail_has_other_reader(cgraph, node_idx, ssm, src, tail_off, cpy)) {
         return 0;
     }
 
