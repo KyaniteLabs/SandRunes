@@ -85,8 +85,19 @@ package() {
   cp -a build-sandrune/bin/lib*.so* "${pkgdir}/opt/sandrune/lib/"
 
   # SandRunes control plane CLI + zero-dep curses TUI (plus sandrunes* aliases)
-  install -Dm755 tools/sandrune/sandrune     "${pkgdir}/usr/bin/sandrune"
+  install -Dm755 tools/sandrune/sandrune     "${pkgdir}/usr/bin/sandrune-py"
+  install -Dm755 tools/sandrune/sandrune     "${pkgdir}/usr/share/sandrune/python/tools/sandrune/sandrune"
   install -Dm755 tools/sandrune/sandrune-tui "${pkgdir}/usr/bin/sandrune-tui"
+  cat > "${pkgdir}/usr/bin/sandrune" <<'EOF'
+#!/bin/sh
+export SANDRUNES_BIN_DIR=/opt/sandrune/bin
+export SANDRUNES_PYTHON_DIR=/usr/share/sandrune/python
+if [ -x /opt/sandrune/bin/sandrunes-fast ]; then
+  exec /opt/sandrune/bin/sandrunes-fast "$@"
+fi
+exec python3 /usr/bin/sandrune-py "$@"
+EOF
+  chmod 0755 "${pkgdir}/usr/bin/sandrune"
   ln -sf sandrune     "${pkgdir}/usr/bin/sandrunes"
   ln -sf sandrune-tui "${pkgdir}/usr/bin/sandrunes-tui"
   ln -sf /opt/sandrune/bin/sandrunes-fast "${pkgdir}/usr/bin/sandrunes-fast"
