@@ -2304,6 +2304,7 @@ llama_model_minicpm5_moe::graph::graph(const llm_graph_params & params) : llm_gr
                             0.0f, 1.0f);
                     }
                     cb(prev_repulsion_mask[(size_t) phys_il], "ffn_moe_repulsion_mask", slot);
+                    ggml_build_forward_expand(gf, prev_repulsion_mask[(size_t) phys_il]);
                 }
             }
 

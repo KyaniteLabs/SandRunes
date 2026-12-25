@@ -146,6 +146,9 @@ jobs:
           cmake -B build-rel -DCMAKE_BUILD_TYPE=Release ${CMAKE_EXTRA[@]+"${CMAKE_EXTRA[@]}"} ${{ matrix.cmake_args }}
           cmake --build build-rel --config Release -j 4 \
             --target llama-server llama-bench llama-cli llama-quantize ggml-rpc-server llama-perplexity llama-mtmd-cli
+          if [ "${{ matrix.ext }}" = "tar.gz" ]; then
+            cmake --build build-rel --config Release -j 4 --target sandrunes-fast || true
+          fi
 
       - name: Package release archive, smoke-test & SHA-256 checksum
         shell: bash
@@ -175,6 +178,7 @@ jobs:
               '#!/usr/bin/env bash' \
               'SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"' \
               'export SANDRUNES_BIN_DIR="${SELF_DIR}"' \
+              'if [ -x "${SELF_DIR}/sandrunes-fast" ]; then exec "${SELF_DIR}/sandrunes-fast" "$@"; fi' \
               'exec python3 "${SELF_DIR}/../tools/sandrune/sandrune" "$@"' \
               > "${STAGE}/bin/sandrunes"
             chmod 0755 "${STAGE}/bin/sandrunes"
@@ -291,13 +295,13 @@ jobs:
           # Expose libcuda.so.1 stub for link-time resolution only (rpath-link is NOT embedded in RUNPATH)
           ln -sf /usr/local/cuda/lib64/stubs/libcuda.so /usr/local/cuda/lib64/stubs/libcuda.so.1
           cmake -B build-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DGGML_NATIVE=OFF -DGGML_CUDA=ON -DGGML_RPC=ON -DBUILD_SHARED_LIBS=ON \
+            -DGGML_NATIVE=OFF -DGGML_CUDA=ON -DGGML_CUDA_NCCL=OFF -DGGML_RPC=ON -DBUILD_SHARED_LIBS=ON \
             -DCMAKE_CUDA_ARCHITECTURES="61;75;80;86;89;90" \
             -DCMAKE_EXE_LINKER_FLAGS="-Wl,-rpath-link,/usr/local/cuda/lib64/stubs" \
             -DCMAKE_SHARED_LINKER_FLAGS="-Wl,-rpath-link,/usr/local/cuda/lib64/stubs" \
             -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF
           cmake --build build-cuda -j "$(nproc)" \
-            --target llama-server llama-bench llama-cli llama-quantize ggml-rpc-server llama-perplexity llama-mtmd-cli
+            --target llama-server llama-bench llama-cli llama-quantize ggml-rpc-server llama-perplexity llama-mtmd-cli sandrunes-fast
 
       - name: Package CUDA release archive, smoke-test & SHA-256
         run: |
@@ -320,6 +324,7 @@ jobs:
             '#!/usr/bin/env bash' \
             'SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"' \
             'export SANDRUNES_BIN_DIR="${SELF_DIR}"' \
+            'if [ -x "${SELF_DIR}/sandrunes-fast" ]; then exec "${SELF_DIR}/sandrunes-fast" "$@"; fi' \
             'exec python3 "${SELF_DIR}/../tools/sandrune/sandrune" "$@"' \
             > "${STAGE}/bin/sandrunes"
           chmod 0755 "${STAGE}/bin/sandrunes"
@@ -328,6 +333,12 @@ jobs:
             echo "ERROR: CUDA release archive contains test_*.py files" >&2
             exit 1
           fi
+          if readelf -d "${STAGE}/bin"/libggml-cuda.so* | grep -F 'libnccl.so'; then
+            echo "ERROR: portable CUDA release unexpectedly links libnccl.so" >&2
+            exit 1
+          fi
+          LD_LIBRARY_PATH="${STAGE}/bin:/usr/local/cuda/lib64/stubs${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" "${STAGE}/bin/llama-cli" --version >/dev/null
+          LD_LIBRARY_PATH="${STAGE}/bin:/usr/local/cuda/lib64/stubs${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" "${STAGE}/bin/llama-server" --version >/dev/null
           tar -czf "dist/sandrunes-${TAG}-linux-x86_64-cuda.tar.gz" -C dist "sandrunes-${TAG}-linux-x86_64-cuda"
           (cd dist && sha256sum "sandrunes-${TAG}-linux-x86_64-cuda.tar.gz" > "sandrunes-${TAG}-linux-x86_64-cuda.tar.gz.sha256")
           EXTRACTED="$(mktemp -d)"
@@ -399,11 +410,11 @@ jobs:
             -DGGML_NATIVE=OFF -DCMAKE_HIP_COMPILER="${HIP_CLANG}" \
             -DROCM_PATH="${ROCM_ROOT}" \
             -DCMAKE_PREFIX_PATH="${ROCM_ROOT}" \
-            -DGGML_HIP=ON -DGGML_VULKAN=OFF -DGGML_RPC=ON -DBUILD_SHARED_LIBS=ON \
+            -DGGML_HIP=ON -DGGML_HIP_RCCL=OFF -DGGML_VULKAN=OFF -DGGML_RPC=ON -DBUILD_SHARED_LIBS=ON \
             -DAMDGPU_TARGETS="gfx1030;gfx1100;gfx1101;gfx1102;gfx1151" \
             -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF
           cmake --build build-rocm -j "$(nproc)" \
-            --target llama-server llama-bench llama-cli llama-quantize ggml-rpc-server llama-perplexity llama-mtmd-cli
+            --target llama-server llama-bench llama-cli llama-quantize ggml-rpc-server llama-perplexity llama-mtmd-cli sandrunes-fast
 
       - name: Package ROCm release archive, smoke-test & SHA-256
         shell: bash
@@ -427,6 +438,7 @@ jobs:
             '#!/usr/bin/env bash' \
             'SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"' \
             'export SANDRUNES_BIN_DIR="${SELF_DIR}"' \
+            'if [ -x "${SELF_DIR}/sandrunes-fast" ]; then exec "${SELF_DIR}/sandrunes-fast" "$@"; fi' \
             'exec python3 "${SELF_DIR}/../tools/sandrune/sandrune" "$@"' \
             > "${STAGE}/bin/sandrunes"
           chmod 0755 "${STAGE}/bin/sandrunes"
