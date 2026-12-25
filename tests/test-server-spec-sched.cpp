@@ -558,6 +558,99 @@ void test_randomized_mixed_workloads() {
     }
 }
 
+void test_sp06_post_draft_verify_batch_grouping_and_ubatch_fit() {
+    server_spec_sched_config cfg;
+    cfg.ubatch_budget       = 32;
+    cfg.max_slots           = 8;
+    cfg.verify_bucket_width = 2;
+    server_spec_batch_scheduler sched(cfg);
+
+    // 4 slots drafting 10 tokens each = 44 tokens at ub=32 (tail_rem=12 <= 16) -> trimmed to 32 (4 * (1 + 7)).
+    const std::vector<server_spec_batch_scheduler::post_draft_slot> sat_slots = {
+        { 0, 10 }, { 1, 10 }, { 2, 10 }, { 3, 10 }
+    };
+    const auto p1 = sched.plan_post_draft_verify_batch(sat_slots, 32);
+    CHECK(p1.ok);
+    CHECK(p1.tokens_before == 44);
+    CHECK(p1.tokens_after == 32);
+    CHECK(p1.tokens_trimmed == 12);
+    CHECK(p1.ubatch_split_avoided);
+    CHECK(p1.ordered_indices.size() == 4);
+    for (size_t i = 0; i < 4; ++i) {
+        CHECK(p1.trimmed_draft_lens[i] == 7);
+    }
+
+    // Multi-ubatch ragged tail: 4 slots drafting 16 tokens each = 68 tokens at ub=32 (2*32 + 4) -> trimmed to 64 (not 32!).
+    const std::vector<server_spec_batch_scheduler::post_draft_slot> multi_ub = {
+        { 0, 16 }, { 1, 16 }, { 2, 16 }, { 3, 16 }
+    };
+    const auto p_multi = sched.plan_post_draft_verify_batch(multi_ub, 32);
+    CHECK(p_multi.ok);
+    CHECK(p_multi.tokens_before == 68);
+    CHECK(p_multi.tokens_after == 64);
+    CHECK(p_multi.tokens_trimmed == 4);
+    CHECK(p_multi.ubatch_split_avoided);
+    for (size_t i = 0; i < 4; ++i) {
+        CHECK(p_multi.trimmed_draft_lens[i] == 15);
+    }
+
+    // Mostly-full trailing ubatch (60 tokens at ub=32 -> tail_rem=28 > 16): preserved untouched.
+    const std::vector<server_spec_batch_scheduler::post_draft_slot> full_tail = {
+        { 0, 14 }, { 1, 14 }, { 2, 14 }, { 3, 14 }
+    };
+    const auto p_full = sched.plan_post_draft_verify_batch(full_tail, 32);
+    CHECK(p_full.ok);
+    CHECK(p_full.tokens_before == 60);
+    CHECK(p_full.tokens_after == 60);
+    CHECK(p_full.tokens_trimmed == 0);
+    CHECK(!p_full.ubatch_split_avoided);
+
+    // Interleaved lengths [0, 8, 1, 7, 0, 8] -> grouped contiguously by verify bucket ahead of plain decode.
+    const std::vector<server_spec_batch_scheduler::post_draft_slot> mixed = {
+        { 10, 0 }, { 11, 8 }, { 12, 1 }, { 13, 7 }, { 14, 0 }, { 15, 8 }
+    };
+    const auto p2 = sched.plan_post_draft_verify_batch(mixed, 64);
+    CHECK(p2.ok);
+    CHECK(!p2.ubatch_split_avoided);
+    CHECK(p2.tokens_before == 30 && p2.tokens_after == 30);
+    // Expected order: bucket 4 (8, 8) -> bucket 3 (7) -> bucket 0 (1) -> plain decode (0, 0)
+    CHECK(p2.ordered_indices.size() == 6);
+    CHECK(mixed[p2.ordered_indices[0]].draft_len == 8);
+    CHECK(mixed[p2.ordered_indices[1]].draft_len == 8);
+    CHECK(mixed[p2.ordered_indices[2]].draft_len == 7);
+    CHECK(mixed[p2.ordered_indices[3]].draft_len == 1);
+    CHECK(mixed[p2.ordered_indices[4]].draft_len == 0);
+    CHECK(mixed[p2.ordered_indices[5]].draft_len == 0);
+
+    // 500-case randomized fuzz verifying bijection, ragged-tail ubatch invariant, monotonicity, and non-negativity.
+    std::mt19937 rng(0x5B06BEEFu);
+    for (int iter = 0; iter < 500; ++iter) {
+        const size_t n = 1u + (rng() % 12u);
+        const int32_t ub = static_cast<int32_t>(n + (rng() % 48u));
+        std::vector<server_spec_batch_scheduler::post_draft_slot> fslots(n);
+        for (size_t i = 0; i < n; ++i) {
+            fslots[i] = { static_cast<int32_t>(i * 2), static_cast<int32_t>(rng() % 16u) };
+        }
+        const auto fp = sched.plan_post_draft_verify_batch(fslots, ub);
+        CHECK(fp.ok);
+        CHECK(fp.ordered_indices.size() == n);
+        CHECK(fp.tokens_after <= fp.tokens_before);
+        if (fp.ubatch_split_avoided) {
+            CHECK(fp.tokens_after % ub == 0);
+            CHECK(fp.tokens_trimmed > 0 && fp.tokens_trimmed <= ub / 2);
+        }
+        std::vector<bool> seen(n, false);
+        int32_t sum_tok = 0;
+        for (size_t idx : fp.ordered_indices) {
+            CHECK(idx < n && !seen[idx]);
+            seen[idx] = true;
+            CHECK(fp.trimmed_draft_lens[idx] >= 0 && fp.trimmed_draft_lens[idx] <= fslots[idx].draft_len);
+            sum_tok += 1 + fp.trimmed_draft_lens[idx];
+        }
+        CHECK(sum_tok == fp.tokens_after);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -566,6 +659,7 @@ int main() {
     test_adaptive_draft_budget_clamping_under_saturation();
     test_invalid_inputs_fail_closed_and_determinism();
     test_randomized_mixed_workloads();
+    test_sp06_post_draft_verify_batch_grouping_and_ubatch_fit();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "FAILED: %d / %d checks failed\n", g_failures, g_checks);
