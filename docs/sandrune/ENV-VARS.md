@@ -12,7 +12,10 @@ Checked automatically by `tools/sandrune/preflight_check.py` (`Closes #291`).
 | `SANDRUNE_AUTOTUNE_DB` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Path to KE-05 `autotune_db.json` (defaults to user cache or shipped seeded DB) |
 | `SANDRUNE_DISABLE_AUTOTUNE_DB` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Disable KE-05 Vulkan autotune DB lookup |
 | `SANDRUNE_DISABLE_DFLASH2_GRAMMAR` | `common/speculative.cpp` | Disable native LLGuidance grammar routing inside DFlash-2 (`SANDRUNES_DISABLE_DFLASH2_GRAMMAR` alias) |
+| `SANDRUNE_DISABLE_KV_PAGED_OFFLOAD` | `tools/server/server-kv-paged-offload.h` | Disable KV-06 3-tier paged KV NVMe swap demotion/promotion under `SANDRUNE_PREFIX_SNAPSHOTS=1` |
 | `SANDRUNE_DISABLE_LLG_JSON` | `common/chat-auto-parser-generator.cpp` | Disable native LLGuidance JSON auto-parser (`SANDRUNES_DISABLE_LLG_JSON` alias) |
+| `SANDRUNE_DISABLE_NGRAM_LIVE_SHARE` | `common/speculative.cpp` | Disable SP-05 live cross-slot shared dynamic/static n-gram pool and periodic atomic persistence |
+| `SANDRUNE_DISABLE_SV07_SHARED_PREFIX` | `tools/server/server-shared-prefix.h` | Disable SV-07 automatic shared-prefix multi-prompt batch coalescing (`seq_cp` parent/child KV sharing) |
 | `SANDRUNE_DISABLE_UMA_FADVISE` | `src/llama-model-loader.cpp` | Disable Zero-Bounce UMA `posix_fadvise(POSIX_FADV_DONTNEED)` / `madvise` |
 | `SANDRUNE_DRAFT_VOCAB_LIMIT` | `src/llama-graph.cpp` | Lossless draft LM-head vocabulary tail cap (SP-09, floor 256) |
 | `SANDRUNE_EARLY_EXIT_LAYERS` | `src/llama-graph.cpp` | Optional dense early-exit layer cap for speculative drafting |
