@@ -1,5 +1,5 @@
 # Homebrew tap formula for kyanitelabs/tap/sandrunes.
-# Checksums reset to placeholders ahead of v0.10.3; update from SHA256SUMS.txt after tag release.
+# Checksums verified against SHA256SUMS.txt from the v0.10.3 GitHub Release.
 class Sandrunes < Formula
   desc "Cross-vendor Apple Silicon, Vulkan, Metal, and CUDA local LLM inference engine"
   homepage "https://github.com/KyaniteLabs/SandRunes"
@@ -12,25 +12,27 @@ class Sandrunes < Formula
   end
 
   on_macos do
+    depends_on "openssl@4"
+
     on_arm do
       url "https://github.com/KyaniteLabs/SandRunes/releases/download/v#{version}/sandrunes-v#{version}-macos-arm64-metal.tar.gz"
-      sha256 "REPLACE_WITH_MACOS_ARM64_SHA256"
+      sha256 "cc7fc81204a3993fbcf333acfc51a15a9c71017126f309b08e00911a6a6a7e0f"
     end
   end
 
   on_linux do
     on_arm do
       url "https://github.com/KyaniteLabs/SandRunes/releases/download/v#{version}/sandrunes-v#{version}-linux-arm64-vulkan.tar.gz"
-      sha256 "REPLACE_WITH_LINUX_ARM64_SHA256"
+      sha256 "5b5326c6511c345a6e27609f51e022e92ef490f26d5cc47fcdc516f2ee8e7d07"
     end
 
     on_intel do
       url "https://github.com/KyaniteLabs/SandRunes/releases/download/v#{version}/sandrunes-v#{version}-linux-x86_64-vulkan.tar.gz"
-      sha256 "REPLACE_WITH_LINUX_X86_64_SHA256"
+      sha256 "b25ff1576739abc054e0913ba1b7e65c296032e5a26b510bed41163e389caacc"
     end
   end
 
-  depends_on "python@3.12"
+  depends_on "python@3"
 
   def install
     if build.head?

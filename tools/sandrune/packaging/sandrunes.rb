@@ -6,7 +6,7 @@ class Sandrunes < Formula
   head "https://github.com/KyaniteLabs/SandRunes.git", branch: "main"
 
   depends_on "cmake" => :build
-  depends_on "python@3.12"
+  depends_on "python@3"
 
   def install
     cmake_args = [

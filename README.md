@@ -21,16 +21,46 @@ The same engine runs across a Fleet Mesh: phones and tablets as clients, a handh
 
 ## Quick start
 
-Fastest path after building (or installing a release binary):
+Two steps, under 60 seconds on macOS, Linux, or Windows:
+
+### 1. Install
+
+**macOS (Apple Silicon, Metal)**
 
 ```bash
-export SANDRUNES_BIN_DIR="$PWD/build-sandrune/bin"
-python3 tools/sandrune/sandrunes discover          # Reuse existing Ollama / LM Studio / HF GGUFs
-python3 tools/sandrune/sandrunes pull qwen3:4b     # Or pull a GGUF alias
-python3 tools/sandrune/sandrunes run qwen3:4b      # Auto-sized -c and -ngl straight to chat
-python3 tools/sandrune/sandrunes serve model.gguf --foreground   # OpenAI API on 127.0.0.1:8080
-python3 tools/sandrune/sandrunes ui serve          # Auto-installs default bundle and opens Web GUI
+brew install kyanitelabs/tap/sandrunes
 ```
+
+**Linux (auto-detects CUDA, ROCm, Vulkan, or portable CPU; zero sudo)**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/KyaniteLabs/SandRunes/main/tools/sandrune/packaging/install.sh | sh
+```
+
+**Windows (auto-detects x64 Vulkan or ARM64 CPU; zero admin)**
+
+```powershell
+irm https://raw.githubusercontent.com/KyaniteLabs/SandRunes/main/tools/sandrune/packaging/install.ps1 | iex
+```
+
+### 2. Run
+
+```bash
+sandrunes doctor               # Check GPU, driver, memory, and cache health
+sandrunes discover             # Reuse existing Ollama, LM Studio, or HF GGUFs
+sandrunes run qwen3:4b         # Auto-sized context and GPU offload straight to chat
+sandrunes ui serve --open      # Open the local Web GUI (< 160 KB, zero Electron)
+```
+
+Type `sandrunes` with no arguments for this starter card, or `sandrunes serve model.gguf --foreground` for an OpenAI-compatible API on `127.0.0.1:8080`.
+
+<details>
+<summary>Other install options (Scoop, WinGet, Arch/Omarchy PKGBUILD, or build from source)</summary>
+
+- **Windows package managers:** use [`tools/sandrune/packaging/sandrunes.scoop.json`](tools/sandrune/packaging/sandrunes.scoop.json) or [`tools/sandrune/packaging/sandrunes.winget.yaml`](tools/sandrune/packaging/sandrunes.winget.yaml).
+- **Arch / Omarchy:** build from [`tools/sandrune/omarchy/PKGBUILD`](tools/sandrune/omarchy/PKGBUILD).
+- **Linux backend override:** pass `-s -- --backend cuda|rocm|vulkan|cpu` to `install.sh` (for example `... | sh -s -- --backend cpu`). Use `--dry-run` to preview the exact archive URL before downloading.
+- **macOS note:** Homebrew is recommended on Apple Silicon because the prebuilt Metal archive dynamically links Homebrew's `openssl@4` and uses Homebrew `python@3`. On Linux with NVIDIA GPUs, use `install.sh` instead of Linuxbrew so you get the CUDA archive rather than Vulkan.
 
 Building from source requires Git, a C++ compiler, CMake, Make or Ninja, and a Vulkan SDK with `glslc`, the Vulkan loader, and the Vulkan and SPIR-V headers. On Linux use your GPU's Vulkan driver; on macOS the example below uses MoltenVK or KosmicKrisp (the Metal backend builds alongside). For Visual Studio instructions see the [Windows build guide](docs/build.md#vulkan).
 
@@ -51,6 +81,8 @@ MODEL="$HOME/models/your-model.gguf"
 "$SANDRUNES_BIN_DIR/llama-cli" -m "$MODEL" -dev "$GPU" -ngl 99 -c 2048 -n 64 -st \
   -p "Why do GPUs need so much memory bandwidth?"
 ```
+
+</details>
 
 ### Measure before and after
 

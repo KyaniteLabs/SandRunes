@@ -6639,10 +6639,26 @@ def _print_lab_help(prog_name: str) -> None:
     )
 
 
+def _print_quickstart(prog_name: str) -> None:
+    print(
+        f"SandRunes - Local AI on the silicon you already own (CLI: {prog_name})\n\n"
+        "Start in 60 seconds:\n"
+        f"  {prog_name} doctor               Check GPU, driver, memory, and cache health\n"
+        f"  {prog_name} discover             Reuse existing Ollama, LM Studio, or HF GGUFs\n"
+        f"  {prog_name} run qwen3:4b         Auto-sized context and GPU offload straight to chat\n"
+        f"  {prog_name} serve <model.gguf>   OpenAI-compatible API on 127.0.0.1:8080\n"
+        f"  {prog_name} ui serve --open      Open the local Web GUI (< 160 KB, zero Electron)\n\n"
+        f"More: '{prog_name} --help' (primary commands) or '{prog_name} lab' (all tools)."
+    )
+
+
 def main():
     invoked = Path(sys.argv[0]).name if sys.argv else "sandrunes"
     prog_name = invoked if invoked in ("sandrunes", "sandrune") else "sandrunes"
     raw_argv = list(sys.argv[1:])
+    if not raw_argv:
+        _print_quickstart(prog_name)
+        return
     if raw_argv[:1] == ["mesh"]:
         if len(raw_argv) >= 2 and raw_argv[1] in _MESH_SUBVERBS:
             raw_argv = raw_argv[1:]
