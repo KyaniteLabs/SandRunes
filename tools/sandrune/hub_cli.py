@@ -186,13 +186,37 @@ def _extract_quant_label(name: str, fallback: str = "unknown") -> str:
     return m.group(1).upper() if m else fallback
 
 
-def _model_entry(mid: str, name: str, fmt: str, source: str, path: str, size_bytes: int, quant: str, *, ready: bool = True, convertible: bool = False, shards_present: int = 1, shards_total: int = 1, digest: str | None = None, mmproj: str | None = None, engram: str | None = None, kloop: str | None = None, convert_command: str | None = None) -> dict[str, Any]:
+def _inspect_fitq2_dir(cur: Path, source: str, sidecar_maps: dict[str, dict[Path, str]]) -> dict[str, Any] | None:
+    try:
+        try:
+            from . import fitq_bridge as _fb
+        except ImportError:
+            import fitq_bridge as _fb  # type: ignore[no-redef]
+        plan = _fb.plan_fitq_checkpoint(cur, verify_tensors=False)
+        ck_size = sum(p.stat().st_size for p in cur.glob("*.safetensors") if p.is_file() and not p.is_symlink())
+        if ck_size <= 0:
+            ck_size = int(plan["total_gpu_bytes"]) + int(plan["host_table_bytes"])
+        wsha = str(plan["weights_sha256"])
+        bpw = float(plan["effective_bpw"])
+        return _model_entry(
+            f"{cur.name}:fitq2", cur.name, "fitq2", source, str(cur), ck_size, f"FITQ2-{bpw:.1f}bpw",
+            ready=True, convertible=False, shards_present=int(plan["shard_count"]), shards_total=int(plan["shard_count"]),
+            digest=wsha, weights_sha256=wsha,
+            mmproj=sidecar_maps["mmproj"].get(cur), engram=sidecar_maps["engram_v2"].get(cur), kloop=sidecar_maps["kloop"].get(cur),
+        )
+    except (OSError, ValueError):
+        return None
+
+
+def _model_entry(mid: str, name: str, fmt: str, source: str, path: str, size_bytes: int, quant: str, *, ready: bool = True, convertible: bool = False, shards_present: int = 1, shards_total: int = 1, digest: str | None = None, weights_sha256: str | None = None, mmproj: str | None = None, engram: str | None = None, kloop: str | None = None, convert_command: str | None = None) -> dict[str, Any]:
     out: dict[str, Any] = {
         "id": mid, "name": name, "format": fmt, "ready_to_run": ready, "convertible": convertible,
         "source": source, "path": path, "size_bytes": int(size_bytes), "shards_present": shards_present,
         "shards_total": shards_total, "quant": quant, "digest": digest,
         "mmproj_path": mmproj, "engram_path": engram, "kloop_path": kloop, "zero_copy": True,
     }
+    if weights_sha256 is not None:
+        out["weights_sha256"] = weights_sha256
     if convert_command is not None:
         out["convert_command"] = convert_command
     return out
@@ -209,6 +233,7 @@ def _scan_compatible_tree(root: Path, source: str, *, max_depth: int = 5) -> tup
     single_ggufs: list[Path] = []
     shard_groups: dict[tuple[Path, str, int], list[tuple[int, Path]]] = {}
     st_dirs: dict[Path, list[Path]] = {}
+    fitq2_dirs: set[Path] = set()
 
     for dirpath, dirnames, filenames in os.walk(root_res, followlinks=False):
         cur = Path(dirpath)
@@ -216,6 +241,9 @@ def _scan_compatible_tree(root: Path, source: str, *, max_depth: int = 5) -> tup
         if len(cur.parts) - root_depth >= max_depth:
             dirnames[:] = []
         has_cfg = "config.json" in filenames
+        is_fitq2_dir = "fitq_manifest.json" in filenames and ("model.safetensors" in filenames or "model.safetensors.index.json" in filenames)
+        if is_fitq2_dir:
+            fitq2_dirs.add(cur)
         for fn in sorted(filenames):
             low, fp = fn.lower(), cur / fn
             if fp.is_symlink():
@@ -237,7 +265,7 @@ def _scan_compatible_tree(root: Path, source: str, *, max_depth: int = 5) -> tup
                 if _has_magic(fp, magic) or fp.stat().st_size > 0:
                     sidecar_maps[kind].setdefault(cur, str(fp))
                     sidecars_out.append({"kind": kind, "name": fn, "source": source, "path": str(fp), "size_bytes": int(fp.stat().st_size)})
-            elif low.endswith(".safetensors") and has_cfg and _is_safetensors_file(fp):
+            elif low.endswith(".safetensors") and has_cfg and not is_fitq2_dir and _is_safetensors_file(fp):
                 st_dirs.setdefault(cur, []).append(fp)
 
     def _display_id(fp: Path, fallback: str) -> str:
@@ -253,6 +281,10 @@ def _scan_compatible_tree(root: Path, source: str, *, max_depth: int = 5) -> tup
         s_list.sort(key=lambda it: it[0])
         first = s_list[0][1]
         models_out.append(_model_entry(_display_id(first, stem), first.name, "gguf_sharded", source, str(first), sum(p.stat().st_size for _, p in s_list), _extract_quant_label(stem), ready=len(s_list) == total and [i for i, _ in s_list] == list(range(1, total + 1)), shards_present=len(s_list), shards_total=total, mmproj=sidecar_maps["mmproj"].get(pdir), engram=sidecar_maps["engram_v2"].get(pdir), kloop=sidecar_maps["kloop"].get(pdir)))
+    for fq_dir in sorted(fitq2_dirs):
+        entry = _inspect_fitq2_dir(fq_dir, source, sidecar_maps)
+        if entry is not None:
+            models_out.append(entry)
     for st_dir, st_files in sorted(st_dirs.items()):
         rel = st_dir.relative_to(root_res).parts
         disp = rel[0][8:].replace("--", "/") if len(rel) >= 2 and rel[0].startswith("models--") else st_dir.name

@@ -1,0 +1,886 @@
+#!/usr/bin/env python3
+"""Pure-stdlib FITQ 2.0 Container v2 reader, verifier, decoder, sizer, and GGUF v3 transcoder."""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+from decimal import Decimal
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import struct
+import sys
+from typing import Any, Sequence
+
+FORMAT_NAME, FILE_EXTENSION, MANIFEST_NAME, SAFETENSORS_EXT = "FITQ", ".fitq", "fitq_manifest.json", ".safetensors"
+TILE_ORDER_V2, ALIGN_V2, SHARD_ALIGN_V2 = "input_major", 256, 16384
+MAX_HEADER_BYTES = 100_000_000
+GGUF_MAGIC, GGUF_VERSION, GGUF_ALIGN = b"GGUF", 3, 32
+GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q8_0 = 0, 1, 8
+PAD_TENSOR_PREFIX, SHARD_PAD_TENSOR = "__fitq_pad_", "__fitq_shard_pad"
+ALIGNED_PART_SUFFIXES = (".streams", ".q", ".s_row", ".scales")
+KNOWN_REQUIRED_FEATURES_V2: frozenset[str] = frozenset()
+LEGACY_CODES = frozenset({"t2", "t2p5", "t3", "t3p5", "t4", "t5", "t6"})
+RETIRED_KINDS = frozenset({"plain6", "int6row", "packed4row", "nvfp4", "mxfp8"})
+K0 = (0xA4B0A0D3, 0x56A38BFB, 0x67BC822D, 0xED744423)
+K1 = (0xCA260199, 0xE0A3BAE7, 0x30541CA5, 0x6764AA37)
+COMMON_KEYS = frozenset({"kind", "layer", "role", "shape", "parts"})
+TABLE_KINDS, MATRIX_KINDS = ("int8row", "packedrow"), ("packed", "plain8")
+KIND_KEYS_V2: dict[str, frozenset[str]] = {
+    "packed": frozenset({"code", "effort", "unit", "rot_in", "rot_out", "sign_in", "tile_order"}),
+    "plain8": frozenset({"rot_in", "rot_out", "sign_in"}),
+    "int8row": frozenset(), "packedrow": frozenset({"code", "effort", "unit"}),
+    "exact": frozenset({"dtype"}), "signs": frozenset({"n", "block"}),
+}
+DTYPES: dict[str, tuple[int, str]] = {
+    "BOOL": (1, "B"), "U8": (1, "B"), "I8": (1, "b"), "U16": (2, "H"), "I16": (2, "h"),
+    "U32": (4, "I"), "I32": (4, "i"), "U64": (8, "Q"), "I64": (8, "q"), "F16": (2, "e"),
+    "BF16": (2, "H"), "F32": (4, "f"), "F64": (8, "d"), "F8_E4M3": (1, "B"), "F8_E5M2": (1, "B"),
+}
+_HEX64_RE, _PLAIN_NAME_RE = re.compile(r"[0-9a-f]{64}"), re.compile(r"[A-Za-z0-9_.-]+")
+_SHARD_IDX_RE = re.compile(r"^(.+?)-\d{5}-of-\d{5}\.safetensors$")
+_DEC, _U32 = json.JSONDecoder(), 0xFFFFFFFF
+
+
+@dataclass(frozen=True)
+class CodeSpec:
+    name: str
+    bits: float
+    V: int
+    L: int
+    kS: int
+    W: int
+    c256: int
+    kS_c: int
+    f_bits: int
+    sc: int
+    delta: int
+    family: str
+    unit_hex: int
+
+    @property
+    def centre(self) -> float:
+        return self.c256 / 256.0
+
+    @property
+    def is_split(self) -> bool:
+        return self.f_bits > 0
+
+
+CODE_TYPES_V2: dict[str, CodeSpec] = {
+    row[0]: CodeSpec(*row)
+    for row in (
+        ("fq0p5", 0.5, 16, 32, 8, 4, 384, 8, 0, 1, 0, "V16_LIN", 0x3F40BFF2),
+        ("fq0p75", 0.75, 16, 32, 12, 6, 256, 12, 0, 1, 0, "V16_TERN", 0x3FA43882),
+        ("fq1", 1.0, 8, 32, 8, 8, 1920, 8, 0, 1, 0, "U4_V8", 0x3E56958A),
+        ("fq1p25", 1.25, 8, 32, 10, 10, 3840, 10, 0, 1, 0, "Q2", 0x3E18AD25),
+        ("fq1p5", 1.5, 8, 32, 12, 12, 3840, 12, 0, 1, 0, "Q2", 0x3E19EED5),
+        ("fq1p75", 1.75, 4, 32, 7, 14, 3840, 7, 0, 1, 0, "Q2", 0x3E24ED9B),
+        ("fq2", 2.0, 4, 32, 8, 16, 5760, 8, 0, 1, 0, "Q3", 0x3E004030),
+        ("fq2p5", 2.5, 4, 32, 10, 20, 5760, 10, 0, 1, 0, "Q3", 0x3E05617A),
+        ("fq3", 3.0, 4, 32, 12, 24, 4864, 8, 1, 1, 8, "Q2", 0x3E18A01C),
+        ("fq3p5", 3.5, 4, 24, 14, 28, 5376, 6, 2, 1, 4, "Q2", 0x3E14F4B8),
+        ("fq4", 4.0, 4, 32, 16, 32, 7296, 8, 2, 1, 4, "Q3", 0x3DF62ACF),
+        ("fq4p5", 4.5, 4, 32, 18, 36, 7296, 10, 2, 1, 4, "Q3", 0x3DFCE181),
+        ("fq5", 5.0, 4, 32, 20, 40, 29312, 8, 3, 4, 7, "Q3", 0x3D073D59),
+        ("fq5p5", 5.5, 4, 24, 22, 44, 24960, 6, 4, 3, 4, "Q3", 0x3D1DDC2B),
+        ("fq6", 6.0, 4, 32, 24, 48, 30720, 8, 4, 3, 4, "Q4", 0x3D116618),
+    )
+}
+
+
+class FitqFormatError(ValueError):
+    """Raised when a FITQ 2.0 checkpoint violates a normative format rule."""
+
+
+def _refuse(field: str, why: str) -> None:
+    raise FitqFormatError(f"{field}: {why}")
+
+
+def _is_int(x: Any) -> bool:
+    return type(x) is int
+
+
+def _is_pow2(x: Any) -> bool:
+    return _is_int(x) and x >= 1 and (x & (x - 1)) == 0
+
+
+def _is_pad_st_name(name: str) -> bool:
+    return name == SHARD_PAD_TENSOR or name.startswith(PAD_TENSOR_PREFIX)
+
+
+def _f32(x: float) -> float:
+    return struct.unpack("<f", struct.pack("<f", x))[0]
+
+
+def _f16_clamp(x: float) -> float:
+    return max(-65504.0, min(65504.0, x)) if math.isfinite(x) else x
+
+
+def _f8_table(ebits: int, mbits: int, bias: int, e4m3: bool) -> tuple[float, ...]:
+    em, mm = (1 << ebits) - 1, (1 << mbits) - 1
+    return tuple(
+        math.nan if (e4m3 and ((v >> mbits) & em) == 15 and (v & mm) == 7)
+        else (((-1.0 if v & 0x80 else 1.0) * math.inf if (v & mm) == 0 else math.nan) if (not e4m3 and ((v >> mbits) & em) == 31)
+              else _f32((-1.0 if v & 0x80 else 1.0) * ((v & mm) * 2.0 ** (1 - bias - mbits) if ((v >> mbits) & em) == 0 else (1.0 + (v & mm) / (1 << mbits)) * 2.0 ** (((v >> mbits) & em) - bias))))
+        for v in range(256)
+    )
+
+
+_F8_E4M3, _F8_E5M2 = _f8_table(4, 3, 7, True), _f8_table(5, 2, 15, False)
+
+
+def _enc_real(x: float) -> str:
+    if not math.isfinite(x):
+        raise ValueError("NaN / infinity")
+    if x == 0.0:
+        return "-0.0" if math.copysign(1.0, x) < 0 else "0.0"
+    _, digits, exp = Decimal(repr(abs(x))).as_tuple()
+    ds, xe = "".join(map(str, digits)).rstrip("0") or "0", int(exp) + len(digits)
+    if -4 < xe <= 16:
+        body = ("0." + "0" * (-xe) + ds) if xe <= 0 else ((ds + "0" * (xe - len(ds)) + ".0") if xe >= len(ds) else ds[:xe] + "." + ds[xe:])
+    else:
+        e = xe - 1
+        body = ds[0] + ("." + ds[1:] if len(ds) > 1 else "") + f"e{'-' if e < 0 else '+'}{abs(e):02d}"
+    return ("-" if x < 0 else "") + body
+
+
+def canon(v: Any) -> str:
+    """Canonical ASCII JSON encoder matching FORMAT.md section 1.2."""
+    if v is None or type(v) in (bool, int, str):
+        return json.dumps(v, ensure_ascii=True)
+    if type(v) is float:
+        return _enc_real(v)
+    if type(v) is list:
+        return "[" + ",".join(canon(x) for x in v) + "]"
+    if type(v) is dict:
+        return "{" + ",".join(json.dumps(k, ensure_ascii=True) + ":" + canon(v[k]) for k in sorted(v)) + "}"
+    raise ValueError(f"not a JSON value: {type(v)}")
+
+
+def logical_weights_sha256_v2(tensor_sha256: dict[str, str], tensors: dict[str, Any]) -> str:
+    """Layout-invariant, float-free SHA-256 digest for FITQ Container v2."""
+    logical = {
+        name: {k: (struct.pack(">f", float(v)).hex() if k == "unit" and type(v) in (int, float) and math.isfinite(float(v)) else v)
+               for k, v in rec.items() if k not in ("parts", "shard")}
+        for name, rec in tensors.items()
+    }
+    for name, rec in tensors.items():
+        if "unit" in rec and type(rec["unit"]) in (int, float) and not math.isfinite(float(rec["unit"])):
+            raise ValueError(f"non-finite unit in {name!r}: {rec['unit']!r}")
+    return hashlib.sha256(canon({"tensor_sha256": tensor_sha256, "tensors": logical}).encode("ascii")).hexdigest()
+
+
+def _object_spans(s: str, i: int) -> dict[str, tuple[int, int]]:
+    while i < len(s) and s[i] in " \t\n\r":
+        i += 1
+    if s[i] != "{":
+        raise ValueError("object expected")
+    out, i = {}, i + 1
+    while True:
+        while s[i] in " \t\n\r":
+            i += 1
+        if s[i] == "}":
+            return out
+        k, i = _DEC.raw_decode(s, i)
+        while s[i] in " \t\n\r:":
+            i += 1
+        _, b = _DEC.raw_decode(s, i)
+        out[k] = (i, b)
+        i = b
+        while s[i] in " \t\n\r,":
+            i += 1
+
+
+def _pairs_no_dup(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate key {k!r}")
+        out[k] = v
+    return out
+
+
+def _bad_constant(name: str) -> Any:
+    raise ValueError(f"non-JSON constant {name}")
+
+
+def _strict_json(raw: bytes, label: str) -> Any:
+    try:
+        return json.loads(raw.decode("utf-8"), object_pairs_hook=_pairs_no_dup, parse_constant=_bad_constant)
+    except (UnicodeDecodeError, ValueError) as exc:
+        _refuse(label, str(exc))
+        raise AssertionError("unreachable")
+
+
+def _sha256_file(path: str | Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for blk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(blk)
+    return h.hexdigest()
+
+
+def _as_code_spec(code: CodeSpec | str) -> CodeSpec:
+    if isinstance(code, CodeSpec):
+        return code
+    if code in LEGACY_CODES or code not in CODE_TYPES_V2:
+        _refuse("code", f"illegal v1 or unknown code {code!r}")
+    return CODE_TYPES_V2[code]
+
+
+def ring_word_counts(ns: int, ct: CodeSpec) -> tuple[int, int]:
+    """Return (W_c, W_f) uint32 word counts for a ring of ns steps."""
+    wf_map = {0: 0, 1: (ns + 7) // 8, 2: ns // 4, 3: (3 * ns + 7) // 8, 4: ns // 2}
+    if ct.f_bits not in wf_map:
+        raise FitqFormatError(f"unsupported f_bits={ct.f_bits}")
+    return -(-(ns * ct.kS_c) // 32), wf_map[ct.f_bits]
+
+
+def row_words(d: int, ct: CodeSpec) -> int:
+    """Words per packedrow row: full 256-value pieces plus optional tail ring."""
+    nfull, rem = divmod(d, 256)
+    return nfull * ct.W if rem == 0 else nfull * ct.W + sum(ring_word_counts(rem // ct.V, ct))
+
+
+def check_ring_pad_bits(words: Sequence[int] | Sequence[Sequence[int]], nvals: int, code: CodeSpec | str) -> bool:
+    """Verify ring length constraints and that all coarse/fine pad bits are zero."""
+    ct = _as_code_spec(code)
+    ns = nvals // ct.V
+    if nvals <= 0 or nvals > 256 or (nvals & 31) or (ct.V == 16 and (nvals % 64)) or ns * ct.kS_c < ct.L or (ns % 4) or not words:
+        return False
+    wc, wf = ring_word_counts(ns, ct)
+    cpad = 32 * wc - ns * ct.kS_c
+    cmask = (1 << cpad) - 1 if cpad else 0
+    for row in ([words] if type(words[0]) is int else words):
+        if len(row) != wc + wf or (cpad and (int(row[wc - 1]) & cmask)):
+            return False
+        if ct.f_bits == 1 and (ns % 8) == 4 and (int(row[wc + wf - 1]) & 0xF0F0F0F0):
+            return False
+        if ct.f_bits == 3 and (ns % 8) == 4 and ((int(row[wc + wf - 2]) | int(row[wc + wf - 1])) & 0xC0C0C0C0):
+            return False
+    return True
+
+
+def _extract_windows(words: Sequence[int], ns: int, kS: int, L: int) -> list[int]:
+    total, mask, nw = ns * kS, (1 << L) - 1, len(words)
+    if total == 32 * nw:
+        return [((((words[s0 // 32] & _U32) << 32) | (words[(s0 // 32 + 1) % nw] & _U32)) >> (64 - (s0 % 32) - L)) & mask
+                for t in range(ns) for s0 in [((t + 1) * kS - L) % total]]
+    packed = 0
+    for w in words:
+        packed = (packed << 32) | (w & _U32)
+    packed >>= (32 * nw - total)
+    out = []
+    for t in range(ns):
+        s0, val = ((t + 1) * kS - L) % total, 0
+        for p in range(L):
+            val = (val << 1) | ((packed >> (total - 1 - ((s0 + p) % total))) & 1)
+        out.append(val)
+    return out
+
+
+def _extract_fine_words(wf: Sequence[int], ns: int, f_bits: int) -> list[int]:
+    if f_bits in (1, 2, 4):
+        sh, st, msk = {1: (3, 1, 0x01010101), 2: (2, 2, 0x03030303), 4: (1, 4, 0x0F0F0F0F)}[f_bits]
+        return [(wf[t >> sh] >> (st * (t & ((1 << sh) - 1)))) & msk for t in range(ns)]
+    out = []
+    for ti in range(ns):
+        g3, s = 3 * (ti >> 3), ti & 7
+        if s < 6:
+            out.append((wf[g3 + (s >> 1)] >> (3 * (s & 1))) & 0x07070707)
+        elif s == 6:
+            out.append(((wf[g3] >> 6) & 0x03030303) | ((wf[g3 + 1] >> 4) & 0x04040404))
+        else:
+            out.append(((wf[g3 + 1] >> 7) & 0x01010101) | ((wf[g3 + 2] >> 5) & 0x06060606))
+    return out
+
+
+def decode_ring_u8(words: Sequence[int], nvals: int, code: CodeSpec | str) -> list[int]:
+    """Decode one FITQ 2.0 circular/split-trellis ring into unsigned 8-bit codes."""
+    ct = _as_code_spec(code)
+    ns = nvals // ct.V
+    wc, wf = ring_word_counts(ns, ct)
+    if len(words) != wc + wf:
+        raise FitqFormatError(f"{ct.name}: ring of {nvals} expects {wc}+{wf} words, got {len(words)}")
+    states = _extract_windows(words[:wc], ns, ct.kS_c, ct.L)
+    fine = _extract_fine_words(words[wc:], ns, ct.f_bits) if ct.is_split else None
+    out, fam, nq = [0] * nvals, ct.family, ct.V // 4
+    sc, delta, is_split, v_step = ct.sc, ct.delta, ct.is_split, ct.V
+    for t in range(ns):
+        st, ph = states[t], t & 3
+        a, b = (st * K0[ph]) & _U32, (st * K1[ph]) & _U32
+        fw, base = (fine[t] if is_split and fine is not None else 0), t * v_step
+        for qi in range(nq):
+            if fam == "V16_LIN":
+                cw = (a >> (2 * qi)) & 0x03030303
+            elif fam == "V16_TERN":
+                cw = (((a - ((a >> 1) & 0x55555555)) & _U32) >> (2 * qi)) & 0x03030303
+            elif fam == "U4_V8":
+                cw = (a & 0x0F0F0F0F) if qi == 0 else ((a >> 4) & 0x0F0F0F0F)
+            elif fam == "Q2":
+                x = a if qi == 0 else b
+                cw = (x - 15 * ((x >> 4) & 0x0F0F0F0F)) & _U32
+            elif fam == "Q3":
+                cw = ((a - 15 * ((a >> 4) & 0x0F0F0F0F)) + (b & 0x0F0F0F0F)) & _U32
+            else:
+                cw = ((a - 15 * ((a >> 4) & 0x0F0F0F0F)) + (b - 15 * ((b >> 4) & 0x0F0F0F0F))) & _U32
+            for e in range(4):
+                sh = 8 * e
+                out[base + 4 * qi + e] = (sc * ((cw >> sh) & 255) + delta * ((fw >> sh) & 255)) & 255 if is_split else (cw >> sh) & 255
+    return out
+
+
+def decode_packed_u8(streams_bytes: bytes, n_rows: int, k_cols: int, code: CodeSpec | str) -> list[int]:
+    """Decode input-major [K/16, N/16, W] packed streams into row-major [N, K] u8 codes."""
+    ct = _as_code_spec(code)
+    nt_n, nt_k, w_cnt = n_rows // 16, k_cols // 16, ct.W
+    if len(streams_bytes) != nt_k * nt_n * w_cnt * 4:
+        raise FitqFormatError(f"packed streams size mismatch for {ct.name}")
+    u32_all, out = struct.unpack(f"<{nt_k * nt_n * w_cnt}I", streams_bytes), [0] * (n_rows * k_cols)
+    for tk in range(nt_k):
+        for tn in range(nt_n):
+            off = (tk * nt_n + tn) * w_cnt
+            tile = decode_ring_u8(u32_all[off:off + w_cnt], 256, ct)
+            for tr in range(16):
+                out[(tn * 16 + tr) * k_cols + tk * 16:(tn * 16 + tr) * k_cols + tk * 16 + 16] = tile[tr * 16:tr * 16 + 16]
+    return out
+
+
+def decode_packedrow_f32(streams_bytes: bytes, scales_bytes: bytes, n_rows: int, d: int, code: CodeSpec | str, unit: float) -> list[float]:
+    """Decode packedrow streams + FP16 scales into flat row-major FP32 values."""
+    ct = _as_code_spec(code)
+    rw = row_words(d, ct)
+    if len(streams_bytes) != n_rows * rw * 4 or len(scales_bytes) != n_rows * 2:
+        raise FitqFormatError("packedrow buffer size mismatch")
+    scales, u32_all = struct.unpack(f"<{n_rows}e", scales_bytes), struct.unpack(f"<{n_rows * rw}I", streams_bytes)
+    nfull, rem, centre, u_f32, out = d // 256, d % 256, _f32(ct.centre), _f32(unit), []
+    for r in range(n_rows):
+        sc_f32, base, q_row = _f32(scales[r]), r * rw, []
+        for p in range(nfull):
+            q_row.extend(decode_ring_u8(u32_all[base + p * ct.W:base + (p + 1) * ct.W], 256, ct))
+        if rem:
+            q_row.extend(decode_ring_u8(u32_all[base + nfull * ct.W:base + rw], rem, ct))
+        out.extend(_f32(_f32(_f32(float(qv) - centre) * u_f32) * sc_f32) for qv in q_row)
+    return out
+
+
+def fwht_f64(vec: Sequence[float], block: int) -> list[float]:
+    """Normalized Sylvester Walsh-Hadamard transform (1/sqrt(block)) in FP64."""
+    if not _is_pow2(block) or (len(vec) % block) != 0:
+        raise FitqFormatError(f"invalid FWHT block {block} for len={len(vec)}")
+    out = [float(x) for x in vec]
+    if block == 1:
+        return out
+    inv = 1.0 / math.sqrt(block)
+    for base in range(0, len(out), block):
+        h = 1
+        while h < block:
+            for i in range(base, base + block, h * 2):
+                for j in range(i, i + h):
+                    out[j], out[j + h] = out[j] + out[j + h], out[j] - out[j + h]
+            h *= 2
+        for i in range(base, base + block):
+            out[i] *= inv
+    return out
+
+
+def _unpack_sign_bits(raw: bytes, n: int) -> list[int]:
+    words = struct.unpack(f"<{len(raw) // 4}I", raw)
+    return [(words[i >> 5] >> (i & 31)) & 1 for i in range(n)]
+
+
+def unrotate_matrix_f32(wt_f32: Sequence[float], n_rows: int, k_cols: int, sig_in: Sequence[int] | None, rot_in: int, sig_out: Sequence[int] | None, rot_out: int) -> list[float]:
+    """Compute W = diag(s_out) had_out W_tilde had_in diag(s_in) in FP64, rounded once to FP32."""
+    buf = [float(x) for x in wt_f32]
+    if rot_in > 1:
+        s_in = [-1.0 if b else 1.0 for b in (sig_in or ())]
+        for r in range(n_rows):
+            lo = r * k_cols
+            buf[lo:lo + k_cols] = [tr * s_in[c] for c, tr in enumerate(fwht_f64(buf[lo:lo + k_cols], rot_in))]
+    if rot_out > 1:
+        s_out = [-1.0 if b else 1.0 for b in (sig_out or ())]
+        for c in range(k_cols):
+            tc = fwht_f64([buf[r * k_cols + c] for r in range(n_rows)], rot_out)
+            for r in range(n_rows):
+                buf[r * k_cols + c] = tc[r] * s_out[r]
+    return [_f32(v) for v in buf]
+
+
+def _exact_to_f32(dtype: str, raw: bytes) -> list[float]:
+    itemsize, fmt = DTYPES[dtype]
+    vals = struct.unpack(f"<{len(raw) // itemsize}{fmt}", raw)
+    if dtype == "F32":
+        return list(vals)
+    if dtype == "BF16":
+        return [struct.unpack("<f", struct.pack("<I", v << 16))[0] for v in vals]
+    if dtype in ("F8_E4M3", "F8_E5M2"):
+        tbl = _F8_E4M3 if dtype == "F8_E4M3" else _F8_E5M2
+        return [tbl[v] for v in vals]
+    return [_f32(float(v)) for v in vals]
+
+
+class FitqCheckpoint:
+    """Validated FITQ 2.0 Container v2 checkpoint reader (pure stdlib)."""
+
+    def __init__(self, path: str | Path, *, verify_tensors: bool = True, allow_partial: bool = False, allow_trim: bool = False) -> None:
+        raw_path = str(path)
+        self.is_folder = os.path.isdir(raw_path)
+        if self.is_folder:
+            self.folder = os.path.abspath(raw_path)
+            man = os.path.join(self.folder, MANIFEST_NAME)
+            fitqs = sorted(fn for fn in os.listdir(self.folder) if fn.endswith(FILE_EXTENSION) and os.path.isfile(os.path.join(self.folder, fn)))
+            if (os.path.isfile(man) and fitqs) or fitqs or not os.path.isfile(man):
+                _refuse("folder", f"ambiguous, legacy, or missing {MANIFEST_NAME} in {self.folder}")
+            self.path = man
+        else:
+            ap = os.path.abspath(raw_path)
+            self.folder, self.path = os.path.dirname(ap), ap
+            if self.path.endswith(FILE_EXTENSION):
+                _refuse("format", "legacy FITQ 1.0 .fitq binary files are not supported")
+            if self.path.endswith(SAFETENSORS_EXT) and os.path.isfile(os.path.join(self.folder, MANIFEST_NAME)):
+                self.path = os.path.join(self.folder, MANIFEST_NAME)
+        if os.path.basename(self.path) != MANIFEST_NAME and not self.path.endswith(".json"):
+            _refuse("format", f"expected FITQ 2.0 folder or {MANIFEST_NAME}")
+        if os.path.islink(self.path) or os.path.getsize(self.path) > MAX_HEADER_BYTES:
+            _refuse("manifest", "manifest symlink or oversized file refused")
+        self.manifest_bytes = Path(self.path).read_bytes()
+        hdr = _strict_json(self.manifest_bytes, "manifest JSON")
+        if type(hdr) is not dict or set(hdr) != {"format", "meta", "tensors", "tile_order", "version"} or hdr["format"] != FORMAT_NAME or not _is_int(hdr["version"]) or hdr["version"] != 2 or hdr["tile_order"] != TILE_ORDER_V2 or type(hdr["meta"]) is not dict or type(hdr["tensors"]) is not dict or not hdr["tensors"]:
+            _refuse("manifest", "invalid FITQ 2.0 manifest header")
+        self.version, self.meta, self.tensors = 2, hdr["meta"], hdr["tensors"]
+        self.snapshot = self.meta.get("snapshot", "2.0")
+        mn = self.meta.get("names")
+        if self.snapshot not in ("2.0", "2.0-dev") or type(mn) is not dict or set(mn) != {"embedding", "experts", "head", "layers"} or not all(type(mn[k]) is str and mn[k] for k in mn):
+            _refuse("meta", "invalid snapshot or missing meta.names keys")
+        self.shards, self._shard_headers, self._shard_data_offsets = [], [], []
+        self._part_locs: dict[str, dict[str, tuple[int, int]]] = {}
+        self.source_files: dict[str, dict[str, Any]] = {}
+        self.weights_sha256 = ""
+        self._check_meta(allow_partial=allow_partial, allow_trim=allow_trim)
+        self._open_and_check_shards()
+        for name in sorted(self.tensors):
+            self._check_record(name, self.tensors[name])
+        self._check_layout_and_integrity(verify_tensors=verify_tensors)
+        self._check_source_and_values()
+
+    def _check_meta(self, *, allow_partial: bool, allow_trim: bool) -> None:
+        meta = self.meta
+        if "sizes" in meta or "stats" in meta or ("optional_extensions" in meta and type(meta["optional_extensions"]) is not dict):
+            _refuse("meta", "forbidden sizes/stats or invalid optional_extensions")
+        if "required_features" in meta:
+            rf = meta["required_features"]
+            if not (type(rf) is list and all(type(x) is str and x for x in rf) and rf == sorted(set(rf))) or any(x not in KNOWN_REQUIRED_FEATURES_V2 for x in rf):
+                _refuse("meta.required_features", f"malformed or unsupported features {rf!r}")
+        if "partial" not in meta:
+            _refuse("meta.partial", "missing required meta.partial")
+        part = meta["partial"]
+        if part is not None:
+            ok_p = type(part) is dict and set(part) in ({"layers"}, {"layers", "ends"}) and type(part["layers"]) is list and bool(part["layers"]) and all(_is_int(x) and x >= 0 for x in part["layers"]) and part["layers"] == sorted(set(part["layers"])) and part.get("ends", True) is True
+            if not ok_p or not allow_partial:
+                _refuse("meta.partial", "malformed or partial checkpoint refused")
+        if meta.get("trim") is not None and not (allow_partial or allow_trim):
+            _refuse("meta.trim", "trimmed checkpoint refused")
+        if "a8_block_size" in meta and meta["a8_block_size"] is not None and not (_is_pow2(meta["a8_block_size"]) and meta["a8_block_size"] >= 16):
+            _refuse("meta.a8_block_size", "must be null or pow2 >= 16")
+        shards = meta.get("shards")
+        if type(shards) is not list or not shards:
+            _refuse("meta.shards", "missing or empty list")
+        seen: set[str] = set()
+        for idx, sm in enumerate(shards):
+            fn, nb, doff, sha, grp = (sm.get("file"), sm.get("bytes"), sm.get("data_offset"), sm.get("sha256"), sm.get("group")) if type(sm) is dict else (None,) * 5
+            if type(sm) is not dict or (set(sm) - {"file", "bytes", "data_offset", "sha256", "group"}) or type(fn) is not str or not _PLAIN_NAME_RE.fullmatch(fn) or fn in (".", "..") or not fn.endswith(SAFETENSORS_EXT) or fn in seen:
+                _refuse(f"meta.shards[{idx}]", "invalid or duplicate shard descriptor")
+            seen.add(fn)
+            if not _is_int(nb) or nb <= 0 or (nb % SHARD_ALIGN_V2) != 0 or not _is_int(doff) or doff <= 0 or (doff % ALIGN_V2) != 0 or doff >= nb or type(sha) is not str or not _HEX64_RE.fullmatch(sha) or (grp is not None and not (type(grp) is str and grp)):
+                _refuse(f"meta.shards[{idx}]", "invalid shard size, alignment, sha256, or group")
+        counts = [0] * len(shards)
+        for tn, te in sorted(self.tensors.items()):
+            si = te.get("shard") if type(te) is dict else None
+            if not _is_int(si) or si < 0 or si >= len(shards):
+                _refuse(f"tensors[{tn!r}].shard", f"invalid shard index {si!r}")
+            counts[si] += 1
+        if any(c == 0 for c in counts):
+            _refuse("meta.shards", "empty shard with zero assigned tensors")
+        self.shards = list(shards)
+
+    def _open_and_check_shards(self) -> None:
+        for sm in self.shards:
+            fn, sp = sm["file"], os.path.join(self.folder, sm["file"])
+            if os.path.islink(sp) or not os.path.isfile(sp) or os.path.getsize(sp) != sm["bytes"] or sm["bytes"] < 8 or (sm["bytes"] % SHARD_ALIGN_V2) != 0:
+                _refuse("meta.shards", f"shard {fn!r} missing, symlinked, or invalid size")
+            with open(sp, "rb") as sf:
+                (hlen,) = struct.unpack("<Q", sf.read(8))
+                doff = 8 + hlen
+                if hlen == 0 or hlen > MAX_HEADER_BYTES or doff > sm["bytes"] or (doff % ALIGN_V2) != 0 or doff != sm["data_offset"]:
+                    _refuse("meta.shards", f"shard {fn!r} header/data_offset invalid")
+                st_hdr = _strict_json(sf.read(hlen), f"shard {fn!r} header JSON")
+                smeta = st_hdr.get("__metadata__") if type(st_hdr) is dict else None
+                if type(smeta) is not dict or smeta.get("format") != "fitq" or smeta.get("tile_order") != TILE_ORDER_V2:
+                    _refuse("meta.shards", f"shard {fn!r} missing FITQ 2.0 __metadata__")
+                data_len, spans = sm["bytes"] - doff, []
+                for k, v in st_hdr.items():
+                    if k == "__metadata__":
+                        continue
+                    dt, sh, offs = (v.get("dtype"), v.get("shape"), v.get("data_offsets")) if type(v) is dict else (None,) * 3
+                    if dt not in DTYPES or type(sh) is not list or not all(_is_int(x) and x >= 0 for x in sh) or type(offs) is not list or len(offs) != 2 or not (_is_int(offs[0]) and _is_int(offs[1])) or not (0 <= offs[0] <= offs[1] <= data_len):
+                        _refuse("meta.shards", f"shard {fn!r} entry {k!r} malformed")
+                    nb = offs[1] - offs[0]
+                    if nb != math.prod(sh) * DTYPES[dt][0]:
+                        _refuse("meta.shards", f"shard {fn!r} entry {k!r} byte span mismatch")
+                    if _is_pad_st_name(k):
+                        if dt != "U8" or len(sh) != 1:
+                            _refuse("meta.shards", f"shard {fn!r} pad {k!r} must be 1D U8")
+                        sf.seek(doff + offs[0])
+                        rem = nb
+                        while rem > 0:
+                            chunk = sf.read(min(rem, 1 << 20))
+                            if any(chunk):
+                                _refuse("meta.shards", f"non-zero pad bytes in {fn!r} ({k})")
+                            rem -= len(chunk)
+                    elif (nb >= ALIGN_V2 or k.endswith(ALIGNED_PART_SUFFIXES)) and (offs[0] % ALIGN_V2) != 0:
+                        _refuse("meta.shards", f"shard {fn!r} tensor {k!r} not 256-byte aligned")
+                    spans.append((offs[0], offs[1], k))
+            pos = 0
+            for s0, s1, k in sorted(spans):
+                if s0 != pos:
+                    _refuse("meta.shards", f"shard {fn!r} tensor {k!r} non-contiguous offset")
+                pos = s1
+            if pos != data_len:
+                _refuse("meta.shards", f"shard {fn!r} spans end mismatch")
+            self._shard_headers.append(st_hdr)
+            self._shard_data_offsets.append(doff)
+
+    @staticmethod
+    def _part_spec(name: str, rec: dict[str, Any], pn: str) -> tuple[str, str, list[int], int]:
+        kind, shape = rec["kind"], rec["shape"]
+        if kind == "exact" and pn == "data":
+            return name, rec["dtype"], list(shape), math.prod(shape) * DTYPES[rec["dtype"]][0]
+        if kind == "signs" and pn == "bits":
+            nw = (rec["n"] + 31) // 32
+            return f"{name}.signs", "U32", [nw], 4 * nw
+        if kind in MATRIX_KINDS:
+            nr, kc = shape
+            if pn == "s_row":
+                return f"{name}.s_row", "F32", [nr], 4 * nr
+            if pn == "out_signs":
+                nw = (nr + 31) // 32
+                return f"{name}.out_signs", "U32", [nw], 4 * nw
+            if kind == "packed" and pn == "streams":
+                w = _as_code_spec(rec["code"]).W
+                return f"{name}.streams", "U32", [kc // 16, nr // 16, w], (kc // 16) * (nr // 16) * w * 4
+            if kind == "plain8" and pn == "u8":
+                return f"{name}.q", "U8", [nr, kc], nr * kc
+        if kind in TABLE_KINDS:
+            rc, d = shape
+            if pn == "scale":
+                return f"{name}.scales", "F16", [rc], 2 * rc
+            if kind == "int8row" and pn == "u8":
+                return f"{name}.q", "U8", [rc, d], rc * d
+            if kind == "packedrow" and pn == "streams":
+                rw = row_words(d, _as_code_spec(rec["code"]))
+                return f"{name}.streams", "U32", [rc, rw], 4 * rc * rw
+        _refuse(f"tensors[{name!r}].parts[{pn!r}]", f"unknown part for kind {kind!r}")
+        raise AssertionError("unreachable")
+
+    def _check_record(self, name: str, rec: Any) -> None:
+        fld = f"tensors[{name!r}]"
+        kind = rec.get("kind") if type(rec) is dict else None
+        if type(kind) is not str or kind in RETIRED_KINDS or kind not in KIND_KEYS_V2 or set(rec) != (COMMON_KEYS | {"shard"} | KIND_KEYS_V2[kind]):
+            _refuse(fld, f"invalid/retired kind or keys for {kind!r}")
+        shape = rec["shape"]
+        if not _is_int(rec["layer"]) or type(rec["role"]) is not str or type(shape) is not list or not all(_is_int(s) and s >= 0 for s in shape) or type(rec["parts"]) is not dict or not all(type(v) is str and v for v in rec["parts"].values()):
+            _refuse(fld, "invalid layer, role, shape, or parts")
+        if kind == "packed" and rec.get("tile_order") != TILE_ORDER_V2:
+            _refuse(fld + ".tile_order", "expected 'input_major'")
+        if "code" in rec:
+            if type(rec["code"]) is not str:
+                _refuse(fld + ".code", "not a string")
+            _as_code_spec(rec["code"])
+        if kind in ("packed", "packedrow") and (type(rec["effort"]) is not str or type(rec["unit"]) is not float or not (math.isfinite(rec["unit"]) and rec["unit"] > 0) or _f32(rec["unit"]) != rec["unit"]):
+            _refuse(fld, "invalid effort or fp32 unit")
+        if kind == "exact" and (rec["dtype"] not in DTYPES or math.prod(shape) < 1):
+            _refuse(fld, "invalid exact dtype or shape")
+        if kind == "signs" and (len(shape) != 1 or not _is_int(rec["n"]) or rec["n"] != shape[0] or rec["n"] < 1 or not _is_pow2(rec["block"]) or (rec["n"] % rec["block"])):
+            _refuse(fld, "invalid signs n/block/shape")
+        if kind in MATRIX_KINDS:
+            if len(shape) != 2 or min(shape) < 16 or (shape[0] % 16) or (shape[1] % 16) or not _is_pow2(rec["rot_in"]) or (shape[1] % rec["rot_in"]) or not _is_pow2(rec["rot_out"]) or (shape[0] % rec["rot_out"]):
+                _refuse(fld, "invalid matrix shape or rotation")
+            si = rec["sign_in"]
+            if (si is None) != (rec["rot_in"] == 1) or (si is not None and (type(self.tensors.get(si)) is not dict or self.tensors[si].get("kind") != "signs" or self.tensors[si].get("n") != shape[1] or self.tensors[si].get("block") != rec["rot_in"])):
+                _refuse(fld + ".sign_in", f"invalid signs reference {si!r}")
+        if kind in TABLE_KINDS and (len(shape) != 2 or min(shape) < 1):
+            _refuse(fld + ".shape", "table shape must be [R, d] >= 1")
+        if kind == "packedrow":
+            d, ct = shape[1], _as_code_spec(rec["code"])
+            rem = d % 256
+            if (d % 32) or (ct.V == 16 and (d % 64)) or (rem and (((rem // ct.V) * ct.kS_c < ct.L) or ((rem // ct.V) % 4))):
+                _refuse(fld + ".shape", f"invalid packedrow width d={d}")
+        want = (
+            ({"streams", "s_row", "out_signs"} if rec["rot_out"] > 1 else {"streams", "s_row"}) if kind == "packed"
+            else ({"u8", "s_row", "out_signs"} if rec["rot_out"] > 1 else {"u8", "s_row"}) if kind == "plain8"
+            else {"u8", "scale"} if kind == "int8row" else {"streams", "scale"} if kind == "packedrow" else {"data"} if kind == "exact" else {"bits"}
+        )
+        if set(rec["parts"]) != want or any(rec["parts"][pn] != self._part_spec(name, rec, pn)[0] for pn in want):
+            _refuse(fld + ".parts", "parts mismatch")
+
+    def _check_layout_and_integrity(self, *, verify_tensors: bool) -> None:
+        per_shard: list[set[str]] = [set() for _ in self.shards]
+        wm: dict[str, str] = {}
+        for name in sorted(self.tensors):
+            rec, si = self.tensors[name], self.tensors[name]["shard"]
+            st_hdr, doff, fname, locs = self._shard_headers[si], self._shard_data_offsets[si], self.shards[si]["file"], {}
+            for pn, st_name in sorted(rec["parts"].items()):
+                if st_name not in st_hdr or _is_pad_st_name(st_name) or st_name in wm:
+                    _refuse(f"tensors[{name!r}].parts[{pn!r}]", f"missing/dup {st_name!r}")
+                ent = st_hdr[st_name]
+                nb = ent["data_offsets"][1] - ent["data_offsets"][0]
+                if (st_name, ent["dtype"], ent["shape"], nb) != self._part_spec(name, rec, pn):
+                    _refuse(f"tensors[{name!r}].parts[{pn!r}]", "shard tensor spec mismatch")
+                locs[pn] = (doff + ent["data_offsets"][0], nb)
+                per_shard[si].add(st_name)
+                wm[st_name] = fname
+            self._part_locs[name] = locs
+        for si, (sm, st_hdr) in enumerate(zip(self.shards, self._shard_headers)):
+            if {k for k in st_hdr if k != "__metadata__" and not _is_pad_st_name(k)} != per_shard[si]:
+                _refuse("meta.shards", f"shard {sm['file']!r} has unlisted keys")
+        fn0 = str(self.shards[0]["file"])
+        m = _SHARD_IDX_RE.match(fn0)
+        idx_name = f"{m.group(1)}{SAFETENSORS_EXT}.index.json" if m else (f"{fn0[:-len(SAFETENSORS_EXT)]}{SAFETENSORS_EXT}.index.json" if fn0.endswith(SAFETENSORS_EXT) else "model.safetensors.index.json")
+        idx_p = os.path.join(self.folder, idx_name)
+        if not os.path.isfile(idx_p) or os.path.islink(idx_p) or os.path.getsize(idx_p) > MAX_HEADER_BYTES:
+            _refuse("index", "missing, symlinked, or oversized safetensors index")
+        idx_doc = _strict_json(Path(idx_p).read_bytes(), "index")
+        if type(idx_doc) is not dict or idx_doc.get("weight_map") != wm:
+            _refuse("index", "mismatched safetensors index weight_map")
+        meta = self.meta
+        ts = meta.get("tensor_sha256")
+        if any(k not in meta for k in ("tensor_sha256", "weights_sha256", "signature")) or type(ts) is not dict or set(ts) != set(self.tensors):
+            _refuse("meta", "missing or invalid integrity keys")
+        s = self.manifest_bytes.decode("latin-1")
+        a, b = _object_spans(s, _object_spans(s, 0)["meta"][0])["signature"]
+        if not re.fullmatch(r'"[0-9a-f]{64}"', s[a:b]):
+            _refuse("meta.signature", "not 64 lowercase hex digits")
+        if meta["signature"] != hashlib.sha256(self.manifest_bytes[:a + 1] + (b"0" * 64) + self.manifest_bytes[b - 1:]).hexdigest():
+            _refuse("meta.signature", "manifest signature mismatch")
+        self.weights_sha256 = logical_weights_sha256_v2(ts, self.tensors)
+        if meta["weights_sha256"] != self.weights_sha256:
+            _refuse("meta.weights_sha256", "weights_sha256 mismatch")
+        if verify_tensors:
+            for sm in self.shards:
+                if _sha256_file(os.path.join(self.folder, sm["file"])) != sm["sha256"]:
+                    _refuse(f"meta.shards[{sm['file']!r}].sha256", "shard digest mismatch")
+            for name in sorted(self.tensors):
+                h = hashlib.sha256()
+                for pn in sorted(self.tensors[name]["parts"]):
+                    h.update(self.read_part(name, pn))
+                if ts[name] != h.hexdigest():
+                    _refuse(f"meta.tensor_sha256[{name!r}]", "tensor digest mismatch")
+
+    def _check_source_and_values(self) -> None:
+        sf = self.meta.get("source_files")
+        if sf is not None:
+            if type(sf) is not dict:
+                _refuse("meta.source_files", "not an object")
+            for fn, ent in sorted(sf.items()):
+                if not _PLAIN_NAME_RE.fullmatch(fn) or fn in (".", "..", MANIFEST_NAME) or fn.endswith((FILE_EXTENSION, SAFETENSORS_EXT, SAFETENSORS_EXT + ".index.json")):
+                    _refuse(f"meta.source_files[{fn!r}]", "unsafe or forbidden source file name")
+                p = os.path.join(self.folder, fn)
+                if type(ent) is not dict or set(ent) != {"bytes", "sha256"} or not _is_int(ent["bytes"]) or ent["bytes"] < 0 or type(ent["sha256"]) is not str or not _HEX64_RE.fullmatch(ent["sha256"]) or os.path.islink(p) or not os.path.isfile(p) or os.path.getsize(p) != ent["bytes"] or _sha256_file(p) != ent["sha256"]:
+                    _refuse(f"meta.source_files[{fn!r}]", "invalid, missing, symlinked, or mismatched source file")
+            self.source_files = dict(sf)
+        for name, rec in sorted(self.tensors.items()):
+            if "s_row" in rec["parts"] and any(((u >> 23) & 0xFF) in (0, 0xFF) for (u,) in struct.iter_unpack("<I", self.read_part(name, "s_row"))):
+                _refuse(f"tensors[{name!r}].s_row", "invalid fp32 row scale")
+            if "scale" in rec["parts"] and any((b & 0x7C00) == 0x7C00 or (b & 0x7FFF) == 0 for (b,) in struct.iter_unpack("<H", self.read_part(name, "scale"))):
+                _refuse(f"tensors[{name!r}].scale", "invalid fp16 row scale")
+            for pn in ("out_signs", "bits"):
+                rem = rec["shape"][0] % 32 if pn in rec["parts"] else 0
+                if rem and (struct.unpack("<I", self.read_part(name, pn)[-4:])[0] >> rem):
+                    _refuse(f"tensors[{name!r}].{pn}", "non-zero unused sign bits")
+            if rec["kind"] == "packedrow" and (rec["shape"][1] % 256):
+                ct, (rc, d) = _as_code_spec(rec["code"]), rec["shape"]
+                rw, nf = row_words(d, ct), d // 256
+                u32 = struct.unpack(f"<{rc * rw}I", self.read_part(name, "streams"))
+                if not check_ring_pad_bits([u32[r * rw + ct.W * nf:(r + 1) * rw] for r in range(rc)], d % 256, ct):
+                    _refuse(f"tensors[{name!r}].streams", "non-zero pad bits in tail piece")
+            if rec["kind"] == "exact" and rec["dtype"] == "BOOL" and any(b > 1 for b in self.read_part(name, "data")):
+                _refuse(f"tensors[{name!r}].data", "BOOL byte other than 0 or 1")
+
+    def read_part(self, name: str, part_name: str) -> bytes:
+        off, nb = self._part_locs[name][part_name]
+        with open(os.path.join(self.folder, self.shards[self.tensors[name]["shard"]]["file"]), "rb") as sf:
+            sf.seek(off)
+            return sf.read(nb)
+
+    def decode_tensor(self, name: str) -> tuple[list[int] | bytes, list[float], list[float]]:
+        """Return (stored, rotated_f32, orig_f32) for any tensor in the checkpoint."""
+        rec = self.tensors[name]
+        kind, shape = rec["kind"], rec["shape"]
+        if kind == "exact":
+            raw = self.read_part(name, "data")
+            vals = _exact_to_f32(rec["dtype"], raw)
+            return raw, vals, vals
+        if kind == "signs":
+            bits = _unpack_sign_bits(self.read_part(name, "bits"), rec["n"])
+            vals = [-1.0 if b else 1.0 for b in bits]
+            return bits, vals, vals
+        if kind in MATRIX_KINDS:
+            nr, kc = shape
+            s_row = struct.unpack(f"<{nr}f", self.read_part(name, "s_row"))
+            if kind == "packed":
+                ct = _as_code_spec(rec["code"])
+                q_u8 = decode_packed_u8(self.read_part(name, "streams"), nr, kc, ct)
+                c_f, u_f = _f32(ct.centre), _f32(rec["unit"])
+                w_rot = [_f32(_f32(_f32(float(q_u8[r * kc + c]) - c_f) * u_f) * s_row[r]) for r in range(nr) for c in range(kc)]
+            else:
+                q_u8 = list(self.read_part(name, "u8"))
+                w_rot = [_f32(s_row[r] * _f32(float(q_u8[r * kc + c]) - 128.0)) for r in range(nr) for c in range(kc)]
+            s_in = _unpack_sign_bits(self.read_part(rec["sign_in"], "bits"), kc) if rec["sign_in"] else None
+            s_out = _unpack_sign_bits(self.read_part(name, "out_signs"), nr) if rec["rot_out"] > 1 else None
+            return q_u8, w_rot, unrotate_matrix_f32(w_rot, nr, kc, s_in, rec["rot_in"], s_out, rec["rot_out"])
+        rc, d = shape
+        if kind == "int8row":
+            raw, scales = self.read_part(name, "u8"), struct.unpack(f"<{rc}e", self.read_part(name, "scale"))
+            vals = [_f32(_f32(scales[r]) * _f32(float(raw[r * d + c]) - 128.0)) for r in range(rc) for c in range(d)]
+            return list(raw), vals, vals
+        vals = decode_packedrow_f32(self.read_part(name, "streams"), self.read_part(name, "scale"), rc, d, rec["code"], rec["unit"])
+        return [], vals, vals
+
+
+def plan_fitq_checkpoint(path: str | Path, bw_gbs: float | None = None, *, verify_tensors: bool = False, allow_partial: bool = False) -> dict[str, Any]:
+    """Return a structured roofline & inventory summary for a FITQ 2.0 checkpoint."""
+    ck = FitqCheckpoint(path, verify_tensors=verify_tensors, allow_partial=allow_partial)
+    gpu_b = table_b = w_b = w_el = 0
+    hist: dict[str, int] = {}
+    for name, rec in ck.tensors.items():
+        key = rec["code"] if "code" in rec else rec["kind"]
+        hist[key] = hist.get(key, 0) + 1
+        nb = sum(sz for _, sz in ck._part_locs[name].values())
+        table_b, gpu_b = (table_b + nb, gpu_b) if (rec["kind"] in TABLE_KINDS or rec["role"] in ("table", "table_const")) else (table_b, gpu_b + nb)
+        if rec["kind"] in ("packed", "plain8", "packedrow", "int8row"):
+            w_b, w_el = w_b + nb, w_el + math.prod(rec["shape"])
+    drafter = ck.meta.get("drafter")
+    return {
+        "format": "fitq2", "version": ck.version, "snapshot": ck.snapshot, "weights_sha256": ck.weights_sha256,
+        "total_gpu_bytes": gpu_b, "host_table_bytes": table_b, "effective_bpw": round((8.0 * w_b / w_el), 3) if w_el > 0 else 0.0,
+        "code_histogram": dict(sorted(hist.items())), "a8_block_size": ck.meta.get("a8_block_size", 128),
+        "drafter_target": drafter.get("target") if type(drafter) is dict else None,
+        "est_decode_tok_s": round((float(bw_gbs) * 1e9) / gpu_b, 2) if bw_gbs and bw_gbs > 0 and gpu_b > 0 else None,
+        "shard_count": len(ck.shards), "tensor_count": len(ck.tensors),
+    }
+
+
+def _pack_gguf_str(s: str) -> bytes:
+    raw = s.encode("utf-8")
+    return struct.pack("<Q", len(raw)) + raw
+
+
+def _encode_q8_0(vals: Sequence[float]) -> bytes:
+    out = bytearray()
+    for i in range(0, len(vals), 32):
+        blk = vals[i:i + 32]
+        d_f16 = struct.unpack("<e", struct.pack("<e", _f16_clamp(max(abs(x) for x in blk) / 127.0)))[0]
+        inv = (1.0 / d_f16) if d_f16 != 0.0 else 0.0
+        out.extend(struct.pack("<e32b", d_f16, *(max(-127, min(127, round(x * inv))) for x in blk)))
+    return bytes(out)
+
+
+def convert_fitq_to_gguf(fitq_path: str | Path, out_gguf_path: str | Path, *, out_dtype: str = "f16", verify_tensors: bool = True) -> dict[str, Any]:
+    """Transcode a complete, verified FITQ 2.0 checkpoint into a valid GGUF v3 file."""
+    if out_dtype not in ("f16", "q8_0"):
+        raise FitqFormatError(f"unsupported out_dtype {out_dtype!r}")
+    ck = FitqCheckpoint(fitq_path, verify_tensors=verify_tensors, allow_partial=False, allow_trim=False)
+    mmeta = ck.meta.get("model") if type(ck.meta.get("model")) is dict else {}
+    kvs = [("general.architecture", str(mmeta.get("model_type", "fitq"))), ("fitq.snapshot", ck.snapshot), ("fitq.weights_sha256", ck.weights_sha256), ("fitq.converter", "sandrune.fitq_bridge")]
+    infos, offset = [], 0
+    for name in sorted(ck.tensors):
+        rec = ck.tensors[name]
+        if rec["kind"] == "signs":
+            continue
+        shape = rec["shape"]
+        n_el = math.prod(shape)
+        if rec["kind"] == "exact" or len(shape) != 2:
+            g_type, raw_len = GGML_TYPE_F32, 4 * n_el
+        elif out_dtype == "q8_0" and (shape[1] % 32) == 0:
+            g_type, raw_len = GGML_TYPE_Q8_0, (n_el // 32) * 34
+        else:
+            g_type, raw_len = GGML_TYPE_F16, 2 * n_el
+        pad = (GGUF_ALIGN - (raw_len % GGUF_ALIGN)) % GGUF_ALIGN
+        infos.append((name, list(reversed(shape)), g_type, offset, raw_len, pad))
+        offset += raw_len + pad
+    hdr = bytearray(GGUF_MAGIC + struct.pack("<IQQ", GGUF_VERSION, len(infos), len(kvs)))
+    for k, v in kvs:
+        hdr.extend(_pack_gguf_str(k) + struct.pack("<I", 8) + _pack_gguf_str(v))
+    for name, dims, g_type, off, _, _ in infos:
+        hdr.extend(_pack_gguf_str(name) + struct.pack("<I", len(dims)) + struct.pack(f"<{len(dims)}Q", *dims) + struct.pack("<IQ", g_type, off))
+    hdr.extend(b"\x00" * ((GGUF_ALIGN - (len(hdr) % GGUF_ALIGN)) % GGUF_ALIGN))
+    out_p, tmp_p = Path(out_gguf_path), Path(out_gguf_path).with_name(f"{Path(out_gguf_path).name}.tmp.{os.getpid()}")
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with open(tmp_p, "wb") as fh:
+            fh.write(hdr)
+            for name, _, g_type, _, raw_len, pad in infos:
+                _, _, orig = ck.decode_tensor(name)
+                if g_type == GGML_TYPE_F32:
+                    blob = struct.pack(f"<{len(orig)}f", *orig)
+                elif g_type == GGML_TYPE_Q8_0:
+                    blob = _encode_q8_0(orig)
+                else:
+                    blob = struct.pack(f"<{len(orig)}e", *(_f16_clamp(x) for x in orig))
+                if len(blob) != raw_len:
+                    raise FitqFormatError(f"GGUF tensor {name!r} byte count {len(blob)} != {raw_len}")
+                fh.write(blob)
+                if pad:
+                    fh.write(b"\x00" * pad)
+        os.replace(tmp_p, out_p)
+    except Exception:
+        if tmp_p.exists():
+            tmp_p.unlink()
+        raise
+    return {"out_path": str(out_p), "bytes": len(hdr) + offset, "tensor_count": len(infos), "out_dtype": out_dtype, "weights_sha256": ck.weights_sha256, "gguf_version": GGUF_VERSION, "alignment": GGUF_ALIGN}
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="FITQ 2.0 Container v2 stdlib bridge")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    for cname in ("verify", "inspect", "plan"):
+        p = sub.add_parser(cname)
+        p.add_argument("path")
+        p.add_argument("--json", action="store_true")
+        p.add_argument("--no-verify-tensors", action="store_true")
+        p.add_argument("--allow-partial", action="store_true")
+        if cname == "plan":
+            p.add_argument("--bw-gbs", type=float, default=None)
+    p_conv = sub.add_parser("to-gguf")
+    p_conv.add_argument("path")
+    p_conv.add_argument("out")
+    p_conv.add_argument("--out-dtype", choices=("f16", "q8_0"), default="f16")
+    p_conv.add_argument("--json", action="store_true")
+    p_conv.add_argument("--no-verify-tensors", action="store_true")
+    args = ap.parse_args(argv)
+    vt = not args.no_verify_tensors
+    try:
+        if args.cmd == "verify":
+            ck = FitqCheckpoint(args.path, verify_tensors=vt, allow_partial=args.allow_partial)
+            res: dict[str, Any] = {"ok": True, "snapshot": ck.snapshot, "weights_sha256": ck.weights_sha256, "tensors": len(ck.tensors), "shards": len(ck.shards)}
+        elif args.cmd == "inspect":
+            ck = FitqCheckpoint(args.path, verify_tensors=vt, allow_partial=args.allow_partial)
+            res = {"snapshot": ck.snapshot, "weights_sha256": ck.weights_sha256, "meta_names": ck.meta["names"], "tensors": {k: {"kind": v["kind"], "shape": v["shape"], "code": v.get("code")} for k, v in sorted(ck.tensors.items())}}
+        elif args.cmd == "plan":
+            res = plan_fitq_checkpoint(args.path, bw_gbs=args.bw_gbs, verify_tensors=vt, allow_partial=args.allow_partial)
+        else:
+            res = convert_fitq_to_gguf(args.path, args.out, out_dtype=args.out_dtype, verify_tensors=vt)
+    except (FitqFormatError, OSError) as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}) if args.json else f"ERROR: {exc}", file=sys.stdout if args.json else sys.stderr)
+        return 2
+    print(json.dumps(res, indent=2, sort_keys=True) if args.json else json.dumps(res, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
