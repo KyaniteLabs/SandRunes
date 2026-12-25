@@ -10240,6 +10240,10 @@ static json get_res_oecp_capabilities(const server_context_meta & meta) {
             {"shm_spsc",   {{"supported", false}, {"version", 0}}},
             {"bulk_state", json::array()},
         }},
+        {"hardware", {
+            {"accelerator_kind", "server"},
+            {"device_name",      "sandrune"},
+        }},
         {"models", json::array({
             {
                 {"model_id",     meta.model_name},
@@ -10566,7 +10570,26 @@ void server_routes::init_routes() {
 
     this->get_oecp_capabilities = [this](const server_http_req &) {
         auto res = create_response(true);
-        // note: do NOT use ctx_server here, this endpoint must be accessible during sleep
+        // note: do NOT use ctx_server here, this endpoint must be accessible during sleep and router mode
+        if (!meta) {
+            res->ok(json {
+                {"oecp_version", "1.0"},
+                {"engine", {{"name", "sandrune"}, {"version", "0.10.3"}}},
+                {"supported_levels", json::array({0})},
+                {"transports", {
+                    {"http",       {{"base_url", ""}}},
+                    {"uds_bin",    {{"supported", false}, {"version", 1}, {"max_payload_bytes", OECP_UDS_MAX_PAYLOAD}, {"mode", "0600"}}},
+                    {"shm_spsc",   {{"supported", false}, {"version", 0}}},
+                    {"bulk_state", json::array()},
+                }},
+                {"hardware", {
+                    {"accelerator_kind", "server"},
+                    {"device_name",      "sandrune"},
+                }},
+                {"models", json::array()},
+            });
+            return res;
+        }
         if (queue_tasks.is_sleeping()) {
             std::unique_lock<std::mutex> lock(mutex_cache);
             res->ok(cached_oecp_caps);
@@ -10584,7 +10607,7 @@ void server_routes::init_routes() {
             std::unique_lock<std::mutex> lock(mutex_cache);
             res->ok(get_res_oecp_stats(cached_metrics, reqs, spec_active));
         };
-        if (queue_tasks.is_sleeping()) {
+        if (!meta || queue_tasks.is_sleeping()) {
             use_cached();
             return res;
         }

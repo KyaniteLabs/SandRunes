@@ -1338,7 +1338,8 @@ struct llm_graph_context {
     }
 
     bool emit_partial(int32_t hi, ggml_tensor * residual) const {
-        if (hi >= n_layer && layer_parts != 1) {
+        (void) hi;
+        if (!((layer_hi >= 0 && layer_hi < (int32_t) n_layer) || layer_parts == 1)) {
             return false;
         }
         res->t_embd = residual;

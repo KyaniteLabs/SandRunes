@@ -198,11 +198,14 @@ def _inspect_fitq2_dir(cur: Path, source: str, sidecar_maps: dict[str, dict[Path
             ck_size = int(plan["total_gpu_bytes"]) + int(plan["host_table_bytes"])
         wsha = str(plan["weights_sha256"])
         bpw = float(plan["effective_bpw"])
+        out_gguf = cur / f"{cur.name}.gguf"
+        conv_cmd = f"python3 -m tools.sandrune.fitq_bridge to-gguf {shlex.quote(str(cur))} {shlex.quote(str(out_gguf))}"
         return _model_entry(
             f"{cur.name}:fitq2", cur.name, "fitq2", source, str(cur), ck_size, f"FITQ2-{bpw:.1f}bpw",
-            ready=True, convertible=False, shards_present=int(plan["shard_count"]), shards_total=int(plan["shard_count"]),
+            ready=False, convertible=True, shards_present=int(plan["shard_count"]), shards_total=int(plan["shard_count"]),
             digest=wsha, weights_sha256=wsha,
             mmproj=sidecar_maps["mmproj"].get(cur), engram=sidecar_maps["engram_v2"].get(cur), kloop=sidecar_maps["kloop"].get(cur),
+            convert_command=conv_cmd,
         )
     except (OSError, ValueError):
         return None

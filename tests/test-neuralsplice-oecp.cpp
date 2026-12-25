@@ -377,6 +377,13 @@ static void test_mock_engine_and_uds() {
     uds_rpc(sv[0], OECP_UDS_OP_VERIFY_BATCH, 5ULL, 0u, ver_body, &rh, rb);
     CHECK(rh.status_or_flags == OECP_OK && rb.size() == 16u && get_u32_le(rb.data() + 8) == 13u);
 
+    // 16383 tokens fit in a 65536-byte request but overflow the 65540-byte reply.
+    const uint32_t over_tok = 16383u;
+    std::vector<uint8_t> over_body(4u + (size_t)over_tok * 4u, 0u);
+    put_u32_le(over_body.data(), over_tok);
+    uds_rpc(sv[0], OECP_UDS_OP_VERIFY_BATCH, 15ULL, 0u, over_body, &rh, rb);
+    CHECK(rh.status_or_flags == OECP_ERR_CAPACITY && rb.empty());
+
     std::vector<uint8_t> rew_body(4);
     put_u32_le(rew_body.data(), 1u);
     uds_rpc(sv[0], OECP_UDS_OP_COMMIT_REWIND, 6ULL, 0u, rew_body, &rh, rb);

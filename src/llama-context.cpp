@@ -6152,12 +6152,30 @@ int32_t llama_context::ls_kv_read(int32_t il, float * k_dst, float * v_dst) cons
     const int32_t egqa = (int32_t) k->ne[0];
     const int32_t kvsize = (int32_t) k->ne[1];
     const int32_t nhkv = model.hparams.n_head_kv(il);
-    if (nhkv <= 0 || egqa <= 0 || egqa % nhkv != 0 || n_pos > kvsize) {
+    if (nhkv <= 0 || egqa <= 0 || egqa % nhkv != 0 || n_pos > kvsize ||
+        v->ne[0] != k->ne[0] || v->ne[1] != k->ne[1]) {
         return -4;
     }
+    const uint32_t strm = kv->get_stream(0);
+    if (strm >= (uint32_t) k->ne[2] || strm >= (uint32_t) v->ne[2]) {
+        return -4;
+    }
+    const auto & cells = kv->get_cells(0);
+    for (int32_t i = 0; i < n_pos; ++i) {
+        if (!cells.seq_has((uint32_t) i, 0) || cells.pos_get((uint32_t) i) != (llama_pos) i) {
+            return -5;
+        }
+    }
+    for (uint32_t i = (uint32_t) n_pos; i < cells.size(); ++i) {
+        if (cells.seq_has(i, 0)) {
+            return -5;
+        }
+    }
+    const size_t k_base = (size_t) strm * k->nb[2];
+    const size_t v_base = (size_t) strm * v->nb[2];
     const int32_t hd = egqa / nhkv;
     std::vector<ggml_fp16_t> raw((size_t) egqa * n_pos);
-    ggml_backend_tensor_get(k, raw.data(), 0, raw.size() * sizeof(ggml_fp16_t));
+    ggml_backend_tensor_get(k, raw.data(), k_base, raw.size() * sizeof(ggml_fp16_t));
     for (int32_t h = 0; h < nhkv; ++h) {
         for (int32_t s = 0; s < n_pos; ++s) {
             for (int32_t d = 0; d < hd; ++d) {
@@ -6167,7 +6185,7 @@ int32_t llama_context::ls_kv_read(int32_t il, float * k_dst, float * v_dst) cons
         }
     }
     if (!kv->get_v_trans()) {
-        ggml_backend_tensor_get(v, raw.data(), 0, raw.size() * sizeof(ggml_fp16_t));
+        ggml_backend_tensor_get(v, raw.data(), v_base, raw.size() * sizeof(ggml_fp16_t));
         for (int32_t h = 0; h < nhkv; ++h) {
             for (int32_t s = 0; s < n_pos; ++s) {
                 for (int32_t d = 0; d < hd; ++d) {
@@ -6178,7 +6196,7 @@ int32_t llama_context::ls_kv_read(int32_t il, float * k_dst, float * v_dst) cons
         }
     } else {
         std::vector<ggml_fp16_t> vraw((size_t) egqa * kvsize);
-        ggml_backend_tensor_get(v, vraw.data(), 0, vraw.size() * sizeof(ggml_fp16_t));
+        ggml_backend_tensor_get(v, vraw.data(), v_base, vraw.size() * sizeof(ggml_fp16_t));
         for (int32_t h = 0; h < nhkv; ++h) {
             for (int32_t s = 0; s < n_pos; ++s) {
                 for (int32_t d = 0; d < hd; ++d) {

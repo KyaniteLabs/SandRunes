@@ -5620,10 +5620,29 @@ def _run_with_fast_cache(cache_out: str, fn) -> None:
             flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
             fd = os.open(str(tmp_path), flags, 0o600)
             try:
-                os.write(fd, data)
-            finally:
+                view = memoryview(data)
+                written = 0
+                while written < len(view):
+                    n = os.write(fd, view[written:])
+                    if n <= 0:
+                        raise OSError("short write to fast cache")
+                    written += n
+            except BaseException:
                 os.close(fd)
-            os.replace(str(tmp_path), str(target))
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass  # noqa: silent-swallow
+                raise
+            os.close(fd)
+            try:
+                os.replace(str(tmp_path), str(target))
+            except OSError:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass  # noqa: silent-swallow
+                raise
         except OSError:
             pass  # noqa: silent-swallow
     if rc != 0:

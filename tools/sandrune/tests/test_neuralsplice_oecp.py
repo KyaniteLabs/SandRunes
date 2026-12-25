@@ -235,6 +235,51 @@ class TestNeuralSpliceOecp(unittest.TestCase):
         self.assertTrue(found[0]["oecp_live"])
         self.assertEqual(found[0]["supported_levels"], [0])
 
+    def test_post_roast_hardening_guards(self) -> None:
+        with self.assertRaises(ns.OecpError):
+            ns._validate_xkv_descriptor({"version": True, "model_id": "m", "n_layer": 1, "n_head_kv": 1, "head_dim": 8, "head_dim_v": 8, "n_tokens": 0})
+        with self.assertRaises(ns.OecpError):
+            ns._validate_xkv_descriptor({"version": 1, "model_id": "m", "n_layer": 999999, "n_head_kv": 1, "head_dim": 8, "head_dim_v": 8, "n_tokens": 0})
+        st_scheme, body_scheme = ns._http_json("file:///etc/passwd")
+        self.assertEqual(st_scheme, 0)
+        self.assertIn("unsupported URL", str(body_scheme))
+        with tempfile.TemporaryDirectory() as td:
+            bad_gguf = Path(td) / "huge_arr.gguf"
+            bad_gguf.write_bytes(
+                b"GGUF"
+                + struct.pack("<IQQ", 3, 0, 1)
+                + struct.pack("<Q", 1) + b"a"
+                + struct.pack("<IIQ", 9, 8, 1000000)
+            )
+            with self.assertRaises(ValueError):
+                ns.gguf_oecp_facts(bad_gguf)
+            shm_p = Path(td) / "region.cxl"
+            r1 = ns.CxlShmRegion.create(shm_p, max_slots=4, data_capacity=4096)
+            r2 = ns.CxlShmRegion.open(shm_p)
+            try:
+                with r1._fabric_flock():
+                    with self.assertRaises(ns.OecpError) as ctx:
+                        with r2._fabric_flock():
+                            pass
+                    self.assertEqual(ctx.exception.code, ns.OecpStatus.OECP_ERR_BUSY)
+                orig_flush = r1._flush
+                calls = {"n": 0}
+                def _boom_flush(off: int, length: int) -> None:
+                    calls["n"] += 1
+                    if calls["n"] == 2:
+                        raise RuntimeError("injected flush failure")
+                    orig_flush(off, length)
+                r1._flush = _boom_flush  # type: ignore[method-assign]
+                with self.assertRaises(RuntimeError):
+                    r1.publish(7, b"abc", owner_id=1)
+                r1._flush = orig_flush  # type: ignore[method-assign]
+                with self.assertRaises(ns.OecpError):
+                    r1.read_slot(7)
+                self.assertEqual(r1.header().active_slots, 0)
+            finally:
+                r2.close()
+                r1.close()
+
 
 if __name__ == "__main__":
     unittest.main()

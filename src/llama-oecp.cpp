@@ -244,10 +244,41 @@ static uint32_t compute_row_metrics(const float * logits, uint32_t n_vocab, oecp
     return best;
 }
 
+static std::string oecp_json_escape(const char * s) {
+    std::string out;
+    if (!s) {
+        return out;
+    }
+    static const char k_hex[] = "0123456789abcdef";
+    for (const unsigned char * p = reinterpret_cast<const unsigned char *>(s); *p != '\0'; ++p) {
+        const unsigned char c = *p;
+        switch (c) {
+            case '"':  out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20u) {
+                    out += "\\u00";
+                    out.push_back(k_hex[(c >> 4) & 0x0Fu]);
+                    out.push_back(k_hex[c & 0x0Fu]);
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+                break;
+        }
+    }
+    return out;
+}
+
 static oecp_status_t llama_oecp_caps_json(void * vctx, char * buf, size_t cap, size_t * out_len) {
     auto * st = static_cast<llama_oecp_state *>(vctx);
     char arch[64] = {};
     llama_model_meta_val_str(st->model, "general.architecture", arch, sizeof(arch));
+    const std::string arch_esc = oecp_json_escape(arch[0] ? arch : "unknown");
     const char * rb = st->hybrid ? "checkpoint_replay" : "native_truncate";
     int n = std::snprintf(
         buf, cap,
@@ -256,7 +287,7 @@ static oecp_status_t llama_oecp_caps_json(void * vctx, char * buf, size_t cap, s
         "\"greedy_batched_exact_max_width\":%u,\"rollback_exact\":true,"
         "\"rollback_strategy\":\"%s\"},\"tokenizer\":{\"vocab_size\":%u,"
         "\"vocab_fingerprint\":\"0x%016llx\"}}",
-        arch[0] ? arch : "unknown",
+        arch_esc.c_str(),
         st->max_exact_width,
         rb,
         st->n_vocab,
@@ -319,10 +350,10 @@ static oecp_status_t llama_oecp_prefill(
     if (!tokens || n_tokens == 0 || !out_next_token) {
         return OECP_ERR_INVALID_ARG;
     }
-    if (pos0 != st->pos) {
+    if (pos0 != st->pos || n_tokens > (uint32_t)std::numeric_limits<int32_t>::max()) {
         return OECP_ERR_INVALID_ARG;
     }
-    if (pos0 + n_tokens > st->max_ctx) {
+    if (n_tokens > st->max_ctx || pos0 > st->max_ctx - n_tokens) {
         return OECP_ERR_CAPACITY;
     }
     for (uint32_t i = 0; i < n_tokens; ++i) {
@@ -374,7 +405,10 @@ static void maybe_snapshot_hybrid(llama_oecp_state * st) {
 
 static oecp_status_t llama_oecp_verify(void * vctx, const oecp_verify_req_t * req, oecp_verify_resp_t * resp) {
     auto * st = static_cast<llama_oecp_state *>(vctx);
-    if (st->pos + req->n_tokens > st->max_ctx) {
+    if (req->n_tokens > (uint32_t)std::numeric_limits<int32_t>::max()) {
+        return OECP_ERR_INVALID_ARG;
+    }
+    if (st->pos > st->max_ctx || req->n_tokens > st->max_ctx - st->pos) {
         return OECP_ERR_CAPACITY;
     }
     for (uint32_t i = 0; i < req->n_tokens; ++i) {
@@ -404,6 +438,12 @@ static oecp_status_t llama_oecp_verify(void * vctx, const oecp_verify_req_t * re
         const int rc = llama_decode(st->ctx, batch);
         llama_batch_free(batch);
         if (rc != 0) {
+            // Reset state after decode failure so ctx and cursor stay consistent.
+            llama_memory_clear(llama_get_memory(st->ctx), true);
+            st->pos = 0;
+            st->history.clear();
+            st->snap_len = 0;
+            st->snap_pos = -1;
             return OECP_ERR_INTERNAL;
         }
         bool mismatch = false;
@@ -416,7 +456,8 @@ static oecp_status_t llama_oecp_verify(void * vctx, const oecp_verify_req_t * re
             const uint32_t tok = compute_row_metrics(logits, st->n_vocab, mptr, 0);
             resp->argmax_ids[evaluated + i] = tok;
             if (!eog_ord && llama_vocab_is_eog(vocab, (llama_token)tok)) {
-                eog_ord = (uint16_t)(evaluated + i + 1u);
+                const uint32_t ord = evaluated + i + 1u;
+                eog_ord = (uint16_t)(ord < 0xFFFFu ? ord : 0xFFFEu);
             }
             if (early_stop && (evaluated + i + 1u) < req->n_tokens && tok != req->tokens[evaluated + i + 1u]) {
                 mismatch = true;
@@ -478,6 +519,12 @@ static oecp_status_t llama_oecp_rewind(void * vctx, uint32_t keep_pos) {
         const int rc = llama_decode(st->ctx, batch);
         llama_batch_free(batch);
         if (rc != 0) {
+            // Reset state after partial snapshot replay failure so ctx and cursor stay consistent.
+            llama_memory_clear(llama_get_memory(st->ctx), true);
+            st->pos = 0;
+            st->history.clear();
+            st->snap_len = 0;
+            st->snap_pos = -1;
             return OECP_ERR_INTERNAL;
         }
     }
@@ -533,9 +580,14 @@ static bool read_all(int fd, uint8_t * dst, size_t n) {
 }
 
 static bool write_all(int fd, const uint8_t * src, size_t n) {
+#ifdef MSG_NOSIGNAL
+    const int send_flags = MSG_NOSIGNAL;
+#else
+    const int send_flags = 0;
+#endif
     size_t sent = 0;
     while (sent < n) {
-        const ssize_t w = ::send(fd, src + sent, n - sent, 0);
+        const ssize_t w = ::send(fd, src + sent, n - sent, send_flags);
         if (w > 0) {
             sent += (size_t)w;
         } else if (w < 0 && errno == EINTR) {
@@ -895,7 +947,13 @@ oecp_status_t llama_oecp_engine_create(
         return OECP_ERR_INVALID_ARG;
     }
     const llama_vocab * vocab = llama_model_get_vocab(model);
+    if (!vocab) {
+        return OECP_ERR_INVALID_ARG;
+    }
     const int32_t n_vocab = llama_vocab_n_tokens(vocab);
+    if (n_vocab <= 0) {
+        return OECP_ERR_INVALID_ARG;
+    }
     const char * probe = OECP_VOCAB_PROBE_V1;
     const int32_t probe_len = (int32_t)std::strlen(probe);
     std::vector<llama_token> ptoks(probe_len + 8);
@@ -974,6 +1032,12 @@ oecp_status_t llama_oecp_uds_handle_client_fd(oecp_engine_t * eng, int client_fd
     if (!eng || client_fd < 0) {
         return OECP_ERR_INVALID_ARG;
     }
+#ifdef SO_NOSIGPIPE
+    {
+        int one = 1;
+        (void)::setsockopt(client_fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+    }
+#endif
     oecp_session_t * sess = nullptr;
     std::vector<uint8_t> payload;
     std::vector<uint8_t> reply;
@@ -985,7 +1049,7 @@ oecp_status_t llama_oecp_uds_handle_client_fd(oecp_engine_t * eng, int client_fd
         oecp_uds_frame_header_t hdr = {};
         oecp_status_t dec = oecp_uds_header_decode(raw_hdr, OECP_UDS_MAX_PAYLOAD, &hdr);
         if (dec != OECP_OK) {
-            send_uds_frame(client_fd, hdr.opcode, hdr.req_id, (uint32_t)dec, nullptr, 0);
+            (void)send_uds_frame(client_fd, hdr.opcode, hdr.req_id, (uint32_t)dec, nullptr, 0);
             break;
         }
         payload.resize(hdr.payload_len);
@@ -1060,6 +1124,11 @@ oecp_status_t llama_oecp_uds_handle_client_fd(oecp_engine_t * eng, int client_fd
                     st = OECP_ERR_INVALID_ARG;
                     break;
                 }
+                constexpr uint32_t k_max_verify_batch_tok = (OECP_UDS_MAX_PAYLOAD - 8u) / 4u;
+                if (n_tok > k_max_verify_batch_tok) {
+                    st = OECP_ERR_CAPACITY;
+                    break;
+                }
                 std::vector<uint32_t> toks(n_tok), out_ids(n_tok);
                 for (uint32_t i = 0; i < n_tok; ++i) {
                     toks[i] = get_u32_le(payload.data() + 4u + (size_t)i * 4u);
@@ -1122,7 +1191,9 @@ oecp_status_t llama_oecp_uds_handle_client_fd(oecp_engine_t * eng, int client_fd
                 st = OECP_ERR_UNSUPPORTED;
                 break;
         }
-        send_uds_frame(client_fd, hdr.opcode, hdr.req_id, (uint32_t)st, reply.data(), (uint32_t)reply.size());
+        if (send_uds_frame(client_fd, hdr.opcode, hdr.req_id, (uint32_t)st, reply.data(), (uint32_t)reply.size()) != OECP_OK) {
+            break;
+        }
     }
     oecp_session_close(sess);
     return OECP_OK;

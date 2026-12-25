@@ -1943,6 +1943,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                     const uint64_t copy_key = (uint64_t(src_id) << 8) | uint64_t(cur_backend_id);
                     const bool is_host_weight_copy =
                         sched->n_copies == 1 &&
+                        !(sched->callback_copy != NULL && node->op == GGML_OP_MUL_MAT_ID && j == 0) &&
                         src->buffer != NULL &&
                         ggml_backend_buffer_get_usage(src->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
                         ggml_backend_buffer_is_host(src->buffer);

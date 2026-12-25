@@ -63,9 +63,9 @@ int heat_check(int override_state = -2) {
     static ThermalGate gate;
     std::lock_guard<std::mutex> lock(mutex);
     const int state = (override_state == -2) ? int(NSProcessInfo.processInfo.thermalState) : override_state;
-    g_cached_thermal_state.store(state, std::memory_order_relaxed);
+    g_cached_thermal_state.store(state, std::memory_order_release);
     const int wait_s = gate.check(state, ticks());
-    g_gate_cooling.store(wait_s != 0, std::memory_order_relaxed);
+    g_gate_cooling.store(wait_s != 0, std::memory_order_release);
     return wait_s;
 }
 
@@ -279,7 +279,7 @@ SANDRUNE_IOS_API int32_t sandrune_ios_heat_wait(void) {
         static id observer = nil;
         static NSOperationQueue * queue = nil;
         std::call_once(once, [] {
-            g_cached_thermal_state.store(int(NSProcessInfo.processInfo.thermalState), std::memory_order_relaxed);
+            g_cached_thermal_state.store(int(NSProcessInfo.processInfo.thermalState), std::memory_order_release);
             queue = [[NSOperationQueue alloc] init];
             queue.maxConcurrentOperationCount = 1;
             observer = [NSNotificationCenter.defaultCenter
@@ -291,8 +291,9 @@ SANDRUNE_IOS_API int32_t sandrune_ios_heat_wait(void) {
                 }];
             (void) observer;
         });
-        const int cached = g_cached_thermal_state.load(std::memory_order_relaxed);
-        if (cached >= 0 && cached <= 1 && !g_gate_cooling.load(std::memory_order_relaxed)) return 0;
+        const bool cooling = g_gate_cooling.load(std::memory_order_acquire);
+        const int cached = g_cached_thermal_state.load(std::memory_order_acquire);
+        if (cached >= 0 && cached <= 1 && !cooling) return 0;
         return heat_check();
     } catch (...) {
         return SANDRUNE_IOS_ERR_HEAT;

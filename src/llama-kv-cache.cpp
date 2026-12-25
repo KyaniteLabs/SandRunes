@@ -1724,18 +1724,28 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
 
         if (ubatch.allow_pos_repeat) {
             const auto & sp = cells.seq_pos_get(seq_id);
-            bool reused = true;
+            bool saw_existing = false;
+            bool saw_missing = false;
             for (uint32_t i = 0; i < n_tokens; ++i) {
                 const llama_pos pos_i = ubatch.pos[s*n_tokens + i];
                 const auto it = sp.lower_bound({ pos_i, 0 });
                 if (it == sp.end() || it->first != pos_i) {
-                    reused = false;
-                    break;
+                    saw_missing = true;
+                    continue;
                 }
-                res.idxs[s].push_back(it->second);
+                const uint32_t idx_i = it->second;
+                if ((int32_t) cells.seq_count(idx_i) != ubatch.n_seq_id[s*n_tokens + i] ||
+                    !cells.seq_has(idx_i, seq_id)) {
+                    return { };
+                }
+                saw_existing = true;
+                res.idxs[s].push_back(idx_i);
             }
-            if (reused) {
+            if (!saw_missing) {
                 continue;
+            }
+            if (saw_existing) {
+                return { };
             }
             res.idxs[s].clear();
         }
@@ -1887,6 +1897,9 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
                         }
                     }
                     if (all_match) {
+                        if (prokv_enabled && !prokv_basis_all_dirty) {
+                            prokv_dirty_cells.push_back(idx);
+                        }
                         continue;
                     }
                 }
@@ -2063,20 +2076,31 @@ bool llama_kv_cache::ls_import(int32_t il, const float * k_src,
     const int32_t egqa = (int32_t) k->ne[0];
     const int32_t kvsize = (int32_t) k->ne[1];
     const int32_t nhkv = hparams.n_head_kv(il);
-    if (nhkv <= 0 || egqa <= 0 || egqa % nhkv != 0 || n_pos > kvsize) {
+    if (nhkv <= 0 || egqa <= 0 || egqa % nhkv != 0 || n_pos > kvsize ||
+        v->ne[0] != k->ne[0] || v->ne[1] != k->ne[1]) {
         return false;
     }
     const int32_t hd = egqa / nhkv;
     const uint32_t strm = seq_to_stream[seq_id];
+    if (strm >= (uint32_t) k->ne[2] || strm >= (uint32_t) v->ne[2]) {
+        return false;
+    }
+    const size_t k_base = (size_t) strm * k->nb[2];
+    const size_t v_base = (size_t) strm * v->nb[2];
     auto & cells = v_cells[strm];
 
     if (il == first_kv_layer()) {
+        for (int32_t i = 0; i < n_pos; ++i) {
+            if (!cells.is_empty(i) && !(cells.seq_count(i) == 1 && cells.seq_has(i, seq_id))) {
+                return false;
+            }
+        }
         seq_rm(seq_id, 0, -1);
         for (int32_t i = 0; i < n_pos; ++i) {
             cells.pos_set(i, (llama_pos) i);
             cells.seq_add(i, seq_id);
         }
-        v_heads[strm] = 0;
+        v_heads[strm] = (uint32_t) (n_pos < kvsize ? n_pos : 0);
     }
 
     std::vector<ggml_fp16_t> raw((size_t) egqa * n_pos);
@@ -2088,7 +2112,7 @@ bool llama_kv_cache::ls_import(int32_t il, const float * k_src,
             }
         }
     }
-    ggml_backend_tensor_set(k, raw.data(), 0, raw.size() * sizeof(ggml_fp16_t));
+    ggml_backend_tensor_set(k, raw.data(), k_base, raw.size() * sizeof(ggml_fp16_t));
 
     if (!v_trans) {
         for (int32_t s = 0; s < n_pos; ++s) {
@@ -2099,7 +2123,7 @@ bool llama_kv_cache::ls_import(int32_t il, const float * k_src,
                 }
             }
         }
-        ggml_backend_tensor_set(v, raw.data(), 0, raw.size() * sizeof(ggml_fp16_t));
+        ggml_backend_tensor_set(v, raw.data(), v_base, raw.size() * sizeof(ggml_fp16_t));
     } else {
         for (int32_t h = 0; h < nhkv; ++h) {
             for (int32_t d = 0; d < hd; ++d) {
@@ -2107,7 +2131,7 @@ bool llama_kv_cache::ls_import(int32_t il, const float * k_src,
                     raw[s] = ggml_fp32_to_fp16(v_src[((size_t) h * n_pos + s) * hd + d]);
                 }
                 ggml_backend_tensor_set(v, raw.data(),
-                        ((size_t) (h * hd + d) * kvsize) * sizeof(ggml_fp16_t),
+                        v_base + ((size_t) (h * hd + d) * kvsize) * sizeof(ggml_fp16_t),
                         (size_t) n_pos * sizeof(ggml_fp16_t));
             }
         }

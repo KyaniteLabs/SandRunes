@@ -267,12 +267,6 @@ static int resolve_python_cli(char * out, size_t cap) {
             return 0;
         }
     }
-    if (is_python_cli_script("tools/sandrune/sandrune", self_real)) {
-        int n = snprintf(out, cap, "tools/sandrune/sandrune");
-        if (n > 0 && (size_t) n < cap) {
-            return 0;
-        }
-    }
     return -1;
 }
 

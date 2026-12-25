@@ -543,10 +543,21 @@ struct llama_ple_cache::impl {
 
                 std::vector<std::thread> threads;
                 threads.reserve(n_workers > 1 ? (n_workers - 1) : 0);
-                for (size_t w = 1; w < n_workers; ++w) {
-                    threads.emplace_back(worker);
+                try {
+                    for (size_t w = 1; w < n_workers; ++w) {
+                        threads.emplace_back(worker);
+                    }
+                    worker();
+                } catch (...) {
+                    next_idx.store(n_unique, std::memory_order_relaxed);
+                    io_ok.store(false, std::memory_order_relaxed);
+                    for (auto & th : threads) {
+                        if (th.joinable()) {
+                            th.join();
+                        }
+                    }
+                    throw;
                 }
-                worker();
                 for (auto & th : threads) {
                     th.join();
                 }

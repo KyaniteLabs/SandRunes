@@ -498,8 +498,8 @@ bool llama_batch_allocr::init(
                 bool ok = true;
 
                 if (batch_inp.allow_pos_repeat) {
-                    ok = seq_pos_min(s) <= p0 + 1;
-                } else if (seq_pos_min(s) != p0 + 1) {
+                    ok = p0 == std::numeric_limits<llama_pos>::max() || seq_pos_min(s) <= p0 + 1;
+                } else if (p0 == std::numeric_limits<llama_pos>::max() || seq_pos_min(s) != p0 + 1) {
                     ok = false;
                 }
 

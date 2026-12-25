@@ -32,6 +32,7 @@ import threading
 import time
 from typing import Any
 import urllib.error
+import urllib.parse
 import urllib.request
 import zlib
 
@@ -43,6 +44,13 @@ except ImportError:
 OECP_VERSION = "1.0"
 OECP_ABI_VERSION = 1
 NEURALSPLICE_DEFAULT_PORT = 18092
+_XKV_MAX_TOTAL_BYTES = 512 * 1024 * 1024
+_XKV_MAX_FRAMES = 262_144
+_XKV_MAX_LAYERS = 4096
+_XKV_MAX_TOKENS = 16_777_216
+_HTTP_MAX_BYTES = 16 * 1024 * 1024
+_FABRIC_LOCKS_GUARD = threading.Lock()
+_FABRIC_LOCKS: dict[tuple[int, int], threading.Lock] = {}
 OECP_RECEIPT_SCHEMA = "oecp-conformance-v1"
 OECP_VOCAB_PROBE_V1 = "oecp tokenizer probe 0123456789 \u0391\u03b8\u03ae\u03bd\u03b1 \u6771\u4eac \U0001f680\n\t"
 
@@ -255,19 +263,24 @@ def _read_gguf_str(fh: Any) -> str:
     return _read_exact(fh, n).decode("utf-8", "replace")
 
 
-def _skip_gguf_value(fh: Any, vtype: int) -> None:
+def _skip_gguf_value(fh: Any, vtype: int, file_size: int | None = None) -> None:
     if vtype == _GGUF_STRING:
         _skip_gguf_str(fh)
         return
     if vtype == _GGUF_ARRAY:
         (etype, count) = struct.unpack("<IQ", _read_exact(fh, 12))
         if etype == _GGUF_STRING:
+            if file_size is not None and count * 8 > max(0, file_size - fh.tell()):
+                raise ValueError("GGUF string array exceeds file size")
             for _ in range(count):
                 _skip_gguf_str(fh)
             return
         if etype not in _GGUF_SIZES:
             raise ValueError(f"unsupported GGUF array type {etype}")
-        fh.seek(_GGUF_SIZES[etype] * count, os.SEEK_CUR)
+        elem_bytes = _GGUF_SIZES[etype]
+        if file_size is not None and count * elem_bytes > max(0, file_size - fh.tell()):
+            raise ValueError("GGUF array exceeds file size")
+        fh.seek(elem_bytes * count, os.SEEK_CUR)
         return
     if vtype not in _GGUF_SIZES:
         raise ValueError(f"unsupported GGUF value type {vtype}")
@@ -277,11 +290,25 @@ def _skip_gguf_value(fh: Any, vtype: int) -> None:
 def gguf_oecp_facts(model_path: str | Path) -> dict[str, Any]:
     """Read OECP-1 L0 header facts from a GGUF file without reading tensors or token strings."""
     p = Path(model_path)
-    if os.path.islink(p) or not p.is_file():
-        raise ValueError(f"refusing non-regular or symlink GGUF path: {p}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(os.fspath(p), flags)
+    except OSError as exc:
+        raise ValueError(f"refusing non-regular or symlink GGUF path: {p}") from exc
     meta: dict[str, Any] = {}
     vocab_size: int | None = None
-    with open(p, "rb") as fh:
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"refusing non-regular or symlink GGUF path: {p}")
+        file_size = st.st_size
+        fh = os.fdopen(fd, "rb")
+        fd = -1
+    except BaseException:
+        if fd >= 0:
+            os.close(fd)
+        raise
+    with fh:
         if _read_exact(fh, 4) != b"GGUF":
             raise ValueError(f"{p}: not a GGUF file")
         _ver, _tc, kv_count = struct.unpack("<IQQ", _read_exact(fh, 20))
@@ -293,13 +320,18 @@ def gguf_oecp_facts(model_path: str | Path) -> dict[str, Any]:
             if key == "tokenizer.ggml.tokens" and vtype == _GGUF_ARRAY:
                 (etype, count) = struct.unpack("<IQ", _read_exact(fh, 12))
                 if etype == _GGUF_STRING:
+                    if count * 8 > max(0, file_size - fh.tell()):
+                        raise ValueError("GGUF tokens string array exceeds file size")
                     vocab_size = int(count)
                     for _ in range(count):
                         _skip_gguf_str(fh)
                 else:
                     if etype not in _GGUF_SIZES:
                         raise ValueError(f"unsupported tokens element type {etype}")
-                    fh.seek(_GGUF_SIZES[etype] * count, os.SEEK_CUR)
+                    elem_bytes = _GGUF_SIZES[etype]
+                    if count * elem_bytes > max(0, file_size - fh.tell()):
+                        raise ValueError("GGUF tokens array exceeds file size")
+                    fh.seek(elem_bytes * count, os.SEEK_CUR)
                 continue
             want = key in (
                 "general.architecture",
@@ -313,14 +345,14 @@ def gguf_oecp_facts(model_path: str | Path) -> dict[str, Any]:
                 ".attention.sliding_window_pattern",
             ))
             if not want:
-                _skip_gguf_value(fh, vtype)
+                _skip_gguf_value(fh, vtype, file_size)
                 continue
             if vtype == _GGUF_STRING:
                 meta[key] = _read_gguf_str(fh)
             elif vtype in _GGUF_FMTS:
                 meta[key] = struct.unpack(_GGUF_FMTS[vtype], _read_exact(fh, _GGUF_SIZES[vtype]))[0]
             else:
-                _skip_gguf_value(fh, vtype)
+                _skip_gguf_value(fh, vtype, file_size)
     facts: dict[str, Any] = {}
     arch = meta.get("general.architecture")
     if isinstance(arch, str) and arch:
@@ -483,24 +515,39 @@ def _validate_xkv_descriptor(desc: Any) -> None:
     for req in ("version", "model_id", "n_layer", "n_head_kv", "head_dim", "head_dim_v", "n_tokens"):
         if req not in desc:
             raise OecpError(OecpStatus.OECP_ERR_STATE_FORMAT, f"XKV1 descriptor missing {req}")
-    if desc["version"] != 1:
-        raise OecpError(OecpStatus.OECP_ERR_STATE_FORMAT, f"unsupported XKV1 version {desc['version']}")
-    if int(desc["n_layer"]) < 0 or int(desc["n_tokens"]) < 0:
-        raise OecpError(OecpStatus.OECP_ERR_STATE_FORMAT, "negative XKV1 descriptor dimensions")
-    tail = int(desc.get("tail_offset_tokens", 0) or 0)
-    if tail < 0 or tail > int(desc["n_tokens"]):
+    if type(desc["version"]) is not int or desc["version"] != 1:
+        raise OecpError(OecpStatus.OECP_ERR_STATE_FORMAT, f"unsupported XKV1 version {desc['version']!r}")
+    for dim_key in ("n_layer", "n_head_kv", "head_dim", "head_dim_v", "n_tokens"):
+        if type(desc[dim_key]) is not int or desc[dim_key] < 0:
+            raise OecpError(OecpStatus.OECP_ERR_STATE_FORMAT, f"invalid XKV1 descriptor {dim_key}")
+    if desc["n_layer"] > _XKV_MAX_LAYERS or desc["n_tokens"] > _XKV_MAX_TOKENS:
+        raise OecpError(OecpStatus.OECP_ERR_CAPACITY, "XKV1 descriptor dimensions exceed safety limits")
+    raw_tail = desc.get("tail_offset_tokens", 0)
+    if raw_tail is None:
+        tail = 0
+    elif type(raw_tail) is int:
+        tail = raw_tail
+    else:
+        raise OecpError(OecpStatus.OECP_ERR_STATE_FORMAT, "invalid XKV1 tail_offset_tokens")
+    if tail < 0 or tail > desc["n_tokens"]:
         raise OecpError(OecpStatus.OECP_ERR_STATE_FORMAT, "invalid XKV1 tail_offset_tokens")
     loop = desc.get("loop")
     if loop is not None:
         if not isinstance(loop, dict) or tail > 0:
             raise OecpError(OecpStatus.OECP_ERR_STATE_FORMAT, "XKV1 looped cache refuses prefix tail handoff")
         for lk in ("start", "end", "count", "window"):
-            if lk not in loop or int(loop[lk]) < 0:
+            if lk not in loop or type(loop[lk]) is not int or loop[lk] < 0:
                 raise OecpError(OecpStatus.OECP_ERR_STATE_FORMAT, f"invalid XKV1 loop.{lk}")
     idx = desc.get("index")
     if idx is not None:
         if not isinstance(idx, dict) or not isinstance(idx.get("layers"), list):
             raise OecpError(OecpStatus.OECP_ERR_STATE_FORMAT, "invalid XKV1 index descriptor")
+        if any(type(x) is not int or x < 0 for x in idx["layers"]):
+            raise OecpError(OecpStatus.OECP_ERR_STATE_FORMAT, "invalid XKV1 index layer id")
+    state_layers = desc.get("state_layers")
+    if state_layers is not None:
+        if not isinstance(state_layers, list) or any(type(x) is not int or x < 0 for x in state_layers):
+            raise OecpError(OecpStatus.OECP_ERR_STATE_FORMAT, "invalid XKV1 state_layers")
 
 
 def _check_tiling(label: str, intervals: list[tuple[int, int]], start: int, end: int) -> None:
@@ -553,6 +600,8 @@ def decode_xkv1_stream(data: bytes) -> dict[str, Any]:
     """Decode and strictly validate an XKV1 Level 2 stream before exposing state."""
     pos = 0
     total = len(data)
+    if total > _XKV_MAX_TOTAL_BYTES:
+        raise OecpError(OecpStatus.OECP_ERR_CAPACITY, f"XKV1 stream size {total} exceeds limit {_XKV_MAX_TOTAL_BYTES}")
     expected_seq = 0
     desc: dict[str, Any] | None = None
     tokens: list[int] | None = None
@@ -562,6 +611,8 @@ def decode_xkv1_stream(data: bytes) -> dict[str, Any]:
     saw_end = False
 
     while pos < total:
+        if expected_seq >= _XKV_MAX_FRAMES:
+            raise OecpError(OecpStatus.OECP_ERR_CAPACITY, f"XKV1 frame count exceeds limit {_XKV_MAX_FRAMES}")
         if total - pos < _XKV_HDR_STRUCT.size:
             raise OecpError(OecpStatus.OECP_ERR_INTEGRITY, "truncated XKV1 frame header")
         magic, ftype, _flags, _resv, seq, stored_crc, plen = _XKV_HDR_STRUCT.unpack_from(data, pos)
@@ -756,6 +807,8 @@ class CxlShmRegion:
             mm.flush(0, CXL_PAGE_BYTES)
         except BaseException:
             os.close(fd)
+            with contextlib.suppress(OSError):
+                p.unlink()
             raise
         return cls(
             p,
@@ -850,15 +903,24 @@ class CxlShmRegion:
     def _fabric_flock(self):
         if fcntl is None:
             raise OecpError(OecpStatus.OECP_ERR_UNSUPPORTED, "cxl_shm requires fcntl")
+        st = os.fstat(self._fd)
+        fkey = (st.st_dev, st.st_ino)
+        with _FABRIC_LOCKS_GUARD:
+            inproc = _FABRIC_LOCKS.setdefault(fkey, threading.Lock())
+        if not inproc.acquire(blocking=False):
+            raise OecpError(OecpStatus.OECP_ERR_BUSY, "cxl_shm fabric lock is held")
         try:
-            fcntl.lockf(self._fd, fcntl.LOCK_EX | fcntl.LOCK_NB, CXL_PAGE_BYTES, 0)
-        except BlockingIOError as exc:
-            raise OecpError(OecpStatus.OECP_ERR_BUSY, "cxl_shm fabric lock is held") from exc
-        try:
-            yield
+            try:
+                fcntl.flock(self._fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise OecpError(OecpStatus.OECP_ERR_BUSY, "cxl_shm fabric lock is held") from exc
+            try:
+                yield
+            finally:
+                with contextlib.suppress(OSError):
+                    fcntl.flock(self._fd, fcntl.LOCK_UN)
         finally:
-            with contextlib.suppress(OSError):
-                fcntl.lockf(self._fd, fcntl.LOCK_UN, CXL_PAGE_BYTES, 0)
+            inproc.release()
 
     def header(self) -> CxlHeaderInfo:
         with self._local_lock:
@@ -893,6 +955,7 @@ class CxlShmRegion:
             if not had_lease:
                 lease_seq += 1
                 _HDR1_STRUCT.pack_into(mm, _OFF_HDR1, epoch, owner_id, lease_seq, cursor, active)
+            wrote_slot_off: int | None = None
             try:
                 free_idx: int | None = None
                 for idx in range(self.max_slots):
@@ -930,6 +993,7 @@ class CxlShmRegion:
                 ecrc = zlib.crc32(slot_body) & 0xFFFFFFFF
                 slot_off = self.dir_offset + free_idx * CXL_SLOT_BYTES
                 mm[slot_off : slot_off + CXL_SLOT_BYTES] = slot_body + struct.pack("<II", ecrc, 0)
+                wrote_slot_off = slot_off
                 self._flush(slot_off, CXL_SLOT_BYTES)
                 last_r, flushes, invals = _HDR2_STRUCT.unpack_from(mm, _OFF_HDR2)
                 _HDR2_STRUCT.pack_into(mm, _OFF_HDR2, last_r, flushes + 1, invals)
@@ -937,6 +1001,10 @@ class CxlShmRegion:
                 _HDR1_STRUCT.pack_into(mm, _OFF_HDR1, new_epoch, next_owner, lease_seq, cursor + aligned_len, active + 1)
                 self._flush(0, CXL_PAGE_BYTES)
             except BaseException:
+                if wrote_slot_off is not None:
+                    mm[wrote_slot_off : wrote_slot_off + CXL_SLOT_BYTES] = b"\x00" * CXL_SLOT_BYTES
+                    with contextlib.suppress(OSError, ValueError):
+                        self._flush(wrote_slot_off, CXL_SLOT_BYTES)
                 if not had_lease:
                     _HDR1_STRUCT.pack_into(mm, _OFF_HDR1, epoch, 0, lease_seq, cursor, active)
                 raise
@@ -981,19 +1049,32 @@ class CxlShmRegion:
             self._flush(0, CXL_PAGE_BYTES)
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
+        return None
+
+
 def _http_json(url: str, payload: dict[str, Any] | None = None, timeout: float = 15.0) -> tuple[int, Any]:
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+        return 0, {"_error": f"refusing unsupported URL: {url!r}"}
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
+    opener = urllib.request.build_opener(_NoRedirectHandler())
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read()
+        with opener.open(req, timeout=timeout) as resp:
+            raw = resp.read(_HTTP_MAX_BYTES + 1)
+            if len(raw) > _HTTP_MAX_BYTES:
+                return 0, {"_error": f"response exceeds {_HTTP_MAX_BYTES} byte limit"}
             try:
                 return resp.status, json.loads(raw)
             except json.JSONDecodeError:
                 return resp.status, {"_raw": raw[:400].decode("utf-8", "replace")}
     except urllib.error.HTTPError as exc:
         with exc:
-            raw = exc.read()
+            raw = exc.read(_HTTP_MAX_BYTES + 1)
+        if len(raw) > _HTTP_MAX_BYTES:
+            return exc.code, {"_error": f"error body exceeds {_HTTP_MAX_BYTES} byte limit"}
         try:
             return exc.code, json.loads(raw)
         except json.JSONDecodeError:
@@ -1207,22 +1288,48 @@ def cli_main(argv: list[str] | None = None) -> int:
 
     args = ap.parse_args(argv)
     if args.cmd == "verify":
-        receipt = verify_oecp_endpoint(args.endpoint, model=args.model, steps=args.steps, timeout=args.timeout)
-        txt = json.dumps(receipt, indent=2, allow_nan=False) + "\n"
-        if args.receipt:
-            Path(args.receipt).write_text(txt, encoding="utf-8")
+        try:
+            receipt = verify_oecp_endpoint(args.endpoint, model=args.model, steps=args.steps, timeout=args.timeout)
+            txt = json.dumps(receipt, indent=2, allow_nan=False) + "\n"
+            if args.receipt:
+                Path(args.receipt).write_text(txt, encoding="utf-8")
+        except (OecpError, ValueError, OSError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
         print(txt, end="")
         return 0 if receipt["verdict"] != "FAIL" else 1
     if args.cmd == "discover":
-        print(json.dumps({"endpoints": discover_oecp_endpoints(args.endpoint, timeout=args.timeout)}, indent=2))
+        try:
+            print(json.dumps({"endpoints": discover_oecp_endpoints(args.endpoint, timeout=args.timeout)}, indent=2))
+        except (OecpError, ValueError, OSError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
         return 0
     if args.cmd == "xkv-verify":
         p = Path(args.path)
-        if os.path.islink(p) or not p.is_file():
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(os.fspath(p), flags)
+        except OSError:
             print(f"ERROR: refusing non-regular XKV1 file {p}", file=sys.stderr)
             return 2
         try:
-            decoded = decode_xkv1_stream(p.read_bytes())
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                print(f"ERROR: refusing non-regular XKV1 file {p}", file=sys.stderr)
+                return 2
+            if st.st_size > _XKV_MAX_TOTAL_BYTES:
+                print(f"ERROR: XKV1 file exceeds {_XKV_MAX_TOTAL_BYTES} bytes", file=sys.stderr)
+                return 2
+            fh = os.fdopen(fd, "rb")
+            fd = -1
+        finally:
+            if fd >= 0:
+                os.close(fd)
+        with fh:
+            raw_xkv = fh.read(_XKV_MAX_TOTAL_BYTES + 1)
+        try:
+            decoded = decode_xkv1_stream(raw_xkv)
         except OecpError as exc:
             print(json.dumps(exc.to_dict(), indent=2), file=sys.stderr)
             return 1
@@ -1232,7 +1339,7 @@ def cli_main(argv: list[str] | None = None) -> int:
     if args.cmd == "gguf-facts":
         try:
             print(json.dumps(gguf_oecp_facts(args.path), indent=2))
-        except ValueError as exc:
+        except (OecpError, ValueError, OSError) as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
             return 2
         return 0

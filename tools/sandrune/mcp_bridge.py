@@ -454,7 +454,7 @@ def _read_stdio_jsonrpc_message(stream: Any, max_bytes: int = MCP_MAX_WIRE_BYTES
 
 
 def _init_params() -> dict[str, Any]:
-    return {"protocolVersion": MCP_PROTOCOL_VERSION, "capabilities": {}, "clientInfo": {"name": "sandrunes", "version": "0.9.1"}}
+    return {"protocolVersion": MCP_PROTOCOL_VERSION, "capabilities": {}, "clientInfo": {"name": "sandrunes", "version": "0.10.3"}}
 
 
 def _extract_rpc_result(msg: dict[str, Any]) -> Any:
@@ -488,7 +488,7 @@ class _StdioSession:
         self._closed = False
         self._initialized = False
         self._next_id = 2
-        self._queue: queue.Queue[tuple[dict[str, Any] | None, BaseException | None]] = queue.Queue()
+        self._queue: queue.Queue[tuple[dict[str, Any] | None, BaseException | None]] = queue.Queue(maxsize=1024)
         self._proc = subprocess.Popen(
             entry["command"],
             env=child_env,
@@ -511,7 +511,13 @@ class _StdioSession:
             except Exception as exc:  # noqa: silent-swallow
                 self._queue.put((None, exc))
                 return
-            self._queue.put((msg, None))
+            if isinstance(msg, dict) and "id" not in msg and "method" in msg:
+                continue
+            try:
+                self._queue.put_nowait((msg, None))
+            except queue.Full:
+                self._closed = True
+                return
 
     def is_alive(self) -> bool:
         return not self._closed and self._proc.poll() is None
@@ -578,8 +584,10 @@ class _StdioSession:
                 self._fail_and_close(f"MCP stdio server {self._name!r} timed out", secrets_list, as_timeout=True)
             if exc is not None:
                 self._fail_and_close(exc, secrets_list, as_dead=dead_on_eof and _is_eof_error(exc))
-            if isinstance(msg, dict) and msg.get("id") == expected_id:
-                return msg
+            if isinstance(msg, dict):
+                mid = msg.get("id")
+                if type(mid) is int and mid == expected_id:
+                    return msg
 
     def _initialize_locked(self, deadline: float, secrets_list: list[str]) -> None:
         try:
@@ -609,8 +617,8 @@ class _StdioSession:
         if rem <= 0 or not self._lock.acquire(timeout=rem):
             raise TimeoutError(_safe_error_text(f"MCP stdio server {self._name!r} timed out", secrets_list, 300))
         try:
-            if self._closed:
-                raise _DeadSessionError("MCP stdio session closed")
+            if self._closed or self._proc.poll() is not None:
+                self._fail_and_close("MCP stdio session closed", secrets_list, as_dead=True)
             if not self._initialized:
                 self._initialize_locked(deadline, secrets_list)
             else:
@@ -621,7 +629,7 @@ class _StdioSession:
                 self._write_json_locked({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
             except (BrokenPipeError, OSError, ValueError) as exc:
                 self._fail_and_close(exc, secrets_list, as_dead=True)
-            msg = self._recv_for_id_locked(req_id, deadline, secrets_list, dead_on_eof=True)
+            msg = self._recv_for_id_locked(req_id, deadline, secrets_list, dead_on_eof=(method != "tools/call"))
             try:
                 return _extract_rpc_result(msg)
             except Exception as exc:  # noqa: silent-swallow
