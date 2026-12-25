@@ -2158,7 +2158,9 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
         device->subgroup_size_control && device->subgroup_min_size <= 32 &&
         n_rows >= 64 && (hsk == 64 || hsk == 128) && hsv == hsk &&
         ((k_type == GGML_TYPE_F16 && v_type == GGML_TYPE_F16) ||
-         (k_type == GGML_TYPE_Q8_0 && v_type == GGML_TYPE_Q8_0))) {
+         (k_type == GGML_TYPE_Q8_0 && v_type == GGML_TYPE_Q8_0) ||
+         (k_type == GGML_TYPE_Q4_0 && v_type == GGML_TYPE_Q4_0) ||
+         (k_type == GGML_TYPE_IQ4_NL && v_type == GGML_TYPE_IQ4_NL))) {
         result.subgroup_size = 32;
         result.row_split = 2;
         result.workgroup_size = 64;
@@ -9495,9 +9497,10 @@ struct ggml_vk_tier13_stats {
 };
 
 struct ggml_vk_tier13_device_state {
-    bool tc_select_enabled = false;
-    bool fp8_guard_enabled = false;
-    bool autotune_loaded   = false;
+    bool tc_select_enabled   = false;
+    bool fp8_guard_enabled   = false;
+    bool autotune_loaded     = false;
+    bool fa_autotune_enabled = true;
     ggml_vk_tc::tc_device_caps tc_caps {};
     ggml_vk_fp8::device_caps_t fp8_caps {};
     std::string vendor_slug;
@@ -9793,6 +9796,9 @@ static void ggml_vk_tier13_init_device(
                 db_path.c_str(), err.c_str());
         }
     }
+
+    const char * fa_at_disable = std::getenv("GGML_VK_DISABLE_FA_AUTOTUNE");
+    state->fa_autotune_enabled = !(fa_at_disable != nullptr && fa_at_disable[0] == '1' && fa_at_disable[1] == '\0');
 
     if (state->tc_select_enabled || state->fp8_guard_enabled || state->autotune_loaded) {
         std::lock_guard<std::mutex> lock(g_vk_tier13_mtx);
@@ -10119,6 +10125,63 @@ static const char * ggml_vk_tier13_query_mmv(
             hit->speedup_pct);
     }
     return hit->config.pipeline_name.empty() ? nullptr : hit->config.pipeline_name.c_str();
+}
+
+static ggml_vk_autotune::fa_dispatch_override ggml_vk_tier13_query_fa_override(
+        const vk_device &           device,
+        const vk_fa_tuning_params & cur,
+        ggml_type                   k_type,
+        ggml_type                   v_type,
+        uint32_t                    n_rows,
+        uint32_t                    n_kv,
+        uint32_t                    hsk,
+        bool                        is_short_q_agx,
+        uint32_t                    default_split_k,
+        uint32_t                    max_split_k) {
+    ggml_vk_autotune::fa_dispatch_override out {};
+    out.block_rows = cur.block_rows;
+    out.block_cols = cur.block_cols;
+    out.split_k    = default_split_k;
+
+    const auto state = ggml_vk_tier13_get_state(device->idx);
+    if (!state || !state->autotune_loaded || !state->fa_autotune_enabled) {
+        return out;
+    }
+
+    const bool is_hk = ggml_vk_is_honeykrisp(device->driver_id);
+    out = ggml_vk_autotune::select_fa_dispatch_override(
+        state->autotune_db,
+        state->vendor_slug,
+        state->device_id_hex,
+        state->driver_version_str,
+        ggml_type_name(k_type),
+        ggml_type_name(v_type),
+        static_cast<int64_t>(n_rows),
+        static_cast<int64_t>(n_kv),
+        static_cast<int64_t>(hsk),
+        cur.path == FA_COOPMAT1,
+        cur.path == FA_COOPMAT2,
+        is_hk,
+        is_short_q_agx,
+        cur.block_rows,
+        cur.block_cols,
+        cur.row_split,
+        default_split_k,
+        max_split_k,
+        &state->autotune_counters);
+
+    if (out.hit && (out.tile_overridden || (out.split_k_valid && out.split_k != default_split_k))) {
+        const std::string key = "atfa:" + std::string(ggml_type_name(k_type)) + ":" +
+                                std::string(ggml_type_name(v_type)) + ":" +
+                                std::to_string(n_rows) + "x" + std::to_string(n_kv) + "x" + std::to_string(hsk);
+        if (ggml_vk_tier13_log_once(state, key)) {
+            GGML_LOG_INFO("ggml_vulkan: KV-09 SANDRUNE_AUTOTUNE_DB apply FA Br=%u->%u Bc=%u->%u split_k=%u->%u kv=%s/%s shape=%ux%ux%u\n",
+                cur.block_rows, out.block_rows, cur.block_cols, out.block_cols,
+                default_split_k, out.split_k,
+                ggml_type_name(k_type), ggml_type_name(v_type), n_rows, n_kv, hsk);
+        }
+    }
+    return out;
 }
 
 vk_device ggml_vk_get_device(size_t idx) {
@@ -17234,6 +17297,32 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         aligned = fa_aligned(tuning_params);
     }
 
+    // KV-09: Fail-closed FlashAttention autotune DB tile override (guarded by device shmem support).
+    ggml_vk_autotune::fa_dispatch_override fa_at_override {};
+    if (!use_sparse && !use_prokv && fp8.mode == FA_FP8_NONE && !tuning_params.flip) {
+        fa_at_override = ggml_vk_tier13_query_fa_override(
+            ctx->device, tuning_params, k_type_eff, v_type_eff,
+            N, KV, HSK, N <= max_gqa, 1u, 32u);
+        if (fa_at_override.tile_overridden) {
+            vk_fa_tuning_params cand = tuning_params;
+            cand.block_rows = fa_at_override.block_rows;
+            cand.block_cols = fa_at_override.block_cols;
+            bool shmem_ok = false;
+            if (cand.path == FA_SCALAR) {
+                shmem_ok = ggml_vk_flash_attn_scalar_shmem_support(ctx->device, cand, HSK, HSV, f32acc, k_type_eff, v_type_eff);
+            } else if (cand.path == FA_COOPMAT1) {
+                shmem_ok = ggml_vk_flash_attn_coopmat_shmem_support(ctx->device, cand, HSK, HSV, f32acc, k_type_eff, v_type_eff);
+            } else if (cand.path == FA_COOPMAT2) {
+                shmem_ok = true;
+            }
+            if (shmem_ok) {
+                tuning_params = cand;
+                alignment = tuning_params.block_cols;
+                aligned = fa_aligned(tuning_params);
+            }
+        }
+    }
+
     // Need to use the coopmat2 variant that clamps loads when HSK/HSV aren't sufficiently aligned.
     if (((HSK | HSV) % 16) != 0 && tuning_params.path == FA_COOPMAT2) {
         aligned = false;
@@ -17374,6 +17463,10 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         if (total_wgs_no_split < shader_core_count * 2) {
             split_k = shader_core_count * 2 / total_wgs_no_split;
         }
+    }
+
+    if (!use_sparse && fa_at_override.split_k_valid && !xe_fa_opt) {
+        split_k = fa_at_override.split_k;
     }
 
     if (!use_sparse && split_k > 1 && N <= max_gqa &&
