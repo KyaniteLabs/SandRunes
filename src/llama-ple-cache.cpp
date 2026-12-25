@@ -4,6 +4,7 @@
 #include "llama-impl.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cinttypes>
 #include <cstdio>
@@ -11,6 +12,7 @@
 #include <limits>
 #include <mutex>
 #include <stdexcept>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -439,8 +441,178 @@ struct llama_ple_cache::impl {
             }
         }
 
-        std::lock_guard<std::mutex> lock(mtx);
         uint8_t * out_base = static_cast<uint8_t *>(dst);
+
+#if defined(__APPLE__) || defined(__linux__)
+        // Parallel sorted qd=16 path for multi-row prefill batches (n_rows_req > 2).
+        // Single/two-token decode keeps the zero-allocation fast path below.
+        if (n_rows_req > 2) {
+            constexpr size_t PLE_INVALID_REQ = std::numeric_limits<size_t>::max();
+            struct ple_unique_miss {
+                uint64_t file_off;
+                uint64_t row_id;
+                size_t   head_req_idx;
+                uint32_t req_count;
+            };
+
+            std::vector<ple_unique_miss> unique_misses;
+            std::vector<size_t> next_req;
+            std::unordered_map<uint64_t, size_t> miss_map;
+
+            // Phase 1 (under mtx): satisfy LRU hits directly and deduplicate misses.
+            std::unique_lock<std::mutex> lock(mtx);
+            for (size_t i = 0; i < n_rows_req; ++i) {
+                const int64_t raw_id = static_cast<int64_t>(row_ids[i]);
+                uint64_t row_id = 0;
+                if (raw_id < 0 || static_cast<uint64_t>(raw_id) >= n_rows) {
+                    if (reject_out_of_range) {
+                        return false;
+                    }
+                    ++clamped_rows;
+                    row_id = raw_id < 0 ? 0 : (n_rows - 1);
+                } else {
+                    row_id = static_cast<uint64_t>(raw_id);
+                }
+
+                uint8_t * dst_row = out_base + i * row_bytes;
+                if (capacity_rows > 0) {
+                    const auto it = index.find(row_id);
+                    if (it != index.end()) {
+                        const uint32_t slot = it->second;
+                        move_to_front(slot);
+                        const size_t pool_off = static_cast<size_t>(slot) * row_bytes;
+                        GGML_ASSERT(pool_off + row_bytes <= pool.size());
+                        std::memcpy(dst_row, pool.data() + pool_off, row_bytes);
+                        ++hits;
+                        continue;
+                    }
+                }
+
+                if (next_req.empty()) {
+                    next_req.assign(n_rows_req, PLE_INVALID_REQ);
+                    unique_misses.reserve(n_rows_req - i);
+                    miss_map.reserve(n_rows_req - i);
+                }
+
+                const auto mit = miss_map.find(row_id);
+                if (mit != miss_map.end()) {
+                    ple_unique_miss & um = unique_misses[mit->second];
+                    next_req[i]     = um.head_req_idx;
+                    um.head_req_idx = i;
+                    ++um.req_count;
+                } else {
+                    const size_t m_idx = unique_misses.size();
+                    unique_misses.push_back({ row_file_offset(row_id), row_id, i, 1u });
+                    miss_map.emplace(row_id, m_idx);
+                }
+            }
+
+            if (unique_misses.empty()) {
+                return true;
+            }
+            lock.unlock();
+
+            // Phase 2 (lock-free): sort ascending by file offset for NVMe locality and pread in parallel.
+            std::sort(unique_misses.begin(), unique_misses.end(),
+                    [](const ple_unique_miss & a, const ple_unique_miss & b) {
+                        return a.file_off < b.file_off;
+                    });
+
+            const size_t n_unique = unique_misses.size();
+            std::atomic<bool> io_ok{ true };
+
+            if (n_unique >= 4) {
+                const size_t hw = std::max<size_t>(2, static_cast<size_t>(std::thread::hardware_concurrency()));
+                const size_t n_workers = std::min<size_t>({ n_unique / 2, static_cast<size_t>(16), hw });
+                std::atomic<size_t> next_idx{ 0 };
+
+                auto worker = [&]() {
+                    while (io_ok.load(std::memory_order_relaxed)) {
+                        const size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
+                        if (idx >= n_unique) {
+                            break;
+                        }
+                        const ple_unique_miss & um = unique_misses[idx];
+                        uint8_t * slot_ptr = out_base + um.head_req_idx * row_bytes;
+                        if (!ple_pread_exact(fd, um.file_off, slot_ptr, row_bytes)) {
+                            io_ok.store(false, std::memory_order_relaxed);
+                            break;
+                        }
+                    }
+                };
+
+                std::vector<std::thread> threads;
+                threads.reserve(n_workers > 1 ? (n_workers - 1) : 0);
+                for (size_t w = 1; w < n_workers; ++w) {
+                    threads.emplace_back(worker);
+                }
+                worker();
+                for (auto & th : threads) {
+                    th.join();
+                }
+            } else {
+                for (size_t idx = 0; idx < n_unique; ++idx) {
+                    const ple_unique_miss & um = unique_misses[idx];
+                    uint8_t * slot_ptr = out_base + um.head_req_idx * row_bytes;
+                    if (!ple_pread_exact(fd, um.file_off, slot_ptr, row_bytes)) {
+                        io_ok.store(false, std::memory_order_relaxed);
+                        break;
+                    }
+                }
+            }
+
+#if defined(__linux__)
+            const uint64_t ps_u64 = static_cast<uint64_t>(page_size);
+            if (ps_u64 > 0) {
+                std::vector<std::pair<uint64_t, uint64_t>> miss_pages;
+                miss_pages.reserve(n_unique);
+                for (size_t idx = 0; idx < n_unique; ++idx) {
+                    const uint64_t off = unique_misses[idx].file_off;
+                    const uint64_t adv_beg = (off / ps_u64) * ps_u64;
+                    const uint64_t raw_end = off + static_cast<uint64_t>(row_bytes);
+                    const uint64_t adv_end = raw_end <= std::numeric_limits<uint64_t>::max() - (ps_u64 - 1)
+                        ? ((raw_end + ps_u64 - 1) / ps_u64) * ps_u64
+                        : file_size;
+                    miss_pages.emplace_back(adv_beg, std::min<uint64_t>(adv_end, file_size));
+                }
+                ple_fadvise_dontneed_ranges(fd, miss_pages, page_size);
+            }
+#endif
+
+            if (!io_ok.load(std::memory_order_relaxed)) {
+                return false;
+            }
+
+            // Phase 3 (re-acquire mtx): scatter duplicate rows and insert unique misses into LRU.
+            lock.lock();
+            for (size_t idx = 0; idx < n_unique; ++idx) {
+                const ple_unique_miss & um = unique_misses[idx];
+                const uint8_t * slot_ptr = out_base + um.head_req_idx * row_bytes;
+
+                for (size_t req_i = next_req[um.head_req_idx]; req_i != PLE_INVALID_REQ; req_i = next_req[req_i]) {
+                    std::memcpy(out_base + req_i * row_bytes, slot_ptr, row_bytes);
+                }
+
+                if (capacity_rows > 0) {
+                    const auto it = index.find(um.row_id);
+                    if (it != index.end()) {
+                        // A concurrent thread inserted this row while mtx was unlocked.
+                        move_to_front(it->second);
+                    } else {
+                        insert_row(um.row_id, slot_ptr);
+                    }
+                    misses += 1;
+                    hits   += static_cast<uint64_t>(um.req_count - 1u);
+                } else {
+                    misses += static_cast<uint64_t>(um.req_count);
+                }
+                bytes_read += static_cast<uint64_t>(row_bytes);
+            }
+            return true;
+        }
+#endif
+
+        std::lock_guard<std::mutex> lock(mtx);
 
 #if defined(__linux__)
         std::vector<std::pair<uint64_t, uint64_t>> miss_pages;

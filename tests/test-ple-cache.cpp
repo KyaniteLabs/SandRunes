@@ -13,15 +13,24 @@
 
 #include "llama-ple-cache.h"
 
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <limits>
+#include <random>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
+
+#if defined(__APPLE__) || defined(__linux__)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 namespace fs = std::filesystem;
 
@@ -257,6 +266,173 @@ int main() {
             threw = true;
         }
         check(threw, "constructor throws when table extends past shard EOF");
+    }
+
+    // 7. Duplicate-row parallel gather bit-exactness (hits + deduplicated misses)
+    {
+        const size_t cap_bytes = 16 * kRowBytes;
+        llama_ple_cache cache("per_layer_token_embd.weight", shard.string(),
+                              kHeaderBytes, kNRows, kRowBytes, cap_bytes, /*log_lifecycle=*/ false);
+        // Pre-warm rows 2 and 9 so batch mixes LRU hits and parallel deduplicated misses.
+        std::vector<int32_t> warm = { 2, 9 };
+        std::vector<uint8_t> warm_buf(warm.size() * kRowBytes);
+        check(cache.gather_rows(warm.data(), warm.size(), warm_buf.data(), true), "dup warm ok");
+
+        std::vector<int32_t> dup_ids;
+        dup_ids.reserve(128);
+        for (int i = 0; i < 128; ++i) {
+            dup_ids.push_back(static_cast<int32_t>((i * 7 + (i % 5)) % static_cast<int>(kNRows)));
+        }
+        // Guarantee repeated misses and repeated pre-warmed hits in unsorted file-offset order.
+        dup_ids[0] = 31;
+        dup_ids[1] = 2;
+        dup_ids[2] = 31;
+        dup_ids[3] = 0;
+        dup_ids[4] = 9;
+        dup_ids[5] = 0;
+        std::vector<uint8_t> dup_got(dup_ids.size() * kRowBytes, 0xCC);
+        check(cache.gather_rows(dup_ids.data(), dup_ids.size(), dup_got.data(), true), "dup parallel gather ok");
+        check(rows_match(table, dup_got, dup_ids, kRowBytes, kNRows, false), "dup parallel gather bit-exact");
+
+        // Uncached duplicate-row batch (> 2 rows, >= 4 unique misses -> exercises parallel workers).
+        llama_ple_cache uncached("per_layer_token_embd.weight", shard.string(),
+                                 kHeaderBytes, kNRows, kRowBytes, 0, /*log_lifecycle=*/ false);
+        std::vector<uint8_t> uncached_got(dup_ids.size() * kRowBytes, 0xEE);
+        check(uncached.gather_rows(dup_ids.data(), dup_ids.size(), uncached_got.data(), true),
+              "dup uncached parallel gather ok");
+        check(rows_match(table, uncached_got, dup_ids, kRowBytes, kNRows, false),
+              "dup uncached parallel gather bit-exact");
+        check(uncached.stats().misses == dup_ids.size(), "dup uncached counts all requests as misses");
+    }
+
+    // 8. Multi-thread concurrent gather_rows safety (shared LRU under contention)
+    {
+        const size_t cap_bytes = 8 * kRowBytes; // tight cap forces concurrent evictions + races
+        llama_ple_cache cache("per_layer_token_embd.weight", shard.string(),
+                              kHeaderBytes, kNRows, kRowBytes, cap_bytes, /*log_lifecycle=*/ false);
+        constexpr int kThreads = 8;
+        constexpr int kIters   = 16;
+        std::atomic<int> thread_failures{ 0 };
+        std::vector<std::thread> workers;
+        workers.reserve(kThreads);
+        for (int t = 0; t < kThreads; ++t) {
+            workers.emplace_back([&, t]() {
+                std::mt19937 rng(0xC0FFEEu + static_cast<uint32_t>(t) * 97u);
+                std::uniform_int_distribution<int32_t> dist(0, static_cast<int32_t>(kNRows - 1));
+                for (int it = 0; it < kIters; ++it) {
+                    const size_t batch_n = 16 + static_cast<size_t>((t + it) % 17);
+                    std::vector<int32_t> ids(batch_n);
+                    for (size_t j = 0; j < batch_n; ++j) {
+                        ids[j] = dist(rng);
+                    }
+                    std::vector<uint8_t> got(batch_n * kRowBytes);
+                    if (!cache.gather_rows(ids.data(), ids.size(), got.data(), true) ||
+                        !rows_match(table, got, ids, kRowBytes, kNRows, false)) {
+                        thread_failures.fetch_add(1, std::memory_order_relaxed);
+                        break;
+                    }
+                }
+            });
+        }
+        for (auto & th : workers) {
+            th.join();
+        }
+        check(thread_failures.load() == 0, "multi-thread concurrent gather_rows bit-exact");
+        check(cache.stats().cached_rows <= cache.capacity_rows(),
+              "multi-thread concurrent gather_rows respects LRU capacity");
+    }
+
+    // 9. Multi-row prefill benchmark (6,144 random rows: single-thread vs parallel sorted qd=16)
+    {
+        constexpr uint64_t kBenchNRows    = 16384;
+        constexpr size_t   kBenchRowBytes = 4096; // 64 MiB shard
+        constexpr size_t   kBenchBatch    = 6144;
+
+        const fs::path bench_path = tmp_dir / "ple_bench_shard.bin";
+        {
+#if defined(__APPLE__) || defined(__linux__)
+            // Bypass page cache on write so the benchmark measures real uncached storage I/O.
+            const int wfd = ::open(bench_path.string().c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            check(wfd >= 0, "bench shard open ok");
+            if (wfd >= 0) {
+#if defined(__APPLE__)
+                (void) ::fcntl(wfd, F_NOCACHE, 1);
+#endif
+                std::vector<uint8_t> chunk(256 * kBenchRowBytes);
+                for (uint64_t base = 0; base < kBenchNRows; base += 256) {
+                    for (uint64_t j = 0; j < 256; ++j) {
+                        const uint64_t r = base + j;
+                        uint8_t * dst = chunk.data() + static_cast<size_t>(j) * kBenchRowBytes;
+                        const uint8_t tag = static_cast<uint8_t>((r * 31u + 17u) & 0xFFu);
+                        std::memset(dst, tag, kBenchRowBytes);
+                        std::memcpy(dst, &r, sizeof(r));
+                    }
+                    const ssize_t n = ::write(wfd, chunk.data(), chunk.size());
+                    if (n != static_cast<ssize_t>(chunk.size())) {
+                        check(false, "bench shard write ok");
+                        break;
+                    }
+                }
+                (void) ::fsync(wfd);
+#if defined(__linux__)
+                (void) ::posix_fadvise(wfd, 0, 0, POSIX_FADV_DONTNEED);
+#endif
+                ::close(wfd);
+            }
+#else
+            FILE * fp = std::fopen(bench_path.string().c_str(), "wb");
+            check(fp != nullptr, "bench shard open ok");
+            if (fp != nullptr) {
+                std::vector<uint8_t> row(kBenchRowBytes);
+                for (uint64_t r = 0; r < kBenchNRows; ++r) {
+                    const uint8_t tag = static_cast<uint8_t>((r * 31u + 17u) & 0xFFu);
+                    std::memset(row.data(), tag, row.size());
+                    std::memcpy(row.data(), &r, sizeof(r));
+                    if (std::fwrite(row.data(), 1, row.size(), fp) != row.size()) {
+                        check(false, "bench shard write ok");
+                        break;
+                    }
+                }
+                std::fclose(fp);
+            }
+#endif
+        }
+
+        std::mt19937 rng(0x5A1D0005u);
+        std::uniform_int_distribution<int32_t> dist(0, static_cast<int32_t>(kBenchNRows - 1));
+        std::vector<int32_t> bench_ids(kBenchBatch);
+        for (size_t i = 0; i < kBenchBatch; ++i) {
+            bench_ids[i] = dist(rng);
+        }
+
+        // Use uncached mode (cache_cap_bytes = 0) so both measurements test raw storage gather I/O.
+        llama_ple_cache bench_cache("bench.ple", bench_path.string(),
+                                    0, kBenchNRows, kBenchRowBytes, 0, /*log_lifecycle=*/ false);
+        std::vector<uint8_t> seq_buf(kBenchBatch * kBenchRowBytes);
+        std::vector<uint8_t> par_buf(kBenchBatch * kBenchRowBytes);
+
+        const auto t0 = std::chrono::steady_clock::now();
+        bool seq_ok = true;
+        for (size_t i = 0; i < kBenchBatch; ++i) {
+            if (!bench_cache.gather_rows(&bench_ids[i], 1, seq_buf.data() + i * kBenchRowBytes, true)) {
+                seq_ok = false;
+                break;
+            }
+        }
+        const auto t1 = std::chrono::steady_clock::now();
+        const bool par_ok = bench_cache.gather_rows(bench_ids.data(), bench_ids.size(), par_buf.data(), true);
+        const auto t2 = std::chrono::steady_clock::now();
+
+        check(seq_ok, "bench single-thread gather ok");
+        check(par_ok, "bench parallel sorted qd=16 gather ok");
+        check(std::memcmp(seq_buf.data(), par_buf.data(), seq_buf.size()) == 0,
+              "bench parallel sorted qd=16 matches single-thread bit-exactly");
+
+        const double seq_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        const double par_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
+        const double speedup = par_ms > 0.0 ? (seq_ms / par_ms) : 0.0;
+        std::printf("test-ple-cache bench (6144 random 4 KiB rows, mode=%s): single-thread=%.2f ms, parallel-sorted-qd16=%.2f ms (%.2fx)\n",
+                    bench_cache.direct_io_mode(), seq_ms, par_ms, speedup);
     }
 
     fs::remove_all(tmp_dir, ec);

@@ -1634,6 +1634,7 @@ void process_shaders() {
             defines["GDN_REPLAY"] = "1";
         }
         string_to_spv("gated_delta_net_f32_f16", "gated_delta_net_cm_f16.comp", defines, true, true, false, false, replay ? "_rep" : "");
+        string_to_spv("gated_delta_net_f32_f16_8x8", "gated_delta_net_cm_f16_8x8.comp", defines, true, true, false, false, replay ? "_rep" : "");
     }
 #endif
 
