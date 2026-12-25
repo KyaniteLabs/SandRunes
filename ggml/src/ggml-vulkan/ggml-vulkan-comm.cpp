@@ -187,6 +187,32 @@ static bool ggml_vk_comm_wait_submitted(ggml_backend_vk_comm_context * comm, uin
 }
 
 // signals go[i] once all peers of i are done; false on stop
+// a lost peer counts as done, so the others are not left waiting on it
+static bool ggml_vk_comm_bridge_done(const vk_comm_device & p, uint64_t r, uint64_t & seen) {
+    const vk_device & dev = p.ctx->device;
+    if (!dev->device_lost) {
+        try {
+            seen = dev->device.getSemaphoreCounterValue(p.bridge.done);
+            return seen >= r;
+        } catch (vk::DeviceLostError &) {
+            ggml_vk_set_device_lost(dev);
+        }
+    }
+    return true;
+}
+
+static void ggml_vk_comm_bridge_go(const vk_comm_device & d, uint64_t r) {
+    const vk_device & dev = d.ctx->device;
+    if (dev->device_lost) {
+        return;
+    }
+    try {
+        dev->device.signalSemaphore({ d.bridge.go, r });
+    } catch (vk::DeviceLostError &) {
+        ggml_vk_set_device_lost(dev);
+    }
+}
+
 static bool ggml_vk_comm_bridge_release(ggml_backend_vk_comm_context * comm, uint64_t r, std::vector<uint64_t> & seen, std::vector<bool> & sent) {
     using clock = std::chrono::steady_clock;
     const size_t n = comm->devs.size();
@@ -201,15 +227,12 @@ static bool ggml_vk_comm_bridge_release(ggml_backend_vk_comm_context * comm, uin
             bool ready = true;
             for (size_t j = 0; j < n && ready; j++) {
                 if (j != i && seen[j] < r) {
-                    const vk_comm_device & p = comm->devs[j];
-                    seen[j] = p.ctx->device->device.getSemaphoreCounterValue(p.bridge.done);
-                    ready   = seen[j] >= r;
+                    ready   = ggml_vk_comm_bridge_done(comm->devs[j], r, seen[j]);
                     pending = ready ? pending : j;
                 }
             }
             if (ready) {
-                const vk_comm_device & d = comm->devs[i];
-                d.ctx->device->device.signalSemaphore({ d.bridge.go, r });
+                ggml_vk_comm_bridge_go(comm->devs[i], r);
                 sent[i] = true;
                 left--;
             }
@@ -223,10 +246,14 @@ static bool ggml_vk_comm_bridge_release(ggml_backend_vk_comm_context * comm, uin
         }
         const vk_comm_device &      p = comm->devs[pending];
         const vk::SemaphoreWaitInfo wi{ {}, 1, &p.bridge.done, &r };
-        while (p.ctx->device->device.waitSemaphores(wi, 100'000'000) != vk::Result::eSuccess) {
-            if (comm->stop.load()) {
-                return false;
+        try {
+            while (!p.ctx->device->device_lost && p.ctx->device->device.waitSemaphores(wi, 100'000'000) != vk::Result::eSuccess) {
+                if (comm->stop.load()) {
+                    return false;
+                }
             }
+        } catch (vk::DeviceLostError &) {
+            ggml_vk_set_device_lost(p.ctx->device);
         }
     }
 }
@@ -523,6 +550,9 @@ bool ggml_backend_vk_comm_allreduce_tensor(void * comm_ctx, ggml_tensor ** tenso
             return false;
         }
         const ggml_backend_vk_context * ctx = comm->devs[i].ctx;
+        if (ctx->device->device_lost) {
+            return false;
+        }
         if (!ctx->compute_ctx.expired() && !ctx->compute_ctx.lock()->out_memcpys.empty()) {
             return false;
         }
