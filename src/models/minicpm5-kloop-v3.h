@@ -50,6 +50,7 @@ enum class KloopFormat : uint8_t {
     KLOP_V2    = 3, // "KLOP" + LE u32 2
     KLOP_V3    = 4, // "KLOP" + LE u32 3
     KLOP_OTHER = 5, // "KLOP" + other version
+    KLOP_V4    = 6, // "KLOP" + LE u32 4 (handled by kloop_v2_loader.hpp)
 };
 
 enum class MixerDecayMode : uint32_t {

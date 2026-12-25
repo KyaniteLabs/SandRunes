@@ -1,4 +1,5 @@
 #include "dory2_cond_hoist.hpp"
+#include "ggml-backend.h"
 
 #include <cmath>
 #include <cstdio>
@@ -144,6 +145,10 @@ int main() {
         n_embd, n_cond, adapter_rank, true,
         cond_up, cond_down, entry_gamma, entry_beta, exit_gate, empty_lin, lws, bad),
         "reject missing input_mix");
+
+    // Public capability helper must fail closed on null buffer handle without dereferencing.
+    check_true(!ggml_backend_buffer_supports_get_tensor(nullptr),
+        "ggml_backend_buffer_supports_get_tensor(nullptr) returns false");
 
     std::printf("test-dory2-cond-hoist: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

@@ -351,6 +351,9 @@ KloopFormat detect_kloop_format(const uint8_t * data, size_t len, uint32_t * out
         if (ver == 3u) {
             return KloopFormat::KLOP_V3;
         }
+        if (ver == 4u) {
+            return KloopFormat::KLOP_V4;
+        }
         return KloopFormat::KLOP_OTHER;
     }
     return KloopFormat::UNKNOWN;

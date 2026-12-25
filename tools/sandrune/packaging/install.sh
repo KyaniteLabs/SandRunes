@@ -531,7 +531,8 @@ fi
 rm -rf "$PREV_DIR"
 
 ln -s "$DEST" "$NEXT_LINK"
-mv -f "$NEXT_LINK" "$CURRENT_LINK"
+# Rename the symlink itself, never move it into its directory target.
+python3 -c 'import os, sys; os.replace(sys.argv[1], sys.argv[2])' "$NEXT_LINK" "$CURRENT_LINK"
 
 cat > "${BIN_DIR}/sandrunes" <<EOF
 #!/bin/sh
