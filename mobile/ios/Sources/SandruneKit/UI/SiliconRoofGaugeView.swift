@@ -173,14 +173,14 @@ public struct SiliconRoofGaugeView: View {
                 ctx.fill(path, with: .color(fill))
                 ctx.stroke(path, with: .color(crest), lineWidth: 1.15)
             }
-            let dunes: [(Double, Double, Double, Double, Color, Color)] = theme.isDark
-                ? [(0.62, h * 0.11, 2.1, 0.35, theme.duneUmber.opacity(0.65), theme.euvCyan.opacity(0.24)),
-                   (0.76, h * 0.09, 2.6, 1.95, theme.surface.opacity(0.78), theme.euvCyan.opacity(0.28)),
-                   (0.89, h * 0.06, 3.0, 3.70, theme.surfaceHi.opacity(0.86), theme.accentCopper.opacity(0.36))]
-                : [(0.62, h * 0.11, 2.1, 0.35, theme.surfaceWell.opacity(0.65), theme.surface.opacity(0.85)),
-                   (0.76, h * 0.09, 2.6, 1.95, theme.surfaceWell.opacity(0.78), theme.euvCyan.opacity(0.24)),
-                   (0.89, h * 0.06, 3.0, 3.70, theme.surfaceHi.opacity(0.86), theme.roofVerified.opacity(0.28))]
-            for (bf, a, f, p, fl, cr) in dunes { drawDune(bf, a, f, p, fl, cr) }
+            typealias DuneSpec = (Double, Double, Double, Double, Color, Color)
+            let darkDunes: [DuneSpec] = [(0.62, h * 0.11, 2.1, 0.35, theme.duneUmber.opacity(0.65), theme.euvCyan.opacity(0.24)),
+                (0.76, h * 0.09, 2.6, 1.95, theme.surface.opacity(0.78), theme.euvCyan.opacity(0.28)),
+                (0.89, h * 0.06, 3.0, 3.70, theme.surfaceHi.opacity(0.86), theme.accentCopper.opacity(0.36))]
+            let lightDunes: [DuneSpec] = [(0.62, h * 0.11, 2.1, 0.35, theme.surfaceWell.opacity(0.65), theme.surface.opacity(0.85)),
+                (0.76, h * 0.09, 2.6, 1.95, theme.surfaceWell.opacity(0.78), theme.euvCyan.opacity(0.24)),
+                (0.89, h * 0.06, 3.0, 3.70, theme.surfaceHi.opacity(0.86), theme.roofVerified.opacity(0.28))]
+            for (bf, a, f, p, fl, cr) in (theme.isDark ? darkDunes : lightDunes) { drawDune(bf, a, f, p, fl, cr) }
 
             let sx = max(4.0, min(w - 12.0, Double(busStartX)))
             let ex = max(sx + 8.0, min(w - 4.0, Double(busEndX)))
