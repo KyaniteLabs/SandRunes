@@ -22,6 +22,7 @@ class TestOciPackaging(unittest.TestCase):
         self.assertGreaterEqual(df.count("-DGGML_NATIVE=OFF"), 4)
         self.assertIn("USER sandrunes", df)
         self.assertIn("test_*.py", df)
+        self.assertEqual(df.count("rm -rf /opt/sandrunes/tools/sandrune/tests"), 2)
         self.assertIn("HEALTHCHECK", df)
         self.assertIn("ARG BASE_IMAGE=ubuntu:24.04", df)
 
