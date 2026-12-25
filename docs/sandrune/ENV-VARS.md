@@ -84,6 +84,7 @@ Checked automatically by `tools/sandrune/preflight_check.py` (`Closes #291`).
 | `GGML_VK_DISABLE_DMABUF_IMPORT` | `ggml/src/ggml-vulkan/ggml-vulkan-dmabuf-import.h` | Disable TP-07 Plan B zero-copy host memory via udmabuf/dma-buf import on Linux |
 | `GGML_VK_DISABLE_DOT2` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Disable `fp16` dot2 paths |
 | `GGML_VK_DISABLE_F16` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Disable FP16 storage/arithmetic pipelines |
+| `GGML_VK_DISABLE_FA_AUTOTUNE` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Disable KV-09 Vulkan FlashAttention autotune DB tile and `split_k` override lookup |
 | `GGML_VK_DISABLE_FA_FP8` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Disable native FP8 (`F8_E4M3`) FlashAttention coopmat path |
 | `GGML_VK_DISABLE_FP8_NATIVE` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Disable `VK_EXT_shader_float8` native conversion shaders (use software FP8 conversion) |
 | `GGML_VK_DISABLE_FUSE_MOE_REDUCE` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Disable fused MoE reduce graph fusion |
