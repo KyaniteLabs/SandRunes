@@ -5,7 +5,7 @@ Organized directory contract for SandRunes control-plane tooling, verification, 
 | Directory | Contents | Release Archive |
 | :--- | :--- | :--- |
 | `tools/sandrune/` (root) | CLI/TUI entrypoints (`sandrune`, `sandrunes`, `sandrune-tui`, `sandrunes-tui`), core runtime modules (`mesh*.py`, `ui_*.py`, `code_mode.py`, `hardware.py`, `preflight_check.py`, `verify_formal.py`, 23 live-imported planner modules), native probes (`vk_roof_probe.cpp`, CUDA/Metal probes), and 16 CI/mobile/guardrail-pinned `test_*.py` files | Non-test `*.py` / `*.json` + scripts |
-| `verifiers/` | 32 standalone Z3/SymPy/Hypothesis formal verifier scripts (`verify_*.py`, excluding `verify_formal.py`) | Included |
+| `verifiers/` | Consolidated Z3/SymPy/BFS formal verifier (`verify_invariants.py`), compacted AGX verifier (`verify_agx_pipeline.py`), and `verify_prefill_fusion.py` compatibility wrapper (`verify_formal.py` stays at root) | Included |
 | `receipts/` | 4 top-level JSON evidence receipts (`gdn_chunk_oracle_receipt.json`, `mtp_tvd_receipt.json`, `mtp_varlen_receipt.json`, `sandrune_evolve_receipt.json`) | Included |
 | `tests/` | 74 pure unit test modules (auto-discovered by `tools/sandrune/**/test_*.py` in CI) | Excluded |
 | `lab/` | 8 standalone research/tooling scripts not imported by the core CLI or seccomp sandbox | Included |
