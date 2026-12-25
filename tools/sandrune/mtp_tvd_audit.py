@@ -22,7 +22,7 @@ Usage:
   Full CPU model audit:
     python3 tools/sandrune/mtp_tvd_audit.py --run-audit \\
       --model-path /path/to/lfm3-1.7b-base \\
-      --output tools/sandrune/mtp_tvd_receipt.json
+      --output tools/sandrune/receipts/mtp_tvd_receipt.json
 """
 
 from __future__ import annotations

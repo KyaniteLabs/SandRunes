@@ -164,7 +164,7 @@ jobs:
           cp -a tools/sandrune/sandrune tools/sandrune/sandrunes \
             tools/sandrune/sandrune-tui tools/sandrune/sandrunes-tui \
             "${STAGE}/tools/sandrune/"
-          for sub in evolve design_space recipes ui_assets packaging verifiers; do
+          for sub in evolve design_space recipes ui_assets packaging verifiers receipts; do
             if [ -d "tools/sandrune/${sub}" ]; then
               cp -a "tools/sandrune/${sub}" "${STAGE}/tools/sandrune/"
               find "${STAGE}/tools/sandrune/${sub}" -type f -name 'test_*.py' -delete
@@ -310,7 +310,7 @@ jobs:
           cp -a tools/sandrune/sandrune tools/sandrune/sandrunes \
             tools/sandrune/sandrune-tui tools/sandrune/sandrunes-tui \
             "${STAGE}/tools/sandrune/"
-          for sub in evolve design_space recipes ui_assets packaging verifiers; do
+          for sub in evolve design_space recipes ui_assets packaging verifiers receipts; do
             if [ -d "tools/sandrune/${sub}" ]; then
               cp -a "tools/sandrune/${sub}" "${STAGE}/tools/sandrune/"
               find "${STAGE}/tools/sandrune/${sub}" -type f -name 'test_*.py' -delete
@@ -417,7 +417,7 @@ jobs:
           cp -a tools/sandrune/sandrune tools/sandrune/sandrunes \
             tools/sandrune/sandrune-tui tools/sandrune/sandrunes-tui \
             "${STAGE}/tools/sandrune/"
-          for sub in evolve design_space recipes ui_assets packaging verifiers; do
+          for sub in evolve design_space recipes ui_assets packaging verifiers receipts; do
             if [ -d "tools/sandrune/${sub}" ]; then
               cp -a "tools/sandrune/${sub}" "${STAGE}/tools/sandrune/"
               find "${STAGE}/tools/sandrune/${sub}" -type f -name 'test_*.py' -delete

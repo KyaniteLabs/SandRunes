@@ -269,7 +269,7 @@ class TestBenchmarkAndReceipt(unittest.TestCase):
         self.assertIsNotNone(ablation["inversion_kill_alpha"])
 
     def test_committed_receipt_valid_and_public_clean(self) -> None:
-        receipt_path = _THIS_DIR / "mtp_varlen_receipt.json"
+        receipt_path = _THIS_DIR / "receipts" / "mtp_varlen_receipt.json"
         self.assertTrue(receipt_path.is_file(), "mtp_varlen_receipt.json must exist")
         raw_text = receipt_path.read_text(encoding="utf-8")
         data = json.loads(raw_text)

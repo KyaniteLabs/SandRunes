@@ -369,7 +369,7 @@ class HistoricalReplayBenchmarkTests(unittest.TestCase):
         targets = [
             root / "sandrune_evolve.py",
             root / "test_sandrune_evolve.py",
-            root / "sandrune_evolve_receipt.json",
+            root / "receipts" / "sandrune_evolve_receipt.json",
         ]
         forbidden_tokens = (
             "/Us" "ers/",

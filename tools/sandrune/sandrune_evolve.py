@@ -56,7 +56,7 @@ ISLAND_SPECS: Dict[str, Dict[str, Any]] = {
     },
 }
 
-DEFAULT_RECEIPT_PATH = Path(__file__).resolve().parent / "sandrune_evolve_receipt.json"
+DEFAULT_RECEIPT_PATH = Path(__file__).resolve().parent / "receipts" / "sandrune_evolve_receipt.json"
 
 
 def _is_strict_int(value: Any) -> bool:

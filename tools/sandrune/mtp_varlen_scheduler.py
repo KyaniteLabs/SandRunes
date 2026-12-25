@@ -21,7 +21,7 @@ from pathlib import Path
 import random
 from typing import Sequence
 
-DEFAULT_RECEIPT_REL = "tools/sandrune/mtp_varlen_receipt.json"
+DEFAULT_RECEIPT_REL = "tools/sandrune/receipts/mtp_varlen_receipt.json"
 BATCH_SIZES: tuple[int, ...] = (1, 2, 4, 8, 16)
 DRAFT_DEPTHS: tuple[int, ...] = (2, 4, 8)
 DEFAULT_STEPS_PER_CONFIG = 240

@@ -434,7 +434,7 @@ class TestMtpTvdMathAndBounds(unittest.TestCase):
         with self.assertRaises(ValueError):
             mta.validate_tvd_accept_identity(0.899136, 0.100915, tol=1e-6)
 
-        receipt_path = _THIS_DIR / "mtp_tvd_receipt.json"
+        receipt_path = _THIS_DIR / "receipts" / "mtp_tvd_receipt.json"
         if receipt_path.is_file():
             receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
             mta.validate_receipt_consistency(receipt)
