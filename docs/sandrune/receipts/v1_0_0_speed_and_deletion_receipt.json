@@ -3,9 +3,9 @@
   "target_release": "1.0.0",
   "release_tag_cut": false,
   "package_version": "0.10.3",
-  "generated_at_utc": "2026-12-26T00:04:04Z",
+  "generated_at_utc": "2026-12-26T03:13:07Z",
   "baseline_commit": "7785689",
-  "measured_commit": "8bf94cd16147f799236eb11acee8bb86389c04ff",
+  "measured_commit": "9abb4179ec3d8e19dba93a3700275d26e2aea201",
   "goal_1_speedups": {
     "sandrunes_fast_cli": {
       "host_os": "macOS arm64 (Apple M4)",
@@ -89,60 +89,861 @@
           "1b95ed2ae0c8c41ccc1f1a5d1f62e9a14cb45477"
         ]
       }
+    },
+    "v1_quiet_abba_and_e2e_20261226": {
+      "host": "Apple M4 arm64 (macOS, AppleClang 21.0.0)",
+      "methodology": "Symmetric ABBA (BASE1 -> CAND1 -> CAND2 -> BASE2) vs 1395a1b; warmed-up re-run for Metal SSM_SCAN and CPU GATED_DELTA_NET after PR #403 cures.",
+      "fitq2_c11_4096x4096": {
+        "conformance": "382/382 passed (0 failed)",
+        "e2e_256x512": "dot_u8_sha256=15/15, y_a8_rowwise_ok=15/15",
+        "fq0p5": {
+          "base_us": [
+            1382.8,
+            1789.3
+          ],
+          "cand_us": [
+            1167.9,
+            1157.0
+          ],
+          "speedup_x": 1.36
+        },
+        "fq2": {
+          "base_us": [
+            6648.6,
+            6575.3
+          ],
+          "cand_us": [
+            4127.7,
+            4224.8
+          ],
+          "speedup_x": 1.58
+        },
+        "fq4": {
+          "base_us": [
+            8332.5,
+            12297.7
+          ],
+          "cand_us": [
+            5811.0,
+            5280.5
+          ],
+          "speedup_x": 1.86
+        },
+        "fq6": {
+          "base_us": [
+            8121.3,
+            8539.1
+          ],
+          "cand_us": [
+            4932.8,
+            6953.9
+          ],
+          "speedup_x": 1.4
+        }
+      },
+      "python_fitq2_and_neuralsplice": {
+        "fitq_open_verify_single_ms": {
+          "base": 2.171,
+          "stdlib": 0.978,
+          "ctypes": 1.05,
+          "speedup_stdlib_x": 2.22,
+          "speedup_ctypes_x": 2.07
+        },
+        "fitq_open_verify_sharded_ms": {
+          "base": 2.432,
+          "stdlib": 1.155,
+          "ctypes": 1.236,
+          "speedup_stdlib_x": 2.11,
+          "speedup_ctypes_x": 1.97
+        },
+        "fitq_e2e_256x512_to_gguf_f16_ms": {
+          "base": 3011.54,
+          "stdlib": 1460.692,
+          "ctypes": 1514.365,
+          "speedup_stdlib_x": 2.06,
+          "speedup_ctypes_x": 1.99
+        },
+        "fitq_bench_2L_512x1024_verify_ms": {
+          "base": 1.423,
+          "stdlib": [
+            4.992,
+            1.148
+          ],
+          "ctypes": [
+            1.129,
+            4.867
+          ],
+          "note": "Bimodal ~1.1 vs ~4.9 ms page-fault jitter on 1-ms check; no speedup claimed."
+        },
+        "fitq_bench_2L_512x1024_to_gguf_f16_ms": {
+          "base": 2433.941,
+          "stdlib": 1207.944,
+          "ctypes": 1179.477,
+          "speedup_ctypes_x": 2.06
+        },
+        "fitq_bench_2L_512x1024_to_gguf_q8_ms": {
+          "base": 2726.731,
+          "stdlib": 1480.706,
+          "ctypes": 1308.203,
+          "speedup_ctypes_x": 2.08
+        },
+        "gguf_oecp_facts_lfm3_omni_2b_ms": {
+          "base": 60.83,
+          "ctypes": 39.1,
+          "speedup_x": 1.56
+        },
+        "gguf_oecp_facts_minicpm5_15b_ms": {
+          "base": 38.347,
+          "ctypes": 22.82,
+          "speedup_x": 1.68
+        },
+        "gguf_oecp_facts_bonsai_2b_ms": {
+          "base": 69.532,
+          "ctypes": 34.512,
+          "speedup_x": 2.01
+        },
+        "cxl_read_slot_16k_ms": {
+          "base": 0.0031,
+          "ctypes": 0.0017,
+          "speedup_x": 1.82
+        },
+        "cxl_header_ms": {
+          "base": 0.0018,
+          "ctypes": 0.001,
+          "speedup_x": 1.8
+        },
+        "cxl_reset_64m_arena_16k_used_ms": {
+          "base": 17.723,
+          "stdlib": 0.188,
+          "ctypes": 0.137,
+          "speedup_stdlib_x": 94.27,
+          "speedup_ctypes_x": 129.36
+        },
+        "xkv1_encode_32m_ms": {
+          "base": 6.948,
+          "ctypes": 3.478,
+          "speedup_x": 2.0
+        },
+        "xkv1_decode_32m_ms": {
+          "base": 2.266,
+          "ctypes": 1.539,
+          "speedup_x": 1.47
+        }
+      },
+      "cpp_runtime": {
+        "sampler_penalties_apply_only_us": {
+          "base": [
+            396.67,
+            398.17
+          ],
+          "cand": [
+            0.17,
+            0.07
+          ],
+          "speedup_x": 3311.83,
+          "note": "V=262144, last_n=64 populated accepted tokens; identity-indexed cur_p O(V) -> O(L)."
+        },
+        "oecp_crc32_1m_us": {
+          "base": [
+            6635.03,
+            6665.69
+          ],
+          "cand": [
+            97.41,
+            97.38
+          ],
+          "speedup_x": 68.28,
+          "checksum": 3836649517
+        },
+        "sampler_min_p_fallback_us": {
+          "base": [
+            15247.79,
+            15250.62
+          ],
+          "cand": [
+            365.32,
+            310.97
+          ],
+          "speedup_x": 45.1
+        },
+        "sampler_temp_ext_us": {
+          "base": [
+            16735.69,
+            16742.55
+          ],
+          "cand": [
+            1775.25,
+            1774.76
+          ],
+          "speedup_x": 9.43
+        },
+        "oecp_vocab_fp_512_us": {
+          "base": [
+            7.61,
+            7.68
+          ],
+          "cand": [
+            5.68,
+            5.65
+          ],
+          "speedup_x": 1.35,
+          "checksum": "d0961d72c429d537"
+        },
+        "sampler_top_p_high_logits_us": {
+          "base": [
+            1128.5,
+            1143.69
+          ],
+          "cand": [
+            950.87,
+            909.94
+          ],
+          "speedup_x": 1.22
+        },
+        "ngram_cache_update_4k_code_us": {
+          "base": [
+            221.93,
+            222.52
+          ],
+          "cand": [
+            193.76,
+            209.92
+          ],
+          "speedup_x": 1.1
+        },
+        "sampler_typical_us": {
+          "base": [
+            16572.06,
+            16225.99
+          ],
+          "cand": [
+            15082.29,
+            15097.83
+          ],
+          "speedup_x": 1.09
+        },
+        "sampler_top_k_256_high_logits_us": {
+          "base": [
+            661.2,
+            664.08
+          ],
+          "cand": [
+            629.51,
+            630.39
+          ],
+          "speedup_x": 1.05
+        },
+        "sampler_min_p_with_init_us": {
+          "base": [
+            245.1,
+            246.35
+          ],
+          "cand": [
+            378.3,
+            241.16
+          ],
+          "speedup_x": 0.79,
+          "note": "Single-run C1 spike (378.30 us) vs C2=241.16 us; no speedup claimed."
+        },
+        "ngram_map_shrink_4k_to_256_us": {
+          "base": [
+            76.93,
+            76.75
+          ],
+          "cand": [
+            80.32,
+            81.3
+          ],
+          "speedup_x": 0.95,
+          "note": "Trades 5.0% suffix-erase cost for O(K) mid-vector compaction."
+        },
+        "prefix_index_lookup_hit_us": {
+          "base": [
+            338.18,
+            363.39
+          ],
+          "cand": [
+            341.99,
+            342.23
+          ],
+          "speedup_x": 1.03,
+          "note": "Flat single-thread; lock release targets multi-slot contention."
+        },
+        "prefix_index_lookup_miss_us": {
+          "base": [
+            338.11,
+            342.87
+          ],
+          "cand": [
+            342.13,
+            342.42
+          ],
+          "speedup_x": 0.99,
+          "note": "Flat single-thread; lock release targets multi-slot contention."
+        }
+      },
+      "baremetal_neon_k4096": {
+        "bm_dot_f16_neon": {
+          "base_us": [
+            39.981,
+            39.337
+          ],
+          "cand_us": [
+            0.439,
+            0.5375
+          ],
+          "speedup_x": 81.23,
+          "note": "Checksum 16.550297 -> 16.550266 (3.1e-5 2-accumulator reordering delta)."
+        },
+        "bm_dot_q8_0_q8_0_neon": {
+          "base_us": [
+            6.1005,
+            6.1735
+          ],
+          "cand_us": [
+            0.2615,
+            0.312
+          ],
+          "speedup_x": 21.4
+        },
+        "bm_dot_q4_0_q8_0_neon": {
+          "base_us": [
+            5.934,
+            6.762
+          ],
+          "cand_us": [
+            0.2975,
+            0.3585
+          ],
+          "speedup_x": 19.35
+        },
+        "bm_dot_q4_K_q8_K_neon": {
+          "base_us": [
+            4.284,
+            4.113
+          ],
+          "cand_us": [
+            0.2535,
+            0.2685
+          ],
+          "speedup_x": 16.09
+        },
+        "bm_dot_q6_K_q8_K_neon": {
+          "base_us": [
+            4.335,
+            4.1375
+          ],
+          "cand_us": [
+            0.311,
+            0.306
+          ],
+          "speedup_x": 13.73
+        },
+        "bm_dot_f32_neon": {
+          "base_us": [
+            2.7135,
+            2.6745
+          ],
+          "cand_us": [
+            0.675,
+            0.4335
+          ],
+          "speedup_x": 4.86
+        },
+        "bm_memcpy_1MiB": {
+          "base_us": [
+            17.56,
+            17.32
+          ],
+          "cand_us": [
+            18.76,
+            17.315
+          ],
+          "speedup_x": 0.97
+        },
+        "bm_memcpy_1MiB_unalign": {
+          "base_us": [
+            18.55,
+            18.29
+          ],
+          "cand_us": [
+            18.29,
+            18.325
+          ],
+          "speedup_x": 1.01
+        },
+        "bm_memset_1MiB": {
+          "base_us": [
+            14.085,
+            12.615
+          ],
+          "cand_us": [
+            13.455,
+            10.77
+          ],
+          "speedup_x": 1.1
+        }
+      },
+      "metal_ssm_scan_d128_post_cure": {
+        "loadavg": "3.24 -> 2.77",
+        "hd64_nh48_ng1_nt512": {
+          "base_us": [
+            5620.77,
+            5395.91
+          ],
+          "cand_us": [
+            5464.62,
+            5387.9
+          ],
+          "drift_pct": 4.1,
+          "speedup_x": 1.02
+        },
+        "hd64_nh48_ng1_nt1": {
+          "base_us": [
+            117.33,
+            160.64
+          ],
+          "cand_us": [
+            25.17,
+            26.41
+          ],
+          "drift_pct": 31.2,
+          "speedup_x": 5.39
+        },
+        "hd80_nh128_ng1_nt512": {
+          "base_us": [
+            43814.49,
+            41685.64
+          ],
+          "cand_us": [
+            16549.1,
+            16202.53
+          ],
+          "drift_pct": 5.0,
+          "speedup_x": 2.61
+        },
+        "hd80_nh128_ng1_nt1": {
+          "base_us": [
+            427.05,
+            424.16
+          ],
+          "cand_us": [
+            93.07,
+            91.21
+          ],
+          "drift_pct": 0.7,
+          "speedup_x": 4.62
+        },
+        "hd64_nh16_ng2_nt512": {
+          "base_us": [
+            2040.09,
+            2067.81
+          ],
+          "cand_us": [
+            2088.69,
+            2188.85
+          ],
+          "drift_pct": 1.3,
+          "speedup_x": 0.96
+        },
+        "hd64_nh16_ng2_nt1": {
+          "base_us": [
+            33.59,
+            34.57
+          ],
+          "cand_us": [
+            9.56,
+            12.37
+          ],
+          "drift_pct": 2.9,
+          "speedup_x": 3.11
+        },
+        "hd64_nh64_ng8_nt512": {
+          "base_us": [
+            8268.26,
+            8330.52
+          ],
+          "cand_us": [
+            8542.93,
+            7996.66
+          ],
+          "drift_pct": 0.8,
+          "speedup_x": 1.0
+        },
+        "hd64_nh64_ng8_nt1": {
+          "base_us": [
+            157.03,
+            198.5
+          ],
+          "cand_us": [
+            41.24,
+            62.68
+          ],
+          "drift_pct": 23.3,
+          "speedup_x": 3.42
+        }
+      },
+      "cpu_gdn_nt1_post_cure": {
+        "loadavg": "3.24 -> 2.77",
+        "note": "Reverted to 1395a1b; hc=32 kda=0 0.93x reflects 39.6% B1/B2 drift on byte-identical code.",
+        "hc32_hs128_v1_kda0": {
+          "base_us": [
+            70.69,
+            105.64
+          ],
+          "cand_us": [
+            96.28,
+            92.87
+          ],
+          "drift_pct": 39.6,
+          "speedup_x": 0.93
+        },
+        "hc16_hs64_v1_kda0": {
+          "base_us": [
+            14.79,
+            16.37
+          ],
+          "cand_us": [
+            15.11,
+            14.04
+          ],
+          "drift_pct": 10.1,
+          "speedup_x": 1.07
+        },
+        "hc32_hs128_v1_kda1": {
+          "base_us": [
+            104.31,
+            92.37
+          ],
+          "cand_us": [
+            106.05,
+            86.42
+          ],
+          "drift_pct": 12.1,
+          "speedup_x": 1.02
+        },
+        "hc16_hs128_v3_kda0": {
+          "base_us": [
+            137.14,
+            114.38
+          ],
+          "cand_us": [
+            131.21,
+            115.91
+          ],
+          "drift_pct": 18.1,
+          "speedup_x": 1.02
+        },
+        "hc16_hs128_v3_kda0_npend4": {
+          "base_us": [
+            317.83,
+            291.12
+          ],
+          "cand_us": [
+            310.25,
+            302.08
+          ],
+          "drift_pct": 8.8,
+          "speedup_x": 0.99
+        }
+      },
+      "cpu_ssm_scan_d128": {
+        "hd64_nh48_nt512": {
+          "base_us": [
+            9152.95,
+            13240.02
+          ],
+          "cand_us": [
+            10925.75,
+            10242.07
+          ],
+          "speedup_x": 1.06
+        },
+        "hd64_nh48_nt1": {
+          "base_us": [
+            21.34,
+            28.05
+          ],
+          "cand_us": [
+            28.51,
+            24.57
+          ],
+          "speedup_x": 0.93
+        },
+        "hd80_nh128_nt512": {
+          "base_us": [
+            30697.64,
+            39586.08
+          ],
+          "cand_us": [
+            32223.72,
+            30978.88
+          ],
+          "speedup_x": 1.11
+        },
+        "hd80_nh128_nt1": {
+          "base_us": [
+            98.98,
+            99.3
+          ],
+          "cand_us": [
+            89.48,
+            90.56
+          ],
+          "speedup_x": 1.1
+        },
+        "hd64_nh16_nt512": {
+          "base_us": [
+            3687.91,
+            4607.7
+          ],
+          "cand_us": [
+            4055.38,
+            3740.0
+          ],
+          "speedup_x": 1.06
+        },
+        "hd64_nh16_nt1": {
+          "base_us": [
+            7.93,
+            11.08
+          ],
+          "cand_us": [
+            10.46,
+            8.95
+          ],
+          "speedup_x": 0.98
+        }
+      },
+      "llama_bench_disclosure": {
+        "params": "-p 256 -n 64 -r 3 -ngl 99 (measured pre-cure at a768077)",
+        "model_speedup_claimed": false,
+        "note": "High thermal/UMA variance (BASE1 vs BASE2 drifted up to 2.2x on pp256). ZERO autoregressive token-decode or pp256 model-level speedup is claimed from this run.",
+        "LFM3-Omni-2B-Q4_K_M": {
+          "pp256_base": [
+            963.73,
+            438.34
+          ],
+          "pp256_cand": [
+            392.8,
+            626.57
+          ],
+          "tg64_base": [
+            77.38,
+            64.96
+          ],
+          "tg64_cand": [
+            69.3,
+            70.44
+          ]
+        },
+        "LFM3-VL-2B-IQ2_S": {
+          "pp256_base": [
+            604.51,
+            473.66
+          ],
+          "pp256_cand": [
+            381.74,
+            610.76
+          ],
+          "tg64_base": [
+            72.89,
+            49.95
+          ],
+          "tg64_cand": [
+            62.82,
+            69.52
+          ]
+        },
+        "MiniCPM5-15B-IQ4XS": {
+          "pp256_base": [
+            416.34,
+            270.19
+          ],
+          "pp256_cand": [
+            222.8,
+            229.78
+          ],
+          "tg64_base": [
+            29.32,
+            25.51
+          ],
+          "tg64_cand": [
+            30.61,
+            24.94
+          ]
+        }
+      },
+      "article_23_falsifications": [
+        "Metal gated_delta_net.metal float4 rewrite reverted before PR #402 after M4 ABBA regression.",
+        "Metal SSM_SCAN use_d128_vec4 gated to tail || n_seq_tokens <= 32 || d_inner > 64 (plus nb[0] == sizeof(float)) in PR #403 after pre-cure hd=64 nt=512 noise/regression concern.",
+        "CPU GATED_DELTA_NET row-fused loops reverted to 1395a1b in PR #403 after -38.7% n_pend=4 and -10.2% v_repeat=3 ABBA regressions at a768077."
+      ],
+      "live_e2e_fitq2_neuralsplice": {
+        "measured_at_commit": "a768077b8857cb8dfe9618bbaac19b64a56e74c1",
+        "fitq2_4L_weights_sha256": "4aa1167a4fcba819822afec33e65edecf9cb3a926018ca3c8ad3229f2d11a457",
+        "hub_hits_count": 1,
+        "transcode_f16_ms": 655.1,
+        "transcode_q8_0_ms": 660.32,
+        "http_l0_servers": {
+          "fitq2_4L_f16": {
+            "verdict": "PASS",
+            "supported_levels": [
+              0
+            ],
+            "deterministic_greedy": true,
+            "tests_pass": [
+              "T0.1",
+              "T0.3",
+              "T0.4"
+            ],
+            "tests_skip": [
+              "T0.2",
+              "T1.1",
+              "T1.2",
+              "T1.3",
+              "T1.4",
+              "T1.5"
+            ]
+          },
+          "fitq2_4L_q8_0": {
+            "verdict": "PASS",
+            "supported_levels": [
+              0
+            ],
+            "deterministic_greedy": true,
+            "tests_pass": [
+              "T0.1",
+              "T0.3",
+              "T0.4"
+            ],
+            "tests_skip": [
+              "T0.2",
+              "T1.1",
+              "T1.2",
+              "T1.3",
+              "T1.4",
+              "T1.5"
+            ]
+          },
+          "lfm3_omni_2b": {
+            "verdict": "PASS",
+            "supported_levels": [
+              0
+            ],
+            "deterministic_greedy": true,
+            "tests_pass": [
+              "T0.1",
+              "T0.3",
+              "T0.4"
+            ],
+            "tests_skip": [
+              "T0.2",
+              "T1.1",
+              "T1.2",
+              "T1.3",
+              "T1.4",
+              "T1.5"
+            ]
+          }
+        },
+        "native_l1_uds_and_layersplice": {
+          "oecp_dense_llama": {
+            "rollback_strategy": "native_truncate",
+            "vocab_fp": "0x1ce2317147f7a0f0",
+            "first_next": 97351,
+            "rewind_next": 97351,
+            "rewind_ok": true,
+            "rewind_max_logit_diff": 0.0,
+            "rows_exact": 4,
+            "managed_emitted": 1,
+            "kv_nh": 4,
+            "kv_np": 6,
+            "kv_hd": 32,
+            "kv_rw_ms": 0.0073,
+            "kv_max_diff": 0.0
+          },
+          "oecp_hybrid_lfm3_omni": {
+            "rollback_strategy": "checkpoint_replay",
+            "vocab_fp": "0x49c4653501235fe7",
+            "below_snap_status": 5,
+            "first_next_at_pos5": 26436,
+            "rewind_next_at_pos6_vs_cold": 17261,
+            "rewind_ok": true,
+            "rewind_max_logit_diff": 0.0,
+            "note": "Rewinding to pos=4 < snap_pos=5 fails closed with OECP_ERR_ROLLBACK_RANGE (5); rewinding to snap_pos=5 then advancing first_next=26436 to pos=6 matches fresh cold run (17261, max_logit_diff=0.0). KV splice DMA not run on hybrid."
+          },
+          "layersplice_2slice": {
+            "split": "[0..2) -> [2..4)",
+            "arch_split_support": 3,
+            "resid_width": 128,
+            "ok": true,
+            "max_logit_diff": 0.0
+          }
+        },
+        "xkv1_cxl_shm_roundtrip": {
+          "status": "PASS",
+          "bytes": 6428,
+          "nh": 4,
+          "np": 6,
+          "hd": 32,
+          "bit_exact": true
+        }
+      }
     }
   },
   "goal_2_code_deletion": {
     "methodology": "Non-symlink executable source lines via git ls-tree -r; excludes .json/.jsonc/.md/.txt/.toml/.yaml/.yml/.png/.plist/.xml/.html/.css/.skv/.patch/.conf/.lock/.gitignore/.modulemap/.properties/.entitlements/Makefile/PKGBUILD.",
     "ts_prod": {
       "baseline_loc": 175577,
-      "final_loc": 97096,
-      "delta_loc": -78481,
-      "reduction_pct": 44.7,
+      "final_loc": 97428,
+      "delta_loc": -78149,
+      "reduction_pct": 44.51,
       "ceiling_loc": 106700,
-      "margin_below_ceiling": 9604,
+      "margin_below_ceiling": 9272,
       "pass": true
     },
     "ts_total": {
       "baseline_loc": 239442,
-      "final_loc": 127561,
-      "delta_loc": -111881,
-      "reduction_pct": 46.73,
+      "final_loc": 127986,
+      "delta_loc": -111456,
+      "reduction_pct": 46.55,
       "ceiling_loc": 145000,
-      "margin_below_ceiling": 17439,
+      "margin_below_ceiling": 17014,
       "pass": true
     },
     "all_owned": {
       "baseline_loc": 281769,
-      "final_loc": 160507,
-      "delta_loc": -121262,
-      "reduction_pct": 43.04,
+      "final_loc": 161009,
+      "delta_loc": -120760,
+      "reduction_pct": 42.86,
       "ceiling_loc": 169995,
-      "margin_below_ceiling": 9488,
+      "margin_below_ceiling": 8986,
       "pass": true
     },
     "breakdown": {
       "tools/sandrune": {
         "baseline_prod": 175577,
         "baseline_test": 63865,
-        "final_prod": 97096,
-        "final_test": 30465
+        "final_prod": 97428,
+        "final_test": 30558
       },
       "mobile": {
         "baseline_prod": 20192,
         "baseline_test": 2796,
-        "final_prod": 13737,
-        "final_test": 1651
+        "final_prod": 13775,
+        "final_test": 1663
       },
       "baremetal": {
         "baseline_prod": 14840,
         "baseline_test": 3775,
-        "final_prod": 14385,
+        "final_prod": 14400,
         "final_test": 2255
       },
       "sdk": {
         "baseline_prod": 486,
         "baseline_test": 46,
-        "final_prod": 670,
+        "final_prod": 682,
         "final_test": 46
       },
       "packaging": {
@@ -179,44 +980,83 @@
     "pr_392_cuda_dory2_metal_setrows_ios": "9ce970c492fffc83e721075334574459c4bc1592",
     "pr_394_neuralsplice_oecp_python": "3cf8d89183f544cc844a7192d14b25773e69f74e",
     "pr_395_neuralsplice_oecp_native": "1b95ed2ae0c8c41ccc1f1a5d1f62e9a14cb45477",
-    "pr_396_post_roast_hardening": "8bf94cd16147f799236eb11acee8bb86389c04ff"
+    "pr_396_post_roast_hardening": "8bf94cd16147f799236eb11acee8bb86389c04ff",
+    "pr_398_baremetal_simd_and_mobile_lcp": "b6cbee4b32ca4e82cf840ed9030dcdc0cb8fa64f",
+    "pr_399_prefix_index_lock_and_ngram": "91079370404979735b85e29fa1e39e7d85b628f3",
+    "pr_400_fitq2_oecp_sdk_keepalive": "a87902c57428c3c233c32e7e8bebdd847ed82664",
+    "pr_401_samplers_layersplice_oecp_keng": "a768077b8857cb8dfe9618bbaac19b64a56e74c1",
+    "pr_402_ggml_ssm_tq1_fitq2_engine": "44c75492fda8cb47b75aa49de777dd04ba5c723b",
+    "pr_403_post_roast_and_abba_cures": "9abb4179ec3d8e19dba93a3700275d26e2aea201"
   },
   "adversarial_roasts": {
-    "audited_range": "223f581..1b95ed2ae0c8c41ccc1f1a5d1f62e9a14cb45477",
-    "gemini_independent_auditor": "conversation://397df54d-79b6-4c23-920e-8cfa33a0d9f1",
-    "glm_5_4_zcode_auditor": "sess_a6437cba-fb0b-4db4-901e-95f4c9888a19",
-    "cured_in_commit": "8bf94cd16147f799236eb11acee8bb86389c04ff",
-    "live_router_oecp_crash_cured": true,
+    "audited_range": "1395a1b..a768077 and a768077..9abb4179ec3d8e19dba93a3700275d26e2aea201",
+    "prior_range_audited": "223f581..1b95ed2ae0c8c41ccc1f1a5d1f62e9a14cb45477 (cured at 8bf94cd)",
+    "seat_1_gemini_auditor": "conversation://2e6689b7-bab1-48cb-b8f6-e89d3f69a5cf",
+    "seat_2_second_eye_gemini_flash_auditor": "conversation://a41fe229-32ba-496e-b151-779e91229dcb",
+    "glm_5_4_zcode_status": "RATE_LIMITED_429_1302",
+    "glm_5_4_zcode_note": "Passed GLM54_CANARY_OK; audit hit Z.AI HTTP 429 code 1302 (4 retries logged 2026-12-26T02:43:57Z..02:44:01Z) after 21m with 0 bytes written; cancelled cleanly without retry. Second-eye coverage completed by Gemini-Flash seat a41fe229-32ba-496e-b151-779e91229dcb (0 blocker, 0 major, 0 medium, 2 low).",
+    "cured_in_commit": "9abb4179ec3d8e19dba93a3700275d26e2aea201",
     "open_blockers_or_majors": 0
   },
   "countersign": {
     "status": "COUNTERSIGNED",
-    "seat": "Independent Post-Roast Receipt Countersign Seat",
-    "conversation_id": "conversation://ffc53ceb-ad65-47bd-9c9c-a9da69d1d484",
-    "model": "flash",
-    "verified_at_utc": "2026-12-26T00:06:36Z",
-    "pre_countersign_payload_sha256": "835194dbebdeffeffafcb2069789156e3da7dafe4f33084dcfa2b3968d69d8b0",
+    "seat": "Independent Final v1 Receipt Countersign Seat",
+    "conversation_id": "conversation://998c18e0-12b9-46b1-a4f6-7f5090d2cf3b",
+    "model": "gemini-subagent",
+    "verified_at_utc": "2026-12-26T03:15:09Z",
+    "date_u_verbatim": "Sat Dec 26 03:15:09 UTC 2026",
+    "pre_countersign_payload_sha256": "6273725a9bb5e05211b08d9e8ebdf67bdbfae9349b033ea07600e95cc15ebdb2",
     "both_copies_identical": true,
     "independent_loc": {
-      "ts_prod_baseline": 175577,
-      "ts_prod_final": 97096,
-      "ts_total_baseline": 239442,
-      "ts_total_final": 127561,
-      "all_owned_baseline": 281769,
-      "all_owned_final": 160507,
-      "breakdown_matches_exact": true,
-      "style_invariants_zero": true,
-      "notes": "Independently derived via git ls-tree -r + awk/wc on 7785689 and 8bf94cd16147f799236eb11acee8bb86389c04ff. All 5 breakdown areas (tools/sandrune, mobile, baremetal, sdk, packaging) prod/test, deltas (-78481, -111881, -121262), reduction_pct (44.7, 46.73, 43.04), ceilings (106700, 145000, 169995), and margins (9604, 17439, 9488) match awk NR line counts identically. Note: wc -l (newline count) gives 175575 / 239438 / 281765 at baseline 7785689 (4 files lacked a trailing newline) and identical 97096 / 127561 / 160507 at 8bf94cd. Python AST/tokenize/line checks on 8bf94cd confirm 0 semicolon packing, 0 single-line def bodies, and 0 trailing whitespace across all 92 tools/sandrune/*.py files (and all 258 tools/sandrune/**/*.py files)."
+      "method": "git ls-tree -r + awk NR (trailing-newline nuance vs wc -l at 7785689 documented)",
+      "baseline_commit": "7785689",
+      "measured_commit": "9abb4179ec3d8e19dba93a3700275d26e2aea201",
+      "ts_prod": {
+        "baseline": 175577,
+        "baseline_wc_l": 175575,
+        "final": 97428,
+        "delta": -78149,
+        "reduction_pct": 44.51,
+        "margin_below_ceiling": 9272
+      },
+      "ts_total": {
+        "baseline": 239442,
+        "baseline_wc_l": 239438,
+        "final": 127986,
+        "delta": -111456,
+        "reduction_pct": 46.55,
+        "margin_below_ceiling": 17014
+      },
+      "all_owned": {
+        "baseline": 281769,
+        "baseline_wc_l": 281765,
+        "final": 161009,
+        "delta": -120760,
+        "reduction_pct": 42.86,
+        "margin_below_ceiling": 8986
+      },
+      "python_style_files_checked": 258,
+      "python_style_violations": 0
     },
-    "verified_pr_commits_count": 21,
+    "verified_pr_commits_count": 27,
     "source_receipts_exist": true,
     "v1_tags_empty": true,
-    "negative_space_audit": "PASS: release_tag_cut is false and git tag -l 'v1.0*' is empty; package_version 0.10.3 matches PKGBUILD pkgver=0.10.3.r0.g0000000; macOS kernel fork+exec floor (1.301 ms) and DRAM-bandwidth autoregressive decode ceiling are explicitly disclosed in goal_1_speedups; no circular self-SHA claim is present; keng-mo07-batch-lookup-receipt.json metrics match goal_1_speedups.keng_mo07_batch_lookup.",
+    "negative_space_audit": {
+      "abba_ratios_checked": 62,
+      "abba_max_diff_x": 0.005,
+      "abba_mismatches_gt_0_02x": 0,
+      "llama_bench_zero_decode_or_pp256_claim": true,
+      "fitq_verify_bimodal_jitter_disclosed": true,
+      "glm_5_4_429_1302_and_gemini_flash_backup_disclosed": true,
+      "oecp_hybrid_rewind_and_http_l0_skips_disclosed": true,
+      "keng_mo07_receipt_matches": true
+    },
     "findings": {
       "must_cure": [],
       "non_blocking": [
-        "Shell sandbox returned Operation not permitted for direct cmp -s / shasum access under ~/.t3/worktrees/; both 192-line receipt copies were verified line-for-line identical via read_file and hashed with trailing newline via Python hashlib.sha256 to 835194dbebdeffeffafcb2069789156e3da7dafe4f33084dcfa2b3968d69d8b0.",
-        "Baseline 7785689 has 4 owned files without a trailing newline (2 tools/sandrune prod, 2 tools/sandrune test), so awk NR line counting matches the receipt (175577/239442/281769) while raw wc -l newline counting is 4 lines lower (175575/239438/281765); final commit 8bf94cd matches identically under both methods."
+        "At baseline 7785689, 4 files in tools/sandrune (context_compactor.py, diffusion_sched.py, test_context_compactor.py, test_diffusion_sched.py) lacked a trailing newline, so wc -l gives 175575 / 239438 / 281765 while awk NR matches the receipt's 175577 / 239442 / 281769; at 9abb4179ec3d8e19dba93a3700275d26e2aea201, wc -l == awk NR.",
+        "mobile/ios/Tests/Native/thermal.cpp (43 lines, a C++ test binary under Tests/Native/) was classified under mobile prod (20192/2796 -> 13775/1663) instead of mobile test (20149/2839 -> 13732/1706); mobile totals (22988 -> 15438), ts_prod, ts_total, and all_owned are unaffected.",
+        "xkv1_cxl_shm_roundtrip (bytes=6428) has no separate standalone raw JSON artifact in /tmp/e2e_v1_out/ (kv_dump.bin is 6156 bytes); all other E2E HTTP L0 and native L1 UDS/LayerSplice metrics match /tmp/e2e_v1_out/e2e_fitq2_neuralsplice.json and /tmp/e2e_v1_out/oecp_ls_uds.json."
       ]
     }
   }
