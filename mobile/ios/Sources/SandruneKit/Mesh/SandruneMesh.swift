@@ -1323,7 +1323,7 @@ public final class SandruneRemoteChatClient: NSObject, URLSessionTaskDelegate, @
     }
 
     private static func flushSSETail(_ lineBuffer: inout Data, acc: inout SSEAccumulator, t0: Date) async throws {
-        if lineBuffer.count > maxSSELineBytes {
+        if ((lineBuffer.last == 0x0D) ? lineBuffer.count - 1 : lineBuffer.count) > maxSSELineBytes {
             throw SandruneMeshError.invalidResponse("SSE line exceeded 64 KiB safety cap")
         }
         if !lineBuffer.isEmpty {

@@ -2038,6 +2038,9 @@ int ggml_metal_op_ssm_scan(ggml_metal_op_t ctx, int idx) {
     const bool use_d128_vec4 =
         d_state == 128 &&
         (ne30 == 1 || ne30 == 128) &&
+        op->src[0]->nb[0] == sizeof(float) &&
+        op->src[4]->nb[0] == sizeof(float) &&
+        op->src[5]->nb[0] == sizeof(float) &&
         (args.s_off % 16) == 0 &&
         (nb02 % 16) == 0 && (nb03 % 16) == 0 &&
         (ne30 == 1 || (nb31 % 16) == 0) &&
@@ -2049,8 +2052,13 @@ int ggml_metal_op_ssm_scan(ggml_metal_op_t ctx, int idx) {
         (ggml_metal_get_buffer_id(op->src[5]).offs % 16) == 0 &&
         (ggml_metal_get_buffer_id(op).offs % 16) == 0;
 
+    // Gate non-MMA prefill for head_dim=64 because 1-simdgroup vec4 regresses nt=512 on M4.
+    const auto should_use_d128_vec4 = [&](bool tail) -> bool {
+        return use_d128_vec4 && (tail || n_seq_tokens <= 32 || d_inner > 64);
+    };
+
     const auto get_ssm_pipeline = [&](bool tail) -> ggml_metal_pipeline_with_params {
-        if (use_d128_vec4) {
+        if (should_use_d128_vec4(tail)) {
             const char * nm = tail ? "kernel_ssm_scan_f32_d128_vec4_tail" : "kernel_ssm_scan_f32_d128_vec4";
             ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, nm);
             if (!res.pipeline) {
@@ -2083,7 +2091,7 @@ int ggml_metal_op_ssm_scan(ggml_metal_op_t ctx, int idx) {
     };
 
     if (!use_mma) {
-        dispatch(get_ssm_pipeline(false), use_d128_vec4 ? 32 : d_state, d_inner);
+        dispatch(get_ssm_pipeline(false), should_use_d128_vec4(false) ? 32 : d_state, d_inner);
         return 1;
     }
 
@@ -2098,7 +2106,7 @@ int ggml_metal_op_ssm_scan(ggml_metal_op_t ctx, int idx) {
 
         args.n_seq_tokens = n_seq_tokens - mma_tokens;
         args.token_offset = mma_tokens;
-        dispatch(get_ssm_pipeline(true), use_d128_vec4 ? 32 : d_state, d_inner);
+        dispatch(get_ssm_pipeline(true), should_use_d128_vec4(true) ? 32 : d_state, d_inner);
     }
 
     return 1;

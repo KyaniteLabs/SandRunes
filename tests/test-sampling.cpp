@@ -91,6 +91,94 @@ static void test_dist_singleton_rng() {
     llama_sampler_free(control);
 }
 
+static void test_partial_sort_bucket0_tail_boundary() {
+    auto safe_cmp = [](const llama_token_data & a, const llama_token_data & b) {
+        const bool a_nan = std::isnan(a.logit);
+        const bool b_nan = std::isnan(b.logit);
+        if (a_nan != b_nan) {
+            return b_nan;
+        }
+        if (a.logit != b.logit) {
+            return a.logit > b.logit;
+        }
+        return a.id < b.id;
+    };
+
+    // Case 1: use_tail path with tokens inside (bucket_low, bucket_low + 20/128).
+    {
+        const size_t n = 2000;
+        const int k = 150;
+        std::vector<llama_token_data> cur(n);
+        for (size_t i = 0; i < n; ++i) {
+            float l = -24.0f;
+            if (i < 50) {
+                l = -1.0f - 0.001f * (float) i;
+            } else if (i < 150) {
+                l = -19.95f - 0.0001f * (float) (i - 50);
+            } else {
+                l = -24.0f - 0.0001f * (float) (i - 150);
+            }
+            cur[i] = { (llama_token) i, l, 0.0f };
+        }
+        // Make max_l = 0.0f so bucket_low = -20.0f and -19.95f falls in bucket 0.
+        cur[0].logit = 0.0f;
+
+        std::vector<llama_token_data> ref = cur;
+        std::partial_sort(ref.begin(), ref.begin() + k, ref.end(), safe_cmp);
+
+        llama_token_data_array cur_p = { cur.data(), cur.size(), -1, false };
+        llama_sampler * s = llama_sampler_init_top_k(k);
+        llama_sampler_apply(s, &cur_p);
+        llama_sampler_free(s);
+        GGML_ASSERT(cur_p.size == (size_t) k);
+        for (int i = 0; i < k; ++i) {
+            GGML_ASSERT(cur_p.data[i].id == ref[i].id);
+            GGML_ASSERT(cur_p.data[i].logit == ref[i].logit);
+        }
+    }
+
+    // Case 2: !use_tail fallback (top_p passes &max_l) with >4*min_keep & >1024 tokens in bucket 0.
+    {
+        const size_t n = 5000;
+        const size_t min_keep = 150;
+        std::vector<llama_token_data> cur(n);
+        for (size_t i = 0; i < n; ++i) {
+            float l = -24.0f - 0.0001f * (float) i;
+            if (i < 50) {
+                l = -0.01f * (float) i;
+            } else if (i < 250) {
+                l = -19.95f - 0.0001f * (float) (i - 50);
+            }
+            cur[i] = { (llama_token) i, l, 0.0f };
+        }
+        cur[4999].logit = NAN;
+
+        llama_token_data_array cur_p = { cur.data(), cur.size(), -1, false };
+        llama_sampler * s = llama_sampler_init_top_p(0.99f, min_keep);
+        llama_sampler_apply(s, &cur_p);
+        llama_sampler_free(s);
+        GGML_ASSERT(cur_p.size >= min_keep);
+        for (size_t i = 0; i < min_keep; ++i) {
+            GGML_ASSERT(!std::isnan(cur_p.data[i].logit));
+            GGML_ASSERT(cur_p.data[i].id == (llama_token) i);
+        }
+    }
+
+    // Case 3: temp_ext with leading NaN must not poison finite comparisons (no crash, finite kept finite).
+    {
+        std::vector<llama_token_data> cur = {
+            { 0, NAN, 0.0f },
+            { 1, 2.0f, 0.0f },
+            { 2, 1.0f, 0.0f },
+            { 3, 0.0f, 0.0f },
+        };
+        llama_token_data_array cur_p = { cur.data(), cur.size(), -1, false };
+        llama_sampler * s = llama_sampler_init_temp_ext(0.8f, 0.2f, 1.0f);
+        llama_sampler_apply(s, &cur_p);
+        llama_sampler_free(s);
+    }
+}
+
 static void test_temp(const std::vector<float> & probs, const std::vector<float> & probs_expected, float temp) {
     sampler_tester tester(probs, probs_expected);
 
@@ -570,6 +658,7 @@ int main(void) {
     ggml_time_init();
 
     test_dist_singleton_rng();
+    test_partial_sort_bucket0_tail_boundary();
     test_lane2_regressions();
 
     test_temp({0.1f, 0.2f, 0.3f, 0.4f}, {0.1f, 0.2f, 0.3f, 0.4f}, 1.0f);

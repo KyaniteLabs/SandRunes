@@ -187,6 +187,7 @@ static void llama_token_data_array_partial_sort(const llama_token_data_array & c
     constexpr float bucket_scale = nbuckets / bucket_span;
 
     const float bucket_low = max_l - bucket_span;
+    const float tail_high  = bucket_low + (bucket_span / (float) nbuckets);
     auto bucket_of = [=](float val) -> int {
         const float scaled = (val - bucket_low) * bucket_scale;
         // !(scaled > 0.0f) routes -INF, NaN, and values <= bucket_low into bucket 0 without UB.
@@ -210,8 +211,8 @@ static void llama_token_data_array_partial_sort(const llama_token_data_array & c
 
     int histo_hi[nbuckets] = {};
     int histo_lo[nbuckets] = {};
-    const bool use_tail = (known_max_l == nullptr) && std::isfinite(min_l) && min_l < bucket_low;
-    const float tail_scale = use_tail ? ((float) (nbuckets - 1) / (bucket_low - min_l)) : 0.0f;
+    const bool use_tail = (known_max_l == nullptr) && std::isfinite(min_l) && min_l < tail_high;
+    const float tail_scale = use_tail ? ((float) (nbuckets - 1) / (tail_high - min_l)) : 0.0f;
     auto tail_bucket = [=](float val) -> int {
         const float scaled = (val - min_l) * tail_scale;
         if (!(scaled > 0.0f)) {
@@ -225,8 +226,9 @@ static void llama_token_data_array_partial_sort(const llama_token_data_array & c
     if (use_tail) {
         for (size_t i = 0; i < cur.size; ++i) {
             const float val = cur.data[i].logit;
-            if (val > bucket_low) {
-                ++histo_hi[bucket_of(val)];
+            const int b = bucket_of(val);
+            if (b > 0) {
+                ++histo_hi[b];
             } else {
                 ++histo_lo[tail_bucket(val)];
             }
@@ -258,6 +260,7 @@ static void llama_token_data_array_partial_sort(const llama_token_data_array & c
                 break;
             }
         }
+        GGML_ASSERT(tib >= 0);
         res.resize((size_t) above + (size_t) thave);
         llama_token_data * p_above = res.data();
         llama_token_data * tail_ptrs[nbuckets];
@@ -268,7 +271,7 @@ static void llama_token_data_array_partial_sort(const llama_token_data_array & c
         }
         for (size_t i = 0; i < cur.size; ++i) {
             const float val = cur.data[i].logit;
-            if (val > bucket_low) {
+            if (bucket_of(val) > 0) {
                 *p_above++ = cur.data[i];
             } else {
                 const int tj = tail_bucket(val);
@@ -301,10 +304,10 @@ static void llama_token_data_array_partial_sort(const llama_token_data_array & c
                 min_l = val;
             }
         }
-        if (std::isfinite(min_l) && min_l < bucket_low) {
+        if (std::isfinite(min_l) && min_l < tail_high) {
             const int above = nhave - histo_hi[0];
             const int need_tail = npartial - above;
-            const float t_scale = (float) (nbuckets - 1) / (bucket_low - min_l);
+            const float t_scale = (float) (nbuckets - 1) / (tail_high - min_l);
             auto t_bkt = [=](float val) -> int {
                 const float scaled = (val - min_l) * t_scale;
                 if (!(scaled > 0.0f)) {
@@ -318,7 +321,7 @@ static void llama_token_data_array_partial_sort(const llama_token_data_array & c
             int thisto[nbuckets] = {};
             for (size_t i = 0; i < cur.size; ++i) {
                 const float val = cur.data[i].logit;
-                if (!(val > bucket_low)) {
+                if (bucket_of(val) == 0) {
                     ++thisto[t_bkt(val)];
                 }
             }
@@ -330,6 +333,7 @@ static void llama_token_data_array_partial_sort(const llama_token_data_array & c
                     break;
                 }
             }
+            GGML_ASSERT(tib >= 0);
             res.resize((size_t) above + (size_t) thave);
             llama_token_data * p_above = res.data();
             llama_token_data * tail_ptrs[nbuckets];
@@ -340,7 +344,7 @@ static void llama_token_data_array_partial_sort(const llama_token_data_array & c
             }
             for (size_t i = 0; i < cur.size; ++i) {
                 const float val = cur.data[i].logit;
-                if (val > bucket_low) {
+                if (bucket_of(val) > 0) {
                     *p_above++ = cur.data[i];
                 } else {
                     const int tj = t_bkt(val);
@@ -2502,10 +2506,15 @@ static void llama_sampler_temp_ext_apply(struct llama_sampler * smpl, llama_toke
         llama_sampler_temp_impl(cur_p, dyn_temp);
 
         // Re-compute softmax probabilities after scaling logits with dynamic temperature
-        double max_l_double = cur_p->data[0].logit;
-        if (!cur_p->sorted) {
-            for (size_t i = 1; i < cur_p->size; ++i) {
-                max_l_double = std::max(max_l_double, (double) cur_p->data[i].logit);
+        double max_l_double = -INFINITY;
+        if (cur_p->sorted && !std::isnan(cur_p->data[0].logit)) {
+            max_l_double = (double) cur_p->data[0].logit;
+        } else {
+            for (size_t i = 0; i < cur_p->size; ++i) {
+                const double v = (double) cur_p->data[i].logit;
+                if (v > max_l_double) {
+                    max_l_double = v;
+                }
             }
         }
 

@@ -356,6 +356,14 @@ class TestFitq2Bridge(unittest.TestCase):
                 ]
                 self.assertEqual(hashlib.sha256(struct.pack(f"<{len(dots)}i", *dots)).hexdigest(), cm["dot_u8_sha256"], f"e2e {code}")
 
+    def test_pack_gguf_kv_nonfinite_and_overflow(self) -> None:
+        self.assertTrue(len(fb._pack_gguf_kv("k_nan", ("f32", float("nan")))) > 0)
+        self.assertTrue(len(fb._pack_gguf_kv("k_inf", ("f32", float("inf")))) > 0)
+        with self.assertRaises(fb.FitqFormatError):
+            fb._pack_gguf_kv("k_ovf", ("f32", 1e40))
+        with self.assertRaises(fb.FitqFormatError):
+            fb._pack_gguf_kv("k_bad_i32", ("i32", "not_an_int"))
+
 
 if __name__ == "__main__":
     unittest.main()

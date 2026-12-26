@@ -430,14 +430,34 @@ struct common_sampler * common_sampler_init(
         llama_sampler_chain_add(chain, smpl);
     }
 
+    auto is_empty_noop_sampler = [](const char * name) -> bool {
+        static const char * const k_empty[] = {
+            "?top-k", "?top-p", "?min-p", "?typical", "?temp", "?temp-ext",
+            "?xtc", "?penalties", "?top-n-sigma", "?dry", "?logit-bias",
+        };
+        if (!name) {
+            return false;
+        }
+        for (const char * empty_name : k_empty) {
+            if (std::strcmp(name, empty_name) == 0) {
+                return true;
+            }
+        }
+        return false;
+    };
+
     bool is_pure_greedy = (grmr == nullptr && rbudget == nullptr && params.n_probs == 0 && params.mirostat == 0);
     bool has_greedy_op  = false;
     if (is_pure_greedy) {
         const int n_smpl = llama_sampler_chain_n(chain);
         for (int i = 0; i < n_smpl; ++i) {
             const char * name = llama_sampler_name(llama_sampler_chain_get(chain, i));
-            if (!name || name[0] == '?') {
+            if (is_empty_noop_sampler(name)) {
                 continue;
+            }
+            if (!name) {
+                is_pure_greedy = false;
+                break;
             }
             if (std::strcmp(name, "greedy") == 0) {
                 has_greedy_op = true;
@@ -682,23 +702,25 @@ static llama_token common_sampler_sample_impl(struct common_sampler * gsmpl, str
         float       best_logit = -INFINITY;
         float       best_prob  = 0.0f;
 
-        if (sampled_probs || sampled_logits) {
-            const uint32_t count = sampled_probs
-                ? llama_get_sampled_probs_count_ith(ctx, idx)
-                : llama_get_sampled_logits_count_ith(ctx, idx);
+        if (sampled_ids && (sampled_probs || sampled_logits)) {
+            const uint32_t probs_count  = sampled_probs  ? llama_get_sampled_probs_count_ith (ctx, idx) : 0;
+            const uint32_t logits_count = sampled_logits ? llama_get_sampled_logits_count_ith(ctx, idx) : 0;
+            const float *  scores       = sampled_logits ? sampled_logits : sampled_probs;
+            const uint32_t count        = sampled_logits ? logits_count   : probs_count;
             if (count > 0) {
                 size_t best_i = 0;
-                best_logit = sampled_logits[0];
+                float  best_score = scores[0];
                 for (uint32_t i = 1; i < count; ++i) {
-                    if (sampled_logits[i] > best_logit) {
+                    if (scores[i] > best_score) {
                         best_i     = i;
-                        best_logit = sampled_logits[i];
+                        best_score = scores[i];
                     }
                 }
-                best_id   = sampled_ids[best_i];
-                best_prob = sampled_probs ? sampled_probs[best_i] : 0.0f;
+                best_id    = sampled_ids[best_i];
+                best_logit = sampled_logits ? sampled_logits[best_i] : -INFINITY;
+                best_prob  = (sampled_probs && best_i < probs_count) ? sampled_probs[best_i] : 0.0f;
             }
-        } else {
+        } else if (!sampled_probs && !sampled_logits) {
             const auto * logits = llama_get_logits_ith(ctx, idx);
             GGML_ASSERT(logits != nullptr);
             const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx));
