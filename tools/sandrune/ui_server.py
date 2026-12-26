@@ -813,7 +813,9 @@ class LiveProbeProvider:
         self.ui_meta, self.models_dir, self.cache_dir, self.evolve_dir, self.control_state_path = dict(ui_meta), models_dir, cache_dir, evolve_dir, control_state_path
         self._cached_vk = self._cached_local_entries = self._cached_peers = self._cached_topo = self._router = None
         self._cached_vk_at = self._cached_local_entries_at = self._cached_peers_at = self._cached_topo_at = 0.0
-        self._vk_lock, self._entries_lock, self._peers_lock, self._topo_lock, self._router_lock = (threading.Lock() for _ in range(5))
+        self._cached_evolve = None
+        self._cached_evolve_at = 0.0
+        self._vk_lock, self._entries_lock, self._peers_lock, self._topo_lock, self._router_lock, self._evolve_lock = (threading.Lock() for _ in range(6))
 
     def _clear_mesh_caches(self) -> None:
         with self._peers_lock:
@@ -871,11 +873,19 @@ class LiveProbeProvider:
         ]
         return {"memory": {"total_gib": round(mem.total_gib, 3), "available_gib": round(mem.available_gib, 3), "safe_budget_gib": round(mem.safe_budget_gib, 3)}, "model_dirs": [sanitize_path_display(d) for d in dirs], "models": models_out}
 
+    def _get_evolve_cached(self, tui: Any) -> Any:
+        with self._evolve_lock:
+            now = time.monotonic()
+            if self._cached_evolve is None or (now - self._cached_evolve_at) > 2.0:
+                self._cached_evolve = tui.collect_evolve_summary(cache_dir=self.cache_dir, evolve_dir=self.evolve_dir)
+                self._cached_evolve_at = time.monotonic()
+            return self._cached_evolve
+
     def get_evolve(self) -> dict[str, Any]:
         tui = _hardware
         if tui is None:
             return {"has_runs": False, "receipt_count": 0, "floor_pct": 99.0, "goal_pct": 99.9, "climb_history": [], "entries": []}
-        ev = tui.collect_evolve_summary(cache_dir=self.cache_dir, evolve_dir=self.evolve_dir)
+        ev = self._get_evolve_cached(tui)
         rnd = lambda v: round(v, 3) if v is not None else None
         return {
             "has_runs": bool(ev.has_runs), "receipt_count": int(ev.receipt_count), "latest_source": sanitize_text(ev.latest_source), "device": sanitize_text(ev.device),
@@ -928,7 +938,7 @@ class LiveProbeProvider:
         tui, machines = _hardware, []
         if tui is not None:
             vk = self._get_vulkan(tui)
-            ev = tui.collect_evolve_summary(cache_dir=self.cache_dir, evolve_dir=self.evolve_dir)
+            ev = self._get_evolve_cached(tui)
             dev = sanitize_text(vk.device if vk.device and vk.device != "unknown" else "Local Host")
             bw, pct = vk.peak_bw_gbs, ev.best_roof_pct
             txt = (f"Reference DRAM bandwidth is {bw:.1f} GB/s. " + (f"Latest evolution receipt reports {pct:.1f}% of roof." if pct is not None else "Run a local memory-roof probe to measure roof percentage.")) if bw is not None else "Live local telemetry active. Run 'sandrunes doctor' or 'sandrunes bench' to measure local memory bandwidth."

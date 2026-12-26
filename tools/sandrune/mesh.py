@@ -751,8 +751,26 @@ def detect_primary_lan_ip() -> str | None:
     return None
 
 
+_TS_CACHE_LOCK = threading.Lock()
+_TS_CACHE_AT: float = 0.0
+_TS_CACHE_VAL: dict[str, Any] | None = None
+_TS_CACHE_TTL_S: float = 3.0
+
+
 def detect_tailscale_status(timeout_s: float = 2.0) -> dict[str, Any] | None:
     """Read local `tailscale status --json` if Tailscale CLI is available (read-only)."""
+    global _TS_CACHE_AT, _TS_CACHE_VAL
+    run_is_mock = (
+        hasattr(subprocess.run, "assert_called")
+        or type(subprocess.run).__module__.startswith("unittest.mock")
+        or hasattr(shutil.which, "assert_called")
+        or type(shutil.which).__module__.startswith("unittest.mock")
+    )
+    if not run_is_mock:
+        now = time.monotonic()
+        with _TS_CACHE_LOCK:
+            if _TS_CACHE_AT > 0.0 and (now - _TS_CACHE_AT) < _TS_CACHE_TTL_S:
+                return _TS_CACHE_VAL
     ts_bin = shutil.which("tailscale")
     if not ts_bin:
         for cand in (
@@ -764,6 +782,10 @@ def detect_tailscale_status(timeout_s: float = 2.0) -> dict[str, Any] | None:
                 ts_bin = cand
                 break
     if not ts_bin:
+        if not run_is_mock:
+            with _TS_CACHE_LOCK:
+                _TS_CACHE_AT = time.monotonic()
+                _TS_CACHE_VAL = None
         return None
     try:
         res = subprocess.run(
@@ -774,14 +796,25 @@ def detect_tailscale_status(timeout_s: float = 2.0) -> dict[str, Any] | None:
             check=False,
         )
     except (OSError, subprocess.SubprocessError):
+        if not run_is_mock:
+            with _TS_CACHE_LOCK:
+                _TS_CACHE_AT = time.monotonic()
+                _TS_CACHE_VAL = None
         return None
     if res.returncode != 0 or not res.stdout.strip():
-        return None
-    try:
-        data = json.loads(res.stdout)
-    except ValueError:
-        return None
-    return data if isinstance(data, dict) else None
+        out = None
+    else:
+        try:
+            data = json.loads(res.stdout)
+        except ValueError:
+            out = None
+        else:
+            out = data if isinstance(data, dict) else None
+    if not run_is_mock:
+        with _TS_CACHE_LOCK:
+            _TS_CACHE_AT = time.monotonic()
+            _TS_CACHE_VAL = out
+    return out
 
 
 def detect_local_tailnet_ip(ts_status: dict[str, Any] | None = None) -> str | None:

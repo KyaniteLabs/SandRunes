@@ -615,12 +615,15 @@ def encode_xkv1_stream(
     return bytes(out)
 
 
-def decode_xkv1_stream(data: bytes | bytearray | memoryview) -> dict[str, Any]:
+def decode_xkv1_stream(data: bytes | bytearray | memoryview | mmap.mmap, *, verify_only: bool = False) -> dict[str, Any]:
     """Decode and strictly validate an XKV1 Level 2 stream before exposing state."""
     pos, total = 0, len(data)
     if total > _XKV_MAX_TOTAL_BYTES:
         raise OecpError(OecpStatus.OECP_ERR_CAPACITY, f"XKV1 stream size {total} exceeds limit {_XKV_MAX_TOTAL_BYTES}")
     mv = memoryview(data)
+    if mv.ndim != 1 or mv.itemsize != 1 or not mv.c_contiguous:
+        mv.release()
+        raise OecpError(OecpStatus.OECP_ERR_INVALID_ARG, "XKV1 input must be a contiguous byte buffer")
     expected_seq = 0
     desc: dict[str, Any] | None = None
     idx_layers: set[int] = set()
@@ -657,56 +660,61 @@ def decode_xkv1_stream(data: bytes | bytearray | memoryview) -> dict[str, Any]:
                 raise OecpError(OecpStatus.OECP_ERR_INTEGRITY, "truncated XKV1 frame payload")
             payload_mv = mv[pos : pos + plen]
             pos += plen
-            if (zlib.crc32(payload_mv) & 0xFFFFFFFF) != stored_crc:
-                raise OecpError(OecpStatus.OECP_ERR_INTEGRITY, f"XKV1 CRC-32 mismatch at seq {seq}")
-            if ftype == XKV_TYPE_DESCRIPTOR:
-                if desc is not None:
-                    raise OecpError(OecpStatus.OECP_ERR_INTEGRITY, "duplicate XKV1 DESCRIPTOR frame")
-                try:
-                    parsed = json.loads(payload_mv.tobytes().decode("utf-8"))
-                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                    raise OecpError(OecpStatus.OECP_ERR_STATE_FORMAT, f"invalid XKV1 descriptor JSON: {exc}") from exc
-                _validate_xkv_descriptor(parsed)
-                desc = parsed
-                idx_layers = {int(x) for x in ((desc.get("index") or {}).get("layers") or [])}
-                state_layers = {int(x) for x in (desc.get("state_layers") or [])}
-                continue
-            if desc is None:
-                raise OecpError(OecpStatus.OECP_ERR_INTEGRITY, "XKV1 frame arrived before DESCRIPTOR")
-            if ftype == XKV_TYPE_TOKENS:
-                if plen != int(desc["n_tokens"]) * 4:
-                    raise OecpError(OecpStatus.OECP_ERR_INTEGRITY, "XKV1 TOKENS length mismatch")
-                tok_arr = array.array("I")
-                tok_arr.frombytes(payload_mv)
-                if sys.byteorder != "little":
-                    tok_arr.byteswap()
-                tokens = tok_arr.tolist()
-            elif ftype == XKV_TYPE_CHUNK:
-                layer, tensor, _p0, _p1, t_start, t_count = _XKV_CHUNK_HDR.unpack_from(payload_mv, 0)
-                if layer >= int(desc["n_layer"]):
-                    raise OecpError(OecpStatus.OECP_ERR_INTEGRITY, f"XKV1 chunk layer {layer} out of range")
-                max_tensor = 2 if (tensor == 2 and layer in idx_layers) else 1
-                if tensor > max_tensor:
-                    raise OecpError(OecpStatus.OECP_ERR_INTEGRITY, f"XKV1 chunk tensor {tensor} invalid for layer {layer}")
-                span = (int(t_start), int(t_start) + int(t_count))
-                key = (int(layer), int(tensor))
-                chunk_spans.setdefault(key, []).append(span)
-                chunk_payloads.setdefault(key, []).append((span[0], span[1], payload_mv[_XKV_CHUNK_HDR.size :].tobytes()))
-            elif ftype == XKV_TYPE_STATE:
-                mlayer, kind = _XKV_STATE_HDR.unpack_from(payload_mv, 0)
-                if mlayer not in state_layers or kind not in (0, 1):
-                    raise OecpError(OecpStatus.OECP_ERR_INTEGRITY, f"XKV1 invalid STATE ({mlayer}, {kind})")
-                skey = (int(mlayer), int(kind))
-                if skey in states:
-                    raise OecpError(OecpStatus.OECP_ERR_INTEGRITY, f"XKV1 duplicate STATE ({mlayer}, {kind})")
-                states[skey] = payload_mv[_XKV_STATE_HDR.size :].tobytes()
-            elif ftype == XKV_TYPE_END:
-                saw_end = True
-                if pos != total:
-                    raise OecpError(OecpStatus.OECP_ERR_INTEGRITY, "trailing bytes after XKV1 END frame")
-                break
-            else:
-                raise OecpError(OecpStatus.OECP_ERR_INTEGRITY, f"unknown XKV1 frame type {ftype}")
+            try:
+                if (zlib.crc32(payload_mv) & 0xFFFFFFFF) != stored_crc:
+                    raise OecpError(OecpStatus.OECP_ERR_INTEGRITY, f"XKV1 CRC-32 mismatch at seq {seq}")
+                if ftype == XKV_TYPE_DESCRIPTOR:
+                    if desc is not None:
+                        raise OecpError(OecpStatus.OECP_ERR_INTEGRITY, "duplicate XKV1 DESCRIPTOR frame")
+                    try:
+                        parsed = json.loads(payload_mv.tobytes().decode("utf-8"))
+                    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                        raise OecpError(OecpStatus.OECP_ERR_STATE_FORMAT, f"invalid XKV1 descriptor JSON: {exc}") from exc
+                    _validate_xkv_descriptor(parsed)
+                    desc = parsed
+                    idx_layers = {int(x) for x in ((desc.get("index") or {}).get("layers") or [])}
+                    state_layers = {int(x) for x in (desc.get("state_layers") or [])}
+                    continue
+                if desc is None:
+                    raise OecpError(OecpStatus.OECP_ERR_INTEGRITY, "XKV1 frame arrived before DESCRIPTOR")
+                if ftype == XKV_TYPE_TOKENS:
+                    if plen != int(desc["n_tokens"]) * 4:
+                        raise OecpError(OecpStatus.OECP_ERR_INTEGRITY, "XKV1 TOKENS length mismatch")
+                    if not verify_only:
+                        tok_arr = array.array("I")
+                        tok_arr.frombytes(payload_mv)
+                        if sys.byteorder != "little":
+                            tok_arr.byteswap()
+                        tokens = tok_arr.tolist()
+                elif ftype == XKV_TYPE_CHUNK:
+                    layer, tensor, _p0, _p1, t_start, t_count = _XKV_CHUNK_HDR.unpack_from(payload_mv, 0)
+                    if layer >= int(desc["n_layer"]):
+                        raise OecpError(OecpStatus.OECP_ERR_INTEGRITY, f"XKV1 chunk layer {layer} out of range")
+                    max_tensor = 2 if (tensor == 2 and layer in idx_layers) else 1
+                    if tensor > max_tensor:
+                        raise OecpError(OecpStatus.OECP_ERR_INTEGRITY, f"XKV1 chunk tensor {tensor} invalid for layer {layer}")
+                    span = (int(t_start), int(t_start) + int(t_count))
+                    key = (int(layer), int(tensor))
+                    chunk_spans.setdefault(key, []).append(span)
+                    if not verify_only:
+                        chunk_payloads.setdefault(key, []).append((span[0], span[1], payload_mv[_XKV_CHUNK_HDR.size :].tobytes()))
+                elif ftype == XKV_TYPE_STATE:
+                    mlayer, kind = _XKV_STATE_HDR.unpack_from(payload_mv, 0)
+                    if mlayer not in state_layers or kind not in (0, 1):
+                        raise OecpError(OecpStatus.OECP_ERR_INTEGRITY, f"XKV1 invalid STATE ({mlayer}, {kind})")
+                    skey = (int(mlayer), int(kind))
+                    if skey in states:
+                        raise OecpError(OecpStatus.OECP_ERR_INTEGRITY, f"XKV1 duplicate STATE ({mlayer}, {kind})")
+                    states[skey] = b"" if verify_only else payload_mv[_XKV_STATE_HDR.size :].tobytes()
+                elif ftype == XKV_TYPE_END:
+                    saw_end = True
+                    if pos != total:
+                        raise OecpError(OecpStatus.OECP_ERR_INTEGRITY, "trailing bytes after XKV1 END frame")
+                    break
+                else:
+                    raise OecpError(OecpStatus.OECP_ERR_INTEGRITY, f"unknown XKV1 frame type {ftype}")
+            finally:
+                payload_mv.release()
     finally:
         mv.release()
 
@@ -1050,9 +1058,13 @@ class CxlShmRegion:
                     raise OecpError(OecpStatus.OECP_ERR_INTEGRITY, "cxl_shm slot flags/alignment invalid")
                 if doff < self.data_offset or doff > self.region_size or plen > self.region_size - doff:
                     raise OecpError(OecpStatus.OECP_ERR_INTEGRITY, "cxl_shm slot offset out of bounds")
-                payload = bytes(mm[doff : doff + plen])
-                if (zlib.crc32(payload) & 0xFFFFFFFF) != pcrc:
-                    raise OecpError(OecpStatus.OECP_ERR_INTEGRITY, f"cxl_shm payload CRC mismatch for slot {slot_id}")
+                payload_mv = memoryview(mm)[doff : doff + plen]
+                try:
+                    if (zlib.crc32(payload_mv) & 0xFFFFFFFF) != pcrc:
+                        raise OecpError(OecpStatus.OECP_ERR_INTEGRITY, f"cxl_shm payload CRC mismatch for slot {slot_id}")
+                    payload = payload_mv.tobytes()
+                finally:
+                    payload_mv.release()
                 return CxlSlotInfo(sid, phash, doff, plen, epoch, pcrc, flags, lidx, tcnt), payload
             raise OecpError(OecpStatus.OECP_ERR_INVALID_ARG, f"cxl_shm slot {slot_id} not found")
 
@@ -1393,10 +1405,17 @@ def cli_main(argv: list[str] | None = None) -> int:
         finally:
             if fd >= 0:
                 os.close(fd)
-        with fh:
-            raw_xkv = fh.read(_XKV_MAX_TOTAL_BYTES + 1)
         try:
-            decoded = decode_xkv1_stream(raw_xkv)
+            with fh:
+                if st.st_size == 0:
+                    decoded = decode_xkv1_stream(b"", verify_only=True)
+                else:
+                    try:
+                        mm_ctx = mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ)
+                    except (OSError, ValueError) as exc:
+                        raise OecpError(OecpStatus.OECP_ERR_INVALID_ARG, f"failed to mmap XKV1 file: {exc}") from exc
+                    with mm_ctx as mm:
+                        decoded = decode_xkv1_stream(mm, verify_only=True)
         except OecpError as exc:
             print(json.dumps(exc.to_dict(), indent=2), file=sys.stderr)
             return 1

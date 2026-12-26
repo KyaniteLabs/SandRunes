@@ -5687,12 +5687,6 @@ void llm_graph_context::build_sampling() const {
         return;
     }
 
-    std::array<ggml_tensor *, 2> outs;
-    outs[0] = res->t_logits;
-
-    auto inp_sampling = std::make_unique<llm_graph_input_sampling>(samplers);
-    res->add_input(std::move(inp_sampling));
-
     std::map<llama_seq_id, std::vector<uint32_t>> sampling_rows;
     uint32_t n_rows = 0;
     for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
@@ -5700,6 +5694,17 @@ void llm_graph_context::build_sampling() const {
             sampling_rows[ubatch.seq_id[i][0]].push_back(n_rows++);
         }
     }
+
+    // Skip padding and dummy sampler chains on zero-output prefill ubatches.
+    if (n_rows == 0) {
+        return;
+    }
+
+    std::array<ggml_tensor *, 2> outs;
+    outs[0] = res->t_logits;
+
+    auto inp_sampling = std::make_unique<llm_graph_input_sampling>(samplers);
+    res->add_input(std::move(inp_sampling));
 
     res->t_sampled.resize(n_rows, nullptr);
     res->t_sampled_probs.resize(n_rows, nullptr);

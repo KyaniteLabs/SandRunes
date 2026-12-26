@@ -1065,6 +1065,7 @@ struct common_init_result {
 
     void init_context(common_params & params);
     const struct llama_context_params & fitted_cparams() const;
+    void pause_threadpools();
 
 private:
     struct impl;
@@ -1109,12 +1110,14 @@ struct common_threadpools {
 
     void init(llama_context * ctx, const common_params & params);
     void attach(llama_context * ctx);
+    void pause();
 
 private:
     ggml_threadpool * threadpool       = nullptr;
     ggml_threadpool * threadpool_batch = nullptr;
 
-    decltype(ggml_threadpool_free) * free_fn = nullptr;
+    decltype(ggml_threadpool_free)  * free_fn  = nullptr;
+    decltype(ggml_threadpool_pause) * pause_fn = nullptr;
 };
 
 //

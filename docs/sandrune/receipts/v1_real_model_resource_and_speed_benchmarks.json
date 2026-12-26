@@ -1,0 +1,1188 @@
+{
+  "schema": "sandrune.real_5model_benchmarks.v1",
+  "timestamp_utc": "2026-12-26T04:31:02Z",
+  "host": "m4-24g-host (Apple M4, 24 GiB unified memory, 10 cores, Metal)",
+  "baselines": {
+    "stock_llama_cpp": "version: 1.1.1 (build 12977, commit 1579b0254)\nbuilt with AppleClang 21.0.0.21000401 for Darwin arm64",
+    "sandrune_before": "version: 1.1.1-dev (build 1, commit 5403262)\nbuilt with AppleClang 17.0.0.17000013 for Darwin arm64",
+    "sandrune_after": "version: 1.1.1-dev (build 366, commit cd3a4f6)\nbuilt with AppleClang 21.0.0.21000099 for Darwin arm64"
+  },
+  "models": {
+    "LFM3-Omni-2B-Q4_K_M": {
+      "file_gib": 1.02,
+      "arch": "lfm2",
+      "params": "1.73B",
+      "host": "m4-24g-host (Apple M4 24 GiB Metal)",
+      "bench_stock": {
+        "ok": true,
+        "pp512_tps": 689.42,
+        "pp512_sd": 31.64,
+        "tg128_tps": 59.75,
+        "tg128_sd": 6.19,
+        "build_commit": "1579b0254"
+      },
+      "bench_before": {
+        "ok": true,
+        "pp512_tps": 958.88,
+        "pp512_sd": 10.78,
+        "tg128_tps": 80.07,
+        "tg128_sd": 1.05,
+        "build_commit": "5403262"
+      },
+      "bench_after": {
+        "ok": true,
+        "pp512_tps": 910.42,
+        "pp512_sd": 44.17,
+        "tg128_tps": 71.74,
+        "tg128_sd": 6.84,
+        "build_commit": "cd3a4f6"
+      },
+      "server_stock_default_np4_c32k": {
+        "label": "lfm3_stock_np4_c32k",
+        "bin": "/opt/homebrew/bin/llama-server",
+        "n_ctx": 32768,
+        "n_parallel": null,
+        "ready": true,
+        "startup_ms": 536.8,
+        "idle_post_load_rss_mib": 1622.59,
+        "idle_post_load_footprint_mib": 519.75,
+        "single_status": 200,
+        "single_wall_ms": 45.96,
+        "single_timings": {
+          "cache_n": 0,
+          "prompt_n": 18,
+          "prompt_ms": 45.241,
+          "prompt_per_token_ms": 2.5133888888888887,
+          "prompt_per_second": 397.86918945204576,
+          "predicted_n": 1,
+          "predicted_ms": 0.001,
+          "predicted_per_token_ms": 0.0,
+          "predicted_per_second": 0.0
+        },
+        "single_content_prefix": "",
+        "active_rss_mib": 1628.64,
+        "active_footprint_mib": 524.52,
+        "prefix_turn1": {
+          "wall_ms": 3170.5,
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 2080,
+            "prompt_ms": 2997.697,
+            "prompt_per_token_ms": 1.441200480769231,
+            "prompt_per_second": 693.8659911258543,
+            "predicted_n": 10,
+            "predicted_ms": 170.766,
+            "predicted_per_token_ms": 18.974,
+            "predicted_per_second": 52.703699799725946
+          }
+        },
+        "prefix_turn2": {
+          "wall_ms": 1076.24,
+          "timings": {
+            "cache_n": 1564,
+            "prompt_n": 516,
+            "prompt_ms": 832.209,
+            "prompt_per_token_ms": 1.6128081395348837,
+            "prompt_per_second": 620.0365533177363,
+            "predicted_n": 16,
+            "predicted_ms": 241.959,
+            "predicted_per_token_ms": 16.1306,
+            "predicted_per_second": 61.99397418570914
+          }
+        },
+        "result_cache_miss": {
+          "wall_ms": 34.92,
+          "timings": {
+            "cache_n": 14,
+            "prompt_n": 4,
+            "prompt_ms": 25.908,
+            "prompt_per_token_ms": 6.477,
+            "prompt_per_second": 154.39246564767637,
+            "predicted_n": 1,
+            "predicted_ms": 0.001,
+            "predicted_per_token_ms": 0.0,
+            "predicted_per_second": 0.0
+          }
+        },
+        "result_cache_hit": {
+          "wall_ms": 22.76,
+          "timings": {
+            "cache_n": 14,
+            "prompt_n": 4,
+            "prompt_ms": 21.948,
+            "prompt_per_token_ms": 5.487,
+            "prompt_per_second": 182.2489520685256,
+            "predicted_n": 1,
+            "predicted_ms": 0.001,
+            "predicted_per_token_ms": 0.0,
+            "predicted_per_second": 0.0
+          },
+          "exact_content_match": true
+        },
+        "log_memory_lines": []
+      },
+      "server_stock_np1_c4k": {
+        "label": "lfm3_stock_np1_c4k",
+        "bin": "/opt/homebrew/bin/llama-server",
+        "n_ctx": 4096,
+        "n_parallel": 1,
+        "ready": true,
+        "startup_ms": 519.4,
+        "idle_post_load_rss_mib": 1273.53,
+        "idle_post_load_footprint_mib": 187.87,
+        "single_status": 200,
+        "single_wall_ms": 52.07,
+        "single_timings": {
+          "cache_n": 0,
+          "prompt_n": 18,
+          "prompt_ms": 51.169,
+          "prompt_per_token_ms": 2.842722222222222,
+          "prompt_per_second": 351.7754890656452,
+          "predicted_n": 1,
+          "predicted_ms": 0.001,
+          "predicted_per_token_ms": 0.0,
+          "predicted_per_second": 0.0
+        },
+        "single_content_prefix": "",
+        "active_rss_mib": 1277.77,
+        "active_footprint_mib": 191.69,
+        "prefix_turn1": {
+          "wall_ms": 2794.66,
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 2080,
+            "prompt_ms": 2640.853,
+            "prompt_per_token_ms": 1.2696408653846154,
+            "prompt_per_second": 787.6243016934301,
+            "predicted_n": 10,
+            "predicted_ms": 152.341,
+            "predicted_per_token_ms": 16.92677777777778,
+            "predicted_per_second": 59.07798951037475
+          }
+        },
+        "prefix_turn2": {
+          "wall_ms": 1374.45,
+          "timings": {
+            "cache_n": 1564,
+            "prompt_n": 516,
+            "prompt_ms": 1104.304,
+            "prompt_per_token_ms": 2.140124031007752,
+            "prompt_per_second": 467.2626378243672,
+            "predicted_n": 16,
+            "predicted_ms": 268.873,
+            "predicted_per_token_ms": 17.924866666666667,
+            "predicted_per_second": 55.78842055542952
+          }
+        },
+        "result_cache_miss": {
+          "wall_ms": 30.53,
+          "timings": {
+            "cache_n": 14,
+            "prompt_n": 4,
+            "prompt_ms": 26.306,
+            "prompt_per_token_ms": 6.5765,
+            "prompt_per_second": 152.0565650421957,
+            "predicted_n": 1,
+            "predicted_ms": 0.001,
+            "predicted_per_token_ms": 0.0,
+            "predicted_per_second": 0.0
+          }
+        },
+        "result_cache_hit": {
+          "wall_ms": 25.66,
+          "timings": {
+            "cache_n": 14,
+            "prompt_n": 4,
+            "prompt_ms": 25.224,
+            "prompt_per_token_ms": 6.306,
+            "prompt_per_second": 158.5791309863622,
+            "predicted_n": 1,
+            "predicted_ms": 0.001,
+            "predicted_per_token_ms": 0.0,
+            "predicted_per_second": 0.0
+          },
+          "exact_content_match": true
+        },
+        "log_memory_lines": []
+      },
+      "server_before_np1_c4k": {
+        "label": "lfm3_before_np1_c4k",
+        "bin": "$HOME/.local/opt/sandrune-v0.10.3/bin/llama-server",
+        "n_ctx": 4096,
+        "n_parallel": 1,
+        "ready": true,
+        "startup_ms": 528.7,
+        "idle_post_load_rss_mib": 1276.05,
+        "idle_post_load_footprint_mib": 191.69,
+        "single_status": 200,
+        "single_wall_ms": 54.46,
+        "single_timings": {
+          "cache_n": 0,
+          "prompt_n": 18,
+          "prompt_ms": 53.665,
+          "prompt_per_token_ms": 2.9813888888888886,
+          "prompt_per_second": 335.41414329637564,
+          "predicted_n": 1,
+          "predicted_ms": 0.001,
+          "predicted_per_token_ms": 0.0,
+          "predicted_per_second": 0.0
+        },
+        "single_content_prefix": "",
+        "active_rss_mib": 1280.8,
+        "active_footprint_mib": 195.5,
+        "prefix_turn1": {
+          "wall_ms": 2629.05,
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 2080,
+            "prompt_ms": 2481.586,
+            "prompt_per_token_ms": 1.1930701923076923,
+            "prompt_per_second": 838.1736518500669,
+            "predicted_n": 10,
+            "predicted_ms": 145.785,
+            "predicted_per_token_ms": 16.198333333333334,
+            "predicted_per_second": 61.73474637308365
+          }
+        },
+        "prefix_turn2": {
+          "wall_ms": 938.21,
+          "timings": {
+            "cache_n": 1564,
+            "prompt_n": 516,
+            "prompt_ms": 719.175,
+            "prompt_per_token_ms": 1.3937499999999998,
+            "prompt_per_second": 717.4887892376681,
+            "predicted_n": 16,
+            "predicted_ms": 217.878,
+            "predicted_per_token_ms": 14.5252,
+            "predicted_per_second": 68.84586787101038
+          }
+        },
+        "sleeping_rss_mib": 173.09,
+        "sleeping_footprint_mib": 68.66,
+        "wake_after_sleep": {
+          "status": 200,
+          "wall_ms": 286.89,
+          "exact_content_match": true
+        },
+        "log_memory_lines": []
+      },
+      "server_after_np1_c4k": {
+        "label": "lfm3_after_np1_c4k",
+        "bin": "/tmp/build-metal-50x/bin/llama-server",
+        "n_ctx": 4096,
+        "n_parallel": 1,
+        "ready": true,
+        "startup_ms": 521.8,
+        "idle_post_load_rss_mib": 1276.62,
+        "idle_post_load_footprint_mib": 192.64,
+        "single_status": 200,
+        "single_wall_ms": 45.59,
+        "single_timings": {
+          "cache_n": 0,
+          "prompt_n": 18,
+          "prompt_ms": 44.769,
+          "prompt_per_token_ms": 2.4871666666666665,
+          "prompt_per_second": 402.06392816457816,
+          "predicted_n": 1,
+          "predicted_ms": 0.001,
+          "predicted_per_token_ms": 0.0,
+          "predicted_per_second": 0.0
+        },
+        "single_content_prefix": "",
+        "active_rss_mib": 1280.83,
+        "active_footprint_mib": 195.5,
+        "prefix_turn1": {
+          "wall_ms": 2622.16,
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 2080,
+            "prompt_ms": 2475.701,
+            "prompt_per_token_ms": 1.1902408653846155,
+            "prompt_per_second": 840.1660782138069,
+            "predicted_n": 10,
+            "predicted_ms": 144.614,
+            "predicted_per_token_ms": 16.06822222222222,
+            "predicted_per_second": 62.2346384167508
+          }
+        },
+        "prefix_turn2": {
+          "wall_ms": 997.5,
+          "timings": {
+            "cache_n": 1564,
+            "prompt_n": 516,
+            "prompt_ms": 758.057,
+            "prompt_per_token_ms": 1.4691027131782946,
+            "prompt_per_second": 680.6876000089703,
+            "predicted_n": 16,
+            "predicted_ms": 236.66,
+            "predicted_per_token_ms": 15.777333333333333,
+            "predicted_per_second": 63.382067100481706
+          }
+        },
+        "result_cache_miss": {
+          "wall_ms": 1.3,
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 18,
+            "prompt_ms": 44.769,
+            "prompt_per_token_ms": 2.4871666666666665,
+            "prompt_per_second": 402.06392816457816,
+            "predicted_n": 1,
+            "predicted_ms": 0.001,
+            "predicted_per_token_ms": 0.0,
+            "predicted_per_second": 0.0
+          }
+        },
+        "result_cache_hit": {
+          "wall_ms": 0.65,
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 18,
+            "prompt_ms": 44.769,
+            "prompt_per_token_ms": 2.4871666666666665,
+            "prompt_per_second": 402.06392816457816,
+            "predicted_n": 1,
+            "predicted_ms": 0.001,
+            "predicted_per_token_ms": 0.0,
+            "predicted_per_second": 0.0
+          },
+          "exact_content_match": true
+        },
+        "sleeping_rss_mib": 174.19,
+        "sleeping_footprint_mib": 66.76,
+        "wake_after_sleep": {
+          "status": 200,
+          "wall_ms": 244.52,
+          "exact_content_match": true
+        },
+        "log_memory_lines": []
+      },
+      "server_after_np1_c32k": {
+        "label": "lfm3_after_np1_c32k",
+        "bin": "/tmp/build-metal-50x/bin/llama-server",
+        "n_ctx": 32768,
+        "n_parallel": 1,
+        "ready": true,
+        "startup_ms": 525.3,
+        "idle_post_load_rss_mib": 1613.73,
+        "idle_post_load_footprint_mib": 512.12,
+        "single_status": 200,
+        "single_wall_ms": 51.42,
+        "single_timings": {
+          "cache_n": 0,
+          "prompt_n": 18,
+          "prompt_ms": 50.67,
+          "prompt_per_token_ms": 2.815,
+          "prompt_per_second": 355.23978685612786,
+          "predicted_n": 1,
+          "predicted_ms": 0.001,
+          "predicted_per_token_ms": 0.0,
+          "predicted_per_second": 0.0
+        },
+        "single_content_prefix": "",
+        "active_rss_mib": 1619.11,
+        "active_footprint_mib": 516.89,
+        "prefix_turn1": {
+          "wall_ms": 2339.47,
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 2080,
+            "prompt_ms": 2210.786,
+            "prompt_per_token_ms": 1.0628778846153846,
+            "prompt_per_second": 940.8418544354813,
+            "predicted_n": 10,
+            "predicted_ms": 127.195,
+            "predicted_per_token_ms": 14.132777777777777,
+            "predicted_per_second": 70.75749832933684
+          }
+        },
+        "prefix_turn2": {
+          "wall_ms": 769.94,
+          "timings": {
+            "cache_n": 1564,
+            "prompt_n": 516,
+            "prompt_ms": 578.646,
+            "prompt_per_token_ms": 1.1214069767441859,
+            "prompt_per_second": 891.7369168714552,
+            "predicted_n": 16,
+            "predicted_ms": 190.115,
+            "predicted_per_token_ms": 12.674333333333333,
+            "predicted_per_second": 78.89961339189438
+          }
+        },
+        "sleeping_rss_mib": 174.67,
+        "sleeping_footprint_mib": 68.66,
+        "wake_after_sleep": {
+          "status": 200,
+          "wall_ms": 328.21,
+          "exact_content_match": true
+        },
+        "log_memory_lines": []
+      },
+      "server_stock_chat64": {
+        "label": "lfm3_stock",
+        "ready": true,
+        "miss": {
+          "status": 200,
+          "wall_ms": 1104.81,
+          "timings": {
+            "cache_n": 1,
+            "prompt_n": 27,
+            "prompt_ms": 86.146,
+            "prompt_per_token_ms": 3.1905925925925924,
+            "prompt_per_second": 313.4214008775799,
+            "predicted_n": 64,
+            "predicted_ms": 1015.907,
+            "predicted_per_token_ms": 16.125507936507937,
+            "predicted_per_second": 62.013550452945
+          },
+          "content_prefix": "Memory bandwidth limits LLM token generation because the model must read and write billions of token",
+          "content_sha256": "f634d8a83ff645e1ec4d3a7febe4fd4826b752bd499f835e2a6379289e98365f"
+        },
+        "hit": {
+          "status": 200,
+          "wall_ms": 1959.21,
+          "timings": {
+            "cache_n": 24,
+            "prompt_n": 4,
+            "prompt_ms": 36.346,
+            "prompt_per_token_ms": 9.0865,
+            "prompt_per_second": 110.05337588730535,
+            "predicted_n": 64,
+            "predicted_ms": 1918.187,
+            "predicted_per_token_ms": 30.4474126984127,
+            "predicted_per_second": 32.8435131715521
+          },
+          "exact_content_match": true
+        },
+        "completion_templated_miss": {
+          "status": 200,
+          "wall_ms": 2176.48,
+          "timings": {
+            "cache_n": 24,
+            "prompt_n": 4,
+            "prompt_ms": 46.36,
+            "prompt_per_token_ms": 11.59,
+            "prompt_per_second": 86.28127696289906,
+            "predicted_n": 64,
+            "predicted_ms": 2127.876,
+            "predicted_per_token_ms": 33.77580952380953,
+            "predicted_per_second": 29.606988377142276
+          },
+          "content_sha256": "47d1a840f35927ed6a133dcbcda1002a174f42f5745fbf3d306e3488caa9af65"
+        },
+        "completion_templated_hit": {
+          "status": 200,
+          "wall_ms": 1697.95,
+          "timings": {
+            "cache_n": 24,
+            "prompt_n": 4,
+            "prompt_ms": 28.974,
+            "prompt_per_token_ms": 7.2435,
+            "prompt_per_second": 138.0548077586802,
+            "predicted_n": 64,
+            "predicted_ms": 1667.507,
+            "predicted_per_token_ms": 26.468365079365082,
+            "predicted_per_second": 37.780950844584154
+          },
+          "exact_content_match": true
+        }
+      },
+      "server_after_chat64": {
+        "label": "lfm3_after",
+        "ready": true,
+        "miss": {
+          "status": 200,
+          "wall_ms": 1776.01,
+          "timings": {
+            "cache_n": 1,
+            "prompt_n": 27,
+            "prompt_ms": 77.615,
+            "prompt_per_token_ms": 2.8746296296296294,
+            "prompt_per_second": 347.87090124331644,
+            "predicted_n": 64,
+            "predicted_ms": 1695.508,
+            "predicted_per_token_ms": 26.912825396825397,
+            "predicted_per_second": 37.15700545205331
+          },
+          "content_prefix": "Memory bandwidth limits LLM token generation because the model must read and write billions of token",
+          "content_sha256": "f634d8a83ff645e1ec4d3a7febe4fd4826b752bd499f835e2a6379289e98365f"
+        },
+        "hit": {
+          "status": 200,
+          "wall_ms": 2069.42,
+          "timings": {
+            "cache_n": 24,
+            "prompt_n": 4,
+            "prompt_ms": 31.904,
+            "prompt_per_token_ms": 7.976,
+            "prompt_per_second": 125.37612838515547,
+            "predicted_n": 64,
+            "predicted_ms": 2031.569,
+            "predicted_per_token_ms": 32.247126984126986,
+            "predicted_per_second": 31.010514533348363
+          },
+          "exact_content_match": true
+        },
+        "completion_templated_miss": {
+          "status": 200,
+          "wall_ms": 1535.43,
+          "timings": {
+            "cache_n": 24,
+            "prompt_n": 4,
+            "prompt_ms": 35.491,
+            "prompt_per_token_ms": 8.87275,
+            "prompt_per_second": 112.70462934265025,
+            "predicted_n": 64,
+            "predicted_ms": 1493.85,
+            "predicted_per_token_ms": 23.711904761904762,
+            "predicted_per_second": 42.17290892659906
+          },
+          "content_sha256": "47d1a840f35927ed6a133dcbcda1002a174f42f5745fbf3d306e3488caa9af65"
+        },
+        "completion_templated_hit": {
+          "status": 200,
+          "wall_ms": 2.0,
+          "timings": {
+            "cache_n": 24,
+            "prompt_n": 4,
+            "prompt_ms": 35.491,
+            "prompt_per_token_ms": 8.87275,
+            "prompt_per_second": 112.70462934265025,
+            "predicted_n": 64,
+            "predicted_ms": 1493.85,
+            "predicted_per_token_ms": 23.711904761904762,
+            "predicted_per_second": 42.17290892659906
+          },
+          "exact_content_match": true
+        },
+        "exact_content_match_vs_stock": true,
+        "note": "SV-10 deterministic result cache currently intercepts /completion (1535.43 ms -> 2.00 ms, exact SHA-256), not /v1/chat/completions."
+      }
+    },
+    "Dory2.0-4B-Q4_K_M": {
+      "file_gib": 2.5,
+      "arch": "dory2",
+      "params": "4.0B",
+      "host": "m4-24g-host (Apple M4 24 GiB Metal)",
+      "bench_stock": {
+        "ok": false,
+        "rc": 1,
+        "stderr_tail": "xec/libggml-metal.so\nload_backend: loaded CPU backend from /opt/homebrew/Cellar/ggml/1.2.0/libexec/libggml-cpu-apple_m4.so\nllama_model_load: error loading model: unknown model architecture: 'dory2'\nllama_model_load_from_file_impl: failed to load model\nllama_bench: error: failed to load model '$HOME/.cache/sandrune/dory2-eval/models/NVIDIA-Nemotron-Labs-Dory2.0-4B-Q4_K_M.gguf'\n"
+      },
+      "bench_before": {
+        "ok": true,
+        "pp512_tps": 69.66,
+        "pp512_sd": 13.04,
+        "tg128_tps": 7.54,
+        "tg128_sd": 0.24,
+        "build_commit": "5403262"
+      },
+      "bench_after": {
+        "ok": true,
+        "pp512_tps": 57.52,
+        "pp512_sd": 0.25,
+        "tg128_tps": 7.98,
+        "tg128_sd": 0.54,
+        "build_commit": "cd3a4f6"
+      },
+      "server_before_np1_c4k": {
+        "label": "dory2_before_np1_c4k",
+        "bin": "$HOME/.local/opt/sandrune-v0.10.3/bin/llama-server",
+        "n_ctx": 4096,
+        "n_parallel": 1,
+        "ready": true,
+        "startup_ms": 1040.9,
+        "idle_post_load_rss_mib": 3131.56,
+        "idle_post_load_footprint_mib": 514.03,
+        "single_status": 200,
+        "single_wall_ms": 5995.72,
+        "single_timings": {
+          "cache_n": 0,
+          "prompt_n": 19,
+          "prompt_ms": 286.629,
+          "prompt_per_token_ms": 15.085736842105264,
+          "prompt_per_second": 66.28777967337568,
+          "predicted_n": 64,
+          "predicted_ms": 5701.171,
+          "predicted_per_token_ms": 90.49477777777778,
+          "predicted_per_second": 11.050361408208945
+        },
+        "single_content_prefix": " Then, provide a concise, one-paragraph summary of the key findings from the paper \"Memory Bandwidth",
+        "single_content_sha256": "77c205049bde1f3a336e77c771a229cbffeb1be0c1ec20054b291bcc63852464",
+        "active_rss_mib": 3236.53,
+        "active_footprint_mib": 613.21,
+        "prefix_turn1": {
+          "wall_ms": 28814.49,
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 2165,
+            "prompt_ms": 27397.621,
+            "prompt_per_token_ms": 12.654790300230946,
+            "prompt_per_second": 79.02145956395266,
+            "predicted_n": 16,
+            "predicted_ms": 1407.831,
+            "predicted_per_token_ms": 93.85539999999999,
+            "predicted_per_second": 10.654687956153829
+          }
+        },
+        "prefix_turn2": {
+          "wall_ms": 8472.41,
+          "timings": {
+            "cache_n": 1649,
+            "prompt_n": 516,
+            "prompt_ms": 6992.588,
+            "prompt_per_token_ms": 13.551527131782946,
+            "prompt_per_second": 73.79242134671742,
+            "predicted_n": 16,
+            "predicted_ms": 1471.66,
+            "predicted_per_token_ms": 98.11066666666667,
+            "predicted_per_second": 10.192571653778725
+          }
+        },
+        "sleeping_rss_mib": 371.98,
+        "sleeping_footprint_mib": 211.72,
+        "wake_after_sleep": {
+          "status": 200,
+          "wall_ms": 8209.24,
+          "exact_content_match": true
+        },
+        "spec_log_lines": []
+      },
+      "server_after_np1_c4k": {
+        "label": "dory2_after_np1_c4k",
+        "bin": "/tmp/build-metal-50x/bin/llama-server",
+        "n_ctx": 4096,
+        "n_parallel": 1,
+        "ready": true,
+        "startup_ms": 1015.0,
+        "idle_post_load_rss_mib": 3133.2,
+        "idle_post_load_footprint_mib": 514.03,
+        "single_status": 200,
+        "single_wall_ms": 8631.29,
+        "single_timings": {
+          "cache_n": 0,
+          "prompt_n": 19,
+          "prompt_ms": 314.981,
+          "prompt_per_token_ms": 16.577947368421054,
+          "prompt_per_second": 60.32109873293945,
+          "predicted_n": 64,
+          "predicted_ms": 8310.439,
+          "predicted_per_token_ms": 131.91173015873017,
+          "predicted_per_second": 7.580826957516925
+        },
+        "single_content_prefix": " Then, provide a concise, one-paragraph summary of the key findings from the paper \"Memory Bandwidth",
+        "single_content_sha256": "77c205049bde1f3a336e77c771a229cbffeb1be0c1ec20054b291bcc63852464",
+        "active_rss_mib": 3238.05,
+        "active_footprint_mib": 614.17,
+        "prefix_turn1": {
+          "wall_ms": 35821.64,
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 2165,
+            "prompt_ms": 34035.701,
+            "prompt_per_token_ms": 15.72087806004619,
+            "prompt_per_second": 63.60967855487977,
+            "predicted_n": 16,
+            "predicted_ms": 1754.278,
+            "predicted_per_token_ms": 116.95186666666667,
+            "predicted_per_second": 8.55052619938231
+          }
+        },
+        "prefix_turn2": {
+          "wall_ms": 10628.04,
+          "timings": {
+            "cache_n": 1649,
+            "prompt_n": 516,
+            "prompt_ms": 8749.207,
+            "prompt_per_token_ms": 16.955827519379845,
+            "prompt_per_second": 58.97677355216307,
+            "predicted_n": 16,
+            "predicted_ms": 1866.092,
+            "predicted_per_token_ms": 124.40613333333334,
+            "predicted_per_second": 8.038188899582657
+          }
+        },
+        "result_cache_miss": {
+          "wall_ms": 1.54,
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 19,
+            "prompt_ms": 314.981,
+            "prompt_per_token_ms": 16.577947368421054,
+            "prompt_per_second": 60.32109873293945,
+            "predicted_n": 64,
+            "predicted_ms": 8310.439,
+            "predicted_per_token_ms": 131.91173015873017,
+            "predicted_per_second": 7.580826957516925
+          }
+        },
+        "result_cache_hit": {
+          "wall_ms": 1.13,
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 19,
+            "prompt_ms": 314.981,
+            "prompt_per_token_ms": 16.577947368421054,
+            "prompt_per_second": 60.32109873293945,
+            "predicted_n": 64,
+            "predicted_ms": 8310.439,
+            "predicted_per_token_ms": 131.91173015873017,
+            "predicted_per_second": 7.580826957516925
+          },
+          "exact_content_match": true
+        },
+        "sleeping_rss_mib": 376.48,
+        "sleeping_footprint_mib": 213.62,
+        "wake_after_sleep": {
+          "status": 200,
+          "wall_ms": 2020.4,
+          "exact_content_match": true
+        },
+        "spec_log_lines": [],
+        "exact_content_match_vs_before": true
+      },
+      "server_after_loop_draft": {
+        "label": "dory2_after_loop_draft",
+        "bin": "/tmp/build-metal-50x/bin/llama-server",
+        "n_ctx": 4096,
+        "n_parallel": 1,
+        "ready": true,
+        "startup_ms": 2586.9,
+        "idle_post_load_rss_mib": 3258.58,
+        "idle_post_load_footprint_mib": 632.29,
+        "single_status": 200,
+        "single_wall_ms": 12985.47,
+        "single_timings": {
+          "cache_n": 0,
+          "prompt_n": 19,
+          "prompt_ms": 894.408,
+          "prompt_per_token_ms": 47.0741052631579,
+          "prompt_per_second": 21.24310158227565,
+          "predicted_n": 64,
+          "predicted_ms": 11944.323,
+          "predicted_per_token_ms": 189.59242857142857,
+          "predicted_per_second": 5.274472232540932,
+          "draft_n": 52,
+          "draft_n_accepted": 37
+        },
+        "single_content_prefix": " Then, provide a concise, one-paragraph summary of the key findings from the paper \"Memory Bandwidth",
+        "single_content_sha256": "77c205049bde1f3a336e77c771a229cbffeb1be0c1ec20054b291bcc63852464",
+        "active_rss_mib": 3423.8,
+        "active_footprint_mib": 869.75,
+        "spec_log_lines": [
+          "0.03.164.495 I slot print_timing: id  0 | task 0 | draft acceptance = 1.00000 (    2 accepted /     2 generated), mean len =  3.00",
+          "0.16.150.709 I slot print_timing: id  0 | task 3 | draft acceptance = 0.71154 (   37 accepted /    52 generated), mean len =  3.06"
+        ],
+        "exact_content_match_vs_non_drafted": true,
+        "note": "Fixed server_output_limits for SANDRUNE_LOOP_DRAFT=1 env activation; 100% lossless greedy match and 71.2% draft acceptance (37/52), but 0.70x throughput vs non-drafted on M4 Metal at k_draft=1 due to 4-loop verify cost."
+      }
+    },
+    "MiniCPM5-15B-A2.5B-IQ4XS-Q8Spine": {
+      "file_gib": 8.03,
+      "arch": "minicpm5_moe",
+      "params": "15B total / 2.5B active",
+      "host": "m4-24g-host (Apple M4 24 GiB Metal)",
+      "bench_stock": {
+        "ok": true,
+        "pp512_tps": 250.42,
+        "pp512_sd": 12.61,
+        "tg128_tps": 25.32,
+        "tg128_sd": 0.17,
+        "build_commit": "1579b0254"
+      },
+      "bench_before": {
+        "ok": true,
+        "pp512_tps": 267.57,
+        "pp512_sd": 52.75,
+        "tg128_tps": 26.42,
+        "tg128_sd": 0.39,
+        "build_commit": "5403262"
+      },
+      "bench_after": {
+        "ok": true,
+        "pp512_tps": 251.65,
+        "pp512_sd": 45.79,
+        "tg128_tps": 26.65,
+        "tg128_sd": 1.08,
+        "build_commit": "cd3a4f6"
+      },
+      "server_stock_np1_c4k": {
+        "label": "mcpm5_stock_np1_c4k",
+        "bin": "/opt/homebrew/bin/llama-server",
+        "n_ctx": 4096,
+        "n_parallel": 1,
+        "ready": true,
+        "startup_ms": 1292.5,
+        "idle_post_load_rss_mib": 8466.75,
+        "idle_post_load_footprint_mib": 215.53,
+        "single_status": 200,
+        "single_wall_ms": 2886.92,
+        "single_timings": {
+          "cache_n": 0,
+          "prompt_n": 18,
+          "prompt_ms": 202.959,
+          "prompt_per_token_ms": 11.275500000000001,
+          "prompt_per_second": 88.68786306593942,
+          "predicted_n": 64,
+          "predicted_ms": 2682.282,
+          "predicted_per_token_ms": 42.575904761904766,
+          "predicted_per_second": 23.48746328685798
+        },
+        "single_content_prefix": " Then answer the following multiple-choice question.\n\nQuestion: What is the primary reason for the m",
+        "active_rss_mib": 8470.8,
+        "active_footprint_mib": 219.35,
+        "prefix_turn1": {
+          "wall_ms": 8351.76,
+          "timings": {
+            "cache_n": 1,
+            "prompt_n": 1893,
+            "prompt_ms": 7743.059,
+            "prompt_per_token_ms": 4.090363972530375,
+            "prompt_per_second": 244.47702129093938,
+            "predicted_n": 16,
+            "predicted_ms": 596.778,
+            "predicted_per_token_ms": 39.7852,
+            "predicted_per_second": 25.134974814755232
+          }
+        },
+        "prefix_turn2": {
+          "wall_ms": 723.02,
+          "timings": {
+            "cache_n": 1883,
+            "prompt_n": 11,
+            "prompt_ms": 208.913,
+            "prompt_per_token_ms": 18.99209090909091,
+            "prompt_per_second": 52.65349691019706,
+            "predicted_n": 16,
+            "predicted_ms": 505.895,
+            "predicted_per_token_ms": 33.72633333333333,
+            "predicted_per_second": 29.65042153015942
+          }
+        },
+        "result_cache_miss": {
+          "wall_ms": 2667.14,
+          "timings": {
+            "cache_n": 1,
+            "prompt_n": 17,
+            "prompt_ms": 295.693,
+            "prompt_per_token_ms": 17.39370588235294,
+            "prompt_per_second": 57.492061022749944,
+            "predicted_n": 64,
+            "predicted_ms": 2362.106,
+            "predicted_per_token_ms": 37.493746031746035,
+            "predicted_per_second": 26.671114674785972
+          }
+        },
+        "result_cache_hit": {
+          "wall_ms": 2848.35,
+          "timings": {
+            "cache_n": 17,
+            "prompt_n": 1,
+            "prompt_ms": 38.482,
+            "prompt_per_token_ms": 38.482,
+            "prompt_per_second": 25.986175354711293,
+            "predicted_n": 64,
+            "predicted_ms": 2808.693,
+            "predicted_per_token_ms": 44.58242857142857,
+            "predicted_per_second": 22.430361737648077
+          },
+          "exact_content_match": false
+        },
+        "log_memory_lines": []
+      },
+      "server_after_np1_c4k": {
+        "label": "mcpm5_after_np1_c4k",
+        "bin": "/tmp/build-metal-50x/bin/llama-server",
+        "n_ctx": 4096,
+        "n_parallel": 1,
+        "ready": true,
+        "startup_ms": 1027.1,
+        "idle_post_load_rss_mib": 8468.97,
+        "idle_post_load_footprint_mib": 220.3,
+        "single_status": 200,
+        "single_wall_ms": 1692.66,
+        "single_timings": {
+          "cache_n": 0,
+          "prompt_n": 18,
+          "prompt_ms": 184.822,
+          "prompt_per_token_ms": 10.267888888888889,
+          "prompt_per_second": 97.39100323554555,
+          "predicted_n": 64,
+          "predicted_ms": 1506.947,
+          "predicted_per_token_ms": 23.91979365079365,
+          "predicted_per_second": 41.80638071544653
+        },
+        "single_content_prefix": " Then answer the following multiple-choice question.\n\nQuestion: What is the primary reason for the m",
+        "active_rss_mib": 8471.94,
+        "active_footprint_mib": 222.21,
+        "prefix_turn1": {
+          "wall_ms": 9643.74,
+          "timings": {
+            "cache_n": 1,
+            "prompt_n": 1893,
+            "prompt_ms": 9027.373,
+            "prompt_per_token_ms": 4.7688182778658215,
+            "prompt_per_second": 209.69555594966553,
+            "predicted_n": 16,
+            "predicted_ms": 612.108,
+            "predicted_per_token_ms": 40.807199999999995,
+            "predicted_per_second": 24.505479425199475
+          }
+        },
+        "prefix_turn2": {
+          "wall_ms": 800.41,
+          "timings": {
+            "cache_n": 1883,
+            "prompt_n": 11,
+            "prompt_ms": 229.782,
+            "prompt_per_token_ms": 20.88927272727273,
+            "prompt_per_second": 47.87146077586582,
+            "predicted_n": 16,
+            "predicted_ms": 561.078,
+            "predicted_per_token_ms": 37.4052,
+            "predicted_per_second": 26.734250852822605
+          }
+        },
+        "result_cache_miss": {
+          "wall_ms": 0.69,
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 18,
+            "prompt_ms": 184.822,
+            "prompt_per_token_ms": 10.267888888888889,
+            "prompt_per_second": 97.39100323554555,
+            "predicted_n": 64,
+            "predicted_ms": 1506.947,
+            "predicted_per_token_ms": 23.91979365079365,
+            "predicted_per_second": 41.80638071544653
+          }
+        },
+        "result_cache_hit": {
+          "wall_ms": 0.53,
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 18,
+            "prompt_ms": 184.822,
+            "prompt_per_token_ms": 10.267888888888889,
+            "prompt_per_second": 97.39100323554555,
+            "predicted_n": 64,
+            "predicted_ms": 1506.947,
+            "predicted_per_token_ms": 23.91979365079365,
+            "predicted_per_second": 41.80638071544653
+          },
+          "exact_content_match": true
+        },
+        "sleeping_rss_mib": 158.72,
+        "sleeping_footprint_mib": 67.71,
+        "wake_after_sleep": {
+          "status": 200,
+          "wall_ms": 589.99,
+          "exact_content_match": true
+        },
+        "log_memory_lines": []
+      }
+    },
+    "Qwen4-35B-A3B-REAP-E176-Healed": {
+      "model": "Qwen4-35B-A3B-REAP-E176-Healed",
+      "url": "http://<tailnet-ip>:<port>",
+      "ssh_host": "<tailnet-ip>",
+      "live_non_disruptive": true,
+      "remote_proc_probe": "25863  10832 450541728 $HOME/sandrune-v1/bin/llama-server -m $HOME/models/qwen4-e176-healed/Qwen4-35B-A3B-REAP-E176-Healed-16GB.gguf -dev MTL0 --alias qwen4-35b-a3b --host 0.0.0.0 --port <port> -ngl 999 -fa on --load-mode mmap -c 16384 -np 1 -t 4 -b 512 -ub 128 -ctk q8_0 -ctv q8_0 --cache-ram 0 --no-context-shift --jinja --no-ui --temp 0.6 --top-p 0.95 --top-k 20 --min-p 0 --presence-penalty 0 --repeat-penalty 1.05 --reasoning on -ctxcp 8 -cms 2048 --lazy-mode off --reasoning-format deepseek --reasoning-budget 1024 --reasoning-budget-message  I will now respond with the required tool call or final answer. -ot per_layer_token_embd=CPU --ple-memory 64M --ple $HOME/models/qwen4-e176-healed/Qwen4-35B-A3B-12GB-IQ2XXS-192E-Multi-00002-of-00002.gguf\nversion: 1.1.0 (build 12774, commit 171527522)\nbuilt with AppleClang 21.0.0.21000401 for Darwin arm64\n1",
+      "health_status": 200,
+      "cold_pp_tg": {
+        "wall_ms": 15504.86,
+        "timings": {
+          "cache_n": 0,
+          "prompt_n": 562,
+          "prompt_ms": 11388.082,
+          "prompt_per_token_ms": 20.26349110320285,
+          "prompt_per_second": 49.34983783924282,
+          "predicted_n": 128,
+          "predicted_ms": 3961.369,
+          "predicted_per_token_ms": 31.19188188976378,
+          "predicted_per_second": 32.05962383206411
+        }
+      },
+      "prefix_turn1": {
+        "wall_ms": 8406.62,
+        "timings": {
+          "cache_n": 0,
+          "prompt_n": 2166,
+          "prompt_ms": 7645.067,
+          "prompt_per_token_ms": 3.529578485687904,
+          "prompt_per_second": 283.3199499755856,
+          "predicted_n": 16,
+          "predicted_ms": 568.971,
+          "predicted_per_token_ms": 37.931400000000004,
+          "predicted_per_second": 26.363382316497677
+        }
+      },
+      "prefix_turn2": {
+        "wall_ms": 1182.91,
+        "timings": {
+          "cache_n": 2034,
+          "prompt_n": 132,
+          "prompt_ms": 609.678,
+          "prompt_per_token_ms": 4.618772727272727,
+          "prompt_per_second": 216.5077303100981,
+          "predicted_n": 16,
+          "predicted_ms": 530.078,
+          "predicted_per_token_ms": 35.33853333333333,
+          "predicted_per_second": 28.297722222012613
+        }
+      },
+      "file_gib": 12.87,
+      "arch": "qwen4exp",
+      "params": "35B total / 3B active + PLE",
+      "host": "m4-16g-mini (Apple M4 16 GiB Metal)",
+      "stock_has_ple_memory": false,
+      "ple_memory_mib": 64,
+      "ple_shard_mib": 2744.3
+    },
+    "Cascade-3-30B-A3B-XS-IQ4NL-IQ2XS": {
+      "model": "Cascade-3-30B-A3B-XS-IQ4NL-IQ2XS",
+      "url": "http://<tailnet-ip>:<port>",
+      "ssh_host": "<tailnet-ip>",
+      "live_non_disruptive": true,
+      "remote_proc_probe": "PID   RSS    VSZ COMMAND\n 885155 117984 12677440 $HOME/sandrune-v1/build-vk-v1/bin/llama-server -m /srv/expanded/models/Cascade-3-30B-A3B-XS-IQ4NL-IQ2XS-healed.gguf --load-mode dio --alias cascade-3-30b-a3b --host 0.0.0.0 --port <port> -ngl 99 -fa on -c 65536 -np 1 -b 512 -ub 512 -ctk q8_0 -ctv q8_0 --cache-ram 512 --checkpoint-min-step 4096 --no-context-shift --jinja --chat-template-file /srv/expanded/models/Cascade-3-30B-A3B.chat_template.jinja --no-ui --reasoning-budget 1024 --reasoning-budget-message  I will now respond with the required tool call or final answer. --temp 1.0 --top-p 0.95 --top-k 64 --min-p 0 --presence-penalty 0 --repeat-penalty 1.0\nVmSize:\t12677440 kB\nVmRSS:\t  117984 kB\nVmSwap:\t  262144 kB\n               total        used        free      shared  buff/cache   available\nMem:           15618       14866         318       11339       13460         752",
+      "health_status": 200,
+      "cold_pp_tg": {
+        "wall_ms": 7703.33,
+        "timings": {
+          "cache_n": 0,
+          "prompt_n": 607,
+          "prompt_ms": 3108.868,
+          "prompt_per_token_ms": 5.1216935749588135,
+          "prompt_per_second": 195.2479166050151,
+          "predicted_n": 128,
+          "predicted_ms": 4521.259,
+          "predicted_per_token_ms": 35.60046456692913,
+          "predicted_per_second": 28.089521082512636
+        }
+      },
+      "prefix_turn1": {
+        "wall_ms": 10086.83,
+        "timings": {
+          "cache_n": 0,
+          "prompt_n": 2166,
+          "prompt_ms": 9282.686,
+          "prompt_per_token_ms": 4.285635272391505,
+          "prompt_per_second": 233.33763524910788,
+          "predicted_n": 16,
+          "predicted_ms": 543.479,
+          "predicted_per_token_ms": 36.23193333333334,
+          "predicted_per_second": 27.599962464051046
+        }
+      },
+      "prefix_turn2": {
+        "wall_ms": 2748.35,
+        "timings": {
+          "cache_n": 1654,
+          "prompt_n": 512,
+          "prompt_ms": 2242.043,
+          "prompt_per_token_ms": 4.378990234375,
+          "prompt_per_second": 228.3631491456676,
+          "predicted_n": 13,
+          "predicted_ms": 427.325,
+          "predicted_per_token_ms": 35.610416666666666,
+          "predicted_per_second": 28.081670859416135
+        }
+      },
+      "file_gib": 9.86,
+      "arch": "nemotron_h_moe",
+      "params": "30B total / 3B active hybrid Mamba2+MoE",
+      "host": "m1pro-linux (Apple M1 Pro 16 GiB Linux Honeykrisp 0x6f Vulkan, 65K ctx)"
+    }
+  },
+  "subsystems": {
+    "neuralsplice_xkv_verify_64m": {
+      "description": "Verifying a 64 MiB NeuralSplice XKV1 KV-cache stream for integrity",
+      "baseline": "Prior SandRunes v0.10.3 (full-file read into heap)",
+      "file_mib": 64.0,
+      "before_rc": 0,
+      "after_rc": 0,
+      "before_peak_mib": 512.1562,
+      "after_peak_mib": 0.161,
+      "before_wall_ms": 12.49,
+      "after_wall_ms": 17.73,
+      "ram_reduction_x": 3181.1,
+      "lossless": true
+    },
+    "fitq_to_gguf_transcode": {
+      "description": "Converting FITQ 2.0 checkpoints into GGUF v3 format (bit-exact output)",
+      "baseline": "Prior SandRunes v0.10.3 (full-matrix materialization)",
+      "matrix_512x512_fq4_f16": {
+        "before_peak_mib": 16.127,
+        "after_peak_mib": 2.987,
+        "before_wall_ms": 5840.25,
+        "before_sha256": "782bd681983f2088634d563f5a34bc56ce86649a4102518030ecab7fc543e48c",
+        "after_sha256": "782bd681983f2088634d563f5a34bc56ce86649a4102518030ecab7fc543e48c",
+        "exact_sha256_match": true
+      },
+      "matrix_512x512_fq4_q8_0": {
+        "before_peak_mib": 16.127,
+        "after_peak_mib": 3.079,
+        "before_wall_ms": 5513.8,
+        "after_wall_ms": 3928.0,
+        "before_sha256": "ad78fa15f460d220890adeaffffe050cf3b09f8e1904e0c6f70239639f28e204",
+        "after_sha256": "ad78fa15f460d220890adeaffffe050cf3b09f8e1904e0c6f70239639f28e204",
+        "exact_sha256_match": true
+      },
+      "matrix_4096x4096_plain8_f16": {
+        "before_peak_mib": 715.925,
+        "after_peak_mib": 2.348,
+        "before_wall_ms": 29065.42,
+        "after_wall_ms": 30291.03,
+        "before_sha256": "69b281fc7f532eef85893f4f67e1447b6fd909e4e6225395982743e1bab9d498",
+        "after_sha256": "69b281fc7f532eef85893f4f67e1447b6fd909e4e6225395982743e1bab9d498",
+        "exact_sha256_match": true,
+        "ram_reduction_x": 304.9
+      }
+    },
+    "hardware_get_mem_info_20_polls": {
+      "description": "Reading macOS memory availability 20 times in control-plane telemetry",
+      "baseline": "Prior SandRunes v0.10.3 (spawning vm_stat + sysctl)",
+      "before_spawns": 40,
+      "after_spawns": 0,
+      "before_wall_ms": 612.688,
+      "after_wall_ms": 0.295,
+      "before_cpu_ms": 541.909,
+      "after_cpu_ms": 0.295,
+      "wall_speedup_x": 2076.9,
+      "cpu_reduction_x": 1837.0,
+      "quiet_run_before_wall_ms": 76.35,
+      "quiet_run_after_wall_ms": 0.321,
+      "quiet_run_before_cpu_ms": 30.16,
+      "quiet_run_after_cpu_ms": 0.322,
+      "quiet_run_wall_speedup_x": 237.9,
+      "quiet_run_cpu_reduction_x": 93.7
+    },
+    "mesh_node_manifest_20_polls": {
+      "description": "Building 20 cluster node manifests for fleet discovery",
+      "baseline": "Prior SandRunes v0.10.3 (repeated GPU and memory probes)",
+      "before_spawns": 5,
+      "after_spawns": 3,
+      "before_wall_ms": 113.155,
+      "after_wall_ms": 43.732,
+      "before_cpu_ms": 73.667,
+      "after_cpu_ms": 10.434,
+      "wall_speedup_x": 2.6,
+      "note": "Cold-process measurement: 3 one-time init spawns on poll 1, 0 steady-state spawns on polls 2..20 (quiet-run comparison: 42.16 ms -> 2.65 ms = 15.9x faster)."
+    }
+  },
+  "countersign": {
+    "verdict": "COUNTERSIGNED",
+    "must_cure": 0,
+    "non_blocking_notes": 7,
+    "timestamp_utc": "2026-12-26T04:44:35Z",
+    "seat_1_audit": "independent research auditor (cured 0B/1M/4Med/10Min)",
+    "seat_2_audit": "independent research flash fallback (zcode-builtin.json unavailable, fail-closed 0 retries; cured 0B/1M/2Med/4Min)",
+    "dashboard_path": "docs/sandrune/benchmarks/v1_benchmarks_dashboard.html",
+    "dashboard_sha256": "be7d8e9b1973c719ed40b0879c0df04563371e72b701f7fdbb515335611e1d7e",
+    "models_count": 5,
+    "countersigned_html_sha256": "6ab07aaf9172da8da1699e99acacaff0523c48b7e6edb0a8e00c04053790a3c3",
+    "post_countersign_leak_sanitization": "Replaced private hostnames and port 46810 with generic labels for public leak gate; zero numbers changed."
+  }
+}

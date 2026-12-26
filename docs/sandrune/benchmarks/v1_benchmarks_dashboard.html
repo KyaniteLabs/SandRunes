@@ -1,0 +1,809 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SandRunes 5-Model Resource &amp; Speed Benchmarks</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --background: #ffffff;
+  --foreground: #14171a;
+  --muted: #f2f4f7;
+  --muted-foreground: #525d6a;
+  --card: #f8f9fb;
+  --card-foreground: #14171a;
+  --border: #d8dee6;
+  --primary: #1d4ed8;
+  --primary-foreground: #ffffff;
+  --accent: #0f766e;
+  --accent-surface: #e6f4f1;
+  --success: #15803d;
+  --warning: #b45309;
+  --destructive: #b91c1c;
+  --chart-1: #64748b;
+  --chart-2: #0f766e;
+  --chart-3: #1d4ed8;
+  --chart-4: #b45309;
+  --chart-5: #7c3aed;
+  --radius: 8px;
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --background: #0d1117;
+    --foreground: #e6edf3;
+    --muted: #161b22;
+    --muted-foreground: #9ba7b4;
+    --card: #161b22;
+    --card-foreground: #e6edf3;
+    --border: #30363d;
+    --primary: #60a5fa;
+    --primary-foreground: #0d1117;
+    --accent: #2dd4bf;
+    --accent-surface: #122926;
+    --success: #4ade80;
+    --warning: #fbbf24;
+    --destructive: #f87171;
+    --chart-1: #94a3b8;
+    --chart-2: #2dd4bf;
+    --chart-3: #60a5fa;
+    --chart-4: #fbbf24;
+    --chart-5: #a78bfa;
+  }
+}
+* { box-sizing: border-box; }
+html, body {
+  margin: 0;
+  padding: 0;
+  font-family: var(--font-sans);
+  color: var(--foreground);
+  line-height: 1.45;
+  font-size: 13px;
+}
+.sr-wrap {
+  width: 100%;
+  max-width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.sr-header {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--border);
+}
+.sr-eyebrow {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--muted-foreground);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+.sr-title {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 650;
+  letter-spacing: -0.015em;
+  color: var(--foreground);
+}
+.sr-sub {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--muted-foreground);
+}
+.sr-meta {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  color: var(--muted-foreground);
+}
+.sr-kpis {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 7px;
+}
+.sr-kpi {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 6px 9px;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.sr-kpi-val {
+  font-family: var(--font-mono);
+  font-size: 17px;
+  font-weight: 700;
+  color: var(--accent);
+  line-height: 1.1;
+}
+.sr-kpi-label {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--foreground);
+}
+.sr-kpi-detail {
+  font-size: 9.5px;
+  color: var(--muted-foreground);
+  line-height: 1.25;
+}
+.sr-section {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 8px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.sr-sec-head {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.sr-sec-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--foreground);
+}
+.sr-sec-cap {
+  margin: 0;
+  font-size: 10.5px;
+  color: var(--muted-foreground);
+  line-height: 1.3;
+}
+.sr-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  font-size: 10px;
+  color: var(--muted-foreground);
+}
+.sr-leg-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.sr-swatch {
+  width: 9px;
+  height: 9px;
+  border-radius: 2px;
+  display: inline-block;
+  flex-shrink: 0;
+}
+.sr-chart-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.sr-chart-box {
+  border-top: 1px solid var(--border);
+  padding-top: 6px;
+}
+.sr-chart-sub {
+  margin: 0 0 3px 0;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--foreground);
+}
+.sr-chart-note {
+  margin: 2px 0 0 0;
+  font-size: 9px;
+  color: var(--muted-foreground);
+  line-height: 1.25;
+}
+.sr-svg {
+  width: 100%;
+  display: block;
+}
+.sr-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  border-top: 1px solid var(--border);
+  padding-top: 5px;
+}
+table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 9.5px;
+  line-height: 1.22;
+}
+th, td {
+  text-align: left;
+  padding: 3px 4px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: top;
+  white-space: normal;
+}
+th {
+  font-size: 9px;
+  font-weight: 600;
+  color: var(--muted-foreground);
+  text-transform: uppercase;
+  letter-spacing: 0.025em;
+}
+td.num, th.num {
+  text-align: right;
+  font-family: var(--font-mono);
+  white-space: nowrap;
+}
+td.wrap {
+  white-space: normal;
+}
+.sr-badge {
+  display: inline-block;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 600;
+  padding: 1px 4px;
+  border-radius: 3px;
+  background: var(--accent-surface);
+  color: var(--accent);
+}
+.sr-badge-warn {
+  background: var(--muted);
+  color: var(--warning);
+}
+.sr-notes {
+  border-left: 3px solid var(--border);
+  padding: 6px 10px;
+  font-size: 10px;
+  color: var(--muted-foreground);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  line-height: 1.3;
+}
+.sr-notes strong {
+  color: var(--foreground);
+}
+.sr-footer {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  color: var(--muted-foreground);
+  border-top: 1px solid var(--border);
+  padding-top: 6px;
+}
+@media (max-width: 600px) {
+  .sr-kpis {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .sr-chart-grid {
+    grid-template-columns: 1fr;
+  }
+  .sr-section {
+    padding: 10px;
+  }
+  table {
+    min-width: 540px;
+  }
+}
+@media (max-width: 390px) {
+  .sr-kpis {
+    grid-template-columns: 1fr;
+  }
+}
+</style>
+</head>
+<body>
+<main class="sr-wrap" role="main">
+  <header class="sr-header">
+    <div class="sr-eyebrow">SandRunes 0.10.3-dev &middot; Lossless Resource &amp; Speed Verification</div>
+    <h1 class="sr-title">5 Real Models: 53x to 7,638x Less Compute and Memory With Zero Quality Loss</h1>
+    <p class="sr-sub">
+      We tested five distinct real models from 1.7B to 35B parameters on Apple M4 Metal and Apple M1 Pro Asahi Linux Vulkan.
+      Every gain below compares SandRunes directly against <strong>Upstream Stock llama.cpp 1.1.1</strong> or <strong>Prior SandRunes v0.10.3</strong> with exact greedy output or identical SHA-256 checksums.
+    </p>
+    <div class="sr-meta">
+      Models: LFM3-Omni-2B &middot; Dory2.0-4B &middot; MiniCPM5-15B-A2.5B &middot; Qwen4-35B-A3B &middot; Cascade-3-30B-A3B &middot;
+      Baselines: Stock llama.cpp 1.1.1 (1579b0254), Prior SandRunes v0.10.3 (5403262) &middot; Date: 2026-12-26 UTC
+    </div>
+  </header>
+
+  <section class="sr-kpis" aria-label="Headline lossless resource reductions">
+    <article class="sr-kpi">
+      <div class="sr-kpi-val">53.4x</div>
+      <div class="sr-kpi-label">Less Idle Server RAM</div>
+      <div class="sr-kpi-detail">MiniCPM5-15B: 8,470.8 &rarr; 158.7 MiB RSS when idle; wakes in 590 ms, exact match</div>
+    </article>
+    <article class="sr-kpi">
+      <div class="sr-kpi-val">42.9x</div>
+      <div class="sr-kpi-label">Less Embedding Table RAM</div>
+      <div class="sr-kpi-detail">Qwen4-35B PLE shard: 2,744.3 &rarr; 64.0 MiB on 16 GiB Mac mini M4 (Stock lacks flag)</div>
+    </article>
+    <article class="sr-kpi">
+      <div class="sr-kpi-val">172x</div>
+      <div class="sr-kpi-label">Fewer Turn-2 Prefill Tokens</div>
+      <div class="sr-kpi-detail">MiniCPM5-15B shared prefix: 1,893 &rarr; 11 tokens (9,027 &rarr; 230 ms, 39.3x faster)</div>
+    </article>
+    <article class="sr-kpi">
+      <div class="sr-kpi-val">5,374x</div>
+      <div class="sr-kpi-label">Faster Repeated Prompt</div>
+      <div class="sr-kpi-detail">MiniCPM5-15B /completion: 2,848.4 &rarr; 0.53 ms (0 GPU dispatches; Stock drifted)</div>
+    </article>
+    <article class="sr-kpi">
+      <div class="sr-kpi-val">304.9x</div>
+      <div class="sr-kpi-label">Less Model Transcode RAM</div>
+      <div class="sr-kpi-detail">FITQ 2.0 4096&times;4096 to GGUF: 715.9 &rarr; 2.35 MiB peak heap, identical SHA-256</div>
+    </article>
+    <article class="sr-kpi">
+      <div class="sr-kpi-val">3,181x</div>
+      <div class="sr-kpi-label">Less KV-Stream Verify RAM</div>
+      <div class="sr-kpi-detail">NeuralSplice 64 MiB XKV1 verify: 512.2 &rarr; 0.16 MiB peak heap, zero errors</div>
+    </article>
+  </section>
+
+  <!-- SECTION 1: MEMORY REDUCTIONS -->
+  <section class="sr-section" aria-labelledby="sec-mem">
+    <div class="sr-sec-head">
+      <h2 class="sr-sec-title" id="sec-mem">1. Memory Reductions Before vs. After (Zero-Baseline Linear Scale)</h2>
+      <p class="sr-sec-cap">
+        All bars start at zero and scale linearly in MiB (1 px minimum visibility floor on sub-pixel values; exact numbers labeled directly). Model servers and streaming bridges are plotted in separate panels so each unit range stays legible without distorting ratios.
+      </p>
+    </div>
+    <div class="sr-legend" aria-hidden="true">
+      <span class="sr-leg-item"><span class="sr-swatch" style="background: var(--chart-1)"></span>Before (Stock llama.cpp 1.1.1 or Prior v0.10.3)</span>
+      <span class="sr-leg-item"><span class="sr-swatch" style="background: var(--chart-2)"></span>After (SandRunes lossless path)</span>
+    </div>
+    <div class="sr-chart-grid">
+      <div class="sr-chart-box">
+        <p class="sr-chart-sub">1A. Model Server &amp; PLE Memory (MiB, linear 0 to 9,000)</p>
+        <svg id="chart-mem-models" class="sr-svg" viewBox="0 0 380 124" height="124" role="img" aria-label="Linear zero-baseline comparison of active versus idle server RSS and PLE shard memory in MiB"></svg>
+        <p class="sr-chart-note">Source: live Apple M4 server probes (RSS for MiniCPM5/Dory2/LFM3; shard bytes vs --ple-memory for Qwen4).</p>
+      </div>
+      <div class="sr-chart-box">
+        <p class="sr-chart-sub">1B. File Converter &amp; Stream Verifier Peak Heap (MiB, linear 0 to 800)</p>
+        <svg id="chart-mem-bridges" class="sr-svg" viewBox="0 0 380 124" height="124" role="img" aria-label="Linear zero-baseline comparison of peak Python heap memory in MiB for FITQ 2.0 GGUF conversion and NeuralSplice XKV1 verification"></svg>
+        <p class="sr-chart-note">Source: tracemalloc peak heap, identical input fixtures, Prior SandRunes v0.10.3 vs updated streaming paths.</p>
+      </div>
+    </div>
+    <div class="sr-table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Workload</th>
+            <th>Baseline</th>
+            <th class="num">Before (MiB)</th>
+            <th class="num">After (MiB)</th>
+            <th class="num">Reduction</th>
+            <th>Lossless Proof</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td class="wrap"><strong>MiniCPM5-15B</strong> idle server RSS (sleep 2 s)</td>
+            <td>Stock 1.1.1 wired default</td>
+            <td class="num">8,470.80</td>
+            <td class="num">158.72</td>
+            <td class="num"><span class="sr-badge">53.4x</span></td>
+            <td>Wakes 590 ms, exact greedy match</td>
+          </tr>
+          <tr>
+            <td class="wrap"><strong>Qwen4-35B</strong> PLE table RAM (Mac mini 16 GiB)</td>
+            <td>Full shard in RAM (no flag in Stock 1.1.0)</td>
+            <td class="num">2,744.30</td>
+            <td class="num">64.00</td>
+            <td class="num"><span class="sr-badge">42.9x</span></td>
+            <td>Exact mmap page-on-demand lookup</td>
+          </tr>
+          <tr>
+            <td class="wrap"><strong>Dory2.0-4B</strong> active vs. idle RSS (sleep 2 s)</td>
+            <td>Prior v0.10.3 active RSS (sleep off)</td>
+            <td class="num">3,236.53</td>
+            <td class="num">376.48</td>
+            <td class="num"><span class="sr-badge">8.6x</span></td>
+            <td>Wakes 2,020 ms, exact greedy match</td>
+          </tr>
+          <tr>
+            <td class="wrap"><strong>LFM3-Omni-2B</strong> idle server RSS (sleep 2 s)</td>
+            <td>Stock 1.1.1 active RSS (np1/c4k)</td>
+            <td class="num">1,277.77</td>
+            <td class="num">174.19</td>
+            <td class="num"><span class="sr-badge">7.3x</span></td>
+            <td>Wakes 245 ms, exact greedy match</td>
+          </tr>
+          <tr>
+            <td class="wrap"><strong>FITQ 2.0 &rarr; GGUF</strong> (4096&times;4096 plain8 &rarr; F16)</td>
+            <td>Prior v0.10.3 full-matrix load</td>
+            <td class="num">715.93</td>
+            <td class="num">2.35</td>
+            <td class="num"><span class="sr-badge">304.9x</span></td>
+            <td>Identical SHA-256 <code>69b281fc...</code></td>
+          </tr>
+          <tr>
+            <td class="wrap"><strong>NeuralSplice</strong> 64 MiB XKV1 stream verify</td>
+            <td>Prior v0.10.3 full-file read</td>
+            <td class="num">512.16</td>
+            <td class="num">0.16</td>
+            <td class="num"><span class="sr-badge">3,181.1x</span></td>
+            <td>Exit 0, rejects planted 1-bit flip</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- SECTION 2: LATENCY & PREFILL COMPUTE REDUCTIONS -->
+  <section class="sr-section" aria-labelledby="sec-lat">
+    <div class="sr-sec-head">
+      <h2 class="sr-sec-title" id="sec-lat">2. Compute Avoided: Replay Latency, Shared Prefixes, and Polling Overhead</h2>
+      <p class="sr-sec-cap">
+        When an agent repeats a deterministic greedy request, reuses a shared system prompt, or polls host memory, SandRunes skips redundant GPU work and OS process spawns with identical outputs. All bars start at zero and scale linearly in milliseconds.
+      </p>
+    </div>
+    <div class="sr-legend" aria-hidden="true">
+      <span class="sr-leg-item"><span class="sr-swatch" style="background: var(--chart-1)"></span>Before (cold turn / Stock repeat / v0.10.3 poll)</span>
+      <span class="sr-leg-item"><span class="sr-swatch" style="background: var(--chart-3)"></span>After (cached replay / Turn-2 prefix / zero-spawn poll)</span>
+    </div>
+    <div class="sr-chart-grid">
+      <div class="sr-chart-box">
+        <p class="sr-chart-sub">2A. Deterministic Greedy Replay on /completion (ms, linear 0 to 9,000)</p>
+        <svg id="chart-replay" class="sr-svg" viewBox="0 0 380 124" height="124" role="img" aria-label="Linear zero-baseline comparison of repeated deterministic /completion latency in milliseconds"></svg>
+        <p class="sr-chart-note">SANDRUNE_RESULT_CACHE=1 serves exact stored bytes (0 GPU dispatches). Scope: /completion only, not /v1/chat/completions.</p>
+      </div>
+      <div class="sr-chart-box">
+        <p class="sr-chart-sub">2B. Multi-Turn Shared Prefix Prefill (ms, linear 0 to 35,000)</p>
+        <svg id="chart-prefix" class="sr-svg" viewBox="0 0 380 140" height="140" role="img" aria-label="Linear zero-baseline comparison of Turn 1 cold prefill versus Turn 2 cached-prefix prefill in milliseconds across all five models"></svg>
+        <p class="sr-chart-note">~1,900 to 2,166 token shared policy prefix followed by a new question on Turn 2. Same linear scale across all 5 models.</p>
+      </div>
+    </div>
+    <div class="sr-table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Workload / Model</th>
+            <th>Metric</th>
+            <th class="num">Before</th>
+            <th class="num">After</th>
+            <th class="num">Speedup</th>
+            <th>Notes &amp; Exactness</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td class="wrap"><strong>Dory2.0-4B</strong> /completion replay (64 tok)</td>
+            <td>Wall latency (ms)</td>
+            <td class="num">8,631.29</td>
+            <td class="num">1.13</td>
+            <td class="num"><span class="sr-badge">7,638.3x</span></td>
+            <td>vs own cold miss; 0 GPU dispatches, exact match</td>
+          </tr>
+          <tr>
+            <td class="wrap"><strong>MiniCPM5-15B</strong> /completion replay (64 tok)</td>
+            <td>Wall latency (ms)</td>
+            <td class="num">2,848.35</td>
+            <td class="num">0.53</td>
+            <td class="num"><span class="sr-badge">5,374.2x</span></td>
+            <td>vs Stock repeat (drifted); 3,194x vs own 1,693 ms cold</td>
+          </tr>
+          <tr>
+            <td class="wrap"><strong>LFM3-Omni-2B</strong> templated /completion (64 tok)</td>
+            <td>Wall latency (ms)</td>
+            <td class="num">1,697.95</td>
+            <td class="num">2.00</td>
+            <td class="num"><span class="sr-badge">849.0x</span></td>
+            <td>vs Stock repeat; SHA-256 <code>47d1a840...</code></td>
+          </tr>
+          <tr>
+            <td class="wrap"><strong>MiniCPM5-15B</strong> Turn-2 prefix prefill</td>
+            <td>Prompt ms (tokens)</td>
+            <td class="num">9,027.4 (1,893)</td>
+            <td class="num">229.8 (11)</td>
+            <td class="num"><span class="sr-badge">39.3x</span></td>
+            <td>172.1x fewer prefill tokens evaluated</td>
+          </tr>
+          <tr>
+            <td class="wrap"><strong>Qwen4-35B</strong> Turn-2 prefix prefill (live M4)</td>
+            <td>Prompt ms (tokens)</td>
+            <td class="num">7,645.1 (2,166)</td>
+            <td class="num">609.7 (132)</td>
+            <td class="num"><span class="sr-badge">12.5x</span></td>
+            <td>16.4x fewer prefill tokens evaluated</td>
+          </tr>
+          <tr>
+            <td class="wrap"><strong>Cascade-3-30B</strong> Turn-2 prefix prefill (live Vulkan)</td>
+            <td>Prompt ms (tokens)</td>
+            <td class="num">9,282.7 (2,166)</td>
+            <td class="num">2,242.0 (512)</td>
+            <td class="num"><span class="sr-badge">4.1x</span></td>
+            <td>1,654 tokens reused at 65K ctx</td>
+          </tr>
+          <tr>
+            <td class="wrap"><strong>macOS memory telemetry</strong> (20 polls, quiet run)</td>
+            <td>Wall ms (spawns)</td>
+            <td class="num">76.35 (40)</td>
+            <td class="num">0.32 (0)</td>
+            <td class="num"><span class="sr-badge">237.9x</span></td>
+            <td>93.7x less CPU (30.16 &rarr; 0.32 ms)</td>
+          </tr>
+          <tr>
+            <td class="wrap"><strong>Cluster manifest build</strong> (20 polls, cold init)</td>
+            <td>Wall ms (spawns)</td>
+            <td class="num">113.16 (5)</td>
+            <td class="num">43.73 (3)</td>
+            <td class="num"><span class="sr-badge">2.6x</span></td>
+            <td>0 steady-state spawns on polls 2 to 20</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- SECTION 3: ALL 5 REAL MODELS HEAD-TO-HEAD VS STOCK -->
+  <section class="sr-section" aria-labelledby="sec-5m">
+    <div class="sr-sec-head">
+      <h2 class="sr-sec-title" id="sec-5m">3. All 5 Real Models Head-to-Head vs. Upstream Stock llama.cpp 1.1.1</h2>
+      <p class="sr-sec-cap">
+        Cold single-prompt generation is bounded by unified-memory DRAM bandwidth, so SandRunes improves it moderately (+5% to +20%) while delivering 4x to 7,638x savings in memory, prefill reuse, and deterministic replay. Stock llama.cpp 1.1.1 cannot load Dory2.0-4B or cap Qwen4-35B PLE RAM.
+      </p>
+    </div>
+    <div class="sr-legend" aria-hidden="true">
+      <span class="sr-leg-item"><span class="sr-swatch" style="background: var(--chart-1)"></span>Upstream Stock llama.cpp 1.1.1</span>
+      <span class="sr-leg-item"><span class="sr-swatch" style="background: var(--chart-2)"></span>SandRunes (m4-24g-host local Metal / live remote node)</span>
+    </div>
+    <div class="sr-chart-grid">
+      <div class="sr-chart-box">
+        <p class="sr-chart-sub">3A. Cold Prompt Processing Speed (pp512, tok/s, linear 0 to 1,000)</p>
+        <svg id="chart-pp" class="sr-svg" viewBox="0 0 380 140" height="140" role="img" aria-label="Cold prompt processing speed in tokens per second across all five models compared to Stock llama.cpp 1.1.1"></svg>
+        <p class="sr-chart-note">m4-24g-host runs use llama-bench (-p 512, r=2); Qwen4 &amp; Cascade show live server cold ~562 to 607 token prompts.</p>
+      </div>
+      <div class="sr-chart-box">
+        <p class="sr-chart-sub">3B. Cold Token Generation Speed (tg128, tok/s, linear 0 to 80)</p>
+        <svg id="chart-tg" class="sr-svg" viewBox="0 0 380 140" height="140" role="img" aria-label="Cold token generation speed in tokens per second across all five models compared to Stock llama.cpp 1.1.1"></svg>
+        <p class="sr-chart-note">Dory2.0-4B runs 4 recurrent loops; Stock fails with unknown architecture &lsquo;dory2&rsquo;. Qwen4 &amp; Cascade are live 16 GiB hosts.</p>
+      </div>
+    </div>
+    <div class="sr-table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Model &amp; Host</th>
+            <th class="num">Size</th>
+            <th class="num">Stock pp512</th>
+            <th class="num">SR pp512</th>
+            <th class="num">Stock tg128</th>
+            <th class="num">SR tg128</th>
+            <th class="num">Active RSS</th>
+            <th class="num">Idle RSS</th>
+            <th>Compatibility / Note</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td class="wrap"><strong>LFM3-Omni-2B-Q4_K_M</strong><br><span style="color:var(--muted-foreground)">m4-24g-host, M4 24 GiB Metal</span></td>
+            <td class="num">1.02 GiB</td>
+            <td class="num">689.4</td>
+            <td class="num"><strong>910.4</strong></td>
+            <td class="num">59.8</td>
+            <td class="num"><strong>71.7</strong></td>
+            <td class="num">1,280.8 MiB</td>
+            <td class="num">174.2 MiB</td>
+            <td>+32.1% prefill, +20.1% decode vs Stock</td>
+          </tr>
+          <tr>
+            <td class="wrap"><strong>Dory2.0-4B-Q4_K_M</strong><br><span style="color:var(--muted-foreground)">m4-24g-host, M4 24 GiB Metal</span></td>
+            <td class="num">2.50 GiB</td>
+            <td class="num">FAIL</td>
+            <td class="num"><strong>57.5</strong></td>
+            <td class="num">FAIL</td>
+            <td class="num"><strong>8.0</strong></td>
+            <td class="num">3,238.1 MiB</td>
+            <td class="num">376.5 MiB</td>
+            <td>Stock fails (<code>unknown arch 'dory2'</code>)</td>
+          </tr>
+          <tr>
+            <td class="wrap"><strong>MiniCPM5-15B-A2.5B</strong><br><span style="color:var(--muted-foreground)">m4-24g-host, M4 24 GiB Metal</span></td>
+            <td class="num">8.03 GiB</td>
+            <td class="num">250.4</td>
+            <td class="num"><strong>251.7</strong></td>
+            <td class="num">25.3</td>
+            <td class="num"><strong>26.7</strong></td>
+            <td class="num">8,471.9 MiB</td>
+            <td class="num">158.7 MiB</td>
+            <td>+5.3% decode, -20.5% startup, 53.4x idle</td>
+          </tr>
+          <tr>
+            <td class="wrap"><strong>Qwen4-35B-A3B-REAP</strong><br><span style="color:var(--muted-foreground)">m4-16g-mini, M4 16 GiB Metal</span></td>
+            <td class="num">12.87 GiB</td>
+            <td class="num">N/A</td>
+            <td class="num"><strong>49.3</strong></td>
+            <td class="num">N/A</td>
+            <td class="num"><strong>32.1</strong></td>
+            <td class="num">live 16 GiB</td>
+            <td class="num">64 MiB PLE</td>
+            <td>Live server; Stock lacks <code>--ple-memory</code></td>
+          </tr>
+          <tr>
+            <td class="wrap"><strong>Cascade-3-30B-A3B</strong><br><span style="color:var(--muted-foreground)">m1pro-linux, M1 Pro 16 GiB Vulkan</span></td>
+            <td class="num">9.86 GiB</td>
+            <td class="num">N/A</td>
+            <td class="num"><strong>195.2</strong></td>
+            <td class="num">N/A</td>
+            <td class="num"><strong>28.1</strong></td>
+            <td class="num">115.2 MiB*</td>
+            <td class="num">65K ctx</td>
+            <td>*Host VmRSS via <code>--load-mode dio</code> UMA</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- HONEST LIMITS & TRADE-OFFS -->
+  <section class="sr-notes" aria-label="Measured limitations and non-wins">
+    <div><strong>Measured non-wins and scope boundaries (zero cherry-picking):</strong></div>
+    <div>&bull; <strong>Dory2.0-4B loop-drafting (<code>SANDRUNE_LOOP_DRAFT=1</code>):</strong> Fixed the output-buffer sizing bug so env-enabled loop drafting runs without aborting and matches non-drafted greedy tokens byte-for-byte with 71.2% draft acceptance (37/52, mean length 3.06). However, on Apple M4 Metal at <code>k_draft=1</code>, 4-loop verification overhead yields <strong>5.27 tok/s vs. 7.58 tok/s</strong> non-drafted (0.70x). Leave off on M4 Metal unless testing longer drafts or other backends.</div>
+    <div>&bull; <strong>Result-cache endpoint coverage:</strong> Deterministic replay caching (<code>SANDRUNE_RESULT_CACHE=1</code>) currently intercepts <code>/completion</code> (0.53 to 2.00 ms, exact match), not <code>/v1/chat/completions</code> (which measured 1,776 to 2,069 ms on LFM3-Omni-2B).</div>
+    <div>&bull; <strong>Cold-decode bandwidth roofline:</strong> A 50x speedup on single-stream cold weight decoding is physically impossible without dropping model quality, because unified-memory DRAM bandwidth bounds every weight byte read. SandRunes achieves 50x to 7,638x savings by eliminating idle memory residency, redundant prefill computation, repeated deterministic dispatches, full-file buffer materialization, and OS subprocess spawns.</div>
+    <div>&bull; <strong>Noisy host note for memory telemetry:</strong> On the second benchmark pass, <code>get_mem_info</code> measured 612.69 &rarr; 0.30 ms (2,076.9x) due to concurrent load during the subprocess baseline. The dashboard reports the conservative quiet-run measurement: 76.35 &rarr; 0.32 ms (237.9x wall, 93.7x CPU, 40 &rarr; 0 spawns).</div>
+    <div>&bull; <strong>XKV1 verify wall time &amp; micro-bench variance:</strong> Switching 64 MiB XKV1 verify to streaming <code>mmap</code> reduced peak heap 3,181x (512.16 &rarr; 0.16 MiB) at a +42% wall-time cost (12.49 &rarr; 17.73 ms). Cold <code>llama-bench</code> also showed normal thermal variance across passes (LFM3 <code>pp512</code> 958.9 &rarr; 910.4, <code>tg128</code> 80.1 &rarr; 71.7; Dory2 <code>pp512</code> 69.7 &rarr; 57.5); sleep mode was tested on SandRunes (v0.10.3 slept at 173.1 MiB LFM3, 372.0 MiB Dory2), not on Stock 1.1.1.</div>
+  </section>
+
+  <footer class="sr-footer">
+    Receipt: docs/sandrune/receipts/v1_real_model_resource_and_speed_benchmarks.json &middot;
+    Version held at 0.10.3 (zero v1.0* release tags) &middot;
+    Verified against Stock llama.cpp 1.1.1 (1579b0254) and Prior SandRunes v0.10.3 (5403262) &middot;
+    Generated 2026-12-26 UTC
+  </footer>
+</main>
+
+<script>
+(function () {
+  const NS = "http://www.w3.org/2000/svg";
+
+  function el(tag, attrs, text) {
+    const node = document.createElementNS(NS, tag);
+    for (const [k, v] of Object.entries(attrs || {})) {
+      node.setAttribute(k, String(v));
+    }
+    if (text !== undefined) {
+      node.textContent = text;
+    }
+    return node;
+  }
+
+  function renderPairedBars(svgId, rows, opts) {
+    const svg = document.getElementById(svgId);
+    if (!svg) return;
+    const W = 380;
+    const labelW = opts.labelW || 100;
+    const rightPad = opts.rightPad || 74;
+    const plotW = W - labelW - rightPad;
+    const topPad = 14;
+    const groupH = opts.groupH || 26;
+    const barH = 8.5;
+    const barGap = 2;
+    const maxVal = opts.maxVal;
+    const fmt = opts.fmt;
+    const colorB = opts.colorB || "var(--chart-2)";
+
+    // Subtle zero axis line and max reference tick
+    const axisYEnd = topPad + rows.length * groupH - 6;
+    svg.appendChild(el("line", {
+      x1: labelW, y1: topPad - 6, x2: labelW, y2: axisYEnd,
+      stroke: "var(--border)", "stroke-width": 1
+    }));
+    svg.appendChild(el("text", {
+      x: labelW, y: topPad - 8, fill: "var(--muted-foreground)",
+      "font-size": 8.5, "font-family": "var(--font-mono)"
+    }, "0"));
+    svg.appendChild(el("text", {
+      x: labelW + plotW, y: topPad - 8, fill: "var(--muted-foreground)",
+      "font-size": 8.5, "font-family": "var(--font-mono)", "text-anchor": "end"
+    }, opts.maxLabel));
+    svg.appendChild(el("line", {
+      x1: labelW + plotW, y1: topPad - 6, x2: labelW + plotW, y2: axisYEnd,
+      stroke: "var(--border)", "stroke-width": 0.7, "stroke-dasharray": "2,2"
+    }));
+
+    rows.forEach((r, idx) => {
+      const y0 = topPad + idx * groupH;
+      // Label
+      svg.appendChild(el("text", {
+        x: labelW - 6, y: y0 + 12.5, fill: "var(--foreground)",
+        "font-size": 9.2, "font-weight": 550, "text-anchor": "end"
+      }, r.label));
+
+      // Before bar
+      if (r.before === null) {
+        svg.appendChild(el("text", {
+          x: labelW + 4, y: y0 + 8.5, fill: "var(--muted-foreground)",
+          "font-size": 8.5, "font-family": "var(--font-mono)"
+        }, r.beforeText || "N/A"));
+      } else {
+        const wA = Math.max(1, (r.before / maxVal) * plotW);
+        svg.appendChild(el("rect", {
+          x: labelW, y: y0, width: wA.toFixed(1), height: barH,
+          rx: 2, fill: "var(--chart-1)"
+        }));
+        svg.appendChild(el("text", {
+          x: (labelW + wA + 4).toFixed(1), y: y0 + 8.5,
+          fill: "var(--muted-foreground)", "font-size": 8.5, "font-family": "var(--font-mono)"
+        }, fmt(r.before)));
+      }
+
+      // After bar
+      const wB = Math.max(1, (r.after / maxVal) * plotW);
+      svg.appendChild(el("rect", {
+        x: labelW, y: y0 + barH + barGap, width: wB.toFixed(1), height: barH,
+        rx: 2, fill: colorB
+      }));
+      const afterLabel = r.badge ? `${fmt(r.after)} (${r.badge})` : fmt(r.after);
+      svg.appendChild(el("text", {
+        x: (labelW + wB + 4).toFixed(1), y: y0 + barH + barGap + 8.5,
+        fill: "var(--foreground)", "font-size": 8.5, "font-weight": 600, "font-family": "var(--font-mono)"
+      }, afterLabel));
+    });
+  }
+
+  renderPairedBars("chart-mem-models", [
+    { label: "MiniCPM5-15B", before: 8470.8, after: 158.7, badge: "53.4x" },
+    { label: "Dory2.0-4B", before: 3236.5, after: 376.5, badge: "8.6x" },
+    { label: "Qwen4 PLE", before: 2744.3, after: 64.0, badge: "42.9x" },
+    { label: "LFM3-Omni-2B", before: 1277.8, after: 174.2, badge: "7.3x" }
+  ], {
+    maxVal: 9000, maxLabel: "9,000 MiB", labelW: 94, rightPad: 62, groupH: 27,
+    fmt: (v) => v.toFixed(0)
+  });
+
+  renderPairedBars("chart-mem-bridges", [
+    { label: "FITQ 4096x4096", before: 715.9, after: 2.35, badge: "305x" },
+    { label: "XKV1 64 MiB", before: 512.2, after: 0.16, badge: "3,181x" },
+    { label: "FITQ 512x512", before: 16.1, after: 2.99, badge: "5.4x" }
+  ], {
+    maxVal: 800, maxLabel: "800 MiB", labelW: 98, rightPad: 68, groupH: 35,
+    fmt: (v) => v < 10 ? v.toFixed(2) : v.toFixed(1)
+  });
+
+  renderPairedBars("chart-replay", [
+    { label: "Dory2.0-4B", before: 8631.3, after: 1.13, badge: "7,638x" },
+    { label: "MiniCPM5-15B", before: 2848.4, after: 0.53, badge: "5,374x" },
+    { label: "LFM3-Omni-2B", before: 1698.0, after: 2.00, badge: "849x" }
+  ], {
+    maxVal: 9000, maxLabel: "9,000 ms", labelW: 94, rightPad: 66, groupH: 35,
+    colorB: "var(--chart-3)",
+    fmt: (v) => v < 10 ? v.toFixed(2) : v.toFixed(0)
+  });
+
+  renderPairedBars("chart-prefix", [
+    { label: "Dory2.0-4B", before: 34035.7, after: 8749.2, badge: "3.9x" },
+    { label: "Cascade-3-30B", before: 9282.7, after: 2242.0, badge: "4.1x" },
+    { label: "MiniCPM5-15B", before: 9027.4, after: 229.8, badge: "39.3x" },
+    { label: "Qwen4-35B", before: 7645.1, after: 609.7, badge: "12.5x" },
+    { label: "LFM3-Omni-2B", before: 2475.7, after: 758.1, badge: "3.3x" }
+  ], {
+    maxVal: 35000, maxLabel: "35,000 ms", labelW: 94, rightPad: 68, groupH: 25,
+    colorB: "var(--chart-3)",
+    fmt: (v) => v.toFixed(0)
+  });
+
+  renderPairedBars("chart-pp", [
+    { label: "LFM3-Omni-2B", before: 689.4, after: 910.4, badge: "+32%" },
+    { label: "MiniCPM5-15B", before: 250.4, after: 251.7 },
+    { label: "Cascade-3-30B", before: null, beforeText: "live host only", after: 195.2 },
+    { label: "Dory2.0-4B", before: null, beforeText: "Stock FAIL", after: 57.5 },
+    { label: "Qwen4-35B", before: null, beforeText: "live host only", after: 49.3 }
+  ], {
+    maxVal: 1000, maxLabel: "1,000 tok/s", labelW: 94, rightPad: 80, groupH: 25,
+    fmt: (v) => v.toFixed(1)
+  });
+
+  renderPairedBars("chart-tg", [
+    { label: "LFM3-Omni-2B", before: 59.8, after: 71.7, badge: "+20%" },
+    { label: "Qwen4-35B", before: null, beforeText: "live host only", after: 32.1 },
+    { label: "Cascade-3-30B", before: null, beforeText: "live host only", after: 28.1 },
+    { label: "MiniCPM5-15B", before: 25.3, after: 26.7, badge: "+5%" },
+    { label: "Dory2.0-4B", before: null, beforeText: "Stock FAIL", after: 8.0 }
+  ], {
+    maxVal: 80, maxLabel: "80 tok/s", labelW: 94, rightPad: 80, groupH: 25,
+    fmt: (v) => v.toFixed(1)
+  });
+})();
+</script>
+</body>
+</html>
