@@ -586,6 +586,26 @@ kernel void kernel_loop_ctrl_tanh_f32(
     dst[idx] = (c - f * c) + g * msg[idx];
 }
 
+kernel void kernel_loop_ctrl_tanh_f32_4(
+        constant ggml_metal_kargs_loop_ctrl_tanh & args,
+        device const float4 * cur,
+        device const float4 * forget_raw,
+        device const float4 * gain_raw,
+        device const float4 * msg,
+        device       float4 * dst,
+        uint   tgpig [[threadgroup_position_in_grid]],
+        uint   tpitg [[thread_position_in_threadgroup]],
+        uint   ntg   [[threads_per_threadgroup]]) {
+    const int64_t idx = (int64_t) tgpig * ntg + tpitg;
+    if (idx >= (args.n >> 2)) {
+        return;
+    }
+    const float4 c = cur[idx];
+    const float4 f = tanh(forget_raw[idx]);
+    const float4 g = tanh(gain_raw[idx]);
+    dst[idx] = (c - f * c) + g * msg[idx];
+}
+
 kernel void kernel_add_scale_f32(
         constant ggml_metal_kargs_add_scale & args,
         device const float * src_a,

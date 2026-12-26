@@ -776,3 +776,38 @@ void dequantize_tq2_0(device const block_tq2_0 * xb, short il, thread type4x4 & 
 
     reg = (type4x4) reg_f;
 }
+
+static inline float tq1_0_trit_f(uint qbyte, uint t) {
+    constexpr uint pow3[5] = { 1u, 3u, 9u, 27u, 81u };
+    const uint q = (qbyte * pow3[t]) & 255u;
+    return (float)((int)((q * 3u) >> 8) - 1);
+}
+
+template <typename type4x4>
+void dequantize_tq1_0(device const block_tq1_0 * xb, short il, thread type4x4 & reg) {
+    const float d = (float) xb->d;
+    const short base = il * 16;
+    float4x4 reg_f;
+    if (base < 160) {
+        const uint n = (uint) (base / 32);
+        const uint m0 = (uint) (base % 32);
+        device const uint8_t * qs = xb->qs + m0;
+        for (int k = 0; k < 16; ++k) {
+            reg_f[k / 4][k % 4] = d * tq1_0_trit_f(qs[k], n);
+        }
+    } else if (base < 240) {
+        const uint n = (uint) ((base - 160) / 16);
+        device const uint8_t * qs = xb->qs + 32;
+        for (int k = 0; k < 16; ++k) {
+            reg_f[k / 4][k % 4] = d * tq1_0_trit_f(qs[k], n);
+        }
+    } else {
+        device const uint8_t * qh = xb->qh;
+        for (int k = 0; k < 16; ++k) {
+            const uint n = (uint) (k / 4);
+            const uint m = (uint) (k % 4);
+            reg_f[k / 4][k % 4] = d * tq1_0_trit_f(qh[m], n);
+        }
+    }
+    reg = (type4x4) reg_f;
+}

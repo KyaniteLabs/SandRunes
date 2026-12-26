@@ -308,6 +308,109 @@ typedef decltype(kernel_ssm_scan_impl<false>) kernel_ssm_scan_t;
 template [[host_name("kernel_ssm_scan_f32")]]      kernel kernel_ssm_scan_t kernel_ssm_scan_impl<false>;
 template [[host_name("kernel_ssm_scan_f32_tail")]] kernel kernel_ssm_scan_t kernel_ssm_scan_impl<true>;
 
+// 1-simdgroup (32-thread) float4 fast path for d_state == 128: 0 B shmem, 0 barriers.
+template<bool TAIL>
+kernel void kernel_ssm_scan_f32_d128_vec4_impl(
+        constant ggml_metal_kargs_ssm_scan & args,
+        device const void * src0,
+        device const void * src1,
+        device const void * src2,
+        device const void * src3,
+        device const void * src4,
+        device const void * src5,
+        device const void * src6,
+        device      float * dst,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]]) {
+    const int32_t i1 = tgpig.x;
+    const int32_t ir = tgpig.y;
+    const int32_t i3 = tgpig.z;
+
+    const int32_t nr  = args.d_inner;
+    const int32_t nh  = args.n_head;
+    const int32_t ng  = args.n_group;
+    const int32_t n_t = args.n_seq_tokens;
+    const int32_t n_s = args.n_seqs;
+    const int32_t K   = args.K;
+    const int32_t n_t_total = TAIL ? args.n_seq_tokens_total : n_t;
+    const int32_t t_off     = TAIL ? args.token_offset       : 0;
+    const int32_t s_off     = args.s_off;
+
+    device const int32_t * ids = (device const int32_t *) src6;
+    device       float * s_buff  = (device       float *) ((device       char *) dst  + ir*args.nb02 +      i3*args.nb03 + s_off);
+    device const float * s0_buff = t_off != 0 ?
+        s_buff :
+        (device const float *) ((device const char *) src0 + ir*args.nb02 + ids[i3]*args.nb03);
+
+    const int32_t row_off = i1 * 128 + tiisg * 4;
+    const int32_t g = ir / (nh / ng);
+
+    float4 s0 = *((device const float4 *)(s0_buff + row_off));
+    float4 s  = float4(0.0f);
+
+    device const float * A = (device const float *) ((device const char *) src3 + ir*args.nb31);
+    const bool scalar_A = (args.ne30 == 1);
+    const float  A_sc = scalar_A ? A[0] : 0.0f;
+    const float4 A_v4 = scalar_A ? float4(0.0f) : *((device const float4 *)(A + tiisg * 4));
+
+    device const float * x  = (device const float *)((device const char *) src1 + i1*args.nb10 + ir*args.nb11 + t_off*args.nb12 + i3*args.nb13);
+    device const float * dt = (device const float *)((device const char *) src2 + ir*args.nb20 + t_off*args.nb21 + i3*args.nb22);
+    device const float * B  = (device const float *)((device const char *) src4 + g*args.nb41  + t_off*args.nb42 + i3*args.nb43);
+    device const float * C  = (device const float *)((device const char *) src5 + g*args.nb51  + t_off*args.nb52 + i3*args.nb53);
+    device       float * y  = dst + (i1 + ir*nr + t_off*nh*nr + i3*(n_t_total*nh*nr));
+
+    for (int32_t t = 0; t < n_t; ++t) {
+        float dtsp = 0.0f;
+        float x_dt = 0.0f;
+        float dA_sc = 0.0f;
+        if (tiisg == 0) {
+            const float dt0 = dt[0];
+            dtsp = dt0 <= 20.0f ? log(1.0f + exp(dt0)) : dt0;
+            x_dt = x[0] * dtsp;
+            if (scalar_A) {
+                dA_sc = exp(dtsp * A_sc);
+            }
+        }
+        x_dt = simd_broadcast_first(x_dt);
+
+        const float4 bv = *((device const float4 *)(B + tiisg * 4));
+        const float4 cv = *((device const float4 *)(C + tiisg * 4));
+        if (scalar_A) {
+            dA_sc = simd_broadcast_first(dA_sc);
+            s = fma(s0, dA_sc, bv * x_dt);
+        } else {
+            dtsp = simd_broadcast_first(dtsp);
+            s = fma(s0, exp(dtsp * A_v4), bv * x_dt);
+        }
+
+        const float sumf = simd_sum(dot(s, cv));
+        if (tiisg == 0) {
+            y[0] = sumf;
+        }
+
+        s0 = s;
+
+        const int32_t slot = n_t - 1 - t;
+        if (slot > 0 && slot < K) {
+            device float * s_snapshot = (device float *) ((device char *) s_buff + (int64_t) slot*n_s*args.nb03);
+            *((device float4 *)(s_snapshot + row_off)) = s;
+        }
+
+        x  += args.ns12;
+        dt += args.ns21;
+        B  += args.ns42;
+        C  += args.ns52;
+        y  += nh * nr;
+    }
+
+    *((device float4 *)(s_buff + row_off)) = s;
+}
+
+typedef decltype(kernel_ssm_scan_f32_d128_vec4_impl<false>) kernel_ssm_scan_d128_vec4_t;
+
+template [[host_name("kernel_ssm_scan_f32_d128_vec4")]]      kernel kernel_ssm_scan_d128_vec4_t kernel_ssm_scan_f32_d128_vec4_impl<false>;
+template [[host_name("kernel_ssm_scan_f32_d128_vec4_tail")]] kernel kernel_ssm_scan_d128_vec4_t kernel_ssm_scan_f32_d128_vec4_impl<true>;
+
 // Chunked SSD SSM scan via Metal simdgroup MMatrix Multiply-Accumulate (simdgroup_float8x8) fast path.
 // One threadgroup per (head, sequence) and tokens are processed in chunks.
 // C*B^T computed in each chunk one time and reused across the head_dim channel tiles.
