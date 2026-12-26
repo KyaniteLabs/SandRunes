@@ -938,6 +938,24 @@ class TestTuiRecommendAndCodeMode(unittest.TestCase):
                 cs.request("hello")
             self.assertTrue((not cs.busy) and bool(cs.error), bad_url)
 
+    def test_open_local_upstream_conn_tls_and_ipv6_fallback(self) -> None:
+        https_conn = mock.Mock()
+        with mock.patch.object(ui_server, "_load_mesh_module", return_value=None), \
+                mock.patch.object(ui_server.http.client, "HTTPSConnection", return_value=https_conn) as mk_https:
+            got = ui_server._open_local_upstream_conn("https", "localhost", 8443, timeout_s=5.0)
+        self.assertIs(got, https_conn)
+        mk_https.assert_called_once_with("localhost", 8443, timeout=5.0)
+
+        c_v4 = mock.Mock()
+        c_v4.connect.side_effect = OSError("refused")
+        c_v6 = mock.Mock()
+        with mock.patch.object(ui_server, "_load_mesh_module", return_value=None), \
+                mock.patch.object(ui_server.http.client, "HTTPConnection", side_effect=[c_v4, c_v6]) as mk_http:
+            got_fb = ui_server._open_local_upstream_conn("http", "localhost", 8080, timeout_s=5.0)
+        self.assertIs(got_fb, c_v6)
+        c_v4.close.assert_called_once()
+        self.assertEqual([c.args for c in mk_http.call_args_list], [("127.0.0.1", 8080), ("localhost", 8080)])
+
 
 if __name__ == "__main__":
     unittest.main()

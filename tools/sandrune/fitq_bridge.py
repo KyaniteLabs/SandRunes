@@ -76,7 +76,7 @@ def _load_fitq2_clib(lib_path: str | Path | None = None) -> Any:
     if key in _FITQ2_CLIB_CACHE:
         return _FITQ2_CLIB_CACHE[key]
     for cand in cands:
-        if any(t in str(cand).lower() for t in ("asan", "tsan", "msan")) or not cand.is_file():
+        if any(t in part.lower() for part in cand.parts[-3:] for t in ("asan", "tsan", "msan")) or not cand.is_file():
             continue
         try:
             lib = ctypes.CDLL(str(cand))
@@ -991,25 +991,25 @@ class FitqCheckpoint:
 
 def plan_fitq_checkpoint(path: str | Path, bw_gbs: float | None = None, *, verify_tensors: bool = False, allow_partial: bool = False) -> dict[str, Any]:
     """Return a structured roofline & inventory summary for a FITQ 2.0 checkpoint."""
-    ck = FitqCheckpoint(path, verify_tensors=verify_tensors, allow_partial=allow_partial)
-    gpu_b = table_b = w_b = w_el = 0
-    hist: dict[str, int] = {}
-    for name, rec in ck.tensors.items():
-        key = rec["code"] if "code" in rec else rec["kind"]
-        hist[key] = hist.get(key, 0) + 1
-        nb = sum(sz for _, sz in ck._part_locs[name].values())
-        table_b, gpu_b = (table_b + nb, gpu_b) if (rec["kind"] in TABLE_KINDS or rec["role"] in ("table", "table_const")) else (table_b, gpu_b + nb)
-        if rec["kind"] in ("packed", "plain8", "packedrow", "int8row"):
-            w_b, w_el = w_b + nb, w_el + math.prod(rec["shape"])
-    drafter = ck.meta.get("drafter")
-    return {
-        "format": "fitq2", "version": ck.version, "snapshot": ck.snapshot, "weights_sha256": ck.weights_sha256,
-        "total_gpu_bytes": gpu_b, "host_table_bytes": table_b, "effective_bpw": round((8.0 * w_b / w_el), 3) if w_el > 0 else 0.0,
-        "code_histogram": dict(sorted(hist.items())), "a8_block_size": ck.meta.get("a8_block_size", 128),
-        "drafter_target": drafter.get("target") if type(drafter) is dict else None,
-        "est_decode_tok_s": round((float(bw_gbs) * 1e9) / gpu_b, 2) if bw_gbs and bw_gbs > 0 and gpu_b > 0 else None,
-        "shard_count": len(ck.shards), "tensor_count": len(ck.tensors),
-    }
+    with FitqCheckpoint(path, verify_tensors=verify_tensors, allow_partial=allow_partial) as ck:
+        gpu_b = table_b = w_b = w_el = 0
+        hist: dict[str, int] = {}
+        for name, rec in ck.tensors.items():
+            key = rec["code"] if "code" in rec else rec["kind"]
+            hist[key] = hist.get(key, 0) + 1
+            nb = sum(sz for _, sz in ck._part_locs[name].values())
+            table_b, gpu_b = (table_b + nb, gpu_b) if (rec["kind"] in TABLE_KINDS or rec["role"] in ("table", "table_const")) else (table_b, gpu_b + nb)
+            if rec["kind"] in ("packed", "plain8", "packedrow", "int8row"):
+                w_b, w_el = w_b + nb, w_el + math.prod(rec["shape"])
+        drafter = ck.meta.get("drafter")
+        return {
+            "format": "fitq2", "version": ck.version, "snapshot": ck.snapshot, "weights_sha256": ck.weights_sha256,
+            "total_gpu_bytes": gpu_b, "host_table_bytes": table_b, "effective_bpw": round((8.0 * w_b / w_el), 3) if w_el > 0 else 0.0,
+            "code_histogram": dict(sorted(hist.items())), "a8_block_size": ck.meta.get("a8_block_size", 128),
+            "drafter_target": drafter.get("target") if type(drafter) is dict else None,
+            "est_decode_tok_s": round((float(bw_gbs) * 1e9) / gpu_b, 2) if bw_gbs and bw_gbs > 0 and gpu_b > 0 else None,
+            "shard_count": len(ck.shards), "tensor_count": len(ck.tensors),
+        }
 
 
 def _pack_gguf_str(s: str) -> bytes:
@@ -1032,7 +1032,14 @@ def _pack_gguf_kv(key: str, val: Any) -> bytes:
             elif tag == "str":
                 return kb + struct.pack("<I", 8) + _pack_gguf_str(str(body))
             elif tag in ("u32", "i32", "f32", "bool"):
-                tcode, fc, cv = {"u32": (4, "I", int(body)), "i32": (5, "i", int(body)), "f32": (6, "f", float(body)), "bool": (7, "B", int(bool(body)))}[tag]
+                if tag == "u32":
+                    tcode, fc, cv = 4, "I", int(body)
+                elif tag == "i32":
+                    tcode, fc, cv = 5, "i", int(body)
+                elif tag == "f32":
+                    tcode, fc, cv = 6, "f", float(body)
+                else:
+                    tcode, fc, cv = 7, "B", int(bool(body))
                 return kb + struct.pack(f"<I{fc}", tcode, cv)
         elif isinstance(val, bool):
             return kb + struct.pack("<IB", 7, int(val))
@@ -1042,7 +1049,7 @@ def _pack_gguf_kv(key: str, val: Any) -> bytes:
             return kb + struct.pack("<Ii" if val < 0 else "<II", 5 if val < 0 else 4, val)
         elif isinstance(val, float):
             return kb + struct.pack("<If", 6, val)
-    except (struct.error, ValueError, TypeError) as exc:
+    except (struct.error, ValueError, TypeError, OverflowError) as exc:
         raise FitqFormatError(f"invalid GGUF KV {key!r}: {exc}") from exc
     raise FitqFormatError(f"unsupported GGUF KV value for {key!r}")
 

@@ -438,6 +438,34 @@ def _validate_local_server_url(value: Any, default: str | None = None) -> str | 
     return url
 
 
+def _open_local_upstream_conn(
+    scheme: str,
+    hostname: str | None,
+    port: int | None,
+    *,
+    timeout_s: float,
+) -> http.client.HTTPConnection:
+    mesh_mod = _load_mesh_module()
+    attach_nodelay = getattr(mesh_mod, "_attach_tcp_nodelay", None) if mesh_mod is not None else None
+    raw_host = hostname or "127.0.0.1"
+    eff_port = port or (443 if scheme == "https" else 80)
+    if scheme == "https":
+        # Preserve original hostname so TLS SNI and cert validation match localhost.
+        conn = http.client.HTTPSConnection(raw_host, eff_port, timeout=timeout_s)
+        return attach_nodelay(conn) if callable(attach_nodelay) else conn
+    if raw_host.lower() == "localhost":
+        conn = http.client.HTTPConnection("127.0.0.1", eff_port, timeout=timeout_s)
+        if callable(attach_nodelay):
+            conn = attach_nodelay(conn)
+        try:
+            conn.connect()
+            return conn
+        except OSError:
+            conn.close()
+    conn = http.client.HTTPConnection(raw_host, eff_port, timeout=timeout_s)
+    return attach_nodelay(conn) if callable(attach_nodelay) else conn
+
+
 def _validate_code_session_id(value: Any) -> str | None:
     return _validate_bounded_str(value, "session_id", CODE_SESSION_ID_MAX_LEN)
 
@@ -1367,12 +1395,7 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
         if base_u.endswith("/v1"):
             base_u = base_u[:-3]
         pt = urllib.parse.urlsplit(base_u)
-        conn_cls = http.client.HTTPSConnection if pt.scheme == "https" else http.client.HTTPConnection
-        host = "127.0.0.1" if (pt.hostname or "").lower() == "localhost" else (pt.hostname or "127.0.0.1")
-        conn = conn_cls(host, pt.port or (443 if pt.scheme == "https" else 80), timeout=timeout_s)
-        mesh_mod = _load_mesh_module()
-        if mesh_mod is not None and hasattr(mesh_mod, "_attach_tcp_nodelay"):
-            conn = mesh_mod._attach_tcp_nodelay(conn)
+        conn = _open_local_upstream_conn(pt.scheme, pt.hostname, pt.port, timeout_s=timeout_s)
         headers = {"Accept": "application/json", "Connection": "close"}
         req_bytes: bytes | None = None
         if body_obj is not None:
@@ -2060,11 +2083,7 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
             if pinned["pinned_ip"] != pinned["host"]:
                 req_headers["Host"] = pinned["host_header"]
         else:
-            transport = http.client.HTTPSConnection if target.scheme == "https" else http.client.HTTPConnection
-            conn = transport("127.0.0.1" if (target.hostname or "").lower() == "localhost" else target.hostname, target.port, timeout=60)
-            mesh_mod = _load_mesh_module()
-            if mesh_mod is not None and hasattr(mesh_mod, "_attach_tcp_nodelay"):
-                conn = mesh_mod._attach_tcp_nodelay(conn)
+            conn = _open_local_upstream_conn(target.scheme, target.hostname, target.port, timeout_s=60)
         if peer_token:
             req_headers["Authorization"] = f"Bearer {peer_token}"
         return conn, req_headers, pool, reused
