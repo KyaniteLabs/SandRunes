@@ -10,6 +10,12 @@
 #include <unordered_set>
 #include <vector>
 
+#if defined(__ARM_NEON) && defined(__ARM_FP16_FORMAT_IEEE)
+#include <arm_neon.h>
+#elif defined(__F16C__)
+#include <immintrin.h>
+#endif
+
 #ifdef __GNUC__
 #    if defined(__MINGW32__) && !defined(__clang__)
 #        define LLAMA_ATTRIBUTE_FORMAT(...) __attribute__((format(gnu_printf, __VA_ARGS__)))
@@ -56,6 +62,64 @@ static inline dst_t llama_cast(src_t v) {
     } else {
         static_assert(std::is_same_v<dst_t, void>, "unsupported type combination");
     }
+}
+
+static inline void llama_fp32_to_fp16_row(const float * src, ggml_fp16_t * dst, int64_t n) {
+#if defined(__ARM_NEON) && defined(__ARM_FP16_FORMAT_IEEE)
+    int64_t i = 0;
+    for (; i + 7 < n; i += 8) {
+        const float16x4_t lo = vcvt_f16_f32(vld1q_f32(src + i));
+        const float16x4_t hi = vcvt_f16_f32(vld1q_f32(src + i + 4));
+        vst1q_u16(dst + i, vreinterpretq_u16_f16(vcombine_f16(lo, hi)));
+    }
+    for (; i + 3 < n; i += 4) {
+        vst1_u16(dst + i, vreinterpret_u16_f16(vcvt_f16_f32(vld1q_f32(src + i))));
+    }
+    if (i < n) {
+        ggml_fp32_to_fp16_row(src + i, dst + i, n - i);
+    }
+#elif defined(__F16C__)
+    int64_t i = 0;
+    for (; i + 7 < n; i += 8) {
+        const __m256 v = _mm256_loadu_ps(src + i);
+        const __m128i h = _mm256_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT);
+        _mm_storeu_si128(reinterpret_cast<__m128i *>(dst + i), h);
+    }
+    if (i < n) {
+        ggml_fp32_to_fp16_row(src + i, dst + i, n - i);
+    }
+#else
+    ggml_fp32_to_fp16_row(src, dst, n);
+#endif
+}
+
+static inline void llama_fp16_to_fp32_row(const ggml_fp16_t * src, float * dst, int64_t n) {
+#if defined(__ARM_NEON) && defined(__ARM_FP16_FORMAT_IEEE)
+    int64_t i = 0;
+    for (; i + 7 < n; i += 8) {
+        const float16x8_t h = vreinterpretq_f16_u16(vld1q_u16(src + i));
+        vst1q_f32(dst + i,     vcvt_f32_f16(vget_low_f16(h)));
+        vst1q_f32(dst + i + 4, vcvt_f32_f16(vget_high_f16(h)));
+    }
+    for (; i + 3 < n; i += 4) {
+        const float16x4_t h = vreinterpret_f16_u16(vld1_u16(src + i));
+        vst1q_f32(dst + i, vcvt_f32_f16(h));
+    }
+    if (i < n) {
+        ggml_fp16_to_fp32_row(src + i, dst + i, n - i);
+    }
+#elif defined(__F16C__)
+    int64_t i = 0;
+    for (; i + 7 < n; i += 8) {
+        const __m128i h = _mm_loadu_si128(reinterpret_cast<const __m128i *>(src + i));
+        _mm256_storeu_ps(dst + i, _mm256_cvtph_ps(h));
+    }
+    if (i < n) {
+        ggml_fp16_to_fp32_row(src + i, dst + i, n - i);
+    }
+#else
+    ggml_fp16_to_fp32_row(src, dst, n);
+#endif
 }
 
 static inline ggml_tensor * llama_mul_mat_hadamard(

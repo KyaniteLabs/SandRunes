@@ -6166,7 +6166,8 @@ int32_t llama_context::ls_kv_read(int32_t il, float * k_dst, float * v_dst) cons
             return -5;
         }
     }
-    for (uint32_t i = (uint32_t) n_pos; i < cells.size(); ++i) {
+    const uint32_t used_end = cells.used_max_p1();
+    for (uint32_t i = (uint32_t) n_pos; i < used_end; ++i) {
         if (cells.seq_has(i, 0)) {
             return -5;
         }
@@ -6178,30 +6179,42 @@ int32_t llama_context::ls_kv_read(int32_t il, float * k_dst, float * v_dst) cons
     ggml_backend_tensor_get(k, raw.data(), k_base, raw.size() * sizeof(ggml_fp16_t));
     for (int32_t h = 0; h < nhkv; ++h) {
         for (int32_t s = 0; s < n_pos; ++s) {
-            for (int32_t d = 0; d < hd; ++d) {
-                k_dst[((size_t) h * n_pos + s) * hd + d] =
-                    ggml_fp16_to_fp32(raw[(size_t) s * egqa + (size_t) h * hd + d]);
-            }
+            llama_fp16_to_fp32_row(
+                    raw.data() + (size_t) s * egqa + (size_t) h * hd,
+                    k_dst + ((size_t) h * n_pos + s) * hd,
+                    hd);
         }
     }
     if (!kv->get_v_trans()) {
         ggml_backend_tensor_get(v, raw.data(), v_base, raw.size() * sizeof(ggml_fp16_t));
         for (int32_t h = 0; h < nhkv; ++h) {
             for (int32_t s = 0; s < n_pos; ++s) {
-                for (int32_t d = 0; d < hd; ++d) {
-                    v_dst[((size_t) h * n_pos + s) * hd + d] =
-                        ggml_fp16_to_fp32(raw[(size_t) s * egqa + (size_t) h * hd + d]);
-                }
+                llama_fp16_to_fp32_row(
+                        raw.data() + (size_t) s * egqa + (size_t) h * hd,
+                        v_dst + ((size_t) h * n_pos + s) * hd,
+                        hd);
             }
         }
     } else {
-        std::vector<ggml_fp16_t> vraw((size_t) egqa * kvsize);
-        ggml_backend_tensor_get(v, vraw.data(), v_base, vraw.size() * sizeof(ggml_fp16_t));
+        if (n_pos == kvsize) {
+            ggml_backend_tensor_get(v, raw.data(), v_base, raw.size() * sizeof(ggml_fp16_t));
+        } else {
+            ggml_backend_tensor_get_2d(v, raw.data(), v_base,
+                    (size_t) n_pos * sizeof(ggml_fp16_t),
+                    (size_t) egqa,
+                    (size_t) kvsize * sizeof(ggml_fp16_t),
+                    (size_t) n_pos * sizeof(ggml_fp16_t));
+        }
+        float tmp_s[256];
         for (int32_t h = 0; h < nhkv; ++h) {
-            for (int32_t s = 0; s < n_pos; ++s) {
-                for (int32_t d = 0; d < hd; ++d) {
-                    v_dst[((size_t) h * n_pos + s) * hd + d] =
-                        ggml_fp16_to_fp32(vraw[((size_t) h * hd + d) * kvsize + s]);
+            for (int32_t d = 0; d < hd; ++d) {
+                const ggml_fp16_t * src_row = raw.data() + (size_t) (h * hd + d) * n_pos;
+                for (int32_t s0 = 0; s0 < n_pos; s0 += 256) {
+                    const int32_t chunk = std::min(256, n_pos - s0);
+                    llama_fp16_to_fp32_row(src_row + s0, tmp_s, chunk);
+                    for (int32_t j = 0; j < chunk; ++j) {
+                        v_dst[((size_t) h * n_pos + s0 + j) * hd + d] = tmp_s[j];
+                    }
                 }
             }
         }

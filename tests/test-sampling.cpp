@@ -335,10 +335,242 @@ static void test_perf() {
     BENCH(llama_sampler_init_xtc    (1.0f, 0.1f, 1, 1),       data, 32);
 }
 
+static void test_lane2_regressions() {
+    // 1. Penalties: identity vs reordered cur_p, plus empty history no-op.
+    {
+        auto build_data = [](bool reverse_order) {
+            std::vector<llama_token_data> v;
+            for (int i = 0; i < 64; ++i) {
+                const int id = reverse_order ? (63 - i) : i;
+                v.push_back({ (llama_token) id, 0.5f * (id - 20), 0.0f });
+            }
+            return v;
+        };
+        auto d_id  = build_data(false);
+        auto d_rev = build_data(true);
+        llama_token_data_array a_id  = { d_id.data(),  d_id.size(),  -1, false };
+        llama_token_data_array a_rev = { d_rev.data(), d_rev.size(), -1, false };
+
+        llama_sampler * s_id  = llama_sampler_init_penalties(64, 16, 1.3f, 0.4f, 0.7f);
+        llama_sampler * s_rev = llama_sampler_init_penalties(64, 16, 1.3f, 0.4f, 0.7f);
+        a_id.sorted = true;
+        llama_sampler_apply(s_id, &a_id);
+        GGML_ASSERT(a_id.sorted == true); // empty token_count early-return
+
+        const std::vector<llama_token> hist = { 0, 5, 5, 19, 40, 63, 70 };
+        for (llama_token t : hist) {
+            llama_sampler_accept(s_id, t);
+            llama_sampler_accept(s_rev, t);
+        }
+        llama_sampler_apply(s_id, &a_id);
+        llama_sampler_apply(s_rev, &a_rev);
+        for (int i = 0; i < 64; ++i) {
+            const float l_id  = d_id[i].logit;
+            const float l_rev = d_rev[63 - i].logit;
+            GGML_ASSERT(fabsf(l_id - l_rev) < 1e-6f);
+        }
+        llama_sampler_free(s_id);
+        llama_sampler_free(s_rev);
+    }
+
+    // 2. DRY: identity vs reordered cur_p, single-token breaker, and empty match early-return.
+    {
+        auto build_data = [](bool reverse_order) {
+            std::vector<llama_token_data> v;
+            for (int i = 0; i < 32; ++i) {
+                const int id = reverse_order ? (31 - i) : i;
+                v.push_back({ (llama_token) id, 1.0f, 0.0f });
+            }
+            return v;
+        };
+        auto d_id  = build_data(false);
+        auto d_rev = build_data(true);
+        llama_token_data_array a_id  = { d_id.data(),  d_id.size(),  -1, true };
+        llama_token_data_array a_rev = { d_rev.data(), d_rev.size(), -1, false };
+
+        const std::vector<std::vector<llama_token>> breakers = { { 9 } };
+        llama_sampler * s_id  = llama_sampler_init_dry_testing(2.0f, 1.5f, 2, 16, breakers);
+        llama_sampler * s_rev = llama_sampler_init_dry_testing(2.0f, 1.5f, 2, 16, breakers);
+        // No repeated tail -> dry_max_token_repeat empty -> early return keeps sorted flag.
+        const std::vector<llama_token> no_rep = { 1, 2, 3, 4, 5 };
+        for (llama_token t : no_rep) {
+            llama_sampler_accept(s_id, t);
+        }
+        llama_sampler_apply(s_id, &a_id);
+        GGML_ASSERT(a_id.sorted == true);
+        llama_sampler_reset(s_id);
+
+        const std::vector<llama_token> rep = { 3, 4, 7, 10, 3, 4, 9, 11, 3, 4 };
+        for (llama_token t : rep) {
+            llama_sampler_accept(s_id, t);
+            llama_sampler_accept(s_rev, t);
+        }
+        llama_sampler_apply(s_id, &a_id);
+        llama_sampler_apply(s_rev, &a_rev);
+        for (int i = 0; i < 32; ++i) {
+            GGML_ASSERT(fabsf(d_id[i].logit - d_rev[31 - i].logit) < 1e-6f);
+        }
+        GGML_ASSERT(d_id[7].logit < 1.0f);   // penalized repeat extension
+        GGML_ASSERT(d_id[9].logit == 1.0f);  // single-token breaker exempt
+        llama_sampler_free(s_id);
+        llama_sampler_free(s_rev);
+    }
+
+    // 3. min_p edge cases: p >= 1, all -INF, all NaN, min_keep > 1 (< and >= matches).
+    {
+        std::vector<llama_token_data> d_inf(16);
+        for (int i = 0; i < 16; ++i) {
+            d_inf[i] = { i, -INFINITY, 0.0f };
+        }
+        llama_token_data_array a_inf = { d_inf.data(), d_inf.size(), -1, false };
+        llama_sampler * s_mp = llama_sampler_init_min_p(0.2f, 3);
+        llama_sampler_apply(s_mp, &a_inf);
+        GGML_ASSERT(a_inf.size == 3);
+
+        std::vector<llama_token_data> d_nan(16);
+        for (int i = 0; i < 16; ++i) {
+            d_nan[i] = { i, NAN, 0.0f };
+        }
+        llama_token_data_array a_nan = { d_nan.data(), d_nan.size(), -1, false };
+        llama_sampler_apply(s_mp, &a_nan);
+        GGML_ASSERT(a_nan.size == 3);
+
+        // Only 1 token matches min_p = 0.9, but min_keep = 3 must return top 3 descending.
+        std::vector<llama_token_data> d_mk = {
+            { 0, 1.0f, 0.0f }, { 1, 5.0f, 0.0f }, { 2, 10.0f, 0.0f },
+            { 3, 2.0f, 0.0f }, { 4, 8.0f, 0.0f },
+        };
+        llama_token_data_array a_mk = { d_mk.data(), d_mk.size(), -1, false };
+        llama_sampler * s_mp_hi = llama_sampler_init_min_p(0.9f, 3);
+        llama_sampler_apply(s_mp_hi, &a_mk);
+        GGML_ASSERT(a_mk.size == 3);
+        GGML_ASSERT(a_mk.data[0].id == 2 && a_mk.data[1].id == 4 && a_mk.data[2].id == 1);
+
+        // p > 1.0 with min_keep = 2 returns top 2 descending.
+        std::vector<llama_token_data> d_gt1 = {
+            { 0, 1.0f, 0.0f }, { 1, 9.0f, 0.0f }, { 2, 3.0f, 0.0f }, { 3, 7.0f, 0.0f },
+        };
+        llama_token_data_array a_gt1 = { d_gt1.data(), d_gt1.size(), -1, false };
+        llama_sampler * s_mp_gt1 = llama_sampler_init_min_p(1.5f, 2);
+        llama_sampler_apply(s_mp_gt1, &a_gt1);
+        GGML_ASSERT(a_gt1.size == 2);
+        GGML_ASSERT(a_gt1.data[0].id == 1 && a_gt1.data[1].id == 3);
+
+        // p == 1.0 with min_keep = 1 compacts in-place keeping all max-logit ties.
+        std::vector<llama_token_data> d_eq1 = {
+            { 0, 2.0f, 0.0f }, { 1, 6.0f, 0.0f }, { 2, 4.0f, 0.0f }, { 3, 6.0f, 0.0f },
+        };
+        llama_token_data_array a_eq1 = { d_eq1.data(), d_eq1.size(), -1, false };
+        llama_sampler * s_mp_eq1 = llama_sampler_init_min_p(1.0f, 1);
+        llama_sampler_apply(s_mp_eq1, &a_eq1);
+        GGML_ASSERT(a_eq1.size == 2);
+        GGML_ASSERT(a_eq1.data[0].id == 1 && a_eq1.data[1].id == 3);
+
+        llama_sampler_free(s_mp);
+        llama_sampler_free(s_mp_hi);
+        llama_sampler_free(s_mp_gt1);
+        llama_sampler_free(s_mp_eq1);
+    }
+
+    // 4. High-logit partial_sort ([+15..+45]) and multi-chunk lazy top_p (> 256).
+    {
+        const int n = 1500;
+        std::vector<llama_token_data> d_hi(n);
+        for (int i = 0; i < n; ++i) {
+            const float l = 15.0f + 30.0f * (float) ((i * 37) % n) / (float) n;
+            d_hi[i] = { i, l, 0.0f };
+        }
+        auto d_copy = d_hi;
+        llama_token_data_array a_k = { d_copy.data(), d_copy.size(), -1, false };
+        llama_sampler * s_k = llama_sampler_init_top_k(200);
+        llama_sampler_apply(s_k, &a_k);
+        GGML_ASSERT(a_k.size == 200 && a_k.sorted);
+        std::sort(d_hi.begin(), d_hi.end(), [](const llama_token_data & a, const llama_token_data & b) {
+            return a.logit > b.logit;
+        });
+        for (int i = 0; i < 200; ++i) {
+            GGML_ASSERT(a_k.data[i].id == d_hi[i].id);
+        }
+        llama_sampler_free(s_k);
+
+        // Uniform-ish logits force top_p to expand past 256 -> 1024 and keep populated .p values.
+        std::vector<llama_token_data> d_tp(1200);
+        for (int i = 0; i < 1200; ++i) {
+            d_tp[i] = { i, 30.0f + 0.0001f * (float) ((i * 17) % 1200), 0.0f };
+        }
+        llama_token_data_array a_tp = { d_tp.data(), d_tp.size(), -1, false };
+        llama_sampler * s_tp = llama_sampler_init_top_p(0.5f, 1);
+        llama_sampler_apply(s_tp, &a_tp);
+        GGML_ASSERT(a_tp.sorted && a_tp.size == 583);
+        float sum_p = 0.0f;
+        for (size_t i = 0; i < a_tp.size; ++i) {
+            GGML_ASSERT(std::isfinite(a_tp.data[i].p) && a_tp.data[i].p > 0.0f);
+            if (i > 0) {
+                GGML_ASSERT(a_tp.data[i - 1].logit >= a_tp.data[i].logit);
+            }
+            sum_p += a_tp.data[i].p;
+        }
+        GGML_ASSERT(sum_p >= 0.5f);
+        llama_sampler_free(s_tp);
+    }
+
+    // 5. typical with -INF logits must not produce NaN.
+    {
+        std::vector<llama_token_data> d_typ = {
+            { 0, -INFINITY, 0.0f }, { 1, 2.0f, 0.0f }, { 2, 2.0f, 0.0f },
+            { 3, -INFINITY, 0.0f }, { 4, 2.0f, 0.0f },
+        };
+        llama_token_data_array a_typ = { d_typ.data(), d_typ.size(), -1, false };
+        llama_sampler * s_typ = llama_sampler_init_typical(0.6f, 1);
+        llama_sampler_apply(s_typ, &a_typ);
+        GGML_ASSERT(a_typ.size >= 1 && a_typ.size <= 3);
+        for (size_t i = 0; i < a_typ.size; ++i) {
+            GGML_ASSERT(std::isfinite(a_typ.data[i].p) && a_typ.data[i].p > 0.0f);
+            GGML_ASSERT(std::isfinite(a_typ.data[i].logit));
+        }
+        llama_sampler_free(s_typ);
+    }
+
+    // 6. xtc compacts in-place without advancing cur_p->data.
+    {
+        std::vector<llama_token_data> d_xtc = {
+            { 0, logf(0.4f), 0.0f }, { 1, logf(0.3f), 0.0f },
+            { 2, logf(0.2f), 0.0f }, { 3, logf(0.1f), 0.0f },
+        };
+        llama_token_data * orig_ptr = d_xtc.data();
+        llama_token_data_array a_xtc = { orig_ptr, d_xtc.size(), -1, false };
+        llama_sampler * s_xtc = llama_sampler_init_xtc(1.0f, 0.19f, 1, 42);
+        llama_sampler_apply(s_xtc, &a_xtc);
+        GGML_ASSERT(a_xtc.data == orig_ptr);
+        GGML_ASSERT(a_xtc.size == 2);
+        GGML_ASSERT(a_xtc.data[0].id == 2 && a_xtc.data[1].id == 3);
+        llama_sampler_free(s_xtc);
+    }
+
+    // 7. temp_ext with delta > 0 on unsorted input yields normalized probabilities.
+    {
+        std::vector<llama_token_data> d_te = {
+            { 0, 1.0f, 0.0f }, { 1, 5.0f, 0.0f }, { 2, 2.0f, 0.0f }, { 3, 0.5f, 0.0f },
+        };
+        llama_token_data_array a_te = { d_te.data(), d_te.size(), -1, false };
+        llama_sampler * s_te = llama_sampler_init_temp_ext(0.8f, 0.4f, 1.0f);
+        llama_sampler_apply(s_te, &a_te);
+        float p_sum = 0.0f;
+        for (size_t i = 0; i < a_te.size; ++i) {
+            GGML_ASSERT(std::isfinite(a_te.data[i].p) && a_te.data[i].p > 0.0f);
+            p_sum += a_te.data[i].p;
+        }
+        GGML_ASSERT(fabsf(p_sum - 1.0f) < 1e-5f);
+        GGML_ASSERT(a_te.data[1].p > a_te.data[2].p && a_te.data[2].p > a_te.data[0].p);
+        llama_sampler_free(s_te);
+    }
+}
+
 int main(void) {
     ggml_time_init();
 
     test_dist_singleton_rng();
+    test_lane2_regressions();
 
     test_temp({0.1f, 0.2f, 0.3f, 0.4f}, {0.1f, 0.2f, 0.3f, 0.4f}, 1.0f);
     test_temp({0.1f, 0.2f, 0.3f, 0.4f}, {0.0f, 0.0f, 0.0f, 1.0f}, 0.0f);

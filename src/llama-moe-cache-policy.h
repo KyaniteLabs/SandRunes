@@ -282,10 +282,10 @@ struct moe_cache_lru {
             } else {
                 ws_ema += ws_ema_alpha*(ws - ws_ema);
             }
-            std::fill(step_layer.begin(), step_layer.end(), 0);
-            std::fill(step_seen.begin(), step_seen.end(), 0);
             ws_step = 0;
             if (++step_gen == 0) {
+                std::fill(step_layer.begin(), step_layer.end(), 0);
+                std::fill(step_seen.begin(), step_seen.end(), 0);
                 step_gen = 1;
             }
         }
