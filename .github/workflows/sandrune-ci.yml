@@ -25,6 +25,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
+          filter: blob:none
       - name: Is any C/C++ or build input changed?
         id: f
         run: |
@@ -61,6 +62,7 @@ jobs:
   verify:
     needs: changes
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -308,6 +310,7 @@ jobs:
     needs: changes
     if: github.event_name == 'push' || needs.changes.outputs.chat == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -350,6 +353,7 @@ jobs:
     needs: changes
     if: github.event_name == 'push' || needs.changes.outputs.cpp == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -367,8 +371,8 @@ jobs:
         uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
         with:
           path: ~/.cache/ccache
-          key: ccache-asan-${{ runner.os }}-v3-${{ hashFiles('CMakeLists.txt', 'ggml/CMakeLists.txt', 'src/CMakeLists.txt', 'tests/CMakeLists.txt', 'tools/server/CMakeLists.txt') }}
-          restore-keys: ccache-asan-${{ runner.os }}-v3-
+          key: ccache-asan-${{ runner.os }}-v4-${{ hashFiles('CMakeLists.txt', 'ggml/CMakeLists.txt', 'src/CMakeLists.txt', 'tests/CMakeLists.txt', 'tools/server/CMakeLists.txt', 'ggml/src/**/*.c', 'ggml/src/**/*.cpp', 'ggml/src/**/*.h', 'ggml/src/**/*.hpp', 'src/**/*.cpp', 'src/**/*.h', 'src/**/*.hpp', 'common/**/*.cpp', 'common/**/*.h', 'common/**/*.hpp', 'tools/server/**/*.cpp', 'tools/server/**/*.h', 'tools/server/**/*.hpp', 'tests/test-*.cpp') }}
+          restore-keys: ccache-asan-${{ runner.os }}-v4-
 
       - name: Show ccache stats (before)
         run: ccache -s || true
@@ -423,46 +427,77 @@ jobs:
             test-fitq2-conformance test-neuralsplice-oecp \
             llama-server
 
-          ./build-asan/bin/test-kv-cache
-          ./build-asan/bin/test-server-component
-          ./build-asan/bin/test-minicpm5-compounding-loop
-          ./build-asan/bin/test-llama-mmap
-          ./build-asan/bin/test-server-prefix-cache models/ggml-vocab-llama-bpe.gguf
-          ./build-asan/bin/test-speculative-policy
-          ./build-asan/bin/test-moe-cache-policy
-          ./build-asan/bin/test-sandrune-multiplier-fsm
-          ./build-asan/bin/test-server-kv-evict
-          ./build-asan/bin/test-server-cache-sched
-          ./build-asan/bin/test-server-kv-head-alloc
-          ./build-asan/bin/test-server-kv-crosslayer
-          ./build-asan/bin/test-server-prefix-index
-          ./build-asan/bin/test-server-prefix-snapshot
-          ./build-asan/bin/test-server-radix-tree
-          ./build-asan/bin/test-server-result-cache
-          ./build-asan/bin/test-server-slot-sched-wiring
-          ./build-asan/bin/test-server-spec-sched
-          ./build-asan/bin/test-server-block-sparse-attn
-          ./build-asan/bin/test-server-mla-latent
-          ./build-asan/bin/test-ple-cache
-          ./build-asan/bin/test-lazy-cpu-mmap
-          ./build-asan/bin/test-qwen4-1m-remediation
-          ./build-asan/bin/test-speculative-tree
-          ./build-asan/bin/test-common-spec-wiring
-          ./build-asan/bin/test-vocab-shortlist
-          ./build-asan/bin/test-target-vocab-limit
-          ./build-asan/bin/test-self-spec-draft
-          ./build-asan/bin/test-dory2-cond-hoist
-          ./build-asan/bin/test-dory2-loop-draft
-          ./build-asan/bin/test-kloop-v4-loader
-          ./build-asan/bin/test-keng-batch-lookup
-          ./build-asan/bin/test-dense-early-exit
-          ./build-asan/bin/test-layer-skip-runtime
-          ./build-asan/bin/test-vk-fp8-guard
-          ./build-asan/bin/test-fp8-guard-runtime
-          ./build-asan/bin/test-vk-tensor-core-select
-          ./build-asan/bin/test-vk-tier13-wiring
-          ./build-asan/bin/test-fitq2-conformance
-          ./build-asan/bin/test-neuralsplice-oecp
+          python3 - <<'PY'
+          import concurrent.futures, os, shlex, subprocess, sys, time
+
+          CMDS = [
+              "./build-asan/bin/test-kv-cache",
+              "./build-asan/bin/test-server-component",
+              "./build-asan/bin/test-minicpm5-compounding-loop",
+              "./build-asan/bin/test-llama-mmap",
+              "./build-asan/bin/test-server-prefix-cache models/ggml-vocab-llama-bpe.gguf",
+              "./build-asan/bin/test-speculative-policy",
+              "./build-asan/bin/test-moe-cache-policy",
+              "./build-asan/bin/test-sandrune-multiplier-fsm",
+              "./build-asan/bin/test-server-kv-evict",
+              "./build-asan/bin/test-server-cache-sched",
+              "./build-asan/bin/test-server-kv-head-alloc",
+              "./build-asan/bin/test-server-kv-crosslayer",
+              "./build-asan/bin/test-server-prefix-index",
+              "./build-asan/bin/test-server-prefix-snapshot",
+              "./build-asan/bin/test-server-radix-tree",
+              "./build-asan/bin/test-server-result-cache",
+              "./build-asan/bin/test-server-slot-sched-wiring",
+              "./build-asan/bin/test-server-spec-sched",
+              "./build-asan/bin/test-server-block-sparse-attn",
+              "./build-asan/bin/test-server-mla-latent",
+              "./build-asan/bin/test-ple-cache",
+              "./build-asan/bin/test-lazy-cpu-mmap",
+              "./build-asan/bin/test-qwen4-1m-remediation",
+              "./build-asan/bin/test-speculative-tree",
+              "./build-asan/bin/test-common-spec-wiring",
+              "./build-asan/bin/test-vocab-shortlist",
+              "./build-asan/bin/test-target-vocab-limit",
+              "./build-asan/bin/test-self-spec-draft",
+              "./build-asan/bin/test-dory2-cond-hoist",
+              "./build-asan/bin/test-dory2-loop-draft",
+              "./build-asan/bin/test-kloop-v4-loader",
+              "./build-asan/bin/test-keng-batch-lookup",
+              "./build-asan/bin/test-dense-early-exit",
+              "./build-asan/bin/test-layer-skip-runtime",
+              "./build-asan/bin/test-vk-fp8-guard",
+              "./build-asan/bin/test-fp8-guard-runtime",
+              "./build-asan/bin/test-vk-tensor-core-select",
+              "./build-asan/bin/test-vk-tier13-wiring",
+              "./build-asan/bin/test-fitq2-conformance",
+              "./build-asan/bin/test-neuralsplice-oecp",
+          ]
+          workers = max(1, min(os.cpu_count() or 2, 4, len(CMDS)))
+          print(f"Running {len(CMDS)} ASan/UBSan test binaries across {workers} workers")
+          t_all = time.monotonic()
+
+          def run_one(cmd):
+              t0 = time.monotonic()
+              proc = subprocess.run(shlex.split(cmd), capture_output=True, text=True)
+              return cmd, proc.returncode, time.monotonic() - t0, proc.stdout, proc.stderr
+
+          failed = []
+          with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+              for cmd, rc, dt, out, err in pool.map(run_one, CMDS):
+                  print(f"[{'PASS' if rc == 0 else 'FAIL'}] {dt:5.2f}s {cmd}")
+                  if rc != 0:
+                      failed.append((cmd, rc, out, err))
+
+          print(f"Finished {len(CMDS)} binaries in {time.monotonic() - t_all:.2f}s wall (failed={len(failed)})")
+          if failed:
+              for cmd, rc, out, err in failed:
+                  print(f"=== FAILED (rc={rc}): {cmd} ===", file=sys.stderr)
+                  if out:
+                      print(out, file=sys.stderr)
+                  if err:
+                      print(err, file=sys.stderr)
+              raise SystemExit(1)
+          PY
       - name: Show ccache stats (after)
         run: ccache -s || true
 

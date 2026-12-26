@@ -80,8 +80,8 @@ jobs:
         uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
         with:
           path: ~/.cache/ccache
-          key: ccache-android-ndk-${{ runner.os }}-v1-${{ hashFiles('CMakeLists.txt', 'mobile/android/CMakeLists.txt', 'ggml/src/ggml-vulkan/CMakeLists.txt') }}
-          restore-keys: ccache-android-ndk-${{ runner.os }}-v1-
+          key: ccache-android-ndk-${{ runner.os }}-v2-${{ hashFiles('CMakeLists.txt', 'mobile/android/CMakeLists.txt', 'ggml/src/ggml-vulkan/CMakeLists.txt', 'mobile/android/jni/**/*.cpp', 'mobile/android/jni/**/*.h', 'mobile/common/**/*.h', 'mobile/common/**/*.hpp', 'ggml/src/ggml-vulkan/**/*.cpp', 'ggml/src/ggml-vulkan/**/*.comp') }}
+          restore-keys: ccache-android-ndk-${{ runner.os }}-v2-
 
       - name: Cross-compile and link arm64-v8a libsandrune_jni.so and probes with Android NDK (API 28)
         env:
