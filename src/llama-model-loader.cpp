@@ -7,7 +7,7 @@
 #include "llama.h"
 
 #include <algorithm>
-#if defined(__linux__)
+#if defined(__linux__) || defined(__APPLE__)
 #include <fcntl.h>
 #endif
 #include <array>
@@ -2045,6 +2045,20 @@ bool llama_model_loader::load_all_data(
         }
     }
 
+#if defined(__APPLE__)
+    {
+        const char * env_disable_fadvise = getenv("SANDRUNE_DISABLE_UMA_FADVISE");
+        const bool disable_fadvise = this->disable_uma_fadvise || (env_disable_fadvise && atoi(env_disable_fadvise) != 0);
+        // Set F_NOCACHE before non-mmap reads so macOS UBC does not retain a duplicate copy of weights.
+        if (!disable_fadvise && !use_mmap && !lazy.any() && !use_direct_io && (!lmlocks || lmlocks->empty())) {
+            for (size_t idx = 0; idx < files.size(); idx++) {
+                if (files[idx] && files[idx]->file_id() >= 0) {
+                    (void) fcntl(files[idx]->file_id(), F_NOCACHE, 1);
+                }
+            }
+        }
+    }
+#endif
     std::vector<ggml_tensor *> tensors;
     for (struct ggml_tensor * cur = ggml_get_first_tensor(ctx); cur != NULL; cur = ggml_get_next_tensor(ctx, cur)) {
         tensors.push_back(cur);

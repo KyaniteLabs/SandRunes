@@ -20,7 +20,7 @@ import secrets
 import stat
 import struct
 import sys
-from typing import Any, Sequence
+from typing import Any, Iterator, Sequence
 
 FORMAT_NAME, FILE_EXTENSION, MANIFEST_NAME, SAFETENSORS_EXT = "FITQ", ".fitq", "fitq_manifest.json", ".safetensors"
 TILE_ORDER_V2, ALIGN_V2, SHARD_ALIGN_V2 = "input_major", 256, 16384
@@ -449,29 +449,29 @@ def decode_packedrow_f32(streams_bytes: bytes | bytearray | memoryview, scales_b
     return out_arr
 
 
-def _fwht_f64_run(vec: Sequence[float], block: int) -> list[float]:
+def _fwht_f64_arr(vec: Sequence[float] | array.array, block: int) -> array.array:
+    """In-place normalized Sylvester FWHT in FP64 returning array.array('d')."""
     add, sub = operator.add, operator.sub
     clib, n = _load_fitq2_clib(), len(vec)
+    arr = array.array("d", vec)
     if clib is not None and block > 1:
-        arr = array.array("d", vec)
         is_even = (block & 0x55555555) != 0
         c_blk = block if is_even else (block >> 1)
         if c_blk > 1 and clib.ggml_fitq2_fwht_f64((ctypes.c_double * n).from_buffer(arr), n, c_blk) != 0:
             raise FitqFormatError("ggml_fitq2_fwht_f64 failed")
-        buf = arr.tolist()
         if not is_even:
-            # C divides by sqrt(block>>1) (exact exponent shift); final butterfly preserves 0-ULP parity.
             half = block >> 1
             sc = math.sqrt(half) * (1.0 / math.sqrt(block))
             for base in range(0, n, block):
                 mid, end = base + half, base + block
-                a, b = buf[base:mid], buf[mid:end]
-                buf[base:mid], buf[mid:end] = [x * sc for x in map(add, a, b)], [x * sc for x in map(sub, a, b)]
-        return buf
-    buf, inv = [float(x) for x in vec], 1.0 / math.sqrt(block)
+                a, b = arr[base:mid], arr[mid:end]
+                arr[base:mid] = array.array("d", (x * sc for x in map(add, a, b)))
+                arr[mid:end] = array.array("d", (x * sc for x in map(sub, a, b)))
+        return arr
+    inv = 1.0 / math.sqrt(block)
     for base in range(0, n, block):
         end = base + block
-        seg = buf[base:end]
+        seg = list(arr[base:end])
         if block == 2:
             seg[0], seg[1] = seg[0] + seg[1], seg[0] - seg[1]
         else:
@@ -485,8 +485,12 @@ def _fwht_f64_run(vec: Sequence[float], block: int) -> list[float]:
                     a, b = seg[i:i + h], seg[i + h:i + step]
                     seg[i:i + h], seg[i + h:i + step] = map(add, a, b), map(sub, a, b)
                 h = step
-        buf[base:end] = [v * inv for v in seg]
-    return buf
+        arr[base:end] = array.array("d", (v * inv for v in seg))
+    return arr
+
+
+def _fwht_f64_run(vec: Sequence[float] | array.array, block: int) -> list[float]:
+    return _fwht_f64_arr(vec, block).tolist()
 
 
 def fwht_f64(vec: Sequence[float], block: int) -> list[float]:
@@ -506,12 +510,12 @@ def unrotate_matrix_f32(wt_f32: Sequence[float], n_rows: int, k_cols: int, sig_i
     if rot_in == 1 and rot_out == 1:
         return wt_f32 if isinstance(wt_f32, array.array) and wt_f32.typecode == "f" else array.array("f", wt_f32)
     mul, add, sub = operator.mul, operator.add, operator.sub
-    buf = _fwht_f64_run(wt_f32, rot_in) if rot_in > 1 else [float(x) for x in wt_f32]
+    buf = _fwht_f64_arr(wt_f32, rot_in) if rot_in > 1 else array.array("d", wt_f32)
     if rot_in > 1:
         s_in = [-1.0 if b else 1.0 for b in (sig_in or ())]
         for r in range(n_rows):
             lo = r * k_cols
-            buf[lo:lo + k_cols] = map(mul, buf[lo:lo + k_cols], s_in)
+            buf[lo:lo + k_cols] = array.array("d", map(mul, buf[lo:lo + k_cols], s_in))
     if rot_out > 1:
         inv, s_out = 1.0 / math.sqrt(rot_out), [-1.0 if b else 1.0 for b in (sig_out or ())]
         for base in range(0, n_rows, rot_out):
@@ -522,11 +526,12 @@ def unrotate_matrix_f32(wt_f32: Sequence[float], n_rows: int, k_cols: int, sig_i
                     for j in range(i, i + h):
                         oj, oh = j * k_cols, (j + h) * k_cols
                         a, b = buf[oj:oj + k_cols], buf[oh:oh + k_cols]
-                        buf[oj:oj + k_cols], buf[oh:oh + k_cols] = map(add, a, b), map(sub, a, b)
+                        buf[oj:oj + k_cols] = array.array("d", map(add, a, b))
+                        buf[oh:oh + k_cols] = array.array("d", map(sub, a, b))
                 h = step
             for r in range(base, base + rot_out):
                 o, sr = r * k_cols, s_out[r]
-                buf[o:o + k_cols] = [(v * inv) * sr for v in buf[o:o + k_cols]]
+                buf[o:o + k_cols] = array.array("d", ((v * inv) * sr for v in buf[o:o + k_cols]))
     return array.array("f", buf)
 
 
@@ -580,9 +585,17 @@ class FitqCheckpoint:
             if m_fd >= 0:
                 os.close(m_fd)
         with mf:
-            self.manifest_bytes = mf.read(MAX_HEADER_BYTES + 1)
-        if len(self.manifest_bytes) > MAX_HEADER_BYTES:
-            _refuse("manifest", "manifest symlink or oversized file refused")
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                piece = mf.read(65536)
+                if not piece:
+                    break
+                total += len(piece)
+                if total > MAX_HEADER_BYTES:
+                    _refuse("manifest", "manifest symlink or oversized file refused")
+                chunks.append(piece)
+            self.manifest_bytes = b"".join(chunks)
         hdr = _strict_json(self.manifest_bytes, "manifest JSON")
         if type(hdr) is not dict or set(hdr) != {"format", "meta", "tensors", "tile_order", "version"} or hdr["format"] != FORMAT_NAME or not _is_int(hdr["version"]) or hdr["version"] != 2 or hdr["tile_order"] != TILE_ORDER_V2 or type(hdr["meta"]) is not dict or type(hdr["tensors"]) is not dict or not hdr["tensors"]:
             _refuse("manifest", "invalid FITQ 2.0 manifest header")
@@ -894,10 +907,14 @@ class FitqCheckpoint:
             if rec["kind"] == "packedrow" and (rec["shape"][1] % 256):
                 ct, (rc, d) = _as_code_spec(rec["code"]), rec["shape"]
                 rw, nf = row_words(d, ct), d // 256
+                tail_n = rw - ct.W * nf
+                tail_fmt = f"<{tail_n}I"
+                tail_rem = d % 256
                 with self._part_view(name, "streams") as pv:
-                    u32 = struct.unpack(f"<{rc * rw}I", pv)
-                if not check_ring_pad_bits([u32[r * rw + ct.W * nf:(r + 1) * rw] for r in range(rc)], d % 256, ct):
-                    _refuse(f"tensors[{name!r}].streams", "non-zero pad bits in tail piece")
+                    for r in range(rc):
+                        tail_words = struct.unpack_from(tail_fmt, pv, (r * rw + ct.W * nf) * 4)
+                        if not check_ring_pad_bits([tail_words], tail_rem, ct):
+                            _refuse(f"tensors[{name!r}].streams", "non-zero pad bits in tail piece")
             if rec["kind"] == "exact" and rec["dtype"] == "BOOL":
                 with self._part_view(name, "data") as pv:
                     if any(b > 1 for b in pv):
@@ -945,6 +962,110 @@ class FitqCheckpoint:
         s_in = self._get_signs(rec["sign_in"], "bits", kc) if rec["sign_in"] else None
         s_out = self._get_signs(name, "out_signs", nr) if rec["rot_out"] > 1 else None
         return q_u8, w_rot, unrotate_matrix_f32(w_rot, nr, kc, s_in, rec["rot_in"], s_out, rec["rot_out"])
+
+    def _decode_packed_u8_rows(self, pv: memoryview, r0: int, r1: int, nr: int, kc: int, ct: CodeSpec) -> bytearray:
+        """Decode contiguous 16-row-aligned block [r0:r1] from input-major [K/16, N/16, W] streams."""
+        nt_n, nt_k, w_cnt = nr // 16, kc // 16, ct.W
+        tn0, tn1, blk_rows = r0 // 16, r1 // 16, r1 - r0
+        blk_nt_n = tn1 - tn0
+        out = bytearray(blk_rows * kc)
+        clib = _load_fitq2_clib()
+        if clib is not None:
+            cptr = _fitq2_code_ptr(clib, ct.name)
+            if cptr:
+                span_b = blk_nt_n * w_cnt * 4
+                sub = bytearray(nt_k * span_b)
+                for tk in range(nt_k):
+                    src_off = (tk * nt_n + tn0) * w_cnt * 4
+                    dst_off = tk * span_b
+                    sub[dst_off:dst_off + span_b] = pv[src_off:src_off + span_b]
+                obuf = (ctypes.c_uint8 * len(out)).from_buffer(out)
+                if clib.ggml_fitq2_decode_packed_u8(cptr, bytes(sub), blk_rows, kc, obuf) == 0:
+                    return out
+        tile_fmt = f"<{w_cnt}I"
+        for tk in range(nt_k):
+            ck = tk * 16
+            for tn in range(tn0, tn1):
+                off_b = ((tk * nt_n + tn) * w_cnt) * 4
+                tile = _decode_ring_ba(struct.unpack_from(tile_fmt, pv, off_b), 256, ct)
+                base_n = (tn - tn0) * 16
+                for tr in range(16):
+                    dst = (base_n + tr) * kc + ck
+                    src = tr * 16
+                    out[dst:dst + 16] = tile[src:src + 16]
+        return out
+
+    def _iter_orig_f32_blocks(self, name: str, target_rows: int = 64) -> Iterator[array.array]:
+        """Yield row-aligned FP32 blocks so GGUF transcoding stays bounded in heap RAM."""
+        rec = self.tensors[name]
+        kind = rec["kind"]
+        if kind == "exact":
+            with self._part_view(name, "data") as pv:
+                if rec["dtype"] == "F32" and sys.byteorder == "little":
+                    step_b = 65536 * 4
+                    for off in range(0, len(pv), step_b):
+                        arr = array.array("f")
+                        arr.frombytes(pv[off:off + step_b])
+                        yield arr
+                else:
+                    vals = _exact_to_f32(rec["dtype"], pv)
+                    for off in range(0, len(vals), 65536):
+                        yield array.array("f", vals[off:off + 65536])
+            return
+        if kind in MATRIX_KINDS:
+            nr, kc = rec["shape"]
+            rot_in, rot_out = rec["rot_in"], rec["rot_out"]
+            align = max(16 if kind == "packed" else 1, rot_out)
+            step = align if target_rows < align else ((target_rows // align) * align)
+            s_in = self._get_signs(rec["sign_in"], "bits", kc) if rec["sign_in"] else None
+            s_out_all = self._get_signs(name, "out_signs", nr) if rot_out > 1 else None
+            with self._part_view(name, "s_row") as spv:
+                s_row = struct.unpack(f"<{nr}f", spv)
+            if kind == "packed":
+                ct = _as_code_spec(rec["code"])
+                c_f, u_f = _f32(ct.centre), _f32(rec["unit"])
+                tbl = [_f32((float(q) - c_f) * u_f) for q in range(256)]
+                with self._part_view(name, "streams") as pv:
+                    for r0 in range(0, nr, step):
+                        r1 = min(nr, r0 + step)
+                        q_blk = self._decode_packed_u8_rows(pv, r0, r1, nr, kc, ct)
+                        w_blk = array.array("f")
+                        for lr in range(r1 - r0):
+                            sr, off = s_row[r0 + lr], lr * kc
+                            w_blk.extend(tbl[qv] * sr for qv in q_blk[off:off + kc])
+                        s_out_blk = s_out_all[r0:r1] if s_out_all is not None else None
+                        yield unrotate_matrix_f32(w_blk, r1 - r0, kc, s_in, rot_in, s_out_blk, rot_out)
+            else:
+                tbl = list(_DM128)
+                with self._part_view(name, "u8") as pv:
+                    for r0 in range(0, nr, step):
+                        r1 = min(nr, r0 + step)
+                        w_blk = array.array("f")
+                        for r in range(r0, r1):
+                            sr, off = s_row[r], r * kc
+                            w_blk.extend(tbl[qv] * sr for qv in pv[off:off + kc])
+                        s_out_blk = s_out_all[r0:r1] if s_out_all is not None else None
+                        yield unrotate_matrix_f32(w_blk, r1 - r0, kc, s_in, rot_in, s_out_blk, rot_out)
+            return
+        rc, d = rec["shape"]
+        step = max(1, target_rows)
+        if kind == "int8row":
+            with self._part_view(name, "u8") as pv, self._part_view(name, "scale") as spv:
+                for r0 in range(0, rc, step):
+                    r1 = min(rc, r0 + step)
+                    scales = struct.unpack_from(f"<{r1 - r0}e", spv, r0 * 2)
+                    arr = array.array("f")
+                    for lr, sc_raw in enumerate(scales):
+                        sr, off = _f32(sc_raw), (r0 + lr) * d
+                        arr.extend(sr * _DM128[qv] for qv in pv[off:off + d])
+                    yield arr
+            return
+        ct = _as_code_spec(rec["code"])
+        rw = row_words(d, ct)
+        with self._part_view(name, "streams") as pv, self._part_view(name, "scale") as spv:
+            for r0 in range(0, rc, step):
+                r1 = min(rc, r0 + step)
+                yield decode_packedrow_f32(pv[r0 * rw * 4:r1 * rw * 4], spv[r0 * 2:r1 * 2], r1 - r0, d, ct, rec["unit"])
 
     def _decode_orig_f32(self, name: str) -> array.array:
         rec = self.tensors[name]
@@ -1125,16 +1246,25 @@ def convert_fitq_to_gguf(
             with fh:
                 fh.write(hdr)
                 for name, _, g_type, _, raw_len, pad in infos:
-                    orig = ck._decode_orig_f32(name)
-                    if g_type == GGML_TYPE_F32:
-                        blob = orig.tobytes()
-                    elif g_type == GGML_TYPE_Q8_0:
-                        blob = _encode_q8_0(orig)
-                    else:
-                        blob = struct.pack(f"<{len(orig)}e", *map(_f16_clamp, orig))
-                    if len(blob) != raw_len:
-                        raise FitqFormatError(f"GGUF tensor {name!r} byte count {len(blob)} != {raw_len}")
-                    fh.write(blob)
+                    written = 0
+                    for block in ck._iter_orig_f32_blocks(name):
+                        if g_type == GGML_TYPE_F32:
+                            blob = block.tobytes()
+                            fh.write(blob)
+                            written += len(blob)
+                        elif g_type == GGML_TYPE_Q8_0:
+                            blob = _encode_q8_0(block)
+                            fh.write(blob)
+                            written += len(blob)
+                        else:
+                            n_blk = len(block)
+                            for off in range(0, n_blk, 4096):
+                                chunk = block[off:off + 4096]
+                                blob = struct.pack(f"<{len(chunk)}e", *map(_f16_clamp, chunk))
+                                fh.write(blob)
+                                written += len(blob)
+                    if written != raw_len:
+                        raise FitqFormatError(f"GGUF tensor {name!r} byte count {written} != {raw_len}")
                     if pad:
                         fh.write(b"\x00" * pad)
             os.replace(tmp_p, out_p)

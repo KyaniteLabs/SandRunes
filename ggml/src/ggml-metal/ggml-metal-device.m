@@ -11,6 +11,7 @@
 #include <Metal/Metal.h>
 
 #include <stdatomic.h>
+#include <sys/mman.h>
 
 #ifndef TARGET_OS_VISION
 #define TARGET_OS_VISION 0
@@ -2219,6 +2220,8 @@ struct ggml_metal_buffer {
     // if false, the Metal buffer data is allocated in private GPU memory and is not shared with the host
     bool is_shared;
     bool owned;
+    bool is_clean_zero;
+    bool get_base_exposed;
 
     // multiple buffers are used only to avoid the maximum buffer size limitation when using mmap
     int n_buffers;
@@ -2380,6 +2383,8 @@ ggml_metal_buffer_t ggml_metal_buffer_init(ggml_metal_device_t dev, size_t size,
     res->all_size = size_aligned;
 
     res->owned = true;
+    res->is_clean_zero = (shared && res->all_data != NULL);
+    res->get_base_exposed = false;
 
     res->n_buffers = 1;
 
@@ -2536,6 +2541,9 @@ void ggml_metal_buffer_free(ggml_metal_buffer_t buf) {
 }
 
 void * ggml_metal_buffer_get_base(ggml_metal_buffer_t buf) {
+    // Host pointers may be written directly and later compressed/swapped, so clear(0) cannot rely on mincore().
+    buf->get_base_exposed = true;
+    buf->is_clean_zero = false;
     return buf->all_data;
 }
 
@@ -2544,6 +2552,7 @@ bool ggml_metal_buffer_is_shared(ggml_metal_buffer_t buf) {
 }
 
 void ggml_metal_buffer_memset_tensor(ggml_metal_buffer_t buf, struct ggml_tensor * tensor, uint8_t value, size_t offset, size_t size) {
+    buf->is_clean_zero = false;
     if (buf->is_shared) {
         memset((char *) tensor->data + offset, value, size);
         return;
@@ -2572,6 +2581,7 @@ void ggml_metal_buffer_memset_tensor(ggml_metal_buffer_t buf, struct ggml_tensor
 }
 
 void ggml_metal_buffer_set_tensor(ggml_metal_buffer_t buf, struct ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+    buf->is_clean_zero = false;
     if (buf->is_shared) {
         memcpy((char *) tensor->data + offset, data, size);
         return;
@@ -2696,8 +2706,13 @@ static bool ggml_metal_buffer_data_span(const void * const * data, const size_t 
 
 void ggml_metal_buffer_set_tensor_n(ggml_metal_buffer_t buf, struct ggml_tensor * const * tensors, const void * const * data,
         const size_t * offsets, const size_t * sizes, size_t n_tensors) {
+    buf->is_clean_zero = false;
     if (buf->is_shared) {
         for (size_t i = 0; i < n_tensors; i++) {
+            ggml_backend_buffer_t b = tensors[i]->view_src ? tensors[i]->view_src->buffer : tensors[i]->buffer;
+            if (b != NULL && b->context != NULL) {
+                ((ggml_metal_buffer_t) b->context)->is_clean_zero = false;
+            }
             if (sizes[i] == 0) {
                 continue;
             }
@@ -2811,6 +2826,7 @@ void ggml_metal_buffer_get_tensor_n(ggml_metal_buffer_t buf, const struct ggml_t
 
 bool ggml_metal_buffer_cpy_tensor(ggml_metal_buffer_t buf_dst, const struct ggml_tensor * src, struct ggml_tensor * dst) {
     ggml_metal_buffer_t buf_src = (ggml_metal_buffer_t)src->buffer->context;
+    buf_dst->is_clean_zero = false;
 
     const size_t size = ggml_nbytes(src);
 
@@ -2854,6 +2870,7 @@ bool ggml_metal_buffer_cpy_tensor_n(ggml_metal_buffer_t buf_dst, const struct gg
     if (n_tensors == 0) {
         return true;
     }
+    buf_dst->is_clean_zero = false;
 
     bool all_shared = true;
     for (size_t i = 0; i < n_tensors; ++i) {
@@ -2867,6 +2884,10 @@ bool ggml_metal_buffer_cpy_tensor_n(ggml_metal_buffer_t buf_dst, const struct gg
 
     if (all_shared) {
         for (size_t i = 0; i < n_tensors; ++i) {
+            ggml_backend_buffer_t d_buf = dsts[i]->view_src ? dsts[i]->view_src->buffer : dsts[i]->buffer;
+            if (d_buf != NULL && d_buf->context != NULL) {
+                ((ggml_metal_buffer_t) d_buf->context)->is_clean_zero = false;
+            }
             memcpy(dsts[i]->data, srcs[i]->data, ggml_nbytes(srcs[i]));
         }
         return true;
@@ -2920,9 +2941,16 @@ bool ggml_metal_buffer_cpy_tensor_n(ggml_metal_buffer_t buf_dst, const struct gg
 
 void ggml_metal_buffer_clear(ggml_metal_buffer_t buf, uint8_t value) {
     if (buf->is_shared) {
+        // vm_allocate pages are demand-zeroed by XNU at 0 physical footprint; skip the redundant initial memset(0) when host pointer was never exposed.
+        if (value == 0 && buf->is_clean_zero && !buf->get_base_exposed) {
+            buf->is_clean_zero = false;
+            return;
+        }
+        buf->is_clean_zero = false;
         memset(buf->all_data, value, buf->all_size);
         return;
     }
+    buf->is_clean_zero = false;
 
     @autoreleasepool {
         id<MTLCommandBuffer> cmd_buf = [buf->dev->mtl_queue commandBufferWithUnretainedReferences];
@@ -2943,6 +2971,7 @@ void ggml_metal_buffer_clear(ggml_metal_buffer_t buf, uint8_t value) {
 }
 
 struct ggml_metal_buffer_id ggml_metal_buffer_get_id(ggml_metal_buffer_t buf, const struct ggml_tensor * t) {
+    buf->is_clean_zero = false;
     struct ggml_metal_buffer_id res = { nil, 0 };
 
     const int64_t tsize = ggml_nbytes(t);

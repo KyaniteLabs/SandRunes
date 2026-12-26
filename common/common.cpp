@@ -1431,6 +1431,10 @@ const llama_context_params & common_init_result::fitted_cparams() const {
     return pimpl->fitted_cparams;
 }
 
+void common_init_result::pause_threadpools() {
+    pimpl->threadpools.pause();
+}
+
 llama_model * common_init_result::model() {
     return pimpl->model.get();
 }
@@ -1875,11 +1879,17 @@ void common_threadpools::init(llama_context * ctx, const common_params & params)
     auto * reg = ggml_backend_dev_backend_reg(cpu_dev);
     auto * ggml_threadpool_new_fn = (decltype(ggml_threadpool_new) *) ggml_backend_reg_get_proc_address(reg, "ggml_threadpool_new");
     free_fn = (decltype(ggml_threadpool_free) *) ggml_backend_reg_get_proc_address(reg, "ggml_threadpool_free");
+    pause_fn = (decltype(ggml_threadpool_pause) *) ggml_backend_reg_get_proc_address(reg, "ggml_threadpool_pause");
 
     struct ggml_threadpool_params tpp_batch =
             ggml_threadpool_params_from_cpu_params(params.cpuparams_batch);
     struct ggml_threadpool_params tpp =
             ggml_threadpool_params_from_cpu_params(params.cpuparams);
+
+    // Start pools paused so GPU-only workloads skip startup spin iterations;
+    // ggml_graph_compute_kickoff resumes a pool if and only if CPU ops run.
+    tpp_batch.paused = true;
+    tpp.paused       = true;
 
     // each pool needs to match the respective n_threads exactly
     // see: https://github.com/ggml-org/llama.cpp/pull/27138#issuecomment-5332307332
@@ -1889,9 +1899,6 @@ void common_threadpools::init(llama_context * ctx, const common_params & params)
             COM_WRN("batch threadpool create failed : n_threads %d\n", tpp_batch.n_threads);
             return;
         }
-
-        // start the non-batch threadpool in the paused state
-        tpp.paused = true;
     }
 
     threadpool = ggml_threadpool_new_fn(&tpp);
@@ -1908,6 +1915,18 @@ void common_threadpools::init(llama_context * ctx, const common_params & params)
 void common_threadpools::attach(llama_context * ctx) {
     if (ctx != nullptr && threadpool != nullptr) {
         llama_attach_threadpool(ctx, threadpool, threadpool_batch);
+    }
+}
+
+void common_threadpools::pause() {
+    if (!pause_fn) {
+        return;
+    }
+    if (threadpool != nullptr) {
+        pause_fn(threadpool);
+    }
+    if (threadpool_batch != nullptr) {
+        pause_fn(threadpool_batch);
     }
 }
 

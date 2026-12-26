@@ -397,6 +397,7 @@ llama_context::llama_context(
     cparams.n_ubatch = std::min(cparams.n_batch, params.n_ubatch == 0 ? params.n_batch : params.n_ubatch);
 
     cparams.n_outputs_max = params.n_outputs_max == 0 || llama_model_has_encoder(&model) ? cparams.n_batch : params.n_outputs_max;
+    cparams.explicit_outputs_max = params.n_outputs_max > 0;
     cparams.n_outputs_max_per_seq = params.n_outputs_max_per_seq == 0 ?
             cparams.n_outputs_max : std::min(params.n_outputs_max_per_seq, cparams.n_outputs_max);
 
@@ -1136,7 +1137,7 @@ void llama_context::sched_reserve() {
     int n_inputs_tg        = -1;
     int n_input_tensors_tg = -1;
 
-    const uint32_t n_outputs_pp = std::min(n_tokens, cparams.n_outputs_max);
+    const uint32_t n_outputs_pp = reserve_n_outputs_pp(n_tokens);
 
     // reserve pp (prompt processing) graph first so that buffers are only allocated once
     {
@@ -1434,7 +1435,7 @@ bool llama_context::memory_update(bool optimize) {
         const uint32_t n_seqs = cparams.n_seq_max;
         const uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
 
-        const uint32_t n_outputs_max = std::min(n_tokens, cparams.n_outputs_max);
+        const uint32_t n_outputs_max = reserve_n_outputs_pp(n_tokens);
 
         auto * gf = graph_reserve(n_tokens, n_seqs, n_outputs_max, mctx.get());
         if (!gf) {
@@ -3924,6 +3925,18 @@ uint32_t llama_context::graph_max_nodes() const {
     }
 
     return res;
+}
+
+uint32_t llama_context::reserve_n_outputs_pp(uint32_t n_tokens) const {
+    const bool has_layer_inp = std::any_of(
+            cparams.embeddings_layer_inp.begin(),
+            cparams.embeddings_layer_inp.end(),
+            [](bool b) { return b; });
+    if (model.no_alloc() || cparams.explicit_outputs_max || cparams.embeddings || llama_model_has_encoder(&model) ||
+            cparams.training || !sampling.samplers.empty() || cparams.embeddings_nextn || has_layer_inp) {
+        return std::min(n_tokens, cparams.n_outputs_max);
+    }
+    return std::min(n_tokens, std::min(cparams.n_outputs_max, std::max<uint32_t>(cparams.n_seq_max, 32u)));
 }
 
 llm_graph_result * llama_context::get_gf_res_reserve() const {
