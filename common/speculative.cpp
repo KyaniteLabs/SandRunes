@@ -2825,10 +2825,12 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
 // longest suffix of the recent history. Stateless and allocation-bounded (window <= max_history).
 struct common_speculative_impl_ngram_suffix : public common_speculative_impl {
     common_params_speculative_ngram_suffix params;
+    std::vector<llama_tokens> scratch;
 
     common_speculative_impl_ngram_suffix(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_NGRAM_SUFFIX, n_seq, params.ngram_suffix.n_draft)
         , params(params.ngram_suffix)
+        , scratch(n_seq)
     {
         SPC_TRC("%s", "adding speculative implementation 'ngram-suffix'\n");
         SPC_TRC("- max_history=%d, max_match=%d, min_match=%d, n_draft=%d\n",
@@ -2862,7 +2864,8 @@ struct common_speculative_impl_ngram_suffix : public common_speculative_impl {
             const size_t window = params.max_history > 0 ? (size_t) params.max_history : (size_t) 0;
             const size_t keep   = prompt.size() > window ? window : prompt.size();
 
-            llama_tokens context;
+            llama_tokens & context = scratch[seq_id];
+            context.clear();
             context.reserve(keep + 1);
             context.insert(context.end(), prompt.end() - (std::ptrdiff_t) keep, prompt.end());
             context.push_back(dp.id_last);

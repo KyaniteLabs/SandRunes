@@ -3544,10 +3544,10 @@ private:
                 meta->tokens.size() < check_len) {
                 return false;
             }
-            if (!file_is_safe(cand.slot_filename)) {
+            if (!std::equal(meta->tokens.begin(), meta->tokens.begin() + static_cast<ptrdiff_t>(check_len), query_tokens)) {
                 return false;
             }
-            return std::equal(meta->tokens.begin(), meta->tokens.begin() + static_cast<ptrdiff_t>(check_len), query_tokens);
+            return file_is_safe(cand.slot_filename);
         };
 
         server_prefix_index::entry hit_entry;
@@ -3563,17 +3563,22 @@ private:
         // Fallback: if the shared prefix ends between block boundaries, scan sidecar for longest LCP >= 32.
         if (lookup_st != server_prefix_index::status::ok) {
             const auto all_entries = sandrune_prefix_index->entries();
-            size_t best_sidecar_lcp = 0;
-            const server_prefix_index::entry * best_cand = nullptr;
+            struct sidecar_cand {
+                size_t lcp = 0;
+                const server_prefix_index::entry * entry = nullptr;
+                const server_prefix_sidecar::entry * meta = nullptr;
+            };
+            std::vector<sidecar_cand> sidecar_cands;
             for (const auto & cand : all_entries) {
-                if (cand.key_fp != expected_fp || !file_is_safe(cand.slot_filename)) {
+                if (cand.key_fp != expected_fp) {
                     continue;
                 }
                 const auto * meta = sandrune_prefix_sidecar.find(cand.slot_filename);
                 if (meta == nullptr ||
                     meta->key_fp != expected_fp ||
                     meta->kloop_plan_index != task.kloop_plan_index ||
-                    (task.kloop_plan_index >= 0 && meta->kloop_plan_digest != task.kloop_plan_digest)) {
+                    (task.kloop_plan_index >= 0 && meta->kloop_plan_digest != task.kloop_plan_digest) ||
+                    meta->tokens.size() < static_cast<size_t>(cand.prefix_len)) {
                     continue;
                 }
                 const size_t limit = std::min(req_toks.size(), meta->tokens.size());
@@ -3581,36 +3586,43 @@ private:
                 while (lcp < limit && req_toks[lcp] == meta->tokens[lcp]) {
                     ++lcp;
                 }
-                if (lcp >= k_sandrune_min_auto_prefix_tokens && lcp > best_sidecar_lcp) {
-                    best_sidecar_lcp = lcp;
-                    best_cand        = &cand;
+                if (lcp >= k_sandrune_min_auto_prefix_tokens) {
+                    sidecar_cands.push_back({ lcp, &cand, meta });
                 }
             }
-            if (best_cand == nullptr) {
-                return false;
+            std::stable_sort(sidecar_cands.begin(), sidecar_cands.end(),
+                    [](const sidecar_cand & a, const sidecar_cand & b) {
+                        return a.lcp > b.lcp;
+                    });
+
+            bool found = false;
+            for (const auto & sc : sidecar_cands) {
+                if (!file_is_safe(sc.entry->slot_filename)) {
+                    continue;
+                }
+                auto verify_exact = [&](const server_prefix_index::entry & cand,
+                                        const int32_t * query_tokens,
+                                        size_t query_len) -> bool {
+                    return cand.slot_filename == sc.entry->slot_filename &&
+                           cand.key_fp == expected_fp &&
+                           query_len == static_cast<size_t>(cand.prefix_len) &&
+                           sc.meta->tokens.size() >= query_len &&
+                           std::equal(sc.meta->tokens.begin(), sc.meta->tokens.begin() + static_cast<ptrdiff_t>(query_len), query_tokens);
+                };
+                lookup_st = sandrune_prefix_index->lookup_exact(
+                        sc.entry->key_fp,
+                        sc.entry->prefix_token_hash,
+                        sc.entry->prefix_len,
+                        sc.meta->tokens.data(),
+                        static_cast<size_t>(sc.entry->prefix_len),
+                        verify_exact,
+                        hit_entry);
+                if (lookup_st == server_prefix_index::status::ok) {
+                    found = true;
+                    break;
+                }
             }
-            const auto * best_meta = sandrune_prefix_sidecar.find(best_cand->slot_filename);
-            if (best_meta == nullptr || best_meta->tokens.size() < static_cast<size_t>(best_cand->prefix_len)) {
-                return false;
-            }
-            auto verify_exact = [&](const server_prefix_index::entry & cand,
-                                    const int32_t * query_tokens,
-                                    size_t query_len) -> bool {
-                return cand.slot_filename == best_cand->slot_filename &&
-                       cand.key_fp == expected_fp &&
-                       query_len == static_cast<size_t>(cand.prefix_len) &&
-                       best_meta->tokens.size() >= query_len &&
-                       std::equal(best_meta->tokens.begin(), best_meta->tokens.begin() + static_cast<ptrdiff_t>(query_len), query_tokens);
-            };
-            lookup_st = sandrune_prefix_index->lookup_exact(
-                    best_cand->key_fp,
-                    best_cand->prefix_token_hash,
-                    best_cand->prefix_len,
-                    best_meta->tokens.data(),
-                    static_cast<size_t>(best_cand->prefix_len),
-                    verify_exact,
-                    hit_entry);
-            if (lookup_st != server_prefix_index::status::ok) {
+            if (!found) {
                 return false;
             }
         }
@@ -6605,8 +6617,9 @@ private:
                                 send_error(task, "minicpm5 .kloop v3 auto routing requires a non-empty text-only prompt span", ERROR_TYPE_INVALID_REQUEST);
                                 break;
                             }
-                            const llama_tokens prompt_toks = task.tokens.get_text_tokens();
-                            if (prompt_toks.empty() || prompt_toks.size() != task.tokens.size()) {
+                            const llama_tokens & prompt_toks = task.tokens.get_tokens();
+                            const bool has_null_token = std::find(prompt_toks.begin(), prompt_toks.end(), LLAMA_TOKEN_NULL) != prompt_toks.end();
+                            if (prompt_toks.empty() || has_null_token) {
                                 send_error(task, "minicpm5 .kloop v3 auto routing requires an explicit text-only prompt span", ERROR_TYPE_INVALID_REQUEST);
                                 break;
                             }
@@ -8813,7 +8826,9 @@ private:
 
         if (victim->state != SLOT_STATE_PREEMPTED || !victim->preempt) {
             server_slot::preempt_snapshot snap;
-            snap.tokens      = victim->prompt.tokens.get_text_tokens();
+            snap.tokens      = victim->prompt.tokens.has_mtmd
+                ? victim->prompt.tokens.get_text_tokens()
+                : victim->prompt.tokens.get_tokens();
             snap.checkpoints = std::move(victim->prompt.checkpoints);
             snap.state       = victim->state == SLOT_STATE_GENERATING ? SLOT_STATE_GENERATING : SLOT_STATE_PROCESSING_PROMPT;
             snap.epoch       = get_slot_release_epoch(victim->kloop_plan_index);

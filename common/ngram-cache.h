@@ -2,6 +2,7 @@
 
 #include "llama.h"
 
+#include <cstdint>
 #include <unordered_map>
 #include <string>
 #include <vector>
@@ -46,11 +47,11 @@ struct common_token_hash_function {
 
 struct common_ngram_hash_function {
     size_t operator()(const common_ngram & ngram) const {
-        size_t hash = common_token_hash_function{}(ngram.tokens[0]);
-        for (int i = 1; i < LLAMA_NGRAM_MAX; ++i) {
-            hash ^= common_token_hash_function{}(ngram.tokens[i]);
+        uint64_t hash = 14695981039346656037ULL;
+        for (int i = 0; i < LLAMA_NGRAM_MAX; ++i) {
+            hash = (hash ^ static_cast<uint64_t>(common_token_hash_function{}(ngram.tokens[i]))) * 1099511628211ULL;
         }
-        return hash;
+        return static_cast<size_t>(hash);
     }
 };
 
