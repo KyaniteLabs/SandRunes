@@ -15,6 +15,7 @@ Pure Python 3 standard library -- zero third-party dependencies.
 from __future__ import annotations
 
 import argparse
+import array
 import contextlib
 from dataclasses import dataclass
 from enum import IntEnum
@@ -25,15 +26,14 @@ import mmap
 import os
 from pathlib import Path
 import platform
+import socket
 import stat
 import struct
 import sys
 import threading
 import time
 from typing import Any
-import urllib.error
 import urllib.parse
-import urllib.request
 import zlib
 
 try:
@@ -99,6 +99,12 @@ _GGUF_FMTS = {
     0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i",
     6: "<f", 7: "<?", 10: "<Q", 11: "<q", 12: "<d",
 }
+_GGUF_HDR_FROM = struct.Struct("<IQQ").unpack_from
+_GGUF_ARR_FROM = struct.Struct("<IQ").unpack_from
+_U32_FROM = struct.Struct("<I").unpack_from
+_U64_FROM = struct.Struct("<Q").unpack_from
+_GGUF_VAL_FROM = {t: struct.Struct(fmt).unpack_from for t, fmt in _GGUF_FMTS.items()}
+_CXL_ZERO_CHUNK = memoryview(b"\x00" * (1024 * 1024))
 _GGUF_STRING = 8
 _GGUF_ARRAY = 9
 
@@ -108,10 +114,16 @@ _ARCH_TOPOLOGY = {
     "qwen3": "dense_kv",
     "qwen3moe": "dense_kv",
     "gemma3": "dense_kv",
+    "glm4": "dense_kv",
+    "glm4moe": "dense_kv",
+    "minicpm5_moe": "dense_kv",
     "qwen3next": "hybrid_gdn",
     "qwen3_5": "hybrid_gdn",
     "qwen3_5moe": "hybrid_gdn",
+    "qwen35": "hybrid_gdn",
+    "qwen35moe": "hybrid_gdn",
     "qwen3_8": "hybrid_gdn",
+    "qwen38": "hybrid_gdn",
     "qwen4exp": "hybrid_gdn",
     "qwen4": "hybrid_gdn",
     "deepseek2": "mla_latent",
@@ -120,6 +132,9 @@ _ARCH_TOPOLOGY = {
     "kimi_linear": "hybrid_gdn",
     "lfm2": "hybrid_gdn",
     "lfm2moe": "hybrid_gdn",
+    "lfm3": "hybrid_gdn",
+    "lfm3moe": "hybrid_gdn",
+    "dory2": "hybrid_gdn",
     "mamba": "ssm_mamba",
     "falcon_h1": "hybrid_gdn",
 }
@@ -242,49 +257,19 @@ def decode_uds_header(raw: bytes, max_payload: int = UDS_MAX_PAYLOAD) -> tuple[i
     return opcode, req_id, status_or_flags, payload_len
 
 
-def _read_exact(fh: Any, n: int) -> bytes:
-    data = fh.read(n)
-    if len(data) != n:
-        raise ValueError("truncated GGUF header")
-    return data
-
-
-def _skip_gguf_str(fh: Any) -> None:
-    (n,) = struct.unpack("<Q", _read_exact(fh, 8))
-    if n > _GGUF_MAX_STRING:
-        raise ValueError("GGUF string exceeds limit")
-    fh.seek(n, os.SEEK_CUR)
-
-
-def _read_gguf_str(fh: Any) -> str:
-    (n,) = struct.unpack("<Q", _read_exact(fh, 8))
-    if n > _GGUF_MAX_STRING:
-        raise ValueError("GGUF string exceeds limit")
-    return _read_exact(fh, n).decode("utf-8", "replace")
-
-
-def _skip_gguf_value(fh: Any, vtype: int, file_size: int | None = None) -> None:
-    if vtype == _GGUF_STRING:
-        _skip_gguf_str(fh)
-        return
-    if vtype == _GGUF_ARRAY:
-        (etype, count) = struct.unpack("<IQ", _read_exact(fh, 12))
-        if etype == _GGUF_STRING:
-            if file_size is not None and count * 8 > max(0, file_size - fh.tell()):
-                raise ValueError("GGUF string array exceeds file size")
-            for _ in range(count):
-                _skip_gguf_str(fh)
-            return
-        if etype not in _GGUF_SIZES:
-            raise ValueError(f"unsupported GGUF array type {etype}")
-        elem_bytes = _GGUF_SIZES[etype]
-        if file_size is not None and count * elem_bytes > max(0, file_size - fh.tell()):
-            raise ValueError("GGUF array exceeds file size")
-        fh.seek(elem_bytes * count, os.SEEK_CUR)
-        return
-    if vtype not in _GGUF_SIZES:
-        raise ValueError(f"unsupported GGUF value type {vtype}")
-    fh.seek(_GGUF_SIZES[vtype], os.SEEK_CUR)
+def _mm_skip_str_arr(mm: mmap.mmap, pos: int, count: int, file_size: int) -> int:
+    if count * 8 > file_size - pos:
+        raise ValueError("GGUF string array exceeds file size")
+    u64, max_s = _U64_FROM, _GGUF_MAX_STRING
+    for _ in range(count):
+        if file_size - pos < 8:
+            raise ValueError("truncated GGUF header")
+        n = u64(mm, pos)[0]
+        pos += 8
+        if n > max_s or n > file_size - pos:
+            raise ValueError("GGUF string exceeds limit")
+        pos += n
+    return pos
 
 
 def gguf_oecp_facts(model_path: str | Path) -> dict[str, Any]:
@@ -295,43 +280,58 @@ def gguf_oecp_facts(model_path: str | Path) -> dict[str, Any]:
         fd = os.open(os.fspath(p), flags)
     except OSError as exc:
         raise ValueError(f"refusing non-regular or symlink GGUF path: {p}") from exc
-    meta: dict[str, Any] = {}
-    vocab_size: int | None = None
+    mm: mmap.mmap | None = None
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise ValueError(f"refusing non-regular or symlink GGUF path: {p}")
         file_size = st.st_size
-        fh = os.fdopen(fd, "rb")
-        fd = -1
-    except BaseException:
-        if fd >= 0:
-            os.close(fd)
-        raise
-    with fh:
-        if _read_exact(fh, 4) != b"GGUF":
+        if file_size < 24:
+            raise ValueError("truncated GGUF header")
+        mm = mmap.mmap(fd, 0, access=mmap.ACCESS_READ)
+    finally:
+        os.close(fd)
+    meta: dict[str, Any] = {}
+    vocab_size: int | None = None
+    u64, u32, arr_from, val_from = _U64_FROM, _U32_FROM, _GGUF_ARR_FROM, _GGUF_VAL_FROM
+    try:
+        if mm[0:4] != b"GGUF":
             raise ValueError(f"{p}: not a GGUF file")
-        _ver, _tc, kv_count = struct.unpack("<IQQ", _read_exact(fh, 20))
+        _ver, _tc, kv_count = _GGUF_HDR_FROM(mm, 4)
         if kv_count > _GGUF_MAX_KV:
             raise ValueError(f"{p}: kv_count {kv_count} exceeds limit")
+        pos = 24
         for _ in range(kv_count):
-            key = _read_gguf_str(fh)
-            (vtype,) = struct.unpack("<I", _read_exact(fh, 4))
-            if key == "tokenizer.ggml.tokens" and vtype == _GGUF_ARRAY:
-                (etype, count) = struct.unpack("<IQ", _read_exact(fh, 12))
+            if file_size - pos < 8:
+                raise ValueError("truncated GGUF header")
+            klen = u64(mm, pos)[0]
+            pos += 8
+            if klen > _GGUF_MAX_STRING or klen > file_size - pos:
+                raise ValueError("GGUF string exceeds limit")
+            key = mm[pos:pos + klen].decode("utf-8", "replace")
+            pos += klen
+            if file_size - pos < 4:
+                raise ValueError("truncated GGUF header")
+            vtype = u32(mm, pos)[0]
+            pos += 4
+            if vtype == _GGUF_ARRAY:
+                if file_size - pos < 12:
+                    raise ValueError("truncated GGUF header")
+                etype, count = arr_from(mm, pos)
+                pos += 12
                 if etype == _GGUF_STRING:
-                    if count * 8 > max(0, file_size - fh.tell()):
-                        raise ValueError("GGUF tokens string array exceeds file size")
-                    vocab_size = int(count)
-                    for _ in range(count):
-                        _skip_gguf_str(fh)
+                    if key == "tokenizer.ggml.tokens":
+                        if count * 8 > file_size - pos:
+                            raise ValueError("GGUF tokens string array exceeds file size")
+                        vocab_size = int(count)
+                    pos = _mm_skip_str_arr(mm, pos, count, file_size)
                 else:
-                    if etype not in _GGUF_SIZES:
-                        raise ValueError(f"unsupported tokens element type {etype}")
-                    elem_bytes = _GGUF_SIZES[etype]
-                    if count * elem_bytes > max(0, file_size - fh.tell()):
-                        raise ValueError("GGUF tokens array exceeds file size")
-                    fh.seek(elem_bytes * count, os.SEEK_CUR)
+                    elem_bytes = _GGUF_SIZES.get(etype)
+                    if elem_bytes is None:
+                        raise ValueError(f"unsupported GGUF array type {etype}")
+                    if count * elem_bytes > file_size - pos:
+                        raise ValueError("GGUF array exceeds file size")
+                    pos += elem_bytes * count
                 continue
             want = key in (
                 "general.architecture",
@@ -344,15 +344,27 @@ def gguf_oecp_facts(model_path: str | Path) -> dict[str, Any]:
                 ".attention.sliding_window",
                 ".attention.sliding_window_pattern",
             ))
-            if not want:
-                _skip_gguf_value(fh, vtype, file_size)
-                continue
             if vtype == _GGUF_STRING:
-                meta[key] = _read_gguf_str(fh)
-            elif vtype in _GGUF_FMTS:
-                meta[key] = struct.unpack(_GGUF_FMTS[vtype], _read_exact(fh, _GGUF_SIZES[vtype]))[0]
+                if file_size - pos < 8:
+                    raise ValueError("truncated GGUF header")
+                slen = u64(mm, pos)[0]
+                pos += 8
+                if slen > _GGUF_MAX_STRING or slen > file_size - pos:
+                    raise ValueError("GGUF string exceeds limit")
+                if want:
+                    meta[key] = mm[pos:pos + slen].decode("utf-8", "replace")
+                pos += slen
+            elif vtype in _GGUF_SIZES:
+                sz = _GGUF_SIZES[vtype]
+                if file_size - pos < sz:
+                    raise ValueError("truncated GGUF header")
+                if want:
+                    meta[key] = val_from[vtype](mm, pos)[0]
+                pos += sz
             else:
-                _skip_gguf_value(fh, vtype, file_size)
+                raise ValueError(f"unsupported GGUF value type {vtype}")
+    finally:
+        mm.close()
     facts: dict[str, Any] = {}
     arch = meta.get("general.architecture")
     if isinstance(arch, str) and arch:
@@ -490,9 +502,13 @@ def build_router_oecp_stats(
     }
 
 
-def _pack_xkv_frame(ftype: int, seq: int, payload: bytes) -> bytes:
-    crc = zlib.crc32(payload) & 0xFFFFFFFF
-    return _XKV_HDR_STRUCT.pack(XKV_MAGIC, ftype, 0, 0, seq, crc, len(payload)) + payload
+def _append_xkv_frame(out: bytearray, ftype: int, seq: int, prefix: bytes, body: bytes | bytearray | memoryview = b"") -> None:
+    crc = (zlib.crc32(body, zlib.crc32(prefix)) if body else zlib.crc32(prefix)) & 0xFFFFFFFF
+    out += _XKV_HDR_STRUCT.pack(XKV_MAGIC, ftype, 0, 0, seq, crc, len(prefix) + len(body))
+    if prefix:
+        out += prefix
+    if body:
+        out += body
 
 
 def _expected_chunk_range(desc: dict[str, Any], layer: int) -> tuple[int, int]:
@@ -577,115 +593,125 @@ def encode_xkv1_stream(
     out = bytearray()
     seq = 0
     desc_bytes = json.dumps(descriptor, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
-    out += _pack_xkv_frame(XKV_TYPE_DESCRIPTOR, seq, desc_bytes)
+    _append_xkv_frame(out, XKV_TYPE_DESCRIPTOR, seq, desc_bytes)
     seq += 1
     if tokens is not None:
         if len(tokens) != int(descriptor["n_tokens"]):
             raise OecpError(OecpStatus.OECP_ERR_INVALID_ARG, "TOKENS count does not match n_tokens")
-        tok_bytes = struct.pack(f"<{len(tokens)}I", *(int(t) for t in tokens)) if tokens else b""
-        out += _pack_xkv_frame(XKV_TYPE_TOKENS, seq, tok_bytes)
+        tok_arr = array.array("I", (int(t) for t in tokens))
+        if sys.byteorder != "little":
+            tok_arr.byteswap()
+        with memoryview(tok_arr).cast("B") as tmv:
+            _append_xkv_frame(out, XKV_TYPE_TOKENS, seq, b"", tmv)
         seq += 1
     for mlayer, kind, data in states:
-        out += _pack_xkv_frame(XKV_TYPE_STATE, seq, _XKV_STATE_HDR.pack(int(mlayer), int(kind)) + bytes(data))
+        _append_xkv_frame(out, XKV_TYPE_STATE, seq, _XKV_STATE_HDR.pack(int(mlayer), int(kind)), data)
         seq += 1
     for layer, tensor, tok_start, tok_count, data in chunks:
         hdr = _XKV_CHUNK_HDR.pack(int(layer), int(tensor), 0, 0, int(tok_start), int(tok_count))
-        out += _pack_xkv_frame(XKV_TYPE_CHUNK, seq, hdr + bytes(data))
+        _append_xkv_frame(out, XKV_TYPE_CHUNK, seq, hdr, data)
         seq += 1
-    out += _pack_xkv_frame(XKV_TYPE_END, seq, b"")
+    _append_xkv_frame(out, XKV_TYPE_END, seq, b"")
     return bytes(out)
 
 
-def decode_xkv1_stream(data: bytes) -> dict[str, Any]:
+def decode_xkv1_stream(data: bytes | bytearray | memoryview) -> dict[str, Any]:
     """Decode and strictly validate an XKV1 Level 2 stream before exposing state."""
-    pos = 0
-    total = len(data)
+    pos, total = 0, len(data)
     if total > _XKV_MAX_TOTAL_BYTES:
         raise OecpError(OecpStatus.OECP_ERR_CAPACITY, f"XKV1 stream size {total} exceeds limit {_XKV_MAX_TOTAL_BYTES}")
+    mv = memoryview(data)
     expected_seq = 0
     desc: dict[str, Any] | None = None
+    idx_layers: set[int] = set()
+    state_layers: set[int] = set()
     tokens: list[int] | None = None
     chunk_spans: dict[tuple[int, int], list[tuple[int, int]]] = {}
     chunk_payloads: dict[tuple[int, int], list[tuple[int, int, bytes]]] = {}
     states: dict[tuple[int, int], bytes] = {}
     saw_end = False
 
-    while pos < total:
-        if expected_seq >= _XKV_MAX_FRAMES:
-            raise OecpError(OecpStatus.OECP_ERR_CAPACITY, f"XKV1 frame count exceeds limit {_XKV_MAX_FRAMES}")
-        if total - pos < _XKV_HDR_STRUCT.size:
-            raise OecpError(OecpStatus.OECP_ERR_INTEGRITY, "truncated XKV1 frame header")
-        magic, ftype, _flags, _resv, seq, stored_crc, plen = _XKV_HDR_STRUCT.unpack_from(data, pos)
-        pos += _XKV_HDR_STRUCT.size
-        if magic != XKV_MAGIC:
-            raise OecpError(OecpStatus.OECP_ERR_INTEGRITY, f"bad XKV1 magic: {magic!r}")
-        if seq != expected_seq:
-            raise OecpError(OecpStatus.OECP_ERR_INTEGRITY, f"XKV1 seq mismatch: got {seq}, expected {expected_seq}")
-        expected_seq += 1
-        max_len = XKV_PRE_DESC_MAX_BYTES if desc is None else XKV_MAX_FRAME_BYTES
-        if plen > max_len:
-            raise OecpError(OecpStatus.OECP_ERR_CAPACITY, f"XKV1 frame length {plen} exceeds limit {max_len}")
-        if ftype == XKV_TYPE_CHUNK and plen < _XKV_CHUNK_HDR.size:
-            raise OecpError(OecpStatus.OECP_ERR_INTEGRITY, "XKV1 CHUNK shorter than 16-byte header")
-        if ftype == XKV_TYPE_STATE and plen < _XKV_STATE_HDR.size:
-            raise OecpError(OecpStatus.OECP_ERR_INTEGRITY, "XKV1 STATE shorter than 8-byte header")
-        if ftype == XKV_TYPE_END and plen != 0:
-            raise OecpError(OecpStatus.OECP_ERR_INTEGRITY, "XKV1 END frame must be empty")
-        if pos + plen > total:
-            raise OecpError(OecpStatus.OECP_ERR_INTEGRITY, "truncated XKV1 frame payload")
-        payload = data[pos : pos + plen]
-        pos += plen
-        if (zlib.crc32(payload) & 0xFFFFFFFF) != stored_crc:
-            raise OecpError(OecpStatus.OECP_ERR_INTEGRITY, f"XKV1 CRC-32 mismatch at seq {seq}")
-        if ftype == XKV_TYPE_DESCRIPTOR:
-            if desc is not None:
-                raise OecpError(OecpStatus.OECP_ERR_INTEGRITY, "duplicate XKV1 DESCRIPTOR frame")
-            try:
-                parsed = json.loads(payload.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                raise OecpError(OecpStatus.OECP_ERR_STATE_FORMAT, f"invalid XKV1 descriptor JSON: {exc}") from exc
-            _validate_xkv_descriptor(parsed)
-            desc = parsed
-            continue
-        if desc is None:
-            raise OecpError(OecpStatus.OECP_ERR_INTEGRITY, "XKV1 frame arrived before DESCRIPTOR")
-        if ftype == XKV_TYPE_TOKENS:
-            if plen != int(desc["n_tokens"]) * 4:
-                raise OecpError(OecpStatus.OECP_ERR_INTEGRITY, "XKV1 TOKENS length mismatch")
-            n_tok = plen // 4
-            tokens = list(struct.unpack(f"<{n_tok}I", payload)) if n_tok else []
-        elif ftype == XKV_TYPE_CHUNK:
-            layer, tensor, _p0, _p1, t_start, t_count = _XKV_CHUNK_HDR.unpack_from(payload, 0)
-            if layer >= int(desc["n_layer"]):
-                raise OecpError(OecpStatus.OECP_ERR_INTEGRITY, f"XKV1 chunk layer {layer} out of range")
-            idx_layers = set((desc.get("index") or {}).get("layers") or [])
-            max_tensor = 2 if (tensor == 2 and layer in idx_layers) else 1
-            if tensor > max_tensor:
-                raise OecpError(OecpStatus.OECP_ERR_INTEGRITY, f"XKV1 chunk tensor {tensor} invalid for layer {layer}")
-            span = (int(t_start), int(t_start) + int(t_count))
-            key = (int(layer), int(tensor))
-            chunk_spans.setdefault(key, []).append(span)
-            chunk_payloads.setdefault(key, []).append((span[0], span[1], payload[_XKV_CHUNK_HDR.size :]))
-        elif ftype == XKV_TYPE_STATE:
-            mlayer, kind = _XKV_STATE_HDR.unpack_from(payload, 0)
-            state_layers = {int(x) for x in (desc.get("state_layers") or [])}
-            if mlayer not in state_layers or kind not in (0, 1):
-                raise OecpError(OecpStatus.OECP_ERR_INTEGRITY, f"XKV1 invalid STATE ({mlayer}, {kind})")
-            skey = (int(mlayer), int(kind))
-            if skey in states:
-                raise OecpError(OecpStatus.OECP_ERR_INTEGRITY, f"XKV1 duplicate STATE ({mlayer}, {kind})")
-            states[skey] = payload[_XKV_STATE_HDR.size :]
-        elif ftype == XKV_TYPE_END:
-            saw_end = True
-            if pos != total:
-                raise OecpError(OecpStatus.OECP_ERR_INTEGRITY, "trailing bytes after XKV1 END frame")
-            break
-        else:
-            raise OecpError(OecpStatus.OECP_ERR_INTEGRITY, f"unknown XKV1 frame type {ftype}")
+    try:
+        while pos < total:
+            if expected_seq >= _XKV_MAX_FRAMES:
+                raise OecpError(OecpStatus.OECP_ERR_CAPACITY, f"XKV1 frame count exceeds limit {_XKV_MAX_FRAMES}")
+            if total - pos < _XKV_HDR_STRUCT.size:
+                raise OecpError(OecpStatus.OECP_ERR_INTEGRITY, "truncated XKV1 frame header")
+            magic, ftype, _flags, _resv, seq, stored_crc, plen = _XKV_HDR_STRUCT.unpack_from(mv, pos)
+            pos += _XKV_HDR_STRUCT.size
+            if magic != XKV_MAGIC:
+                raise OecpError(OecpStatus.OECP_ERR_INTEGRITY, f"bad XKV1 magic: {magic!r}")
+            if seq != expected_seq:
+                raise OecpError(OecpStatus.OECP_ERR_INTEGRITY, f"XKV1 seq mismatch: got {seq}, expected {expected_seq}")
+            expected_seq += 1
+            max_len = XKV_PRE_DESC_MAX_BYTES if desc is None else XKV_MAX_FRAME_BYTES
+            if plen > max_len:
+                raise OecpError(OecpStatus.OECP_ERR_CAPACITY, f"XKV1 frame length {plen} exceeds limit {max_len}")
+            if ftype == XKV_TYPE_CHUNK and plen < _XKV_CHUNK_HDR.size:
+                raise OecpError(OecpStatus.OECP_ERR_INTEGRITY, "XKV1 CHUNK shorter than 16-byte header")
+            if ftype == XKV_TYPE_STATE and plen < _XKV_STATE_HDR.size:
+                raise OecpError(OecpStatus.OECP_ERR_INTEGRITY, "XKV1 STATE shorter than 8-byte header")
+            if ftype == XKV_TYPE_END and plen != 0:
+                raise OecpError(OecpStatus.OECP_ERR_INTEGRITY, "XKV1 END frame must be empty")
+            if pos + plen > total:
+                raise OecpError(OecpStatus.OECP_ERR_INTEGRITY, "truncated XKV1 frame payload")
+            payload_mv = mv[pos : pos + plen]
+            pos += plen
+            if (zlib.crc32(payload_mv) & 0xFFFFFFFF) != stored_crc:
+                raise OecpError(OecpStatus.OECP_ERR_INTEGRITY, f"XKV1 CRC-32 mismatch at seq {seq}")
+            if ftype == XKV_TYPE_DESCRIPTOR:
+                if desc is not None:
+                    raise OecpError(OecpStatus.OECP_ERR_INTEGRITY, "duplicate XKV1 DESCRIPTOR frame")
+                try:
+                    parsed = json.loads(payload_mv.tobytes().decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    raise OecpError(OecpStatus.OECP_ERR_STATE_FORMAT, f"invalid XKV1 descriptor JSON: {exc}") from exc
+                _validate_xkv_descriptor(parsed)
+                desc = parsed
+                idx_layers = {int(x) for x in ((desc.get("index") or {}).get("layers") or [])}
+                state_layers = {int(x) for x in (desc.get("state_layers") or [])}
+                continue
+            if desc is None:
+                raise OecpError(OecpStatus.OECP_ERR_INTEGRITY, "XKV1 frame arrived before DESCRIPTOR")
+            if ftype == XKV_TYPE_TOKENS:
+                if plen != int(desc["n_tokens"]) * 4:
+                    raise OecpError(OecpStatus.OECP_ERR_INTEGRITY, "XKV1 TOKENS length mismatch")
+                tok_arr = array.array("I")
+                tok_arr.frombytes(payload_mv)
+                if sys.byteorder != "little":
+                    tok_arr.byteswap()
+                tokens = tok_arr.tolist()
+            elif ftype == XKV_TYPE_CHUNK:
+                layer, tensor, _p0, _p1, t_start, t_count = _XKV_CHUNK_HDR.unpack_from(payload_mv, 0)
+                if layer >= int(desc["n_layer"]):
+                    raise OecpError(OecpStatus.OECP_ERR_INTEGRITY, f"XKV1 chunk layer {layer} out of range")
+                max_tensor = 2 if (tensor == 2 and layer in idx_layers) else 1
+                if tensor > max_tensor:
+                    raise OecpError(OecpStatus.OECP_ERR_INTEGRITY, f"XKV1 chunk tensor {tensor} invalid for layer {layer}")
+                span = (int(t_start), int(t_start) + int(t_count))
+                key = (int(layer), int(tensor))
+                chunk_spans.setdefault(key, []).append(span)
+                chunk_payloads.setdefault(key, []).append((span[0], span[1], payload_mv[_XKV_CHUNK_HDR.size :].tobytes()))
+            elif ftype == XKV_TYPE_STATE:
+                mlayer, kind = _XKV_STATE_HDR.unpack_from(payload_mv, 0)
+                if mlayer not in state_layers or kind not in (0, 1):
+                    raise OecpError(OecpStatus.OECP_ERR_INTEGRITY, f"XKV1 invalid STATE ({mlayer}, {kind})")
+                skey = (int(mlayer), int(kind))
+                if skey in states:
+                    raise OecpError(OecpStatus.OECP_ERR_INTEGRITY, f"XKV1 duplicate STATE ({mlayer}, {kind})")
+                states[skey] = payload_mv[_XKV_STATE_HDR.size :].tobytes()
+            elif ftype == XKV_TYPE_END:
+                saw_end = True
+                if pos != total:
+                    raise OecpError(OecpStatus.OECP_ERR_INTEGRITY, "trailing bytes after XKV1 END frame")
+                break
+            else:
+                raise OecpError(OecpStatus.OECP_ERR_INTEGRITY, f"unknown XKV1 frame type {ftype}")
+    finally:
+        mv.release()
 
     if desc is None or not saw_end:
         raise OecpError(OecpStatus.OECP_ERR_INTEGRITY, "XKV1 stream missing DESCRIPTOR or END frame")
-    idx_layers = {int(x) for x in ((desc.get("index") or {}).get("layers") or [])}
     for layer in range(int(desc["n_layer"])):
         start, end = _expected_chunk_range(desc, layer)
         _check_tiling(f"layer {layer} K", chunk_spans.get((layer, 0), []), start, end)
@@ -756,6 +782,8 @@ class CxlShmRegion:
         self.data_offset = data_offset
         self.data_capacity = data_capacity
         self.max_slots = max_slots
+        st = os.fstat(fd)
+        self._fkey = (st.st_dev, st.st_ino)
         self._local_lock = threading.RLock()
 
     @classmethod
@@ -903,10 +931,8 @@ class CxlShmRegion:
     def _fabric_flock(self):
         if fcntl is None:
             raise OecpError(OecpStatus.OECP_ERR_UNSUPPORTED, "cxl_shm requires fcntl")
-        st = os.fstat(self._fd)
-        fkey = (st.st_dev, st.st_ino)
         with _FABRIC_LOCKS_GUARD:
-            inproc = _FABRIC_LOCKS.setdefault(fkey, threading.Lock())
+            inproc = _FABRIC_LOCKS.setdefault(self._fkey, threading.Lock())
         if not inproc.acquire(blocking=False):
             raise OecpError(OecpStatus.OECP_ERR_BUSY, "cxl_shm fabric lock is held")
         try:
@@ -925,7 +951,6 @@ class CxlShmRegion:
     def header(self) -> CxlHeaderInfo:
         with self._local_lock:
             mm = self._require_open()
-            self._flush(0, CXL_PAGE_BYTES)
             _, ver, cline, max_s, rsize, doff, dstoff, dcap, _ = _HDR0_STRUCT.unpack_from(mm, 0)
             pub, owner, lseq, cursor, active = _HDR1_STRUCT.unpack_from(mm, _OFF_HDR1)
             last_r, flushes, invals = _HDR2_STRUCT.unpack_from(mm, _OFF_HDR2)
@@ -960,7 +985,7 @@ class CxlShmRegion:
                 free_idx: int | None = None
                 for idx in range(self.max_slots):
                     off = self.dir_offset + idx * CXL_SLOT_BYTES
-                    (existing_id,) = struct.unpack_from("<Q", mm, off)
+                    existing_id = _U64_FROM(mm, off)[0]
                     if existing_id == slot_id:
                         raise OecpError(OecpStatus.OECP_ERR_BUSY, f"slot_id {slot_id} already published")
                     if existing_id == 0 and free_idx is None:
@@ -1013,22 +1038,18 @@ class CxlShmRegion:
     def read_slot(self, slot_id: int) -> tuple[CxlSlotInfo, bytes]:
         with self._local_lock:
             mm = self._require_open()
-            self._flush(0, self.data_offset)
             for idx in range(self.max_slots):
                 off = self.dir_offset + idx * CXL_SLOT_BYTES
+                if _U64_FROM(mm, off)[0] != slot_id:
+                    continue
                 raw = mm[off : off + CXL_SLOT_BYTES]
                 sid, phash, doff, plen, epoch, pcrc, flags, lidx, tcnt, ecrc, _r = _SLOT_STRUCT.unpack(raw)
-                if sid == 0:
-                    continue
-                if sid != slot_id:
-                    continue
                 if (zlib.crc32(raw[:_SLOT_CRC_COVER]) & 0xFFFFFFFF) != ecrc:
                     raise OecpError(OecpStatus.OECP_ERR_INTEGRITY, f"cxl_shm slot {slot_id} CRC mismatch")
                 if not (flags & CXL_SLOT_VALID) or (doff % CXL_CACHE_LINE) != 0:
                     raise OecpError(OecpStatus.OECP_ERR_INTEGRITY, "cxl_shm slot flags/alignment invalid")
                 if doff < self.data_offset or doff > self.region_size or plen > self.region_size - doff:
                     raise OecpError(OecpStatus.OECP_ERR_INTEGRITY, "cxl_shm slot offset out of bounds")
-                self._flush(doff, plen)
                 payload = bytes(mm[doff : doff + plen])
                 if (zlib.crc32(payload) & 0xFFFFFFFF) != pcrc:
                     raise OecpError(OecpStatus.OECP_ERR_INTEGRITY, f"cxl_shm payload CRC mismatch for slot {slot_id}")
@@ -1038,58 +1059,94 @@ class CxlShmRegion:
     def reset(self, *, owner_id: int = 1) -> None:
         with self._local_lock, self._fabric_flock():
             mm = self._require_open()
-            epoch, cur_owner, lease_seq, _cursor, _active = _HDR1_STRUCT.unpack_from(mm, _OFF_HDR1)
+            epoch, cur_owner, lease_seq, cursor, _active = _HDR1_STRUCT.unpack_from(mm, _OFF_HDR1)
             if cur_owner not in (0, owner_id):
                 raise OecpError(OecpStatus.OECP_ERR_BUSY, f"fabric lease held by {cur_owner}")
             dir_bytes = self.max_slots * CXL_SLOT_BYTES
             mm[self.dir_offset : self.dir_offset + dir_bytes] = b"\x00" * dir_bytes
-            mm[self.data_offset : self.region_size] = b"\x00" * self.data_capacity
-            self._flush(self.dir_offset, self.region_size - self.dir_offset)
+            used = min(max(0, int(cursor)), self.data_capacity)
+            pos, end = self.data_offset, self.data_offset + used
+            while pos < end:
+                step = min(len(_CXL_ZERO_CHUNK), end - pos)
+                mm[pos : pos + step] = _CXL_ZERO_CHUNK[:step]
+                pos += step
+            self._flush(self.dir_offset, dir_bytes)
+            if used:
+                self._flush(self.data_offset, used)
             _HDR1_STRUCT.pack_into(mm, _OFF_HDR1, epoch + 1, cur_owner, lease_seq, 0, 0)
             self._flush(0, CXL_PAGE_BYTES)
 
 
-class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
-        return None
+def _open_http_conn(scheme: str, host: str, port: int, timeout: float) -> http.client.HTTPConnection:
+    cls = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
+    conn = cls(host, port, timeout=timeout)
+    conn.connect()
+    if conn.sock is not None:
+        with contextlib.suppress(OSError):
+            conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    return conn
 
 
-def _http_json(url: str, payload: dict[str, Any] | None = None, timeout: float = 15.0) -> tuple[int, Any]:
+def _http_json(
+    url: str,
+    payload: dict[str, Any] | None = None,
+    timeout: float = 15.0,
+    *,
+    api_key: str | None = None,
+    conn_cache: dict[tuple[str, str, int], http.client.HTTPConnection] | None = None,
+) -> tuple[int, Any]:
     parsed = urllib.parse.urlsplit(url)
-    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https") or not parsed.hostname:
         return 0, {"_error": f"refusing unsupported URL: {url!r}"}
-    data = json.dumps(payload).encode("utf-8") if payload is not None else None
-    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
-    opener = urllib.request.build_opener(_NoRedirectHandler())
-    try:
-        with opener.open(req, timeout=timeout) as resp:
+    host, port = parsed.hostname, parsed.port or (443 if scheme == "https" else 80)
+    req_path = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
+    method, data = ("POST", json.dumps(payload).encode("utf-8")) if payload is not None else ("GET", None)
+    headers = {"Content-Type": "application/json", "Connection": "keep-alive" if conn_cache is not None else "close"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    key = (scheme, host, port)
+    for attempt in range(2):
+        conn = conn_cache.pop(key, None) if conn_cache is not None else None
+        reused = conn is not None
+        try:
+            conn = _open_http_conn(scheme, host, port, timeout) if conn is None else conn
+            conn.timeout = timeout
+            conn.request(method, req_path, body=data, headers=headers)
+            resp = conn.getresponse()
             raw = resp.read(_HTTP_MAX_BYTES + 1)
+            keep = conn_cache is not None and not resp.will_close and resp.version >= 11 and "close" not in (resp.getheader("Connection") or "").lower()
             if len(raw) > _HTTP_MAX_BYTES:
-                return 0, {"_error": f"response exceeds {_HTTP_MAX_BYTES} byte limit"}
+                conn.close()
+                return (resp.status if resp.status >= 400 else 0), {"_error": f"body exceeds {_HTTP_MAX_BYTES} byte limit"}
+            if keep and conn_cache is not None:
+                conn_cache[key] = conn
+            else:
+                conn.close()
             try:
                 return resp.status, json.loads(raw)
             except json.JSONDecodeError:
                 return resp.status, {"_raw": raw[:400].decode("utf-8", "replace")}
-    except urllib.error.HTTPError as exc:
-        with exc:
-            raw = exc.read(_HTTP_MAX_BYTES + 1)
-        if len(raw) > _HTTP_MAX_BYTES:
-            return exc.code, {"_error": f"error body exceeds {_HTTP_MAX_BYTES} byte limit"}
-        try:
-            return exc.code, json.loads(raw)
-        except json.JSONDecodeError:
-            return exc.code, {"_raw": raw[:400].decode("utf-8", "replace")}
-    except (http.client.HTTPException, OSError) as exc:
-        return 0, {"_error": str(exc)}
+        except (http.client.RemoteDisconnected, BrokenPipeError, ConnectionResetError, http.client.BadStatusLine) as exc:
+            if conn is not None:
+                conn.close()
+            if attempt == 0 and reused and method == "GET":
+                continue
+            return 0, {"_error": str(exc)}
+        except (http.client.HTTPException, OSError) as exc:
+            if conn is not None:
+                conn.close()
+            return 0, {"_error": str(exc)}
+    return 0, {"_error": "connection closed"}
 
 
-def _tokenize_probe(endpoint: str, timeout: float) -> list[int] | None:
+def _tokenize_probe(endpoint: str, timeout: float, *, api_key: str | None = None, conn_cache: dict[tuple[str, str, int], http.client.HTTPConnection] | None = None) -> list[int] | None:
     base = endpoint.rstrip("/")
     for path, body in (
         ("/tokenize", {"content": OECP_VOCAB_PROBE_V1, "add_special": False}),
         ("/v1/tokenize", {"prompt": OECP_VOCAB_PROBE_V1}),
     ):
-        status, data = _http_json(base + path, body, timeout)
+        status, data = _http_json(base + path, body, timeout, api_key=api_key, conn_cache=conn_cache)
         if status == 200 and isinstance(data, dict):
             toks = data.get("tokens") or data.get("input_ids") or data.get("token_ids")
             if isinstance(toks, list) and toks and all(isinstance(t, int) and not isinstance(t, bool) for t in toks):
@@ -1097,20 +1154,22 @@ def _tokenize_probe(endpoint: str, timeout: float) -> list[int] | None:
     return None
 
 
-def _reference_run(endpoint: str, model_id: str | None, steps: int, timeout: float) -> tuple[str, Any] | None:
+def _reference_run(endpoint: str, model_id: str | None, steps: int, timeout: float, *, api_key: str | None = None, conn_cache: dict[tuple[str, str, int], http.client.HTTPConnection] | None = None) -> tuple[str, Any] | None:
     base = endpoint.rstrip("/")
     prompt = "The capital of France is"
     status, data = _http_json(
         base + "/completion",
         {"prompt": prompt, "n_predict": steps, "temperature": 0, "return_tokens": True, "cache_prompt": False},
         timeout,
+        api_key=api_key,
+        conn_cache=conn_cache,
     )
     if status == 200 and isinstance(data, dict) and isinstance(data.get("tokens"), list):
         return "token_ids", data["tokens"]
     body: dict[str, Any] = {"prompt": prompt, "max_tokens": steps, "temperature": 0, "seed": 0}
     if model_id:
         body["model"] = model_id
-    status, data = _http_json(base + "/v1/completions", body, timeout)
+    status, data = _http_json(base + "/v1/completions", body, timeout, api_key=api_key, conn_cache=conn_cache)
     if status == 200 and isinstance(data, dict):
         choices = data.get("choices") or []
         if choices and isinstance(choices[0], dict) and isinstance(choices[0].get("text"), str):
@@ -1124,12 +1183,14 @@ def verify_oecp_endpoint(
     model: str | None = None,
     steps: int = 64,
     timeout: float = 30.0,
+    api_key: str | None = None,
 ) -> dict[str, Any]:
     """Run normative OECP-1 T0.1-T0.4 checks and emit an oecp-conformance-v1 receipt."""
     base = endpoint.rstrip("/")
     tests: dict[str, str] = {}
     details: dict[str, str] = {}
     failures: list[str] = []
+    conns: dict[tuple[str, str, int], http.client.HTTPConnection] = {}
 
     def record(tid: str, status: str, detail: str = "") -> None:
         tests[tid] = status
@@ -1138,79 +1199,84 @@ def verify_oecp_endpoint(
         if status == "fail":
             failures.append(f"{tid}: {detail}")
 
-    st_caps, caps = _http_json(base + "/.well-known/oecp", None, timeout)
-    if st_caps != 200 or not isinstance(caps, dict):
-        record("T0.1", "fail", f"capabilities unreachable: HTTP {st_caps}")
-        caps = None
-    else:
-        required = ("oecp_version", "engine", "supported_levels", "transports", "hardware", "models")
-        missing = [k for k in required if k not in caps]
-        models = caps.get("models") if isinstance(caps.get("models"), list) else []
-        if missing:
-            record("T0.1", "fail", f"missing keys: {missing}")
-        elif caps.get("oecp_version") != OECP_VERSION:
-            record("T0.1", "fail", f"oecp_version {caps.get('oecp_version')!r} != {OECP_VERSION!r}")
-        elif not models:
-            record("T0.1", "fail", "models list is empty")
+    try:
+        st_caps, caps = _http_json(base + "/.well-known/oecp", None, timeout, api_key=api_key, conn_cache=conns)
+        if st_caps != 200 or not isinstance(caps, dict):
+            record("T0.1", "fail", f"capabilities unreachable: HTTP {st_caps}")
+            caps = None
         else:
-            st_stats, stats = _http_json(base + "/v1/oecp/stats", None, timeout)
-            if st_stats != 200 or not isinstance(stats, dict) or stats.get("oecp_version") != OECP_VERSION:
-                record("T0.1", "fail", f"/v1/oecp/stats invalid: HTTP {st_stats}")
+            required = ("oecp_version", "engine", "supported_levels", "transports", "hardware", "models")
+            missing = [k for k in required if k not in caps]
+            models = caps.get("models") if isinstance(caps.get("models"), list) else []
+            if missing:
+                record("T0.1", "fail", f"missing keys: {missing}")
+            elif caps.get("oecp_version") != OECP_VERSION:
+                record("T0.1", "fail", f"oecp_version {caps.get('oecp_version')!r} != {OECP_VERSION!r}")
+            elif not models:
+                record("T0.1", "fail", "models list is empty")
             else:
-                record("T0.1", "pass", f"{len(models)} model(s), levels={caps.get('supported_levels')}")
+                st_stats, stats = _http_json(base + "/v1/oecp/stats", None, timeout, api_key=api_key, conn_cache=conns)
+                if st_stats != 200 or not isinstance(stats, dict) or stats.get("oecp_version") != OECP_VERSION:
+                    record("T0.1", "fail", f"/v1/oecp/stats invalid: HTTP {st_stats}")
+                else:
+                    record("T0.1", "pass", f"{len(models)} model(s), levels={caps.get('supported_levels')}")
 
-    if caps is None:
-        for tid in ("T0.2", "T0.3", "T0.4", "T1.1", "T1.2", "T1.3", "T1.4", "T1.5"):
-            record(tid, "skip", "capabilities unreachable")
-    else:
-        models = [m for m in (caps.get("models") or []) if isinstance(m, dict)]
-        selected = [m for m in models if not model or m.get("model_id") == model]
-        checked = 0
-        fp_bad: list[str] = []
-        for m in selected:
-            tok = m.get("tokenizer") or {}
-            fp, vocab, eos, probe = tok.get("vocab_fingerprint"), tok.get("vocab_size"), tok.get("eos_token_ids"), tok.get("probe_token_ids")
-            if not (fp and vocab and isinstance(eos, list) and isinstance(probe, list)):
-                continue
-            checked += 1
-            recomputed = compute_vocab_fingerprint(int(vocab), eos, probe)
-            if recomputed != fp:
-                fp_bad.append(f"{m.get('model_id')}: {fp} != {recomputed}")
-                continue
-            live = _tokenize_probe(base, timeout)
-            if live is not None and live != [int(t) for t in probe]:
-                fp_bad.append(f"{m.get('model_id')}: live /tokenize mismatch")
-        if fp_bad:
-            record("T0.2", "fail", "; ".join(fp_bad))
-        elif checked == 0:
-            record("T0.2", "skip", "no model advertises a complete fingerprint")
+        if caps is None:
+            for tid in ("T0.2", "T0.3", "T0.4", "T1.1", "T1.2", "T1.3", "T1.4", "T1.5"):
+                record(tid, "skip", "capabilities unreachable")
         else:
-            record("T0.2", "pass", f"{checked} fingerprint(s) consistent")
-
-        target_mid = model or (selected[0].get("model_id") if selected else None)
-        if not target_mid:
-            record("T0.3", "skip", "no model id to target")
-        else:
-            first = _reference_run(base, str(target_mid), steps, timeout)
-            second = _reference_run(base, str(target_mid), steps, timeout)
-            if first is None or second is None:
-                record("T0.3", "skip", "no completion endpoint available")
-            elif first != second:
-                record("T0.3", "fail", f"reference runs diverged ({first[0]} vs {second[0]})")
+            models = [m for m in (caps.get("models") or []) if isinstance(m, dict)]
+            selected = [m for m in models if not model or m.get("model_id") == model]
+            checked = 0
+            fp_bad: list[str] = []
+            for m in selected:
+                tok = m.get("tokenizer") or {}
+                fp, vocab, eos, probe = tok.get("vocab_fingerprint"), tok.get("vocab_size"), tok.get("eos_token_ids"), tok.get("probe_token_ids")
+                if not (fp and vocab and isinstance(eos, list) and isinstance(probe, list)):
+                    continue
+                checked += 1
+                recomputed = compute_vocab_fingerprint(int(vocab), eos, probe)
+                if recomputed != fp:
+                    fp_bad.append(f"{m.get('model_id')}: {fp} != {recomputed}")
+                    continue
+                live = _tokenize_probe(base, timeout, api_key=api_key, conn_cache=conns)
+                if live is not None and live != [int(t) for t in probe]:
+                    fp_bad.append(f"{m.get('model_id')}: live /tokenize mismatch")
+            if fp_bad:
+                record("T0.2", "fail", "; ".join(fp_bad))
+            elif checked == 0:
+                record("T0.2", "skip", "no model advertises a complete fingerprint")
             else:
-                record("T0.3", "pass", f"two cold greedy runs identical ({first[0]}, {steps} tokens)")
+                record("T0.2", "pass", f"{checked} fingerprint(s) consistent")
 
-        st_ref, ref_body = _http_json(base + "/v1/oecp/session/open", {"model_id": "oecp-probe"}, timeout)
-        err = ref_body.get("error") if isinstance(ref_body, dict) else None
-        if st_ref in (400, 404, 405, 422, 501, 503) and isinstance(err, dict) and err.get("code") == 1:
-            record("T0.4", "pass", f"unadvertised op refused: HTTP {st_ref} {err.get('name')}")
-        else:
-            record("T0.4", "fail", f"expected OECP_ERR_UNSUPPORTED, got HTTP {st_ref}: {str(ref_body)[:160]}")
+            target_mid = model or (selected[0].get("model_id") if selected else None)
+            if not target_mid:
+                record("T0.3", "skip", "no model id to target")
+            else:
+                first = _reference_run(base, str(target_mid), steps, timeout, api_key=api_key, conn_cache=conns)
+                second = _reference_run(base, str(target_mid), steps, timeout, api_key=api_key, conn_cache=conns)
+                if first is None or second is None:
+                    record("T0.3", "skip", "no completion endpoint available")
+                elif first != second:
+                    record("T0.3", "fail", f"reference runs diverged ({first[0]} vs {second[0]})")
+                else:
+                    record("T0.3", "pass", f"two cold greedy runs identical ({first[0]}, {steps} tokens)")
 
-        levels = caps.get("supported_levels") or []
-        reason = "endpoint advertises L0 only" if 1 not in levels else "L1 binary plane not driven over HTTP"
-        for tid in ("T1.1", "T1.2", "T1.3", "T1.4", "T1.5"):
-            record(tid, "skip", reason)
+            st_ref, ref_body = _http_json(base + "/v1/oecp/session/open", {"model_id": "oecp-probe"}, timeout, api_key=api_key, conn_cache=conns)
+            err = ref_body.get("error") if isinstance(ref_body, dict) else None
+            if st_ref in (400, 404, 405, 422, 501, 503) and isinstance(err, dict) and err.get("code") == 1:
+                record("T0.4", "pass", f"unadvertised op refused: HTTP {st_ref} {err.get('name')}")
+            else:
+                record("T0.4", "fail", f"expected OECP_ERR_UNSUPPORTED, got HTTP {st_ref}: {str(ref_body)[:160]}")
+
+            levels = caps.get("supported_levels") or []
+            reason = "endpoint advertises L0 only" if 1 not in levels else "L1 binary plane not driven over HTTP"
+            for tid in ("T1.1", "T1.2", "T1.3", "T1.4", "T1.5"):
+                record(tid, "skip", reason)
+    finally:
+        for conn in conns.values():
+            with contextlib.suppress(OSError):
+                conn.close()
 
     models_list = [m for m in ((caps or {}).get("models") or []) if isinstance(m, dict)]
     m0 = models_list[0] if models_list else {}
@@ -1274,6 +1340,7 @@ def cli_main(argv: list[str] | None = None) -> int:
     p_ver.add_argument("--model", default=None, help="Optional model_id filter")
     p_ver.add_argument("--steps", type=int, default=64, help="Tokens per T0.3 reference run")
     p_ver.add_argument("--timeout", type=float, default=30.0)
+    p_ver.add_argument("--api-key", default=None, help="Optional Bearer API key")
     p_ver.add_argument("--receipt", default=None, help="Write JSON receipt to this path")
 
     p_disc = sub.add_parser("discover", help="Discover OECP-1 and NeuralSplice (:18092) endpoints")
@@ -1289,7 +1356,7 @@ def cli_main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     if args.cmd == "verify":
         try:
-            receipt = verify_oecp_endpoint(args.endpoint, model=args.model, steps=args.steps, timeout=args.timeout)
+            receipt = verify_oecp_endpoint(args.endpoint, model=args.model, steps=args.steps, timeout=args.timeout, api_key=args.api_key)
             txt = json.dumps(receipt, indent=2, allow_nan=False) + "\n"
             if args.receipt:
                 Path(args.receipt).write_text(txt, encoding="utf-8")
