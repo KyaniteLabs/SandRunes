@@ -5,7 +5,7 @@ import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.BufferedReader
+import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.FilterInputStream
 import java.io.InputStream
@@ -335,7 +335,7 @@ class SandruneMeshClient(context: Context? = null) {
         String(out.toByteArray(), StandardCharsets.UTF_8)
     }
 
-    private fun readBoundedLine(reader: BufferedReader, maxChars: Int): String? {
+    private fun readBoundedLine(reader: InputStreamReader, maxChars: Int): String? {
         val sb = StringBuilder()
         var sawAny = false
         while (true) {
@@ -575,7 +575,7 @@ class SandruneMeshClient(context: Context? = null) {
             val code = conn.responseCode
             check(code == 200) { "Mesh peer returned HTTP $code" }
             val bounded = BoundedInputStream(conn.inputStream, SandruneMeshValidator.MAX_SSE_TOTAL_BYTES.toLong())
-            BufferedReader(InputStreamReader(bounded, StandardCharsets.UTF_8), 8192).use { reader ->
+            InputStreamReader(BufferedInputStream(bounded, 8192), StandardCharsets.UTF_8).use { reader ->
                 while (true) {
                     val line = readBoundedLine(reader, SandruneMeshValidator.MAX_SSE_LINE_CHARS) ?: break
                     if (!line.startsWith("data:")) continue
