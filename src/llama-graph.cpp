@@ -2033,38 +2033,48 @@ ggml_tensor * llm_graph_context::build_rope_indexer(ggml_tensor * cur, ggml_tens
 
 ggml_tensor * llm_graph_context::get_weight_scale(const ggml_tensor * w) const {
     const ggml_tensor * w_base = unwrap_row_slice_view(w);
-    ggml_tensor * s = w_scales ? w_scales->get(w) : nullptr;
-    if (s == nullptr && w_scales && w_base != w) {
-        s = w_scales->get(w_base);
-    }
-    // weights shared from the target model
+    bool from_base = false;
+    ggml_tensor * s = w_scales ? w_scales->get_exact(w) : nullptr;
     if (s == nullptr && cparams.ctx_other) {
-        const auto & other_ws = llama_get_model(cparams.ctx_other)->w_scales;
-        s = other_ws.get(w);
-        if (s == nullptr && w_base != w) {
-            s = other_ws.get(w_base);
-        }
+        s = llama_get_model(cparams.ctx_other)->w_scales.get_exact(w);
     }
-    if (s != nullptr && w_base != w && !ggml_is_scalar(s) && ggml_is_vector(s) &&
-        s->ne[0] == w_base->ne[1] && w->nb[1] > 0) {
-        s = ggml_view_1d(ctx0, s, w->ne[1], (size_t) (w->view_offs / w->nb[1]) * s->nb[0]);
+    if (s == nullptr && w_base != w) {
+        s = w_scales ? w_scales->get_exact(w_base) : nullptr;
+        if (s == nullptr && cparams.ctx_other) {
+            s = llama_get_model(cparams.ctx_other)->w_scales.get_exact(w_base);
+        }
+        from_base = (s != nullptr);
+    }
+    if (s != nullptr && from_base && !ggml_is_scalar(s)) {
+        if (ggml_is_vector(s) && ggml_blck_size(s->type) == 1 &&
+            s->ne[0] == w_base->ne[1] && w->nb[1] > 0) {
+            const size_t row_off = (size_t) (w->view_offs / w->nb[1]);
+            if (row_off <= (size_t) s->ne[0] && (size_t) w->ne[1] <= (size_t) s->ne[0] - row_off) {
+                return ggml_view_1d(ctx0, s, w->ne[1], row_off * s->nb[0]);
+            }
+        }
+        // Only scalar or matching per-row vector scales are supported for views of a weight.
+        GGML_ASSERT(ggml_is_scalar(s));
     }
     return s;
 }
 
 ggml_tensor * llm_graph_context::get_input_scale(const ggml_tensor * w) const {
     const ggml_tensor * w_base = unwrap_row_slice_view(w);
-    ggml_tensor * s = w_scales ? w_scales->get_input(w) : nullptr;
-    if (s == nullptr && w_scales && w_base != w) {
-        s = w_scales->get_input(w_base);
-    }
-    // weights shared from the target model
+    bool from_base = false;
+    ggml_tensor * s = w_scales ? w_scales->get_input_exact(w) : nullptr;
     if (s == nullptr && cparams.ctx_other) {
-        const auto & other_ws = llama_get_model(cparams.ctx_other)->w_scales;
-        s = other_ws.get_input(w);
-        if (s == nullptr && w_base != w) {
-            s = other_ws.get_input(w_base);
+        s = llama_get_model(cparams.ctx_other)->w_scales.get_input_exact(w);
+    }
+    if (s == nullptr && w_base != w) {
+        s = w_scales ? w_scales->get_input_exact(w_base) : nullptr;
+        if (s == nullptr && cparams.ctx_other) {
+            s = llama_get_model(cparams.ctx_other)->w_scales.get_input_exact(w_base);
         }
+        from_base = (s != nullptr);
+    }
+    if (from_base) {
+        GGML_ASSERT(s == nullptr || ggml_is_scalar(s));
     }
     return s;
 }
@@ -2191,13 +2201,20 @@ int64_t llm_graph_context::draft_vocab_cap(
     const int64_t floor_cap = std::max<int64_t>(kDraftVocabCapMin, min_cap);
     const char * env = std::getenv("SANDRUNE_DRAFT_VOCAB_LIMIT");
     if (env != nullptr && env[0] != '\0') {
+        bool all_digits = true;
+        for (const char * p = env; *p != '\0'; ++p) {
+            if (*p < '0' || *p > '9') {
+                all_digits = false;
+                break;
+            }
+        }
         char * endp = nullptr;
         errno = 0;
-        const long long parsed = std::strtoll(env, &endp, 10);
-        if (endp == env || *endp != '\0' || errno != 0 || parsed < floor_cap || parsed >= n_vocab_full) {
-            static bool warned = false;
-            if (!warned) {
-                warned = true;
+        const long long parsed = all_digits ? std::strtoll(env, &endp, 10) : 0;
+        if (!all_digits || endp == env || *endp != '\0' || errno != 0 || parsed < floor_cap || parsed >= n_vocab_full) {
+            static std::atomic<bool> warned{false};
+            bool expected = false;
+            if (warned.compare_exchange_strong(expected, true, std::memory_order_relaxed)) {
                 LLAMA_LOG_WARN("%s: ignoring SANDRUNE_DRAFT_VOCAB_LIMIT '%s' (expected %lld <= cap < %lld); full draft vocab\n",
                         __func__, env, (long long) floor_cap, (long long) n_vocab_full);
             }
