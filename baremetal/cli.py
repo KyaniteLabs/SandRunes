@@ -360,7 +360,7 @@ def _run_hosted_core_tests(out_dir: Path, cases: list[tuple[Path, Path, Path]]) 
     ]
     for s in srcs:
         obj = obj_dir / (s.name + ".o")
-        extra = ["-mavx2", "-mfma"] if s.name == "avx2.c" else ["-mno-avx"]
+        extra = ["-mavx2", "-mfma", "-mf16c"] if s.name == "avx2.c" else ["-mno-avx"]
         _run_checked([cc, "-std=c17", *common_flags, *extra, "-c", str(s), "-o", str(obj)])
         objs.append(str(obj))
     _run_checked([cc, "-fsanitize=address,undefined", *objs, "-lm", "-o", str(test_bin)])

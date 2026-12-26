@@ -4,10 +4,26 @@
 int _fltused = 1;
 #endif
 
+__extension__ typedef uint64_t bm_u64_ua __attribute__((__may_alias__, __aligned__(1)));
+
 void * bm_memcpy(void * dst, const void * src, size_t n) {
     uint8_t * d = (uint8_t *)dst;
     const uint8_t * s = (const uint8_t *)src;
-    for (size_t i = 0; i < n; ++i) {
+    size_t i = 0;
+    for (; i + 32u <= n; i += 32u) {
+        uint64_t w0 = *(const bm_u64_ua *)(s + i);
+        uint64_t w1 = *(const bm_u64_ua *)(s + i + 8u);
+        uint64_t w2 = *(const bm_u64_ua *)(s + i + 16u);
+        uint64_t w3 = *(const bm_u64_ua *)(s + i + 24u);
+        *(bm_u64_ua *)(d + i) = w0;
+        *(bm_u64_ua *)(d + i + 8u) = w1;
+        *(bm_u64_ua *)(d + i + 16u) = w2;
+        *(bm_u64_ua *)(d + i + 24u) = w3;
+    }
+    for (; i + 8u <= n; i += 8u) {
+        *(bm_u64_ua *)(d + i) = *(const bm_u64_ua *)(s + i);
+    }
+    for (; i < n; ++i) {
         d[i] = s[i];
     }
     return dst;
@@ -34,7 +50,18 @@ void * bm_memmove(void * dst, const void * src, size_t n) {
 void * bm_memset(void * dst, int val, size_t n) {
     uint8_t * d = (uint8_t *)dst;
     uint8_t v = (uint8_t)val;
-    for (size_t i = 0; i < n; ++i) {
+    uint64_t w = (uint64_t)v * 0x0101010101010101ull;
+    size_t i = 0;
+    for (; i + 32u <= n; i += 32u) {
+        *(bm_u64_ua *)(d + i) = w;
+        *(bm_u64_ua *)(d + i + 8u) = w;
+        *(bm_u64_ua *)(d + i + 16u) = w;
+        *(bm_u64_ua *)(d + i + 24u) = w;
+    }
+    for (; i + 8u <= n; i += 8u) {
+        *(bm_u64_ua *)(d + i) = w;
+    }
+    for (; i < n; ++i) {
         d[i] = v;
     }
     return dst;

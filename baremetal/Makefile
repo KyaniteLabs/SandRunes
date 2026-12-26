@@ -65,7 +65,7 @@ EFI_NAME := BOOTX64.EFI
 ARCH_CCFLAGS := -mno-red-zone
 BASE_CFLAGS := -std=c17 -ffp-contract=off -mno-avx
 SIMD_SRCS := kernels/x86_64/avx2.c
-SIMD_CFLAGS := -std=c17 -mavx2 -mfma
+SIMD_CFLAGS := -std=c17 -mavx2 -mfma -mf16c
 ARCH_SRCS := \
 	arch/x86_64/entry.S \
 	arch/x86_64/exceptions.S \

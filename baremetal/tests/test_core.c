@@ -1433,7 +1433,7 @@ int main(int argc, char ** argv) {
     for (int i = 1; i + 2 < argc; i += 3) {
         if (!verify_oracle_parity(argv[i], argv[i + 1], argv[i + 2], 0u)) return 1;
 #if defined(__GNUC__) || defined(__clang__)
-        if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") &&
+        if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && __builtin_cpu_supports("f16c") &&
             !verify_oracle_parity(argv[i], argv[i + 1], argv[i + 2], 1u)) return 1;
 #endif
     }
