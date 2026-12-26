@@ -334,6 +334,9 @@ static double nmse(const float * a, const float * b, size_t n) {
         float a_i = a[i];
         float b_i = b[i];
 
+        if (std::isinf(a_i) && std::isinf(b_i) && std::signbit(a_i) == std::signbit(b_i)) {
+            continue;
+        }
         mse_a_b += (a_i - b_i) * (a_i - b_i);
         mse_a_0 += a_i * a_i;
     }
