@@ -10,6 +10,60 @@
 #include <immintrin.h>
 #endif
 
+#if defined(_MSC_VER)
+#define FITQ2_TLS __declspec(thread)
+#define FITQ2_ALIGN64 __declspec(align(64))
+#else
+#define FITQ2_TLS _Thread_local
+#define FITQ2_ALIGN64 _Alignas(64)
+#endif
+
+static FITQ2_TLS uint8_t * g_fitq2_tls_raw = NULL;
+static FITQ2_TLS size_t    g_fitq2_tls_cap = 0;
+
+static inline size_t fitq2_align_up(size_t x, size_t a) {
+    return (x + a - 1u) & ~(a - 1u);
+}
+
+static uint8_t * fitq2_tls_scratch(size_t need) {
+    if (need > g_fitq2_tls_cap) {
+        size_t new_cap = g_fitq2_tls_cap ? g_fitq2_tls_cap : 65536u;
+        while (new_cap < need) {
+            if (new_cap > (SIZE_MAX >> 1)) {
+                new_cap = need;
+                break;
+            }
+            new_cap <<= 1;
+        }
+        if (new_cap > SIZE_MAX - 64u) {
+            return NULL;
+        }
+        uint8_t * p = (uint8_t *)realloc(g_fitq2_tls_raw, new_cap + 64u);
+        if (!p) {
+            return NULL;
+        }
+        g_fitq2_tls_raw = p;
+        g_fitq2_tls_cap = new_cap;
+    }
+    uintptr_t aligned = ((uintptr_t)g_fitq2_tls_raw + 63u) & ~(uintptr_t)63u;
+    return (uint8_t *)aligned;
+}
+
+static inline uint32_t fitq2_bswap32_le(uint32_t v) {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_bswap32(v);
+#else
+    return ((v & 0x000000FFu) << 24) |
+           ((v & 0x0000FF00u) <<  8) |
+           ((v & 0x00FF0000u) >>  8) |
+           ((v & 0xFF000000u) >> 24);
+#endif
+#else
+    return v;
+#endif
+}
+
 static const uint32_t FITQ2_K0[4] = { 0xA4B0A0D3u, 0x56A38BFBu, 0x67BC822Du, 0xED744423u };
 static const uint32_t FITQ2_K1[4] = { 0xCA260199u, 0xE0A3BAE7u, 0x30541CA5u, 0x6764AA37u };
 
@@ -212,17 +266,24 @@ static void fitq2_unpack_fine(const uint32_t * pw, int ns, int f_bits, uint32_t 
     }
 }
 
-static inline uint32_t fitq2_extract_state(const uint32_t * w, int wc, int B, int L, int kS_c, int t, bool fast_bb) {
+static inline uint32_t fitq2_extract_state_padded(const uint32_t * w_pad, int B, int L, int kS_c, int t) {
+    int s0 = (t + 1) * kS_c - L;
+    if (s0 < 0) { s0 += B; }
+    int j   = s0 >> 5;
+    int off = s0 & 31;
+    uint64_t comb = ((uint64_t)w_pad[j] << 32) | (uint64_t)w_pad[j + 1];
+    uint64_t mask = (L == 32) ? 0xFFFFFFFFull : ((1ull << L) - 1ull);
+    return (uint32_t)((comb >> (64 - off - L)) & mask);
+}
+
+static inline uint32_t fitq2_extract_state_byte32(const uint8_t * wb, int t) {
+    uint32_t raw;
+    memcpy(&raw, wb + t, 4);
+    return fitq2_bswap32_le(raw);
+}
+
+static inline uint32_t fitq2_extract_state_slow(const uint32_t * w, int B, int L, int kS_c, int t) {
     int end_bit = (t + 1) * kS_c;
-    if (fast_bb) {
-        int s0 = end_bit - L;
-        if (s0 < 0) { s0 += B; }
-        int j   = s0 >> 5;
-        int off = s0 & 31;
-        uint64_t comb = ((uint64_t)w[j] << 32) | (uint64_t)w[(j + 1 == wc) ? 0 : (j + 1)];
-        uint64_t mask = (L == 32) ? 0xFFFFFFFFull : ((1ull << L) - 1ull);
-        return (uint32_t)((comb >> (64 - off - L)) & mask);
-    }
     uint32_t st = 0u;
     for (int i = 0; i < L; i++) {
         int pos = (end_bit - L + i) % B;
@@ -230,6 +291,114 @@ static inline uint32_t fitq2_extract_state(const uint32_t * w, int wc, int B, in
         st = (st << 1) | ((w[pos >> 5] >> (31 - (pos & 31))) & 1u);
     }
     return st;
+}
+
+static inline int fitq2_decode_ring_mode(
+        const struct ggml_fitq2_code * c,
+        const uint32_t * w,
+        const uint32_t * w_pad,
+        const uint8_t * wb,
+        const uint32_t fw[64],
+        int ns, int B, int mode, uint8_t * out_q) {
+    int fam = c->family;
+    int V   = c->V;
+    int L   = c->L;
+    int kSc = c->kS_c;
+    uint32_t sc = (uint32_t)c->sc;
+    uint32_t dl = (uint32_t)c->delta;
+
+#define FITQ2_NEXT_ST(t_idx) \
+    (mode == 0 ? fitq2_extract_state_byte32(wb, (t_idx)) : \
+     mode == 1 ? fitq2_extract_state_padded(w_pad, B, L, kSc, (t_idx)) : \
+                 fitq2_extract_state_slow(w, B, L, kSc, (t_idx)))
+
+    if (fam == GGML_FITQ2_FAM_V16_LIN) {
+        for (int t = 0; t < ns; t++) {
+            uint32_t A = FITQ2_NEXT_ST(t) * FITQ2_K0[t & 3];
+            uint8_t * dst = out_q + t * 16;
+            fitq2_store_u32_le(dst +  0, (A >> 0) & 0x03030303u);
+            fitq2_store_u32_le(dst +  4, (A >> 2) & 0x03030303u);
+            fitq2_store_u32_le(dst +  8, (A >> 4) & 0x03030303u);
+            fitq2_store_u32_le(dst + 12, (A >> 6) & 0x03030303u);
+        }
+    } else if (fam == GGML_FITQ2_FAM_V16_TERN) {
+        for (int t = 0; t < ns; t++) {
+            uint32_t A = FITQ2_NEXT_ST(t) * FITQ2_K0[t & 3];
+            uint32_t S = A - ((A >> 1) & 0x55555555u);
+            uint8_t * dst = out_q + t * 16;
+            fitq2_store_u32_le(dst +  0, (S >> 0) & 0x03030303u);
+            fitq2_store_u32_le(dst +  4, (S >> 2) & 0x03030303u);
+            fitq2_store_u32_le(dst +  8, (S >> 4) & 0x03030303u);
+            fitq2_store_u32_le(dst + 12, (S >> 6) & 0x03030303u);
+        }
+    } else if (fam == GGML_FITQ2_FAM_U4_V8) {
+        for (int t = 0; t < ns; t++) {
+            uint32_t A = FITQ2_NEXT_ST(t) * FITQ2_K0[t & 3];
+            uint8_t * dst = out_q + t * 8;
+            fitq2_store_u32_le(dst + 0, A & 0x0F0F0F0Fu);
+            fitq2_store_u32_le(dst + 4, (A >> 4) & 0x0F0F0F0Fu);
+        }
+    } else if (fam == GGML_FITQ2_FAM_Q2) {
+        if (V == 8) {
+            for (int t = 0; t < ns; t++) {
+                uint32_t st = FITQ2_NEXT_ST(t);
+                uint32_t A  = st * FITQ2_K0[t & 3];
+                uint32_t Bw = st * FITQ2_K1[t & 3];
+                uint8_t * dst = out_q + t * 8;
+                fitq2_store_u32_le(dst + 0, A  - 15u * ((A  >> 4) & 0x0F0F0F0Fu));
+                fitq2_store_u32_le(dst + 4, Bw - 15u * ((Bw >> 4) & 0x0F0F0F0Fu));
+            }
+        } else if (c->f_bits > 0) {
+            for (int t = 0; t < ns; t++) {
+                uint32_t A  = FITQ2_NEXT_ST(t) * FITQ2_K0[t & 3];
+                uint32_t cw = A - 15u * ((A >> 4) & 0x0F0F0F0Fu);
+                fitq2_store_u32_le(out_q + t * 4, sc * cw + dl * fw[t]);
+            }
+        } else {
+            for (int t = 0; t < ns; t++) {
+                uint32_t A  = FITQ2_NEXT_ST(t) * FITQ2_K0[t & 3];
+                fitq2_store_u32_le(out_q + t * 4, A - 15u * ((A >> 4) & 0x0F0F0F0Fu));
+            }
+        }
+    } else if (fam == GGML_FITQ2_FAM_Q3) {
+        if (c->f_bits > 0) {
+            for (int t = 0; t < ns; t++) {
+                uint32_t st = FITQ2_NEXT_ST(t);
+                uint32_t A  = st * FITQ2_K0[t & 3];
+                uint32_t Bw = st * FITQ2_K1[t & 3];
+                uint32_t cw = (A - 15u * ((A >> 4) & 0x0F0F0F0Fu)) + (Bw & 0x0F0F0F0Fu);
+                fitq2_store_u32_le(out_q + t * 4, sc * cw + dl * fw[t]);
+            }
+        } else {
+            for (int t = 0; t < ns; t++) {
+                uint32_t st = FITQ2_NEXT_ST(t);
+                uint32_t A  = st * FITQ2_K0[t & 3];
+                uint32_t Bw = st * FITQ2_K1[t & 3];
+                fitq2_store_u32_le(out_q + t * 4, (A - 15u * ((A >> 4) & 0x0F0F0F0Fu)) + (Bw & 0x0F0F0F0Fu));
+            }
+        }
+    } else if (fam == GGML_FITQ2_FAM_Q4) {
+        if (c->f_bits > 0) {
+            for (int t = 0; t < ns; t++) {
+                uint32_t st = FITQ2_NEXT_ST(t);
+                uint32_t A  = st * FITQ2_K0[t & 3];
+                uint32_t Bw = st * FITQ2_K1[t & 3];
+                uint32_t cw = (A - 15u * ((A >> 4) & 0x0F0F0F0Fu)) + (Bw - 15u * ((Bw >> 4) & 0x0F0F0F0Fu));
+                fitq2_store_u32_le(out_q + t * 4, sc * cw + dl * fw[t]);
+            }
+        } else {
+            for (int t = 0; t < ns; t++) {
+                uint32_t st = FITQ2_NEXT_ST(t);
+                uint32_t A  = st * FITQ2_K0[t & 3];
+                uint32_t Bw = st * FITQ2_K1[t & 3];
+                fitq2_store_u32_le(out_q + t * 4, (A - 15u * ((A >> 4) & 0x0F0F0F0Fu)) + (Bw - 15u * ((Bw >> 4) & 0x0F0F0F0Fu)));
+            }
+        }
+    } else {
+        return -1;
+    }
+#undef FITQ2_NEXT_ST
+    return 0;
 }
 
 int ggml_fitq2_decode_ring_u8(const struct ggml_fitq2_code * c, const uint32_t * w, int ring_vals, uint8_t * out_q) {
@@ -246,86 +415,31 @@ int ggml_fitq2_decode_ring_u8(const struct ggml_fitq2_code * c, const uint32_t *
     int wc = 0, wf = 0;
     ggml_fitq2_ring_word_counts(c, ns, &wc, &wf);
     int B = ns * c->kS_c;
-    bool fast_bb = (B == 32 * wc);
+    bool fast_bb = (B == 32 * wc) && (wc <= 32);
 
     uint32_t fw[64];
     if (c->f_bits > 0) {
         fitq2_unpack_fine(w + wc, ns, c->f_bits, fw);
     }
 
-    int fam = c->family;
-    int V   = c->V;
-    int L   = c->L;
-    int kSc = c->kS_c;
-    uint32_t sc = (uint32_t)c->sc;
-    uint32_t dl = (uint32_t)c->delta;
-
-    if (fam == GGML_FITQ2_FAM_V16_LIN) {
-        for (int t = 0; t < ns; t++) {
-            uint32_t A = fitq2_extract_state(w, wc, B, L, kSc, t, fast_bb) * FITQ2_K0[t & 3];
-            uint8_t * dst = out_q + t * 16;
-            fitq2_store_u32_le(dst +  0, (A >> 0) & 0x03030303u);
-            fitq2_store_u32_le(dst +  4, (A >> 2) & 0x03030303u);
-            fitq2_store_u32_le(dst +  8, (A >> 4) & 0x03030303u);
-            fitq2_store_u32_le(dst + 12, (A >> 6) & 0x03030303u);
-        }
-    } else if (fam == GGML_FITQ2_FAM_V16_TERN) {
-        for (int t = 0; t < ns; t++) {
-            uint32_t A = fitq2_extract_state(w, wc, B, L, kSc, t, fast_bb) * FITQ2_K0[t & 3];
-            uint32_t S = A - ((A >> 1) & 0x55555555u);
-            uint8_t * dst = out_q + t * 16;
-            fitq2_store_u32_le(dst +  0, (S >> 0) & 0x03030303u);
-            fitq2_store_u32_le(dst +  4, (S >> 2) & 0x03030303u);
-            fitq2_store_u32_le(dst +  8, (S >> 4) & 0x03030303u);
-            fitq2_store_u32_le(dst + 12, (S >> 6) & 0x03030303u);
-        }
-    } else if (fam == GGML_FITQ2_FAM_U4_V8) {
-        for (int t = 0; t < ns; t++) {
-            uint32_t A = fitq2_extract_state(w, wc, B, L, kSc, t, fast_bb) * FITQ2_K0[t & 3];
-            uint8_t * dst = out_q + t * 8;
-            fitq2_store_u32_le(dst + 0, A & 0x0F0F0F0Fu);
-            fitq2_store_u32_le(dst + 4, (A >> 4) & 0x0F0F0F0Fu);
-        }
-    } else if (fam == GGML_FITQ2_FAM_Q2) {
-        if (V == 8) {
-            for (int t = 0; t < ns; t++) {
-                uint32_t st = fitq2_extract_state(w, wc, B, L, kSc, t, fast_bb);
-                uint32_t A  = st * FITQ2_K0[t & 3];
-                uint32_t Bw = st * FITQ2_K1[t & 3];
-                uint8_t * dst = out_q + t * 8;
-                fitq2_store_u32_le(dst + 0, A  - 15u * ((A  >> 4) & 0x0F0F0F0Fu));
-                fitq2_store_u32_le(dst + 4, Bw - 15u * ((Bw >> 4) & 0x0F0F0F0Fu));
+    if (fast_bb) {
+        if (c->L == 32 && c->kS_c == 8) {
+            uint8_t wb[131];
+            for (int j = 0; j < wc; j++) {
+                uint32_t be = fitq2_bswap32_le(w[j]);
+                memcpy(wb + 3 + 4 * j, &be, 4);
             }
-        } else {
-            for (int t = 0; t < ns; t++) {
-                uint32_t A  = fitq2_extract_state(w, wc, B, L, kSc, t, fast_bb) * FITQ2_K0[t & 3];
-                uint32_t cw = A - 15u * ((A >> 4) & 0x0F0F0F0Fu);
-                if (c->f_bits > 0) { cw = sc * cw + dl * fw[t]; }
-                fitq2_store_u32_le(out_q + t * 4, cw);
-            }
+            wb[0] = wb[ns];
+            wb[1] = wb[ns + 1];
+            wb[2] = wb[ns + 2];
+            return fitq2_decode_ring_mode(c, w, NULL, wb, fw, ns, B, 0, out_q);
         }
-    } else if (fam == GGML_FITQ2_FAM_Q3) {
-        for (int t = 0; t < ns; t++) {
-            uint32_t st = fitq2_extract_state(w, wc, B, L, kSc, t, fast_bb);
-            uint32_t A  = st * FITQ2_K0[t & 3];
-            uint32_t Bw = st * FITQ2_K1[t & 3];
-            uint32_t cw = (A - 15u * ((A >> 4) & 0x0F0F0F0Fu)) + (Bw & 0x0F0F0F0Fu);
-            if (c->f_bits > 0) { cw = sc * cw + dl * fw[t]; }
-            fitq2_store_u32_le(out_q + t * 4, cw);
-        }
-    } else if (fam == GGML_FITQ2_FAM_Q4) {
-        for (int t = 0; t < ns; t++) {
-            uint32_t st = fitq2_extract_state(w, wc, B, L, kSc, t, fast_bb);
-            uint32_t A  = st * FITQ2_K0[t & 3];
-            uint32_t Bw = st * FITQ2_K1[t & 3];
-            uint32_t cw = (A - 15u * ((A >> 4) & 0x0F0F0F0Fu)) + (Bw - 15u * ((Bw >> 4) & 0x0F0F0F0Fu));
-            if (c->f_bits > 0) { cw = sc * cw + dl * fw[t]; }
-            fitq2_store_u32_le(out_q + t * 4, cw);
-        }
-    } else {
-        return -1;
+        uint32_t w_pad[33];
+        memcpy(w_pad, w, (size_t)wc * sizeof(uint32_t));
+        w_pad[wc] = w[0];
+        return fitq2_decode_ring_mode(c, w, w_pad, NULL, fw, ns, B, 1, out_q);
     }
-    return 0;
+    return fitq2_decode_ring_mode(c, w, NULL, NULL, fw, ns, B, 2, out_q);
 }
 
 int ggml_fitq2_decode_packed_u8(const struct ggml_fitq2_code * c, const uint32_t * streams, int n_rows, int k_cols, uint8_t * out_q) {
@@ -369,8 +483,14 @@ int ggml_fitq2_decode_packedrow_f32(const struct ggml_fitq2_code * c, const uint
                 return -1;
             }
             float * pd = dst + (size_t)p * 256u;
-            for (int i = 0; i < 256; i++) {
-                pd[i] = (((float)qbuf[i] - c->centre) * unit) * sr;
+            {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+                for (int i = 0; i < 256; i++) {
+                    float w0 = ((float)qbuf[i] - c->centre) * unit;
+                    pd[i] = w0 * sr;
+                }
             }
         }
         if (rem > 0) {
@@ -382,8 +502,14 @@ int ggml_fitq2_decode_packedrow_f32(const struct ggml_fitq2_code * c, const uint
                 return -1;
             }
             float * pd = dst + (size_t)nfull * 256u;
-            for (int i = 0; i < rem; i++) {
-                pd[i] = (((float)qbuf[i] - c->centre) * unit) * sr;
+            {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+                for (int i = 0; i < rem; i++) {
+                    float w0 = ((float)qbuf[i] - c->centre) * unit;
+                    pd[i] = w0 * sr;
+                }
             }
         }
     }
@@ -394,10 +520,42 @@ int ggml_fitq2_apply_signs_f32(float * x, int n, const uint32_t * sign_bits) {
     if (!x || !sign_bits || n <= 0) {
         return -1;
     }
-    for (int i = 0; i < n; i++) {
-        if ((sign_bits[i >> 5] >> (i & 31)) & 1u) {
-            x[i] = -x[i];
+    int i = 0;
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+    const uint32x4_t bmask = { 1u, 2u, 4u, 8u };
+    const uint32x4_t sbit  = vdupq_n_u32(0x80000000u);
+    for (; i + 32 <= n; i += 32) {
+        uint32_t bits = sign_bits[i >> 5];
+        for (int j = 0; j < 32; j += 4) {
+            uint32x4_t m = vandq_u32(vtstq_u32(vdupq_n_u32(bits >> j), bmask), sbit);
+            uint32x4_t v = vld1q_u32((const uint32_t *)(x + i + j));
+            vst1q_u32((uint32_t *)(x + i + j), veorq_u32(v, m));
         }
+    }
+#elif defined(__AVX2__)
+    const __m256i sh0 = _mm256_setr_epi32(31, 30, 29, 28, 27, 26, 25, 24);
+    const __m256i sh1 = _mm256_setr_epi32(23, 22, 21, 20, 19, 18, 17, 16);
+    const __m256i sh2 = _mm256_setr_epi32(15, 14, 13, 12, 11, 10,  9,  8);
+    const __m256i sh3 = _mm256_setr_epi32( 7,  6,  5,  4,  3,  2,  1,  0);
+    const __m256i sbit = _mm256_set1_epi32((int)0x80000000u);
+    for (; i + 32 <= n; i += 32) {
+        __m256i vb = _mm256_set1_epi32((int)sign_bits[i >> 5]);
+        __m256 m0 = _mm256_castsi256_ps(_mm256_and_si256(_mm256_sllv_epi32(vb, sh0), sbit));
+        __m256 m1 = _mm256_castsi256_ps(_mm256_and_si256(_mm256_sllv_epi32(vb, sh1), sbit));
+        __m256 m2 = _mm256_castsi256_ps(_mm256_and_si256(_mm256_sllv_epi32(vb, sh2), sbit));
+        __m256 m3 = _mm256_castsi256_ps(_mm256_and_si256(_mm256_sllv_epi32(vb, sh3), sbit));
+        _mm256_storeu_ps(x + i +  0, _mm256_xor_ps(_mm256_loadu_ps(x + i +  0), m0));
+        _mm256_storeu_ps(x + i +  8, _mm256_xor_ps(_mm256_loadu_ps(x + i +  8), m1));
+        _mm256_storeu_ps(x + i + 16, _mm256_xor_ps(_mm256_loadu_ps(x + i + 16), m2));
+        _mm256_storeu_ps(x + i + 24, _mm256_xor_ps(_mm256_loadu_ps(x + i + 24), m3));
+    }
+#endif
+    for (; i < n; i++) {
+        uint32_t m = ((sign_bits[i >> 5] >> (i & 31)) & 1u) << 31;
+        uint32_t u;
+        memcpy(&u, &x[i], 4);
+        u ^= m;
+        memcpy(&x[i], &u, 4);
     }
     return 0;
 }
@@ -406,10 +564,36 @@ int ggml_fitq2_apply_signs_f64(double * x, int n, const uint32_t * sign_bits) {
     if (!x || !sign_bits || n <= 0) {
         return -1;
     }
-    for (int i = 0; i < n; i++) {
-        if ((sign_bits[i >> 5] >> (i & 31)) & 1u) {
-            x[i] = -x[i];
+    int i = 0;
+#if (defined(__ARM_NEON) || defined(__ARM_NEON__)) && defined(__aarch64__)
+    const uint64x2_t bmask = { 1ull, 2ull };
+    const uint64x2_t sbit  = vdupq_n_u64(0x8000000000000000ull);
+    for (; i + 32 <= n; i += 32) {
+        uint32_t bits = sign_bits[i >> 5];
+        for (int j = 0; j < 32; j += 2) {
+            uint64x2_t m = vandq_u64(vtstq_u64(vdupq_n_u64((uint64_t)(bits >> j)), bmask), sbit);
+            uint64x2_t v = vld1q_u64((const uint64_t *)(x + i + j));
+            vst1q_u64((uint64_t *)(x + i + j), veorq_u64(v, m));
         }
+    }
+#elif defined(__AVX2__)
+    const __m256i sh_base = _mm256_setr_epi64x(63, 62, 61, 60);
+    const __m256i sbit    = _mm256_set1_epi64x((long long)0x8000000000000000ull);
+    for (; i + 32 <= n; i += 32) {
+        uint32_t bits = sign_bits[i >> 5];
+        for (int j = 0; j < 32; j += 4) {
+            __m256i vb = _mm256_set1_epi64x((long long)(uint64_t)(bits >> j));
+            __m256d m  = _mm256_castsi256_pd(_mm256_and_si256(_mm256_sllv_epi64(vb, sh_base), sbit));
+            _mm256_storeu_pd(x + i + j, _mm256_xor_pd(_mm256_loadu_pd(x + i + j), m));
+        }
+    }
+#endif
+    for (; i < n; i++) {
+        uint64_t m = ((uint64_t)((sign_bits[i >> 5] >> (i & 31)) & 1u)) << 63;
+        uint64_t u;
+        memcpy(&u, &x[i], 8);
+        u ^= m;
+        memcpy(&x[i], &u, 8);
     }
     return 0;
 }
@@ -424,7 +608,86 @@ int ggml_fitq2_fwht_f32(float * x, int n, int block) {
     float inv = (float)(1.0 / sqrt((double)block));
     for (int base = 0; base < n; base += block) {
         float * p = x + base;
-        for (int h = 1; h < block; h <<= 1) {
+        int h = 1;
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+        if (block >= 8) {
+            /* Fused h=1, h=2, h=4 preserving exact IEEE-754 add/sub pairing. */
+            for (int i = 0; i < block; i += 8) {
+                float32x4_t r0 = vld1q_f32(p + i);
+                float32x4_t r1 = vld1q_f32(p + i + 4);
+                float32x4_t ev = vuzp1q_f32(r0, r1);
+                float32x4_t od = vuzp2q_f32(r0, r1);
+                float32x4_t a  = vaddq_f32(ev, od);
+                float32x4_t b  = vsubq_f32(ev, od);
+                float32x4_t t0 = vtrn1q_f32(a, b);
+                float32x4_t t1 = vtrn2q_f32(a, b);
+                float32x4_t yl = vaddq_f32(t0, t1);
+                float32x4_t yh = vsubq_f32(t0, t1);
+                float32x4_t q0 = vcombine_f32(vget_low_f32(yl), vget_low_f32(yh));
+                float32x4_t q1 = vcombine_f32(vget_high_f32(yl), vget_high_f32(yh));
+                vst1q_f32(p + i,     vaddq_f32(q0, q1));
+                vst1q_f32(p + i + 4, vsubq_f32(q0, q1));
+            }
+            h = 8;
+        }
+        for (; h < block; h <<= 1) {
+            for (int i = 0; i < block; i += (h << 1)) {
+                for (int j = 0; j < h; j += 4) {
+                    float32x4_t a = vld1q_f32(p + i + j);
+                    float32x4_t b = vld1q_f32(p + i + j + h);
+                    vst1q_f32(p + i + j,     vaddq_f32(a, b));
+                    vst1q_f32(p + i + j + h, vsubq_f32(a, b));
+                }
+            }
+        }
+        if (block >= 4) {
+            float32x4_t vinv = vdupq_n_f32(inv);
+            for (int i = 0; i < block; i += 4) {
+                vst1q_f32(p + i, vmulq_f32(vld1q_f32(p + i), vinv));
+            }
+            continue;
+        }
+#elif defined(__AVX2__)
+        if (block >= 8) {
+            /* Fused h=1, h=2, h=4 preserving exact IEEE-754 add/sub pairing. */
+            for (int i = 0; i < block; i += 8) {
+                __m256 r = _mm256_loadu_ps(p + i);
+                __m256 ev = _mm256_shuffle_ps(r, r, _MM_SHUFFLE(2, 0, 2, 0));
+                __m256 od = _mm256_shuffle_ps(r, r, _MM_SHUFFLE(3, 1, 3, 1));
+                __m256 a  = _mm256_add_ps(ev, od);
+                __m256 b  = _mm256_sub_ps(ev, od);
+                __m256 t0 = _mm256_unpacklo_ps(a, b);
+                __m256 s0 = _mm256_shuffle_ps(t0, t0, _MM_SHUFFLE(1, 0, 1, 0));
+                __m256 s1 = _mm256_shuffle_ps(t0, t0, _MM_SHUFFLE(3, 2, 3, 2));
+                __m256 y0 = _mm256_add_ps(s0, s1);
+                __m256 y1 = _mm256_sub_ps(s0, s1);
+                __m256 y  = _mm256_blend_ps(y0, y1, 0xCC);
+                __m256 lo = _mm256_permute2f128_ps(y, y, 0x00);
+                __m256 hi = _mm256_permute2f128_ps(y, y, 0x11);
+                __m256 z  = _mm256_blend_ps(_mm256_add_ps(lo, hi), _mm256_sub_ps(lo, hi), 0xF0);
+                _mm256_storeu_ps(p + i, z);
+            }
+            h = 8;
+        }
+        for (; h < block; h <<= 1) {
+            for (int i = 0; i < block; i += (h << 1)) {
+                for (int j = 0; j < h; j += 8) {
+                    __m256 a = _mm256_loadu_ps(p + i + j);
+                    __m256 b = _mm256_loadu_ps(p + i + j + h);
+                    _mm256_storeu_ps(p + i + j,     _mm256_add_ps(a, b));
+                    _mm256_storeu_ps(p + i + j + h, _mm256_sub_ps(a, b));
+                }
+            }
+        }
+        if (block >= 8) {
+            __m256 vinv = _mm256_set1_ps(inv);
+            for (int i = 0; i < block; i += 8) {
+                _mm256_storeu_ps(p + i, _mm256_mul_ps(_mm256_loadu_ps(p + i), vinv));
+            }
+            continue;
+        }
+#endif
+        for (; h < block; h <<= 1) {
             for (int i = 0; i < block; i += (h << 1)) {
                 for (int j = 0; j < h; j++) {
                     float a = p[i + j];
@@ -451,7 +714,74 @@ int ggml_fitq2_fwht_f64(double * x, int n, int block) {
     double scale = sqrt((double)block);
     for (int base = 0; base < n; base += block) {
         double * p = x + base;
-        for (int h = 1; h < block; h <<= 1) {
+        int h = 1;
+#if (defined(__ARM_NEON) || defined(__ARM_NEON__)) && defined(__aarch64__)
+        if (block >= 4) {
+            /* Fused h=1, h=2 preserving exact IEEE-754 add/sub pairing. */
+            for (int i = 0; i < block; i += 4) {
+                float64x2_t r0 = vld1q_f64(p + i);
+                float64x2_t r1 = vld1q_f64(p + i + 2);
+                float64x2_t ev = vuzp1q_f64(r0, r1);
+                float64x2_t od = vuzp2q_f64(r0, r1);
+                float64x2_t a  = vaddq_f64(ev, od);
+                float64x2_t b  = vsubq_f64(ev, od);
+                float64x2_t t0 = vtrn1q_f64(a, b);
+                float64x2_t t1 = vtrn2q_f64(a, b);
+                vst1q_f64(p + i,     vaddq_f64(t0, t1));
+                vst1q_f64(p + i + 2, vsubq_f64(t0, t1));
+            }
+            h = 4;
+        }
+        for (; h < block; h <<= 1) {
+            for (int i = 0; i < block; i += (h << 1)) {
+                for (int j = 0; j < h; j += 2) {
+                    float64x2_t a = vld1q_f64(p + i + j);
+                    float64x2_t b = vld1q_f64(p + i + j + h);
+                    vst1q_f64(p + i + j,     vaddq_f64(a, b));
+                    vst1q_f64(p + i + j + h, vsubq_f64(a, b));
+                }
+            }
+        }
+        if (block >= 2) {
+            float64x2_t vscale = vdupq_n_f64(scale);
+            for (int i = 0; i < block; i += 2) {
+                vst1q_f64(p + i, vdivq_f64(vld1q_f64(p + i), vscale));
+            }
+            continue;
+        }
+#elif defined(__AVX2__)
+        if (block >= 4) {
+            for (int i = 0; i < block; i += 4) {
+                __m256d r  = _mm256_loadu_pd(p + i);
+                __m256d ev = _mm256_unpacklo_pd(r, r);
+                __m256d od = _mm256_unpackhi_pd(r, r);
+                __m256d h1 = _mm256_blend_pd(_mm256_add_pd(ev, od), _mm256_sub_pd(ev, od), 0x0A);
+                __m256d lo = _mm256_permute2f128_pd(h1, h1, 0x00);
+                __m256d hi = _mm256_permute2f128_pd(h1, h1, 0x11);
+                __m256d y  = _mm256_blend_pd(_mm256_add_pd(lo, hi), _mm256_sub_pd(lo, hi), 0x0C);
+                _mm256_storeu_pd(p + i, y);
+            }
+            h = 4;
+        }
+        for (; h < block; h <<= 1) {
+            for (int i = 0; i < block; i += (h << 1)) {
+                for (int j = 0; j < h; j += 4) {
+                    __m256d a = _mm256_loadu_pd(p + i + j);
+                    __m256d b = _mm256_loadu_pd(p + i + j + h);
+                    _mm256_storeu_pd(p + i + j,     _mm256_add_pd(a, b));
+                    _mm256_storeu_pd(p + i + j + h, _mm256_sub_pd(a, b));
+                }
+            }
+        }
+        if (block >= 4) {
+            __m256d vscale = _mm256_set1_pd(scale);
+            for (int i = 0; i < block; i += 4) {
+                _mm256_storeu_pd(p + i, _mm256_div_pd(_mm256_loadu_pd(p + i), vscale));
+            }
+            continue;
+        }
+#endif
+        for (; h < block; h <<= 1) {
             for (int i = 0; i < block; i += (h << 1)) {
                 for (int j = 0; j < h; j++) {
                     double a = p[i + j];
@@ -511,8 +841,28 @@ int ggml_fitq2_quantize_a8_block(const float * x_rot, int m, int k, int block_si
         for (int b = 0; b < nb; b++) {
             const float * xb = xr + (size_t)b * (size_t)bsz;
             int8_t * qb = qr + (size_t)b * (size_t)bsz;
-            float amax = 0.0f;
-            for (int i = 0; i < bsz; i++) {
+            float amax = 1e-8f;
+            int i = 0;
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+            float32x4_t vamax = vdupq_n_f32(1e-8f);
+            for (; i + 4 <= bsz; i += 4) {
+                vamax = vmaxnmq_f32(vamax, vabsq_f32(vld1q_f32(xb + i)));
+            }
+            amax = vmaxnmvq_f32(vamax);
+#elif defined(__AVX2__)
+            __m256 vmax = _mm256_set1_ps(1e-8f);
+            const __m256 absmask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
+            for (; i + 8 <= bsz; i += 8) {
+                __m256 vabs = _mm256_and_ps(_mm256_loadu_ps(xb + i), absmask);
+                /* Put vmax second so x86 MAXPS ignores NaNs identically to scalar. */
+                vmax = _mm256_max_ps(vabs, vmax);
+            }
+            __m128 v4 = _mm_max_ps(_mm256_castps256_ps128(vmax), _mm256_extractf128_ps(vmax, 1));
+            v4 = _mm_max_ps(v4, _mm_movehl_ps(v4, v4));
+            v4 = _mm_max_ss(v4, _mm_shuffle_ps(v4, v4, 1));
+            amax = _mm_cvtss_f32(v4);
+#endif
+            for (; i < bsz; i++) {
                 float av = fabsf(xb[i]);
                 if (av > amax) { amax = av; }
             }
@@ -520,7 +870,49 @@ int ggml_fitq2_quantize_a8_block(const float * x_rot, int m, int k, int block_si
             float s_inv = 127.0f / amax;
             out_scale[(size_t)ti * (size_t)nb + (size_t)b] = amax / 127.0f;
             int32_t bsum = 0;
-            for (int i = 0; i < bsz; i++) {
+            i = 0;
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+            const float32x4_t vsinv = vdupq_n_f32(s_inv);
+            const float32x4_t vzero = vdupq_n_f32(0.0f);
+            const float32x4_t vminv = vdupq_n_f32(-127.0f);
+            const float32x4_t vmaxv = vdupq_n_f32(127.0f);
+            int32x4_t vbsum = vdupq_n_s32(0);
+            for (; i + 8 <= bsz; i += 8) {
+                float32x4_t v0 = vmulq_f32(vld1q_f32(xb + i), vsinv);
+                float32x4_t v1 = vmulq_f32(vld1q_f32(xb + i + 4), vsinv);
+                v0 = vbslq_f32(vceqq_f32(v0, v0), v0, vzero);
+                v1 = vbslq_f32(vceqq_f32(v1, v1), v1, vzero);
+                v0 = vmaxq_f32(vminv, vminq_f32(vmaxv, v0));
+                v1 = vmaxq_f32(vminv, vminq_f32(vmaxv, v1));
+                int32x4_t q0 = vcvtnq_s32_f32(v0);
+                int32x4_t q1 = vcvtnq_s32_f32(v1);
+                vbsum = vaddq_s32(vbsum, vaddq_s32(q0, q1));
+                int16x8_t q16 = vcombine_s16(vmovn_s32(q0), vmovn_s32(q1));
+                vst1_s8(qb + i, vmovn_s16(q16));
+            }
+            bsum = vaddvq_s32(vbsum);
+#elif defined(__AVX2__)
+            const __m256 vsinv = _mm256_set1_ps(s_inv);
+            const __m256 vminv = _mm256_set1_ps(-127.0f);
+            const __m256 vmaxv = _mm256_set1_ps(127.0f);
+            __m256i vbsum = _mm256_setzero_si256();
+            for (; i + 8 <= bsz; i += 8) {
+                __m256 v = _mm256_mul_ps(_mm256_loadu_ps(xb + i), vsinv);
+                v = _mm256_and_ps(v, _mm256_cmp_ps(v, v, _CMP_ORD_Q));
+                v = _mm256_max_ps(vminv, _mm256_min_ps(vmaxv, v));
+                v = _mm256_round_ps(v, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+                __m256i qi = _mm256_cvtps_epi32(v);
+                vbsum = _mm256_add_epi32(vbsum, qi);
+                __m128i p16 = _mm_packs_epi32(_mm256_castsi256_si128(qi), _mm256_extracti128_si256(qi, 1));
+                __m128i p8  = _mm_packs_epi16(p16, p16);
+                _mm_storel_epi64((__m128i *)(qb + i), p8);
+            }
+            __m128i s4 = _mm_add_epi32(_mm256_castsi256_si128(vbsum), _mm256_extracti128_si256(vbsum, 1));
+            s4 = _mm_add_epi32(s4, _mm_shuffle_epi32(s4, _MM_SHUFFLE(1, 0, 3, 2)));
+            s4 = _mm_add_epi32(s4, _mm_shuffle_epi32(s4, _MM_SHUFFLE(2, 3, 0, 1)));
+            bsum = _mm_cvtsi128_si32(s4);
+#endif
+            for (; i < bsz; i++) {
                 int32_t qv = fitq2_rne_clamp_i8(xb[i] * s_inv);
                 qb[i] = (int8_t)qv;
                 bsum += qv;
@@ -630,51 +1022,41 @@ int ggml_fitq2_dot_packed_a8_blocks(const struct ggml_fitq2_code * c, const uint
     return 0;
 }
 
-static int fitq2_prepare_input_a8(const float * x, int m, int k, const uint32_t * sign_in, int rot_in, int bsz, int8_t * a_q, float * a_scale, int32_t * a_bsum) {
-    float * x_rot = (float *)malloc((size_t)m * (size_t)k * sizeof(float));
-    if (!x_rot) {
-        return -1;
-    }
-    memcpy(x_rot, x, (size_t)m * (size_t)k * sizeof(float));
+static int fitq2_prepare_input_a8(const float * x, int m, int k, const uint32_t * sign_in, int rot_in, int bsz, float * x_rot, int8_t * a_q, float * a_scale, int32_t * a_bsum) {
     if (rot_in > 1) {
-        if (!sign_in) {
-            free(x_rot);
+        if (!sign_in || !x_rot) {
             return -1;
         }
+        memcpy(x_rot, x, (size_t)m * (size_t)k * sizeof(float));
         for (int ti = 0; ti < m; ti++) {
             float * xr = x_rot + (size_t)ti * (size_t)k;
             if (ggml_fitq2_apply_signs_f32(xr, k, sign_in) != 0 ||
                 ggml_fitq2_fwht_f32(xr, k, rot_in) != 0) {
-                free(x_rot);
                 return -1;
             }
         }
+        return ggml_fitq2_quantize_a8_block(x_rot, m, k, bsz, a_q, a_scale, a_bsum);
     }
-    int rc = ggml_fitq2_quantize_a8_block(x_rot, m, k, bsz, a_q, a_scale, a_bsum);
-    free(x_rot);
-    return rc;
+    return ggml_fitq2_quantize_a8_block(x, m, k, bsz, a_q, a_scale, a_bsum);
 }
 
-static int fitq2_finalize_output(const double * w_acc, const float * s_row, double unit, double eff_centre, const float * a_scale, const int32_t * a_bsum, int m, int n, int nb, const uint32_t * out_signs, int rot_out, float * out_y) {
-    double * yd = (rot_out > 1) ? (double *)malloc((size_t)n * sizeof(double)) : NULL;
-    if (rot_out > 1 && !yd) {
-        return -1;
-    }
+static int fitq2_finalize_output(double * w_acc, const float * s_row, double unit, double eff_centre, const float * a_scale, const int32_t * a_bsum, int m, int n, int nb, const uint32_t * out_signs, int rot_out, float * out_y) {
     for (int ti = 0; ti < m; ti++) {
         double w_sum_a = 0.0;
         for (int b = 0; b < nb; b++) {
             w_sum_a += (double)a_bsum[(size_t)ti * (size_t)nb + (size_t)b] * (double)a_scale[(size_t)ti * (size_t)nb + (size_t)b];
         }
-        const double * wa = w_acc + (size_t)ti * (size_t)n;
+        double * wa = w_acc + (size_t)ti * (size_t)n;
         float * yr = out_y + (size_t)ti * (size_t)n;
         if (rot_out > 1) {
+            /* Alias yd in-place onto w_acc row: each wa[r] is read once before overwrite. */
+            double * yd = wa;
             for (int r = 0; r < n; r++) {
                 float y_rot = (float)((double)s_row[r] * unit * (wa[r] - eff_centre * w_sum_a));
                 yd[r] = (double)y_rot;
             }
             if (ggml_fitq2_fwht_f64(yd, n, rot_out) != 0 ||
                 ggml_fitq2_apply_signs_f64(yd, n, out_signs) != 0) {
-                free(yd);
                 return -1;
             }
             for (int r = 0; r < n; r++) { yr[r] = (float)yd[r]; }
@@ -684,7 +1066,6 @@ static int fitq2_finalize_output(const double * w_acc, const float * s_row, doub
             }
         }
     }
-    free(yd);
     return 0;
 }
 
@@ -703,43 +1084,95 @@ int ggml_fitq2_mul_mat_a8(const struct ggml_fitq2_code * c, const uint32_t * str
         return -1;
     }
     int nb = k / bsz;
-    int8_t  * a_q     = (int8_t *)malloc((size_t)m * (size_t)k);
-    float   * a_scale = (float *)malloc((size_t)m * (size_t)nb * sizeof(float));
-    int32_t * a_bsum  = (int32_t *)malloc((size_t)m * (size_t)nb * sizeof(int32_t));
-    int32_t * acc_blk = (int32_t *)malloc((size_t)m * (size_t)n * sizeof(int32_t));
-    double  * w_acc   = (double *)calloc((size_t)m * (size_t)n, sizeof(double));
-    if (!a_q || !a_scale || !a_bsum || !acc_blk || !w_acc) {
-        free(a_q); free(a_scale); free(a_bsum); free(acc_blk); free(w_acc);
+    size_t sz_aq    = fitq2_align_up((size_t)m * (size_t)k, 64u);
+    size_t sz_asc   = fitq2_align_up((size_t)m * (size_t)nb * sizeof(float), 64u);
+    size_t sz_abs   = fitq2_align_up((size_t)m * (size_t)nb * sizeof(int32_t), 64u);
+    size_t sz_acc   = (m > 4) ? fitq2_align_up((size_t)m * (size_t)n * sizeof(int32_t), 64u) : 0u;
+    size_t sz_wacc  = fitq2_align_up((size_t)m * (size_t)n * sizeof(double), 64u);
+    size_t sz_xrot  = (rot_in > 1) ? fitq2_align_up((size_t)m * (size_t)k * sizeof(float), 64u) : 0u;
+    size_t total    = sz_aq + sz_asc + sz_abs + sz_acc + sz_wacc + sz_xrot;
+
+    FITQ2_ALIGN64 uint8_t stack_buf[65536];
+    uint8_t * scratch = (total <= sizeof(stack_buf)) ? stack_buf : fitq2_tls_scratch(total);
+    if (!scratch) {
         return -1;
     }
-    int rc = fitq2_prepare_input_a8(x, m, k, sign_in, rot_in, bsz, a_q, a_scale, a_bsum);
+    size_t off = 0u;
+    int8_t  * a_q     = (int8_t *)(scratch + off);  off += sz_aq;
+    float   * a_scale = (float *)(scratch + off);   off += sz_asc;
+    int32_t * a_bsum  = (int32_t *)(scratch + off); off += sz_abs;
+    int32_t * acc_blk = (sz_acc > 0u) ? (int32_t *)(scratch + off) : NULL; off += sz_acc;
+    double  * w_acc   = (double *)(scratch + off);  off += sz_wacc;
+    float   * x_rot   = (sz_xrot > 0u) ? (float *)(scratch + off) : NULL;
+
+    memset(w_acc, 0, (size_t)m * (size_t)n * sizeof(double));
+    int rc = fitq2_prepare_input_a8(x, m, k, sign_in, rot_in, bsz, x_rot, a_q, a_scale, a_bsum);
     if (rc == 0) {
-        bool xor_s8 = (c->centre >= 64.0f);
-        double eff_centre = xor_s8 ? ((double)c->centre - 128.0) : (double)c->centre;
+        bool orig_xor_s8 = (c->centre >= 64.0f);
+        double eff_centre = orig_xor_s8 ? ((double)c->centre - 128.0) : (double)c->centre;
         int nt_n = n / 16;
         int tk_per_blk = bsz / 16;
         uint8_t tile[256];
-        for (int b = 0; b < nb && rc == 0; b++) {
-            memset(acc_blk, 0, (size_t)m * (size_t)n * sizeof(int32_t));
-            int tk0 = b * tk_per_blk;
-            for (int tk = tk0; tk < tk0 + tk_per_blk; tk++) {
-                const uint32_t * row_streams = streams + (size_t)tk * (size_t)nt_n * (size_t)c->W;
+        if (m <= 4) {
+            /* Keep per-tile int32 accumulators in registers across tk within block b. */
+            for (int b = 0; b < nb && rc == 0; b++) {
+                int tk0 = b * tk_per_blk;
+                double sc[4];
+                int32_t bias[4];
+                for (int ti = 0; ti < m; ti++) {
+                    sc[ti]   = (double)a_scale[(size_t)ti * (size_t)nb + (size_t)b];
+                    bias[ti] = orig_xor_s8 ? 0 : (128 * a_bsum[(size_t)ti * (size_t)nb + (size_t)b]);
+                }
                 for (int tn = 0; tn < nt_n; tn++) {
-                    if (ggml_fitq2_decode_ring_u8(c, row_streams + (size_t)tn * (size_t)c->W, 256, tile) != 0) {
-                        rc = -1;
+                    int32_t acc[4][16];
+                    for (int ti = 0; ti < m; ti++) {
+                        memset(acc[ti], 0, sizeof(acc[ti]));
+                    }
+                    for (int tk = tk0; tk < tk0 + tk_per_blk; tk++) {
+                        const uint32_t * tw = streams + ((size_t)tk * (size_t)nt_n + (size_t)tn) * (size_t)c->W;
+                        if (ggml_fitq2_decode_ring_u8(c, tw, 256, tile) != 0) {
+                            rc = -1;
+                            break;
+                        }
+                        for (int ti = 0; ti < m; ti++) {
+                            fitq2_tile16_dot_acc(tile, a_q + (size_t)ti * (size_t)k + (size_t)(tk * 16), acc[ti], true);
+                        }
+                    }
+                    if (rc != 0) {
                         break;
                     }
                     for (int ti = 0; ti < m; ti++) {
-                        fitq2_tile16_dot_acc(tile, a_q + (size_t)ti * (size_t)k + (size_t)(tk * 16), acc_blk + (size_t)ti * (size_t)n + (size_t)(tn * 16), xor_s8);
+                        double * wa = w_acc + (size_t)ti * (size_t)n + (size_t)(tn * 16);
+                        for (int r = 0; r < 16; r++) {
+                            wa[r] += sc[ti] * (double)(acc[ti][r] + bias[ti]);
+                        }
                     }
                 }
             }
-            if (rc == 0) {
-                for (int ti = 0; ti < m; ti++) {
-                    double sc = (double)a_scale[(size_t)ti * (size_t)nb + (size_t)b];
-                    const int32_t * ab = acc_blk + (size_t)ti * (size_t)n;
-                    double * wa = w_acc + (size_t)ti * (size_t)n;
-                    for (int r = 0; r < n; r++) { wa[r] += sc * (double)ab[r]; }
+        } else {
+            for (int b = 0; b < nb && rc == 0; b++) {
+                memset(acc_blk, 0, (size_t)m * (size_t)n * sizeof(int32_t));
+                int tk0 = b * tk_per_blk;
+                for (int tk = tk0; tk < tk0 + tk_per_blk; tk++) {
+                    const uint32_t * row_streams = streams + (size_t)tk * (size_t)nt_n * (size_t)c->W;
+                    for (int tn = 0; tn < nt_n; tn++) {
+                        if (ggml_fitq2_decode_ring_u8(c, row_streams + (size_t)tn * (size_t)c->W, 256, tile) != 0) {
+                            rc = -1;
+                            break;
+                        }
+                        for (int ti = 0; ti < m; ti++) {
+                            fitq2_tile16_dot_acc(tile, a_q + (size_t)ti * (size_t)k + (size_t)(tk * 16), acc_blk + (size_t)ti * (size_t)n + (size_t)(tn * 16), true);
+                        }
+                    }
+                }
+                if (rc == 0) {
+                    for (int ti = 0; ti < m; ti++) {
+                        double sc = (double)a_scale[(size_t)ti * (size_t)nb + (size_t)b];
+                        int32_t bias = orig_xor_s8 ? 0 : (128 * a_bsum[(size_t)ti * (size_t)nb + (size_t)b]);
+                        const int32_t * ab = acc_blk + (size_t)ti * (size_t)n;
+                        double * wa = w_acc + (size_t)ti * (size_t)n;
+                        for (int r = 0; r < n; r++) { wa[r] += sc * (double)(ab[r] + bias); }
+                    }
                 }
             }
         }
@@ -747,7 +1180,6 @@ int ggml_fitq2_mul_mat_a8(const struct ggml_fitq2_code * c, const uint32_t * str
             rc = fitq2_finalize_output(w_acc, s_row, (double)unit, eff_centre, a_scale, a_bsum, m, n, nb, out_signs, rot_out, out_y);
         }
     }
-    free(a_q); free(a_scale); free(a_bsum); free(acc_blk); free(w_acc);
     return rc;
 }
 
@@ -766,21 +1198,33 @@ int ggml_fitq2_mul_mat_plain8_a8(const uint8_t * q_u8, const float * s_row, cons
         return -1;
     }
     int nb = k / bsz;
-    int8_t  * a_q     = (int8_t *)malloc((size_t)m * (size_t)k);
-    float   * a_scale = (float *)malloc((size_t)m * (size_t)nb * sizeof(float));
-    int32_t * a_bsum  = (int32_t *)malloc((size_t)m * (size_t)nb * sizeof(int32_t));
-    double  * w_acc   = (double *)calloc((size_t)m * (size_t)n, sizeof(double));
-    if (!a_q || !a_scale || !a_bsum || !w_acc) {
-        free(a_q); free(a_scale); free(a_bsum); free(w_acc);
+    size_t sz_aq   = fitq2_align_up((size_t)m * (size_t)k, 64u);
+    size_t sz_asc  = fitq2_align_up((size_t)m * (size_t)nb * sizeof(float), 64u);
+    size_t sz_abs  = fitq2_align_up((size_t)m * (size_t)nb * sizeof(int32_t), 64u);
+    size_t sz_wacc = fitq2_align_up((size_t)m * (size_t)n * sizeof(double), 64u);
+    size_t sz_xrot = (rot_in > 1) ? fitq2_align_up((size_t)m * (size_t)k * sizeof(float), 64u) : 0u;
+    size_t total   = sz_aq + sz_asc + sz_abs + sz_wacc + sz_xrot;
+
+    FITQ2_ALIGN64 uint8_t stack_buf[65536];
+    uint8_t * scratch = (total <= sizeof(stack_buf)) ? stack_buf : fitq2_tls_scratch(total);
+    if (!scratch) {
         return -1;
     }
-    int rc = fitq2_prepare_input_a8(x, m, k, sign_in, rot_in, bsz, a_q, a_scale, a_bsum);
+    size_t off = 0u;
+    int8_t  * a_q     = (int8_t *)(scratch + off);  off += sz_aq;
+    float   * a_scale = (float *)(scratch + off);   off += sz_asc;
+    int32_t * a_bsum  = (int32_t *)(scratch + off); off += sz_abs;
+    double  * w_acc   = (double *)(scratch + off);  off += sz_wacc;
+    float   * x_rot   = (sz_xrot > 0u) ? (float *)(scratch + off) : NULL;
+
+    memset(w_acc, 0, (size_t)m * (size_t)n * sizeof(double));
+    int rc = fitq2_prepare_input_a8(x, m, k, sign_in, rot_in, bsz, x_rot, a_q, a_scale, a_bsum);
     if (rc == 0) {
-        for (int ti = 0; ti < m; ti++) {
-            const int8_t * aq_row = a_q + (size_t)ti * (size_t)k;
-            double * wa = w_acc + (size_t)ti * (size_t)n;
-            for (int r = 0; r < n; r++) {
-                const uint8_t * qr = q_u8 + (size_t)r * (size_t)k;
+        /* Iterate r outer, ti inner so each weight row is read once across m tokens. */
+        for (int r = 0; r < n; r++) {
+            const uint8_t * qr = q_u8 + (size_t)r * (size_t)k;
+            for (int ti = 0; ti < m; ti++) {
+                const int8_t * aq_row = a_q + (size_t)ti * (size_t)k;
                 double acc = 0.0;
                 for (int b = 0; b < nb; b++) {
                     int32_t s = 0;
@@ -789,12 +1233,11 @@ int ggml_fitq2_mul_mat_plain8_a8(const uint8_t * q_u8, const float * s_row, cons
                     }
                     acc += (double)a_scale[(size_t)ti * (size_t)nb + (size_t)b] * (double)s;
                 }
-                wa[r] = acc;
+                w_acc[(size_t)ti * (size_t)n + (size_t)r] = acc;
             }
         }
         rc = fitq2_finalize_output(w_acc, s_row, 1.0, 0.0, a_scale, a_bsum, m, n, nb, out_signs, rot_out, out_y);
     }
-    free(a_q); free(a_scale); free(a_bsum); free(w_acc);
     return rc;
 }
 

@@ -924,13 +924,15 @@ bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, ggml_type type_src1, in
     }
 
     if (mul_mat_id) {
-        // FP8 experts on all GPUs, F32/F16/BF16 experts on AMD, and BF16 experts with a BF16 src1, which MMF can not read
-        // (with an F32 src1 NVIDIA takes MMF where it supports the experts, otherwise the sorted fallback)
+        // FP8 experts on all GPUs, F32/F16/BF16 experts on AMD, BF16 experts with BF16 src1,
+        // and F32/F16/BF16 experts when MMF would fall back to the sorted host-sync path.
         switch (type_src0) {
             case GGML_TYPE_F32:
             case GGML_TYPE_F16:
             case GGML_TYPE_BF16:
-                return ne11 <= MMVF_MAX_BATCH_SIZE && (GGML_CUDA_CC_IS_AMD(cc) || type_src1 == GGML_TYPE_BF16);
+                return ne11 <= MMVF_MAX_BATCH_SIZE &&
+                    (GGML_CUDA_CC_IS_AMD(cc) || type_src1 == GGML_TYPE_BF16 ||
+                     !ggml_cuda_should_use_mmf(type_src0, cc, warp_size, src0_ne, src0_nb, ne11, /*mul_mat_id =*/ true));
             case GGML_TYPE_F8_E4M3:
                 return ne11 <= MMVF_MAX_BATCH_SIZE;
             default:

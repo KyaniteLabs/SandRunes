@@ -206,6 +206,42 @@ kernel void kernel_add_id(
     }
 }
 
+kernel void kernel_add_id_4(
+        constant ggml_metal_kargs_add_id & args,
+        device const char * src0,
+        device const char * src1,
+        device const char * src2,
+        device       char * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    const int i1 = tgpig.x;
+    const int i2 = tgpig.y;
+
+    const int i11 = *((device const int32_t *) (src2 + i1*sizeof(int32_t) + i2*args.nb21));
+
+    const size_t nb1 = args.ne0 * sizeof(float);
+    const size_t nb2 = args.ne1 * nb1;
+    const int n_vec = args.ne0 >> 2;
+
+    device       float4 * dst_row  = (device       float4 *)((device char *)dst  + i1*nb1       + i2*nb2);
+    device const float4 * src0_row = (device const float4 *)((device char *)src0 + i1*args.nb01 + i2*args.nb02);
+
+    // MO-01: a pruned slot adds no bias, never index src1 with a negative id
+    if (i11 < 0) {
+        for (int i0 = tpitg.x; i0 < n_vec; i0 += ntg.x) {
+            dst_row[i0] = src0_row[i0];
+        }
+        return;
+    }
+
+    device const float4 * src1_row = (device const float4 *)((device char *)src1 + i11*args.nb11);
+
+    for (int i0 = tpitg.x; i0 < n_vec; i0 += ntg.x) {
+        dst_row[i0] = src0_row[i0] + src1_row[i0];
+    }
+}
+
 kernel void kernel_mul_mat_scale(
         constant ggml_metal_kargs_mul_mat_scale & args,
         device const char * scale,
