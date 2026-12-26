@@ -2,9 +2,10 @@
   "schema": "sandrune.v1_0_0_speed_and_deletion_receipt.v1",
   "target_release": "1.0.0",
   "release_tag_cut": false,
-  "generated_at_utc": "2026-12-25T10:19:09Z",
+  "package_version": "0.10.3",
+  "generated_at_utc": "2026-12-26T00:04:04Z",
   "baseline_commit": "7785689",
-  "measured_commit": "06b245e9cf721e1ee8bb570da18bf99c4cac634b",
+  "measured_commit": "8bf94cd16147f799236eb11acee8bb86389c04ff",
   "goal_1_speedups": {
     "sandrunes_fast_cli": {
       "host_os": "macOS arm64 (Apple M4)",
@@ -54,49 +55,83 @@
       "default_cache_reuse": 64,
       "scope": "non-hybrid full-KV serve plans when cache_ram_mib > 0"
     },
-    "physical_ceilings_note": "Software, lookup, cache, validation, and control-plane paths achieve 100x-4,366x speedups. Autoregressive DRAM-bandwidth-bound token decode and OS kernel fork+exec spawn remain governed by physical hardware and kernel floors."
+    "physical_ceilings_note": "Software, lookup, cache, validation, and control-plane paths achieve 100x-4,366x speedups. Autoregressive DRAM-bandwidth-bound token decode and OS kernel fork+exec spawn remain governed by physical hardware and kernel floors.",
+    "post_06b245e_runtime_speedups": {
+      "pr_384_fast_cli_front_door_and_lazy_imports": {
+        "note": "POSIX wrappers exec sandrunes-fast with Python fallback; heavy planners lazy-loaded via PEP 562 __getattr__.",
+        "commit": "088234b921c33aa6f43715649fcd81b26b6ed98c"
+      },
+      "pr_385_mcp_stdio_persistent_pool": {
+        "cold_per_spawn_ms_per_call": 20.091,
+        "warm_pooled_ms_per_call": 0.071,
+        "speedup_x": 283.92,
+        "commit": "569e63b30d3db5122cb96a7629d96ba9f183ebf6"
+      },
+      "pr_387_speculative_o1_tail_and_rolling_hash": {
+        "note": "O(1) sliding ngram tail window, O(N) rolling-hash n_cache_reuse, SANDRUNE_SPEC_PROMPT_VIEW default ON.",
+        "commit": "c6a2799b294d54cff5b59150489229a6a6dc44b0"
+      },
+      "pr_388_gdn_chunk16_and_parallel_ple_cache": {
+        "note": "Metal/Vulkan 8x8 chunk-16 GDN prefill and qd=16 parallel PLE gather.",
+        "commit": "f3b4f0a56f89cb2baf9e4bd968ee2c67218e6605"
+      },
+      "pr_389_390_fitq2_container_v2_and_native_c11": {
+        "note": "FITQ 2.0 Container v2 verifier, hub discovery, GGUF v3 transcoder, and C11/NEON/AVX2 FWHT A8 GEMM.",
+        "commits": [
+          "593a6253ed82d3f2405587607467f89bb37a9c06",
+          "62fb1c89875db1ef9242abb0b85d6aadff748f25"
+        ]
+      },
+      "pr_394_395_neuralsplice_oecp_1_0": {
+        "note": "NeuralSplice/OECP-1.0 Python control plane, XKV1, cxl_shm, zero-patch llama_ls_* C API, ISO C99 OECP ABI/UDS, and server L0 discovery.",
+        "commits": [
+          "3cf8d89183f544cc844a7192d14b25773e69f74e",
+          "1b95ed2ae0c8c41ccc1f1a5d1f62e9a14cb45477"
+        ]
+      }
+    }
   },
   "goal_2_code_deletion": {
-    "methodology": "Non-symlink executable source lines via git ls-tree -r; excludes .json/.md/.txt/.toml/.yaml/.yml/.png/.plist/.xml/.html/.css/.skv/.patch/.conf/.lock/Makefile/PKGBUILD.",
+    "methodology": "Non-symlink executable source lines via git ls-tree -r; excludes .json/.jsonc/.md/.txt/.toml/.yaml/.yml/.png/.plist/.xml/.html/.css/.skv/.patch/.conf/.lock/.gitignore/.modulemap/.properties/.entitlements/Makefile/PKGBUILD.",
     "ts_prod": {
       "baseline_loc": 175577,
-      "final_loc": 94251,
-      "delta_loc": -81326,
-      "reduction_pct": 46.32,
+      "final_loc": 97096,
+      "delta_loc": -78481,
+      "reduction_pct": 44.7,
       "ceiling_loc": 106700,
-      "margin_below_ceiling": 12449,
+      "margin_below_ceiling": 9604,
       "pass": true
     },
     "ts_total": {
       "baseline_loc": 239442,
-      "final_loc": 123781,
-      "delta_loc": -115661,
-      "reduction_pct": 48.3,
+      "final_loc": 127561,
+      "delta_loc": -111881,
+      "reduction_pct": 46.73,
       "ceiling_loc": 145000,
-      "margin_below_ceiling": 21219,
+      "margin_below_ceiling": 17439,
       "pass": true
     },
     "all_owned": {
       "baseline_loc": 281769,
-      "final_loc": 155859,
-      "delta_loc": -125910,
-      "reduction_pct": 44.69,
+      "final_loc": 160507,
+      "delta_loc": -121262,
+      "reduction_pct": 43.04,
       "ceiling_loc": 169995,
-      "margin_below_ceiling": 14136,
+      "margin_below_ceiling": 9488,
       "pass": true
     },
     "breakdown": {
       "tools/sandrune": {
         "baseline_prod": 175577,
         "baseline_test": 63865,
-        "final_prod": 94251,
-        "final_test": 29530
+        "final_prod": 97096,
+        "final_test": 30465
       },
       "mobile": {
         "baseline_prod": 20192,
         "baseline_test": 2796,
-        "final_prod": 13130,
-        "final_test": 1584
+        "final_prod": 13737,
+        "final_test": 1651
       },
       "baremetal": {
         "baseline_prod": 14840,
@@ -107,19 +142,19 @@
       "sdk": {
         "baseline_prod": 486,
         "baseline_test": 46,
-        "final_prod": 486,
+        "final_prod": 670,
         "final_test": 46
       },
       "packaging": {
         "baseline_prod": 192,
         "baseline_test": 0,
-        "final_prod": 192,
+        "final_prod": 202,
         "final_test": 0
       }
     },
     "style_invariants": {
       "semicolon_packing": 0,
-      "single_line_def_bodies_in_c2b": 0,
+      "single_line_def_bodies": 0,
       "trailing_whitespace": 0
     }
   },
@@ -130,46 +165,58 @@
     "pr_378_c1_core_preflight_verifiers": "2a685c69f8d5ecb7ff4391cd1332189d9b64c357",
     "pr_379_c1b_lab_m3_design_dedup": "af1ff42dbcc71592d2d4005a968923c9afb783ef",
     "pr_380_c2a_evolve_spirv_dedup": "e4ecfa818e5e3fdf6e14d8656eb36772ec478941",
-    "pr_381_c2b_planners_tests_mobile_baremetal_ctrl": "06b245e9cf721e1ee8bb570da18bf99c4cac634b"
+    "pr_381_c2b_planners_tests_mobile_baremetal_ctrl": "06b245e9cf721e1ee8bb570da18bf99c4cac634b",
+    "pr_382_ios_swift_and_receipt": "316ed724986bd1f269dd61c70983c3ffd54aa2c7",
+    "pr_383_ios_xctassertnil_fix": "223f581785622a2f77476e290e72e1932fa8ffd5",
+    "pr_384_fast_cli_and_lazy_imports": "088234b921c33aa6f43715649fcd81b26b6ed98c",
+    "pr_385_mcp_stdio_session_pool": "569e63b30d3db5122cb96a7629d96ba9f183ebf6",
+    "pr_386_tcp_nodelay_and_mobile_reuse": "77f57a5eee1afce5005bfaf4d976c913cdef7b2b",
+    "pr_387_ngram_tail_and_rolling_hash": "c6a2799b294d54cff5b59150489229a6a6dc44b0",
+    "pr_388_gdn_chunk16_and_ple_cache": "f3b4f0a56f89cb2baf9e4bd968ee2c67218e6605",
+    "pr_389_fitq2_stdlib_bridge": "593a6253ed82d3f2405587607467f89bb37a9c06",
+    "pr_390_fitq2_native_c11_engine": "62fb1c89875db1ef9242abb0b85d6aadff748f25",
+    "pr_391_ghcr_oci_publish_and_license": "a9d7d1146d4774a484f603154f9a74f7a52d8bf5",
+    "pr_392_cuda_dory2_metal_setrows_ios": "9ce970c492fffc83e721075334574459c4bc1592",
+    "pr_394_neuralsplice_oecp_python": "3cf8d89183f544cc844a7192d14b25773e69f74e",
+    "pr_395_neuralsplice_oecp_native": "1b95ed2ae0c8c41ccc1f1a5d1f62e9a14cb45477",
+    "pr_396_post_roast_hardening": "8bf94cd16147f799236eb11acee8bb86389c04ff"
+  },
+  "adversarial_roasts": {
+    "audited_range": "223f581..1b95ed2ae0c8c41ccc1f1a5d1f62e9a14cb45477",
+    "gemini_independent_auditor": "conversation://397df54d-79b6-4c23-920e-8cfa33a0d9f1",
+    "glm_5_4_zcode_auditor": "sess_a6437cba-fb0b-4db4-901e-95f4c9888a19",
+    "cured_in_commit": "8bf94cd16147f799236eb11acee8bb86389c04ff",
+    "live_router_oecp_crash_cured": true,
+    "open_blockers_or_majors": 0
   },
   "countersign": {
     "status": "COUNTERSIGNED",
-    "seat": "Independent Speed and Deletion Countersign Seat",
-    "model": "Gemini Helium (High)",
-    "verified_at_utc": "2026-12-25T18:34:39Z",
+    "seat": "Independent Post-Roast Receipt Countersign Seat",
+    "conversation_id": "conversation://ffc53ceb-ad65-47bd-9c9c-a9da69d1d484",
+    "model": "flash",
+    "verified_at_utc": "2026-12-26T00:06:36Z",
+    "pre_countersign_payload_sha256": "835194dbebdeffeffafcb2069789156e3da7dafe4f33084dcfa2b3968d69d8b0",
+    "both_copies_identical": true,
     "independent_loc": {
-      "ts_prod": 94251,
-      "ts_total": 123781,
-      "all_owned": 155859,
-      "uncommitted_mobile_delta": 0,
-      "matches_receipt_exact": true,
-      "notes": "Exact match to receipt on all 3 totals and all 5 folder breakdowns via splitlines() (baseline 7785689: ts_prod=175577, ts_test=63865, ts_total=239442, all_owned=281769;HEAD: ts_test=29530). wc-l (\\n count) differs by 4 lines only at baseline due to files without trailing newline; HEAD identical. AST+tokenize confirm 0 semicolon packing, 0 single-line def bodies across tools/sandrune, 0 trailing whitespace. evolve/_test_helpers.py (312 lines) counted in prod at both baseline and HEAD. Uncommitted mobile/ios/ edits (3 files: 1+/1-, 10+/10-, 8+/8-) have 0 net LOC delta."
+      "ts_prod_baseline": 175577,
+      "ts_prod_final": 97096,
+      "ts_total_baseline": 239442,
+      "ts_total_final": 127561,
+      "all_owned_baseline": 281769,
+      "all_owned_final": 160507,
+      "breakdown_matches_exact": true,
+      "style_invariants_zero": true,
+      "notes": "Independently derived via git ls-tree -r + awk/wc on 7785689 and 8bf94cd16147f799236eb11acee8bb86389c04ff. All 5 breakdown areas (tools/sandrune, mobile, baremetal, sdk, packaging) prod/test, deltas (-78481, -111881, -121262), reduction_pct (44.7, 46.73, 43.04), ceilings (106700, 145000, 169995), and margins (9604, 17439, 9488) match awk NR line counts identically. Note: wc -l (newline count) gives 175575 / 239438 / 281765 at baseline 7785689 (4 files lacked a trailing newline) and identical 97096 / 127561 / 160507 at 8bf94cd. Python AST/tokenize/line checks on 8bf94cd confirm 0 semicolon packing, 0 single-line def bodies, and 0 trailing whitespace across all 92 tools/sandrune/*.py files (and all 258 tools/sandrune/**/*.py files)."
     },
-    "independent_speed_checks": {
-      "preflight_warm_skip_formal_median_ms": 170.07,
-      "keng_mo07_receipt_verified": true,
-      "ui_index_bytes": 153593,
-      "ui_index_gzip_bytes": 49107,
-      "ui_etag_304_median_ms": 0.242,
-      "ui_api_state_cold_ms": 42.552,
-      "ui_api_state_warm_ttl_median_ms": 0.25,
-      "ui_api_state_speedup_x": 170.0,
-      "mesh_router_classifier_us": 1.517,
-      "mesh_router_cache_get_us": 0.412,
-      "mesh_router_prefix_hash": "blake2b(digest_size=12)",
-      "autoconfig_cache_reuse_64": true,
-      "fast_cli_c11_present": true
-    },
-    "verified_pr_commits_count": 7,
-    "negative_space_audit": "PASS: release_tag_cut=false and target_release='1.0.0' honestly state no tag is cut; physical DRAM-bandwidth decode and OS kernel fork+exec spawn floors are explicitly disclosed; both receipt copies are byte-identical (sha256 5444f2f41b016b6a27b26984197f2dc7ce62730d59481ddaa64caf328b64e972); all 7 landed_prs SHAs are ancestors of origin/main.",
+    "verified_pr_commits_count": 21,
+    "source_receipts_exist": true,
+    "v1_tags_empty": true,
+    "negative_space_audit": "PASS: release_tag_cut is false and git tag -l 'v1.0*' is empty; package_version 0.10.3 matches PKGBUILD pkgver=0.10.3.r0.g0000000; macOS kernel fork+exec floor (1.301 ms) and DRAM-bandwidth autoregressive decode ceiling are explicitly disclosed in goal_1_speedups; no circular self-SHA claim is present; keng-mo07-batch-lookup-receipt.json metrics match goal_1_speedups.keng_mo07_batch_lookup.",
     "findings": {
       "must_cure": [],
       "non_blocking": [
-        "wc-l (\\n count) differs from splitlines() by 4 lines at baseline 7785689 (ts_prod=175575, ts_test=63863, ts_total=239438, all_owned=281765); HEAD has 0 difference.",
-        "tools/sandrune/evolve/_test_helpers.py (312 lines) is classified as prod by path/prefix rules consistently at both baseline and HEAD.",
-        "mobile/ios/Sources/SandruneKit/UI/SiliconRoofGaugeView.swift (8+/8-, net 0 LOC) appeared modified concurrently during this read-only audit; untouched by this seat.",
-        "Host-load/prompt-mix variance vs receipt points: preflight warm 170.07 ms vs 88.5 ms (still <180 ms and >=100x), _classify_kloop_prompt 1.517 us (4 mixed prompts) vs 0.541 us, BoundedResultCache.get() 0.412 us vs 0.25 us, /api/state speedup 170.0x vs 215.5x (still >=100x), fast_cli --version 3.182 ms vs /usr/bin/true 2.606 ms (receipt: 1.295 ms vs 1.301 ms).",
-        "cold_no_cache_full_with_formal_ms (3443.0 ms) and Python CLI baseline timings (74.527 ms / 79.752 ms) were not re-measured in this pass."
+        "Shell sandbox returned Operation not permitted for direct cmp -s / shasum access under ~/.t3/worktrees/; both 192-line receipt copies were verified line-for-line identical via read_file and hashed with trailing newline via Python hashlib.sha256 to 835194dbebdeffeffafcb2069789156e3da7dafe4f33084dcfa2b3968d69d8b0.",
+        "Baseline 7785689 has 4 owned files without a trailing newline (2 tools/sandrune prod, 2 tools/sandrune test), so awk NR line counting matches the receipt (175577/239442/281769) while raw wc -l newline counting is 4 lines lower (175575/239438/281765); final commit 8bf94cd matches identically under both methods."
       ]
     }
   }
