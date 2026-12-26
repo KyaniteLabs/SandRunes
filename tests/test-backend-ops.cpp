@@ -334,8 +334,15 @@ static double nmse(const float * a, const float * b, size_t n) {
         float a_i = a[i];
         float b_i = b[i];
 
+        if (std::isinf(a_i) && std::isinf(b_i) && std::signbit(a_i) == std::signbit(b_i)) {
+            continue;
+        }
         mse_a_b += (a_i - b_i) * (a_i - b_i);
         mse_a_0 += a_i * a_i;
+    }
+
+    if (n > 0 && mse_a_b == 0.0 && mse_a_0 == 0.0) {
+        return 0.0;
     }
 
     return mse_a_b / mse_a_0;
@@ -1621,7 +1628,7 @@ struct test_case {
             }
 
             double err = ud->tc->err(f1.data(), f2.data(), f1.size());
-            if (err > ud->tc->max_err(ud->backend1)) {
+            if (!f1.empty() && !(err <= ud->tc->max_err(ud->backend1))) {
                 printf("[%s] ERR = %.9f > %.9f ", ggml_op_desc(t1), err, ud->tc->max_err(ud->backend1));
                 //for (int i = 0; i < (int) f1.size(); i++) {
                 //    printf("%5d %9.6f %9.6f, diff = %9.6f\n", i, f1[i], f2[i], f1[i] - f2[i]);
@@ -6407,7 +6414,27 @@ struct test_gdn_cache_fusion : public test_case {
 
         if (out_mode == 0) {
             // expose the cache through a second view so the cpy itself is not the graph output
-            return ggml_view_1d(ctx, ssm_states, 0, D * n_seqs * n_written);
+            return ggml_view_1d(ctx, ssm_states, D * n_seqs * n_written, 0);
+        }
+        if (out_mode == 2) {
+            // second reader of the gdn snapshot tail: fusion must NOT elide writing result tail
+            ggml_tensor * ssm_states_2 = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, D, n_seqs, n_written);
+            ggml_set_name(ssm_states_2, "ssm_states_2");
+            ggml_build_forward_expand(gf, ggml_cpy(ctx, new_state, ssm_states_2));
+            return ggml_view_1d(ctx, ssm_states_2, D * n_seqs * n_written, 0);
+        }
+        if (out_mode == 3) {
+            // tail view itself is a graph output: fusion must NOT elide writing result tail
+            ggml_set_output(new_state);
+            return new_state;
+        }
+        if (out_mode == 4) {
+            // non-contiguous strided view whose contiguous payload (256 B) <= tail_off (2048 B)
+            // while row 1 reads at tail_off: fusion must NOT elide writing result tail
+            const size_t tail_off = (size_t) S_v * H * n_seq_tokens * n_seqs * sizeof(float);
+            ggml_tensor * strided = ggml_view_2d(ctx, result, S_v, 2, tail_off, 0);
+            ggml_tensor * out = ggml_cont(ctx, strided);
+            return out;
         }
         return attn;
     }
@@ -17827,6 +17854,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_gdn_cache_fusion(2, 16, 3, 1, 2, false, 0));
     test_cases.emplace_back(new test_gdn_cache_fusion(4, 128, 128, 2, 1, false, 0));
     test_cases.emplace_back(new test_gdn_cache_fusion(4, 128, 128, 2, 1, false, 1));
+    test_cases.emplace_back(new test_gdn_cache_fusion(4, 64, 1, 1, 1, true, 2));
+    test_cases.emplace_back(new test_gdn_cache_fusion(2, 16, 3, 1, 2, false, 2));
+    test_cases.emplace_back(new test_gdn_cache_fusion(4, 64, 1, 1, 1, true, 3));
+    test_cases.emplace_back(new test_gdn_cache_fusion(4, 32, 4, 1, 1, false, 4));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 64, 1, 2));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64, 4, 1));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64, 4, 2));

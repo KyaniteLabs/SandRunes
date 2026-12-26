@@ -1943,17 +1943,46 @@ ggml_tensor * llm_graph_context::build_cvec(
     return cvec->apply_to(ctx0, cur, il);
 }
 
+static const ggml_tensor * unwrap_row_slice_view(const ggml_tensor * w) {
+    if (w != nullptr && w->op == GGML_OP_VIEW && w->view_src != nullptr &&
+        w->type == w->view_src->type &&
+        w->ne[0] == w->view_src->ne[0] && w->ne[2] == 1 && w->ne[3] == 1 &&
+        w->view_src->ne[2] == 1 && w->view_src->ne[3] == 1 &&
+        w->nb[0] == w->view_src->nb[0] &&
+        w->nb[1] == w->view_src->nb[1] &&
+        ((w->nb[1] == 0 && w->view_offs == 0) ||
+         (w->nb[1] > 0 && w->view_offs % w->nb[1] == 0))) {
+        return w->view_src;
+    }
+    return w;
+}
+
+static ggml_tensor * unwrap_row_slice_view(ggml_tensor * w) {
+    return const_cast<ggml_tensor *>(unwrap_row_slice_view(const_cast<const ggml_tensor *>(w)));
+}
+
 ggml_tensor * llm_graph_context::build_hadamard_input(
           ggml_tensor * w,
           ggml_tensor * cur) const {
-    if (!hdmd) {
+    const ggml_tensor * w_base = unwrap_row_slice_view(w);
+    auto find_rot = [&](const llama_hadamard * h) -> const typename decltype(h->rot)::mapped_type * {
+        if (!h) {
+            return nullptr;
+        }
+        auto it = h->rot.find(w);
+        if (it == h->rot.end() && w_base != w) {
+            it = h->rot.find(w_base);
+        }
+        return it != h->rot.end() ? &it->second : nullptr;
+    };
+    const auto * tp = find_rot(hdmd);
+    if (!tp && cparams.ctx_other) {
+        tp = find_rot(&llama_get_model(cparams.ctx_other)->hdmd);
+    }
+    if (!tp) {
         return cur;
     }
-    const auto it = hdmd->rot.find(w);
-    if (it == hdmd->rot.end()) {
-        return cur;
-    }
-    const auto & t = it->second;
+    const auto & t = *tp;
     if (ggml_tensor * x = res->get_hdmd_input(cur, t)) {
         return x;
     }
@@ -2006,19 +2035,58 @@ ggml_tensor * llm_graph_context::build_rope_indexer(ggml_tensor * cur, ggml_tens
 }
 
 ggml_tensor * llm_graph_context::get_weight_scale(const ggml_tensor * w) const {
-    ggml_tensor * s = w_scales ? w_scales->get(w) : nullptr;
-    // weights shared from the target model
+    const ggml_tensor * w_base = unwrap_row_slice_view(w);
+    bool from_base = false;
+    bool from_view_src = false;
+    ggml_tensor * s = w_scales ? w_scales->get_exact(w) : nullptr;
     if (s == nullptr && cparams.ctx_other) {
-        s = llama_get_model(cparams.ctx_other)->w_scales.get(w);
+        s = llama_get_model(cparams.ctx_other)->w_scales.get_exact(w);
+    }
+    if (s == nullptr && w_base != w) {
+        s = w_scales ? w_scales->get_exact(w_base) : nullptr;
+        if (s == nullptr && cparams.ctx_other) {
+            s = llama_get_model(cparams.ctx_other)->w_scales.get_exact(w_base);
+        }
+        from_base = (s != nullptr);
+    } else if (s == nullptr && w != nullptr && w->view_src != nullptr) {
+        s = w_scales ? w_scales->get_exact(w->view_src) : nullptr;
+        if (s == nullptr && cparams.ctx_other) {
+            s = llama_get_model(cparams.ctx_other)->w_scales.get_exact(w->view_src);
+        }
+        from_view_src = (s != nullptr);
+    }
+    if (s != nullptr && from_base && !ggml_is_scalar(s)) {
+        if (ggml_is_vector(s) && ggml_blck_size(s->type) == 1 &&
+            s->ne[0] == w_base->ne[1] && w->nb[1] > 0) {
+            const size_t row_off = (size_t) (w->view_offs / w->nb[1]);
+            if (row_off <= (size_t) s->ne[0] && (size_t) w->ne[1] <= (size_t) s->ne[0] - row_off) {
+                return ggml_view_1d(ctx0, s, w->ne[1], row_off * s->nb[0]);
+            }
+        }
+        // Only scalar or matching per-row vector scales are supported for views of a weight.
+        GGML_ASSERT(ggml_is_scalar(s));
+    } else if (s != nullptr && from_view_src) {
+        // Non-row-slice views (e.g. 3D slices or reshapes) can only inherit scalar scales.
+        GGML_ASSERT(ggml_is_scalar(s));
     }
     return s;
 }
 
 ggml_tensor * llm_graph_context::get_input_scale(const ggml_tensor * w) const {
-    ggml_tensor * s = w_scales ? w_scales->get_input(w) : nullptr;
-    // weights shared from the target model
+    bool from_view_src = false;
+    ggml_tensor * s = w_scales ? w_scales->get_input_exact(w) : nullptr;
     if (s == nullptr && cparams.ctx_other) {
-        s = llama_get_model(cparams.ctx_other)->w_scales.get_input(w);
+        s = llama_get_model(cparams.ctx_other)->w_scales.get_input_exact(w);
+    }
+    if (s == nullptr && w != nullptr && w->view_src != nullptr) {
+        s = w_scales ? w_scales->get_input_exact(w->view_src) : nullptr;
+        if (s == nullptr && cparams.ctx_other) {
+            s = llama_get_model(cparams.ctx_other)->w_scales.get_input_exact(w->view_src);
+        }
+        from_view_src = (s != nullptr);
+    }
+    if (from_view_src) {
+        GGML_ASSERT(s == nullptr || ggml_is_scalar(s));
     }
     return s;
 }
@@ -2044,13 +2112,7 @@ ggml_tensor * llm_graph_context::build_lora_mm(
     if (can_cap_target_lm_head(w)) {
         vocab_cap = target_vocab_cap(n_vocab_full);
     } else if (can_cap_draft_lm_head(w)) {
-        vocab_cap = draft_vocab_cap(n_vocab_full);
-        if (vocab_cap == 0 && n_vocab_full > 32768) {
-            const char * vs_env = std::getenv("SANDRUNE_VOCAB_SHORTLIST");
-            if (vs_env != nullptr && vs_env[0] == '1' && vs_env[1] == '\0') {
-                vocab_cap = 32768;
-            }
-        }
+        vocab_cap = draft_vocab_cap(n_vocab_full, 256, true);
         is_draft_cap = vocab_cap > 0;
     }
 
@@ -2097,30 +2159,43 @@ ggml_tensor * llm_graph_context::build_lora_mm(
         ggml_prec_set_acc(res, GGML_PREC_BF16);
     }
 
-    prec_policy.apply(res, w);
+    if (!prec_policy.apply(res, w) && cparams.ctx_other) {
+        llama_get_model(cparams.ctx_other)->prec_policy.apply(res, w);
+    }
 
     if (w_tail_view != nullptr) {
         ggml_tensor * tail_res = ggml_mul_mat_ext(ctx0, w_tail_view, cur_mm, get_weight_scale(w), get_input_scale(w));
         if (w->type == GGML_TYPE_NVFP4) {
             ggml_prec_set_acc(tail_res, GGML_PREC_BF16);
         }
-        prec_policy.apply(tail_res, w);
+        if (!prec_policy.apply(tail_res, w) && cparams.ctx_other) {
+            llama_get_model(cparams.ctx_other)->prec_policy.apply(tail_res, w);
+        }
         target_lm_head_tail_start = tail_start;
         target_lm_head_res        = res;
         target_lm_head_tail       = tail_res;
     }
 
+    ggml_tensor * w_base = unwrap_row_slice_view(w);
     for (const auto & lora : *loras) {
-        llama_adapter_lora_weight * lw = lora.first->get_weight(w);
+        llama_adapter_lora_weight * lw = lora.first->get_weight(w_base);
         if (lw == nullptr) {
             continue;
         }
 
         const float adapter_scale = lora.second;
         const float scale = lw->get_scale(lora.first->alpha, adapter_scale);
+        ggml_tensor * lw_b = lw->b;
+        if (w_base != w && lw_b != nullptr && lw_b->ne[1] == w_base->ne[1] && w->nb[1] > 0) {
+            const size_t row_off = (size_t) (w->view_offs / w->nb[1]);
+            if (row_off <= (size_t) lw_b->ne[1] && (size_t) w->ne[1] <= (size_t) lw_b->ne[1] - row_off) {
+                lw_b = ggml_view_2d(ctx0, lw_b, lw_b->ne[0], w->ne[1], lw_b->nb[1],
+                        row_off * lw_b->nb[1]);
+            }
+        }
 
         ggml_tensor * ab_cur = ggml_mul_mat(
-                ctx0, lw->b,
+                ctx0, lw_b,
                 ggml_mul_mat(ctx0, lw->a, cur)
                 );
 
@@ -2134,24 +2209,41 @@ ggml_tensor * llm_graph_context::build_lora_mm(
 // SP-09: floor shared with the DFlash selector path so a cap never starves top-k drafting.
 static constexpr int64_t kDraftVocabCapMin = 256;
 
-int64_t llm_graph_context::draft_vocab_cap(int64_t n_vocab_full) {
+int64_t llm_graph_context::draft_vocab_cap(
+        int64_t n_vocab_full,
+        int64_t min_cap,
+        bool    allow_shortlist_fallback) {
+    const int64_t floor_cap = std::max<int64_t>(kDraftVocabCapMin, min_cap);
     const char * env = std::getenv("SANDRUNE_DRAFT_VOCAB_LIMIT");
-    if (env == nullptr || env[0] == '\0') {
-        return 0;
-    }
-    char * endp = nullptr;
-    errno = 0;
-    const long long parsed = std::strtoll(env, &endp, 10);
-    if (endp == env || *endp != '\0' || errno != 0 || parsed < kDraftVocabCapMin || parsed >= n_vocab_full) {
-        static bool warned = false;
-        if (!warned) {
-            warned = true;
-            LLAMA_LOG_WARN("%s: ignoring SANDRUNE_DRAFT_VOCAB_LIMIT '%s' (expected %lld <= cap < %lld); full draft vocab\n",
-                    __func__, env, (long long) kDraftVocabCapMin, (long long) n_vocab_full);
+    if (env != nullptr && env[0] != '\0') {
+        bool all_digits = true;
+        for (const char * p = env; *p != '\0'; ++p) {
+            if (*p < '0' || *p > '9') {
+                all_digits = false;
+                break;
+            }
         }
-        return 0;
+        char * endp = nullptr;
+        errno = 0;
+        const long long parsed = all_digits ? std::strtoll(env, &endp, 10) : 0;
+        if (!all_digits || endp == env || *endp != '\0' || errno != 0 || parsed < floor_cap || parsed >= n_vocab_full) {
+            static std::atomic<bool> warned{false};
+            bool expected = false;
+            if (warned.compare_exchange_strong(expected, true, std::memory_order_relaxed)) {
+                LLAMA_LOG_WARN("%s: ignoring SANDRUNE_DRAFT_VOCAB_LIMIT '%s' (expected %lld <= cap < %lld); full draft vocab\n",
+                        __func__, env, (long long) floor_cap, (long long) n_vocab_full);
+            }
+            return 0;
+        }
+        return (int64_t) parsed;
     }
-    return (int64_t) parsed;
+    if (allow_shortlist_fallback && n_vocab_full > 32768 && 32768 >= floor_cap) {
+        const char * vs_env = std::getenv("SANDRUNE_VOCAB_SHORTLIST");
+        if (vs_env != nullptr && vs_env[0] == '1' && vs_env[1] == '\0') {
+            return 32768;
+        }
+    }
+    return 0;
 }
 
 ggml_tensor * llm_graph_context::build_draft_lm_head(

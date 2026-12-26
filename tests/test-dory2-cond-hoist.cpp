@@ -3,6 +3,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <random>
 #include <vector>
 
@@ -34,12 +35,19 @@ static float max_abs_diff(const std::vector<float> & a, const std::vector<float>
     if (a.size() != b.size()) return 1e30f;
     float m = 0.0f;
     for (size_t i = 0; i < a.size(); ++i) {
+        if (!std::isfinite(a[i]) || !std::isfinite(b[i])) {
+            return std::numeric_limits<float>::infinity();
+        }
         m = std::max(m, std::fabs(a[i] - b[i]));
     }
     return m;
 }
 
 int main() {
+    // Negative control: max_abs_diff must fail closed on NaN instead of returning 0.0.
+    check_true(!std::isfinite(max_abs_diff({ std::numeric_limits<float>::quiet_NaN(), 1.0f }, { 0.0f, 1.0f })),
+        "max_abs_diff fails closed on NaN");
+
     std::mt19937 rng(20261223u);
     const uint32_t n_input = 2;
     const uint32_t n_recurrent = 3;

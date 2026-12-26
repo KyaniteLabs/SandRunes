@@ -2974,6 +2974,7 @@ static void test_patch3_variable_k_build_moe_ffn(const std::vector<BackendFixtur
 
                     float max_diff = 0.0f;
                     for (size_t i = 0; i < got.size(); ++i) {
+                        CHECK(std::isfinite(got[i]) && std::isfinite(ref_out[i]));
                         max_diff = std::max(max_diff, std::fabs(got[i] - ref_out[i]));
                     }
                     // CPU runs pure FP32; Vulkan mul_mm_id (tpe > 8) uses FP16 tile inputs

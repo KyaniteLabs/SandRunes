@@ -765,6 +765,16 @@ struct llama_weight_scales {
     std::unordered_map<const ggml_tensor *, ggml_tensor *> scale;
     std::unordered_map<const ggml_tensor *, ggml_tensor *> input_scale;
 
+    ggml_tensor * get_exact(const ggml_tensor * w) const {
+        auto it = scale.find(w);
+        return it == scale.end() ? nullptr : it->second;
+    }
+
+    ggml_tensor * get_input_exact(const ggml_tensor * w) const {
+        auto it = input_scale.find(w);
+        return it == input_scale.end() ? nullptr : it->second;
+    }
+
     ggml_tensor * get(const ggml_tensor * w) const {
         auto it = scale.find(w);
         if (it == scale.end() && w->view_src) {

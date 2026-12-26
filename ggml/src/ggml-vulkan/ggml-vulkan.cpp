@@ -12855,7 +12855,13 @@ void ggml_vk_ctx_begin(vk_device& device, vk_context& subctx, bool one_time) {
     }
 }
 
-vk_context ggml_vk_get_compute_ctx(ggml_backend_vk_context * ctx) {
+vk_context ggml_vk_get_compute_ctx(ggml_backend_vk_context * ctx, bool submit_transfers) {
+    // Submit pending transfer-queue uploads first so compute work recorded below waits on them (#34002 / #35924).
+    // event_wait opts out because it accumulates waits in transfer_ctx.
+    if (submit_transfers) {
+        ggml_vk_submit_transfer_ctx(ctx);
+    }
+
     vk_context result;
     if (!ctx->compute_ctx.expired()) {
         result = ctx->compute_ctx.lock();
@@ -26577,6 +26583,93 @@ static bool ggml_vk_can_fuse_gdn_prologue(const ggml_backend_vk_context * ctx, c
     return true;
 }
 
+// Return true if any node in cgraph after node_idx other than cpy_node (and tail_view itself)
+// reads from op_node's snapshot tail (bytes >= tail_off) or from tail_view. When true, the
+// fused kernel must not elide writing the snapshot tail into op_node's own output buffer.
+static bool ggml_vk_snapshot_tail_has_other_reader(
+        const struct ggml_cgraph * cgraph,
+        int                        node_idx,
+        const ggml_tensor *        op_node,
+        const ggml_tensor *        tail_view,
+        size_t                     tail_off,
+        const ggml_tensor *        cpy_node) {
+    const auto is_pure_view_op = [](enum ggml_op op) -> bool {
+        return op == GGML_OP_VIEW || op == GGML_OP_RESHAPE || op == GGML_OP_PERMUTE || op == GGML_OP_TRANSPOSE;
+    };
+    const auto reads_tail = [&](const ggml_tensor * t) -> bool {
+        if (t == nullptr) {
+            return false;
+        }
+        if (t == tail_view) {
+            return true;
+        }
+        if (is_pure_view_op(t->op) && t->view_src == op_node) {
+            if (ggml_nelements(t) <= 0) {
+                return false;
+            }
+            const size_t max_sz = (size_t) -1;
+            const auto add_overflow = [&](size_t & acc, size_t v) -> bool {
+                if (v > max_sz - acc) {
+                    return true;
+                }
+                acc += v;
+                return false;
+            };
+            const auto mul_add_overflow = [&](size_t & acc, size_t count, size_t stride) -> bool {
+                if (count == 0 || stride == 0) {
+                    return false;
+                }
+                if (count > max_sz / stride) {
+                    return true;
+                }
+                return add_overflow(acc, count * stride);
+            };
+            const int64_t blck = ggml_blck_size(t->type);
+            size_t end_off = t->view_offs;
+            if (add_overflow(end_off, ggml_type_size(t->type))) {
+                return true;
+            }
+            if (blck > 0 && t->ne[0] > blck) {
+                if (mul_add_overflow(end_off, (size_t) ((t->ne[0] - 1) / blck), t->nb[0])) {
+                    return true;
+                }
+            }
+            for (int d = 1; d < GGML_MAX_DIMS; ++d) {
+                if (t->ne[d] > 1) {
+                    if (mul_add_overflow(end_off, (size_t) (t->ne[d] - 1), t->nb[d])) {
+                        return true;
+                    }
+                }
+            }
+            return end_off > tail_off;
+        }
+        return false;
+    };
+
+    for (int k = node_idx + 1; k < cgraph->n_nodes; ++k) {
+        const ggml_tensor * n = cgraph->nodes[k];
+        if (n == nullptr || n == tail_view || n == cpy_node) {
+            continue;
+        }
+        if (is_pure_view_op(n->op)) {
+            if (n->view_src == tail_view || n->src[0] == tail_view || reads_tail(n)) {
+                return true;
+            }
+            continue;
+        }
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            const ggml_tensor * src = n->src[s];
+            if (src == nullptr) {
+                continue;
+            }
+            if (src == op_node || reads_tail(src)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 // Mirrors Metal's GGML_METAL_FUSION_GDN_CACHE (ggml_metal_fusion_check_gdn_cache): a GATED_DELTA_NET
 // followed by (tail view nodes and) a cpy of its snapshot tail view into the recurrent cache. The gdn
 // dispatch writes the snapshots straight into the cache view and the cpy is elided. Unlike an elision
@@ -26627,9 +26720,15 @@ static bool ggml_vk_can_fuse_gdn_cache(const ggml_backend_vk_context * ctx, cons
     const ggml_tensor * src = cpy->src[0]; // gdn snapshot tail view
     const ggml_tensor * dst = cpy->src[1]; // cache view
 
-    // src must be this gdn's snapshot tail (contiguous, at the tail offset)
+    // src must be this gdn's snapshot tail (contiguous, at the tail offset) and not a graph output
     if (src->op != GGML_OP_VIEW || src->view_src != gdn ||
-        src->view_offs != tail_off || !ggml_is_contiguous(src)) {
+        src->view_offs != tail_off || !ggml_is_contiguous(src) ||
+        (src->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        return false;
+    }
+
+    // Do not elide writing the gdn snapshot tail if any later node also reads it.
+    if (ggml_vk_snapshot_tail_has_other_reader(cgraph, node_idx, gdn, src, tail_off, cpy)) {
         return false;
     }
 
@@ -29834,7 +29933,7 @@ static void ggml_backend_vk_event_wait(ggml_backend_t backend, ggml_backend_even
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
     vk_event *vkev = (vk_event *)event->context;
 
-    vk_context compute_ctx = ggml_vk_get_compute_ctx(ctx);
+    vk_context compute_ctx = ggml_vk_get_compute_ctx(ctx, false);
 
     if (vkev->has_event) {
         // Wait for latest event

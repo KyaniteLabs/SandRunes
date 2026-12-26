@@ -1574,12 +1574,18 @@ bool llama_prec_policy::apply(ggml_tensor * res, const ggml_tensor * w) const {
 
     bool applied = false;
 
-    const auto it_acc = prec_acc.find(key);
+    auto it_acc = prec_acc.find(key);
+    if (it_acc == prec_acc.end() && key->op == GGML_OP_VIEW && key->view_src != nullptr) {
+        it_acc = prec_acc.find(key->view_src);
+    }
     if (it_acc != prec_acc.end()) {
         applied |= ggml_prec_set_acc(res, it_acc->second);
     }
 
-    const auto it_src1 = prec_src1.find(key);
+    auto it_src1 = prec_src1.find(key);
+    if (it_src1 == prec_src1.end() && key->op == GGML_OP_VIEW && key->view_src != nullptr) {
+        it_src1 = prec_src1.find(key->view_src);
+    }
     if (it_src1 != prec_src1.end()) {
         applied |= ggml_prec_set_src(res, it_src1->second, 1);
     }
