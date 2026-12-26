@@ -275,6 +275,8 @@ private final class SandruneNoRedirectDelegate: NSObject, URLSessionTaskDelegate
 }
 
 public extension SandruneMeshValidator {
+    private static let sharedProbeSession: URLSession = makeEphemeralSession(delegate: SandruneNoRedirectDelegate())
+
     fileprivate static func fetchPinnedOrStreamed(resolved: ResolvedMeshEndpoint, port: Int, path: String, headers: [String: String], timeoutSeconds: TimeInterval, maxBytes: Int = 262_144) async throws -> (Int, Data) {
         if resolved.scheme == "https" && resolved.pinnedIP != resolved.canonicalHost {
             #if canImport(Network) && canImport(Security)
@@ -299,8 +301,7 @@ public extension SandruneMeshValidator {
         req.httpMethod = "GET"
         for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
         if let hh = resolved.hostHeader { req.setValue(hh, forHTTPHeaderField: "Host") }
-        let session = makeEphemeralSession(delegate: SandruneNoRedirectDelegate())
-        defer { session.invalidateAndCancel() }
+        let session = Self.sharedProbeSession
         let (body, http) = try await streamBoundedBytes(session: session, request: req, maxBytes: maxBytes)
         return (http.statusCode, body)
     }
@@ -335,8 +336,7 @@ public extension SandruneMeshValidator {
                 req.httpMethod = "GET"
                 req.setValue("application/json", forHTTPHeaderField: "Accept")
                 if let hh = resolved.hostHeader { req.setValue(hh, forHTTPHeaderField: "Host") }
-                let session = makeEphemeralSession(delegate: SandruneNoRedirectDelegate())
-                defer { session.invalidateAndCancel() }
+                let session = Self.sharedProbeSession
                 let (buf, http) = try await streamBoundedBytes(session: session, request: req, maxBytes: 262_144)
                 code = http.statusCode
                 data = buf
@@ -1061,7 +1061,7 @@ public final class SandruneRemoteChatClient: NSObject, URLSessionTaskDelegate, @
 
     public static func composeAssistantContent(reasoning: String, content: String, hitLengthLimit: Bool) -> String {
         if reasoning.isEmpty { return content }
-        if !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "<think>\n\(reasoning)\n</think>\n\(content)" }
+        if content.utf8.contains(where: { $0 > 0x20 }) { return "<think>\n\(reasoning)\n</think>\n\(content)" }
         return hitLengthLimit ? "<think>\n\(reasoning)\n</think>\n\(lengthLimitNotice)" : "<think>\n\(reasoning)\n</think>"
     }
 
@@ -1255,7 +1255,9 @@ public final class SandruneRemoteChatClient: NSObject, URLSessionTaskDelegate, @
         guard let nwPort = NWEndpoint.Port(rawValue: UInt16(port)) else { throw SandruneMeshError.invalidAddress("invalid port \(port)") }
         let tlsOpts = NWProtocolTLS.Options()
         sniHost.withCString { sec_protocol_options_set_tls_server_name(tlsOpts.securityProtocolOptions, $0) }
-        let params = NWParameters(tls: tlsOpts, tcp: NWProtocolTCP.Options())
+        let tcpOpts = NWProtocolTCP.Options()
+        tcpOpts.noDelay = true
+        let params = NWParameters(tls: tlsOpts, tcp: tcpOpts)
         params.includePeerToPeer = false
         let conn = NWConnection(host: NWEndpoint.Host(pinnedIP), port: nwPort, using: params)
         let queue = DispatchQueue(label: "com.kyanitelabs.sandrune.pinned-tls")
@@ -1276,6 +1278,61 @@ public final class SandruneRemoteChatClient: NSObject, URLSessionTaskDelegate, @
         }
     }
     #endif
+
+    private static func scanSSEChunk(
+        _ chunk: Data, lineBuffer: inout Data, totalBytes: inout Int,
+        acc: inout SSEAccumulator, t0: Date, onToken: (@MainActor @Sendable (String) -> Void)?
+    ) async throws -> Bool {
+        totalBytes += chunk.count
+        if totalBytes > maxSSETotalBytes {
+            throw SandruneMeshError.invalidResponse("SSE stream exceeded 4 MiB safety cap")
+        }
+        var cursor = chunk.startIndex
+        while cursor < chunk.endIndex {
+            if let nl = chunk[cursor...].firstIndex(of: 0x0A) {
+                let segment = chunk[cursor..<nl]
+                let pendingLen = lineBuffer.count + segment.count
+                if pendingLen > maxSSELineBytes {
+                    let hasTrailingCR = segment.isEmpty ? (lineBuffer.last == 0x0D) : (segment.last == 0x0D)
+                    if (hasTrailingCR ? pendingLen - 1 : pendingLen) > maxSSELineBytes {
+                        throw SandruneMeshError.invalidResponse("SSE line exceeded 64 KiB safety cap")
+                    }
+                }
+                let lineData: Data
+                if lineBuffer.isEmpty {
+                    lineData = (segment.last == 0x0D) ? Data(segment.dropLast()) : Data(segment)
+                } else {
+                    lineBuffer.append(segment)
+                    lineData = (lineBuffer.last == 0x0D) ? lineBuffer.dropLast() : lineBuffer
+                }
+                lineBuffer.removeAll(keepingCapacity: true)
+                if let line = String(data: lineData, encoding: .utf8), let delta = SandruneSSEDelta.parse(line: line) {
+                    if delta.isDone { return true }
+                    await acc.apply(delta, t0: t0, onToken: onToken)
+                }
+                cursor = chunk.index(after: nl)
+            } else {
+                lineBuffer.append(chunk[cursor...])
+                if ((lineBuffer.last == 0x0D) ? lineBuffer.count - 1 : lineBuffer.count) > maxSSELineBytes {
+                    throw SandruneMeshError.invalidResponse("SSE line exceeded 64 KiB safety cap")
+                }
+                break
+            }
+        }
+        return false
+    }
+
+    private static func flushSSETail(_ lineBuffer: inout Data, acc: inout SSEAccumulator, t0: Date) async throws {
+        if lineBuffer.count > maxSSELineBytes {
+            throw SandruneMeshError.invalidResponse("SSE line exceeded 64 KiB safety cap")
+        }
+        if !lineBuffer.isEmpty {
+            let trimmed: Data = (lineBuffer.last == 0x0D) ? lineBuffer.dropLast() : lineBuffer
+            if let line = String(data: trimmed, encoding: .utf8), let delta = SandruneSSEDelta.parse(line: line), !delta.isDone {
+                await acc.apply(delta, t0: t0, onToken: nil)
+            }
+        }
+    }
 
     public func generate(peer: SandruneMeshPeer, token: String? = nil, draft: String, history: [SandruneChatMessage], maxTokens: Int32, temperature: Float? = nil, topP: Float? = nil, onToken: (@MainActor @Sendable (String) -> Void)? = nil) async throws -> (output: String, timing: SandruneReplyTiming) {
         guard peer.role != .clientOnly else { throw SandruneMeshError.peerUnavailable("client-only node: \(peer.name)") }
@@ -1304,35 +1361,10 @@ public final class SandruneRemoteChatClient: NSObject, URLSessionTaskDelegate, @
                 throw SandruneMeshError.httpStatus(code, HTTPURLResponse.localizedString(forStatusCode: code))
             }
             var acc = SSEAccumulator()
-            var sseLine = Data()
-            var totalSSEBytes = 0
-            var sawDone = false
-            for byte in respBody {
-                totalSSEBytes += 1
-                if totalSSEBytes > Self.maxSSETotalBytes { throw SandruneMeshError.invalidResponse("SSE stream exceeded 4 MiB safety cap") }
-                if byte == 0x0A {
-                    let trimmed: Data = (sseLine.last == 0x0D) ? sseLine.dropLast() : sseLine
-                    sseLine.removeAll(keepingCapacity: true)
-                    if let line = String(data: trimmed, encoding: .utf8), let delta = SandruneSSEDelta.parse(line: line) {
-                        if delta.isDone {
-                            sawDone = true
-                            break
-                        }
-                        await acc.apply(delta, t0: t0, onToken: onToken)
-                    }
-                } else {
-                    sseLine.append(byte)
-                    if ((sseLine.last == 0x0D) ? sseLine.count - 1 : sseLine.count) > Self.maxSSELineBytes {
-                        throw SandruneMeshError.invalidResponse("SSE line exceeded 64 KiB safety cap")
-                    }
-                }
-            }
-            if !sawDone && !sseLine.isEmpty {
-                let trimmed: Data = (sseLine.last == 0x0D) ? sseLine.dropLast() : sseLine
-                if let line = String(data: trimmed, encoding: .utf8), let delta = SandruneSSEDelta.parse(line: line), !delta.isDone {
-                    await acc.apply(delta, t0: t0, onToken: nil)
-                }
-            }
+            var lineBuffer = Data()
+            var totalBytes = 0
+            let done = try await Self.scanSSEChunk(respBody, lineBuffer: &lineBuffer, totalBytes: &totalBytes, acc: &acc, t0: t0, onToken: onToken)
+            if !done { try await Self.flushSSETail(&lineBuffer, acc: &acc, t0: t0) }
             return acc.finalize(t0: t0, useElapsedForFallbackDecode: true)
             #else
             throw SandruneMeshError.invalidAddress("pinned HTTPS requires Network framework")
@@ -1367,62 +1399,13 @@ public final class SandruneRemoteChatClient: NSObject, URLSessionTaskDelegate, @
         var totalBytes = 0
         var done = false
         for try await chunk in chunks {
-            totalBytes += chunk.count
-            if totalBytes > Self.maxSSETotalBytes {
-                streamTask.cancel()
-                throw SandruneMeshError.invalidResponse("SSE stream exceeded 4 MiB safety cap")
-            }
-            var cursor = chunk.startIndex
-            while cursor < chunk.endIndex {
-                if let nl = chunk[cursor...].firstIndex(of: 0x0A) {
-                    let segment = chunk[cursor..<nl]
-                    let pendingLen = lineBuffer.count + segment.count
-                    if pendingLen > Self.maxSSELineBytes {
-                        let hasTrailingCR = segment.isEmpty ? (lineBuffer.last == 0x0D) : (segment.last == 0x0D)
-                        if (hasTrailingCR ? pendingLen - 1 : pendingLen) > Self.maxSSELineBytes {
-                            streamTask.cancel()
-                            throw SandruneMeshError.invalidResponse("SSE line exceeded 64 KiB safety cap")
-                        }
-                    }
-                    let lineData: Data
-                    if lineBuffer.isEmpty {
-                        lineData = (segment.last == 0x0D) ? Data(segment.dropLast()) : Data(segment)
-                    } else {
-                        lineBuffer.append(segment)
-                        lineData = (lineBuffer.last == 0x0D) ? lineBuffer.dropLast() : lineBuffer
-                    }
-                    lineBuffer.removeAll(keepingCapacity: true)
-                    if let line = String(data: lineData, encoding: .utf8), let delta = SandruneSSEDelta.parse(line: line) {
-                        if delta.isDone {
-                            done = true
-                            break
-                        }
-                        await acc.apply(delta, t0: t0, onToken: onToken)
-                    }
-                    cursor = chunk.index(after: nl)
-                } else {
-                    lineBuffer.append(chunk[cursor...])
-                    if ((lineBuffer.last == 0x0D) ? lineBuffer.count - 1 : lineBuffer.count) > Self.maxSSELineBytes {
-                        streamTask.cancel()
-                        throw SandruneMeshError.invalidResponse("SSE line exceeded 64 KiB safety cap")
-                    }
-                    break
-                }
-            }
-            if done {
+            if try await Self.scanSSEChunk(chunk, lineBuffer: &lineBuffer, totalBytes: &totalBytes, acc: &acc, t0: t0, onToken: onToken) {
+                done = true
                 streamTask.cancel()
                 break
             }
         }
-        if !done && lineBuffer.count > Self.maxSSELineBytes {
-            throw SandruneMeshError.invalidResponse("SSE line exceeded 64 KiB safety cap")
-        }
-        if !done && !lineBuffer.isEmpty {
-            let trimmed: Data = (lineBuffer.last == 0x0D) ? lineBuffer.dropLast() : lineBuffer
-            if let line = String(data: trimmed, encoding: .utf8), let delta = SandruneSSEDelta.parse(line: line), !delta.isDone {
-                await acc.apply(delta, t0: t0, onToken: nil)
-            }
-        }
+        if !done { try await Self.flushSSETail(&lineBuffer, acc: &acc, t0: t0) }
         return acc.finalize(t0: t0, useElapsedForFallbackDecode: false)
     }
 }

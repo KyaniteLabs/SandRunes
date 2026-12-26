@@ -209,6 +209,22 @@ inline sandrune_mobile_tune_plan_t sandrune_mobile_autotune(
     return p;
 }
 
+inline size_t sandrune_mobile_lcp_reuse(
+    const int32_t * prev,
+    size_t          prev_n,
+    const int32_t * cur,
+    size_t          cur_n) {
+    if (!prev || !cur || prev_n == 0U || cur_n <= 1U) {
+        return 0U;
+    }
+    const size_t limit = std::min(prev_n, cur_n - 1U);
+    size_t lcp = 0U;
+    while (lcp < limit && prev[lcp] == cur[lcp]) {
+        ++lcp;
+    }
+    return lcp;
+}
+
 inline int sandrune_mobile_format_plan_summary(
     const sandrune_mobile_tune_plan_t & p,
     char                              * buf,
