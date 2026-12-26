@@ -367,6 +367,14 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
 
     ggml_tensor * state = nullptr; // [R, n_blocks]
 
+    // When a d2t export also applies softcap after bias, keep excluded non-d2t rows at strict -INFINITY.
+    ggml_tensor * d2t_mask = nullptr;
+    if (model.d2t && softcap > 0.0f) {
+        ggml_tensor * mask_base = ggml_fill(ctx0, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, n_vocab, 1), -INFINITY);
+        ggml_tensor * mask_zero = ggml_fill(ctx0, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, model.d2t->ne[0], 1), 0.0f);
+        d2t_mask = ggml_reshape_2d(ctx0, ggml_set_rows(ctx0, mask_base, mask_zero, ggml_reshape_3d(ctx0, model.d2t, model.d2t->ne[0], 1, 1)), n_vocab, 1);
+    }
+
     // TODO: without rnn_state the in-graph chain is greedy (argmax); sampling params affect only the final
     //       token pick, not the Markov conditioning path
     for (int64_t i = i_draft_beg; i < block_drafts; ++i) {
@@ -417,6 +425,9 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
         ggml_tensor * col    = ggml_add(ctx0, base_i, bias);
         if (softcap > 0.0f) {
             col = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, col, 1.0f/softcap)), softcap);
+            if (d2t_mask) {
+                col = ggml_add(ctx0, col, d2t_mask);
+            }
         }
 
         cat = cat ? ggml_concat(ctx0, cat, col, 1) : col;

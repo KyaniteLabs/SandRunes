@@ -468,16 +468,7 @@ void llama_model_inkling2::graph::build_output(ggml_tensor * cur, const std::vec
     int64_t draft_cap = 0;
     if ((cparams.is_draft || cparams.ctx_other != nullptr) && !kloop_probe_masked && !model.d2t) {
         const int64_t n_unpadded = (int64_t) hparams.n_vocab_unpadded;
-        draft_cap = draft_vocab_cap(n_unpadded);
-        if (draft_cap == 0 && n_unpadded > 32768) {
-            const char * vs_env = std::getenv("SANDRUNE_VOCAB_SHORTLIST");
-            if (vs_env != nullptr && vs_env[0] == '1' && vs_env[1] == '\0') {
-                draft_cap = 32768;
-            }
-        }
-        if (draft_cap >= n_unpadded || draft_cap >= model.output->ne[1]) {
-            draft_cap = 0;
-        }
+        draft_cap = draft_vocab_cap(std::min<int64_t>(n_unpadded, model.output->ne[1]), 256, true);
     }
 
     if (draft_cap > 0) {

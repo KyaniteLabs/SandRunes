@@ -259,7 +259,7 @@ void load_seq_state(llama_context * ctx, llama_seq_id seq_id, const std::vector<
 }
 
 llama_token argmax_tok(const float * logits, int32_t n_vocab) {
-    if (n_vocab <= 0 || !std::isfinite(logits[0])) {
+    if (logits == nullptr || n_vocab <= 0 || !std::isfinite(logits[0])) {
         return -1;
     }
     llama_token best = 0;

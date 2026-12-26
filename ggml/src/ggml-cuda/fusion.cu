@@ -431,14 +431,38 @@ static bool ggml_cuda_snapshot_tail_has_other_reader(
             if (ggml_nelements(t) <= 0) {
                 return false;
             }
+            const size_t max_sz = (size_t) -1;
+            const auto add_overflow = [&](size_t & acc, size_t v) -> bool {
+                if (v > max_sz - acc) {
+                    return true;
+                }
+                acc += v;
+                return false;
+            };
+            const auto mul_add_overflow = [&](size_t & acc, size_t count, size_t stride) -> bool {
+                if (count == 0 || stride == 0) {
+                    return false;
+                }
+                if (count > max_sz / stride) {
+                    return true;
+                }
+                return add_overflow(acc, count * stride);
+            };
             const int64_t blck = ggml_blck_size(t->type);
-            size_t end_off = t->view_offs + ggml_type_size(t->type);
+            size_t end_off = t->view_offs;
+            if (add_overflow(end_off, ggml_type_size(t->type))) {
+                return true;
+            }
             if (blck > 0 && t->ne[0] > blck) {
-                end_off += (size_t) ((t->ne[0] - 1) / blck) * t->nb[0];
+                if (mul_add_overflow(end_off, (size_t) ((t->ne[0] - 1) / blck), t->nb[0])) {
+                    return true;
+                }
             }
             for (int d = 1; d < GGML_MAX_DIMS; ++d) {
                 if (t->ne[d] > 1) {
-                    end_off += (size_t) (t->ne[d] - 1) * t->nb[d];
+                    if (mul_add_overflow(end_off, (size_t) (t->ne[d] - 1), t->nb[d])) {
+                        return true;
+                    }
                 }
             }
             return end_off > tail_off;

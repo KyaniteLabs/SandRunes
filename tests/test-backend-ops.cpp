@@ -6422,8 +6422,8 @@ struct test_gdn_cache_fusion : public test_case {
             return new_state;
         }
         if (out_mode == 4) {
-            // non-contiguous strided view whose logical nbytes <= tail_off but second row reads tail_off:
-            // fusion must NOT elide writing result tail
+            // non-contiguous strided view whose contiguous payload (256 B) <= tail_off (2048 B)
+            // while row 1 reads at tail_off: fusion must NOT elide writing result tail
             const size_t tail_off = (size_t) S_v * H * n_seq_tokens * n_seqs * sizeof(float);
             ggml_tensor * strided = ggml_view_2d(ctx, result, S_v, 2, tail_off, 0);
             ggml_tensor * out = ggml_cont(ctx, strided);

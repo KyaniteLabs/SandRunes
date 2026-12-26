@@ -569,20 +569,7 @@ ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
     int64_t draft_vocab_limit = 0;
     if (!model.d2t) {
         const int64_t min_k = std::max<int64_t>(256, (int64_t) hparams.dflash_selector_top_k);
-        const char * env_lim = std::getenv("SANDRUNE_DRAFT_VOCAB_LIMIT");
-        if (env_lim && env_lim[0] != '\0') {
-            char * endp = nullptr;
-            const long long parsed = std::strtoll(env_lim, &endp, 10);
-            if (endp != env_lim && *endp == '\0' && parsed >= min_k && parsed < n_vocab_full && parsed < output->ne[1]) {
-                draft_vocab_limit = (int64_t) parsed;
-            }
-        }
-        if (draft_vocab_limit == 0 && n_vocab_full > 32768) {
-            const char * vs_env = std::getenv("SANDRUNE_VOCAB_SHORTLIST");
-            if (vs_env && vs_env[0] == '1' && vs_env[1] == '\0' && 32768 >= min_k && 32768 < output->ne[1]) {
-                draft_vocab_limit = 32768;
-            }
-        }
+        draft_vocab_limit = draft_vocab_cap(std::min<int64_t>(n_vocab_full, output->ne[1]), min_k, true);
     }
 
     // When DSpark's Markov head runs next, defer the -INFINITY tail pad so DSpark slices w2

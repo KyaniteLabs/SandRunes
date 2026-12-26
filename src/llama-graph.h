@@ -1388,8 +1388,11 @@ struct llm_graph_context {
               ggml_tensor * cur) const;
 
     // SP-09: opt-in lossless draft LM-head vocab tail cap (SANDRUNE_DRAFT_VOCAB_LIMIT, off unless set).
-    // Returns 0 when unset or invalid; a valid cap is in [256, n_vocab_full).
-    static int64_t draft_vocab_cap(int64_t n_vocab_full);
+    // Returns 0 when unset or invalid (never falls through to SANDRUNE_VOCAB_SHORTLIST on invalid explicit value).
+    static int64_t draft_vocab_cap(
+            int64_t n_vocab_full,
+            int64_t min_cap = 256,
+            bool    allow_shortlist_fallback = false);
 
     // build_lora_mm over the first `vocab_cap` rows of `output` (a frequency-sorted LM head), padded back to
     // output->ne[1] so downstream consumers see the full-vocab shape; falls back to build_lora_mm when cap == 0.
