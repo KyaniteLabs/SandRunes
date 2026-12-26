@@ -338,6 +338,10 @@ static double nmse(const float * a, const float * b, size_t n) {
         mse_a_0 += a_i * a_i;
     }
 
+    if (n > 0 && mse_a_b == 0.0 && mse_a_0 == 0.0) {
+        return 0.0;
+    }
+
     return mse_a_b / mse_a_0;
 }
 
@@ -1621,7 +1625,7 @@ struct test_case {
             }
 
             double err = ud->tc->err(f1.data(), f2.data(), f1.size());
-            if (err > ud->tc->max_err(ud->backend1)) {
+            if (!f1.empty() && !(err <= ud->tc->max_err(ud->backend1))) {
                 printf("[%s] ERR = %.9f > %.9f ", ggml_op_desc(t1), err, ud->tc->max_err(ud->backend1));
                 //for (int i = 0; i < (int) f1.size(); i++) {
                 //    printf("%5d %9.6f %9.6f, diff = %9.6f\n", i, f1[i], f2[i], f1[i] - f2[i]);
@@ -6407,14 +6411,14 @@ struct test_gdn_cache_fusion : public test_case {
 
         if (out_mode == 0) {
             // expose the cache through a second view so the cpy itself is not the graph output
-            return ggml_view_1d(ctx, ssm_states, 0, D * n_seqs * n_written);
+            return ggml_view_1d(ctx, ssm_states, D * n_seqs * n_written, 0);
         }
         if (out_mode == 2) {
             // second reader of the gdn snapshot tail: fusion must NOT elide writing result tail
             ggml_tensor * ssm_states_2 = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, D, n_seqs, n_written);
             ggml_set_name(ssm_states_2, "ssm_states_2");
             ggml_build_forward_expand(gf, ggml_cpy(ctx, new_state, ssm_states_2));
-            return ggml_view_1d(ctx, ssm_states_2, 0, D * n_seqs * n_written);
+            return ggml_view_1d(ctx, ssm_states_2, D * n_seqs * n_written, 0);
         }
         if (out_mode == 3) {
             // tail view itself is a graph output: fusion must NOT elide writing result tail

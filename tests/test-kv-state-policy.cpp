@@ -59,9 +59,18 @@ static std::vector<llama_token> tokenize_prompt(const llama_vocab * vocab, const
 }
 
 static int32_t argmax_logits(const float * logits, int32_t n_vocab) {
+    if (!logits || n_vocab <= 0) {
+        return -1;
+    }
     int32_t best = 0;
     float best_v = logits[0];
+    if (!std::isfinite(best_v)) {
+        return -1;
+    }
     for (int32_t i = 1; i < n_vocab; ++i) {
+        if (!std::isfinite(logits[i])) {
+            return -1;
+        }
         if (logits[i] > best_v) {
             best_v = logits[i];
             best = i;
@@ -117,7 +126,11 @@ static bool run_continuation(
         if (!logits) {
             return false;
         }
-        out.pred_tokens.push_back(argmax_logits(logits, n_vocab));
+        const int32_t pred_tok = argmax_logits(logits, n_vocab);
+        if (pred_tok < 0) {
+            return false;
+        }
+        out.pred_tokens.push_back(pred_tok);
         if (s + 1 == forced_inputs.size()) {
             out.last_logits.assign(logits, logits + n_vocab);
         }
@@ -147,6 +160,9 @@ static bool generate_reference_continuation(
             return false;
         }
         const int32_t next_tok = argmax_logits(logits, n_vocab);
+        if (next_tok < 0) {
+            return false;
+        }
         out.pred_tokens.push_back(next_tok);
         if (s + 1 == n_steps) {
             out.last_logits.assign(logits, logits + n_vocab);

@@ -1945,10 +1945,13 @@ ggml_tensor * llm_graph_context::build_cvec(
 
 static const ggml_tensor * unwrap_row_slice_view(const ggml_tensor * w) {
     if (w != nullptr && w->op == GGML_OP_VIEW && w->view_src != nullptr &&
+        w->type == w->view_src->type &&
         w->ne[0] == w->view_src->ne[0] && w->ne[2] == 1 && w->ne[3] == 1 &&
         w->view_src->ne[2] == 1 && w->view_src->ne[3] == 1 &&
+        w->nb[0] == w->view_src->nb[0] &&
         w->nb[1] == w->view_src->nb[1] &&
-        (w->nb[1] == 0 || w->view_offs % w->nb[1] == 0)) {
+        ((w->nb[1] == 0 && w->view_offs == 0) ||
+         (w->nb[1] > 0 && w->view_offs % w->nb[1] == 0))) {
         return w->view_src;
     }
     return w;
@@ -2034,6 +2037,7 @@ ggml_tensor * llm_graph_context::build_rope_indexer(ggml_tensor * cur, ggml_tens
 ggml_tensor * llm_graph_context::get_weight_scale(const ggml_tensor * w) const {
     const ggml_tensor * w_base = unwrap_row_slice_view(w);
     bool from_base = false;
+    bool from_view_src = false;
     ggml_tensor * s = w_scales ? w_scales->get_exact(w) : nullptr;
     if (s == nullptr && cparams.ctx_other) {
         s = llama_get_model(cparams.ctx_other)->w_scales.get_exact(w);
@@ -2044,6 +2048,12 @@ ggml_tensor * llm_graph_context::get_weight_scale(const ggml_tensor * w) const {
             s = llama_get_model(cparams.ctx_other)->w_scales.get_exact(w_base);
         }
         from_base = (s != nullptr);
+    } else if (s == nullptr && w != nullptr && w->view_src != nullptr) {
+        s = w_scales ? w_scales->get_exact(w->view_src) : nullptr;
+        if (s == nullptr && cparams.ctx_other) {
+            s = llama_get_model(cparams.ctx_other)->w_scales.get_exact(w->view_src);
+        }
+        from_view_src = (s != nullptr);
     }
     if (s != nullptr && from_base && !ggml_is_scalar(s)) {
         if (ggml_is_vector(s) && ggml_blck_size(s->type) == 1 &&
@@ -2055,25 +2065,27 @@ ggml_tensor * llm_graph_context::get_weight_scale(const ggml_tensor * w) const {
         }
         // Only scalar or matching per-row vector scales are supported for views of a weight.
         GGML_ASSERT(ggml_is_scalar(s));
+    } else if (s != nullptr && from_view_src) {
+        // Non-row-slice views (e.g. 3D slices or reshapes) can only inherit scalar scales.
+        GGML_ASSERT(ggml_is_scalar(s));
     }
     return s;
 }
 
 ggml_tensor * llm_graph_context::get_input_scale(const ggml_tensor * w) const {
-    const ggml_tensor * w_base = unwrap_row_slice_view(w);
-    bool from_base = false;
+    bool from_view_src = false;
     ggml_tensor * s = w_scales ? w_scales->get_input_exact(w) : nullptr;
     if (s == nullptr && cparams.ctx_other) {
         s = llama_get_model(cparams.ctx_other)->w_scales.get_input_exact(w);
     }
-    if (s == nullptr && w_base != w) {
-        s = w_scales ? w_scales->get_input_exact(w_base) : nullptr;
+    if (s == nullptr && w != nullptr && w->view_src != nullptr) {
+        s = w_scales ? w_scales->get_input_exact(w->view_src) : nullptr;
         if (s == nullptr && cparams.ctx_other) {
-            s = llama_get_model(cparams.ctx_other)->w_scales.get_input_exact(w_base);
+            s = llama_get_model(cparams.ctx_other)->w_scales.get_input_exact(w->view_src);
         }
-        from_base = (s != nullptr);
+        from_view_src = (s != nullptr);
     }
-    if (from_base) {
+    if (from_view_src) {
         GGML_ASSERT(s == nullptr || ggml_is_scalar(s));
     }
     return s;
@@ -2175,8 +2187,11 @@ ggml_tensor * llm_graph_context::build_lora_mm(
         const float scale = lw->get_scale(lora.first->alpha, adapter_scale);
         ggml_tensor * lw_b = lw->b;
         if (w_base != w && lw_b != nullptr && lw_b->ne[1] == w_base->ne[1] && w->nb[1] > 0) {
-            lw_b = ggml_view_2d(ctx0, lw_b, lw_b->ne[0], w->ne[1], lw_b->nb[1],
-                    (size_t) (w->view_offs / w->nb[1]) * lw_b->nb[1]);
+            const size_t row_off = (size_t) (w->view_offs / w->nb[1]);
+            if (row_off <= (size_t) lw_b->ne[1] && (size_t) w->ne[1] <= (size_t) lw_b->ne[1] - row_off) {
+                lw_b = ggml_view_2d(ctx0, lw_b, lw_b->ne[0], w->ne[1], lw_b->nb[1],
+                        row_off * lw_b->nb[1]);
+            }
         }
 
         ggml_tensor * ab_cur = ggml_mul_mat(
