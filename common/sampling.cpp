@@ -125,6 +125,9 @@ struct common_sampler {
     // for rejection sampling; independent of the draft, or the target distribution is not preserved
     std::mt19937 rng;
 
+    // true when sampling reduces to pure argmax with no probabilities, grammar, budget, penalties, dry, or logit bias
+    bool is_pure_greedy = false;
+
     void reset() {
         prev.clear();
 
@@ -427,6 +430,41 @@ struct common_sampler * common_sampler_init(
         llama_sampler_chain_add(chain, smpl);
     }
 
+    bool is_pure_greedy = (grmr == nullptr && rbudget == nullptr && params.n_probs == 0 && params.mirostat == 0);
+    bool has_greedy_op  = false;
+    if (is_pure_greedy) {
+        const int n_smpl = llama_sampler_chain_n(chain);
+        for (int i = 0; i < n_smpl; ++i) {
+            const char * name = llama_sampler_name(llama_sampler_chain_get(chain, i));
+            if (!name || name[0] == '?') {
+                continue;
+            }
+            if (std::strcmp(name, "greedy") == 0) {
+                has_greedy_op = true;
+            } else if (std::strcmp(name, "temp-ext") == 0) {
+                if (params.temp <= 0.0f && params.dynatemp_range <= 0.0f) {
+                    has_greedy_op = true;
+                } else if (!has_greedy_op) {
+                    is_pure_greedy = false;
+                    break;
+                }
+            } else if (std::strcmp(name, "top-k") == 0) {
+                if (params.top_k == 1) {
+                    has_greedy_op = true;
+                } else {
+                    is_pure_greedy = false;
+                    break;
+                }
+            } else if (std::strcmp(name, "dist") == 0 && has_greedy_op) {
+                continue;
+            } else {
+                is_pure_greedy = false;
+                break;
+            }
+        }
+        is_pure_greedy = is_pure_greedy && has_greedy_op;
+    }
+
     if (grmr && params.backend_sampling) {
         LOG_WRN("%s: backend sampling is not compatible with grammar, disabling\n", __func__);
 
@@ -449,6 +487,7 @@ struct common_sampler * common_sampler_init(
         /* .cur_p   = */ {},
         // mix it, the chain and the draft are seeded from this one too
         /* .rng     = */ std::mt19937(llama_sampler_get_seed(chain) ^ 0x9e3779b9u),
+        /* .is_pure_greedy = */ is_pure_greedy,
     };
 
     return result;
@@ -537,6 +576,7 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
         /* .cur     = */ gsmpl->cur,
         /* .cur_p   = */ gsmpl->cur_p,
         /* .rng     = */ gsmpl->rng,
+        /* .is_pure_greedy = */ gsmpl->is_pure_greedy,
     };
 }
 
@@ -558,6 +598,7 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
     dst->cur_p      = src->cur_p;
     dst->cur_p.data = src->cur_p.data ? dst->cur.data() : nullptr; // re-point to dst's buffer
     dst->rng        = src->rng;
+    dst->is_pure_greedy = src->is_pure_greedy;
     dst->t_total_us = src->t_total_us;
 }
 
@@ -630,12 +671,65 @@ static llama_token common_sampler_sample_impl(struct common_sampler * gsmpl, str
     auto & chain = gsmpl->chain;
     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
 
+    const llama_token backend_id = llama_get_sampled_token_ith(ctx, idx);
+
+    if (backend_id == LLAMA_TOKEN_NULL && gsmpl->is_pure_greedy) {
+        const float *       sampled_probs  = llama_get_sampled_probs_ith     (ctx, idx);
+        const float *       sampled_logits = llama_get_sampled_logits_ith    (ctx, idx);
+        const llama_token * sampled_ids    = llama_get_sampled_candidates_ith(ctx, idx);
+
+        llama_token best_id    = LLAMA_TOKEN_NULL;
+        float       best_logit = -INFINITY;
+        float       best_prob  = 0.0f;
+
+        if (sampled_probs || sampled_logits) {
+            const uint32_t count = sampled_probs
+                ? llama_get_sampled_probs_count_ith(ctx, idx)
+                : llama_get_sampled_logits_count_ith(ctx, idx);
+            if (count > 0) {
+                size_t best_i = 0;
+                best_logit = sampled_logits[0];
+                for (uint32_t i = 1; i < count; ++i) {
+                    if (sampled_logits[i] > best_logit) {
+                        best_i     = i;
+                        best_logit = sampled_logits[i];
+                    }
+                }
+                best_id   = sampled_ids[best_i];
+                best_prob = sampled_probs ? sampled_probs[best_i] : 0.0f;
+            }
+        } else {
+            const auto * logits = llama_get_logits_ith(ctx, idx);
+            GGML_ASSERT(logits != nullptr);
+            const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx));
+            const int n_vocab = llama_vocab_n_tokens(vocab);
+            if (n_vocab > 0) {
+                llama_token best_i = 0;
+                best_logit = logits[0];
+                for (llama_token i = 1; i < n_vocab; ++i) {
+                    if (logits[i] > best_logit) {
+                        best_i     = i;
+                        best_logit = logits[i];
+                    }
+                }
+                best_id = best_i;
+            }
+        }
+
+        if (best_id != LLAMA_TOKEN_NULL) {
+            gsmpl->cur.resize(1);
+            gsmpl->cur[0] = llama_token_data{best_id, best_logit, best_prob};
+            cur_p = { gsmpl->cur.data(), 1, 0, true };
+            return best_id;
+        }
+    }
+
     gsmpl->set_logits(ctx, idx);
 
     // Check if a backend sampler has already sampled a token in which case we
     // return that token id directly.
     {
-        id = llama_get_sampled_token_ith(ctx, idx);
+        id = backend_id;
 
         if (id != LLAMA_TOKEN_NULL) {
             LOG_DBG("%s: Backend sampler selected token: '%d'. Will not run any CPU samplers\n", __func__, id);

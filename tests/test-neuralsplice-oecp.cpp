@@ -208,6 +208,46 @@ static void test_abi_and_vectors() {
 
     const char * crc_vec = "123456789";
     CHECK(oecp_crc32(0u, reinterpret_cast<const uint8_t *>(crc_vec), 9u) == 0xcbf43926u);
+    CHECK(oecp_crc32(0u, nullptr, 0u) == 0u);
+    CHECK(oecp_crc32(0x12345678u, reinterpret_cast<const uint8_t *>(crc_vec), 0u) == 0x12345678u);
+
+    // Incremental chaining and large unaligned buffer vs bitwise reference CRC-32.
+    auto ref_crc32 = [](uint32_t init_crc, const uint8_t * data, size_t len) -> uint32_t {
+        uint32_t crc = init_crc ^ 0xFFFFFFFFu;
+        for (size_t i = 0; i < len; ++i) {
+            crc ^= (uint32_t)data[i];
+            for (int b = 0; b < 8; ++b) {
+                const uint32_t mask = (uint32_t)-(int32_t)(crc & 1u);
+                crc = (crc >> 1) ^ (0xEDB88320u & mask);
+            }
+        }
+        return crc ^ 0xFFFFFFFFu;
+    };
+    uint32_t inc_crc = 0u;
+    for (size_t i = 0; i < 9u; ++i) {
+        inc_crc = oecp_crc32(inc_crc, reinterpret_cast<const uint8_t *>(crc_vec + i), 1u);
+    }
+    CHECK(inc_crc == 0xcbf43926u);
+
+    std::vector<uint8_t> big(65536u + 13u);
+    for (size_t i = 0; i < big.size(); ++i) {
+        big[i] = (uint8_t)((i * 131u + 17u) & 0xFFu);
+    }
+    CHECK(oecp_crc32(0u, big.data(), big.size()) == ref_crc32(0u, big.data(), big.size()));
+    CHECK(oecp_crc32(0u, big.data() + 3u, big.size() - 6u) == ref_crc32(0u, big.data() + 3u, big.size() - 6u));
+    uint32_t split_crc = oecp_crc32(0u, big.data(), 1003u);
+    split_crc = oecp_crc32(split_crc, big.data() + 1003u, 33333u);
+    split_crc = oecp_crc32(split_crc, big.data() + 34336u, big.size() - 34336u);
+    CHECK(split_crc == ref_crc32(0u, big.data(), big.size()));
+
+    // Multi-block SHA-256 fingerprint determinism (> 64 bytes input).
+    std::vector<uint32_t> many_eos(12), many_probe(40);
+    for (size_t i = 0; i < many_eos.size(); ++i) many_eos[i] = (uint32_t)(1000u - i * 3u);
+    for (size_t i = 0; i < many_probe.size(); ++i) many_probe[i] = (uint32_t)(i * 7u + 1u);
+    const uint64_t fp_a = oecp_vocab_fingerprint_v1(151936u, many_eos.data(), many_eos.size(), many_probe.data(), many_probe.size());
+    std::vector<uint32_t> many_eos_rev(many_eos.rbegin(), many_eos.rend());
+    const uint64_t fp_b = oecp_vocab_fingerprint_v1(151936u, many_eos_rev.data(), many_eos_rev.size(), many_probe.data(), many_probe.size());
+    CHECK(fp_a == fp_b && fp_a != 0ULL);
 
     const uint32_t eos1[] = { 2u };
     const uint32_t probe1[] = { 10u, 20u, 30u };
@@ -376,6 +416,19 @@ static void test_mock_engine_and_uds() {
     put_u32_le(ver_body.data() + 8, 4u);
     uds_rpc(sv[0], OECP_UDS_OP_VERIFY_BATCH, 5ULL, 0u, ver_body, &rh, rb);
     CHECK(rh.status_or_flags == OECP_OK && rb.size() == 16u && get_u32_le(rb.data() + 8) == 13u);
+
+    // 16382 tokens hit max UDS reply size (65536 B) and exercise sendmsg iovec[2] + buffer reuse.
+    const uint32_t max_tok = (OECP_UDS_MAX_PAYLOAD - 8u) / 4u;
+    std::vector<uint8_t> max_body(4u + (size_t)max_tok * 4u, 0u);
+    put_u32_le(max_body.data(), max_tok);
+    for (uint32_t i = 0; i < max_tok; ++i) {
+        put_u32_le(max_body.data() + 4u + (size_t)i * 4u, i);
+    }
+    uds_rpc(sv[0], OECP_UDS_OP_VERIFY_BATCH, 14ULL, OECP_VERIFY_FLAG_ALLOW_INEXACT, max_body, &rh, rb);
+    CHECK(rh.status_or_flags == OECP_OK && rb.size() == 8u + (size_t)max_tok * 4u);
+    CHECK(get_u32_le(rb.data()) == max_tok);
+    CHECK(get_u32_le(rb.data() + 8u) == 10u);
+    CHECK(get_u32_le(rb.data() + 8u + (size_t)(max_tok - 1u) * 4u) == (max_tok - 1u) + 10u);
 
     // 16383 tokens fit in a 65536-byte request but overflow the 65540-byte reply.
     const uint32_t over_tok = 16383u;

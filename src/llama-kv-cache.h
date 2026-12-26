@@ -427,6 +427,9 @@ private:
     // model layer id -> KV cache layer id
     std::unordered_map<int32_t, int32_t> map_layer_ids;
 
+    // reusable staging buffer for LayerSplice KV import
+    std::vector<ggml_fp16_t> ls_scratch;
+
     size_t total_size() const;
 
     size_t size_k_bytes() const;

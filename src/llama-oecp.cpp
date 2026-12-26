@@ -5,6 +5,7 @@
 #include "llama.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -15,9 +16,14 @@
 #include <string>
 #include <vector>
 
+#if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
+#include <arm_acle.h>
+#endif
+
 #ifndef _WIN32
 #include <cerrno>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <unistd.h>
 #endif
 
@@ -144,13 +150,30 @@ static void sha256_init(sha256_ctx * ctx) {
 }
 
 static void sha256_update(sha256_ctx * ctx, const uint8_t * data, size_t len) {
-    for (size_t i = 0; i < len; ++i) {
-        ctx->data[ctx->datalen++] = data[i];
-        if (ctx->datalen == 64) {
+    if (len == 0) {
+        return;
+    }
+    if (ctx->datalen > 0) {
+        const size_t take = std::min(len, 64u - ctx->datalen);
+        std::memcpy(ctx->data + ctx->datalen, data, take);
+        ctx->datalen += take;
+        data += take;
+        len -= take;
+        if (ctx->datalen == 64u) {
             sha256_transform(ctx, ctx->data);
-            ctx->bitlen += 512;
+            ctx->bitlen += 512u;
             ctx->datalen = 0;
         }
+    }
+    while (len >= 64u) {
+        sha256_transform(ctx, data);
+        ctx->bitlen += 512u;
+        data += 64u;
+        len -= 64u;
+    }
+    if (len > 0) {
+        std::memcpy(ctx->data, data, len);
+        ctx->datalen = len;
     }
 }
 
@@ -194,53 +217,113 @@ struct llama_oecp_state {
     std::vector<uint8_t>  snap_buf;
     size_t                snap_len;
     std::vector<uint32_t> history;
+    llama_batch           scratch_batch = {};
+    int32_t               scratch_batch_cap = 0;
 };
 
+static llama_batch & ensure_scratch_batch(llama_oecp_state * st, int32_t n_tokens) {
+    if (st->scratch_batch_cap < n_tokens) {
+        if (st->scratch_batch_cap > 0) {
+            llama_batch_free(st->scratch_batch);
+        }
+        st->scratch_batch = llama_batch_init(n_tokens, 0, 1);
+        st->scratch_batch_cap = n_tokens;
+    }
+    st->scratch_batch.n_tokens = n_tokens;
+    return st->scratch_batch;
+}
+
 static uint32_t compute_row_metrics(const float * logits, uint32_t n_vocab, oecp_step_metrics_t * out_m, uint32_t decode_us) {
+    if (!out_m) {
+        uint32_t b0 = 0, b1 = 0, b2 = 0, b3 = 0;
+        float m0 = -std::numeric_limits<float>::infinity();
+        float m1 = m0, m2 = m0, m3 = m0;
+        uint32_t i = 0;
+        for (; i + 3 < n_vocab; i += 4) {
+            const float v0 = logits[i + 0];
+            const float v1 = logits[i + 1];
+            const float v2 = logits[i + 2];
+            const float v3 = logits[i + 3];
+            if (std::isfinite(v0) && v0 > m0) { m0 = v0; b0 = i + 0; }
+            if (std::isfinite(v1) && v1 > m1) { m1 = v1; b1 = i + 1; }
+            if (std::isfinite(v2) && v2 > m2) { m2 = v2; b2 = i + 2; }
+            if (std::isfinite(v3) && v3 > m3) { m3 = v3; b3 = i + 3; }
+        }
+        uint32_t best = b0;
+        float top1 = m0;
+        auto merge_lane = [&](float mv, uint32_t bv) {
+            if (mv > top1 || (mv == top1 && std::isfinite(mv) && bv < best)) {
+                top1 = mv;
+                best = bv;
+            }
+        };
+        merge_lane(m1, b1);
+        merge_lane(m2, b2);
+        merge_lane(m3, b3);
+        for (; i < n_vocab; ++i) {
+            const float v = logits[i];
+            if (std::isfinite(v) && v > top1) {
+                top1 = v;
+                best = i;
+            }
+        }
+        return best;
+    }
+
     uint32_t best = 0;
     float top1 = -std::numeric_limits<float>::infinity();
     float top2 = -std::numeric_limits<float>::infinity();
+    double sum_exp = 0.0;
+    double h_acc = 0.0;
     for (uint32_t i = 0; i < n_vocab; ++i) {
         const float v = logits[i];
         if (!std::isfinite(v)) {
             continue;
         }
         if (v > top1) {
+            if (std::isfinite(top1)) {
+                const double delta = (double)top1 - (double)v;
+                if (delta < -40.0) {
+                    sum_exp = 0.0;
+                    h_acc = 0.0;
+                } else {
+                    const double scale = std::exp(delta);
+                    h_acc = scale * (h_acc + delta * sum_exp);
+                    sum_exp *= scale;
+                }
+            }
             top2 = top1;
             top1 = v;
             best = i;
-        } else if (v > top2) {
-            top2 = v;
-        }
-    }
-    if (out_m) {
-        std::memset(out_m, 0, sizeof(*out_m));
-        if (std::isfinite(top1)) {
-            double sum_exp = 0.0;
-            double h_acc = 0.0;
-            for (uint32_t i = 0; i < n_vocab; ++i) {
-                const float v = logits[i];
-                if (!std::isfinite(v)) {
-                    continue;
-                }
-                const double e = std::exp((double)v - (double)top1);
-                sum_exp += e;
-                h_acc += e * ((double)v - (double)top1);
-            }
-            const double p1 = sum_exp > 0.0 ? 1.0 / sum_exp : 0.0;
-            const double entropy = sum_exp > 0.0 ? std::log(sum_exp) - (h_acc / sum_exp) : 0.0;
-            out_m->logit_margin = std::isfinite(top2) ? (top1 - top2) : 0.0f;
-            out_m->top1_prob = (float)p1;
-            out_m->entropy_nats = (float)std::max(0.0, entropy);
-            out_m->valid_flags = OECP_METRICS_VALID_MARGIN | OECP_METRICS_VALID_PROB | OECP_METRICS_VALID_ENTROPY;
+            sum_exp += 1.0;
         } else {
-            out_m->logit_margin = NAN;
-            out_m->top1_prob = NAN;
-            out_m->entropy_nats = NAN;
-            out_m->valid_flags = 0;
+            if (v > top2) {
+                top2 = v;
+            }
+            const double diff = (double)v - (double)top1;
+            if (diff >= -40.0) {
+                const double e = std::exp(diff);
+                sum_exp += e;
+                h_acc += e * diff;
+            }
         }
-        out_m->decode_us = decode_us;
     }
+
+    std::memset(out_m, 0, sizeof(*out_m));
+    if (std::isfinite(top1)) {
+        const double p1 = sum_exp > 0.0 ? 1.0 / sum_exp : 0.0;
+        const double entropy = sum_exp > 0.0 ? std::log(sum_exp) - (h_acc / sum_exp) : 0.0;
+        out_m->logit_margin = std::isfinite(top2) ? (top1 - top2) : 0.0f;
+        out_m->top1_prob = (float)p1;
+        out_m->entropy_nats = (float)std::max(0.0, entropy);
+        out_m->valid_flags = OECP_METRICS_VALID_MARGIN | OECP_METRICS_VALID_PROB | OECP_METRICS_VALID_ENTROPY;
+    } else {
+        out_m->logit_margin = NAN;
+        out_m->top1_prob = NAN;
+        out_m->entropy_nats = NAN;
+        out_m->valid_flags = 0;
+    }
+    out_m->decode_us = decode_us;
     return best;
 }
 
@@ -362,8 +445,7 @@ static oecp_status_t llama_oecp_prefill(
         }
     }
     const auto t0 = std::chrono::steady_clock::now();
-    llama_batch batch = llama_batch_init((int32_t)n_tokens, 0, 1);
-    batch.n_tokens = (int32_t)n_tokens;
+    llama_batch & batch = ensure_scratch_batch(st, (int32_t)n_tokens);
     for (uint32_t i = 0; i < n_tokens; ++i) {
         batch.token[i] = (llama_token)tokens[i];
         batch.pos[i] = (llama_pos)(pos0 + i);
@@ -372,7 +454,6 @@ static oecp_status_t llama_oecp_prefill(
         batch.logits[i] = (i + 1 == n_tokens) ? 1 : 0;
     }
     const int rc = llama_decode(st->ctx, batch);
-    llama_batch_free(batch);
     if (rc != 0) {
         return OECP_ERR_INTERNAL;
     }
@@ -384,7 +465,9 @@ static oecp_status_t llama_oecp_prefill(
     }
     *out_next_token = compute_row_metrics(logits, st->n_vocab, out_metrics, us);
     st->pos += n_tokens;
-    st->history.insert(st->history.end(), tokens, tokens + n_tokens);
+    if (st->hybrid) {
+        st->history.insert(st->history.end(), tokens, tokens + n_tokens);
+    }
     return OECP_OK;
 }
 
@@ -426,8 +509,7 @@ static oecp_status_t llama_oecp_verify(void * vctx, const oecp_verify_req_t * re
 
     while (evaluated < req->n_tokens) {
         const uint32_t chunk = std::min<uint32_t>(step_w, req->n_tokens - evaluated);
-        llama_batch batch = llama_batch_init((int32_t)chunk, 0, 1);
-        batch.n_tokens = (int32_t)chunk;
+        llama_batch & batch = ensure_scratch_batch(st, (int32_t)chunk);
         for (uint32_t i = 0; i < chunk; ++i) {
             batch.token[i] = (llama_token)req->tokens[evaluated + i];
             batch.pos[i] = (llama_pos)(st->pos + evaluated + i);
@@ -436,7 +518,6 @@ static oecp_status_t llama_oecp_verify(void * vctx, const oecp_verify_req_t * re
             batch.logits[i] = 1;
         }
         const int rc = llama_decode(st->ctx, batch);
-        llama_batch_free(batch);
         if (rc != 0) {
             // Reset state after decode failure so ctx and cursor stay consistent.
             llama_memory_clear(llama_get_memory(st->ctx), true);
@@ -469,7 +550,9 @@ static oecp_status_t llama_oecp_verify(void * vctx, const oecp_verify_req_t * re
         }
     }
     st->pos += evaluated;
-    st->history.insert(st->history.end(), req->tokens, req->tokens + evaluated);
+    if (st->hybrid) {
+        st->history.insert(st->history.end(), req->tokens, req->tokens + evaluated);
+    }
     resp->rows_evaluated = evaluated;
     resp->eog_ordinal = eog_ord;
     resp->verify_us = (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(
@@ -507,8 +590,7 @@ static oecp_status_t llama_oecp_rewind(void * vctx, uint32_t keep_pos) {
         if (base + replay_n > st->history.size()) {
             return OECP_ERR_ROLLBACK_RANGE;
         }
-        llama_batch batch = llama_batch_init((int32_t)replay_n, 0, 1);
-        batch.n_tokens = (int32_t)replay_n;
+        llama_batch & batch = ensure_scratch_batch(st, (int32_t)replay_n);
         for (uint32_t i = 0; i < replay_n; ++i) {
             batch.token[i] = (llama_token)st->history[base + i];
             batch.pos[i] = (llama_pos)(base + i);
@@ -517,7 +599,6 @@ static oecp_status_t llama_oecp_rewind(void * vctx, uint32_t keep_pos) {
             batch.logits[i] = 0;
         }
         const int rc = llama_decode(st->ctx, batch);
-        llama_batch_free(batch);
         if (rc != 0) {
             // Reset state after partial snapshot replay failure so ctx and cursor stay consistent.
             llama_memory_clear(llama_get_memory(st->ctx), true);
@@ -560,7 +641,13 @@ static oecp_status_t llama_oecp_managed(void * vctx, const oecp_managed_req_t * 
 }
 
 static void llama_oecp_destroy_state(void * vctx) {
-    delete static_cast<llama_oecp_state *>(vctx);
+    auto * st = static_cast<llama_oecp_state *>(vctx);
+    if (st) {
+        if (st->scratch_batch_cap > 0) {
+            llama_batch_free(st->scratch_batch);
+        }
+        delete st;
+    }
 }
 
 #ifndef _WIN32
@@ -579,26 +666,6 @@ static bool read_all(int fd, uint8_t * dst, size_t n) {
     return true;
 }
 
-static bool write_all(int fd, const uint8_t * src, size_t n) {
-#ifdef MSG_NOSIGNAL
-    const int send_flags = MSG_NOSIGNAL;
-#else
-    const int send_flags = 0;
-#endif
-    size_t sent = 0;
-    while (sent < n) {
-        const ssize_t w = ::send(fd, src + sent, n - sent, send_flags);
-        if (w > 0) {
-            sent += (size_t)w;
-        } else if (w < 0 && errno == EINTR) {
-            continue;
-        } else {
-            return false;
-        }
-    }
-    return true;
-}
-
 static oecp_status_t send_uds_frame(int fd, uint16_t opcode, uint64_t req_id, uint32_t status, const uint8_t * payload, uint32_t len) {
     oecp_uds_frame_header_t hdr = { OECP_WIRE_MAGIC, OECP_ABI_VERSION, opcode, req_id, status, len };
     uint8_t raw[OECP_UDS_HEADER_SIZE];
@@ -606,11 +673,41 @@ static oecp_status_t send_uds_frame(int fd, uint16_t opcode, uint64_t req_id, ui
     if (rc != OECP_OK) {
         return rc;
     }
-    if (!write_all(fd, raw, sizeof(raw))) {
-        return OECP_ERR_INTERNAL;
+#ifdef MSG_NOSIGNAL
+    const int send_flags = MSG_NOSIGNAL;
+#else
+    const int send_flags = 0;
+#endif
+    struct iovec iov[2];
+    iov[0].iov_base = raw;
+    iov[0].iov_len = sizeof(raw);
+    int iov_cnt = 1;
+    if (len > 0) {
+        iov[1].iov_base = const_cast<uint8_t *>(payload);
+        iov[1].iov_len = len;
+        iov_cnt = 2;
     }
-    if (len > 0 && !write_all(fd, payload, len)) {
-        return OECP_ERR_INTERNAL;
+    int idx = 0;
+    while (idx < iov_cnt) {
+        struct msghdr msg = {};
+        msg.msg_iov = &iov[idx];
+        msg.msg_iovlen = (size_t)(iov_cnt - idx);
+        const ssize_t w = ::sendmsg(fd, &msg, send_flags);
+        if (w > 0) {
+            size_t rem = (size_t)w;
+            while (idx < iov_cnt && rem >= iov[idx].iov_len) {
+                rem -= iov[idx].iov_len;
+                ++idx;
+            }
+            if (idx < iov_cnt && rem > 0) {
+                iov[idx].iov_base = static_cast<uint8_t *>(iov[idx].iov_base) + rem;
+                iov[idx].iov_len -= rem;
+            }
+        } else if (w < 0 && errno == EINTR) {
+            continue;
+        } else {
+            return OECP_ERR_INTERNAL;
+        }
     }
     return OECP_OK;
 }
@@ -744,15 +841,43 @@ oecp_status_t oecp_uds_header_decode(const uint8_t in_buf[OECP_UDS_HEADER_SIZE],
     return OECP_OK;
 }
 
-uint32_t oecp_crc32(uint32_t init_crc, const uint8_t * data, size_t len) {
-    uint32_t crc = init_crc ^ 0xFFFFFFFFu;
-    for (size_t i = 0; i < len; ++i) {
-        crc ^= (uint32_t)data[i];
+#if !(defined(__aarch64__) && defined(__ARM_FEATURE_CRC32))
+constexpr std::array<uint32_t, 256> make_crc32_lut() {
+    std::array<uint32_t, 256> lut{};
+    for (uint32_t i = 0; i < 256u; ++i) {
+        uint32_t c = i;
         for (int b = 0; b < 8; ++b) {
-            const uint32_t mask = (uint32_t)-(int32_t)(crc & 1u);
-            crc = (crc >> 1) ^ (0xEDB88320u & mask);
+            const uint32_t mask = (uint32_t)-(int32_t)(c & 1u);
+            c = (c >> 1) ^ (0xEDB88320u & mask);
         }
+        lut[i] = c;
     }
+    return lut;
+}
+#endif
+
+uint32_t oecp_crc32(uint32_t init_crc, const uint8_t * data, size_t len) {
+    if (!data || len == 0) {
+        return init_crc;
+    }
+    uint32_t crc = init_crc ^ 0xFFFFFFFFu;
+    size_t i = 0;
+#if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
+    // Use IEEE 802.3 CRC-32 instructions (__crc32d/__crc32b), not Castagnoli (__crc32c*).
+    for (; i + 8u <= len; i += 8u) {
+        uint64_t chunk = 0;
+        std::memcpy(&chunk, data + i, sizeof(chunk));
+        crc = __crc32d(crc, chunk);
+    }
+    for (; i < len; ++i) {
+        crc = __crc32b(crc, data[i]);
+    }
+#else
+    static constexpr auto k_lut = make_crc32_lut();
+    for (; i < len; ++i) {
+        crc = k_lut[(crc ^ data[i]) & 0xFFu] ^ (crc >> 8);
+    }
+#endif
     return crc ^ 0xFFFFFFFFu;
 }
 
@@ -1041,6 +1166,8 @@ oecp_status_t llama_oecp_uds_handle_client_fd(oecp_engine_t * eng, int client_fd
     oecp_session_t * sess = nullptr;
     std::vector<uint8_t> payload;
     std::vector<uint8_t> reply;
+    std::vector<uint32_t> toks;
+    std::vector<uint32_t> out_ids;
     for (;;) {
         uint8_t raw_hdr[OECP_UDS_HEADER_SIZE];
         if (!read_all(client_fd, raw_hdr, sizeof(raw_hdr))) {
@@ -1102,7 +1229,7 @@ oecp_status_t llama_oecp_uds_handle_client_fd(oecp_engine_t * eng, int client_fd
                     st = OECP_ERR_INVALID_ARG;
                     break;
                 }
-                std::vector<uint32_t> toks(n_tok);
+                toks.resize(n_tok);
                 for (uint32_t i = 0; i < n_tok; ++i) {
                     toks[i] = get_u32_le(payload.data() + 8u + (size_t)i * 4u);
                 }
@@ -1129,7 +1256,8 @@ oecp_status_t llama_oecp_uds_handle_client_fd(oecp_engine_t * eng, int client_fd
                     st = OECP_ERR_CAPACITY;
                     break;
                 }
-                std::vector<uint32_t> toks(n_tok), out_ids(n_tok);
+                toks.resize(n_tok);
+                out_ids.resize(n_tok);
                 for (uint32_t i = 0; i < n_tok; ++i) {
                     toks[i] = get_u32_le(payload.data() + 4u + (size_t)i * 4u);
                 }
@@ -1168,11 +1296,11 @@ oecp_status_t llama_oecp_uds_handle_client_fd(oecp_engine_t * eng, int client_fd
                     st = OECP_ERR_CAPACITY;
                     break;
                 }
-                std::vector<uint32_t> emitted((size_t)max_k + 1u);
+                out_ids.resize((size_t)max_k + 1u);
                 oecp_managed_req_t mreq = { sizeof(mreq), anchor, max_k, hdr.status_or_flags };
                 oecp_managed_resp_t mresp = {};
                 mresp.size = sizeof(mresp);
-                mresp.emitted_tokens = emitted.data();
+                mresp.emitted_tokens = out_ids.data();
                 st = oecp_managed_round(sess, &mreq, &mresp);
                 if (st == OECP_OK) {
                     reply.resize(16u + (size_t)mresp.n_emitted * 4u);
@@ -1182,7 +1310,7 @@ oecp_status_t llama_oecp_uds_handle_client_fd(oecp_engine_t * eng, int client_fd
                     put_u16_le(reply.data() + 12, mresp.eog_ordinal);
                     put_u16_le(reply.data() + 14, 0);
                     for (uint32_t i = 0; i < mresp.n_emitted; ++i) {
-                        put_u32_le(reply.data() + 16u + (size_t)i * 4u, emitted[i]);
+                        put_u32_le(reply.data() + 16u + (size_t)i * 4u, out_ids[i]);
                     }
                 }
                 break;
