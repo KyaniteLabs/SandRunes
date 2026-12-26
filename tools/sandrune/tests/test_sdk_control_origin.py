@@ -1,7 +1,9 @@
 """Control endpoints must be explicitly selected, never inferred from an HTTP 404."""
 
 from pathlib import Path
+import http.client
 import json
+import socket
 import sys
 import unittest
 from unittest.mock import patch
@@ -39,6 +41,41 @@ class TestControlOrigin(unittest.TestCase):
             self.assertEqual(json.loads(req.data), {"synthetic": True})
             client.models()
             self.assertEqual(send.call_args.args[0].host, "127.0.0.1:8080")
+
+    def test_scheme_validation_stale_socket_and_no_post_retry(self):
+        with self.assertRaises(SandRunesError):
+            SandRunesClient._split_origin("file:///etc/passwd")
+        client = SandRunesClient("http://127.0.0.1:8080")
+        s_srv, s_cli = socket.socketpair()
+        try:
+            s_srv.close()
+            fake_conn = http.client.HTTPConnection("127.0.0.1", 8080, timeout=1.0)
+            fake_conn.sock = s_cli
+            client._release_conn(("http", "127.0.0.1", 8080), fake_conn, True)
+            with patch.object(http.client.HTTPConnection, "connect") as mock_connect:
+                fresh, reused = client._acquire_conn(("http", "127.0.0.1", 8080))
+                self.assertFalse(reused)
+                self.assertIsNot(fresh, fake_conn)
+                mock_connect.assert_called_once()
+        finally:
+            try:
+                s_cli.close()
+            except OSError:
+                pass
+        calls = {"n": 0}
+        class _DroppingConn:
+            sock = None
+            timeout = 1.0
+            def request(self, *args, **kwargs):
+                calls["n"] += 1
+            def getresponse(self):
+                raise http.client.RemoteDisconnected("peer dropped")
+            def close(self):
+                pass
+        with patch.object(client, "_acquire_conn", return_value=(_DroppingConn(), True)):
+            with self.assertRaises(SandRunesError):
+                client._do_request_json("http://127.0.0.1:8080", "POST", "/v1/chat/completions", b"{}")
+        self.assertEqual(calls["n"], 1)
 
 
 if __name__ == "__main__":

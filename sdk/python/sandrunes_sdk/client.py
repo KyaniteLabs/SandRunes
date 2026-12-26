@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import select
 import socket
 import threading
 import urllib.error
@@ -81,14 +82,27 @@ class SandRunesClient:
 
     def _acquire_conn(self, key: tuple[str, str, int]) -> tuple[http.client.HTTPConnection, bool]:
         scheme, host, port = key
-        with self._pool_lock:
-            bucket = self._conns.get(key)
-            if bucket:
-                conn = bucket.pop()
-                if not bucket:
-                    del self._conns[key]
-                conn.timeout = self.timeout
-                return conn, True
+        while True:
+            conn: http.client.HTTPConnection | None = None
+            with self._pool_lock:
+                bucket = self._conns.get(key)
+                if bucket:
+                    conn = bucket.pop()
+                    if not bucket:
+                        del self._conns[key]
+            if conn is None:
+                break
+            sock = conn.sock
+            if sock is not None:
+                try:
+                    readable, _, _ = select.select([sock], [], [], 0.0)
+                except (OSError, ValueError):
+                    readable = [sock]
+                if readable:
+                    conn.close()
+                    continue
+            conn.timeout = self.timeout
+            return conn, True
         cls = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
         conn = cls(host, port, timeout=self.timeout)
         conn.connect()
@@ -117,7 +131,11 @@ class SandRunesClient:
     def _split_origin(url: str) -> tuple[tuple[str, str, int], str]:
         parsed = urllib.parse.urlsplit(url)
         scheme = parsed.scheme.lower()
+        if scheme not in ("http", "https"):
+            raise SandRunesError(f"unsupported URL scheme: {parsed.scheme!r}")
         host = parsed.hostname or ""
+        if not host:
+            raise SandRunesError(f"missing URL host: {url!r}")
         port = parsed.port or (443 if scheme == "https" else 80)
         path = parsed.path or "/"
         if parsed.query:
@@ -186,6 +204,7 @@ class SandRunesClient:
             except (OSError, ValueError) as exc:
                 raise SandRunesError(f"request failed on {method} {path}: {exc}") from exc
 
+        idempotent = method.upper() in ("GET", "HEAD", "OPTIONS")
         hdrs["Connection"] = "keep-alive"
         key, req_path = self._split_origin(url)
         for attempt in range(2):
@@ -202,7 +221,7 @@ class SandRunesClient:
             except _RECONNECT_EXCS as exc:
                 if conn is not None:
                     conn.close()
-                if attempt == 0 and reused:
+                if attempt == 0 and reused and idempotent:
                     continue
                 raise SandRunesError(f"request failed on {method} {path}: {exc}") from exc
             except (OSError, http.client.HTTPException, ValueError) as exc:
@@ -355,8 +374,6 @@ class SandRunesClient:
                 if conn is not None:
                     conn.close()
                     conn = None
-                if attempt == 0 and reused:
-                    continue
                 raise SandRunesError(f"request failed on POST /v1/chat/completions: {exc}") from exc
             except (OSError, http.client.HTTPException) as exc:
                 if conn is not None:

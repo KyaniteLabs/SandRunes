@@ -6,6 +6,7 @@
 #include "llama-impl.h"
 #include "llama-batch.h"
 #include "llama-io.h"
+#include "llama-kv-cache.h"
 #include "llama-memory.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-mmap.h"
@@ -4097,6 +4098,9 @@ llm_graph_params llama_context::graph_params(
         /*.dory2_share        =*/ nullptr,
         /*.cb          =*/ graph_get_cb(),
         /*.res         =*/ res,
+        /*.layer_lo    =*/ ls_layer_lo,
+        /*.layer_hi    =*/ ls_layer_hi,
+        /*.layer_parts =*/ ls_layer_parts,
     };
 }
 
@@ -4541,6 +4545,15 @@ public:
     }
 
     ~llama_io_write_device() {
+        finish();
+    }
+
+    void finish() {
+        if (done_) {
+            return;
+        }
+        done_ = true;
+
         llama_memory_buffers mbufs_new;
 
         for (const auto & winfo : winfos) {
@@ -4627,10 +4640,31 @@ public:
                 }
             }
 
+            if (mbuf_cur.total_size == 0) {
+                continue;
+            }
+            bool staging_ok = static_cast<bool>(mbuf_cur.buf);
+            for (const auto * t : mbuf_cur.org) {
+                staging_ok = staging_ok && (t->buffer != nullptr);
+            }
+            for (const auto * t : mbuf_cur.cpy) {
+                staging_ok = staging_ok && (t->buffer != nullptr);
+            }
+            if (!staging_ok) {
+                LLAMA_LOG_ERROR("%s: staging allocation failed for '%s' buffer %.3f MiB\n",
+                        __func__, ggml_backend_buft_name(buft), mbuf_cur.total_size/1024.0/1024.0);
+                failed_ = true;
+                continue;
+            }
+
             std::vector<const ggml_tensor *> srcs(mbuf_cur.org.begin(), mbuf_cur.org.end());
             std::vector<ggml_tensor *> dsts(mbuf_cur.cpy.begin(), mbuf_cur.cpy.end());
             ggml_backend_tensor_copy_n(srcs.data(), dsts.data(), mbuf_cur.org.size());
         }
+    }
+
+    bool failed() const {
+        return failed_;
     }
 
     void write(const void * src, size_t size) override {
@@ -4666,6 +4700,8 @@ private:
     std::vector<write_info> winfos;
 
     llama_memory_buffers & mbufs;
+    bool done_ = false;
+    bool failed_ = false;
 };
 
 class llama_io_read_device : public llama_io_read_i {
@@ -4899,9 +4935,13 @@ size_t llama_context::state_seq_get_size(llama_seq_id seq_id, llama_state_seq_fl
 }
 
 size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, size_t size, llama_state_seq_flags flags) {
+    ls_seq_staging_failed = false;
     std::unique_ptr<llama_io_write_i> io;
+    llama_io_write_device * io_dev = nullptr;
     if (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) {
-        io = std::make_unique<llama_io_write_device>(dst, size, mem_storage[seq_id]);
+        auto dev = std::make_unique<llama_io_write_device>(dst, size, mem_storage[seq_id]);
+        io_dev = dev.get();
+        io = std::move(dev);
     } else {
         io = std::make_unique<llama_io_write_host>(dst, size);
     }
@@ -4910,7 +4950,15 @@ size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, siz
         io->write(&io_magic, sizeof(io_magic));
         io->write(&seq_id, sizeof(seq_id));
 
-        return state_seq_write_data(*io, seq_id, flags);
+        const size_t n = state_seq_write_data(*io, seq_id, flags);
+        if (io_dev) {
+            io_dev->finish();
+            if (io_dev->failed()) {
+                ls_seq_staging_failed = true;
+                return 0;
+            }
+        }
+        return n;
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: error saving state: %s\n", __func__, err.what());
         return 0;
@@ -6039,6 +6087,198 @@ llama_memory_t llama_get_memory(const struct llama_context * ctx) {
     }
 
     return ctx->get_memory();
+}
+
+void llama_context::set_layer_range(int32_t layer_lo, int32_t layer_hi) {
+    ls_layer_lo = layer_lo < 0 ? 0 : layer_lo;
+    ls_layer_hi = layer_hi;
+    gf_res_prev_valid = { false, false };
+}
+
+void llama_context::set_layer_parts(int32_t parts) {
+    ls_layer_parts = (parts == 1 || parts == 2) ? parts : 0;
+    gf_res_prev_valid = { false, false };
+}
+
+bool llama_context::seq_staging_failed() const {
+    return ls_seq_staging_failed;
+}
+
+int32_t llama_context::ls_kv_shape(int32_t il, int32_t * n_kv, int32_t * n_pos, int32_t * head_dim) const {
+    if (!n_kv || !n_pos || !head_dim) {
+        return -1;
+    }
+    const auto * kv = dynamic_cast<const llama_kv_cache *>(memory.get());
+    if (!kv || !kv->has_kv_layer(il)) {
+        return -1;
+    }
+    auto * k = kv->get_k_storage(il);
+    auto * v = kv->get_v_storage(il);
+    const llama_pos pmax = kv->seq_pos_max(0);
+    if (!k || !v || pmax < 0) {
+        return -2;
+    }
+    if (k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16) {
+        return -3;
+    }
+    const int32_t nhkv = model.hparams.n_head_kv(il);
+    if (nhkv <= 0 || (int32_t) k->ne[0] % nhkv != 0) {
+        return -4;
+    }
+    *n_kv = nhkv;
+    *head_dim = (int32_t) k->ne[0] / nhkv;
+    *n_pos = (int32_t) pmax + 1;
+    return *n_pos;
+}
+
+int32_t llama_context::ls_kv_read(int32_t il, float * k_dst, float * v_dst) const {
+    if (!k_dst || !v_dst) {
+        return -1;
+    }
+    const auto * kv = dynamic_cast<const llama_kv_cache *>(memory.get());
+    if (!kv || !kv->has_kv_layer(il)) {
+        return -1;
+    }
+    auto * k = kv->get_k_storage(il);
+    auto * v = kv->get_v_storage(il);
+    const llama_pos pmax = kv->seq_pos_max(0);
+    if (!k || !v || pmax < 0) {
+        return -2;
+    }
+    if (k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16) {
+        return -3;
+    }
+    const int32_t n_pos = (int32_t) pmax + 1;
+    const int32_t egqa = (int32_t) k->ne[0];
+    const int32_t kvsize = (int32_t) k->ne[1];
+    const int32_t nhkv = model.hparams.n_head_kv(il);
+    if (nhkv <= 0 || egqa <= 0 || egqa % nhkv != 0 || n_pos > kvsize ||
+        v->ne[0] != k->ne[0] || v->ne[1] != k->ne[1]) {
+        return -4;
+    }
+    const uint32_t strm = kv->get_stream(0);
+    if (strm >= (uint32_t) k->ne[2] || strm >= (uint32_t) v->ne[2]) {
+        return -4;
+    }
+    const auto & cells = kv->get_cells(0);
+    for (int32_t i = 0; i < n_pos; ++i) {
+        if (!cells.seq_has((uint32_t) i, 0) || cells.pos_get((uint32_t) i) != (llama_pos) i) {
+            return -5;
+        }
+    }
+    for (uint32_t i = (uint32_t) n_pos; i < cells.size(); ++i) {
+        if (cells.seq_has(i, 0)) {
+            return -5;
+        }
+    }
+    const size_t k_base = (size_t) strm * k->nb[2];
+    const size_t v_base = (size_t) strm * v->nb[2];
+    const int32_t hd = egqa / nhkv;
+    std::vector<ggml_fp16_t> raw((size_t) egqa * n_pos);
+    ggml_backend_tensor_get(k, raw.data(), k_base, raw.size() * sizeof(ggml_fp16_t));
+    for (int32_t h = 0; h < nhkv; ++h) {
+        for (int32_t s = 0; s < n_pos; ++s) {
+            for (int32_t d = 0; d < hd; ++d) {
+                k_dst[((size_t) h * n_pos + s) * hd + d] =
+                    ggml_fp16_to_fp32(raw[(size_t) s * egqa + (size_t) h * hd + d]);
+            }
+        }
+    }
+    if (!kv->get_v_trans()) {
+        ggml_backend_tensor_get(v, raw.data(), v_base, raw.size() * sizeof(ggml_fp16_t));
+        for (int32_t h = 0; h < nhkv; ++h) {
+            for (int32_t s = 0; s < n_pos; ++s) {
+                for (int32_t d = 0; d < hd; ++d) {
+                    v_dst[((size_t) h * n_pos + s) * hd + d] =
+                        ggml_fp16_to_fp32(raw[(size_t) s * egqa + (size_t) h * hd + d]);
+                }
+            }
+        }
+    } else {
+        std::vector<ggml_fp16_t> vraw((size_t) egqa * kvsize);
+        ggml_backend_tensor_get(v, vraw.data(), v_base, vraw.size() * sizeof(ggml_fp16_t));
+        for (int32_t h = 0; h < nhkv; ++h) {
+            for (int32_t s = 0; s < n_pos; ++s) {
+                for (int32_t d = 0; d < hd; ++d) {
+                    v_dst[((size_t) h * n_pos + s) * hd + d] =
+                        ggml_fp16_to_fp32(vraw[((size_t) h * hd + d) * kvsize + s]);
+                }
+            }
+        }
+    }
+    return n_pos;
+}
+
+int32_t llama_context::ls_kv_write(int32_t il, const float * k_src, const float * v_src, int32_t n_pos) {
+    auto * kv = dynamic_cast<llama_kv_cache *>(memory.get());
+    if (!kv || !k_src || !v_src || n_pos <= 0) {
+        return -1;
+    }
+    return kv->ls_import(il, k_src, v_src, n_pos, 0) ? 0 : -2;
+}
+
+void llama_ls_set_layer_range(llama_context * ctx, int32_t layer_lo, int32_t layer_hi) {
+    if (ctx) {
+        ctx->set_layer_range(layer_lo, layer_hi);
+    }
+}
+
+void llama_ls_set_parts(llama_context * ctx, int32_t parts) {
+    if (ctx) {
+        ctx->set_layer_parts(parts);
+    }
+}
+
+int32_t llama_ls_arch_split_support(llama_context * ctx) {
+    if (!ctx) {
+        return 0;
+    }
+    switch (ctx->get_model().arch) {
+        case LLM_ARCH_LLAMA:
+        case LLM_ARCH_QWEN2:
+        case LLM_ARCH_QWEN3:
+        case LLM_ARCH_QWEN3MOE:
+        case LLM_ARCH_GEMMA3:
+        case LLM_ARCH_DEEPSEEK2:
+            return 3;
+        default:
+            return 0;
+    }
+}
+
+int32_t llama_ls_resid_width(llama_context * ctx) {
+    if (!ctx) {
+        return 0;
+    }
+    return (int32_t) ctx->get_model().hparams.n_embd_out();
+}
+
+int llama_ls_seq_staging_failed(llama_context * ctx) {
+    return (ctx && ctx->seq_staging_failed()) ? 1 : 0;
+}
+
+int32_t llama_ls_kv_shape(llama_context * ctx, int32_t il, int32_t * n_kv_heads, int32_t * n_pos, int32_t * head_dim) {
+    if (!ctx) {
+        return -1;
+    }
+    ctx->synchronize();
+    return ctx->ls_kv_shape(il, n_kv_heads, n_pos, head_dim);
+}
+
+int32_t llama_ls_kv_read(llama_context * ctx, int32_t il, float * k_dst, float * v_dst) {
+    if (!ctx) {
+        return -1;
+    }
+    ctx->synchronize();
+    return ctx->ls_kv_read(il, k_dst, v_dst);
+}
+
+int32_t llama_ls_kv_write(llama_context * ctx, int32_t il, const float * k_src, const float * v_src, int32_t n_pos) {
+    if (!ctx) {
+        return -1;
+    }
+    ctx->synchronize();
+    return ctx->ls_kv_write(il, k_src, v_src, n_pos);
 }
 
 float * llama_get_embeddings_nextn(llama_context * ctx) {

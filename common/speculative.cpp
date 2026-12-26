@@ -3470,6 +3470,7 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
                 common_ngram_cache_save(local_snapshot, params.lookup_cache_dynamic);
             } catch (...) {
                 // Never allow exceptions to escape the background saver thread.
+                SPC_WRN("failed to save dynamic lookup cache at %s\n", params.lookup_cache_dynamic.c_str());
             }
 
             {
@@ -3577,8 +3578,13 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
             common_ngram_cache_save(shared_ngram_cache_dynamic, params.lookup_cache_dynamic);
         } else {
             auto & dynamic_cache = sinfos.front().ngram_cache_dynamic;
-            for (auto & sinfo : sinfos) {
-                common_ngram_cache_merge(dynamic_cache, sinfo.ngram_cache_context);
+            for (size_t i = 0; i < sinfos.size(); ++i) {
+                if (i > 0 && !sinfos[i].ngram_cache_dynamic.empty()) {
+                    common_ngram_cache_merge(dynamic_cache, sinfos[i].ngram_cache_dynamic);
+                }
+                if (!sinfos[i].ngram_cache_context.empty()) {
+                    common_ngram_cache_merge(dynamic_cache, sinfos[i].ngram_cache_context);
+                }
             }
             SPC_INF("saving dynamic lookup cache at %s\n", params.lookup_cache_dynamic.c_str());
             common_ngram_cache_save(dynamic_cache, params.lookup_cache_dynamic);
@@ -3637,6 +3643,9 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
                 }
             }
         } else {
+            if (!sinfo.ngram_cache_context.empty()) {
+                common_ngram_cache_merge(sinfo.ngram_cache_dynamic, sinfo.ngram_cache_context);
+            }
             sinfo.ngram_cache_context.clear();
             sinfo.cache_size = 0;
         }

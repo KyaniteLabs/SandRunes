@@ -108,15 +108,17 @@ llama_model_llama::graph<embed>::graph(const llm_graph_params & params) : llm_gr
     inpL = build_inp_embd(model.tok_embd);
 
     // inp_pos - contains the positions
-    ggml_tensor * inp_pos = build_inp_pos();
+    ggml_tensor * inp_pos = layer_parts == 2 ? nullptr : build_inp_pos();
 
     using inp_attn_type = std::conditional_t<embed, llm_graph_input_attn_no_cache, llm_graph_input_attn_kv>;
 
     inp_attn_type * inp_attn = nullptr;
-    if constexpr (embed) {
-        inp_attn = build_attn_inp_no_cache();
-    } else {
-        inp_attn = build_attn_inp_kv();
+    if (layer_parts != 2) {
+        if constexpr (embed) {
+            inp_attn = build_attn_inp_no_cache();
+        } else {
+            inp_attn = build_attn_inp_kv();
+        }
     }
 
     const float kq_scale = hparams.f_attention_scale == 0.0f ? 1.0f/sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
@@ -124,11 +126,16 @@ llama_model_llama::graph<embed>::graph(const llm_graph_params & params) : llm_gr
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
     const int32_t n_layer_exec = embed ? static_cast<int32_t>(n_layer) : dense_exit_layer_cap(static_cast<int32_t>(n_layer));
+    const int32_t lo = has_layer_slice() ? layer_lo : 0;
+    const int32_t hi = has_layer_slice() ? layer_end() : n_layer_exec;
 
-    for (int il = 0; il < n_layer_exec; ++il) {
+    for (int il = lo; il < hi; ++il) {
         res->t_layer_inp[il] = inpL;
 
         ggml_tensor * inpSA = inpL;
+        ggml_tensor * ffn_inp = inpL;
+
+        if (layer_parts != 2) {
 
         // norm
         cur = build_norm(inpL,
@@ -161,12 +168,17 @@ llama_model_llama::graph<embed>::graph(const llm_graph_params & params) : llm_gr
                     Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
             cb(cur, "attn_out", il);
         }
-        if (il == n_layer_exec - 1 && inp_out_ids) {
+        if (il == hi - 1 && inp_out_ids) {
             cur   = ggml_get_rows(ctx0,   cur, inp_out_ids);
             inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
         }
-        ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpSA);
+        ffn_inp = ggml_add(ctx0, cur, inpSA);
         cb(ffn_inp, "ffn_inp", il);
+        }
+
+        if (skip_ffn(il, inpL, ffn_inp, inp_out_ids)) {
+            continue;
+        }
 
         // feed-forward network (non-MoE)
         if (model.layers[il].ffn_gate_inp == nullptr) {
@@ -213,6 +225,10 @@ llama_model_llama::graph<embed>::graph(const llm_graph_params & params) : llm_gr
         inpL = cur;
     }
     cur = inpL;
+
+    if (emit_partial(hi, cur)) {
+        return;
+    }
 
     cur = build_norm(cur,
             model.output_norm, NULL,

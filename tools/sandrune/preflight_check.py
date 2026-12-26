@@ -145,6 +145,8 @@ CI_ASAN_UNIT_TESTS: tuple[str, ...] = (
     "test-fp8-guard-runtime",
     "test-vk-tensor-core-select",
     "test-vk-tier13-wiring",
+    "test-fitq2-conformance",
+    "test-neuralsplice-oecp",
 )
 
 
@@ -697,6 +699,8 @@ def check_structural_invariants(errors: list[str], pkg_ver: str | None) -> None:
         "tools/sandrune/ui_server.py",
         "tools/sandrune/ui_mesh_bridge.py",
         "tools/sandrune/session_store.py",
+        "tools/sandrune/fitq_bridge.py",
+        "tools/sandrune/neuralsplice.py",
         "tools/sandrune/ui_assets/index.html",
         "tools/sandrune/local_stt.py",
         "tools/sandrune/bench_matrix.py",

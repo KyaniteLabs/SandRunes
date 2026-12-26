@@ -1237,6 +1237,21 @@ extern "C" {
     // TODO: deprecate in favor of llama_get_logits_ith() (ref: https://github.com/ggml-org/llama.cpp/pull/14853#issuecomment-3113143522)
     LLAMA_API float * llama_get_logits(struct llama_context * ctx);
 
+    // layersplice / OECP-1 L2+L3: native zero-patch partial-decode and KV export C API.
+    LLAMA_API void llama_ls_set_layer_range(struct llama_context * ctx, int32_t layer_lo, int32_t layer_hi);
+    LLAMA_API void llama_ls_set_parts(struct llama_context * ctx, int32_t parts);
+    LLAMA_API void llama_ls_set_pos_repeat(struct llama_batch_ext * batch, bool allow);
+    LLAMA_API int32_t llama_ls_arch_split_support(struct llama_context * ctx);
+    LLAMA_API int32_t llama_ls_resid_width(struct llama_context * ctx);
+    LLAMA_API int llama_ls_seq_staging_failed(struct llama_context * ctx);
+#define LLAMA_LS_SEQ_STAGING_STATUS 1
+    LLAMA_API int32_t llama_ls_kv_shape(struct llama_context * ctx, int32_t il,
+            int32_t * n_kv_heads, int32_t * n_pos, int32_t * head_dim);
+    LLAMA_API int32_t llama_ls_kv_read(struct llama_context * ctx, int32_t il,
+            float * k_dst, float * v_dst);
+    LLAMA_API int32_t llama_ls_kv_write(struct llama_context * ctx, int32_t il,
+            const float * k_src, const float * v_src, int32_t n_pos);
+
     // Logits for the ith token. For positive indices, Equivalent to:
     // llama_get_logits(ctx) + ctx->output_ids[i]*n_vocab
     // Negative indices can be used to access logits in reverse order, -1 is the last logit.

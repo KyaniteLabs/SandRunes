@@ -2,6 +2,7 @@
 from pathlib import Path
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -55,6 +56,37 @@ class TestMCPStdioOutcome(unittest.TestCase):
             self.assertIsNone(result,"unknown outcome must be reported rather than hidden as success")
             self.assertEqual(mcp_bridge.call_mcp_tool('test-outcome','prime',{},config_path=cfg)['text'],'ok')
             mcp_bridge.close_stdio_sessions()
+
+    def test_write_failure_after_dispatch_does_not_replay(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.addCleanup(mcp_bridge.close_stdio_sessions)
+            root = Path(tmp)
+            script, ledger, cfg = root/'server.py', root/'ledger.txt', root/'servers.json'
+            script.write_text(SERVER)
+            mcp_bridge.save_mcp_server(name='test-write-outcome',transport='stdio',
+                command=sys.executable,args=[str(script),str(ledger)],config_path=cfg)
+            self.assertEqual(mcp_bridge.call_mcp_tool('test-write-outcome','prime',{},config_path=cfg)['text'],'ok')
+            original = mcp_bridge._StdioSession._write_json_locked
+            injected = False
+            def write(session, payload):
+                nonlocal injected
+                original(session, payload)
+                if payload.get('method') == 'tools/call' and not injected:
+                    injected = True
+                    deadline = time.monotonic() + 2
+                    while (not ledger.exists() or ledger.read_text().splitlines() != ["recorded"]) and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    self.assertEqual(ledger.read_text().splitlines(), ["recorded"], "fixture must observe the completed side effect")
+                    raise BrokenPipeError("simulated post-dispatch write failure")
+            result = None
+            with mock.patch.object(mcp_bridge._StdioSession, '_write_json_locked', write):
+                try:
+                    result = mcp_bridge.call_mcp_tool('test-write-outcome','record',{},config_path=cfg)
+                except RuntimeError as exc:
+                    self.assertIn('outcome', str(exc).lower())
+            self.assertTrue(injected)
+            self.assertEqual(ledger.read_text().splitlines(), ['recorded'])
+            self.assertIsNone(result)
 
     def test_known_dead_before_dispatch_can_reconnect(self):
         with tempfile.TemporaryDirectory() as tmp:

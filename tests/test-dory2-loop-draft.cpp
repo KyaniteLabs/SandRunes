@@ -603,6 +603,61 @@ void run_parity_for_mode(const char * cache_mode, bool cpu_only) {
         const float d = max_abs_diff(got_lg, ref_lg.data(), k_n_vocab);
         check_true(d < 1e-4f, "rollback post-step logit parity");
     }
+
+    // Regression check for Bug 4: keep ctx_tgt state after a 100%-accept VERIFY_SKIP_INPUT
+    // without rolling back, then run a subsequent token and verify exact parity with FULL.
+    {
+        llama_memory_clear(llama_get_memory(ctx_tgt.get()), true);
+        llama_memory_clear(llama_get_memory(ctx_dft.get()), true);
+        llama_memory_clear(llama_get_memory(ctx_ref.get()), true);
+
+        common_batch bp(ctx_tgt.get());
+        common_batch bpr(ctx_ref.get());
+        for (size_t i = 0; i < prompt.size(); ++i) {
+            bp.add(prompt[i], static_cast<llama_pos>(i), 0, i + 1 == prompt.size());
+            bpr.add(prompt[i], static_cast<llama_pos>(i), 0, i + 1 == prompt.size());
+        }
+        check_true(llama_process(ctx_tgt.get(), LLAMA_PROCESS_TYPE_DECODE, bp.get()) == 0, "norb prefill tgt");
+        check_true(common_speculative_process(spec.get(), bp), "norb prefill dft");
+        check_true(llama_process(ctx_ref.get(), LLAMA_PROCESS_TYPE_DECODE, bpr.get()) == 0, "norb prefill ref");
+
+        llama_tokens draft;
+        auto & dp = common_speculative_get_draft_params(spec.get(), 0);
+        dp.drafting = true;
+        dp.n_max = 3;
+        dp.pos0 = static_cast<llama_pos>(prompt.size());
+        dp.id_last = 2;
+        dp.prompt = &prompt;
+        dp.result = &draft;
+        dp.result_q = nullptr;
+        common_speculative_draft(spec.get());
+
+        common_batch bv(ctx_tgt.get());
+        common_batch bvr(ctx_ref.get());
+        bv.add(2, static_cast<llama_pos>(prompt.size()), 0, true);
+        bvr.add(2, static_cast<llama_pos>(prompt.size()), 0, true);
+        for (size_t j = 0; j < draft.size(); ++j) {
+            bv.add(draft[j], static_cast<llama_pos>(prompt.size() + j + 1), 0, true);
+            bvr.add(draft[j], static_cast<llama_pos>(prompt.size() + j + 1), 0, true);
+        }
+        check_true(llama_process(ctx_tgt.get(), LLAMA_PROCESS_TYPE_DECODE, bv.get()) == 0, "norb verify tgt");
+        check_true(llama_process(ctx_ref.get(), LLAMA_PROCESS_TYPE_DECODE, bvr.get()) == 0, "norb verify ref");
+        common_speculative_accept(spec.get(), 0, static_cast<uint16_t>(draft.size()));
+
+        // Advance one more token directly on top of VERIFY_SKIP_INPUT's committed GDN state.
+        const llama_pos next_pos = static_cast<llama_pos>(prompt.size() + draft.size() + 1);
+        common_batch bn(ctx_tgt.get());
+        common_batch bnr(ctx_ref.get());
+        bn.add(9, next_pos, 0, true);
+        bnr.add(9, next_pos, 0, true);
+        check_true(llama_process(ctx_tgt.get(), LLAMA_PROCESS_TYPE_DECODE, bn.get()) == 0, "norb next tgt");
+        check_true(llama_process(ctx_ref.get(), LLAMA_PROCESS_TYPE_DECODE, bnr.get()) == 0, "norb next ref");
+
+        const float * got_lg = llama_get_logits_ith(ctx_tgt.get(), 0);
+        const float * ref_lg = llama_get_logits_ith(ctx_ref.get(), 0);
+        const float d = max_abs_diff(got_lg, ref_lg, k_n_vocab);
+        check_true(d < 1e-4f, ("no-rollback 100%-accept GDN state parity " + tag).c_str());
+    }
 }
 
 void run_fail_closed_checks() {

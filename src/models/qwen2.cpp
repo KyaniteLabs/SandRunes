@@ -62,14 +62,18 @@ llama_model_qwen2::graph::graph(const llm_graph_params & params) : llm_graph_con
     inpL = build_inp_embd(model.tok_embd);
 
     // inp_pos - contains the positions
-    ggml_tensor * inp_pos = build_inp_pos();
+    ggml_tensor * inp_pos = layer_parts == 2 ? nullptr : build_inp_pos();
 
-    auto * inp_attn = build_attn_inp_kv();
+    auto * inp_attn = layer_parts == 2 ? nullptr : build_attn_inp_kv();
 
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
-    for (int il = 0; il < n_layer; ++il) {
+    const int32_t hi = layer_end();
+    for (int il = layer_lo; il < hi; ++il) {
         ggml_tensor * inpSA = inpL;
+        ggml_tensor * ffn_inp = inpL;
+
+        if (layer_parts != 2) {
 
         // norm
         cur = build_norm(inpL,
@@ -94,12 +98,17 @@ llama_model_qwen2::graph::graph(const llm_graph_params & params) : llm_graph_con
                     model.layers[il].wo, model.layers[il].wo_b,
                     Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, 1.0f/sqrtf(float(n_embd_head)), il);
         }
-        if (il == n_layer - 1 && inp_out_ids) {
+        if (il == hi - 1 && inp_out_ids) {
             cur   = ggml_get_rows(ctx0,   cur, inp_out_ids);
             inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
         }
-        ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpSA);
+        ffn_inp = ggml_add(ctx0, cur, inpSA);
         cb(ffn_inp, "ffn_inp", il);
+        }
+
+        if (skip_ffn(il, inpL, ffn_inp, inp_out_ids)) {
+            continue;
+        }
 
         // feed-forward network
         cur = build_norm(ffn_inp,
@@ -124,6 +133,10 @@ llama_model_qwen2::graph::graph(const llm_graph_params & params) : llm_graph_con
         inpL = cur;
     }
     cur = inpL;
+
+    if (emit_partial(hi, cur)) {
+        return;
+    }
 
     cur = build_norm(cur,
             model.output_norm, NULL,

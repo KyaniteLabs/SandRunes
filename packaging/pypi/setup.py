@@ -25,6 +25,10 @@ class StageSandrunesBuildPy(build_py):
         (Path(self.build_lib) / "sandrunes_pkg" / "__init__.py").write_text(
             '"""Packaged SandRunes control-plane payload."""\n', encoding="utf-8"
         )
+        for legal_name in ("LICENSE", "NOTICE"):
+            legal_src = REPO_ROOT / legal_name
+            if legal_src.is_file():
+                shutil.copy2(legal_src, Path(self.build_lib) / "sandrunes_pkg" / legal_name)
 
         if not TOOLS_SRC.is_dir():
             raise RuntimeError(f"Expected tools/sandrune directory at {TOOLS_SRC}")

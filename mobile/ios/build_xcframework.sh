@@ -190,12 +190,40 @@ build_slice() {
     run_cmd cmake "${cmake_args[@]}"
     run_cmd cmake --build "${slice_build}" --config Release --target llama --parallel "${JOBS}"
 
+    local jinja_srcs=(
+        "${REPO_ROOT}/common/jinja/lexer.cpp"
+        "${REPO_ROOT}/common/jinja/parser.cpp"
+        "${REPO_ROOT}/common/jinja/runtime.cpp"
+        "${REPO_ROOT}/common/jinja/string.cpp"
+        "${REPO_ROOT}/common/jinja/value.cpp"
+        "${REPO_ROOT}/common/unicode.cpp"
+        "${REPO_ROOT}/common/json.cpp"
+    )
+    local jinja_objs=()
+    local j_idx=0
+    for j_src in "${jinja_srcs[@]}"; do
+        local j_obj="${slice_build}/sandrune_jinja_${j_idx}_$(basename "${j_src}" .cpp).o"
+        jinja_objs+=("${j_obj}")
+        run_cmd xcrun --sdk "${sdk_name}" clang++ \
+            -std=c++17 \
+            -O2 \
+            -target "${target_triple}" \
+            -isysroot "${sdk_path}" \
+            -I"${REPO_ROOT}/common" \
+            -I"${REPO_ROOT}/vendor" \
+            -I"${REPO_ROOT}/ggml/include" \
+            -c "${j_src}" \
+            -o "${j_obj}"
+        j_idx=$((j_idx + 1))
+    done
+
     local bridge_obj="${slice_build}/sandrune_ios.o"
     run_cmd xcrun --sdk "${sdk_name}" clang++ \
         -x objective-c++ \
         -fobjc-arc \
         -std=c++17 \
         -O2 \
+        -DSANDRUNE_IOS_HAS_JINJA=1 \
         -target "${target_triple}" \
         -isysroot "${sdk_path}" \
         -Wall \
@@ -203,6 +231,8 @@ build_slice() {
         -I"${REPO_ROOT}/src" \
         -I"${REPO_ROOT}/include" \
         -I"${REPO_ROOT}/ggml/include" \
+        -I"${REPO_ROOT}/common" \
+        -I"${REPO_ROOT}/vendor" \
         -I"${REPO_ROOT}/mobile/common" \
         -I"${SCRIPT_DIR}/include" \
         -c "${SCRIPT_DIR}/src/sandrune_ios.mm" \
@@ -212,6 +242,7 @@ build_slice() {
     if [[ "${DRY_RUN}" -eq 1 ]]; then
         run_cmd xcrun libtool -static -o "${merged_lib}" \
             "${bridge_obj}" \
+            "${jinja_objs[@]}" \
             "${slice_build}/src/libllama.a" \
             "${slice_build}/ggml/src/libggml.a" \
             "${slice_build}/ggml/src/libggml-base.a" \
@@ -260,7 +291,7 @@ build_slice() {
     echo "Bundling static archives for ${slice_name} (count=${#static_libs[@]}, ggml-blas=${has_blas})"
 
     rm -f "${merged_lib}"
-    xcrun libtool -static -o "${merged_lib}" "${bridge_obj}" "${static_libs[@]}"
+    xcrun libtool -static -o "${merged_lib}" "${bridge_obj}" "${jinja_objs[@]}" "${static_libs[@]}"
     nm -gU "${merged_lib}" >/dev/null
     ! nm -gU "${merged_lib}" | grep -E ' _main$| _info_compiler$' >/dev/null || {
         echo "error: unexpected CMake compiler-ID or main symbol found in ${merged_lib}" >&2

@@ -9220,13 +9220,15 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             if (sg32_ok && cm_f16_nsub * cm_f16_sg <= chunk16_max_invoc &&
                 gdn_shmem >= ggml_vk_gated_delta_net_cm_f16_shmem_size(cm_f16_nsub)) {
                 const std::vector<uint32_t> cm_f16_spec = { cm_f16_nsub * cm_f16_sg };
-                device->gdn_cm_f16_v = 32u;
                 ggml_vk_create_pipeline(device, device->pipeline_gated_delta_net_cm_f16[0],
                     "gated_delta_net_f32_f16_cm1", gated_delta_net_f32_f16_cm1_len, gated_delta_net_f32_f16_cm1_data,
                     "main", 8, sizeof(vk_op_gated_delta_net_push_constants), {1, 1, 1}, cm_f16_spec, 1, true, true, cm_f16_sg);
                 ggml_vk_create_pipeline(device, device->pipeline_gated_delta_net_cm_f16[1],
                     "gated_delta_net_f32_f16_cm1_rep", gated_delta_net_f32_f16_cm1_rep_len, gated_delta_net_f32_f16_cm1_rep_data,
                     "main", 11, sizeof(vk_op_gated_delta_net_push_constants), {1, 1, 1}, cm_f16_spec, 1, true, true, cm_f16_sg);
+                if (device->pipeline_gated_delta_net_cm_f16[0]) {
+                    device->gdn_cm_f16_v = 32u;
+                }
             }
         }
         if (gdn_chunked && gdn_chunk16 && !device->pipeline_gated_delta_net_cm[0] && !device->pipeline_gated_delta_net_cm_f16[0] &&
@@ -9241,13 +9243,15 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             if (sg32_ok && cm_f16_nsub * cm_f16_sg <= chunk16_max_invoc &&
                 gdn_shmem >= ggml_vk_gated_delta_net_cm_f16_8x8_shmem_size(cm_f16_nsub)) {
                 const std::vector<uint32_t> cm_f16_spec = { cm_f16_nsub * cm_f16_sg };
-                device->gdn_cm_f16_v = 16u;
                 ggml_vk_create_pipeline(device, device->pipeline_gated_delta_net_cm_f16[0],
                     "gated_delta_net_f32_f16_8x8_cm1", gated_delta_net_f32_f16_8x8_cm1_len, gated_delta_net_f32_f16_8x8_cm1_data,
                     "main", 8, sizeof(vk_op_gated_delta_net_push_constants), {1, 1, 1}, cm_f16_spec, 1, true, true, cm_f16_sg);
                 ggml_vk_create_pipeline(device, device->pipeline_gated_delta_net_cm_f16[1],
                     "gated_delta_net_f32_f16_8x8_cm1_rep", gated_delta_net_f32_f16_8x8_cm1_rep_len, gated_delta_net_f32_f16_8x8_cm1_rep_data,
                     "main", 11, sizeof(vk_op_gated_delta_net_push_constants), {1, 1, 1}, cm_f16_spec, 1, true, true, cm_f16_sg);
+                if (device->pipeline_gated_delta_net_cm_f16[0]) {
+                    device->gdn_cm_f16_v = 16u;
+                }
             }
         }
 #endif

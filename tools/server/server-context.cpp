@@ -28,6 +28,7 @@
 #include "common.h"
 #include "fit.h"
 #include "llama.h"
+#include "oecp.h"
 #include "../../src/llama-ext.h" // staging API: llama_get_embeddings_pool_span
 #include "../../src/models/sandrune_io.hpp"
 #include "log.h"
@@ -9438,6 +9439,91 @@ server_context_meta server_context::get_meta() const {
 
     const char * ftype_name = llama_ftype_name(llama_model_ftype(impl->model_tgt));
 
+    char arch_buf[64] = {};
+    std::string oecp_arch = "unknown";
+    if (llama_model_meta_val_str(impl->model_tgt, "general.architecture", arch_buf, sizeof(arch_buf)) > 0) {
+        oecp_arch = arch_buf;
+    }
+    const bool oecp_is_rec_or_hyb = llama_model_is_recurrent(impl->model_tgt) || llama_model_is_hybrid(impl->model_tgt);
+    std::string oecp_topology = "dense_kv";
+    if (oecp_arch == "deepseek2" || oecp_arch == "deepseek3" || oecp_arch == "deepseek4") {
+        oecp_topology = "mla_latent";
+    } else if (oecp_arch == "mamba") {
+        oecp_topology = "ssm_mamba";
+    } else if (oecp_arch == "qwen3next" || oecp_arch == "qwen3_5" || oecp_arch == "qwen3_5moe" ||
+               oecp_arch == "qwen3_8" || oecp_arch == "qwen4exp" || oecp_arch == "qwen4" ||
+               oecp_arch == "kimi_linear" || oecp_arch == "lfm2" || oecp_arch == "lfm2moe" ||
+               oecp_arch == "falcon_h1" || llama_model_is_hybrid(impl->model_tgt)) {
+        oecp_topology = "hybrid_gdn";
+    } else if (llama_model_is_recurrent(impl->model_tgt)) {
+        oecp_topology = "ssm_mamba";
+    }
+
+    const int32_t n_vocab_oecp = llama_vocab_n_tokens(impl->vocab);
+    std::vector<int32_t> oecp_eos_ids;
+    std::vector<uint32_t> oecp_eos_u32;
+    if (eos_id != LLAMA_TOKEN_NULL && eos_id >= 0) {
+        oecp_eos_ids.push_back(eos_id);
+        oecp_eos_u32.push_back(static_cast<uint32_t>(eos_id));
+    }
+    std::string oecp_vocab_fp;
+    if (n_vocab_oecp > 0) {
+        llama_tokens probe_toks = tokenize_mixed(impl->vocab, OECP_VOCAB_PROBE_V1, false, true);
+        std::vector<uint32_t> probe_u32;
+        probe_u32.reserve(probe_toks.size());
+        for (llama_token tok : probe_toks) {
+            if (tok >= 0) {
+                probe_u32.push_back(static_cast<uint32_t>(tok));
+            }
+        }
+        const uint64_t fp = oecp_vocab_fingerprint_v1(
+                static_cast<uint32_t>(n_vocab_oecp),
+                oecp_eos_u32.empty() ? nullptr : oecp_eos_u32.data(),
+                oecp_eos_u32.size(),
+                probe_u32.empty() ? nullptr : probe_u32.data(),
+                probe_u32.size());
+        char fp_buf[17];
+        std::snprintf(fp_buf, sizeof(fp_buf), "%016" PRIx64, fp);
+        oecp_vocab_fp = fp_buf;
+    }
+
+    std::vector<std::string> oecp_spec_mechs;
+    std::vector<std::string> oecp_draft_srcs;
+    auto push_unique = [](std::vector<std::string> & dst, const std::string & val) {
+        if (!val.empty() && std::find(dst.begin(), dst.end(), val) == dst.end()) {
+            dst.push_back(val);
+        }
+    };
+    for (enum common_speculative_type st : impl->params_base.speculative.types) {
+        if (st == COMMON_SPECULATIVE_TYPE_NONE) {
+            continue;
+        }
+        push_unique(oecp_spec_mechs, common_speculative_type_to_str(st));
+        if (st == COMMON_SPECULATIVE_TYPE_DRAFT_MTP) {
+            push_unique(oecp_draft_srcs, "mtp");
+        } else if (st == COMMON_SPECULATIVE_TYPE_DRAFT_LOOP) {
+            push_unique(oecp_draft_srcs, "loop_draft");
+        } else if (st == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH ||
+                   st == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK ||
+                   st == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
+                   st == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR) {
+            push_unique(oecp_draft_srcs, "dflash");
+        } else if (st == COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE ||
+                   st == COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3) {
+            push_unique(oecp_draft_srcs, "model");
+        } else {
+            push_unique(oecp_draft_srcs, "self_ngram");
+        }
+    }
+    if (impl->params_base.speculative.has_dft()) {
+        push_unique(oecp_draft_srcs, "model");
+    }
+
+    std::string oecp_kv_dtype = ggml_type_name(impl->params_base.cache_type_k);
+    if (impl->params_base.cache_type_v != impl->params_base.cache_type_k) {
+        oecp_kv_dtype += std::string("/") + ggml_type_name(impl->params_base.cache_type_v);
+    }
+
     std::vector<std::string> tts_voices;
     if (impl->mctx) {
         for (int32_t i = 0; i < mtmd_gen_audio_get_info(impl->mctx).n_voices; i++) {
@@ -9486,6 +9572,17 @@ server_context_meta server_context::get_meta() const {
         /* model_n_params          */ llama_model_n_params(impl->model_tgt),
         /* model_size              */ llama_model_size(impl->model_tgt),
         /* model_ftype             */ ftype_name,
+
+        /* oecp_arch               */ std::move(oecp_arch),
+        /* oecp_topology_kind      */ std::move(oecp_topology),
+        /* oecp_vocab_fingerprint  */ std::move(oecp_vocab_fp),
+        /* oecp_eos_ids            */ std::move(oecp_eos_ids),
+        /* oecp_kv_dtype           */ std::move(oecp_kv_dtype),
+        /* oecp_ls_split_support   */ llama_ls_arch_split_support(impl->ctx_tgt),
+        /* oecp_is_recurrent_or_hyb*/ oecp_is_rec_or_hyb,
+        /* oecp_native_speculation */ !oecp_spec_mechs.empty(),
+        /* oecp_spec_mechanisms    */ std::move(oecp_spec_mechs),
+        /* oecp_draft_sources      */ std::move(oecp_draft_srcs),
     };
 }
 
@@ -9540,6 +9637,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
     GGML_ASSERT(type == SERVER_TASK_TYPE_COMPLETION || type == SERVER_TASK_TYPE_INFILL);
 
     auto res = create_response();
+    oecp_requests_total.fetch_add(1, std::memory_order_relaxed);
     auto completion_id = gen_chatcmplid();
     auto & rd = res->rd;
     auto & params = this->params;
@@ -10076,7 +10174,7 @@ server_routes::server_routes(const common_params & params, server_context & ctx_
 static json get_res_model_info(const server_context_meta & meta) {
     // note: do NOT use ctx_server here, otherwise it's not possible to use this during sleep
 
-    return {
+    json info = {
         {"id",       meta.model_name},
         {"aliases",  meta.model_aliases},
         {"tags",     meta.model_tags},
@@ -10097,6 +10195,128 @@ static json get_res_model_info(const server_context_meta & meta) {
             {"n_params",    meta.model_n_params},
             {"size",        meta.model_size},
             {"ftype",       meta.model_ftype},
+        }},
+    };
+    if (meta.oecp_native_speculation) {
+        info["capabilities"] = {
+            {"native_speculation", true},
+            {"spec_mechanisms",    meta.oecp_spec_mechanisms},
+            {"draft_sources",      meta.oecp_draft_sources},
+        };
+    }
+    return info;
+}
+
+static json get_res_oecp_capabilities(const server_context_meta & meta) {
+    // note: do NOT use ctx_server here, otherwise it's not possible to use this during sleep
+    json tokenizer = {
+        {"probe_version", 1},
+        {"vocab_size",    meta.model_vocab_n_tokens},
+        {"eos_token_ids", meta.oecp_eos_ids},
+    };
+    if (!meta.oecp_vocab_fingerprint.empty()) {
+        tokenizer["vocab_fingerprint"] = meta.oecp_vocab_fingerprint;
+    } else {
+        tokenizer["vocab_fingerprint"] = nullptr;
+    }
+
+    json sublayer_parts = json::array();
+    if (meta.oecp_ls_split_support == 3) {
+        sublayer_parts.push_back("attn");
+        sublayer_parts.push_back("ffn");
+    }
+
+    return json {
+        {"oecp_version", "1.0"},
+        {"engine", {
+            {"name",     "sandrune"},
+            {"version",  "0.10.3"},
+            {"build_id", meta.build_info},
+        }},
+        {"supported_levels", json::array({0})},
+        {"transports", {
+            {"http",       {{"base_url", ""}}},
+            {"uds_bin",    {{"supported", false}, {"version", 1}, {"max_payload_bytes", OECP_UDS_MAX_PAYLOAD}, {"mode", "0600"}}},
+            {"shm_spsc",   {{"supported", false}, {"version", 0}}},
+            {"bulk_state", json::array()},
+        }},
+        {"hardware", {
+            {"accelerator_kind", "server"},
+            {"device_name",      "sandrune"},
+        }},
+        {"models", json::array({
+            {
+                {"model_id",     meta.model_name},
+                {"architecture", meta.oecp_arch},
+                {"tokenizer",    std::move(tokenizer)},
+                {"state_topology", {
+                    {"kind",             meta.oecp_topology_kind},
+                    {"kv_layers",        json::array()},
+                    {"recurrent_layers", json::array()},
+                    {"mla_layers",       json::array()},
+                    {"kv_dtype",         meta.oecp_kv_dtype},
+                    {"rope_style",       "undeclared"},
+                    {"rope_theta",       nullptr},
+                    {"dim_order",        "undeclared"},
+                    {"hadamard_k",       0},
+                    {"hadamard_v",       0},
+                }},
+                {"exactness", {
+                    {"reference_mode",                 true},
+                    {"greedy_batched_exact_max_width", 1},
+                    {"rollback_exact",                 !meta.oecp_is_recurrent_or_hybrid},
+                    {"rollback_strategy",              meta.oecp_is_recurrent_or_hybrid ? "checkpoint_replay" : "native_truncate"},
+                    {"rollback_max_depth",             meta.slot_n_ctx},
+                    {"kv_import_exact",                false},
+                    {"concurrency_exact",              false},
+                    {"calibration",                    "server_l0_metadata"},
+                }},
+                {"features", {
+                    {"prefill",                  "supported"},
+                    {"verify_batch",             "absent"},
+                    {"verify_sampled",           "absent"},
+                    {"verify_prefix_early_stop", "absent"},
+                    {"commit_rewind",            "absent"},
+                    {"checkpoint",               "absent"},
+                    {"draft",                    meta.oecp_native_speculation ? "managed_only" : "absent"},
+                    {"managed_round",            "absent"},
+                    {"native_drafters",          meta.oecp_spec_mechanisms},
+                    {"step_metrics_tap",         "absent"},
+                    {"state_export",             "absent"},
+                    {"state_import",             "absent"},
+                    {"prefix_hash_dedup",        "absent"},
+                    {"layer_span",               meta.oecp_ls_split_support > 0 ? "c_api" : "absent"},
+                    {"sublayer_parts",           std::move(sublayer_parts)},
+                    {"tap_layers",               "absent"},
+                    {"carrier_layout",           "none"},
+                }},
+            }
+        })},
+    };
+}
+
+static json get_res_oecp_stats(const server_metrics & m, uint64_t requests_total, bool spec_active) {
+    return json {
+        {"oecp_version",         "1.0"},
+        {"mode",                 "server"},
+        {"spec_decode_active",   spec_active},
+        {"requests_total",       requests_total},
+        {"prefill_tokens_total", m.prompt.count},
+        {"decode_tokens_total",  m.predict.count},
+        {"spec", {
+            {"rounds",           m.n_draft_verif_steps},
+            {"offered",          m.n_draft_tokens},
+            {"accepted",         m.n_draft_accepted},
+            {"verify_rows",      m.n_draft_verif_steps},
+            {"draft_us_total",   0},
+            {"verify_us_total",  0},
+            {"commit_us_total",  0},
+        }},
+        {"cache", {
+            {"prefix_hits",          0},
+            {"prefix_tokens_reused", m.n_prompt_cached},
+            {"state_exports",        0},
+            {"state_imports",        0},
         }},
     };
 }
@@ -10225,7 +10445,13 @@ void server_routes::init_routes() {
         bool ctx_server; // do NOT delete this line
         GGML_UNUSED(ctx_server);
 
-        res->ok({{"status", "ok"}});
+        json body = {{"status", "ok"}};
+        if (meta && meta->oecp_native_speculation) {
+            body["native_speculation"] = true;
+            body["spec_mechanisms"] = meta->oecp_spec_mechanisms;
+            body["draft_sources"] = meta->oecp_draft_sources;
+        }
+        res->ok(std::move(body));
         return res;
     };
 
@@ -10339,6 +10565,74 @@ void server_routes::init_routes() {
     this->get_result_cache_stats = [this](const server_http_req & req) {
         auto res = create_response(true);
         res->ok(json::parse(result_cache.stats_json()));
+        return res;
+    };
+
+    this->get_oecp_capabilities = [this](const server_http_req &) {
+        auto res = create_response(true);
+        // note: do NOT use ctx_server here, this endpoint must be accessible during sleep and router mode
+        if (!meta) {
+            res->ok(json {
+                {"oecp_version", "1.0"},
+                {"engine", {{"name", "sandrune"}, {"version", "0.10.3"}}},
+                {"supported_levels", json::array({0})},
+                {"transports", {
+                    {"http",       {{"base_url", ""}}},
+                    {"uds_bin",    {{"supported", false}, {"version", 1}, {"max_payload_bytes", OECP_UDS_MAX_PAYLOAD}, {"mode", "0600"}}},
+                    {"shm_spsc",   {{"supported", false}, {"version", 0}}},
+                    {"bulk_state", json::array()},
+                }},
+                {"hardware", {
+                    {"accelerator_kind", "server"},
+                    {"device_name",      "sandrune"},
+                }},
+                {"models", json::array()},
+            });
+            return res;
+        }
+        if (queue_tasks.is_sleeping()) {
+            std::unique_lock<std::mutex> lock(mutex_cache);
+            res->ok(cached_oecp_caps);
+        } else {
+            res->ok(get_res_oecp_capabilities(*meta));
+        }
+        return res;
+    };
+
+    this->get_oecp_stats = [this](const server_http_req & req) {
+        auto res = create_response(true);
+        const bool spec_active = meta && meta->oecp_native_speculation;
+        const uint64_t reqs = oecp_requests_total.load(std::memory_order_relaxed);
+        auto use_cached = [&]() {
+            std::unique_lock<std::mutex> lock(mutex_cache);
+            res->ok(get_res_oecp_stats(cached_metrics, reqs, spec_active));
+        };
+        if (!meta || queue_tasks.is_sleeping()) {
+            use_cached();
+            return res;
+        }
+        {
+            server_task task(SERVER_TASK_TYPE_METRICS);
+            task.id = res->rd.get_new_id();
+            task.metrics_reset_bucket = false;
+            res->rd.post_task(std::move(task), true);
+        }
+        auto result = res->rd.next([&] {
+            return req.should_stop() || queue_tasks.is_sleeping();
+        });
+        if (!result) {
+            if (!req.should_stop()) {
+                use_cached();
+            }
+            return res;
+        }
+        if (result->is_error()) {
+            res->error(result->to_json());
+            return res;
+        }
+        auto * res_task = dynamic_cast<server_task_result_metrics *>(result.get());
+        GGML_ASSERT(res_task != nullptr);
+        res->ok(get_res_oecp_stats(res_task->metrics, reqs, spec_active));
         return res;
     };
 
@@ -11832,8 +12126,9 @@ void server_routes::update_cached_responses(bool is_sleeping) {
     std::unique_lock<std::mutex> lock(mutex_cache);
 
     if (is_sleeping) {
-        cached_models  = get_res_models(*meta);
-        cached_props   = get_res_props(*meta, params, true);
+        cached_models    = get_res_models(*meta);
+        cached_props     = get_res_props(*meta, params, true);
+        cached_oecp_caps = get_res_oecp_capabilities(*meta);
         cached_props["sandrune_multipliers"] = ctx_server.get_sandrune_multipliers();
         cached_metrics = ctx_server.get_metrics();
 

@@ -4873,7 +4873,7 @@ _LAB_VERBS = (
     "plan", "advise", "recommend", "ceiling", "recipes", "pull", "run",
     "discover", "ps", "load", "unload", "rm", "launch", "code", "mcp",
     "prof", "autotune", "optimize", "prove", "receipt", "evolve",
-    "bootstrap", "baremetal", "waybar", "preload",
+    "bootstrap", "baremetal", "waybar", "preload", "oecp", "splice",
 )
 
 
@@ -4899,7 +4899,7 @@ def _print_lab_help(prog_name: str) -> None:
         "  Inspect   : advise, recommend, ceiling, recipes, discover, waybar\n"
         "  Lifecycle : pull, run, ps, load, unload, rm, launch\n"
         "  Agent     : code, mcp, plan\n"
-        "  Lab & Ops : prof, autotune, optimize, prove, receipt, evolve, bootstrap, baremetal, preload\n\n"
+        "  Lab & Ops : prof, autotune, optimize, prove, receipt, evolve, bootstrap, baremetal, preload, oecp\n\n"
         f"Run '{prog_name} <command> --help' or '{prog_name} lab <command> --help'."
     )
 
@@ -5534,6 +5534,9 @@ def main():
         cmd_evolve()
     if raw_argv[:1] == ['plan']:
         raise SystemExit(_dispatch_plan_argv(raw_argv[1:]))
+    if raw_argv[:1] in (['oecp'], ['splice']):
+        import neuralsplice as _ns  # noqa: PLC0415
+        raise SystemExit(_ns.cli_main(raw_argv[1:]))
     ap = argparse.ArgumentParser(
         prog=prog_name,
         description='SandRunes - Multi-Vendor Local AI Inference Control Plane (CLI: sandrunes; alias: sandrune)',
@@ -5617,10 +5620,29 @@ def _run_with_fast_cache(cache_out: str, fn) -> None:
             flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
             fd = os.open(str(tmp_path), flags, 0o600)
             try:
-                os.write(fd, data)
-            finally:
+                view = memoryview(data)
+                written = 0
+                while written < len(view):
+                    n = os.write(fd, view[written:])
+                    if n <= 0:
+                        raise OSError("short write to fast cache")
+                    written += n
+            except BaseException:
                 os.close(fd)
-            os.replace(str(tmp_path), str(target))
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass  # noqa: silent-swallow
+                raise
+            os.close(fd)
+            try:
+                os.replace(str(tmp_path), str(target))
+            except OSError:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass  # noqa: silent-swallow
+                raise
         except OSError:
             pass  # noqa: silent-swallow
     if rc != 0:

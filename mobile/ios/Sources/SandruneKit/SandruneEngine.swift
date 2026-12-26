@@ -342,6 +342,12 @@ public actor SandruneEngine {
         #endif
     }
 
+    public static func applyReasoningBudget(_ maxReasoningTokens: Int32 = -1) {
+        #if canImport(Sandrune)
+        sandrune_ios_set_reasoning_budget(maxReasoningTokens)
+        #endif
+    }
+
     public func lastTuneSummary() -> String? {
         guard let handle = contextBox?.pointer, let session = backend as? ChatSessionBackend else { return nil }
         return session.lastTuneSummary(handle)

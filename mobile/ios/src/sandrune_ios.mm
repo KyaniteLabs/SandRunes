@@ -10,8 +10,17 @@
 #include "llama.h"
 #include "llama-ext.h"
 #include "../../common/sandrune_mobile_autotune.h"
+#include "../../common/sandrune_mobile_reasoning_budget.h"
 #include "../../common/sandrune_mobile_sampler.h"
 #include "ThermalGate.hpp"
+
+#if defined(SANDRUNE_IOS_HAS_JINJA)
+#include "jinja/lexer.h"
+#include "jinja/parser.h"
+#include "jinja/runtime.h"
+#include "jinja/value.h"
+#include "json.h"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -54,9 +63,9 @@ int heat_check(int override_state = -2) {
     static ThermalGate gate;
     std::lock_guard<std::mutex> lock(mutex);
     const int state = (override_state == -2) ? int(NSProcessInfo.processInfo.thermalState) : override_state;
-    g_cached_thermal_state.store(state, std::memory_order_relaxed);
+    g_cached_thermal_state.store(state, std::memory_order_release);
     const int wait_s = gate.check(state, ticks());
-    g_gate_cooling.store(wait_s != 0, std::memory_order_relaxed);
+    g_gate_cooling.store(wait_s != 0, std::memory_order_release);
     return wait_s;
 }
 
@@ -82,6 +91,7 @@ struct GlobalState {
     std::mutex cfg_mu;
     sandrune_mobile_tune_overrides_t overrides{};
     sandrune_mobile_sampler_params_t sampler = sandrune_mobile_default_sampler_params();
+    int32_t reasoning_budget = -1;
 };
 
 GlobalState & global_state() {
@@ -197,6 +207,68 @@ std::string format_chatml_fallback(const sandrune_ios_chat_message_t * msgs, siz
     return out;
 }
 
+std::vector<int32_t> tokenize_literal(const llama_vocab * vocab, const char * text) {
+    if (!vocab || !text || !*text) return {};
+    const size_t len = std::strlen(text);
+    if (len > static_cast<size_t>(INT32_MAX)) return {};
+    const int32_t probe = llama_tokenize(vocab, text, static_cast<int32_t>(len), nullptr, 0, false, true);
+    if (probe == INT32_MIN || probe >= 0) return {};
+    const int32_t n = -probe;
+    if (n <= 0) return {};
+    std::vector<llama_token> toks(static_cast<size_t>(n));
+    const int32_t got = llama_tokenize(vocab, text, static_cast<int32_t>(len), toks.data(), n, false, true);
+    if (got <= 0) return {};
+    toks.resize(static_cast<size_t>(got));
+    return std::vector<int32_t>(toks.begin(), toks.end());
+}
+
+std::string token_special_piece(const llama_vocab * vocab, llama_token tok) {
+    if (!vocab || tok == LLAMA_TOKEN_NULL) return {};
+    std::string out;
+    if (!append_token_piece(vocab, tok, out)) return {};
+    return out;
+}
+
+#if defined(SANDRUNE_IOS_HAS_JINJA)
+std::string format_chat_jinja(
+    const llama_model * model,
+    const char * tmpl,
+    const sandrune_ios_chat_message_t * msgs,
+    size_t n_messages,
+    bool add_prefix,
+    bool enable_thinking) {
+    try {
+        const llama_vocab * vocab = llama_model_get_vocab(model);
+        const std::string bos_tok = vocab ? token_special_piece(vocab, llama_vocab_bos(vocab)) : std::string();
+        const std::string eos_tok = vocab ? token_special_piece(vocab, llama_vocab_eos(vocab)) : std::string();
+
+        common_json vars = common_json::object();
+        common_json arr = common_json::array();
+        for (size_t i = 0; i < n_messages; ++i) {
+            common_json m = common_json::object();
+            m["role"] = (msgs[i].role && *msgs[i].role) ? msgs[i].role : "user";
+            m["content"] = msgs[i].content ? msgs[i].content : "";
+            arr.push_back(std::move(m));
+        }
+        vars["messages"] = std::move(arr);
+        vars["add_generation_prompt"] = add_prefix;
+        vars["enable_thinking"] = enable_thinking;
+
+        jinja::lexer lexer;
+        auto lexer_res = lexer.tokenize(tmpl);
+        auto prog = jinja::parse_from_tokens(lexer_res);
+        jinja::context jctx(lexer_res.source);
+        jinja::global_from_json(jctx, vars, 0);
+        jctx.set_val("bos_token", jinja::mk_val<jinja::value_string>(bos_tok));
+        jctx.set_val("eos_token", jinja::mk_val<jinja::value_string>(eos_tok));
+        jinja::runtime runtime(jctx);
+        return jinja::runtime::gather_string_parts(runtime.execute(prog))->as_string().str();
+    } catch (...) {
+        return {};
+    }
+}
+#endif
+
 } // namespace
 
 extern "C" {
@@ -207,7 +279,7 @@ SANDRUNE_IOS_API int32_t sandrune_ios_heat_wait(void) {
         static id observer = nil;
         static NSOperationQueue * queue = nil;
         std::call_once(once, [] {
-            g_cached_thermal_state.store(int(NSProcessInfo.processInfo.thermalState), std::memory_order_relaxed);
+            g_cached_thermal_state.store(int(NSProcessInfo.processInfo.thermalState), std::memory_order_release);
             queue = [[NSOperationQueue alloc] init];
             queue.maxConcurrentOperationCount = 1;
             observer = [NSNotificationCenter.defaultCenter
@@ -219,8 +291,9 @@ SANDRUNE_IOS_API int32_t sandrune_ios_heat_wait(void) {
                 }];
             (void) observer;
         });
-        const int cached = g_cached_thermal_state.load(std::memory_order_relaxed);
-        if (cached >= 0 && cached <= 1 && !g_gate_cooling.load(std::memory_order_relaxed)) return 0;
+        const bool cooling = g_gate_cooling.load(std::memory_order_acquire);
+        const int cached = g_cached_thermal_state.load(std::memory_order_acquire);
+        if (cached >= 0 && cached <= 1 && !cooling) return 0;
         return heat_check();
     } catch (...) {
         return SANDRUNE_IOS_ERR_HEAT;
@@ -450,28 +523,54 @@ SANDRUNE_IOS_API sandrune_ios_status_t sandrune_ios_generate(
         }
 
         sandrune_mobile_sampler_params_t sparams{};
+        int32_t reasoning_budget = -1;
         {
             std::lock_guard<std::mutex> cfg_lock(global_state().cfg_mu);
             sparams = global_state().sampler;
+            reasoning_budget = global_state().reasoning_budget;
         }
         sparams.temperature = temperature;
         sparams.top_p = top_p;
         sparams.seed = LLAMA_DEFAULT_SEED;
         sparams = sandrune_mobile_sanitize_sampler_params(sparams);
-        ScopedPtr<llama_sampler, llama_sampler_free> sampler(sandrune_mobile_build_sampler_chain(llama_vocab_n_tokens(vocab), sparams));
+        const int32_t n_vocab = llama_vocab_n_tokens(vocab);
+        ScopedPtr<llama_sampler, llama_sampler_free> sampler(sandrune_mobile_build_sampler_chain(n_vocab, sparams));
         if (!sampler.ptr) return SANDRUNE_IOS_ERR_INTERNAL;
         sandrune_mobile_accept_prompt_tokens(sampler.ptr, prompt_tokens.data(), tokenized, sparams.penalty_last_n);
+
+        sandrune_mobile_reasoning_budget_t rb;
+        if (reasoning_budget >= 0) {
+            const auto start_think = tokenize_literal(vocab, "<think>");
+            const auto end_think = tokenize_literal(vocab, "</think>");
+            auto close_seq = tokenize_literal(vocab, "\n</think>\n");
+            if (close_seq.empty()) close_seq = end_think;
+            rb.init(reasoning_budget, {start_think}, {end_think}, close_seq);
+            for (int32_t i = 0; i < tokenized; ++i) {
+                rb.accept_prompt_token(prompt_tokens[static_cast<size_t>(i)]);
+            }
+        }
 
         std::string generated;
         generated.reserve(std::min<size_t>(static_cast<size_t>(max_tokens) * 4U, 65536U));
         for (int32_t gen = 0; gen < max_tokens; ++gen) {
             if (sandrune_ios_heat_wait()) return SANDRUNE_IOS_ERR_HEAT;
-            const llama_token tok = llama_sampler_sample(sampler.ptr, ctx->lctx, -1);
+            llama_token tok = LLAMA_TOKEN_NULL;
+            if (rb.is_forcing()) {
+                const llama_token forced = rb.next_forced_token();
+                if (forced >= 0 && forced < n_vocab) {
+                    tok = forced;
+                    llama_sampler_accept(sampler.ptr, tok);
+                }
+            }
+            if (tok == LLAMA_TOKEN_NULL) {
+                tok = llama_sampler_sample(sampler.ptr, ctx->lctx, -1);
+            }
             if (sandrune_ios_heat_wait()) return SANDRUNE_IOS_ERR_HEAT;
             if (llama_vocab_is_eog(vocab, tok)) break;
             ctx->timing.last = ticks();
             if (ctx->timing.count++ == 0) ctx->timing.first = ctx->timing.last;
             if (!append_token_piece(vocab, tok, generated)) return SANDRUNE_IOS_ERR_DECODE;
+            rb.accept_generated_token(tok, sandrune_mobile_utf8_tail_is_complete(generated.data(), generated.size()));
             if (static_cast<uint32_t>(n_pos + 1) >= ctx->n_ctx || gen + 1 >= max_tokens) break;
             DecodeSubmission sub(ctx->early_submit);
             if (!fill_batch_tokens(batch.ptr, &tok, 1, n_pos, true) ||
@@ -568,6 +667,17 @@ SANDRUNE_IOS_API void sandrune_ios_set_sampler_config(const sandrune_ios_sampler
     } catch (...) {}
 }
 
+SANDRUNE_IOS_API int32_t sandrune_ios_default_reasoning_budget(void) {
+    return -1;
+}
+
+SANDRUNE_IOS_API void sandrune_ios_set_reasoning_budget(int32_t max_reasoning_tokens) {
+    try {
+        std::lock_guard<std::mutex> lock(global_state().cfg_mu);
+        global_state().reasoning_budget = (max_reasoning_tokens < 0) ? -1 : max_reasoning_tokens;
+    } catch (...) {}
+}
+
 SANDRUNE_IOS_API size_t sandrune_ios_last_tune_summary(const sandrune_ios_ctx_t * ctx, char * buf, size_t buf_size) {
     try {
         if (!buf || !buf_size) return 0U;
@@ -587,6 +697,11 @@ SANDRUNE_IOS_API sandrune_ios_status_t sandrune_ios_format_chat(
         if (!ctx || !ctx->model || !messages || !n_messages || !out_buffer || !out_buffer_size) return SANDRUNE_IOS_ERR_INVALID_ARG;
         if (out_bytes_written) *out_bytes_written = 0U;
         out_buffer[0] = '\0';
+        int32_t reasoning_budget = -1;
+        {
+            std::lock_guard<std::mutex> lock(global_state().cfg_mu);
+            reasoning_budget = global_state().reasoning_budget;
+        }
         std::vector<llama_chat_message> msgs;
         msgs.reserve(n_messages);
         for (size_t i = 0; i < n_messages; ++i) {
@@ -594,11 +709,18 @@ SANDRUNE_IOS_API sandrune_ios_status_t sandrune_ios_format_chat(
         }
         std::string formatted;
         if (const char * tmpl = llama_model_chat_template(ctx->model, nullptr); tmpl && *tmpl) {
-            const int32_t need = llama_chat_apply_template(tmpl, msgs.data(), msgs.size(), add_assistant_prefix != 0, nullptr, 0);
-            if (need > 0 && need < 4 * 1024 * 1024) {
-                std::vector<char> buf(static_cast<size_t>(need) + 1U, '\0');
-                const int32_t got = llama_chat_apply_template(tmpl, msgs.data(), msgs.size(), add_assistant_prefix != 0, buf.data(), static_cast<int32_t>(buf.size()));
-                if (got > 0 && static_cast<size_t>(got) <= buf.size()) formatted.assign(buf.data(), static_cast<size_t>(got));
+#if defined(SANDRUNE_IOS_HAS_JINJA)
+            formatted = format_chat_jinja(
+                ctx->model, tmpl, messages, n_messages,
+                add_assistant_prefix != 0, reasoning_budget != 0);
+#endif
+            if (formatted.empty()) {
+                const int32_t need = llama_chat_apply_template(tmpl, msgs.data(), msgs.size(), add_assistant_prefix != 0, nullptr, 0);
+                if (need > 0 && need < 4 * 1024 * 1024) {
+                    std::vector<char> buf(static_cast<size_t>(need) + 1U, '\0');
+                    const int32_t got = llama_chat_apply_template(tmpl, msgs.data(), msgs.size(), add_assistant_prefix != 0, buf.data(), static_cast<int32_t>(buf.size()));
+                    if (got > 0 && static_cast<size_t>(got) <= buf.size()) formatted.assign(buf.data(), static_cast<size_t>(got));
+                }
             }
         }
         if (formatted.empty()) formatted = format_chatml_fallback(messages, n_messages, add_assistant_prefix != 0);

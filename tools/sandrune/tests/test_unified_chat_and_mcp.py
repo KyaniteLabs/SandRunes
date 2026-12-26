@@ -426,6 +426,15 @@ class TestStdioSessionPool(unittest.TestCase):
         self.assertNotIn(secret, str(ctx.exception))
         self.assertIn("[REDACTED]", str(ctx.exception))
 
+    def test_stdio_bool_id_not_matched_as_int_one(self):
+        sess = object.__new__(mcp_bridge._StdioSession)
+        sess._queue = mcp_bridge.queue.Queue(maxsize=16)
+        sess._name = "fake"
+        sess._queue.put(({"jsonrpc": "2.0", "id": True, "result": {"bad": True}}, None))
+        sess._queue.put(({"jsonrpc": "2.0", "id": 1, "result": {"ok": True}}, None))
+        msg = sess._recv_for_id_locked(1, mcp_bridge.time.monotonic() + 2.0, [], dispatched=False)
+        self.assertEqual(msg["result"], {"ok": True})
+
 
 if __name__ == "__main__":
     unittest.main()
