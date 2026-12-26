@@ -174,8 +174,10 @@ static void llama_token_data_array_partial_sort(const llama_token_data_array & c
 
     if (!std::isfinite(max_l)) {
         res.assign(cur.data, cur.data + cur.size);
-        if (max_l == INFINITY || has_nan) {
-            std::partial_sort(res.begin(), res.begin() + npartial, res.end(), has_nan ? safe_comp : comp);
+        if (has_nan) {
+            std::partial_sort(res.begin(), res.begin() + npartial, res.end(), safe_comp);
+        } else if (max_l == INFINITY) {
+            std::partial_sort(res.begin(), res.begin() + npartial, res.end(), comp);
         }
         return;
     }
@@ -185,7 +187,7 @@ static void llama_token_data_array_partial_sort(const llama_token_data_array & c
     constexpr float bucket_scale = nbuckets / bucket_span;
 
     const float bucket_low = max_l - bucket_span;
-    auto bucket_of = [bucket_low](float val) -> int {
+    auto bucket_of = [=](float val) -> int {
         const float scaled = (val - bucket_low) * bucket_scale;
         // !(scaled > 0.0f) routes -INF, NaN, and values <= bucket_low into bucket 0 without UB.
         if (!(scaled > 0.0f)) {
@@ -197,11 +199,20 @@ static void llama_token_data_array_partial_sort(const llama_token_data_array & c
         return (int) scaled;
     };
 
+    auto finish_bucket = [&](llama_token_data * p, int count, int k_need, auto cmp_fn) {
+        if (count > 2048 && k_need < count) {
+            std::nth_element(p, p + k_need, p + count, cmp_fn);
+            std::sort(p, p + k_need, cmp_fn);
+        } else {
+            std::partial_sort(p, p + k_need, p + count, cmp_fn);
+        }
+    };
+
     int histo_hi[nbuckets] = {};
     int histo_lo[nbuckets] = {};
     const bool use_tail = (known_max_l == nullptr) && std::isfinite(min_l) && min_l < bucket_low;
     const float tail_scale = use_tail ? ((float) (nbuckets - 1) / (bucket_low - min_l)) : 0.0f;
-    auto tail_bucket = [min_l, tail_scale](float val) -> int {
+    auto tail_bucket = [=](float val) -> int {
         const float scaled = (val - min_l) * tail_scale;
         if (!(scaled > 0.0f)) {
             return 0;
@@ -269,18 +280,16 @@ static void llama_token_data_array_partial_sort(const llama_token_data_array & c
         std::sort(res.data(), res.data() + above, comp);
         tp = res.data() + above;
         int tdone = 0;
-        const auto & tcmp = (has_nan && tib == 0) ? safe_comp : comp;
         for (int j = nbuckets - 1; j > tib; --j) {
             std::sort(tp, tp + histo_lo[j], comp);
             tp += histo_lo[j];
             tdone += histo_lo[j];
         }
         const int tneed = need_tail - tdone;
-        if (histo_lo[tib] > 2048 && tneed < histo_lo[tib]) {
-            std::nth_element(tp, tp + tneed, tp + histo_lo[tib], tcmp);
-            std::sort(tp, tp + tneed, tcmp);
+        if (has_nan && tib == 0) {
+            finish_bucket(tp, histo_lo[tib], tneed, safe_comp);
         } else {
-            std::partial_sort(tp, tp + tneed, tp + histo_lo[tib], tcmp);
+            finish_bucket(tp, histo_lo[tib], tneed, comp);
         }
         return;
     }
@@ -296,7 +305,7 @@ static void llama_token_data_array_partial_sort(const llama_token_data_array & c
             const int above = nhave - histo_hi[0];
             const int need_tail = npartial - above;
             const float t_scale = (float) (nbuckets - 1) / (bucket_low - min_l);
-            auto t_bkt = [min_l, t_scale](float val) -> int {
+            auto t_bkt = [=](float val) -> int {
                 const float scaled = (val - min_l) * t_scale;
                 if (!(scaled > 0.0f)) {
                     return 0;
@@ -343,18 +352,16 @@ static void llama_token_data_array_partial_sort(const llama_token_data_array & c
             std::sort(res.data(), res.data() + above, comp);
             tp = res.data() + above;
             int tdone = 0;
-            const auto & tcmp = (has_nan && tib == 0) ? safe_comp : comp;
             for (int j = nbuckets - 1; j > tib; --j) {
                 std::sort(tp, tp + thisto[j], comp);
                 tp += thisto[j];
                 tdone += thisto[j];
             }
             const int tneed = need_tail - tdone;
-            if (thisto[tib] > 2048 && tneed < thisto[tib]) {
-                std::nth_element(tp, tp + tneed, tp + thisto[tib], tcmp);
-                std::sort(tp, tp + tneed, tcmp);
+            if (has_nan && tib == 0) {
+                finish_bucket(tp, thisto[tib], tneed, safe_comp);
             } else {
-                std::partial_sort(tp, tp + tneed, tp + thisto[tib], tcmp);
+                finish_bucket(tp, thisto[tib], tneed, comp);
             }
             return;
         }
@@ -376,18 +383,16 @@ static void llama_token_data_array_partial_sort(const llama_token_data_array & c
 
     ptr = res.data();
     int ndone = 0;
-    const auto & cmp = (has_nan && ib == 0) ? safe_comp : comp;
     for (int j = nbuckets - 1; j > ib; --j) {
         std::sort(ptr, ptr + histo_hi[j], comp);
         ptr += histo_hi[j];
         ndone += histo_hi[j];
     }
     const int need = npartial - ndone;
-    if (histo_hi[ib] > 2048 && need < histo_hi[ib]) {
-        std::nth_element(ptr, ptr + need, ptr + histo_hi[ib], cmp);
-        std::sort(ptr, ptr + need, cmp);
+    if (has_nan && ib == 0) {
+        finish_bucket(ptr, histo_hi[ib], need, safe_comp);
     } else {
-        std::partial_sort(ptr, ptr + need, ptr + histo_hi[ib], cmp);
+        finish_bucket(ptr, histo_hi[ib], need, comp);
     }
 }
 
