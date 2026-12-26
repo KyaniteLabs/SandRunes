@@ -11,6 +11,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 import urllib.error
 import urllib.request
 import zlib
@@ -109,6 +110,14 @@ class TestNeuralSpliceOecp(unittest.TestCase):
             sym.symlink_to(gp)
             with self.assertRaises(ValueError):
                 ns.gguf_oecp_facts(sym)
+            short = Path(td) / "short.gguf"
+            short.write_bytes(b"GGUF")
+            with self.assertRaises(ValueError):
+                ns.gguf_oecp_facts(short)
+        for arch in ("qwen35", "qwen35moe", "qwen38", "lfm3", "lfm3moe", "dory2"):
+            self.assertEqual(ns._ARCH_TOPOLOGY[arch], "hybrid_gdn")
+        for arch in ("glm4", "glm4moe", "minicpm5_moe"):
+            self.assertEqual(ns._ARCH_TOPOLOGY[arch], "dense_kv")
 
     def test_native_draft_advertisement(self) -> None:
         off = ns.build_native_draft_advertisement([])
@@ -234,6 +243,14 @@ class TestNeuralSpliceOecp(unittest.TestCase):
         self.assertEqual(len(found), 1)
         self.assertTrue(found[0]["oecp_live"])
         self.assertEqual(found[0]["supported_levels"], [0])
+        seen_auth: list[str] = []
+        orig_do_get = mesh_router._RouterRequestHandler.do_GET
+        def _cap_get(hself):
+            seen_auth.append(hself.headers.get("Authorization") or "")
+            return orig_do_get(hself)
+        with mock.patch.object(mesh_router._RouterRequestHandler, "do_GET", _cap_get):
+            ns.verify_oecp_endpoint(base, steps=4, timeout=5.0, api_key="k-test")
+        self.assertIn("Bearer k-test", seen_auth)
 
     def test_post_roast_hardening_guards(self) -> None:
         with self.assertRaises(ns.OecpError):

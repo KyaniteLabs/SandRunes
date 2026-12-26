@@ -3328,7 +3328,14 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
         if extra:
             for k, v in extra.items():
                 self.send_header(_sanitize_text(k, 64), _sanitize_text(v, 160))
-        self.send_header("Connection", "close")
+        keep_alive = (
+            200 <= code < 300
+            and not getattr(self, "close_connection", False)
+            and "close" not in (self.headers.get("Connection") or "").lower()
+            and not self.server._shutdown_event.is_set()
+        )
+        if not keep_alive:
+            self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(body)
 

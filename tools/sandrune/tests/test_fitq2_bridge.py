@@ -239,6 +239,32 @@ class TestFitq2Bridge(unittest.TestCase):
                         self.assertAlmostEqual(g, r, delta=max(1e-3, abs(r) * 2e-3))
             self.assertEqual(fb.main(["verify", str(d_sharded), "--json"]), 0)
             self.assertEqual(fb.main(["plan", str(d_single), "--bw-gbs", "120"]), 0)
+            kv_g = root / "out_kv.gguf"
+            fb.convert_fitq_to_gguf(d_single, kv_g, out_dtype="f16", extra_kv=[("t.str", "ok"), ("t.u32", 7), ("t.i32", -3), ("t.f32", 1.5), ("t.bool", True), ("t.sa", ("str", ["a", "b"])), ("t.fa", ("f32", [0.5, 1.0])), ("t.ia", ("i32", [-1, 2]))])
+            raw_kv = kv_g.read_bytes()
+            self.assertEqual(struct.unpack_from("<Q", raw_kv, 16)[0], 12)
+            self.assertIsNone(fb._load_fitq2_clib("/tmp/asan-build/libggml-base.dylib"))
+            self.assertIsNone(fb._load_fitq2_clib("/tmp/nonexistent-fitq2-dir/libggml-base.dylib"))
+            cand = Path("/tmp/build-base-1395a1b/bin/libggml-base.dylib")
+            if cand.is_file():
+                os.environ["SANDRUNES_BIN_DIR"] = str(cand.parent)
+                fb._FITQ2_CLIB_CACHE.clear()
+                try:
+                    self.assertIsNotNone(fb._load_fitq2_clib())
+                    for blk in (16, 32, 64, 128, 256):
+                        vec = [math.sin(i * 1.3 + 0.1) for i in range(blk * 2)]
+                        got_c = fb.fwht_f64(vec, blk)
+                        fb._FITQ2_CLIB_CACHE.clear()
+                        os.environ["SANDRUNES_BIN_DIR"] = "/tmp/nonexistent-fitq2-dir"
+                        got_py = fb.fwht_f64(vec, blk)
+                        self.assertEqual(struct.pack(f"<{len(got_c)}d", *got_c), struct.pack(f"<{len(got_py)}d", *got_py))
+                        os.environ["SANDRUNES_BIN_DIR"] = str(cand.parent)
+                        fb._FITQ2_CLIB_CACHE.clear()
+                finally:
+                    os.environ.pop("SANDRUNES_BIN_DIR", None)
+                    fb._FITQ2_CLIB_CACHE.clear()
+            with fb.FitqCheckpoint(d_single) as ck_ctx:
+                self.assertIsInstance(ck_ctx.read_part("L0.in.q", "bits"), bytes)
 
     def test_refusals_and_planted_faults(self) -> None:
         with tempfile.TemporaryDirectory() as td:

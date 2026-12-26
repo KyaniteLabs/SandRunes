@@ -397,9 +397,21 @@ class SandRunesClient:
                     continue
                 payload = line[5:].strip()
                 if payload == "[DONE]":
-                    if not resp.chunked and resp.length is not None and 0 < resp.length <= 2:
+                    if resp.chunked and conn.sock is not None:
+                        prev_to = conn.sock.gettimeout()
+                        conn.sock.settimeout(0.2)
+                        try:
+                            resp.read(64)
+                        except (OSError, http.client.HTTPException):
+                            pass
+                        finally:
+                            try:
+                                conn.sock.settimeout(prev_to)
+                            except OSError:
+                                pass
+                    elif not resp.chunked and resp.length is not None and 0 < resp.length <= 2:
                         resp.read(resp.length)
-                    clean_end = (not resp.chunked and resp.length == 0)
+                    clean_end = resp.isclosed()
                     break
                 yield json.loads(payload)
         finally:
