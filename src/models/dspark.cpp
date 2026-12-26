@@ -244,9 +244,18 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
     const bool is_rnn = model.dspark_joint_proj != nullptr;
     GGML_ASSERT(!is_rnn || hidden != nullptr);
 
-    ggml_tensor * base = res->t_logits; // [n_vocab, n_tokens]
+    ggml_tensor * base = res->t_logits; // [n_vocab, n_tokens] (n_vocab < n_vocab_full when pad is deferred)
+    const int64_t n_vocab_full = (int64_t) model.vocab.n_tokens();
     const int64_t n_vocab = base->ne[0];
     const int64_t n_tok   = base->ne[1];
+
+    const auto pad_tail_neg_inf = [&](ggml_tensor * t) -> ggml_tensor * {
+        if (n_vocab < n_vocab_full) {
+            ggml_tensor * neg_inf = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_vocab_full - n_vocab, n_tok), -INFINITY);
+            return ggml_concat(ctx0, t, neg_inf, 0);
+        }
+        return t;
+    };
 
     const auto it = model.gguf_kv.find("dflash.block_size");
     GGML_ASSERT(it != model.gguf_kv.end() && "DSpark draft requires 'dflash.block_size' in GGUF metadata");
@@ -263,8 +272,19 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
     // runtime tokens per block in this ubatch (anchor + drafted positions), bounded by training block_size
     const int64_t block_drafts = n_tok / n_blocks;
     if (block_drafts > block_size) {
+        if (n_vocab < n_vocab_full) {
+            res->t_logits = pad_tail_neg_inf(base);
+            ggml_build_forward_expand(g.gf, res->t_logits);
+        }
         return;
     }
+
+    ggml_tensor * w2_use = (!model.d2t && n_vocab < w2->ne[1])
+        ? ggml_view_2d(ctx0, w2, w2->ne[0], n_vocab, w2->nb[1], 0)
+        : w2;
+    ggml_tensor * w2_b_use = (model.dspark_markov_w2_b && !model.d2t && n_vocab < model.dspark_markov_w2_b->ne[0])
+        ? ggml_view_1d(ctx0, model.dspark_markov_w2_b, n_vocab, 0)
+        : model.dspark_markov_w2_b;
 
     // anchor (committed last) token of every block: token 0 of each block, i.e. a strided view
     const size_t token_stride = (size_t) block_drafts * tokens->nb[0];
@@ -378,9 +398,9 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
             markov = ggml_tanh(ctx0, chunk(2));
         }
 
-        ggml_tensor * bias = g.build_lora_mm(w2, markov); // [n_vocab_draft, n_blocks]
-        if (model.dspark_markov_w2_b) {
-            bias = ggml_add(ctx0, bias, model.dspark_markov_w2_b);
+        ggml_tensor * bias = g.build_lora_mm(w2_use, markov); // [n_vocab_active, n_blocks]
+        if (w2_b_use) {
+            bias = ggml_add(ctx0, bias, w2_b_use);
         }
         if (model.d2t) {
             // reduced draft vocab: scatter the bias to the target rows (base is -inf on the others)
@@ -433,10 +453,11 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
         ggml_build_forward_expand(g.gf, res->t_h_nextn);
     }
 
-    // cat is position-major; restore ubatch block-major order
+    // cat is position-major; restore ubatch block-major order, then pad any deferred vocab tail with -INFINITY
     ggml_tensor * out = ggml_reshape_3d(ctx0, cat, n_vocab, n_blocks, block_drafts);
     out = ggml_cont(ctx0, ggml_permute(ctx0, out, 0, 2, 1, 3)); // [n_vocab, block_drafts, n_blocks]
     out = ggml_reshape_2d(ctx0, out, n_vocab, n_tok);
+    out = pad_tail_neg_inf(out);
 
     if (has_conf) {
         ggml_tensor * conf = ggml_reshape_3d(ctx0, cat_conf, 1, n_blocks, block_drafts);

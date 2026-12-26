@@ -6409,6 +6409,26 @@ struct test_gdn_cache_fusion : public test_case {
             // expose the cache through a second view so the cpy itself is not the graph output
             return ggml_view_1d(ctx, ssm_states, 0, D * n_seqs * n_written);
         }
+        if (out_mode == 2) {
+            // second reader of the gdn snapshot tail: fusion must NOT elide writing result tail
+            ggml_tensor * ssm_states_2 = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, D, n_seqs, n_written);
+            ggml_set_name(ssm_states_2, "ssm_states_2");
+            ggml_build_forward_expand(gf, ggml_cpy(ctx, new_state, ssm_states_2));
+            return ggml_view_1d(ctx, ssm_states_2, 0, D * n_seqs * n_written);
+        }
+        if (out_mode == 3) {
+            // tail view itself is a graph output: fusion must NOT elide writing result tail
+            ggml_set_output(new_state);
+            return new_state;
+        }
+        if (out_mode == 4) {
+            // non-contiguous strided view whose logical nbytes <= tail_off but second row reads tail_off:
+            // fusion must NOT elide writing result tail
+            const size_t tail_off = (size_t) S_v * H * n_seq_tokens * n_seqs * sizeof(float);
+            ggml_tensor * strided = ggml_view_2d(ctx, result, S_v, 2, tail_off, 0);
+            ggml_tensor * out = ggml_cont(ctx, strided);
+            return out;
+        }
         return attn;
     }
 
@@ -17827,6 +17847,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_gdn_cache_fusion(2, 16, 3, 1, 2, false, 0));
     test_cases.emplace_back(new test_gdn_cache_fusion(4, 128, 128, 2, 1, false, 0));
     test_cases.emplace_back(new test_gdn_cache_fusion(4, 128, 128, 2, 1, false, 1));
+    test_cases.emplace_back(new test_gdn_cache_fusion(4, 64, 1, 1, 1, true, 2));
+    test_cases.emplace_back(new test_gdn_cache_fusion(2, 16, 3, 1, 2, false, 2));
+    test_cases.emplace_back(new test_gdn_cache_fusion(4, 64, 1, 1, 1, true, 3));
+    test_cases.emplace_back(new test_gdn_cache_fusion(4, 32, 4, 1, 1, false, 4));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 64, 1, 2));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64, 4, 1));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64, 4, 2));

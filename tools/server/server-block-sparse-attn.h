@@ -105,10 +105,13 @@ struct kv_page_envelope {
 };
 
 struct sparse_attn_config {
-    uint32_t sink_pages         = 2;
-    uint32_t local_window_pages = 4;
-    uint32_t top_k_middle       = 8;
-    uint32_t expected_head_dim  = 0;
+    uint32_t sink_pages            = 2;
+    uint32_t local_window_pages    = 4;
+    uint32_t top_k_middle          = 8;
+    uint32_t expected_head_dim     = 0;
+    bool     dual_channel_midpoint = false;
+    uint32_t span_expand_left      = 0;
+    uint32_t span_expand_right     = 0;
 };
 
 struct sparse_page_selection {
@@ -294,6 +297,55 @@ inline status score_page_quest(
         const kv_page_envelope &   page,
         double &                   out_score) {
     return score_page_quest(q.data(), q.size(), page, out_score);
+}
+
+// DC-Box Channel B: midpoint centroid score using zero extra envelope bytes.
+// Pairs with Quest upper-bound (Channel A) so coherent low-variance multi-token
+// passages outrank zero-mean high-variance distractor boxes.
+inline status score_page_midpoint(
+        const float *            q,
+        size_t                   q_dim,
+        const kv_page_envelope & page,
+        double &                 out_score) {
+    out_score = 0.0;
+
+    if (q_dim == 0) {
+        return status::invalid_dimension;
+    }
+    if (q == nullptr) {
+        return status::invalid_config;
+    }
+    const status page_st = page.validate(q_dim);
+    if (page_st != status::ok) {
+        return page_st;
+    }
+
+    double sum = 0.0;
+    for (size_t d = 0; d < q_dim; ++d) {
+        const double qd = static_cast<double>(q[d]);
+        if (!std::isfinite(qd)) {
+            return status::non_finite_value;
+        }
+        const double mid = 0.5 * (static_cast<double>(page.k_min[d]) + static_cast<double>(page.k_max[d]));
+        const double term = qd * mid;
+        if (!std::isfinite(term)) {
+            return status::non_finite_value;
+        }
+        sum += term;
+        if (!std::isfinite(sum)) {
+            return status::non_finite_value;
+        }
+    }
+
+    out_score = sum;
+    return status::ok;
+}
+
+inline status score_page_midpoint(
+        const std::vector<float> & q,
+        const kv_page_envelope &   page,
+        double &                   out_score) {
+    return score_page_midpoint(q.data(), q.size(), page, out_score);
 }
 
 inline bool verify_upper_bound(
@@ -530,7 +582,9 @@ inline sparse_page_selection select_sparse_pages(
     }
 
     struct scored_candidate {
-        double   score;
+        size_t   sorted_pos;
+        double   ub_score;
+        double   mid_score;
         uint32_t page_id;
         uint32_t token_count;
     };
@@ -543,28 +597,102 @@ inline sparse_page_selection select_sparse_pages(
             continue;
         }
         const kv_page_envelope & page = pages[order[pos]];
-        double score = 0.0;
-        const status score_st = score_page_quest(q, q_dim, page, score);
+        double ub_score = 0.0;
+        const status score_st = score_page_quest(q, q_dim, page, ub_score);
         if (score_st != status::ok) {
             return fail_with(score_st);
         }
-        candidates.push_back(scored_candidate{score, page.page_id, page.token_count});
+        double mid_score = 0.0;
+        if (cfg.dual_channel_midpoint) {
+            const status mid_st = score_page_midpoint(q, q_dim, page, mid_score);
+            if (mid_st != status::ok) {
+                return fail_with(mid_st);
+            }
+        }
+        candidates.push_back(scored_candidate{pos, ub_score, mid_score, page.page_id, page.token_count});
     }
 
-    // Score descending, deterministic tie-break by page_id ascending.
-    std::sort(candidates.begin(), candidates.end(),
-              [](const scored_candidate & a, const scored_candidate & b) {
-                  if (a.score != b.score) {
-                      return a.score > b.score;
+    std::vector<size_t> ub_order(candidates.size());
+    for (size_t i = 0; i < candidates.size(); ++i) {
+        ub_order[i] = i;
+    }
+
+    // Channel A: Quest upper-bound descending, deterministic tie-break by page_id ascending.
+    std::sort(ub_order.begin(), ub_order.end(),
+              [&](size_t ia, size_t ib) {
+                  const scored_candidate & a = candidates[ia];
+                  const scored_candidate & b = candidates[ib];
+                  if (a.ub_score != b.ub_score) {
+                      return a.ub_score > b.ub_score;
                   }
                   return a.page_id < b.page_id;
               });
 
     const size_t pick_count = std::min<size_t>(cfg.top_k_middle, candidates.size());
-    for (size_t i = 0; i < pick_count; ++i) {
-        res.middle_page_ids.push_back(candidates[i].page_id);
-        res.selected_page_ids.push_back(candidates[i].page_id);
-        selected_tokens += static_cast<size_t>(candidates[i].token_count);
+    std::vector<uint8_t> is_selected_mid(n_pages, 0);
+    std::vector<size_t> anchor_positions;
+    anchor_positions.reserve(pick_count);
+    size_t selected_mid_count = 0;
+
+    auto add_middle_pos = [&](size_t pos, bool is_anchor) {
+        if (is_protected[pos] != 0 || is_selected_mid[pos] != 0) {
+            return;
+        }
+        const kv_page_envelope & page = pages[order[pos]];
+        is_selected_mid[pos] = 1;
+        res.middle_page_ids.push_back(page.page_id);
+        res.selected_page_ids.push_back(page.page_id);
+        selected_tokens += static_cast<size_t>(page.token_count);
+        ++selected_mid_count;
+        if (is_anchor) {
+            anchor_positions.push_back(pos);
+        }
+    };
+
+    if (!cfg.dual_channel_midpoint || pick_count == 0) {
+        for (size_t i = 0; i < pick_count; ++i) {
+            add_middle_pos(candidates[ub_order[i]].sorted_pos, true);
+        }
+    } else {
+        // Channel A fills ceil(pick_count / 2); Channel B (midpoint centroid) fills the remaining
+        // distinct slots so coherent multi-token needles survive high-variance distractors.
+        const size_t quota_a = (pick_count + 1u) / 2u;
+        for (size_t i = 0; i < quota_a; ++i) {
+            add_middle_pos(candidates[ub_order[i]].sorted_pos, true);
+        }
+
+        std::vector<size_t> mid_order(candidates.size());
+        for (size_t i = 0; i < candidates.size(); ++i) {
+            mid_order[i] = i;
+        }
+        std::sort(mid_order.begin(), mid_order.end(),
+                  [&](size_t ia, size_t ib) {
+                      const scored_candidate & a = candidates[ia];
+                      const scored_candidate & b = candidates[ib];
+                      if (a.mid_score != b.mid_score) {
+                          return a.mid_score > b.mid_score;
+                      }
+                      return a.page_id < b.page_id;
+                  });
+        for (size_t i = 0; i < mid_order.size() && selected_mid_count < pick_count; ++i) {
+            add_middle_pos(candidates[mid_order[i]].sorted_pos, true);
+        }
+        for (size_t i = 0; i < ub_order.size() && selected_mid_count < pick_count; ++i) {
+            add_middle_pos(candidates[ub_order[i]].sorted_pos, true);
+        }
+    }
+
+    if (cfg.span_expand_left > 0 || cfg.span_expand_right > 0) {
+        for (size_t pos : anchor_positions) {
+            const size_t lo = (pos > static_cast<size_t>(cfg.span_expand_left))
+                ? (pos - static_cast<size_t>(cfg.span_expand_left))
+                : 0u;
+            const size_t max_right = (n_pages - 1u) - pos;
+            const size_t hi = pos + std::min<size_t>(static_cast<size_t>(cfg.span_expand_right), max_right);
+            for (size_t p = lo; p <= hi; ++p) {
+                add_middle_pos(p, false);
+            }
+        }
     }
 
     std::sort(res.sink_page_ids.begin(), res.sink_page_ids.end());

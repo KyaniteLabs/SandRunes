@@ -568,16 +568,31 @@ ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
     // IDs stay exact global IDs and target verification remains full-vocab lossless.
     int64_t draft_vocab_limit = 0;
     if (!model.d2t) {
+        const int64_t min_k = std::max<int64_t>(256, (int64_t) hparams.dflash_selector_top_k);
         const char * env_lim = std::getenv("SANDRUNE_DRAFT_VOCAB_LIMIT");
         if (env_lim && env_lim[0] != '\0') {
             char * endp = nullptr;
             const long long parsed = std::strtoll(env_lim, &endp, 10);
-            const int64_t min_k = std::max<int64_t>(256, (int64_t) hparams.dflash_selector_top_k);
             if (endp != env_lim && *endp == '\0' && parsed >= min_k && parsed < n_vocab_full && parsed < output->ne[1]) {
                 draft_vocab_limit = (int64_t) parsed;
             }
         }
+        if (draft_vocab_limit == 0 && n_vocab_full > 32768) {
+            const char * vs_env = std::getenv("SANDRUNE_VOCAB_SHORTLIST");
+            if (vs_env && vs_env[0] == '1' && vs_env[1] == '\0' && 32768 >= min_k && 32768 < output->ne[1]) {
+                draft_vocab_limit = 32768;
+            }
+        }
     }
+
+    // When DSpark's Markov head runs next, defer the -INFINITY tail pad so DSpark slices w2
+    // and applies softcap strictly over the active rows before padding back to full vocab.
+    const bool defer_pad_for_dspark =
+        model.dspark_markov_w2 != nullptr &&
+        !model.d2t &&
+        draft_vocab_limit > 0 &&
+        draft_vocab_limit < model.dspark_markov_w2->ne[1] &&
+        (!hparams.dspark_f_rnn || ubatch.embd_state != nullptr);
 
     if (draft_vocab_limit > 0) {
         ggml_tensor * sub_output = ggml_view_2d(ctx0, output, output->ne[0], draft_vocab_limit, output->nb[1], 0);
@@ -604,7 +619,7 @@ ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
         }
     }
 
-    if (draft_vocab_limit > 0 && !(model.dflash_selector_hidden && n_outputs == 0)) {
+    if (draft_vocab_limit > 0 && !(model.dflash_selector_hidden && n_outputs == 0) && !defer_pad_for_dspark) {
         const int64_t n_pad = n_vocab_full - draft_vocab_limit;
         ggml_tensor * neg_inf = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_pad, cur->ne[1]), -INFINITY);
         cur = ggml_concat(ctx0, cur, neg_inf, 0);

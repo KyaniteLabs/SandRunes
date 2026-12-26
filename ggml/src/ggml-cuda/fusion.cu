@@ -417,6 +417,9 @@ static bool ggml_cuda_snapshot_tail_has_other_reader(
         const ggml_tensor * tail_view,
         size_t              tail_off,
         const ggml_tensor * cpy_node) {
+    const auto is_pure_view_op = [](enum ggml_op op) -> bool {
+        return op == GGML_OP_VIEW || op == GGML_OP_RESHAPE || op == GGML_OP_PERMUTE || op == GGML_OP_TRANSPOSE;
+    };
     const auto reads_tail = [&](const ggml_tensor * t) -> bool {
         if (t == nullptr) {
             return false;
@@ -424,9 +427,21 @@ static bool ggml_cuda_snapshot_tail_has_other_reader(
         if (t == tail_view) {
             return true;
         }
-        if (t->op == GGML_OP_VIEW && t->view_src == op_node) {
-            const size_t nbytes = ggml_nbytes(t);
-            return nbytes > 0 && t->view_offs + nbytes > tail_off;
+        if (is_pure_view_op(t->op) && t->view_src == op_node) {
+            if (ggml_nelements(t) <= 0) {
+                return false;
+            }
+            const int64_t blck = ggml_blck_size(t->type);
+            size_t end_off = t->view_offs + ggml_type_size(t->type);
+            if (blck > 0 && t->ne[0] > blck) {
+                end_off += (size_t) ((t->ne[0] - 1) / blck) * t->nb[0];
+            }
+            for (int d = 1; d < GGML_MAX_DIMS; ++d) {
+                if (t->ne[d] > 1) {
+                    end_off += (size_t) (t->ne[d] - 1) * t->nb[d];
+                }
+            }
+            return end_off > tail_off;
         }
         return false;
     };
@@ -436,8 +451,8 @@ static bool ggml_cuda_snapshot_tail_has_other_reader(
         if (n == nullptr || n == tail_view || n == cpy_node) {
             continue;
         }
-        if (n->op == GGML_OP_VIEW) {
-            if (n->view_src == tail_view || reads_tail(n)) {
+        if (is_pure_view_op(n->op)) {
+            if (n->view_src == tail_view || n->src[0] == tail_view || reads_tail(n)) {
                 return true;
             }
             continue;
@@ -500,9 +515,9 @@ static int ggml_cuda_try_gdn_cache_fusion(
     const ggml_tensor * src = cpy->src[0]; // view of the gdn snapshot tail
     const ggml_tensor * dst = cpy->src[1]; // cache view the kernel writes to
 
-    // src must be this gdn's snapshot tail (contiguous, at the tail offset)
+    // src must be this gdn's snapshot tail (contiguous, at the tail offset) and not a graph output
     if (src->op != GGML_OP_VIEW || src->view_src != gdn || src->view_offs != tail_off ||
-        !ggml_is_contiguous(src)) {
+        !ggml_is_contiguous(src) || (src->flags & GGML_TENSOR_FLAG_OUTPUT)) {
         return 0;
     }
 
@@ -621,9 +636,9 @@ static int ggml_cuda_try_ssm_scan_cache_fusion(
     const ggml_tensor * src = cpy->src[0]; // view of the scan snapshot tail
     const ggml_tensor * dst = cpy->src[1]; // cache view the kernel writes to
 
-    // src must be this scan's snapshot tail (contiguous, at the tail offset)
+    // src must be this scan's snapshot tail (contiguous, at the tail offset) and not a graph output
     if (src->op != GGML_OP_VIEW || src->view_src != ssm || src->view_offs != tail_off ||
-        !ggml_is_contiguous(src)) {
+        !ggml_is_contiguous(src) || (src->flags & GGML_TENSOR_FLAG_OUTPUT)) {
         return 0;
     }
 

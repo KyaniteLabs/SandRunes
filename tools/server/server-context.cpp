@@ -2405,14 +2405,16 @@ private:
                         ? std::min<uint32_t>(4u, max_ctx_pages - protected_pages - 1u)
                         : 1u;
             }
-            sandrune_block_sparse_cfg.expected_head_dim  = static_cast<uint32_t>(n_embd_head_k);
+            sandrune_block_sparse_cfg.expected_head_dim     = static_cast<uint32_t>(n_embd_head_k);
+            sandrune_block_sparse_cfg.dual_channel_midpoint = (sandrune_block_sparse_cfg.top_k_middle >= 2);
             sandrune_block_sparse_active = true;
-            SRV_INF("KV-05 server_block_sparse_attn active (head_dim=%u page_tokens=%u sink=%u local=%u top_k=%u prune=%d)\n",
+            SRV_INF("KV-05 server_block_sparse_attn active (head_dim=%u page_tokens=%u sink=%u local=%u top_k=%u dc_box=%d prune=%d)\n",
                     sandrune_block_sparse_cfg.expected_head_dim,
                     k_sandrune_block_sparse_page_tokens,
                     sandrune_block_sparse_cfg.sink_pages,
                     sandrune_block_sparse_cfg.local_window_pages,
                     sandrune_block_sparse_cfg.top_k_middle,
+                    sandrune_block_sparse_cfg.dual_channel_midpoint ? 1 : 0,
                     sandrune_opt_block_sparse_prune ? 1 : 0);
         }
 
@@ -2593,8 +2595,11 @@ private:
             { "last_total_pages",   sandrune_block_sparse_last_total_pages },
             { "last_selected_pages", sandrune_block_sparse_last_sel_pages },
             { "last_skipped_pages", sandrune_block_sparse_last_skip_pages },
-            { "last_saved_ratio",   sandrune_block_sparse_last_saved_ratio },
-            { "scoring_basis",      "token_feature_envelope" },
+            { "last_saved_ratio",    sandrune_block_sparse_last_saved_ratio },
+            { "scoring_basis",       "token_feature_envelope" },
+            { "dual_channel_dc_box", sandrune_block_sparse_cfg.dual_channel_midpoint },
+            { "execution_scope",     sandrune_opt_block_sparse_prune ? "kv_seq_rm_compaction" : "control_plane_selector" },
+            { "kv_buffer_resized",   false },
         } : json { { "active", false }, { "status", "disabled" } };
 
         plans["mla_latent"] = sandrune_mla_latent_active ? json {
@@ -2614,6 +2619,8 @@ private:
             { "mla_bytes",         sandrune_mla_eligible ? sandrune_mla_last_slot_plan.selected_mla_bytes : static_cast<uint64_t>(0) },
             { "saved_bytes",       sandrune_mla_eligible ? sandrune_mla_est_saved_bytes : static_cast<uint64_t>(0) },
             { "absorbed_q_bytes",  sandrune_mla_eligible ? sandrune_mla_last_absorbed_q_bytes : static_cast<uint64_t>(0) },
+            { "execution_scope",   "control_plane_estimator" },
+            { "kv_buffer_resized", false },
         } : json { { "active", false }, { "status", "disabled" } };
 
         plans["kv_crosslayer"] = sandrune_kv_crosslayer_active ? json {

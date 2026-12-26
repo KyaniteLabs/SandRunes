@@ -510,6 +510,106 @@ static void test_fail_closed_validation() {
           "NaN key in verify_upper_bound must fail closed");
 }
 
+static void test_dc_box_midpoint_and_span_expansion() {
+    const float nan_f  = std::numeric_limits<float>::quiet_NaN();
+    const float pinf_f = std::numeric_limits<float>::infinity();
+    const std::vector<float> q = {1.0f, 1.0f, 1.0f, 1.0f};
+
+    // Pages 0 (sink) and 15 (local). Middle pages 1..14:
+    // High-variance zero-mean distractor boxes [-2, +2] achieve Quest UB = +8.0, midpoint = 0.0.
+    // Coherent needle page 7 has keys [+0.5, +0.7], achieving Quest UB = +2.8, midpoint = +2.4.
+    std::vector<bsa::kv_page_envelope> pages;
+    for (uint32_t p = 0; p < 16; ++p) {
+        std::vector<std::vector<float>> keys;
+        if (p == 7) {
+            keys = {
+                {0.5f, 0.5f, 0.5f, 0.5f},
+                {0.7f, 0.7f, 0.7f, 0.7f},
+            };
+        } else {
+            keys = {
+                {-2.0f, -2.0f, -2.0f, -2.0f},
+                { 2.0f,  2.0f,  2.0f,  2.0f},
+            };
+        }
+        bsa::kv_page_envelope env;
+        CHECK(bsa::build_kv_page_envelope(p, p * 4, keys, env) == bsa::status::ok,
+              "build DC-Box test page");
+        pages.push_back(std::move(env));
+    }
+
+    bsa::sparse_attn_config ub_cfg;
+    ub_cfg.sink_pages            = 1;
+    ub_cfg.local_window_pages    = 1;
+    ub_cfg.top_k_middle          = 4;
+    ub_cfg.dual_channel_midpoint = false;
+    const bsa::sparse_page_selection ub_sel = bsa::select_sparse_pages(q, pages, ub_cfg);
+    CHECK(ub_sel.st == bsa::status::ok, "UB-only selection should succeed");
+    CHECK(!contains_id(ub_sel.middle_page_ids, 7),
+          "UB-only misses coherent needle behind high-variance zero-mean distractors");
+
+    bsa::sparse_attn_config dc_cfg = ub_cfg;
+    dc_cfg.dual_channel_midpoint = true;
+    const bsa::sparse_page_selection dc_sel = bsa::select_sparse_pages(q, pages, dc_cfg);
+    CHECK(dc_sel.st == bsa::status::ok, "DC-Box selection should succeed");
+    CHECK(dc_sel.middle_page_ids.size() == 4, "DC-Box fills exact top_k_middle budget");
+    CHECK(is_strictly_sorted_unique(dc_sel.selected_page_ids), "DC-Box selected_page_ids must be sorted unique");
+    CHECK(contains_id(dc_sel.middle_page_ids, 7), "DC-Box Channel B must recover coherent needle page 7");
+
+    // Asymmetric [-1..+4] span expansion around anchor page 7 -> {6, 7, 8, 9, 10, 11}.
+    // Use UB=0 distractors on others except page 7 so page 7 is the sole top-1 anchor.
+    std::vector<bsa::kv_page_envelope> span_pages;
+    for (uint32_t p = 0; p < 16; ++p) {
+        const float val = (p == 7) ? 5.0f : 0.0f;
+        bsa::kv_page_envelope env;
+        CHECK(bsa::build_kv_page_envelope(p, p * 4, std::vector<std::vector<float>>{{val, val, val, val}}, env) ==
+              bsa::status::ok, "build span test page");
+        span_pages.push_back(std::move(env));
+    }
+    bsa::sparse_attn_config span_cfg;
+    span_cfg.sink_pages         = 1;
+    span_cfg.local_window_pages = 1;
+    span_cfg.top_k_middle       = 1;
+    span_cfg.span_expand_left   = 1;
+    span_cfg.span_expand_right  = 4;
+    const bsa::sparse_page_selection sp = bsa::select_sparse_pages(q, span_pages, span_cfg);
+    CHECK(sp.st == bsa::status::ok, "span expansion should succeed");
+    CHECK(sp.middle_page_ids == std::vector<uint32_t>({6, 7, 8, 9, 10, 11}),
+          "[-1..+4] span expansion around page 7 must select {6..11}");
+    CHECK(sp.selected_page_ids == std::vector<uint32_t>({0, 6, 7, 8, 9, 10, 11, 15}),
+          "span expansion must union cleanly with sink and local pages");
+    CHECK(sp.selected_tokens == 8 && sp.total_tokens == 16 &&
+          std::fabs(sp.kv_bytes_saved_ratio - 0.5) < 1e-12,
+          "span expansion must track selected_tokens and saved_ratio accurately");
+
+    // Boundary clamp test: anchor near end (page 13, local=15, sink=0) with huge span must not wrap or duplicate.
+    span_pages[7].k_min.assign(4, 0.0f);
+    span_pages[7].k_max.assign(4, 0.0f);
+    span_pages[13].k_min.assign(4, 5.0f);
+    span_pages[13].k_max.assign(4, 5.0f);
+    span_cfg.span_expand_left  = 100;
+    span_cfg.span_expand_right = 100;
+    const bsa::sparse_page_selection sp_clamp = bsa::select_sparse_pages(q, span_pages, span_cfg);
+    CHECK(sp_clamp.st == bsa::status::ok && sp_clamp.selected_page_ids.size() == 16 &&
+          is_strictly_sorted_unique(sp_clamp.selected_page_ids) && sp_clamp.kv_bytes_saved_ratio == 0.0,
+          "boundary-clamped span expansion must cover all unique pages without wrap");
+
+    // score_page_midpoint fail-closed checks.
+    double mid = 0.0;
+    CHECK(bsa::score_page_midpoint(nullptr, 4, pages[7], mid) == bsa::status::invalid_config,
+          "null query in score_page_midpoint must fail closed");
+    CHECK(bsa::score_page_midpoint(std::vector<float>{1.0f, 2.0f}, pages[7], mid) == bsa::status::dimension_mismatch,
+          "dim mismatch in score_page_midpoint must fail closed");
+    CHECK(bsa::score_page_midpoint(std::vector<float>{nan_f, 1.0f, 1.0f, 1.0f}, pages[7], mid) == bsa::status::non_finite_value,
+          "NaN query in score_page_midpoint must fail closed");
+    CHECK(bsa::score_page_midpoint(std::vector<float>{pinf_f, 1.0f, 1.0f, 1.0f}, pages[7], mid) == bsa::status::non_finite_value,
+          "+Inf query in score_page_midpoint must fail closed");
+    bsa::kv_page_envelope bad_env = pages[7];
+    bad_env.k_max[0] = nan_f;
+    CHECK(bsa::score_page_midpoint(q, bad_env, mid) == bsa::status::non_finite_value,
+          "NaN envelope in score_page_midpoint must fail closed");
+}
+
 int main() {
     test_envelope_construction();
     test_exact_upper_bound_5000_pairs();
@@ -517,6 +617,7 @@ int main() {
     test_needle_recall_64k_context();
     test_deterministic_tie_breaking();
     test_fail_closed_validation();
+    test_dc_box_midpoint_and_span_expansion();
 
     if (g_tests_failed != 0) {
         std::fprintf(stderr, "FAILED: %d / %d checks failed\n", g_tests_failed, g_tests_run);

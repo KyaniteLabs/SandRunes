@@ -1447,9 +1447,21 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
             // Fail closed on invalid QWEN4_MTP_VOCAB_IDS_PATH (or M == n_vocab): compute full vocab logits.
             cur = build_lora_mm(model.output, cur);
         }
-    } else if (const int64_t vocab_cap = mtp_vocab_limit > 0 ? mtp_vocab_limit : draft_vocab_cap(n_vocab);
+    } else if (const int64_t vocab_cap = [&]() -> int64_t {
+                   if (mtp_vocab_limit > 0) {
+                       return mtp_vocab_limit;
+                   }
+                   int64_t dcap = draft_vocab_cap(n_vocab);
+                   if (dcap == 0 && !model.d2t && n_vocab > 32768) {
+                       const char * vs_env = std::getenv("SANDRUNE_VOCAB_SHORTLIST");
+                       if (vs_env != nullptr && vs_env[0] == '1' && vs_env[1] == '\0') {
+                           dcap = 32768;
+                       }
+                   }
+                   return dcap;
+               }();
                vocab_cap > 0 && vocab_cap < n_vocab) {
-        // SP-09: QWEN4_MTP_VOCAB_LIMIT keeps precedence; SANDRUNE_DRAFT_VOCAB_LIMIT is the drafter-wide cap.
+        // SP-09: QWEN4_MTP_VOCAB_LIMIT keeps precedence; SANDRUNE_DRAFT_VOCAB_LIMIT / SANDRUNE_VOCAB_SHORTLIST cap active rows.
         cur = build_draft_lm_head(model.output, cur, vocab_cap);
     } else {
         cur = build_lora_mm(model.output, cur);

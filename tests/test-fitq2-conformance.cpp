@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -226,7 +227,13 @@ static void test_a8_and_fwht_and_matmul(void) {
           ggml_fitq2_fwht_f64(hbuf, 48, 32) != 0, "fwht rejects invalid block");
     check(ggml_fitq2_fwht_f64(hbuf, 64, 32) == 0 && ggml_fitq2_fwht_f64(hbuf, 64, 32) == 0, "fwht f64 twice");
     double herr = 0.0;
-    for (int i = 0; i < 64; i++) { herr = std::fmax(herr, std::fabs(hbuf[i] - href[i])); }
+    for (int i = 0; i < 64; i++) {
+        if (!std::isfinite(hbuf[i]) || !std::isfinite(href[i])) {
+            herr = std::numeric_limits<double>::infinity();
+            break;
+        }
+        herr = std::fmax(herr, std::fabs(hbuf[i] - href[i]));
+    }
     check(herr < 1e-13, "fwht involution");
 
     /* Direct-INT8 mul_mat_a8 vs unrotated FP64->FP32 reference across all 15 codes + plain8 */

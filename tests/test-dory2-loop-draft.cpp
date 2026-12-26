@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <random>
 #include <string>
@@ -258,9 +259,15 @@ void load_seq_state(llama_context * ctx, llama_seq_id seq_id, const std::vector<
 }
 
 llama_token argmax_tok(const float * logits, int32_t n_vocab) {
+    if (n_vocab <= 0 || !std::isfinite(logits[0])) {
+        return -1;
+    }
     llama_token best = 0;
     float best_v = logits[0];
     for (int32_t i = 1; i < n_vocab; ++i) {
+        if (!std::isfinite(logits[i])) {
+            return -1;
+        }
         if (logits[i] > best_v) {
             best_v = logits[i];
             best = i;
@@ -272,6 +279,9 @@ llama_token argmax_tok(const float * logits, int32_t n_vocab) {
 float max_abs_diff(const float * a, const float * b, size_t n) {
     float m = 0.0f;
     for (size_t i = 0; i < n; ++i) {
+        if (!std::isfinite(a[i]) || !std::isfinite(b[i])) {
+            return std::numeric_limits<float>::infinity();
+        }
         m = std::max(m, std::fabs(a[i] - b[i]));
     }
     return m;
@@ -724,6 +734,12 @@ void run_fail_closed_checks() {
 } // namespace
 
 int main() {
+    // Negative control: comparators must fail closed on NaN instead of returning 0.0 / valid index.
+    const float nan_vec[2] = { std::numeric_limits<float>::quiet_NaN(), 1.0f };
+    const float ref_vec[2] = { 0.0f, 1.0f };
+    check_true(!std::isfinite(max_abs_diff(nan_vec, ref_vec, 2)), "max_abs_diff fails closed on NaN");
+    check_true(argmax_tok(nan_vec, 2) == -1, "argmax_tok fails closed on NaN");
+
     ggml_backend_load_all();
     llama_backend_init();
 

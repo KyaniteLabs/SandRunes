@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -161,6 +162,9 @@ static float max_abs_diff(const std::vector<float> & a, const std::vector<float>
     }
     float mx = 0.0f;
     for (size_t i = 0; i < a.size(); ++i) {
+        if (!std::isfinite(a[i]) || !std::isfinite(b[i])) {
+            return std::numeric_limits<float>::infinity();
+        }
         mx = std::max(mx, std::fabs(a[i] - b[i]));
     }
     return mx;

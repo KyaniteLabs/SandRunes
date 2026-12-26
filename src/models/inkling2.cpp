@@ -464,8 +464,28 @@ void llama_model_inkling2::graph::build_output(ggml_tensor * cur, const std::vec
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    // lm_head
-    cur = build_lora_mm(model.output, cur);
+    // lm_head (SP-09: cap active rows before softcap when running as a draft context)
+    int64_t draft_cap = 0;
+    if ((cparams.is_draft || cparams.ctx_other != nullptr) && !kloop_probe_masked && !model.d2t) {
+        const int64_t n_unpadded = (int64_t) hparams.n_vocab_unpadded;
+        draft_cap = draft_vocab_cap(n_unpadded);
+        if (draft_cap == 0 && n_unpadded > 32768) {
+            const char * vs_env = std::getenv("SANDRUNE_VOCAB_SHORTLIST");
+            if (vs_env != nullptr && vs_env[0] == '1' && vs_env[1] == '\0') {
+                draft_cap = 32768;
+            }
+        }
+        if (draft_cap >= n_unpadded || draft_cap >= model.output->ne[1]) {
+            draft_cap = 0;
+        }
+    }
+
+    if (draft_cap > 0) {
+        ggml_tensor * out_view = ggml_view_2d(ctx0, model.output, model.output->ne[0], draft_cap, model.output->nb[1], 0);
+        cur = build_lora_mm(out_view, cur);
+    } else {
+        cur = build_lora_mm(model.output, cur);
+    }
 
     if (hparams.f_final_logit_softcapping != 0.0f) {
         const float cap = hparams.f_final_logit_softcapping;
@@ -473,8 +493,14 @@ void llama_model_inkling2::graph::build_output(ggml_tensor * cur, const std::vec
         cur = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, cur, 1.0f/cap)), cap);
     }
 
-    // drop the padded vocabulary
-    cur = ggml_cont(ctx0, ggml_view_2d(ctx0, cur, hparams.n_vocab_unpadded, cur->ne[1], cur->nb[1], 0));
+    if (draft_cap > 0) {
+        const int64_t n_pad = (int64_t) hparams.n_vocab_unpadded - draft_cap;
+        ggml_tensor * neg_inf = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_pad, cur->ne[1]), -INFINITY);
+        cur = ggml_concat(ctx0, cur, neg_inf, 0);
+    } else {
+        // drop the padded vocabulary
+        cur = ggml_cont(ctx0, ggml_view_2d(ctx0, cur, hparams.n_vocab_unpadded, cur->ne[1], cur->nb[1], 0));
+    }
 
     cb(cur, "result_output", -1);
     res->t_logits = cur;
