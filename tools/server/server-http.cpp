@@ -385,9 +385,6 @@ bool server_http_context::init_listener(const common_params & params) {
         std::unordered_set<std::string> endpoints {
             "/health",
             "/v1/health",
-            "/.well-known/oecp",
-            "/v1/oecp/capabilities",
-            "/v1/oecp/stats",
         };
         endpoints.insert(frontend_paths.begin(), frontend_paths.end());
         return endpoints;

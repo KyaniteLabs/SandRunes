@@ -12,13 +12,15 @@ import math
 import os
 from pathlib import Path
 import re
+import secrets
+import stat
 import struct
 import sys
 from typing import Any, Sequence
 
 FORMAT_NAME, FILE_EXTENSION, MANIFEST_NAME, SAFETENSORS_EXT = "FITQ", ".fitq", "fitq_manifest.json", ".safetensors"
 TILE_ORDER_V2, ALIGN_V2, SHARD_ALIGN_V2 = "input_major", 256, 16384
-MAX_HEADER_BYTES = 100_000_000
+MAX_HEADER_BYTES = 16_777_216
 GGUF_MAGIC, GGUF_VERSION, GGUF_ALIGN = b"GGUF", 3, 32
 GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q8_0 = 0, 1, 8
 PAD_TENSOR_PREFIX, SHARD_PAD_TENSOR = "__fitq_pad_", "__fitq_shard_pad"
@@ -446,9 +448,24 @@ class FitqCheckpoint:
                 self.path = os.path.join(self.folder, MANIFEST_NAME)
         if os.path.basename(self.path) != MANIFEST_NAME and not self.path.endswith(".json"):
             _refuse("format", f"expected FITQ 2.0 folder or {MANIFEST_NAME}")
-        if os.path.islink(self.path) or os.path.getsize(self.path) > MAX_HEADER_BYTES:
+        m_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            m_fd = os.open(self.path, m_flags)
+        except OSError as exc:
+            _refuse("manifest", f"manifest symlink or unreadable file refused: {exc}")
+        try:
+            m_st = os.fstat(m_fd)
+            if not stat.S_ISREG(m_st.st_mode) or m_st.st_size > MAX_HEADER_BYTES:
+                _refuse("manifest", "manifest symlink or oversized file refused")
+            mf = os.fdopen(m_fd, "rb")
+            m_fd = -1
+        finally:
+            if m_fd >= 0:
+                os.close(m_fd)
+        with mf:
+            self.manifest_bytes = mf.read(MAX_HEADER_BYTES + 1)
+        if len(self.manifest_bytes) > MAX_HEADER_BYTES:
             _refuse("manifest", "manifest symlink or oversized file refused")
-        self.manifest_bytes = Path(self.path).read_bytes()
         hdr = _strict_json(self.manifest_bytes, "manifest JSON")
         if type(hdr) is not dict or set(hdr) != {"format", "meta", "tensors", "tile_order", "version"} or hdr["format"] != FORMAT_NAME or not _is_int(hdr["version"]) or hdr["version"] != 2 or hdr["tile_order"] != TILE_ORDER_V2 or type(hdr["meta"]) is not dict or type(hdr["tensors"]) is not dict or not hdr["tensors"]:
             _refuse("manifest", "invalid FITQ 2.0 manifest header")
@@ -511,14 +528,34 @@ class FitqCheckpoint:
     def _open_and_check_shards(self) -> None:
         for sm in self.shards:
             fn, sp = sm["file"], os.path.join(self.folder, sm["file"])
-            if os.path.islink(sp) or not os.path.isfile(sp) or os.path.getsize(sp) != sm["bytes"] or sm["bytes"] < 8 or (sm["bytes"] % SHARD_ALIGN_V2) != 0:
+            if sm["bytes"] < 8 or (sm["bytes"] % SHARD_ALIGN_V2) != 0:
                 _refuse("meta.shards", f"shard {fn!r} missing, symlinked, or invalid size")
-            with open(sp, "rb") as sf:
-                (hlen,) = struct.unpack("<Q", sf.read(8))
+            s_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+            try:
+                s_fd = os.open(sp, s_flags)
+            except OSError:
+                _refuse("meta.shards", f"shard {fn!r} missing, symlinked, or invalid size")
+            try:
+                s_st = os.fstat(s_fd)
+                if not stat.S_ISREG(s_st.st_mode) or s_st.st_size != sm["bytes"]:
+                    _refuse("meta.shards", f"shard {fn!r} missing, symlinked, or invalid size")
+                sf = os.fdopen(s_fd, "rb")
+                s_fd = -1
+            finally:
+                if s_fd >= 0:
+                    os.close(s_fd)
+            with sf:
+                hlen_raw = sf.read(8)
+                if len(hlen_raw) != 8:
+                    _refuse("meta.shards", f"shard {fn!r} truncated header length")
+                (hlen,) = struct.unpack("<Q", hlen_raw)
                 doff = 8 + hlen
                 if hlen == 0 or hlen > MAX_HEADER_BYTES or doff > sm["bytes"] or (doff % ALIGN_V2) != 0 or doff != sm["data_offset"]:
                     _refuse("meta.shards", f"shard {fn!r} header/data_offset invalid")
-                st_hdr = _strict_json(sf.read(hlen), f"shard {fn!r} header JSON")
+                hdr_raw = sf.read(hlen)
+                if len(hdr_raw) != hlen:
+                    _refuse("meta.shards", f"shard {fn!r} truncated header JSON")
+                st_hdr = _strict_json(hdr_raw, f"shard {fn!r} header JSON")
                 smeta = st_hdr.get("__metadata__") if type(st_hdr) is dict else None
                 if type(smeta) is not dict or smeta.get("format") != "fitq" or smeta.get("tile_order") != TILE_ORDER_V2:
                     _refuse("meta.shards", f"shard {fn!r} missing FITQ 2.0 __metadata__")
@@ -539,6 +576,8 @@ class FitqCheckpoint:
                         rem = nb
                         while rem > 0:
                             chunk = sf.read(min(rem, 1 << 20))
+                            if not chunk:
+                                _refuse("meta.shards", f"truncated pad bytes in {fn!r} ({k})")
                             if any(chunk):
                                 _refuse("meta.shards", f"non-zero pad bytes in {fn!r} ({k})")
                             rem -= len(chunk)
@@ -713,9 +752,27 @@ class FitqCheckpoint:
 
     def read_part(self, name: str, part_name: str) -> bytes:
         off, nb = self._part_locs[name][part_name]
-        with open(os.path.join(self.folder, self.shards[self.tensors[name]["shard"]]["file"]), "rb") as sf:
+        sp = os.path.join(self.folder, self.shards[self.tensors[name]["shard"]]["file"])
+        r_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            r_fd = os.open(sp, r_flags)
+        except OSError as exc:
+            _refuse(f"tensors[{name!r}].{part_name}", f"cannot open shard: {exc}")
+        try:
+            r_st = os.fstat(r_fd)
+            if not stat.S_ISREG(r_st.st_mode):
+                _refuse(f"tensors[{name!r}].{part_name}", "shard is not a regular file")
+            sf = os.fdopen(r_fd, "rb")
+            r_fd = -1
+        finally:
+            if r_fd >= 0:
+                os.close(r_fd)
+        with sf:
             sf.seek(off)
-            return sf.read(nb)
+            data = sf.read(nb)
+        if len(data) != nb:
+            _refuse(f"tensors[{name!r}].{part_name}", f"short read ({len(data)} != {nb})")
+        return data
 
     def decode_tensor(self, name: str) -> tuple[list[int] | bytes, list[float], list[float]]:
         """Return (stored, rotated_f32, orig_f32) for any tensor in the checkpoint."""
@@ -784,6 +841,8 @@ def _encode_q8_0(vals: Sequence[float]) -> bytes:
     out = bytearray()
     for i in range(0, len(vals), 32):
         blk = vals[i:i + 32]
+        if not all(math.isfinite(x) for x in blk):
+            raise FitqFormatError("non-finite value in Q8_0 encoding block")
         d_f16 = struct.unpack("<e", struct.pack("<e", _f16_clamp(max(abs(x) for x in blk) / 127.0)))[0]
         inv = (1.0 / d_f16) if d_f16 != 0.0 else 0.0
         out.extend(struct.pack("<e32b", d_f16, *(max(-127, min(127, round(x * inv))) for x in blk)))
@@ -819,10 +878,19 @@ def convert_fitq_to_gguf(fitq_path: str | Path, out_gguf_path: str | Path, *, ou
     for name, dims, g_type, off, _, _ in infos:
         hdr.extend(_pack_gguf_str(name) + struct.pack("<I", len(dims)) + struct.pack(f"<{len(dims)}Q", *dims) + struct.pack("<IQ", g_type, off))
     hdr.extend(b"\x00" * ((GGUF_ALIGN - (len(hdr) % GGUF_ALIGN)) % GGUF_ALIGN))
-    out_p, tmp_p = Path(out_gguf_path), Path(out_gguf_path).with_name(f"{Path(out_gguf_path).name}.tmp.{os.getpid()}")
+    out_p = Path(out_gguf_path)
+    tmp_p = out_p.with_name(f"{out_p.name}.tmp.{os.getpid()}.{secrets.token_hex(6)}")
     out_p.parent.mkdir(parents=True, exist_ok=True)
+    w_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    w_fd = os.open(os.fspath(tmp_p), w_flags, 0o600)
     try:
-        with open(tmp_p, "wb") as fh:
+        try:
+            fh = os.fdopen(w_fd, "wb")
+            w_fd = -1
+        finally:
+            if w_fd >= 0:
+                os.close(w_fd)
+        with fh:
             fh.write(hdr)
             for name, _, g_type, _, raw_len, pad in infos:
                 _, _, orig = ck.decode_tensor(name)
@@ -875,7 +943,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             res = plan_fitq_checkpoint(args.path, bw_gbs=args.bw_gbs, verify_tensors=vt, allow_partial=args.allow_partial)
         else:
             res = convert_fitq_to_gguf(args.path, args.out, out_dtype=args.out_dtype, verify_tensors=vt)
-    except (FitqFormatError, OSError) as exc:
+    except (FitqFormatError, ValueError, OSError) as exc:
         print(json.dumps({"ok": False, "error": str(exc)}) if args.json else f"ERROR: {exc}", file=sys.stdout if args.json else sys.stderr)
         return 2
     print(json.dumps(res, indent=2, sort_keys=True) if args.json else json.dumps(res, sort_keys=True))

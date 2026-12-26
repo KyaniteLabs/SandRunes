@@ -125,6 +125,8 @@ EOF
   install -Dm644 tools/sandrune/control_headers.py "${pkgdir}/usr/share/sandrune/python/tools/sandrune/control_headers.py"
   install -Dm644 tools/sandrune/serve_plan.py "${pkgdir}/usr/share/sandrune/python/tools/sandrune/serve_plan.py"
   install -Dm644 tools/sandrune/hub_cli.py "${pkgdir}/usr/share/sandrune/python/tools/sandrune/hub_cli.py"
+  install -Dm644 tools/sandrune/fitq_bridge.py "${pkgdir}/usr/share/sandrune/python/tools/sandrune/fitq_bridge.py"
+  install -Dm644 tools/sandrune/neuralsplice.py "${pkgdir}/usr/share/sandrune/python/tools/sandrune/neuralsplice.py"
   install -Dm644 tools/sandrune/ollama_compat.py "${pkgdir}/usr/share/sandrune/python/tools/sandrune/ollama_compat.py"
   install -Dm644 tools/sandrune/silicon_receipt.py "${pkgdir}/usr/share/sandrune/python/tools/sandrune/silicon_receipt.py"
   install -Dm644 tools/sandrune/evolve/seeded_autotune_db.json "${pkgdir}/usr/share/sandrune/python/tools/sandrune/evolve/seeded_autotune_db.json"

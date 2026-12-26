@@ -869,7 +869,7 @@ void ggml_fitq2_sha256(const void * data, size_t len, uint8_t out32[32]) {
 }
 
 void ggml_fitq2_sha256_hex(const void * data, size_t len, char out65[65]) {
-    static const char HEX[16] = "0123456789abcdef";
+    static const char HEX[17] = "0123456789abcdef";
     uint8_t d[32];
     ggml_fitq2_sha256(data, len, d);
     for (int i = 0; i < 32; i++) {
@@ -880,7 +880,7 @@ void ggml_fitq2_sha256_hex(const void * data, size_t len, char out65[65]) {
 }
 
 void ggml_fitq2_unit_to_be_hex(float unit, char out9[9]) {
-    static const char HEX[16] = "0123456789abcdef";
+    static const char HEX[17] = "0123456789abcdef";
     uint32_t u = 0u;
     memcpy(&u, &unit, 4);
     for (int i = 0; i < 8; i++) {

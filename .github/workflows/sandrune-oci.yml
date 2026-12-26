@@ -119,13 +119,17 @@ jobs:
           printf '%s\n' "${GITHUB_TOKEN}" | docker login "${REGISTRY}" -u "${GITHUB_ACTOR}" --password-stdin
           docker push "${IMAGE}"
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            docker tag "${IMAGE}" "${REPO_IMAGE}:latest-${MATRIX_TARGET}"
-            docker push "${REPO_IMAGE}:latest-${MATRIX_TARGET}"
+            if [[ "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              docker tag "${IMAGE}" "${REPO_IMAGE}:latest-${MATRIX_TARGET}"
+              docker push "${REPO_IMAGE}:latest-${MATRIX_TARGET}"
+            fi
             if [[ "${MATRIX_TARGET}" == "vulkan" ]]; then
               docker tag "${IMAGE}" "${REPO_IMAGE}:${TAG}"
-              docker tag "${IMAGE}" "${REPO_IMAGE}:latest"
               docker push "${REPO_IMAGE}:${TAG}"
-              docker push "${REPO_IMAGE}:latest"
+              if [[ "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+                docker tag "${IMAGE}" "${REPO_IMAGE}:latest"
+                docker push "${REPO_IMAGE}:latest"
+              fi
             fi
           fi
           echo "OCI_PUBLISH_OK=${IMAGE}"

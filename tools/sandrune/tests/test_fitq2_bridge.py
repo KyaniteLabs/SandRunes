@@ -221,6 +221,11 @@ class TestFitq2Bridge(unittest.TestCase):
             fitq_hits = [m for m in disc["models"] if m["format"] == "fitq2"]
             self.assertEqual((len(fitq_hits), [m for m in disc["models"] if m["format"] == "safetensors_convertible"]), (2, []))
             self.assertTrue(all(m["weights_sha256"] == ck_s.weights_sha256 for m in fitq_hits))
+            self.assertTrue(all(not m["ready_to_run"] and m["convertible"] and "to-gguf" in str(m.get("convert_command", "")) for m in fitq_hits))
+            with self.assertRaises(fb.FitqFormatError):
+                fb._encode_q8_0([float("nan")] * 32)
+            with self.assertRaises(fb.FitqFormatError):
+                fb._encode_q8_0([float("inf")] * 32)
             for dtype, exp_t in (("f16", fb.GGML_TYPE_F16), ("q8_0", fb.GGML_TYPE_Q8_0)):
                 out_g = root / f"out_{dtype}.gguf"
                 res = fb.convert_fitq_to_gguf(d_single, out_g, out_dtype=dtype)
