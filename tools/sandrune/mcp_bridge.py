@@ -471,13 +471,6 @@ class _DeadSessionError(RuntimeError):
     """Raised when a pooled stdio MCP session died before or during an exchange."""
 
 
-def _is_eof_error(exc: BaseException) -> bool:
-    if isinstance(exc, (BrokenPipeError, EOFError)):
-        return True
-    msg = str(exc)
-    return "closed stdout unexpectedly" in msg or "truncated MCP stdio" in msg
-
-
 class _StdioSession:
     def __init__(self, key: _StdioPoolKey, entry: dict[str, Any], child_env: dict[str, str], pool: _StdioSessionPool) -> None:
         self._key = key
@@ -573,17 +566,18 @@ class _StdioSession:
         stdin.write((json.dumps(payload) + "\n").encode("utf-8"))
         stdin.flush()
 
-    def _recv_for_id_locked(self, expected_id: int, deadline: float, secrets_list: list[str], *, dead_on_eof: bool) -> dict[str, Any]:
+    def _recv_for_id_locked(self, expected_id: int, deadline: float, secrets_list: list[str], *, dispatched: bool) -> dict[str, Any]:
+        prefix = "MCP request outcome unknown: " if dispatched else ""
         while True:
             rem = deadline - time.monotonic()
             if rem <= 0:
-                self._fail_and_close(f"MCP stdio server {self._name!r} timed out", secrets_list, as_timeout=True)
+                self._fail_and_close(f"{prefix}MCP stdio server {self._name!r} timed out", secrets_list, as_timeout=True)
             try:
                 msg, exc = self._queue.get(timeout=rem)
             except queue.Empty:
-                self._fail_and_close(f"MCP stdio server {self._name!r} timed out", secrets_list, as_timeout=True)
+                self._fail_and_close(f"{prefix}MCP stdio server {self._name!r} timed out", secrets_list, as_timeout=True)
             if exc is not None:
-                self._fail_and_close(exc, secrets_list, as_dead=dead_on_eof and _is_eof_error(exc))
+                self._fail_and_close(f"{prefix}{exc}", secrets_list)
             if isinstance(msg, dict):
                 mid = msg.get("id")
                 if type(mid) is int and mid == expected_id:
@@ -594,7 +588,7 @@ class _StdioSession:
             self._write_json_locked({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": _init_params()})
         except (BrokenPipeError, OSError, ValueError) as exc:
             self._fail_and_close(exc, secrets_list)
-        init_msg = self._recv_for_id_locked(1, deadline, secrets_list, dead_on_eof=False)
+        init_msg = self._recv_for_id_locked(1, deadline, secrets_list, dispatched=False)
         if "error" in init_msg:
             self._fail_and_close(f"MCP initialize failed: {init_msg['error']}", secrets_list)
         try:
@@ -618,7 +612,7 @@ class _StdioSession:
             raise TimeoutError(_safe_error_text(f"MCP stdio server {self._name!r} timed out", secrets_list, 300))
         try:
             if self._closed or self._proc.poll() is not None:
-                self._fail_and_close("MCP stdio session closed", secrets_list, as_dead=True)
+                raise _DeadSessionError("MCP stdio session closed before dispatch")
             if not self._initialized:
                 self._initialize_locked(deadline, secrets_list)
             else:
@@ -628,8 +622,10 @@ class _StdioSession:
             try:
                 self._write_json_locked({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
             except (BrokenPipeError, OSError, ValueError) as exc:
-                self._fail_and_close(exc, secrets_list, as_dead=True)
-            msg = self._recv_for_id_locked(req_id, deadline, secrets_list, dead_on_eof=(method != "tools/call"))
+                # A failed write or flush may have transmitted the complete request.
+                # Never repeat a possibly executed tool without an idempotency contract.
+                self._fail_and_close(f"MCP request outcome unknown: {exc}", secrets_list)
+            msg = self._recv_for_id_locked(req_id, deadline, secrets_list, dispatched=True)
             try:
                 return _extract_rpc_result(msg)
             except Exception as exc:  # noqa: silent-swallow

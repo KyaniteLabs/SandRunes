@@ -432,7 +432,7 @@ class TestStdioSessionPool(unittest.TestCase):
         sess._name = "fake"
         sess._queue.put(({"jsonrpc": "2.0", "id": True, "result": {"bad": True}}, None))
         sess._queue.put(({"jsonrpc": "2.0", "id": 1, "result": {"ok": True}}, None))
-        msg = sess._recv_for_id_locked(1, mcp_bridge.time.monotonic() + 2.0, [], dead_on_eof=False)
+        msg = sess._recv_for_id_locked(1, mcp_bridge.time.monotonic() + 2.0, [], dispatched=False)
         self.assertEqual(msg["result"], {"ok": True})
 
 
