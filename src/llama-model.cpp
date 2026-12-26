@@ -265,6 +265,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
             return new llama_model_mistral4(params);
         case LLM_ARCH_MISTRAL_LARGE4:
             return new llama_model_mistral_large4(params);
+        case LLM_ARCH_NEMOCHONK:
+            return new llama_model_nemochonk(params);
         case LLM_ARCH_CHATGLM:
             return new llama_model_chatglm(params);
         case LLM_ARCH_GLM4:
@@ -3010,6 +3012,7 @@ void llama_model::print_info() const {
                 arch == LLM_ARCH_QWEN35 ||
                 arch == LLM_ARCH_QWEN35MOE ||
                 arch == LLM_ARCH_CLOVER_MOE ||
+                arch == LLM_ARCH_NEMOCHONK ||
                 arch == LLM_ARCH_ZONOS3 ||
                 arch == LLM_ARCH_NEMOTRON_H ||
                 arch == LLM_ARCH_NEMOTRON_H_MOE) {
@@ -3422,13 +3425,17 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                         cparams.kv_policy_path.c_str());
             } break;
         case LLM_ARCH_GLM5_NEXT:
+        case LLM_ARCH_NEMOCHONK:
             {
-                // KDA layers are recurrent, the DSA layers use a K-only MLA cache plus an indexer cache.
-                // tThe Nextn block is never attended by the trunk graph
+                // KDA/GDN layers are recurrent, attention layers use a KV cache plus an indexer cache.
+                // The NextN block is never attended by the trunk graph
                 llama_memory_hybrid_idx::layer_filter_cb filter_attn = [&](uint32_t il) {
                     return il < hparams.n_layer() && !hparams.is_recr(il);
                 };
                 llama_memory_hybrid_idx::layer_filter_cb filter_idx = [&](uint32_t il) {
+                    if (arch == LLM_ARCH_NEMOCHONK) {
+                        return il < hparams.n_layer() && !hparams.is_recr(il);
+                    }
                     return il < hparams.n_layer() && !hparams.is_recr(il) && hparams.is_indexer_full(il);
                 };
                 llama_memory_hybrid_idx::layer_filter_cb filter_recr = [&](uint32_t il) {
@@ -4156,6 +4163,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_RWKV7:
         case LLM_ARCH_ARWKV7:
         case LLM_ARCH_WAVTOKENIZER_DEC:
+        case LLM_ARCH_NEMOCHONK:
         case LLM_ARCH_NEMOTRON_H:
         case LLM_ARCH_NEMOTRON_H_MOE:
         case LLM_ARCH_METIS16:

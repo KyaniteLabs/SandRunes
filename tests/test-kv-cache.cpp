@@ -683,6 +683,31 @@ int main() {
             check_roundtrip(mem_f16);
         }
 
+        // 4. NemoChonk rs_replay sizes spv to padded value width (ssm_d_state * ssm_n_group)
+        {
+            std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_NEMOCHONK, llama_model_default_params()));
+            init_model(*model, 1);
+            model->hparams.ssm_d_conv            = 4;
+            model->hparams.ssm_d_state           = 128;
+            model->hparams.ssm_n_group           = 4;
+            model->hparams.ssm_d_inner           = 256;
+            model->hparams.ssm_dt_rank           = 4;
+            model->hparams.ssm_householder_count = 3;
+
+            llama_memory_recurrent mem_nc(*model, true, GGML_TYPE_F32, GGML_TYPE_F32, false, 2, 2, 2, true, nullptr);
+            const int64_t n_pend_gdn = (2 + 1) * 3;
+            GGML_ASSERT(mem_nc.spk_l[0]->ne[0]  == (128 * 4) * n_pend_gdn);
+            GGML_ASSERT(mem_nc.spv_l[0]->ne[0]  == (128 * 4) * n_pend_gdn);
+            GGML_ASSERT(mem_nc.spgb_l[0]->ne[0] == 4 * 2 * n_pend_gdn);
+
+            ggml_init_params gp = { 4 * ggml_tensor_overhead(), nullptr, true };
+            ggml_context * gctx = ggml_init(gp);
+            GGML_ASSERT(gctx != nullptr);
+            ggml_tensor * spv_4d = ggml_reshape_4d(gctx, mem_nc.spv_l[0], 128, 4, n_pend_gdn, mem_nc.spv_l[0]->ne[1]);
+            GGML_ASSERT(spv_4d != nullptr && spv_4d->ne[0] == 128 && spv_4d->ne[1] == 4 && spv_4d->ne[2] == n_pend_gdn && spv_4d->ne[3] == 2);
+            ggml_free(gctx);
+        }
+
         llama_log_set(nullptr, nullptr);
     }
 

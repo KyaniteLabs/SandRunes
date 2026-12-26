@@ -1,5 +1,7 @@
 {
   "schema": "sandrune.real_5model_benchmarks.v1",
+  "superseded_by": "docs/sandrune/receipts/v1_deconfounded_fleet_benchmarks.json",
+  "superseded_reason": "PR #405 receipt mixed different baselines, warm/cold caches, and busy developer workstations; superseded by the de-confounded 5-axis paired ABBA receipt.",
   "timestamp_utc": "2026-12-26T04:31:02Z",
   "host": "m4-24g-host (Apple M4, 24 GiB unified memory, 10 cores, Metal)",
   "baselines": {
@@ -1046,7 +1048,7 @@
       "url": "http://<tailnet-ip>:<port>",
       "ssh_host": "<tailnet-ip>",
       "live_non_disruptive": true,
-      "remote_proc_probe": "PID   RSS    VSZ COMMAND\n 885155 117984 12677440 $HOME/sandrune-v1/build-vk-v1/bin/llama-server -m /srv/expanded/models/Cascade-3-30B-A3B-XS-IQ4NL-IQ2XS-healed.gguf --load-mode dio --alias cascade-3-30b-a3b --host 0.0.0.0 --port <port> -ngl 99 -fa on -c 65536 -np 1 -b 512 -ub 512 -ctk q8_0 -ctv q8_0 --cache-ram 512 --checkpoint-min-step 4096 --no-context-shift --jinja --chat-template-file /srv/expanded/models/Cascade-3-30B-A3B.chat_template.jinja --no-ui --reasoning-budget 1024 --reasoning-budget-message  I will now respond with the required tool call or final answer. --temp 1.0 --top-p 0.95 --top-k 64 --min-p 0 --presence-penalty 0 --repeat-penalty 1.0\nVmSize:\t12677440 kB\nVmRSS:\t  117984 kB\nVmSwap:\t  262144 kB\n               total        used        free      shared  buff/cache   available\nMem:           15618       14866         318       11339       13460         752",
+      "remote_proc_probe": "PID   RSS    VSZ COMMAND\n 885155 117984 12677440 $HOME/sandrune-v1/build-vk-v1/bin/llama-server -m $MODELS/Cascade-3-30B-A3B-XS-IQ4NL-IQ2XS-healed.gguf --load-mode dio --alias cascade-3-30b-a3b --host 0.0.0.0 --port <port> -ngl 99 -fa on -c 65536 -np 1 -b 512 -ub 512 -ctk q8_0 -ctv q8_0 --cache-ram 512 --checkpoint-min-step 4096 --no-context-shift --jinja --chat-template-file $MODELS/Cascade-3-30B-A3B.chat_template.jinja --no-ui --reasoning-budget 1024 --reasoning-budget-message  I will now respond with the required tool call or final answer. --temp 1.0 --top-p 0.95 --top-k 64 --min-p 0 --presence-penalty 0 --repeat-penalty 1.0\nVmSize:\t12677440 kB\nVmRSS:\t  117984 kB\nVmSwap:\t  262144 kB\n               total        used        free      shared  buff/cache   available\nMem:           15618       14866         318       11339       13460         752",
       "health_status": 200,
       "cold_pp_tg": {
         "wall_ms": 7703.33,

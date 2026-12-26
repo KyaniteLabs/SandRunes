@@ -135,6 +135,7 @@ _ARCH_TOPOLOGY = {
     "lfm3": "hybrid_gdn",
     "lfm3moe": "hybrid_gdn",
     "dory2": "hybrid_gdn",
+    "nemochonk": "hybrid_gdn",
     "mamba": "ssm_mamba",
     "falcon_h1": "hybrid_gdn",
 }
