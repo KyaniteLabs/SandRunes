@@ -3,9 +3,10 @@ name: SandRunes Backend Build Guards
 # Pull requests never compiled the CUDA or HIP backends, so a break there
 # surfaced only at release time, and nothing ran op tests on a Metal device.
 # Each guard builds the real backend with its vendor toolchain; the macOS job
-# also runs the op tests on the runner's GPU. Every job reports "skipped" when
-# nothing under ggml/ changed, so these checks can be made required. A
-# twice-weekly schedule and a manual run build everything.
+# also runs the op tests on the runner's GPU, a paravirtual device that
+# supports fewer ops than a real one. Every job reports "skipped" when nothing
+# under ggml/ changed, so these checks can be made required. A twice-weekly
+# schedule and a manual run build everything.
 
 on:
   push:
@@ -20,7 +21,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: backends-mac-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: backends-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -58,7 +59,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.ggml == 'true'
     runs-on: macos-15
-    timeout-minutes: 45
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
@@ -93,44 +94,40 @@ jobs:
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build build-metal -j "$(sysctl -n hw.ncpu)" --target test-backend-ops
 
-      - name: Discovery run over every op on the Metal device
+      - name: Run the op tests the runner's Metal device supports
         run: |
-          set +e
-          set -uo pipefail
-          ./build-metal/bin/test-backend-ops test -b MTL0 > metal-full.log 2>&1
-          echo "test-backend-ops exit code: $?"
-          python3 - <<'EOF'
-          import re, collections
-          ran = collections.Counter(); ok = collections.Counter(); bad = collections.Counter(); badcases = collections.defaultdict(list)
-          ansi = re.compile(r'\x1b\[[0-9;]*m')
-          with open('metal-full.log', errors='replace') as f:
-              for line in f:
-                  line = ansi.sub('', line.rstrip('\n'))
-                  m = re.match(r'^  ([A-Z0-9_]+)\((.*)\): (.*)$', line)
-                  if not m:
-                      continue
-                  op, params, rest = m.groups()
-                  if rest.startswith('not supported') or rest.startswith('skipping'):
-                      continue
-                  ran[op] += 1
-                  if rest.endswith('OK'):
-                      ok[op] += 1
-                  else:
-                      bad[op] += 1
-                      badcases[op].append(params[:90] + ' -> ' + rest[:70])
-          print('ops with executed cases:', len(ran), '| executed:', sum(ran.values()), '| ok:', sum(ok.values()), '| not ok:', sum(bad.values()))
-          for op in sorted(ran):
-              print('%-30s ran=%4d ok=%4d bad=%3d' % (op, ran[op], ok[op], bad[op]))
-          for op, items in sorted(badcases.items()):
-              for it in items[:6]:
-                  print('BAD', op, it)
-          EOF
-          tail -n 6 metal-full.log
+          set -euo pipefail
+          # The hosted runner exposes a paravirtual GPU without simd-group support. The backend
+          # declines matmul, MoE matmul, normalisation, softmax and attention on such a device, by
+          # rule. This list is every other op that device executed on 2026-12-27 (7,413 cases). Each
+          # listed op must run at least one case, and every case that runs must pass.
+          OPS="ABS,ACC,ADD,ADD_ADD,ADD_GELU_MUL,ADD_ID,ADD_SIGMOID_MUL,ADD_SILU_MUL,ADD_SOFTPLUS_MUL,ARANGE,ARGSORT,CEIL,CLAMP,COL2IM_1D,CONCAT,CONT,CONV_2D,CONV_2D_DW,CONV_3D,CONV_TRANSPOSE_1D,CONV_TRANSPOSE_2D,COS,CPY,DIAG,DIV,DUP,ELU,EXP,EXPM1,FILL,FLOOR,GEGLU,GEGLU_ERF,GEGLU_QUICK,GELU,GELU_ERF,GELU_MUL,GELU_QUICK,GET_ROWS,HARDSIGMOID,HARDSWISH,IM2COL,LEAKY_RELU,LOG,MOE_REDUCE,MUL,NEG,PAD,PAD_REFLECT_1D,POOL_1D,POOL_2D,REGLU,RELU,RELU_MUL,RELU_SQR,REPEAT,ROLL,ROPE,ROPE_BACK,ROPE_SET_ROWS,ROUND,RWKV_WKV6,SCALE,SET,SET_ROWS,SGN,SIGMOID,SIGMOID_MUL,SILU,SILU_BACK,SILU_MUL,SIN,SITU,SNAKE_FUSE,SOFTCAP,SOFTPLUS,SOFTPLUS_MUL,SQR,SQRT,STEP,SUB,SWIGLU,SWIGLU_CLAMP,SWIGLU_OAI,TANH,TIMESTEP_EMBEDDING,TOPK_MOE,TOPK_QSA,TOP_K,TOP_K_MASK,TRI,TRUNC,UNARY_SCALE_FUSION,UPSCALE,XIELU"
+          ./build-metal/bin/test-backend-ops test -b MTL0 -o "${OPS}" > metal-ops.log 2>&1 || {
+            tail -n 60 metal-ops.log
+            exit 1
+          }
+          MISSING=0
+          for op in ${OPS//,/ }; do
+            n=$(awk -v op="${op}" '{
+              gsub("\033" "\\[[0-9;]*m", "")
+              if ($0 ~ "^  " op "\\(" && $0 !~ /not supported|skipping large/) n++
+            } END { print n + 0 }' metal-ops.log)
+            if [ "${n}" -eq 0 ]; then
+              echo "no test case ran for ${op}"
+              MISSING=1
+            fi
+          done
+          awk '{
+            gsub("\033" "\\[[0-9;]*m", "")
+            if ($0 ~ /^  [A-Z0-9_]+\(/ && $0 !~ /not supported|skipping large/) n++
+          } END { print "Metal op tests: " n + 0 " cases executed" }' metal-ops.log
+          grep -E "[0-9]+/[0-9]+ tests passed" metal-ops.log
+          [ "${MISSING}" -eq 0 ]
 
   cuda-compile:
     name: CUDA compile guard (sm_75, compile only)
     needs: changes
-    if: false
+    if: needs.changes.outputs.ggml == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     container:
@@ -163,7 +160,7 @@ jobs:
   hip-compile:
     name: HIP compile guard (gfx1030, compile only)
     needs: changes
-    if: false
+    if: needs.changes.outputs.ggml == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -202,7 +199,7 @@ jobs:
   x86-cpu-variants:
     name: x86 CPU kernel variants (every dispatch variant built, host variant tested)
     needs: changes
-    if: false
+    if: needs.changes.outputs.ggml == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -251,7 +248,7 @@ jobs:
   clang-build:
     name: Clang Linux build and CPU op tests
     needs: changes
-    if: false
+    if: needs.changes.outputs.ggml == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
