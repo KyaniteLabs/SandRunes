@@ -275,7 +275,8 @@ jobs:
   build-linux-cuda:
     name: Build (linux-x86_64-cuda)
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    # 3.1x the slowest successful run measured over the last six releases (95.8 min).
+    timeout-minutes: 300
     container:
       image: nvidia/cuda:12.6.3-devel-ubuntu24.04
     defaults:
@@ -381,7 +382,8 @@ jobs:
   build-linux-rocm:
     name: Build (linux-x86_64-rocm)
     runs-on: ubuntu-24.04
-    timeout-minutes: 150
+    # 3.2x the slowest successful run measured over the last six releases (56.9 min).
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
