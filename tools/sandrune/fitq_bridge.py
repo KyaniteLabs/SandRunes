@@ -26,7 +26,11 @@ FORMAT_NAME, FILE_EXTENSION, MANIFEST_NAME, SAFETENSORS_EXT = "FITQ", ".fitq", "
 TILE_ORDER_V2, ALIGN_V2, SHARD_ALIGN_V2 = "input_major", 256, 16384
 MAX_HEADER_BYTES = 16_777_216
 GGUF_MAGIC, GGUF_VERSION, GGUF_ALIGN = b"GGUF", 3, 32
-GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q8_0 = 0, 1, 8
+GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_I8, GGML_TYPE_I32, GGML_TYPE_BF16 = 0, 1, 8, 24, 26, 30
+_FITQ2_CODE_NAMES: tuple[str, ...] = (
+    "fq0p5", "fq0p75", "fq1", "fq1p25", "fq1p5", "fq1p75", "fq2", "fq2p5",
+    "fq3", "fq3p5", "fq4", "fq4p5", "fq5", "fq5p5", "fq6",
+)
 PAD_TENSOR_PREFIX, SHARD_PAD_TENSOR = "__fitq_pad_", "__fitq_shard_pad"
 ALIGNED_PART_SUFFIXES = (".streams", ".q", ".s_row", ".scales")
 KNOWN_REQUIRED_FEATURES_V2: frozenset[str] = frozenset()
@@ -1192,11 +1196,14 @@ def convert_fitq_to_gguf(
     fitq_path: str | Path,
     out_gguf_path: str | Path,
     *,
+    mode: str = "native",
     out_dtype: str = "f16",
     verify_tensors: bool = True,
     extra_kv: Sequence[tuple[str, str | int | float | bool | tuple[str, Sequence[Any]]]] | None = None,
 ) -> dict[str, Any]:
     """Transcode a complete, verified FITQ 2.0 checkpoint into a valid GGUF v3 file."""
+    if mode not in ("native", "f16"):
+        raise FitqFormatError(f"unsupported mode {mode!r}")
     if out_dtype not in ("f16", "q8_0"):
         raise FitqFormatError(f"unsupported out_dtype {out_dtype!r}")
     with FitqCheckpoint(fitq_path, verify_tensors=verify_tensors, allow_partial=False, allow_trim=False) as ck:
@@ -1207,29 +1214,90 @@ def convert_fitq_to_gguf(
             ("fitq.weights_sha256", ck.weights_sha256),
             ("fitq.converter", "sandrune.fitq_bridge"),
         ]
+        if mode == "native":
+            kvs.append(("fitq.format", "native_v1"))
         if extra_kv:
             kvs.extend(extra_kv)
-        infos, offset = [], 0
+        # Each entry: (gguf_name, gguf_dims, g_type, offset, raw_len, pad, emit_spec)
+        entries: list[tuple[str, list[int], int, int, int, int, tuple[str, Any]]] = []
+        offset = 0
+
+        def _add_entry(gname: str, dims: list[int], g_type: int, raw_len: int, emit_spec: tuple[str, Any]) -> None:
+            nonlocal offset
+            pad = (GGUF_ALIGN - (raw_len % GGUF_ALIGN)) % GGUF_ALIGN
+            entries.append((gname, dims, g_type, offset, raw_len, pad, emit_spec))
+            offset += raw_len + pad
+
+        raw_a8 = ck.meta.get("a8_block_size", 128)
+        a8_bsz_default = 0 if raw_a8 is None else int(raw_a8)
         for name in sorted(ck.tensors):
             rec = ck.tensors[name]
-            if rec["kind"] == "signs":
+            kind = rec["kind"]
+            if kind == "signs":
                 continue
             shape = rec["shape"]
             n_el = math.prod(shape)
-            if rec["kind"] == "exact" or len(shape) != 2:
+            if mode == "native" and kind in MATRIX_KINDS:
+                nr, kc = shape
+                if nr % 16 != 0 or kc % 16 != 0:
+                    raise FitqFormatError(f"native FITQ 2.0 matrix {name!r} shape {shape} not divisible by 16")
+                rot_in = int(rec["rot_in"])
+                rot_out = int(rec["rot_out"])
+                if kind == "packed":
+                    cname = rec["code"]
+                    if cname not in _FITQ2_CODE_NAMES:
+                        raise FitqFormatError(f"unknown FITQ 2.0 code {cname!r} on {name!r}")
+                    code_idx = _FITQ2_CODE_NAMES.index(cname)
+                    ct = _as_code_spec(cname)
+                    unit_i32 = struct.unpack("<i", struct.pack("<f", _f32(rec["unit"])))[0]
+                    s_len = (kc // 16) * (nr // 16) * ct.W * 4
+                    _add_entry(f"{name}.fq2_s", [ct.W, nr // 16, kc // 16], GGML_TYPE_I32, s_len, ("raw_part", (name, "streams")))
+                else:
+                    code_idx = -1
+                    unit_i32 = 0
+                    _add_entry(f"{name}.fq2_s", [kc, nr], GGML_TYPE_I8, nr * kc, ("u8_xor80", (name, "u8")))
+                _add_entry(f"{name}.fq2_r", [nr], GGML_TYPE_F32, 4 * nr, ("raw_part", (name, "s_row")))
+                meta_blob = struct.pack("<8i", code_idx, kc, nr, 1, rot_in, rot_out, a8_bsz_default, unit_i32)
+                _add_entry(f"{name}.fq2_m", [8], GGML_TYPE_I32, len(meta_blob), ("bytes", meta_blob))
+                sign_in_name = rec.get("sign_in")
+                if rot_in > 1 and not sign_in_name:
+                    raise FitqFormatError(f"native FITQ 2.0 matrix {name!r} missing sign_in for rot_in={rot_in}")
+                if sign_in_name:
+                    nw_in = (kc + 31) // 32
+                    _add_entry(f"{name}.fq2_si", [nw_in], GGML_TYPE_I32, 4 * nw_in, ("raw_part", (sign_in_name, "bits")))
+                if rot_out > 1:
+                    nw_out = (nr + 31) // 32
+                    _add_entry(f"{name}.fq2_so", [nw_out], GGML_TYPE_I32, 4 * nw_out, ("raw_part", (name, "out_signs")))
+                continue
+            if mode == "native" and kind == "exact":
+                dt = rec["dtype"]
+                if dt == "F16":
+                    _add_entry(name, list(reversed(shape)), GGML_TYPE_F16, 2 * n_el, ("raw_part", (name, "data")))
+                elif dt == "BF16":
+                    _add_entry(name, list(reversed(shape)), GGML_TYPE_BF16, 2 * n_el, ("raw_part", (name, "data")))
+                elif dt == "F32":
+                    _add_entry(name, list(reversed(shape)), GGML_TYPE_F32, 4 * n_el, ("raw_part", (name, "data")))
+                else:
+                    _add_entry(name, list(reversed(shape)), GGML_TYPE_F32, 4 * n_el, ("orig_f32", name))
+                continue
+            if mode == "native" and kind in TABLE_KINDS:
+                if len(shape) == 2 and (shape[1] % 32) == 0:
+                    _add_entry(name, list(reversed(shape)), GGML_TYPE_Q8_0, (n_el // 32) * 34, ("orig_f32", name))
+                else:
+                    _add_entry(name, list(reversed(shape)), GGML_TYPE_F16, 2 * n_el, ("orig_f32", name))
+                continue
+            if kind == "exact" or len(shape) != 2:
                 g_type, raw_len = GGML_TYPE_F32, 4 * n_el
             elif out_dtype == "q8_0" and (shape[1] % 32) == 0:
                 g_type, raw_len = GGML_TYPE_Q8_0, (n_el // 32) * 34
             else:
                 g_type, raw_len = GGML_TYPE_F16, 2 * n_el
-            pad = (GGUF_ALIGN - (raw_len % GGUF_ALIGN)) % GGUF_ALIGN
-            infos.append((name, list(reversed(shape)), g_type, offset, raw_len, pad))
-            offset += raw_len + pad
-        hdr = bytearray(GGUF_MAGIC + struct.pack("<IQQ", GGUF_VERSION, len(infos), len(kvs)))
+            _add_entry(name, list(reversed(shape)), g_type, raw_len, ("orig_f32", name))
+        hdr = bytearray(GGUF_MAGIC + struct.pack("<IQQ", GGUF_VERSION, len(entries), len(kvs)))
         for k, v in kvs:
             hdr.extend(_pack_gguf_kv(k, v))
-        for name, dims, g_type, off, _, _ in infos:
-            hdr.extend(_pack_gguf_str(name) + struct.pack("<I", len(dims)) + struct.pack(f"<{len(dims)}Q", *dims) + struct.pack("<IQ", g_type, off))
+        for gname, dims, g_type, off, _, _, _ in entries:
+            hdr.extend(_pack_gguf_str(gname) + struct.pack("<I", len(dims)) + struct.pack(f"<{len(dims)}Q", *dims) + struct.pack("<IQ", g_type, off))
         hdr.extend(b"\x00" * ((GGUF_ALIGN - (len(hdr) % GGUF_ALIGN)) % GGUF_ALIGN))
         out_p = Path(out_gguf_path)
         tmp_p = out_p.with_name(f"{out_p.name}.tmp.{os.getpid()}.{secrets.token_hex(6)}")
@@ -1245,26 +1313,44 @@ def convert_fitq_to_gguf(
                     os.close(w_fd)
             with fh:
                 fh.write(hdr)
-                for name, _, g_type, _, raw_len, pad in infos:
+                for gname, _, g_type, _, raw_len, pad, (ekind, earg) in entries:
                     written = 0
-                    for block in ck._iter_orig_f32_blocks(name):
-                        if g_type == GGML_TYPE_F32:
-                            blob = block.tobytes()
-                            fh.write(blob)
-                            written += len(blob)
-                        elif g_type == GGML_TYPE_Q8_0:
-                            blob = _encode_q8_0(block)
-                            fh.write(blob)
-                            written += len(blob)
-                        else:
-                            n_blk = len(block)
-                            for off in range(0, n_blk, 4096):
-                                chunk = block[off:off + 4096]
-                                blob = struct.pack(f"<{len(chunk)}e", *map(_f16_clamp, chunk))
+                    if ekind == "bytes":
+                        fh.write(earg)
+                        written = len(earg)
+                    elif ekind == "raw_part":
+                        tname, pname = earg
+                        with ck._part_view(tname, pname) as pv:
+                            fh.write(pv)
+                            written = len(pv)
+                    elif ekind == "u8_xor80":
+                        tname, pname = earg
+                        with ck._part_view(tname, pname) as pv:
+                            chunk_sz = 1 << 20
+                            for off_b in range(0, len(pv), chunk_sz):
+                                with pv[off_b:off_b + chunk_sz] as sl:
+                                    blob = bytes(b ^ 0x80 for b in sl)
                                 fh.write(blob)
                                 written += len(blob)
+                    else:
+                        for block in ck._iter_orig_f32_blocks(earg):
+                            if g_type == GGML_TYPE_F32:
+                                blob = block.tobytes()
+                                fh.write(blob)
+                                written += len(blob)
+                            elif g_type == GGML_TYPE_Q8_0:
+                                blob = _encode_q8_0(block)
+                                fh.write(blob)
+                                written += len(blob)
+                            else:
+                                n_blk = len(block)
+                                for off_e in range(0, n_blk, 4096):
+                                    chunk = block[off_e:off_e + 4096]
+                                    blob = struct.pack(f"<{len(chunk)}e", *map(_f16_clamp, chunk))
+                                    fh.write(blob)
+                                    written += len(blob)
                     if written != raw_len:
-                        raise FitqFormatError(f"GGUF tensor {name!r} byte count {written} != {raw_len}")
+                        raise FitqFormatError(f"GGUF tensor {gname!r} byte count {written} != {raw_len}")
                     if pad:
                         fh.write(b"\x00" * pad)
             os.replace(tmp_p, out_p)
@@ -1272,7 +1358,7 @@ def convert_fitq_to_gguf(
             if tmp_p.exists():
                 tmp_p.unlink()
             raise
-        return {"out_path": str(out_p), "bytes": len(hdr) + offset, "tensor_count": len(infos), "out_dtype": out_dtype, "weights_sha256": ck.weights_sha256, "gguf_version": GGUF_VERSION, "alignment": GGUF_ALIGN}
+        return {"out_path": str(out_p), "bytes": len(hdr) + offset, "tensor_count": len(entries), "mode": mode, "out_dtype": out_dtype, "weights_sha256": ck.weights_sha256, "gguf_version": GGUF_VERSION, "alignment": GGUF_ALIGN}
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -1289,6 +1375,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_conv = sub.add_parser("to-gguf")
     p_conv.add_argument("path")
     p_conv.add_argument("out")
+    p_conv.add_argument("--mode", choices=("native", "f16"), default="native")
     p_conv.add_argument("--out-dtype", choices=("f16", "q8_0"), default="f16")
     p_conv.add_argument("--json", action="store_true")
     p_conv.add_argument("--no-verify-tensors", action="store_true")
@@ -1304,7 +1391,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif args.cmd == "plan":
             res = plan_fitq_checkpoint(args.path, bw_gbs=args.bw_gbs, verify_tensors=vt, allow_partial=args.allow_partial)
         else:
-            res = convert_fitq_to_gguf(args.path, args.out, out_dtype=args.out_dtype, verify_tensors=vt)
+            res = convert_fitq_to_gguf(args.path, args.out, mode=args.mode, out_dtype=args.out_dtype, verify_tensors=vt)
     except (FitqFormatError, ValueError, OSError) as exc:
         print(json.dumps({"ok": False, "error": str(exc)}) if args.json else f"ERROR: {exc}", file=sys.stdout if args.json else sys.stderr)
         return 2

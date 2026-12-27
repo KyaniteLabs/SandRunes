@@ -1236,6 +1236,9 @@ static void ggml_compute_forward_mul_mat_one_chunk(
 
     ggml_vec_dot_t const vec_dot      = type_traits_cpu[type].vec_dot;
     enum ggml_type const vec_dot_type = type_traits_cpu[type].vec_dot_type;
+    // stores a BF16 result; an F32 result is stored by ggml_deinterleave_f32
+    ggml_from_float_t const from_float_dst = type_traits_cpu[dst->type].from_float;
+    GGML_ASSERT(dst->type == GGML_TYPE_F32 || num_rows_per_vec_dot == 1);
 
     // broadcast factors
     const int64_t r2 = ne12 / ne02;
@@ -1293,7 +1296,7 @@ static void ggml_compute_forward_mul_mat_one_chunk(
                     (src1_cont || src1->type != vec_dot_type
                         ? (i11 + i12 * ne11 + i13 * ne12 * ne11) * row_size
                         : (i11 * nb11 + i12 * nb12 + i13 * nb13));
-                float * dst_col = (float*)((char*)dst->data + (i1 * nb1 + i2 * nb2 + i3 * nb3));
+                char * dst_col = (char *) dst->data + (i1 * nb1 + i2 * nb2 + i3 * nb3);
 
                 //for (int64_t ir0 = iir0; ir0 < iir0 + blck_0 && ir0 < ir0_end; ++ir0) {
                 //    vec_dot(ne00, &dst_col[ir0], src0_row + ir0*nb01, src1_col);
@@ -1327,8 +1330,12 @@ static void ggml_compute_forward_mul_mat_one_chunk(
                 }
 
                 const int64_t n = MIN(iir0 + blck_0_split, ir0_end_split) - iir0;
-                float * dst0 = dst_col + iir0;
-                ggml_deinterleave_f32(dst0, dst0 + nr0_split, tmp, n, nb1 / nb0, num_rows_per_vec_dot);
+                if (dst->type == GGML_TYPE_F32) {
+                    float * dst0 = (float *) dst_col + iir0;
+                    ggml_deinterleave_f32(dst0, dst0 + nr0_split, tmp, n, nb1 / nb0, num_rows_per_vec_dot);
+                } else {
+                    from_float_dst(tmp, dst_col + iir0 * nb0, n);
+                }
             }
         }
     }
@@ -1377,8 +1384,15 @@ static void ggml_compute_forward_mul_mat_scale(
         const int64_t i1 = ir % ne1;
         const int64_t i2 = (ir / ne1) % ne2;
         const int64_t i3 = ir / (ne1 * ne2);
-        float * dp = (float *) ((char *) dst->data + i1*nb1 + i2*nb2 + i3*nb3);
         const size_t so = (i1 % sne1)*scale->nb[1] + (i2 % sne2)*scale->nb[2] + (i3 % sne3)*scale->nb[3];
+        if (dst->type == GGML_TYPE_BF16) {
+            ggml_bf16_t * dp = (ggml_bf16_t *) ((char *) dst->data + i1*nb1 + i2*nb2 + i3*nb3);
+            for (int64_t i0 = 0; i0 < ne0; i0++) {
+                dp[i0] = GGML_FP32_TO_BF16(GGML_BF16_TO_FP32(dp[i0]) * *(const float *) (sd + (i0 % sne0)*scale->nb[0] + so));
+            }
+            continue;
+        }
+        float * dp = (float *) ((char *) dst->data + i1*nb1 + i2*nb2 + i3*nb3);
         for (int64_t i0 = 0; i0 < ne0; i0++) {
             dp[i0] *= *(const float *) (sd + (i0 % sne0)*scale->nb[0] + so);
         }
@@ -1392,8 +1406,9 @@ void ggml_compute_forward_mul_mat(
     const struct ggml_tensor * src0 = dst->src[0];
     const struct ggml_tensor * src1 = dst->src[1];
 
+    // the FWHT writes F32 only, a BF16 dst takes the general path
     const int32_t hint = ggml_get_op_params_i32(dst, 1);
-    if (hint == GGML_HINT_SRC0_IS_HADAMARD && !params->use_ref) {
+    if (hint == GGML_HINT_SRC0_IS_HADAMARD && !params->use_ref && dst->type == GGML_TYPE_F32) {
         ggml_compute_forward_fwht(params, dst);
         return;
     }
@@ -1426,7 +1441,8 @@ void ggml_compute_forward_mul_mat(
     GGML_ASSERT(nb10 == ggml_type_size(src1->type));
 
     // dst cannot be transposed or permuted
-    GGML_ASSERT(nb0 == sizeof(float));
+    GGML_ASSERT(dst->type == GGML_TYPE_F32 || dst->type == GGML_TYPE_BF16);
+    GGML_ASSERT(nb0 == ggml_type_size(dst->type));
     GGML_ASSERT(nb0 <= nb1);
     GGML_ASSERT(nb1 <= nb2);
     GGML_ASSERT(nb2 <= nb3);
@@ -1580,6 +1596,10 @@ UseGgmlGemm2:;
         if ((nr0 % 2 != 0) || (ne11 % 2 != 0) || ((ir0_end - ir0_start) % 2 != 0) || ((ir1_end - ir1_start) % 2 != 0)) {
             num_rows_per_vec_dot = 1;
         }
+        // the 2-row (mmla) store de-interleaves F32 values, a BF16 dst is stored one row at a time
+        if (dst->type != GGML_TYPE_F32) {
+            num_rows_per_vec_dot = 1;
+        }
         ggml_compute_forward_mul_mat_one_chunk(params, dst, src0->type, num_rows_per_vec_dot, ir0_start, ir0_end, ir1_start, ir1_end);
 
         if (nth >= nchunk0 * nchunk1) {
@@ -1623,6 +1643,7 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
 
     ggml_vec_dot_t const vec_dot      = type_traits_cpu[type].vec_dot;
     enum ggml_type const vec_dot_type = type_traits_cpu[type].vec_dot_type;
+    ggml_from_float_t const from_float_dst = type_traits_cpu[dst->type].from_float;
 
     const int64_t blck_0 = 16;
     const int64_t blck_1 = 16;
@@ -1652,7 +1673,7 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
                     ? (i11      + i12*ne11)*row_size
                     : (i11*nb11 + i12*nb12));
 
-                float * dst_col = (float *) ((char *) dst->data + (i1*nb1 + i2*nb2));
+                char * dst_col = (char *) dst->data + (i1*nb1 + i2*nb2);
 
                 int64_t ir0_lim = MIN(iir0 + blck_0, ir0_end);
                 int64_t ir0 = iir0;
@@ -1675,7 +1696,12 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
                     vec_dot(ne00, &tmp[ir0 - iir0], 0, src0_cur + ir0*nb01, 0, src1_col, 0, 1);
                 }
 
-                memcpy(&dst_col[iir0], tmp, (MIN(iir0 + blck_0, ir0_end) - iir0)*sizeof(float));
+                const int64_t n = MIN(iir0 + blck_0, ir0_end) - iir0;
+                if (dst->type == GGML_TYPE_F32) {
+                    memcpy(dst_col + iir0*nb0, tmp, n*sizeof(float));
+                } else {
+                    from_float_dst(tmp, dst_col + iir0*nb0, n);
+                }
             }
         }
     }
@@ -1722,6 +1748,21 @@ static void ggml_compute_forward_mul_mat_id_scale(
         if (expert < 0 || expert >= ne02) {
             continue;
         }
+        if (dst->type == GGML_TYPE_BF16) {
+            ggml_bf16_t * dp = (ggml_bf16_t *) ((char *) dst->data + i1*nb1 + i2*nb2);
+            if (per_ch_exp) {
+                const char * sp = sd + expert*scale->nb[1];
+                for (int64_t i0 = 0; i0 < ne0; i0++) {
+                    dp[i0] = GGML_FP32_TO_BF16(GGML_BF16_TO_FP32(dp[i0]) * *(const float *) (sp + i0*scale->nb[0]));
+                }
+            } else {
+                const float s = *(const float *) (sd + (per_expert ? expert*scale->nb[0] : 0));
+                for (int64_t i0 = 0; i0 < ne0; i0++) {
+                    dp[i0] = GGML_FP32_TO_BF16(GGML_BF16_TO_FP32(dp[i0]) * s);
+                }
+            }
+            continue;
+        }
         float * dp = (float *) ((char *) dst->data + i1*nb1 + i2*nb2);
         if (per_ch_exp) {
             const char * sp = sd + expert*scale->nb[1];
@@ -1765,7 +1806,8 @@ static void ggml_compute_forward_mul_mat_id(
     GGML_ASSERT(nb10 == ggml_type_size(src1->type));
 
     // dst cannot be transposed or permuted
-    GGML_ASSERT(nb0 == sizeof(float));
+    GGML_ASSERT(dst->type == GGML_TYPE_F32 || dst->type == GGML_TYPE_BF16);
+    GGML_ASSERT(nb0 == ggml_type_size(dst->type));
     GGML_ASSERT(nb0 <= nb1);
     GGML_ASSERT(nb1 <= nb2);
     GGML_ASSERT(nb2 <= nb3);
@@ -3141,7 +3183,6 @@ struct ggml_cplan ggml_graph_plan(
                             cur = ggml_type_size(GGML_TYPE_F32) * node->src[0]->ne[0] * n_tasks;
                         }
                     } break;
-                case GGML_OP_SOFT_MAX:
                 case GGML_OP_ROPE:
                 case GGML_OP_ROPE_BACK:
                     {
@@ -3256,6 +3297,10 @@ struct ggml_cplan ggml_graph_plan(
                         // temp buffer for dequantizing lightning indexer keys
                         const int64_t ne10 = node->src[1]->ne[0];
                         cur += sizeof(float)*ne10*n_tasks;
+                    } break;
+                case GGML_OP_CUSTOM:
+                    {
+                        cur += ggml_cpu_internal_op_work_size(node, n_threads);
                     } break;
                 default:
                     break;

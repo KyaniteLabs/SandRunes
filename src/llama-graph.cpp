@@ -2153,14 +2153,49 @@ ggml_tensor * llm_graph_context::build_lora_mm(
         }
     }
 
-    ggml_tensor * res = ggml_mul_mat_ext(ctx0, w_mm, cur_mm, get_weight_scale(w), get_input_scale(w));
+    ggml_tensor * res = nullptr;
+    if (const llama_fitq2_weight * fw = find_fitq2_weight(w)) {
+        ggml_tensor * cur_f = cur_mm;
+        if (cur_f->type != GGML_TYPE_F32) {
+            cur_f = ggml_cast(ctx0, cur_f, GGML_TYPE_F32);
+        }
+        if (!ggml_is_contiguous(cur_f)) {
+            cur_f = ggml_cont(ctx0, cur_f);
+        }
+        ggml_tensor * args[GGML_MAX_SRC] = {};
+        int n_args = 0;
+        args[n_args++] = fw->streams;
+        args[n_args++] = cur_f;
+        args[n_args++] = fw->s_row;
+        int32_t flags = 0;
+        if (fw->sign_in != nullptr) {
+            args[n_args++] = fw->sign_in;
+            flags |= 2;
+        }
+        if (fw->out_signs != nullptr) {
+            args[n_args++] = fw->out_signs;
+            flags |= 4;
+        }
+        res = ggml_custom_4d(
+                ctx0, GGML_TYPE_F32, w->ne[1], cur_f->ne[1], cur_f->ne[2], cur_f->ne[3],
+                args, n_args, NULL, GGML_N_TASKS_MAX, (void *) "ggml_internal_fitq2_mul_mat");
+        res->op_params[GGML_INTERNAL_OP_PARAMS + 0] = fw->code_idx;
+        res->op_params[GGML_INTERNAL_OP_PARAMS + 1] = fw->rot_in;
+        res->op_params[GGML_INTERNAL_OP_PARAMS + 2] = fw->rot_out;
+        res->op_params[GGML_INTERNAL_OP_PARAMS + 3] = fw->a8_block_size;
+        res->op_params[GGML_INTERNAL_OP_PARAMS + 4] = (int32_t) fw->unit_u32;
+        res->op_params[GGML_INTERNAL_OP_PARAMS + 5] = flags;
+    } else {
+        GGML_ASSERT(w_mm->view_src == nullptr || find_fitq2_weight(w_mm->view_src) == nullptr);
+        res = ggml_mul_mat_ext(ctx0, w_mm, cur_mm, get_weight_scale(w), get_input_scale(w));
 
-    if (w->type == GGML_TYPE_NVFP4) {
-        ggml_prec_set_acc(res, GGML_PREC_BF16);
-    }
+        if (w->type == GGML_TYPE_NVFP4) {
+            ggml_prec_set_acc(res, GGML_PREC_BF16);
+        }
 
-    if (!prec_policy.apply(res, w) && cparams.ctx_other) {
-        llama_get_model(cparams.ctx_other)->prec_policy.apply(res, w);
+        if (!prec_policy.apply(res, w) && cparams.ctx_other) {
+            llama_get_model(cparams.ctx_other)->prec_policy.apply(res, w);
+        }
     }
 
     if (w_tail_view != nullptr) {
@@ -2246,12 +2281,28 @@ int64_t llm_graph_context::draft_vocab_cap(
     return 0;
 }
 
+const llama_fitq2_weight * llm_graph_context::find_fitq2_weight(const ggml_tensor * w) const {
+    if (w == nullptr) {
+        return nullptr;
+    }
+    if (auto it = model.fitq2_weights.find(const_cast<ggml_tensor *>(w)); it != model.fitq2_weights.end()) {
+        return &it->second;
+    }
+    if (cparams.ctx_other != nullptr) {
+        const auto & other_map = llama_get_model(cparams.ctx_other)->fitq2_weights;
+        if (auto it = other_map.find(const_cast<ggml_tensor *>(w)); it != other_map.end()) {
+            return &it->second;
+        }
+    }
+    return nullptr;
+}
+
 ggml_tensor * llm_graph_context::build_draft_lm_head(
           ggml_tensor * output,
           ggml_tensor * cur,
           int64_t       vocab_cap) const {
     const int64_t n_vocab_full = output->ne[1];
-    if (vocab_cap <= 0 || vocab_cap >= n_vocab_full) {
+    if (vocab_cap <= 0 || vocab_cap >= n_vocab_full || find_fitq2_weight(output) != nullptr) {
         return build_lora_mm(output, cur);
     }
 
@@ -2449,6 +2500,9 @@ bool llm_graph_context::can_cap_target_lm_head(ggml_tensor * w) const {
     if (model.d2t != nullptr || model.output_b != nullptr || kloop_probe_masked) {
         return false;
     }
+    if (find_fitq2_weight(w) != nullptr) {
+        return false;
+    }
     if (cparams.is_draft || cparams.ctx_other != nullptr) {
         return false;
     }
@@ -2487,6 +2541,9 @@ bool llm_graph_context::can_cap_draft_lm_head(ggml_tensor * w) const {
         return false;
     }
     if (model.d2t != nullptr || model.output_b != nullptr || kloop_probe_masked) {
+        return false;
+    }
+    if (find_fitq2_weight(w) != nullptr) {
         return false;
     }
     if (!cparams.is_draft && cparams.ctx_other == nullptr) {
@@ -2606,19 +2663,60 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
     ggml_tensor * x_s = get_input_scale(w);
     // as in build_lora_mm: the folded weight reads the transformed input, the LoRA delta reads `cur`
     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
-    // the experts in the MoE cache are selected by their slots
-    ggml_tensor * res = slots == nullptr ?
-        ggml_mul_mat_id_ext(ctx0, w, cur_mm, ids, w_s, x_s) :
-        ggml_mul_mat_id_ext(ctx0, cached ? moe_cache->get_experts(w, il) : w, cur_mm, slots,
-            w_s ? (cached ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_WEIGHT, il) : w_s) : nullptr,
-            x_s ? (cached ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_INPUT,  il) : x_s) : nullptr);
+    ggml_tensor * res = nullptr;
+    if (const llama_fitq2_weight * fw = find_fitq2_weight(w)) {
+        GGML_ASSERT(!(slots != nullptr && cached));
+        ggml_tensor * cur_f = cur_mm;
+        if (cur_f->type != GGML_TYPE_F32) {
+            cur_f = ggml_cast(ctx0, cur_f, GGML_TYPE_F32);
+        }
+        if (!ggml_is_contiguous(cur_f)) {
+            cur_f = ggml_cont(ctx0, cur_f);
+        }
+        ggml_tensor * ids_f = slots != nullptr ? slots : ids;
+        if (!ggml_is_contiguous(ids_f)) {
+            ids_f = ggml_cont(ctx0, ids_f);
+        }
+        ggml_tensor * args[GGML_MAX_SRC] = {};
+        int n_args = 0;
+        args[n_args++] = fw->streams;
+        args[n_args++] = cur_f;
+        args[n_args++] = fw->s_row;
+        args[n_args++] = ids_f;
+        int32_t flags = 1;
+        if (fw->sign_in != nullptr) {
+            args[n_args++] = fw->sign_in;
+            flags |= 2;
+        }
+        if (fw->out_signs != nullptr) {
+            args[n_args++] = fw->out_signs;
+            flags |= 4;
+        }
+        res = ggml_custom_4d(
+                ctx0, GGML_TYPE_F32, w->ne[1], ids_f->ne[0], ids_f->ne[1], 1,
+                args, n_args, NULL, GGML_N_TASKS_MAX, (void *) "ggml_internal_fitq2_mul_mat_id");
+        res->op_params[GGML_INTERNAL_OP_PARAMS + 0] = fw->code_idx;
+        res->op_params[GGML_INTERNAL_OP_PARAMS + 1] = fw->rot_in;
+        res->op_params[GGML_INTERNAL_OP_PARAMS + 2] = fw->rot_out;
+        res->op_params[GGML_INTERNAL_OP_PARAMS + 3] = fw->a8_block_size;
+        res->op_params[GGML_INTERNAL_OP_PARAMS + 4] = (int32_t) fw->unit_u32;
+        res->op_params[GGML_INTERNAL_OP_PARAMS + 5] = flags;
+    } else {
+        GGML_ASSERT(w->view_src == nullptr || find_fitq2_weight(w->view_src) == nullptr);
+        // the experts in the MoE cache are selected by their slots
+        res = slots == nullptr ?
+            ggml_mul_mat_id_ext(ctx0, w, cur_mm, ids, w_s, x_s) :
+            ggml_mul_mat_id_ext(ctx0, cached ? moe_cache->get_experts(w, il) : w, cur_mm, slots,
+                w_s ? (cached ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_WEIGHT, il) : w_s) : nullptr,
+                x_s ? (cached ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_INPUT,  il) : x_s) : nullptr);
 
-    if (w->type == GGML_TYPE_NVFP4) {
-        ggml_prec_set_acc(res, GGML_PREC_BF16);
+        if (w->type == GGML_TYPE_NVFP4) {
+            ggml_prec_set_acc(res, GGML_PREC_BF16);
+        }
+
+        // after the NVFP4 default, so that the policy can request a higher precision
+        prec_policy.apply(res, w);
     }
-
-    // after the NVFP4 default, so that the policy can request a higher precision
-    prec_policy.apply(res, w);
 
     for (const auto & lora : *loras) {
         llama_adapter_lora_weight * lw = lora.first->get_weight(w);

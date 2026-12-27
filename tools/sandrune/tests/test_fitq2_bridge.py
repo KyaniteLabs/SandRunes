@@ -228,7 +228,7 @@ class TestFitq2Bridge(unittest.TestCase):
                 fb._encode_q8_0([float("inf")] * 32)
             for dtype, exp_t in (("f16", fb.GGML_TYPE_F16), ("q8_0", fb.GGML_TYPE_Q8_0)):
                 out_g = root / f"out_{dtype}.gguf"
-                res = fb.convert_fitq_to_gguf(d_single, out_g, out_dtype=dtype)
+                res = fb.convert_fitq_to_gguf(d_single, out_g, mode="f16", out_dtype=dtype)
                 ver, n_t, n_kv, infos, dstart = _read_gguf_v3_header(out_g)
                 self.assertEqual((res["gguf_version"], ver, n_t, n_kv, dstart % 32), (3, 3, 2, 4, 0))
                 self.assertEqual((infos["model.layers.0.proj.weight"][1], infos["model.layers.0.norm.weight"][1], infos["model.layers.0.proj.weight"][0]), (exp_t, fb.GGML_TYPE_F32, [32, 32]))
@@ -240,7 +240,7 @@ class TestFitq2Bridge(unittest.TestCase):
             self.assertEqual(fb.main(["verify", str(d_sharded), "--json"]), 0)
             self.assertEqual(fb.main(["plan", str(d_single), "--bw-gbs", "120"]), 0)
             kv_g = root / "out_kv.gguf"
-            fb.convert_fitq_to_gguf(d_single, kv_g, out_dtype="f16", extra_kv=[("t.str", "ok"), ("t.u32", 7), ("t.i32", -3), ("t.f32", 1.5), ("t.bool", True), ("t.sa", ("str", ["a", "b"])), ("t.fa", ("f32", [0.5, 1.0])), ("t.ia", ("i32", [-1, 2]))])
+            fb.convert_fitq_to_gguf(d_single, kv_g, mode="f16", out_dtype="f16", extra_kv=[("t.str", "ok"), ("t.u32", 7), ("t.i32", -3), ("t.f32", 1.5), ("t.bool", True), ("t.sa", ("str", ["a", "b"])), ("t.fa", ("f32", [0.5, 1.0])), ("t.ia", ("i32", [-1, 2]))])
             raw_kv = kv_g.read_bytes()
             self.assertEqual(struct.unpack_from("<Q", raw_kv, 16)[0], 12)
             self.assertIsNone(fb._load_fitq2_clib("/tmp/asan-build/libggml-base.dylib"))
@@ -334,7 +334,7 @@ class TestFitq2Bridge(unittest.TestCase):
                 elif te["kind"] == "signs":
                     self.assertEqual(hashlib.sha256(bytes(stored)).hexdigest(), te["neg_sha256"], f"{key}:{tname}")
         with tempfile.TemporaryDirectory() as td:
-            res = fb.convert_fitq_to_gguf(REF_VECTORS_V2 / "single", Path(td) / "ref_single.gguf", out_dtype="f16")
+            res = fb.convert_fitq_to_gguf(REF_VECTORS_V2 / "single", Path(td) / "ref_single.gguf", mode="f16", out_dtype="f16")
             self.assertEqual((res["gguf_version"], res["tensor_count"]), (3, sum(1 for r in ck_s.tensors.values() if r["kind"] != "signs")))
         e2e_dir = REF_VECTORS_V2 / "e2e_256x512"
         e2e_exp = json.loads((e2e_dir / "e2e_expected.json").read_text(encoding="utf-8"))

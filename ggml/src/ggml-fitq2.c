@@ -826,12 +826,8 @@ static int fitq2_resolve_a8_block(int k, int block_size) {
     return (k % b == 0) ? b : -1;
 }
 
-int ggml_fitq2_quantize_a8_block(const float * x_rot, int m, int k, int block_size, int8_t * out_q, float * out_scale, int32_t * out_block_sum) {
-    if (!x_rot || !out_q || !out_scale || m <= 0 || k <= 0) {
-        return -1;
-    }
-    int bsz = fitq2_resolve_a8_block(k, block_size);
-    if (bsz <= 0) {
+static int fitq2_quantize_a8_resolved(const float * x_rot, int m, int k, int bsz, int8_t * out_q, float * out_scale, int32_t * out_block_sum) {
+    if (bsz <= 0 || (k % bsz) != 0) {
         return -1;
     }
     int nb = k / bsz;
@@ -925,6 +921,17 @@ int ggml_fitq2_quantize_a8_block(const float * x_rot, int m, int k, int block_si
     return 0;
 }
 
+int ggml_fitq2_quantize_a8_block(const float * x_rot, int m, int k, int block_size, int8_t * out_q, float * out_scale, int32_t * out_block_sum) {
+    if (!x_rot || !out_q || !out_scale || m <= 0 || k <= 0) {
+        return -1;
+    }
+    int bsz = fitq2_resolve_a8_block(k, block_size);
+    if (bsz <= 0) {
+        return -1;
+    }
+    return fitq2_quantize_a8_resolved(x_rot, m, k, bsz, out_q, out_scale, out_block_sum);
+}
+
 static inline void fitq2_tile16_dot_acc(const uint8_t tile[256], const int8_t a16[16], int32_t * acc, bool xor_s8) {
     int32_t bias = 0;
     if (!xor_s8) {
@@ -951,13 +958,22 @@ static inline void fitq2_tile16_dot_acc(const uint8_t tile[256], const int8_t a1
 #elif defined(__AVX2__)
     __m256i va16 = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)a16));
     __m128i vxor = _mm_set1_epi8((char)0x80u);
-    for (int r = 0; r < 16; r++) {
-        __m128i q8  = _mm_xor_si128(_mm_loadu_si128((const __m128i *)(tile + r * 16)), vxor);
-        __m256i p32 = _mm256_madd_epi16(_mm256_cvtepi8_epi16(q8), va16);
-        __m128i s4  = _mm_add_epi32(_mm256_castsi256_si128(p32), _mm256_extracti128_si256(p32, 1));
-        s4 = _mm_hadd_epi32(s4, s4);
-        s4 = _mm_hadd_epi32(s4, s4);
-        acc[r] += _mm_cvtsi128_si32(s4) + bias;
+    __m128i vbias = _mm_set1_epi32(bias);
+    for (int r = 0; r < 16; r += 4) {
+        __m128i q0 = _mm_xor_si128(_mm_loadu_si128((const __m128i *)(tile + (r + 0) * 16)), vxor);
+        __m128i q1 = _mm_xor_si128(_mm_loadu_si128((const __m128i *)(tile + (r + 1) * 16)), vxor);
+        __m128i q2 = _mm_xor_si128(_mm_loadu_si128((const __m128i *)(tile + (r + 2) * 16)), vxor);
+        __m128i q3 = _mm_xor_si128(_mm_loadu_si128((const __m128i *)(tile + (r + 3) * 16)), vxor);
+        __m256i p0 = _mm256_madd_epi16(_mm256_cvtepi8_epi16(q0), va16);
+        __m256i p1 = _mm256_madd_epi16(_mm256_cvtepi8_epi16(q1), va16);
+        __m256i p2 = _mm256_madd_epi16(_mm256_cvtepi8_epi16(q2), va16);
+        __m256i p3 = _mm256_madd_epi16(_mm256_cvtepi8_epi16(q3), va16);
+        __m256i h01   = _mm256_hadd_epi32(p0, p1);
+        __m256i h23   = _mm256_hadd_epi32(p2, p3);
+        __m256i h0123 = _mm256_hadd_epi32(h01, h23);
+        __m128i s4 = _mm_add_epi32(_mm256_castsi256_si128(h0123), _mm256_extracti128_si256(h0123, 1));
+        s4 = _mm_add_epi32(s4, vbias);
+        _mm_storeu_si128((__m128i *)(acc + r), _mm_add_epi32(_mm_loadu_si128((const __m128i *)(acc + r)), s4));
     }
 #else
     for (int r = 0; r < 16; r++) {
@@ -984,6 +1000,23 @@ static inline int32_t fitq2_dot16_u8_s8_xor(const uint8_t * q, const int8_t * a)
 #else
     int32_t s = 0;
     for (int j = 0; j < 16; j++) { s += (int32_t)(int8_t)(q[j] ^ 0x80u) * (int32_t)a[j]; }
+    return s;
+#endif
+}
+
+static inline int32_t fitq2_dot16_s8_s8(const int8_t * q, const int8_t * a) {
+#if (defined(__ARM_NEON) || defined(__ARM_NEON__)) && defined(__ARM_FEATURE_DOTPROD)
+    int32x4_t d = vdotq_s32(vdupq_n_s32(0), vld1q_s8(q), vld1q_s8(a));
+    return vaddvq_s32(d);
+#elif defined(__AVX2__)
+    __m256i p32 = _mm256_madd_epi16(_mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)q)), _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)a)));
+    __m128i s4 = _mm_add_epi32(_mm256_castsi256_si128(p32), _mm256_extracti128_si256(p32, 1));
+    s4 = _mm_hadd_epi32(s4, s4);
+    s4 = _mm_hadd_epi32(s4, s4);
+    return _mm_cvtsi128_si32(s4);
+#else
+    int32_t s = 0;
+    for (int j = 0; j < 16; j++) { s += (int32_t)q[j] * (int32_t)a[j]; }
     return s;
 #endif
 }
@@ -1035,35 +1068,282 @@ static int fitq2_prepare_input_a8(const float * x, int m, int k, const uint32_t 
                 return -1;
             }
         }
-        return ggml_fitq2_quantize_a8_block(x_rot, m, k, bsz, a_q, a_scale, a_bsum);
+        return fitq2_quantize_a8_resolved(x_rot, m, k, bsz, a_q, a_scale, a_bsum);
     }
-    return ggml_fitq2_quantize_a8_block(x, m, k, bsz, a_q, a_scale, a_bsum);
+    return fitq2_quantize_a8_resolved(x, m, k, bsz, a_q, a_scale, a_bsum);
 }
 
-static int fitq2_finalize_output(double * w_acc, const float * s_row, double unit, double eff_centre, const float * a_scale, const int32_t * a_bsum, int m, int n, int nb, const uint32_t * out_signs, int rot_out, float * out_y) {
-    for (int ti = 0; ti < m; ti++) {
-        double w_sum_a = 0.0;
-        for (int b = 0; b < nb; b++) {
-            w_sum_a += (double)a_bsum[(size_t)ti * (size_t)nb + (size_t)b] * (double)a_scale[(size_t)ti * (size_t)nb + (size_t)b];
+int ggml_fitq2_prepare_a8(const float * x, int m, int k, const uint32_t * sign_in, int rot_in, int a8_block_size, float * x_rot_scratch, int8_t * out_aq, float * out_ascale, int32_t * out_absum) {
+    if (!x || !out_aq || !out_ascale || !out_absum || m <= 0 || k <= 0 || (k % 16) != 0) {
+        return -1;
+    }
+    if (!fitq2_is_pow2(rot_in) || (k % rot_in) != 0 || (rot_in > 1 && !sign_in)) {
+        return -1;
+    }
+    int bsz = fitq2_resolve_a8_block(k, a8_block_size);
+    if (bsz <= 0 || (bsz % 16) != 0) {
+        return -1;
+    }
+    float * x_rot = x_rot_scratch;
+    if (rot_in > 1 && !x_rot) {
+        size_t sz_xrot = fitq2_align_up((size_t)m * (size_t)k * sizeof(float), 64u);
+        x_rot = (float *)fitq2_tls_scratch(sz_xrot);
+        if (!x_rot) {
+            return -1;
         }
-        double * wa = w_acc + (size_t)ti * (size_t)n;
-        float * yr = out_y + (size_t)ti * (size_t)n;
-        if (rot_out > 1) {
-            /* Alias yd in-place onto w_acc row: each wa[r] is read once before overwrite. */
-            double * yd = wa;
-            for (int r = 0; r < n; r++) {
-                float y_rot = (float)((double)s_row[r] * unit * (wa[r] - eff_centre * w_sum_a));
-                yd[r] = (double)y_rot;
+    }
+    return fitq2_prepare_input_a8(x, m, k, sign_in, rot_in, bsz, x_rot, out_aq, out_ascale, out_absum);
+}
+
+int ggml_fitq2_finalize_output_ith(double * w_acc, const float * s_row, double unit, double eff_centre, const float * a_scale, const int32_t * a_bsum, int m, int n, int nb, const uint32_t * out_signs, int rot_out, float * out_y, int ith, int nth) {
+    if (!w_acc || !s_row || !a_scale || !a_bsum || !out_y || m <= 0 || n <= 0 || nb <= 0) {
+        return -1;
+    }
+    if (!fitq2_is_pow2(rot_out) || (n % rot_out) != 0 || (rot_out > 1 && !out_signs)) {
+        return -1;
+    }
+    if (nth <= 0) {
+        nth = 1;
+    }
+    if (ith < 0 || ith >= nth) {
+        return 0;
+    }
+    if (rot_out > 1) {
+        int n_blk = n / rot_out;
+        int64_t total = (int64_t)m * (int64_t)n_blk;
+        int64_t i0 = total * ith / nth;
+        int64_t i1 = total * (ith + 1) / nth;
+        int last_ti = -1;
+        double w_sum_a = 0.0;
+        for (int64_t idx = i0; idx < i1; idx++) {
+            int ti  = (int)(idx / n_blk);
+            int blk = (int)(idx % n_blk);
+            int r0  = blk * rot_out;
+            if (ti != last_ti) {
+                w_sum_a = 0.0;
+                for (int b = 0; b < nb; b++) {
+                    w_sum_a += (double)a_bsum[(size_t)ti * (size_t)nb + (size_t)b] * (double)a_scale[(size_t)ti * (size_t)nb + (size_t)b];
+                }
+                last_ti = ti;
             }
-            if (ggml_fitq2_fwht_f64(yd, n, rot_out) != 0 ||
-                ggml_fitq2_apply_signs_f64(yd, n, out_signs) != 0) {
+            double * yd = w_acc + (size_t)ti * (size_t)n + (size_t)r0;
+            float  * yr = out_y + (size_t)ti * (size_t)n + (size_t)r0;
+            for (int j = 0; j < rot_out; j++) {
+                float y_rot = (float)((double)s_row[r0 + j] * unit * (yd[j] - eff_centre * w_sum_a));
+                yd[j] = (double)y_rot;
+            }
+            if (ggml_fitq2_fwht_f64(yd, rot_out, rot_out) != 0) {
                 return -1;
             }
-            for (int r = 0; r < n; r++) { yr[r] = (float)yd[r]; }
-        } else {
-            for (int r = 0; r < n; r++) {
+            for (int j = 0; j < rot_out; j++) {
+                int r = r0 + j;
+                double v = yd[j];
+                if ((out_signs[r >> 5] >> (r & 31)) & 1u) {
+                    v = -v;
+                }
+                yr[j] = (float)v;
+            }
+        }
+    } else {
+        int64_t r0 = (int64_t)n * ith / nth;
+        int64_t r1 = (int64_t)n * (ith + 1) / nth;
+        if (r0 >= r1) {
+            return 0;
+        }
+        for (int ti = 0; ti < m; ti++) {
+            double w_sum_a = 0.0;
+            for (int b = 0; b < nb; b++) {
+                w_sum_a += (double)a_bsum[(size_t)ti * (size_t)nb + (size_t)b] * (double)a_scale[(size_t)ti * (size_t)nb + (size_t)b];
+            }
+            const double * wa = w_acc + (size_t)ti * (size_t)n;
+            float * yr = out_y + (size_t)ti * (size_t)n;
+            for (int64_t r = r0; r < r1; r++) {
                 yr[r] = (float)((double)s_row[r] * unit * (wa[r] - eff_centre * w_sum_a));
             }
+        }
+    }
+    return 0;
+}
+
+int ggml_fitq2_mul_mat_a8_prepared_ith(const struct ggml_fitq2_code * c, const uint32_t * streams, const float * s_row, float unit, const int8_t * a_q, const float * a_scale, const int32_t * a_bsum, int m, int n, int k, int a8_block_size, double * out_w_acc, int ith, int nth) {
+    (void)s_row;
+    (void)unit;
+    if (!c || !streams || !a_q || !a_scale || !a_bsum || !out_w_acc || m <= 0 || n <= 0 || k <= 0 || (n % 16) != 0 || (k % 16) != 0) {
+        return -1;
+    }
+    int bsz = fitq2_resolve_a8_block(k, a8_block_size);
+    if (bsz <= 0 || (bsz % 16) != 0) {
+        return -1;
+    }
+    if (nth <= 0) {
+        nth = 1;
+    }
+    if (ith < 0 || ith >= nth) {
+        return 0;
+    }
+    int nt_n = n / 16;
+    int tn0 = (int)((int64_t)nt_n * ith / nth);
+    int tn1 = (int)((int64_t)nt_n * (ith + 1) / nth);
+    if (tn0 >= tn1) {
+        return 0;
+    }
+    int nb = k / bsz;
+    int tk_per_blk = bsz / 16;
+    bool orig_xor_s8 = (c->centre >= 64.0f);
+    for (int ti = 0; ti < m; ti++) {
+        memset(out_w_acc + (size_t)ti * (size_t)n + (size_t)(tn0 * 16), 0, (size_t)(tn1 - tn0) * 16u * sizeof(double));
+    }
+    uint8_t tile[256];
+    int rc = 0;
+    if (m <= 4) {
+        for (int b = 0; b < nb && rc == 0; b++) {
+            int tk0 = b * tk_per_blk;
+            double sc[4];
+            int32_t bias[4];
+            for (int ti = 0; ti < m; ti++) {
+                sc[ti]   = (double)a_scale[(size_t)ti * (size_t)nb + (size_t)b];
+                bias[ti] = orig_xor_s8 ? 0 : (128 * a_bsum[(size_t)ti * (size_t)nb + (size_t)b]);
+            }
+            for (int tn = tn0; tn < tn1; tn++) {
+                int32_t acc[4][16];
+                for (int ti = 0; ti < m; ti++) {
+                    memset(acc[ti], 0, sizeof(acc[ti]));
+                }
+                for (int tk = tk0; tk < tk0 + tk_per_blk; tk++) {
+                    const uint32_t * tw = streams + ((size_t)tk * (size_t)nt_n + (size_t)tn) * (size_t)c->W;
+                    if (ggml_fitq2_decode_ring_u8(c, tw, 256, tile) != 0) {
+                        rc = -1;
+                        break;
+                    }
+                    for (int ti = 0; ti < m; ti++) {
+                        fitq2_tile16_dot_acc(tile, a_q + (size_t)ti * (size_t)k + (size_t)(tk * 16), acc[ti], true);
+                    }
+                }
+                if (rc != 0) {
+                    break;
+                }
+                for (int ti = 0; ti < m; ti++) {
+                    double * wa = out_w_acc + (size_t)ti * (size_t)n + (size_t)(tn * 16);
+                    for (int r = 0; r < 16; r++) {
+                        wa[r] += sc[ti] * (double)(acc[ti][r] + bias[ti]);
+                    }
+                }
+            }
+        }
+    } else {
+        FITQ2_ALIGN64 int32_t acc_blk[64 * 16];
+        for (int ti0 = 0; ti0 < m && rc == 0; ti0 += 64) {
+            int mc = (m - ti0 < 64) ? (m - ti0) : 64;
+            for (int b = 0; b < nb && rc == 0; b++) {
+                int tk0 = b * tk_per_blk;
+                for (int tn = tn0; tn < tn1 && rc == 0; tn++) {
+                    memset(acc_blk, 0, (size_t)mc * 16u * sizeof(int32_t));
+                    for (int tk = tk0; tk < tk0 + tk_per_blk; tk++) {
+                        const uint32_t * tw = streams + ((size_t)tk * (size_t)nt_n + (size_t)tn) * (size_t)c->W;
+                        if (ggml_fitq2_decode_ring_u8(c, tw, 256, tile) != 0) {
+                            rc = -1;
+                            break;
+                        }
+                        for (int ti = 0; ti < mc; ti++) {
+                            fitq2_tile16_dot_acc(tile, a_q + (size_t)(ti0 + ti) * (size_t)k + (size_t)(tk * 16), acc_blk + (size_t)ti * 16u, true);
+                        }
+                    }
+                    if (rc == 0) {
+                        for (int ti = 0; ti < mc; ti++) {
+                            int t_abs = ti0 + ti;
+                            double sc = (double)a_scale[(size_t)t_abs * (size_t)nb + (size_t)b];
+                            int32_t bias = orig_xor_s8 ? 0 : (128 * a_bsum[(size_t)t_abs * (size_t)nb + (size_t)b]);
+                            const int32_t * ab = acc_blk + (size_t)ti * 16u;
+                            double * wa = out_w_acc + (size_t)t_abs * (size_t)n + (size_t)(tn * 16);
+                            for (int r = 0; r < 16; r++) {
+                                wa[r] += sc * (double)(ab[r] + bias);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return rc;
+}
+
+int ggml_fitq2_mul_mat_plain8_a8_prepared_ith(const uint8_t * q_u8, const float * s_row, const int8_t * a_q, const float * a_scale, const int32_t * a_bsum, int m, int n, int k, int a8_block_size, double * out_w_acc, int ith, int nth) {
+    (void)s_row;
+    (void)a_bsum;
+    if (!q_u8 || !a_q || !a_scale || !out_w_acc || m <= 0 || n <= 0 || k <= 0 || (n % 16) != 0 || (k % 16) != 0) {
+        return -1;
+    }
+    int bsz = fitq2_resolve_a8_block(k, a8_block_size);
+    if (bsz <= 0 || (bsz % 16) != 0) {
+        return -1;
+    }
+    if (nth <= 0) {
+        nth = 1;
+    }
+    if (ith < 0 || ith >= nth) {
+        return 0;
+    }
+    int nt_n = n / 16;
+    int r0 = (int)((int64_t)nt_n * ith / nth) * 16;
+    int r1 = (int)((int64_t)nt_n * (ith + 1) / nth) * 16;
+    if (r0 >= r1) {
+        return 0;
+    }
+    int nb = k / bsz;
+    for (int r = r0; r < r1; r++) {
+        const uint8_t * qr = q_u8 + (size_t)r * (size_t)k;
+        for (int ti = 0; ti < m; ti++) {
+            const int8_t * aq_row = a_q + (size_t)ti * (size_t)k;
+            double acc = 0.0;
+            for (int b = 0; b < nb; b++) {
+                int32_t s = 0;
+                for (int j = 0; j < bsz; j += 16) {
+                    s += fitq2_dot16_u8_s8_xor(qr + (size_t)b * (size_t)bsz + (size_t)j, aq_row + (size_t)b * (size_t)bsz + (size_t)j);
+                }
+                acc += (double)a_scale[(size_t)ti * (size_t)nb + (size_t)b] * (double)s;
+            }
+            out_w_acc[(size_t)ti * (size_t)n + (size_t)r] = acc;
+        }
+    }
+    return 0;
+}
+
+int ggml_fitq2_mul_mat_plain8_i8_a8_prepared_ith(const int8_t * q_i8, const float * s_row, const int8_t * a_q, const float * a_scale, const int32_t * a_bsum, int m, int n, int k, int a8_block_size, double * out_w_acc, int ith, int nth) {
+    (void)s_row;
+    (void)a_bsum;
+    if (!q_i8 || !a_q || !a_scale || !out_w_acc || m <= 0 || n <= 0 || k <= 0 || (n % 16) != 0 || (k % 16) != 0) {
+        return -1;
+    }
+    int bsz = fitq2_resolve_a8_block(k, a8_block_size);
+    if (bsz <= 0 || (bsz % 16) != 0) {
+        return -1;
+    }
+    if (nth <= 0) {
+        nth = 1;
+    }
+    if (ith < 0 || ith >= nth) {
+        return 0;
+    }
+    int nt_n = n / 16;
+    int r0 = (int)((int64_t)nt_n * ith / nth) * 16;
+    int r1 = (int)((int64_t)nt_n * (ith + 1) / nth) * 16;
+    if (r0 >= r1) {
+        return 0;
+    }
+    int nb = k / bsz;
+    for (int r = r0; r < r1; r++) {
+        const int8_t * qr = q_i8 + (size_t)r * (size_t)k;
+        for (int ti = 0; ti < m; ti++) {
+            const int8_t * aq_row = a_q + (size_t)ti * (size_t)k;
+            double acc = 0.0;
+            for (int b = 0; b < nb; b++) {
+                int32_t s = 0;
+                for (int j = 0; j < bsz; j += 16) {
+                    s += fitq2_dot16_s8_s8(qr + (size_t)b * (size_t)bsz + (size_t)j, aq_row + (size_t)b * (size_t)bsz + (size_t)j);
+                }
+                acc += (double)a_scale[(size_t)ti * (size_t)nb + (size_t)b] * (double)s;
+            }
+            out_w_acc[(size_t)ti * (size_t)n + (size_t)r] = acc;
         }
     }
     return 0;
@@ -1087,10 +1367,9 @@ int ggml_fitq2_mul_mat_a8(const struct ggml_fitq2_code * c, const uint32_t * str
     size_t sz_aq    = fitq2_align_up((size_t)m * (size_t)k, 64u);
     size_t sz_asc   = fitq2_align_up((size_t)m * (size_t)nb * sizeof(float), 64u);
     size_t sz_abs   = fitq2_align_up((size_t)m * (size_t)nb * sizeof(int32_t), 64u);
-    size_t sz_acc   = (m > 4) ? fitq2_align_up((size_t)m * (size_t)n * sizeof(int32_t), 64u) : 0u;
     size_t sz_wacc  = fitq2_align_up((size_t)m * (size_t)n * sizeof(double), 64u);
     size_t sz_xrot  = (rot_in > 1) ? fitq2_align_up((size_t)m * (size_t)k * sizeof(float), 64u) : 0u;
-    size_t total    = sz_aq + sz_asc + sz_abs + sz_acc + sz_wacc + sz_xrot;
+    size_t total    = sz_aq + sz_asc + sz_abs + sz_wacc + sz_xrot;
 
     FITQ2_ALIGN64 uint8_t stack_buf[65536];
     uint8_t * scratch = (total <= sizeof(stack_buf)) ? stack_buf : fitq2_tls_scratch(total);
@@ -1101,83 +1380,16 @@ int ggml_fitq2_mul_mat_a8(const struct ggml_fitq2_code * c, const uint32_t * str
     int8_t  * a_q     = (int8_t *)(scratch + off);  off += sz_aq;
     float   * a_scale = (float *)(scratch + off);   off += sz_asc;
     int32_t * a_bsum  = (int32_t *)(scratch + off); off += sz_abs;
-    int32_t * acc_blk = (sz_acc > 0u) ? (int32_t *)(scratch + off) : NULL; off += sz_acc;
     double  * w_acc   = (double *)(scratch + off);  off += sz_wacc;
     float   * x_rot   = (sz_xrot > 0u) ? (float *)(scratch + off) : NULL;
 
-    memset(w_acc, 0, (size_t)m * (size_t)n * sizeof(double));
-    int rc = fitq2_prepare_input_a8(x, m, k, sign_in, rot_in, bsz, x_rot, a_q, a_scale, a_bsum);
+    int rc = ggml_fitq2_prepare_a8(x, m, k, sign_in, rot_in, a8_block_size, x_rot, a_q, a_scale, a_bsum);
     if (rc == 0) {
         bool orig_xor_s8 = (c->centre >= 64.0f);
         double eff_centre = orig_xor_s8 ? ((double)c->centre - 128.0) : (double)c->centre;
-        int nt_n = n / 16;
-        int tk_per_blk = bsz / 16;
-        uint8_t tile[256];
-        if (m <= 4) {
-            /* Keep per-tile int32 accumulators in registers across tk within block b. */
-            for (int b = 0; b < nb && rc == 0; b++) {
-                int tk0 = b * tk_per_blk;
-                double sc[4];
-                int32_t bias[4];
-                for (int ti = 0; ti < m; ti++) {
-                    sc[ti]   = (double)a_scale[(size_t)ti * (size_t)nb + (size_t)b];
-                    bias[ti] = orig_xor_s8 ? 0 : (128 * a_bsum[(size_t)ti * (size_t)nb + (size_t)b]);
-                }
-                for (int tn = 0; tn < nt_n; tn++) {
-                    int32_t acc[4][16];
-                    for (int ti = 0; ti < m; ti++) {
-                        memset(acc[ti], 0, sizeof(acc[ti]));
-                    }
-                    for (int tk = tk0; tk < tk0 + tk_per_blk; tk++) {
-                        const uint32_t * tw = streams + ((size_t)tk * (size_t)nt_n + (size_t)tn) * (size_t)c->W;
-                        if (ggml_fitq2_decode_ring_u8(c, tw, 256, tile) != 0) {
-                            rc = -1;
-                            break;
-                        }
-                        for (int ti = 0; ti < m; ti++) {
-                            fitq2_tile16_dot_acc(tile, a_q + (size_t)ti * (size_t)k + (size_t)(tk * 16), acc[ti], true);
-                        }
-                    }
-                    if (rc != 0) {
-                        break;
-                    }
-                    for (int ti = 0; ti < m; ti++) {
-                        double * wa = w_acc + (size_t)ti * (size_t)n + (size_t)(tn * 16);
-                        for (int r = 0; r < 16; r++) {
-                            wa[r] += sc[ti] * (double)(acc[ti][r] + bias[ti]);
-                        }
-                    }
-                }
-            }
-        } else {
-            for (int b = 0; b < nb && rc == 0; b++) {
-                memset(acc_blk, 0, (size_t)m * (size_t)n * sizeof(int32_t));
-                int tk0 = b * tk_per_blk;
-                for (int tk = tk0; tk < tk0 + tk_per_blk; tk++) {
-                    const uint32_t * row_streams = streams + (size_t)tk * (size_t)nt_n * (size_t)c->W;
-                    for (int tn = 0; tn < nt_n; tn++) {
-                        if (ggml_fitq2_decode_ring_u8(c, row_streams + (size_t)tn * (size_t)c->W, 256, tile) != 0) {
-                            rc = -1;
-                            break;
-                        }
-                        for (int ti = 0; ti < m; ti++) {
-                            fitq2_tile16_dot_acc(tile, a_q + (size_t)ti * (size_t)k + (size_t)(tk * 16), acc_blk + (size_t)ti * (size_t)n + (size_t)(tn * 16), true);
-                        }
-                    }
-                }
-                if (rc == 0) {
-                    for (int ti = 0; ti < m; ti++) {
-                        double sc = (double)a_scale[(size_t)ti * (size_t)nb + (size_t)b];
-                        int32_t bias = orig_xor_s8 ? 0 : (128 * a_bsum[(size_t)ti * (size_t)nb + (size_t)b]);
-                        const int32_t * ab = acc_blk + (size_t)ti * (size_t)n;
-                        double * wa = w_acc + (size_t)ti * (size_t)n;
-                        for (int r = 0; r < n; r++) { wa[r] += sc * (double)(ab[r] + bias); }
-                    }
-                }
-            }
-        }
+        rc = ggml_fitq2_mul_mat_a8_prepared_ith(c, streams, s_row, unit, a_q, a_scale, a_bsum, m, n, k, a8_block_size, w_acc, 0, 1);
         if (rc == 0) {
-            rc = fitq2_finalize_output(w_acc, s_row, (double)unit, eff_centre, a_scale, a_bsum, m, n, nb, out_signs, rot_out, out_y);
+            rc = ggml_fitq2_finalize_output_ith(w_acc, s_row, (double)unit, eff_centre, a_scale, a_bsum, m, n, nb, out_signs, rot_out, out_y, 0, 1);
         }
     }
     return rc;
@@ -1217,26 +1429,12 @@ int ggml_fitq2_mul_mat_plain8_a8(const uint8_t * q_u8, const float * s_row, cons
     double  * w_acc   = (double *)(scratch + off);  off += sz_wacc;
     float   * x_rot   = (sz_xrot > 0u) ? (float *)(scratch + off) : NULL;
 
-    memset(w_acc, 0, (size_t)m * (size_t)n * sizeof(double));
-    int rc = fitq2_prepare_input_a8(x, m, k, sign_in, rot_in, bsz, x_rot, a_q, a_scale, a_bsum);
+    int rc = ggml_fitq2_prepare_a8(x, m, k, sign_in, rot_in, a8_block_size, x_rot, a_q, a_scale, a_bsum);
     if (rc == 0) {
-        /* Iterate r outer, ti inner so each weight row is read once across m tokens. */
-        for (int r = 0; r < n; r++) {
-            const uint8_t * qr = q_u8 + (size_t)r * (size_t)k;
-            for (int ti = 0; ti < m; ti++) {
-                const int8_t * aq_row = a_q + (size_t)ti * (size_t)k;
-                double acc = 0.0;
-                for (int b = 0; b < nb; b++) {
-                    int32_t s = 0;
-                    for (int j = 0; j < bsz; j += 16) {
-                        s += fitq2_dot16_u8_s8_xor(qr + (size_t)b * (size_t)bsz + (size_t)j, aq_row + (size_t)b * (size_t)bsz + (size_t)j);
-                    }
-                    acc += (double)a_scale[(size_t)ti * (size_t)nb + (size_t)b] * (double)s;
-                }
-                w_acc[(size_t)ti * (size_t)n + (size_t)r] = acc;
-            }
+        rc = ggml_fitq2_mul_mat_plain8_a8_prepared_ith(q_u8, s_row, a_q, a_scale, a_bsum, m, n, k, a8_block_size, w_acc, 0, 1);
+        if (rc == 0) {
+            rc = ggml_fitq2_finalize_output_ith(w_acc, s_row, 1.0, 0.0, a_scale, a_bsum, m, n, nb, out_signs, rot_out, out_y, 0, 1);
         }
-        rc = fitq2_finalize_output(w_acc, s_row, 1.0, 0.0, a_scale, a_bsum, m, n, nb, out_signs, rot_out, out_y);
     }
     return rc;
 }

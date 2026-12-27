@@ -629,6 +629,20 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
             hparams.ple_head_offsets[h]     = (uint32_t) head_offsets[h];
             hparams.ple_head_vocab_sizes[h] = (uint32_t) head_vocab_sizes[h];
         }
+
+        // each head owns its own rows; overlap means corrupt metadata (e.g. values rounded to bf16 by the converter)
+        for (uint32_t a = 0; a < hparams.ple_n_heads; ++a) {
+            for (uint32_t b = a + 1; b < hparams.ple_n_heads; ++b) {
+                if (head_offsets[a] < head_offsets[b] + head_vocab_sizes[b] &&
+                    head_offsets[b] < head_offsets[a] + head_vocab_sizes[a]) {
+                    throw std::runtime_error(format(
+                        "PLE heads %u and %u have overlapping row ranges [%" PRIu64 ", %" PRIu64 ") and [%" PRIu64 ", %" PRIu64 "); "
+                        "the PLE metadata is corrupt (integers rounded through a float type during conversion?)",
+                        a, b, head_offsets[a], head_offsets[a] + head_vocab_sizes[a],
+                        head_offsets[b], head_offsets[b] + head_vocab_sizes[b]));
+                }
+            }
+        }
     }
 
     // linear attention everywhere except every full_attention_interval-th layer
@@ -1076,7 +1090,10 @@ llama_model_qwen4exp::graph::build_hc_mix(
     if (w_norm->type != GGML_TYPE_F32) {
         w_norm = ggml_cast(ctx0, w_norm, GGML_TYPE_F32);
     }
-    ggml_tensor * xn = ggml_mul(ctx0, ggml_rms_norm(ctx0, x, hparams.f_norm_rms_eps), w_norm);
+    ggml_tensor * xn = ggml_rms_norm(ctx0, x, hparams.f_norm_rms_eps);
+    // "norm" keeps the first op of the layer on the layer's device, so only the residual crosses a device boundary
+    cb(xn, "norm", il);
+    xn = ggml_mul(ctx0, xn, w_norm);
     xn = ggml_reshape_2d(ctx0, xn, hc_dim, nt);
     cb(xn, "hc_norm", il);
 
@@ -1409,6 +1426,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     std::string          mtp_vocab_sha256;
     if (env_vocab_ids_path && env_vocab_ids_path[0] != '\0') {
         if (!skip_logits &&
+            find_fitq2_weight(model.output) == nullptr &&
             qwen4exp_mtp_vocab::load_vocab_ids_cached(env_vocab_ids_path, n_vocab, mtp_vocab_limit, mtp_vocab_ids, &mtp_vocab_sha256) &&
             !mtp_vocab_ids.empty() && (int64_t) mtp_vocab_ids.size() < n_vocab) {
             const int64_t m_vocab = (int64_t) mtp_vocab_ids.size();

@@ -27,6 +27,8 @@ enum llama_fver {
 
 const char * llama_file_version_name(llama_fver version);
 
+#include "llama-fitq2.h"
+
 struct llama_model_loader {
     // Holds information on a model weight
     struct llama_tensor_weight {
@@ -203,6 +205,10 @@ struct llama_model_loader {
     };
 
     std::map<ctx_key, ggml_context_ptr, ctx_key_comparator> ctx_map;
+
+    // Native compressed FITQ 2.0 metadata and no_alloc sentinel tensor context
+    std::unordered_map<const ggml_tensor *, llama_fitq2_weight> fitq2_weights;
+    ggml_context_ptr fitq2_sentinel_ctx;
 
     // buffer types of the matmul weights, their scales are placed with them
     std::unordered_map<std::string, ggml_backend_buffer_type_t> matmul_weight_bufts;

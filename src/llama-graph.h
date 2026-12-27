@@ -22,6 +22,7 @@ struct ggml_tensor;
 struct llama_cparams;
 struct llama_layer;
 struct llama_model;
+struct llama_fitq2_weight;
 struct llama_prec_policy;
 struct llama_hadamard;
 struct llama_hadamard_transform;
@@ -58,6 +59,7 @@ enum llm_fused_op {
     LLM_FUSED_OP_DSV4_HC_POST,
     LLM_FUSED_OP_TOP_K_MASK,
     LLM_FUSED_OP_CONV_2D_DW,
+    LLM_FUSED_OP_OUT_PROD,
 };
 
 enum llm_ffn_op_type : int {
@@ -1381,6 +1383,9 @@ struct llm_graph_context {
     // scale tensor of a weight, nullptr if it has none
     ggml_tensor * get_weight_scale(const ggml_tensor * w) const;
     ggml_tensor * get_input_scale(const ggml_tensor * w) const;
+
+    // native FITQ 2.0 weight descriptor for a tensor in model or ctx_other
+    const llama_fitq2_weight * find_fitq2_weight(const ggml_tensor * w) const;
 
     // do mat_mul, while optionally apply lora and the weight scale
     ggml_tensor * build_lora_mm(
