@@ -1,0 +1,280 @@
+name: SandRunes Backend Build Guards
+
+# Pull requests never compiled the CUDA or HIP backends, so a break there
+# surfaced only at release time, and nothing ran op tests on a Metal device.
+# Each guard builds the real backend with its vendor toolchain; the macOS job
+# also runs the op tests on the runner's GPU. Every job reports "skipped" when
+# nothing under ggml/ changed, so these checks can be made required. A
+# twice-weekly schedule and a manual run build everything.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: "23 6 * * 1,4"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: backends-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      ggml: ${{ steps.f.outputs.ggml }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+      - name: Did this change touch the build or anything under ggml/?
+        id: f
+        run: |
+          if [ "${{ github.event_name }}" = "schedule" ] || [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "ggml=true" >> "$GITHUB_OUTPUT"
+            echo "scheduled full run"
+            exit 0
+          fi
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            git diff --name-only "origin/${{ github.event.pull_request.base.ref }}...HEAD" > /tmp/changed.txt
+          else
+            git diff --name-only "HEAD~1...HEAD" > /tmp/changed.txt || : > /tmp/changed.txt
+          fi
+          if grep -E '^(CMakeLists\.txt$|cmake/|ggml/|include/|\.github/workflows/sandrune-backends\.yml$)' /tmp/changed.txt >/dev/null; then
+            echo "ggml=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ggml=false" >> "$GITHUB_OUTPUT"
+          fi
+          cat /tmp/changed.txt
+
+  macos-metal:
+    name: macOS build and Metal op tests (Apple Silicon runner)
+    needs: changes
+    if: needs.changes.outputs.ggml == 'true'
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install and configure ccache
+        run: |
+          set -euo pipefail
+          # The macOS image does not ship ccache.
+          if ! command -v ccache >/dev/null 2>&1; then
+            brew install ccache
+          fi
+          ccache --set-config cache_dir="$HOME/.cache/ccache"
+          ccache --set-config max_size=1G
+          ccache --set-config compiler_check=content
+          cmake --version
+          ninja --version
+          xcrun --find metal
+
+      - name: Restore ccache
+        uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-metal-${{ runner.os }}-v1-${{ hashFiles('CMakeLists.txt', 'ggml/CMakeLists.txt', 'ggml/src/ggml-metal/CMakeLists.txt') }}
+          restore-keys: ccache-metal-${{ runner.os }}-v1-
+
+      - name: Build the op tests with GGML_METAL=ON
+        run: |
+          set -euo pipefail
+          cmake -B build-metal -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DGGML_NATIVE=OFF -DGGML_CPU_ARM_ARCH=armv8.2-a+fp16+dotprod \
+            -DGGML_METAL=ON -DGGML_VULKAN=OFF -DGGML_RPC=OFF -DBUILD_SHARED_LIBS=OFF \
+            -DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_EXAMPLES=OFF \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          cmake --build build-metal -j "$(sysctl -n hw.ncpu)" --target test-backend-ops
+
+      - name: Run op tests on the Metal device
+        run: |
+          set -euo pipefail
+          for op in RMS_NORM ROPE ADD SOFT_MAX; do
+            LOG_FILE="$(mktemp)"
+            ./build-metal/bin/test-backend-ops test -b MTL0 -o "${op}" 2>&1 | tee "${LOG_FILE}"
+            grep -E "[1-9][0-9]*/[1-9][0-9]* tests passed" "${LOG_FILE}" >/dev/null
+            rm -f "${LOG_FILE}"
+          done
+          LOG_MM="$(mktemp)"
+          ./build-metal/bin/test-backend-ops test -b MTL0 -o MUL_MAT -p "type_a=f16,type_b=f32,m=16,n=1,k=256" 2>&1 | tee "${LOG_MM}"
+          grep -E "[1-9][0-9]*/[1-9][0-9]* tests passed" "${LOG_MM}" >/dev/null
+          rm -f "${LOG_MM}"
+
+  cuda-compile:
+    name: CUDA compile guard (sm_75, compile only)
+    needs: changes
+    if: needs.changes.outputs.ggml == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    container:
+      image: nvidia/cuda:12.6.3-devel-ubuntu24.04
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          apt-get update
+          apt-get install -y --no-install-recommends cmake ninja-build build-essential pkg-config git ca-certificates
+
+      - name: Compile the CUDA backend and the op tests
+        run: |
+          set -euo pipefail
+          # Expose the libcuda stub for link-time resolution only, as the release build does.
+          ln -sf /usr/local/cuda/lib64/stubs/libcuda.so /usr/local/cuda/lib64/stubs/libcuda.so.1
+          cmake -B build-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DGGML_NATIVE=OFF -DGGML_CUDA=ON -DGGML_CUDA_NCCL=OFF -DGGML_RPC=OFF -DBUILD_SHARED_LIBS=ON \
+            -DCMAKE_CUDA_ARCHITECTURES=75 \
+            -DCMAKE_EXE_LINKER_FLAGS="-Wl,-rpath-link,/usr/local/cuda/lib64/stubs" \
+            -DCMAKE_SHARED_LINKER_FLAGS="-Wl,-rpath-link,/usr/local/cuda/lib64/stubs" \
+            -DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_EXAMPLES=OFF
+          cmake --build build-cuda -j "$(nproc)" --target test-backend-ops
+
+  hip-compile:
+    name: HIP compile guard (gfx1030, compile only)
+    needs: changes
+    if: needs.changes.outputs.ggml == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install AMD ROCm 6.4.1 HIP toolchain (slim APT packages)
+        run: |
+          set -euo pipefail
+          sudo mkdir -p /etc/apt/keyrings
+          curl -fsSL https://repo.radeon.com/rocm/rocm.gpg.key | gpg --dearmor | sudo tee /etc/apt/keyrings/rocm.gpg >/dev/null
+          printf 'deb [arch=amd64 signed-by=/etc/apt/keyrings/rocm.gpg] https://repo.radeon.com/rocm/apt/6.4.1 noble main\n' | sudo tee /etc/apt/sources.list.d/rocm.list >/dev/null
+          printf 'Package: *\nPin: release o=repo.radeon.com\nPin-Priority: 600\n' | sudo tee /etc/apt/preferences.d/rocm-pin-600 >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            rocm-core rocm-device-libs rocm-llvm hip-dev hipblas-dev rocblas-dev rocm-cmake cmake ninja-build pkg-config
+
+      - name: Compile the HIP backend and the op tests
+        run: |
+          set -euo pipefail
+          ROCM_ROOT="$(find /opt -maxdepth 1 \( -type d -o -type l \) -name 'rocm*' | sort -V | tail -n 1)"
+          test -d "${ROCM_ROOT}"
+          HIP_CLANG="$(find -L "${ROCM_ROOT}" -path '*/llvm/bin/clang++' -print -quit)"
+          test -x "${HIP_CLANG}"
+          echo "Using ROCM_ROOT=${ROCM_ROOT} HIP_CLANG=${HIP_CLANG}"
+          export ROCM_PATH="${ROCM_ROOT}"
+          export HIP_PATH="${ROCM_ROOT}"
+          cmake -B build-hip -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DGGML_NATIVE=OFF -DCMAKE_HIP_COMPILER="${HIP_CLANG}" \
+            -DROCM_PATH="${ROCM_ROOT}" \
+            -DCMAKE_PREFIX_PATH="${ROCM_ROOT}" \
+            -DGGML_HIP=ON -DGGML_HIP_RCCL=OFF -DGGML_VULKAN=OFF -DGGML_RPC=OFF -DBUILD_SHARED_LIBS=ON \
+            -DAMDGPU_TARGETS="gfx1030" \
+            -DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_EXAMPLES=OFF
+          cmake --build build-hip -j "$(nproc)" --target test-backend-ops
+
+  x86-cpu-variants:
+    name: x86 CPU kernel variants (every dispatch variant built, host variant tested)
+    needs: changes
+    if: needs.changes.outputs.ggml == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install build tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build ccache build-essential
+          ccache --set-config cache_dir="$HOME/.cache/ccache"
+          ccache --set-config max_size=1G
+
+      - name: Restore ccache
+        uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-x86-variants-${{ runner.os }}-v1-${{ hashFiles('CMakeLists.txt', 'ggml/CMakeLists.txt', 'ggml/src/ggml-cpu/CMakeLists.txt') }}
+          restore-keys: ccache-x86-variants-${{ runner.os }}-v1-
+
+      - name: Build every x86 CPU variant and the op tests
+        run: |
+          set -euo pipefail
+          cmake -B build-cpu -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DGGML_NATIVE=OFF -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON -DGGML_VULKAN=OFF -DGGML_RPC=OFF \
+            -DBUILD_SHARED_LIBS=ON \
+            -DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_EXAMPLES=OFF \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          cmake --build build-cpu -j "$(nproc)" --target test-backend-ops
+          ls build-cpu/bin | grep -E 'ggml-cpu' || true
+
+      - name: Run CPU op tests on the host's fastest variant
+        run: |
+          set -euo pipefail
+          for op in RMS_NORM ROPE SOFT_MAX; do
+            LOG_FILE="$(mktemp)"
+            ./build-cpu/bin/test-backend-ops test -b CPU -o "${op}" 2>&1 | tee "${LOG_FILE}"
+            grep -E "[1-9][0-9]*/[1-9][0-9]* tests passed" "${LOG_FILE}" >/dev/null
+            rm -f "${LOG_FILE}"
+          done
+          LOG_MM="$(mktemp)"
+          ./build-cpu/bin/test-backend-ops test -b CPU -o MUL_MAT -p "type_a=f16,type_b=f32,m=16,n=1,k=256" 2>&1 | tee "${LOG_MM}"
+          grep -E "[1-9][0-9]*/[1-9][0-9]* tests passed" "${LOG_MM}" >/dev/null
+          rm -f "${LOG_MM}"
+
+  clang-build:
+    name: Clang Linux build and CPU op tests
+    needs: changes
+    if: needs.changes.outputs.ggml == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install build tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build ccache build-essential clang
+          ccache --set-config cache_dir="$HOME/.cache/ccache"
+          ccache --set-config max_size=1G
+          clang --version
+
+      - name: Restore ccache
+        uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-clang-${{ runner.os }}-v1-${{ hashFiles('CMakeLists.txt', 'ggml/CMakeLists.txt', 'ggml/src/ggml-cpu/CMakeLists.txt') }}
+          restore-keys: ccache-clang-${{ runner.os }}-v1-
+
+      - name: Build the op tests with Clang
+        env:
+          CC: clang
+          CXX: clang++
+        run: |
+          set -euo pipefail
+          cmake -B build-clang -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DGGML_NATIVE=OFF -DGGML_VULKAN=OFF -DGGML_RPC=OFF -DBUILD_SHARED_LIBS=ON \
+            -DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_EXAMPLES=OFF \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          cmake --build build-clang -j "$(nproc)" --target test-backend-ops
+
+      - name: Run CPU op tests on the Clang build
+        run: |
+          set -euo pipefail
+          for op in RMS_NORM ROPE SOFT_MAX; do
+            LOG_FILE="$(mktemp)"
+            ./build-clang/bin/test-backend-ops test -b CPU -o "${op}" 2>&1 | tee "${LOG_FILE}"
+            grep -E "[1-9][0-9]*/[1-9][0-9]* tests passed" "${LOG_FILE}" >/dev/null
+            rm -f "${LOG_FILE}"
+          done
+          LOG_MM="$(mktemp)"
+          ./build-clang/bin/test-backend-ops test -b CPU -o MUL_MAT -p "type_a=f16,type_b=f32,m=16,n=1,k=256" 2>&1 | tee "${LOG_MM}"
+          grep -E "[1-9][0-9]*/[1-9][0-9]* tests passed" "${LOG_MM}" >/dev/null
+          rm -f "${LOG_MM}"
