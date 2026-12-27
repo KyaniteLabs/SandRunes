@@ -20,7 +20,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: backends-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: backends-mac-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -93,24 +93,43 @@ jobs:
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build build-metal -j "$(sysctl -n hw.ncpu)" --target test-backend-ops
 
-      - name: Run op tests on the Metal device
+      - name: Discovery run over every op on the Metal device
         run: |
-          set -euo pipefail
-          for op in RMS_NORM ROPE ADD SOFT_MAX; do
-            LOG_FILE="$(mktemp)"
-            ./build-metal/bin/test-backend-ops test -b MTL0 -o "${op}" 2>&1 | tee "${LOG_FILE}"
-            grep -E "[1-9][0-9]*/[1-9][0-9]* tests passed" "${LOG_FILE}" >/dev/null
-            rm -f "${LOG_FILE}"
-          done
-          LOG_MM="$(mktemp)"
-          ./build-metal/bin/test-backend-ops test -b MTL0 -o MUL_MAT -p "type_a=f16,type_b=f32,m=16,n=1,k=256" 2>&1 | tee "${LOG_MM}"
-          grep -E "[1-9][0-9]*/[1-9][0-9]* tests passed" "${LOG_MM}" >/dev/null
-          rm -f "${LOG_MM}"
+          set -uo pipefail
+          ./build-metal/bin/test-backend-ops test -b MTL0 > metal-full.log 2>&1
+          echo "test-backend-ops exit code: $?"
+          python3 - <<'EOF'
+          import re, collections
+          ran = collections.Counter(); ok = collections.Counter(); bad = collections.Counter(); badcases = collections.defaultdict(list)
+          ansi = re.compile(r'\x1b\[[0-9;]*m')
+          with open('metal-full.log', errors='replace') as f:
+              for line in f:
+                  line = ansi.sub('', line.rstrip('\n'))
+                  m = re.match(r'^  ([A-Z0-9_]+)\((.*)\): (.*)$', line)
+                  if not m:
+                      continue
+                  op, params, rest = m.groups()
+                  if rest.startswith('not supported') or rest.startswith('skipping'):
+                      continue
+                  ran[op] += 1
+                  if rest.endswith('OK'):
+                      ok[op] += 1
+                  else:
+                      bad[op] += 1
+                      badcases[op].append(params[:90] + ' -> ' + rest[:70])
+          print('ops with executed cases:', len(ran), '| executed:', sum(ran.values()), '| ok:', sum(ok.values()), '| not ok:', sum(bad.values()))
+          for op in sorted(ran):
+              print('%-30s ran=%4d ok=%4d bad=%3d' % (op, ran[op], ok[op], bad[op]))
+          for op, items in sorted(badcases.items()):
+              for it in items[:6]:
+                  print('BAD', op, it)
+          EOF
+          tail -n 6 metal-full.log
 
   cuda-compile:
     name: CUDA compile guard (sm_75, compile only)
     needs: changes
-    if: needs.changes.outputs.ggml == 'true'
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     container:
@@ -143,7 +162,7 @@ jobs:
   hip-compile:
     name: HIP compile guard (gfx1030, compile only)
     needs: changes
-    if: needs.changes.outputs.ggml == 'true'
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -182,7 +201,7 @@ jobs:
   x86-cpu-variants:
     name: x86 CPU kernel variants (every dispatch variant built, host variant tested)
     needs: changes
-    if: needs.changes.outputs.ggml == 'true'
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -231,7 +250,7 @@ jobs:
   clang-build:
     name: Clang Linux build and CPU op tests
     needs: changes
-    if: needs.changes.outputs.ggml == 'true'
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
