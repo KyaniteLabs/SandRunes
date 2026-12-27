@@ -88,13 +88,14 @@ jobs:
           set -euo pipefail
           cmake -B build-metal -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DGGML_NATIVE=OFF -DGGML_CPU_ARM_ARCH=armv8.2-a+fp16+dotprod \
-            -DGGML_METAL=ON -DGGML_VULKAN=OFF -DGGML_RPC=OFF -DBUILD_SHARED_LIBS=OFF \
+            -DGGML_METAL=ON -DGGML_VULKAN=OFF -DGGML_RPC=OFF -DBUILD_SHARED_LIBS=ON \
             -DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_EXAMPLES=OFF \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build build-metal -j "$(sysctl -n hw.ncpu)" --target test-backend-ops
 
       - name: Discovery run over every op on the Metal device
         run: |
+          set +e
           set -uo pipefail
           ./build-metal/bin/test-backend-ops test -b MTL0 > metal-full.log 2>&1
           echo "test-backend-ops exit code: $?"
