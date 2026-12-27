@@ -27,6 +27,7 @@ jobs:
   build-artifacts:
     name: Build (${{ matrix.target }})
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -274,6 +275,7 @@ jobs:
   build-linux-cuda:
     name: Build (linux-x86_64-cuda)
     runs-on: ubuntu-24.04
+    timeout-minutes: 120
     container:
       image: nvidia/cuda:12.6.3-devel-ubuntu24.04
     defaults:
@@ -379,6 +381,7 @@ jobs:
   build-linux-rocm:
     name: Build (linux-x86_64-rocm)
     runs-on: ubuntu-24.04
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
@@ -479,6 +482,7 @@ jobs:
   build-android-arm64:
     name: Build (android-arm64)
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
@@ -560,6 +564,7 @@ jobs:
   build-ios-xcframework:
     name: Build (ios-xcframework)
     runs-on: macos-15
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
@@ -602,6 +607,7 @@ jobs:
   build-baremetal-uefi:
     name: Build (baremetal-uefi)
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
@@ -653,6 +659,7 @@ jobs:
     needs: [build-artifacts, build-linux-cuda, build-linux-rocm, build-android-arm64, build-ios-xcframework, build-baremetal-uefi]
     if: startsWith(github.ref, 'refs/tags/v') || (inputs.attach_release == true && github.ref == 'refs/heads/main')
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     permissions:
       contents: write
     steps:

@@ -1,0 +1,33 @@
+name: SandRunes Public Text
+
+# Runs the checker from the base branch against the pull request's own title,
+# body and commit messages, so a branch cannot edit the check it is judged by.
+
+on:
+  pull_request_target:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: public-text-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  public-text:
+    name: Public text (title, body, commit messages)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Check the pull request title, body and commit messages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python tools/sandrune/check_public_text.py --repo "${{ github.repository }}" --pull-request "${{ github.event.pull_request.number }}"
