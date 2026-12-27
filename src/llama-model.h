@@ -829,6 +829,8 @@ struct llama_rope_params {
     ggml_tensor * k_norm  = nullptr; // K norm weight applied after RoPE, a K-shift has to undo it
 };
 
+#include "llama-fitq2.h"
+
 struct llama_model {
     llm_type type = LLM_TYPE_UNKNOWN;
     llm_arch arch = LLM_ARCH_UNKNOWN;
@@ -844,6 +846,10 @@ struct llama_model {
     llama_hadamard hdmd;
 
     llama_weight_scales w_scales;
+
+    // Native compressed FITQ 2.0 weights keyed by sentinel weight tensor pointer
+    std::unordered_map<const ggml_tensor *, llama_fitq2_weight> fitq2_weights;
+    ggml_context_ptr fitq2_sentinel_ctx;
 
     // see llama_model_set_attn_rot
     bool attn_rot = true;

@@ -35,6 +35,8 @@ typedef half2 ggml_half2;
 #elif defined(GGML_COMMON_DECL_CUDA)
 #if defined(GGML_COMMON_DECL_MUSA)
 #include <musa_fp16.h>
+#elif defined(GGML_COMMON_DECL_HGGC)
+#include <hggc_fp16.h>
 #else
 #include <cuda_fp16.h>
 #endif
@@ -98,6 +100,12 @@ typedef sycl::half2 ggml_half2;
 
 #define QI2_0 (QK2_0 / 32)
 #define QR2_0 1
+
+#define QI_TQ1_0 (QK_K / 32)
+#define QR_TQ1_0 1
+
+#define QI_TQ2_0 (QK_K / 32)
+#define QR_TQ2_0 1
 
 
 #define QI4_0 (QK4_0 / (4 * QR4_0))

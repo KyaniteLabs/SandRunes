@@ -2305,8 +2305,10 @@ static vk_fa_tuning_params get_fa_tuning_params_coopmat1(const vk_device& device
 
     // Br=32 spills registers, only prefill benefits
     // AMD proprietary driver crashes compiling the loop-indexed Qreg array
+    // Slower prefill on discrete RDNA3 except for small heads
     result.q_in_regs = result.block_rows == coopmat_block_rows && device->vendor_id == VK_VENDOR_ID_AMD && n_rows >= 64 &&
-                       device->driver_id != vk::DriverId::eAmdProprietary;
+                       device->driver_id != vk::DriverId::eAmdProprietary &&
+                       !(device->architecture == AMD_RDNA3 && !device->uma && hsk > 64);
 
     // Flipped ownership: each subgroup owns 16 Q rows.
     // uma, nvidia: K/V tiles staged in separate LDS buffers; discrete AMD GQA: K/V loaded directly from global memory.
@@ -9558,6 +9560,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_conv2d_dw_cwhn_f32, "conv2d_dw_cwhn_f32", conv2d_dw_cwhn_f32_len, conv2d_dw_cwhn_f32_data, "main", 3, sizeof(vk_op_conv2d_dw_push_constants), {512, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_conv2d_dw_whcn_f16_f32, "conv2d_dw_whcn_f16_f32", conv2d_dw_whcn_f16_f32_len, conv2d_dw_whcn_f16_f32_data, "main", 3, sizeof(vk_op_conv2d_dw_push_constants), {512, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_conv2d_dw_cwhn_f16_f32, "conv2d_dw_cwhn_f16_f32", conv2d_dw_cwhn_f16_f32_len, conv2d_dw_cwhn_f16_f32_data, "main", 3, sizeof(vk_op_conv2d_dw_push_constants), {512, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_conv2d_dw_whcn_bf16_f32, "conv2d_dw_whcn_bf16_f32", conv2d_dw_whcn_bf16_f32_len, conv2d_dw_whcn_bf16_f32_data, "main", 3, sizeof(vk_op_conv2d_dw_push_constants), {512, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_conv2d_dw_cwhn_bf16_f32, "conv2d_dw_cwhn_bf16_f32", conv2d_dw_cwhn_bf16_f32_len, conv2d_dw_cwhn_bf16_f32_data, "main", 3, sizeof(vk_op_conv2d_dw_push_constants), {512, 1, 1}, {}, 1);
 
     for (uint32_t use_push = 0; use_push < 2; ++use_push) {
         for (uint32_t i = 0; i < num_topk_moe_pipelines; ++i) {
@@ -10987,8 +10991,7 @@ vk_device ggml_vk_get_device(size_t idx) {
 
         device->pipeline_robustness = pl_robustness_features.pipelineRobustness;
 
-        device->multi_add = vk12_props.shaderRoundingModeRTEFloat16 &&
-                            device->properties.limits.maxPushConstantsSize >= sizeof(vk_op_multi_add_push_constants) &&
+        device->multi_add = device->properties.limits.maxPushConstantsSize >= sizeof(vk_op_multi_add_push_constants) &&
                             getenv("GGML_VK_DISABLE_MULTI_ADD") == nullptr;
 
         device->shader_int64 = device_features2.features.shaderInt64;
@@ -16934,7 +16937,7 @@ bool ggml_vk_flash_attn_coopmat_shmem_support(const vk_device& device, const vk_
     const uint32_t u8vec4 = 4;
 
     const uint32_t qstride = hsk_pad / 4 + 2;
-    const uint32_t Qf = fp8 ? Br * (hsk_pad / 4 + 4) * u8vec4 : (params.q_in_regs ? 1 : Br * qstride) * f16vec4;
+    const uint32_t Qf = fp8 ? Br * (hsk_pad / 4 + 4) * u8vec4 : (params.q_in_regs ? 2 : Br * qstride) * f16vec4;
 
     const uint32_t psh_stride = Br / 4 + 2;
     const uint32_t qchunk_stride = 4 * 16 / 4 + 2;
@@ -19048,6 +19051,12 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const 
             } else if (ggml_is_contiguous_channels(src1)) {
                 return ctx->device->pipeline_conv2d_dw_cwhn_f16_f32;
             }
+        } else if (src0->type == GGML_TYPE_BF16 && dst->type == GGML_TYPE_F32) {
+            if (ggml_is_contiguous(src1)) {
+                return ctx->device->pipeline_conv2d_dw_whcn_bf16_f32;
+            } else if (ggml_is_contiguous_channels(src1)) {
+                return ctx->device->pipeline_conv2d_dw_cwhn_bf16_f32;
+            }
         }
         return nullptr;
     case GGML_OP_CONV_3D:
@@ -19130,6 +19139,11 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const 
     }
 
     GGML_UNUSED(src2);
+}
+
+// Empirical threshold: below it the row path (im2col_row) is faster.
+static bool ggml_vk_im2col_small_chw(uint32_t CHW) {
+    return CHW < 512;
 }
 
 template<typename PC>
@@ -19300,6 +19314,12 @@ static void ggml_vk_op_f32(ggml_backend_vk_context * ctx, vk_context& subctx, co
             const uint32_t batch = src1->ne[is_2D ? 3 : 2];
 
             const uint32_t CHW = IC * KH * KW;
+            if (ggml_vk_im2col_small_chw(CHW)) {
+                // each workgroup covers 512 values of an OW * CHW output row
+                elements = { std::min(OW * CHW, 512u * 65535u), 1, OH * batch };
+                elements[2] = std::min(elements[2], ctx->device->properties.limits.maxComputeWorkGroupCount[2]);
+                break;
+            }
             // Cap X workgroups to limit concurrent IC channel reads.
             // The shader loops over X to cover the full CHW dimension.
             // AMD prefers a lower limit
@@ -22183,7 +22203,8 @@ void ggml_vk_im2col(ggml_backend_vk_context * ctx, vk_context& subctx, const ggm
         IC, IW, IH, OW, OH, KW, KH,
         OH * batch,
         IC * KH * KW,
-        s0, s1, p0, p1, d0, d1, batch * IC
+        s0, s1, p0, p1, d0, d1, batch * IC,
+        ggml_vk_im2col_small_chw(IC * KH * KW) ? 1u : 0u
     });
 }
 
@@ -30306,6 +30327,9 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
         case GGML_OP_MUL_MAT:
         case GGML_OP_MUL_MAT_ID:
             {
+                if (op->type != GGML_TYPE_F32) { // the shaders write an F32 result
+                    return false;
+                }
                 ggml_type src0_type = op->src[0]->type;
                 // matmul paths bind these at their raw offset
                 for (const ggml_tensor * t : std::initializer_list<const ggml_tensor *>{op->src[0], op->src[1], ggml_get_src_scale(op, 0)}) {
@@ -31132,7 +31156,7 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
         case GGML_OP_TIMESTEP_EMBEDDING:
             return op->src[0]->type == GGML_TYPE_F32;
         case GGML_OP_CONV_2D_DW:
-            return (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16)
+            return (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_BF16)
                 && op->src[1]->type == GGML_TYPE_F32;
         case GGML_OP_POOL_1D:
             return ggml_is_contiguous(op->src[0]) && op->src[0]->type == GGML_TYPE_F32;

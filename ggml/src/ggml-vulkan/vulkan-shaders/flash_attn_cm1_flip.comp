@@ -525,9 +525,11 @@ void main() {
             }
         }
 
-        float mx = s[0];
-        [[unroll]] for (uint32_t k = 1; k < FL_CPL; ++k) {
-            mx = max(mx, s[k]);
+        float mx = NEG_FLT_MAX_OVER_2;
+        [[unroll]] for (uint32_t k = 0; k < FL_CPL; ++k) {
+            if (k < valid_cols) {
+                mx = max(mx, s[k]);
+            }
         }
         mx = fl_row_max(mx) + (USE_EXP2 ? (FATTN_KQ_MAX_OFFSET * LOG2E) : FATTN_KQ_MAX_OFFSET);
 
@@ -561,7 +563,12 @@ void main() {
         fl_sg_barrier();
         [[unroll]] for (uint32_t v = 0; v < FL_CPL / 4; ++v) {
             const vec4 sv_in = vec4(s[v * 4], s[v * 4 + 1], s[v * 4 + 2], s[v * 4 + 3]);
-            const vec4 pv = USE_EXP2 ? exp2(sv_in - M) : exp(sv_in - M);
+            vec4 pv = USE_EXP2 ? exp2(sv_in - M) : exp(sv_in - M);
+            [[unroll]] for (uint32_t k = 0; k < 4; ++k) {
+                if (v * 4 + k >= valid_cols) {
+                    pv[k] = 0.0;
+                }
+            }
             L += pv.x + pv.y + pv.z + pv.w;
 #if defined(FA_FP8)
             fl_store_a(a_base + lr * fl_astride, lc * (FL_CPL / 4) + v, pv * FA_FP8_P_SCALE);
