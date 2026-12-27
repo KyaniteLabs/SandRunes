@@ -65,6 +65,9 @@ set_target_properties(llama PROPERTIES
 set_source_files_properties(${LLAMA_CORE_SOURCES} ../include/llama.h unicode.h
     PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
 
+# Use the same artifact version that the top-level build assigns to the native CLI.
+configure_file(sandrune-build.h.in ${CMAKE_CURRENT_BINARY_DIR}/sandrune-build.h @ONLY)
+
 configure_file(llama-version.h.in ${CMAKE_CURRENT_BINARY_DIR}/llama-version.h @ONLY)
 
 target_include_directories(llama PRIVATE . ${CMAKE_CURRENT_BINARY_DIR})

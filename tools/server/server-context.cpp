@@ -1,4 +1,5 @@
 #include "server-context.h"
+#include "src/llama-oecp-tokenizer.h"
 #include <atomic>
 #include <thread>
 #include "base64.hpp"
@@ -1577,40 +1578,12 @@ public:
     mtmd_helper_init_opt init_opt = mtmd_helper_init_opt_default();
     const llama_vocab * vocab = nullptr;
 
-    std::string          oecp_vocab_fp_cached;
-    std::vector<int32_t> oecp_eos_ids_cached;
+    llama_oecp_tokenizer oecp_tokenizer;
 
     void cache_oecp_meta() {
-        oecp_vocab_fp_cached.clear();
-        oecp_eos_ids_cached.clear();
-        if (!vocab) {
-            return;
-        }
-        const auto eos_id = llama_vocab_eos(vocab);
-        std::vector<uint32_t> oecp_eos_u32;
-        if (eos_id != LLAMA_TOKEN_NULL && eos_id >= 0) {
-            oecp_eos_ids_cached.push_back(eos_id);
-            oecp_eos_u32.push_back(static_cast<uint32_t>(eos_id));
-        }
-        const int32_t n_vocab_oecp = llama_vocab_n_tokens(vocab);
-        if (n_vocab_oecp > 0) {
-            llama_tokens probe_toks = tokenize_mixed(vocab, OECP_VOCAB_PROBE_V1, false, true);
-            std::vector<uint32_t> probe_u32;
-            probe_u32.reserve(probe_toks.size());
-            for (llama_token tok : probe_toks) {
-                if (tok >= 0) {
-                    probe_u32.push_back(static_cast<uint32_t>(tok));
-                }
-            }
-            const uint64_t fp = oecp_vocab_fingerprint_v1(
-                    static_cast<uint32_t>(n_vocab_oecp),
-                    oecp_eos_u32.empty() ? nullptr : oecp_eos_u32.data(),
-                    oecp_eos_u32.size(),
-                    probe_u32.empty() ? nullptr : probe_u32.data(),
-                    probe_u32.size());
-            char fp_buf[17];
-            std::snprintf(fp_buf, sizeof(fp_buf), "%016" PRIx64, fp);
-            oecp_vocab_fp_cached = fp_buf;
+        oecp_tokenizer = {};
+        if (vocab && !oecp_tokenizer.init(vocab)) {
+            SRV_WRN("%s", "OECP tokenizer probe unavailable\n");
         }
     }
 
@@ -4356,8 +4329,7 @@ private:
 
         llama_init.reset();
 
-        oecp_vocab_fp_cached.clear();
-        oecp_eos_ids_cached.clear();
+        oecp_tokenizer = {};
         ctx_tgt = nullptr;
         model_tgt = nullptr;
 
@@ -9536,9 +9508,6 @@ server_context_meta server_context::get_meta() const {
         oecp_topology = "ssm_mamba";
     }
 
-    std::vector<int32_t> oecp_eos_ids = impl->oecp_eos_ids_cached;
-    std::string oecp_vocab_fp = impl->oecp_vocab_fp_cached;
-
     std::vector<std::string> oecp_spec_mechs;
     std::vector<std::string> oecp_draft_srcs;
     auto push_unique = [](std::vector<std::string> & dst, const std::string & val) {
@@ -9627,8 +9596,9 @@ server_context_meta server_context::get_meta() const {
 
         /* oecp_arch               */ std::move(oecp_arch),
         /* oecp_topology_kind      */ std::move(oecp_topology),
-        /* oecp_vocab_fingerprint  */ std::move(oecp_vocab_fp),
-        /* oecp_eos_ids            */ std::move(oecp_eos_ids),
+        /* oecp_vocab_fingerprint  */ impl->oecp_tokenizer.hex,
+        /* oecp_eos_ids            */ impl->oecp_tokenizer.eos,
+        /* oecp_probe_ids          */ impl->oecp_tokenizer.probe,
         /* oecp_kv_dtype           */ std::move(oecp_kv_dtype),
         /* oecp_ls_split_support   */ llama_ls_arch_split_support(impl->ctx_tgt),
         /* oecp_is_recurrent_or_hyb*/ oecp_is_rec_or_hyb,
@@ -10238,6 +10208,7 @@ static json get_res_model_info(const server_context_meta & meta) {
             meta.model_output_modalities)},
         {"created",  std::time(0)},
         {"owned_by", "llamacpp"},
+        {"engine", sandrune_engine_info()},
         {"meta",     {
             {"vocab_type",  meta.model_vocab_type},
             {"n_vocab",     meta.model_vocab_n_tokens},
@@ -10265,6 +10236,7 @@ static json get_res_oecp_capabilities(const server_context_meta & meta) {
         {"probe_version", 1},
         {"vocab_size",    meta.model_vocab_n_tokens},
         {"eos_token_ids", meta.oecp_eos_ids},
+        {"probe_token_ids", meta.oecp_probe_ids},
     };
     if (!meta.oecp_vocab_fingerprint.empty()) {
         tokenizer["vocab_fingerprint"] = meta.oecp_vocab_fingerprint;
@@ -10280,11 +10252,7 @@ static json get_res_oecp_capabilities(const server_context_meta & meta) {
 
     return json {
         {"oecp_version", "1.0"},
-        {"engine", {
-            {"name",     "sandrune"},
-            {"version",  "0.10.3"},
-            {"build_id", meta.build_info},
-        }},
+        {"engine", sandrune_engine_info()},
         {"supported_levels", json::array({0})},
         {"transports", {
             {"http",       {{"base_url", ""}}},
@@ -10377,8 +10345,10 @@ static json get_res_models(const server_context_meta & meta) {
     // note: do NOT use ctx_server here, otherwise it's not possible to use this during sleep
 
     return json{
+        {"engine", sandrune_engine_info()},
         {"models", json::array({
             {
+                {"engine", sandrune_engine_info()},
                 {"name",  meta.model_name},
                 {"model", meta.model_name},
                 {"modified_at", ""},
@@ -10420,6 +10390,7 @@ static json get_res_props(const server_context_meta & meta, const common_params 
     std::string tmpl_tools   = common_chat_templates_source(meta.chat_params.tmpls.get(), "tool_use");
 
     json props = {
+        { "engine",                      sandrune_engine_info() },
         { "default_generation_settings", default_generation_settings_for_props },
         { "total_slots",                 meta.total_slots > 0 ? meta.total_slots : params.n_parallel },
         { "model_alias",                 meta.model_name },
@@ -10626,7 +10597,7 @@ void server_routes::init_routes() {
         if (!meta) {
             res->ok(json {
                 {"oecp_version", "1.0"},
-                {"engine", {{"name", "sandrune"}, {"version", "0.10.3"}}},
+                {"engine", sandrune_engine_info()},
                 {"supported_levels", json::array({0})},
                 {"transports", {
                     {"http",       {{"base_url", ""}}},

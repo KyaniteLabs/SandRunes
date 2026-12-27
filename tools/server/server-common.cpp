@@ -10,6 +10,7 @@
 #include "hash/hash.h"
 
 #include "server-common.h"
+#include "sandrune-build.h"
 
 #include <cpp-httplib/httplib.h>
 
@@ -2681,4 +2682,9 @@ void server_role::notify_to_router(const std::string & state, const json & paylo
     std::lock_guard<std::mutex> lk(mtx_stdout);
     fprintf(cmd_out, "%s%s\n", CMD_CHILD_TO_ROUTER_STATE, safe_json_to_str(data).c_str());
     fflush(cmd_out);
+}
+
+json sandrune_engine_info() {
+    return {{"name", "sandrune"}, {"version", SANDRUNE_ENGINE_VERSION},
+            {"build", SANDRUNE_ENGINE_BUILD}, {"build_id", SANDRUNE_ENGINE_BUILD}};
 }

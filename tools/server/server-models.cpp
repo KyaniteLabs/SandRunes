@@ -2136,6 +2136,7 @@ void server_models_routes::init_routes() {
                 }},
                 // New key
                 {"ui_settings",          ui_settings},
+                {"engine", sandrune_engine_info()},
                 {"build_info",           std::string(llama_build_info())},
                 {"cors_proxy_enabled",   params.ui_mcp_proxy},
                 {"ui_agent",             params.ui_agent},
@@ -2269,6 +2270,7 @@ void server_models_routes::init_routes() {
                 {"aliases",       meta.aliases},
                 {"tags",          meta.tags},
                 {"object",        "model"},    // for OAI-compat
+                {"engine", sandrune_engine_info()},
                 {"owned_by",      "llamacpp"}, // for OAI-compat
                 {"created",       t},          // for OAI-compat
                 {"status",        status},
@@ -2343,6 +2345,7 @@ void server_models_routes::init_routes() {
                 {"aliases",      json::array()},
                 {"tags",         json::array()},
                 {"object",       "model"},
+                {"engine", sandrune_engine_info()},
                 {"owned_by",     "llamacpp"},
                 {"created",      t},
                 {"status",       json { {"value", server_model_status_to_string(SERVER_MODEL_STATUS_INCOMPLETE)}, {"args", json::array()} }},
@@ -2354,6 +2357,7 @@ void server_models_routes::init_routes() {
         }
 
         res_ok(res, {
+            {"engine", sandrune_engine_info()},
             {"data", models_json},
             {"object", "list"},
         });
