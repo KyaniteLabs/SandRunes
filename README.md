@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/sandrunes-hero.png" alt="SandRunes by KyaniteLabs" width="800">
+  <img src="https://cdn.jsdelivr.net/gh/KyaniteLabs/SandRunes@1cca6d5e4820a75f3544685b6ab3140bdba17a08/assets/sandrunes-hero.png" alt="SandRunes by KyaniteLabs" width="800">
 </p>
 
 <p align="center">
