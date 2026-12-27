@@ -6,6 +6,7 @@ name: SandRunes Public Text
 on:
   pull_request_target:
     branches: [main]
+    types: [opened, edited, synchronize, reopened]
 
 permissions:
   contents: read
@@ -30,4 +31,6 @@ jobs:
       - name: Check the pull request title, body and commit messages
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python tools/sandrune/check_public_text.py --repo "${{ github.repository }}" --pull-request "${{ github.event.pull_request.number }}"
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: python3 tools/sandrune/check_public_text.py --repo "${REPO}" --pull-request "${PR_NUMBER}"

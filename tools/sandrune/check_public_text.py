@@ -21,10 +21,9 @@ import sys
 # Addresses anyone may write in public text.
 MAIL_ALLOWLIST: tuple[str, ...] = ("@users.noreply.github.com", "@kyanitelabs.tech")
 # The shared address range written as a range is documentation; a host inside it is not.
-RANGE_LITERAL_PREFIX = "100.64.0.0/10"
-
-_MAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+_MAIL_RE = re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,63}\b")
 _RANGE_RE = re.compile(r"(?<![\d.])100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}(?![\d.])")
+_RANGE_LITERAL_RE = re.compile(r"^100\.64\.0\.0/10(?![\d./])")
 
 
 @dataclass(frozen=True)
@@ -58,9 +57,9 @@ _RULES: tuple[tuple[str, re.Pattern[str], bool, bool], ...] = (
     ),
     ("tracker id", re.compile(r"\btd-[0-9a-f]{6}\b"), True, False),
     ("session id", re.compile(r"\bsess_[0-9a-f]{8,}\b"), True, False),
-    ("tailnet hostname", re.compile(r"(?<![A-Za-z0-9.-])(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+ts\.net\b"), True, False),
-    ("home path", re.compile(r"(?:/Users/[A-Za-z0-9_.-]+|/home/[A-Za-z0-9_.-]+)"), True, False),
-    ("external volume path", re.compile(r"/Volumes/[A-Za-z0-9_.-]+"), True, False),
+    ("tailnet hostname", re.compile(r"(?<![A-Za-z0-9.-])(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+ts\.net\b", re.I), True, True),
+    ("home path", re.compile(r"(?:/Users/[A-Za-z0-9_.-]+|/home/[A-Za-z0-9_.-]+)"), True, True),
+    ("external volume path", re.compile(r"/Volumes/[A-Za-z0-9_.-]+"), True, True),
     ("internal world label", re.compile(r"\bworld\s+[ab]\b", re.I), True, False),
     (
         "handoff named as a document",
@@ -91,9 +90,9 @@ def scan(text: str, where: str) -> list[Finding]:
         if not address.lower().endswith(MAIL_ALLOWLIST):
             findings.append(Finding(where, "mail address outside the allowlist", _redact_mail(address), True))
     for m in _RANGE_RE.finditer(text):
-        if text[m.start():].startswith(RANGE_LITERAL_PREFIX):
+        if _RANGE_LITERAL_RE.match(text[m.start():]):
             continue
-        findings.append(Finding(where, "address inside the shared range", m.group(0), True))
+        findings.append(Finding(where, "address inside the shared range", _redact(m.group(0)), True))
     return findings
 
 
@@ -103,7 +102,7 @@ def missing_disclosure(body: str) -> bool:
 
 
 def _gh_json(*args: str) -> str:
-    proc = subprocess.run(["gh", *args], capture_output=True, text=True)
+    proc = subprocess.run(["gh", *args], capture_output=True, text=True, timeout=60)
     if proc.returncode != 0:
         raise SystemExit("gh " + " ".join(args) + " failed: " + (proc.stderr or proc.stdout).strip()[:400])
     return proc.stdout
@@ -120,6 +119,8 @@ def _paged(path: str) -> list[dict]:
         if pos >= len(out):
             break
         obj, pos = decoder.raw_decode(out, pos)
+        if not isinstance(obj, list):
+            raise SystemExit(f"unexpected non-list JSON response from {path}")
         items.extend(obj)
     return items
 
@@ -145,7 +146,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         findings = check_pull_request(args.repo, args.pull_request)
-    except SystemExit as exc:
+    except (SystemExit, json.JSONDecodeError, subprocess.TimeoutExpired) as exc:
         print(exc, file=sys.stderr)
         return 2
     blocking = [f for f in findings if f.blocking]

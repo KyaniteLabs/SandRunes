@@ -34,14 +34,22 @@ class PublicTextRules(unittest.TestCase):
 
     def test_shared_range_literal_is_allowed_but_a_host_is_not(self):
         self.assertEqual(cpt.scan("Tailnet (100.64.0.0/10) peer discovery", "x"), [])
+        self.assertEqual([x.rule for x in cpt.scan("bad 100.64.0.0/100", "x")], ["address inside the shared range"])
         f = cpt.scan("node at 100.64.0.2 is down", "x")
         self.assertEqual([x.rule for x in f], ["address inside the shared range"])
-        self.assertEqual(f[0].match, "100.64.0.2")
+        self.assertNotIn("100.64.0.2", f[0].match)
 
-    def test_tailnet_hostname_and_home_paths_block(self):
-        self.assertIn("tailnet hostname", self.rules("dial box.example.ts.net now"))
-        self.assertIn("home path", self.rules("copied from /Users/alice/x and /home/alice/y"))
-        self.assertIn("external volume path", self.rules("stored on /Volumes/Example/disk"))
+    def test_tailnet_hostname_and_home_paths_block_and_redact(self):
+        f_ts = cpt.scan("dial box.example.ts.net now", "x")
+        self.assertEqual([x.rule for x in f_ts], ["tailnet hostname"])
+        self.assertNotIn("example.ts.net", f_ts[0].match)
+        self.assertIn("tailnet hostname", self.rules("dial BOX.EXAMPLE.TS.NET now"))
+        f_hp = cpt.scan("copied from /Users/alice/x and /home/alice/y", "x")
+        self.assertEqual([x.rule for x in f_hp], ["home path", "home path"])
+        self.assertTrue(all("alice" not in x.match for x in f_hp))
+        f_vol = cpt.scan("stored on /Volumes/Example/disk", "x")
+        self.assertEqual([x.rule for x in f_vol], ["external volume path"])
+        self.assertNotIn("Example", f_vol[0].match)
 
     def test_mail_outside_the_allowlist_blocks_and_is_redacted(self):
         f = cpt.scan("Co-authored-by: A Person <person@example.com>", "x")

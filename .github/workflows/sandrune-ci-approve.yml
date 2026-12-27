@@ -1,13 +1,13 @@
 name: SandRunes CI Approval
 
 # Test runs opened from a fork by a first-time contributor wait for a
-# maintainer to approve them in the Actions tab. Adding the "ci-approved"
-# label to a pull request approves every run waiting on it, and every run a
-# later push creates, so an outside change never sits overnight without a test.
+# maintainer to approve them in the Actions tab. Applying the "ci-approved"
+# label to a pull request approves the waiting runs on its current head;
+# subsequent pushes wait again so unreviewed code never auto-runs.
 
 on:
   pull_request_target:
-    types: [opened, synchronize, labeled]
+    types: [labeled]
 
 permissions:
   contents: read
@@ -19,13 +19,11 @@ concurrency:
 jobs:
   approve:
     name: Approve waiting test runs (label ci-approved)
-    if: contains(github.event.pull_request.labels.*.name, 'ci-approved')
+    if: github.event.label.name == 'ci-approved'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       actions: write
-      contents: read
-      pull-requests: read
     steps:
       - name: Approve the runs that wait for approval on this head
         env:
@@ -37,10 +35,14 @@ jobs:
           total=0
           # A push creates its runs a few seconds after the event fires, so look again.
           for attempt in 1 2 3 4 5 6; do
-            ids="$(gh api "repos/${REPO}/actions/runs?head_sha=${HEAD_SHA}&status=action_required&per_page=50" --jq '.workflow_runs[].id')"
+            ids="$(gh api --paginate "repos/${REPO}/actions/runs?head_sha=${HEAD_SHA}&event=pull_request&status=action_required&per_page=100" --jq '.workflow_runs[].id')"
             for id in ${ids}; do
-              gh api -X POST "repos/${REPO}/actions/runs/${id}/approve"
-              total=$((total + 1))
+              [ -n "${id}" ] || continue
+              if gh api -X POST "repos/${REPO}/actions/runs/${id}/approve"; then
+                total=$((total + 1))
+              else
+                echo "note: could not approve run ${id} (may already be approved or closed)"
+              fi
             done
             [ "${attempt}" -lt 6 ] && sleep 10
           done
