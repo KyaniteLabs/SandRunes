@@ -203,7 +203,9 @@ class TestBaremetalCpuEval(unittest.TestCase):
         with mock.patch.object(bce, "measure_cpu_stream_roof", return_value=fake_st):
             rep = bce.evolve_baremetal_cpu("q4_0", isa=isa, m=128, k=512, budget=1, rounds=2, iters_per_sample=2, threads=2, cold_pool_mib=16)
             self.assertEqual((rep["stream_read_gbps"], rep["empirical_dram_roof_gbps"], rep["cold_pool_visited_slots"]), (12.66, 23.19, 16))
-            self.assertAlmostEqual(rep["pct_stream_roof"], round((rep["best_gbps"] / 23.19) * 100.0, 2), delta=0.01)
+            # pct_stream_roof is rounded from the unrounded best_gbps, while the reported best_gbps is
+            # itself rounded to 4 decimals, so the two can sit a full 0.01 apart.
+            self.assertLessEqual(abs(rep["pct_stream_roof"] - round((rep["best_gbps"] / 23.19) * 100.0, 2)), 0.0101)
             self.assertTrue(rep["cold_pool_slots"] > 1 and rep["allocated_working_set_bytes"] >= (16 << 20)
                             and rep["effective_working_set_mib"] < 16.0 and rep["cache_assisted"] and not rep["dram_resident_shape"]
                             and rep["calibration_status"] in ("valid_dram_bound", "cache_assisted_over_100"))
