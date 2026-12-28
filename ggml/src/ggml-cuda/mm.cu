@@ -561,7 +561,9 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         ggml_cuda_mul_mat_vec_f(ctx, src1, src0, nullptr, &dst_vec);
         return false;
     }
-    if (src1->type == GGML_TYPE_F32 && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, ne11, /*mul_mat_id =*/ false)) {
+    if (src1->type == GGML_TYPE_F32 && ggml_cuda_is_aligned(src0, 2*ggml_type_size(src0->type)) &&
+            (src0->type == GGML_TYPE_F32 || ggml_cuda_is_aligned(src1, 2*sizeof(float))) &&
+            ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, ne11, /*mul_mat_id =*/ false)) {
         if (dst->type != GGML_TYPE_F32) {
             // MMF writes only F32
             ggml_cuda_mul_mat_via_type(ctx, dst, GGML_TYPE_F32, [&](ggml_tensor * dst_f32) {
@@ -639,7 +641,9 @@ bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int cc) {
         return false;
     }
 
-    if (src1->type == GGML_TYPE_F32 && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, src1->ne[2], /*mul_mat_id=*/true)) {
+    if (src1->type == GGML_TYPE_F32 && ggml_cuda_is_aligned(src0, 2*ggml_type_size(src0->type)) &&
+            (src0->type == GGML_TYPE_F32 || ggml_cuda_is_aligned(src1, 2*sizeof(float))) &&
+            ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, src1->ne[2], /*mul_mat_id=*/true)) {
         return false;
     }
 
@@ -700,7 +704,9 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
             return scale_fold;
         }
 
-        if (src1->type == GGML_TYPE_F32 && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, src1->ne[2], /*mul_mat_id=*/true)) {
+        if (src1->type == GGML_TYPE_F32 && ggml_cuda_is_aligned(src0, 2*ggml_type_size(src0->type)) &&
+                (src0->type == GGML_TYPE_F32 || ggml_cuda_is_aligned(src1, 2*sizeof(float))) &&
+                ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, src1->ne[2], /*mul_mat_id=*/true)) {
             if (dst->type != GGML_TYPE_F32) {
                 // MMF writes only F32
                 ggml_cuda_mul_mat_via_type(ctx, dst, GGML_TYPE_F32, [&](ggml_tensor * dst_f32) {

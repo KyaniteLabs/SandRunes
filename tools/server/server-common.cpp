@@ -1270,44 +1270,56 @@ static void load_mtmd_bitmaps(
     }
 }
 
-server_tokens process_mtmd_chat_prompt(
+server_tokens tokenize_chat_prompt(
+        const llama_vocab * vocab,
         mtmd_context * mctx,
         const common_chat_session & session,
         const std::vector<raw_buffer> & files,
         const mtmd_helper_init_opt & init_opt,
         bool is_placeholder) {
     const common_chat_prompt & prompt = session.prompt();
-    const std::string & marker = session.media_marker();
+    if (mctx == nullptr) {
+        llama_tokens tokens;
+        if (llama_vocab_get_add_bos(vocab)) {
+            const llama_token bos = llama_vocab_bos(vocab);
+            if (bos != LLAMA_TOKEN_NULL) {
+                tokens.push_back(bos);
+            }
+        }
+        for (const auto & part : prompt.parts) {
+            auto tmp = common_tokenize(vocab, part.text, /* add_special */ false, /* parse_special */ !part.is_input());
+            tokens.insert(tokens.end(), tmp.begin(), tmp.end());
+        }
+        if (llama_vocab_get_add_eos(vocab)) {
+            const llama_token eos = llama_vocab_eos(vocab);
+            if (eos != LLAMA_TOKEN_NULL) {
+                tokens.push_back(eos);
+            }
+        }
+        return server_tokens(tokens, false);
+    }
 
-    // text segments are joined, so text tokenization is the same as with a single string
+    const std::string & marker = session.media_marker();
     struct segment {
         bool        is_media;
+        bool        is_input;
         std::string text;
     };
     std::vector<segment> segs;
-    auto add_text = [&](const std::string & text) {
-        if (!segs.empty() && !segs.back().is_media) {
-            segs.back().text += text;
-        } else {
-            segs.push_back({ false, text });
-        }
-    };
     for (const auto & part : prompt.parts) {
-        if (!part.is_media()) {
-            add_text(part.text);
-            continue;
-        }
         size_t start = 0;
-        size_t pos;
-        while ((pos = part.text.find(marker, start)) != std::string::npos) {
-            if (pos > start) {
-                add_text(part.text.substr(start, pos - start));
+        if (!marker.empty()) {
+            size_t pos;
+            while ((pos = part.text.find(marker, start)) != std::string::npos) {
+                if (pos > start) {
+                    segs.push_back({ false, part.is_input(), part.text.substr(start, pos - start) });
+                }
+                segs.push_back({ true, false, "" });
+                start = pos + marker.size();
             }
-            segs.push_back({ true, "" });
-            start = pos + marker.size();
         }
         if (start < part.text.size()) {
-            add_text(part.text.substr(start));
+            segs.push_back({ false, part.is_input(), part.text.substr(start) });
         }
     }
 
@@ -1329,7 +1341,7 @@ server_tokens process_mtmd_chat_prompt(
         if (segs[i].is_media) {
             parts[i] = { nullptr, bitmaps.entries[i_bm++].ptr.get() };
         } else {
-            texts[i] = { segs[i].text.data(), segs[i].text.size(), /* add_special */ true, /* parse_special */ true };
+            texts[i] = { segs[i].text.data(), segs[i].text.size(), /* add_special */ false, /* parse_special */ !segs[i].is_input };
             parts[i] = { &texts[i], nullptr };
         }
         parts_ptr[i] = &parts[i];
@@ -1340,6 +1352,15 @@ server_tokens process_mtmd_chat_prompt(
         throw std::runtime_error("Failed to tokenize prompt");
     }
     return server_tokens(chunks, true);
+}
+
+server_tokens process_mtmd_chat_prompt(
+        mtmd_context * mctx,
+        const common_chat_session & session,
+        const std::vector<raw_buffer> & files,
+        const mtmd_helper_init_opt & init_opt,
+        bool is_placeholder) {
+    return tokenize_chat_prompt(nullptr, mctx, session, files, init_opt, is_placeholder);
 }
 
 server_tokens process_mtmd_prompt(

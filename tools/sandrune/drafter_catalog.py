@@ -289,11 +289,43 @@ def _target_base_stem(target_gguf_path: Path) -> str:
     return _SHARD_SUFFIX_RE.sub("", target_gguf_path.stem)
 
 
+def is_drafter_gguf_tensor_compatible(
+    meta: dict[str, Any],
+    tensors: Any,
+    spec_type: str | None = None,
+) -> tuple[bool, str]:
+    """Validate draft GGUF tensor names against mainline SandRunes loader contracts."""
+    if not meta.get("_header_complete", False) or not tensors:
+        return True, "ok"
+    names = {str(t.get("name") or "") for t in tensors}
+    if "dspark_fuse.weight" in names or any(n.endswith(".dflare_norm.weight") for n in names):
+        return False, "unsupported_dflare_dspark_export_missing_fc_and_markov_w2"
+    has_alt_backbone = ("dflash.dsv4.hc_mult" in meta) or ("dflash.attention.q_lora_rank" in meta)
+    has_blk = any(n.startswith("blk.") for n in names)
+    if not has_alt_backbone and (
+        "markov_w1.weight" in names
+        or (spec_type == "draft-dspark" and has_blk and len(names) >= 2)
+    ):
+        if "markov_w2.weight" not in names:
+            return False, "dspark_missing_markov_w2_weight"
+    arch = str(meta.get("general.architecture") or "").strip().lower()
+    if (
+        arch == "dflash"
+        and not has_alt_backbone
+        and not bool(meta.get("dflash.no_encoder"))
+        and has_blk
+        and len(names) >= 2
+        and "fc.weight" not in names
+    ):
+        return False, "dflash_missing_fc_weight"
+    return True, "ok"
+
+
 def _header_drafter_info(path: Path) -> tuple[str | None, str | None, frozenset[str]]:
     if rc is None:
         return None, None, frozenset()
     try:
-        meta, _tensors = rc.read_gguf_header_and_tensors(path)
+        meta, tensors = rc.read_gguf_header_and_tensors(path)
     except (OSError, ValueError, KeyError, RuntimeError):
         return None, None, frozenset()
     raw_arch = meta.get("general.architecture")
@@ -308,6 +340,9 @@ def _header_drafter_info(path: Path) -> tuple[str | None, str | None, frozenset[
             inferred = "draft-dspark"
         else:
             inferred = "draft-dflash"
+    compat_ok, _reason = is_drafter_gguf_tensor_compatible(meta, tensors, inferred)
+    if not compat_ok:
+        return arch, None, frozenset({"__incompatible__"})
     return arch, inferred, DRAFTER_ARCH_COMPATIBLE_FAMILIES.get(arch, frozenset())
 
 
@@ -378,6 +413,8 @@ def detect_sidecar_drafters(target_gguf_path: Path, search_dirs: list[Path] | No
             drafter_id: str | None = family if family != _UNRESOLVED else None
             source = "name"
             arch, inferred, compat = _header_drafter_info(cand)
+            if "__incompatible__" in compat:
+                continue
             if drafter_id is None and inferred is not None:
                 drafter_id, source = inferred, "gguf-header"
             elif drafter_id is not None and arch is not None:

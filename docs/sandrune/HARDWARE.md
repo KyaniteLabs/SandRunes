@@ -378,7 +378,7 @@ SandRunes builds on work by the following projects and contributors.
 - **[Asahi Linux](https://asahilinux.org/) & [Mesa](https://gitlab.freedesktop.org/mesa/mesa):** Alyssa Rosenzweig, Faith Ekstrand, Asahi Lina, Hector Martin, and Mesa contributors for Honeykrisp, KosmicKrisp, RADV, and ANV.
 - **[ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp):** Core GGML tensor library, `ggml-vulkan` / `ggml-metal` backends, `llama-server`, and `llama-bench` (MIT License).
 - **[PrismML-Eng/llama.cpp](https://github.com/PrismML-Eng/llama.cpp) & [prism-ml/Bonsai-27B-gguf](https://huggingface.co/prism-ml/Bonsai-27B-gguf):** `Q1_0` 1-bit quantization format, upstream base tree, and the Bonsai-27B 1-bit model.
-- **NVIDIA Nemotron Labs / Shantanu Acharya (`shan18/llama.cpp` `#32765`/`#32766`, `arXiv:2610.12582`) & `Xylolabs`:** Dory 2.0 looped hybrid architecture, upstream reference PRs, and community `Dory 2.0` GGUF releases.
+- **NVIDIA Nemotron Labs / Shantanu Acharya (`shan18/llama.cpp` `#32765`/`#32766`, `arXiv:2610.12582`):** Dory 2.0 looped hybrid architecture and upstream reference PRs.
 - **Prime Intellect:** `INTELLECT-4`, `Inkling-2-Mini`, and `DSpark` research and open models.
 - **MBZUAI Oryx:** `LoopedWSP` research.
 - **`n4ze3m/dizione`, `paradigma-inc/limite-violetto`, and `Belluxx`:** Open-source tooling and community contributions acknowledged alongside SandRunes.

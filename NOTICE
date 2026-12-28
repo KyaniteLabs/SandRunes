@@ -36,7 +36,7 @@ Additional Upstream & Community Acknowledgments
 - netlinux-ai, Joshua Warren (@joshuaswarren), omacom/mesa, and Asahi Linux:
   prior community work on Mesa Honeykrisp VK_KHR_cooperative_matrix and AGX.
 - NVIDIA Nemotron Labs / Shantanu Acharya (shan18/llama.cpp #32765/#32766,
-  arXiv:2610.12582) and Xylolabs (Dory 2.0 GGUF releases).
+  arXiv:2610.12582): Dory 2.0 looped hybrid architecture and reference PRs.
 - Prime Intellect (INTELLECT-4 / Inkling-2-Mini / DSpark).
 - MBZUAI Oryx (LoopedWSP).
 - n4ze3m/dizione.

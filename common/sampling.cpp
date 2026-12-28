@@ -771,8 +771,8 @@ static llama_token common_sampler_sample_impl(struct common_sampler * gsmpl, str
         }
     }
 
-    // the reasoning budget changes logits only while forcing, the grammar only when applied first
-    const bool use_top_k = common_reasoning_budget_get_state(rbudget) != REASONING_BUDGET_FORCING &&
+    // the reasoning budget changes logits while forcing or suppressing start tags, the grammar only when applied first
+    const bool use_top_k = !common_reasoning_budget_active(rbudget) &&
                            !(grammar_first && grammar_should_apply(gsmpl));
 
     gsmpl->set_logits(ctx, idx, use_top_k ? gsmpl->k_first : 0);

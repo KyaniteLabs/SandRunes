@@ -46,7 +46,7 @@ Checked automatically by `tools/sandrune/preflight_check.py` (`Closes #291`).
 | `SANDRUNE_RESULT_CACHE_MAX_MIB` | `tools/server/server-context.cpp` | SV-10 total payload byte budget in MiB (`64`, `1..65536`); invalid values fail closed with the cache disabled |
 | `SANDRUNE_RESULT_CACHE_MAX_VALUE_KIB` | `tools/server/server-context.cpp` | SV-10 per-entry payload cap in KiB (`2048`, `1..65536`) |
 | `SANDRUNE_ROUTING_POLICY` | `tools/sandrune/sandrune` | Opt-in routing policy JSON path (or `'auto'` for `~/.config/sandrune/routing_policy.json`) |
-| `SANDRUNE_SELF_SPEC` | `common/common.cpp` | Enable self-speculative drafting (auto-selects Dory 2.0 `loop_draft` when `n_loops >= 2`, `0` or `1`, fail-closed; proposed auto-enable by the unreleased `sandrunes serve` SV-13 candidate for `dory2` when no external drafter is set) |
+| `SANDRUNE_SELF_SPEC` | `common/common.cpp` | Enable self-speculative drafting (opt-in via `--self-spec` or `SANDRUNE_SELF_SPEC=1`; auto-selects Dory 2.0 `loop_draft` when `n_loops >= 2`, `0` or `1`, fail-closed; not auto-enabled by default due to `-3.4%..-15.8%` decode and `-30%` prefill slowdown on Pascal `sm_61` and Intel `Vulkan0`) |
 | `SANDRUNE_SPEC_PROMPT_VIEW` | `tools/server/server-context.cpp` | Zero-copy borrowed prompt view for text-only speculative drafting (default ON; set `0` to force per-round copy) |
 | `SANDRUNE_TARGET_VOCAB_LIMIT` | `src/llama-graph.cpp` | Lossless target LM-head vocabulary tail cap (QT-14) |
 | `SANDRUNE_VIT_TOKEN_MERGE_STRIDE` | `tools/mtmd/mtmd-graph.cpp` | ViT spatial token-merge stride for multimodal prefill (KE-13) |

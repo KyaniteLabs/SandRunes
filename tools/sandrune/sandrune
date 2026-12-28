@@ -3516,7 +3516,7 @@ def cmd_serve(args):
     if recipe_mode == "off" and not getattr(args, "no_autoconfig", False):
         try:
             _ac_plan = _load_planner_module("autoconfig_serve").autoconfig_serve(
-                model_path, safe_budget_override_gib=float(mem_high) if nvidia_vram else safe_serve_budget,
+                model_path, safe_budget_override_gib=safe_serve_budget,
                 is_metal=metal_device, is_cpu_only=is_cpu_only, ctx=args.ctx, parallel=levers["parallel"],
                 kv_type=effective_kv_type, host_bind=host, port=args.port, ubatch=levers["ubatch"],
                 draft_enabled=draft_path is not None, draft_disabled=draft_disabled,

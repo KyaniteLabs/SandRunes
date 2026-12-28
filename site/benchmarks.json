@@ -1,7 +1,7 @@
 {
   "schema": "sandrune.public_benchmarks.v1",
   "version": "0.10.3",
-  "updated": "2026-12-24",
+  "updated": "2026-12-28",
   "dory2_elastic_recurrence": [
     {
       "platform": "Apple M4",
@@ -349,5 +349,234 @@
       "repeat_penalty": 1.0,
       "source": "nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16 README"
     }
-  ]
+  ],
+  "v1_rc_multivendor_mvssb": {
+    "candidate_commit": "91be8fb913d9d788613fb1387057a9ef3386ea02",
+    "patch_set": "25-file pre-v1.0 remediation set (version held at 0.10.3)",
+    "methodology": "N=12 cold-launch paired ABBA/ABCCBA (-r 1), 5000 bootstrap resamples (seed 20261227), exact doubled-rank DP two-sided Wilcoxon, Holm-Bonferroni within arena family",
+    "rows": [
+      {
+        "arena": "l40s_sm89",
+        "model": "Inkling-2-Mini",
+        "surface": "llama-bench_s1",
+        "metric": "pp2048",
+        "control_label": "v0.10.3",
+        "control": 3108.84,
+        "candidate": 5101.33,
+        "ratio": 1.6366,
+        "p_holm": 0.003904,
+        "notes": "0.9928x vs stock (5124.60, p_holm=0.127930, parity restored)"
+      },
+      {
+        "arena": "l40s_sm89",
+        "model": "Inkling-2-Mini",
+        "surface": "llama-bench_s1",
+        "metric": "tg256",
+        "control_label": "v0.10.3",
+        "control": 87.37,
+        "candidate": 110.64,
+        "ratio": 1.2674,
+        "p_holm": 0.003904,
+        "notes": "0.9992x vs stock (110.68, p_holm=0.569336, parity restored)"
+      },
+      {
+        "arena": "l40s_sm89",
+        "model": "Inkling-2-Mini",
+        "surface": "llama-server_s2",
+        "metric": "pp_tg",
+        "control_label": "v0.10.3",
+        "control": 81.78,
+        "candidate": 103.68,
+        "ratio": 1.2678,
+        "p_holm": null,
+        "notes": "ok=True, pp=338.16 vs stock 325.44 / tg=103.24, 17811 vs 44553 MiB, 0 chat loops"
+      },
+      {
+        "arena": "l40s_sm89",
+        "model": "Qwen4-35B-A3B-Q4_K_M",
+        "surface": "llama-bench_s1",
+        "metric": "pp2048",
+        "control_label": "v0.10.3",
+        "control": 5032.44,
+        "candidate": 6316.98,
+        "ratio": 1.2544,
+        "p_holm": 0.007323,
+        "notes": "1.1297x vs stock (5613.84, 12/12); s1 arm_util inconclusive (query > 0.5s)"
+      },
+      {
+        "arena": "l40s_sm89",
+        "model": "Qwen4-35B-A3B-Q4_K_M",
+        "surface": "llama-bench_s1",
+        "metric": "tg384",
+        "control_label": "v0.10.3",
+        "control": 123.73,
+        "candidate": 120.23,
+        "ratio": 0.9722,
+        "p_holm": 0.003904,
+        "notes": "Honest residual: 0.9362x vs stock (128.42, 0/12)"
+      },
+      {
+        "arena": "l40s_sm89",
+        "model": "Qwen4-35B-A3B-Q4_K_M",
+        "surface": "llama-server_s2",
+        "metric": "tg",
+        "control_label": "v0.10.3",
+        "control": 107.8,
+        "candidate": 116.84,
+        "ratio": 1.0839,
+        "p_holm": null,
+        "notes": "ok=True, 68.52% util, beats stock 112.37 tg (23377 vs 44539 MiB, draft=1191)"
+      },
+      {
+        "arena": "l40s_sm89",
+        "model": "Qwen4-35B-A3B-Q4_K_M",
+        "surface": "oecp_kv_splice",
+        "metric": "4k_mem_ms",
+        "control_label": "cold_ms",
+        "control": 481.97,
+        "candidate": 33.35,
+        "ratio": 14.45,
+        "p_holm": null,
+        "notes": "1K mem 5.33x, file 5.01x/12.09x, 0 logit diff, UDS ping 19.80 us"
+      },
+      {
+        "arena": "t4x2_sm75",
+        "model": "LFM3-1.7B-Q4_K_M",
+        "surface": "oecp_kv_splice",
+        "metric": "4k_mem_ms",
+        "control_label": "cold_ms",
+        "control": 830.58,
+        "candidate": 19.05,
+        "ratio": 43.59,
+        "p_holm": null,
+        "notes": "1K mem 17.80x (0 diff), 4K diff 0.163672, UDS ping 14.00 us, 6/6 dual-GPU canaries; A14 FITQ fix verified offline"
+      },
+      {
+        "arena": "gtx1060_sm61",
+        "model": "LFM3-1.7B-Q4_K_M",
+        "surface": "llama-bench",
+        "metric": "pp512",
+        "control_label": "v0.10.3",
+        "control": 1736.5044,
+        "candidate": 1846.7597,
+        "ratio": 1.06199,
+        "p_holm": 0.000976,
+        "notes": "12/12 wins, mul_mat_vec_q4_k_f32_pascal_2d"
+      },
+      {
+        "arena": "gtx1060_sm61",
+        "model": "LFM3-1.7B-Q4_K_M",
+        "surface": "llama-bench",
+        "metric": "tg64",
+        "control_label": "v0.10.3",
+        "control": 86.435,
+        "candidate": 91.5494,
+        "ratio": 1.05908,
+        "p_holm": 0.000976,
+        "notes": "12/12 wins (+5.91% vs v0.10.3, +10.73% vs pre-Pascal-2D 82.68, +9.44% vs unpatched 91be8fb9 83.65), MUL_MAT 3220/3220 (30/30 offset_a>=1)"
+      },
+      {
+        "arena": "m1_pro_honeykrisp_0x6f",
+        "model": "Qwen4-35B-A3B-IQ1_S",
+        "surface": "llama-bench",
+        "metric": "pp512",
+        "control_label": "v0.10.3",
+        "control": 141.193,
+        "candidate": 191.2777,
+        "ratio": 1.35789,
+        "p_holm": 0.000976,
+        "notes": "12/12, native 8x8 GDN coopmat, no env workaround"
+      },
+      {
+        "arena": "m1_pro_honeykrisp_0x6f",
+        "model": "Qwen4-35B-A3B-IQ1_S",
+        "surface": "llama-bench",
+        "metric": "tg64",
+        "control_label": "v0.10.3",
+        "control": 18.2885,
+        "candidate": 19.9203,
+        "ratio": 1.08355,
+        "p_holm": 0.000976,
+        "notes": "12/12, server eff 1.14802x, 0 loops"
+      },
+      {
+        "arena": "m1_pro_honeykrisp_0x6f",
+        "model": "Inkling-2-Mini-M4-v2",
+        "surface": "llama-bench_v2",
+        "metric": "pp512",
+        "control_label": "stock_525dba5",
+        "control": 66.8471,
+        "candidate": 79.8601,
+        "ratio": 1.19487,
+        "p_holm": 0.000976,
+        "notes": "12/12, inkling2_tensor_on_cuda"
+      },
+      {
+        "arena": "m1_pro_honeykrisp_0x6f",
+        "model": "Inkling-2-Mini-M4-v2",
+        "surface": "llama-bench_v2",
+        "metric": "tg64",
+        "control_label": "stock_525dba5",
+        "control": 8.8422,
+        "candidate": 10.8571,
+        "ratio": 1.22686,
+        "p_holm": 0.000976,
+        "notes": "12/12, 1.00052x vs 91be8fb9 (+3.39% vs v1); chat eff 1.21535x, TTFT 0.46363x, 0/12 loops"
+      },
+      {
+        "arena": "rdna2_handheld_radv",
+        "model": "Inkling-2-Mini-M4-v2",
+        "surface": "llama-bench_v2",
+        "metric": "tg64",
+        "control_label": "91be8fb9",
+        "control": 18.3048,
+        "candidate": 18.3083,
+        "ratio": 1.00012,
+        "p_holm": 0.583984,
+        "notes": "Cured v1 -1.58% dip (8/12 wins, exact DP p=0.291992); 0/24 chat loops"
+      },
+      {
+        "arena": "m4_mini_metal",
+        "model": "Qwen4-35B-A3B-REAP-E176",
+        "surface": "llama-server_ple",
+        "metric": "chat_256_predicted_tps",
+        "control_label": "v0.10.3",
+        "control": 28.7118,
+        "candidate": 29.3257,
+        "ratio": 1.01754,
+        "p_holm": 0.026855,
+        "notes": "0 loops; qwen4exp B0==B1 flat; honest SSE residual -3.0% pp / -3.4% warm tg / -8.4% cold64"
+      },
+      {
+        "arena": "jetson_orin_nano_sm87",
+        "model": "LFM3-1.7B-Q4_K_M",
+        "surface": "llama-bench_novmm",
+        "metric": "pp512",
+        "control_label": "v0.10.3",
+        "control": 1422.9787,
+        "candidate": 1417.2226,
+        "ratio": 0.992614,
+        "p_holm": 0.092285,
+        "notes": "0 OOMs, SIGMOID 29/29, MUL_MAT 3220/3220 (30/30 offset_a>=1), MUL_MAT_ID 1173/1173"
+      },
+      {
+        "arena": "jetson_orin_nano_sm87",
+        "model": "LFM3-1.7B-Q4_K_M",
+        "surface": "llama-bench_novmm",
+        "metric": "tg64",
+        "control_label": "v0.10.3",
+        "control": 37.8957,
+        "candidate": 40.0637,
+        "ratio": 1.057986,
+        "p_holm": 0.000976,
+        "notes": "12/12 wins (+5.80%, exact Wilcoxon p=0.000488); Pascal-2D kernel compiles to NO_DEVICE_CODE on sm_87"
+      }
+    ],
+    "honest_residuals": [
+      "L40S s1_qwen4_35b_q4km tg384: 0.9722x vs v0.10.3 / 0.9362x vs stock (s2 server head beats both at 116.84 tg)",
+      "L40S wide_selfforge_q4km remediated run skipped below credit floor (pre-fix 91be8fb9 receipt preserved)",
+      "Mac Mini M4 REAP-E176 + --ple SSE residual (-3.0% pp / -3.4% warm tg / -8.4% cold64) traced to 5403262..91be8fb9",
+      "Kaggle T4x2 v4 live re-push optional (A14 FITQ GGUF v3 fix verified offline and on real LFM3 headers)"
+    ]
+  }
 }

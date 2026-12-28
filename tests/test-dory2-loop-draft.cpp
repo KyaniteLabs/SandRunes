@@ -310,9 +310,12 @@ std::vector<float> decode_partitioned_logits(
     return std::vector<float>(logits, logits + k_n_vocab);
 }
 
-void run_parity_for_mode(const char * cache_mode, bool cpu_only) {
+void run_parity_for_mode(const char * cache_mode, bool cpu_only, int n_max = 3) {
     const bool is_last_loop = (std::strcmp(cache_mode, "last_loop") == 0);
-    const std::string tag = std::string(cache_mode) + (cpu_only ? "/cpu" : "/default");
+    // On Ampere+ CUDA (mmvf.cu), F32 matmul uses IEEE FP32 MMVF for ne11 <= 3
+    // (1-token RECORD_DRAFT and k=2 verify) and TF32 MMF for ne11 >= 4 (k=3 verify).
+    const float cross_batch_tol = (cpu_only || n_max <= 2) ? 1e-4f : 1e-2f;
+    const std::string tag = std::string(cache_mode) + (cpu_only ? "/cpu" : "/default") + "/k" + std::to_string(n_max);
     auto gguf = build_dory2_gguf(4, cache_mode);
     auto model_ref = make_model(gguf.get(), cpu_only, 42u);
     auto model_spec = make_model(gguf.get(), cpu_only, 42u);
@@ -331,7 +334,7 @@ void run_parity_for_mode(const char * cache_mode, bool cpu_only) {
 
     common_params_speculative sparams;
     sparams.types = { COMMON_SPECULATIVE_TYPE_DRAFT_LOOP };
-    sparams.draft.n_max = 3;
+    sparams.draft.n_max = n_max;
     sparams.draft.n_min = 1;
     sparams.draft.p_min = 0.0f;
     sparams.draft.p_cum_min = 0.0f;
@@ -427,7 +430,7 @@ void run_parity_for_mode(const char * cache_mode, bool cpu_only) {
             llama_tokens draft;
             auto & dp = common_speculative_get_draft_params(spec.get(), 0);
             dp.drafting = true;
-            dp.n_max = std::min(3, n_gen - static_cast<int>(generated.size()));
+            dp.n_max = std::min(n_max, n_gen - static_cast<int>(generated.size()));
             dp.pos0 = pos_anchor;
             dp.id_last = id_anchor;
             dp.prompt = &spec_seq;
@@ -549,7 +552,7 @@ void run_parity_for_mode(const char * cache_mode, bool cpu_only) {
     } else {
         check_true(spec_seq == ref_seq, ("greedy token parity " + tag).c_str());
     }
-    check_true(worst_diff < 1e-4f, ("logit max_abs_diff < 1e-4 " + tag).c_str());
+    check_true(worst_diff < cross_batch_tol, ("logit max_abs_diff < cross_batch_tol " + tag).c_str());
     const uint64_t skips = llama_dory2_get_input_block_skips(ctx_tgt.get());
     check_true(skips > 0, ("input block skips > 0 " + tag).c_str());
 
@@ -580,7 +583,7 @@ void run_parity_for_mode(const char * cache_mode, bool cpu_only) {
         llama_tokens draft;
         auto & dp = common_speculative_get_draft_params(spec.get(), 0);
         dp.drafting = true;
-        dp.n_max = 3;
+        dp.n_max = n_max;
         dp.pos0 = static_cast<llama_pos>(prompt.size());
         dp.id_last = 2;
         dp.prompt = &prompt;
@@ -634,7 +637,7 @@ void run_parity_for_mode(const char * cache_mode, bool cpu_only) {
         llama_tokens draft;
         auto & dp = common_speculative_get_draft_params(spec.get(), 0);
         dp.drafting = true;
-        dp.n_max = 3;
+        dp.n_max = n_max;
         dp.pos0 = static_cast<llama_pos>(prompt.size());
         dp.id_last = 2;
         dp.prompt = &prompt;
@@ -666,7 +669,7 @@ void run_parity_for_mode(const char * cache_mode, bool cpu_only) {
         const float * got_lg = llama_get_logits_ith(ctx_tgt.get(), 0);
         const float * ref_lg = llama_get_logits_ith(ctx_ref.get(), 0);
         const float d = max_abs_diff(got_lg, ref_lg, k_n_vocab);
-        check_true(d < 1e-4f, ("no-rollback 100%-accept GDN state parity " + tag).c_str());
+        check_true(d < cross_batch_tol, ("no-rollback 100%-accept GDN state parity " + tag).c_str());
     }
 }
 
@@ -743,10 +746,12 @@ int main() {
     ggml_backend_load_all();
     llama_backend_init();
 
-    run_parity_for_mode("per_loop", true);
-    run_parity_for_mode("last_loop", true);
-    run_parity_for_mode("per_loop", false);
-    run_parity_for_mode("last_loop", false);
+    run_parity_for_mode("per_loop", true, 3);
+    run_parity_for_mode("last_loop", true, 3);
+    run_parity_for_mode("per_loop", false, 2);
+    run_parity_for_mode("last_loop", false, 2);
+    run_parity_for_mode("per_loop", false, 3);
+    run_parity_for_mode("last_loop", false, 3);
     run_fail_closed_checks();
 
     llama_backend_free();

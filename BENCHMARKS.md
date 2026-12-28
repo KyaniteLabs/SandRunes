@@ -10,7 +10,7 @@
 
 ## `v0.10.3` Elastic Latent Recurrence: NVIDIA Dory 2.0 4B Receipts (December 2026)
 
-Uncontended live silicon measurements for `Xylolabs/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF` (`Q4_K_M`, `2.503 GiB`, `52` physical layers: `14` input / `24` recurrent / `14` output, expanding to `124` effective layers at `k=4`) at `8192` context, `f16` KV cache, FlashAttention enabled, and `0` competing GPU compute processes.
+Uncontended live silicon measurements for `NVIDIA-Nemotron-Labs-Dory2.0-4B` (`Q4_K_M`, quantized by `Xylolabs`, `2.503 GiB`, `52` physical layers: `14` input / `24` recurrent / `14` output, expanding to `124` effective layers at `k=4`) at `8192` context, `f16` KV cache, FlashAttention enabled, and `0` competing GPU compute processes.
 
 | Platform & Backend | Loops `k` | KV Mode | Compute / Peak FB (MiB) | Mean / Peak SM | Peak Mem BW | Prefill (`2437` tok) | Decode (`tok/s`) | Notes |
 | :--- | :---: | :---: | ---: | ---: | ---: | ---: | ---: | :--- |
@@ -37,6 +37,31 @@ Every row below ran uncontended (standing server stopped, zero competing GPU pro
 | **AMD Custom APU 0405 (`16 GiB`, RDNA2 `RADV`)** | `Inkling-2-Mini-M4-v2` `pp256` (`-ub 512` vs `128`) | `49.335 +- 0.027` t/s | **`51.920 +- 0.009` t/s** | **`+5.24%`** (`[+2.540, +2.629]`, `4/4`) | Same binary |
 | **Apple M1 Pro (`16 GiB`, Honeykrisp `0x6f`)** | `Cascade-3-30B-A3B` `tg64` (`iq2xs_shmem_grid=0`) | `29.465 +- 0.085` t/s | **`29.671 +- 0.086` t/s** | **`+0.70%`** (`[+0.125, +0.286]`, `10/11`) | `MUL_MAT_ID 1364/1364`, `FA 6269/6269`, `SSM_SCAN 47/47` |
 | **Apple M1 Pro (`16 GiB`, Honeykrisp `0x6f`)** | `MUL_MAT_ID iq2_xs n=4` (`m=768,k=2048,E=128,k_used=8`) | `620.47 us` (`162.2 GF`) | **`337.77 us` (`298.0 GF`)** | **`1.84x`** (`MMID_BATCH` exclusion) | `MUL_MAT_ID 1364/1364` |
+
+---
+
+## Late-December 2026 Pre-`v1.0` Multi-Vendor Paired `N=12` Verification (`v0.10.3` Line)
+
+Every row below compares the patched `v0.10.3` pre-`v1.0` candidate (`91be8fb9` + 25-file remediation set; manifests strictly `0.10.3`) against `v0.10.3` (`5403262`), upstream `stock` (`a08d6ab7` CUDA / `525dba5` Honeykrisp), or unpatched `91be8fb9` using cold-launch `N=12` paired `ABBA`/`ABCCBA` (`-r 1`, `5,000` bootstrap resamples at seed `20261227`, exact two-sided Wilcoxon signed-rank, Holm-Bonferroni within arena family).
+
+| Platform & Backend | Workload | Control | Patched Candidate | Ratio (`p_holm`) | Notes |
+| :--- | :--- | ---: | ---: | :--- | :--- |
+| **NVIDIA L40S (`48 GiB`, CUDA `sm_89`)** | `Inkling-2-Mini` `pp2048` / `tg256` (`s1`) | `3,108.84` / `87.37` (`v0.10.3`) | **`5,101.33` / `110.64`** | **`1.6366x` / `1.2674x`** (`0.003904`) | `0.9928x` / `0.9992x` vs `stock` (`5,124.60` / `110.68`, parity); `8/8` gates incl. `odd_offset 13/13` |
+| **NVIDIA L40S (`48 GiB`, CUDA `sm_89`)** | `Inkling-2-Mini` zero-flag server (`s2`) | `302.44` / `81.78` (`v0.10.3`) | **`338.16` / `103.68`** | `ok=True`, `85.54%` util | Beats `stock` (`325.44`/`103.24`); `17,811` vs `44,553 MiB`; `0` chat loops |
+| **NVIDIA L40S (`48 GiB`, CUDA `sm_89`)** | `Qwen4-35B-A3B Q4_K_M` `pp2048` / `tg384` (`s1`) | `5,032.44` / `123.73` (`v0.10.3`) | **`6,316.98`** / `120.23` | **`1.2544x`** / `0.9722x` (`0.007323` / `0.003904`) | `1.1297x pp` / `0.9362x tg` vs `stock` (honest `s1 tg` residual; `s1` `arm_util` inconclusive) |
+| **NVIDIA L40S (`48 GiB`, CUDA `sm_89`)** | `Qwen4-35B-A3B Q4_K_M` zero-flag server (`s2`) | `430.72` / `107.80` (`v0.10.3`) | **`448.35` / `116.84`** | `ok=True`, `68.52%` util | Beats `stock` `112.37 tg` (`23,377` vs `44,539 MiB`, `draft=1191`) |
+| **NVIDIA L40S (`48 GiB`, CUDA `sm_89`)** | `Qwen4-35B-A3B` OECP KV splice `1K` / `4K` | `128.69` / `481.97 ms` cold | **`24.14` / `33.35 ms`** mem | **`5.33x` / `14.45x`** | File `5.01x` / `12.09x`, `0` logit diff, UDS ping `19.80 us` |
+| **NVIDIA Tesla `T4x2` (`sm_75`)** | `LFM3-1.7B` OECP KV splice `1K` / `4K` | `201.26` / `830.58 ms` cold | **`11.31` / `19.05 ms`** mem | **`17.80x` / `43.59x`** | File `15.46x` / `30.26x`; `6/6` dual-GPU canaries; `A14` FITQ GGUF v3 fixed offline |
+| **NVIDIA GTX 1060 (`6 GiB`, CUDA `sm_61`)** | `LFM3-1.7B Q4_K_M` `pp512` / `tg64` | `1,736.50` / `86.44` (`v0.10.3`) | **`1,846.76` / `91.55`** | **`1.06199x` / `1.05908x`** (`0.000976`) | `mul_mat_vec_q4_k_f32_pascal_2d`: `+5.91%` vs `v0.10.3`, `+10.73%` vs pre-Pascal-2D `82.68`, `MUL_MAT 3220/3220` |
+| **NVIDIA GTX 1060 (`6 GiB`, CUDA `sm_61`)** | `Dory 2.0-4B` zero-flag (`A9`, `N=6`) | `108.39` / `12.95` (`SELF_SPEC=1`) | **`159.88` / `17.44`** | **`+44.60% pp` / `+34.51% tg`** | vs `v0.10.3`: `143.70/17.21 -> 155.74/17.28` (`+6.60%/+0.36%`, `6/6`) |
+| **Intel UHD Graphics (`CML GT2`, `Vulkan0`)** | `Dory 2.0-4B` zero-flag (`A9`, `N=6`) | `4.51` / `0.81` (`SELF_SPEC=1`) | **`6.44` / `1.27`** | **`+42.80% pp` / `+57.68% tg`** | `SIGMOID 29/29`, `MUL_MAT 3203/3203`; parity vs `v0.10.3` (`-0.57%/-0.46%`) |
+| **Apple M1 Pro (`15.6 GiB`, Honeykrisp `0x6f`)** | `Qwen4-35B-A3B` `pp512` / `tg64` (native `8x8`) | `141.19` / `18.29` (`v0.10.3`) | **`191.28` / `19.92`** | **`1.35789x` / `1.08355x`** (`0.000976`) | No env workaround; server `eff` `1.14802x` vs `v0.10.3`, `0` loops |
+| **Apple M1 Pro (`15.6 GiB`, Honeykrisp `0x6f`)** | `Inkling-2-Mini` v2 `pp512` / `tg64` | `66.85` / `8.84` (`stock`) | **`79.86` / `10.86`** | **`1.19487x` / `1.22686x`** (`0.000976`) | `1.00052x` vs `91be8fb9`; chat `eff` `1.21535x`, `TTFT` `0.46363x`, `0/12` loops |
+| **AMD RDNA2 Handheld (`14 GiB`, `RADV`)** | `Inkling-2-Mini` v2 `pp512` / `tg64` | `66.13` / `18.3048` (`91be8fb9`) | `66.09` / **`18.3083`** | `0.99932x` / **`1.00012x`** (`0.583984`) | Cured v1 `-1.58%` dip (`8/12` wins, `p=0.291992`); `0/24` chat loops |
+| **Apple M4 Mini (`16 GiB`, Metal `MTL0`)** | `Qwen4-REAP-E176` + `--ple` `chat_256` | `28.71` (`v0.10.3`) | **`29.33`** | **`1.01754x`** (`0.026855`) | `0` loops (`budget=1024` & `0/16`); `qwen4exp` `B0==B1`; honest SSE `-3.0%/-3.4%` residual |
+| **NVIDIA Jetson Orin Nano (`sm_87`, `NO_VMM`)** | `LFM3-1.7B Q4_K_M` `pp512` / `tg64` | `1,422.98` / `37.90` (`v0.10.3`) | `1,417.22` / **`40.06`** | `0.99261x` / **`1.05799x`** (`0.092285` / `0.000976`) | `12/12` `tg64` wins (`p=0.000488`), `0` OOMs, `MUL_MAT 3220/3220` (`30/30` `offset_a>=1`), `MUL_MAT_ID 1173/1173` |
+
+- **Honest residuals:** `L40S` `s1_qwen4_35b_q4km` `tg384` trails `v0.10.3` by `-2.78%` and `stock` by `-6.38%` (while `s2` server `head` leads both); `L40S` `wide_selfforge_q4km` remediated run was skipped below the credit floor (pre-fix `91be8fb9` receipt kept); Mac Mini M4 `REAP-E176` retains `-3.0% pp / -3.4%` warm SSE `tg` / `-8.4%` cold first-64-token warmup traced to earlier `5403262..91be8fb9` commits; `T4x2` `fitq2_native` `A14` fix is verified offline and on real `LFM3` headers (optional live v4 re-push not run).
 
 ---
 

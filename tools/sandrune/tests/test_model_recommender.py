@@ -210,6 +210,8 @@ class TestModelRecommender(unittest.TestCase):
             ("Cascade-3-30B-A3B-XS-IQ4NL-IQ2XS.gguf", {}, ("temp", "top_p", "top_k", "min_p", "repeat_penalty", "reasoning"), (1.0, 0.95, 64, 0.0, 1.0, "on")),
             ("Cascade-3-30B-A3B-XS-IQ4NL-IQ2XS.gguf", {"mode": "official"}, ("temp", "top_p", "top_k", "min_p", "repeat_penalty", "reasoning"), (1.0, 0.95, 0, 0.0, 1.0, "on")),
             ("Nemotron-Labs-Cascade-3-30B-A3B.gguf", {"mode": "instruct"}, ("temp", "top_p", "top_k", "min_p", "reasoning"), (1.0, 0.95, 64, 0.0, "off")),
+            ("Inkling-2-Mini-Q2_K.gguf", {}, ("temp", "top_p", "top_k", "min_p", "presence_penalty", "repeat_penalty"), (1.0, 1.0, 0, 0.0, 0.0, 1.0)),
+            ("Inkling-2-Mini-Q2_K.gguf", {"mode": "thinking"}, ("temp", "top_p", "top_k", "min_p", "presence_penalty", "repeat_penalty", "reasoning"), (1.0, 1.0, 0, 0.0, 0.0, 1.0, "on")),
         ):
             sp = mr.lookup_sampling_profile(fam, **kw)
             self.assertEqual(tuple(getattr(sp, a) for a in attrs), expected, (fam, kw))

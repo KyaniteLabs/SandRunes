@@ -150,7 +150,17 @@ if args.use_f32:
 
 vision_config = SiglipVisionConfig(**v_hparams)
 model = SiglipVisionModel(vision_config)
-model.load_state_dict(torch.load(os.path.join(dir_model, "glm.clip")))
+raw_sd = torch.load(os.path.join(dir_model, "glm.clip"), map_location="cpu")
+if hasattr(model, "vision_model"):
+    if not any(key.startswith("vision_model.") for key in raw_sd):
+        raw_sd = {f"vision_model.{key}": val for key, val in raw_sd.items()}
+else:
+    # transformers 5.x flattened SiglipVisionModel onto root.
+    raw_sd = {
+        key.removeprefix("vision_model.") if key.startswith("vision_model.") else key: val
+        for key, val in raw_sd.items()
+    }
+model.load_state_dict(raw_sd)
 
 fname_middle = None
 has_text_encoder = False
@@ -237,6 +247,22 @@ if has_glm_projector:
 
 state_dict = model.state_dict()  # pyright: ignore[reportAttributeAccessIssue]
 for name, data in state_dict.items():
+    if (
+        not hasattr(model, "vision_model")
+        and not name.startswith((
+            "vision_model.",
+            "text_model.",
+            "visual_projection",
+            "text_projection",
+            "logit_scale",
+            "multi_modal_projector",
+            "mm_projector",
+            "model.mm_projector",
+            "image_newline",
+        ))
+    ):
+        # Restore vision_model. prefix so skip rules and GGUF names match transformers 4.x.
+        name = f"vision_model.{name}"
     if should_skip_tensor(name, has_text_encoder, has_vision_encoder, has_glm_projector):
         # we don't need this
         print(f"skipping parameter: {name}")

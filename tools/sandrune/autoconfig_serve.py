@@ -31,6 +31,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import shutil
 import subprocess
 import sys
 from typing import Any, Sequence
@@ -162,7 +163,31 @@ def _detect_linux_silicon(arch: str, ram_gib: float) -> tuple[str, str, str, flo
             intel_is_uma = not Path("/sys/class/drm/card0/device/mem_info_vram_total").is_file()
             return ("intel", f"intel_linux_{int(round(ram_gib))}g", f"Intel Graphics Linux {arch} {ram_gib:.0f} GiB", 64.0, intel_is_uma)
 
+    if Path("/proc/driver/nvidia/gpus").is_dir() or Path("/dev/nvidiactl").exists() or Path("/dev/nvidia0").exists():
+        return ("nvidia", f"nvidia_linux_{int(round(ram_gib))}g", f"NVIDIA Linux {arch} {ram_gib:.0f} GiB", 240.0, False)
+
     return ("unknown", f"generic_linux_{arch}_{int(round(ram_gib))}g", f"Generic linux {arch} {ram_gib:.0f} GiB", 50.0, False)
+
+
+def _detect_nvidia_vram_gib() -> float | None:
+    """Best-effort total VRAM probe via nvidia-smi for headless NVIDIA containers."""
+    smi = shutil.which("nvidia-smi")
+    if not smi:
+        return None
+    try:
+        out = subprocess.check_output(
+            [smi, "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+            text=True,
+            timeout=2,
+            stderr=subprocess.DEVNULL,
+        )
+        vals = [float(ln.strip()) for ln in out.splitlines() if ln.strip()]
+        vals = [v for v in vals if math.isfinite(v) and v > 0.0]
+        if not vals:
+            return None
+        return round(max(vals) / 1024.0, 2)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
 
 
 def _detect_darwin_apple_chip() -> tuple[str, float]:
@@ -222,11 +247,15 @@ def probe_host_profile() -> HostProfile:
         bw_gbs = 50.0
         dev_id = f"generic_{os_name}_{arch}_{int(round(ram_gib))}g"
         is_uma = False
+    _nv_vram = _detect_nvidia_vram_gib() if (vendor == "nvidia" and not is_uma) else None
+    vram_gib = (
+        ram_gib if is_uma else (_nv_vram if (_nv_vram is not None and _nv_vram > 0.0) else min(ram_gib, 8.0))
+    )
     return HostProfile(
         device_id=dev_id,
         label=label,
         total_ram_gib=ram_gib,
-        vram_gib=ram_gib if is_uma else min(ram_gib, 8.0),
+        vram_gib=vram_gib,
         is_uma=is_uma,
         vendor=vendor,
         bw_gbs=bw_gbs,
@@ -853,6 +882,9 @@ def plan_sidecar_drafter(
                 continue
         elif m.spec_type not in expected_compat:
             continue
+        compat_ok, _compat_reason = drafter_catalog.is_drafter_gguf_tensor_compatible(d_meta, d_tensors, m.spec_type)
+        if not compat_ok:
+            continue
         d_vocab = 0
         for dt in d_tensors:
             if str(dt.get("name") or "") in (_LM_HEAD_NAMES | {"token_embd.weight"}):
@@ -1078,8 +1110,9 @@ def autoconfig_serve(
     # Lossless Zero-Flag defaults (opt out explicitly via env var = 0 or --no-autoconfig).
     env["SANDRUNE_RADIX_PREFIX"] = "1"
     env["SANDRUNE_RESULT_CACHE"] = "1"
-    if geom["arch"] == "dory2" and not draft_disabled and not effective_draft:
-        env["SANDRUNE_SELF_SPEC"] = "1"
+    # SANDRUNE_SELF_SPEC stays opt-in via --self-spec or SANDRUNE_SELF_SPEC=1:
+    # default-on loop_draft slowed Dory 2.0-4B -3.4%..-15.8% decode and -30% prefill
+    # on Pascal sm_61 and Intel Vulkan0 due to full prompt reset in ctx_dft.
     if geom["is_moe"] and qt05.get("offload_needed") and not is_cpu_only:
         env["SANDRUNE_MOE_PREFETCH"] = "1"
     # KENG v1 integrity/geometry is not a binding to the target model checkpoint.

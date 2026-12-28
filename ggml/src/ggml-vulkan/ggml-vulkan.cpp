@@ -1623,7 +1623,9 @@ static void ggml_vk_create_pipeline_func(vk_device& device, vk_pipeline& pipelin
 
     try {
         std::lock_guard<std::mutex> lock(device->pipeline_cache_mutex);
-        pipeline->pipeline = device->device.createComputePipeline(device->pipeline_cache, compute_pipeline_create_info).value;
+        auto res = device->device.createComputePipeline(device->pipeline_cache, compute_pipeline_create_info);
+        GGML_ASSERT(res.result == vk::Result::eSuccess && res.value);
+        pipeline->pipeline = res.value;
         if (device->pipeline_cache) {
             device->pipeline_cache_gen.fetch_add(1, std::memory_order_release);
         }
@@ -9232,8 +9234,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                     device->gdn_cm_f16_v = 32u;
                 }
             }
-        }
-        if (gdn_chunked && gdn_chunk16 && !device->pipeline_gated_delta_net_cm[0] && !device->pipeline_gated_delta_net_cm_f16[0] &&
+        } else if (gdn_chunked && gdn_chunk16 && !device->pipeline_gated_delta_net_cm[0] &&
             device->coopmat_support && device->coopmat_acc_f32_support &&
             device->coopmat_m == 8u && device->coopmat_n == 8u && device->coopmat_k == 8u && device->fp16 &&
             device->subgroup_arithmetic && device->subgroup_shuffle && device->subgroup_require_full_support) {

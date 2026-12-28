@@ -619,18 +619,30 @@ class TestServeRecipesAndCli(unittest.TestCase):
                 p_b256 = _ts.run_cli(["serve", str(self.model), "--alias", "zf", "--batch-size", "256", "--dry-run"], env={**clean_env, **env_base})
                 self.assertEqual(p_b256.returncode, 0, p_b256.stderr)
                 self.assertIn('"-ub" "256"', p_b256.stdout)
-                # 3. dory2 emits SANDRUNE_SELF_SPEC=1; suppressed by --spec-type none or --draft-model.
+                # 3. dory2 keeps SANDRUNE_SELF_SPEC opt-in (not auto-enabled); explicit --self-spec emits it.
                 dory_p = root / "Dory2-4B-Q4_K_M.gguf"
                 _write_gguf(dory_p, meta=[("general.architecture", 8, "dory2"), ("dory2.block_count", 4, 24), ("dory2.embedding_length", 4, 2048), ("dory2.attention.head_count", 4, 16), ("dory2.attention.head_count_kv", 4, 4), ("dory2.attention.key_length", 4, 128), ("dory2.attention.value_length", 4, 128)], tensors=[("blk.0.attn_q.weight", (16, 16), 1)])
                 p_dory = _ts.run_cli(["serve", str(dory_p), "--alias", "d2", "--dry-run"], env={**clean_env, **env_base})
                 self.assertEqual(p_dory.returncode, 0, p_dory.stderr)
-                self.assertIn("SANDRUNE_SELF_SPEC=1", p_dory.stdout)
+                self.assertNotIn("SANDRUNE_SELF_SPEC=1", p_dory.stdout)
+                p_dory_opt = _ts.run_cli(["serve", str(dory_p), "--alias", "d2", "--self-spec", "--dry-run"], env={**clean_env, **env_base})
+                self.assertEqual(p_dory_opt.returncode, 0, p_dory_opt.stderr)
+                self.assertIn("SANDRUNE_SELF_SPEC=1", p_dory_opt.stdout)
                 p_dory_off = _ts.run_cli(["serve", str(dory_p), "--alias", "d2", "--spec-type", "none", "--dry-run"], env={**clean_env, **env_base})
                 self.assertNotIn("SANDRUNE_SELF_SPEC=1", p_dory_off.stdout)
                 draft_p = root / "draft.gguf"
                 _write_gguf(draft_p, meta=[("general.architecture", 8, "dflash")], tensors=[("blk.0.attn_q.weight", (16, 16), 1)])
                 p_dory_dr = _ts.run_cli(["serve", str(dory_p), "--alias", "d2", "--draft-model", str(draft_p), "--dry-run"], env={**clean_env, **env_base})
                 self.assertNotIn("SANDRUNE_SELF_SPEC=1", p_dory_dr.stdout)
+                # 3b. Unsloth dflare/dspark_fuse export missing fc.weight and markov_w2.weight is skipped cleanly.
+                ink_dir = root / "ink_bad"
+                ink_dir.mkdir()
+                ink_p = ink_dir / "Inkling-2-Mini-UD-Q4_K_M.gguf"
+                _write_gguf(ink_p, meta=[("general.architecture", 8, "inkling2_loop"), ("inkling2_loop.block_count", 4, 24), ("inkling2_loop.embedding_length", 4, 2304), ("inkling2_loop.attention.head_count", 4, 16), ("inkling2_loop.attention.head_count_kv", 4, 8), ("inkling2_loop.attention.key_length", 4, 128), ("inkling2_loop.attention.value_length", 4, 128)], tensors=[("blk.0.attn_q.weight", (16, 16), 1), ("output.weight", (2304, 201024), 1)])
+                bad_ds = ink_dir / "dspark-Inkling-2-Mini-BF16.gguf"
+                _write_gguf(bad_ds, meta=[("general.architecture", 8, "dflash")], tensors=[("dspark_fuse.weight", (4, 4), 0), ("blk.0.dflare_norm.weight", (2304,), 0), ("markov_w1.weight", (256, 201024), 30), ("blk.0.attn_q.weight", (2304, 3072), 30)])
+                bad_res = ac.plan_sidecar_drafter({"arch": "inkling2_loop", "vocab": 201024, "is_moe": True, "model_gib": 8.5, "expert_gib": 5.0}, ink_p, safe_budget_gib=24.0, kv_gib=0.5, host_mem_bw_gbs=500.0)
+                self.assertFalse(bad_res["detected"])
                 # 4. A nearby sidecar must not leak into a different target.
                 import struct
                 keng_p = dory_p.with_suffix(".keng")
@@ -777,6 +789,70 @@ class TestQt02AndP0Fixes(unittest.TestCase):
             self.assertAlmostEqual(rc.active_weight_gb(sp), ceil["dense_gb"] + ceil["moe_active_gb"] + ceil["lm_head_gb"], places=6)
             self.assertGreater(sp.lm_head_gib_estimate, 0.2)
             self.assertGreater(rc.active_weight_gb(sp), (sp.active_params_b * 1e9 * rc.model_bits_per_weight(sp) / 8.0) / rc.GB * 5.0)
+
+    def test_headless_nvidia_detection_and_dspark_attach(self) -> None:
+        import autoconfig_serve as ac
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            target = root / "Inkling-2-Mini-UD-Q4_K_M.gguf"
+            sidecar = root / "dspark-Inkling-2-Mini-BF16.gguf"
+            _write_gguf(
+                target,
+                meta=[
+                    ("general.architecture", 8, "inkling2_loop"),
+                    ("inkling2_loop.block_count", 4, 24),
+                    ("inkling2_loop.loop.start", 4, 6),
+                    ("inkling2_loop.loop.end", 4, 18),
+                    ("inkling2_loop.loop.count", 4, 3),
+                    ("inkling2_loop.embedding_length", 4, 2304),
+                    ("inkling2_loop.attention.head_count", 4, 16),
+                    ("inkling2_loop.attention.head_count_kv", 4, 8),
+                    ("inkling2_loop.attention.key_length", 4, 128),
+                    ("inkling2_loop.attention.value_length", 4, 128),
+                    ("inkling2_loop.attention.sliding_window", 4, 1024),
+                ],
+                tensors=[("blk.0.attn_q.weight", (2304, 2304), 12), ("token_embd.weight", (2304, 65536), 14)],
+            )
+            _write_gguf(
+                sidecar,
+                meta=[
+                    ("general.architecture", 8, "dflash"),
+                    ("dflash.block_size", 4, 4),
+                    ("dflash.sample_from_anchor", 7, True),
+                    ("dflash.has_confidence_head", 7, False),
+                ],
+                tensors=[("blk.0.attn_q.weight", (2304, 2304), 12)],
+            )
+            real_is_file = Path.is_file
+            real_exists = Path.exists
+            real_is_dir = Path.is_dir
+            with (
+                mock.patch.object(Path, "is_file", lambda self: False if str(self) == "/sys/class/drm/card0/device/vendor" else real_is_file(self)),
+                mock.patch.object(Path, "is_dir", lambda self: False if str(self) == "/proc/driver/nvidia/gpus" else real_is_dir(self)),
+                mock.patch.object(Path, "exists", lambda self: True if str(self) == "/dev/nvidiactl" else real_exists(self)),
+            ):
+                vendor, dev_id, _label, bw, is_uma = ac._detect_linux_silicon("x86_64", 64.0)
+            self.assertEqual(vendor, "nvidia")
+            self.assertTrue(dev_id.startswith("nvidia_linux_"))
+            self.assertEqual(bw, 240.0)
+            self.assertFalse(is_uma)
+            hp = ac.HostProfile(device_id=dev_id, label="L40S headless", total_ram_gib=64.0, vram_gib=48.0, is_uma=False, vendor=vendor, bw_gbs=bw, os_name="linux", arch="x86_64")
+            plan = ac.autoconfig_serve(target, host_profile=hp, safe_budget_override_gib=47.0, ctx=16384)
+            sd = plan["policies"]["sidecar_draft"]
+            self.assertTrue(sd["detected"], sd)
+            self.assertEqual(sd["spec_type"], "draft-dspark")
+            self.assertIn("--model-draft", sd["flags"])
+
+            # Discrete VRAM budget routes QT-05 -ot offload even when host RAM is much larger.
+            moe_big = root / "BigMoE-Discrete.gguf"
+            _write_gguf(
+                moe_big,
+                meta=MUSE_SERVE_META + [("muse_glimmer.expert_count", 4, 64)],
+                tensors=[("blk.0.ffn_gate_exps.weight", (4096, 4096, 64), 12), ("output.weight", (4096, 65536), 14)],
+            )
+            plan_ot = ac.autoconfig_serve(moe_big, host_profile=hp, safe_budget_override_gib=0.5, ctx=2048)
+            self.assertTrue(plan_ot["policies"]["qt05"]["offload_needed"])
+            self.assertIn("-ot", plan_ot["policies"]["qt05"]["flags"])
 
 
 if __name__ == "__main__":

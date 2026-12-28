@@ -44,6 +44,7 @@ Canonical documentation, driver RFC patches, `SandRunes-Evolve` kernel search, m
 - **[Mesa Honeykrisp `VK_KHR_cooperative_matrix` RFC (`MESA-HONEYKRISP-COOPMAT-RFC.md`)](MESA-HONEYKRISP-COOPMAT-RFC.md)** and **[13-file Patch (`mesa-honeykrisp-coopmat-rfc.patch`)](patches/mesa-honeykrisp-coopmat-rfc.patch)**: AGX `0x6f` hardware matrix architecture, Z3-proven 32-lane bijection, separate-prefix build guide, and `drm/asahi` Zero-Bounce UMA analysis.
 - **[Design System (`DESIGN-SYSTEM.md` / `DESIGN.md`)](../../DESIGN-SYSTEM.md)**: Canonical `v6.2` Pale Silica Dunes & Kyanite Photolithography contract across Web GUI, TUI, Waybar, Android, iOS/iPadOS, and `https://sandrunes.dev`.
 - **[Vulkan & Fusion Review Checklist (`REVIEW-CHECKLIST.md`)](REVIEW-CHECKLIST.md)**: Reviewer gates for custom Vulkan SoA storage layouts, graph fusions, and two-sided FP16 bounds.
+- **Planned `v1.1` Research Track (`HorizonKV`):** Evaluate `ashhart/HKV` (MIT) O(1) GPU/host KV paging to NVMe via direct I/O alongside [`server-kv-paged-offload.h`](../../tools/server/server-kv-paged-offload.h) and `SKVP` (`SANDRUNE_KV_POLICY`).
 
 ---
 
@@ -73,4 +74,4 @@ Canonical documentation, driver RFC patches, `SandRunes-Evolve` kernel search, m
 
 ## Credits
 
-SandRunes builds on `ggml-org/llama.cpp`, `PrismML` (`Q1_0` / `Bonsai`), Joshua Warren (`@joshuaswarren` - `joshuaswarren/neuralsplice` `OECP-1.0`, `XKV1`, `OCXL`/`cxl_shm`, `LayerSplice`, and prior Honeykrisp `coopmat`), `Morrowmake` (`Morrowmake/fitq` `v2.0.3`) & `mattbelli` (`mattbelli/ds41-flash-3x80gb`), NVIDIA Nemotron Labs / Shantanu Acharya (`shan18/llama.cpp` `#32765`/`#32766`, `arXiv:2610.12582`) & `Xylolabs` (`Dory 2.0`), `netlinux-ai` / `omacom/mesa` / `Asahi Linux`, `Prime Intellect` (`INTELLECT-4` / `Inkling-2-Mini` / `DSpark`), `MBZUAI Oryx` (`LoopedWSP`), `n4ze3m/dizione`, and `paradigma-inc/limite-violetto` / `Belluxx`. See [`NOTICE`](../../NOTICE) and [`HARDWARE.md`](HARDWARE.md#credits-and-ai-disclosure).
+SandRunes builds on `ggml-org/llama.cpp`, `PrismML` (`Q1_0` / `Bonsai`), Joshua Warren (`@joshuaswarren` - `joshuaswarren/neuralsplice` `OECP-1.0`, `XKV1`, `OCXL`/`cxl_shm`, `LayerSplice`, and prior Honeykrisp `coopmat`), `Morrowmake` (`Morrowmake/fitq` `v2.0.3`) & `mattbelli` (`mattbelli/ds41-flash-3x80gb`), NVIDIA Nemotron Labs / Shantanu Acharya (`shan18/llama.cpp` `#32765`/`#32766`, `arXiv:2610.12582`) (`Dory 2.0`), `netlinux-ai` / `omacom/mesa` / `Asahi Linux`, `Prime Intellect` (`INTELLECT-4` / `Inkling-2-Mini` / `DSpark`), `MBZUAI Oryx` (`LoopedWSP`), `n4ze3m/dizione`, and `paradigma-inc/limite-violetto` / `Belluxx`. See [`NOTICE`](../../NOTICE) and [`HARDWARE.md`](HARDWARE.md#credits-and-ai-disclosure).
