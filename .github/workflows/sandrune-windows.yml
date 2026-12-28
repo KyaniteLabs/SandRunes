@@ -4,33 +4,39 @@ on:
   push:
     branches: [main]
     paths:
-      - "CMakeLists.txt"
-      - "common/**"
-      - "src/**"
-      - "tools/server/**"
-      - "ggml/src/ggml-vulkan/**"
-      - "tools/sandrune/vk_roof_probe.cpp"
-      - "tools/sandrune/evolve/vk_runner.cpp"
-      - "tools/sandrune/bench_memory_roof.py"
-      - "tools/sandrune/test_windows_portability.py"
-      - "tools/sandrune/test_bench_memory_roof.py"
-      - "tests/test-kyanite-engram-v2.cpp"
       - ".github/workflows/sandrune-windows.yml"
+      - "CMakeLists.txt"
+      - "cmake/**"
+      - "common/**"
+      - "ggml/**"
+      - "ggml/src/ggml-vulkan/**"
+      - "include/**"
+      - "src/**"
+      - "tests/test-kyanite-engram-v2.cpp"
+      - "tools/sandrune/bench_memory_roof.py"
+      - "tools/sandrune/evolve/vk_runner.cpp"
+      - "tools/sandrune/test_bench_memory_roof.py"
+      - "tools/sandrune/test_windows_portability.py"
+      - "tools/sandrune/vk_roof_probe.cpp"
+      - "tools/server/**"
   pull_request:
     branches: [main]
     paths:
-      - "CMakeLists.txt"
-      - "common/**"
-      - "src/**"
-      - "tools/server/**"
-      - "ggml/src/ggml-vulkan/**"
-      - "tools/sandrune/vk_roof_probe.cpp"
-      - "tools/sandrune/evolve/vk_runner.cpp"
-      - "tools/sandrune/bench_memory_roof.py"
-      - "tools/sandrune/test_windows_portability.py"
-      - "tools/sandrune/test_bench_memory_roof.py"
-      - "tests/test-kyanite-engram-v2.cpp"
       - ".github/workflows/sandrune-windows.yml"
+      - "CMakeLists.txt"
+      - "cmake/**"
+      - "common/**"
+      - "ggml/**"
+      - "ggml/src/ggml-vulkan/**"
+      - "include/**"
+      - "src/**"
+      - "tests/test-kyanite-engram-v2.cpp"
+      - "tools/sandrune/bench_memory_roof.py"
+      - "tools/sandrune/evolve/vk_runner.cpp"
+      - "tools/sandrune/test_bench_memory_roof.py"
+      - "tools/sandrune/test_windows_portability.py"
+      - "tools/sandrune/vk_roof_probe.cpp"
+      - "tools/server/**"
   workflow_dispatch:
 
 permissions:
@@ -43,6 +49,7 @@ concurrency:
 jobs:
   windows-build-and-test:
     runs-on: windows-latest
+    timeout-minutes: 60
     defaults:
       run:
         shell: pwsh
