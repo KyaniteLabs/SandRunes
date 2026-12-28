@@ -205,6 +205,28 @@ def compute_node_role(
     return "standby"
 
 
+def _probe_mem_info_darwin() -> tuple[float | None, float | None]:
+    try:
+        import hardware as _hw_mod  # noqa: PLC0415
+    except ImportError:
+        try:
+            from . import hardware as _hw_mod  # type: ignore[no-redef] # noqa: PLC0415
+        except ImportError:
+            _hw_mod = None
+    if _hw_mod is not None:
+        mi = _hw_mod.get_mem_info()
+        if mi.total_gib > 0:
+            return round(mi.total_gib, 2), round(mi.available_gib, 2)
+    try:
+        res = subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True, timeout=1.5, check=False)
+        if res.returncode == 0 and res.stdout.strip().isdigit():
+            total_gib = round(int(res.stdout.strip()) / (1024.0 ** 3), 2)
+            return total_gib, round(total_gib * 0.65, 2)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None, None
+
+
 def _probe_mem_info() -> tuple[float | None, float | None, float | None]:
     total_gib: float | None = None
     avail_gib: float | None = None
@@ -223,13 +245,7 @@ def _probe_mem_info() -> tuple[float | None, float | None, float | None]:
         except OSError:
             pass
     elif platform.system() == "Darwin":
-        try:
-            res = subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True, timeout=1.5, check=False)
-            if res.returncode == 0 and res.stdout.strip().isdigit():
-                total_gib = round(int(res.stdout.strip()) / (1024.0 ** 3), 2)
-                avail_gib = round(total_gib * 0.65, 2)
-        except (OSError, subprocess.SubprocessError):
-            pass
+        total_gib, avail_gib = _probe_mem_info_darwin()
     safe_budget: float | None = None
     if total_gib is not None and avail_gib is not None:
         safe_budget = round(max(0.0, min(avail_gib * 0.85, total_gib - 2.5)), 2)
@@ -272,12 +288,23 @@ def _probe_thermal_c() -> float | None:
     return best_c
 
 
+_CACHE_LOCK = threading.Lock()
+_STATIC_GPU_CACHE: tuple[str, str, float | None] | None = None
+_TB_CACHE_AT: float = 0.0
+_TB_CACHE_IFACES: list[dict[str, str]] = []
+
+
 def _probe_gpu_summary() -> tuple[str, str, bool, float | None]:
+    global _STATIC_GPU_CACHE
+    coopmat = bool(os.environ.get("HK_ENABLE_COOPMAT") in ("1", "true", "yes"))
+    with _CACHE_LOCK:
+        if _STATIC_GPU_CACHE is not None:
+            gpu_c, backend_c, peak_bw_c = _STATIC_GPU_CACHE
+            return gpu_c, backend_c, coopmat, peak_bw_c
     gpu = ""
     backend = ""
-    coopmat = False
     peak_bw: float | None = None
-    if shutil.which("nvidia-smi"):
+    if platform.system() != "Darwin" and shutil.which("nvidia-smi"):
         try:
             res = subprocess.run(
                 ["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
@@ -313,7 +340,8 @@ def _probe_gpu_summary() -> tuple[str, str, bool, float | None]:
     if not gpu:
         gpu = _sanitize_text(f"{platform.system()} {platform.machine()}", 64)
         backend = "vulkan" if shutil.which("vulkaninfo") else "cpu"
-    coopmat = bool(os.environ.get("HK_ENABLE_COOPMAT") in ("1", "true", "yes"))
+    with _CACHE_LOCK:
+        _STATIC_GPU_CACHE = (gpu, backend, peak_bw)
     return gpu, backend, coopmat, peak_bw
 
 
@@ -358,25 +386,39 @@ def detect_local_interconnects() -> tuple[bool, list[dict[str, str]]]:
         except OSError:
             pass
     if platform.system() == "Darwin":
-        try:
-            res = subprocess.run(
-                ["ifconfig", "bridge0"],
-                capture_output=True,
-                text=True,
-                timeout=1.5,
-                check=False,
-            )
-            if res.returncode == 0 and "status: active" in res.stdout:
-                m = re.search(r"\binet\s+(\d+\.\d+\.\d+\.\d+)\b", res.stdout)
-                if m:
-                    try:
-                        canon, transport = mesh.classify_mesh_host(m.group(1))
-                        if transport in ("lan", "tailnet"):
-                            interfaces.append({"kind": "thunderbolt", "ip": canon, "label": "bridge0"})
-                    except ValueError:
-                        pass
-        except (OSError, subprocess.SubprocessError):
-            pass
+        global _TB_CACHE_AT, _TB_CACHE_IFACES
+        cached_tb: list[dict[str, str]] | None = None
+        with _CACHE_LOCK:
+            now_tb = time.monotonic()
+            if _TB_CACHE_AT > 0.0 and (now_tb - _TB_CACHE_AT) < 5.0:
+                cached_tb = list(_TB_CACHE_IFACES)
+        if cached_tb is not None:
+            interfaces.extend(cached_tb)
+        else:
+            tb_found: list[dict[str, str]] = []
+            try:
+                res = subprocess.run(
+                    ["ifconfig", "bridge0"],
+                    capture_output=True,
+                    text=True,
+                    timeout=1.5,
+                    check=False,
+                )
+                if res.returncode == 0 and "status: active" in res.stdout:
+                    m = re.search(r"\binet\s+(\d+\.\d+\.\d+\.\d+)\b", res.stdout)
+                    if m:
+                        try:
+                            canon, transport = mesh.classify_mesh_host(m.group(1))
+                            if transport in ("lan", "tailnet"):
+                                tb_found.append({"kind": "thunderbolt", "ip": canon, "label": "bridge0"})
+                        except ValueError:
+                            pass
+            except (OSError, subprocess.SubprocessError):
+                pass
+            with _CACHE_LOCK:
+                _TB_CACHE_IFACES = tb_found
+                _TB_CACHE_AT = time.monotonic()
+            interfaces.extend(tb_found)
     lan_ip = mesh.detect_primary_lan_ip()
     if lan_ip and not any(it["ip"] == lan_ip and it["kind"] in ("rdma", "thunderbolt") for it in interfaces):
         interfaces.append({"kind": "lan", "ip": lan_ip, "label": "lan"})

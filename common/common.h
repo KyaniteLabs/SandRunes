@@ -1033,6 +1033,7 @@ enum common_decision_type {
     COMMON_DECISION_TYPE_LFM3_D1,       // same as lfm2-d1, non-causal, label codes A..Z then AA, AB..
     COMMON_DECISION_TYPE_LFM3_D1_OMNI,  // same as lfm3-d1
     COMMON_DECISION_TYPE_CLEF_OMNI,     // same as clef, with audio input and no video input
+    COMMON_DECISION_TYPE_NEMOTRON_DECISION, // option logits at the final mask of a bidirectional read
     COMMON_DECISION_TYPE_UNKNOWN, // a decision model of a type that is not supported
 };
 
@@ -1065,6 +1066,7 @@ struct common_init_result {
 
     void init_context(common_params & params);
     const struct llama_context_params & fitted_cparams() const;
+    void pause_threadpools();
 
 private:
     struct impl;
@@ -1109,12 +1111,14 @@ struct common_threadpools {
 
     void init(llama_context * ctx, const common_params & params);
     void attach(llama_context * ctx);
+    void pause();
 
 private:
     ggml_threadpool * threadpool       = nullptr;
     ggml_threadpool * threadpool_batch = nullptr;
 
-    decltype(ggml_threadpool_free) * free_fn = nullptr;
+    decltype(ggml_threadpool_free)  * free_fn  = nullptr;
+    decltype(ggml_threadpool_pause) * pause_fn = nullptr;
 };
 
 //

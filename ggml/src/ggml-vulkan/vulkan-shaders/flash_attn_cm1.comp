@@ -67,7 +67,8 @@ shared u8vec4 Qf8[Br * qstride8];
 shared float qs_sh[Br];
 #else
 const uint32_t qstride = HSK_pad / 4 + 2;
-shared FLOAT_TYPEV4 Qf[Q_IN_REGS ? 1 : (Br * qstride)];
+// unused shared arrays keep 16 B, so the following ones stay 16-B aligned for coopmat load/store
+shared FLOAT_TYPEV4 Qf[Q_IN_REGS ? 2 : (Br * qstride)];
 #endif
 
 #if defined(FA_FP8)

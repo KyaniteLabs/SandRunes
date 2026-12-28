@@ -1,20 +1,24 @@
 #include "llama-model-loader.h"
 
 #include "ggml-alloc.h"
+#include "ggml-fitq2.h"
 #include "ggml.h"
 #include "gguf.h"
 #include "llama-hparams.h"
 #include "llama.h"
 
 #include <algorithm>
-#if defined(__linux__)
+#if defined(__linux__) || defined(__APPLE__)
 #include <fcntl.h>
 #endif
 #include <array>
 #include <cinttypes>
+#include <climits>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <future>
+#include <limits>
 #include <regex>
 #include <unordered_set>
 
@@ -911,6 +915,53 @@ llama_model_loader::llama_model_loader(
         llm_kv = LLM_KV(llm_arch_from_string(arch_name));
     }
 
+    // Adjust logical parameter count and byte accounting for native FITQ 2.0 packed matrices.
+    if (!files.empty()) {
+        for (const auto & [wname, mw] : weights_map) {
+            if (wname.size() <= 6 || wname.compare(wname.size() - 6, 6, ".fq2_m") != 0) {
+                continue;
+            }
+            const ggml_tensor * m_cur = mw.tensor;
+            if (m_cur == nullptr || m_cur->type != GGML_TYPE_I32 || ggml_nbytes(m_cur) != 8 * sizeof(int32_t) || mw.idx >= files.size()) {
+                continue;
+            }
+            const std::string base = wname.substr(0, wname.size() - 6);
+            auto it_s = weights_map.find(base + ".fq2_s");
+            auto it_r = weights_map.find(base + ".fq2_r");
+            if (it_s == weights_map.end() || it_r == weights_map.end()) {
+                continue;
+            }
+            const auto & fh = files.at(mw.idx);
+            int32_t hdr[8] = {};
+            if (mw.offs > fh->size() || fh->size() - mw.offs < sizeof(hdr)) {
+                continue;
+            }
+            fh->seek(mw.offs, SEEK_SET);
+            fh->read_raw(hdr, sizeof(hdr));
+            const int64_t K = hdr[1];
+            const int64_t N = hdr[2];
+            const int64_t E = hdr[3];
+            if (K <= 0 || N <= 0 || E <= 0 ||
+                    (uint64_t) K > UINT64_MAX / (uint64_t) N ||
+                    (uint64_t) K * (uint64_t) N > UINT64_MAX / (uint64_t) E) {
+                continue;
+            }
+            uint64_t packed_elems = (uint64_t) ggml_nelements(m_cur)
+                + (uint64_t) ggml_nelements(it_s->second.tensor)
+                + (uint64_t) ggml_nelements(it_r->second.tensor);
+            if (auto it_si = weights_map.find(base + ".fq2_si"); it_si != weights_map.end()) {
+                packed_elems += (uint64_t) ggml_nelements(it_si->second.tensor);
+            }
+            if (auto it_so = weights_map.find(base + ".fq2_so"); it_so != weights_map.end()) {
+                packed_elems += (uint64_t) ggml_nelements(it_so->second.tensor);
+            }
+            n_elements = (n_elements >= packed_elems ? n_elements - packed_elems : 0)
+                + (uint64_t) K * (uint64_t) N * (uint64_t) E;
+            const size_t meta_bytes = ggml_nbytes(m_cur);
+            n_bytes = (n_bytes >= meta_bytes ? n_bytes - meta_bytes : 0);
+        }
+    }
+
     n_kv      = gguf_get_n_kv(metadata);
     n_tensors = weights_map.size();
 
@@ -1630,6 +1681,265 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     }
 
     LLAMA_LOG_DEBUG("%s: loading tensor %s\n", __func__, tn.str().c_str());
+
+    // Native compressed FITQ 2.0 weight path (<tn>.fq2_s + <tn>.fq2_r + <tn>.fq2_m [+ .fq2_si/.fq2_so]).
+    {
+        const std::string tname = tn.str();
+        const ggml_tensor * fq2_s_meta = get_tensor_meta((tname + ".fq2_s").c_str());
+        const ggml_tensor * fq2_m_meta = get_tensor_meta((tname + ".fq2_m").c_str());
+        if (get_tensor_meta(tname.c_str()) == nullptr && fq2_s_meta != nullptr && fq2_m_meta != nullptr) {
+            llm_tensor tn_tensor = tn.tensor;
+            if (tn.tensor == LLM_TENSOR_TOKEN_EMBD && (flags & TENSOR_DUPLICATED)) {
+                tn_tensor = LLM_TENSOR_OUTPUT;
+            }
+            llm_tensor_info info;
+            try {
+                info = llm_tensor_info_for(tn_tensor);
+            } catch (const std::out_of_range &) {
+                throw std::runtime_error(format("missing tensor info mapping for %s", tname.c_str()));
+            }
+            const char * suffixes[5] = { ".fq2_s", ".fq2_r", ".fq2_m", ".fq2_si", ".fq2_so" };
+            if (info.op == GGML_OP_NONE || (flags & TENSOR_SKIP)) {
+                for (const char * suf : suffixes) {
+                    const ggml_tensor * pm = get_tensor_meta((tname + suf).c_str());
+                    if (pm != nullptr) {
+                        size_data -= ggml_nbytes(pm);
+                        n_created++;
+                    }
+                }
+                return nullptr;
+            }
+            if ((flags & TENSOR_DUPLICATED) && fitq2_sentinel_ctx) {
+                if (ggml_tensor * prev = ggml_get_tensor(fitq2_sentinel_ctx.get(), tname.c_str())) {
+                    return prev;
+                }
+            }
+            const ggml_tensor * fq2_r_meta  = get_tensor_meta((tname + ".fq2_r").c_str());
+            const ggml_tensor * fq2_si_meta = get_tensor_meta((tname + ".fq2_si").c_str());
+            const ggml_tensor * fq2_so_meta = get_tensor_meta((tname + ".fq2_so").c_str());
+            if (fq2_r_meta == nullptr) {
+                throw std::runtime_error(format("native FITQ 2.0 tensor '%s' missing '.fq2_r'", tname.c_str()));
+            }
+            if (fq2_m_meta->type != GGML_TYPE_I32 || ggml_nbytes(fq2_m_meta) != 8 * sizeof(int32_t)) {
+                throw std::runtime_error(format("native FITQ 2.0 tensor '%s.fq2_m' must be 8x I32", tname.c_str()));
+            }
+            const llama_tensor_weight & mw = require_weight((tname + ".fq2_m").c_str());
+            const auto & fh = files.at(mw.idx);
+            if (mw.offs > fh->size() || fh->size() - mw.offs < sizeof(int32_t) * 8) {
+                throw std::runtime_error(format("truncated native FITQ 2.0 header for '%s'", tname.c_str()));
+            }
+            int32_t hdr[8] = {};
+            fh->seek(mw.offs, SEEK_SET);
+            fh->read_raw(hdr, sizeof(hdr));
+            const int32_t code_idx = hdr[0];
+            const int64_t K        = hdr[1];
+            const int64_t N        = hdr[2];
+            const int64_t E        = hdr[3];
+            const int32_t rot_in   = hdr[4];
+            const int32_t rot_out  = hdr[5];
+            const int32_t a8_bsz   = hdr[6];
+            const uint32_t unit_u32 = (uint32_t) hdr[7];
+
+            auto is_pow2_i32 = [](int32_t v) { return v > 0 && (v & (v - 1)) == 0; };
+            auto resolve_a8_bsz = [&](int64_t k_val, int32_t bsz) -> int64_t {
+                if (bsz <= 0) {
+                    return k_val;
+                }
+                if (bsz < 16 || !is_pow2_i32(bsz)) {
+                    return -1;
+                }
+                const int64_t lp2 = k_val & -k_val;
+                const int64_t b = std::min<int64_t>((int64_t) bsz, lp2);
+                return (k_val % b == 0) ? b : -1;
+            };
+            float unit_f = 0.0f;
+            std::memcpy(&unit_f, &unit_u32, sizeof(unit_f));
+            if (code_idx < -1 || code_idx >= GGML_FITQ2_NUM_CODES ||
+                    K <= 0 || N <= 0 || E <= 0 ||
+                    K > INT32_MAX / 2 || N > INT32_MAX / 2 || E > INT32_MAX ||
+                    (K % 16) != 0 || (N % 16) != 0 ||
+                    !is_pow2_i32(rot_in) || rot_in > 8192 || (K % rot_in) != 0 ||
+                    !is_pow2_i32(rot_out) || rot_out > 4096 || (N % rot_out) != 0 ||
+                    resolve_a8_bsz(K, a8_bsz) <= 0 ||
+                    !std::isfinite(unit_f) || (code_idx >= 0 && unit_f <= 0.0f)) {
+                throw std::runtime_error(format("invalid native FITQ 2.0 header for '%s'", tname.c_str()));
+            }
+            const bool is_id = (info.op == GGML_OP_MUL_MAT_ID);
+            if ((info.op != GGML_OP_MUL_MAT && !is_id) || (!is_id && E != 1)) {
+                throw std::runtime_error(format("native FITQ 2.0 tensor '%s' has unsupported op or expert count E=%lld", tname.c_str(), (long long) E));
+            }
+            if (K > std::numeric_limits<int64_t>::max() / N ||
+                    K * N > std::numeric_limits<int64_t>::max() / E) {
+                throw std::runtime_error(format("native FITQ 2.0 tensor '%s' element count overflow", tname.c_str()));
+            }
+            const int64_t req_ne0 = ne.size() > 0 ? ne.begin()[0] : 1;
+            const int64_t req_ne1 = ne.size() > 1 ? ne.begin()[1] : 1;
+            const int64_t req_ne2 = ne.size() > 2 ? ne.begin()[2] : 1;
+            const int64_t req_ne3 = ne.size() > 3 ? ne.begin()[3] : 1;
+            const int64_t sent_ne0 = K, sent_ne1 = N, sent_ne2 = E, sent_ne3 = 1;
+            if (req_ne0 != K || req_ne1 != N || req_ne2 != E || req_ne3 != 1) {
+                throw std::runtime_error(format("native FITQ 2.0 tensor '%s' shape mismatch (non-identity reshape unsupported)", tname.c_str()));
+            }
+            if (fq2_r_meta->type != GGML_TYPE_F32 || fq2_r_meta->ne[0] != N || fq2_r_meta->ne[1] != E ||
+                    fq2_r_meta->ne[2] != 1 || fq2_r_meta->ne[3] != 1) {
+                throw std::runtime_error(format("native FITQ 2.0 tensor '%s.fq2_r' invalid shape/type", tname.c_str()));
+            }
+            if (code_idx == -1) {
+                if (fq2_s_meta->type != GGML_TYPE_I8 || fq2_s_meta->ne[0] != K || fq2_s_meta->ne[1] != N ||
+                        fq2_s_meta->ne[2] != E || fq2_s_meta->ne[3] != 1) {
+                    throw std::runtime_error(format("native FITQ 2.0 plain8 '%s.fq2_s' invalid shape/type", tname.c_str()));
+                }
+            } else {
+                const int W = ggml_fitq2_codes()[code_idx].W;
+                if (fq2_s_meta->type != GGML_TYPE_I32 || fq2_s_meta->ne[0] != W || fq2_s_meta->ne[1] != N / 16 ||
+                        fq2_s_meta->ne[2] != K / 16 || fq2_s_meta->ne[3] != E) {
+                    throw std::runtime_error(format("native FITQ 2.0 packed '%s.fq2_s' invalid shape/type", tname.c_str()));
+                }
+            }
+            if ((rot_in > 1 && fq2_si_meta == nullptr) ||
+                    (fq2_si_meta != nullptr && (fq2_si_meta->type != GGML_TYPE_I32 || ggml_nelements(fq2_si_meta) < (K + 31) / 32))) {
+                throw std::runtime_error(format("native FITQ 2.0 '%s.fq2_si' missing or invalid", tname.c_str()));
+            }
+            if ((rot_out > 1 && fq2_so_meta == nullptr) ||
+                    (fq2_so_meta != nullptr && (fq2_so_meta->type != GGML_TYPE_I32 || ggml_nelements(fq2_so_meta) < E * ((N + 31) / 32)))) {
+                throw std::runtime_error(format("native FITQ 2.0 '%s.fq2_so' missing or invalid", tname.c_str()));
+            }
+
+            const buft_list_t * buft_list = nullptr;
+            switch (info.layer) {
+                case LLM_TENSOR_LAYER_INPUT:     buft_list = buft_list_input; break;
+                case LLM_TENSOR_LAYER_OUTPUT:    buft_list = buft_list_output; break;
+                case LLM_TENSOR_LAYER_REPEATING: GGML_ASSERT(buft_list_layer != nullptr); buft_list = buft_list_layer; break;
+                default: GGML_ABORT("invalid layer %d for tensor %s", info.layer, tname.c_str());
+            }
+            // Probe backend support for native FITQ 2.0 custom op across override/buft_list; fall back to CPU if unsupported.
+            ggml_init_params pp = {
+                /*.mem_size   =*/ ggml_tensor_overhead() * 16,
+                /*.mem_buffer =*/ NULL,
+                /*.no_alloc   =*/ true,
+            };
+            ggml_context_ptr probe_ctx(ggml_init(pp));
+            ggml_tensor * d_s   = ggml_dup_tensor(probe_ctx.get(), fq2_s_meta);
+            ggml_tensor * d_r   = ggml_dup_tensor(probe_ctx.get(), fq2_r_meta);
+            ggml_tensor * d_cur = ggml_new_tensor_4d(probe_ctx.get(), GGML_TYPE_F32, K, 1, 1, 1);
+            ggml_tensor * args[GGML_MAX_SRC] = {};
+            int ns = 0;
+            args[ns++] = d_s;
+            args[ns++] = d_cur;
+            args[ns++] = d_r;
+            int32_t pflags = 0;
+            if (is_id) {
+                args[ns++] = ggml_new_tensor_4d(probe_ctx.get(), GGML_TYPE_I32, 1, 1, 1, 1);
+                pflags |= 1;
+            }
+            if (fq2_si_meta != nullptr) {
+                args[ns++] = ggml_dup_tensor(probe_ctx.get(), fq2_si_meta);
+                pflags |= 2;
+            }
+            if (fq2_so_meta != nullptr) {
+                args[ns++] = ggml_dup_tensor(probe_ctx.get(), fq2_so_meta);
+                pflags |= 4;
+            }
+            ggml_tensor * d_op = ggml_custom_4d(
+                probe_ctx.get(), GGML_TYPE_F32, N, 1, 1, 1, args, ns, NULL, GGML_N_TASKS_MAX,
+                (void *) (is_id ? "ggml_internal_fitq2_mul_mat_id" : "ggml_internal_fitq2_mul_mat"));
+            d_op->op_params[GGML_INTERNAL_OP_PARAMS + 0] = code_idx;
+            d_op->op_params[GGML_INTERNAL_OP_PARAMS + 1] = rot_in;
+            d_op->op_params[GGML_INTERNAL_OP_PARAMS + 2] = rot_out;
+            d_op->op_params[GGML_INTERNAL_OP_PARAMS + 3] = a8_bsz;
+            d_op->op_params[GGML_INTERNAL_OP_PARAMS + 4] = (int32_t) unit_u32;
+            d_op->op_params[GGML_INTERNAL_OP_PARAMS + 5] = pflags;
+
+            auto try_supported_buft = [&](ggml_backend_buffer_type_t cand) -> ggml_backend_buffer_type_t {
+                if (!cand) {
+                    return nullptr;
+                }
+                ggml_backend_dev_t dev = ggml_backend_buft_get_device(cand);
+                if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU && !ggml_backend_buft_is_host(cand)) {
+                    cand = ggml_backend_dev_buffer_type(dev);
+                }
+                if (use_mmap && dev && cand == ggml_backend_dev_host_buffer_type(dev)) {
+                    cand = ggml_backend_cpu_buffer_type();
+                    dev = nullptr;
+                }
+                if (!dev && ggml_backend_buft_is_host(cand)) {
+                    dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+                }
+                if (dev && ggml_backend_dev_supports_op(dev, d_op)) {
+                    return cand;
+                }
+                return nullptr;
+            };
+
+            ggml_backend_buffer_type_t buft = nullptr;
+            if (tensor_buft_overrides) {
+                for (const auto * ov = tensor_buft_overrides; ov->pattern != nullptr; ++ov) {
+                    if (std::regex_search(tname, std::regex(ov->pattern))) {
+                        buft = try_supported_buft(ov->buft);
+                        if (!buft) {
+                            LLAMA_LOG_WARN("%s: native FITQ 2.0 tensor '%s' override buffer '%s' does not support op, falling back\n",
+                                    __func__, tname.c_str(), ov->buft ? ggml_backend_buft_name(ov->buft) : "(null)");
+                        }
+                        break;
+                    }
+                }
+            }
+            if (!buft && buft_list) {
+                for (const auto & entry : *buft_list) {
+                    if (ggml_backend_buffer_type_t ok = try_supported_buft(entry.second)) {
+                        buft = ok;
+                        break;
+                    }
+                }
+            }
+            if (!buft) {
+                buft = ggml_backend_cpu_buffer_type();
+            }
+            matmul_weight_bufts[tname] = buft;
+
+            ggml_context * ctx = ctx_for_buft(buft);
+            auto dup_part = [&](const ggml_tensor * pm, const std::string & pname) -> ggml_tensor * {
+                ggml_tensor * t = ggml_dup_tensor(ctx, pm);
+                ggml_set_name(t, pname.c_str());
+                n_created++;
+                return t;
+            };
+            llama_fitq2_weight fw;
+            fw.code_idx      = code_idx;
+            fw.rot_in        = rot_in;
+            fw.rot_out       = rot_out;
+            fw.a8_block_size = a8_bsz;
+            fw.unit_u32      = unit_u32;
+            fw.streams       = dup_part(fq2_s_meta, tname + ".fq2_s");
+            fw.s_row         = dup_part(fq2_r_meta, tname + ".fq2_r");
+            if (fq2_si_meta != nullptr) {
+                fw.sign_in = dup_part(fq2_si_meta, tname + ".fq2_si");
+            }
+            if (fq2_so_meta != nullptr) {
+                fw.out_signs = dup_part(fq2_so_meta, tname + ".fq2_so");
+            }
+            size_data -= ggml_nbytes(fq2_m_meta);
+            n_created++;
+
+            if (!fitq2_sentinel_ctx) {
+                const size_t max_sentinels = std::max<size_t>((size_t) n_tensors + 16, 64);
+                ggml_init_params sp = {
+                    /*.mem_size   =*/ ggml_tensor_overhead() * max_sentinels,
+                    /*.mem_buffer =*/ NULL,
+                    /*.no_alloc   =*/ true,
+                };
+                fitq2_sentinel_ctx.reset(ggml_init(sp));
+                if (!fitq2_sentinel_ctx) {
+                    throw std::runtime_error("failed to allocate FITQ 2.0 sentinel context");
+                }
+            }
+            ggml_tensor * sentinel = ggml_new_tensor_4d(fitq2_sentinel_ctx.get(), GGML_TYPE_F32, sent_ne0, sent_ne1, sent_ne2, sent_ne3);
+            ggml_set_name(sentinel, tname.c_str());
+            fitq2_weights.emplace(sentinel, fw);
+            return sentinel;
+        }
+    }
+
     const struct ggml_tensor * cur = check_tensor_dims(tn.str(), ne, !(flags & TENSOR_NOT_REQUIRED), flags & TENSOR_ALLOW_RESHAPE, flags & TENSOR_ALLOW_NE0_PAD_256);
     if (cur == NULL) {
         return NULL;
@@ -2045,6 +2355,20 @@ bool llama_model_loader::load_all_data(
         }
     }
 
+#if defined(__APPLE__)
+    {
+        const char * env_disable_fadvise = getenv("SANDRUNE_DISABLE_UMA_FADVISE");
+        const bool disable_fadvise = this->disable_uma_fadvise || (env_disable_fadvise && atoi(env_disable_fadvise) != 0);
+        // Set F_NOCACHE before non-mmap reads so macOS UBC does not retain a duplicate copy of weights.
+        if (!disable_fadvise && !use_mmap && !lazy.any() && !use_direct_io && (!lmlocks || lmlocks->empty())) {
+            for (size_t idx = 0; idx < files.size(); idx++) {
+                if (files[idx] && files[idx]->file_id() >= 0) {
+                    (void) fcntl(files[idx]->file_id(), F_NOCACHE, 1);
+                }
+            }
+        }
+    }
+#endif
     std::vector<ggml_tensor *> tensors;
     for (struct ggml_tensor * cur = ggml_get_first_tensor(ctx); cur != NULL; cur = ggml_get_next_tensor(ctx, cur)) {
         tensors.push_back(cur);

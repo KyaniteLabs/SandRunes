@@ -227,6 +227,93 @@ static bool ggml_metal_fusion_check_add_chain(
     return true;
 }
 
+// Return true if any node in gf after gdn_raw_idx other than cpy_node (and tail_view itself)
+// reads from op_node's snapshot tail (bytes >= tail_off) or from tail_view. When true, the
+// fused kernel must not elide writing the snapshot tail into op_node's own output buffer.
+static bool ggml_metal_snapshot_tail_has_other_reader(
+        const ggml_cgraph * gf,
+        int                 gdn_raw_idx,
+        const ggml_tensor * op_node,
+        const ggml_tensor * tail_view,
+        size_t              tail_off,
+        const ggml_tensor * cpy_node) {
+    const auto is_pure_view_op = [](enum ggml_op op) -> bool {
+        return op == GGML_OP_VIEW || op == GGML_OP_RESHAPE || op == GGML_OP_PERMUTE || op == GGML_OP_TRANSPOSE;
+    };
+    const auto reads_tail = [&](const ggml_tensor * t) -> bool {
+        if (t == nullptr) {
+            return false;
+        }
+        if (t == tail_view) {
+            return true;
+        }
+        if (is_pure_view_op(t->op) && t->view_src == op_node) {
+            if (ggml_nelements(t) <= 0) {
+                return false;
+            }
+            const size_t max_sz = (size_t) -1;
+            const auto add_overflow = [&](size_t & acc, size_t v) -> bool {
+                if (v > max_sz - acc) {
+                    return true;
+                }
+                acc += v;
+                return false;
+            };
+            const auto mul_add_overflow = [&](size_t & acc, size_t count, size_t stride) -> bool {
+                if (count == 0 || stride == 0) {
+                    return false;
+                }
+                if (count > max_sz / stride) {
+                    return true;
+                }
+                return add_overflow(acc, count * stride);
+            };
+            const int64_t blck = ggml_blck_size(t->type);
+            size_t end_off = t->view_offs;
+            if (add_overflow(end_off, ggml_type_size(t->type))) {
+                return true;
+            }
+            if (blck > 0 && t->ne[0] > blck) {
+                if (mul_add_overflow(end_off, (size_t) ((t->ne[0] - 1) / blck), t->nb[0])) {
+                    return true;
+                }
+            }
+            for (int d = 1; d < GGML_MAX_DIMS; ++d) {
+                if (t->ne[d] > 1) {
+                    if (mul_add_overflow(end_off, (size_t) (t->ne[d] - 1), t->nb[d])) {
+                        return true;
+                    }
+                }
+            }
+            return end_off > tail_off;
+        }
+        return false;
+    };
+
+    for (int k = gdn_raw_idx + 1; k < gf->n_nodes; ++k) {
+        const ggml_tensor * n = gf->nodes[k];
+        if (n == nullptr || n == tail_view || n == cpy_node) {
+            continue;
+        }
+        if (is_pure_view_op(n->op)) {
+            if (n->view_src == tail_view || n->src[0] == tail_view || reads_tail(n)) {
+                return true;
+            }
+            continue;
+        }
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            const ggml_tensor * src = n->src[s];
+            if (src == nullptr) {
+                continue;
+            }
+            if (src == op_node || reads_tail(src)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 // GATED_DELTA_NET + CPY: the trailing cpy scatters the gdn state snapshots into the recurrent
 // cache, so the gdn kernel writes them straight to the cache and the cpy is elided.
 // mirrors ggml_metal_op_can_fuse_gdn_cache (PR #25788). the gdn output has other consumers (the
@@ -240,12 +327,10 @@ static bool ggml_metal_fusion_check_gdn_cache(
               int                       idx,
               ggml_metal_fusion_mode    mode) {
     GGML_UNUSED(fusion);
-    GGML_UNUSED(gf);
-    GGML_UNUSED(node_idxs);
-    GGML_UNUSED(idx);
 
     const ggml_tensor * gdn = nodes[0];
     const ggml_tensor * cpy = nodes[1];
+    const int gdn_raw_idx   = node_idxs[idx];
 
     // the kernel skips the snapshot tail, so the gdn output must not be a graph output
     if (gdn->type != GGML_TYPE_F32 || (gdn->flags & GGML_TENSOR_FLAG_OUTPUT)) {
@@ -269,9 +354,15 @@ static bool ggml_metal_fusion_check_gdn_cache(
     const ggml_tensor * src = cpy->src[0]; // gdn snapshot tail view
     const ggml_tensor * dst = cpy->src[1]; // cache view
 
-    // src must be this gdn's snapshot tail (contiguous, at the tail offset)
+    // src must be this gdn's snapshot tail (contiguous, at the tail offset) and not a graph output
     if (src->op != GGML_OP_VIEW || src->view_src != gdn ||
-        src->view_offs != tail_off || !ggml_is_contiguous(src)) {
+        src->view_offs != tail_off || !ggml_is_contiguous(src) ||
+        (src->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        return false;
+    }
+
+    // Do not elide writing the gdn snapshot tail if any later node also reads it.
+    if (ggml_metal_snapshot_tail_has_other_reader(gf, gdn_raw_idx, gdn, src, tail_off, cpy)) {
         return false;
     }
 

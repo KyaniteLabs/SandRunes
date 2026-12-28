@@ -140,6 +140,8 @@ struct llama_hparams {
     float    expert_weights_norm_eps = 0.0f; // > 0: weights / (sum + eps), else the sum is clamped
     bool     expert_router_f32    = false;   // compute the router logits in F32
     uint32_t expert_gating_func   = LLAMA_EXPERT_GATING_FUNC_TYPE_NONE;
+    bool     router_bias_on_logits = false;
+    float    relu_clamp           = 0.0f;
     uint32_t moe_every_n_layers   = 0;
     uint32_t moe_latent_size      = 0;
 
@@ -214,6 +216,8 @@ struct llama_hparams {
     uint32_t ssm_dt_rank = 0;
     uint32_t ssm_n_group = 0;
     uint32_t ssm_n_householder = 1;
+    uint32_t ssm_householder_count = 0;
+    float    ssm_decay_min = 0.0f;
     float    ssm_norm_eps = 0.0f; // 0 = use f_norm_rms_eps
 
     // for MiniMax-Text-01 linear attention

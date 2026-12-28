@@ -1112,10 +1112,17 @@ def banner_spans(frame: float) -> Any:
             yield y, xs[0], line[xs[0]:xs[-1] + 1], pair
 
 
+_BRAILLE_WAVE_CACHE: dict[tuple[Any, ...], tuple[list[str], list[list[int]]]] = {}
+
+
 def _braille_wave_grid(
     cols: int, rows: int, mode_idx: int = 1, phase: float = 0.65, pct: float | None = None,
     kind: str = "compute", history: list[float] | None = None, candidate: float | None = None,
 ) -> tuple[list[str], list[list[int]]]:
+    key = (int(cols), int(rows), int(mode_idx), round(float(phase), 6), pct, kind, tuple(history) if history else (), candidate)
+    cached = _BRAILLE_WAVE_CACHE.get(key)
+    if cached is not None:
+        return cached
     c_count, r_count = max(4, int(cols)), max(1, int(rows))
     sx, sy = c_count * 2, r_count * 4
     masks, classes = [[0] * c_count for _ in range(r_count)], [[0] * c_count for _ in range(r_count)]
@@ -1163,7 +1170,11 @@ def _braille_wave_grid(
                     set_dot(x, y, 2)
                 elif abs(c_mn_x * math.cos(mm * math.pi * ny * 0.5) - c_mm_x * math.cos(mn * math.pi * ny * 0.5)) < tol:
                     set_dot(x, y, 1)
-    return ["".join(chr(0x2800 + m) for m in row) for row in masks], classes
+    res = (["".join(chr(0x2800 + m) for m in row) for row in masks], classes)
+    if len(_BRAILLE_WAVE_CACHE) >= 8:
+        _BRAILLE_WAVE_CACHE.pop(next(iter(_BRAILLE_WAVE_CACHE)))
+    _BRAILLE_WAVE_CACHE[key] = res
+    return res
 
 
 def render_braille_wave(

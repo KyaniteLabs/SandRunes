@@ -1,4 +1,7 @@
 #include "ggml-fitq2.h"
+#include "ggml-backend.h"
+#include "ggml-cpu.h"
+#include "ggml.h"
 
 #include <chrono>
 #include <cmath>
@@ -7,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -226,7 +230,13 @@ static void test_a8_and_fwht_and_matmul(void) {
           ggml_fitq2_fwht_f64(hbuf, 48, 32) != 0, "fwht rejects invalid block");
     check(ggml_fitq2_fwht_f64(hbuf, 64, 32) == 0 && ggml_fitq2_fwht_f64(hbuf, 64, 32) == 0, "fwht f64 twice");
     double herr = 0.0;
-    for (int i = 0; i < 64; i++) { herr = std::fmax(herr, std::fabs(hbuf[i] - href[i])); }
+    for (int i = 0; i < 64; i++) {
+        if (!std::isfinite(hbuf[i]) || !std::isfinite(href[i])) {
+            herr = std::numeric_limits<double>::infinity();
+            break;
+        }
+        herr = std::fmax(herr, std::fabs(hbuf[i] - href[i]));
+    }
     check(herr < 1e-13, "fwht involution");
 
     /* Direct-INT8 mul_mat_a8 vs unrotated FP64->FP32 reference across all 15 codes + plain8 */
@@ -638,6 +648,444 @@ static void run_bench(void) {
     }
 }
 
+static void run_fitq2_op_case(
+        ggml_backend_t backend,
+        bool is_id,
+        int32_t code_idx,
+        const void * streams_data,
+        size_t streams_bytes,
+        ggml_type streams_type,
+        int64_t s_ne0, int64_t s_ne1, int64_t s_ne2, int64_t s_ne3,
+        const float * x_data, int m_x, int k, int ne11, int ne12,
+        const float * s_row_data, int n, int E,
+        const int32_t * ids_data, int n_ex, int n_tok_id,
+        const uint32_t * sign_in_data, int rot_in,
+        const uint32_t * out_signs_data, int rot_out,
+        int a8_bsz, uint32_t unit_u32,
+        std::vector<float> & out_y) {
+    ggml_init_params p = { 4u * 1024u * 1024u, nullptr, true };
+    ggml_context * ctx = ggml_init(p);
+    check(ctx != nullptr, "ggml_init ok");
+
+    ggml_tensor * t_s = ggml_new_tensor_4d(ctx, streams_type, s_ne0, s_ne1, s_ne2, s_ne3);
+    ggml_tensor * t_x = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, k, ne11, ne12, 1);
+    ggml_tensor * t_r = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, n, E, 1, 1);
+    ggml_tensor * t_ids = is_id ? ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_ex, n_tok_id) : nullptr;
+    ggml_tensor * t_si  = sign_in_data ? ggml_new_tensor_1d(ctx, GGML_TYPE_I32, (k + 31) / 32) : nullptr;
+    ggml_tensor * t_so  = out_signs_data ? ggml_new_tensor_2d(ctx, GGML_TYPE_I32, (n + 31) / 32, E) : nullptr;
+
+    ggml_tensor * args[GGML_MAX_SRC] = {};
+    int n_args = 0;
+    args[n_args++] = t_s;
+    args[n_args++] = t_x;
+    args[n_args++] = t_r;
+    int32_t flags = 0;
+    if (is_id) { args[n_args++] = t_ids; flags |= 1; }
+    if (t_si)  { args[n_args++] = t_si;  flags |= 2; }
+    if (t_so)  { args[n_args++] = t_so;  flags |= 4; }
+
+    ggml_tensor * dst = is_id
+        ? ggml_custom_4d(ctx, GGML_TYPE_F32, n, n_ex, n_tok_id, 1, args, n_args, nullptr, GGML_N_TASKS_MAX, (void *) "ggml_internal_fitq2_mul_mat_id")
+        : ggml_custom_4d(ctx, GGML_TYPE_F32, n, ne11, ne12, 1, args, n_args, nullptr, GGML_N_TASKS_MAX, (void *) "ggml_internal_fitq2_mul_mat");
+    dst->op_params[GGML_INTERNAL_OP_PARAMS + 0] = code_idx;
+    dst->op_params[GGML_INTERNAL_OP_PARAMS + 1] = rot_in;
+    dst->op_params[GGML_INTERNAL_OP_PARAMS + 2] = rot_out;
+    dst->op_params[GGML_INTERNAL_OP_PARAMS + 3] = a8_bsz;
+    dst->op_params[GGML_INTERNAL_OP_PARAMS + 4] = (int32_t) unit_u32;
+    dst->op_params[GGML_INTERNAL_OP_PARAMS + 5] = flags;
+
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+    check(buf != nullptr, "alloc_ctx_tensors ok");
+    if (streams_bytes > 0) { ggml_backend_tensor_set(t_s, streams_data, 0, streams_bytes); }
+    if (m_x > 0) { ggml_backend_tensor_set(t_x, x_data, 0, (size_t) m_x * (size_t) k * sizeof(float)); }
+    ggml_backend_tensor_set(t_r, s_row_data, 0, (size_t) E * (size_t) n * sizeof(float));
+    if (is_id && n_ex * n_tok_id > 0) {
+        ggml_backend_tensor_set(t_ids, ids_data, 0, (size_t) n_ex * (size_t) n_tok_id * sizeof(int32_t));
+    }
+    if (t_si) { ggml_backend_tensor_set(t_si, sign_in_data, 0, (size_t) ((k + 31) / 32) * sizeof(uint32_t)); }
+    if (t_so) { ggml_backend_tensor_set(t_so, out_signs_data, 0, (size_t) E * (size_t) ((n + 31) / 32) * sizeof(uint32_t)); }
+
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, dst);
+    check(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS, "backend graph_compute ok");
+
+    size_t out_n = (size_t) ggml_nelements(dst);
+    out_y.assign(out_n, 0.0f);
+    if (out_n > 0) {
+        ggml_backend_tensor_get(dst, out_y.data(), 0, out_n * sizeof(float));
+    }
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+}
+
+static void test_backend_internal_ops(void) {
+    ggml_backend_load_all();
+    ggml_backend_t cpu = ggml_backend_cpu_init();
+    check(cpu != nullptr, "cpu backend init");
+    ggml_backend_cpu_set_n_threads(cpu, 4);
+
+    // Collect GPU backend if one supports native FITQ 2.0 internal ops.
+    ggml_backend_t gpu = nullptr;
+    const size_t n_dev = ggml_backend_dev_count();
+    for (size_t i = 0; i < n_dev; ++i) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        const auto dev_type = ggml_backend_dev_type(dev);
+        if (dev_type != GGML_BACKEND_DEVICE_TYPE_GPU && dev_type != GGML_BACKEND_DEVICE_TYPE_IGPU) {
+            continue;
+        }
+        ggml_backend_t cand = ggml_backend_dev_init(dev, nullptr);
+        if (!cand) { continue; }
+        // Probe op support using a valid dummy fq2 descriptor.
+        const ggml_fitq2_code * cd = ggml_fitq2_code_by_name("fq2");
+        ggml_init_params pp = { 65536, nullptr, true };
+        ggml_context * pc = ggml_init(pp);
+        ggml_tensor * ts = ggml_new_tensor_4d(pc, GGML_TYPE_I32, cd->W, 4, 8, 1);
+        ggml_tensor * tx = ggml_new_tensor_2d(pc, GGML_TYPE_F32, 128, 1);
+        ggml_tensor * tr = ggml_new_tensor_1d(pc, GGML_TYPE_F32, 64);
+        ggml_tensor * args[3] = { ts, tx, tr };
+        ggml_tensor * op = ggml_custom_4d(pc, GGML_TYPE_F32, 64, 1, 1, 1, args, 3, nullptr, GGML_N_TASKS_MAX, (void *) "ggml_internal_fitq2_mul_mat");
+        op->op_params[GGML_INTERNAL_OP_PARAMS + 0] = 6;
+        op->op_params[GGML_INTERNAL_OP_PARAMS + 1] = 1;
+        op->op_params[GGML_INTERNAL_OP_PARAMS + 2] = 1;
+        op->op_params[GGML_INTERNAL_OP_PARAMS + 3] = 128;
+        op->op_params[GGML_INTERNAL_OP_PARAMS + 4] = (int32_t) cd->unit_u32;
+        op->op_params[GGML_INTERNAL_OP_PARAMS + 5] = 0;
+        bool sup = ggml_backend_dev_supports_op(dev, op);
+        ggml_free(pc);
+        if (sup) {
+            gpu = cand;
+            std::printf("FITQ 2.0 GPU parity backend: %s\n", ggml_backend_name(gpu));
+            break;
+        }
+        ggml_backend_free(cand);
+    }
+
+    const int K = 128, N = 64, ROT = 64, BSZ = 128, E = 4;
+    std::vector<uint32_t> sig_in((size_t) (K / 32));
+    std::vector<uint32_t> sig_out((size_t) E * (size_t) (N / 32));
+    for (size_t i = 0; i < sig_in.size(); ++i) { sig_in[i] = 0xA53C965Au ^ (uint32_t) (i * 0x9E3779B9u); }
+    for (size_t i = 0; i < sig_out.size(); ++i) { sig_out[i] = 0x5A693CA5u ^ (uint32_t) (i * 0x85EBCA6Bu); }
+    std::vector<float> s_row((size_t) E * (size_t) N);
+    for (size_t i = 0; i < s_row.size(); ++i) { s_row[i] = 0.05f + 0.002f * (float) (i % 19); }
+
+    const int ms[2] = { 1, 5 };
+    const ggml_fitq2_code * codes = ggml_fitq2_codes();
+    double max_cpu_err = 0.0, max_gpu_err = 0.0;
+
+    // Dense 2D across all 15 codes + m={1,5} + rot_in=rot_out=64.
+    for (int ci = 0; ci < GGML_FITQ2_NUM_CODES; ++ci) {
+        const ggml_fitq2_code * c = &codes[ci];
+        int nt_n = N / 16, nt_k = K / 16;
+        std::vector<uint32_t> streams((size_t) nt_k * (size_t) nt_n * (size_t) c->W);
+        auto base_w = make_golden_words(c, 256);
+        for (int tk = 0; tk < nt_k; ++tk) {
+            for (int tn = 0; tn < nt_n; ++tn) {
+                uint32_t salt = (uint32_t) ((tk * 23 + tn * 41 + ci * 13) * 0x9E3779B9u);
+                for (int wi = 0; wi < c->W; ++wi) {
+                    streams[((size_t) tk * nt_n + tn) * c->W + wi] = base_w[(size_t) wi] ^ (salt + (uint32_t) wi * 0x01010101u);
+                }
+            }
+        }
+        float unit = ggml_fitq2_code_default_unit(c);
+        for (int m : ms) {
+            std::vector<float> x((size_t) m * (size_t) K);
+            for (int i = 0; i < m * K; ++i) { x[(size_t) i] = std::sin((float) (i + 1) * 0.13f + (float) ci * 0.3f); }
+            std::vector<float> y_ref((size_t) m * (size_t) N, 0.0f), y_cpu, y_gpu;
+            check(ggml_fitq2_mul_mat_a8(c, streams.data(), s_row.data(), unit, sig_in.data(), sig_out.data(), ROT, ROT, BSZ, x.data(), m, N, K, y_ref.data()) == 0, "cpu ref dense ok");
+            run_fitq2_op_case(cpu, false, ci, streams.data(), streams.size() * 4, GGML_TYPE_I32, c->W, nt_n, nt_k, 1,
+                x.data(), m, K, m, 1, s_row.data(), N, 1, nullptr, 0, 0, sig_in.data(), ROT, sig_out.data(), ROT, BSZ, c->unit_u32, y_cpu);
+            for (size_t i = 0; i < y_ref.size(); ++i) {
+                max_cpu_err = std::fmax(max_cpu_err, std::fabs((double) y_cpu[i] - (double) y_ref[i]));
+            }
+            if (gpu) {
+                run_fitq2_op_case(gpu, false, ci, streams.data(), streams.size() * 4, GGML_TYPE_I32, c->W, nt_n, nt_k, 1,
+                    x.data(), m, K, m, 1, s_row.data(), N, 1, nullptr, 0, 0, sig_in.data(), ROT, sig_out.data(), ROT, BSZ, c->unit_u32, y_gpu);
+                for (size_t i = 0; i < y_cpu.size(); ++i) {
+                    max_gpu_err = std::fmax(max_gpu_err, std::fabs((double) y_gpu[i] - (double) y_cpu[i]));
+                }
+            }
+        }
+    }
+
+    // plain8 GGML_TYPE_I8 (= u8 ^ 0x80) dense + 3D MoE.
+    std::vector<uint8_t> p8_u8((size_t) E * (size_t) N * (size_t) K);
+    std::vector<int8_t>  p8_i8((size_t) E * (size_t) N * (size_t) K);
+    for (size_t i = 0; i < p8_u8.size(); ++i) {
+        p8_u8[i] = (uint8_t) ((i * 53 + 17) & 0xFFu);
+        p8_i8[i] = (int8_t) (p8_u8[i] ^ 0x80u);
+    }
+    {
+        int m = 5;
+        std::vector<float> x((size_t) m * (size_t) K);
+        for (int i = 0; i < m * K; ++i) { x[(size_t) i] = std::cos((float) i * 0.11f); }
+        std::vector<float> y_ref((size_t) m * (size_t) N, 0.0f), y_cpu, y_gpu;
+        check(ggml_fitq2_mul_mat_plain8_a8(p8_u8.data(), s_row.data(), sig_in.data(), sig_out.data(), ROT, ROT, BSZ, x.data(), m, N, K, y_ref.data()) == 0, "cpu ref plain8 ok");
+        run_fitq2_op_case(cpu, false, -1, p8_i8.data(), (size_t) N * (size_t) K, GGML_TYPE_I8, K, N, 1, 1,
+            x.data(), m, K, m, 1, s_row.data(), N, 1, nullptr, 0, 0, sig_in.data(), ROT, sig_out.data(), ROT, BSZ, 0u, y_cpu);
+        for (size_t i = 0; i < y_ref.size(); ++i) {
+            max_cpu_err = std::fmax(max_cpu_err, std::fabs((double) y_cpu[i] - (double) y_ref[i]));
+        }
+        if (gpu) {
+            run_fitq2_op_case(gpu, false, -1, p8_i8.data(), (size_t) N * (size_t) K, GGML_TYPE_I8, K, N, 1, 1,
+                x.data(), m, K, m, 1, s_row.data(), N, 1, nullptr, 0, 0, sig_in.data(), ROT, sig_out.data(), ROT, BSZ, 0u, y_gpu);
+            for (size_t i = 0; i < y_cpu.size(); ++i) {
+                max_gpu_err = std::fmax(max_gpu_err, std::fabs((double) y_gpu[i] - (double) y_cpu[i]));
+            }
+        }
+    }
+
+    // 3D MoE (E=4, n_expert_used=2, n_tokens=3) including skipped expert -1 and active-slot reference check.
+    const int n_ex = 2, n_tok = 3;
+    const int32_t ids[6] = { 0, -1, 2, 3, -1, 1 };
+    std::vector<float> x_moe((size_t) n_tok * (size_t) K);
+    for (int i = 0; i < n_tok * K; ++i) { x_moe[(size_t) i] = std::sin((float) (i + 3) * 0.19f); }
+    for (int ci : { 6, 12 }) { // fq2, fq5
+        const ggml_fitq2_code * c = &codes[ci];
+        float unit = ggml_fitq2_code_default_unit(c);
+        int nt_n = N / 16, nt_k = K / 16;
+        size_t e_words = (size_t) nt_k * (size_t) nt_n * (size_t) c->W;
+        std::vector<uint32_t> s_moe((size_t) E * e_words);
+        auto base_w = make_golden_words(c, 256);
+        for (int e = 0; e < E; ++e) {
+            for (size_t wi = 0; wi < e_words; ++wi) {
+                s_moe[(size_t) e * e_words + wi] = base_w[wi % base_w.size()] ^ (uint32_t) ((e + 1) * 0x1020304u + wi * 0x9E37u);
+            }
+        }
+        std::vector<float> y_cpu, y_gpu;
+        run_fitq2_op_case(cpu, true, ci, s_moe.data(), s_moe.size() * 4, GGML_TYPE_I32, c->W, nt_n, nt_k, E,
+            x_moe.data(), n_tok, K, 1, n_tok, s_row.data(), N, E, ids, n_ex, n_tok, sig_in.data(), ROT, sig_out.data(), ROT, BSZ, c->unit_u32, y_cpu);
+        bool neg_zero = true;
+        double moe_err = 0.0;
+        for (int tok = 0; tok < n_tok; ++tok) {
+            for (int ex = 0; ex < n_ex; ++ex) {
+                int slot = tok * n_ex + ex;
+                int e = ids[slot];
+                if (e < 0) {
+                    for (int r = 0; r < N; ++r) {
+                        if (y_cpu[(size_t) slot * N + r] != 0.0f) { neg_zero = false; }
+                    }
+                } else {
+                    std::vector<float> y_ref((size_t) N, 0.0f);
+                    check(ggml_fitq2_mul_mat_a8(c, s_moe.data() + (size_t) e * e_words,
+                        s_row.data() + (size_t) e * N, unit, sig_in.data(),
+                        sig_out.data() + (size_t) e * (N / 32), ROT, ROT, BSZ,
+                        x_moe.data() + (size_t) tok * K, 1, N, K, y_ref.data()) == 0, "cpu ref packed MoE slot ok");
+                    for (int r = 0; r < N; ++r) {
+                        moe_err = std::fmax(moe_err, std::fabs((double) y_cpu[(size_t) slot * N + r] - (double) y_ref[(size_t) r]));
+                    }
+                }
+            }
+        }
+        check(neg_zero, "MoE skipped expert -1 outputs exact 0.0f");
+        check(moe_err < 1e-6, "MoE packed active slots match reference < 1e-6");
+        max_cpu_err = std::fmax(max_cpu_err, moe_err);
+        if (gpu) {
+            run_fitq2_op_case(gpu, true, ci, s_moe.data(), s_moe.size() * 4, GGML_TYPE_I32, c->W, nt_n, nt_k, E,
+                x_moe.data(), n_tok, K, 1, n_tok, s_row.data(), N, E, ids, n_ex, n_tok, sig_in.data(), ROT, sig_out.data(), ROT, BSZ, c->unit_u32, y_gpu);
+            for (size_t i = 0; i < y_cpu.size(); ++i) {
+                max_gpu_err = std::fmax(max_gpu_err, std::fabs((double) y_gpu[i] - (double) y_cpu[i]));
+            }
+        }
+    }
+    // plain8 3D MoE (active-slot reference + skipped -1 == 0.0f).
+    {
+        std::vector<float> y_cpu, y_gpu;
+        run_fitq2_op_case(cpu, true, -1, p8_i8.data(), p8_i8.size(), GGML_TYPE_I8, K, N, E, 1,
+            x_moe.data(), n_tok, K, 1, n_tok, s_row.data(), N, E, ids, n_ex, n_tok, sig_in.data(), ROT, sig_out.data(), ROT, BSZ, 0u, y_cpu);
+        bool p8_neg_zero = true;
+        double p8_moe_err = 0.0;
+        for (int tok = 0; tok < n_tok; ++tok) {
+            for (int ex = 0; ex < n_ex; ++ex) {
+                int slot = tok * n_ex + ex;
+                int e = ids[slot];
+                if (e < 0) {
+                    for (int r = 0; r < N; ++r) {
+                        if (y_cpu[(size_t) slot * N + r] != 0.0f) { p8_neg_zero = false; }
+                    }
+                } else {
+                    std::vector<float> y_ref((size_t) N, 0.0f);
+                    check(ggml_fitq2_mul_mat_plain8_a8(p8_u8.data() + (size_t) e * N * K,
+                        s_row.data() + (size_t) e * N, sig_in.data(),
+                        sig_out.data() + (size_t) e * (N / 32), ROT, ROT, BSZ,
+                        x_moe.data() + (size_t) tok * K, 1, N, K, y_ref.data()) == 0, "cpu ref plain8 MoE slot ok");
+                    for (int r = 0; r < N; ++r) {
+                        p8_moe_err = std::fmax(p8_moe_err, std::fabs((double) y_cpu[(size_t) slot * N + r] - (double) y_ref[(size_t) r]));
+                    }
+                }
+            }
+        }
+        check(p8_neg_zero, "plain8 MoE skipped expert -1 outputs exact 0.0f");
+        check(p8_moe_err < 1e-6, "plain8 MoE active slots match reference < 1e-6");
+        max_cpu_err = std::fmax(max_cpu_err, p8_moe_err);
+        if (gpu) {
+            run_fitq2_op_case(gpu, true, -1, p8_i8.data(), p8_i8.size(), GGML_TYPE_I8, K, N, E, 1,
+                x_moe.data(), n_tok, K, 1, n_tok, s_row.data(), N, E, ids, n_ex, n_tok, sig_in.data(), ROT, sig_out.data(), ROT, BSZ, 0u, y_gpu);
+            for (size_t i = 0; i < y_cpu.size(); ++i) {
+                max_gpu_err = std::fmax(max_gpu_err, std::fabs((double) y_gpu[i] - (double) y_cpu[i]));
+            }
+        }
+    }
+
+    // 3D MoE per-expert input (ne11 == n_ex, ffn_down_exps pattern).
+    {
+        const ggml_fitq2_code * c = &codes[6];
+        float unit = ggml_fitq2_code_default_unit(c);
+        int nt_n = N / 16, nt_k = K / 16;
+        size_t e_words = (size_t) nt_k * (size_t) nt_n * (size_t) c->W;
+        std::vector<uint32_t> s_moe((size_t) E * e_words);
+        auto base_w = make_golden_words(c, 256);
+        for (int e = 0; e < E; ++e) {
+            for (size_t wi = 0; wi < e_words; ++wi) {
+                s_moe[(size_t) e * e_words + wi] = base_w[wi % base_w.size()] ^ (uint32_t) ((e + 3) * 0x05060708u + wi * 0x12345u);
+            }
+        }
+        std::vector<float> x_down((size_t) n_ex * (size_t) n_tok * (size_t) K);
+        for (size_t i = 0; i < x_down.size(); ++i) { x_down[i] = std::sin((float) (i + 5) * 0.17f); }
+        std::vector<float> y_cpu, y_gpu;
+        run_fitq2_op_case(cpu, true, 6, s_moe.data(), s_moe.size() * 4, GGML_TYPE_I32, c->W, nt_n, nt_k, E,
+            x_down.data(), n_ex * n_tok, K, n_ex, n_tok, s_row.data(), N, E, ids, n_ex, n_tok, sig_in.data(), ROT, sig_out.data(), ROT, BSZ, c->unit_u32, y_cpu);
+        double down_err = 0.0;
+        bool down_neg_zero = true;
+        for (int tok = 0; tok < n_tok; ++tok) {
+            for (int ex = 0; ex < n_ex; ++ex) {
+                int slot = tok * n_ex + ex;
+                int e = ids[slot];
+                if (e < 0) {
+                    for (int r = 0; r < N; ++r) {
+                        if (y_cpu[(size_t) slot * N + r] != 0.0f) { down_neg_zero = false; }
+                    }
+                } else {
+                    std::vector<float> y_ref((size_t) N, 0.0f);
+                    check(ggml_fitq2_mul_mat_a8(c, s_moe.data() + (size_t) e * e_words,
+                        s_row.data() + (size_t) e * N, unit, sig_in.data(),
+                        sig_out.data() + (size_t) e * (N / 32), ROT, ROT, BSZ,
+                        x_down.data() + (size_t) slot * K, 1, N, K, y_ref.data()) == 0, "cpu ref MoE ne11==n_ex ok");
+                    for (int r = 0; r < N; ++r) {
+                        down_err = std::fmax(down_err, std::fabs((double) y_cpu[(size_t) slot * N + r] - (double) y_ref[(size_t) r]));
+                    }
+                }
+            }
+        }
+        check(down_neg_zero, "MoE ne11==n_ex skipped expert -1 outputs exact 0.0f");
+        check(down_err < 1e-6, "MoE ne11==n_ex active slots match reference < 1e-6");
+        max_cpu_err = std::fmax(max_cpu_err, down_err);
+        if (gpu) {
+            run_fitq2_op_case(gpu, true, 6, s_moe.data(), s_moe.size() * 4, GGML_TYPE_I32, c->W, nt_n, nt_k, E,
+                x_down.data(), n_ex * n_tok, K, n_ex, n_tok, s_row.data(), N, E, ids, n_ex, n_tok, sig_in.data(), ROT, sig_out.data(), ROT, BSZ, c->unit_u32, y_gpu);
+            for (size_t i = 0; i < y_cpu.size(); ++i) {
+                max_gpu_err = std::fmax(max_gpu_err, std::fabs((double) y_gpu[i] - (double) y_cpu[i]));
+            }
+        }
+    }
+
+    // Multi-block K=256, BSZ=64 (nb=4) + rot_in=rot_out=1 + full-row non-multiple-of-32 K=48, a8_bsz=0.
+    {
+        const ggml_fitq2_code * c = &codes[6];
+        float unit = ggml_fitq2_code_default_unit(c);
+        auto base_w = make_golden_words(c, 256);
+
+        // K=256, BSZ=64 (nb=4), rot=64.
+        const int K2 = 256, N2 = 32, BSZ2 = 64, M2 = 3;
+        std::vector<uint32_t> sig_in2((size_t) (K2 / 32), 0xA55A3C19u);
+        std::vector<uint32_t> sig_out2((size_t) (N2 / 32), 0x5A693CA5u);
+        std::vector<uint32_t> st2((size_t) (K2 / 16) * (size_t) (N2 / 16) * (size_t) c->W);
+        for (size_t i = 0; i < st2.size(); ++i) { st2[i] = base_w[i % base_w.size()] ^ (uint32_t) (i * 0x9E3779B9u); }
+        std::vector<float> x2((size_t) M2 * K2), sr2((size_t) N2), yr2((size_t) M2 * N2), yc2, yg2;
+        for (size_t i = 0; i < x2.size(); ++i) { x2[i] = std::sin((float) (i + 1) * 0.21f); }
+        for (int r = 0; r < N2; ++r) { sr2[r] = 0.04f + 0.003f * (float) r; }
+        check(ggml_fitq2_mul_mat_a8(c, st2.data(), sr2.data(), unit, sig_in2.data(), sig_out2.data(), 64, 32, BSZ2, x2.data(), M2, N2, K2, yr2.data()) == 0, "cpu ref K=256 BSZ=64 ok");
+        run_fitq2_op_case(cpu, false, 6, st2.data(), st2.size() * 4, GGML_TYPE_I32, c->W, N2 / 16, K2 / 16, 1,
+            x2.data(), M2, K2, M2, 1, sr2.data(), N2, 1, nullptr, 0, 0, sig_in2.data(), 64, sig_out2.data(), 32, BSZ2, c->unit_u32, yc2);
+        for (size_t i = 0; i < yr2.size(); ++i) { max_cpu_err = std::fmax(max_cpu_err, std::fabs((double) yc2[i] - (double) yr2[i])); }
+        if (gpu) {
+            run_fitq2_op_case(gpu, false, 6, st2.data(), st2.size() * 4, GGML_TYPE_I32, c->W, N2 / 16, K2 / 16, 1,
+                x2.data(), M2, K2, M2, 1, sr2.data(), N2, 1, nullptr, 0, 0, sig_in2.data(), 64, sig_out2.data(), 32, BSZ2, c->unit_u32, yg2);
+            for (size_t i = 0; i < yc2.size(); ++i) { max_gpu_err = std::fmax(max_gpu_err, std::fabs((double) yg2[i] - (double) yc2[i])); }
+        }
+
+        // Unrotated rot_in=1, rot_out=1 with K=256, BSZ=64.
+        std::vector<float> yrn((size_t) M2 * N2), ycn, ygn;
+        check(ggml_fitq2_mul_mat_a8(c, st2.data(), sr2.data(), unit, nullptr, nullptr, 1, 1, BSZ2, x2.data(), M2, N2, K2, yrn.data()) == 0, "cpu ref rot=1 ok");
+        run_fitq2_op_case(cpu, false, 6, st2.data(), st2.size() * 4, GGML_TYPE_I32, c->W, N2 / 16, K2 / 16, 1,
+            x2.data(), M2, K2, M2, 1, sr2.data(), N2, 1, nullptr, 0, 0, nullptr, 1, nullptr, 1, BSZ2, c->unit_u32, ycn);
+        for (size_t i = 0; i < yrn.size(); ++i) { max_cpu_err = std::fmax(max_cpu_err, std::fabs((double) ycn[i] - (double) yrn[i])); }
+        if (gpu) {
+            run_fitq2_op_case(gpu, false, 6, st2.data(), st2.size() * 4, GGML_TYPE_I32, c->W, N2 / 16, K2 / 16, 1,
+                x2.data(), M2, K2, M2, 1, sr2.data(), N2, 1, nullptr, 0, 0, nullptr, 1, nullptr, 1, BSZ2, c->unit_u32, ygn);
+            for (size_t i = 0; i < ycn.size(); ++i) { max_gpu_err = std::fmax(max_gpu_err, std::fabs((double) ygn[i] - (double) ycn[i])); }
+        }
+
+        // Full-row A8 (a8_bsz=0) with K=48 (not a multiple of 32; verifies CUDA warp rounding).
+        const int K3 = 48, N3 = 32, M3 = 2;
+        std::vector<uint32_t> st3((size_t) (K3 / 16) * (size_t) (N3 / 16) * (size_t) c->W);
+        for (size_t i = 0; i < st3.size(); ++i) { st3[i] = base_w[i % base_w.size()] ^ (uint32_t) (i * 0x85EBCA6Bu); }
+        std::vector<float> x3((size_t) M3 * K3), sr3((size_t) N3), yr3((size_t) M3 * N3), yc3, yg3;
+        for (size_t i = 0; i < x3.size(); ++i) { x3[i] = std::cos((float) (i + 7) * 0.29f); }
+        for (int r = 0; r < N3; ++r) { sr3[r] = 0.06f + 0.002f * (float) r; }
+        check(ggml_fitq2_mul_mat_a8(c, st3.data(), sr3.data(), unit, nullptr, nullptr, 1, 1, 0, x3.data(), M3, N3, K3, yr3.data()) == 0, "cpu ref K=48 a8_bsz=0 ok");
+        run_fitq2_op_case(cpu, false, 6, st3.data(), st3.size() * 4, GGML_TYPE_I32, c->W, N3 / 16, K3 / 16, 1,
+            x3.data(), M3, K3, M3, 1, sr3.data(), N3, 1, nullptr, 0, 0, nullptr, 1, nullptr, 1, 0, c->unit_u32, yc3);
+        for (size_t i = 0; i < yr3.size(); ++i) { max_cpu_err = std::fmax(max_cpu_err, std::fabs((double) yc3[i] - (double) yr3[i])); }
+        if (gpu) {
+            run_fitq2_op_case(gpu, false, 6, st3.data(), st3.size() * 4, GGML_TYPE_I32, c->W, N3 / 16, K3 / 16, 1,
+                x3.data(), M3, K3, M3, 1, sr3.data(), N3, 1, nullptr, 0, 0, nullptr, 1, nullptr, 1, 0, c->unit_u32, yg3);
+            for (size_t i = 0; i < yc3.size(); ++i) { max_gpu_err = std::fmax(max_gpu_err, std::fabs((double) yg3[i] - (double) yc3[i])); }
+        }
+
+        // Batched m=72 (> 64, total scratch > 65536) regression guard against TLS scratch aliasing.
+        const int K4 = 128, N4 = 128, BSZ4 = 64, ROT4 = 64, M4 = 72;
+        std::vector<uint32_t> sig_in4((size_t) (K4 / 32), 0xA55A3C19u);
+        std::vector<uint32_t> sig_out4((size_t) (N4 / 32), 0x5A693CA5u);
+        std::vector<uint32_t> st4((size_t) (K4 / 16) * (size_t) (N4 / 16) * (size_t) c->W);
+        for (size_t i = 0; i < st4.size(); ++i) { st4[i] = base_w[i % base_w.size()] ^ (uint32_t) (i * 0x27D4EB2Du); }
+        std::vector<float> x4((size_t) M4 * K4), sr4((size_t) N4), y4_batched((size_t) M4 * N4), y4_rows((size_t) M4 * N4), yc4, yg4;
+        for (size_t i = 0; i < x4.size(); ++i) { x4[i] = std::sin((float) (i + 3) * 0.11f); }
+        for (int r = 0; r < N4; ++r) { sr4[r] = 0.03f + 0.001f * (float) r; }
+        check(ggml_fitq2_mul_mat_a8(c, st4.data(), sr4.data(), unit, sig_in4.data(), sig_out4.data(), ROT4, ROT4, BSZ4, x4.data(), M4, N4, K4, y4_batched.data()) == 0, "cpu ref m=72 batched ok");
+        for (int ti = 0; ti < M4; ++ti) {
+            check(ggml_fitq2_mul_mat_a8(c, st4.data(), sr4.data(), unit, sig_in4.data(), sig_out4.data(), ROT4, ROT4, BSZ4, x4.data() + (size_t) ti * K4, 1, N4, K4, y4_rows.data() + (size_t) ti * N4) == 0, "cpu ref m=72 row ok");
+        }
+        double m72_err = 0.0;
+        for (size_t i = 0; i < y4_batched.size(); ++i) {
+            m72_err = std::fmax(m72_err, std::fabs((double) y4_batched[i] - (double) y4_rows[i]));
+        }
+        check(m72_err < 1e-6, "m=72 batched matches 72x m=1 rows < 1e-6 (no TLS aliasing)");
+        max_cpu_err = std::fmax(max_cpu_err, m72_err);
+        run_fitq2_op_case(cpu, false, 6, st4.data(), st4.size() * 4, GGML_TYPE_I32, c->W, N4 / 16, K4 / 16, 1,
+            x4.data(), M4, K4, M4, 1, sr4.data(), N4, 1, nullptr, 0, 0, sig_in4.data(), ROT4, sig_out4.data(), ROT4, BSZ4, c->unit_u32, yc4);
+        for (size_t i = 0; i < y4_rows.size(); ++i) { max_cpu_err = std::fmax(max_cpu_err, std::fabs((double) yc4[i] - (double) y4_rows[i])); }
+        if (gpu) {
+            run_fitq2_op_case(gpu, false, 6, st4.data(), st4.size() * 4, GGML_TYPE_I32, c->W, N4 / 16, K4 / 16, 1,
+                x4.data(), M4, K4, M4, 1, sr4.data(), N4, 1, nullptr, 0, 0, sig_in4.data(), ROT4, sig_out4.data(), ROT4, BSZ4, c->unit_u32, yg4);
+            for (size_t i = 0; i < yc4.size(); ++i) { max_gpu_err = std::fmax(max_gpu_err, std::fabs((double) yg4[i] - (double) yc4[i])); }
+        }
+    }
+
+    // Zero-token no-op graph probe.
+    {
+        const ggml_fitq2_code * c = &codes[6];
+        std::vector<uint32_t> s_dummy((size_t) (K / 16) * (size_t) (N / 16) * (size_t) c->W, 0u);
+        std::vector<float> y_cpu, y_gpu;
+        run_fitq2_op_case(cpu, false, 6, s_dummy.data(), s_dummy.size() * 4, GGML_TYPE_I32, c->W, N / 16, K / 16, 1,
+            nullptr, 0, K, 0, 1, s_row.data(), N, 1, nullptr, 0, 0, sig_in.data(), ROT, sig_out.data(), ROT, BSZ, c->unit_u32, y_cpu);
+        check(y_cpu.empty(), "zero-token CPU op succeeds cleanly");
+        if (gpu) {
+            run_fitq2_op_case(gpu, false, 6, s_dummy.data(), s_dummy.size() * 4, GGML_TYPE_I32, c->W, N / 16, K / 16, 1,
+                nullptr, 0, K, 0, 1, s_row.data(), N, 1, nullptr, 0, 0, sig_in.data(), ROT, sig_out.data(), ROT, BSZ, c->unit_u32, y_gpu);
+            check(y_gpu.empty(), "zero-token GPU op succeeds cleanly");
+        }
+    }
+
+    std::printf("FITQ 2.0 internal op parity: max_cpu_err=%.3e (limit 1e-6), max_gpu_err=%.3e (gpu=%s)\n",
+                max_cpu_err, max_gpu_err, gpu ? "yes" : "none");
+    check(max_cpu_err < 1e-6, "CPU internal op matches ggml_fitq2_mul_mat_a8 < 1e-6");
+    if (gpu) {
+        check(max_gpu_err < 1e-5, "GPU internal op matches CPU internal op < 1e-5");
+        ggml_backend_free(gpu);
+    }
+    ggml_backend_free(cpu);
+}
+
 int main(int argc, char ** argv) {
     std::string vdir;
     bool do_bench = false;
@@ -651,6 +1099,7 @@ int main(int argc, char ** argv) {
     test_sha_and_spec_basics();
     test_19_golden_rings();
     test_a8_and_fwht_and_matmul();
+    test_backend_internal_ops();
     if (!vdir.empty()) {
         test_vectors_dir(vdir);
     }

@@ -48,7 +48,7 @@ Checked automatically by `tools/sandrune/preflight_check.py` (`Closes #291`).
 | `SANDRUNE_SPEC_PROMPT_VIEW` | `tools/server/server-context.cpp` | Zero-copy borrowed prompt view for text-only speculative drafting (default ON; set `0` to force per-round copy) |
 | `SANDRUNE_TARGET_VOCAB_LIMIT` | `src/llama-graph.cpp` | Lossless target LM-head vocabulary tail cap (QT-14) |
 | `SANDRUNE_VIT_TOKEN_MERGE_STRIDE` | `tools/mtmd/mtmd-graph.cpp` | ViT spatial token-merge stride for multimodal prefill (KE-13) |
-| `SANDRUNE_VOCAB_SHORTLIST` | `src/llama-graph.cpp` | Enable draft LM-head vocabulary shortlist (`1`; defaults draft LM head to 32768 + special tail when `SANDRUNE_DRAFT_VOCAB_LIMIT` is unset) |
+| `SANDRUNE_VOCAB_SHORTLIST` | `src/llama-graph.cpp` | Enable draft LM-head vocabulary shortlist (`1`; defaults draft LM head to 32768 rows -- plus compact special-token tail on generic `build_lora_mm` drafters -- when `SANDRUNE_DRAFT_VOCAB_LIMIT` is unset) |
 | `SANDRUNE_FAST_CACHE_OUT` | `tools/sandrune/fast_cli.c` | Atomic `0600` cache target path under `$XDG_CACHE_HOME/sandrune/fast_cli` populated on read-only CLI misses |
 | `SANDRUNE_NO_FAST_CACHE` | `tools/sandrune/fast_cli.c` | Bypass `sandrunes-fast` stat-validated `TTL=60s` CLI output cache (`1`) |
 | `SANDRUNE_PYTHON_DIR` | `tools/sandrune/fast_cli.c` | Override directory holding `tools/sandrune/sandrune` for `sandrunes-fast` (`SANDRUNES_PYTHON_DIR` alias) |

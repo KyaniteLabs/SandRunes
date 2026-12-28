@@ -646,6 +646,7 @@ struct llama_layer {
     struct ggml_tensor * hc_ffn_mix          = nullptr;
     struct ggml_tensor * hc_ffn_read         = nullptr;
     struct ggml_tensor * hc_ffn_write        = nullptr;
+    struct ggml_tensor * hc_moe_read         = nullptr;
     struct ggml_tensor * attn_pass_lora_down = nullptr;
     struct ggml_tensor * attn_pass_lora_up   = nullptr;
     struct ggml_tensor * attn_pass_gate      = nullptr;
@@ -764,6 +765,16 @@ struct llama_weight_scales {
     std::unordered_map<const ggml_tensor *, ggml_tensor *> scale;
     std::unordered_map<const ggml_tensor *, ggml_tensor *> input_scale;
 
+    ggml_tensor * get_exact(const ggml_tensor * w) const {
+        auto it = scale.find(w);
+        return it == scale.end() ? nullptr : it->second;
+    }
+
+    ggml_tensor * get_input_exact(const ggml_tensor * w) const {
+        auto it = input_scale.find(w);
+        return it == input_scale.end() ? nullptr : it->second;
+    }
+
     ggml_tensor * get(const ggml_tensor * w) const {
         auto it = scale.find(w);
         if (it == scale.end() && w->view_src) {
@@ -818,6 +829,8 @@ struct llama_rope_params {
     ggml_tensor * k_norm  = nullptr; // K norm weight applied after RoPE, a K-shift has to undo it
 };
 
+#include "llama-fitq2.h"
+
 struct llama_model {
     llm_type type = LLM_TYPE_UNKNOWN;
     llm_arch arch = LLM_ARCH_UNKNOWN;
@@ -833,6 +846,10 @@ struct llama_model {
     llama_hadamard hdmd;
 
     llama_weight_scales w_scales;
+
+    // Native compressed FITQ 2.0 weights keyed by sentinel weight tensor pointer
+    std::unordered_map<const ggml_tensor *, llama_fitq2_weight> fitq2_weights;
+    ggml_context_ptr fitq2_sentinel_ctx;
 
     // see llama_model_set_attn_rot
     bool attn_rot = true;
@@ -853,6 +870,7 @@ struct llama_model {
     struct ggml_tensor * tok_norm_b = nullptr;
 
     struct ggml_tensor * output_norm     = nullptr;
+    struct ggml_tensor * hc_head_read    = nullptr;
     struct ggml_tensor * output_res_score = nullptr; // kimi-k3: final cross-layer residual mix
     struct ggml_tensor * output_res_query = nullptr; // inkling2: query of the final attention-residual mix
     struct ggml_tensor * output_norm_b   = nullptr;

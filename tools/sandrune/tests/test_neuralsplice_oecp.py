@@ -298,5 +298,45 @@ class TestNeuralSpliceOecp(unittest.TestCase):
                 r1.close()
 
 
+    def test_xkv_verify_mmap_bounded_heap_and_corruption_reject(self) -> None:
+        import tracemalloc
+        import zlib
+        desc = {
+            "version": 1, "model_id": "test-xkv", "n_layer": 2, "n_head_kv": 8,
+            "head_dim": 64, "head_dim_v": 64, "n_tokens": 16,
+            "kv_dtype": "f16", "vocab_fingerprint": "0000000000000000",
+            "topology": "dense_kv", "state_layers": [],
+        }
+
+        def pack(ftype: int, seq: int, payload: bytes) -> bytes:
+            crc = zlib.crc32(payload) & 0xFFFFFFFF
+            return ns._XKV_HDR_STRUCT.pack(ns.XKV_MAGIC, ftype, 0, 0, seq, crc, len(payload)) + payload
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "stream_16m.xkv1"
+            body = b"\x02" * (4 * 1024 * 1024)
+            with p.open("wb") as fh:
+                fh.write(pack(ns.XKV_TYPE_DESCRIPTOR, 0, json.dumps(desc).encode("utf-8")))
+                fh.write(pack(ns.XKV_TYPE_TOKENS, 1, struct.pack("<16I", *range(16))))
+                seq = 2
+                for layer in range(2):
+                    for tensor in range(2):
+                        fh.write(pack(ns.XKV_TYPE_CHUNK, seq, ns._XKV_CHUNK_HDR.pack(layer, tensor, 0, 0, 0, 16) + body))
+                        seq += 1
+                fh.write(pack(ns.XKV_TYPE_END, seq, b""))
+            tracemalloc.start()
+            try:
+                rc = ns.cli_main(["xkv-verify", str(p)])
+                _, peak = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+            self.assertEqual(rc, 0)
+            self.assertLess(peak, 2 * 1024 * 1024)
+            data = bytearray(p.read_bytes())
+            data[len(data) // 2] ^= 0x01
+            p.write_bytes(data)
+            self.assertNotEqual(ns.cli_main(["xkv-verify", str(p)]), 0)
+
+
 if __name__ == "__main__":
     unittest.main()

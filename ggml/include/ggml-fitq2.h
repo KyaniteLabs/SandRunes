@@ -55,6 +55,11 @@ GGML_API int ggml_fitq2_quantize_a8_block(const float * x_rot, int m, int k, int
 
 /* Direct-INT8 factored-centre block dot products and full matmul (no FP weight materialization). */
 GGML_API int ggml_fitq2_dot_packed_a8_blocks(const struct ggml_fitq2_code * c, const uint32_t * streams, const int8_t * a_q, int m, int n, int k, int block_size, int32_t * out_dot, bool signed_i8);
+GGML_API int ggml_fitq2_prepare_a8(const float * x, int m, int k, const uint32_t * sign_in, int rot_in, int a8_block_size, float * x_rot_scratch, int8_t * out_aq, float * out_ascale, int32_t * out_absum);
+GGML_API int ggml_fitq2_mul_mat_a8_prepared_ith(const struct ggml_fitq2_code * c, const uint32_t * streams, const float * s_row, float unit, const int8_t * a_q, const float * a_scale, const int32_t * a_bsum, int m, int n, int k, int a8_block_size, double * out_w_acc, int ith, int nth);
+GGML_API int ggml_fitq2_mul_mat_plain8_a8_prepared_ith(const uint8_t * q_u8, const float * s_row, const int8_t * a_q, const float * a_scale, const int32_t * a_bsum, int m, int n, int k, int a8_block_size, double * out_w_acc, int ith, int nth);
+GGML_API int ggml_fitq2_mul_mat_plain8_i8_a8_prepared_ith(const int8_t * q_i8, const float * s_row, const int8_t * a_q, const float * a_scale, const int32_t * a_bsum, int m, int n, int k, int a8_block_size, double * out_w_acc, int ith, int nth);
+GGML_API int ggml_fitq2_finalize_output_ith(double * w_acc, const float * s_row, double unit, double eff_centre, const float * a_scale, const int32_t * a_bsum, int m, int n, int nb, const uint32_t * out_signs, int rot_out, float * out_y, int ith, int nth);
 GGML_API int ggml_fitq2_mul_mat_a8(const struct ggml_fitq2_code * c, const uint32_t * streams, const float * s_row, float unit, const uint32_t * sign_in, const uint32_t * out_signs, int rot_in, int rot_out, int a8_block_size, const float * x, int m, int n, int k, float * out_y);
 GGML_API int ggml_fitq2_mul_mat_plain8_a8(const uint8_t * q_u8, const float * s_row, const uint32_t * sign_in, const uint32_t * out_signs, int rot_in, int rot_out, int a8_block_size, const float * x, int m, int n, int k, float * out_y);
 

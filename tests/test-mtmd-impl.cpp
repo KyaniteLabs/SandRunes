@@ -23,6 +23,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -849,7 +850,12 @@ MAKE_TEST(test_audio_log_mel_precision) {
                 sum += power[k] * cache.filters.data[(size_t) m * n_bins + k];
             }
             const double expected = std::log10(std::max(sum, (double) config.mel_floor));
-            max_diff = std::max(max_diff, std::fabs(expected - out[(size_t) m * n_frames + i]));
+            const double got = out[(size_t) m * n_frames + i];
+            if (!std::isfinite(expected) || !std::isfinite(got)) {
+                max_diff = std::numeric_limits<double>::infinity();
+            } else {
+                max_diff = std::max(max_diff, std::fabs(expected - got));
+            }
         }
     }
     t.assert_true("max_diff = " + std::to_string(max_diff), max_diff < 0.05);
@@ -898,7 +904,13 @@ MAKE_TEST(test_audio_log_mel_blocks) {
     float max_diff = 0.0f;
     for (int j = 0; j < n_mel; j++) {
         for (int i = 0; i < n_sub; i++) {
-            max_diff = std::max(max_diff, std::fabs(all[(size_t) j * n_frames + off + i] - sub[(size_t) j * n_sub + i]));
+            const float va = all[(size_t) j * n_frames + off + i];
+            const float vs = sub[(size_t) j * n_sub + i];
+            if (!std::isfinite(va) || !std::isfinite(vs)) {
+                max_diff = std::numeric_limits<float>::infinity();
+            } else {
+                max_diff = std::max(max_diff, std::fabs(va - vs));
+            }
         }
     }
     t.assert_true("max_diff = " + std::to_string(max_diff), max_diff < 1e-5f);
@@ -965,7 +977,11 @@ MAKE_TEST(test_audio_fft) {
                     re /= n;
                     im /= n;
                 }
-                max_err = std::max({ max_err, std::fabs(re - out[2 * k]), std::fabs(im - out[2 * k + 1]) });
+                if (!std::isfinite(re) || !std::isfinite(im) || !std::isfinite(out[2 * k]) || !std::isfinite(out[2 * k + 1])) {
+                    max_err = std::numeric_limits<double>::infinity();
+                } else {
+                    max_err = std::max({ max_err, std::fabs(re - out[2 * k]), std::fabs(im - out[2 * k + 1]) });
+                }
                 max_ref = std::max({ max_ref, std::fabs(re), std::fabs(im) });
             }
             t.assert_true(std::string(inv ? "ifft" : "fft") + " n = " + std::to_string(n) + ", relative error " + std::to_string(max_err / max_ref),
@@ -979,7 +995,11 @@ MAKE_TEST(test_audio_fft) {
         mtmd_audio_ifft(cache, spec_in.data(), n, out.data());
         double max_err = 0.0, max_ref = 0.0;
         for (int k = 0; k < n; k++) {
-            max_err = std::max({ max_err, (double) std::fabs(out[2 * k] - x[k]), (double) std::fabs(out[2 * k + 1]) });
+            if (!std::isfinite(out[2 * k]) || !std::isfinite(out[2 * k + 1]) || !std::isfinite(x[k])) {
+                max_err = std::numeric_limits<double>::infinity();
+            } else {
+                max_err = std::max({ max_err, (double) std::fabs(out[2 * k] - x[k]), (double) std::fabs(out[2 * k + 1]) });
+            }
             max_ref = std::max(max_ref, (double) std::fabs(x[k]));
         }
         t.assert_true("fft round trip n = " + std::to_string(n) + ", relative error " + std::to_string(max_err / max_ref),
@@ -1263,7 +1283,11 @@ MAKE_TEST(test_kokoro_istft) {
     // the first and last hop are covered by fewer frames
     float max_err = 0.0f;
     for (size_t i = hop; i + hop < audio.size(); i++) {
-        max_err = std::max(max_err, std::fabs(audio[i] - 1.0f / 3.0f));
+        if (!std::isfinite(audio[i])) {
+            max_err = std::numeric_limits<float>::infinity();
+        } else {
+            max_err = std::max(max_err, std::fabs(audio[i] - 1.0f / 3.0f));
+        }
     }
     t.assert_true("constant signal, max error " + std::to_string(max_err), max_err < 1e-4f);
 }

@@ -22,6 +22,7 @@ struct ggml_tensor;
 struct llama_cparams;
 struct llama_layer;
 struct llama_model;
+struct llama_fitq2_weight;
 struct llama_prec_policy;
 struct llama_hadamard;
 struct llama_hadamard_transform;
@@ -58,6 +59,7 @@ enum llm_fused_op {
     LLM_FUSED_OP_DSV4_HC_POST,
     LLM_FUSED_OP_TOP_K_MASK,
     LLM_FUSED_OP_CONV_2D_DW,
+    LLM_FUSED_OP_OUT_PROD,
 };
 
 enum llm_ffn_op_type : int {
@@ -356,8 +358,9 @@ public:
 
     // rs_replay: the ubatch first replays the kept pending tokens of the last ubatch (none is a no-op)
     bool          has_rep  = false;
-    int64_t       n_conv   = 0;       // conv window columns, the widest conv of the model
-    int64_t       n_pend   = 0;       // pending slots per seq
+    int64_t       n_conv       = 0;   // conv window columns, the widest conv of the model
+    int64_t       n_pend       = 0;   // pending slots per seq
+    int64_t       n_rep_stride = 1;   // gdn steps per token
     ggml_tensor * rep_n    = nullptr; // I32 [n_seqs], kept pending tokens
     ggml_tensor * rep_cols = nullptr; // I32 [n_conv, n_seqs], conv history columns of the window after the kept tokens
 
@@ -1381,14 +1384,20 @@ struct llm_graph_context {
     ggml_tensor * get_weight_scale(const ggml_tensor * w) const;
     ggml_tensor * get_input_scale(const ggml_tensor * w) const;
 
+    // native FITQ 2.0 weight descriptor for a tensor in model or ctx_other
+    const llama_fitq2_weight * find_fitq2_weight(const ggml_tensor * w) const;
+
     // do mat_mul, while optionally apply lora and the weight scale
     ggml_tensor * build_lora_mm(
               ggml_tensor * w,
               ggml_tensor * cur) const;
 
     // SP-09: opt-in lossless draft LM-head vocab tail cap (SANDRUNE_DRAFT_VOCAB_LIMIT, off unless set).
-    // Returns 0 when unset or invalid; a valid cap is in [256, n_vocab_full).
-    static int64_t draft_vocab_cap(int64_t n_vocab_full);
+    // Returns 0 when unset or invalid (never falls through to SANDRUNE_VOCAB_SHORTLIST on invalid explicit value).
+    static int64_t draft_vocab_cap(
+            int64_t n_vocab_full,
+            int64_t min_cap = 256,
+            bool    allow_shortlist_fallback = false);
 
     // build_lora_mm over the first `vocab_cap` rows of `output` (a frequency-sorted LM head), padded back to
     // output->ne[1] so downstream consumers see the full-vocab shape; falls back to build_lora_mm when cap == 0.

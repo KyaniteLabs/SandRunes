@@ -85,8 +85,17 @@ static common_speculative_output_limits server_output_limits(const common_params
         return { params.n_batch, 1 };
     }
 
+    int32_t n_spec_max = common_speculative_n_max(&params.speculative);
+    if (n_spec_max == 0) {
+        common_speculative_tier23_config t23_cfg;
+        std::string t23_err;
+        if (common_speculative_load_tier23_config(t23_cfg, t23_err) &&
+            (t23_cfg.loop_draft || t23_cfg.self_spec)) {
+            n_spec_max = params.speculative.draft.n_max > 0 ? params.speculative.draft.n_max : 4;
+        }
+    }
     auto result = common_speculative_get_output_limits(
-            params.n_batch, params.n_parallel, common_speculative_n_max(&params.speculative));
+            params.n_batch, params.n_parallel, n_spec_max);
 
     result.total   = std::max<int32_t>(1, result.total);
     result.per_seq = std::max<int32_t>(1, result.per_seq);
@@ -1568,6 +1577,43 @@ public:
     mtmd_helper_init_opt init_opt = mtmd_helper_init_opt_default();
     const llama_vocab * vocab = nullptr;
 
+    std::string          oecp_vocab_fp_cached;
+    std::vector<int32_t> oecp_eos_ids_cached;
+
+    void cache_oecp_meta() {
+        oecp_vocab_fp_cached.clear();
+        oecp_eos_ids_cached.clear();
+        if (!vocab) {
+            return;
+        }
+        const auto eos_id = llama_vocab_eos(vocab);
+        std::vector<uint32_t> oecp_eos_u32;
+        if (eos_id != LLAMA_TOKEN_NULL && eos_id >= 0) {
+            oecp_eos_ids_cached.push_back(eos_id);
+            oecp_eos_u32.push_back(static_cast<uint32_t>(eos_id));
+        }
+        const int32_t n_vocab_oecp = llama_vocab_n_tokens(vocab);
+        if (n_vocab_oecp > 0) {
+            llama_tokens probe_toks = tokenize_mixed(vocab, OECP_VOCAB_PROBE_V1, false, true);
+            std::vector<uint32_t> probe_u32;
+            probe_u32.reserve(probe_toks.size());
+            for (llama_token tok : probe_toks) {
+                if (tok >= 0) {
+                    probe_u32.push_back(static_cast<uint32_t>(tok));
+                }
+            }
+            const uint64_t fp = oecp_vocab_fingerprint_v1(
+                    static_cast<uint32_t>(n_vocab_oecp),
+                    oecp_eos_u32.empty() ? nullptr : oecp_eos_u32.data(),
+                    oecp_eos_u32.size(),
+                    probe_u32.empty() ? nullptr : probe_u32.data(),
+                    probe_u32.size());
+            char fp_buf[17];
+            std::snprintf(fp_buf, sizeof(fp_buf), "%016" PRIx64, fp);
+            oecp_vocab_fp_cached = fp_buf;
+        }
+    }
+
     // prompt of the "asr" chat template, for live ASR
     llama_tokens asr_prompt;
 
@@ -2359,14 +2405,16 @@ private:
                         ? std::min<uint32_t>(4u, max_ctx_pages - protected_pages - 1u)
                         : 1u;
             }
-            sandrune_block_sparse_cfg.expected_head_dim  = static_cast<uint32_t>(n_embd_head_k);
+            sandrune_block_sparse_cfg.expected_head_dim     = static_cast<uint32_t>(n_embd_head_k);
+            sandrune_block_sparse_cfg.dual_channel_midpoint = (sandrune_block_sparse_cfg.top_k_middle >= 2);
             sandrune_block_sparse_active = true;
-            SRV_INF("KV-05 server_block_sparse_attn active (head_dim=%u page_tokens=%u sink=%u local=%u top_k=%u prune=%d)\n",
+            SRV_INF("KV-05 server_block_sparse_attn active (head_dim=%u page_tokens=%u sink=%u local=%u top_k=%u dc_box=%d prune=%d)\n",
                     sandrune_block_sparse_cfg.expected_head_dim,
                     k_sandrune_block_sparse_page_tokens,
                     sandrune_block_sparse_cfg.sink_pages,
                     sandrune_block_sparse_cfg.local_window_pages,
                     sandrune_block_sparse_cfg.top_k_middle,
+                    sandrune_block_sparse_cfg.dual_channel_midpoint ? 1 : 0,
                     sandrune_opt_block_sparse_prune ? 1 : 0);
         }
 
@@ -2547,8 +2595,11 @@ private:
             { "last_total_pages",   sandrune_block_sparse_last_total_pages },
             { "last_selected_pages", sandrune_block_sparse_last_sel_pages },
             { "last_skipped_pages", sandrune_block_sparse_last_skip_pages },
-            { "last_saved_ratio",   sandrune_block_sparse_last_saved_ratio },
-            { "scoring_basis",      "token_feature_envelope" },
+            { "last_saved_ratio",    sandrune_block_sparse_last_saved_ratio },
+            { "scoring_basis",       "token_feature_envelope" },
+            { "dual_channel_dc_box", sandrune_block_sparse_cfg.dual_channel_midpoint },
+            { "execution_scope",     sandrune_opt_block_sparse_prune ? "kv_seq_rm_compaction" : "control_plane_selector" },
+            { "kv_buffer_resized",   false },
         } : json { { "active", false }, { "status", "disabled" } };
 
         plans["mla_latent"] = sandrune_mla_latent_active ? json {
@@ -2568,6 +2619,8 @@ private:
             { "mla_bytes",         sandrune_mla_eligible ? sandrune_mla_last_slot_plan.selected_mla_bytes : static_cast<uint64_t>(0) },
             { "saved_bytes",       sandrune_mla_eligible ? sandrune_mla_est_saved_bytes : static_cast<uint64_t>(0) },
             { "absorbed_q_bytes",  sandrune_mla_eligible ? sandrune_mla_last_absorbed_q_bytes : static_cast<uint64_t>(0) },
+            { "execution_scope",   "control_plane_estimator" },
+            { "kv_buffer_resized", false },
         } : json { { "active", false }, { "status", "disabled" } };
 
         plans["kv_crosslayer"] = sandrune_kv_crosslayer_active ? json {
@@ -4303,6 +4356,8 @@ private:
 
         llama_init.reset();
 
+        oecp_vocab_fp_cached.clear();
+        oecp_eos_ids_cached.clear();
         ctx_tgt = nullptr;
         model_tgt = nullptr;
 
@@ -4805,6 +4860,7 @@ private:
         }
 
         vocab = llama_model_get_vocab(model_tgt);
+        cache_oecp_meta();
 
         try {
             decision.init(model_tgt);
@@ -7312,6 +7368,12 @@ private:
             if (all_idle) {
                 SRV_TRC("%s", "all slots are idle\n");
 
+                if (llama_init) {
+                    llama_init->pause_threadpools();
+                }
+                if (kloop_threadpools) {
+                    kloop_threadpools->pause();
+                }
                 metrics_flush_idle();
 
                 return; // skip further processing
@@ -9474,33 +9536,8 @@ server_context_meta server_context::get_meta() const {
         oecp_topology = "ssm_mamba";
     }
 
-    const int32_t n_vocab_oecp = llama_vocab_n_tokens(impl->vocab);
-    std::vector<int32_t> oecp_eos_ids;
-    std::vector<uint32_t> oecp_eos_u32;
-    if (eos_id != LLAMA_TOKEN_NULL && eos_id >= 0) {
-        oecp_eos_ids.push_back(eos_id);
-        oecp_eos_u32.push_back(static_cast<uint32_t>(eos_id));
-    }
-    std::string oecp_vocab_fp;
-    if (n_vocab_oecp > 0) {
-        llama_tokens probe_toks = tokenize_mixed(impl->vocab, OECP_VOCAB_PROBE_V1, false, true);
-        std::vector<uint32_t> probe_u32;
-        probe_u32.reserve(probe_toks.size());
-        for (llama_token tok : probe_toks) {
-            if (tok >= 0) {
-                probe_u32.push_back(static_cast<uint32_t>(tok));
-            }
-        }
-        const uint64_t fp = oecp_vocab_fingerprint_v1(
-                static_cast<uint32_t>(n_vocab_oecp),
-                oecp_eos_u32.empty() ? nullptr : oecp_eos_u32.data(),
-                oecp_eos_u32.size(),
-                probe_u32.empty() ? nullptr : probe_u32.data(),
-                probe_u32.size());
-        char fp_buf[17];
-        std::snprintf(fp_buf, sizeof(fp_buf), "%016" PRIx64, fp);
-        oecp_vocab_fp = fp_buf;
-    }
+    std::vector<int32_t> oecp_eos_ids = impl->oecp_eos_ids_cached;
+    std::string oecp_vocab_fp = impl->oecp_vocab_fp_cached;
 
     std::vector<std::string> oecp_spec_mechs;
     std::vector<std::string> oecp_draft_srcs;

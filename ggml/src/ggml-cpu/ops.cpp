@@ -5,6 +5,7 @@
 #include "binary-ops.h"
 #include "simd-gemm.h"
 #include "ggml.h"
+#include "ggml-fitq2.h"
 #include "ggml-qsa.h"
 #include "unary-ops.h"
 #include "vec.h"
@@ -2219,6 +2220,25 @@ static void ggml_compute_forward_fill_f16(const ggml_compute_params * params, gg
     }
 }
 
+static void ggml_compute_forward_fill_bf16(const ggml_compute_params * params, ggml_tensor * dst) {
+    const ggml_bf16_t c = GGML_FP32_TO_BF16(ggml_get_op_params_f32(dst, 0));
+
+    GGML_TENSOR_LOCALS(int64_t, ne, dst, ne);
+    GGML_TENSOR_LOCALS(size_t,  nb, dst, nb);
+
+    const auto [ir0, ir1] = get_thread_range(params, dst);
+
+    for (int64_t ir = ir0; ir < ir1; ++ir) {
+        const int64_t i03 = ir/(ne2*ne1);
+        const int64_t i02 = (ir - i03*ne2*ne1)/ne1;
+        const int64_t i01 = (ir - i03*ne2*ne1 - i02*ne1);
+
+        ggml_bf16_t * dst_ptr  = (ggml_bf16_t *) ((char *) dst->data + i03*nb3 + i02*nb2 + i01*nb1);
+
+        ggml_vec_set_bf16(ne0, dst_ptr, c);
+    }
+}
+
 void ggml_compute_forward_fill(const ggml_compute_params * params, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
 
@@ -2230,6 +2250,10 @@ void ggml_compute_forward_fill(const ggml_compute_params * params, ggml_tensor *
         case GGML_TYPE_F16:
             {
                 ggml_compute_forward_fill_f16(params, dst);
+            } break;
+        case GGML_TYPE_BF16:
+            {
+                ggml_compute_forward_fill_bf16(params, dst);
             } break;
         default:
             {
@@ -5978,8 +6002,6 @@ static void ggml_compute_forward_soft_max_f32(
     const float m0 = powf(2.0f, -(max_bias       ) / n_head_log2);
     const float m1 = powf(2.0f, -(max_bias / 2.0f) / n_head_log2);
 
-    float * wp = (float *) params->wdata + (ne00 + CACHE_LINE_SIZE_F32) * ith;
-
     const bool use_f16 = (src1 && src1->type == GGML_TYPE_F16);
 
     // sinks
@@ -6003,36 +6025,67 @@ static void ggml_compute_forward_soft_max_f32(
                 ggml_fp16_t * mp_f16 = src1 ? (ggml_fp16_t *)((char *) src1->data + i11*nb11 + i12*nb12 + i13*nb13) : NULL;
                 float       * mp_f32 = src1 ? (float       *)((char *) src1->data + i11*nb11 + i12*nb12 + i13*nb13) : NULL;
 
-                ggml_vec_cpy_f32  (ne00, wp, sp);
-                ggml_vec_scale_f32(ne00, wp, scale);
+                // scale src0 and add the mask/ALiBi bias straight into dst, saving the per-thread workspace and one to two sweeps per row.
                 if (mp_f32) {
                     if (use_f16) {
+                        // f16 mask: f16->f32 blocks SIMD, keep scalar
+                        // one expression: two statements store dp[i] twice
                         for (int i = 0; i < ne00; ++i) {
-                            wp[i] += slope*GGML_CPU_FP16_TO_FP32(mp_f16[i]);
+                            dp[i] = sp[i]*scale + slope*GGML_CPU_FP16_TO_FP32(mp_f16[i]);
                         }
                     } else {
-                        for (int i = 0; i < ne00; ++i) {
-                            wp[i] += slope*mp_f32[i];
+#if defined(GGML_SIMD)
+                        // f32 mask: one vectorized scale + mask pass
+#if defined(__ARM_FEATURE_SVE)
+                        const int f32_epr  = svcntw();
+                        const int f32_arr  = 2;
+                        const int f32_step = f32_epr * f32_arr;
+#else
+                        const int f32_epr  = GGML_F32_EPR;
+                        const int f32_arr  = GGML_F32_ARR;
+                        const int f32_step = GGML_F32_STEP;
+#endif
+                        const int np = (ne00 / f32_step) * f32_step;
+                        const GGML_F32_VEC vscale = GGML_F32_VEC_SET1(scale);
+                        const GGML_F32_VEC vslope = GGML_F32_VEC_SET1(slope);
+                        for (int i = 0; i < np; i += f32_step) {
+                            for (int j = 0; j < f32_arr; j++) {
+                                GGML_F32_VEC va = GGML_F32_VEC_LOAD(sp + i + j*f32_epr);
+                                va = GGML_F32_VEC_MUL(va, vscale);
+                                GGML_F32_VEC vm = GGML_F32_VEC_LOAD(mp_f32 + i + j*f32_epr);
+                                va = GGML_F32_VEC_FMA(va, vm, vslope);
+                                GGML_F32_VEC_STORE(dp + i + j*f32_epr, va);
+                            }
                         }
+                        for (int i = np; i < ne00; ++i) {
+                            dp[i] = sp[i]*scale + slope*mp_f32[i];
+                        }
+#else
+                        for (int i = 0; i < ne00; ++i) {
+                            dp[i] = sp[i]*scale + slope*mp_f32[i];
+                        }
+#endif
                     }
+                } else {
+                    ggml_vec_mad1_f32(ne00, dp, sp, scale, 0.0f);
                 }
 
 #ifndef NDEBUG
                 for (int i = 0; i < ne00; ++i) {
-                    //printf("p[%d] = %f\n", i, p[i]);
-                    assert(!isnan(wp[i]));
+                    GGML_ASSERT(!isnan(dp[i]));
                 }
 #endif // NDEBUG
 
                 float max = -INFINITY;
-                ggml_vec_max_f32(ne00, &max, wp);
+                ggml_vec_max_f32(ne00, &max, dp);
 
                 // if we have sinks, make a correction as if they were included in the softmax
                 if (sk) {
                     max = MAX(max, sk[i02]);
                 }
 
-                ggml_float sum = ggml_vec_soft_max_f32(ne00, dp, wp, max);
+                // y == x is safe: each output only depends on the scalar max
+                ggml_float sum = ggml_vec_soft_max_f32(ne00, dp, dp, max);
                 assert(sum > 0.0);
 
                 if (sk) {
@@ -6044,7 +6097,7 @@ static void ggml_compute_forward_soft_max_f32(
 
 #ifndef NDEBUG
                 for (int i = 0; i < ne00; ++i) {
-                    assert(!isnan(dp[i]));
+                    GGML_ASSERT(!isnan(dp[i]));
                     assert(!isinf(dp[i]));
                 }
 #endif // NDEBUG
@@ -6853,19 +6906,17 @@ void ggml_compute_forward_conv_transpose_1d(
     }
 }
 
-// ggml_compute_forward_im2col_f32
+// ggml_compute_forward_im2col_impl
 // src0: kernel [OC, IC, KH, KW]
-// src1: image [N, IC, IH, IW]
-// dst:  result [N, OH, OW, IC*KH*KW]
-static void ggml_compute_forward_im2col_f32(
+// src1: image [N, IC, IH, IW], elements read as TSRC
+// dst:  result [N, OH, OW, IC*KH*KW], elements written as TDST
+template <typename TSRC, typename TDST>
+static void ggml_compute_forward_im2col_impl(
         const ggml_compute_params * params,
               ggml_tensor * dst) {
 
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
-
-    GGML_ASSERT(src1->type == GGML_TYPE_F32);
-    GGML_ASSERT( dst->type == GGML_TYPE_F32);
 
     GGML_TENSOR_BINARY_OP_LOCALS;
 
@@ -6894,11 +6945,11 @@ static void ggml_compute_forward_im2col_f32(
     int ofs0 = is_2D ? nb13 : nb12;
     int ofs1 = is_2D ? nb12 : nb11;
 
-    GGML_ASSERT(nb10 == sizeof(float));
+    GGML_ASSERT(nb10 == sizeof(TSRC));
 
     // im2col: [N, IC, IH, IW] => [N, OH, OW, IC*KH*KW]
     {
-        float * const wdata = (float *) dst->data;
+        TDST * const wdata = (TDST *) dst->data;
 
         for (int64_t in = 0; in < N; in++) {
             for (int64_t ioh = 0; ioh < OH; ioh++) { // 1
@@ -6906,8 +6957,8 @@ static void ggml_compute_forward_im2col_f32(
                     for (int64_t iic = ith; iic < IC; iic += nth) {
 
                         // micro kernel
-                        float * dst_data = wdata + (in*OH*OW + ioh*OW + iow)*(IC*KH*KW); // [IC, KH, KW]
-                        const float * const src_data = (float *)((char *) src1->data + in*ofs0 + iic*ofs1); // [IH, IW]
+                        TDST * dst_data = wdata + (in*OH*OW + ioh*OW + iow)*(IC*KH*KW); // [IC, KH, KW]
+                        const TSRC * const src_data = (const TSRC *)((char *) src1->data + in*ofs0 + iic*ofs1); // [IH, IW]
 
                         for (int64_t ikh = 0; ikh < KH; ikh++) {  // 1
                             for (int64_t ikw = 0; ikw < KW; ikw++) {
@@ -6915,93 +6966,17 @@ static void ggml_compute_forward_im2col_f32(
                                 const int64_t iih = ioh*s1 + ikh*d1 - p1;
 
                                 if (iih < 0 || iih >= IH || iiw < 0 || iiw >= IW) {
-                                    dst_data[iic*(KH*KW) + ikh*KW + ikw] = 0;
+                                    dst_data[iic*(KH*KW) + ikh*KW + ikw] = TDST();
                                 } else {
-                                    dst_data[iic*(KH*KW) + ikh*KW + ikw] = (src_data[iih*IW + iiw]);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-
-// ggml_compute_forward_im2col_f16
-// src0: kernel [OC, IC, KH, KW]
-// src1: image [N, IC, IH, IW]
-// dst:  result [N, OH, OW, IC*KH*KW]
-static void ggml_compute_forward_im2col_f16(
-        const ggml_compute_params * params,
-              ggml_tensor * dst) {
-
-    const ggml_tensor * src0 = dst->src[0];
-    const ggml_tensor * src1 = dst->src[1];
-
-    GGML_ASSERT(src1->type == GGML_TYPE_F16 || src1->type == GGML_TYPE_F32);
-    GGML_ASSERT( dst->type == GGML_TYPE_F16);
-
-    GGML_TENSOR_BINARY_OP_LOCALS;
-
-    const int32_t s0 = ((const int32_t *)(dst->op_params))[0];
-    const int32_t s1 = ((const int32_t *)(dst->op_params))[1];
-    const int32_t p0 = ((const int32_t *)(dst->op_params))[2];
-    const int32_t p1 = ((const int32_t *)(dst->op_params))[3];
-    const int32_t d0 = ((const int32_t *)(dst->op_params))[4];
-    const int32_t d1 = ((const int32_t *)(dst->op_params))[5];
-    const bool is_2D = ((const int32_t *)(dst->op_params))[6] == 1;
-
-    const int ith = params->ith;
-    const int nth = params->nth;
-
-    const int64_t N  = is_2D ? ne13 : ne12;
-    const int64_t IC = is_2D ? ne12 : ne11;
-    const int64_t IH = is_2D ? ne11 : 1;
-    const int64_t IW = ne10;
-
-    const int64_t KH = is_2D ? ne01 : 1;
-    const int64_t KW = ne00;
-
-    const int64_t OH = is_2D ? ne2 : 1;
-    const int64_t OW = ne1;
-
-    int ofs0 = is_2D ? nb13 : nb12;
-    int ofs1 = is_2D ? nb12 : nb11;
-
-    GGML_ASSERT(nb10 == ggml_type_size(src1->type));
-
-    // im2col: [N, IC, IH, IW] => [N, OH, OW, IC*KH*KW]
-    {
-        ggml_fp16_t * const wdata = (ggml_fp16_t *) dst->data;
-
-        for (int64_t in = 0; in < N; in++) {
-            for (int64_t ioh = 0; ioh < OH; ioh++) { // 1
-                for (int64_t iow = 0; iow < OW; iow++) {
-                    for (int64_t iic = ith; iic < IC; iic += nth) {
-
-                        // micro kernel
-                        ggml_fp16_t * dst_data = wdata + (in*OH*OW + ioh*OW + iow)*(IC*KH*KW); // [IC, KH, KW]
-                        const float * const src_data_f32 = src1->type == GGML_TYPE_F32
-                            ? (const float *)((const char *) src1->data + in*ofs0 + iic*ofs1)
-                            : nullptr; // [IH, IW]
-                        const ggml_fp16_t * const src_data_f16 = src1->type == GGML_TYPE_F16
-                            ? (const ggml_fp16_t *)((const char *) src1->data + in*ofs0 + iic*ofs1)
-                            : nullptr; // [IH, IW]
-
-                        for (int64_t ikh = 0; ikh < KH; ikh++) {  // 1
-                            for (int64_t ikw = 0; ikw < KW; ikw++) {
-                                const int64_t iiw = iow*s0 + ikw*d0 - p0;
-                                const int64_t iih = ioh*s1 + ikh*d1 - p1;
-
-                                if (iih < 0 || iih >= IH || iiw < 0 || iiw >= IW) {
-                                    dst_data[iic*(KH*KW) + ikh*KW + ikw] = 0;
-                                } else {
-                                    if (src_data_f32 != nullptr) {
-                                        dst_data[iic*(KH*KW) + ikh*KW + ikw] = GGML_CPU_FP32_TO_FP16(src_data_f32[iih*IW + iiw]);
+                                    if constexpr (std::is_same_v<TSRC, TDST>) {
+                                        dst_data[iic*(KH*KW) + ikh*KW + ikw] = src_data[iih*IW + iiw];
+                                    } else if constexpr (std::is_same_v<TSRC, float> && std::is_same_v<TDST, ggml_fp16_t>) {
+                                        dst_data[iic*(KH*KW) + ikh*KW + ikw] = GGML_CPU_FP32_TO_FP16(src_data[iih*IW + iiw]);
+                                    } else if constexpr (std::is_same_v<TSRC, float> && std::is_same_v<TDST, ggml_bf16_t>) {
+                                        dst_data[iic*(KH*KW) + ikh*KW + ikw] = GGML_FP32_TO_BF16(src_data[iih*IW + iiw]);
                                     } else {
-                                        dst_data[iic*(KH*KW) + ikh*KW + ikw] = src_data_f16[iih*IW + iiw];
+                                        dst_data[iic*(KH*KW) + ikh*KW + ikw] = type_conversion_table<TDST>::from_f32(
+                                            type_conversion_table<TSRC>::to_f32(src_data[iih*IW + iiw]));
                                     }
                                 }
                             }
@@ -7016,14 +6991,27 @@ static void ggml_compute_forward_im2col_f16(
 void ggml_compute_forward_im2col(
         const ggml_compute_params * params,
               ggml_tensor * dst) {
+    const enum ggml_type src1_type = dst->src[1]->type;
+
     switch (dst->type) {
-        case GGML_TYPE_F16:
-            {
-                ggml_compute_forward_im2col_f16(params, dst);
-            } break;
         case GGML_TYPE_F32:
             {
-                ggml_compute_forward_im2col_f32(params, dst);
+                GGML_ASSERT(src1_type == GGML_TYPE_F32);
+                ggml_compute_forward_im2col_impl<float, float>(params, dst);
+            } break;
+        case GGML_TYPE_F16:
+            {
+                if (src1_type == GGML_TYPE_F16) {
+                    ggml_compute_forward_im2col_impl<ggml_fp16_t, ggml_fp16_t>(params, dst);
+                } else {
+                    GGML_ASSERT(src1_type == GGML_TYPE_F32);
+                    ggml_compute_forward_im2col_impl<float, ggml_fp16_t>(params, dst);
+                }
+            } break;
+        case GGML_TYPE_BF16:
+            {
+                GGML_ASSERT(src1_type == GGML_TYPE_F32);
+                ggml_compute_forward_im2col_impl<float, ggml_bf16_t>(params, dst);
             } break;
         default:
             {
@@ -12757,6 +12745,417 @@ static void ggml_compute_forward_qsa_decode_scan_shape(
     }
 }
 
+struct fitq2_cpu_parsed_op {
+    int32_t code_idx;
+    int32_t rot_in;
+    int32_t rot_out;
+    int32_t a8_block_size;
+    float   unit;
+    int32_t flags;
+    int     bsz;
+    const ggml_tensor * streams;
+    const ggml_tensor * cur;
+    const ggml_tensor * s_row;
+    const ggml_tensor * ids;
+    const ggml_tensor * sign_in;
+    const ggml_tensor * out_signs;
+};
+
+static inline bool fitq2_cpu_is_pow2(int v) {
+    return v > 0 && (v & (v - 1)) == 0;
+}
+
+static inline size_t fitq2_cpu_align_up(size_t n, size_t a) {
+    return (n + (a - 1u)) & ~(a - 1u);
+}
+
+static inline bool fitq2_cpu_checked_mul(size_t a, size_t b, size_t & out) {
+    if (a != 0 && b > SIZE_MAX / a) {
+        return false;
+    }
+    out = a * b;
+    return true;
+}
+
+static inline bool fitq2_cpu_checked_add(size_t a, size_t b, size_t & out) {
+    if (b > SIZE_MAX - a) {
+        return false;
+    }
+    out = a + b;
+    return true;
+}
+
+static inline bool fitq2_cpu_checked_align_up64(size_t n, size_t & out) {
+    if (n > SIZE_MAX - 63u) {
+        return false;
+    }
+    out = (n + 63u) & ~((size_t) 63u);
+    return true;
+}
+
+static inline int fitq2_cpu_resolve_a8_block(int k, int block_size) {
+    if (k <= 0) {
+        return -1;
+    }
+    if (block_size <= 0) {
+        return k;
+    }
+    if (block_size < 16 || !fitq2_cpu_is_pow2(block_size)) {
+        return -1;
+    }
+    const int lp2 = k & -k;
+    const int b = (block_size < lp2) ? block_size : lp2;
+    return (k % b == 0) ? b : -1;
+}
+
+static bool fitq2_cpu_parse_op(const ggml_tensor * op, bool is_id, fitq2_cpu_parsed_op & out) {
+    out = {};
+    if (!op || op->type != GGML_TYPE_F32 || !op->src[0] || !op->src[1] || !op->src[2]) {
+        return false;
+    }
+    out.code_idx      = ggml_get_op_params_i32(op, GGML_INTERNAL_OP_PARAMS + 0);
+    out.rot_in        = ggml_get_op_params_i32(op, GGML_INTERNAL_OP_PARAMS + 1);
+    out.rot_out       = ggml_get_op_params_i32(op, GGML_INTERNAL_OP_PARAMS + 2);
+    out.a8_block_size = ggml_get_op_params_i32(op, GGML_INTERNAL_OP_PARAMS + 3);
+    const int32_t u_i = ggml_get_op_params_i32(op, GGML_INTERNAL_OP_PARAMS + 4);
+    memcpy(&out.unit, &u_i, sizeof(out.unit));
+    out.flags         = ggml_get_op_params_i32(op, GGML_INTERNAL_OP_PARAMS + 5);
+
+    if (out.code_idx < -1 || out.code_idx >= GGML_FITQ2_NUM_CODES) {
+        return false;
+    }
+    if (!std::isfinite(out.unit) || (out.code_idx >= 0 && out.unit <= 0.0f)) {
+        return false;
+    }
+    if (!fitq2_cpu_is_pow2(out.rot_in) || out.rot_in > 8192 || !fitq2_cpu_is_pow2(out.rot_out) || out.rot_out > 4096) {
+        return false;
+    }
+    out.streams = op->src[0];
+    out.cur     = op->src[1];
+    out.s_row   = op->src[2];
+    if (out.cur->type != GGML_TYPE_F32 || out.s_row->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (!ggml_is_contiguous(out.streams) || !ggml_is_contiguous(out.cur) || !ggml_is_contiguous(out.s_row) || !ggml_is_contiguous(op)) {
+        return false;
+    }
+    int s = 3;
+    if (out.flags & 1) {
+        if (!is_id || s >= GGML_MAX_SRC || !op->src[s] || op->src[s]->type != GGML_TYPE_I32 || !ggml_is_contiguous(op->src[s])) {
+            return false;
+        }
+        out.ids = op->src[s++];
+    } else if (is_id) {
+        return false;
+    }
+    if (out.flags & 2) {
+        if (s >= GGML_MAX_SRC || !op->src[s] || op->src[s]->type != GGML_TYPE_I32 || !ggml_is_contiguous(op->src[s])) {
+            return false;
+        }
+        out.sign_in = op->src[s++];
+    } else if (out.rot_in > 1) {
+        return false;
+    }
+    if (out.flags & 4) {
+        if (s >= GGML_MAX_SRC || !op->src[s] || op->src[s]->type != GGML_TYPE_I32 || !ggml_is_contiguous(op->src[s])) {
+            return false;
+        }
+        out.out_signs = op->src[s++];
+    } else if (out.rot_out > 1) {
+        return false;
+    }
+    const int64_t k = out.cur->ne[0];
+    const int64_t n = out.s_row->ne[0];
+    const int64_t E = out.s_row->ne[1];
+    if (k <= 0 || n <= 0 || E <= 0 || k > INT32_MAX / 2 || n > INT32_MAX / 2 || E > INT32_MAX ||
+            out.s_row->ne[2] != 1 || out.s_row->ne[3] != 1) {
+        return false;
+    }
+    if (!is_id && E != 1) {
+        return false;
+    }
+    if ((k % 16) != 0 || (n % 16) != 0 || (k % out.rot_in) != 0 || (n % out.rot_out) != 0) {
+        return false;
+    }
+    if (out.cur->ne[1] < 0 || out.cur->ne[2] < 0 || out.cur->ne[3] < 0 ||
+            out.cur->ne[1] > INT32_MAX || out.cur->ne[2] > INT32_MAX || out.cur->ne[3] > INT32_MAX) {
+        return false;
+    }
+    if (out.cur->ne[1] > 0 && out.cur->ne[2] > INT32_MAX / out.cur->ne[1]) {
+        return false;
+    }
+    const int64_t m12 = out.cur->ne[1] * out.cur->ne[2];
+    if (m12 > 0 && out.cur->ne[3] > INT32_MAX / m12) {
+        return false;
+    }
+    if (out.ids != nullptr) {
+        if (out.ids->ne[0] <= 0 || out.ids->ne[1] < 0 || out.ids->ne[2] != 1 || out.ids->ne[3] != 1 ||
+                out.ids->ne[0] > INT32_MAX || out.ids->ne[1] > INT32_MAX ||
+                out.ids->ne[1] > INT32_MAX / out.ids->ne[0]) {
+            return false;
+        }
+        if (op->ne[0] != n || op->ne[1] != out.ids->ne[0] || op->ne[2] != out.ids->ne[1] || op->ne[3] != 1) {
+            return false;
+        }
+        if (out.cur->ne[1] <= 0 || out.cur->ne[2] != out.ids->ne[1] || out.cur->ne[3] != 1 || (out.ids->ne[0] % out.cur->ne[1]) != 0) {
+            return false;
+        }
+    } else {
+        if (op->ne[0] != n || op->ne[1] != out.cur->ne[1] || op->ne[2] != out.cur->ne[2] || op->ne[3] != out.cur->ne[3]) {
+            return false;
+        }
+    }
+    if (out.sign_in != nullptr && ggml_nelements(out.sign_in) < (k + 31) / 32) {
+        return false;
+    }
+    if (out.out_signs != nullptr && ggml_nelements(out.out_signs) < E * ((n + 31) / 32)) {
+        return false;
+    }
+    out.bsz = fitq2_cpu_resolve_a8_block((int) k, out.a8_block_size);
+    if (out.bsz <= 0 || (out.bsz % 16) != 0) {
+        return false;
+    }
+    if (out.code_idx == -1) {
+        if (out.streams->type != GGML_TYPE_I8 || out.streams->ne[0] != k ||
+                out.streams->ne[1] != n || out.streams->ne[2] != E || out.streams->ne[3] != 1) {
+            return false;
+        }
+    } else {
+        const ggml_fitq2_code * cd = &ggml_fitq2_codes()[out.code_idx];
+        if (out.streams->type != GGML_TYPE_I32 || out.streams->ne[0] != cd->W ||
+                out.streams->ne[1] != n / 16 || out.streams->ne[2] != k / 16 || out.streams->ne[3] != E) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool fitq2_cpu_scratch_bytes(const fitq2_cpu_parsed_op & p, bool is_id, size_t & out_total) {
+    out_total = 0;
+    const size_t k = (size_t) p.cur->ne[0];
+    const size_t n = (size_t) p.s_row->ne[0];
+    const size_t nb = k / (size_t) p.bsz;
+    const size_t m_x = (size_t) (p.cur->ne[1] * p.cur->ne[2] * p.cur->ne[3]);
+    const size_t m_slots = is_id ? (size_t) (p.ids->ne[0] * p.ids->ne[1]) : m_x;
+    if (m_x == 0 || m_slots == 0) {
+        return true;
+    }
+    size_t raw_aq = 0, raw_nb = 0, raw_asc = 0, raw_abs = 0, raw_wn = 0, raw_wacc = 0, raw_xrot = 0;
+    size_t sz_aq = 0, sz_asc = 0, sz_abs = 0, sz_wacc = 0, sz_xrot = 0, sum = 0;
+    if (!fitq2_cpu_checked_mul(m_x, k, raw_aq) ||
+            !fitq2_cpu_checked_mul(m_x, nb, raw_nb) ||
+            !fitq2_cpu_checked_mul(raw_nb, sizeof(float), raw_asc) ||
+            !fitq2_cpu_checked_mul(raw_nb, sizeof(int32_t), raw_abs) ||
+            !fitq2_cpu_checked_mul(m_slots, n, raw_wn) ||
+            !fitq2_cpu_checked_mul(raw_wn, sizeof(double), raw_wacc) ||
+            !fitq2_cpu_checked_align_up64(raw_aq, sz_aq) ||
+            !fitq2_cpu_checked_align_up64(raw_asc, sz_asc) ||
+            !fitq2_cpu_checked_align_up64(raw_abs, sz_abs) ||
+            !fitq2_cpu_checked_align_up64(raw_wacc, sz_wacc)) {
+        return false;
+    }
+    if (p.rot_in > 1) {
+        if (!fitq2_cpu_checked_mul(raw_aq, sizeof(float), raw_xrot) ||
+                !fitq2_cpu_checked_align_up64(raw_xrot, sz_xrot)) {
+            return false;
+        }
+    }
+    if (!fitq2_cpu_checked_add(sz_aq, sz_asc, sum) ||
+            !fitq2_cpu_checked_add(sum, sz_abs, sum) ||
+            !fitq2_cpu_checked_add(sum, sz_wacc, sum) ||
+            !fitq2_cpu_checked_add(sum, sz_xrot, sum) ||
+            !fitq2_cpu_checked_add(sum, 256u, out_total)) {
+        return false;
+    }
+    return true;
+}
+
+static void ggml_compute_forward_fitq2_mul_mat_common(
+        const ggml_compute_params * params,
+        ggml_tensor * dst,
+        bool is_id) {
+    fitq2_cpu_parsed_op p;
+    if (!fitq2_cpu_parse_op(dst, is_id, p)) {
+        GGML_ABORT("%s: invalid native FITQ 2.0 op parameters", __func__);
+    }
+    const int k = (int) p.cur->ne[0];
+    const int n = (int) p.s_row->ne[0];
+    const int E = (int) p.s_row->ne[1];
+    const int bsz = p.bsz;
+    const int nb = k / bsz;
+    const int ne11 = (int) p.cur->ne[1];
+    const int m_x = (int) (p.cur->ne[1] * p.cur->ne[2] * p.cur->ne[3]);
+    const int n_expert_used = is_id ? (int) p.ids->ne[0] : 1;
+    const int m_slots = is_id ? (int) (p.ids->ne[0] * p.ids->ne[1]) : m_x;
+    if (m_x == 0 || m_slots == 0) {
+        return;
+    }
+
+    size_t checked_total = 0;
+    if (!fitq2_cpu_scratch_bytes(p, is_id, checked_total)) {
+        GGML_ABORT("%s: FITQ 2.0 scratch size overflow", __func__);
+    }
+    const size_t sz_aq   = fitq2_cpu_align_up((size_t) m_x * (size_t) k, 64u);
+    const size_t sz_asc  = fitq2_cpu_align_up((size_t) m_x * (size_t) nb * sizeof(float), 64u);
+    const size_t sz_abs  = fitq2_cpu_align_up((size_t) m_x * (size_t) nb * sizeof(int32_t), 64u);
+    const size_t sz_wacc = fitq2_cpu_align_up((size_t) m_slots * (size_t) n * sizeof(double), 64u);
+    const size_t sz_xrot = (p.rot_in > 1) ? fitq2_cpu_align_up((size_t) m_x * (size_t) k * sizeof(float), 64u) : 0u;
+    const size_t need    = sz_aq + sz_asc + sz_abs + sz_wacc + sz_xrot;
+    GGML_ASSERT(need <= checked_total);
+
+    uint8_t * raw_w = (uint8_t *) params->wdata;
+    GGML_ASSERT(raw_w != nullptr);
+    const uintptr_t aligned_addr = fitq2_cpu_align_up((uintptr_t) raw_w, 64u);
+    uint8_t * base = (uint8_t *) aligned_addr;
+    GGML_ASSERT((size_t) (base - raw_w) + need <= params->wsize);
+
+    size_t off = 0u;
+    int8_t  * a_q     = (int8_t *)  (base + off); off += sz_aq;
+    float   * a_scale = (float *)   (base + off); off += sz_asc;
+    int32_t * a_bsum  = (int32_t *) (base + off); off += sz_abs;
+    double  * w_acc   = (double *)  (base + off); off += sz_wacc;
+    float   * x_rot   = (sz_xrot > 0u) ? (float *) (base + off) : nullptr;
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+    const float * x_data = (const float *) p.cur->data;
+    const uint32_t * sign_in = p.sign_in ? (const uint32_t *) p.sign_in->data : nullptr;
+    const uint32_t * out_signs = p.out_signs ? (const uint32_t *) p.out_signs->data : nullptr;
+    const float * s_row = (const float *) p.s_row->data;
+    float * out_y = (float *) dst->data;
+
+    // Step 1: parallel per-token activation rotation + A8 quantization.
+    const int ti0 = (int) ((int64_t) m_x * ith / nth);
+    const int ti1 = (int) ((int64_t) m_x * (ith + 1) / nth);
+    for (int ti = ti0; ti < ti1; ++ti) {
+        const int rc = ggml_fitq2_prepare_a8(
+            x_data + (size_t) ti * (size_t) k, 1, k, sign_in, p.rot_in, p.a8_block_size,
+            x_rot ? (x_rot + (size_t) ti * (size_t) k) : nullptr,
+            a_q + (size_t) ti * (size_t) k,
+            a_scale + (size_t) ti * (size_t) nb,
+            a_bsum + (size_t) ti * (size_t) nb);
+        if (rc != 0) {
+            GGML_ABORT("%s: ggml_fitq2_prepare_a8 failed (rc=%d)", __func__, rc);
+        }
+    }
+    ggml_barrier(params->threadpool);
+
+    const ggml_fitq2_code * cd = (p.code_idx >= 0) ? &ggml_fitq2_codes()[p.code_idx] : nullptr;
+    const bool orig_xor_s8 = (cd != nullptr && cd->centre >= 64.0f);
+    const double eff_centre = cd ? (orig_xor_s8 ? ((double) cd->centre - 128.0) : (double) cd->centre) : 0.0;
+    const double unit_d = cd ? (double) p.unit : 1.0;
+
+    if (!is_id) {
+        const int rc = cd
+            ? ggml_fitq2_mul_mat_a8_prepared_ith(cd, (const uint32_t *) p.streams->data, s_row, p.unit, a_q, a_scale, a_bsum, m_x, n, k, p.a8_block_size, w_acc, ith, nth)
+            : ggml_fitq2_mul_mat_plain8_i8_a8_prepared_ith((const int8_t *) p.streams->data, s_row, a_q, a_scale, a_bsum, m_x, n, k, p.a8_block_size, w_acc, ith, nth);
+        if (rc != 0) {
+            GGML_ABORT("%s: FITQ 2.0 matmul failed (rc=%d)", __func__, rc);
+        }
+        ggml_barrier(params->threadpool);
+        const int rcf = ggml_fitq2_finalize_output_ith(w_acc, s_row, unit_d, eff_centre, a_scale, a_bsum, m_x, n, nb, out_signs, p.rot_out, out_y, ith, nth);
+        if (rcf != 0) {
+            GGML_ABORT("%s: ggml_fitq2_finalize_output_ith failed (rc=%d)", __func__, rcf);
+        }
+        return;
+    }
+
+    const int32_t * ids = (const int32_t *) p.ids->data;
+    const size_t expert_stride = cd
+        ? ((size_t) (k / 16) * (size_t) (n / 16) * (size_t) cd->W)
+        : ((size_t) n * (size_t) k);
+    const int sign_words_n = (n + 31) >> 5;
+    const int64_t zr0 = (int64_t) n * ith / nth;
+    const int64_t zr1 = (int64_t) n * (ith + 1) / nth;
+
+    for (int slot = 0; slot < m_slots; ++slot) {
+        const int e = ids[slot];
+        if (e < 0 || e >= E) {
+            for (int64_t r = zr0; r < zr1; ++r) {
+                out_y[(size_t) slot * (size_t) n + (size_t) r] = 0.0f;
+            }
+            continue;
+        }
+        const int i12 = slot / n_expert_used;
+        const int iex = slot - i12 * n_expert_used;
+        const int ti_x = i12 * ne11 + (iex % ne11);
+        const int rc = cd
+            ? ggml_fitq2_mul_mat_a8_prepared_ith(
+                cd, (const uint32_t *) p.streams->data + (size_t) e * expert_stride,
+                s_row + (size_t) e * (size_t) n, p.unit,
+                a_q + (size_t) ti_x * (size_t) k, a_scale + (size_t) ti_x * (size_t) nb, a_bsum + (size_t) ti_x * (size_t) nb,
+                1, n, k, p.a8_block_size, w_acc + (size_t) slot * (size_t) n, ith, nth)
+            : ggml_fitq2_mul_mat_plain8_i8_a8_prepared_ith(
+                (const int8_t *) p.streams->data + (size_t) e * expert_stride,
+                s_row + (size_t) e * (size_t) n,
+                a_q + (size_t) ti_x * (size_t) k, a_scale + (size_t) ti_x * (size_t) nb, a_bsum + (size_t) ti_x * (size_t) nb,
+                1, n, k, p.a8_block_size, w_acc + (size_t) slot * (size_t) n, ith, nth);
+        if (rc != 0) {
+            GGML_ABORT("%s: FITQ 2.0 MoE matmul failed (rc=%d)", __func__, rc);
+        }
+    }
+    ggml_barrier(params->threadpool);
+
+    for (int slot = 0; slot < m_slots; ++slot) {
+        const int e = ids[slot];
+        if (e < 0 || e >= E) {
+            continue;
+        }
+        const int i12 = slot / n_expert_used;
+        const int iex = slot - i12 * n_expert_used;
+        const int ti_x = i12 * ne11 + (iex % ne11);
+        const int rcf = ggml_fitq2_finalize_output_ith(
+            w_acc + (size_t) slot * (size_t) n,
+            s_row + (size_t) e * (size_t) n,
+            unit_d, eff_centre,
+            a_scale + (size_t) ti_x * (size_t) nb,
+            a_bsum + (size_t) ti_x * (size_t) nb,
+            1, n, nb,
+            out_signs ? (out_signs + (size_t) e * (size_t) sign_words_n) : nullptr,
+            p.rot_out, out_y + (size_t) slot * (size_t) n, ith, nth);
+        if (rcf != 0) {
+            GGML_ABORT("%s: ggml_fitq2_finalize_output_ith MoE failed (rc=%d)", __func__, rcf);
+        }
+    }
+}
+
+static void ggml_compute_forward_fitq2_mul_mat(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    ggml_compute_forward_fitq2_mul_mat_common(params, dst, false);
+}
+
+static void ggml_compute_forward_fitq2_mul_mat_id(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    ggml_compute_forward_fitq2_mul_mat_common(params, dst, true);
+}
+
+size_t ggml_cpu_internal_op_work_size(const struct ggml_tensor * node, int n_threads) {
+    GGML_UNUSED(n_threads);
+    const char * id = ggml_internal_op_id(node);
+    if (id == nullptr) {
+        return 0;
+    }
+    if (strcmp(id, "ggml_internal_fitq2_mul_mat") == 0) {
+        fitq2_cpu_parsed_op p;
+        size_t total = 0;
+        if (!fitq2_cpu_parse_op(node, false, p) || !fitq2_cpu_scratch_bytes(p, false, total)) {
+            GGML_ABORT("%s: invalid native FITQ 2.0 op for work size", __func__);
+        }
+        return total;
+    }
+    if (strcmp(id, "ggml_internal_fitq2_mul_mat_id") == 0) {
+        fitq2_cpu_parsed_op p;
+        size_t total = 0;
+        if (!fitq2_cpu_parse_op(node, true, p) || !fitq2_cpu_scratch_bytes(p, true, total)) {
+            GGML_ABORT("%s: invalid native FITQ 2.0 MoE op for work size", __func__);
+        }
+        return total;
+    }
+    return 0;
+}
+
 typedef void (*ggml_internal_op_fun)(const ggml_compute_params * params, ggml_tensor * dst);
 
 static const struct {
@@ -12765,6 +13164,8 @@ static const struct {
 } ggml_internal_ops[] = {
     { "ggml_internal_saxpy",              ggml_compute_forward_internal_saxpy        },
     { "ggml_internal_top_k_rows",         ggml_compute_forward_top_k_rows            },
+    { "ggml_internal_fitq2_mul_mat",      ggml_compute_forward_fitq2_mul_mat         },
+    { "ggml_internal_fitq2_mul_mat_id",   ggml_compute_forward_fitq2_mul_mat_id      },
     { "qwen4op_qsa_compact_indices_v1",   ggml_compute_forward_qsa_compact_indices   },
     { "qwen4op_qsa_compact_mask_v1",      ggml_compute_forward_qsa_compact_mask      },
     { "qwen4op_qsa_pool_mean_v1",         ggml_compute_forward_qsa_pool_mean         },

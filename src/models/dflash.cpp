@@ -13,7 +13,9 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
     hparams.llm_ffn_op = LLM_FFN_SILU;
     std::string hidden_act;
     if (ml.get_key(LLM_KV_HIDDEN_ACT, hidden_act, false)) {
-        if (hidden_act == "gelu" || hidden_act == "gelu_pytorch_tanh") {
+        if (hidden_act == "gelu") {
+            hparams.llm_ffn_op = LLM_FFN_GELU_ERF;
+        } else if (hidden_act == "gelu_pytorch_tanh") {
             hparams.llm_ffn_op = LLM_FFN_GELU;
         } else if (hidden_act == "swigluoai") {
             hparams.llm_ffn_op = LLM_FFN_SWIGLU_OAI_MOE;
@@ -229,7 +231,19 @@ static ggml_tensor * build_inp_target_features(llm_graph_context & g, llm_graph_
         inp.embd_rows = ggml_new_tensor_1d(g.ctx0, GGML_TYPE_I32, g.n_tokens);
         ggml_set_input(inp.embd_rows);
 
-        return ggml_get_rows(g.ctx0, g.layer_inp_src, inp.embd_rows);
+        ggml_tensor * rows = ggml_get_rows(g.ctx0, g.layer_inp_src, inp.embd_rows);
+
+        // gather on the device of the target buffer, then only the rows are copied when the draft is on another device
+        ggml_backend_dev_t dev_src = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(g.layer_inp_src->buffer));
+        for (int i = 0; i < ggml_backend_sched_get_n_backends(g.sched); ++i) {
+            ggml_backend_t backend = ggml_backend_sched_get_backend(g.sched, i);
+            if (ggml_backend_get_device(backend) == dev_src) {
+                ggml_backend_sched_set_tensor_backend(g.sched, rows, backend);
+                break;
+            }
+        }
+
+        return rows;
     }
 
     inp.embd = ggml_new_tensor_2d(g.ctx0, GGML_TYPE_F32, n_embd_inp, g.n_tokens);
@@ -567,17 +581,19 @@ ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
     // the M projected rows; excluded tail rows are never materialized while token
     // IDs stay exact global IDs and target verification remains full-vocab lossless.
     int64_t draft_vocab_limit = 0;
-    if (!model.d2t) {
-        const char * env_lim = std::getenv("SANDRUNE_DRAFT_VOCAB_LIMIT");
-        if (env_lim && env_lim[0] != '\0') {
-            char * endp = nullptr;
-            const long long parsed = std::strtoll(env_lim, &endp, 10);
-            const int64_t min_k = std::max<int64_t>(256, (int64_t) hparams.dflash_selector_top_k);
-            if (endp != env_lim && *endp == '\0' && parsed >= min_k && parsed < n_vocab_full && parsed < output->ne[1]) {
-                draft_vocab_limit = (int64_t) parsed;
-            }
-        }
+    if (!model.d2t && find_fitq2_weight(output) == nullptr) {
+        const int64_t min_k = std::max<int64_t>(256, (int64_t) hparams.dflash_selector_top_k);
+        draft_vocab_limit = draft_vocab_cap(std::min<int64_t>(n_vocab_full, output->ne[1]), min_k, true);
     }
+
+    // When DSpark's Markov head runs next, defer the -INFINITY tail pad so DSpark slices w2
+    // and applies softcap strictly over the active rows before padding back to full vocab.
+    const bool defer_pad_for_dspark =
+        model.dspark_markov_w2 != nullptr &&
+        !model.d2t &&
+        draft_vocab_limit > 0 &&
+        draft_vocab_limit < model.dspark_markov_w2->ne[1] &&
+        (!hparams.dspark_f_rnn || ubatch.embd_state != nullptr);
 
     if (draft_vocab_limit > 0) {
         ggml_tensor * sub_output = ggml_view_2d(ctx0, output, output->ne[0], draft_vocab_limit, output->nb[1], 0);
@@ -604,7 +620,7 @@ ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
         }
     }
 
-    if (draft_vocab_limit > 0 && !(model.dflash_selector_hidden && n_outputs == 0)) {
+    if (draft_vocab_limit > 0 && !(model.dflash_selector_hidden && n_outputs == 0) && !defer_pad_for_dspark) {
         const int64_t n_pad = n_vocab_full - draft_vocab_limit;
         ggml_tensor * neg_inf = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_pad, cur->ne[1]), -INFINITY);
         cur = ggml_concat(ctx0, cur, neg_inf, 0);

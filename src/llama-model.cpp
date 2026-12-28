@@ -265,6 +265,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
             return new llama_model_mistral4(params);
         case LLM_ARCH_MISTRAL_LARGE4:
             return new llama_model_mistral_large4(params);
+        case LLM_ARCH_NEMOCHONK:
+            return new llama_model_nemochonk(params);
         case LLM_ARCH_CHATGLM:
             return new llama_model_chatglm(params);
         case LLM_ARCH_GLM4:
@@ -1572,12 +1574,18 @@ bool llama_prec_policy::apply(ggml_tensor * res, const ggml_tensor * w) const {
 
     bool applied = false;
 
-    const auto it_acc = prec_acc.find(key);
+    auto it_acc = prec_acc.find(key);
+    if (it_acc == prec_acc.end() && key->op == GGML_OP_VIEW && key->view_src != nullptr) {
+        it_acc = prec_acc.find(key->view_src);
+    }
     if (it_acc != prec_acc.end()) {
         applied |= ggml_prec_set_acc(res, it_acc->second);
     }
 
-    const auto it_src1 = prec_src1.find(key);
+    auto it_src1 = prec_src1.find(key);
+    if (it_src1 == prec_src1.end() && key->op == GGML_OP_VIEW && key->view_src != nullptr) {
+        it_src1 = prec_src1.find(key->view_src);
+    }
     if (it_src1 != prec_src1.end()) {
         applied |= ggml_prec_set_src(res, it_src1->second, 1);
     }
@@ -2127,6 +2135,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         post_arch_tensors(ml);
     }
 
+    fitq2_weights      = std::move(ml.fitq2_weights);
+    fitq2_sentinel_ctx = std::move(ml.fitq2_sentinel_ctx);
+
     ml.done_getting_tensors();
 
     if (per_layer_tok_embd && ml.lazy.is_direct(per_layer_tok_embd)) {
@@ -2155,15 +2166,21 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     // populate tensors_by_name
-    for (auto & [_, ctx_ptr] : ml.ctx_map) {
+    bool has_host_exps = false;
+    for (auto & [ctx_key, ctx_ptr] : ml.ctx_map) {
+        const bool is_host = ggml_backend_buft_is_host(ctx_key.buft);
         for (auto * cur = ggml_get_first_tensor(ctx_ptr.get()); cur != NULL; cur = ggml_get_next_tensor(ctx_ptr.get(), cur)) {
-            tensors_by_name.emplace_back(ggml_get_name(cur), cur);
+            const char * name = ggml_get_name(cur);
+            tensors_by_name.emplace_back(name, cur);
+            if (!has_host_exps && is_host && strstr(name, "exps.weight") != nullptr) {
+                has_host_exps = true;
+            }
         }
     }
 
     load_prec_policy(ml);
 
-    ml.init_mappings(true, use_mlock ? &pimpl->mlock_mmaps : nullptr);
+    ml.init_mappings(!has_host_exps, use_mlock ? &pimpl->mlock_mmaps : nullptr);
     pimpl->mappings.reserve(ml.mappings.size());
 
     // create the backend buffers
@@ -2494,6 +2511,7 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
             case LLM_ARCH_QWEN35:
             case LLM_ARCH_QWEN35MOE:
             case LLM_ARCH_QWEN3NEXT:
+            case LLM_ARCH_QWEN4EXP:
                 break;
             default:
                 throw std::runtime_error(format(
@@ -2505,7 +2523,7 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
         // H*H = I and D*D = I, so W*x = W_f*(H*(D*x)): the graph applies D, then H, to the matmul input
         const auto is_foldable_weight = [](const std::string & name) {
             static const char * kinds[] = {
-                "attn_q", "attn_k", "attn_v", "attn_qkv", "attn_gate", "attn_output",
+                "attn_q", "attn_k", "attn_v", "attn_qkv", "attn_gate", "attn_qkv_gate", "attn_output",
                 "ffn_gate", "ffn_up", "ffn_down",
                 "ffn_gate_exps", "ffn_up_exps", "ffn_down_exps", "ffn_gate_up_exps",
                 "ffn_gate_shexp", "ffn_up_shexp", "ffn_down_shexp",
@@ -3010,6 +3028,7 @@ void llama_model::print_info() const {
                 arch == LLM_ARCH_QWEN35 ||
                 arch == LLM_ARCH_QWEN35MOE ||
                 arch == LLM_ARCH_CLOVER_MOE ||
+                arch == LLM_ARCH_NEMOCHONK ||
                 arch == LLM_ARCH_ZONOS3 ||
                 arch == LLM_ARCH_NEMOTRON_H ||
                 arch == LLM_ARCH_NEMOTRON_H_MOE) {
@@ -3422,13 +3441,17 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                         cparams.kv_policy_path.c_str());
             } break;
         case LLM_ARCH_GLM5_NEXT:
+        case LLM_ARCH_NEMOCHONK:
             {
-                // KDA layers are recurrent, the DSA layers use a K-only MLA cache plus an indexer cache.
-                // tThe Nextn block is never attended by the trunk graph
+                // KDA/GDN layers are recurrent, attention layers use a KV cache plus an indexer cache.
+                // The NextN block is never attended by the trunk graph
                 llama_memory_hybrid_idx::layer_filter_cb filter_attn = [&](uint32_t il) {
                     return il < hparams.n_layer() && !hparams.is_recr(il);
                 };
                 llama_memory_hybrid_idx::layer_filter_cb filter_idx = [&](uint32_t il) {
+                    if (arch == LLM_ARCH_NEMOCHONK) {
+                        return il < hparams.n_layer() && !hparams.is_recr(il);
+                    }
                     return il < hparams.n_layer() && !hparams.is_recr(il) && hparams.is_indexer_full(il);
                 };
                 llama_memory_hybrid_idx::layer_filter_cb filter_recr = [&](uint32_t il) {
@@ -4156,6 +4179,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_RWKV7:
         case LLM_ARCH_ARWKV7:
         case LLM_ARCH_WAVTOKENIZER_DEC:
+        case LLM_ARCH_NEMOCHONK:
         case LLM_ARCH_NEMOTRON_H:
         case LLM_ARCH_NEMOTRON_H_MOE:
         case LLM_ARCH_METIS16:
