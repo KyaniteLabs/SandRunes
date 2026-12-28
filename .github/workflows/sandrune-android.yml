@@ -117,7 +117,7 @@ jobs:
           mkdir -p "${OUT_DIR}"
 
           "${CXX}" -O2 -Wall -Wextra -Wpedantic -Wshadow -std=c++17 \
-            -Isrc/models tests/test-kyanite-engram-v2.cpp \
+            -Isrc/models -Iggml/include tests/test-kyanite-engram-v2.cpp \
             -o "${OUT_DIR}/test-kyanite-engram-v2"
 
           "${CXX}" -fsyntax-only -Wall -Wextra -Wpedantic -Wshadow -std=c++17 \
@@ -168,7 +168,8 @@ jobs:
           fi
           gradle -p mobile/android --no-daemon --stacktrace \
             -Psandrune.skipNativeBuild=true \
-            :compileDebugKotlin :app:compileDebugKotlin :testDebugUnitTest :app:assembleDebug
+            :compileDebugKotlin :app:compileDebugKotlin :testDebugUnitTest :app:assembleDebug \
+            :compileDebugAndroidTestKotlin :assembleDebugAndroidTest
 
       # The release workflow runs the same command without the native-skip
       # property, so the library module's externalNativeBuild is configured

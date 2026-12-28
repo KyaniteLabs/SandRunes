@@ -211,7 +211,7 @@ jobs:
       - name: Build and run Engram v2 and mobile C++ unit tests (Apple Clang)
         run: |
           clang++ -O2 -Wall -Wextra -Wpedantic -Wshadow -std=c++17 \
-            -Isrc/models tests/test-kyanite-engram-v2.cpp -pthread \
+            -Isrc/models -Iggml/include tests/test-kyanite-engram-v2.cpp -pthread \
             -o "${RUNNER_TEMP}/test-kyanite-engram-v2"
           "${RUNNER_TEMP}/test-kyanite-engram-v2"
           clang++ -O2 -Wall -Wextra -Werror -std=c++17 \

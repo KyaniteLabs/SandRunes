@@ -197,7 +197,7 @@ class TestServePlannersAndCli(unittest.TestCase):
         pd = self._serve()
         self.assertEqual(pd.returncode, 0, pd.stderr)
         argv = self._argv(pd)
-        for fl, val in (("-np", "1"), ("-ub", "128"), ("-fa", "on"), ("--load-mode", "mmap" if sys.platform == "darwin" else "dio"), ("--cors-origins", "localhost")):
+        for fl, val in (("-np", "1"), ("-ub", "512"), ("-fa", "on"), ("--load-mode", "mmap" if sys.platform == "darwin" else "dio"), ("--cors-origins", "localhost")):
             self.assertEqual(argv[argv.index(fl) + 1], val, fl)
         for fl in ("--jinja", "--no-ui", "--no-context-shift"):
             self.assertIn(fl, argv)
@@ -549,7 +549,7 @@ class TestServeRecipesAndCli(unittest.TestCase):
 
     def test_serve_recipes_cli_sidecar_and_subcommand(self) -> None:
         t0, e0 = self._serve_main(self.model)
-        self.assertTrue("Recipe plan:" not in e0 and t0[t0.index("-c") + 1] == "16384" and t0[t0.index("-np") + 1] == "1" and t0[t0.index("-ub") + 1] == "128")
+        self.assertTrue("Recipe plan:" not in e0 and t0[t0.index("-c") + 1] == "16384" and t0[t0.index("-np") + 1] == "1" and t0[t0.index("-ub") + 1] == "512")
         t1, e1 = self._serve_main(self.model, "--recipe", "auto")
         self.assertTrue("Recipe plan: m1pro-qwen3-4b-q4km-0x6f-f16" in e1 and "status=receipted" in e1 and "RAM budget (worst-case ctx x slots" in e1)
         self.assertEqual((t1[t1.index("-c") + 1], t1[t1.index("-ctk") + 1], t1[t1.index("-ctv") + 1], t1[t1.index("-np") + 1]), ("32768", "f16", "f16", "1"))
@@ -575,6 +575,98 @@ class TestServeRecipesAndCli(unittest.TestCase):
         self.assertEqual((pj.returncode, doc["schema"], len(doc["recipes"])), (0, sr.RECIPE_SCHEMA_VERSION, len(sr.SERVE_RECIPES)))
         pb = _ts.run_cli(["recipes", "--device", "nope"])
         self.assertTrue(pb.returncode != 0 and "unknown --device" in pb.stderr)
+
+    def test_plural_operator_optout_survives_autoconfig(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            env = {k: v for k, v in os.environ.items()
+                   if not k.startswith(("SANDRUNE_", "SANDRUNES_"))}
+            env.update(_make_fake_srv(Path(td)))
+            for key in ("RESULT_CACHE", "RADIX_PREFIX"):
+                with self.subTest(key=key):
+                    result = _ts.run_cli(["serve", str(self.model), "--alias", "zf", "--dry-run"],
+                                         env={**env, "SANDRUNES_" + key: "0"})
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertNotIn("SANDRUNE_" + key + "=1", result.stdout)
+                    self.assertIn("SANDRUNE_" + key + "=0", result.stdout)
+
+    def test_recipe_and_kv_fit_use_actual_launch_microbatch(self) -> None:
+        unknown = self.model.with_name("Unknown-Model-Q4_K_M.gguf")
+        unknown.write_bytes(self.model.read_bytes())
+        for args in ((), ("--batch-size", "256"), ("--ubatch-size", "768")):
+            with self.subTest(args=args), mock.patch.object(sr, "plan_serve_recipe", wraps=sr.plan_serve_recipe) as recipe_plan, mock.patch.object(rc, "recommend_serve_kv_type", wraps=rc.recommend_serve_kv_type) as kv_plan:
+                argv, _ = self._serve_main(unknown, "--recipe", "auto", *args)
+                batch = int(argv[argv.index("-b") + 1])
+                ubatch = int(argv[argv.index("-ub") + 1])
+                self.assertEqual(recipe_plan.call_args.kwargs["ubatch"], ubatch)
+                self.assertEqual(recipe_plan.call_args.kwargs["batch"], batch)
+                self.assertEqual(kv_plan.call_args.kwargs.get("ubatch"), ubatch)
+
+    def test_zero_flag_autoconfig_defaults_and_optouts(self) -> None:
+        import autoconfig_serve as ac
+        # 1. Default serve emits -ub 512, SANDRUNE_RADIX_PREFIX=1, SANDRUNE_RESULT_CACHE=1.
+        out_def, _ = self._serve_main(self.model)
+        self.assertEqual(out_def[out_def.index("-ub") + 1], "512")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            env_base = _make_fake_srv(root)
+            clean_env = {k: v for k, v in os.environ.items() if k not in ("SANDRUNE_RADIX_PREFIX", "SANDRUNE_RESULT_CACHE", "SANDRUNE_SELF_SPEC", "KYANITE_ENGRAM_PATH", "SANDRUNE_MOE_PREFETCH")}
+            with mock.patch.dict(os.environ, {**clean_env, **env_base}, clear=True):
+                p_def = _ts.run_cli(["serve", str(self.model), "--alias", "zf", "--dry-run"], env={**clean_env, **env_base})
+                self.assertEqual(p_def.returncode, 0, p_def.stderr)
+                for needle in ('"-ub" "512"', "SANDRUNE_RADIX_PREFIX=1", "SANDRUNE_RESULT_CACHE=1"):
+                    self.assertIn(needle, p_def.stdout)
+                # 2. --batch-size 256 without --ubatch-size clamps -ub to 256 cleanly.
+                p_b256 = _ts.run_cli(["serve", str(self.model), "--alias", "zf", "--batch-size", "256", "--dry-run"], env={**clean_env, **env_base})
+                self.assertEqual(p_b256.returncode, 0, p_b256.stderr)
+                self.assertIn('"-ub" "256"', p_b256.stdout)
+                # 3. dory2 emits SANDRUNE_SELF_SPEC=1; suppressed by --spec-type none or --draft-model.
+                dory_p = root / "Dory2-4B-Q4_K_M.gguf"
+                _write_gguf(dory_p, meta=[("general.architecture", 8, "dory2"), ("dory2.block_count", 4, 24), ("dory2.embedding_length", 4, 2048), ("dory2.attention.head_count", 4, 16), ("dory2.attention.head_count_kv", 4, 4), ("dory2.attention.key_length", 4, 128), ("dory2.attention.value_length", 4, 128)], tensors=[("blk.0.attn_q.weight", (16, 16), 1)])
+                p_dory = _ts.run_cli(["serve", str(dory_p), "--alias", "d2", "--dry-run"], env={**clean_env, **env_base})
+                self.assertEqual(p_dory.returncode, 0, p_dory.stderr)
+                self.assertIn("SANDRUNE_SELF_SPEC=1", p_dory.stdout)
+                p_dory_off = _ts.run_cli(["serve", str(dory_p), "--alias", "d2", "--spec-type", "none", "--dry-run"], env={**clean_env, **env_base})
+                self.assertNotIn("SANDRUNE_SELF_SPEC=1", p_dory_off.stdout)
+                draft_p = root / "draft.gguf"
+                _write_gguf(draft_p, meta=[("general.architecture", 8, "dflash")], tensors=[("blk.0.attn_q.weight", (16, 16), 1)])
+                p_dory_dr = _ts.run_cli(["serve", str(dory_p), "--alias", "d2", "--draft-model", str(draft_p), "--dry-run"], env={**clean_env, **env_base})
+                self.assertNotIn("SANDRUNE_SELF_SPEC=1", p_dory_dr.stdout)
+                # 4. A nearby sidecar must not leak into a different target.
+                import struct
+                keng_p = dory_p.with_suffix(".keng")
+                data = struct.pack("<4sIIIQQQQ16s", b"KENG", 1, 0, 8, 64, 2, 72, 8, bytes(16)) + b"{}" + bytes(14)
+                keng_p.write_bytes(data)
+                p_keng = _ts.run_cli(["serve", str(dory_p), "--alias", "d2", "--dry-run"], env={**clean_env, **env_base})
+                self.assertEqual(p_keng.returncode, 0, p_keng.stderr)
+                self.assertNotIn("KYANITE_ENGRAM_PATH=", p_keng.stdout)
+                try:
+                    from .keng_fixture import write_keng
+                except ImportError:
+                    from keng_fixture import write_keng
+                # Explicit operator selection remains supported; no sibling
+                # lookup can supply the env value on the operator's behalf.
+                trusted = root / "operator-selected.keng"
+                write_keng(trusted)
+                p_explicit = _ts.run_cli(["serve", str(self.model), "--alias", "zf", "--engram", str(trusted), "--dry-run"], env={**clean_env, **env_base})
+                self.assertEqual(p_explicit.returncode, 0, p_explicit.stderr)
+                self.assertIn("--engram", p_explicit.stdout)
+                self.assertIn(str(trusted), p_explicit.stdout)
+                self.assertNotIn("KYANITE_ENGRAM_PATH=", p_explicit.stdout)
+                # 5. Offloaded discrete-GPU MoE sets SANDRUNE_MOE_PREFETCH=1.
+                moe_big = root / "BigMoE.gguf"
+                _write_gguf(moe_big, meta=MUSE_SERVE_META + [("muse_glimmer.expert_count", 4, 64)], tensors=[("blk.0.ffn_gate_exps.weight", (4096, 4096, 64), 12), ("output.weight", (4096, 65536), 14)])
+                hp = ac.HostProfile(device_id="rtx_test", label="RTX Test", total_ram_gib=32.0, vram_gib=4.0, is_uma=False, vendor="nvidia", bw_gbs=300.0)
+                with mock.patch.object(sr, "select_recipe") as select:
+                    self.assertEqual(ac._lookup_lossless_recipe_hints(moe_big, hp), {})
+                    select.assert_not_called()
+                plan_moe = ac.autoconfig_serve(moe_big, host_profile=hp, safe_budget_override_gib=1.0, ctx=2048)
+                self.assertEqual(plan_moe["env"].get("SANDRUNE_MOE_PREFETCH"), "1")
+                # 6. Explicit env=0 or --no-autoconfig suppresses auto-env cleanly.
+                p_opt = _ts.run_cli(["serve", str(self.model), "--alias", "zf", "--dry-run"], env={**clean_env, **env_base, "SANDRUNE_RESULT_CACHE": "0"})
+                self.assertNotIn("SANDRUNE_RESULT_CACHE=1", p_opt.stdout)
+                p_noac = _ts.run_cli(["serve", str(self.model), "--alias", "zf", "--no-autoconfig", "--dry-run"], env={**clean_env, **env_base})
+                self.assertNotIn("SANDRUNE_RADIX_PREFIX=1", p_noac.stdout)
+                self.assertNotIn("SANDRUNE_RESULT_CACHE=1", p_noac.stdout)
 
 
 FAKE_QT_SCRIPT = r'''

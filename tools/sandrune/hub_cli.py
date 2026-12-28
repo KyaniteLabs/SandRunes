@@ -218,6 +218,9 @@ def _model_entry(mid: str, name: str, fmt: str, source: str, path: str, size_byt
         "shards_total": shards_total, "quant": quant, "digest": digest,
         "mmproj_path": mmproj, "engram_path": engram, "kloop_path": kloop, "zero_copy": True,
     }
+    # Preserve the discovery hint for older clients, but it has no trusted pairing.
+    out["engram_binding_status"] = "unverified_candidate_only" if engram else "none"
+    out["engram_auto_attach"] = False
     if weights_sha256 is not None:
         out["weights_sha256"] = weights_sha256
     if convert_command is not None:
@@ -267,7 +270,10 @@ def _scan_compatible_tree(root: Path, source: str, *, max_depth: int = 5) -> tup
                 kind, magic = ("engram_v2", _KENG_MAGIC) if low.endswith(".keng") else ("kloop", _KLOOP_MAGIC)
                 if _has_magic(fp, magic) or fp.stat().st_size > 0:
                     sidecar_maps[kind].setdefault(cur, str(fp))
-                    sidecars_out.append({"kind": kind, "name": fn, "source": source, "path": str(fp), "size_bytes": int(fp.stat().st_size)})
+                    entry = {"kind": kind, "name": fn, "source": source, "path": str(fp), "size_bytes": int(fp.stat().st_size)}
+                    if kind == "engram_v2":
+                        entry["binding_status"] = "unverified_candidate_only"
+                    sidecars_out.append(entry)
             elif low.endswith(".safetensors") and has_cfg and not is_fitq2_dir and _is_safetensors_file(fp):
                 st_dirs.setdefault(cur, []).append(fp)
 

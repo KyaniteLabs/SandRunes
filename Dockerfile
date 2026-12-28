@@ -52,6 +52,8 @@ CMD ["serve", "--router", "--host", "0.0.0.0", "--port", "8080", "--models-dir",
 # Target: cpu (portable x86-64/arm64, GGML_NATIVE=OFF, zero GPU runtime deps)
 # ---------------------------------------------------------------------------
 FROM ${BASE_IMAGE} AS builder-cpu
+ARG SANDRUNES_BUILD_VERSION=
+ARG SANDRUNES_SOURCE_COMMIT=
 ENV DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -61,7 +63,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /src
 COPY . .
 
-RUN cmake -B /build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+RUN SANDRUNES_BUILD_VERSION="${SANDRUNES_BUILD_VERSION}" SANDRUNES_SOURCE_COMMIT="${SANDRUNES_SOURCE_COMMIT}" bash packaging/oci/configure_identity.sh -B /build -G Ninja -DCMAKE_BUILD_TYPE=Release \
     -DGGML_NATIVE=OFF \
     -DGGML_VULKAN=OFF \
     -DGGML_RPC=ON \
@@ -69,7 +71,7 @@ RUN cmake -B /build -G Ninja -DCMAKE_BUILD_TYPE=Release \
     -DLLAMA_BUILD_EXAMPLES=OFF \
     -DLLAMA_BUILD_TESTS=OFF && \
     cmake --build /build -j "$(nproc)" \
-      --target llama-server llama-cli llama-bench llama-quantize ggml-rpc-server llama-perplexity llama-mtmd-cli
+      --target llama-server llama-cli llama-bench llama-quantize ggml-rpc-server llama-perplexity llama-mtmd-cli sandrunes-fast
 
 FROM runtime-common AS cpu
 COPY --from=builder-cpu /build/bin/ /opt/sandrunes/bin/
@@ -79,6 +81,8 @@ USER sandrunes
 # Target: cuda (Pascal sm_61 through Hopper sm_90, link-time libcuda stub)
 # ---------------------------------------------------------------------------
 FROM ${CUDA_DEVEL_IMAGE} AS builder-cuda
+ARG SANDRUNES_BUILD_VERSION=
+ARG SANDRUNES_SOURCE_COMMIT=
 ENV DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -89,7 +93,7 @@ WORKDIR /src
 COPY . .
 
 RUN ln -sf /usr/local/cuda/lib64/stubs/libcuda.so /usr/local/cuda/lib64/stubs/libcuda.so.1 && \
-    cmake -B /build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+    SANDRUNES_BUILD_VERSION="${SANDRUNES_BUILD_VERSION}" SANDRUNES_SOURCE_COMMIT="${SANDRUNES_SOURCE_COMMIT}" bash packaging/oci/configure_identity.sh -B /build -G Ninja -DCMAKE_BUILD_TYPE=Release \
       -DGGML_NATIVE=OFF \
       -DGGML_CUDA=ON \
       -DGGML_RPC=ON \
@@ -100,7 +104,7 @@ RUN ln -sf /usr/local/cuda/lib64/stubs/libcuda.so /usr/local/cuda/lib64/stubs/li
       -DLLAMA_BUILD_EXAMPLES=OFF \
       -DLLAMA_BUILD_TESTS=OFF && \
     cmake --build /build -j "$(nproc)" \
-      --target llama-server llama-cli llama-bench llama-quantize ggml-rpc-server llama-perplexity llama-mtmd-cli
+      --target llama-server llama-cli llama-bench llama-quantize ggml-rpc-server llama-perplexity llama-mtmd-cli sandrunes-fast
 
 FROM ${CUDA_RUNTIME_IMAGE} AS cuda
 ENV DEBIAN_FRONTEND=noninteractive
@@ -136,6 +140,8 @@ CMD ["serve", "--router", "--host", "0.0.0.0", "--port", "8080", "--models-dir",
 # Target: rocm (AMD RDNA2/RDNA3/Strix Halo HIP, ROCm 6.4.1 slim APT packages)
 # ---------------------------------------------------------------------------
 FROM ubuntu:24.04 AS builder-rocm
+ARG SANDRUNES_BUILD_VERSION=
+ARG SANDRUNES_SOURCE_COMMIT=
 ENV DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -156,7 +162,7 @@ COPY . .
 RUN ROCM_ROOT="$(find /opt -maxdepth 1 \( -type d -o -type l \) -name 'rocm*' | sort -V | tail -n 1)" && \
     HIP_CLANG="$(find -L "${ROCM_ROOT}" -path '*/llvm/bin/clang++' -print -quit)" && \
     ROCM_PATH="${ROCM_ROOT}" HIP_PATH="${ROCM_ROOT}" \
-    cmake -B /build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+    SANDRUNES_BUILD_VERSION="${SANDRUNES_BUILD_VERSION}" SANDRUNES_SOURCE_COMMIT="${SANDRUNES_SOURCE_COMMIT}" bash packaging/oci/configure_identity.sh -B /build -G Ninja -DCMAKE_BUILD_TYPE=Release \
       -DGGML_NATIVE=OFF \
       -DCMAKE_HIP_COMPILER="${HIP_CLANG}" \
       -DROCM_PATH="${ROCM_ROOT}" \
@@ -169,7 +175,7 @@ RUN ROCM_ROOT="$(find /opt -maxdepth 1 \( -type d -o -type l \) -name 'rocm*' | 
       -DLLAMA_BUILD_EXAMPLES=OFF \
       -DLLAMA_BUILD_TESTS=OFF && \
     cmake --build /build -j "$(nproc)" \
-      --target llama-server llama-cli llama-bench llama-quantize ggml-rpc-server llama-perplexity llama-mtmd-cli
+      --target llama-server llama-cli llama-bench llama-quantize ggml-rpc-server llama-perplexity llama-mtmd-cli sandrunes-fast
 
 FROM runtime-common AS rocm
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -188,6 +194,8 @@ USER sandrunes
 # Target: vulkan (default final stage; multi-vendor RADV / ANV / Honeykrisp)
 # ---------------------------------------------------------------------------
 FROM ${BASE_IMAGE} AS builder-vulkan
+ARG SANDRUNES_BUILD_VERSION=
+ARG SANDRUNES_SOURCE_COMMIT=
 ENV DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -198,7 +206,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /src
 COPY . .
 
-RUN cmake -B /build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+RUN SANDRUNES_BUILD_VERSION="${SANDRUNES_BUILD_VERSION}" SANDRUNES_SOURCE_COMMIT="${SANDRUNES_SOURCE_COMMIT}" bash packaging/oci/configure_identity.sh -B /build -G Ninja -DCMAKE_BUILD_TYPE=Release \
     -DGGML_NATIVE=OFF \
     -DGGML_VULKAN=ON \
     -DGGML_RPC=ON \
@@ -206,7 +214,7 @@ RUN cmake -B /build -G Ninja -DCMAKE_BUILD_TYPE=Release \
     -DLLAMA_BUILD_EXAMPLES=OFF \
     -DLLAMA_BUILD_TESTS=OFF && \
     cmake --build /build -j "$(nproc)" \
-      --target llama-server llama-cli llama-bench llama-quantize ggml-rpc-server llama-perplexity llama-mtmd-cli
+      --target llama-server llama-cli llama-bench llama-quantize ggml-rpc-server llama-perplexity llama-mtmd-cli sandrunes-fast
 
 FROM runtime-common AS vulkan
 RUN apt-get update && apt-get install -y --no-install-recommends \

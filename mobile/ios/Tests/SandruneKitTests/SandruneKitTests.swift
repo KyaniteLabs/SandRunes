@@ -323,6 +323,107 @@ final class SandruneKitTests: XCTestCase {
     }
 
     @MainActor
+    func testUnboundKengNeverAutoLoadsButExplicitOperatorSelectionDoes() async throws {
+        let directory = try makeTempDir("sandrune-keng-binding")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let modelURL = directory.appendingPathComponent("model.gguf")
+        let sibling = directory.appendingPathComponent("model.keng")
+        try Data([0x47, 0x47, 0x55, 0x46, 0x01]).write(to: modelURL)
+        try Data([0x4b, 0x45, 0x4e, 0x47, 0x01]).write(to: sibling)
+        let imported = SandruneModelItem.importedItem(from: modelURL, sanitizedFilename: "model.gguf")
+        XCTAssertNil(imported.engramURL)
+        let legacyHint = SandruneModelItem(id: "legacy", name: "Model", parameterScale: "4B", quantFormat: "Q4_K", sizeGiB: 1, fileURL: modelURL, engramURL: sibling)
+        let mock = MockSandruneBackend(budget: makeBudget())
+        let engine = SandruneEngine(backend: mock)
+        let vm = SandruneMobileViewModel(engine: engine, models: [legacyHint], modelsDirectory: directory)
+        await vm.loadModel(legacyHint)
+        XCTAssertEqual(vm.loadedModelID, legacyHint.id)
+        XCTAssertNil(mock.lastEngramPath)
+        await vm.unloadModel()
+        await vm.loadModel(legacyHint, engramURL: sibling)
+        XCTAssertEqual(vm.loadedModelID, legacyHint.id)
+        let staged = try XCTUnwrap(mock.lastEngramPath)
+        XCTAssertNotEqual(staged, sibling.path)
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: staged)), try Data(contentsOf: sibling))
+        await vm.unloadModel()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: staged))
+    }
+
+    @MainActor
+    func testExplicitKengRejectsSamePathSameLengthModelReplacement() async throws {
+        let dir = try makeTempDir("sandrune-keng-replace")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = dir.appendingPathComponent("model.gguf"), side = dir.appendingPathComponent("model.keng")
+        let original = Data([0x47,0x47,0x55,0x46,1]), replaced = Data([0x47,0x47,0x55,0x46,2])
+        try original.write(to: model); try Data([0x4b,0x45,0x4e,0x47,1]).write(to: side)
+        let item = SandruneModelItem.importedItem(from: model, sanitizedFilename: "model.gguf")
+        let identity = try SandruneFileIdentity.capture(model)
+        try replaced.write(to: model, options: .atomic)
+        let mock = MockSandruneBackend(budget: makeBudget())
+        let vm = SandruneMobileViewModel(engine: SandruneEngine(backend: mock), models: [item], modelsDirectory: dir)
+        await vm.loadExplicitModel(item, expected: identity, sidecar: side)
+        XCTAssertNil(vm.loadedModelID); XCTAssertEqual(mock.initCount, 0); XCTAssertNotNil(vm.statusError)
+    }
+
+    func testKengSnapshotNeverCopiesSubstitutedPathAfterOpen() throws {
+        let dir = try makeTempDir("sandrune-keng-descriptor")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let side = dir.appendingPathComponent("model.keng"), dest = dir.appendingPathComponent("private.keng")
+        let original = Data([0x4b,0x45,0x4e,0x47,1]), replacement = Data([0x4b,0x45,0x4e,0x47,2])
+        try original.write(to: side)
+        let (handle, identity) = try SandruneFileIdentity.openChecked(side)
+        defer { try? handle.close() }
+        try replacement.write(to: side, options: .atomic)
+        do {
+            try SandruneExplicitFiles.copyChecked(handle, identity: identity, magic: Data([0x4b,0x45,0x4e,0x47]), to: dest)
+            XCTAssertEqual(try Data(contentsOf: dest), original)
+        } catch { XCTAssertFalse(FileManager.default.fileExists(atPath: dest.path)) }
+    }
+
+    func testExplicitLeaseScavengingOnlyOwnedUnlockedAndSplitDenied() throws {
+        let dir = try makeTempDir("sandrune-lease")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let fm = FileManager.default
+        let live = try SandruneExplicitLease.create(in: dir)
+        defer { live.remove() }
+        let unmarked = dir.appendingPathComponent("sandrune-explicit-\(UUID().uuidString)")
+        try fm.createDirectory(at: unmarked, withIntermediateDirectories: false)
+        let orphan = dir.appendingPathComponent("sandrune-explicit-\(UUID().uuidString)")
+        try fm.createDirectory(at: orphan, withIntermediateDirectories: false)
+        try Data("sandrune-explicit-v1\n".utf8).write(to: orphan.appendingPathComponent("owner"))
+        try Data().write(to: orphan.appendingPathComponent("lease"))
+        try Data([1]).write(to: orphan.appendingPathComponent("selected.gguf"))
+        SandruneExplicitLease.scavenge(in: dir)
+        XCTAssertTrue(fm.fileExists(atPath: live.directory.path)); XCTAssertTrue(fm.fileExists(atPath: unmarked.path)); XCTAssertFalse(fm.fileExists(atPath: orphan.path))
+        let split = dir.appendingPathComponent("model-00001-of-00002.gguf"), side = dir.appendingPathComponent("model.keng")
+        try Data([0x47,0x47,0x55,0x46,1]).write(to: split); try Data([0x4b,0x45,0x4e,0x47,1]).write(to: side)
+        XCTAssertThrowsError(try SandruneExplicitFiles.stage(model: split, expected: .capture(split), sidecar: side))
+    }
+
+    @MainActor
+    func testRetainedEngineOwnsSnapshotAfterViewModelDeinit() async throws {
+        let dir = try makeTempDir("sandrune-engine-ownership")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = dir.appendingPathComponent("model.gguf"), side = dir.appendingPathComponent("model.keng")
+        try Data([0x47,0x47,0x55,0x46,1]).write(to: model); try Data([0x4b,0x45,0x4e,0x47,1]).write(to: side)
+        let item = SandruneModelItem.importedItem(from: model, sanitizedFilename: "model.gguf")
+        let mock = MockSandruneBackend(budget: makeBudget()), engine = SandruneEngine(backend: mock)
+        var vm: SandruneMobileViewModel? = SandruneMobileViewModel(engine: engine, models: [item], modelsDirectory: dir)
+        weak var weakVM = vm
+        await vm?.loadModel(item, engramURL: side)
+        let staged = try XCTUnwrap(mock.lastEngramPath)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: staged))
+        vm = nil
+        XCTAssertNil(weakVM)
+        SandruneExplicitLease.scavenge(in: FileManager.default.temporaryDirectory)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: staged))
+        let loaded = await engine.isLoaded
+        XCTAssertTrue(loaded); XCTAssertEqual(mock.freeCount, 0)
+        await engine.unload()
+        XCTAssertEqual(mock.freeCount, 1); XCTAssertFalse(FileManager.default.fileExists(atPath: staged))
+    }
+
+    @MainActor
     func testImportLocalModelAcceptsValidGGUFMagicAndPopulatesCatalog() async throws {
         let fm = FileManager.default
         let workDir = try makeTempDir("sandrune-import")

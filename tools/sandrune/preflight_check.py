@@ -1087,13 +1087,23 @@ def check_ui_v62_semantic_parity(errors: list[str]) -> None:
     if "(24, 24, 24, 24, 24" in tui_src or "(223, 187, 80, 79," in tui_src:
         issues.append("sandrune-tui palette regressed to monochrome light or beige/green-error dark slots")
 
-    # 2. Mobile storage & sibling .keng Engram v2 wiring (#286)
-    if "userDocumentsDirectory" not in ios_state or "resolveSiblingEngram" not in ios_state or "engramURL: resolvedEngram" not in ios_state:
-        issues.append("iOS SandruneMobileState missing Documents/ scan or sibling .keng engramURL load wiring")
+    # 2. Mobile storage and explicit-only .keng Engram v2 wiring: KENG v1
+    # does not bind a payload to a target checkpoint. Keep discovery separate
+    # from load authority and verify both ordinary and explicit picker paths.
+    if ("userDocumentsDirectory" not in ios_state or "engine.loadExplicit(files, originalURL: url" not in ios_state or "SandruneFileIdentity.capture(url) == expected" not in ios_state
+            or "engramURL: resolveSiblingEngram" in ios_state or "engramURL ?? item.engramURL" in ios_state
+            or ios_state.count("resolveSiblingEngram(") != 1
+            or "await viewModel.loadExplicitModel(target, expected: identity, sidecar: picked)" not in ios_app
+            or "engramTarget = nil" not in ios_app or "Load selected + .keng" not in ios_app):
+        issues.append("iOS missing Documents scan or explicit-only model-bound .keng selection; sibling inference must not load")
     if "phase == .active" not in ios_dev or ".refreshable" not in ios_app:
         issues.append("iOS missing foreground active rescan or pull-to-refresh in Models")
-    if "DIRECTORY_DOWNLOADS" not in and_state or "resolveSiblingEngram" not in and_state or "engramPath = resolvedEngram" not in and_app:
-        issues.append("Android missing Downloads/Documents scan or sibling .keng engramPath load wiring")
+    if ("DIRECTORY_DOWNLOADS" not in and_state or "DIRECTORY_DOCUMENTS" not in and_state
+            or and_state.count("resolveSiblingEngram(") != 1 or "engramPath = resolveSiblingEngram" in and_state
+            or "resolveSiblingEngram(" in and_app or "entry.engramPath ?:" in and_app
+            or "engramPath = null" not in and_app or "controller.loadExplicitModel(files, File(path), identity" not in and_app or "LocalFileIdentity.capture(original) == expected" not in and_state
+            or "engramTarget = null" not in and_app or "Load selected + .keng" not in and_app):
+        issues.append("Android missing Downloads/Documents scan or explicit-only model-bound .keng selection; sibling inference must not load")
     if "Lifecycle.Event.ON_RESUME" not in and_app:
         issues.append("Android missing ON_RESUME model rescan hook")
 

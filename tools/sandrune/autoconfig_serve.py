@@ -917,6 +917,29 @@ def plan_sidecar_drafter(
     return {"detected": False, "path": None, "spec_type": None, "size_gib": 0.0, "resident_gib": 0.0, "flags": [], "env": {}}
 
 
+def _lookup_lossless_recipe_hints(gguf_path: Path, host: HostProfile) -> dict[str, Any]:
+    """Return safe lossless non-ctx recipe hints (moe_cache_mib, moe_cache_cpu_share)."""
+    dev_id = host.device_id
+    if host.vendor == "apple" and re.fullmatch(r"apple_m4_[0-9]+g", dev_id):
+        dev_id = "m4_metal"
+    try:
+        import serve_recipes  # noqa: WPS433
+        if dev_id not in serve_recipes.RECIPE_DEVICE_IDS:
+            return {}
+        sel = serve_recipes.select_recipe(gguf_path.name, dev_id)
+    except (ImportError, ValueError, OSError):
+        return {}
+    rec = sel.recipe
+    if rec is None or rec.label != "lossless":
+        return {}
+    hints: dict[str, Any] = {}
+    if rec.moe_cache_mib is not None and rec.moe_cache_mib > 0:
+        hints["moe_cache_mib"] = int(rec.moe_cache_mib)
+    if rec.moe_cache_cpu_share is not None and 0.0 <= float(rec.moe_cache_cpu_share) <= 1.0:
+        hints["moe_cache_cpu_share"] = float(rec.moe_cache_cpu_share)
+    return hints
+
+
 def autoconfig_serve(
     gguf_path: str | Path,
     *,
@@ -1019,6 +1042,11 @@ def autoconfig_serve(
     policy_flags.extend(ple["flags"])
     policy_flags.extend(sidecar_draft["flags"])
     policy_flags.extend(sv11["flags"])
+    recipe_hints = _lookup_lossless_recipe_hints(gp, host)
+    if geom.get("is_moe") and recipe_hints.get("moe_cache_mib") and "--moe-cache-mib" not in policy_flags:
+        policy_flags.extend(["--moe-cache-mib", str(recipe_hints["moe_cache_mib"])])
+        if "moe_cache_cpu_share" in recipe_hints and "--moe-cache-cpu-share" not in policy_flags:
+            policy_flags.extend(["--moe-cache-cpu-share", repr(recipe_hints["moe_cache_cpu_share"])])
     if (
         sv11.get("cache_ram_mib", 0) > 0
         and not geom.get("is_hybrid")
@@ -1047,6 +1075,17 @@ def autoconfig_serve(
     env.update(sv11["env"])
     env.update(qt14["env"])
     env.update(sidecar_draft["env"])
+    # Lossless Zero-Flag defaults (opt out explicitly via env var = 0 or --no-autoconfig).
+    env["SANDRUNE_RADIX_PREFIX"] = "1"
+    env["SANDRUNE_RESULT_CACHE"] = "1"
+    if geom["arch"] == "dory2" and not draft_disabled and not effective_draft:
+        env["SANDRUNE_SELF_SPEC"] = "1"
+    if geom["is_moe"] and qt05.get("offload_needed") and not is_cpu_only:
+        env["SANDRUNE_MOE_PREFETCH"] = "1"
+    # KENG v1 integrity/geometry is not a binding to the target model checkpoint.
+    # Never infer the sidecar from a sibling filename. The operator may explicitly
+    # select a trusted intended sidecar via --engram or KYANITE_ENGRAM_PATH; the
+    # native loader still validates the format and geometry at runtime.
 
     return {
         "schema": "sandrune.autoconfig_serve.v1",
@@ -1074,6 +1113,8 @@ def autoconfig_serve(
             "ke06": ke06,
             "ple": ple,
             "sidecar_draft": sidecar_draft,
+            "engram_sidecar": None,
+            "lossless_recipe_hints": recipe_hints,
         },
         "policy_flags": policy_flags,
         "argv": argv,

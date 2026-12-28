@@ -178,7 +178,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           New-Item -ItemType Directory -Force -Path build-win-tools | Out-Null
-          cl.exe /nologo /O2 /W4 /EHsc /std:c++17 /Isrc/models tests/test-kyanite-engram-v2.cpp /Fe:build-win-tools/test-kyanite-engram-v2.exe /Fo:build-win-tools/test-kyanite-engram-v2.obj
+          cl.exe /nologo /O2 /W4 /EHsc /std:c++17 /Isrc/models /Iggml/include tests/test-kyanite-engram-v2.cpp /Fe:build-win-tools/test-kyanite-engram-v2.exe /Fo:build-win-tools/test-kyanite-engram-v2.obj
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cl.exe /nologo /O2 /W4 /EHsc /std:c++17 tools/sandrune/vk_roof_probe.cpp /Fe:build-win-tools/vk_roof_probe.exe /Fo:build-win-tools/vk_roof_probe.obj
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

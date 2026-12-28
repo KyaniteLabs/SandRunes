@@ -1,4 +1,5 @@
 #include "kyanite_engram_v2.hpp"
+#include "../src/llama-engram-attach.h"
 
 #include <cmath>
 #include <cstdint>
@@ -562,7 +563,39 @@ void test_keng_flags_and_header_authentication() {
     build_keng_file(p_auth, KENG_FLAG_DENSE_F16 | KENG_FLAG_HEADER_AUTHENTICATED, false);
     auto rt_auth = EngramV2Runtime::load_file(p_auth, /*verify_sha256=*/true);
     fail_if(rt_auth == nullptr || rt_auth->engram_pad_id != 0, "HEADER_AUTHENTICATED valid file failed to load");
+    llama_engram_check_request(LLM_ARCH_LFM2MOE, p_auth.c_str(), false);
+    llama_engram_check_request(LLM_ARCH_MINICPM5_MOE, p_auth.c_str(), false);
+    auto compatible = EngramV2Runtime::load_from_params(p_auth.c_str(), 4, 4);
+    llama_engram_require_attached(p_auth.c_str(), compatible != nullptr);
+    fail_if(compatible == nullptr, "compatible shape failed native attachment");
+    bool incompatible = false;
+    try { (void) EngramV2Runtime::load_from_params(p_auth.c_str(), 5, 4); }
+    catch (const std::runtime_error &) { incompatible = true; }
+    fail_if(!incompatible, "incompatible hidden size must reject");
+    rt_auth.reset();
+    compatible.reset();
+    // Corrupt payload only, preserving the authenticated header.
+    {
+        std::fstream file(p_auth, std::ios::in | std::ios::out | std::ios::binary);
+        fail_if(!file.is_open(), "failed to open authenticated fixture");
+        file.seekg(-1, std::ios::end);
+        char byte = 0;
+        file.read(&byte, 1);
+        fail_if(!file, "failed to read last payload byte");
+        file.seekp(-1, std::ios::end);
+        byte ^= 1;
+        file.write(&byte, 1);
+        fail_if(!file, "failed to corrupt payload fixture");
+    }
+    bool corrupt = false;
+    try { (void) EngramV2Runtime::load_from_params(p_auth.c_str(), 4, 4); }
+    catch (const std::runtime_error &) { corrupt = true; }
+    fail_if(!corrupt, "corrupted authenticated payload must reject");
     std::remove(p_auth.c_str());
+    bool missing = false;
+    try { (void) EngramV2Runtime::load_from_params(p_auth.c_str(), 4, 4); }
+    catch (const std::runtime_error &) { missing = true; }
+    fail_if(!missing, "missing explicit sidecar must reject");
 
     // 3. KENG_FLAG_HEADER_AUTHENTICATED with tampered header_json MUST fail closed!
     build_keng_file(p_tamper, KENG_FLAG_DENSE_F16 | KENG_FLAG_HEADER_AUTHENTICATED, true);
@@ -574,6 +607,33 @@ void test_keng_flags_and_header_authentication() {
     }
     std::remove(p_tamper.c_str());
     fail_if(!rejected, "tampered header_json with KENG_FLAG_HEADER_AUTHENTICATED must be rejected");
+}
+
+void test_explicit_attach_gate() {
+    // The guarantee is for a nonempty explicit native model parameter. Null and
+    // empty preserve existing no-sidecar and legacy environment semantics.
+    const char * path = "selected.keng";
+    for (const llm_arch arch : {LLM_ARCH_QWEN3, LLM_ARCH_LFM2, LLM_ARCH_LFM3,
+                               LLM_ARCH_LFM2MOE, LLM_ARCH_MINICPM5_MOE}) {
+        const bool supported = arch == LLM_ARCH_LFM2MOE || arch == LLM_ARCH_MINICPM5_MOE;
+        llama_engram_check_request(arch, nullptr, false);
+        llama_engram_check_request(arch, "", true);
+        bool rejected = false;
+        try { llama_engram_check_request(arch, path, false); }
+        catch (const std::runtime_error &) { rejected = true; }
+        fail_if(rejected == supported, "explicit KENG architecture gate mismatch");
+        rejected = false;
+        try { llama_engram_check_request(arch, path, true); }
+        catch (const std::runtime_error &) { rejected = true; }
+        fail_if(!rejected, "vocab-only cannot claim explicit KENG attachment");
+    }
+    llama_engram_require_attached(nullptr, false);
+    llama_engram_require_attached("", false);
+    llama_engram_require_attached(path, true);
+    bool rejected = false;
+    try { llama_engram_require_attached(path, false); }
+    catch (const std::runtime_error &) { rejected = true; }
+    fail_if(!rejected, "explicit load with absent runtime must fail closed");
 }
 
 void test_pass2_json_and_strict_env_parsers() {
@@ -644,6 +704,7 @@ void test_worker_pool_partial_dispatch_stress() {
 } // namespace
 
 int main() {
+    test_explicit_attach_gate();
     test_token_history_lcp_rollback_and_clear();
     test_hash_lcp_rollback_bit_identical();
     test_active_pass_count_and_zero_alpha_skip();

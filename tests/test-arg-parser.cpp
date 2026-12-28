@@ -251,6 +251,23 @@ static void test(void) {
     }
 
     printf("test-arg-parser: test valid usage\n\n");
+    {
+        common_params target;
+        assert(common_model_params_to_llama(target).engram_path == nullptr);
+        argv = {"binary_name", "-m", "model_file.gguf", "--engram", "explicit.keng"};
+        assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), target, LLAMA_EXAMPLE_SERVER));
+        assert(target.engram_path == "explicit.keng");
+        assert(std::string(common_model_params_to_llama(target).engram_path) == "explicit.keng");
+        target.speculative.draft.mparams.path = "draft.gguf";
+        auto draft = common_base_params_to_speculative(target);
+        assert(draft.engram_path.empty());
+        assert(common_model_params_to_llama(draft).engram_path == nullptr);
+        assert(target.engram_path == "explicit.keng");
+        common_params invalid;
+        argv = {"binary_name", "-m", "model_file.gguf", "--engram", ""};
+        assert(!common_params_parse(argv.size(), list_str_to_char(argv).data(), invalid, LLAMA_EXAMPLE_SERVER));
+    }
+
 
     argv = {"binary_name", "-m", "model_file.gguf"};
     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));

@@ -126,6 +126,21 @@ class SandruneModelImportTest {
     }
 
     @Test
+    fun discoveredModelsNeverInferEngramForSameNameOrSoleSibling() = withTempModelsDir("keng-policy") { _, modelsDir ->
+        val a = importModelStreamToDirectory(ByteArrayInputStream(validHeader + byteArrayOf(1)), "A.gguf", modelsDir)
+        val b = importModelStreamToDirectory(ByteArrayInputStream(validHeader + byteArrayOf(2)), "B.gguf", modelsDir)
+        val sidecar = File(modelsDir, "A.keng").apply { writeBytes(byteArrayOf(0x4b, 0x45, 0x4e, 0x47, 1)) }
+        assertTrue(sidecar.isFile)
+        val discovered = discoverImportedModels(modelsDir)
+        assertEquals(2, discovered.size)
+        assertTrue(discovered.all { it.engramPath == null })
+        @Suppress("DEPRECATION")
+        fun legacyResolve(path: String?) = resolveSiblingEngram(File(requireNotNull(path)))
+        assertNull(legacyResolve(a.filePath))
+        assertNull(legacyResolve(b.filePath))
+    }
+
+    @Test
     fun discoverImportedModelsFindsValidGgufAndSkipsInvalidOrSymlinks() = withTempModelsDir("discover") { tempRoot, modelsDir ->
         val imported = importModelStreamToDirectory(ByteArrayInputStream(validHeader), "Persisted-7B.gguf", modelsDir)
         File(modelsDir, "corrupt.gguf").writeBytes("BAD!".toByteArray(Charsets.US_ASCII))

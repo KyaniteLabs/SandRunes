@@ -3,9 +3,15 @@
 
 from __future__ import annotations
 
+import os
 import pathlib
 import re
+import shutil
+import subprocess
+import tempfile
 import unittest
+
+import yaml
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
 
@@ -28,19 +34,114 @@ class TestOciPackaging(unittest.TestCase):
 
     def test_oci_workflow_is_dry_run_by_default_and_least_privilege(self) -> None:
         wf_text = (REPO / ".github/workflows/sandrune-oci.yml").read_text(encoding="utf-8")
-        self.assertRegex(wf_text, r"(?m)^permissions:\n  contents: read$")
-        self.assertIn("\nconcurrency:\n", wf_text)
-        self.assertIn("push_images:", wf_text)
-        self.assertRegex(wf_text, r"push_images:[\s\S]{0,160}default: false")
-        self.assertIn("target: [cpu, vulkan, cuda, rocm]", wf_text)
-        build_block, publish_block = wf_text.split("\n  publish-oci:\n", 1)
-        self.assertNotRegex(build_block, r"(?m)^\s*packages:\s*write\b")
-        self.assertNotIn("docker push", build_block)
-        self.assertIn("startsWith(github.ref, 'refs/tags/v')", publish_block)
-        self.assertIn("github.event_name == 'workflow_dispatch' && inputs.push_images", publish_block)
-        self.assertNotIn("pull_request", publish_block)
-        self.assertRegex(publish_block, r"(?m)^\s*packages:\s*write$")
-        self.assertIn("docker logout ghcr.io", publish_block)
+        workflow = yaml.load(wf_text, Loader=yaml.BaseLoader)
+        self.assertEqual(workflow["permissions"], {"contents": "read"})
+        self.assertIn("concurrency", workflow)
+        self.assertEqual(workflow["on"]["workflow_dispatch"]["inputs"]["push_images"]["default"], "false")
+        jobs = workflow["jobs"]
+        build, resolve, publish = (jobs[name] for name in ("build-oci", "resolve-oci-publish", "publish-oci"))
+        self.assertEqual(build["permissions"], {"contents": "read"})
+        self.assertNotIn("permissions", resolve)  # inherits workflow-wide read-only contents
+        for job in (build, publish):
+            self.assertEqual(job["strategy"]["matrix"]["target"], ["cpu", "vulkan", "cuda", "rocm"])
+        self.assertEqual(" ".join(build["if"].split()),
+                         "github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && !inputs.push_images)")
+        self.assertEqual(" ".join(resolve["if"].split()),
+                         "(github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.push_images)")
+        for job in (build, resolve):
+            for step in job["steps"]:
+                command = step.get("run", "")
+                self.assertNotIn("docker push", command)
+                self.assertNotIn("docker login", command)
+                self.assertNotIn("GITHUB_TOKEN", str(step.get("env", {})))
+                self.assertNotEqual(step.get("continue-on-error"), "true")
+        self.assertEqual(resolve["outputs"]["publish"], "${{ steps.identity.outputs.publish }}")
+        identity = next(step for step in resolve["steps"] if step.get("id") == "identity")
+        self.assertEqual(identity["env"], {"RELEASE_INPUT_TAG": "${{ inputs.tag }}", "RELEASE_ATTACH": "${{ inputs.push_images }}"})
+        self.assertEqual(identity["run"], "bash tools/sandrune/packaging/resolve_release_identity.sh resolve")
+        self.assertEqual(publish["needs"], "resolve-oci-publish")
+        self.assertEqual(publish["if"], "needs.resolve-oci-publish.outputs.publish == 'true'")
+        self.assertEqual(publish["permissions"], {"contents": "read", "packages": "write"})
+        self.assertNotIn("pull_request", publish["if"])
+        checkout = next(step for step in publish["steps"] if step.get("uses", "").startswith("actions/checkout@"))
+        self.assertEqual(checkout["with"]["ref"], "${{ needs.resolve-oci-publish.outputs.source_sha }}")
+        push = next(step for step in publish["steps"] if "docker push" in step.get("run", ""))
+        self.assertNotEqual(push.get("continue-on-error"), "true")
+        commands = [line.strip() for line in push["run"].splitlines() if line.strip()]
+        verify = "bash tools/sandrune/packaging/resolve_release_identity.sh verify"
+        pushes = [i for i, line in enumerate(commands) if line.startswith("docker push ")]
+        self.assertEqual(len(pushes), 4)
+        for i in pushes:
+            self.assertEqual(commands[i - 1], verify, "each push requires an immediately prior tag check")
+        build_index = next(i for i, line in enumerate(commands) if "packaging/oci/build_image.sh" in line)
+        login_index = next(i for i, line in enumerate(commands) if "docker login" in line)
+        self.assertLess(commands.index(verify), build_index)
+        self.assertLess(build_index, login_index)
+        self.assertTrue(any("docker logout ghcr.io" in step.get("run", "") for step in publish["steps"]))
+
+    @unittest.skipUnless(shutil.which("bash") and shutil.which("git"), "bash/git unavailable")
+    def test_oci_publish_resolver_fails_closed_on_real_local_git_fixture(self) -> None:
+        # Actual shared resolver; the only remote is an inert local fixture directory.
+        script = REPO / "tools/sandrune/packaging/resolve_release_identity.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            origin = root / "origin"
+            checkout = root / "checkout"
+            outputs = root / "outputs"
+            env = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
+            def git(cwd, *args):
+                return subprocess.run(["git", *args], cwd=cwd, env=env,
+                                      capture_output=True, text=True, check=True).stdout.strip()
+            origin.mkdir()
+            git(origin, "init", "-b", "main")
+            git(origin, "config", "user.name", "OCI fixture")
+            git(origin, "config", "user.email", "oci-fixture@example.invalid")
+            git(origin, "commit", "--allow-empty", "-m", "source A")
+            a = git(origin, "rev-parse", "HEAD")
+            git(origin, "tag", "-a", "v1.0.0", "-m", "source A", a)
+            tag_object = git(origin, "rev-parse", "v1.0.0")
+            git(origin, "commit", "--allow-empty", "-m", "source B")
+            b = git(origin, "rev-parse", "HEAD")
+            git(origin, "tag", "v1.0.1", b)
+            git(root, "clone", str(origin), str(checkout))
+            git(checkout, "checkout", "--detach", a)
+            def resolve(event, ref, sha, tag="", attach=False):
+                outputs.write_text("")
+                result = subprocess.run(["bash", str(script), "resolve"], cwd=checkout,
+                    env={**env, "GITHUB_EVENT_NAME": event, "GITHUB_REF": ref, "GITHUB_SHA": sha,
+                         "RELEASE_INPUT_TAG": tag, "RELEASE_ATTACH": str(attach).lower(),
+                         "GITHUB_OUTPUT": str(outputs)}, capture_output=True, text=True)
+                values = dict(line.split("=", 1) for line in outputs.read_text().splitlines())
+                return result, values
+            def reject(*args):
+                result, values = resolve(*args)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(values, {})
+            result, values = resolve("workflow_dispatch", "refs/heads/main", a)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(values, {"tag": "v0.10.3", "source_sha": a, "publish": "false"})
+            reject("pull_request", "refs/pull/1/merge", a)
+            reject("push", "refs/heads/main", a)
+            reject("workflow_dispatch", "refs/tags/v1.0.0", a, "v1.0.1", True)
+            reject("workflow_dispatch", "refs/heads/main", a, "v1.0.1", True)
+            reject("workflow_dispatch", "refs/heads/main", b, "v1.0.0", True)
+            result, values = resolve("workflow_dispatch", "refs/tags/v1.0.0", a)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(values["publish"], "false")
+            result, values = resolve("push", "refs/tags/v1.0.0", tag_object)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(values, {"tag": "v1.0.0", "source_sha": a, "publish": "true"})
+            result, values = resolve("workflow_dispatch", "refs/heads/main", a, "v1.0.0", True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(values, {"tag": "v1.0.0", "source_sha": a, "publish": "true"})
+            def verify():
+                return subprocess.run(["bash", str(script), "verify"], cwd=checkout,
+                    env={**env, "RELEASE_TAG": "v1.0.0", "RELEASE_SOURCE_SHA": a},
+                    capture_output=True, text=True)
+            self.assertEqual(verify().returncode, 0)
+            git(origin, "tag", "-f", "v1.0.0", b)
+            self.assertNotEqual(verify().returncode, 0)
+            reject("push", "refs/tags/v1.0.0", a)
 
 
 if __name__ == "__main__":
