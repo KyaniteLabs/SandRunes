@@ -15571,6 +15571,32 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_id_w4a8(GGML_TYPE_MXFP4, GGML_TYPE_F32, 8, 2, false, 32, 32, 256));
     test_cases.emplace_back(new test_mul_mat_id_w4a4(GGML_TYPE_MXFP4, GGML_TYPE_F32, 8, 2, false, 32, 32, 256));
 
+    // tiny inner dimension, e.g. NemoChonk hyper-connection read [3,1], mix [3,3], write [1,3]
+    for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16}) {
+        for (int64_t k : {1, 2, 3, 5, 8}) {
+            for (int64_t m : {1, 3, 16}) {
+                for (int64_t n : {1, 7, 3072}) {
+                    if (type_a == GGML_TYPE_BF16 && n == 1) {
+                        // the CPU rounds src1 to BF16: with so few results, one that cancels to almost 0 fails the NMSE check
+                        continue;
+                    }
+                    test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}));
+                }
+            }
+        }
+        // many columns, the last block is not full
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 3, 100003, 3, {1, 1}, {1, 1}));
+    }
+    // just outside the small-K limits, a strided src0 view and a broadcast
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 17, 4096, 3, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 3, 4096, 9, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 3, 4096, 3, {1, 1}, {1, 1}, {0, 1, 2, 3}, 8));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 3, 4096, 3, {2, 1}, {1, 1}));
+    // weight scale, per tensor and per output channel
+    for (int scale_gran : {1, 2}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 3, 4096, 3, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, false, scale_gran));
+    }
+
     // small K at batch > 8, e.g. LoRA B matrices with K = rank
     for (ggml_type type_a : {GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_BF16}) {
         for (int64_t k : {16, 32, 48}) {
@@ -15584,6 +15610,31 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int64_t n : {1, 4}) {
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F32, GGML_TYPE_F32, 4, 2, false, 32, n, 256, 0, true));
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ2_S, GGML_TYPE_F32, 4, 2, false, 32, n, 256, 0, true));
+    }
+
+    // few weight rows at 2-16 columns (CUDA split-K small-M kernel): hyper-connection inject, GDN alpha/beta, MoE router shapes
+    for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16}) {
+        for (int64_t m : {4, 32, 256}) {
+            for (int64_t n : {2, 9, 16}) {
+                for (int64_t k : {512, 8192}) {
+                    test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}));
+                }
+            }
+        }
+        // strided weight rows (a multiple of 4 elements: MMF, which takes these on other GPUs, needs an even stride of pairs)
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 32, 12, 2048, {1, 1}, {1, 1}, {0, 1, 2, 3}, 2056));
+    }
+    for (int64_t n : {2, 16}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_BF16, 256, n, 2048, {1, 1}, {1, 1}));
+    }
+
+    // one column with BF16 weights (CUDA 16-byte GEMV): long and short rows, few and many rows, 1 to 8 warps per row
+    for (ggml_type type_b : {GGML_TYPE_F32, GGML_TYPE_BF16}) {
+        for (auto [m, k] : std::vector<std::pair<int64_t, int64_t>>{ {8192, 256}, {256, 8192}, {1003, 264}, {33, 2048}, {4, 8192}, {2048, 512} }) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, type_b, m, 1, k, {1, 1}, {1, 1}));
+        }
+        // strided weight rows, 16-byte aligned
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, type_b, 512, 1, 2048, {1, 1}, {1, 1}, {0, 1, 2, 3}, 2056));
     }
 
     for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_F8_E4M3}) {
@@ -15773,7 +15824,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                 test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 100, n, 96, {1, 1}, {1, 1}));
             }
         }
-        for (ggml_type type_a : {GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q5_K, GGML_TYPE_F16}) {
+        for (ggml_type type_a : {GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_F16}) {
             for (mul_mat_add_mode mode : {MUL_MAT_ADD_MM_RES, MUL_MAT_ADD_RES_MM, MUL_MAT_ADD_ROW, MUL_MAT_ADD_RES_INPLACE, MUL_MAT_ADD_MM_MM}) {
                 test_cases.emplace_back(new test_mul_mat_add(type_a, 1000, n, 1024, mode));
             }
@@ -16179,6 +16230,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F16, 64, 32,  65, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F16, 64, 32,  80, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 64, 32,  80, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 1, 37, 4, {8, 1}, {1, 3}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 64, 32,  80, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F16, 64, 32, 588, {1, 1}, {1, 1})); // 14*14*3, e.g. conv_2d im2col
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F16, 64, 32,  80, {4, 1}, {1, 1}));
@@ -18090,6 +18142,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     }
     for (int r : {1, 2048}) {
         test_cases.emplace_back(new test_get_rows(GGML_TYPE_F16, 2560, 65536, r, 1, 1, false));
+    }
+
+    // NemoChonk hyper-connection shapes: n = n_embd (3072) x n_tokens (1 = decode, 512 = one prefill ubatch)
+    for (int64_t n : {3072, 3072*512}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32,  GGML_TYPE_F32, 1, n, 3, {1, 1}, {1, 1})); // read
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 3, n, 3, {1, 1}, {1, 1})); // mix
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32,  GGML_TYPE_F32, 3, n, 1, {1, 1}, {1, 1})); // write
     }
 
     // LoRA at prefill: B is [rank, n_out], so K = rank

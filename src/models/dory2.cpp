@@ -365,8 +365,8 @@ llama_model_dory2::graph::graph(const llama_model_dory2 & model, const llm_graph
                 const auto head  = r_inp->mctx->get_head();
                 auto * conv_dst  = ggml_view_2d(ctx0, conv_all,  hparams.n_embd_r(), 1, conv_all->nb[1],  head * conv_all->nb[1]);
                 auto * state_dst = ggml_view_2d(ctx0, state_all, hparams.n_embd_s(), 1, state_all->nb[1], head * state_all->nb[1]);
-                ggml_build_forward_expand(gf, ggml_cpy(ctx0, dory2_share->input_r[i], conv_dst));
-                ggml_build_forward_expand(gf, ggml_cpy(ctx0, dory2_share->input_s[i], state_dst));
+                ggml_build_forward_expand(gf, dory2_share::copy(ctx0, sched, dory2_share->input_r[i], conv_dst));
+                ggml_build_forward_expand(gf, dory2_share::copy(ctx0, sched, dory2_share->input_s[i], state_dst));
             }
         }
         cur = ggml_view_2d(ctx0, dory2_share->input_h, hparams.n_embd, n_tokens, dory2_share->input_h->nb[1], 0);
@@ -375,7 +375,7 @@ llama_model_dory2::graph::graph(const llama_model_dory2 & model, const llm_graph
             cur = build_layer(inp, cur, nullptr, (int) i, (int) i);
         }
         if ((record_draft || record_only) && dory2_col_idx) {
-            ggml_build_forward_expand(gf, ggml_set_rows(ctx0, dory2_share->input_h, cur, dory2_col_idx));
+            ggml_build_forward_expand(gf, ggml_set_rows(ctx0, dory2_share->input_h, dory2_share::stage_source(ctx0, sched, cur, dory2_share->input_h), dory2_col_idx));
         }
     }
 
@@ -516,8 +516,8 @@ ggml_tensor * llama_model_dory2::graph::build_layer(llm_graph_input_mem_hybrid *
                 dory2_share->input_k[il] && dory2_share->input_v[il]) {
                 auto * k_2d = ggml_cont_2d(ctx0, k, hparams.n_embd_k_gqa(il), n_tokens);
                 auto * v_2d = ggml_cont_2d(ctx0, v, hparams.n_embd_v_gqa(il), n_tokens);
-                ggml_build_forward_expand(gf, ggml_set_rows(ctx0, dory2_share->input_k[il], k_2d, dory2_col_idx));
-                ggml_build_forward_expand(gf, ggml_set_rows(ctx0, dory2_share->input_v[il], v_2d, dory2_col_idx));
+                ggml_build_forward_expand(gf, ggml_set_rows(ctx0, dory2_share->input_k[il], dory2_share::stage_source(ctx0, sched, k_2d, dory2_share->input_k[il]), dory2_col_idx));
+                ggml_build_forward_expand(gf, ggml_set_rows(ctx0, dory2_share->input_v[il], dory2_share::stage_source(ctx0, sched, v_2d, dory2_share->input_v[il]), dory2_col_idx));
             }
             cur = build_attn(inp->get_attn(), l.wo, nullptr, q, k, v, nullptr, nullptr, nullptr, 1.0f/sqrtf(hparams.n_embd_head_k()), model.cache_layer[il]);
         } break;
@@ -598,10 +598,10 @@ ggml_tensor * llama_model_dory2::graph::build_gdp(llm_graph_input_rs * inp, ggml
         auto * r_dst = ggml_view_3d(ctx0, dory2_share->input_r[il], n_conv, cd, 1,
                 ggml_row_size(dory2_share->input_r[il]->type, n_conv),
                 ggml_row_size(dory2_share->input_r[il]->type, n_conv * cd), 0);
-        ggml_build_forward_expand(gf, ggml_cpy(ctx0, last, r_dst));
+        ggml_build_forward_expand(gf, dory2_share::copy(ctx0, sched, last, r_dst));
         // Copy from state_cpy (dst in state_all) rather than the GDN snapshot tail
         // view so fused GDN-to-cache kernels keep state_all and input_s in sync.
-        ggml_build_forward_expand(gf, ggml_cpy(ctx0, state_cpy, dory2_share->input_s[il]));
+        ggml_build_forward_expand(gf, dory2_share::copy(ctx0, sched, state_cpy, dory2_share->input_s[il]));
     }
     out = ggml_cont_2d(ctx0, out, vd, n_tokens);
     out = ggml_mul(ctx0, out, ggml_silu(ctx0, z));

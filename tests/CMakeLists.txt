@@ -491,6 +491,8 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
 
     # Needs non-public ggml{,-backend}-impl.h
     llama_build_and_test(test-alloc.cpp  LABEL "behavior backend"  LINK ggml)
+    llama_build_and_test(test-dory2-share-placement.cpp LABEL "behavior backend" LINK ggml)
+    target_include_directories(test-dory2-share-placement PRIVATE ${PROJECT_SOURCE_DIR}/include)
 endif()
 
 llama_build(test-export-graph-ops.cpp)
