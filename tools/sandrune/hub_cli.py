@@ -38,12 +38,8 @@ def _reject_ctrl(value: str, label: str) -> str:
     return _pb.require_str(value, label).strip()
 
 
-def resolve_model_spec(spec: str, *, allow_local_path: bool = True) -> dict[str, Any]:
+def resolve_remote_model_spec(spec: str) -> dict[str, Any]:
     clean = _reject_ctrl(spec, "model")
-    if allow_local_path:
-        p = Path(clean).expanduser()
-        if p.is_file():
-            return {"kind": "local", "path": str(p.resolve()), "spec": clean}
     low = clean.lower()
     if low in CURATED_ALIASES:
         return {"kind": "hf", "alias": low, "hf_spec": CURATED_ALIASES[low]["hf"], "note": CURATED_ALIASES[low]["note"]}
@@ -65,6 +61,15 @@ def resolve_model_spec(spec: str, *, allow_local_path: bool = True) -> dict[str,
     raise ValueError(f"unknown model spec {clean!r}; pass a local .gguf path, an alias ({', '.join(sorted(CURATED_ALIASES)[:5])}, ...), or hf.co/org/repo[:QUANT]")
 
 
+def resolve_model_spec(spec: str, *, allow_local_path: bool = True) -> dict[str, Any]:
+    clean = _reject_ctrl(spec, "model")
+    if allow_local_path:
+        p = Path(clean).expanduser()
+        if p.is_file():
+            return {"kind": "local", "path": str(p.resolve()), "spec": clean}
+    return resolve_remote_model_spec(clean)
+
+
 def default_models_dir(override: str | None = None) -> Path:
     raw = override or os.environ.get("SANDRUNES_MODELS_DIR") or os.environ.get("SANDRUNE_MODELS_DIR")
     if raw:
@@ -74,14 +79,12 @@ def default_models_dir(override: str | None = None) -> Path:
     return ((Path(xdg).expanduser() if xdg else (Path.home() / ".cache")) / "llama.cpp").resolve()
 
 
-def build_pull_command(
-    spec: str,
+def _build_pull_payload(
+    resolved: dict[str, Any],
     *,
     llama_cli_bin: str = "llama-cli",
     models_dir: str | None = None,
-    allow_local_path: bool = True,
 ) -> dict[str, Any]:
-    resolved = resolve_model_spec(spec, allow_local_path=allow_local_path)
     if resolved["kind"] == "local":
         return {"already_local": True, "path": resolved["path"], "argv": [], "env": {}}
     cache_dir = default_models_dir(models_dir)
@@ -89,6 +92,26 @@ def build_pull_command(
             if Path(llama_cli_bin).name.lower() in ("llama", "llama.exe")
             else [llama_cli_bin, "-hf", resolved["hf_spec"], "--single-turn", "-n", "0", "--no-display-prompt", "-p", ""])
     return {"already_local": False, "hf_spec": resolved["hf_spec"], "alias": resolved.get("alias"), "cache_dir": str(cache_dir), "argv": argv, "env": {"LLAMA_CACHE": str(cache_dir)}}
+
+
+def build_remote_pull_command(
+    spec: str,
+    *,
+    llama_cli_bin: str = "llama-cli",
+    models_dir: str | None = None,
+) -> dict[str, Any]:
+    return _build_pull_payload(resolve_remote_model_spec(spec), llama_cli_bin=llama_cli_bin, models_dir=models_dir)
+
+
+def build_pull_command(
+    spec: str,
+    *,
+    llama_cli_bin: str = "llama-cli",
+    models_dir: str | None = None,
+    allow_local_path: bool = True,
+) -> dict[str, Any]:
+    resolved = resolve_model_spec(spec, allow_local_path=True) if allow_local_path else resolve_remote_model_spec(spec)
+    return _build_pull_payload(resolved, llama_cli_bin=llama_cli_bin, models_dir=models_dir)
 
 
 def _http_json(url: str, *, method: str = "GET", payload: dict[str, Any] | None = None, token: str | None = None, timeout: float = 10.0) -> dict[str, Any]:

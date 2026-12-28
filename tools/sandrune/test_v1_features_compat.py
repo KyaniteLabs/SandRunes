@@ -97,7 +97,10 @@ class TestHubCliAndLauncher(unittest.TestCase):
                 for blocked in ("/etc/passwd", "./real.gguf", str(real_gguf)):
                     with self.assertRaises(ValueError):
                         hub_cli.build_pull_command(blocked, allow_local_path=False)
+                    with self.assertRaises(ValueError):
+                        hub_cli.build_remote_pull_command(blocked)
                 self.assertFalse(hub_cli.build_pull_command("qwen3:4b", allow_local_path=False)["already_local"])
+                self.assertFalse(hub_cli.build_remote_pull_command("qwen3:4b")["already_local"])
             finally:
                 os.chdir(prev_cwd)
         with tempfile.TemporaryDirectory() as td:

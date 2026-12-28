@@ -3909,7 +3909,7 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
                 if not m_name:
                     self._send_json(400, {"error": "model is required"})
                     return
-                plan = _hub_cli.build_pull_command(m_name, allow_local_path=False)
+                plan = _hub_cli.build_remote_pull_command(m_name)
                 self._send_json(200, {"status": "already_local" if plan.get("already_local") else "planned", "model": m_name, "hf_spec": plan.get("hf_spec"), "command": " ".join(plan.get("argv") or [])})
             elif path == "/v1/sandrune/optimize":
                 import self_optimize as _self_opt  # noqa: PLC0415
