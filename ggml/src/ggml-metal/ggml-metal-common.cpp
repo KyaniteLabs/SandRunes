@@ -146,6 +146,75 @@ static int64_t ggml_metal_mul_mv_mma_rows_min(enum ggml_type type) {
     }
 }
 
+static size_t ggml_metal_mul_mat_src0_align(enum ggml_type type) {
+    // Each alignment divides the type's block size so contiguous rows stay eligible.
+    switch (type) {
+        case GGML_TYPE_F32:
+            return 16; // float4 / float4x4
+        case GGML_TYPE_F16:
+        case GGML_TYPE_BF16:
+        case GGML_TYPE_Q4_K:    // 144B block, uint2 loads on qs
+        case GGML_TYPE_Q5_K:    // 176B block, uint2 loads on qs/qh
+            return 8;
+        case GGML_TYPE_Q4_1:    // 20B block
+        case GGML_TYPE_Q5_1:    // 24B block
+        case GGML_TYPE_Q2_K:    // 84B block
+        case GGML_TYPE_IQ4_XS:  // 136B block, uint32_t loads on qs
+        case GGML_TYPE_IQ1_M:   // 56B block
+            return 4;
+        case GGML_TYPE_Q4_0:    // 18B block
+        case GGML_TYPE_Q5_0:    // 22B block
+        case GGML_TYPE_Q8_0:    // 34B block
+        case GGML_TYPE_Q3_K:    // 110B block
+        case GGML_TYPE_Q6_K:    // 210B block
+        case GGML_TYPE_IQ2_XXS: // 66B block
+        case GGML_TYPE_IQ2_XS:  // 74B block
+        case GGML_TYPE_IQ2_S:   // 82B block
+        case GGML_TYPE_IQ3_XXS: // 98B block
+        case GGML_TYPE_IQ3_S:   // 110B block
+        case GGML_TYPE_IQ1_S:   // 50B block
+        case GGML_TYPE_IQ4_NL:  // 18B block
+        case GGML_TYPE_TQ2_0:   // 66B block
+        case GGML_TYPE_Q1_0:    // 18B block
+        case GGML_TYPE_Q2_0:    // 18B block
+            return 2;
+        case GGML_TYPE_MXFP4:   // 17B block (odd)
+        case GGML_TYPE_NVFP4:   // byte-oriented scales/qs
+        default:
+            return 1;
+    }
+}
+
+bool ggml_metal_mul_mat_aligned(const struct ggml_tensor * op) {
+    const ggml_tensor * src0 = op->src[0];
+    const ggml_tensor * src1 = op->src[1];
+    const size_t src0_align = ggml_metal_mul_mat_src0_align(src0->type);
+
+    if (src0_align > 1) {
+        if (((uintptr_t) src0->data) % src0_align != 0) {
+            return false;
+        }
+        for (int i = 1; i < 4; ++i) {
+            if (src0->ne[i] > 1 && src0->nb[i] % src0_align != 0) {
+                return false;
+            }
+        }
+    }
+
+    if (src1->type == GGML_TYPE_F32) {
+        if (((uintptr_t) src1->data) % 16 != 0) {
+            return false;
+        }
+        for (int i = 1; i < 4; ++i) {
+            if (src1->ne[i] > 1 && src1->nb[i] % 16 != 0) {
+                return false;
+            }
+        }
+    }
+
+    return true;
+}
+
 bool ggml_metal_op_mul_mat_use_mma(const struct ggml_tensor * op) {
     const ggml_tensor * src0 = op->src[0];
     const ggml_tensor * src1 = op->src[1];
@@ -153,20 +222,10 @@ bool ggml_metal_op_mul_mat_use_mma(const struct ggml_tensor * op) {
     // the batch shape goes into int16 function constants
     const bool batch_ok = src1->ne[2] <= INT16_MAX && src1->ne[2]/src0->ne[2] <= INT16_MAX && src1->ne[3]/src0->ne[3] <= INT16_MAX;
 
-    // generic float/f16/bf16 kernels load float4x4/half4x4/bfloat4x4 rows from src0;
-    // unaligned view offsets or row strides silently read wrong lanes on Metal
-    const size_t src0_align = src0->type == GGML_TYPE_F32 ? 16 :
-                              (src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16) ? 8 : 0;
-    const bool src0_aligned = src0_align == 0 || (
-        ((uintptr_t) src0->data) % src0_align == 0 &&
-        src0->nb[1] % src0_align == 0 &&
-        src0->nb[2] % src0_align == 0 &&
-        src0->nb[3] % src0_align == 0);
-
-    return ggml_metal_mul_mat_mma_type_ok(op) && batch_ok && src0_aligned &&
+    return ggml_metal_mul_mat_mma_type_ok(op) && batch_ok && ggml_metal_mul_mat_aligned(op) &&
         src1->type == GGML_TYPE_F32 && src1->ne[1] >= ggml_metal_mul_mv_mma_rows_min(src0->type) && src1->ne[1] <= GGML_METAL_MMA_ROWS_MAX &&
         !ggml_is_transposed(src0) && !ggml_is_transposed(src1) &&
-        src1->nb[0] == sizeof(float) && src1->nb[1] % 16 == 0 && src1->nb[2] % 16 == 0 && src1->nb[3] % 16 == 0;
+        src1->nb[0] == sizeof(float);
 }
 
 bool ggml_metal_op_mul_mat_may_use_mma(const struct ggml_tensor * op) {
