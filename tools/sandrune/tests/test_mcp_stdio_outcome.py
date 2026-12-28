@@ -92,20 +92,21 @@ class TestMCPStdioOutcome(unittest.TestCase):
         import errno
         import os
         stalled_server = """
-import json, sys, time
+import json, pathlib, sys, time
 line = sys.stdin.readline()
 msg = json.loads(line)
 print(json.dumps({'jsonrpc':'2.0','id':msg['id'],'result':{'protocolVersion':'2025-03-26','capabilities':{'tools':{}}}}), flush=True)
 sys.stdin.readline()  # notifications/initialized
+pathlib.Path(sys.argv[1]).write_text("ready")
 time.sleep(10)  # stop reading stdin so pipe buffer fills
 """
         with tempfile.TemporaryDirectory() as tmp:
             self.addCleanup(mcp_bridge.close_stdio_sessions)
             root = Path(tmp)
-            script, cfg = root / 'stalled.py', root / 'servers.json'
+            script, ready, cfg = root / 'stalled.py', root / 'ready.txt', root / 'servers.json'
             script.write_text(stalled_server)
             mcp_bridge.save_mcp_server(name='test-stalled', transport='stdio',
-                command=sys.executable, args=[str(script)], config_path=cfg)
+                command=sys.executable, args=["-u", str(script), str(ready)], config_path=cfg)
             session = None
             original_init = mcp_bridge._StdioSession.__init__
             def capture_init(self, *args, **kwargs):
@@ -120,16 +121,20 @@ time.sleep(10)  # stop reading stdin so pipe buffer fills
                 nonlocal filled
                 if payload.get('method') == 'tools/call' and not filled:
                     filled = True
+                    wait_deadline = time.monotonic() + 2.0
+                    while not ready.exists() and time.monotonic() < wait_deadline:
+                        time.sleep(0.01)
+                    self.assertTrue(ready.exists(), "stalled server did not finish reading handshake")
                     fd = sess._proc.stdin.fileno()
                     os.set_blocking(fd, False)
-                    chunk = b" " * 65536
-                    for _ in range(64):
-                        try:
-                            os.write(fd, chunk)
-                        except OSError as exc:
-                            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
-                                break
-                            raise
+                    for chunk in (b" " * 65536, b" " * 1024, b" "):
+                        for _ in range(1024):
+                            try:
+                                os.write(fd, chunk)
+                            except OSError as exc:
+                                if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                                    break
+                                raise
                     deadline = time.monotonic() + 0.25
                 return original_write(sess, payload, deadline, secrets_list)
             with (
@@ -138,7 +143,7 @@ time.sleep(10)  # stop reading stdin so pipe buffer fills
             ):
                 t0 = time.monotonic()
                 with self.assertRaises((TimeoutError, RuntimeError)) as ctx:
-                    mcp_bridge.call_mcp_tool('test-stalled', 'flood', {'blob': 'x' * 4096}, timeout_s=2.0, config_path=cfg)
+                    mcp_bridge.call_mcp_tool('test-stalled', 'flood', {'blob': 'x' * 49152}, timeout_s=2.0, config_path=cfg)
             elapsed = time.monotonic() - t0
             self.assertTrue(filled)
             msg = str(ctx.exception).lower()

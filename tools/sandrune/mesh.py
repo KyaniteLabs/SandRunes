@@ -1148,20 +1148,48 @@ class MeshAdvertiser:
         return self.backend
 
     def _run_udp_responder(self) -> None:
-        sock: socket.socket | None = None
+        rx_sock: socket.socket | None = None
+        tx_sock: socket.socket | None = None
         try:
-            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            rx_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+            rx_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             if hasattr(socket, "SO_REUSEPORT"):
                 try:
-                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+                    rx_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
                 except OSError:
                     pass
-            sock.bind(("", MESH_MDNS_PORT))
-            mreq = struct.pack("4s4s", socket.inet_aton(MESH_MDNS_GROUP), socket.inet_aton("0.0.0.0"))
-            sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
-            sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 255)
-            sock.settimeout(0.5)
+            if self.scope == "lan":
+                try:
+                    rx_sock.bind((MESH_MDNS_GROUP, MESH_MDNS_PORT))
+                except OSError:
+                    rx_sock.bind((self.lan_ip or "127.0.0.1", MESH_MDNS_PORT))
+                iface_ip = self.lan_ip or "0.0.0.0"
+                try:
+                    mreq = struct.pack("4s4s", socket.inet_aton(MESH_MDNS_GROUP), socket.inet_aton(iface_ip))
+                    rx_sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
+                except OSError:
+                    if iface_ip != "0.0.0.0":
+                        mreq = struct.pack("4s4s", socket.inet_aton(MESH_MDNS_GROUP), socket.inet_aton("0.0.0.0"))
+                        rx_sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
+            else:
+                rx_sock.bind(("127.0.0.1", MESH_MDNS_PORT))
+                try:
+                    mreq = struct.pack("4s4s", socket.inet_aton(MESH_MDNS_GROUP), socket.inet_aton("127.0.0.1"))
+                    rx_sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
+                except OSError:
+                    pass
+            rx_sock.settimeout(0.5)
+
+            tx_host = self.lan_ip if (self.scope == "lan" and self.lan_ip) else "127.0.0.1"
+            tx_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+            tx_sock.bind((tx_host, 0))
+            try:
+                tx_sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(tx_host))
+            except OSError:
+                pass
+            tx_sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 255)
+            tx_sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_LOOP, 1)
+
             response = build_mdns_service_response(
                 self.node_name,
                 f"{self.node_name}.local",
@@ -1172,13 +1200,13 @@ class MeshAdvertiser:
             )
             # Send initial unsolicited announcement
             try:
-                sock.sendto(response, (MESH_MDNS_GROUP, MESH_MDNS_PORT))
+                tx_sock.sendto(response, (MESH_MDNS_GROUP, MESH_MDNS_PORT))
             except OSError:
                 pass
             svc_bytes = encode_dns_name(self.mdns_service).lower()
             while not self._stop.is_set():
                 try:
-                    data, addr = sock.recvfrom(4096)
+                    data, addr = rx_sock.recvfrom(4096)
                 except socket.timeout:
                     continue
                 except OSError:
@@ -1190,19 +1218,20 @@ class MeshAdvertiser:
                     continue  # Ignore responses
                 if svc_bytes in data.lower():
                     try:
-                        sock.sendto(response, (MESH_MDNS_GROUP, MESH_MDNS_PORT))
+                        tx_sock.sendto(response, (MESH_MDNS_GROUP, MESH_MDNS_PORT))
                         if addr and addr[1] != MESH_MDNS_PORT:
-                            sock.sendto(response, addr)
+                            tx_sock.sendto(response, addr)
                     except OSError:
                         pass
         except OSError:
             return
         finally:
-            if sock is not None:
-                try:
-                    sock.close()
-                except OSError:
-                    pass
+            for s in (rx_sock, tx_sock):
+                if s is not None:
+                    try:
+                        s.close()
+                    except OSError:
+                        pass
 
     def stop(self) -> None:
         self._stop.set()

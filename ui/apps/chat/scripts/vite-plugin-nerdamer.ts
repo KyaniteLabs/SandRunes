@@ -49,7 +49,9 @@ export function nerdamerPlugin(): Plugin {
 				return `export default () => fetch(import.meta.ROLLUP_FILE_URL_${ref}).then((res) => res.text());`;
 			}
 
-			return `export default async () => ${JSON.stringify(bundled)};`;
+			const encoded = Buffer.from(bundled, 'utf8').toString('base64');
+
+			return `export default async () => new TextDecoder().decode(Uint8Array.from(atob('${encoded}'), (c) => c.charCodeAt(0)));`;
 		},
 		name: 'llamacpp:nerdamer',
 		resolveId(id) {
