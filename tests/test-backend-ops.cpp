@@ -342,8 +342,13 @@ static double nmse(const float * a, const float * b, size_t n) {
         if (isinf_or_max(a_i) && isinf_or_max(b_i) && std::signbit(a_i) == std::signbit(b_i)) {
             continue;
         }
-        mse_a_b += (a_i - b_i) * (a_i - b_i);
-        mse_a_0 += a_i * a_i;
+        // Compute squared terms in double so 1-ULP differences near FLT_MAX
+        // (e.g. exp/expm1 near x=88.7) do not overflow float to +inf/+inf = NaN.
+        const double d_a = a_i;
+        const double d_b = b_i;
+        const double diff = d_a - d_b;
+        mse_a_b += diff * diff;
+        mse_a_0 += d_a * d_a;
     }
 
     if (n > 0 && mse_a_b == 0.0 && mse_a_0 == 0.0) {
