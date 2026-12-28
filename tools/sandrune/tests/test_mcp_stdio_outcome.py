@@ -89,6 +89,8 @@ class TestMCPStdioOutcome(unittest.TestCase):
             self.assertIsNone(result)
 
     def test_blocked_stdin_write_times_out_and_reaps_child(self):
+        import errno
+        import os
         stalled_server = """
 import json, sys, time
 line = sys.stdin.readline()
@@ -104,27 +106,46 @@ time.sleep(10)  # stop reading stdin so pipe buffer fills
             script.write_text(stalled_server)
             mcp_bridge.save_mcp_server(name='test-stalled', transport='stdio',
                 command=sys.executable, args=[str(script)], config_path=cfg)
-            payload = {'blob': 'x' * 50000}
-            key = ('test-stalled', str(cfg))
-            t0 = time.monotonic()
-            # Warm the session first with a small request (fails only after we fill pipe).
             session = None
             original_init = mcp_bridge._StdioSession.__init__
             def capture_init(self, *args, **kwargs):
                 nonlocal session
                 original_init(self, *args, **kwargs)
                 session = self
-            with mock.patch.object(mcp_bridge._StdioSession, '__init__', capture_init):
+            # Fill the child's stdin pipe buffer right before the tools/call write
+            # so _write_json_locked hits a real OS write block (never a read timeout).
+            original_write = mcp_bridge._StdioSession._write_json_locked
+            filled = False
+            def fill_then_write(sess, payload, deadline, secrets_list):
+                nonlocal filled
+                if payload.get('method') == 'tools/call' and not filled:
+                    filled = True
+                    fd = sess._proc.stdin.fileno()
+                    os.set_blocking(fd, False)
+                    chunk = b" " * 65536
+                    for _ in range(64):
+                        try:
+                            os.write(fd, chunk)
+                        except OSError as exc:
+                            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                                break
+                            raise
+                    deadline = time.monotonic() + 0.25
+                return original_write(sess, payload, deadline, secrets_list)
+            with (
+                mock.patch.object(mcp_bridge._StdioSession, '__init__', capture_init),
+                mock.patch.object(mcp_bridge._StdioSession, '_write_json_locked', fill_then_write),
+            ):
                 t0 = time.monotonic()
-                with self.assertRaises((TimeoutError, RuntimeError)):
-                    # Loop calls with a large payload until the pipe blocks and hits deadline.
-                    for _ in range(16):
-                        mcp_bridge.call_mcp_tool('test-stalled', 'flood', payload, timeout_s=0.25, config_path=cfg)
+                with self.assertRaises((TimeoutError, RuntimeError)) as ctx:
+                    mcp_bridge.call_mcp_tool('test-stalled', 'flood', {'blob': 'x' * 4096}, timeout_s=2.0, config_path=cfg)
             elapsed = time.monotonic() - t0
+            self.assertTrue(filled)
+            msg = str(ctx.exception).lower()
+            self.assertTrue("write timed out" in msg or "before dispatch" in msg, f"expected write timeout, got: {ctx.exception}")
             self.assertLess(elapsed, 1.5, f"blocked stdin write took {elapsed:.2f}s")
             self.assertIsNotNone(session)
             self.assertIsNotNone(session._proc.poll(), "child process must be reaped after write timeout")
-            _ = key
 
     def test_queue_overflow_close_reaps_child_and_closes_pipes(self):
         flood_server = """
