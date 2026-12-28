@@ -4,6 +4,7 @@
 #include "llama-batch.h"
 #include "llama-hparams.h"
 #include "llama-adapter.h"
+#include "models/dory2_share_placement.hpp"
 
 #include <atomic>
 #include <cstdint>
@@ -927,9 +928,7 @@ enum llama_dory2_graph_mode : uint8_t {
 struct llama_dory2_input_share_cache {
     static constexpr int32_t k_max_cols = 33; // k_max_draft_len (32) + 1 anchor token
 
-    ggml_context_ptr        ctx;
-    ggml_backend_buffer_ptr buf;
-    ggml_backend_dev_t      dev = nullptr;
+    dory2_share::buffers storage;
 
     ggml_tensor * input_h = nullptr;      // F32 [n_embd, k_max_cols]
     std::vector<ggml_tensor *> input_k;   // [n_input] F32 [n_head_kv*n_embd_head_k, k_max_cols]

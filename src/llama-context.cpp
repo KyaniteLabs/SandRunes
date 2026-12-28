@@ -9,6 +9,7 @@
 #include "llama-kv-cache.h"
 #include "llama-memory.h"
 #include "llama-memory-hybrid-idx.h"
+#include "llama-memory-hybrid.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "models/models.h"
@@ -6855,69 +6856,93 @@ bool llama_context::dory2_share_cache_alloc() {
     const uint32_t n_in = d2.n_input;
     size_t n_tensors = 1; // input_h
     for (uint32_t il = 0; il < n_in; ++il) {
-        const char kind = d2.pattern[il];
+        const char kind = d2.pattern[d2.physical[il]];
         if (kind == '*' || kind == 'M') {
             n_tensors += 2;
         }
     }
 
-    ggml_init_params params = {
-        /*.mem_size   =*/ n_tensors * ggml_tensor_overhead(),
-        /*.mem_buffer =*/ nullptr,
-        /*.no_alloc   =*/ true,
-    };
-    dory2_share_cache.ctx.reset(ggml_init(params));
-    dory2_share_cache.input_k.assign(n_in, nullptr);
-    dory2_share_cache.input_v.assign(n_in, nullptr);
-    dory2_share_cache.input_r.assign(n_in, nullptr);
-    dory2_share_cache.input_s.assign(n_in, nullptr);
-
-    const int64_t max_cols = llama_dory2_input_share_cache::k_max_cols;
-    dory2_share_cache.input_h = ggml_new_tensor_2d(
-            dory2_share_cache.ctx.get(), GGML_TYPE_F32, model.hparams.n_embd, max_cols);
-    ggml_set_name(dory2_share_cache.input_h, "dory2_share_input_h");
-
-    for (uint32_t il = 0; il < n_in; ++il) {
-        const char kind = d2.pattern[il];
-        if (kind == '*') {
-            dory2_share_cache.input_k[il] = ggml_new_tensor_2d(
-                    dory2_share_cache.ctx.get(), GGML_TYPE_F32, model.hparams.n_embd_k_gqa(il), max_cols);
-            dory2_share_cache.input_v[il] = ggml_new_tensor_2d(
-                    dory2_share_cache.ctx.get(), GGML_TYPE_F32, model.hparams.n_embd_v_gqa(il), max_cols);
-            ggml_format_name(dory2_share_cache.input_k[il], "dory2_share_k_%u", il);
-            ggml_format_name(dory2_share_cache.input_v[il], "dory2_share_v_%u", il);
-        } else if (kind == 'M') {
-            dory2_share_cache.input_r[il] = ggml_new_tensor_2d(
-                    dory2_share_cache.ctx.get(), cparams.type_r, model.hparams.n_embd_r(), 1);
-            dory2_share_cache.input_s[il] = ggml_new_tensor_2d(
-                    dory2_share_cache.ctx.get(), cparams.type_s, model.hparams.n_embd_s(), 1);
-            ggml_format_name(dory2_share_cache.input_r[il], "dory2_share_r_%u", il);
-            ggml_format_name(dory2_share_cache.input_s[il], "dory2_share_s_%u", il);
-        }
+    // Use the real backing buffers: KV placement can differ from model.dev_layer()
+    // when a cache type lacks SET_ROWS support or offload_kqv is disabled.
+    auto mem = memory ? memory->init_full() : nullptr;
+    auto * hybrid = dynamic_cast<llama_memory_hybrid_context *>(mem.get());
+    if (!hybrid) {
+        LLAMA_LOG_WARN("%s: Dory 2.0 share placement unavailable; falling back to FULL verify\n", __func__);
+        return false;
     }
-
-    ggml_backend_dev_t dev = model.dev_output();
-    ggml_backend_buffer_type_t buft = dev ? ggml_backend_dev_buffer_type(dev) : ggml_backend_cpu_buffer_type();
-    dory2_share_cache.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(dory2_share_cache.ctx.get(), buft));
-    if (!dory2_share_cache.buf) {
-        LLAMA_LOG_WARN("%s: failed to allocate Dory 2.0 input-share cache; falling back to FULL verify\n", __func__);
-        dory2_share_cache.ctx.reset();
-        dory2_share_cache.input_h = nullptr;
-        dory2_share_cache.input_k.clear();
-        dory2_share_cache.input_v.clear();
-        dory2_share_cache.input_r.clear();
-        dory2_share_cache.input_s.clear();
+    ggml_context_ptr views(ggml_init({n_tensors * ggml_tensor_overhead(), nullptr, true}));
+    if (!views) {
         return false;
     }
 
-    dory2_share_cache.dev       = dev;
+    dory2_share::buffers storage;
+    std::vector<ggml_tensor *> input_k(n_in, nullptr);
+    std::vector<ggml_tensor *> input_v(n_in, nullptr);
+    std::vector<ggml_tensor *> input_r(n_in, nullptr);
+    std::vector<ggml_tensor *> input_s(n_in, nullptr);
+
+    const int64_t max_cols = llama_dory2_input_share_cache::k_max_cols;
+    // The shared hidden activation is produced by the last input layer, not
+    // the output head. Retain the original output placement for zero inputs.
+    auto * hidden_dev = n_in ? model.dev_layer(n_in - 1) : model.dev_output();
+    auto * hidden_buft = hidden_dev ? ggml_backend_dev_buffer_type(hidden_dev) : ggml_backend_cpu_buffer_type();
+    auto * input_h = storage.make(hidden_buft, n_tensors, GGML_TYPE_F32, model.hparams.n_embd, max_cols);
+    if (!input_h) {
+        return false;
+    }
+    ggml_set_name(input_h, "dory2_share_input_h");
+
+    for (uint32_t il = 0; il < n_in; ++il) {
+        const char kind = d2.pattern[d2.physical[il]];
+        if (kind == '*') {
+            const int cache_il = d2.cache_layer[il];
+            auto * k = hybrid->get_attn()->get_k(views.get(), cache_il);
+            auto * v = hybrid->get_attn()->get_v(views.get(), cache_il);
+            input_k[il] = storage.make_like(k, n_tensors,
+                    GGML_TYPE_F32, model.hparams.n_embd_k_gqa(il), max_cols);
+            input_v[il] = storage.make_like(v, n_tensors,
+                    GGML_TYPE_F32, model.hparams.n_embd_v_gqa(il), max_cols);
+            if (!input_k[il] || !input_v[il]) {
+                return false;
+            }
+            ggml_format_name(input_k[il], "dory2_share_k_%u", il);
+            ggml_format_name(input_v[il], "dory2_share_v_%u", il);
+        } else if (kind == 'M') {
+            auto * r = hybrid->get_recr()->get_r_l(il);
+            auto * s = hybrid->get_recr()->get_s_l(il);
+            input_r[il] = storage.make_like(r, n_tensors,
+                    cparams.type_r, model.hparams.n_embd_r(), 1);
+            input_s[il] = storage.make_like(s, n_tensors,
+                    cparams.type_s, model.hparams.n_embd_s(), 1);
+            if (!input_r[il] || !input_s[il]) {
+                return false;
+            }
+            ggml_format_name(input_r[il], "dory2_share_r_%u", il);
+            ggml_format_name(input_s[il], "dory2_share_s_%u", il);
+        }
+    }
+
+    if (!storage.allocate()) {
+        LLAMA_LOG_WARN("%s: failed to allocate Dory 2.0 input-share cache; falling back to FULL verify\n", __func__);
+        return false;
+    }
+
+    // Publish only a complete allocation. The local storage cleans up every
+    // partial group on failure while existing cache members remain untouched.
+    dory2_share_cache.storage = std::move(storage);
+    dory2_share_cache.input_h = input_h;
+    dory2_share_cache.input_k = std::move(input_k);
+    dory2_share_cache.input_v = std::move(input_v);
+    dory2_share_cache.input_r = std::move(input_r);
+    dory2_share_cache.input_s = std::move(input_s);
     dory2_share_cache.allocated = true;
     dory2_share_cache.disarm();
-    LLAMA_LOG_INFO("%s: %10s Dory 2.0 input-share buffer size = %8.2f MiB (max_cols=%d)\n",
-            __func__,
-            ggml_backend_buffer_name(dory2_share_cache.buf.get()),
-            ggml_backend_buffer_get_size(dory2_share_cache.buf.get()) / 1024.0 / 1024.0,
-            (int) max_cols);
+    for (const auto & entry : dory2_share_cache.storage.groups) {
+        const auto & buf = entry.second.buf;
+        LLAMA_LOG_INFO("%s: %10s Dory 2.0 input-share buffer size = %8.2f MiB (max_cols=%d)\n",
+                __func__, ggml_backend_buffer_name(buf.get()),
+                ggml_backend_buffer_get_size(buf.get()) / 1024.0 / 1024.0, (int) max_cols);
+    }
     return true;
 }
 
