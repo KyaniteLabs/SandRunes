@@ -498,7 +498,36 @@ static void test_layersplice_null_guards() {
     CHECK(eng == nullptr);
 }
 
-int main() {
+// Let the HTTP regression compare the native document for exactly the same GGUF.
+static int print_capabilities(const char * path) {
+    llama_backend_init();
+    auto mp = llama_model_default_params();
+    mp.n_gpu_layers = 0;
+    llama_model * model = llama_model_load_from_file(path, mp);
+    CHECK(model);
+    auto cp = llama_context_default_params();
+    cp.n_ctx = 128;
+    llama_context * ctx = llama_init_from_model(model, cp);
+    CHECK(ctx);
+    oecp_engine_t * engine = nullptr;
+    CHECK(llama_oecp_engine_create(model, ctx, 1, &engine) == OECP_OK);
+    size_t len = 0;
+    char dummy = 0;
+    CHECK(oecp_get_capabilities_json(engine, &dummy, 1, &len) == OECP_ERR_CAPACITY);
+    std::vector<char> buf(len + 1);
+    CHECK(oecp_get_capabilities_json(engine, buf.data(), buf.size(), &len) == OECP_OK);
+    std::puts(buf.data());
+    oecp_engine_destroy(engine);
+    llama_free(ctx);
+    llama_model_free(model);
+    llama_backend_free();
+    return 0;
+}
+
+int main(int argc, char ** argv) {
+    if (argc == 3 && std::strcmp(argv[1], "--capabilities") == 0) {
+        return print_capabilities(argv[2]);
+    }
     test_abi_and_vectors();
     test_validators_and_uds_codec();
     test_mock_engine_and_uds();

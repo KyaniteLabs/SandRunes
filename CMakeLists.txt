@@ -250,6 +250,48 @@ endif()
 # build the library
 #
 
+# Derive one artifact identity for the native CLI, C ABI and HTTP discovery.
+# The released package metadata remains the default until a release is promoted.
+set(SANDRUNES_BUILD_VERSION "" CACHE STRING "Explicit SandRunes artifact version (e.g. 1.0.0-rc1)")
+set(SANDRUNE_ENGINE_VERSION "unknown")
+set(sr_package "${CMAKE_CURRENT_SOURCE_DIR}/tools/sandrune/omarchy/PKGBUILD")
+if (EXISTS "${sr_package}")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${sr_package}")
+    file(STRINGS "${sr_package}" sr_pkgver REGEX "^pkgver=" LIMIT_COUNT 1)
+    if (sr_pkgver MATCHES "^pkgver=([0-9]+[.][0-9]+[.][0-9]+)")
+        set(SANDRUNE_ENGINE_VERSION "${CMAKE_MATCH_1}")
+    endif()
+endif()
+# A nonempty explicit CMake value wins; wrappers/Gradle can opt in via the
+# environment without changing the public package default or persisting it.
+set(sr_requested_version "${SANDRUNES_BUILD_VERSION}")
+if (sr_requested_version STREQUAL "")
+    set(sr_requested_version "$ENV{SANDRUNES_BUILD_VERSION}")
+endif()
+if (NOT sr_requested_version STREQUAL "")
+    if (NOT sr_requested_version MATCHES "^[0-9]+[.][0-9]+[.][0-9]+([-][A-Za-z0-9.]+)?$")
+        message(FATAL_ERROR "Invalid SandRunes build version")
+    endif()
+    set(SANDRUNE_ENGINE_VERSION "${sr_requested_version}")
+endif()
+
+# A caller that has independently verified a full source manifest may record
+# its SHA-256 (including patched/archived trees without .git). This is a
+# provenance label, not a promise that CMake independently verified the tree.
+set(SANDRUNES_SOURCE_MANIFEST_SHA256 "" CACHE STRING "SHA-256 of an externally verified source manifest")
+set(sr_source_manifest "${SANDRUNES_SOURCE_MANIFEST_SHA256}")
+if (sr_source_manifest STREQUAL "")
+    set(sr_source_manifest "$ENV{SANDRUNES_SOURCE_MANIFEST_SHA256}")
+endif()
+set(SANDRUNE_ENGINE_BUILD "b${LLAMA_BUILD_NUMBER}-${LLAMA_BUILD_COMMIT}")
+if (NOT sr_source_manifest STREQUAL "")
+    string(LENGTH "${sr_source_manifest}" sr_source_manifest_len)
+    if (NOT sr_source_manifest_len EQUAL 64 OR NOT sr_source_manifest MATCHES "^[0-9a-f]+$")
+        message(FATAL_ERROR "Invalid SandRunes source manifest SHA-256")
+    endif()
+    set(SANDRUNE_ENGINE_BUILD "manifest-sha256-${sr_source_manifest}")
+endif()
+
 add_subdirectory(src)
 
 #

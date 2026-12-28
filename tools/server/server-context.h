@@ -65,7 +65,8 @@ struct server_context_meta {
     std::string oecp_arch;
     std::string oecp_topology_kind;
     std::string oecp_vocab_fingerprint;
-    std::vector<int32_t> oecp_eos_ids;
+    std::vector<uint32_t> oecp_eos_ids;
+    std::vector<uint32_t> oecp_probe_ids;
     std::string oecp_kv_dtype;
     int32_t oecp_ls_split_support;
     bool oecp_is_recurrent_or_hybrid;
