@@ -107,12 +107,13 @@ jobs:
             python3 - "$1" <<'PY'
           import collections, re, sys
           ansi = re.compile(r"\x1b\[[0-9;]*m")
-          lines = [ansi.sub("", ln).rstrip() for ln in open(sys.argv[1], errors="replace")]
+          with open(sys.argv[1], errors="replace") as fh:
+              lines = [ansi.sub("", ln).rstrip() for ln in fh]
           counts = collections.Counter()
           first_diff = {}
           cur = None
           for ln in lines:
-              m = re.match(r"^\s+([A-Z0-9_]+)\(", ln)
+              m = re.search(r"(?:^|\s)([A-Z0-9_]+)\(", ln)
               if m:
                   cur = m.group(1)
               if re.search(r"\bFAIL\b", ln) and cur:
