@@ -11,34 +11,47 @@ on:
   push:
     branches: [main]
     paths:
-      - "mobile/ios/**"
-      - "mobile/common/**"
-      - "mobile/tests/**"
-      - "src/models/kyanite_engram_v2.hpp"
-      - "src/llama-model-loader.cpp"
-      - "ggml/src/ggml-metal/**"
-      - "tools/sandrune/test_ios_portability.py"
-      - "tools/sandrune/test_bench_metal_roof.py"
-      - "tools/sandrune/test_wave2_isa_and_profiles.py"
       - ".github/workflows/sandrune-ios.yml"
+      - "CMakeLists.txt"
+      - "cmake/**"
+      - "common/**"
+      - "ggml/**"
+      - "ggml/src/ggml-metal/**"
+      - "include/**"
+      - "mobile/common/**"
+      - "mobile/ios/**"
+      - "mobile/tests/**"
+      - "src/**"
+      - "src/llama-model-loader.cpp"
+      - "src/models/kyanite_engram_v2.hpp"
+      - "tools/sandrune/test_bench_metal_roof.py"
+      - "tools/sandrune/test_ios_portability.py"
+      - "tools/sandrune/test_wave2_isa_and_profiles.py"
   pull_request:
     branches: [main]
     paths:
-      - "mobile/ios/**"
-      - "mobile/common/**"
-      - "mobile/tests/**"
-      - "src/models/kyanite_engram_v2.hpp"
-      - "src/llama-model-loader.cpp"
-      - "ggml/src/ggml-metal/**"
-      - "tools/sandrune/test_ios_portability.py"
-      - "tools/sandrune/test_bench_metal_roof.py"
-      - "tools/sandrune/test_wave2_isa_and_profiles.py"
       - ".github/workflows/sandrune-ios.yml"
+      - "CMakeLists.txt"
+      - "cmake/**"
+      - "common/**"
+      - "ggml/**"
+      - "ggml/src/ggml-metal/**"
+      - "include/**"
+      - "mobile/common/**"
+      - "mobile/ios/**"
+      - "mobile/tests/**"
+      - "src/**"
+      - "src/llama-model-loader.cpp"
+      - "src/models/kyanite_engram_v2.hpp"
+      - "tools/sandrune/test_bench_metal_roof.py"
+      - "tools/sandrune/test_ios_portability.py"
+      - "tools/sandrune/test_wave2_isa_and_profiles.py"
   workflow_dispatch:
 
 jobs:
   ios-xcframework-and-tests:
     runs-on: macos-15
+    timeout-minutes: 60
     defaults:
       run:
         shell: bash -euo pipefail {0}

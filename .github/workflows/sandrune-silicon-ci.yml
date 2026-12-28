@@ -4,23 +4,43 @@ on:
   push:
     branches: [main]
     paths:
-      - "ggml/src/ggml-vulkan/**"
+      - ".github/workflows/sandrune-silicon-ci.yml"
+      - "CMakeLists.txt"
+      - "cmake/**"
+      - "ggml/CMakeLists.txt"
+      - "ggml/include/**"
+      - "ggml/src/CMakeLists.txt"
+      - "ggml/src/*.c"
+      - "ggml/src/*.cpp"
+      - "ggml/src/*.h"
+      - "ggml/src/*.h.in"
       - "ggml/src/ggml-cpu/**"
       - "ggml/src/ggml-opencl/**"
+      - "ggml/src/ggml-vulkan/**"
+      - "include/**"
       - "tools/sandrune/autoconfig_serve.py"
-      - "tools/sandrune/silicon_receipt.py"
       - "tools/sandrune/evolve/seeded_autotune_db.json"
-      - ".github/workflows/sandrune-silicon-ci.yml"
+      - "tools/sandrune/silicon_receipt.py"
   pull_request:
     branches: [main]
     paths:
-      - "ggml/src/ggml-vulkan/**"
+      - ".github/workflows/sandrune-silicon-ci.yml"
+      - "CMakeLists.txt"
+      - "cmake/**"
+      - "ggml/CMakeLists.txt"
+      - "ggml/include/**"
+      - "ggml/src/CMakeLists.txt"
+      - "ggml/src/*.c"
+      - "ggml/src/*.cpp"
+      - "ggml/src/*.h"
+      - "ggml/src/*.h.in"
       - "ggml/src/ggml-cpu/**"
       - "ggml/src/ggml-opencl/**"
+      - "ggml/src/ggml-vulkan/**"
+      - "include/**"
       - "tools/sandrune/autoconfig_serve.py"
-      - "tools/sandrune/silicon_receipt.py"
       - "tools/sandrune/evolve/seeded_autotune_db.json"
-      - ".github/workflows/sandrune-silicon-ci.yml"
+      - "tools/sandrune/silicon_receipt.py"
   workflow_dispatch:
 
 permissions:
@@ -34,6 +54,7 @@ jobs:
   vulkan-lavapipe-verify:
     name: Vulkan Compute Ops (Mesa lavapipe software GPU)
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
@@ -85,6 +106,7 @@ jobs:
   qemu-aarch64-cpu-verify:
     name: ARM64 CPU Kernels (native ubuntu-24.04-arm)
     runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
@@ -124,6 +146,7 @@ jobs:
   qemu-riscv64-rvv-verify:
     name: RISC-V RVV 1.0 CPU Kernels (QEMU user-mode riscv64)
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
@@ -157,6 +180,7 @@ jobs:
   opencl-compile-guard:
     name: Multi-Backend Compile Guard (GGML_OPENCL)
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
