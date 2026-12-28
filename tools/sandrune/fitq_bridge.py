@@ -421,6 +421,9 @@ def decode_packed_u8(streams_bytes: bytes | bytearray | memoryview, n_rows: int,
     return out
 
 
+_PACKED_TABLE_CHUNK_VALUES = 1 << 19
+
+
 def decode_packedrow_f32(streams_bytes: bytes | bytearray | memoryview, scales_bytes: bytes | bytearray | memoryview, n_rows: int, d: int, code: CodeSpec | str, unit: float) -> array.array:
     """Decode packedrow streams + FP16 scales into flat row-major FP32 values."""
     ct = _as_code_spec(code)
@@ -439,17 +442,25 @@ def decode_packedrow_f32(streams_bytes: bytes | bytearray | memoryview, scales_b
             return out_arr
         if rc_c == -2:
             raise FitqFormatError(f"{ct.name}: non-zero pad bits in packedrow tail")
-    scales, u32_all = struct.unpack(f"<{n_rows}e", scales_bytes), struct.unpack(f"<{n_rows * rw}I", streams_bytes)
+    scales = struct.unpack(f"<{n_rows}e", scales_bytes)
     nfull, rem, c_f, u_f = d // 256, d % 256, _f32(ct.centre), _f32(unit)
     du = [_f32((float(q) - c_f) * u_f) for q in range(256)]
     out_arr = array.array("f")
-    for r, sc_raw in enumerate(scales):
-        sc_f32, base, q_row = _f32(sc_raw), r * rw, bytearray()
-        for p in range(nfull):
-            q_row.extend(_decode_ring_ba(u32_all[base + p * ct.W:base + (p + 1) * ct.W], 256, ct))
-        if rem:
-            q_row.extend(_decode_ring_ba(u32_all[base + nfull * ct.W:base + rw], rem, ct))
-        out_arr.extend(du[qv] * sc_f32 for qv in q_row)
+    # Bound pure-Python unpacking to a strip of rows (Morrowmake/fitq#110).
+    chunk_rows = max(1, _PACKED_TABLE_CHUNK_VALUES // max(1, d))
+    for r0 in range(0, n_rows, chunk_rows):
+        r1 = min(r0 + chunk_rows, n_rows)
+        n_chunk = r1 - r0
+        u32_chunk = struct.unpack_from(f"<{n_chunk * rw}I", streams_bytes, r0 * rw * 4)
+        for idx_in_chunk in range(n_chunk):
+            sc_f32 = _f32(scales[r0 + idx_in_chunk])
+            base = idx_in_chunk * rw
+            q_row = bytearray()
+            for p in range(nfull):
+                q_row.extend(_decode_ring_ba(u32_chunk[base + p * ct.W:base + (p + 1) * ct.W], 256, ct))
+            if rem:
+                q_row.extend(_decode_ring_ba(u32_chunk[base + nfull * ct.W:base + rw], rem, ct))
+            out_arr.extend(du[qv] * sc_f32 for qv in q_row)
     return out_arr
 
 
@@ -882,6 +893,10 @@ class FitqCheckpoint:
                     _refuse(f"meta.tensor_sha256[{name!r}]", "tensor digest mismatch")
 
     def _check_source_and_values(self) -> None:
+        # Note (Morrowmake/fitq#98): meta.model.config_sha256 hashes the pre-annotation
+        # base config.json for drafter pairing across bit-widths, while
+        # meta.source_files["config.json"].sha256 hashes the published annotated
+        # config.json on disk. Folder integrity checks verify meta.source_files.
         sf = self.meta.get("source_files")
         if sf is not None:
             if type(sf) is not dict:

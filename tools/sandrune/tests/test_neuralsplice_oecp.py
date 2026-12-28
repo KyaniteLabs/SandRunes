@@ -337,6 +337,27 @@ class TestNeuralSpliceOecp(unittest.TestCase):
             p.write_bytes(data)
             self.assertNotEqual(ns.cli_main(["xkv-verify", str(p)]), 0)
 
+    def test_router_version_dynamic_and_rope_theta_finite(self) -> None:
+        import math
+        caps = ns.build_router_oecp_capabilities("http://127.0.0.1:18092", ["m"])
+        self.assertEqual(caps["engine"]["version"], ns._resolve_sandrune_version())
+        self.assertEqual(caps["engine"]["build_id"], f"sandrune-router-{caps['engine']['version']}")
+        custom = ns.build_router_oecp_capabilities("http://127.0.0.1:18092", ["m"], version="9.8.7")
+        self.assertEqual(custom["engine"]["version"], "9.8.7")
+        base_desc = {
+            "version": 1, "model_id": "m", "n_layer": 1,
+            "n_head_kv": 1, "head_dim": 8, "head_dim_v": 8, "n_tokens": 0,
+        }
+        ns._validate_xkv_descriptor({**base_desc, "rope_theta": None})
+        ns._validate_xkv_descriptor({**base_desc, "rope_theta": 10000.0})
+        for bad in (float("nan"), float("inf"), float("-inf"), 10**400, True, "10000"):
+            with self.assertRaises(ns.OecpError) as ctx:
+                ns._validate_xkv_descriptor({**base_desc, "rope_theta": bad})
+            self.assertEqual(ctx.exception.code, ns.OecpStatus.OECP_ERR_STATE_FORMAT)
+        # Ensure encode refuses nonfinite rope_theta with OecpError rather than ValueError.
+        with self.assertRaises(ns.OecpError):
+            ns.encode_xkv1_stream({**base_desc, "rope_theta": math.inf}, [])
+
 
 if __name__ == "__main__":
     unittest.main()

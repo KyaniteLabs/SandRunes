@@ -373,10 +373,15 @@ Read [AGENTS.md](../../AGENTS.md) for hardware invariants, environment variables
 SandRunes builds on work by the following projects and contributors.
 
 - **[dougallj/applegpu](https://github.com/dougallj/applegpu):** Reverse-engineered Apple AGX ISA documentation (`0x6f` `simdgroup_matrix` encoding and lane layout).
-- **[netlinux-ai](https://github.com/netlinux-ai), [@JoshuaSWarren](https://x.com/JoshuaSWarren), and [omacom/mesa](https://github.com/omacom/mesa):** Prior community work bringing `VK_KHR_cooperative_matrix` to Mesa Honeykrisp on Apple Silicon Linux.
+- **[Joshua Warren (`@joshuaswarren`)](https://github.com/joshuaswarren/neuralsplice), [netlinux-ai](https://github.com/netlinux-ai), and [omacom/mesa](https://github.com/omacom/mesa):** `OECP-1.0`, `XKV1`, `OCXL`/`cxl_shm`, and `LayerSplice` interoperability specs in `joshuaswarren/neuralsplice`, plus prior community work bringing `VK_KHR_cooperative_matrix` to Mesa Honeykrisp on Apple Silicon Linux.
+- **[Morrowmake (`Morrowmake/fitq` `v2.0.3`)](https://github.com/Morrowmake/fitq) & [mattbelli (`mattbelli/ds41-flash-3x80gb`)](https://github.com/mattbelli/ds41-flash-3x80gb):** FITQ 2.0 trellis quantization format, conformance vectors, bounded packed-table decode, and Apache-2.0 CUDA/MXFP4 patterns.
 - **[Asahi Linux](https://asahilinux.org/) & [Mesa](https://gitlab.freedesktop.org/mesa/mesa):** Alyssa Rosenzweig, Faith Ekstrand, Asahi Lina, Hector Martin, and Mesa contributors for Honeykrisp, KosmicKrisp, RADV, and ANV.
 - **[ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp):** Core GGML tensor library, `ggml-vulkan` / `ggml-metal` backends, `llama-server`, and `llama-bench` (MIT License).
 - **[PrismML-Eng/llama.cpp](https://github.com/PrismML-Eng/llama.cpp) & [prism-ml/Bonsai-27B-gguf](https://huggingface.co/prism-ml/Bonsai-27B-gguf):** `Q1_0` 1-bit quantization format, upstream base tree, and the Bonsai-27B 1-bit model.
+- **NVIDIA Nemotron Labs / Shantanu Acharya (`shan18/llama.cpp` `#32765`/`#32766`, `arXiv:2610.12582`) & `Xylolabs`:** Dory 2.0 looped hybrid architecture, upstream reference PRs, and community `Dory 2.0` GGUF releases.
+- **Prime Intellect:** `INTELLECT-4`, `Inkling-2-Mini`, and `DSpark` research and open models.
+- **MBZUAI Oryx:** `LoopedWSP` research.
+- **`n4ze3m/dizione`, `paradigma-inc/limite-violetto`, and `Belluxx`:** Open-source tooling and community contributions acknowledged alongside SandRunes.
 
 **AI-Assisted Development & Upstream Policy:**
 - **Transparent AI disclosure:** AI coding agents assisted with shader/code drafting, auditing, and documentation under human engineering direction, line-by-line review, and live multi-vendor hardware verification.

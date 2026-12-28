@@ -3403,13 +3403,10 @@ ggml_tensor * llama_kv_cache::build_rope_shift(
     const int64_t n_embd_head_k = hparams.n_embd_head_k(il);
     const int64_t n_cells       = ggml_nelements(k)/n_embd_k_gqa;
 
-    // For PRO-KV, keys already carry their RoPE magnitude (mscale) from insertion; delta-shifting
-    // must apply a unit-magnitude rotation so residual keys and the absolute RoPE basis agree.
-    float shift_attn_factor = rp.attn_factor;
-    if (prokv_enabled) {
-        const float yarn_m = rp.ext_factor != 0.0f ? (1.0f + 0.1f * logf(1.0f / rp.freq_scale)) : 1.0f;
-        shift_attn_factor = yarn_m > 0.0f ? (1.0f / yarn_m) : 1.0f;
-    }
+    // Cached K already carries the magnitude factor of its first RoPE, so the shift must only rotate it.
+    // With ext_factor != 0, ggml multiplies by attn_factor * (1 + 0.1 * log(1 / freq_scale)), so cancel that part.
+    const float yarn_m = rp.ext_factor != 0.0f ? (1.0f + 0.1f * logf(1.0f / rp.freq_scale)) : 1.0f;
+    const float shift_attn_factor = yarn_m > 0.0f ? (1.0f / yarn_m) : 1.0f;
 
     if (!ggml_is_quantized(k->type) && !ggml_needs_scale(k->type) && !rot && !k_equil && !rp.k_norm) {
         // we rotate only the n_rot dimensions

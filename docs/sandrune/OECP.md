@@ -77,3 +77,17 @@ section. The following fields distinguish the SandRunes layout.
 The writers are in [llama-kv-cache.cpp](../../src/llama-kv-cache.cpp),
 [llama-memory-recurrent.cpp](../../src/llama-memory-recurrent.cpp) and
 [llama-memory-hybrid-idx.cpp](../../src/llama-memory-hybrid-idx.cpp).
+
+## Credits and protocol parity
+
+SandRunes implements `OECP-1.0`, `XKV1`, `OCXL`/`cxl_shm`, and `LayerSplice`
+interoperability based on [Joshua Warren (`@joshuaswarren`)'s NeuralSplice](https://github.com/joshuaswarren/neuralsplice)
+(Apache-2.0). Full project acknowledgments are in [NOTICE](../../NOTICE) and
+[HARDWARE.md](HARDWARE.md#credits-and-ai-disclosure).
+
+HTTP L0 (`tools/server/server-context.cpp`) reports `hardware.accelerator_kind`
+and `hardware.device_name` from the active loaded model device (falling back to
+`"server"` / `"sandrune"` when no model device is active). Both HTTP L0 and
+native UDS L1 (`src/llama-oecp.cpp`) report `rollback_exact: false` when
+`rollback_strategy` is `"checkpoint_replay"` on recurrent or hybrid models, and
+`true` for `"native_truncate"`.

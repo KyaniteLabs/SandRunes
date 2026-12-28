@@ -415,6 +415,46 @@ class TestFitq2Bridge(unittest.TestCase):
         with self.assertRaises(fb.FitqFormatError):
             fb._pack_gguf_kv("k_bad_i32", ("i32", "not_an_int"))
 
+    def test_decode_packedrow_f32_chunked_python_fallback(self) -> None:
+        from unittest import mock
+        ct = fb.CODE_TYPES_V2["fq4"]
+        unit = struct.unpack(">f", struct.pack(">I", ct.unit_hex))[0]
+        for d in (256, 320):
+            n_rows = 7
+            rw = fb.row_words(d, ct)
+            nfull, rem = d // 256, d % 256
+            raw = bytearray(_det_bytes(f"pr_chunk_{d}", n_rows * rw * 4))
+            # Zero unused tail pad bits so buffers match valid FITQ 2.0 packedrow layout.
+            if rem:
+                tail_words = rw - nfull * ct.W
+                bits = (rem // ct.V) * ct.kS + ct.L
+                extra = tail_words * 32 - bits
+                if extra > 0:
+                    mask = (1 << (32 - extra)) - 1
+                    for r in range(n_rows):
+                        off = (r * rw + rw - 1) * 4
+                        w = struct.unpack_from("<I", raw, off)[0] & mask
+                        struct.pack_into("<I", raw, off, w)
+            scales = struct.pack(f"<{n_rows}e", *(0.1 + 0.05 * r for r in range(n_rows)))
+            with mock.patch.object(fb, "_load_fitq2_clib", return_value=None):
+                full_out = fb.decode_packedrow_f32(bytes(raw), scales, n_rows, d, ct, unit)
+                orig_unpack = struct.unpack_from
+                seen_counts: list[int] = []
+
+                def _track_unpack(fmt: str, buf, offset: int = 0):
+                    if fmt.endswith("I"):
+                        seen_counts.append(int(fmt[1:-1]) // rw)
+                    return orig_unpack(fmt, buf, offset)
+
+                with mock.patch.object(fb, "_PACKED_TABLE_CHUNK_VALUES", 3 * d), mock.patch.object(
+                    fb.struct, "unpack_from", side_effect=_track_unpack
+                ):
+                    chunked_out = fb.decode_packedrow_f32(memoryview(raw), scales, n_rows, d, ct, unit)
+            self.assertEqual(seen_counts, [3, 3, 1])
+            self.assertEqual(chunked_out.tobytes(), full_out.tobytes())
+            with self.assertRaises(fb.FitqFormatError):
+                fb.decode_packedrow_f32(bytes(raw)[:-4], scales, n_rows, d, ct, unit)
+
 
 if __name__ == "__main__":
     unittest.main()
