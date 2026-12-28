@@ -371,10 +371,11 @@ static oecp_status_t llama_oecp_caps_json(void * vctx, char * buf, size_t cap, s
         "{\"oecp_version\":\"1.0\",\"engine\":{\"name\":\"sandrune\",\"architecture\":\"%s\","
         "\"version\":\"%s\",\"build\":\"%s\",\"build_id\":\"%s\"},"
         "\"supported_levels\":[0,1],\"exactness\":{\"reference_mode\":true,"
-        "\"greedy_batched_exact_max_width\":%u,\"rollback_exact\":true,"
+        "\"greedy_batched_exact_max_width\":%u,\"rollback_exact\":%s,"
         "\"rollback_strategy\":\"%s\"},\"tokenizer\":%s}",
         arch_esc.c_str(), SANDRUNE_ENGINE_VERSION, oecp_json_escape(SANDRUNE_ENGINE_BUILD).c_str(),
-        oecp_json_escape(SANDRUNE_ENGINE_BUILD).c_str(), st->max_exact_width, rb, st->tokenizer_json.c_str());
+        oecp_json_escape(SANDRUNE_ENGINE_BUILD).c_str(), st->max_exact_width,
+        st->hybrid ? "false" : "true", rb, st->tokenizer_json.c_str());
     if (n < 0) {
         return OECP_ERR_INTERNAL;
     }
@@ -1122,7 +1123,7 @@ oecp_status_t llama_oecp_engine_create(
     caps.vocab_size = st->n_vocab;
     caps.vocab_fingerprint = st->vocab_fp;
     caps.reference_mode = true;
-    caps.rollback_exact = true;
+    caps.rollback_exact = !st->hybrid;
 
     oecp_engine_ops_t ops = {};
     ops.size = sizeof(ops);

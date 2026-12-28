@@ -68,3 +68,9 @@ Canonical documentation, driver RFC patches, `SandRunes-Evolve` kernel search, m
 - **NVIDIA Jetson Orin Nano Super (`sm_87` 8-SM CUDA) & Turing (RTX 2060 Max-Q):** Orin Nano `2,936/2,936` `MUL_MAT` PASS (`12/12` `m=45` odd-M) + universal `mmvq.cu` `nrows_x` bounds & 64-bit pointer rebase (`0` `nvcc` warnings across `sm_75/80/87/89`), `F8_E4M3 N=1 +266.6%`, `Q5_1 N=8 +70.2%`, `Q4_0 N=8 +67.2%`, `Q4_1 N=8 +64.5%`, `IQ4_XS N=5 +45.3%`, `MXFP4 N=1 +29.9%`, `NVFP4 N=512 +19.4%`. RTX 2060 `Q5_K cm1` `11.38 TFLOPS`, `n=1` `243.92 GB/s` (`98.7%` roof).
 - **Intel UHD Gen9 (CML GT2 `ANV`):** `1,372/1,372` `MUL_MAT_ID` PASS; `LFM2.5-1.2B Q8_0` `tg64` `+13.1%` (`7.08 -> 8.01 t/s`); `i915` pending-work guard eliminates silent 20s `ErrorDeviceLost` hangs on long 27B prefills (`Bonsai-27B Q1_0` completes all 27.6 TFLOPs cleanly at `281-288 GFLOP/s`, `5.53-5.66 t/s`).
 - **UI, Mobile, Evolve & Bare-Metal:** SandRunes v6.0 Obsidian Basalt Silica palette, iPad/tablet Command Deck, animated 15fps photolithographic ASCII backdrop across Web/TUI/iOS/Android, local STT, universal blind CUDA Evolve (`--backend auto`), and QEMU-verified `x86-64`/`ARM64` SMP UEFI (`0.000e+00` NMSE).
+
+---
+
+## Credits
+
+SandRunes builds on `ggml-org/llama.cpp`, `PrismML` (`Q1_0` / `Bonsai`), Joshua Warren (`@joshuaswarren` - `joshuaswarren/neuralsplice` `OECP-1.0`, `XKV1`, `OCXL`/`cxl_shm`, `LayerSplice`, and prior Honeykrisp `coopmat`), `Morrowmake` (`Morrowmake/fitq` `v2.0.3`) & `mattbelli` (`mattbelli/ds41-flash-3x80gb`), NVIDIA Nemotron Labs / Shantanu Acharya (`shan18/llama.cpp` `#32765`/`#32766`, `arXiv:2610.12582`) & `Xylolabs` (`Dory 2.0`), `netlinux-ai` / `omacom/mesa` / `Asahi Linux`, `Prime Intellect` (`INTELLECT-4` / `Inkling-2-Mini` / `DSpark`), `MBZUAI Oryx` (`LoopedWSP`), `n4ze3m/dizione`, and `paradigma-inc/limite-violetto` / `Belluxx`. See [`NOTICE`](../../NOTICE) and [`HARDWARE.md`](HARDWARE.md#credits-and-ai-disclosure).

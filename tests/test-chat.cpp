@@ -8045,6 +8045,68 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .expect_reasoning("I need to output the invoice details in JSON")
             .expect_content(R"({"amount": 123.45, "date": "2025-12-03"})")
             .run();
+
+        // Tool turn to an undeclared recipient degrades to content instead of failing the
+        // parse: the model emits bare " to=<name><|message|>args" turns when no tools are
+        // offered, or when it skips the ATEM wrapper on a declared tool.
+        tst.test(" to=special_function<|message|>arg1: 1<|eom|>"
+                "<|start|>assistant to=user<|message|>Done.")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_content("arg1: 1Done.")
+            .run();
+
+        // Bare trailing unknown-recipient turn at EOG still degrades to content.
+        tst.test(" to=special_function<|message|>arg1: 1")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_content("arg1: 1")
+            .run();
+
+        // With tools active, the parser degrades an undeclared bare recipient turn before a
+        // tool call to content while preserving the following tool call, and the active GBNF
+        // grammar rejects that undeclared recipient header.
+        {
+            common_peg_tokens muse_specials;
+            llama_token next_id = FAKE_TEXT_TOKEN + 1;
+            for (const std::string piece : { "<|start|>", "<|message|>", "<|eom|>" }) {
+                muse_specials.ids.emplace(piece, next_id);
+                muse_specials.tokens.emplace(next_id, common_peg_token{ piece, LLAMA_TOKEN_ATTR_CONTROL });
+                next_id++;
+            }
+            auto muse_tmpls = read_templates("models/templates/muse-glimmer-1.5.jinja");
+            common_chat_templates_set_specials(muse_tmpls.get(), muse_specials);
+
+            common_chat_templates_inputs muse_inputs;
+            muse_inputs.add_generation_prompt = true;
+            muse_inputs.tools                 = { special_function_tool };
+            muse_inputs.reasoning_format      = COMMON_REASONING_FORMAT_AUTO;
+
+            common_chat_session_params muse_sp;
+            muse_sp.tokenize = [&](const std::string & text) {
+                return fake_input(fake_tokenize(muse_specials, text));
+            };
+
+            common_chat_session session(muse_tmpls.get(), nullptr, muse_inputs, muse_sp);
+            const std::string raw =
+                " to=undeclared_fn<|message|>note<|eom|>"
+                "<|start|>assistant to=special_function<|message|>" + call_markup;
+            const common_chat_msg parsed = session.finish(fake_input(fake_tokenize(muse_specials, raw)));
+            if (parsed.content != "note" || parsed.tool_calls.size() != 1 ||
+                parsed.tool_calls[0].name != "special_function") {
+                throw std::runtime_error("Muse active-tool unknown-recipient parse mismatch");
+            }
+            if (session.grammar().empty() || session.grammar().find("unknown-tool") != std::string::npos) {
+                throw std::runtime_error("Muse active grammar leaked unknown-tool rule");
+            }
+            auto g = build_grammar(session.grammar());
+            if (!g) {
+                throw std::runtime_error("Failed to compile Muse active grammar");
+            }
+            const std::string constrained = session.generation_prompt() + raw;
+            if (match_string_detailed(fake_tokenize(muse_specials, constrained), g.get()).success) {
+                throw std::runtime_error("Muse active grammar unexpectedly allowed bare undeclared recipient");
+            }
+        }
+
     }
 
     // Olala format tests

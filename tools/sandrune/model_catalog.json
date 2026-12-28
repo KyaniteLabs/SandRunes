@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "as_of": "2026-12-18",
+  "as_of": "2026-12-27",
   "accelerator_classes": [
     "apple_agx_m1",
     "apple_agx_m4",
@@ -1182,6 +1182,246 @@
         "nvidia_turing_plus": 80.0,
         "intel_gen9": 7.0,
         "cpu": 4.0
+      }
+    },
+    {
+      "id": "dory-2.0-4b",
+      "name": "Dory 2.0-4B",
+      "family": "Dory2",
+      "release_year": 2026,
+      "arch": "dense",
+      "total_params_b": 4.0,
+      "active_params_b": 4.0,
+      "n_layers": 52,
+      "full_attn_frac": 0.25,
+      "n_kv_heads": 4,
+      "head_dim": 128,
+      "tasks": [
+        "general",
+        "reasoning",
+        "edge"
+      ],
+      "base_quality": 83.0,
+      "hf_hint": "Xylolabs/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF",
+      "summary": "NVIDIA Nemotron Labs looped hybrid decoder (14+24x1..4+14 nominal 52 layers, GDP recurrence + NoPE attention + squared-ReLU; 256K ctx; GGUFs by Xylolabs; Xylolabs card T4/GTX 1060 Q4_K_M: 25.47/16.83 tok/s)",
+      "quants": [
+        {
+          "quant": "Q8_0",
+          "size_gib": 4.09,
+          "active_gb": 4.09,
+          "quality_mult": 1.0,
+          "note": "near-lossless 8-bit",
+          "hf_hint": "Xylolabs/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF"
+        },
+        {
+          "quant": "Q6_K",
+          "size_gib": 3.16,
+          "active_gb": 3.16,
+          "quality_mult": 0.99,
+          "note": "high-accuracy 6-bit",
+          "hf_hint": "Xylolabs/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF"
+        },
+        {
+          "quant": "Q5_K_M",
+          "size_gib": 2.82,
+          "active_gb": 2.82,
+          "quality_mult": 0.98,
+          "note": "balanced 5-bit",
+          "hf_hint": "Xylolabs/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF"
+        },
+        {
+          "quant": "Q4_K_M",
+          "size_gib": 2.45,
+          "active_gb": 2.45,
+          "quality_mult": 0.96,
+          "note": "compact 4-bit",
+          "hf_hint": "Xylolabs/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF"
+        }
+      ],
+      "release_date": "2026-12-19",
+      "evidence": "estimated",
+      "min_free_mem_gib": {
+        "Q8_0": 5.6,
+        "Q6_K": 4.6,
+        "Q5_K_M": 4.3,
+        "Q4_K_M": 3.9
+      },
+      "expected_decode_tps": {
+        "apple_agx_m1": 16.0,
+        "apple_agx_m4": 26.0,
+        "amd_rdna2_steam_deck": 14.0,
+        "nvidia_turing_plus": 25.5,
+        "intel_gen9": 4.0,
+        "cpu": 3.0
+      }
+    },
+    {
+      "id": "nemochonk-nano-95b-a7b",
+      "name": "NemoChonk-Nano-95B-A7B-Preview",
+      "family": "NemoChonk",
+      "release_year": 2026,
+      "arch": "moe",
+      "total_params_b": 95.2,
+      "active_params_b": 6.7,
+      "n_layers": 48,
+      "full_attn_frac": 0.25,
+      "n_kv_heads": 2,
+      "head_dim": 128,
+      "tasks": [
+        "general",
+        "coding",
+        "reasoning",
+        "vision"
+      ],
+      "base_quality": 95.0,
+      "hf_hint": "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+      "summary": "Mistral AI + NVIDIA Nemotron Coalition multimodal hybrid MoE (95.2B total, 6.7B active, 1M ctx, sparse indexer top-k MQA + GDP recurrence, optional mmproj/MTP)",
+      "quants": [
+        {
+          "quant": "UD-Q8_K_XL",
+          "size_gib": 54.04,
+          "active_gb": 7.0,
+          "quality_mult": 1.0,
+          "note": "near-lossless Unsloth Dynamic v3.1 (2 shards, 54.04 GiB)",
+          "hf_hint": "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF"
+        },
+        {
+          "quant": "UD-Q4_K_XL",
+          "size_gib": 49.72,
+          "active_gb": 4.8,
+          "quality_mult": 0.97,
+          "note": "balanced Unsloth Dynamic v3.1 4-bit (2 shards, 49.72 GiB)",
+          "hf_hint": "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF"
+        },
+        {
+          "quant": "UD-Q2_K_XL",
+          "size_gib": 35.69,
+          "active_gb": 3.4,
+          "quality_mult": 0.91,
+          "note": "compact Unsloth Dynamic v3.1 2-bit (35.69 GiB, 48+ GiB systems)",
+          "hf_hint": "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF"
+        },
+        {
+          "quant": "UD-IQ2_XXS",
+          "size_gib": 24.92,
+          "active_gb": 2.8,
+          "quality_mult": 0.88,
+          "note": "ultra-compact 2-bit (24.92 GiB, 32-48 GiB systems)",
+          "hf_hint": "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF"
+        }
+      ],
+      "release_date": "2026-12-19",
+      "evidence": "estimated",
+      "min_free_mem_gib": {
+        "UD-Q8_K_XL": 60.0,
+        "UD-Q4_K_XL": 55.0,
+        "UD-Q2_K_XL": 40.0,
+        "UD-IQ2_XXS": 29.0
+      },
+      "expected_decode_tps": {
+        "apple_agx_m1": 8.0,
+        "apple_agx_m4": 18.0,
+        "amd_rdna2_steam_deck": 10.0,
+        "nvidia_turing_plus": 28.0,
+        "intel_gen9": 2.0,
+        "cpu": 1.5
+      }
+    },
+    {
+      "id": "selfforge-35b-gen8.1",
+      "name": "SelfForge-35B-Gen8.1",
+      "family": "Qwen4",
+      "release_year": 2026,
+      "arch": "moe",
+      "total_params_b": 56.4,
+      "active_params_b": 3.0,
+      "n_layers": 40,
+      "full_attn_frac": 0.25,
+      "n_kv_heads": 2,
+      "head_dim": 128,
+      "tasks": [
+        "coding",
+        "reasoning"
+      ],
+      "base_quality": 93.5,
+      "hf_hint": "joshuaswarren/SelfForge-35B",
+      "summary": "Qwen4-35B-A3B qwen4exp derivative trained on self-generated GPU kernel code (35B MoE + 20B PLE n-gram table + MTP layer, ~3B active per token)",
+      "quants": [
+        {
+          "quant": "Q4_K_M",
+          "size_gib": 33.58,
+          "active_gb": 2.8,
+          "quality_mult": 0.96,
+          "note": "standard 4-bit incl. n-gram PLE table",
+          "hf_hint": "joshuaswarren/SelfForge-35B"
+        }
+      ],
+      "release_date": "2026-12-20",
+      "evidence": "estimated",
+      "min_free_mem_gib": {
+        "Q4_K_M": 36.5
+      },
+      "expected_decode_tps": {
+        "apple_agx_m1": 24.0,
+        "apple_agx_m4": 42.0,
+        "amd_rdna2_steam_deck": 18.0,
+        "nvidia_turing_plus": 52.0,
+        "intel_gen9": 5.0,
+        "cpu": 3.0
+      }
+    },
+    {
+      "id": "glm-5.4-754b-a42b",
+      "name": "GLM-5.4",
+      "family": "GLM",
+      "release_year": 2026,
+      "arch": "moe",
+      "total_params_b": 754.0,
+      "active_params_b": 42.0,
+      "n_layers": 78,
+      "full_attn_frac": 1.0,
+      "n_kv_heads": 1,
+      "head_dim": 512,
+      "tasks": [
+        "general",
+        "coding",
+        "reasoning",
+        "vision"
+      ],
+      "base_quality": 98.5,
+      "hf_hint": "zai-org/GLM-5.4",
+      "summary": "Z.ai Loop Transformer MoE (754B total, ~42B active physical, 78 disk layers / 106 effective passes via 28x2 looped middle block, MLA+DSA, 1M ctx; multi-node/cluster scale)",
+      "quants": [
+        {
+          "quant": "IQ2_XXS",
+          "size_gib": 180.0,
+          "active_gb": 16.0,
+          "quality_mult": 0.91,
+          "note": "extreme 2-bit cluster quant",
+          "hf_hint": "zai-org/GLM-5.4"
+        },
+        {
+          "quant": "IQ3_XXS",
+          "size_gib": 265.0,
+          "active_gb": 22.0,
+          "quality_mult": 0.94,
+          "note": "compact 3-bit cluster quant",
+          "hf_hint": "zai-org/GLM-5.4"
+        }
+      ],
+      "release_date": "2026-12-22",
+      "evidence": "estimated",
+      "min_free_mem_gib": {
+        "IQ2_XXS": 196.0,
+        "IQ3_XXS": 284.0
+      },
+      "expected_decode_tps": {
+        "apple_agx_m1": 0.5,
+        "apple_agx_m4": 1.0,
+        "amd_rdna2_steam_deck": 0.3,
+        "nvidia_turing_plus": 2.0,
+        "intel_gen9": 0.1,
+        "cpu": 0.2
       }
     }
   ]

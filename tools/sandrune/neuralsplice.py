@@ -22,10 +22,12 @@ from enum import IntEnum
 import hashlib
 import http.client
 import json
+import math
 import mmap
 import os
 from pathlib import Path
 import platform
+import re
 import socket
 import stat
 import struct
@@ -398,15 +400,36 @@ def is_oecp_path(path: str) -> bool:
     )
 
 
+def _resolve_sandrune_version(default: str = "0.10.3") -> str:
+    """Resolve SandRunes' canonical version from PKGBUILD or pyproject.toml."""
+    here = Path(__file__).resolve().parent
+    pkgbuild = here / "omarchy" / "PKGBUILD"
+    try:
+        m = re.search(r"^pkgver=([0-9]+\.[0-9]+\.[0-9]+)", pkgbuild.read_text(encoding="utf-8"), re.M)
+        if m:
+            return m.group(1)
+    except OSError:
+        pass
+    pyproject = here.parents[1] / "packaging" / "pypi" / "pyproject.toml"
+    try:
+        m = re.search(r'^version\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"', pyproject.read_text(encoding="utf-8"), re.M)
+        if m:
+            return m.group(1)
+    except OSError:
+        pass
+    return default
+
+
 def build_router_oecp_capabilities(
     base_url: str,
     model_ids: list[str],
     *,
     engine_name: str = "sandrune-router",
-    version: str = "0.10.3",
+    version: str | None = None,
     serving_online: bool = False,
 ) -> dict[str, Any]:
     """Build honest OECP-1.0 L0 capabilities document for SandRunes mesh_router."""
+    resolved_version = _resolve_sandrune_version() if version is None else version
     models_out: list[dict[str, Any]] = []
     for mid in model_ids:
         models_out.append({
@@ -457,7 +480,7 @@ def build_router_oecp_capabilities(
         })
     return {
         "oecp_version": OECP_VERSION,
-        "engine": {"name": engine_name, "version": version, "build_id": f"sandrune-router-{version}"},
+        "engine": {"name": engine_name, "version": resolved_version, "build_id": f"sandrune-router-{resolved_version}"},
         "supported_levels": [0],
         "transports": {
             "http": {"base_url": base_url.rstrip("/")},
@@ -565,6 +588,16 @@ def _validate_xkv_descriptor(desc: Any) -> None:
     if state_layers is not None:
         if not isinstance(state_layers, list) or any(type(x) is not int or x < 0 for x in state_layers):
             raise OecpError(OecpStatus.OECP_ERR_STATE_FORMAT, "invalid XKV1 state_layers")
+    if "rope_theta" in desc and desc["rope_theta"] is not None:
+        rt = desc["rope_theta"]
+        if isinstance(rt, bool) or not isinstance(rt, (int, float)):
+            raise OecpError(OecpStatus.OECP_ERR_STATE_FORMAT, "XKV1 rope_theta must be a finite number or null")
+        try:
+            rt_f = float(rt)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise OecpError(OecpStatus.OECP_ERR_STATE_FORMAT, "XKV1 rope_theta must be a finite number or null") from exc
+        if not math.isfinite(rt_f):
+            raise OecpError(OecpStatus.OECP_ERR_STATE_FORMAT, "XKV1 rope_theta must be a finite number or null")
 
 
 def _check_tiling(label: str, intervals: list[tuple[int, int]], start: int, end: int) -> None:

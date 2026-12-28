@@ -10,7 +10,20 @@ common_chat_params common_chat_params_init_muse(const common_chat_template &    
                                                 const autoparser::generation_params & inputs) {
     common_chat_params data;
 
-    data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
+    auto has_response_format = !inputs.json_schema.is_null() && inputs.json_schema.is_object();
+
+    // Muse Glimmer 1.5 states the schema in the system message
+    std::optional<json> additional_context;
+    if (has_response_format) {
+        additional_context = json{
+            { "response_format", {
+                { "type", "json_schema" },
+                { "json_schema", { { "schema", inputs.json_schema } } },
+            } },
+        };
+    }
+
+    data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs, std::nullopt, std::nullopt, additional_context);
     data.generation_prompt = "<|start|>assistant";
     data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
     data.supports_thinking = true;
@@ -45,12 +58,12 @@ common_chat_params common_chat_params_init_muse(const common_chat_template &    
 
     auto extract_reasoning = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
 
-    auto has_tools           = inputs.tools.is_array() && !inputs.tools.empty();
-    auto has_response_format = !inputs.json_schema.is_null() && inputs.json_schema.is_object();
+    auto has_tools       = inputs.tools.is_array() && !inputs.tools.empty();
     // Constrained grammar whenever tools are offered or a response format is requested.
-    auto include_grammar     = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
+    auto include_grammar = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
 
-    data.parser = build_chat_peg_parser(inputs.specials, [&](common_chat_peg_builder & p) {
+    auto make_parser = [&](bool for_grammar) {
+        return build_chat_peg_parser(inputs.specials, [&](common_chat_peg_builder & p) {
         auto start_token = p.token("<|start|>");
         auto message     = p.token("<|message|>");
         auto eom         = p.token("<|eom|>");
@@ -70,6 +83,22 @@ common_chat_params common_chat_params_init_muse(const common_chat_template &    
         auto preamble = p.rule("preamble", p.literal(" to=commentary") + message + p.content(p.until(eom)) + eom);
 
         auto aside = p.rule("aside", analysis | preamble);
+
+        // Tool-turn to a recipient that is none of the reserved channels (self/commentary/user) or the declared tools: degrade to content instead of failing the whole parse. The model emits bare " to=<name><|message|>args" turns when the prompt offers tools as plain text (no tools array), and a peg miss there would 500 the whole request. The recipient name is structural; only the payload is content. Negate evaluates right after " to=" is consumed, so the alternatives below deliberately exclude that prefix.
+        auto reserved_recipient = p.choice();
+        reserved_recipient |= p.literal("self") + message;
+        reserved_recipient |= p.literal("commentary") + message;
+        reserved_recipient |= p.literal("user") + message;
+        // Declared names are reserved only when their ATEM rules are actually in the grammar (tool_choice != none): under an active grammar the model cannot emit the bare form, so treating it as content would shadow nothing. Without tool rules (no tools array, or tool_choice none) every recipient is fair game.
+        if (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE) {
+            foreach_function(inputs.tools, [&](size_t, const json & tool) {
+                reserved_recipient |= p.literal(std::string(tool.at("function").at("name"))) + message;
+            });
+        }
+        auto unknown_tool_body = p.literal(" to=") + p.negate(reserved_recipient) + p.until(message) + message
+            + p.content(p.until(eom));
+        auto unknown_tool_aside = p.rule("unknown-tool-aside", unknown_tool_body + eom);
+        auto unknown_tool_turn  = p.rule("unknown-tool-turn", start + unknown_tool_body + p.optional(eom));
 
         auto recipient  = p.optional(p.literal(" to=user"));
         auto final_msg  = p.rule("final", recipient + message + p.content(p.until(eom)));
@@ -152,18 +181,31 @@ common_chat_params common_chat_params_init_muse(const common_chat_template &    
             }
 
             auto trailing_calls = p.optional(eom + tool_calls);
-            return p.zero_or_more(start + aside) + (tool_calls | (start + final_msg + trailing_calls));
+            if (for_grammar) {
+                return p.zero_or_more(start + aside)
+                    + (tool_calls | (start + final_msg + trailing_calls));
+            }
+            return p.zero_or_more(start + (aside | unknown_tool_aside))
+                + (tool_calls | unknown_tool_turn | (start + final_msg + trailing_calls));
         }
 
-        return p.zero_or_more(start + aside) + start + final_msg;
-    });
+        if (for_grammar) {
+            return p.zero_or_more(start + aside) + start + final_msg;
+        }
+        return p.zero_or_more(start + (aside | unknown_tool_aside))
+            + (unknown_tool_turn | (start + final_msg));
+        });
+    };
+
+    data.parser = make_parser(false);
 
     if (include_grammar) {
         // Every message starts with a recipient header, so the grammar is not lazy.
         // The model cannot generate a recipient that is not self, commentary, user, or a tool.
+        auto grammar_parser = make_parser(true);
         data.grammar_lazy = false;
         data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
-            data.parser.build_grammar(builder);
+            grammar_parser.build_grammar(builder);
         });
     }
 

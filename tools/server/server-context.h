@@ -73,6 +73,8 @@ struct server_context_meta {
     bool oecp_native_speculation;
     std::vector<std::string> oecp_spec_mechanisms;
     std::vector<std::string> oecp_draft_sources;
+    std::string oecp_accelerator_kind;
+    std::string oecp_device_name;
 };
 
 using server_state_callback_t = std::function<void(server_state, json /* payload */)>;

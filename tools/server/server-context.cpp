@@ -9545,6 +9545,38 @@ server_context_meta server_context::get_meta() const {
         oecp_kv_dtype += std::string("/") + ggml_type_name(impl->params_base.cache_type_v);
     }
 
+    std::string oecp_accel_kind = "server";
+    std::string oecp_dev_name   = "sandrune";
+    {
+        ggml_backend_dev_t chosen_dev = nullptr;
+        const int32_t n_model_devs = llama_model_n_devices(impl->model_tgt);
+        for (int32_t di = 0; di < n_model_devs; ++di) {
+            ggml_backend_dev_t dev = llama_model_get_device(impl->model_tgt, di);
+            if (!dev) {
+                continue;
+            }
+            if (!chosen_dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+                chosen_dev = dev;
+                if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+                    break;
+                }
+            }
+        }
+        if (chosen_dev) {
+            const char * dname = ggml_backend_dev_name(chosen_dev);
+            if (dname && dname[0] != '\0') {
+                oecp_dev_name = dname;
+            }
+            switch (ggml_backend_dev_type(chosen_dev)) {
+                case GGML_BACKEND_DEVICE_TYPE_GPU:   oecp_accel_kind = "gpu";   break;
+                case GGML_BACKEND_DEVICE_TYPE_IGPU:  oecp_accel_kind = "igpu";  break;
+                case GGML_BACKEND_DEVICE_TYPE_ACCEL: oecp_accel_kind = "accel"; break;
+                case GGML_BACKEND_DEVICE_TYPE_CPU:   oecp_accel_kind = "cpu";   break;
+                default:                             oecp_accel_kind = "server"; break;
+            }
+        }
+    }
+
     std::vector<std::string> tts_voices;
     if (impl->mctx) {
         for (int32_t i = 0; i < mtmd_gen_audio_get_info(impl->mctx).n_voices; i++) {
@@ -9605,6 +9637,8 @@ server_context_meta server_context::get_meta() const {
         /* oecp_native_speculation */ !oecp_spec_mechs.empty(),
         /* oecp_spec_mechanisms    */ std::move(oecp_spec_mechs),
         /* oecp_draft_sources      */ std::move(oecp_draft_srcs),
+        /* oecp_accelerator_kind   */ std::move(oecp_accel_kind),
+        /* oecp_device_name        */ std::move(oecp_dev_name),
     };
 }
 
@@ -10261,8 +10295,8 @@ static json get_res_oecp_capabilities(const server_context_meta & meta) {
             {"bulk_state", json::array()},
         }},
         {"hardware", {
-            {"accelerator_kind", "server"},
-            {"device_name",      "sandrune"},
+            {"accelerator_kind", meta.oecp_accelerator_kind.empty() ? "server" : meta.oecp_accelerator_kind},
+            {"device_name",      meta.oecp_device_name.empty() ? "sandrune" : meta.oecp_device_name},
         }},
         {"models", json::array({
             {

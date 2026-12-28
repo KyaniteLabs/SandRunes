@@ -173,11 +173,12 @@ class TestOnboardingAndInstallers(unittest.TestCase):
         pkg = PKGBUILD.read_text(encoding="utf-8")
         for tok in ('"${pkgdir}/usr/bin/sandrune-py"', "/opt/sandrune/bin/sandrunes-fast", "pkgver=0.10.3"):
             self.assertIn(tok, pkg)
-        for rb, fast_path in ((BREW_LOCAL_RB, '#{libexec}/sandrunes-fast'), (BREW_TAP_RB, '#{libexec}/bin/sandrunes-fast')):
+        for rb in (BREW_LOCAL_RB, BREW_TAP_RB):
             txt = rb.read_text(encoding="utf-8")
             self.assertIn('"sandrunes-fast"', txt)
-            self.assertIn(fast_path, txt)
+            self.assertIn('#{libexec}/bin/sandrunes-fast', txt)
             self.assertIn("0.10.3", txt)
+        self.assertEqual(BREW_LOCAL_RB.read_text(encoding="utf-8"), BREW_TAP_RB.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

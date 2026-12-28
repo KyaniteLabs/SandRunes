@@ -939,7 +939,7 @@ static int ggml_cuda_try_fuse_short_conv(ggml_backend_cuda_context * cuda_ctx, g
             sl->op != GGML_OP_VIEW || sr->op != GGML_OP_SET_ROWS ||
             ggml_get_op_params_f32(ar, 0) != 0.0f || ggml_get_op_params_f32(ar, 2) != 1.0f || sb->src[0] != ar ||
             ggml_get_op_params_f32(sb, 0) != -1.0f || ggml_get_op_params_f32(sb, 1) != (float) (n_slots - 1) ||
-            cs->src[0] != sb || cs->type != GGML_TYPE_I32 || ord->view_src != cs ||
+            cs->src[0] != sb || cs->type != GGML_TYPE_I32 || ord->src[0] != cs ||
             ord->view_offs != (size_t) (n_slots - kw)*sizeof(int32_t) || kw < 1 || kw > n_slots || kw > Ts) {
             return 0;
         }

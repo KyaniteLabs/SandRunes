@@ -164,13 +164,25 @@ FAMILY_SAMPLING_PROFILES: dict[str, dict[str, SamplingSpec]] = {
         'default': SamplingSpec(mode='default', temp=0.7, top_p=0.95, top_k=40, min_p=0.0, presence_penalty=0.0, repeat_penalty=1.0, source='thinkingmachines/Inkling-2-Mini card (estimated; not yet fleet-verified)', notes='Estimated Inkling2 default sampling'),
         'thinking': SamplingSpec(mode='thinking', temp=1.0, top_p=0.95, top_k=40, min_p=0.0, presence_penalty=0.0, repeat_penalty=1.0, source='thinkingmachines/Inkling-2-Mini card (estimated; not yet fleet-verified)', notes='Estimated Inkling2 thinking sampling', reasoning='on'),
     },
+    'Dory2': {
+        'default': SamplingSpec(mode='default', temp=0.7, top_p=0.95, top_k=40, min_p=0.0, presence_penalty=0.0, repeat_penalty=1.0, source='Xylolabs/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF card (estimated; not yet fleet-verified)', notes='Estimated Dory 2.0 default sampling (configure loop depth via dory2.num_loops)'),
+        'thinking': SamplingSpec(mode='thinking', temp=1.0, top_p=0.95, top_k=40, min_p=0.0, presence_penalty=0.0, repeat_penalty=1.0, source='Xylolabs/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF card (estimated; not yet fleet-verified)', notes='Estimated Dory 2.0 reasoning sampling', reasoning='on'),
+    },
+    'NemoChonk': {
+        'default': SamplingSpec(mode='default', temp=0.7, top_p=0.95, top_k=40, min_p=0.0, presence_penalty=0.0, repeat_penalty=1.0, source='unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF card (estimated; not yet fleet-verified)', notes='Estimated NemoChonk default sampling'),
+        'thinking': SamplingSpec(mode='thinking', temp=1.0, top_p=0.95, top_k=40, min_p=0.0, presence_penalty=0.0, repeat_penalty=1.0, source='unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF card (estimated; not yet fleet-verified)', notes='Estimated NemoChonk reasoning sampling', reasoning='on'),
+    },
+    'GLM': {
+        'default': SamplingSpec(mode='default', temp=0.7, top_p=0.95, top_k=40, min_p=0.0, presence_penalty=0.0, repeat_penalty=1.0, source='zai-org/GLM-5.4 card (estimated; not yet fleet-verified)', notes='Estimated GLM-5.4 default sampling'),
+        'thinking': SamplingSpec(mode='thinking', temp=1.0, top_p=0.95, top_k=40, min_p=0.0, presence_penalty=0.0, repeat_penalty=1.0, source='zai-org/GLM-5.4 card (estimated; not yet fleet-verified)', notes='Estimated GLM-5.4 reasoning sampling', reasoning='on'),
+    },
 }
 VALID_SAMPLING_MODES = frozenset({"auto", "off", "thinking", "coding", "instruct", "official", "default"})
 
 _FAMILY_MATCHERS: tuple[tuple[tuple[str, ...], str], ...] = (
     (("bonsai",), "Bonsai"),
     (("glimmer", "museglimmer"), "MuseGlimmer"),
-    (("qwen4",), "Qwen4"),
+    (("qwen4", "selfforge"), "Qwen4"),
     (("qwen35", "qwopus35"), "Qwen3.5"),
     (("gemma4",), "Gemma4"),
     (("minicpm5",), "MiniCPM5"),
@@ -178,6 +190,9 @@ _FAMILY_MATCHERS: tuple[tuple[tuple[str, ...], str], ...] = (
     (("lfm2",), "LFM2"),
     (("inkling2",), "Inkling2"),
     (("cascade3", "nemotroncascade"), "Cascade3"),
+    (("dory2",), "Dory2"),
+    (("nemochonk",), "NemoChonk"),
+    (("glm5", "glm"), "GLM"),
 )
 
 
@@ -354,6 +369,10 @@ MODEL_CATALOG: tuple[CatalogModel, ...] = (
     CatalogModel('qwen4-8b', 'Qwen4-8B', 'Qwen4', 2026, 'dense', 8.0, 8.0, 36, 0.25, 4, 128, ('general', 'coding', 'reasoning'), 88.0, 'unsloth/Qwen4-8B-GGUF', 'Qwen4 8B dense sibling: strong coding/writing with a small KV footprint for 8-12 GiB GPUs', (QuantVariant('Q8_0', 8.6, 8.6, 1.0, 'near-lossless 8-bit'), QuantVariant('Q4_K_M', 4.9, 4.9, 0.96, 'balanced 4-bit'), QuantVariant('IQ4_XS', 4.4, 4.4, 0.95, 'compact 4-bit imatrix'),), release_date='2026-12-08'),
     CatalogModel('inkling-2-mini', 'Inkling-2-Mini', 'Inkling2', 2026, 'moe', 26.4, 3.4, 48, 0.25, 8, 128, ('general', 'coding', 'reasoning'), 87.0, 'unsloth/Inkling-2-Mini-GGUF', 'Thinking Machines Inkling-2-Mini looped sparse MoE (26.4B total, 3.4B unique / 5.4B looped active, 24 physical -> 48 logical layers)', (QuantVariant('NVFP4', 16.42, 3.9, 1.0, 'native training precision (24 GiB+ hosts)', hf_hint='ggml-org/Inkling-2-Mini-GGUF'), QuantVariant('Q2_K', 11.06, 3.2, 0.94, 'zero-IQ-LUT 2-bit k-quant (16 GiB hosts)', hf_hint='bartowski/Inkling-2-Mini-GGUF'), QuantVariant('UD-Q2_K_XL', 8.51, 2.81, 0.93, 'compact dynamic 2-bit quant (16 GiB hosts)', hf_hint='unsloth/Inkling-2-Mini-GGUF'),), release_date='2026-11-20', evidence='measured'),
     CatalogModel('lfm2-moe-24b-a2b', 'LFM2-MoE-24B-A2B', 'LFM2', 2026, 'moe', 24.0, 2.0, 32, 0.25, 4, 64, ('general', 'coding', 'edge'), 81.0, 'LiquidAI/LFM2-MoE-24B-A2B-GGUF', 'LiquidAI LFM2 sparse MoE (24B total, 2B active) hybrid conv+attention for 16-24 GiB laptops', (QuantVariant('Q8_0', 24.8, 2.3, 1.0, 'near-lossless 8-bit'), QuantVariant('Q4_K_M', 14.5, 1.6, 0.96, 'balanced 4-bit'), QuantVariant('IQ4_XS', 13.1, 1.45, 0.95, 'compact 4-bit imatrix'), QuantVariant('IQ3_XXS', 10.6, 1.25, 0.9, 'tight-memory 3-bit'),), release_date='2026-11-18'),
+    CatalogModel('dory-2.0-4b', 'Dory 2.0-4B', 'Dory2', 2026, 'dense', 4.0, 4.0, 52, 0.25, 4, 128, ('general', 'reasoning', 'edge'), 83.0, 'Xylolabs/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF', 'NVIDIA Nemotron Labs looped hybrid decoder (14+24x1..4+14 nominal 52 layers, GDP recurrence + NoPE attention + squared-ReLU; 256K ctx; GGUFs by Xylolabs; Xylolabs card T4/GTX 1060 Q4_K_M: 25.47/16.83 tok/s)', (QuantVariant('Q8_0', 4.09, 4.09, 1.0, 'near-lossless 8-bit', hf_hint='Xylolabs/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF'), QuantVariant('Q6_K', 3.16, 3.16, 0.99, 'high-accuracy 6-bit', hf_hint='Xylolabs/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF'), QuantVariant('Q5_K_M', 2.82, 2.82, 0.98, 'balanced 5-bit', hf_hint='Xylolabs/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF'), QuantVariant('Q4_K_M', 2.45, 2.45, 0.96, 'compact 4-bit', hf_hint='Xylolabs/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF'),), release_date='2026-12-19'),
+    CatalogModel('nemochonk-nano-95b-a7b', 'NemoChonk-Nano-95B-A7B-Preview', 'NemoChonk', 2026, 'moe', 95.2, 6.7, 48, 0.25, 2, 128, ('general', 'coding', 'reasoning', 'vision'), 95.0, 'unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF', 'Mistral AI + NVIDIA Nemotron Coalition multimodal hybrid MoE (95.2B total, 6.7B active, 1M ctx, sparse indexer top-k MQA + GDP recurrence, optional mmproj/MTP)', (QuantVariant('UD-Q8_K_XL', 54.04, 7.0, 1.0, 'near-lossless Unsloth Dynamic v3.1 (2 shards, 54.04 GiB)', hf_hint='unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF'), QuantVariant('UD-Q4_K_XL', 49.72, 4.8, 0.97, 'balanced Unsloth Dynamic v3.1 4-bit (2 shards, 49.72 GiB)', hf_hint='unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF'), QuantVariant('UD-Q2_K_XL', 35.69, 3.4, 0.91, 'compact Unsloth Dynamic v3.1 2-bit (35.69 GiB, 48+ GiB systems)', hf_hint='unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF'), QuantVariant('UD-IQ2_XXS', 24.92, 2.8, 0.88, 'ultra-compact 2-bit (24.92 GiB, 32-48 GiB systems)', hf_hint='unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF'),), release_date='2026-12-19'),
+    CatalogModel('selfforge-35b-gen8.1', 'SelfForge-35B-Gen8.1', 'Qwen4', 2026, 'moe', 56.4, 3.0, 40, 0.25, 2, 128, ('coding', 'reasoning'), 93.5, 'joshuaswarren/SelfForge-35B', 'Qwen4-35B-A3B qwen4exp derivative trained on self-generated GPU kernel code (35B MoE + 20B PLE n-gram table + MTP layer, ~3B active per token)', (QuantVariant('Q4_K_M', 33.58, 2.8, 0.96, 'standard 4-bit incl. n-gram PLE table', hf_hint='joshuaswarren/SelfForge-35B'),), release_date='2026-12-20'),
+    CatalogModel('glm-5.4-754b-a42b', 'GLM-5.4', 'GLM', 2026, 'moe', 754.0, 42.0, 78, 1.0, 1, 512, ('general', 'coding', 'reasoning', 'vision'), 98.5, 'zai-org/GLM-5.4', 'Z.ai Loop Transformer MoE (754B total, ~42B active physical, 78 disk layers / 106 effective passes via 28x2 looped middle block, MLA+DSA, 1M ctx; multi-node/cluster scale)', (QuantVariant('IQ2_XXS', 180.0, 16.0, 0.91, 'extreme 2-bit cluster quant', hf_hint='zai-org/GLM-5.4'), QuantVariant('IQ3_XXS', 265.0, 22.0, 0.94, 'compact 3-bit cluster quant', hf_hint='zai-org/GLM-5.4'),), release_date='2026-12-22'),
 )
 
 
