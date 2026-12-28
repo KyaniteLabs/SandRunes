@@ -5,6 +5,7 @@
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
 
+#include <cstdint>
 #include <vector>
 
 // must stay in sync with the kernel_fwht_<type>_<N> templates in misc.metal. Widths up to
@@ -152,7 +153,17 @@ bool ggml_metal_op_mul_mat_use_mma(const struct ggml_tensor * op) {
     // the batch shape goes into int16 function constants
     const bool batch_ok = src1->ne[2] <= INT16_MAX && src1->ne[2]/src0->ne[2] <= INT16_MAX && src1->ne[3]/src0->ne[3] <= INT16_MAX;
 
-    return ggml_metal_mul_mat_mma_type_ok(op) && batch_ok &&
+    // generic float/f16/bf16 kernels load float4x4/half4x4/bfloat4x4 rows from src0;
+    // unaligned view offsets or row strides silently read wrong lanes on Metal
+    const size_t src0_align = src0->type == GGML_TYPE_F32 ? 16 :
+                              (src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16) ? 8 : 0;
+    const bool src0_aligned = src0_align == 0 || (
+        ((uintptr_t) src0->data) % src0_align == 0 &&
+        src0->nb[1] % src0_align == 0 &&
+        src0->nb[2] % src0_align == 0 &&
+        src0->nb[3] % src0_align == 0);
+
+    return ggml_metal_mul_mat_mma_type_ok(op) && batch_ok && src0_aligned &&
         src1->type == GGML_TYPE_F32 && src1->ne[1] >= ggml_metal_mul_mv_mma_rows_min(src0->type) && src1->ne[1] <= GGML_METAL_MMA_ROWS_MAX &&
         !ggml_is_transposed(src0) && !ggml_is_transposed(src1) &&
         src1->nb[0] == sizeof(float) && src1->nb[1] % 16 == 0 && src1->nb[2] % 16 == 0 && src1->nb[3] % 16 == 0;

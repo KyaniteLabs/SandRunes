@@ -15623,6 +15623,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
         // strided weight rows (a multiple of 4 elements: MMF, which takes these on other GPUs, needs an even stride of pairs)
         test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 32, 12, 2048, {1, 1}, {1, 1}, {0, 1, 2, 3}, 2056));
+        // odd-element view offset: guards 2*type_size pointer alignment in small-M
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 32, 12, 2048, {1, 1}, {1, 1}, {0, 1, 2, 3}, 2056, 1, false, 0, 0, ggml_type_size(type_a)));
     }
     for (int64_t n : {2, 16}) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_BF16, 256, n, 2048, {1, 1}, {1, 1}));
@@ -15635,6 +15637,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
         // strided weight rows, 16-byte aligned
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, type_b, 512, 1, 2048, {1, 1}, {1, 1}, {0, 1, 2, 3}, 2056));
+        // odd-element view offset: guards 16-byte pointer alignment in gemv16
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, type_b, 512, 1, 2048, {1, 1}, {1, 1}, {0, 1, 2, 3}, 2056, 1, false, 0, 0, ggml_type_size(GGML_TYPE_BF16)));
     }
 
     for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_F8_E4M3}) {
