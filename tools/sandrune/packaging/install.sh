@@ -532,7 +532,12 @@ rm -rf "$PREV_DIR"
 
 ln -s "$DEST" "$NEXT_LINK"
 # Rename the symlink itself, never move it into its directory target.
-python3 -c 'import os, sys; os.replace(sys.argv[1], sys.argv[2])' "$NEXT_LINK" "$CURRENT_LINK"
+if command -v python3 >/dev/null 2>&1; then
+  python3 -c 'import os, sys; os.replace(sys.argv[1], sys.argv[2])' "$NEXT_LINK" "$CURRENT_LINK"
+else
+  ln -sfn "$DEST" "$CURRENT_LINK"
+  rm -f "$NEXT_LINK"
+fi
 
 cat > "${BIN_DIR}/sandrunes" <<EOF
 #!/bin/sh

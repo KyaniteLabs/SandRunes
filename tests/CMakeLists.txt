@@ -548,6 +548,8 @@ target_include_directories(test-dory2-loop-draft PRIVATE ${PROJECT_SOURCE_DIR}/s
 llama_build_and_test(test-kloop-v4-loader.cpp LABEL behavior)
 target_include_directories(test-kloop-v4-loader PRIVATE ${PROJECT_SOURCE_DIR}/src/models)
 llama_build_and_test(test-keng-batch-lookup.cpp LABEL behavior LINK Threads::Threads)
+llama_build_and_test(test-kyanite-engram-v2.cpp LABEL behavior LINK Threads::Threads)
+target_include_directories(test-kyanite-engram-v2 PRIVATE ${PROJECT_SOURCE_DIR}/src/models ${PROJECT_SOURCE_DIR}/ggml/include)
 target_include_directories(test-keng-batch-lookup PRIVATE ${PROJECT_SOURCE_DIR}/src/models)
 
 # Tier 3 standalone behavior tests

@@ -369,7 +369,7 @@ extern "C" {
         bool disable_uma_fadvise; // skip Linux posix_fadvise(POSIX_FADV_DONTNEED) after GPU load
 
         // optional explicit paths replacing ambient env vars (NULL = fallback to env)
-        const char * engram_path;       // overrides KYANITE_ENGRAM_PATH / LFM2_ENGRAM_ADAPTER
+        const char * engram_path;       // nonempty: require explicit attached runtime on LFM2MoE/MiniCPM5MoE; null/empty: legacy env fallback
         const char * loop_adapter_path; // overrides LFM2_LOOP_ADAPTER / MINICPM5_LOOP_ADAPTER
 
         // bounded direct-I/O LRU cache cap in bytes for TENSOR_READ_LAZY PLE tables

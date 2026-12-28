@@ -254,16 +254,49 @@ fun SandruneMobileApp(
             if (auxiliary != null) auxiliary = null else updateUiState { it.copy(activeTab = SandruneMobileTab.CHAT) }
         }
 
+        // A picker result is permission for this selected model and this
+        // invocation only, not a persistent filename-based binding.
+        var engramTarget by remember { mutableStateOf<ModelCatalogEntry?>(null) }
+        var engramIdentity by remember { mutableStateOf<LocalFileIdentity?>(null) }
         val importEngramLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-            if (uri == null) return@rememberLauncherForActivityResult
+            val target = engramTarget
+            val identity = engramIdentity
+            engramTarget = null; engramIdentity = null
+            val path = target?.filePath
+            val current = uiStateHolder.value
+            if (uri == null || target == null || identity == null || path.isNullOrBlank()) return@rememberLauncherForActivityResult
+            if (current.isLoadingModel || current.isGenerating || current.loadedModelId != null ||
+                current.selectedModelId != target.id || current.models.none { it.id == target.id && it.filePath == path }) {
+                updateUiState { it.copy(statusError = "Model selection changed or another model is loaded. Select and load with .keng again.") }
+                return@rememberLauncherForActivityResult
+            }
+            updateUiState { it.copy(isLoadingModel = true, statusError = null) }
             scope.launch {
-                importLocalEngram(context, uri).fold(
-                    onSuccess = {
-                        val persisted = loadPersistedModels(context)
-                        updateUiState { it.withPersistedModels(persisted).copy(statusError = null) }
-                    },
-                    onFailure = { err -> updateUiState { it.copy(statusError = err.message ?: "Failed to import .keng file") } }
-                )
+                try {
+                    var staged: ExplicitEngramFiles? = null
+                    try {
+                        val files = stageExplicitEngram(context, File(path), identity, uri)
+                        staged = files
+                        val fresh = uiStateHolder.value
+                        if (fresh.selectedModelId != target.id || fresh.loadedModelId != null ||
+                            fresh.models.none { it.id == target.id && it.filePath == path }) {
+                            error("Model selection changed. Select and load with .keng again.")
+                        }
+                        staged = null // controller now owns cleanup even if coroutine cancellation discards the result
+                        controller.loadExplicitModel(files, File(path), identity, fresh.contextSize, fresh.gpuLayers).fold(
+                            onSuccess = { mem ->
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                updateUiState { it.copy(loadedModelId = target.id, memorySnapshot = mem) }
+                            },
+                            onFailure = { err -> throw err }
+                        )
+                    } catch (err: Throwable) {
+                        if (err is CancellationException) throw err
+                        updateUiState { it.copy(statusError = err.message ?: "Explicit model load failed") }
+                    } finally { staged?.remove() }
+                } finally {
+                    updateUiState { it.copy(isLoadingModel = false) }
+                }
             }
         }
 
@@ -296,6 +329,7 @@ fun SandruneMobileApp(
         }
 
         LaunchedEffect(controller) {
+            withContext(Dispatchers.IO) { ExplicitDirectoryLease.scavenge(context.noBackupFilesDir) }
             val savedRaw = prefs.getString("saved_mesh_peers", null)
             val loadedPeers = mutableListOf<MeshPeer>()
             val loadedTokens = mutableMapOf<String, String>()
@@ -398,10 +432,9 @@ fun SandruneMobileApp(
                         updateUiState { it.copy(statusError = "Select a local GGUF file path for ${entry.name} before loading.") }
                     } else {
                         val path = entry.filePath
-                        val resolvedEngram = entry.engramPath ?: resolveSiblingEngram(File(path))?.absolutePath
                         updateUiState { it.copy(isLoadingModel = true, statusError = null) }
                         scope.launch {
-                            controller.loadModel(modelPath = path, nCtx = current.contextSize, nGpuLayers = current.gpuLayers, engramPath = resolvedEngram).fold(
+                            controller.loadModel(modelPath = path, nCtx = current.contextSize, nGpuLayers = current.gpuLayers, engramPath = null).fold(
                                 onSuccess = { mem ->
                                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                     updateUiState { it.copy(isLoadingModel = false, loadedModelId = entry.id, memorySnapshot = mem) }
@@ -569,7 +602,19 @@ fun SandruneMobileApp(
                             state = curState,
                             viewport = vp,
                             onImportModel = { importModelLauncher.launch(arrayOf("*/*")) },
-                            onImportEngram = { importEngramLauncher.launch(arrayOf("*/*")) },
+                            onImportEngram = {
+                                val cur = uiStateHolder.value
+                                val selected = cur.models.firstOrNull { it.id == cur.selectedModelId && !it.filePath.isNullOrBlank() }
+                                if (selected != null && cur.loadedModelId == null && !cur.isLoadingModel && !cur.isGenerating) {
+                                    val identity = runCatching { LocalFileIdentity.capture(File(requireNotNull(selected.filePath))) }.getOrNull()
+                                    if (identity == null) {
+                                        updateUiState { it.copy(statusError = "Model identity unavailable. Select again.") }
+                                    } else {
+                                        engramTarget = selected; engramIdentity = identity
+                                        importEngramLauncher.launch(arrayOf("*/*"))
+                                    }
+                                }
+                            },
                             onConnectMesh = openAddPeer,
                             onDeleteModel = { entry ->
                                 runCatching { deleteImportedModelFile(entry, File(context.filesDir, "sandrune_models"), curState.loadedModelId) }.fold(
@@ -1421,7 +1466,11 @@ private fun ModelsSettingsScreen(
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                 Text("03 // LOCAL GGUF LIBRARY", style = SilicaTextStyles.microMono.copy(fontWeight = FontWeight.Bold), color = colors.euvCyan)
                 SilicaButton("Import GGUF", onImportModel, primary = false, enabled = !state.isLoadingModel && !state.isGenerating, modifier = Modifier.semantics { contentDescription = "Import local GGUF model" })
-                TextButton(onClick = onImportEngram) { Text(".keng", style = SilicaTextStyles.microMono, color = colors.textSecondary) }
+                TextButton(
+                    onClick = onImportEngram,
+                    enabled = !state.isLoadingModel && !state.isGenerating && state.loadedModelId == null &&
+                        state.models.any { it.id == state.selectedModelId && !it.filePath.isNullOrBlank() }
+                ) { Text("Load selected + .keng", style = SilicaTextStyles.microMono, color = colors.textSecondary) }
             }
             if (state.models.none { it.filePath != null }) {
                 Column(Modifier.fillMaxWidth().silicaBox(colors.surfaceWell, radius = 8.dp).padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1442,7 +1491,7 @@ private fun ModelsSettingsScreen(
                             Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                                 Text(entry.quantFormat, style = SilicaTextStyles.captionMono, color = colors.textMuted)
                                 if (!hasFile) Text("REFERENCE SPEC", style = SilicaTextStyles.microMono.copy(fontWeight = FontWeight.SemiBold), color = colors.slcBadgeText)
-                                if (entry.engramPath != null) Text("ENGRAM .keng", style = SilicaTextStyles.microMono.copy(fontWeight = FontWeight.SemiBold), color = colors.roofVerified)
+                                if (entry.engramPath != null) Text("UNVERIFIED .keng", style = SilicaTextStyles.microMono, color = colors.textMuted)
                             }
                         }
                         Text(String.format(Locale.US, "%.1f GiB", entry.sizeGiB), style = SilicaTextStyles.telemetryMono, color = colors.textSecondary)

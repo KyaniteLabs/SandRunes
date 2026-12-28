@@ -4,6 +4,11 @@ import android.content.Context
 import android.net.Uri
 import android.os.Environment
 import android.provider.OpenableColumns
+import android.os.ParcelFileDescriptor
+import android.system.ErrnoException
+import android.system.Os
+import android.system.OsConstants
+import android.system.StructStat
 import androidx.compose.runtime.Immutable
 import java.io.*
 import java.net.URI
@@ -12,6 +17,9 @@ import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.util.Locale
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
+import java.nio.channels.FileLock
 import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Mutex
@@ -204,8 +212,7 @@ private fun makeLocalEntry(file: File, name: String): ModelCatalogEntry = ModelC
     parameterScale = "Local",
     quantFormat = "GGUF",
     sizeGiB = (file.length().toDouble() / GIB_BYTES).toFloat(),
-    filePath = file.absolutePath,
-    engramPath = resolveSiblingEngram(file)?.absolutePath
+    filePath = file.absolutePath
 )
 
 private fun readExactHeader(stream: InputStream, isActiveCheck: () -> Boolean = { true }): ByteArray {
@@ -306,16 +313,26 @@ fun deleteImportedModelFile(entry: ModelCatalogEntry, modelsDir: File, loadedMod
 
 suspend fun importLocalEngram(context: Context, uri: Uri): Result<File> = withContext(Dispatchers.IO) {
     runCatching {
-        val cleanName = sanitizeImportedEngramFilename(resolveDocumentDisplayName(context, uri))
-        val destFile = File(File(context.filesDir, IMPORTED_MODELS_DIR_NAME).apply { mkdirs() }.canonicalFile, cleanName)
-        (context.contentResolver.openInputStream(uri) ?: throw IllegalStateException("Unable to open selected .keng file.")).use { input ->
-            FileOutputStream(destFile).use { fos ->
-                input.copyTo(fos, IMPORT_COPY_BUFFER_BYTES)
-                fos.flush()
-                fos.fd.sync()
+        sanitizeImportedEngramFilename(resolveDocumentDisplayName(context, uri))
+        val modelDir = File(context.filesDir, IMPORTED_MODELS_DIR_NAME).apply { mkdirs() }.canonicalFile
+        // A newly selected sidecar must never replace a pre-existing or loaded file.
+        val destFile = File.createTempFile("engram-", ".keng", modelDir)
+        try {
+            (context.contentResolver.openInputStream(uri) ?: throw IllegalStateException("Unable to open selected .keng file.")).use { input ->
+                val header = readExactHeader(input)
+                require(header.contentEquals(byteArrayOf(0x4b, 0x45, 0x4e, 0x47))) { "Selected file is not KENG." }
+                FileOutputStream(destFile).use { fos ->
+                    fos.write(header)
+                    input.copyTo(fos, IMPORT_COPY_BUFFER_BYTES)
+                    fos.flush()
+                    fos.fd.sync()
+                }
             }
+            destFile
+        } catch (t: Throwable) {
+            destFile.delete()
+            throw t
         }
-        destFile
     }
 }
 
@@ -351,14 +368,160 @@ fun parseManualMeshEndpoint(address: String, name: String? = null, token: String
     return MeshPeer(SandruneMeshValidator.peerId(canonHost, port), name?.trim().orEmpty().ifEmpty { canonHost }, canonHost, port, scheme, transport) to SandruneMeshValidator.validateToken(token)
 }
 
-fun resolveSiblingEngram(modelFile: File): File? {
-    val parent = modelFile.parentFile?.takeIf { it.exists() && it.isDirectory } ?: return null
-    val stem = modelFile.name.let { if (it.lowercase(Locale.US).endsWith(".gguf")) it.substring(0, it.length - 5) else it }
-    fun validKeng(f: File) = !f.name.startsWith(".") && f.isFile && !Files.isSymbolicLink(f.toPath()) && f.length() > 0L
-    File(parent, "$stem.keng").takeIf { it.exists() && validKeng(it) }?.let { return it }
-    val kengs = parent.listFiles()?.filter { it.name.lowercase(Locale.US).endsWith(".keng") && validKeng(it) }?.sortedBy { it.name.lowercase(Locale.US) }.orEmpty()
-    return kengs.firstOrNull { it.name.substring(0, it.name.length - 5).equals(stem, true) } ?: kengs.singleOrNull()
+/** Compatibility API: KENG v1 does not bind a sidecar to its target checkpoint. */
+@Deprecated("Select a trusted model-specific sidecar explicitly; no sibling inference")
+@Suppress("UNUSED_PARAMETER")
+fun resolveSiblingEngram(modelFile: File): File? = null
+
+// Local file identity fences replacement races; it is not checkpoint provenance.
+internal data class LocalFileIdentity(val dev: Long, val ino: Long, val size: Long,
+    val mtimeSec: Long, val mtimeNs: Long, val ctimeSec: Long, val ctimeNs: Long) {
+    companion object {
+        fun fromStat(s: StructStat): LocalFileIdentity {
+            require(OsConstants.S_ISREG(s.st_mode) && s.st_size >= 4) { "Selected file is not a regular model/sidecar." }
+            return LocalFileIdentity(s.st_dev, s.st_ino, s.st_size, s.st_mtim.tv_sec, s.st_mtim.tv_nsec, s.st_ctim.tv_sec, s.st_ctim.tv_nsec)
+        }
+        fun capture(file: File): LocalFileIdentity = fromStat(Os.lstat(file.absolutePath))
+        fun descriptor(fd: FileDescriptor): LocalFileIdentity = fromStat(Os.fstat(fd))
+    }
 }
+
+// Owner marker is published only after acquiring an exclusive lease; process
+// death releases the OS lock. Never scavenge an unmarked or actively locked path.
+internal class ExplicitDirectoryLease private constructor(val directory: File, private val handle: RandomAccessFile, private val lease: FileLock) {
+    companion object {
+        private val pattern = Regex("^sandrune-explicit-[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+        private const val marker = "sandrune-explicit-v1\n"
+        private val allowed = setOf("owner", "lease", "selected.gguf", "selected.keng")
+        private val active = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+        fun create(root: File): ExplicitDirectoryLease {
+            val dir = File(root, "sandrune-explicit-${UUID.randomUUID()}")
+            check(dir.mkdir()) { "Cannot create private staging directory." }
+            active.add(dir.absolutePath)
+            var handle: RandomAccessFile? = null
+            try {
+                val lock = File(dir, "lease")
+                check(lock.createNewFile())
+                val file = RandomAccessFile(lock, "rw"); handle = file
+                val lease = file.channel.tryLock() ?: error("Cannot lease private staging directory.")
+                File(dir, "owner").writeText(marker)
+                return ExplicitDirectoryLease(dir, file, lease)
+            } catch (t: Throwable) { dir.deleteRecursively(); try { handle?.close() } finally { active.remove(dir.absolutePath) }; throw t }
+        }
+        fun scavenge(root: File) {
+            root.listFiles().orEmpty().forEach { dir ->
+                if (active.contains(dir.absolutePath) || !pattern.matches(dir.name) || !dir.isDirectory || Files.isSymbolicLink(dir.toPath())) return@forEach
+                val names = dir.list()?.toSet() ?: return@forEach
+                if (!allowed.containsAll(names) || !names.containsAll(setOf("owner", "lease"))) return@forEach
+                if (names.any { name -> val child = File(dir, name); !child.isFile || Files.isSymbolicLink(child.toPath()) }) return@forEach
+                val owner = File(dir, "owner"); val lock = File(dir, "lease")
+                if (!owner.isFile || !lock.isFile || Files.isSymbolicLink(owner.toPath()) || Files.isSymbolicLink(lock.toPath()) || owner.length() != marker.length.toLong()) return@forEach
+                if (runCatching { owner.readText() }.getOrNull() != marker) return@forEach
+                runCatching {
+                    RandomAccessFile(lock, "rw").use { file ->
+                        val acquired = file.channel.tryLock() ?: return@use
+                        acquired.use { dir.deleteRecursively() }
+                    }
+                }
+            }
+        }
+    }
+    fun remove() {
+        try { directory.deleteRecursively() }
+        finally { try { lease.release() } finally { try { handle.close() } finally { active.remove(directory.absolutePath) } } }
+    }
+}
+
+// Transfer is monotone: once native ownership is published, only the native
+// controller's exact-context close path may remove the snapshot, even if UI
+// cancellation/disposal races with the return from withContext.
+internal class ExplicitLoadTransfer {
+    private val transferred = AtomicBoolean(false)
+    fun publish() { transferred.set(true) }
+    suspend fun <T> run(load: suspend () -> T, closeOwned: suspend () -> Unit, removeUnowned: () -> Unit): T {
+        try { return load() }
+        catch (cancelled: CancellationException) {
+            if (transferred.get()) withContext(NonCancellable + Dispatchers.IO) { closeOwned() }
+            throw cancelled
+        } finally { if (!transferred.get()) removeUnowned() }
+    }
+}
+
+internal data class ExplicitEngramFiles(val lease: ExplicitDirectoryLease, val model: File, val engram: File,
+    val modelIdentity: LocalFileIdentity, val engramIdentity: LocalFileIdentity) {
+    fun verify() {
+        require(LocalFileIdentity.capture(model) == modelIdentity && LocalFileIdentity.capture(engram) == engramIdentity) { "Private explicit snapshot changed." }
+    }
+    val transfer = ExplicitLoadTransfer()
+    fun remove() { lease.remove() }
+}
+
+private const val EXPLICIT_RESERVE_BYTES = 256L * 1024 * 1024
+
+internal fun copyChecked(input: FileInputStream, identity: LocalFileIdentity, magic: ByteArray, dest: File, active: () -> Boolean) {
+    val header = readExactHeader(input, active)
+    require(header.contentEquals(magic)) { "Selected file magic is invalid." }
+    require(dest.createNewFile()) { "Private snapshot already exists." }
+    try {
+        FileOutputStream(dest).use { out ->
+            out.write(header)
+            val bytes = ByteArray(IMPORT_COPY_BUFFER_BYTES)
+            var total = 4L
+            while (true) {
+                if (!active()) throw CancellationException("Explicit snapshot cancelled.")
+                val n = input.read(bytes)
+                if (n < 0) break
+                require(n.toLong() <= identity.size - total) { "Selected file grew while staging." }
+                out.write(bytes, 0, n); total += n
+            }
+            require(total == identity.size && LocalFileIdentity.descriptor(input.fd) == identity) { "Selected file changed while staging." }
+            out.flush(); out.fd.sync()
+        }
+        require(dest.setReadOnly()) { "Cannot seal private snapshot." }
+    } catch (t: Throwable) { dest.delete(); throw t }
+}
+
+internal suspend fun stageExplicitEngram(context: Context, model: File, expected: LocalFileIdentity, uri: Uri): ExplicitEngramFiles {
+    var completed: ExplicitEngramFiles? = null
+    try { return withContext(Dispatchers.IO) {
+    require(!Regex("-[0-9]{5}-of-[0-9]{5}\\.gguf$", RegexOption.IGNORE_CASE).containsMatchIn(model.name)) {
+        "Explicit KENG loading requires a single-file GGUF, not a split shard."
+    }
+    sanitizeImportedEngramFilename(resolveDocumentDisplayName(context, uri))
+    val job = coroutineContext[Job]
+    val active = { job?.isActive != false }
+    val fd = Os.open(model.absolutePath, OsConstants.O_RDONLY or OsConstants.O_NOFOLLOW or OsConstants.O_CLOEXEC or OsConstants.O_NONBLOCK, 0)
+    try {
+    FileInputStream(fd).use { input ->
+        require(LocalFileIdentity.descriptor(fd) == expected && LocalFileIdentity.capture(model) == expected) { "Selected model changed. Select again." }
+        val picked = context.contentResolver.openFileDescriptor(uri, "r") ?: error("Unable to open selected .keng file.")
+        ParcelFileDescriptor.AutoCloseInputStream(picked).use { sidecar ->
+            val sideID = LocalFileIdentity.descriptor(sidecar.fd)
+            val root = context.noBackupFilesDir
+            ExplicitDirectoryLease.scavenge(root)
+            val free = root.usableSpace
+            require(free >= EXPLICIT_RESERVE_BYTES && expected.size <= free - EXPLICIT_RESERVE_BYTES && sideID.size <= free - EXPLICIT_RESERVE_BYTES - expected.size) {
+                "Not enough private storage for model and KENG snapshot (256 MiB reserve)."
+            }
+            val lease = ExplicitDirectoryLease.create(root)
+            val dir = lease.directory
+            try {
+                val modelCopy = File(dir, "selected.gguf"); val sideCopy = File(dir, "selected.keng")
+                copyChecked(input, expected, byteArrayOf(0x47,0x47,0x55,0x46), modelCopy, active)
+                copyChecked(sidecar, sideID, byteArrayOf(0x4b,0x45,0x4e,0x47), sideCopy, active)
+                require(LocalFileIdentity.capture(model) == expected) { "Selected model changed. Select again." }
+                ExplicitEngramFiles(lease, modelCopy, sideCopy, LocalFileIdentity.capture(modelCopy), LocalFileIdentity.capture(sideCopy)).also { completed = it }
+            } catch (t: Throwable) { lease.remove(); throw t }
+        }
+    }
+    } finally {
+        if (fd.valid()) {
+            try { Os.close(fd) } catch (_: ErrnoException) {}
+        }
+    }
+    } } catch (t: Throwable) { completed?.remove(); throw t }
+}
+
 
 fun discoverImportedModels(modelsDir: File): List<ModelCatalogEntry> {
     if (!modelsDir.exists() || !modelsDir.isDirectory) return emptyList()
@@ -446,18 +609,40 @@ class SandruneEngineController : Closeable {
         raw?.let(AndroidMemorySnapshot::parse) ?: AndroidMemorySnapshot()
     }
 
-    suspend fun loadModel(modelPath: String, nCtx: Int = 2048, nGpuLayers: Int = 99, engramPath: String? = null): Result<AndroidMemorySnapshot> = lifecycleMutex.withLock {
+    private var explicitFiles: ExplicitEngramFiles? = null
+    private companion object {
+        // If native close throws, keep the lease for the entire process rather than risk scavenging a still-mapped file.
+        val failedCloseLeases = java.util.Collections.synchronizedList(mutableListOf<ExplicitEngramFiles>())
+    }
+
+    internal suspend fun loadExplicitModel(files: ExplicitEngramFiles, original: File, expected: LocalFileIdentity, nCtx: Int, nGpuLayers: Int): Result<AndroidMemorySnapshot> {
+        return files.transfer.run(
+            load = { loadModel(files.model.absolutePath, nCtx, nGpuLayers, files.engram.absolutePath, files, original, expected) },
+            closeOwned = { lifecycleMutex.withLock { closeModelSync(expectedFiles = files) } },
+            removeUnowned = { files.remove() }
+        )
+    }
+
+    suspend fun loadModel(modelPath: String, nCtx: Int = 2048, nGpuLayers: Int = 99, engramPath: String? = null): Result<AndroidMemorySnapshot> =
+        loadModel(modelPath, nCtx, nGpuLayers, engramPath, null, null, null)
+
+    private suspend fun loadModel(modelPath: String, nCtx: Int, nGpuLayers: Int, engramPath: String?, files: ExplicitEngramFiles?, original: File?, expected: LocalFileIdentity?): Result<AndroidMemorySnapshot> = lifecycleMutex.withLock {
         withContext(Dispatchers.IO) {
             runCatching {
                 if (synchronized(lock) { disposed }) throw IllegalStateException("SandruneEngineController has been closed")
+                if (files != null) {
+                    require(original != null && LocalFileIdentity.capture(original) == expected) { "Selected model changed. Select again." }
+                    files.verify()
+                }
                 closeModelSync()
                 val opened = SandruneEngine.open(modelPath = modelPath, nCtx = nCtx, nGpuLayers = nGpuLayers, engramPath = engramPath)
+                val memory = try { AndroidMemorySnapshot.parse(opened.getMemoryInfo()) } catch (t: Throwable) { opened.close(); throw t }
                 val toClose = synchronized(lock) {
-                    if (disposed) opened else activeEngine.also { activeEngine = opened }
+                    if (disposed) opened else activeEngine.also { activeEngine = opened; explicitFiles = files; files?.transfer?.publish() }
                 }
                 toClose?.close()
                 if (toClose === opened) throw IllegalStateException("SandruneEngineController has been closed")
-                AndroidMemorySnapshot.parse(opened.getMemoryInfo())
+                memory
             }
         }
     }
@@ -472,12 +657,17 @@ class SandruneEngineController : Closeable {
     suspend fun unloadModel() = lifecycleMutex.withLock { withContext(Dispatchers.IO) { closeModelSync() } }
     override fun close() = closeModelSync(markDisposed = true)
 
-    private fun closeModelSync(markDisposed: Boolean = false) {
-        val prev = synchronized(lock) {
+    private fun closeModelSync(markDisposed: Boolean = false, expectedFiles: ExplicitEngramFiles? = null) {
+        val (prev, staged) = synchronized(lock) {
+            if (expectedFiles != null && explicitFiles !== expectedFiles) return
             if (markDisposed) disposed = true
-            activeEngine.also { activeEngine = null }
+            Pair(activeEngine, explicitFiles).also { activeEngine = null; explicitFiles = null }
         }
-        prev?.close()
+        try { prev?.close() } catch (t: Throwable) {
+            if (staged != null) failedCloseLeases.add(staged)
+            throw t
+        }
+        staged?.remove()
     }
 }
 

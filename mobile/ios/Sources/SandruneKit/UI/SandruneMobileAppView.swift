@@ -1312,6 +1312,8 @@ public struct ModelsSettingsTabView: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var localFileImporter = false
     @State private var engramFileImporter = false
+    @State private var engramTarget: SandruneModelItem?
+    @State private var engramIdentity: SandruneFileIdentity?
     private let viewport: SilicaViewportClass
     private let onRequestImport: (() -> Void)?
     private let onConnectMesh: (() -> Void)?
@@ -1442,15 +1444,22 @@ public struct ModelsSettingsTabView: View {
                 .accessibilityLabel("Refresh local GGUF models from Files and Documents")
                 #if canImport(UniformTypeIdentifiers)
                 Button {
+                    guard let selected = viewModel.selectedModel, let url = selected.fileURL,
+                          viewModel.loadedModelID == nil else { return }
+                    guard let identity = try? SandruneFileIdentity.capture(url) else { viewModel.statusError = SandruneFileIdentity.changed.localizedDescription; return }
+                    engramTarget = selected; engramIdentity = identity
                     engramFileImporter = true
                     SilicaHaptics.selectionChanged()
                 } label: {
-                    Text("Import .keng").font(SilicaTypography.microMono.weight(.semibold)).foregroundColor(theme.textSecondary).frame(minHeight: 44)
+                    Text("Load selected + .keng").font(SilicaTypography.microMono.weight(.semibold)).foregroundColor(theme.textSecondary).frame(minHeight: 44)
                 }
-                .accessibilityLabel("Import sibling keng engram table")
+                .disabled(viewModel.isLoadingModel || viewModel.isGenerating || viewModel.loadedModelID != nil || viewModel.selectedModel?.fileURL == nil)
+                .accessibilityLabel("Load selected model with an explicitly chosen trusted KENG file")
                 .fileImporter(isPresented: $engramFileImporter, allowedContentTypes: [.data, .item], allowsMultipleSelection: false) { result in
-                    if case .success(let urls) = result, let picked = urls.first {
-                        Task { _ = await viewModel.importLocalEngram(from: picked) }
+                    let target = engramTarget, identity = engramIdentity
+                    engramTarget = nil; engramIdentity = nil
+                    if case .success(let urls) = result, let picked = urls.first, let target, let identity {
+                        Task { await viewModel.loadExplicitModel(target, expected: identity, sidecar: picked) }
                     }
                 }
                 Button {
@@ -1485,9 +1494,9 @@ public struct ModelsSettingsTabView: View {
                             HStack(spacing: 8) {
                                 Text("\(item.name) \u{00B7} \(item.parameterScale)").font(SilicaTypography.cardTitle).foregroundColor(isSelected ? theme.euvCyan : theme.textPrimary)
                                 silicaBadge(item.quantFormat, fg: theme.euvCyan, bg: theme.euvCyanSoft, hPad: 6, vPad: 2)
-                                if item.engramURL != nil { silicaBadge("ENGRAM", fg: theme.roofVerified, bg: theme.roofOkSoft, hPad: 6, vPad: 2) }
+                                if item.engramURL != nil { silicaBadge("UNVERIFIED .keng", fg: theme.textMuted, bg: theme.surfaceWell, hPad: 6, vPad: 2) }
                             }
-                            Text(item.fileURL != nil ? (item.engramURL != nil ? "Staged local file + sibling .keng" : "Staged local file") : (fitsLimit ? "Fits device headroom" : "Exceeds current Jetsam limit"))
+                            Text(item.fileURL != nil ? (item.engramURL != nil ? "Staged local file + unverified .keng hint" : "Staged local file") : (fitsLimit ? "Fits device headroom" : "Exceeds current Jetsam limit"))
                                 .font(SilicaTypography.microMono).foregroundColor(fitsLimit ? theme.textMuted : theme.criticalRed)
                         }
                         Spacer()

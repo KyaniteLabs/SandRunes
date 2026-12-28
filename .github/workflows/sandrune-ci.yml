@@ -382,10 +382,10 @@ jobs:
       - name: Run standalone Engram v2, ThermalGate & mobile C++ sanitizers (ASan/UBSan + TSan)
         run: |
           c++ -std=c++17 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
-            -Isrc/models tests/test-kyanite-engram-v2.cpp -pthread -o /tmp/test_engram_asan
+            -Isrc/models -Iggml/include tests/test-kyanite-engram-v2.cpp -pthread -o /tmp/test_engram_asan
           /tmp/test_engram_asan
           c++ -std=c++17 -O1 -g -fsanitize=thread -fno-omit-frame-pointer \
-            -Isrc/models tests/test-kyanite-engram-v2.cpp -pthread -o /tmp/test_engram_tsan
+            -Isrc/models -Iggml/include tests/test-kyanite-engram-v2.cpp -pthread -o /tmp/test_engram_tsan
           setarch "$(uname -m)" -R /tmp/test_engram_tsan
           c++ -std=c++17 -O1 -g -fsanitize=thread -pthread -Wall -Wextra -Werror \
             mobile/ios/Tests/Native/thermal.cpp -o /tmp/test_thermal_tsan

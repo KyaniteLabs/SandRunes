@@ -381,7 +381,8 @@ def test_jni_kotlin_gradle_and_ci_contracts() -> None:
 
 def test_android_ci_workflow_pins_and_permissions() -> None:
     wf = (REPO_ROOT / ".github/workflows/sandrune-android.yml").read_text(encoding="utf-8")
-    check("runs-on: ubuntu-24.04" in wf and re.search(r"(?m)^permissions:\s*\n\s+contents:\s*read\s*$", wf) is not None and ": write" not in wf and "paths:" in wf, "Workflow policy check failed")
+    has_path_gate = "paths:" in wf or ("changes:" in wf and "needs.changes.outputs.run == 'true'" in wf and "mobile/android/" in wf)
+    check("runs-on: ubuntu-24.04" in wf and re.search(r"(?m)^permissions:\s*\n\s+contents:\s*read\s*$", wf) is not None and ": write" not in wf and has_path_gate, "Workflow policy check failed")
     uses = re.findall(r"^\s*-\s*uses:\s*([^\s#]+)", wf, re.M)
     check(len(uses) >= 2 and all(re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}", r) for r in uses), f"Unpinned actions: {uses}")
     for tok in ("ANDROID_NDK_LATEST_HOME", "ANDROID_NDK_HOME", "aarch64-linux-android28-clang++", "vk_runner", "vk_roof_probe", "test-kyanite-engram-v2", "sandrune_jni.cpp", "build_android.sh", "libsandrune_jni.so", "-fsyntax-only", "readelf -h", "AArch64", "python3 tools/sandrune/test_android_portability.py", "python3 -O tools/sandrune/test_android_portability.py"):

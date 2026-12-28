@@ -28,4 +28,13 @@ docker build --target cpu --build-arg BASE_IMAGE=ubuntu:22.04 -t sandrunes:cpu-g
 
 ## CI Workflow Safety
 
-`.github/workflows/sandrune-oci.yml` performs dry-run `docker build` checks only (`push_images: false` by default). Publishing to `ghcr.io/kyanitelabs/sandrunes` requires explicit manual dispatch with `push_images: true` and `packages: write` authority.
+Pull requests and manual runs with push_images: false are dry runs only. A release-tag push or explicit manual publish requires an existing tag whose peeled commit exactly matches the event source; the workflow pins every publish target to that immutable commit and rechecks the tag before each push. A manual publish from a branch requires main and an explicit matching tag. It will not publish a branch build under an unrelated release tag.
+
+For a versioned image, the validated tag supplies the native SandRunes product version; the verified source supplies the build commit and OCI revision label. The workflow checks both labels, native sandrunes-fast --version and native server build commit before any push. Local builds without these optional arguments still use the public package metadata default. For a local checkout with a deliberately selected version and commit:
+
+    docker build --target cpu \
+      --build-arg SANDRUNES_BUILD_VERSION=1.0.0-rc1 \
+      --build-arg SANDRUNES_SOURCE_COMMIT="$(git rev-parse HEAD)" \
+      -t sandrunes:local-rc .
+
+The source argument verifies the Git commit in the build context; it does not independently attest a dirty source tree. CI rejects tracked edits and untracked files before building, and supplies matching labels. This is independent of app-store/package publication and does not promote their public version metadata.

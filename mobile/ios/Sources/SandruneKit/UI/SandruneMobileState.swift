@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#endif
 
 #if canImport(Combine)
 import Combine
@@ -11,6 +14,169 @@ import Security
 #endif
 
 private let gibFactor: Double = 1024.0 * 1024.0 * 1024.0
+
+// Local file identity is a race fence, not cryptographic checkpoint provenance.
+struct SandruneFileIdentity: Equatable, Sendable {
+    let device: UInt64, inode: UInt64, size: UInt64
+    let mtimeSeconds: Int64, mtimeNanos: Int64, ctimeSeconds: Int64, ctimeNanos: Int64
+
+    #if canImport(Darwin)
+    init(_ value: stat) throws {
+        guard (value.st_mode & S_IFMT) == S_IFREG, value.st_size >= 4 else { throw Self.changed }
+        device = UInt64(bitPattern: Int64(value.st_dev)); inode = UInt64(value.st_ino); size = UInt64(value.st_size)
+        mtimeSeconds = Int64(value.st_mtimespec.tv_sec); mtimeNanos = Int64(value.st_mtimespec.tv_nsec)
+        ctimeSeconds = Int64(value.st_ctimespec.tv_sec); ctimeNanos = Int64(value.st_ctimespec.tv_nsec)
+    }
+    #endif
+    static var changed: SandruneModelImportError { .stagingFailed("Selected file identity changed or is unavailable. Select again.") }
+    static func capture(_ url: URL) throws -> Self {
+        #if canImport(Darwin)
+        var value = stat()
+        guard url.isFileURL, lstat(url.path, &value) == 0 else { throw changed }
+        return try Self(value)
+        #else
+        throw changed
+        #endif
+    }
+    static func openChecked(_ url: URL, expected: Self? = nil) throws -> (FileHandle, Self) {
+        #if canImport(Darwin)
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        guard fd >= 0 else { throw changed }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        do {
+            let identity = try descriptor(handle)
+            guard identity == (try capture(url)), expected == nil || identity == expected else { throw changed }
+            return (handle, identity)
+        } catch { try? handle.close(); throw error }
+        #else
+        throw changed
+        #endif
+    }
+    static func descriptor(_ handle: FileHandle) throws -> Self {
+        #if canImport(Darwin)
+        var value = stat()
+        guard fstat(handle.fileDescriptor, &value) == 0 else { throw changed }
+        return try Self(value)
+        #else
+        throw changed
+        #endif
+    }
+}
+
+// Owner lock survives staging and mapped native context. Only inactive marked directories may be reclaimed.
+final class SandruneExplicitLease: @unchecked Sendable {
+    let directory: URL
+    private let lockHandle: FileHandle
+    private static let marker = Data("sandrune-explicit-v1\n".utf8)
+    private static let namePattern = "^sandrune-explicit-[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"
+    private static let allowed: Set<String> = ["lease", "owner", "selected.gguf", "selected.keng"]
+    private init(directory: URL, handle: FileHandle) { self.directory = directory; lockHandle = handle }
+    static func create(in root: URL) throws -> SandruneExplicitLease {
+        #if canImport(Darwin)
+        let fm = FileManager.default
+        let dir = root.appendingPathComponent("sandrune-explicit-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        do {
+            let lockURL = dir.appendingPathComponent("lease")
+            let fd = Darwin.open(lockURL.path, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+            guard fd >= 0 else { throw SandruneFileIdentity.changed }
+            let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { try? handle.close(); throw SandruneFileIdentity.changed }
+            // Publication marker is created only while the ownership lock is held.
+            try marker.write(to: dir.appendingPathComponent("owner"), options: .withoutOverwriting)
+            return SandruneExplicitLease(directory: dir, handle: handle)
+        } catch { try? fm.removeItem(at: dir); throw error }
+        #else
+        throw SandruneFileIdentity.changed
+        #endif
+    }
+    func remove() { try? FileManager.default.removeItem(at: directory); try? lockHandle.close() }
+    static func scavenge(in root: URL) {
+        #if canImport(Darwin)
+        let fm = FileManager.default
+        for dir in (try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey])) ?? [] {
+            guard dir.lastPathComponent.range(of: namePattern, options: .regularExpression) != nil,
+                  let attrs = try? dir.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]), attrs.isDirectory == true, attrs.isSymbolicLink == false,
+                  let children = try? fm.contentsOfDirectory(atPath: dir.path), Set(children).isSubset(of: allowed),
+                  children.contains("lease"), children.contains("owner"), children.allSatisfy({ name in
+                    guard let child = try? dir.appendingPathComponent(name).resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]) else { return false }
+                    return child.isRegularFile == true && child.isSymbolicLink == false
+                  }) else { continue }
+            let owner = dir.appendingPathComponent("owner")
+            guard let ownerInfo = try? owner.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]), ownerInfo.isRegularFile == true, ownerInfo.isSymbolicLink == false, ownerInfo.fileSize == marker.count,
+                  (try? Data(contentsOf: owner)) == marker else { continue }
+            let lockURL = dir.appendingPathComponent("lease")
+            let fd = Darwin.open(lockURL.path, O_RDWR | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+            if fd < 0 { continue }
+            defer { _ = Darwin.close(fd) }
+            var value = stat()
+            guard fstat(fd, &value) == 0, (value.st_mode & S_IFMT) == S_IFREG, flock(fd, LOCK_EX | LOCK_NB) == 0 else { continue }
+            // Lease free: no staging or native context owns this exact directory.
+            try? fm.removeItem(at: dir)
+        }
+        #endif
+    }
+}
+
+struct SandruneExplicitFiles: Sendable {
+    let lease: SandruneExplicitLease, model: URL, engram: URL
+    var directory: URL { lease.directory }
+    let modelIdentity: SandruneFileIdentity, engramIdentity: SandruneFileIdentity
+    static let reserve: UInt64 = 256 * 1024 * 1024
+
+    static func stage(model: URL, expected: SandruneFileIdentity, sidecar: URL) throws -> Self {
+        // llama_split_prefix requires the canonical -00001-of-000NN.gguf filename. A
+        // single-file immutable snapshot cannot represent the entire shard set.
+        guard model.lastPathComponent.range(of: "-[0-9]{5}-of-[0-9]{5}\\.gguf$", options: [.regularExpression, .caseInsensitive]) == nil else {
+            throw SandruneModelImportError.stagingFailed("Explicit KENG loading requires a single-file GGUF, not a split shard.")
+        }
+        let scoped = sidecar.startAccessingSecurityScopedResource()
+        defer { if scoped { sidecar.stopAccessingSecurityScopedResource() } }
+        let (sourceModel, modelID) = try SandruneFileIdentity.openChecked(model, expected: expected)
+        defer { try? sourceModel.close() }
+        let (sourceEngram, engramID) = try SandruneFileIdentity.openChecked(sidecar)
+        defer { try? sourceEngram.close() }
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory
+        SandruneExplicitLease.scavenge(in: root)
+        let available = (try fm.attributesOfFileSystem(forPath: root.path)[.systemFreeSize] as? NSNumber)?.uint64Value ?? 0
+        guard available >= reserve, modelID.size <= available - reserve, engramID.size <= available - reserve - modelID.size else {
+            throw SandruneModelImportError.stagingFailed("Not enough private storage for an explicit model and KENG snapshot (256 MiB reserve).")
+        }
+        let lease = try SandruneExplicitLease.create(in: root)
+        let dir = lease.directory
+        do {
+            let modelURL = dir.appendingPathComponent("selected.gguf"), engramURL = dir.appendingPathComponent("selected.keng")
+            try copyChecked(sourceModel, identity: modelID, magic: Data([0x47,0x47,0x55,0x46]), to: modelURL)
+            try copyChecked(sourceEngram, identity: engramID, magic: Data([0x4b,0x45,0x4e,0x47]), to: engramURL)
+            guard try SandruneFileIdentity.capture(model) == expected else { throw SandruneFileIdentity.changed }
+            return Self(lease: lease, model: modelURL, engram: engramURL, modelIdentity: try .capture(modelURL), engramIdentity: try .capture(engramURL))
+        } catch { lease.remove(); throw error }
+    }
+    // Both the magic and every copied byte are read from the same checked descriptor.
+    static func copyChecked(_ source: FileHandle, identity: SandruneFileIdentity, magic: Data, to dest: URL) throws {
+        let fm = FileManager.default
+        guard try source.read(upToCount: 4) == magic else { throw SandruneFileIdentity.changed }
+        guard fm.createFile(atPath: dest.path, contents: nil, attributes: [.posixPermissions: 0o600]) else { throw SandruneFileIdentity.changed }
+        do {
+            let target = try FileHandle(forWritingTo: dest); defer { try? target.close() }
+            try target.write(contentsOf: magic)
+            var total: UInt64 = 4
+            while let bytes = try source.read(upToCount: 65536), !bytes.isEmpty {
+                try Task.checkCancellation()
+                guard UInt64(bytes.count) <= identity.size - total else { throw SandruneFileIdentity.changed }
+                try target.write(contentsOf: bytes); total += UInt64(bytes.count)
+            }
+            guard total == identity.size, try SandruneFileIdentity.descriptor(source) == identity else { throw SandruneFileIdentity.changed }
+            try target.synchronize()
+            try fm.setAttributes([.posixPermissions: 0o400], ofItemAtPath: dest.path)
+        } catch { try? fm.removeItem(at: dest); throw error }
+    }
+    func verify() throws {
+        guard try SandruneFileIdentity.capture(model) == modelIdentity, try SandruneFileIdentity.capture(engram) == engramIdentity else { throw SandruneFileIdentity.changed }
+    }
+    func remove() { lease.remove() }
+}
 
 /// Primary mobile navigation tabs for SandRunes iOS.
 public enum SandruneMobileTab: String, CaseIterable, Identifiable, Sendable {
@@ -125,25 +291,10 @@ public struct SandruneModelItem: Identifiable, Equatable, Sendable {
         }
     }
 
+    /// Compatibility API: KENG v1 has no trusted target checkpoint binding.
+    @available(*, deprecated, message: "Select a trusted model-specific sidecar explicitly; no sibling inference.")
     public static func resolveSiblingEngram(for modelURL: URL, fileManager: FileManager = .default) -> URL? {
-        let dir = modelURL.deletingLastPathComponent()
-        let stem = modelURL.deletingPathExtension().lastPathComponent
-        let exact = dir.appendingPathComponent("\(stem).keng", isDirectory: false)
-        if isRegularNonSymlinkEngram(exact, fileManager: fileManager) { return exact }
-        let entries: [URL]
-        do { entries = try fileManager.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey], options: [.skipsHiddenFiles]) }
-        catch {
-            NSLog("[SandRunes] engram directory scan failed (code=%ld)", (error as NSError).code)
-            return nil
-        }
-        let kengFiles = entries.filter { $0.pathExtension.lowercased() == "keng" && isRegularNonSymlinkEngram($0, fileManager: fileManager) }.sorted { $0.lastPathComponent < $1.lastPathComponent }
-        return kengFiles.first(where: { $0.deletingPathExtension().lastPathComponent.caseInsensitiveCompare(stem) == .orderedSame }) ?? (kengFiles.count == 1 ? kengFiles.first : nil)
-    }
-
-    private static func isRegularNonSymlinkEngram(_ url: URL, fileManager: FileManager) -> Bool {
-        guard fileManager.fileExists(atPath: url.path) else { return false }
-        let vals = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
-        return vals?.isRegularFile == true && vals?.isSymbolicLink != true && (vals?.fileSize ?? 0) > 0
+        nil
     }
 
     public static func stageImportedModel(from sourceURL: URL, sanitizedFilename: String, destinationDirectory: URL? = nil, fileManager: FileManager = .default) throws -> URL {
@@ -228,7 +379,7 @@ public struct SandruneModelItem: Identifiable, Equatable, Sendable {
     public static func importedItem(from stagedURL: URL, sanitizedFilename: String, fileManager: FileManager = .default) -> SandruneModelItem {
         let stem = sanitizedFilename.lowercased().hasSuffix(".gguf") ? String(sanitizedFilename.dropLast(5)) : sanitizedFilename
         let byteCount = (try? fileManager.attributesOfItem(atPath: stagedURL.path)[.size] as? NSNumber)?.uint64Value ?? 0
-        return SandruneModelItem(id: "local-\(sanitizedFilename.lowercased())", name: stem, parameterScale: "Local", quantFormat: "GGUF", sizeGiB: Double(byteCount) / gibFactor, fileURL: stagedURL, engramURL: resolveSiblingEngram(for: stagedURL, fileManager: fileManager))
+        return SandruneModelItem(id: "local-\(sanitizedFilename.lowercased())", name: stem, parameterScale: "Local", quantFormat: "GGUF", sizeGiB: Double(byteCount) / gibFactor, fileURL: stagedURL, engramURL: nil)
     }
 
     public static let sampleCatalog: [SandruneModelItem] = [
@@ -386,6 +537,7 @@ public final class SandruneMobileViewModel: ObservableObject {
             try SandruneModelItem.stageImportedModel(from: src, sanitizedFilename: name, destinationDirectory: modelsDirectory)
         }
         loadSavedMeshPeers()
+        Task.detached(priority: .utility) { SandruneExplicitLease.scavenge(in: FileManager.default.temporaryDirectory) }
     }
 
     public func loadPersistedModels() async {
@@ -542,14 +694,17 @@ public final class SandruneMobileViewModel: ObservableObject {
         statusError = nil
         do {
             guard url.isFileURL else { throw SandruneModelImportError.nonFileURL }
-            let cleanName = try Self.sanitizeImportedEngramFilename(url.lastPathComponent)
+            _ = try Self.sanitizeImportedEngramFilename(url.lastPathComponent)
             let destDir = try modelsDirectoryOverride ?? SandruneModelItem.defaultModelsDirectory()
             try FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
-            let destURL = destDir.appendingPathComponent(cleanName, isDirectory: false)
+            let destURL = destDir.appendingPathComponent("engram-\(UUID().uuidString).keng", isDirectory: false)
             let didAccess = url.startAccessingSecurityScopedResource()
             defer { if didAccess { url.stopAccessingSecurityScopedResource() } }
-            if FileManager.default.fileExists(atPath: destURL.path) { try FileManager.default.removeItem(at: destURL) }
-            try FileManager.default.copyItem(at: url, to: destURL)
+            let (handle, identity) = try SandruneFileIdentity.openChecked(url)
+            defer { try? handle.close() }
+            let available = (try FileManager.default.attributesOfFileSystem(forPath: destDir.path)[.systemFreeSize] as? NSNumber)?.uint64Value ?? 0
+            guard available >= SandruneExplicitFiles.reserve, identity.size <= available - SandruneExplicitFiles.reserve else { throw SandruneFileIdentity.changed }
+            try SandruneExplicitFiles.copyChecked(handle, identity: identity, magic: Data([0x4b,0x45,0x4e,0x47]), to: destURL)
             await refreshModels()
             SilicaHaptics.notifySuccess()
             return destURL
@@ -710,6 +865,11 @@ public final class SandruneMobileViewModel: ObservableObject {
     }
 
     public func loadModel(_ item: SandruneModelItem, engramURL: URL? = nil) async {
+        if let engramURL {
+            guard let url = item.fileURL, let identity = try? SandruneFileIdentity.capture(url) else { statusError = SandruneFileIdentity.changed.localizedDescription; return }
+            await loadExplicitModel(item, expected: identity, sidecar: engramURL)
+            return
+        }
         guard !isGenerating, !isLoadingModel else { return }
         selectedModelID = item.id
         statusError = nil
@@ -721,8 +881,7 @@ public final class SandruneMobileViewModel: ObservableObject {
         isLoadingModel = true
         defer { isLoadingModel = false }
         do {
-            let resolvedEngram = engramURL ?? item.engramURL ?? SandruneModelItem.resolveSiblingEngram(for: url)
-            lastMemoryBudget = try await engine.load(modelURL: url, contextSize: contextSize, engramURL: resolvedEngram, kvBytesPerToken: kvBytesPerToken)
+            lastMemoryBudget = try await engine.load(modelURL: url, contextSize: contextSize, engramURL: nil, kvBytesPerToken: kvBytesPerToken)
             if loadedModelID != item.id { clearHistory() }
             loadedModelID = item.id
             thermalLevel = SandruneThermalLevel.current
@@ -734,6 +893,29 @@ public final class SandruneMobileViewModel: ObservableObject {
             }
             statusError = error.localizedDescription
             SilicaHaptics.notifyWarning()
+        }
+    }
+
+    func loadExplicitModel(_ item: SandruneModelItem, expected: SandruneFileIdentity, sidecar: URL) async {
+        guard !isGenerating, !isLoadingModel, loadedModelID == nil, selectedModelID == item.id, selectedModel?.fileURL == item.fileURL, let url = item.fileURL else {
+            statusError = "Model selection changed. Select and load with .keng again."; return
+        }
+        statusError = nil; isLoadingModel = true
+        defer { isLoadingModel = false }
+        var staged: SandruneExplicitFiles?
+        do {
+            let task = Task.detached(priority: .userInitiated) { try SandruneExplicitFiles.stage(model: url, expected: expected, sidecar: sidecar) }
+            let files = try await withTaskCancellationHandler(operation: { try await task.value }, onCancel: { task.cancel() })
+            staged = files
+            try Task.checkCancellation()
+            guard selectedModelID == item.id, selectedModel?.fileURL == url, loadedModelID == nil, try SandruneFileIdentity.capture(url) == expected else { throw SandruneFileIdentity.changed }
+            try files.verify()
+            staged = nil // engine actor owns the lease, including failure/cancellation cleanup.
+            lastMemoryBudget = try await engine.loadExplicit(files, originalURL: url, expected: expected, contextSize: contextSize, kvBytesPerToken: kvBytesPerToken)
+            if Task.isCancelled { await engine.unloadExplicit(files); throw CancellationError() }
+            clearHistory(); loadedModelID = item.id; thermalLevel = SandruneThermalLevel.current; SilicaHaptics.notifySuccess()
+        } catch {
+            staged?.remove(); statusError = error.localizedDescription; SilicaHaptics.notifyWarning()
         }
     }
 
