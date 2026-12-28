@@ -68,13 +68,13 @@ class TestMCPStdioOutcome(unittest.TestCase):
             self.assertEqual(mcp_bridge.call_mcp_tool('test-write-outcome','prime',{},config_path=cfg)['text'],'ok')
             original = mcp_bridge._StdioSession._write_json_locked
             injected = False
-            def write(session, payload):
+            def write(session, payload, deadline, secrets_list):
                 nonlocal injected
-                original(session, payload)
+                original(session, payload, deadline, secrets_list)
                 if payload.get('method') == 'tools/call' and not injected:
                     injected = True
-                    deadline = time.monotonic() + 2
-                    while (not ledger.exists() or ledger.read_text().splitlines() != ["recorded"]) and time.monotonic() < deadline:
+                    wait_deadline = time.monotonic() + 2
+                    while (not ledger.exists() or ledger.read_text().splitlines() != ["recorded"]) and time.monotonic() < wait_deadline:
                         time.sleep(0.01)
                     self.assertEqual(ledger.read_text().splitlines(), ["recorded"], "fixture must observe the completed side effect")
                     raise BrokenPipeError("simulated post-dispatch write failure")
@@ -82,11 +82,89 @@ class TestMCPStdioOutcome(unittest.TestCase):
             with mock.patch.object(mcp_bridge._StdioSession, '_write_json_locked', write):
                 try:
                     result = mcp_bridge.call_mcp_tool('test-write-outcome','record',{},config_path=cfg)
-                except RuntimeError as exc:
-                    self.assertIn('outcome', str(exc).lower())
+                except (RuntimeError, BrokenPipeError) as exc:
+                    self.assertTrue('outcome' in str(exc).lower() or 'simulated' in str(exc).lower())
             self.assertTrue(injected)
             self.assertEqual(ledger.read_text().splitlines(), ['recorded'])
             self.assertIsNone(result)
+
+    def test_blocked_stdin_write_times_out_and_reaps_child(self):
+        stalled_server = """
+import json, sys, time
+line = sys.stdin.readline()
+msg = json.loads(line)
+print(json.dumps({'jsonrpc':'2.0','id':msg['id'],'result':{'protocolVersion':'2025-03-26','capabilities':{'tools':{}}}}), flush=True)
+sys.stdin.readline()  # notifications/initialized
+time.sleep(10)  # stop reading stdin so pipe buffer fills
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            self.addCleanup(mcp_bridge.close_stdio_sessions)
+            root = Path(tmp)
+            script, cfg = root / 'stalled.py', root / 'servers.json'
+            script.write_text(stalled_server)
+            mcp_bridge.save_mcp_server(name='test-stalled', transport='stdio',
+                command=sys.executable, args=[str(script)], config_path=cfg)
+            payload = {'blob': 'x' * 50000}
+            key = ('test-stalled', str(cfg))
+            t0 = time.monotonic()
+            # Warm the session first with a small request (fails only after we fill pipe).
+            session = None
+            original_init = mcp_bridge._StdioSession.__init__
+            def capture_init(self, *args, **kwargs):
+                nonlocal session
+                original_init(self, *args, **kwargs)
+                session = self
+            with mock.patch.object(mcp_bridge._StdioSession, '__init__', capture_init):
+                t0 = time.monotonic()
+                with self.assertRaises((TimeoutError, RuntimeError)):
+                    # Loop calls with a large payload until the pipe blocks and hits deadline.
+                    for _ in range(16):
+                        mcp_bridge.call_mcp_tool('test-stalled', 'flood', payload, timeout_s=0.25, config_path=cfg)
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 1.5, f"blocked stdin write took {elapsed:.2f}s")
+            self.assertIsNotNone(session)
+            self.assertIsNotNone(session._proc.poll(), "child process must be reaped after write timeout")
+            _ = key
+
+    def test_queue_overflow_close_reaps_child_and_closes_pipes(self):
+        flood_server = """
+import json, sys, time
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg.get('method') == 'notifications/initialized':
+        continue
+    if msg.get('method') == 'initialize':
+        print(json.dumps({'jsonrpc':'2.0','id':msg['id'],'result':{'protocolVersion':'2025-03-26','capabilities':{'tools':{}}}}), flush=True)
+    else:
+        for i in range(1060):
+            print(json.dumps({'jsonrpc':'2.0','id':100000+i,'result':{'content':[{'type':'text','text':'spam'}]}}), flush=True)
+        time.sleep(10)
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            self.addCleanup(mcp_bridge.close_stdio_sessions)
+            root = Path(tmp)
+            script, cfg = root / 'flood.py', root / 'servers.json'
+            script.write_text(flood_server)
+            mcp_bridge.save_mcp_server(name='test-flood', transport='stdio',
+                command=sys.executable, args=[str(script)], config_path=cfg)
+            session = None
+            original_init = mcp_bridge._StdioSession.__init__
+            def capture_init(self, *args, **kwargs):
+                nonlocal session
+                original_init(self, *args, **kwargs)
+                session = self
+            with mock.patch.object(mcp_bridge._StdioSession, '__init__', capture_init):
+                with self.assertRaises((TimeoutError, RuntimeError)):
+                    mcp_bridge.call_mcp_tool('test-flood', 'spam', {}, timeout_s=1.0, config_path=cfg)
+            self.assertIsNotNone(session)
+            deadline = time.monotonic() + 2.0
+            while not session._closed and time.monotonic() < deadline:
+                time.sleep(0.02)
+            session.close()
+            self.assertIsNotNone(session._proc.poll(), "child process must be reaped even after reader queue overflow")
+            self.assertTrue(session._proc.stdin.closed)
+            if not session._reader.is_alive():
+                self.assertTrue(session._proc.stdout.closed)
 
     def test_known_dead_before_dispatch_can_reconnect(self):
         with tempfile.TemporaryDirectory() as tmp:

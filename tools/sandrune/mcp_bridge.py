@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import queue
 import re
+import selectors
 import signal
 import socket
 import ssl
@@ -479,6 +480,7 @@ class _StdioSession:
         self._lock = threading.Lock()
         self._close_lock = threading.Lock()
         self._closed = False
+        self._cleaned_up = False
         self._initialized = False
         self._next_id = 2
         self._queue: queue.Queue[tuple[dict[str, Any] | None, BaseException | None]] = queue.Queue(maxsize=1024)
@@ -520,34 +522,43 @@ class _StdioSession:
 
     def close(self) -> None:
         with self._close_lock:
-            if self._closed:
+            if self._cleaned_up:
                 return
             self._closed = True
+            self._cleaned_up = True
         proc = self._proc
         if proc.poll() is None:
             try:
                 if os.name == "posix":
-                    os.killpg(proc.pid, signal.SIGKILL)
+                    os.killpg(proc.pid, signal.SIGTERM)
                 else:
-                    proc.kill()
+                    proc.terminate()
             except (ProcessLookupError, PermissionError, OSError):
                 pass
             try:
-                proc.wait(timeout=1.0)
+                proc.wait(timeout=0.15)
             except subprocess.TimeoutExpired:
-                pass
+                try:
+                    if os.name == "posix":
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    else:
+                        proc.kill()
+                except (ProcessLookupError, PermissionError, OSError):
+                    pass
+                try:
+                    proc.wait(timeout=0.5)
+                except subprocess.TimeoutExpired:
+                    pass
         if threading.current_thread() is not self._reader:
-            self._reader.join(timeout=1.0)
-        if proc.stdin is not None:
-            try:
-                proc.stdin.close()
-            except (OSError, ValueError):
-                pass
-        if proc.stdout is not None and not self._reader.is_alive():
-            try:
-                proc.stdout.close()
-            except (OSError, ValueError):
-                pass
+            self._reader.join(timeout=0.5)
+        for pipe in (proc.stdin, proc.stdout, proc.stderr):
+            if pipe is not None:
+                if pipe is proc.stdout and self._reader.is_alive():
+                    continue
+                try:
+                    pipe.close()
+                except (OSError, ValueError):
+                    pass
 
     def _fail_and_close(self, exc: Any, secrets_list: list[str], *, as_timeout: bool = False, as_dead: bool = False) -> None:
         self.close()
@@ -559,12 +570,68 @@ class _StdioSession:
             raise TimeoutError(safe) from None
         raise RuntimeError(safe) from None
 
-    def _write_json_locked(self, payload: dict[str, Any]) -> None:
+    def _write_json_locked(self, payload: dict[str, Any], deadline: float, secrets_list: list[str]) -> None:
         stdin = self._proc.stdin
         if stdin is None:
-            raise BrokenPipeError("MCP stdio pipes unavailable")
-        stdin.write((json.dumps(payload) + "\n").encode("utf-8"))
-        stdin.flush()
+            raise _DeadSessionError("MCP stdio pipes unavailable")
+        data = (json.dumps(payload) + "\n").encode("utf-8")
+        try:
+            fd = stdin.fileno()
+        except (AttributeError, OSError, ValueError):
+            self._fail_and_close("MCP stdio pipes unavailable", secrets_list, as_dead=True)
+        sent = 0
+        view = memoryview(data)
+        use_nonblocking = hasattr(os, "set_blocking") and os.name == "posix"
+        if use_nonblocking:
+            try:
+                os.set_blocking(fd, False)
+            except OSError:
+                use_nonblocking = False
+        if not use_nonblocking:
+            try:
+                stdin.write(data)
+                stdin.flush()
+                return
+            except (BrokenPipeError, OSError, ValueError) as exc:
+                self._fail_and_close(f"MCP request outcome unknown: {exc}", secrets_list)
+        sel = selectors.DefaultSelector()
+        try:
+            sel.register(fd, selectors.EVENT_WRITE)
+            while sent < len(view):
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    if sent == 0:
+                        self._fail_and_close(
+                            f"MCP stdio server {self._name!r} timed out before dispatch",
+                            secrets_list,
+                            as_timeout=True,
+                        )
+                    self._fail_and_close(
+                        f"MCP request outcome unknown: MCP stdio server {self._name!r} write timed out",
+                        secrets_list,
+                        as_timeout=True,
+                    )
+                events = sel.select(timeout=rem)
+                if not events:
+                    continue
+                try:
+                    n = os.write(fd, view[sent:])
+                except BlockingIOError:
+                    continue
+                except (BrokenPipeError, OSError) as exc:
+                    if sent == 0:
+                        self._fail_and_close(exc, secrets_list, as_dead=True)
+                    self._fail_and_close(f"MCP request outcome unknown: {exc}", secrets_list)
+                if n <= 0:
+                    if sent == 0:
+                        self._fail_and_close("MCP stdio pipe closed before dispatch", secrets_list, as_dead=True)
+                    self._fail_and_close("MCP request outcome unknown: MCP stdio pipe closed mid-write", secrets_list)
+                sent += n
+        finally:
+            try:
+                sel.close()
+            except OSError:
+                pass
 
     def _recv_for_id_locked(self, expected_id: int, deadline: float, secrets_list: list[str], *, dispatched: bool) -> dict[str, Any]:
         prefix = "MCP request outcome unknown: " if dispatched else ""
@@ -584,17 +651,11 @@ class _StdioSession:
                     return msg
 
     def _initialize_locked(self, deadline: float, secrets_list: list[str]) -> None:
-        try:
-            self._write_json_locked({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": _init_params()})
-        except (BrokenPipeError, OSError, ValueError) as exc:
-            self._fail_and_close(exc, secrets_list)
+        self._write_json_locked({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": _init_params()}, deadline, secrets_list)
         init_msg = self._recv_for_id_locked(1, deadline, secrets_list, dispatched=False)
         if "error" in init_msg:
             self._fail_and_close(f"MCP initialize failed: {init_msg['error']}", secrets_list)
-        try:
-            self._write_json_locked({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}})
-        except (BrokenPipeError, OSError, ValueError) as exc:
-            self._fail_and_close(exc, secrets_list)
+        self._write_json_locked({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}, deadline, secrets_list)
         self._initialized = True
 
     def _drain_stale_locked(self, secrets_list: list[str]) -> None:
@@ -619,12 +680,7 @@ class _StdioSession:
                 self._drain_stale_locked(secrets_list)
             req_id = self._next_id
             self._next_id += 1
-            try:
-                self._write_json_locked({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
-            except (BrokenPipeError, OSError, ValueError) as exc:
-                # A failed write or flush may have transmitted the complete request.
-                # Never repeat a possibly executed tool without an idempotency contract.
-                self._fail_and_close(f"MCP request outcome unknown: {exc}", secrets_list)
+            self._write_json_locked({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params}, deadline, secrets_list)
             msg = self._recv_for_id_locked(req_id, deadline, secrets_list, dispatched=True)
             try:
                 return _extract_rpc_result(msg)
