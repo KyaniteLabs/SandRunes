@@ -35,9 +35,9 @@ jobs:
           else
             git diff --name-only "HEAD~1...HEAD" > /tmp/changed.txt || : > /tmp/changed.txt
           fi
-          # Docs and pure-Python/JSON/shell tooling skip the ASan C++ build, except the six
+          # Docs and pure-Python/JSON/shell tooling skip the ASan C++ build, except the seven
           # live llama-server tests executed at the end of cpp-sanitizers and mobile C++ tests.
-          if grep -E '^(tools/sandrune/(test_kloop_v3_server|test_server_security|test_server_real_kv_runtime|test_server_tier13_wiring|test_server_wave1_runtime|test_server_wave4_kv_runtime)\.py$|mobile/(common|tests)/)' /tmp/changed.txt >/dev/null || \
+          if grep -E '^(tools/sandrune/(test_kloop_v3_server|test_server_oecp|test_server_security|test_server_real_kv_runtime|test_server_tier13_wiring|test_server_wave1_runtime|test_server_wave4_kv_runtime)\.py$|mobile/(common|tests)/)' /tmp/changed.txt >/dev/null || \
              grep -v -E '^(docs/|[^/]+\.md$|llms\.txt$|baremetal/|tools/sandrune/(sandrune|sandrunes|sandrune-tui|sandrunes-tui)$|tools/sandrune/ui_assets/|tools/sandrune/recipes/|tools/sandrune/omarchy/|tools/sandrune/.*\.(py|md|json|txt|sh|html|toml)$|\.gitignore$)' /tmp/changed.txt >/dev/null; then
             echo "cpp=true" >> "$GITHUB_OUTPUT"
           else
@@ -125,6 +125,7 @@ jobs:
               "tools/sandrune/evolve/test_baremetal_cpu_eval.py",
               # Live llama-server suites run fail-closed in cpp-sanitizers against freshly built llama-server.
               "tools/sandrune/test_kloop_v3_server.py",
+              "tools/sandrune/test_server_oecp.py",
               "tools/sandrune/test_server_security.py",
               "tools/sandrune/test_server_real_kv_runtime.py",
               "tools/sandrune/test_server_tier13_wiring.py",
@@ -512,6 +513,7 @@ jobs:
         run: |
           python3 -m unittest -v \
             tools.sandrune.test_kloop_v3_server \
+            tools.sandrune.test_server_oecp \
             tools.sandrune.test_server_security \
             tools.sandrune.test_server_real_kv_runtime \
             tools.sandrune.test_server_tier13_wiring \

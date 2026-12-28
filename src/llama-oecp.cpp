@@ -2,6 +2,8 @@
 // llama_context L1 session engine, and POSIX AF_UNIX binary transport.
 
 #include "oecp.h"
+#include "llama-oecp-tokenizer.h"
+#include "sandrune-build.h"
 #include "llama.h"
 
 #include <algorithm>
@@ -209,6 +211,7 @@ struct llama_oecp_state {
     uint32_t        max_exact_width;
     uint32_t        n_vocab;
     uint64_t        vocab_fp;
+    std::string     tokenizer_json;
     bool            hybrid;
     bool            session_open;
     uint32_t        max_ctx;
@@ -365,16 +368,13 @@ static oecp_status_t llama_oecp_caps_json(void * vctx, char * buf, size_t cap, s
     const char * rb = st->hybrid ? "checkpoint_replay" : "native_truncate";
     int n = std::snprintf(
         buf, cap,
-        "{\"oecp_version\":\"1.0\",\"engine\":{\"name\":\"sandrune\",\"architecture\":\"%s\"},"
+        "{\"oecp_version\":\"1.0\",\"engine\":{\"name\":\"sandrune\",\"architecture\":\"%s\","
+        "\"version\":\"%s\",\"build\":\"%s\",\"build_id\":\"%s\"},"
         "\"supported_levels\":[0,1],\"exactness\":{\"reference_mode\":true,"
         "\"greedy_batched_exact_max_width\":%u,\"rollback_exact\":true,"
-        "\"rollback_strategy\":\"%s\"},\"tokenizer\":{\"vocab_size\":%u,"
-        "\"vocab_fingerprint\":\"0x%016llx\"}}",
-        arch_esc.c_str(),
-        st->max_exact_width,
-        rb,
-        st->n_vocab,
-        (unsigned long long)st->vocab_fp);
+        "\"rollback_strategy\":\"%s\"},\"tokenizer\":%s}",
+        arch_esc.c_str(), SANDRUNE_ENGINE_VERSION, oecp_json_escape(SANDRUNE_ENGINE_BUILD).c_str(),
+        oecp_json_escape(SANDRUNE_ENGINE_BUILD).c_str(), st->max_exact_width, rb, st->tokenizer_json.c_str());
     if (n < 0) {
         return OECP_ERR_INTERNAL;
     }
@@ -1079,25 +1079,9 @@ oecp_status_t llama_oecp_engine_create(
     if (n_vocab <= 0) {
         return OECP_ERR_INVALID_ARG;
     }
-    const char * probe = OECP_VOCAB_PROBE_V1;
-    const int32_t probe_len = (int32_t)std::strlen(probe);
-    std::vector<llama_token> ptoks(probe_len + 8);
-    int32_t np = llama_tokenize(vocab, probe, probe_len, ptoks.data(), (int32_t)ptoks.size(), false, true);
-    if (np < 0) {
-        ptoks.resize((size_t)(-np));
-        np = llama_tokenize(vocab, probe, probe_len, ptoks.data(), (int32_t)ptoks.size(), false, true);
-    }
-    std::vector<uint32_t> probe_u32;
-    if (np > 0) {
-        probe_u32.reserve((size_t)np);
-        for (int32_t i = 0; i < np; ++i) {
-            probe_u32.push_back((uint32_t)ptoks[i]);
-        }
-    }
-    std::vector<uint32_t> eos_u32;
-    const llama_token eos = llama_vocab_eos(vocab);
-    if (eos >= 0) {
-        eos_u32.push_back((uint32_t)eos);
+    llama_oecp_tokenizer tokenizer;
+    if (!tokenizer.init(vocab)) {
+        return OECP_ERR_INVALID_ARG;
     }
     auto * st = new (std::nothrow) llama_oecp_state();
     if (!st) {
@@ -1107,7 +1091,20 @@ oecp_status_t llama_oecp_engine_create(
     st->ctx = ctx;
     st->max_exact_width = max_exact_width;
     st->n_vocab = (uint32_t)n_vocab;
-    st->vocab_fp = oecp_vocab_fingerprint_v1(st->n_vocab, eos_u32.data(), eos_u32.size(), probe_u32.data(), probe_u32.size());
+    st->vocab_fp = tokenizer.fingerprint;
+    auto ids = [](const std::vector<uint32_t> & values) {
+        std::string result = "[";
+        for (auto v : values) {
+            if (result.size() > 1) {
+                result += ',';
+            }
+            result += std::to_string(v);
+        }
+        return result + "]";
+    };
+    st->tokenizer_json = "{\"probe_version\":1,\"vocab_size\":" + std::to_string(st->n_vocab) +
+            ",\"eos_token_ids\":" + ids(tokenizer.eos) + ",\"probe_token_ids\":" + ids(tokenizer.probe) +
+            ",\"vocab_fingerprint\":\"" + tokenizer.hex + "\"}";
     st->hybrid = llama_model_is_hybrid(model) || llama_model_is_recurrent(model);
     st->session_open = false;
     st->max_ctx = llama_n_ctx(ctx);

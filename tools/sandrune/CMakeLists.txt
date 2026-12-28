@@ -1,7 +1,5 @@
 add_executable(sandrunes-fast fast_cli.c)
 set_target_properties(sandrunes-fast PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED YES)
 target_compile_options(sandrunes-fast PRIVATE -Wall -Wextra -Wpedantic)
-if (DEFINED LLAMA_INSTALL_VERSION)
-    target_compile_definitions(sandrunes-fast PRIVATE SANDRUNES_VERSION="0.10.3")
-endif()
+target_compile_definitions(sandrunes-fast PRIVATE SANDRUNES_VERSION="${SANDRUNE_ENGINE_VERSION}")
 install(TARGETS sandrunes-fast RUNTIME)
