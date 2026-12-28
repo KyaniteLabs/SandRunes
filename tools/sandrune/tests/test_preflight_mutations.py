@@ -40,15 +40,17 @@ class TestPreflightMutations(unittest.TestCase):
         self.assertTrue("verify_prefill_fusion.py" in names and "verify_formal.py" not in names and "verify_kill_gate.py" not in names)
 
     def test_private_fleet_leaks_and_readme_and_diff_gates(self) -> None:
+        mock_token = "sample-forbidden-marker"
+        mock_digest = self.pf._token_digest(mock_token)
         for rel, token in (
-            ("docs/sandrune/SAMPLE.md", "forgejo" + "-r2"),
-            ("docs/sandrune/SAMPLE.md", "/" + "home/" + "simon/sample"),
-            ("src/models/demo.cpp", "world" + "b_routing_policy.json"),
-            ("common/demo.h", "world" + "b-auto"),
+            ("docs/sandrune/SAMPLE.md", "/" + "home/" + "customuser/sample"),
+            ("src/models/demo.cpp", "world" + "_b"),
+            ("common/demo.h", "t3" + "-code"),
             ("tests/demo.cpp", "100." + "88.1.2"),
             ("tools/sandrune/test_demo.py", "100." + "88.1.2"),
-            ("src/demo.cpp", "192.168." + "68.74"),
-            ("common/demo.cpp", "swm" + "-noca"),
+            ("src/demo.cpp", "192.168." + "10.20"),
+            ("common/demo.cpp", mock_token),
+            ("docs/sandrune/SAMPLE.md", mock_token + ".service"),
         ):
             with self.subTest(rel=rel, token=token), tempfile.TemporaryDirectory() as td:
                 root = Path(td)
@@ -57,9 +59,29 @@ class TestPreflightMutations(unittest.TestCase):
                 target.write_text(f"// sample {token}\n", encoding="utf-8")
                 errors: list[str] = []
                 pub = [target] if rel.startswith("docs/") else []
-                with mock.patch.object(self.pf, "REPO", root), mock.patch.object(self.pf, "PUBLIC_DOCS", pub), mock.patch.object(self.pf, "run", return_value=mock.Mock(returncode=0, stdout=f"{rel}\n", stderr="")):
+                with (
+                    mock.patch.object(self.pf, "REPO", root),
+                    mock.patch.object(self.pf, "PUBLIC_DOCS", pub),
+                    mock.patch.object(self.pf, "_PRIVATE_TOKEN_DIGESTS", frozenset({mock_digest})),
+                    mock.patch.object(self.pf, "run", return_value=mock.Mock(returncode=0, stdout=f"{rel}\n", stderr="")),
+                ):
                     self.pf.check_world_b_fleet_leaks(errors)
                 self.assertTrue(errors, f"expected fleet leak gate to fail on {rel}: {token}")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            clean = root / "src/clean.cpp"
+            clean.parent.mkdir(parents=True, exist_ok=True)
+            clean.write_text("// ordinary clean text in /home/runner/work\n", encoding="utf-8")
+            errors = []
+            with (
+                mock.patch.object(self.pf, "REPO", root),
+                mock.patch.object(self.pf, "PUBLIC_DOCS", []),
+                mock.patch.object(self.pf, "_PRIVATE_TOKEN_DIGESTS", frozenset({mock_digest})),
+                mock.patch.object(self.pf, "run", return_value=mock.Mock(returncode=0, stdout="src/clean.cpp\n", stderr="")),
+            ):
+                self.pf.check_world_b_fleet_leaks(errors)
+            self.assertEqual(errors, [], f"unexpected false positive on clean text: {errors}")
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

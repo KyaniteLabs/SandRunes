@@ -3,44 +3,8 @@ name: SandRunes Emulated Silicon & Multi-Backend CI
 on:
   push:
     branches: [main]
-    paths:
-      - ".github/workflows/sandrune-silicon-ci.yml"
-      - "CMakeLists.txt"
-      - "cmake/**"
-      - "ggml/CMakeLists.txt"
-      - "ggml/include/**"
-      - "ggml/src/CMakeLists.txt"
-      - "ggml/src/*.c"
-      - "ggml/src/*.cpp"
-      - "ggml/src/*.h"
-      - "ggml/src/*.h.in"
-      - "ggml/src/ggml-cpu/**"
-      - "ggml/src/ggml-opencl/**"
-      - "ggml/src/ggml-vulkan/**"
-      - "include/**"
-      - "tools/sandrune/autoconfig_serve.py"
-      - "tools/sandrune/evolve/seeded_autotune_db.json"
-      - "tools/sandrune/silicon_receipt.py"
   pull_request:
     branches: [main]
-    paths:
-      - ".github/workflows/sandrune-silicon-ci.yml"
-      - "CMakeLists.txt"
-      - "cmake/**"
-      - "ggml/CMakeLists.txt"
-      - "ggml/include/**"
-      - "ggml/src/CMakeLists.txt"
-      - "ggml/src/*.c"
-      - "ggml/src/*.cpp"
-      - "ggml/src/*.h"
-      - "ggml/src/*.h.in"
-      - "ggml/src/ggml-cpu/**"
-      - "ggml/src/ggml-opencl/**"
-      - "ggml/src/ggml-vulkan/**"
-      - "include/**"
-      - "tools/sandrune/autoconfig_serve.py"
-      - "tools/sandrune/evolve/seeded_autotune_db.json"
-      - "tools/sandrune/silicon_receipt.py"
   workflow_dispatch:
 
 permissions:
@@ -51,8 +15,40 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      run: ${{ steps.f.outputs.run }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+      - name: Check silicon CI paths
+        id: f
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] || [ "${{ github.event_name }}" = "schedule" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            git diff --name-only "origin/${{ github.event.pull_request.base.ref }}...HEAD" > /tmp/changed.txt
+          elif [ "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${{ github.event.before }}^{commit}" 2>/dev/null; then
+            git diff --name-only "${{ github.event.before }}...HEAD" > /tmp/changed.txt
+          else
+            git diff --name-only "HEAD~1...HEAD" > /tmp/changed.txt || : > /tmp/changed.txt
+          fi
+          if grep -E '^(\.github/workflows/sandrune-silicon-ci\.yml$|CMakeLists\.txt$|cmake/|ggml/CMakeLists\.txt$|ggml/include/|ggml/src/CMakeLists\.txt$|ggml/src/[^/]+\.(c|cpp|h|h\.in)$|ggml/src/(ggml-cpu|ggml-opencl|ggml-vulkan)/|include/|tools/sandrune/(autoconfig_serve\.py|evolve/seeded_autotune_db\.json|silicon_receipt\.py)$)' /tmp/changed.txt >/dev/null; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+          cat /tmp/changed.txt
+
   vulkan-lavapipe-verify:
     name: Vulkan Compute Ops (Mesa lavapipe software GPU)
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -105,6 +101,8 @@ jobs:
 
   qemu-aarch64-cpu-verify:
     name: ARM64 CPU Kernels (native ubuntu-24.04-arm)
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     steps:
@@ -145,6 +143,8 @@ jobs:
 
   qemu-riscv64-rvv-verify:
     name: RISC-V RVV 1.0 CPU Kernels (QEMU user-mode riscv64)
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -179,6 +179,8 @@ jobs:
 
   opencl-compile-guard:
     name: Multi-Backend Compile Guard (GGML_OPENCL)
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:

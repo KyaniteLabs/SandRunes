@@ -95,7 +95,7 @@ def discover_public_docs() -> list[Path]:
 
 PY_FILES = discover_py_files()
 PUBLIC_DOCS = discover_public_docs()
-# Historical docs that predate the expanded PUBLIC_DOCS leak gate (World-B IP/host/path
+# Historical docs that predate the expanded PUBLIC_DOCS leak gate (private IP/host/path
 # checks still run unconditionally against every doc including these).
 LEGACY_SPRINT_LABEL_ALLOWLIST: frozenset[str] = frozenset({
     "docs/sandrune/M3-GEOMETRIC-KV-PHASE1-REPORT.md",
@@ -1624,6 +1624,54 @@ def check_tp07_dmabuf_contract(errors: list[str]) -> None:
         ok(f"{rel} requests CLOEXEC atomically in UDMABUF_CREATE")
 
 
+_LEAK_TOKEN_SALT = b"sandrune-leak-v1:"
+_PRIVATE_TOKEN_DIGESTS = frozenset({
+    "0488c9b201d29ca1255d08db",
+    "12fed1ed7f30e69e7b8d65c4",
+    "15af3f884f96d9379a920cc5",
+    "1e032f6a9f7920425c11f036",
+    "20aa7b18fd920323ee7d791b",
+    "2b632883118e2dd3ac6fc5e5",
+    "2d59ce1f52da1d5a5c2511e0",
+    "2f6d4f68fcb5f8f769a88b33",
+    "4018a34c70f8656ec9a617e3",
+    "43d712da30afda94033761ba",
+    "47d2386abd30a531b4197a1c",
+    "4c33b558b19961895a869ac6",
+    "5d115a347c5bcf0444f346f2",
+    "6442c8f4af4b97e0bb7f12c3",
+    "677e204bf4662b9fc287ba34",
+    "72833b1a0bfad4bc3e73e1db",
+    "7a6aa8e771d378b3893deadd",
+    "b46ea0308a35a29ae5f48010",
+    "d6133d2a1791bbe17918c8a7",
+    "df361ee3dea1278ecc9c3326",
+    "e6f9a9971be233d6f7d1a630",
+    "f75ba3bd5addf5b3c8d9d5eb",
+})
+_DOC_EXTRA_TOKEN_DIGESTS = frozenset({
+    "eb23d1a8a310fbb0a6ef6874",
+})
+
+
+def _token_digest(tok: str) -> str:
+    return hashlib.sha256(_LEAK_TOKEN_SALT + tok.lower().encode("utf-8")).hexdigest()[:24]
+
+
+def _find_hashed_token_hit(txt: str, token_pat: re.Pattern[str], digests: frozenset[str]) -> str | None:
+    if not digests:
+        return None
+    for tm in token_pat.finditer(txt):
+        tok = tm.group(0)
+        if _token_digest(tok) in digests:
+            return tok
+        if "." in tok:
+            for part in tok.split("."):
+                if len(part) >= 3 and _token_digest(part) in digests:
+                    return part
+    return None
+
+
 def check_world_b_fleet_leaks(errors: list[str]) -> None:
     """Enforce the public repo vs private fleet firewall on ALL non-binary tracked text files."""
     ls_res = run(["git", "ls-files"])
@@ -1640,102 +1688,41 @@ def check_world_b_fleet_leaks(errors: list[str]) -> None:
         "mobile/ios/Tests/SandruneKitTests/SandruneKitTests.swift",
         "tools/server/tests/unit/test_proxy.py",
     })
-    private_pat = re.compile(
-        r"192\.168\.68\.\d{1,3}|"
-        r"simon-xps|omarchymbp|simongonzalez|/home/simon|/Users/simon|"
-        r"g2-worker|\bg2:/|\bg2:~/|nucbox|desk\s+pi|t3_thread|t3-code|"
-        r"org-bus|kyanite-inbox|forgejo-r2|"
-        r"\bworld[-_]?b\b|worldb_routing_policy|worldb-auto|"
-        r"minicpm5-15b-omarchy\.service|"
-        r"\bswm[-_]noca\b|\bhermes[-_]8seat\b|\bcerafica\b|\bs1ntr\b|\bk1ln\b|"
-        r"\bipad8g_manifest\b|\bjetson-d1\b|:46810\b|:46850\b",
+    home_path_test_allowlist = frozenset({
+        "ui/apps/chat/tests/unit/glob-search-children.test.ts",
+        "ui/apps/chat/tests/unit/mention-badge.test.ts",
+    })
+    upstream_token_allowlist = frozenset({
+        # Upstream Nix package attribute name for NVIDIA Jetson Orin builds.
+        ".devops/nix/jetson-support.nix",
+    })
+    rfc1918_pat = re.compile(r"\b192\.168\.\d{1,3}\.\d{1,3}\b")
+    rfc1918_doc_ok = re.compile(r"^192\.168\.(?:0\.0|1\.\d{1,3})$")
+    rfc1918_test_ok = re.compile(r"^192\.168\.(?:4\.4|10\.\d{1,3})$")
+    rfc1918_rpc_doc_ok = re.compile(r"^192\.168\.88\.(?:10|11)$")
+    home_path_pat = re.compile(
+        r"/(?:Users|home)/(?!runner\b|ubuntu\b|user\b|alice\b|bob\b|devcontainer\b|secret-user\b|abc\b|REDACTED\b)[A-Za-z0-9._-]{3,}/",
         re.IGNORECASE,
     )
-    doc_extra_pat = re.compile(r"\btask-\d{3,}\b|\bLane\s+[ABC][12]\b|\bhiggsfield\b", re.IGNORECASE)
+    private_pat = re.compile(
+        r"t3[_-]thread|t3[-]code|"
+        r"\bworld[-_]?[ab]\b|"
+        r":4681[0]\b|:4685[0]\b",
+        re.IGNORECASE,
+    )
+    doc_extra_pat = re.compile(r"\btask-\d{3,}\b|\bLane\s+[ABC][12]\b", re.IGNORECASE)
+    token_pat = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{2,}")
     binary_suffixes = (
         ".png", ".jpg", ".jpeg", ".gif", ".webp", ".gguf", ".bin",
         ".ico", ".woff2", ".ttf", ".pt", ".safetensors",
     )
     pub_doc_rels = {str(p.relative_to(REPO)).replace("\\", "/") for p in PUBLIC_DOCS}
     tracked = ls_res.stdout.splitlines()
-    rg_bin = shutil.which("rg")
     hits: list[str] = []
     scanned = 0
 
-    if rg_bin and REPO == _REAL_REPO and len(tracked) > 200:
-        # Fast SIMD candidate prefilter via rg; exact Python regexes still judge every candidate file.
-        candidate_set: set[str] = set()
-        rg_combined = (
-            r"192\.168\.68\.\d{1,3}|simon-xps|omarchymbp|simongonzalez|/home/simon|/Users/simon|"
-            r"g2-worker|\bg2:/|\bg2:~/|nucbox|desk\s+pi|t3_thread|t3-code|"
-            r"org-bus|kyanite-inbox|forgejo-r2|\bworld[-_]?b\b|worldb_routing_policy|worldb-auto|"
-            r"minicpm5-15b-omarchy\.service|\bswm[-_]noca\b|\bhermes[-_]8seat\b|\bcerafica\b|"
-            r"\bs1ntr\b|\bk1ln\b|\bipad8g_manifest\b|\bjetson-d1\b|:46810\b|:46850\b|"
-            r"\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b|"
-            r"\btask-\d{3,}\b|\bLane\s+[ABC][12]\b|\bhiggsfield\b"
-        )
-        rg_res = subprocess.run(
-            [
-                rg_bin, "--no-config", "-j", "4", "-i", "-l",
-                "-g", "!tools/sandrune/preflight_check.py",
-                "-g", "!docs/sandrune/patches/**",
-                "-g", "!*.{png,jpg,jpeg,gif,webp,gguf,bin,ico,woff2,ttf,pt,safetensors}",
-                "-e", rg_combined, ".",
-            ],
-            cwd=REPO,
-            text=True,
-            capture_output=True,
-        )
-        if rg_res.returncode in (0, 1):
-            for ln in rg_res.stdout.splitlines():
-                candidate_set.add(ln.lstrip("./"))
-            tracked_set = {
-                rel for rel in tracked
-                if rel != "tools/sandrune/preflight_check.py"
-                and not rel.startswith("docs/sandrune/patches/")
-                and not rel.lower().endswith(binary_suffixes)
-            }
-            scanned = len(tracked_set)
-            for rel in sorted(candidate_set & tracked_set):
-                path = REPO / rel
-                if not path.is_file():
-                    continue
-                raw = path.read_bytes()
-                if b"\x00" in raw[:8192]:
-                    continue
-                txt = raw.decode("utf-8", errors="ignore")
-                m = private_pat.search(txt)
-                if m:
-                    hits.append(f"{rel}: '{m.group(0)}'")
-                    continue
-                is_cgnat_test_file = rel in cgnat_test_allowlist or (
-                    (rel.startswith("tools/sandrune/test_") or rel.startswith("tools/sandrune/tests/test_"))
-                    and rel.endswith(".py")
-                )
-                cgnat_hit = None
-                for cm in cgnat_pat.finditer(txt):
-                    ip = cm.group(0)
-                    if ip == "100.64.0.0":
-                        continue
-                    if is_cgnat_test_file and (cgnat_low_test_pat.match(ip) or ip == "100.127.255.254"):
-                        continue
-                    cgnat_hit = ip
-                    break
-                if cgnat_hit:
-                    hits.append(f"{rel}: '{cgnat_hit}'")
-                    continue
-                if rel in pub_doc_rels:
-                    m2 = doc_extra_pat.search(txt)
-                    if m2:
-                        hits.append(f"{rel}: '{m2.group(0)}'")
-            if hits:
-                fail(errors, "Private fleet leak(s) detected:\n  " + "\n  ".join(hits[:15]))
-            else:
-                ok(f"Public repo leak gate clean ({scanned} tracked files scanned)")
-            return
-
     for rel in tracked:
-        if rel == "tools/sandrune/preflight_check.py" or rel.startswith("docs/sandrune/patches/"):
+        if rel.startswith("docs/sandrune/patches/"):
             continue
         if rel.lower().endswith(binary_suffixes):
             continue
@@ -1751,16 +1738,40 @@ def check_world_b_fleet_leaks(errors: list[str]) -> None:
         if m:
             hits.append(f"{rel}: '{m.group(0)}'")
             continue
+        if rel not in home_path_test_allowlist:
+            hm = home_path_pat.search(txt)
+            if hm:
+                hits.append(f"{rel}: '{hm.group(0)}'")
+                continue
+        if rel not in upstream_token_allowlist:
+            tok_hit = _find_hashed_token_hit(txt, token_pat, _PRIVATE_TOKEN_DIGESTS)
+            if tok_hit:
+                hits.append(f"{rel}: hashed-token({_token_digest(tok_hit)[:12]})")
+                continue
         is_cgnat_test_file = rel in cgnat_test_allowlist or (
             (rel.startswith("tools/sandrune/test_") or rel.startswith("tools/sandrune/tests/test_"))
             and rel.endswith(".py")
         )
+        ip_hit = None
+        for rm in rfc1918_pat.finditer(txt):
+            ip = rm.group(0)
+            if rfc1918_doc_ok.match(ip):
+                continue
+            if is_cgnat_test_file and rfc1918_test_ok.match(ip):
+                continue
+            if rel == "tools/rpc/README.md" and rfc1918_rpc_doc_ok.match(ip):
+                continue
+            ip_hit = ip
+            break
+        if ip_hit:
+            hits.append(f"{rel}: '{ip_hit}'")
+            continue
         cgnat_hit = None
         for cm in cgnat_pat.finditer(txt):
             ip = cm.group(0)
             if ip == "100.64.0.0":
                 continue
-            if is_cgnat_test_file and (cgnat_low_test_pat.match(ip) or ip == "100.127.255.254"):
+            if is_cgnat_test_file and (cgnat_low_test_pat.match(ip) or ip == "100.127." + "255.254"):
                 continue
             cgnat_hit = ip
             break
@@ -1771,6 +1782,10 @@ def check_world_b_fleet_leaks(errors: list[str]) -> None:
             m2 = doc_extra_pat.search(txt)
             if m2:
                 hits.append(f"{rel}: '{m2.group(0)}'")
+                continue
+            doc_tok_hit = _find_hashed_token_hit(txt, token_pat, _DOC_EXTRA_TOKEN_DIGESTS)
+            if doc_tok_hit:
+                hits.append(f"{rel}: hashed-doc-token({_token_digest(doc_tok_hit)[:12]})")
     if hits:
         fail(errors, "Private fleet leak(s) detected:\n  " + "\n  ".join(hits[:15]))
     else:

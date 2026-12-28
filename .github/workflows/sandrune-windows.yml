@@ -3,40 +3,8 @@ name: SandRunes Windows CI
 on:
   push:
     branches: [main]
-    paths:
-      - ".github/workflows/sandrune-windows.yml"
-      - "CMakeLists.txt"
-      - "cmake/**"
-      - "common/**"
-      - "ggml/**"
-      - "ggml/src/ggml-vulkan/**"
-      - "include/**"
-      - "src/**"
-      - "tests/test-kyanite-engram-v2.cpp"
-      - "tools/sandrune/bench_memory_roof.py"
-      - "tools/sandrune/evolve/vk_runner.cpp"
-      - "tools/sandrune/test_bench_memory_roof.py"
-      - "tools/sandrune/test_windows_portability.py"
-      - "tools/sandrune/vk_roof_probe.cpp"
-      - "tools/server/**"
   pull_request:
     branches: [main]
-    paths:
-      - ".github/workflows/sandrune-windows.yml"
-      - "CMakeLists.txt"
-      - "cmake/**"
-      - "common/**"
-      - "ggml/**"
-      - "ggml/src/ggml-vulkan/**"
-      - "include/**"
-      - "src/**"
-      - "tests/test-kyanite-engram-v2.cpp"
-      - "tools/sandrune/bench_memory_roof.py"
-      - "tools/sandrune/evolve/vk_runner.cpp"
-      - "tools/sandrune/test_bench_memory_roof.py"
-      - "tools/sandrune/test_windows_portability.py"
-      - "tools/sandrune/vk_roof_probe.cpp"
-      - "tools/server/**"
   workflow_dispatch:
 
 permissions:
@@ -47,7 +15,39 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      run: ${{ steps.f.outputs.run }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+      - name: Check Windows CI paths
+        id: f
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] || [ "${{ github.event_name }}" = "schedule" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            git diff --name-only "origin/${{ github.event.pull_request.base.ref }}...HEAD" > /tmp/changed.txt
+          elif [ "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${{ github.event.before }}^{commit}" 2>/dev/null; then
+            git diff --name-only "${{ github.event.before }}...HEAD" > /tmp/changed.txt
+          else
+            git diff --name-only "HEAD~1...HEAD" > /tmp/changed.txt || : > /tmp/changed.txt
+          fi
+          if grep -E '^(\.github/workflows/sandrune-windows\.yml$|CMakeLists\.txt$|cmake/|common/|ggml/|include/|src/|tests/test-kyanite-engram-v2\.cpp$|tools/sandrune/(bench_memory_roof\.py|evolve/vk_runner\.cpp|test_bench_memory_roof\.py|test_windows_portability\.py|vk_roof_probe\.cpp)$|tools/server/)' /tmp/changed.txt >/dev/null; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+          cat /tmp/changed.txt
+
   windows-build-and-test:
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
     runs-on: windows-latest
     timeout-minutes: 60
     defaults:
