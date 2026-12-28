@@ -1157,8 +1157,10 @@ class MeshAdvertiser:
                     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
                 except OSError:
                     pass
-            sock.bind(("", MESH_MDNS_PORT))
-            mreq = struct.pack("4s4s", socket.inet_aton(MESH_MDNS_GROUP), socket.inet_aton("0.0.0.0"))
+            bind_host = MESH_MDNS_GROUP if self.scope == "lan" else "127.0.0.1"
+            sock.bind((bind_host, MESH_MDNS_PORT))
+            iface_ip = "0.0.0.0" if self.scope == "lan" else "127.0.0.1"
+            mreq = struct.pack("4s4s", socket.inet_aton(MESH_MDNS_GROUP), socket.inet_aton(iface_ip))
             sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
             sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 255)
             sock.settimeout(0.5)

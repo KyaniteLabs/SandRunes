@@ -800,10 +800,17 @@ def _tool_calls_are_valid(tool_calls: list[dict[str, Any]]) -> bool:
     return True
 
 
+_HEADER_NAME_RE = re.compile(r"^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,64}$")
+
+
 def _sanitize_text(value: Any, max_len: int = 160) -> str:
     if value is None:
         return ""
     return "".join(ch if 32 <= ord(ch) < 127 else " " for ch in str(value)).strip()[:max_len]
+
+
+def _sanitize_header_value(value: Any, max_len: int = 160) -> str:
+    return _sanitize_text(value, max_len).replace("\r", "").replace("\n", "")
 
 
 def _sanitize_cascade(cascade: dict[str, Any]) -> dict[str, Any]:
@@ -3321,13 +3328,17 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
         extra: dict[str, str] | None = None,
     ) -> None:
         self.send_response(code)
-        self.send_header("Content-Type", _sanitize_text(content_type, 160) or "application/json; charset=utf-8")
+        self.send_header("Content-Type", _sanitize_header_value(content_type, 160) or "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         if extra:
             for k, v in extra.items():
-                self.send_header(_sanitize_text(k, 64), _sanitize_text(v, 160))
+                hk = _sanitize_header_value(k, 64)
+                hv = _sanitize_header_value(v, 160)
+                if not _HEADER_NAME_RE.fullmatch(hk) or "\r" in hk or "\n" in hk or "\r" in hv or "\n" in hv:
+                    continue
+                self.send_header(hk, hv)
         keep_alive = (
             200 <= code < 300
             and not getattr(self, "close_connection", False)
@@ -3345,11 +3356,15 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
 
     def _send_sse_headers(self, *, status: int = 200, content_type: str = "text/event-stream", extra: dict[str, str] | None = None) -> None:
         self.send_response(status)
-        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Type", _sanitize_header_value(content_type, 160) or "text/event-stream")
         self.send_header("Cache-Control", "no-store")
         if extra:
             for k, v in extra.items():
-                self.send_header(_sanitize_text(k, 64), _sanitize_text(v, 160))
+                hk = _sanitize_header_value(k, 64)
+                hv = _sanitize_header_value(v, 160)
+                if not _HEADER_NAME_RE.fullmatch(hk) or "\r" in hk or "\n" in hk or "\r" in hv or "\n" in hv:
+                    continue
+                self.send_header(hk, hv)
         self.send_header("Connection", "close")
         self.end_headers()
 

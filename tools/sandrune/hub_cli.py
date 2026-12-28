@@ -38,11 +38,23 @@ def _reject_ctrl(value: str, label: str) -> str:
     return _pb.require_str(value, label).strip()
 
 
+_LOCAL_MODEL_SUFFIXES = (".gguf", ".bin", ".keng", ".kloop", ".safetensors", ".pt", ".pth")
+
+
 def resolve_model_spec(spec: str) -> dict[str, Any]:
     clean = _reject_ctrl(spec, "model")
-    p = Path(clean).expanduser()
-    if p.is_file():
-        return {"kind": "local", "path": str(p.resolve()), "spec": clean}
+    if ".." in Path(clean).parts:
+        raise ValueError("path traversal rejected in model spec")
+    expanded = os.path.expanduser(clean)
+    if expanded.lower().endswith(_LOCAL_MODEL_SUFFIXES):
+        real_path = os.path.realpath(expanded)
+        if real_path.lower().endswith(_LOCAL_MODEL_SUFFIXES):
+            if not os.path.isabs(expanded):
+                cwd_real = os.path.realpath(os.getcwd())
+                if os.path.commonpath([cwd_real, real_path]) == cwd_real and os.path.isfile(real_path):
+                    return {"kind": "local", "path": real_path, "spec": clean}
+            elif os.path.isfile(real_path):
+                return {"kind": "local", "path": real_path, "spec": clean}
     low = clean.lower()
     if low in CURATED_ALIASES:
         return {"kind": "hf", "alias": low, "hf_spec": CURATED_ALIASES[low]["hf"], "note": CURATED_ALIASES[low]["note"]}

@@ -202,18 +202,24 @@ static int get_exe_dir(char * out, size_t cap) {
 }
 
 static int is_python_cli_script(const char * candidate, const char * self_real) {
-    struct stat st;
-    if (candidate == NULL || candidate[0] == '\0' || stat(candidate, &st) != 0 || !S_ISREG(st.st_mode)) {
+    if (candidate == NULL || candidate[0] == '\0') {
         return 0;
     }
-    char cand_real[PATH_MAX];
-    if (self_real != NULL && self_real[0] != '\0' && realpath(candidate, cand_real) != NULL &&
-        strcmp(cand_real, self_real) == 0) {
-        return 0;
-    }
-    int fd = open(candidate, O_RDONLY);
+    int fd = open(candidate, O_RDONLY | O_NOFOLLOW);
     if (fd < 0) {
         return 0;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return 0;
+    }
+    if (self_real != NULL && self_real[0] != '\0') {
+        struct stat self_st;
+        if (stat(self_real, &self_st) == 0 && st.st_dev == self_st.st_dev && st.st_ino == self_st.st_ino) {
+            close(fd);
+            return 0;
+        }
     }
     unsigned char buf[4];
     ssize_t n;

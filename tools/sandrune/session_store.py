@@ -66,14 +66,23 @@ def _ensure_sessions_dir(sessions_dir: Path | None = None) -> Path:
 def _session_path(session_id: str, sessions_dir: Path | None = None, *, create_dir: bool = True) -> Path:
     clean_id = validate_session_id(session_id)
     root = _ensure_sessions_dir(sessions_dir) if create_dir else (Path(sessions_dir) if sessions_dir is not None else default_sessions_dir())
-    path = root / f"{clean_id}.jsonl"
-    if path.is_symlink():
-        raise ValueError(f"refusing symlinked session file: {path.name}")
-    return path
+    base_real = os.path.realpath(str(root))
+    candidate = os.path.join(base_real, f"{clean_id}.jsonl")
+    if os.path.islink(candidate):
+        raise ValueError(f"refusing symlinked session file: {clean_id}.jsonl")
+    target_real = os.path.realpath(candidate)
+    if os.path.commonpath([base_real, target_real]) != base_real or os.path.dirname(target_real) != base_real:
+        raise ValueError(f"session path escapes sessions directory: {clean_id!r}")
+    return Path(target_real)
 
 
-def _open_nofollow(path: Path, flags: int, mode: int = 0o600) -> int:
-    return os.open(str(path), flags | getattr(os, "O_NOFOLLOW", 0), mode)
+def _open_nofollow(path: Path, flags: int, mode: int = 0o600, *, base_dir: Path | None = None) -> int:
+    target_real = os.path.realpath(str(path))
+    if base_dir is not None:
+        base_real = os.path.realpath(str(base_dir))
+        if os.path.commonpath([base_real, target_real]) != base_real or os.path.dirname(target_real) != base_real:
+            raise ValueError(f"session path escapes sessions directory: {path.name!r}")
+    return os.open(target_real, flags | getattr(os, "O_NOFOLLOW", 0), mode)
 
 
 def _sanitize_payload(payload: Any) -> Any:
@@ -125,8 +134,9 @@ def append_session_event(
     if not clean_type or len(clean_type) > 48:
         raise ValueError("event_type must be 1..48 printable characters")
     clean_payload = _sanitize_payload(payload)
-    path = _session_path(clean_id, sessions_dir=sessions_dir, create_dir=True)
-    fd = _open_nofollow(path, os.O_RDWR | os.O_CREAT, 0o600)
+    root = _ensure_sessions_dir(sessions_dir)
+    path = _session_path(clean_id, sessions_dir=root, create_dir=True)
+    fd = _open_nofollow(path, os.O_RDWR | os.O_CREAT, 0o600, base_dir=root)
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise ValueError(f"session path is not a regular file: {path.name}")
@@ -169,10 +179,15 @@ def read_session_events(
     clean_id = validate_session_id(session_id)
     _pb.require_int(after_seq, "after_seq", min_value=0)
     _pb.require_int(limit, "limit", min_value=1, max_value=MAX_SESSION_READ_LIMIT)
-    path = _session_path(clean_id, sessions_dir=sessions_dir, create_dir=False)
-    if not path.is_file():
+    root = Path(sessions_dir) if sessions_dir is not None else default_sessions_dir()
+    base_real = os.path.realpath(str(root))
+    path = _session_path(clean_id, sessions_dir=root, create_dir=False)
+    path_real = os.path.realpath(str(path))
+    if os.path.commonpath([base_real, path_real]) != base_real or os.path.dirname(path_real) != base_real:
+        raise ValueError(f"session path escapes sessions directory: {clean_id!r}")
+    if not os.path.isfile(path_real):
         return {"session_id": clean_id, "events": [], "next_seq": after_seq, "latest_seq": 0, "exists": False}
-    fd = _open_nofollow(path, os.O_RDONLY, 0o600)
+    fd = _open_nofollow(Path(path_real), os.O_RDONLY, 0o600, base_dir=Path(base_real))
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise ValueError(f"session path is not a regular file: {path.name}")
