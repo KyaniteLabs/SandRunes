@@ -38,23 +38,12 @@ def _reject_ctrl(value: str, label: str) -> str:
     return _pb.require_str(value, label).strip()
 
 
-_LOCAL_MODEL_SUFFIXES = (".gguf", ".bin", ".keng", ".kloop", ".safetensors", ".pt", ".pth")
-
-
-def resolve_model_spec(spec: str) -> dict[str, Any]:
+def resolve_model_spec(spec: str, *, allow_local_path: bool = True) -> dict[str, Any]:
     clean = _reject_ctrl(spec, "model")
-    if ".." in Path(clean).parts:
-        raise ValueError("path traversal rejected in model spec")
-    expanded = os.path.expanduser(clean)
-    if expanded.lower().endswith(_LOCAL_MODEL_SUFFIXES):
-        real_path = os.path.realpath(expanded)
-        if real_path.lower().endswith(_LOCAL_MODEL_SUFFIXES):
-            if not os.path.isabs(expanded):
-                cwd_real = os.path.realpath(os.getcwd())
-                if os.path.commonpath([cwd_real, real_path]) == cwd_real and os.path.isfile(real_path):
-                    return {"kind": "local", "path": real_path, "spec": clean}
-            elif os.path.isfile(real_path):
-                return {"kind": "local", "path": real_path, "spec": clean}
+    if allow_local_path:
+        p = Path(clean).expanduser()
+        if p.is_file():
+            return {"kind": "local", "path": str(p.resolve()), "spec": clean}
     low = clean.lower()
     if low in CURATED_ALIASES:
         return {"kind": "hf", "alias": low, "hf_spec": CURATED_ALIASES[low]["hf"], "note": CURATED_ALIASES[low]["note"]}
@@ -69,7 +58,8 @@ def resolve_model_spec(spec: str) -> dict[str, Any]:
             pass
     if (m_hf := _HF_SPEC_RE.match(clean)):
         repo, quant = m_hf.group(1), m_hf.group(2)
-        if ".." in repo or (quant and ".." in quant):
+        org, name = repo.split("/", 1)
+        if org in (".", "..") or name in (".", "..") or ".." in repo or (quant and ".." in quant):
             raise ValueError("path traversal rejected in Hugging Face repo spec")
         return {"kind": "hf", "alias": None, "hf_spec": f"{repo}:{quant}" if quant else repo, "note": "Hugging Face GGUF"}
     raise ValueError(f"unknown model spec {clean!r}; pass a local .gguf path, an alias ({', '.join(sorted(CURATED_ALIASES)[:5])}, ...), or hf.co/org/repo[:QUANT]")
@@ -84,8 +74,14 @@ def default_models_dir(override: str | None = None) -> Path:
     return ((Path(xdg).expanduser() if xdg else (Path.home() / ".cache")) / "llama.cpp").resolve()
 
 
-def build_pull_command(spec: str, *, llama_cli_bin: str = "llama-cli", models_dir: str | None = None) -> dict[str, Any]:
-    resolved = resolve_model_spec(spec)
+def build_pull_command(
+    spec: str,
+    *,
+    llama_cli_bin: str = "llama-cli",
+    models_dir: str | None = None,
+    allow_local_path: bool = True,
+) -> dict[str, Any]:
+    resolved = resolve_model_spec(spec, allow_local_path=allow_local_path)
     if resolved["kind"] == "local":
         return {"already_local": True, "path": resolved["path"], "argv": [], "env": {}}
     cache_dir = default_models_dir(models_dir)

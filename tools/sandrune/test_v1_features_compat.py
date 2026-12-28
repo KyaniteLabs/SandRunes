@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import http.server
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -80,6 +81,25 @@ class TestHubCliAndLauncher(unittest.TestCase):
         for bad in ("unsloth/../evil:Q4", "bad\x00spec"):
             with self.assertRaises(ValueError):
                 hub_cli.resolve_model_spec(bad)
+        with tempfile.TemporaryDirectory() as td:
+            sub = Path(td) / "sub"
+            other = Path(td) / "other"
+            sub.mkdir()
+            other.mkdir()
+            real_gguf = sub / "real.gguf"
+            real_gguf.write_bytes(b"GGUF\x03\x00\x00\x00")
+            rel_spec = "../sub/real.gguf"
+            prev_cwd = os.getcwd()
+            try:
+                os.chdir(other)
+                res_rel = hub_cli.resolve_model_spec(rel_spec, allow_local_path=True)
+                self.assertEqual((res_rel["kind"], res_rel["path"]), ("local", str(real_gguf.resolve())))
+                for blocked in ("/etc/passwd", "./real.gguf", str(real_gguf)):
+                    with self.assertRaises(ValueError):
+                        hub_cli.build_pull_command(blocked, allow_local_path=False)
+                self.assertFalse(hub_cli.build_pull_command("qwen3:4b", allow_local_path=False)["already_local"])
+            finally:
+                os.chdir(prev_cwd)
         with tempfile.TemporaryDirectory() as td:
             f = Path(td) / "tiny.gguf"
             f.write_bytes(b"GGUF\x03\x00\x00\x00")

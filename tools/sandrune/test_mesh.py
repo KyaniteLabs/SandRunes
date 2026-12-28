@@ -278,6 +278,48 @@ class TestSandruneMesh(unittest.TestCase):
                     with self.assertRaises(ValueError, msg=c["name"]):
                         mcp_bridge._resolve_mcp_http_url(f"http://{c['host']}:{c['port']}/mcp", expected_pinned_ip=c["expected_pinned_ip"])
 
+    def test_mdns_udp_responder_split_sockets_roundtrip(self) -> None:
+        import socket
+        import threading
+        import time
+
+        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        probe.bind(("127.0.0.1", 0))
+        mdns_port = probe.getsockname()[1]
+        probe.close()
+
+        adv = mesh.MeshAdvertiser(
+            port=18089,
+            node_name="loop-node",
+            scope="tailnet",
+            lan_ip="192.168.1.50",
+            service_type="_sandrune-test._tcp",
+        )
+        with mock.patch.object(mesh, "MESH_MDNS_PORT", mdns_port):
+            thread = threading.Thread(target=adv._run_udp_responder, daemon=True)
+            thread.start()
+            client = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            client.bind(("127.0.0.1", 0))
+            client.settimeout(2.0)
+            try:
+                query = mesh.build_mdns_ptr_query(adv.mdns_service)
+                data = None
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    client.sendto(query, ("127.0.0.1", mdns_port))
+                    try:
+                        data, _ = client.recvfrom(4096)
+                        break
+                    except socket.timeout:
+                        continue
+                self.assertIsNotNone(data, "expected UDP mDNS response from split tx_sock")
+                parsed = mesh.parse_mdns_response(data or b"", service=adv.mdns_service)
+                self.assertTrue(any(p.get("name") == "loop-node" and p.get("port") == 18089 for p in parsed), parsed)
+            finally:
+                adv._stop.set()
+                client.close()
+                thread.join(timeout=3.0)
+
 
 if __name__ == "__main__":
     unittest.main()
