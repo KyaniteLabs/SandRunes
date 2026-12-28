@@ -201,12 +201,14 @@ bool ggml_metal_mul_mat_aligned(const struct ggml_tensor * op) {
         }
     }
 
-    if (src1->type == GGML_TYPE_F32) {
-        if (((uintptr_t) src1->data) % 16 != 0) {
+    const size_t src1_align = src1->type == GGML_TYPE_F32 ? 16 :
+                              (src1->type == GGML_TYPE_F16 || src1->type == GGML_TYPE_BF16) ? 8 : 1;
+    if (src1_align > 1) {
+        if (((uintptr_t) src1->data) % src1_align != 0) {
             return false;
         }
         for (int i = 1; i < 4; ++i) {
-            if (src1->ne[i] > 1 && src1->nb[i] % 16 != 0) {
+            if (src1->ne[i] > 1 && src1->nb[i] % src1_align != 0) {
                 return false;
             }
         }
