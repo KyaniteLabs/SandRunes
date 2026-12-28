@@ -3,50 +3,8 @@ name: SandRunes Android NDK CI
 on:
   push:
     branches: [main]
-    paths:
-      - ".github/workflows/sandrune-android.yml"
-      - "CMakeLists.txt"
-      - "cmake/**"
-      - "common/**"
-      - "ggml/**"
-      - "ggml/src/ggml-vulkan/ggml-vulkan.cpp"
-      - "include/**"
-      - "mobile/android/**"
-      - "mobile/common/**"
-      - "mobile/tests/**"
-      - "mobile/tests/test_mobile_v41_ui.py"
-      - "src/**"
-      - "src/models/kyanite_engram_v2.hpp"
-      - "tests/test-kyanite-engram-v2.cpp"
-      - "tools/sandrune/bench_memory_roof.py"
-      - "tools/sandrune/evolve/hardware_eval.py"
-      - "tools/sandrune/evolve/vk_runner.cpp"
-      - "tools/sandrune/test_android_portability.py"
-      - "tools/sandrune/test_bench_memory_roof.py"
-      - "tools/sandrune/vk_roof_probe.cpp"
   pull_request:
     branches: [main]
-    paths:
-      - ".github/workflows/sandrune-android.yml"
-      - "CMakeLists.txt"
-      - "cmake/**"
-      - "common/**"
-      - "ggml/**"
-      - "ggml/src/ggml-vulkan/ggml-vulkan.cpp"
-      - "include/**"
-      - "mobile/android/**"
-      - "mobile/common/**"
-      - "mobile/tests/**"
-      - "mobile/tests/test_mobile_v41_ui.py"
-      - "src/**"
-      - "src/models/kyanite_engram_v2.hpp"
-      - "tests/test-kyanite-engram-v2.cpp"
-      - "tools/sandrune/bench_memory_roof.py"
-      - "tools/sandrune/evolve/hardware_eval.py"
-      - "tools/sandrune/evolve/vk_runner.cpp"
-      - "tools/sandrune/test_android_portability.py"
-      - "tools/sandrune/test_bench_memory_roof.py"
-      - "tools/sandrune/vk_roof_probe.cpp"
 
 permissions:
   contents: read
@@ -56,7 +14,42 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      run: ${{ steps.f.outputs.run }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+      - name: Check Android CI paths
+        id: f
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] || [ "${{ github.event_name }}" = "schedule" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            git diff --name-only --no-renames "origin/${{ github.event.pull_request.base.ref }}...HEAD" > /tmp/changed.txt
+          else
+            BEFORE="${{ github.event.before }}"
+            if [ -z "$BEFORE" ] || [ "$BEFORE" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
+              echo "run=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            git diff --name-only --no-renames "${BEFORE}...HEAD" > /tmp/changed.txt
+          fi
+          if grep -E '^(\.github/workflows/sandrune-android\.yml$|CMakeLists\.txt$|cmake/|common/|ggml/|include/|mobile/(android|common|tests)/|src/|tests/test-kyanite-engram-v2\.cpp$|tools/sandrune/(bench_memory_roof\.py|evolve/(hardware_eval\.py|vk_runner\.cpp)|test_android_portability\.py|test_bench_memory_roof\.py|vk_roof_probe\.cpp)$)' /tmp/changed.txt >/dev/null; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+          cat /tmp/changed.txt
+
   android-arm64-verify:
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -117,7 +110,7 @@ jobs:
           mkdir -p "${OUT_DIR}"
 
           "${CXX}" -O2 -Wall -Wextra -Wpedantic -Wshadow -std=c++17 \
-            -Isrc/models tests/test-kyanite-engram-v2.cpp \
+            -Isrc/models -Iggml/include tests/test-kyanite-engram-v2.cpp \
             -o "${OUT_DIR}/test-kyanite-engram-v2"
 
           "${CXX}" -fsyntax-only -Wall -Wextra -Wpedantic -Wshadow -std=c++17 \
@@ -168,7 +161,8 @@ jobs:
           fi
           gradle -p mobile/android --no-daemon --stacktrace \
             -Psandrune.skipNativeBuild=true \
-            :compileDebugKotlin :app:compileDebugKotlin :testDebugUnitTest :app:assembleDebug
+            :compileDebugKotlin :app:compileDebugKotlin :testDebugUnitTest :app:assembleDebug \
+            :compileDebugAndroidTestKotlin :assembleDebugAndroidTest
 
       # The release workflow runs the same command without the native-skip
       # property, so the library module's externalNativeBuild is configured

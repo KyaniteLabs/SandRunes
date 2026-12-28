@@ -43,9 +43,14 @@ jobs:
             exit 0
           fi
           if [ "${{ github.event_name }}" = "pull_request" ]; then
-            git diff --name-only "origin/${{ github.event.pull_request.base.ref }}...HEAD" > /tmp/changed.txt
+            git diff --name-only --no-renames "origin/${{ github.event.pull_request.base.ref }}...HEAD" > /tmp/changed.txt
           else
-            git diff --name-only "HEAD~1...HEAD" > /tmp/changed.txt || : > /tmp/changed.txt
+            BEFORE="${{ github.event.before }}"
+            if [ -z "$BEFORE" ] || [ "$BEFORE" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
+              echo "ggml=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            git diff --name-only --no-renames "${BEFORE}...HEAD" > /tmp/changed.txt
           fi
           if grep -E '^(CMakeLists\.txt$|cmake/|ggml/|include/|\.github/workflows/sandrune-backends\.yml$)' /tmp/changed.txt >/dev/null; then
             echo "ggml=true" >> "$GITHUB_OUTPUT"

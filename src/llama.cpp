@@ -10,6 +10,7 @@
 #include "llama-model-loader.h"
 #include "llama-model-saver.h"
 #include "llama-model.h"
+#include "llama-engram-attach.h"
 
 #include "ggml.h"
 #include "ggml-cpp.h"
@@ -323,6 +324,10 @@ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * meta
         ml.lazy.ple_memory_bytes = params.ple_memory_bytes;
         ml.disable_uma_fadvise = params.disable_uma_fadvise;
 
+        if (llama_engram_attach_requested(params.engram_path)) {
+            llama_engram_check_request(ml.get_arch(), params.engram_path, params.vocab_only);
+        }
+
         ml.print_info();
         std::unique_ptr<llama_model> model_ptr(llama_model_create(ml, params));
 
@@ -371,6 +376,7 @@ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * meta
             return {-2, nullptr};
         }
 
+        llama_engram_require_attached(params.engram_path, static_cast<bool>(model->engram_v2_rt));
         return {0, model_ptr.release()};
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: error loading model: %s\n", __func__, err.what());

@@ -153,7 +153,9 @@ class TestIOSWorkflowAndContracts(unittest.TestCase):
         self.assertGreaterEqual(len(uses), 2)
         for ref in uses:
             self.assertRegex(ref, r"^[^@]+@[0-9a-f]{40}$")
-        for needle in ("mobile/ios/**", ".github/workflows/sandrune-ios.yml", "build_xcframework.sh", "Sandrune.xcframework", "lipo -info", "swift package dump-package", "xcodebuild build-for-testing", "-scheme SandruneKit", "generic/platform=iOS Simulator", "xcrun simctl list devices available", "xcodebuild test", "python3 -m unittest -v tools/sandrune/test_ios_portability.py", "python3 -O -m unittest -v tools/sandrune/test_ios_portability.py"):
+        self.assertTrue("mobile/ios/**" in wf or ("mobile/ios/" in wf and "needs.changes.outputs.run == 'true'" in wf))
+        self.assertTrue(".github/workflows/sandrune-ios.yml" in wf or r"\.github/workflows/sandrune-ios\.yml" in wf)
+        for needle in ("build_xcframework.sh", "Sandrune.xcframework", "lipo -info", "swift package dump-package", "xcodebuild build-for-testing", "-scheme SandruneKit", "generic/platform=iOS Simulator", "xcrun simctl list devices available", "xcodebuild test", "python3 -m unittest -v tools/sandrune/test_ios_portability.py", "python3 -O -m unittest -v tools/sandrune/test_ios_portability.py"):
             self.assertIn(needle, wf)
         for path in (IOS_DIR / ".gitignore", HEADER_FILE, MODULEMAP_FILE, BRIDGE_FILE, BUILD_SCRIPT, PACKAGE_SWIFT, ENGINE_SWIFT, TESTS_SWIFT, IOS_WORKFLOW, Path(__file__).resolve()):
             self.assertEqual(len([b for b in path.read_bytes() if b >= 128]), 0, str(path.relative_to(REPO)))

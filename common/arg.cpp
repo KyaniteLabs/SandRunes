@@ -3054,6 +3054,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ));
     add_opt(common_arg(
+        {"--engram"}, "FNAME",
+        "explicitly attach a trusted KENG sidecar to a supported target model (fails if not attached)",
+        [](common_params & params, const std::string & value) {
+            if (value.empty()) {
+                throw std::invalid_argument("--engram requires a nonempty path");
+            }
+            params.engram_path = value;
+        }
+    ));
+    add_opt(common_arg(
         {"--lora"}, "FNAME",
         "path to LoRA adapter (use comma-separated values to load multiple adapters)",
         [](common_params & params, const std::string & value) {

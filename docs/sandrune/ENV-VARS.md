@@ -28,7 +28,7 @@ Checked automatically by `tools/sandrune/preflight_check.py` (`Closes #291`).
 | `SANDRUNE_LOOP_MOE_ROUTE_REPLAY` | `src/models/minicpm5-moe.cpp` | Replay pass-0 MoE router logits and expert weights across recurrent passes 1..T-1 (`1`) |
 | `SANDRUNE_MOE_K_CONF_THRESH` | `src/llama-graph.cpp` | Router confidence threshold for MO-01 dynamic active-expert `k` pruning |
 | `SANDRUNE_MOE_K_MIN` | `src/llama-graph.cpp` | Minimum active experts floor for MO-01 dynamic `k` pruning |
-| `SANDRUNE_MOE_PREFETCH` | `src/llama-moe-cache.cpp` | Enable MO-03 Markov cross-layer expert prefetch (`1`) |
+| `SANDRUNE_MOE_PREFETCH` | `src/llama-moe-cache.cpp` | Enable MO-03 Markov cross-layer expert prefetch (`1`); unreleased SV-13 candidate auto-selects for offloaded non-CPU MoE; performance qualification pending |
 | `SANDRUNE_MOE_RAM_CACHE_MIB` | `src/llama-moe-cache.cpp` | Opt-in Tier-2 pinned/hugepage host-RAM block cache size in MiB (alias: `LLAMA_MOE_RAM_CACHE_MIB`) |
 | `SANDRUNE_MTP_CELLS` | `common/speculative.cpp` | Number of Qwen4 MTP speculative cells |
 | `SANDRUNE_MTP_OWN_KV` | `common/speculative.cpp` | Allocate dedicated KV state for Qwen4 MTP head |
@@ -39,12 +39,14 @@ Checked automatically by `tools/sandrune/preflight_check.py` (`Closes #291`).
 | `SANDRUNE_PREFIX_SNAPSHOT_MAX_MIB` | `tools/server/server-context.cpp` | Size cap (MiB) for prefix-cache snapshot files |
 | `SANDRUNE_PROF_FILTER` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Substring filter for `SANDRUNE_PROF=1` Vulkan pipeline timestamp dump |
 | `SANDRUNE_PRO_KV` | `src/llama-kv-cache.cpp` | Enable PRO-KV v2 pre-RoPE key centering + fused RoPE add-back |
-| `SANDRUNE_RESULT_CACHE` | `tools/server/server-context.cpp` | Enable SV-10 deterministic result cache (`SANDRUNE_RESULT_CACHE=1`; off unless explicitly set). Greedy-only requests are cached and replayed byte-identically; sampled requests are never cached; a `cache_salt` request field is the bypass; stays disabled when LoRA adapters are loaded, because `POST /lora-adapters` can rescale them at runtime |
+| `SANDRUNE_RADIX_PREFIX` | `tools/server/server-context.cpp` | Enable cross-slot radix prefix sharing (`0` or `1`, strict parser); proposed auto-enable by the unreleased SV-13 candidate; measured candidate qualification pending |
+| `KYANITE_ENGRAM_PATH` | `src/models/kyanite_engram_v2.hpp` | Operator-selected trusted model-specific sidecar path; implicit sibling attachment is disabled because KENG v1 does not bind sidecar bytes to the target GGUF checkpoint. Use `--engram` for explicit CLI selection or the mobile "Load selected + .keng" action for one-shot operator selection; native integrity/geometry checks remain. Hub inventory paths are unverified discovery hints with `engram_auto_attach=false`, not trusted bindings. Explicit mobile attachment snapshots the verified open model and sidecar into app-private read-only paths; requires space for both files plus 256 MiB reserve. No copies for ordinary load. Model identity protects local file selection from replacement, not cryptographic sidecar provenance. Canonical split GGUF shard filenames are rejected before snapshotting; explicit multi-shard loading is unsupported; only marked private staging with no active lease is scavenged on startup or next explicit load.
+| `SANDRUNE_RESULT_CACHE` | `tools/server/server-context.cpp` | Enable SV-10 deterministic result cache (`SANDRUNE_RESULT_CACHE=1`; proposed auto-enable by the unreleased `sandrunes serve` SV-13 candidate unless explicitly set to `0` or `--no-autoconfig`). Greedy-only requests are cached and replayed byte-identically; sampled requests are never cached; a `cache_salt` request field is the bypass; stays disabled when LoRA adapters are loaded, because `POST /lora-adapters` can rescale them at runtime |
 | `SANDRUNE_RESULT_CACHE_MAX_ENTRIES` | `tools/server/server-context.cpp` | SV-10 LRU entry-count budget (`256`, `1..100000`) |
 | `SANDRUNE_RESULT_CACHE_MAX_MIB` | `tools/server/server-context.cpp` | SV-10 total payload byte budget in MiB (`64`, `1..65536`); invalid values fail closed with the cache disabled |
 | `SANDRUNE_RESULT_CACHE_MAX_VALUE_KIB` | `tools/server/server-context.cpp` | SV-10 per-entry payload cap in KiB (`2048`, `1..65536`) |
 | `SANDRUNE_ROUTING_POLICY` | `tools/sandrune/sandrune` | Opt-in routing policy JSON path (or `'auto'` for `~/.config/sandrune/routing_policy.json`) |
-| `SANDRUNE_SELF_SPEC` | `common/common.cpp` | Enable self-speculative drafting (auto-selects Dory 2.0 `loop_draft` when `n_loops >= 2`, `0` or `1`, fail-closed) |
+| `SANDRUNE_SELF_SPEC` | `common/common.cpp` | Enable self-speculative drafting (auto-selects Dory 2.0 `loop_draft` when `n_loops >= 2`, `0` or `1`, fail-closed; proposed auto-enable by the unreleased `sandrunes serve` SV-13 candidate for `dory2` when no external drafter is set) |
 | `SANDRUNE_SPEC_PROMPT_VIEW` | `tools/server/server-context.cpp` | Zero-copy borrowed prompt view for text-only speculative drafting (default ON; set `0` to force per-round copy) |
 | `SANDRUNE_TARGET_VOCAB_LIMIT` | `src/llama-graph.cpp` | Lossless target LM-head vocabulary tail cap (QT-14) |
 | `SANDRUNE_VIT_TOKEN_MERGE_STRIDE` | `tools/mtmd/mtmd-graph.cpp` | ViT spatial token-merge stride for multimodal prefill (KE-13) |
@@ -100,7 +102,7 @@ Checked automatically by `tools/sandrune/preflight_check.py` (`Closes #291`).
 | `GGML_VK_DISABLE_FWHT_MUL_FUSION` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Disable FWHT multiply fusion |
 | `GGML_VK_DISABLE_FWHT_SCALE_FUSION` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Disable FWHT scale fusion |
 | `GGML_VK_DISABLE_FWHT_VEC` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Disable vectorized FWHT shader |
-| `GGML_VK_DISABLE_GDN_CHUNK16` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Disable `GATED_DELTA_NET` chunk-16 shader |
+| `GGML_VK_DISABLE_GDN_CHUNK16` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Disable `GATED_DELTA_NET` chunk-16 shader; the unreleased candidate defaults to generic only on the scoped Apple M1 Pro/Honeykrisp path; explicit `0` or `1` retains precedence |
 | `GGML_VK_DISABLE_GRAPH_OPTIMIZE` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Disable Vulkan graph optimization passes |
 | `GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Disable host-visible device-local BAR allocations |
 | `GGML_VK_DISABLE_INTEGER_DOT_PRODUCT` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Disable DP4A `VK_KHR_shader_integer_dot_product` |

@@ -234,16 +234,21 @@ private struct UnavailableSandruneBackend: SandruneNativeBackend {
 private final class NativeContextBox: @unchecked Sendable {
     private var handle: OpaquePointer?
     private let releaseFn: @Sendable (OpaquePointer) -> Void
+    private var explicitFiles: SandruneExplicitFiles?
 
-    init(handle: OpaquePointer, releaseFn: @escaping @Sendable (OpaquePointer) -> Void) {
+    init(handle: OpaquePointer, explicitFiles: SandruneExplicitFiles? = nil, releaseFn: @escaping @Sendable (OpaquePointer) -> Void) {
         self.handle = handle
+        self.explicitFiles = explicitFiles
         self.releaseFn = releaseFn
     }
     var pointer: OpaquePointer? { handle }
+    func owns(_ files: SandruneExplicitFiles) -> Bool { explicitFiles?.lease === files.lease }
     func release() {
         if let active = handle {
             handle = nil
             releaseFn(active)
+            // Only the actual context owner releases the lease, after mapped native state is freed.
+            explicitFiles?.remove(); explicitFiles = nil
         }
     }
     deinit { release() }
@@ -271,6 +276,29 @@ public actor SandruneEngine {
 
     @discardableResult
     public func load(modelURL: URL, contextSize: UInt32 = SandruneEngine.defaultContextSize, engramURL: URL? = nil, safetyHeadroomBytes: UInt64 = SandruneEngine.defaultSafetyHeadroomBytes, kvBytesPerToken: UInt64 = SandruneEngine.defaultKVBytesPerToken) async throws -> SandruneMemoryBudget {
+        try loadContext(modelURL: modelURL, contextSize: contextSize, engramURL: engramURL, safetyHeadroomBytes: safetyHeadroomBytes, kvBytesPerToken: kvBytesPerToken, explicitFiles: nil)
+    }
+
+    // The actor takes ownership on entry, even on cancellation/failure. The view
+    // model can be destroyed while an externally retained engine maps these files.
+    internal func loadExplicit(_ files: SandruneExplicitFiles, originalURL: URL, expected: SandruneFileIdentity, contextSize: UInt32, kvBytesPerToken: UInt64) throws -> SandruneMemoryBudget {
+        var transferred = false
+        defer { if !transferred { files.remove() } }
+        try Task.checkCancellation()
+        guard contextBox == nil else { throw SandruneError.invalidArgument("Unload the current model before explicit KENG loading.") }
+        guard try SandruneFileIdentity.capture(originalURL) == expected else { throw SandruneFileIdentity.changed }
+        try files.verify()
+        let budget = try loadContext(modelURL: files.model, contextSize: contextSize, engramURL: files.engram, safetyHeadroomBytes: Self.defaultSafetyHeadroomBytes, kvBytesPerToken: kvBytesPerToken, explicitFiles: files)
+        transferred = true
+        if Task.isCancelled { unloadExplicit(files); throw CancellationError() }
+        return budget
+    }
+
+    internal func unloadExplicit(_ files: SandruneExplicitFiles) {
+        if contextBox?.owns(files) == true { unload() }
+    }
+
+    private func loadContext(modelURL: URL, contextSize: UInt32, engramURL: URL?, safetyHeadroomBytes: UInt64, kvBytesPerToken: UInt64, explicitFiles: SandruneExplicitFiles?) throws -> SandruneMemoryBudget {
         guard modelURL.isFileURL, !modelURL.path.isEmpty else { throw SandruneError.invalidArgument("modelURL must be a local file URL") }
         guard contextSize > 0 else { throw SandruneError.invalidArgument("contextSize must be > 0") }
         if let engramURL = engramURL, (!engramURL.isFileURL || engramURL.path.isEmpty) {
@@ -282,7 +310,7 @@ public actor SandruneEngine {
         unload()
         let result = try backend.initializeContext(modelPath: modelURL.path, engramPath: engramURL?.path, contextSize: contextSize, safetyHeadroomBytes: safetyHeadroomBytes, kvBytesPerToken: kvBytesPerToken)
         let capturedBackend = backend
-        self.contextBox = NativeContextBox(handle: result.handle) { capturedBackend.freeContext($0) }
+        self.contextBox = NativeContextBox(handle: result.handle, explicitFiles: explicitFiles) { capturedBackend.freeContext($0) }
         self.lastMemoryBudget = result.budget
         return result.budget
     }

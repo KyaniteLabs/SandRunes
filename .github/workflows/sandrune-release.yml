@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag label (dry-run build if not a git tag)"
+        description: "Optional tag label for branch dry-run; existing matching tag required to attach"
         required: false
-        default: "v0.10.3"
+        default: ""
       attach_release:
         description: "Attach built archives to the GitHub Release for tag"
         required: false
@@ -24,7 +24,31 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  resolve-release:
+    name: Resolve immutable release identity
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.identity.outputs.tag }}
+      source_sha: ${{ steps.identity.outputs.source_sha }}
+      publish: ${{ steps.identity.outputs.publish }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+      - name: Verify event checkout and release tag
+        id: identity
+        shell: bash
+        env:
+          RELEASE_INPUT_TAG: ${{ inputs.tag }}
+          RELEASE_ATTACH: ${{ inputs.attach_release }}
+        run: bash tools/sandrune/packaging/resolve_release_identity.sh resolve
+
   build-artifacts:
+    needs: resolve-release
+    env:
+      RELEASE_TAG: ${{ needs.resolve-release.outputs.tag }}
+      RELEASE_SOURCE_SHA: ${{ needs.resolve-release.outputs.source_sha }}
     name: Build (${{ matrix.target }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
@@ -78,6 +102,9 @@ jobs:
             ext: zip
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Confirm immutable source checkout
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$RELEASE_SOURCE_SHA"
 
       - name: Install Linux Vulkan dependencies
         if: runner.os == 'Linux' && matrix.needs_vulkan == true
@@ -137,6 +164,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          if ! [[ "${RELEASE_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$ ]]; then
+            echo "ERROR: Invalid SandRunes release version tag" >&2
+            exit 1
+          fi
+          export SANDRUNES_BUILD_VERSION="${RELEASE_TAG#v}"
           CMAKE_EXTRA=()
           if [ -n "${SPIRV_HEADERS_DIR:-}" ]; then
             CMAKE_EXTRA+=("-DSPIRV-Headers_DIR=${SPIRV_HEADERS_DIR}")
@@ -155,7 +187,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          TAG="${{ inputs.tag || github.ref_name }}"
+          if ! [[ "${RELEASE_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$ ]]; then
+            echo "ERROR: Invalid SandRunes release version tag" >&2
+            exit 1
+          fi
+          TAG="${RELEASE_TAG}"
           STAGE="dist/sandrunes-${TAG}-${{ matrix.target }}"
           mkdir -p "${STAGE}/bin" "${STAGE}/tools/sandrune"
           if [ -d build-rel/bin/Release ]; then
@@ -273,6 +309,10 @@ jobs:
           retention-days: 7
 
   build-linux-cuda:
+    needs: resolve-release
+    env:
+      RELEASE_TAG: ${{ needs.resolve-release.outputs.tag }}
+      RELEASE_SOURCE_SHA: ${{ needs.resolve-release.outputs.source_sha }}
     name: Build (linux-x86_64-cuda)
     runs-on: ubuntu-24.04
     # 3.1x the slowest successful run measured over the last six releases (95.8 min).
@@ -283,8 +323,6 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-
       - name: Install build dependencies
         env:
           DEBIAN_FRONTEND: noninteractive
@@ -292,9 +330,19 @@ jobs:
           apt-get update
           apt-get install -y --no-install-recommends cmake ninja-build build-essential pkg-config libssl-dev python3 git ca-certificates curl
 
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Confirm immutable source checkout
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$RELEASE_SOURCE_SHA"
+
       - name: Configure and build CUDA release (sm_75/80/86/89/90)
         run: |
           set -euo pipefail
+          if ! [[ "${RELEASE_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$ ]]; then
+            echo "ERROR: Invalid SandRunes release version tag" >&2
+            exit 1
+          fi
+          export SANDRUNES_BUILD_VERSION="${RELEASE_TAG#v}"
           # Expose libcuda.so.1 stub for link-time resolution only (rpath-link is NOT embedded in RUNPATH)
           ln -sf /usr/local/cuda/lib64/stubs/libcuda.so /usr/local/cuda/lib64/stubs/libcuda.so.1
           cmake -B build-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release \
@@ -309,7 +357,11 @@ jobs:
       - name: Package CUDA release archive, smoke-test & SHA-256
         run: |
           set -euo pipefail
-          TAG="${{ inputs.tag || github.ref_name }}"
+          if ! [[ "${RELEASE_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$ ]]; then
+            echo "ERROR: Invalid SandRunes release version tag" >&2
+            exit 1
+          fi
+          TAG="${RELEASE_TAG}"
           STAGE="dist/sandrunes-${TAG}-linux-x86_64-cuda"
           mkdir -p "${STAGE}/bin" "${STAGE}/tools/sandrune"
           cp -a build-cuda/bin/. "${STAGE}/bin/"
@@ -380,12 +432,19 @@ jobs:
           retention-days: 7
 
   build-linux-rocm:
+    needs: resolve-release
+    env:
+      RELEASE_TAG: ${{ needs.resolve-release.outputs.tag }}
+      RELEASE_SOURCE_SHA: ${{ needs.resolve-release.outputs.source_sha }}
     name: Build (linux-x86_64-rocm)
     runs-on: ubuntu-24.04
     # 3.2x the slowest successful run measured over the last six releases (56.9 min).
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Confirm immutable source checkout
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$RELEASE_SOURCE_SHA"
 
       - name: Install AMD ROCm 6.4.1 HIP toolchain (slim APT packages)
         env:
@@ -404,6 +463,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          if ! [[ "${RELEASE_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$ ]]; then
+            echo "ERROR: Invalid SandRunes release version tag" >&2
+            exit 1
+          fi
+          export SANDRUNES_BUILD_VERSION="${RELEASE_TAG#v}"
           ROCM_ROOT="$(find /opt -maxdepth 1 \( -type d -o -type l \) -name 'rocm*' | sort -V | tail -n 1)"
           test -d "${ROCM_ROOT}"
           HIP_CLANG="$(find -L "${ROCM_ROOT}" -path '*/llvm/bin/clang++' -print -quit)"
@@ -425,7 +489,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          TAG="${{ inputs.tag || github.ref_name }}"
+          if ! [[ "${RELEASE_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$ ]]; then
+            echo "ERROR: Invalid SandRunes release version tag" >&2
+            exit 1
+          fi
+          TAG="${RELEASE_TAG}"
           STAGE="dist/sandrunes-${TAG}-linux-x86_64-rocm"
           mkdir -p "${STAGE}/bin" "${STAGE}/tools/sandrune"
           cp -a build-rocm/bin/. "${STAGE}/bin/"
@@ -482,11 +550,18 @@ jobs:
           retention-days: 7
 
   build-android-arm64:
+    needs: resolve-release
+    env:
+      RELEASE_TAG: ${{ needs.resolve-release.outputs.tag }}
+      RELEASE_SOURCE_SHA: ${{ needs.resolve-release.outputs.source_sha }}
     name: Build (android-arm64)
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Confirm immutable source checkout
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$RELEASE_SOURCE_SHA"
 
       - name: Set up JDK 17
         uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00 # v4.7.1
@@ -498,6 +573,7 @@ jobs:
         uses: gradle/actions/setup-gradle@017a9effdb900e5b5b2fddfb590a105619dca3c3 # v4.4.2
         with:
           gradle-version: "9.6.0"
+          cache-disabled: true
 
       - name: Install host Vulkan shader compiler for Android cross-compile
         run: |
@@ -508,7 +584,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          TAG="${{ inputs.tag || github.ref_name }}"
+          if ! [[ "${RELEASE_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$ ]]; then
+            echo "ERROR: Invalid SandRunes release version tag" >&2
+            exit 1
+          fi
+          TAG="${RELEASE_TAG}"
+          export SANDRUNES_BUILD_VERSION="${RELEASE_TAG#v}"
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
           NDK_ROOT="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
           test -d "${SDK_ROOT}" && test -d "${NDK_ROOT}"
@@ -564,17 +645,29 @@ jobs:
           retention-days: 7
 
   build-ios-xcframework:
+    needs: resolve-release
+    env:
+      RELEASE_TAG: ${{ needs.resolve-release.outputs.tag }}
+      RELEASE_SOURCE_SHA: ${{ needs.resolve-release.outputs.source_sha }}
     name: Build (ios-xcframework)
     runs-on: macos-15
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Confirm immutable source checkout
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$RELEASE_SOURCE_SHA"
 
       - name: Build Sandrune.xcframework, verify slices/ABI & SHA-256
         shell: bash
         run: |
           set -euo pipefail
-          TAG="${{ inputs.tag || github.ref_name }}"
+          if ! [[ "${RELEASE_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$ ]]; then
+            echo "ERROR: Invalid SandRunes release version tag" >&2
+            exit 1
+          fi
+          TAG="${RELEASE_TAG}"
+          export SANDRUNES_BUILD_VERSION="${RELEASE_TAG#v}"
           mobile/ios/build_xcframework.sh \
             --deployment-target 16.0 \
             --build-dir mobile/ios/build \
@@ -607,11 +700,18 @@ jobs:
           retention-days: 7
 
   build-baremetal-uefi:
+    needs: resolve-release
+    env:
+      RELEASE_TAG: ${{ needs.resolve-release.outputs.tag }}
+      RELEASE_SOURCE_SHA: ${{ needs.resolve-release.outputs.source_sha }}
     name: Build (baremetal-uefi)
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Confirm immutable source checkout
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$RELEASE_SOURCE_SHA"
 
       - name: Install bare-metal UEFI toolchain
         run: |
@@ -623,7 +723,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          TAG="${{ inputs.tag || github.ref_name }}"
+          if ! [[ "${RELEASE_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$ ]]; then
+            echo "ERROR: Invalid SandRunes release version tag" >&2
+            exit 1
+          fi
+          TAG="${RELEASE_TAG}"
           BUILD_TMP="${RUNNER_TEMP}/bm-uefi"
           STAGE="dist/sandrunes-${TAG}-baremetal-uefi"
           mkdir -p "${BUILD_TMP}/x86_64" "${BUILD_TMP}/steamdeck" "${BUILD_TMP}/aarch64" \
@@ -658,13 +762,23 @@ jobs:
 
   publish-release:
     name: Publish atomic GitHub Release (all 12 targets)
-    needs: [build-artifacts, build-linux-cuda, build-linux-rocm, build-android-arm64, build-ios-xcframework, build-baremetal-uefi]
-    if: startsWith(github.ref, 'refs/tags/v') || (inputs.attach_release == true && github.ref == 'refs/heads/main')
+    needs: [resolve-release, build-artifacts, build-linux-cuda, build-linux-rocm, build-android-arm64, build-ios-xcframework, build-baremetal-uefi]
+    if: needs.resolve-release.outputs.publish == 'true'
+    concurrency:
+      group: release-publish-${{ needs.resolve-release.outputs.tag }}
+      cancel-in-progress: false
+    env:
+      RELEASE_TAG: ${{ needs.resolve-release.outputs.tag }}
+      RELEASE_SOURCE_SHA: ${{ needs.resolve-release.outputs.source_sha }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          path: release-source
       - name: Download all 12 target artifacts
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -678,15 +792,23 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          TAG="${{ inputs.tag || github.ref_name }}"
+          if ! [[ "${RELEASE_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$ ]]; then
+            echo "ERROR: Invalid SandRunes release version tag" >&2
+            exit 1
+          fi
+          TAG="${RELEASE_TAG}"
           cd release-assets
           ARCHIVE_COUNT="$(find . -maxdepth 1 -type f \( -name '*.tar.gz' -o -name '*.zip' -o -name '*.apk' \) | wc -l)"
           echo "Downloaded ${ARCHIVE_COUNT} release archives"
           test "${ARCHIVE_COUNT}" -ge 12
           find . -maxdepth 1 -type f -name '*.sha256' | sort | xargs cat > SHA256SUMS.txt
           cat SHA256SUMS.txt
+          (cd ../release-source && bash tools/sandrune/packaging/resolve_release_identity.sh verify)
           if ! gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            (cd ../release-source && bash tools/sandrune/packaging/resolve_release_identity.sh verify)
             gh release create "${TAG}" --repo "${GITHUB_REPOSITORY}" --verify-tag --title "SandRunes ${TAG}" --draft --generate-notes
           fi
+          (cd ../release-source && bash tools/sandrune/packaging/resolve_release_identity.sh verify)
           gh release upload "${TAG}" --repo "${GITHUB_REPOSITORY}" * --clobber
+          (cd ../release-source && bash tools/sandrune/packaging/resolve_release_identity.sh verify)
           gh release edit "${TAG}" --repo "${GITHUB_REPOSITORY}" --draft=false
