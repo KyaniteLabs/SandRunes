@@ -1627,6 +1627,7 @@ def check_tp07_dmabuf_contract(errors: list[str]) -> None:
 _LEAK_TOKEN_SALT = b"sandrune-leak-v1:"
 _PRIVATE_TOKEN_DIGESTS = frozenset({
     "0488c9b201d29ca1255d08db",
+    "0f6a81f4655ccc2de7169e65",
     "12fed1ed7f30e69e7b8d65c4",
     "15af3f884f96d9379a920cc5",
     "1e032f6a9f7920425c11f036",
@@ -1643,11 +1644,20 @@ _PRIVATE_TOKEN_DIGESTS = frozenset({
     "677e204bf4662b9fc287ba34",
     "72833b1a0bfad4bc3e73e1db",
     "7a6aa8e771d378b3893deadd",
+    "7f4fc9ae7621ec047fba8297",
+    "897ab97f29bf35f1bddb34ab",
+    "b2d9301beafc094e90fa0c0b",
     "b46ea0308a35a29ae5f48010",
     "d6133d2a1791bbe17918c8a7",
     "df361ee3dea1278ecc9c3326",
     "e6f9a9971be233d6f7d1a630",
     "f75ba3bd5addf5b3c8d9d5eb",
+})
+_PRIVATE_ALIAS_DIGESTS = frozenset({
+    "81216f3e86a769787cd21490",
+})
+_PRIVATE_BIGRAM_DIGESTS = frozenset({
+    "00a64651397a5d8529b1e2c7",
 })
 _DOC_EXTRA_TOKEN_DIGESTS = frozenset({
     "eb23d1a8a310fbb0a6ef6874",
@@ -1658,17 +1668,55 @@ def _token_digest(tok: str) -> str:
     return hashlib.sha256(_LEAK_TOKEN_SALT + tok.lower().encode("utf-8")).hexdigest()[:24]
 
 
-def _find_hashed_token_hit(txt: str, token_pat: re.Pattern[str], digests: frozenset[str]) -> str | None:
-    if not digests:
-        return None
-    for tm in token_pat.finditer(txt):
-        tok = tm.group(0)
-        if _token_digest(tok) in digests:
-            return tok
-        if "." in tok:
-            for part in tok.split("."):
-                if len(part) >= 3 and _token_digest(part) in digests:
-                    return part
+def _line_of(txt: str, pos: int) -> int:
+    return txt.count("\n", 0, pos) + 1
+
+
+def _find_hashed_token_hit(
+    txt: str,
+    token_pat: re.Pattern[str],
+    digests: frozenset[str],
+    *,
+    alias_pat: re.Pattern[str] | None = None,
+    alias_digests: frozenset[str] = frozenset(),
+    word_pat: re.Pattern[str] | None = None,
+    bigram_digests: frozenset[str] = frozenset(),
+) -> tuple[int, str] | None:
+    if digests:
+        for tm in token_pat.finditer(txt):
+            tok = tm.group(0).lower()
+            pos = tm.start()
+            if _token_digest(tok) in digests:
+                return (_line_of(txt, pos), "token")
+            if len(tok) >= 12 and _token_digest(tok[:12]) in digests:
+                return (_line_of(txt, pos), "token-prefix")
+            if any(sep in tok for sep in "._-"):
+                for part in re.split(r"[._-]+", tok):
+                    if len(part) >= 3 and _token_digest(part) in digests:
+                        return (_line_of(txt, pos), "token-segment")
+                    if len(part) >= 12 and _token_digest(part[:12]) in digests:
+                        return (_line_of(txt, pos), "token-prefix")
+                parts = [p for p in re.split(r"\.+", tok) if len(p) >= 3]
+                for p in parts:
+                    if _token_digest(p) in digests:
+                        return (_line_of(txt, pos), "token-segment")
+                    if len(p) >= 12 and _token_digest(p[:12]) in digests:
+                        return (_line_of(txt, pos), "token-prefix")
+    if alias_pat and alias_digests:
+        for am in alias_pat.finditer(txt):
+            host = am.group(1).lower()
+            if _token_digest(host) in alias_digests:
+                return (_line_of(txt, am.start()), "host-alias")
+    if word_pat and bigram_digests:
+        prev: str | None = None
+        prev_end = -1
+        for wm in word_pat.finditer(txt):
+            w = wm.group(0).lower()
+            if prev is not None and txt[prev_end:wm.start()].isspace():
+                if _token_digest(f"{prev} {w}") in bigram_digests:
+                    return (_line_of(txt, wm.start()), "bigram")
+            prev = w
+            prev_end = wm.end()
     return None
 
 
@@ -1711,7 +1759,9 @@ def check_world_b_fleet_leaks(errors: list[str]) -> None:
         re.IGNORECASE,
     )
     doc_extra_pat = re.compile(r"\btask-\d{3,}\b|\bLane\s+[ABC][12]\b", re.IGNORECASE)
-    token_pat = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{2,}")
+    token_pat = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{1,}")
+    alias_pat = re.compile(r"\b([A-Za-z0-9_-]{2,}):~?/")
+    word_pat = re.compile(r"[A-Za-z0-9]+")
     binary_suffixes = (
         ".png", ".jpg", ".jpeg", ".gif", ".webp", ".gguf", ".bin",
         ".ico", ".woff2", ".ttf", ".pt", ".safetensors",
@@ -1736,23 +1786,27 @@ def check_world_b_fleet_leaks(errors: list[str]) -> None:
         txt = raw.decode("utf-8", errors="ignore")
         m = private_pat.search(txt)
         if m:
-            hits.append(f"{rel}: '{m.group(0)}'")
+            hits.append(f"{rel}:{_line_of(txt, m.start())}: private-leak-gate (structural)")
             continue
         if rel not in home_path_test_allowlist:
             hm = home_path_pat.search(txt)
             if hm:
-                hits.append(f"{rel}: '{hm.group(0)}'")
+                hits.append(f"{rel}:{_line_of(txt, hm.start())}: private-leak-gate (home-path)")
                 continue
         if rel not in upstream_token_allowlist:
-            tok_hit = _find_hashed_token_hit(txt, token_pat, _PRIVATE_TOKEN_DIGESTS)
+            tok_hit = _find_hashed_token_hit(
+                txt, token_pat, _PRIVATE_TOKEN_DIGESTS,
+                alias_pat=alias_pat, alias_digests=_PRIVATE_ALIAS_DIGESTS,
+                word_pat=word_pat, bigram_digests=_PRIVATE_BIGRAM_DIGESTS,
+            )
             if tok_hit:
-                hits.append(f"{rel}: hashed-token({_token_digest(tok_hit)[:12]})")
+                hits.append(f"{rel}:{tok_hit[0]}: private-leak-gate ({tok_hit[1]})")
                 continue
         is_cgnat_test_file = rel in cgnat_test_allowlist or (
             (rel.startswith("tools/sandrune/test_") or rel.startswith("tools/sandrune/tests/test_"))
             and rel.endswith(".py")
         )
-        ip_hit = None
+        ip_line = None
         for rm in rfc1918_pat.finditer(txt):
             ip = rm.group(0)
             if rfc1918_doc_ok.match(ip):
@@ -1761,31 +1815,31 @@ def check_world_b_fleet_leaks(errors: list[str]) -> None:
                 continue
             if rel == "tools/rpc/README.md" and rfc1918_rpc_doc_ok.match(ip):
                 continue
-            ip_hit = ip
+            ip_line = _line_of(txt, rm.start())
             break
-        if ip_hit:
-            hits.append(f"{rel}: '{ip_hit}'")
+        if ip_line is not None:
+            hits.append(f"{rel}:{ip_line}: private-leak-gate (rfc1918-ip)")
             continue
-        cgnat_hit = None
+        cgnat_line = None
         for cm in cgnat_pat.finditer(txt):
             ip = cm.group(0)
             if ip == "100.64.0.0":
                 continue
             if is_cgnat_test_file and (cgnat_low_test_pat.match(ip) or ip == "100.127." + "255.254"):
                 continue
-            cgnat_hit = ip
+            cgnat_line = _line_of(txt, cm.start())
             break
-        if cgnat_hit:
-            hits.append(f"{rel}: '{cgnat_hit}'")
+        if cgnat_line is not None:
+            hits.append(f"{rel}:{cgnat_line}: private-leak-gate (cgnat-ip)")
             continue
         if rel in pub_doc_rels:
             m2 = doc_extra_pat.search(txt)
             if m2:
-                hits.append(f"{rel}: '{m2.group(0)}'")
+                hits.append(f"{rel}:{_line_of(txt, m2.start())}: private-leak-gate (doc-marker)")
                 continue
             doc_tok_hit = _find_hashed_token_hit(txt, token_pat, _DOC_EXTRA_TOKEN_DIGESTS)
             if doc_tok_hit:
-                hits.append(f"{rel}: hashed-doc-token({_token_digest(doc_tok_hit)[:12]})")
+                hits.append(f"{rel}:{doc_tok_hit[0]}: private-leak-gate (doc-{doc_tok_hit[1]})")
     if hits:
         fail(errors, "Private fleet leak(s) detected:\n  " + "\n  ".join(hits[:15]))
     else:

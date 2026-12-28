@@ -5,7 +5,9 @@ import android.net.Uri
 import android.os.Environment
 import android.provider.OpenableColumns
 import android.os.ParcelFileDescriptor
+import android.system.ErrnoException
 import android.system.Os
+import android.system.ErrnoException
 import android.system.OsConstants
 import android.system.StructStat
 import androidx.compose.runtime.Immutable
@@ -490,6 +492,7 @@ internal suspend fun stageExplicitEngram(context: Context, model: File, expected
     val job = coroutineContext[Job]
     val active = { job?.isActive != false }
     val fd = Os.open(model.absolutePath, OsConstants.O_RDONLY or OsConstants.O_NOFOLLOW or OsConstants.O_CLOEXEC or OsConstants.O_NONBLOCK, 0)
+    try {
     FileInputStream(fd).use { input ->
         require(LocalFileIdentity.descriptor(fd) == expected && LocalFileIdentity.capture(model) == expected) { "Selected model changed. Select again." }
         val picked = context.contentResolver.openFileDescriptor(uri, "r") ?: error("Unable to open selected .keng file.")
@@ -510,6 +513,11 @@ internal suspend fun stageExplicitEngram(context: Context, model: File, expected
                 require(LocalFileIdentity.capture(model) == expected) { "Selected model changed. Select again." }
                 ExplicitEngramFiles(lease, modelCopy, sideCopy, LocalFileIdentity.capture(modelCopy), LocalFileIdentity.capture(sideCopy)).also { completed = it }
             } catch (t: Throwable) { lease.remove(); throw t }
+        }
+    }
+    } finally {
+        if (fd.valid()) {
+            try { Os.close(fd) } catch (_: ErrnoException) {}
         }
     }
     } } catch (t: Throwable) { completed?.remove(); throw t }

@@ -125,7 +125,6 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          ref: ${{ needs.resolve-oci-publish.outputs.source_sha }}
           fetch-depth: 0
 
       - name: Build, smoke-test, and push target to GHCR

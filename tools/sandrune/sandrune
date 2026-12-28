@@ -3340,6 +3340,8 @@ def cmd_serve(args):
         return
     dev_sel = validate_device_arg(getattr(args, "device", "auto"))
     if getattr(args, "router", False):
+        if getattr(args, "engram", None):
+            _die("--engram cannot be combined with --router")
         _serve_router_mode(args, dev_sel)
         return
     if not args.model:

@@ -60,6 +60,9 @@ class KengModelBinding(unittest.TestCase):
                 self.assertIn(str(intended.with_suffix(".keng")), explicit.stdout)
                 self.assertNotIn("KYANITE_ENGRAM_PATH=", explicit.stdout)
                 self.assertNotIn("--engram", implicit.stdout)
+                router_engram = ts.run_cli(["serve", "--router", "--engram", str(intended.with_suffix(".keng"))], env=env)
+                self.assertNotEqual(router_engram.returncode, 0)
+                self.assertIn("--engram cannot be combined with --router", router_engram.stderr + router_engram.stdout)
             sibling = different.with_suffix(".keng")
             for variant in ("absent", "symlink", "corrupt"):
                 with self.subTest(sidecar=variant):

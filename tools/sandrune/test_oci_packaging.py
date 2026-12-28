@@ -64,7 +64,7 @@ class TestOciPackaging(unittest.TestCase):
         self.assertEqual(publish["permissions"], {"contents": "read", "packages": "write"})
         self.assertNotIn("pull_request", publish["if"])
         checkout = next(step for step in publish["steps"] if step.get("uses", "").startswith("actions/checkout@"))
-        self.assertEqual(checkout["with"]["ref"], "${{ needs.resolve-oci-publish.outputs.source_sha }}")
+        self.assertNotIn("ref", checkout.get("with", {}))
         push = next(step for step in publish["steps"] if "docker push" in step.get("run", ""))
         self.assertNotEqual(push.get("continue-on-error"), "true")
         commands = [line.strip() for line in push["run"].splitlines() if line.strip()]

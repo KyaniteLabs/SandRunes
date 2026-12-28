@@ -41,7 +41,13 @@ class TestPreflightMutations(unittest.TestCase):
 
     def test_private_fleet_leaks_and_readme_and_diff_gates(self) -> None:
         mock_token = "sample-forbidden-marker"
+        mock_sub = "marker"
+        mock_alias = "h9"
+        mock_bigram = "mock box"
         mock_digest = self.pf._token_digest(mock_token)
+        mock_sub_digest = self.pf._token_digest(mock_sub)
+        mock_alias_digest = self.pf._token_digest(mock_alias)
+        mock_bigram_digest = self.pf._token_digest(mock_bigram)
         for rel, token in (
             ("docs/sandrune/SAMPLE.md", "/" + "home/" + "customuser/sample"),
             ("src/models/demo.cpp", "world" + "_b"),
@@ -51,6 +57,9 @@ class TestPreflightMutations(unittest.TestCase):
             ("src/demo.cpp", "192.168." + "10.20"),
             ("common/demo.cpp", mock_token),
             ("docs/sandrune/SAMPLE.md", mock_token + ".service"),
+            ("common/sub.cpp", "foo-" + mock_sub + "-bar"),
+            ("common/alias.cpp", mock_alias + ":~/work"),
+            ("common/bigram.cpp", "run on " + mock_bigram + " now"),
         ):
             with self.subTest(rel=rel, token=token), tempfile.TemporaryDirectory() as td:
                 root = Path(td)
@@ -62,11 +71,16 @@ class TestPreflightMutations(unittest.TestCase):
                 with (
                     mock.patch.object(self.pf, "REPO", root),
                     mock.patch.object(self.pf, "PUBLIC_DOCS", pub),
-                    mock.patch.object(self.pf, "_PRIVATE_TOKEN_DIGESTS", frozenset({mock_digest})),
+                    mock.patch.object(self.pf, "_PRIVATE_TOKEN_DIGESTS", frozenset({mock_digest, mock_sub_digest})),
+                    mock.patch.object(self.pf, "_PRIVATE_ALIAS_DIGESTS", frozenset({mock_alias_digest})),
+                    mock.patch.object(self.pf, "_PRIVATE_BIGRAM_DIGESTS", frozenset({mock_bigram_digest})),
                     mock.patch.object(self.pf, "run", return_value=mock.Mock(returncode=0, stdout=f"{rel}\n", stderr="")),
                 ):
                     self.pf.check_world_b_fleet_leaks(errors)
-                self.assertTrue(errors, f"expected fleet leak gate to fail on {rel}: {token}")
+                self.assertTrue(errors, f"expected fleet leak gate to fail on {rel}")
+                joined = "\n".join(errors)
+                self.assertIn("private-leak-gate", joined)
+                self.assertNotIn(token, joined, f"leak gate output must redact matched text: {joined}")
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

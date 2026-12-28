@@ -102,8 +102,6 @@ jobs:
             ext: zip
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          ref: ${{ needs.resolve-release.outputs.source_sha }}
       - name: Confirm immutable source checkout
         shell: bash
         run: test "$(git rev-parse HEAD)" = "$RELEASE_SOURCE_SHA"
@@ -333,8 +331,6 @@ jobs:
           apt-get install -y --no-install-recommends cmake ninja-build build-essential pkg-config libssl-dev python3 git ca-certificates curl
 
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          ref: ${{ needs.resolve-release.outputs.source_sha }}
       - name: Confirm immutable source checkout
         shell: bash
         run: test "$(git rev-parse HEAD)" = "$RELEASE_SOURCE_SHA"
@@ -446,8 +442,6 @@ jobs:
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          ref: ${{ needs.resolve-release.outputs.source_sha }}
       - name: Confirm immutable source checkout
         shell: bash
         run: test "$(git rev-parse HEAD)" = "$RELEASE_SOURCE_SHA"
@@ -565,8 +559,6 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          ref: ${{ needs.resolve-release.outputs.source_sha }}
       - name: Confirm immutable source checkout
         shell: bash
         run: test "$(git rev-parse HEAD)" = "$RELEASE_SOURCE_SHA"
@@ -581,6 +573,7 @@ jobs:
         uses: gradle/actions/setup-gradle@017a9effdb900e5b5b2fddfb590a105619dca3c3 # v4.4.2
         with:
           gradle-version: "9.6.0"
+          cache-disabled: true
 
       - name: Install host Vulkan shader compiler for Android cross-compile
         run: |
@@ -661,8 +654,6 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          ref: ${{ needs.resolve-release.outputs.source_sha }}
       - name: Confirm immutable source checkout
         shell: bash
         run: test "$(git rev-parse HEAD)" = "$RELEASE_SOURCE_SHA"
@@ -718,8 +709,6 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          ref: ${{ needs.resolve-release.outputs.source_sha }}
       - name: Confirm immutable source checkout
         shell: bash
         run: test "$(git rev-parse HEAD)" = "$RELEASE_SOURCE_SHA"
@@ -788,7 +777,6 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          ref: ${{ needs.resolve-release.outputs.source_sha }}
           fetch-depth: 0
           path: release-source
       - name: Download all 12 target artifacts
