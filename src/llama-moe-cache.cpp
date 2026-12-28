@@ -187,7 +187,8 @@ struct llama_moe_cache::impl {
         for (size_t il = 0; il < model.layers.size(); ++il) {
             std::vector<llama_moe_cache_scales> scales;
             auto experts = llama_moe_cache_layer_experts(model.layers[il], &model.w_scales, &scales);
-            if (experts.empty() || !std::all_of(experts.begin(), experts.end(), llama_moe_cache_is_host_weight)) {
+            if (experts.empty() || !std::all_of(experts.begin(), experts.end(), llama_moe_cache_is_host_weight) ||
+                    std::any_of(experts.begin(), experts.end(), [&](const ggml_tensor * t) { return model.fitq2_weights.count(t) != 0; })) {
                 continue;
             }
             std::vector<std::array<int64_t, LLAMA_MOE_CACHE_SCALE_COUNT>> scale_rows(experts.size(), { 0, 0 });

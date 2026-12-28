@@ -7,13 +7,14 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <chrono>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
-#include <fstream>
+#include <fcntl.h>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -21,6 +22,7 @@
 #include <string>
 #include <sys/stat.h>
 #include <thread>
+#include <unistd.h>
 #include <unordered_map>
 #include <vector>
 
@@ -181,12 +183,13 @@ struct MemInfoSnapshot {
     uint64_t avail_mib() const { return mem_available_kib / 1024u; }
 };
 
-bool parse_meminfo_kib(const std::string& line, const char* key, uint64_t& out) {
+bool parse_meminfo_kib(const char* line, size_t line_len, const char* key, uint64_t& out) {
     const size_t klen = std::strlen(key);
-    if (line.size() <= klen || line.compare(0, klen, key) != 0) return false;
-    const char* p = line.c_str() + klen;
-    while (*p && std::isspace(static_cast<unsigned char>(*p))) ++p;
-    if (!*p || !std::isdigit(static_cast<unsigned char>(*p))) return false;
+    if (line_len <= klen || std::memcmp(line, key, klen) != 0) return false;
+    const char* p = line + klen;
+    const char* end_line = line + line_len;
+    while (p < end_line && (*p == ' ' || *p == '\t')) ++p;
+    if (p >= end_line || !std::isdigit(static_cast<unsigned char>(*p))) return false;
     errno = 0;
     char* end = nullptr;
     const unsigned long long v = std::strtoull(p, &end, 10);
@@ -196,11 +199,31 @@ bool parse_meminfo_kib(const std::string& line, const char* key, uint64_t& out) 
 }
 
 MemInfoSnapshot read_proc_meminfo() {
+    static std::mutex cache_mu;
+    static std::chrono::steady_clock::time_point cache_ts{};
+    static MemInfoSnapshot cache_val{};
+    const auto now = std::chrono::steady_clock::now();
+    {
+        std::lock_guard<std::mutex> lock(cache_mu);
+        if (cache_val.ok && (now - cache_ts) < std::chrono::milliseconds(250)) return cache_val;
+    }
     MemInfoSnapshot s;
-    std::ifstream ifs("/proc/meminfo");
-    if (!ifs.is_open()) return s;
-    std::string line;
-    const struct {
+    const int fd = ::open("/proc/meminfo", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return s;
+    char buf[4096];
+    size_t total = 0;
+    while (total < sizeof(buf) - 1U) {
+        const ssize_t n = ::read(fd, buf + total, sizeof(buf) - 1U - total);
+        if (n > 0) {
+            total += static_cast<size_t>(n);
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        break;
+    }
+    ::close(fd);
+    buf[total] = '\0';
+    static const struct {
         const char* key;
         uint64_t MemInfoSnapshot::* field;
         bool MemInfoSnapshot::* flag;
@@ -211,17 +234,29 @@ MemInfoSnapshot read_proc_meminfo() {
         { "SwapTotal:", &MemInfoSnapshot::swap_total_kib, nullptr },
         { "SwapFree:", &MemInfoSnapshot::swap_free_kib, nullptr },
     };
-    while (std::getline(ifs, line)) {
+    unsigned found_mask = 0U;
+    for (size_t pos = 0; pos < total && found_mask != 0x1FU;) {
+        const char* line = buf + pos;
+        const char* nl = static_cast<const char*>(std::memchr(line, '\n', total - pos));
+        const size_t line_len = nl ? static_cast<size_t>(nl - line) : (total - pos);
+        pos += line_len + (nl ? 1U : 0U);
         uint64_t v = 0;
-        for (const auto& f : fields) {
-            if (parse_meminfo_kib(line, f.key, v)) {
-                s.*(f.field) = v;
-                if (f.flag) s.*(f.flag) = true;
+        for (size_t i = 0; i < 5U; ++i) {
+            if ((found_mask & (1U << i)) != 0U) continue;
+            if (parse_meminfo_kib(line, line_len, fields[i].key, v)) {
+                s.*(fields[i].field) = v;
+                if (fields[i].flag) s.*(fields[i].flag) = true;
+                found_mask |= (1U << i);
                 break;
             }
         }
     }
     if (!s.has_mem_available && s.mem_free_kib > 0) s.mem_available_kib = s.mem_free_kib;
+    if (s.ok) {
+        std::lock_guard<std::mutex> lock(cache_mu);
+        cache_val = s;
+        cache_ts = now;
+    }
     return s;
 }
 
@@ -558,10 +593,12 @@ Java_tech_kyanitelabs_sandrune_SandruneEngine_nativeGenerate(
         int32_t n_pos = 0;
         const int32_t total_prompt = static_cast<int32_t>(prompt_tokens.size());
         if (reuse) {
-            if (!previous.empty() && previous.size() < prompt_tokens.size() &&
-                std::equal(previous.begin(), previous.end(), prompt_tokens.begin()) &&
-                llama_memory_seq_pos_max(kv_mem, 0) == static_cast<llama_pos>(previous.size() - 1)) {
-                n_pos = static_cast<int32_t>(previous.size());
+            const size_t lcp = sandrune_mobile_lcp_reuse(previous.data(), previous.size(), prompt_tokens.data(), prompt_tokens.size());
+            const llama_pos pmin = (lcp > 0U) ? llama_memory_seq_pos_min(kv_mem, 0) : -1;
+            const llama_pos pmax = (lcp > 0U) ? llama_memory_seq_pos_max(kv_mem, 0) : -1;
+            if (lcp > 0U && pmin == 0 && pmax >= static_cast<llama_pos>(lcp - 1U) &&
+                (pmax == static_cast<llama_pos>(lcp - 1U) || llama_memory_seq_rm(kv_mem, 0, static_cast<llama_pos>(lcp), -1))) {
+                n_pos = static_cast<int32_t>(lcp);
             } else {
                 llama_memory_clear(kv_mem, true);
             }
@@ -598,6 +635,7 @@ Java_tech_kyanitelabs_sandrune_SandruneEngine_nativeGenerate(
 
         std::string generated;
         const int32_t max_steps = std::min<int32_t>(static_cast<int32_t>(maxTokens), session->n_ctx - n_pos);
+        generated.reserve(std::min<size_t>(static_cast<size_t>(max_steps) * 4U, 65536U));
         for (int32_t step = 0; step < max_steps; ++step) {
             const llama_token tok = llama_sampler_sample(session->sampler.get(), ctx, -1);
             if (llama_vocab_is_eog(vocab, tok)) break;

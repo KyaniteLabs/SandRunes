@@ -614,7 +614,7 @@ void llm_graph_input_rs::set_input_rep(const llama_memory_recurrent_context * mc
         const int64_t n_rep = mctx->get_rs_rep(s);
         GGML_ASSERT(n_rep <= n_pend);
 
-        reps[s] = n_rep;
+        reps[s] = n_rep * n_rep_stride;
 
         // the conv history is [window | pending]: the window after the kept tokens
         for (int64_t c = 0; c < n_conv; ++c) {
@@ -1943,17 +1943,46 @@ ggml_tensor * llm_graph_context::build_cvec(
     return cvec->apply_to(ctx0, cur, il);
 }
 
+static const ggml_tensor * unwrap_row_slice_view(const ggml_tensor * w) {
+    if (w != nullptr && w->op == GGML_OP_VIEW && w->view_src != nullptr &&
+        w->type == w->view_src->type &&
+        w->ne[0] == w->view_src->ne[0] && w->ne[2] == 1 && w->ne[3] == 1 &&
+        w->view_src->ne[2] == 1 && w->view_src->ne[3] == 1 &&
+        w->nb[0] == w->view_src->nb[0] &&
+        w->nb[1] == w->view_src->nb[1] &&
+        ((w->nb[1] == 0 && w->view_offs == 0) ||
+         (w->nb[1] > 0 && w->view_offs % w->nb[1] == 0))) {
+        return w->view_src;
+    }
+    return w;
+}
+
+static ggml_tensor * unwrap_row_slice_view(ggml_tensor * w) {
+    return const_cast<ggml_tensor *>(unwrap_row_slice_view(const_cast<const ggml_tensor *>(w)));
+}
+
 ggml_tensor * llm_graph_context::build_hadamard_input(
           ggml_tensor * w,
           ggml_tensor * cur) const {
-    if (!hdmd) {
+    const ggml_tensor * w_base = unwrap_row_slice_view(w);
+    auto find_rot = [&](const llama_hadamard * h) -> const typename decltype(h->rot)::mapped_type * {
+        if (!h) {
+            return nullptr;
+        }
+        auto it = h->rot.find(w);
+        if (it == h->rot.end() && w_base != w) {
+            it = h->rot.find(w_base);
+        }
+        return it != h->rot.end() ? &it->second : nullptr;
+    };
+    const auto * tp = find_rot(hdmd);
+    if (!tp && cparams.ctx_other) {
+        tp = find_rot(&llama_get_model(cparams.ctx_other)->hdmd);
+    }
+    if (!tp) {
         return cur;
     }
-    const auto it = hdmd->rot.find(w);
-    if (it == hdmd->rot.end()) {
-        return cur;
-    }
-    const auto & t = it->second;
+    const auto & t = *tp;
     if (ggml_tensor * x = res->get_hdmd_input(cur, t)) {
         return x;
     }
@@ -2006,19 +2035,58 @@ ggml_tensor * llm_graph_context::build_rope_indexer(ggml_tensor * cur, ggml_tens
 }
 
 ggml_tensor * llm_graph_context::get_weight_scale(const ggml_tensor * w) const {
-    ggml_tensor * s = w_scales ? w_scales->get(w) : nullptr;
-    // weights shared from the target model
+    const ggml_tensor * w_base = unwrap_row_slice_view(w);
+    bool from_base = false;
+    bool from_view_src = false;
+    ggml_tensor * s = w_scales ? w_scales->get_exact(w) : nullptr;
     if (s == nullptr && cparams.ctx_other) {
-        s = llama_get_model(cparams.ctx_other)->w_scales.get(w);
+        s = llama_get_model(cparams.ctx_other)->w_scales.get_exact(w);
+    }
+    if (s == nullptr && w_base != w) {
+        s = w_scales ? w_scales->get_exact(w_base) : nullptr;
+        if (s == nullptr && cparams.ctx_other) {
+            s = llama_get_model(cparams.ctx_other)->w_scales.get_exact(w_base);
+        }
+        from_base = (s != nullptr);
+    } else if (s == nullptr && w != nullptr && w->view_src != nullptr) {
+        s = w_scales ? w_scales->get_exact(w->view_src) : nullptr;
+        if (s == nullptr && cparams.ctx_other) {
+            s = llama_get_model(cparams.ctx_other)->w_scales.get_exact(w->view_src);
+        }
+        from_view_src = (s != nullptr);
+    }
+    if (s != nullptr && from_base && !ggml_is_scalar(s)) {
+        if (ggml_is_vector(s) && ggml_blck_size(s->type) == 1 &&
+            s->ne[0] == w_base->ne[1] && w->nb[1] > 0) {
+            const size_t row_off = (size_t) (w->view_offs / w->nb[1]);
+            if (row_off <= (size_t) s->ne[0] && (size_t) w->ne[1] <= (size_t) s->ne[0] - row_off) {
+                return ggml_view_1d(ctx0, s, w->ne[1], row_off * s->nb[0]);
+            }
+        }
+        // Only scalar or matching per-row vector scales are supported for views of a weight.
+        GGML_ASSERT(ggml_is_scalar(s));
+    } else if (s != nullptr && from_view_src) {
+        // Non-row-slice views (e.g. 3D slices or reshapes) can only inherit scalar scales.
+        GGML_ASSERT(ggml_is_scalar(s));
     }
     return s;
 }
 
 ggml_tensor * llm_graph_context::get_input_scale(const ggml_tensor * w) const {
-    ggml_tensor * s = w_scales ? w_scales->get_input(w) : nullptr;
-    // weights shared from the target model
+    bool from_view_src = false;
+    ggml_tensor * s = w_scales ? w_scales->get_input_exact(w) : nullptr;
     if (s == nullptr && cparams.ctx_other) {
-        s = llama_get_model(cparams.ctx_other)->w_scales.get_input(w);
+        s = llama_get_model(cparams.ctx_other)->w_scales.get_input_exact(w);
+    }
+    if (s == nullptr && w != nullptr && w->view_src != nullptr) {
+        s = w_scales ? w_scales->get_input_exact(w->view_src) : nullptr;
+        if (s == nullptr && cparams.ctx_other) {
+            s = llama_get_model(cparams.ctx_other)->w_scales.get_input_exact(w->view_src);
+        }
+        from_view_src = (s != nullptr);
+    }
+    if (from_view_src) {
+        GGML_ASSERT(s == nullptr || ggml_is_scalar(s));
     }
     return s;
 }
@@ -2044,13 +2112,7 @@ ggml_tensor * llm_graph_context::build_lora_mm(
     if (can_cap_target_lm_head(w)) {
         vocab_cap = target_vocab_cap(n_vocab_full);
     } else if (can_cap_draft_lm_head(w)) {
-        vocab_cap = draft_vocab_cap(n_vocab_full);
-        if (vocab_cap == 0 && n_vocab_full > 32768) {
-            const char * vs_env = std::getenv("SANDRUNE_VOCAB_SHORTLIST");
-            if (vs_env != nullptr && vs_env[0] == '1' && vs_env[1] == '\0') {
-                vocab_cap = 32768;
-            }
-        }
+        vocab_cap = draft_vocab_cap(n_vocab_full, 256, true);
         is_draft_cap = vocab_cap > 0;
     }
 
@@ -2091,36 +2153,84 @@ ggml_tensor * llm_graph_context::build_lora_mm(
         }
     }
 
-    ggml_tensor * res = ggml_mul_mat_ext(ctx0, w_mm, cur_mm, get_weight_scale(w), get_input_scale(w));
+    ggml_tensor * res = nullptr;
+    if (const llama_fitq2_weight * fw = find_fitq2_weight(w)) {
+        ggml_tensor * cur_f = cur_mm;
+        if (cur_f->type != GGML_TYPE_F32) {
+            cur_f = ggml_cast(ctx0, cur_f, GGML_TYPE_F32);
+        }
+        if (!ggml_is_contiguous(cur_f)) {
+            cur_f = ggml_cont(ctx0, cur_f);
+        }
+        ggml_tensor * args[GGML_MAX_SRC] = {};
+        int n_args = 0;
+        args[n_args++] = fw->streams;
+        args[n_args++] = cur_f;
+        args[n_args++] = fw->s_row;
+        int32_t flags = 0;
+        if (fw->sign_in != nullptr) {
+            args[n_args++] = fw->sign_in;
+            flags |= 2;
+        }
+        if (fw->out_signs != nullptr) {
+            args[n_args++] = fw->out_signs;
+            flags |= 4;
+        }
+        res = ggml_custom_4d(
+                ctx0, GGML_TYPE_F32, w->ne[1], cur_f->ne[1], cur_f->ne[2], cur_f->ne[3],
+                args, n_args, NULL, GGML_N_TASKS_MAX, (void *) "ggml_internal_fitq2_mul_mat");
+        res->op_params[GGML_INTERNAL_OP_PARAMS + 0] = fw->code_idx;
+        res->op_params[GGML_INTERNAL_OP_PARAMS + 1] = fw->rot_in;
+        res->op_params[GGML_INTERNAL_OP_PARAMS + 2] = fw->rot_out;
+        res->op_params[GGML_INTERNAL_OP_PARAMS + 3] = fw->a8_block_size;
+        res->op_params[GGML_INTERNAL_OP_PARAMS + 4] = (int32_t) fw->unit_u32;
+        res->op_params[GGML_INTERNAL_OP_PARAMS + 5] = flags;
+    } else {
+        GGML_ASSERT(w_mm->view_src == nullptr || find_fitq2_weight(w_mm->view_src) == nullptr);
+        res = ggml_mul_mat_ext(ctx0, w_mm, cur_mm, get_weight_scale(w), get_input_scale(w));
 
-    if (w->type == GGML_TYPE_NVFP4) {
-        ggml_prec_set_acc(res, GGML_PREC_BF16);
+        if (w->type == GGML_TYPE_NVFP4) {
+            ggml_prec_set_acc(res, GGML_PREC_BF16);
+        }
+
+        if (!prec_policy.apply(res, w) && cparams.ctx_other) {
+            llama_get_model(cparams.ctx_other)->prec_policy.apply(res, w);
+        }
     }
-
-    prec_policy.apply(res, w);
 
     if (w_tail_view != nullptr) {
         ggml_tensor * tail_res = ggml_mul_mat_ext(ctx0, w_tail_view, cur_mm, get_weight_scale(w), get_input_scale(w));
         if (w->type == GGML_TYPE_NVFP4) {
             ggml_prec_set_acc(tail_res, GGML_PREC_BF16);
         }
-        prec_policy.apply(tail_res, w);
+        if (!prec_policy.apply(tail_res, w) && cparams.ctx_other) {
+            llama_get_model(cparams.ctx_other)->prec_policy.apply(tail_res, w);
+        }
         target_lm_head_tail_start = tail_start;
         target_lm_head_res        = res;
         target_lm_head_tail       = tail_res;
     }
 
+    ggml_tensor * w_base = unwrap_row_slice_view(w);
     for (const auto & lora : *loras) {
-        llama_adapter_lora_weight * lw = lora.first->get_weight(w);
+        llama_adapter_lora_weight * lw = lora.first->get_weight(w_base);
         if (lw == nullptr) {
             continue;
         }
 
         const float adapter_scale = lora.second;
         const float scale = lw->get_scale(lora.first->alpha, adapter_scale);
+        ggml_tensor * lw_b = lw->b;
+        if (w_base != w && lw_b != nullptr && lw_b->ne[1] == w_base->ne[1] && w->nb[1] > 0) {
+            const size_t row_off = (size_t) (w->view_offs / w->nb[1]);
+            if (row_off <= (size_t) lw_b->ne[1] && (size_t) w->ne[1] <= (size_t) lw_b->ne[1] - row_off) {
+                lw_b = ggml_view_2d(ctx0, lw_b, lw_b->ne[0], w->ne[1], lw_b->nb[1],
+                        row_off * lw_b->nb[1]);
+            }
+        }
 
         ggml_tensor * ab_cur = ggml_mul_mat(
-                ctx0, lw->b,
+                ctx0, lw_b,
                 ggml_mul_mat(ctx0, lw->a, cur)
                 );
 
@@ -2134,24 +2244,57 @@ ggml_tensor * llm_graph_context::build_lora_mm(
 // SP-09: floor shared with the DFlash selector path so a cap never starves top-k drafting.
 static constexpr int64_t kDraftVocabCapMin = 256;
 
-int64_t llm_graph_context::draft_vocab_cap(int64_t n_vocab_full) {
+int64_t llm_graph_context::draft_vocab_cap(
+        int64_t n_vocab_full,
+        int64_t min_cap,
+        bool    allow_shortlist_fallback) {
+    const int64_t floor_cap = std::max<int64_t>(kDraftVocabCapMin, min_cap);
     const char * env = std::getenv("SANDRUNE_DRAFT_VOCAB_LIMIT");
-    if (env == nullptr || env[0] == '\0') {
-        return 0;
-    }
-    char * endp = nullptr;
-    errno = 0;
-    const long long parsed = std::strtoll(env, &endp, 10);
-    if (endp == env || *endp != '\0' || errno != 0 || parsed < kDraftVocabCapMin || parsed >= n_vocab_full) {
-        static bool warned = false;
-        if (!warned) {
-            warned = true;
-            LLAMA_LOG_WARN("%s: ignoring SANDRUNE_DRAFT_VOCAB_LIMIT '%s' (expected %lld <= cap < %lld); full draft vocab\n",
-                    __func__, env, (long long) kDraftVocabCapMin, (long long) n_vocab_full);
+    if (env != nullptr && env[0] != '\0') {
+        bool all_digits = true;
+        for (const char * p = env; *p != '\0'; ++p) {
+            if (*p < '0' || *p > '9') {
+                all_digits = false;
+                break;
+            }
         }
-        return 0;
+        char * endp = nullptr;
+        errno = 0;
+        const long long parsed = all_digits ? std::strtoll(env, &endp, 10) : 0;
+        if (!all_digits || endp == env || *endp != '\0' || errno != 0 || parsed < floor_cap || parsed >= n_vocab_full) {
+            static std::atomic<bool> warned{false};
+            bool expected = false;
+            if (warned.compare_exchange_strong(expected, true, std::memory_order_relaxed)) {
+                LLAMA_LOG_WARN("%s: ignoring SANDRUNE_DRAFT_VOCAB_LIMIT '%s' (expected %lld <= cap < %lld); full draft vocab\n",
+                        __func__, env, (long long) floor_cap, (long long) n_vocab_full);
+            }
+            return 0;
+        }
+        return (int64_t) parsed;
     }
-    return (int64_t) parsed;
+    if (allow_shortlist_fallback && n_vocab_full > 32768 && 32768 >= floor_cap) {
+        const char * vs_env = std::getenv("SANDRUNE_VOCAB_SHORTLIST");
+        if (vs_env != nullptr && vs_env[0] == '1' && vs_env[1] == '\0') {
+            return 32768;
+        }
+    }
+    return 0;
+}
+
+const llama_fitq2_weight * llm_graph_context::find_fitq2_weight(const ggml_tensor * w) const {
+    if (w == nullptr) {
+        return nullptr;
+    }
+    if (auto it = model.fitq2_weights.find(const_cast<ggml_tensor *>(w)); it != model.fitq2_weights.end()) {
+        return &it->second;
+    }
+    if (cparams.ctx_other != nullptr) {
+        const auto & other_map = llama_get_model(cparams.ctx_other)->fitq2_weights;
+        if (auto it = other_map.find(const_cast<ggml_tensor *>(w)); it != other_map.end()) {
+            return &it->second;
+        }
+    }
+    return nullptr;
 }
 
 ggml_tensor * llm_graph_context::build_draft_lm_head(
@@ -2159,7 +2302,7 @@ ggml_tensor * llm_graph_context::build_draft_lm_head(
           ggml_tensor * cur,
           int64_t       vocab_cap) const {
     const int64_t n_vocab_full = output->ne[1];
-    if (vocab_cap <= 0 || vocab_cap >= n_vocab_full) {
+    if (vocab_cap <= 0 || vocab_cap >= n_vocab_full || find_fitq2_weight(output) != nullptr) {
         return build_lora_mm(output, cur);
     }
 
@@ -2357,6 +2500,9 @@ bool llm_graph_context::can_cap_target_lm_head(ggml_tensor * w) const {
     if (model.d2t != nullptr || model.output_b != nullptr || kloop_probe_masked) {
         return false;
     }
+    if (find_fitq2_weight(w) != nullptr) {
+        return false;
+    }
     if (cparams.is_draft || cparams.ctx_other != nullptr) {
         return false;
     }
@@ -2395,6 +2541,9 @@ bool llm_graph_context::can_cap_draft_lm_head(ggml_tensor * w) const {
         return false;
     }
     if (model.d2t != nullptr || model.output_b != nullptr || kloop_probe_masked) {
+        return false;
+    }
+    if (find_fitq2_weight(w) != nullptr) {
         return false;
     }
     if (!cparams.is_draft && cparams.ctx_other == nullptr) {
@@ -2514,19 +2663,60 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
     ggml_tensor * x_s = get_input_scale(w);
     // as in build_lora_mm: the folded weight reads the transformed input, the LoRA delta reads `cur`
     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
-    // the experts in the MoE cache are selected by their slots
-    ggml_tensor * res = slots == nullptr ?
-        ggml_mul_mat_id_ext(ctx0, w, cur_mm, ids, w_s, x_s) :
-        ggml_mul_mat_id_ext(ctx0, cached ? moe_cache->get_experts(w, il) : w, cur_mm, slots,
-            w_s ? (cached ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_WEIGHT, il) : w_s) : nullptr,
-            x_s ? (cached ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_INPUT,  il) : x_s) : nullptr);
+    ggml_tensor * res = nullptr;
+    if (const llama_fitq2_weight * fw = find_fitq2_weight(w)) {
+        GGML_ASSERT(!(slots != nullptr && cached));
+        ggml_tensor * cur_f = cur_mm;
+        if (cur_f->type != GGML_TYPE_F32) {
+            cur_f = ggml_cast(ctx0, cur_f, GGML_TYPE_F32);
+        }
+        if (!ggml_is_contiguous(cur_f)) {
+            cur_f = ggml_cont(ctx0, cur_f);
+        }
+        ggml_tensor * ids_f = slots != nullptr ? slots : ids;
+        if (!ggml_is_contiguous(ids_f)) {
+            ids_f = ggml_cont(ctx0, ids_f);
+        }
+        ggml_tensor * args[GGML_MAX_SRC] = {};
+        int n_args = 0;
+        args[n_args++] = fw->streams;
+        args[n_args++] = cur_f;
+        args[n_args++] = fw->s_row;
+        args[n_args++] = ids_f;
+        int32_t flags = 1;
+        if (fw->sign_in != nullptr) {
+            args[n_args++] = fw->sign_in;
+            flags |= 2;
+        }
+        if (fw->out_signs != nullptr) {
+            args[n_args++] = fw->out_signs;
+            flags |= 4;
+        }
+        res = ggml_custom_4d(
+                ctx0, GGML_TYPE_F32, w->ne[1], ids_f->ne[0], ids_f->ne[1], 1,
+                args, n_args, NULL, GGML_N_TASKS_MAX, (void *) "ggml_internal_fitq2_mul_mat_id");
+        res->op_params[GGML_INTERNAL_OP_PARAMS + 0] = fw->code_idx;
+        res->op_params[GGML_INTERNAL_OP_PARAMS + 1] = fw->rot_in;
+        res->op_params[GGML_INTERNAL_OP_PARAMS + 2] = fw->rot_out;
+        res->op_params[GGML_INTERNAL_OP_PARAMS + 3] = fw->a8_block_size;
+        res->op_params[GGML_INTERNAL_OP_PARAMS + 4] = (int32_t) fw->unit_u32;
+        res->op_params[GGML_INTERNAL_OP_PARAMS + 5] = flags;
+    } else {
+        GGML_ASSERT(w->view_src == nullptr || find_fitq2_weight(w->view_src) == nullptr);
+        // the experts in the MoE cache are selected by their slots
+        res = slots == nullptr ?
+            ggml_mul_mat_id_ext(ctx0, w, cur_mm, ids, w_s, x_s) :
+            ggml_mul_mat_id_ext(ctx0, cached ? moe_cache->get_experts(w, il) : w, cur_mm, slots,
+                w_s ? (cached ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_WEIGHT, il) : w_s) : nullptr,
+                x_s ? (cached ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_INPUT,  il) : x_s) : nullptr);
 
-    if (w->type == GGML_TYPE_NVFP4) {
-        ggml_prec_set_acc(res, GGML_PREC_BF16);
+        if (w->type == GGML_TYPE_NVFP4) {
+            ggml_prec_set_acc(res, GGML_PREC_BF16);
+        }
+
+        // after the NVFP4 default, so that the policy can request a higher precision
+        prec_policy.apply(res, w);
     }
-
-    // after the NVFP4 default, so that the policy can request a higher precision
-    prec_policy.apply(res, w);
 
     for (const auto & lora : *loras) {
         llama_adapter_lora_weight * lw = lora.first->get_weight(w);
@@ -2716,6 +2906,13 @@ llm_graph_qkv llm_graph_context::build_qkv(
 }
 
 
+static ggml_tensor * build_relu_clamp(ggml_context * ctx, ggml_tensor * x, float limit) {
+    if (limit > 0.0f) {
+        x = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, x, 1.0f/limit)), limit);
+    }
+    return ggml_relu(ctx, x);
+}
+
 ggml_tensor * llm_graph_context::build_ffn(
          ggml_tensor * cur,
          ggml_tensor * up,
@@ -2829,7 +3026,7 @@ ggml_tensor * llm_graph_context::build_ffn(
             } break;
         case LLM_FFN_RELU_SQR:
             {
-                cur = ggml_relu(ctx0, cur);
+                cur = build_relu_clamp(ctx0, cur, hparams.relu_clamp);
                 cb(cur, "ffn_relu", il);
 
                 cur = ggml_sqr(ctx0, cur);
@@ -3023,7 +3220,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // leave probs unbiased as it's later used to get expert weights
     ggml_tensor * selection_probs = probs;
     if (exp_probs_b != nullptr) {
-        selection_probs = ggml_add(ctx0, probs, exp_probs_b);
+        selection_probs = ggml_add(ctx0, hparams.router_bias_on_logits ? logits : probs, exp_probs_b);
         cb(selection_probs, "ffn_moe_probs_biased", il);
     }
 
@@ -3362,7 +3559,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                     // TODO: add support for gated squared relu
                     GGML_ABORT("fatal error: gated squared relu not implemented");
                 } else {
-                    cur = ggml_relu(ctx0, cur);
+                    cur = build_relu_clamp(ctx0, cur, hparams.relu_clamp);
                     cur = ggml_sqr(ctx0, cur);
                     cb(cur, "ffn_moe_relu_sqr", il);
                 } break;
@@ -5168,6 +5365,7 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
 
         inp->n_conv = std::max(n_conv_r, n_conv_p);
         inp->n_pend = cparams.n_rs_seq + 1;
+        inp->n_rep_stride = hparams.ssm_householder_count > 0 ? hparams.ssm_householder_count : 1;
 
         inp->rep_cols = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, inp->n_conv, n_seqs);
         ggml_set_input(inp->rep_cols);
@@ -5687,12 +5885,6 @@ void llm_graph_context::build_sampling() const {
         return;
     }
 
-    std::array<ggml_tensor *, 2> outs;
-    outs[0] = res->t_logits;
-
-    auto inp_sampling = std::make_unique<llm_graph_input_sampling>(samplers);
-    res->add_input(std::move(inp_sampling));
-
     std::map<llama_seq_id, std::vector<uint32_t>> sampling_rows;
     uint32_t n_rows = 0;
     for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
@@ -5700,6 +5892,17 @@ void llm_graph_context::build_sampling() const {
             sampling_rows[ubatch.seq_id[i][0]].push_back(n_rows++);
         }
     }
+
+    // Skip padding and dummy sampler chains on zero-output prefill ubatches.
+    if (n_rows == 0) {
+        return;
+    }
+
+    std::array<ggml_tensor *, 2> outs;
+    outs[0] = res->t_logits;
+
+    auto inp_sampling = std::make_unique<llm_graph_input_sampling>(samplers);
+    res->add_input(std::move(inp_sampling));
 
     res->t_sampled.resize(n_rows, nullptr);
     res->t_sampled_probs.resize(n_rows, nullptr);

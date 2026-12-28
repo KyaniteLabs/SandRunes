@@ -47,6 +47,13 @@
 #define KYANITE_ENGRAM_HAS_X86_AVX2_DISPATCH 0
 #endif
 
+#if (defined(__aarch64__) || defined(__ARM_NEON)) && (defined(__GNUC__) || defined(__clang__))
+#include <arm_neon.h>
+#define KYANITE_ENGRAM_HAS_ARM_NEON 1
+#else
+#define KYANITE_ENGRAM_HAS_ARM_NEON 0
+#endif
+
 #if defined(__unix__) || defined(__APPLE__) || defined(__ANDROID__)
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -726,14 +733,32 @@ struct EpochDedupIndexer {
     }
 };
 
+namespace detail {
+
+struct alignas(32) ActBlockQ8_0 {
+    float  d;
+    int8_t qs[32];
+};
+
+struct BatchLayerTile {
+    size_t  m;
+    int64_t t_begin;
+    int64_t t_end;
+};
+
+} // namespace detail
+
 struct PassKVCache {
-    int64_t                   n_tokens = 0;
-    std::vector<int32_t>      hash_ids; // [n_tokens, n_heads]
-    std::vector<uint8_t>      is_dead;  // [n_tokens] (1 if dead, 0 if active)
-    std::vector<float>        shared_emb; // [n_tokens, embed_dim] scratch
-    std::vector<float>        mid_buf;    // [ple_rank] scratch
-    std::vector<LayerKVCache> layers;     // indexed by hooked layer slot `m`
-    EpochDedupIndexer         dedup;      // MO-07 persistent O(1) epoch-stamped dedup state
+    int64_t                           n_tokens = 0;
+    std::vector<int32_t>              hash_ids;   // [n_tokens, n_heads]
+    std::vector<uint8_t>              is_dead;    // [n_tokens] (1 if dead, 0 if active)
+    std::vector<float>                shared_emb; // [n_tokens, embed_dim] scratch
+    std::vector<float>                mid_buf;    // [ple_rank] scratch
+    std::vector<float>                all_mid_buf;
+    std::vector<detail::ActBlockQ8_0> all_mid_q8_buf;
+    std::vector<detail::BatchLayerTile> tiles_buf;
+    std::vector<LayerKVCache>         layers;     // indexed by hooked layer slot `m`
+    EpochDedupIndexer                 dedup;      // MO-07 persistent O(1) epoch-stamped dedup state
 };
 
 // ----------------------------------------------------------------------------
@@ -1007,12 +1032,163 @@ inline bool cpu_has_avx2_fma_f16c() {
 
 #endif // KYANITE_ENGRAM_HAS_X86_AVX2_DISPATCH
 
+#if KYANITE_ENGRAM_HAS_ARM_NEON && defined(__aarch64__)
+
+inline void matvec_4row_f32_neon(
+    const float * __restrict W,
+    const float * __restrict x,
+    float * __restrict       y,
+    int                      M,
+    int                      K
+) {
+    int r = 0;
+    for (; r + 3 < M; r += 4) {
+        const float * w0 = W + (size_t) (r + 0) * (size_t) K;
+        const float * w1 = W + (size_t) (r + 1) * (size_t) K;
+        const float * w2 = W + (size_t) (r + 2) * (size_t) K;
+        const float * w3 = W + (size_t) (r + 3) * (size_t) K;
+        float32x4_t a0 = vdupq_n_f32(0.0f);
+        float32x4_t a1 = vdupq_n_f32(0.0f);
+        float32x4_t a2 = vdupq_n_f32(0.0f);
+        float32x4_t a3 = vdupq_n_f32(0.0f);
+        int j = 0;
+        for (; j + 7 < K; j += 8) {
+            const float32x4_t vx0 = vld1q_f32(x + j);
+            const float32x4_t vx1 = vld1q_f32(x + j + 4);
+            a0 = vfmaq_f32(a0, vld1q_f32(w0 + j), vx0);
+            a1 = vfmaq_f32(a1, vld1q_f32(w1 + j), vx0);
+            a2 = vfmaq_f32(a2, vld1q_f32(w2 + j), vx0);
+            a3 = vfmaq_f32(a3, vld1q_f32(w3 + j), vx0);
+            a0 = vfmaq_f32(a0, vld1q_f32(w0 + j + 4), vx1);
+            a1 = vfmaq_f32(a1, vld1q_f32(w1 + j + 4), vx1);
+            a2 = vfmaq_f32(a2, vld1q_f32(w2 + j + 4), vx1);
+            a3 = vfmaq_f32(a3, vld1q_f32(w3 + j + 4), vx1);
+        }
+        for (; j + 3 < K; j += 4) {
+            const float32x4_t vx = vld1q_f32(x + j);
+            a0 = vfmaq_f32(a0, vld1q_f32(w0 + j), vx);
+            a1 = vfmaq_f32(a1, vld1q_f32(w1 + j), vx);
+            a2 = vfmaq_f32(a2, vld1q_f32(w2 + j), vx);
+            a3 = vfmaq_f32(a3, vld1q_f32(w3 + j), vx);
+        }
+        float s0 = vaddvq_f32(a0);
+        float s1 = vaddvq_f32(a1);
+        float s2 = vaddvq_f32(a2);
+        float s3 = vaddvq_f32(a3);
+        for (; j < K; ++j) {
+            const float xj = x[j];
+            s0 += w0[j] * xj;
+            s1 += w1[j] * xj;
+            s2 += w2[j] * xj;
+            s3 += w3[j] * xj;
+        }
+        y[r + 0] = s0;
+        y[r + 1] = s1;
+        y[r + 2] = s2;
+        y[r + 3] = s3;
+    }
+    for (; r < M; ++r) {
+        const float * w0 = W + (size_t) r * (size_t) K;
+        float32x4_t a0 = vdupq_n_f32(0.0f);
+        int j = 0;
+        for (; j + 3 < K; j += 4) {
+            a0 = vfmaq_f32(a0, vld1q_f32(w0 + j), vld1q_f32(x + j));
+        }
+        float s0 = vaddvq_f32(a0);
+        for (; j < K; ++j) {
+            s0 += w0[j] * x[j];
+        }
+        y[r] = s0;
+    }
+}
+
+#if defined(__ARM_FP16_FORMAT_IEEE)
+inline void matvec_4row_f16_neon(
+    const uint16_t * __restrict W,
+    const float * __restrict    x,
+    float * __restrict          y,
+    int                         M,
+    int                         K,
+    const float * __restrict    lut
+) {
+    int r = 0;
+    for (; r + 3 < M; r += 4) {
+        const uint16_t * w0 = W + (size_t) (r + 0) * (size_t) K;
+        const uint16_t * w1 = W + (size_t) (r + 1) * (size_t) K;
+        const uint16_t * w2 = W + (size_t) (r + 2) * (size_t) K;
+        const uint16_t * w3 = W + (size_t) (r + 3) * (size_t) K;
+        if (r + 7 < M) {
+            __builtin_prefetch(w0 + 4 * K, 0, 1);
+            __builtin_prefetch(w1 + 4 * K, 0, 1);
+            __builtin_prefetch(w2 + 4 * K, 0, 1);
+            __builtin_prefetch(w3 + 4 * K, 0, 1);
+        }
+        float32x4_t a0 = vdupq_n_f32(0.0f);
+        float32x4_t a1 = vdupq_n_f32(0.0f);
+        float32x4_t a2 = vdupq_n_f32(0.0f);
+        float32x4_t a3 = vdupq_n_f32(0.0f);
+        int j = 0;
+        for (; j + 7 < K; j += 8) {
+            const float32x4_t vx0 = vld1q_f32(x + j);
+            const float32x4_t vx1 = vld1q_f32(x + j + 4);
+            const float16x8_t h0 = vreinterpretq_f16_u16(vld1q_u16(w0 + j));
+            const float16x8_t h1 = vreinterpretq_f16_u16(vld1q_u16(w1 + j));
+            const float16x8_t h2 = vreinterpretq_f16_u16(vld1q_u16(w2 + j));
+            const float16x8_t h3 = vreinterpretq_f16_u16(vld1q_u16(w3 + j));
+            a0 = vfmaq_f32(a0, vcvt_f32_f16(vget_low_f16(h0)), vx0);
+            a1 = vfmaq_f32(a1, vcvt_f32_f16(vget_low_f16(h1)), vx0);
+            a2 = vfmaq_f32(a2, vcvt_f32_f16(vget_low_f16(h2)), vx0);
+            a3 = vfmaq_f32(a3, vcvt_f32_f16(vget_low_f16(h3)), vx0);
+            a0 = vfmaq_f32(a0, vcvt_f32_f16(vget_high_f16(h0)), vx1);
+            a1 = vfmaq_f32(a1, vcvt_f32_f16(vget_high_f16(h1)), vx1);
+            a2 = vfmaq_f32(a2, vcvt_f32_f16(vget_high_f16(h2)), vx1);
+            a3 = vfmaq_f32(a3, vcvt_f32_f16(vget_high_f16(h3)), vx1);
+        }
+        float s0 = vaddvq_f32(a0);
+        float s1 = vaddvq_f32(a1);
+        float s2 = vaddvq_f32(a2);
+        float s3 = vaddvq_f32(a3);
+        for (; j < K; ++j) {
+            const float xj = x[j];
+            s0 += lut[w0[j]] * xj;
+            s1 += lut[w1[j]] * xj;
+            s2 += lut[w2[j]] * xj;
+            s3 += lut[w3[j]] * xj;
+        }
+        y[r + 0] = s0;
+        y[r + 1] = s1;
+        y[r + 2] = s2;
+        y[r + 3] = s3;
+    }
+    for (; r < M; ++r) {
+        const uint16_t * w0 = W + (size_t) r * (size_t) K;
+        float32x4_t a0 = vdupq_n_f32(0.0f);
+        int j = 0;
+        for (; j + 7 < K; j += 8) {
+            const float16x8_t h0 = vreinterpretq_f16_u16(vld1q_u16(w0 + j));
+            a0 = vfmaq_f32(a0, vcvt_f32_f16(vget_low_f16(h0)), vld1q_f32(x + j));
+            a0 = vfmaq_f32(a0, vcvt_f32_f16(vget_high_f16(h0)), vld1q_f32(x + j + 4));
+        }
+        float s0 = vaddvq_f32(a0);
+        for (; j < K; ++j) {
+            s0 += lut[w0[j]] * x[j];
+        }
+        y[r] = s0;
+    }
+}
+#endif // __ARM_FP16_FORMAT_IEEE
+
+#endif // KYANITE_ENGRAM_HAS_ARM_NEON && defined(__aarch64__)
+
 inline void matvec_4row_f32(const float * W, const float * x, float * y, int M, int K) {
 #if KYANITE_ENGRAM_HAS_X86_AVX2_DISPATCH
     if (cpu_has_avx2_fma()) {
         matvec_4row_f32_avx2(W, x, y, M, K);
         return;
     }
+#elif KYANITE_ENGRAM_HAS_ARM_NEON && defined(__aarch64__)
+    matvec_4row_f32_neon(W, x, y, M, K);
+    return;
 #endif
     matvec_4row_f32_scalar(W, x, y, M, K);
 }
@@ -1023,18 +1199,38 @@ inline void matvec_4row_f16(const uint16_t * W, const float * x, float * y, int 
         matvec_4row_f16_avx2_f16c(W, x, y, M, K, lut);
         return;
     }
+#elif KYANITE_ENGRAM_HAS_ARM_NEON && defined(__aarch64__) && defined(__ARM_FP16_FORMAT_IEEE)
+    matvec_4row_f16_neon(W, x, y, M, K, lut);
+    return;
 #endif
     matvec_4row_f16_scalar(W, x, y, M, K, lut);
 }
 
-struct alignas(32) ActBlockQ8_0 {
-    float  d;
-    int8_t qs[32];
-};
-
 inline void quantize_act_q8_0(const float * __restrict x, ActBlockQ8_0 * __restrict out, int n_blocks) {
     for (int b = 0; b < n_blocks; ++b) {
         const float * xb = x + (size_t) b * 32u;
+#if KYANITE_ENGRAM_HAS_ARM_NEON && defined(__aarch64__)
+        float32x4_t vm0 = vabsq_f32(vld1q_f32(xb + 0));
+        float32x4_t vm1 = vabsq_f32(vld1q_f32(xb + 4));
+        for (int j = 8; j < 32; j += 8) {
+            vm0 = vmaxq_f32(vm0, vabsq_f32(vld1q_f32(xb + j)));
+            vm1 = vmaxq_f32(vm1, vabsq_f32(vld1q_f32(xb + j + 4)));
+        }
+        const float amax = vmaxvq_f32(vmaxq_f32(vm0, vm1));
+        const float d    = (amax > 1e-8f * 127.0f) ? (amax / 127.0f) : 1e-8f;
+        const float inv  = 1.0f / d;
+        out[b].d = d;
+        const int32x4_t v_lo = vdupq_n_s32(-127);
+        const int32x4_t v_hi = vdupq_n_s32(127);
+        for (int j = 0; j < 32; j += 8) {
+            int32x4_t q0 = vcvtnq_s32_f32(vmulq_n_f32(vld1q_f32(xb + j), inv));
+            int32x4_t q1 = vcvtnq_s32_f32(vmulq_n_f32(vld1q_f32(xb + j + 4), inv));
+            q0 = vminq_s32(vmaxq_s32(q0, v_lo), v_hi);
+            q1 = vminq_s32(vmaxq_s32(q1, v_lo), v_hi);
+            const int16x8_t q16 = vcombine_s16(vqmovn_s32(q0), vqmovn_s32(q1));
+            vst1_s8(out[b].qs + j, vqmovn_s16(q16));
+        }
+#else
         float amax = 0.0f;
         for (int j = 0; j < 32; ++j) {
             const float a = std::fabs(xb[j]);
@@ -1049,6 +1245,7 @@ inline void quantize_act_q8_0(const float * __restrict x, ActBlockQ8_0 * __restr
             else if (q < -127) q = -127;
             out[b].qs[j] = (int8_t) q;
         }
+#endif
     }
 }
 
@@ -1194,6 +1391,108 @@ inline void matvec_4row_q8_0_avx2(
 
 #endif // KYANITE_ENGRAM_HAS_X86_AVX2_DISPATCH
 
+#if KYANITE_ENGRAM_HAS_ARM_NEON && defined(__aarch64__)
+
+inline int32_t dot_q8_0_blk_neon(const int8_t * wq, int8x16_t vx0, int8x16_t vx1) {
+    const int8x16_t vw0 = vld1q_s8(wq);
+    const int8x16_t vw1 = vld1q_s8(wq + 16);
+#if defined(__ARM_FEATURE_DOTPROD)
+    int32x4_t acc = vdotq_s32(vdupq_n_s32(0), vw0, vx0);
+    acc = vdotq_s32(acc, vw1, vx1);
+    return vaddvq_s32(acc);
+#else
+    int16x8_t p0 = vmull_s8(vget_low_s8(vw0), vget_low_s8(vx0));
+    p0 = vmlal_s8(p0, vget_high_s8(vw0), vget_high_s8(vx0));
+    int16x8_t p1 = vmull_s8(vget_low_s8(vw1), vget_low_s8(vx1));
+    p1 = vmlal_s8(p1, vget_high_s8(vw1), vget_high_s8(vx1));
+    const int32x4_t acc = vpadalq_s16(vpaddlq_s16(p0), p1);
+    return vaddvq_s32(acc);
+#endif
+}
+
+inline void matvec_4row_q8_0_neon(
+    const KengBlockQ8_0 * __restrict W,
+    const ActBlockQ8_0 * __restrict  x,
+    float * __restrict               y,
+    int                              M,
+    int                              n_blocks,
+    const float * __restrict         lut
+) {
+    if (n_blocks == 4) {
+        const int8x16_t x0a = vld1q_s8(x[0].qs);
+        const int8x16_t x0b = vld1q_s8(x[0].qs + 16);
+        const int8x16_t x1a = vld1q_s8(x[1].qs);
+        const int8x16_t x1b = vld1q_s8(x[1].qs + 16);
+        const int8x16_t x2a = vld1q_s8(x[2].qs);
+        const int8x16_t x2b = vld1q_s8(x[2].qs + 16);
+        const int8x16_t x3a = vld1q_s8(x[3].qs);
+        const int8x16_t x3b = vld1q_s8(x[3].qs + 16);
+        const float dx0 = x[0].d, dx1 = x[1].d, dx2 = x[2].d, dx3 = x[3].d;
+
+        auto row_sum4 = [&](const KengBlockQ8_0 * wp) -> float {
+            float s = (lut[wp[0].d] * dx0) * (float) dot_q8_0_blk_neon(wp[0].qs, x0a, x0b);
+            s +=      (lut[wp[1].d] * dx1) * (float) dot_q8_0_blk_neon(wp[1].qs, x1a, x1b);
+            s +=      (lut[wp[2].d] * dx2) * (float) dot_q8_0_blk_neon(wp[2].qs, x2a, x2b);
+            s +=      (lut[wp[3].d] * dx3) * (float) dot_q8_0_blk_neon(wp[3].qs, x3a, x3b);
+            return s;
+        };
+
+        int r = 0;
+        for (; r + 3 < M; r += 4) {
+            const KengBlockQ8_0 * w0 = W + (size_t) (r + 0) * 4u;
+            const KengBlockQ8_0 * w1 = W + (size_t) (r + 1) * 4u;
+            const KengBlockQ8_0 * w2 = W + (size_t) (r + 2) * 4u;
+            const KengBlockQ8_0 * w3 = W + (size_t) (r + 3) * 4u;
+            if (r + 7 < M) {
+                __builtin_prefetch(w0 + 16, 0, 1);
+                __builtin_prefetch(w2 + 16, 0, 1);
+            }
+            y[r + 0] = row_sum4(w0);
+            y[r + 1] = row_sum4(w1);
+            y[r + 2] = row_sum4(w2);
+            y[r + 3] = row_sum4(w3);
+        }
+        for (; r < M; ++r) {
+            y[r] = row_sum4(W + (size_t) r * 4u);
+        }
+        return;
+    }
+
+    int r = 0;
+    for (; r + 3 < M; r += 4) {
+        const KengBlockQ8_0 * w0 = W + (size_t) (r + 0) * (size_t) n_blocks;
+        const KengBlockQ8_0 * w1 = W + (size_t) (r + 1) * (size_t) n_blocks;
+        const KengBlockQ8_0 * w2 = W + (size_t) (r + 2) * (size_t) n_blocks;
+        const KengBlockQ8_0 * w3 = W + (size_t) (r + 3) * (size_t) n_blocks;
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+        for (int b = 0; b < n_blocks; ++b) {
+            const int8x16_t vx0 = vld1q_s8(x[b].qs);
+            const int8x16_t vx1 = vld1q_s8(x[b].qs + 16);
+            const float dx = x[b].d;
+            s0 += (lut[w0[b].d] * dx) * (float) dot_q8_0_blk_neon(w0[b].qs, vx0, vx1);
+            s1 += (lut[w1[b].d] * dx) * (float) dot_q8_0_blk_neon(w1[b].qs, vx0, vx1);
+            s2 += (lut[w2[b].d] * dx) * (float) dot_q8_0_blk_neon(w2[b].qs, vx0, vx1);
+            s3 += (lut[w3[b].d] * dx) * (float) dot_q8_0_blk_neon(w3[b].qs, vx0, vx1);
+        }
+        y[r + 0] = s0;
+        y[r + 1] = s1;
+        y[r + 2] = s2;
+        y[r + 3] = s3;
+    }
+    for (; r < M; ++r) {
+        const KengBlockQ8_0 * w0 = W + (size_t) r * (size_t) n_blocks;
+        float s0 = 0.0f;
+        for (int b = 0; b < n_blocks; ++b) {
+            const int8x16_t vx0 = vld1q_s8(x[b].qs);
+            const int8x16_t vx1 = vld1q_s8(x[b].qs + 16);
+            s0 += (lut[w0[b].d] * x[b].d) * (float) dot_q8_0_blk_neon(w0[b].qs, vx0, vx1);
+        }
+        y[r] = s0;
+    }
+}
+
+#endif // KYANITE_ENGRAM_HAS_ARM_NEON && defined(__aarch64__)
+
 inline void matvec_4row_q8_0(
     const KengBlockQ8_0 * W,
     const ActBlockQ8_0 *  x,
@@ -1207,6 +1506,9 @@ inline void matvec_4row_q8_0(
         matvec_4row_q8_0_avx2(W, x, y, M, n_blocks, lut);
         return;
     }
+#elif KYANITE_ENGRAM_HAS_ARM_NEON && defined(__aarch64__)
+    matvec_4row_q8_0_neon(W, x, y, M, n_blocks, lut);
+    return;
 #endif
     matvec_4row_q8_0_scalar(W, x, y, M, n_blocks, lut);
 }
@@ -1270,6 +1572,8 @@ public:
         while (done_count_.load(std::memory_order_acquire) < n_workers) {
 #if KYANITE_ENGRAM_HAS_X86_AVX2_DISPATCH
             _mm_pause();
+#elif defined(__aarch64__) || defined(__arm__)
+            __asm__ __volatile__("yield" ::: "memory");
 #else
             std::this_thread::yield();
 #endif
@@ -1301,13 +1605,15 @@ private:
         while (true) {
             // Brief spin before sleeping for ultra-low wakeup latency during autoregressive decode
             bool woke = false;
-            for (int spin = 0; spin < 256; ++spin) {
+            for (int spin = 0; spin < 2048; ++spin) {
                 if (gen_.load(std::memory_order_seq_cst) != my_gen) {
                     woke = true;
                     break;
                 }
 #if KYANITE_ENGRAM_HAS_X86_AVX2_DISPATCH
                 _mm_pause();
+#elif defined(__aarch64__) || defined(__arm__)
+                __asm__ __volatile__("yield" ::: "memory");
 #endif
             }
             if (!woke) {
@@ -1557,8 +1863,18 @@ public:
         auto cid = [&](int32_t t) -> int64_t {
             return (t < 0 || t >= vocab_size) ? int64_t(DSV41_ENGRAM_DEAD) : (int64_t) canonical_map[t];
         };
-        std::vector<int32_t>  prev_buf((size_t) std::max(1, n_prev));
-        std::vector<uint64_t> toks((size_t) ngram_size);
+        int32_t prev_stack[16];
+        uint64_t toks_stack[16];
+        std::vector<int32_t>  prev_heap;
+        std::vector<uint64_t> toks_heap;
+        int32_t * prev_buf = prev_stack;
+        uint64_t * toks = toks_stack;
+        if (ngram_size > 16) {
+            prev_heap.resize((size_t) std::max(1, n_prev));
+            toks_heap.resize((size_t) ngram_size);
+            prev_buf = prev_heap.data();
+            toks = toks_heap.data();
+        }
 
         for (int64_t i = 0; i < n_tokens; ++i) {
             const bool    embd_flag = (!tokens) || (is_embd && is_embd[i] != 0);
@@ -1566,7 +1882,7 @@ public:
             const int32_t p         = pos ? pos[i] : (int32_t) i;
             const int32_t sid       = seq_ids ? seq_ids[i] : 0;
 
-            history.record_and_get_prev(sid, p, raw_tok, n_prev, prev_buf.data());
+            history.record_and_get_prev(sid, p, raw_tok, n_prev, prev_buf);
 
             int64_t c = embd_flag ? int64_t(DSV41_ENGRAM_DEAD) : cid(raw_tok);
             bool blocked = (c == DSV41_ENGRAM_DEAD);
@@ -1847,11 +2163,12 @@ public:
         //   Phase 1: parallel_for across L layers for down_proj + SiLU (+ optional Q8_0 act quant)
         //   Phase 2: parallel_for across balanced H-sized up_kv slices (e.g. 12 equal slices across 4 cores!)
         if (n_tokens == 1) {
-            std::vector<float>                all_mid(n_layers * (size_t) ple_rank);
-            std::vector<detail::ActBlockQ8_0> all_mid_q8;
+            cache.all_mid_buf.resize(n_layers * (size_t) ple_rank);
             if (dense_dtype == KengDenseDtype::Q8_0) {
-                all_mid_q8.resize(n_layers * (size_t) rank_q8_blocks);
+                cache.all_mid_q8_buf.resize(n_layers * (size_t) rank_q8_blocks);
             }
+            auto & all_mid = cache.all_mid_buf;
+            auto & all_mid_q8 = cache.all_mid_q8_buf;
             const float * emb_0 = cache.shared_emb.data();
 
             detail::KengWorkerPool::global().parallel_for(n_layers, [&](size_t m) {
@@ -1940,20 +2257,19 @@ public:
 
         // MO-07: Shard (layer, token_tile) across all worker threads and write each key/value slice
         // directly into cache.layers[m] with zero temporary kv_tok allocation and bit-exact order.
-        struct BatchLayerTile {
-            size_t  m;
-            int64_t t_begin;
-            int64_t t_end;
-        };
         const int64_t tok_tile = (n_tokens >= 64) ? 16 : std::max<int64_t>(1, (n_tokens + 3) / 4);
-        std::vector<BatchLayerTile> tiles;
-        tiles.reserve(n_layers * static_cast<size_t>((n_tokens + tok_tile - 1) / tok_tile));
+        auto & tiles = cache.tiles_buf;
+        tiles.clear();
+        const size_t est_tiles = n_layers * static_cast<size_t>((n_tokens + tok_tile - 1) / tok_tile);
+        if (tiles.capacity() < est_tiles) {
+            tiles.reserve(est_tiles);
+        }
         for (size_t m = 0; m < n_layers; ++m) {
             if (effective_pass_count(m, outer_pass0_only) <= 0) {
                 continue;
             }
             for (int64_t tb = 0; tb < n_tokens; tb += tok_tile) {
-                tiles.push_back(BatchLayerTile{ m, tb, std::min(tb + tok_tile, n_tokens) });
+                tiles.push_back(detail::BatchLayerTile{ m, tb, std::min(tb + tok_tile, n_tokens) });
             }
         }
 
@@ -2465,28 +2781,28 @@ public:
             return;
         }
         const int64_t nt = (int64_t) ubatch->n_tokens;
-        std::vector<int32_t> toks(nt, DSV41_ENGRAM_DEAD);
-        std::vector<int32_t> poss(nt, 0);
-        std::vector<int32_t> sids(nt, 0);
-        std::vector<uint8_t> embd(nt, 0);
+        toks_buf.resize((size_t) nt);
+        poss_buf.resize((size_t) nt);
+        sids_buf.resize((size_t) nt);
+        embd_buf.resize((size_t) nt);
 
         for (int64_t i = 0; i < nt; ++i) {
             const bool is_e = (!ubatch->token) || (ubatch->is_mixed() && ubatch->type[i] != 0);
-            embd[(size_t) i] = is_e ? uint8_t(1) : uint8_t(0);
-            toks[(size_t) i] = is_e ? DSV41_ENGRAM_DEAD : (int32_t) ubatch->token[i];
-            poss[(size_t) i] = ubatch->pos ? (int32_t) ubatch->pos[i] : (int32_t) i;
-            sids[(size_t) i] = (ubatch->seq_id && ubatch->seq_id[i]) ? (int32_t) ubatch->seq_id[i][0] : 0;
+            embd_buf[(size_t) i] = is_e ? uint8_t(1) : uint8_t(0);
+            toks_buf[(size_t) i] = is_e ? DSV41_ENGRAM_DEAD : (int32_t) ubatch->token[i];
+            poss_buf[(size_t) i] = ubatch->pos ? (int32_t) ubatch->pos[i] : (int32_t) i;
+            sids_buf[(size_t) i] = (ubatch->seq_id && ubatch->seq_id[i]) ? (int32_t) ubatch->seq_id[i][0] : 0;
         }
 
-        rt->prepare_batch(toks.data(), nt, poss.data(), sids.data(), embd.data(), cache,
+        rt->prepare_batch(toks_buf.data(), nt, poss_buf.data(), sids_buf.data(), embd_buf.data(), cache,
                           /*use_history=*/true, /*outer_pass0_only=*/true);
 
         if (keep_t && keep_t->buffer) {
-            std::vector<float> keep_vals((size_t) nt);
+            keep_vals_buf.resize((size_t) nt);
             for (int64_t i = 0; i < nt; ++i) {
-                keep_vals[(size_t) i] = (cache.is_dead[(size_t) i] != 0) ? 0.0f : 1.0f;
+                keep_vals_buf[(size_t) i] = (cache.is_dead[(size_t) i] != 0) ? 0.0f : 1.0f;
             }
-            ggml_backend_tensor_set(keep_t, keep_vals.data(), 0, keep_vals.size() * sizeof(float));
+            ggml_backend_tensor_set(keep_t, keep_vals_buf.data(), 0, keep_vals_buf.size() * sizeof(float));
         }
 
         for (size_t m = 0; m < rt->layers.size(); ++m) {
@@ -2596,6 +2912,11 @@ public:
     std::vector<ggml_tensor *>       val_t;
     std::vector<ggml_tensor *>       egate_t;
     PassKVCache                      cache;
+    std::vector<int32_t>             toks_buf;
+    std::vector<int32_t>             poss_buf;
+    std::vector<int32_t>             sids_buf;
+    std::vector<uint8_t>             embd_buf;
+    std::vector<float>               keep_vals_buf;
 };
 
 inline llm_graph_input_kyanite_engram_v2 * attach_graph_input(

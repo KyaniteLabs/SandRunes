@@ -2825,10 +2825,12 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
 // longest suffix of the recent history. Stateless and allocation-bounded (window <= max_history).
 struct common_speculative_impl_ngram_suffix : public common_speculative_impl {
     common_params_speculative_ngram_suffix params;
+    std::vector<llama_tokens> scratch;
 
     common_speculative_impl_ngram_suffix(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_NGRAM_SUFFIX, n_seq, params.ngram_suffix.n_draft)
         , params(params.ngram_suffix)
+        , scratch(n_seq)
     {
         SPC_TRC("%s", "adding speculative implementation 'ngram-suffix'\n");
         SPC_TRC("- max_history=%d, max_match=%d, min_match=%d, n_draft=%d\n",
@@ -2862,7 +2864,8 @@ struct common_speculative_impl_ngram_suffix : public common_speculative_impl {
             const size_t window = params.max_history > 0 ? (size_t) params.max_history : (size_t) 0;
             const size_t keep   = prompt.size() > window ? window : prompt.size();
 
-            llama_tokens context;
+            llama_tokens & context = scratch[seq_id];
+            context.clear();
             context.reserve(keep + 1);
             context.insert(context.end(), prompt.end() - (std::ptrdiff_t) keep, prompt.end());
             context.push_back(dp.id_last);
@@ -3763,6 +3766,38 @@ static bool common_speculative_parse_loop_draft_k(
 
 // Dory 2.0 self-speculative loop_draft (SP-02): drafts k_draft < k_verify using the
 // target model's weights and shares device Input-Block I outputs with ctx_tgt.
+static void loop_draft_full_vocab_top1(
+        struct llama_context * ctx, int32_t idx, llama_token & out_id, float & out_p) {
+    const float * logits = llama_get_logits_ith(ctx, idx);
+    const auto * vocab = llama_model_get_vocab(llama_get_model(ctx));
+    const int32_t n_vocab = vocab ? llama_vocab_n_tokens(vocab) : 0;
+    if (!logits || n_vocab <= 0) {
+        out_id = 0;
+        out_p = 0.0f;
+        return;
+    }
+    int32_t best_id = 0;
+    float max_logit = -INFINITY;
+    for (int32_t k = 0; k < n_vocab; ++k) {
+        const float v = logits[k];
+        if (v > max_logit) {
+            max_logit = v;
+            best_id = k;
+        }
+    }
+    double sum_exp = 0.0;
+    if (std::isfinite(max_logit)) {
+        for (int32_t k = 0; k < n_vocab; ++k) {
+            const float v = logits[k];
+            if (v > -INFINITY) {
+                sum_exp += std::exp((double) (v - max_logit));
+            }
+        }
+    }
+    out_id = best_id;
+    out_p = (sum_exp > 0.0 && std::isfinite(sum_exp)) ? (float) (1.0 / sum_exp) : 0.0f;
+}
+
 struct common_speculative_impl_draft_loop : public common_speculative_impl {
     common_params_speculative_draft params;
     common_batch batch;
@@ -3779,7 +3814,7 @@ struct common_speculative_impl_draft_loop : public common_speculative_impl {
 
     common_speculative_impl_draft_loop(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_LOOP, n_seq,
-                std::max<int32_t>(1, params.draft.n_max > 0 ? params.draft.n_max : 4))
+                std::max<int32_t>(1, params.draft.n_max > 0 ? params.draft.n_max : 3))
         , params(params.draft)
     {
         auto * ctx_tgt = this->params.ctx_tgt;
@@ -3947,21 +3982,29 @@ struct common_speculative_impl_draft_loop : public common_speculative_impl {
                 if (!drafting[seq_id]) {
                     continue;
                 }
-                auto * smpl = smpls[seq_id].get();
-                const llama_token id_sampled = common_sampler_sample(smpl, ctx_dft, i_batch, true);
-                ++i_batch;
-                const auto * cur_p = common_sampler_get_candidates(smpl, true);
                 auto & dp = dparams[seq_id];
-                const llama_token id = dp.result_q ? id_sampled : cur_p->data[0].id;
-                if (!conf[seq_id].step(cur_p->data[0].p)) {
+                llama_token top1_id = 0;
+                float top1_p = 0.0f;
+                loop_draft_full_vocab_top1(ctx_dft, i_batch, top1_id, top1_p);
+                llama_token id = top1_id;
+                const llama_token_data_array * cur_p = nullptr;
+                auto * smpl = smpls[seq_id].get();
+                if (dp.result_q) {
+                    id = common_sampler_sample(smpl, ctx_dft, i_batch, true);
+                    cur_p = common_sampler_get_candidates(smpl, true);
+                }
+                ++i_batch;
+                if (!conf[seq_id].step(top1_p)) {
                     drafting[seq_id] = false;
                     n_drafting--;
                     continue;
                 }
-                common_sampler_accept(smpl, id, true);
+                if (dp.result_q) {
+                    common_sampler_accept(smpl, id, true);
+                }
                 dp.result->push_back(id);
                 last_draft_tokens[seq_id].push_back(static_cast<int32_t>(id));
-                if (dp.result_q) {
+                if (dp.result_q && cur_p) {
                     dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
                 }
                 if ((int32_t) dp.result->size() >= planned_n[seq_id]) {

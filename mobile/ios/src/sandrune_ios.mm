@@ -501,10 +501,12 @@ SANDRUNE_IOS_API sandrune_ios_status_t sandrune_ios_generate(
         if (!batch.ptr) return SANDRUNE_IOS_ERR_INTERNAL;
         int reused = 0;
         if (reuse) {
-            if (!previous.empty() && previous.size() < size_t(tokenized) &&
-                std::equal(previous.begin(), previous.end(), prompt_tokens.begin()) &&
-                llama_memory_seq_pos_max(mem, 0) == llama_pos(previous.size() - 1)) {
-                reused = int(previous.size());
+            const size_t lcp = sandrune_mobile_lcp_reuse(previous.data(), previous.size(), prompt_tokens.data(), size_t(tokenized));
+            const llama_pos pmin = (lcp > 0U) ? llama_memory_seq_pos_min(mem, 0) : -1;
+            const llama_pos pmax = (lcp > 0U) ? llama_memory_seq_pos_max(mem, 0) : -1;
+            if (lcp > 0U && pmin == 0 && pmax >= llama_pos(lcp - 1U) &&
+                (pmax == llama_pos(lcp - 1U) || llama_memory_seq_rm(mem, 0, llama_pos(lcp), -1))) {
+                reused = int(lcp);
             } else {
                 llama_memory_clear(mem, true);
             }
@@ -519,7 +521,6 @@ SANDRUNE_IOS_API sandrune_ios_status_t sandrune_ios_generate(
             if (!fill_batch_tokens(batch.ptr, prompt_tokens.data() + off, chunk, n_pos, off + chunk >= tokenized) ||
                 llama_process(ctx->lctx, LLAMA_PROCESS_TYPE_DECODE, batch.ptr) != 0) return SANDRUNE_IOS_ERR_DECODE;
             n_pos += chunk;
-            if (sandrune_ios_heat_wait()) return SANDRUNE_IOS_ERR_HEAT;
         }
 
         sandrune_mobile_sampler_params_t sparams{};
@@ -565,7 +566,6 @@ SANDRUNE_IOS_API sandrune_ios_status_t sandrune_ios_generate(
             if (tok == LLAMA_TOKEN_NULL) {
                 tok = llama_sampler_sample(sampler.ptr, ctx->lctx, -1);
             }
-            if (sandrune_ios_heat_wait()) return SANDRUNE_IOS_ERR_HEAT;
             if (llama_vocab_is_eog(vocab, tok)) break;
             ctx->timing.last = ticks();
             if (ctx->timing.count++ == 0) ctx->timing.first = ctx->timing.last;

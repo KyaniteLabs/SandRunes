@@ -305,6 +305,8 @@ private:
 public:
     uint32_t graph_max_nodes() const;
 
+    uint32_t reserve_n_outputs_pp(uint32_t n_tokens) const;
+
     // can reuse the llm_graph_result instance of the context (for example to update a memory module)
     llm_graph_result * get_gf_res_reserve() const;
 

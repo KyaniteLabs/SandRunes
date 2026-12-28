@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ctypes
 from dataclasses import dataclass, field
+import functools
 import glob
 import json
 import math
@@ -284,6 +285,121 @@ def _win32_mem_info() -> MemInfo:
         return MemInfo()
 
 
+class _DarwinVmStats64(ctypes.Structure):
+    _fields_ = [
+        ("free_count", ctypes.c_uint32),
+        ("active_count", ctypes.c_uint32),
+        ("inactive_count", ctypes.c_uint32),
+        ("wire_count", ctypes.c_uint32),
+        ("zero_fill_count", ctypes.c_uint64),
+        ("reactivations", ctypes.c_uint64),
+        ("pageins", ctypes.c_uint64),
+        ("pageouts", ctypes.c_uint64),
+        ("faults", ctypes.c_uint64),
+        ("cow_faults", ctypes.c_uint64),
+        ("lookups", ctypes.c_uint64),
+        ("hits", ctypes.c_uint64),
+        ("purges", ctypes.c_uint64),
+        ("purgeable_count", ctypes.c_uint32),
+        ("speculative_count", ctypes.c_uint32),
+        ("decompressions", ctypes.c_uint64),
+        ("compressions", ctypes.c_uint64),
+        ("swapins", ctypes.c_uint64),
+        ("swapouts", ctypes.c_uint64),
+        ("compressor_page_count", ctypes.c_uint32),
+        ("throttled_count", ctypes.c_uint32),
+        ("external_page_count", ctypes.c_uint32),
+        ("internal_page_count", ctypes.c_uint32),
+        ("total_uncompressed_pages_in_compressor", ctypes.c_uint64),
+        ("swapped_count", ctypes.c_uint64),
+    ]
+
+
+class _DarwinXswUsage(ctypes.Structure):
+    _fields_ = [
+        ("xsu_total", ctypes.c_uint64),
+        ("xsu_avail", ctypes.c_uint64),
+        ("xsu_used", ctypes.c_uint64),
+        ("xsu_pagesize", ctypes.c_uint32),
+        ("xsu_encrypted", ctypes.c_int),
+    ]
+
+
+@functools.lru_cache(maxsize=1)
+def _darwin_libc() -> Any:
+    libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+    libc.sysctlbyname.argtypes = [ctypes.c_char_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t), ctypes.c_void_p, ctypes.c_size_t]
+    libc.sysctlbyname.restype = ctypes.c_int
+    libc.mach_host_self.argtypes = []
+    libc.mach_host_self.restype = ctypes.c_uint32
+    libc.host_page_size.argtypes = [ctypes.c_uint32, ctypes.POINTER(ctypes.c_size_t)]
+    libc.host_page_size.restype = ctypes.c_int
+    libc.host_statistics64.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+    libc.host_statistics64.restype = ctypes.c_int
+    return libc
+
+
+@functools.lru_cache(maxsize=1)
+def _darwin_static_mem_info() -> tuple[float, int, int]:
+    libc = _darwin_libc()
+    memsize = ctypes.c_uint64(0)
+    sz = ctypes.c_size_t(ctypes.sizeof(memsize))
+    if libc.sysctlbyname(b"hw.memsize", ctypes.byref(memsize), ctypes.byref(sz), None, 0) != 0 or memsize.value == 0:
+        raise OSError("sysctlbyname hw.memsize failed")
+    host_port = int(libc.mach_host_self())
+    psize = ctypes.c_size_t(0)
+    if libc.host_page_size(host_port, ctypes.byref(psize)) != 0 or psize.value == 0:
+        raise OSError("host_page_size failed")
+    return float(memsize.value) / (1024.0 ** 3), int(psize.value), host_port
+
+
+def _darwin_vm_mem_info() -> MemInfo | None:
+    try:
+        libc = _darwin_libc()
+        total, psize, host_port = _darwin_static_mem_info()
+        stats = _DarwinVmStats64()
+        count = ctypes.c_uint32(ctypes.sizeof(stats) // ctypes.sizeof(ctypes.c_uint32))
+        if libc.host_statistics64(host_port, 4, ctypes.byref(stats), ctypes.byref(count)) != 0:
+            return None
+        gib = 1024.0 ** 3
+        # speculative_count is already included in free_count by host_statistics64(HOST_VM_INFO64).
+        avail = ((int(stats.free_count) + int(stats.inactive_count)) * psize) / gib
+        swap_total = swap_free = 0.0
+        xsw = _DarwinXswUsage()
+        xsz = ctypes.c_size_t(ctypes.sizeof(xsw))
+        if libc.sysctlbyname(b"vm.swapusage", ctypes.byref(xsw), ctypes.byref(xsz), None, 0) == 0:
+            swap_total = float(xsw.xsu_total) / gib
+            swap_free = float(xsw.xsu_avail) / gib
+        return MemInfo(total_gib=total, available_gib=avail, swap_total_gib=swap_total, swap_free_gib=swap_free)
+    except (OSError, AttributeError, ValueError, TypeError):
+        return None
+
+
+@functools.lru_cache(maxsize=1)
+def _which_nvidia_smi() -> str | None:
+    if sys.platform == "darwin":
+        return None
+    return shutil.which(_exe_name("nvidia-smi"))
+
+
+def _darwin_sysctl_mem_info_fallback() -> MemInfo:
+    total = avail = 0.0
+    try:
+        total = int(subprocess.check_output(["sysctl", "-n", "hw.memsize"], text=True, timeout=3).strip()) / (1024.0 ** 3)
+    except (subprocess.SubprocessError, OSError, ValueError):
+        pass
+    try:
+        vs = subprocess.check_output(["vm_stat"], text=True, timeout=3)
+        pm = re.search(r"page size of (\d+) bytes", vs)
+        psize = int(pm.group(1)) if pm else 16384
+        pages = sum(int(km.group(1)) for key in ("Pages free", "Pages inactive", "Pages speculative")
+                    if (km := re.search(rf"^{re.escape(key)}:\s+(\d+)\.", vs, re.MULTILINE)))
+        avail = (pages * psize) / (1024.0 ** 3)
+    except (subprocess.SubprocessError, OSError, ValueError):
+        pass
+    return MemInfo(total_gib=total, available_gib=avail)
+
+
 def get_mem_info() -> MemInfo:
     if sys.platform == "win32":
         return _win32_mem_info()
@@ -294,21 +410,7 @@ def get_mem_info() -> MemInfo:
             swap_total_gib=vals.get("SwapTotal", 0.0), swap_free_gib=vals.get("SwapFree", 0.0),
         )
     if sys.platform == "darwin":
-        total = avail = 0.0
-        try:
-            total = int(subprocess.check_output(["sysctl", "-n", "hw.memsize"], text=True, timeout=3).strip()) / (1024.0 ** 3)
-        except (subprocess.SubprocessError, OSError, ValueError):
-            pass
-        try:
-            vs = subprocess.check_output(["vm_stat"], text=True, timeout=3)
-            pm = re.search(r"page size of (\d+) bytes", vs)
-            psize = int(pm.group(1)) if pm else 16384
-            pages = sum(int(km.group(1)) for key in ("Pages free", "Pages inactive", "Pages speculative")
-                        if (km := re.search(rf"^{re.escape(key)}:\s+(\d+)\.", vs, re.MULTILINE)))
-            avail = (pages * psize) / (1024.0 ** 3)
-        except (subprocess.SubprocessError, OSError, ValueError):
-            pass
-        return MemInfo(total_gib=total, available_gib=avail)
+        return _darwin_vm_mem_info() or _darwin_sysctl_mem_info_fallback()
     return MemInfo()
 
 
@@ -373,7 +475,7 @@ def get_thermal_info() -> ThermalInfo:
             if _is_ascii_uint(pn := read_text(f"{ps}/power_now")) and int(pn) > 0:
                 info.system_w = int(pn) / 1e6
                 break
-    if info.heatpipe_w is None and (nv_smi := shutil.which(_exe_name("nvidia-smi"))):
+    if info.heatpipe_w is None and (nv_smi := _which_nvidia_smi()):
         try:
             nv = subprocess.check_output(
                 [nv_smi, "--query-gpu=power.draw", "--format=csv,noheader,nounits"],

@@ -325,6 +325,11 @@ static std::vector<float> tensor_to_float(const ggml_tensor * t) {
     return tv;
 }
 
+// accept FLT_MAX as infinity
+static bool isinf_or_max(float f) {
+    return std::isinf(f) || f == FLT_MAX || f == -FLT_MAX;
+}
+
 // normalized mean squared error = mse(a, b) / mse(a, 0)
 static double nmse(const float * a, const float * b, size_t n) {
     double mse_a_b = 0.0;
@@ -334,8 +339,20 @@ static double nmse(const float * a, const float * b, size_t n) {
         float a_i = a[i];
         float b_i = b[i];
 
-        mse_a_b += (a_i - b_i) * (a_i - b_i);
-        mse_a_0 += a_i * a_i;
+        if (isinf_or_max(a_i) && isinf_or_max(b_i) && std::signbit(a_i) == std::signbit(b_i)) {
+            continue;
+        }
+        // Compute squared terms in double so 1-ULP differences near FLT_MAX
+        // (e.g. exp/expm1 near x=88.7) do not overflow float to +inf/+inf = NaN.
+        const double d_a = a_i;
+        const double d_b = b_i;
+        const double diff = d_a - d_b;
+        mse_a_b += diff * diff;
+        mse_a_0 += d_a * d_a;
+    }
+
+    if (n > 0 && mse_a_b == 0.0 && mse_a_0 == 0.0) {
+        return 0.0;
     }
 
     return mse_a_b / mse_a_0;
@@ -499,11 +516,6 @@ static std::string var_to_str(ggml_scale_mode mode) {
 #define VARS_TO_STR18(a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r) VAR_TO_STR(a) + "," + VARS_TO_STR17(b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r)
 #define VARS_TO_STR19(a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s) VAR_TO_STR(a) + "," + VARS_TO_STR18(b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s)
 #define VARS_TO_STR20(a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t) VAR_TO_STR(a) + "," + VARS_TO_STR19(b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t)
-
-// accept FLT_MAX as infinity
-static bool isinf_or_max(float f) {
-    return std::isinf(f) || f == FLT_MAX || f == -FLT_MAX;
-}
 
 static bool ggml_is_view_op(enum ggml_op op) {
     return op == GGML_OP_VIEW || op == GGML_OP_RESHAPE || op == GGML_OP_PERMUTE || op == GGML_OP_TRANSPOSE;
@@ -1621,7 +1633,7 @@ struct test_case {
             }
 
             double err = ud->tc->err(f1.data(), f2.data(), f1.size());
-            if (err > ud->tc->max_err(ud->backend1)) {
+            if (!f1.empty() && !(err <= ud->tc->max_err(ud->backend1))) {
                 printf("[%s] ERR = %.9f > %.9f ", ggml_op_desc(t1), err, ud->tc->max_err(ud->backend1));
                 //for (int i = 0; i < (int) f1.size(); i++) {
                 //    printf("%5d %9.6f %9.6f, diff = %9.6f\n", i, f1[i], f2[i], f1[i] - f2[i]);
@@ -6407,7 +6419,27 @@ struct test_gdn_cache_fusion : public test_case {
 
         if (out_mode == 0) {
             // expose the cache through a second view so the cpy itself is not the graph output
-            return ggml_view_1d(ctx, ssm_states, 0, D * n_seqs * n_written);
+            return ggml_view_1d(ctx, ssm_states, D * n_seqs * n_written, 0);
+        }
+        if (out_mode == 2) {
+            // second reader of the gdn snapshot tail: fusion must NOT elide writing result tail
+            ggml_tensor * ssm_states_2 = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, D, n_seqs, n_written);
+            ggml_set_name(ssm_states_2, "ssm_states_2");
+            ggml_build_forward_expand(gf, ggml_cpy(ctx, new_state, ssm_states_2));
+            return ggml_view_1d(ctx, ssm_states_2, D * n_seqs * n_written, 0);
+        }
+        if (out_mode == 3) {
+            // tail view itself is a graph output: fusion must NOT elide writing result tail
+            ggml_set_output(new_state);
+            return new_state;
+        }
+        if (out_mode == 4) {
+            // non-contiguous strided view whose contiguous payload (256 B) <= tail_off (2048 B)
+            // while row 1 reads at tail_off: fusion must NOT elide writing result tail
+            const size_t tail_off = (size_t) S_v * H * n_seq_tokens * n_seqs * sizeof(float);
+            ggml_tensor * strided = ggml_view_2d(ctx, result, S_v, 2, tail_off, 0);
+            ggml_tensor * out = ggml_cont(ctx, strided);
+            return out;
         }
         return attn;
     }
@@ -14370,6 +14402,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_im2col(GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_F16));
     test_cases.emplace_back(new test_im2col(GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_F32));
     test_cases.emplace_back(new test_im2col(GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_im2col(GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_BF16));
+    test_cases.emplace_back(new test_im2col(GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16));
     for (int s0 : {1, 3}) {
         for (int s1 : {1, 3}) {
             for (int p0 : {0, 3}) {
@@ -14399,8 +14433,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_im2col(GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_F32, {2, 2, 1536, 729}, {2, 2, 1536, 4096}, 1, 1, 0, 0, 1, 1, true));
     test_cases.emplace_back(new test_im2col(GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_F16, {128, 128, 1, 2}, {32, 33, 1, 2}, 1, 1, 1, 1, 1, 1, true));
     test_cases.emplace_back(new test_im2col(GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_F16, {128, 128, 2, 1}, {33, 34, 2, 1}, 1, 1, 1, 1, 1, 1, true));
+    test_cases.emplace_back(new test_im2col(GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, {128, 128, 1, 2}, {32, 33, 1, 2}, 1, 1, 1, 1, 1, 1, true));
     // non-overlapping (stride == kernel, no pad/dilation) with IC*KH well above 256, e.g. SD1.5 1x1 convs
-    for (ggml_type dst_type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
+    for (ggml_type dst_type : {GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_BF16}) {
         test_cases.emplace_back(new test_im2col(GGML_TYPE_F32, GGML_TYPE_F16, dst_type, {64, 64, 320, 1},  {1, 1, 320, 1},  1, 1, 0, 0, 1, 1, true));
         test_cases.emplace_back(new test_im2col(GGML_TYPE_F32, GGML_TYPE_F16, dst_type, {16, 16, 1280, 2}, {1, 1, 1280, 1}, 1, 1, 0, 0, 1, 1, true));
         test_cases.emplace_back(new test_im2col(GGML_TYPE_F32, GGML_TYPE_F16, dst_type, {8, 8, 2560, 1},   {1, 1, 2560, 1}, 1, 1, 0, 0, 1, 1, true));
@@ -17827,6 +17862,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_gdn_cache_fusion(2, 16, 3, 1, 2, false, 0));
     test_cases.emplace_back(new test_gdn_cache_fusion(4, 128, 128, 2, 1, false, 0));
     test_cases.emplace_back(new test_gdn_cache_fusion(4, 128, 128, 2, 1, false, 1));
+    test_cases.emplace_back(new test_gdn_cache_fusion(4, 64, 1, 1, 1, true, 2));
+    test_cases.emplace_back(new test_gdn_cache_fusion(2, 16, 3, 1, 2, false, 2));
+    test_cases.emplace_back(new test_gdn_cache_fusion(4, 64, 1, 1, 1, true, 3));
+    test_cases.emplace_back(new test_gdn_cache_fusion(4, 32, 4, 1, 1, false, 4));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 64, 1, 2));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64, 4, 1));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64, 4, 2));

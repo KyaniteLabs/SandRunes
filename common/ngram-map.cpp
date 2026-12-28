@@ -5,6 +5,7 @@
 #include <cinttypes>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <sstream>
 
 // prime number used for LCG hash function (32 bit), it is near (sqrt(5) - 1)/2 * 2^32.
@@ -66,25 +67,17 @@ llama_tokens common_ngram_simple_draft(
         return draft_tokens;
     }
 
-    // pattern search
-    llama_tokens pattern;
-    pattern.reserve(n_draft_min);
-    for (size_t j = cur_len - n_draft_min + 1; j < cur_len; ++j) {
-        pattern.push_back(tokens[j]);
-    }
-    pattern.push_back(sampled); // add the last token to the pattern
+    // pattern search: check the trailing sampled token first, then memcmp the prefix
+    const size_t prefix_len = n_draft_min > 0 ? n_draft_min - 1 : 0;
+    const llama_token * tokens_data = tokens.data();
+    const llama_token * prefix_data = prefix_len > 0 ? tokens_data + (cur_len - prefix_len) : nullptr;
+    const size_t pattern_len = n_draft_min > 0 ? n_draft_min : 1;
 
     size_t match_pos = 0; // we ignore position 0, position 0 == no match
                           // search backwards, but skip the current match (we are currently there)
     for (size_t j = cur_len - n_draft_min - 1; j > 0; --j) {
-        bool match = true;
-        for (size_t k = 0; k < pattern.size(); ++k) {
-            if (tokens[j + k] != pattern[k]) {
-                match = false;
-                break;
-            }
-        }
-        if (match) {
+        if (tokens_data[j + prefix_len] == sampled &&
+            (prefix_len == 0 || std::memcmp(tokens_data + j, prefix_data, prefix_len * sizeof(llama_token)) == 0)) {
             match_pos = j;
             break;
         }
@@ -102,7 +95,7 @@ llama_tokens common_ngram_simple_draft(
     }
     LOG_DBG("%s: #tokens = %zu: found matching pattern at pos %zu, length %zu, draft length %zu\n",
             __func__, cur_len,
-            match_pos, pattern.size(), copy_max);
+            match_pos, pattern_len, copy_max);
 
     draft_tokens.reserve(copy_max);
     for (size_t j = 0; j < copy_max; ++j) {
@@ -169,45 +162,48 @@ void common_ngram_map_begin(
     }
 
     if (size_begin < map.idx_last_check && !map.keys.empty()) {
-        size_t count_keys = map.keys.size();
+        // map.key_map stores token-history offsets (not map.keys indices), so forward
+        // order-preserving compaction keeps all remaining hash references valid.
+        const size_t count_keys = map.keys.size();
         size_t count_keys_del = 0;
         size_t count_values_del = 0;
-        for (int32_t i = map.keys.size() - 1; i >= 0; --i) {
+        size_t write_idx = 0;
+        for (size_t i = 0; i < count_keys; ++i) {
             common_ngram_map_key & key = map.keys[i];
             if (key.key_idx >= idx_begin_cleanup) {
-                // Delete the key.
-                LOG_DBG("%s: delete key %d at index %zu (>= idx_begin_cleanup=%zu)\n", __func__, i, key.key_idx, idx_begin_cleanup);
-                map.keys.erase(map.keys.begin() + i);
+                LOG_DBG("%s: delete key %zu at index %zu (>= idx_begin_cleanup=%zu)\n", __func__, i, key.key_idx, idx_begin_cleanup);
                 count_keys_del++;
                 continue;
             }
-            if (map.key_only) {
-                continue;
-            }
-
-            // Check the indices of the values.
-            for (int16_t j = COMMON_NGRAM_MAX_VALUES - 1; j >= 0; --j) {
-                common_ngram_map_value & value = key.values[j];
-                if (value.value_idx != 0 && value.value_idx >= idx_begin_cleanup) {
-                    // Delete the value.
-                    count_values_del++;
-
-                    // Move all values after this value to the left.
-                    for (uint16_t k = j; k < COMMON_NGRAM_MAX_VALUES - 1; ++k) {
-                        key.values[k] = key.values[k + 1];
+            if (!map.key_only) {
+                int16_t write_v = 0;
+                for (int16_t j = 0; j < COMMON_NGRAM_MAX_VALUES; ++j) {
+                    const common_ngram_map_value & value = key.values[j];
+                    if (value.value_idx != 0 && value.value_idx >= idx_begin_cleanup) {
+                        count_values_del++;
+                        continue;
                     }
-                    // Clear the last value.
-                    key.values[COMMON_NGRAM_MAX_VALUES - 1].value_idx = 0;
-                    key.values[COMMON_NGRAM_MAX_VALUES - 1].value_num = 0;
+                    if (write_v != j) {
+                        key.values[write_v] = value;
+                    }
+                    ++write_v;
+                }
+                for (int16_t j = write_v; j < COMMON_NGRAM_MAX_VALUES; ++j) {
+                    key.values[j].value_idx = 0;
+                    key.values[j].value_num = 0;
+                }
+                if (key.values[0].value_idx == 0) {
+                    LOG_DBG("%s: delete key %zu at index %zu (no values left)\n", __func__, i, key.key_idx);
+                    count_keys_del++;
+                    continue;
                 }
             }
-            if (key.values[0].value_idx == 0) {
-                // No values left, delete the key.
-                LOG_DBG("%s: delete key %d at index %zu (no values left)\n", __func__, i, key.key_idx);
-                map.keys.erase(map.keys.begin() + i);
-                count_keys_del++;
+            if (write_idx != i) {
+                map.keys[write_idx] = key;
             }
+            ++write_idx;
         }
+        map.keys.erase(map.keys.begin() + static_cast<std::ptrdiff_t>(write_idx), map.keys.end());
 
         LOG_INF("%s: refresh map: idx_last_draft=%zu, new begin=%zu, #keys_checked=%zu, #keys_del=%zu, #values_del=%zu, #hashes_upd=%zu\n", __func__,
                 map.idx_last_check, size_begin,

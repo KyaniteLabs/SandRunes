@@ -228,7 +228,7 @@ class TestFitq2Bridge(unittest.TestCase):
                 fb._encode_q8_0([float("inf")] * 32)
             for dtype, exp_t in (("f16", fb.GGML_TYPE_F16), ("q8_0", fb.GGML_TYPE_Q8_0)):
                 out_g = root / f"out_{dtype}.gguf"
-                res = fb.convert_fitq_to_gguf(d_single, out_g, out_dtype=dtype)
+                res = fb.convert_fitq_to_gguf(d_single, out_g, mode="f16", out_dtype=dtype)
                 ver, n_t, n_kv, infos, dstart = _read_gguf_v3_header(out_g)
                 self.assertEqual((res["gguf_version"], ver, n_t, n_kv, dstart % 32), (3, 3, 2, 4, 0))
                 self.assertEqual((infos["model.layers.0.proj.weight"][1], infos["model.layers.0.norm.weight"][1], infos["model.layers.0.proj.weight"][0]), (exp_t, fb.GGML_TYPE_F32, [32, 32]))
@@ -239,6 +239,32 @@ class TestFitq2Bridge(unittest.TestCase):
                         self.assertAlmostEqual(g, r, delta=max(1e-3, abs(r) * 2e-3))
             self.assertEqual(fb.main(["verify", str(d_sharded), "--json"]), 0)
             self.assertEqual(fb.main(["plan", str(d_single), "--bw-gbs", "120"]), 0)
+            kv_g = root / "out_kv.gguf"
+            fb.convert_fitq_to_gguf(d_single, kv_g, mode="f16", out_dtype="f16", extra_kv=[("t.str", "ok"), ("t.u32", 7), ("t.i32", -3), ("t.f32", 1.5), ("t.bool", True), ("t.sa", ("str", ["a", "b"])), ("t.fa", ("f32", [0.5, 1.0])), ("t.ia", ("i32", [-1, 2]))])
+            raw_kv = kv_g.read_bytes()
+            self.assertEqual(struct.unpack_from("<Q", raw_kv, 16)[0], 12)
+            self.assertIsNone(fb._load_fitq2_clib("/tmp/asan-build/libggml-base.dylib"))
+            self.assertIsNone(fb._load_fitq2_clib("/tmp/nonexistent-fitq2-dir/libggml-base.dylib"))
+            cand = Path("/tmp/build-base-1395a1b/bin/libggml-base.dylib")
+            if cand.is_file():
+                os.environ["SANDRUNES_BIN_DIR"] = str(cand.parent)
+                fb._FITQ2_CLIB_CACHE.clear()
+                try:
+                    self.assertIsNotNone(fb._load_fitq2_clib())
+                    for blk in (16, 32, 64, 128, 256):
+                        vec = [math.sin(i * 1.3 + 0.1) for i in range(blk * 2)]
+                        got_c = fb.fwht_f64(vec, blk)
+                        fb._FITQ2_CLIB_CACHE.clear()
+                        os.environ["SANDRUNES_BIN_DIR"] = "/tmp/nonexistent-fitq2-dir"
+                        got_py = fb.fwht_f64(vec, blk)
+                        self.assertEqual(struct.pack(f"<{len(got_c)}d", *got_c), struct.pack(f"<{len(got_py)}d", *got_py))
+                        os.environ["SANDRUNES_BIN_DIR"] = str(cand.parent)
+                        fb._FITQ2_CLIB_CACHE.clear()
+                finally:
+                    os.environ.pop("SANDRUNES_BIN_DIR", None)
+                    fb._FITQ2_CLIB_CACHE.clear()
+            with fb.FitqCheckpoint(d_single) as ck_ctx:
+                self.assertIsInstance(ck_ctx.read_part("L0.in.q", "bits"), bytes)
 
     def test_refusals_and_planted_faults(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -308,7 +334,7 @@ class TestFitq2Bridge(unittest.TestCase):
                 elif te["kind"] == "signs":
                     self.assertEqual(hashlib.sha256(bytes(stored)).hexdigest(), te["neg_sha256"], f"{key}:{tname}")
         with tempfile.TemporaryDirectory() as td:
-            res = fb.convert_fitq_to_gguf(REF_VECTORS_V2 / "single", Path(td) / "ref_single.gguf", out_dtype="f16")
+            res = fb.convert_fitq_to_gguf(REF_VECTORS_V2 / "single", Path(td) / "ref_single.gguf", mode="f16", out_dtype="f16")
             self.assertEqual((res["gguf_version"], res["tensor_count"]), (3, sum(1 for r in ck_s.tensors.values() if r["kind"] != "signs")))
         e2e_dir = REF_VECTORS_V2 / "e2e_256x512"
         e2e_exp = json.loads((e2e_dir / "e2e_expected.json").read_text(encoding="utf-8"))
@@ -329,6 +355,65 @@ class TestFitq2Bridge(unittest.TestCase):
                     for m in range(batch) for r in range(n_r) for b in range(n_blk)
                 ]
                 self.assertEqual(hashlib.sha256(struct.pack(f"<{len(dots)}i", *dots)).hexdigest(), cm["dot_u8_sha256"], f"e2e {code}")
+
+    def test_streaming_transcode_parity_and_bounded_heap(self) -> None:
+        import tracemalloc
+        with tempfile.TemporaryDirectory() as td:
+            ck_dir = Path(td) / "ck_stream"
+            ck_dir.mkdir()
+            ct = fb.CODE_TYPES_V2["fq4"]
+            n_r, k_c = 512, 512
+            unit = struct.unpack(">f", struct.pack(">I", ct.unit_hex))[0]
+            s_bytes = _det_bytes("stream_t", n_r * (k_c // 256) * ct.W * 4)
+            s_row = struct.pack(f"<{n_r}f", *(0.02 + 0.0001 * (i % 64) for i in range(n_r)))
+            t_defs = [
+                ("L0.in.q", {"kind": "signs", "layer": 0, "role": "signs", "shape": [k_c], "n": k_c, "block": 256}, {"bits": ("L0.in.q.signs", "U32", [k_c // 32], _det_bytes("sin_t", (k_c // 32) * 4))}, 0),
+                ("model.layers.0.proj.weight", {"kind": "packed", "layer": 0, "role": "attn", "shape": [n_r, k_c], "code": "fq4", "effort": "1x", "unit": unit, "rot_in": 256, "rot_out": 256, "sign_in": "L0.in.q", "tile_order": "input_major"},
+                 {"streams": ("model.layers.0.proj.weight.streams", "U32", [n_r // 16, k_c // 16, ct.W], s_bytes), "s_row": ("model.layers.0.proj.weight.s_row", "F32", [n_r], s_row), "out_signs": ("model.layers.0.proj.weight.out_signs", "U32", [n_r // 32], _det_bytes("sout_t", (n_r // 32) * 4))}, 0),
+                ("model.layers.0.emb.weight", {"kind": "packedrow", "layer": 0, "role": "embed", "shape": [4, 256], "code": "fq4", "effort": "1x", "unit": unit},
+                 {"streams": ("model.layers.0.emb.weight.streams", "U32", [4, fb.row_words(256, ct)], _det_bytes("pr_s", 4 * fb.row_words(256, ct) * 4)), "scale": ("model.layers.0.emb.weight.scales", "F16", [4], struct.pack("<4e", 0.25, 0.5, 0.75, 1.0))}, 0),
+            ]
+            tensors, tsha, wmap, sparts = {}, {}, {}, []
+            for name, base, parts, _ in t_defs:
+                h, pmap = hashlib.sha256(), {}
+                for pn in sorted(parts):
+                    sn, dt, sh, data = parts[pn]
+                    h.update(data)
+                    pmap[pn] = sn
+                    sparts.append((sn, dt, sh, data))
+                    wmap[sn] = "model.safetensors"
+                tsha[name] = h.hexdigest()
+                tensors[name] = {**base, "parts": pmap, "shard": 0}
+            sz, doff, sha = _write_shard(ck_dir / "model.safetensors", sparts)
+            (ck_dir / "model.safetensors.index.json").write_text(json.dumps({"metadata": {"total_size": sz}, "weight_map": dict(sorted(wmap.items()))}), encoding="utf-8")
+            meta = {"a8_block_size": 128, "names": {"embedding": "embed", "experts": "experts", "head": "head", "layers": "layers."}, "partial": None, "shards": [{"bytes": sz, "data_offset": doff, "file": "model.safetensors", "sha256": sha}], "signature": "0" * 64, "snapshot": "2.0", "tensor_sha256": tsha, "weights_sha256": fb.logical_weights_sha256_v2(tsha, tensors)}
+            (ck_dir / "fitq_manifest.json").write_bytes(_sign_manifest({"format": "FITQ", "meta": meta, "tensors": tensors, "tile_order": "input_major", "version": 2}))
+            with fb.FitqCheckpoint(ck_dir, verify_tensors=False) as ck:
+                _, _, full_orig = ck.decode_tensor("model.layers.0.proj.weight")
+                streamed = bytearray()
+                for blk in ck._iter_orig_f32_blocks("model.layers.0.proj.weight"):
+                    streamed.extend(blk.tobytes())
+                self.assertEqual(bytes(streamed), full_orig.tobytes())
+                emb_full = ck._decode_orig_f32("model.layers.0.emb.weight")
+                emb_stream = bytearray()
+                for blk in ck._iter_orig_f32_blocks("model.layers.0.emb.weight"):
+                    emb_stream.extend(blk.tobytes())
+                self.assertEqual(bytes(emb_stream), emb_full.tobytes())
+            tracemalloc.start()
+            try:
+                fb.convert_fitq_to_gguf(ck_dir, Path(td) / "out.gguf", out_dtype="f16", verify_tensors=False)
+                _, peak = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+            self.assertLess(peak, 8 * 1024 * 1024)
+
+    def test_pack_gguf_kv_nonfinite_and_overflow(self) -> None:
+        self.assertTrue(len(fb._pack_gguf_kv("k_nan", ("f32", float("nan")))) > 0)
+        self.assertTrue(len(fb._pack_gguf_kv("k_inf", ("f32", float("inf")))) > 0)
+        with self.assertRaises(fb.FitqFormatError):
+            fb._pack_gguf_kv("k_ovf", ("f32", 1e40))
+        with self.assertRaises(fb.FitqFormatError):
+            fb._pack_gguf_kv("k_bad_i32", ("i32", "not_an_int"))
 
 
 if __name__ == "__main__":

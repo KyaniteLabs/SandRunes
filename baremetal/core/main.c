@@ -225,7 +225,7 @@ _Noreturn void bm_main(struct bm_boot * b) {
     const uint32_t use_simd = ((b->cpu_features & BM_CPU_NEON) != 0u) ? 1u : 0u;
     const char * cpu_path_name = use_simd ? "NEON" : "SCALAR";
 #else
-    const uint32_t use_simd = ((b->cpu_features & (BM_CPU_AVX2 | BM_CPU_FMA)) == (BM_CPU_AVX2 | BM_CPU_FMA)) ? 1u : 0u;
+    const uint32_t use_simd = ((b->cpu_features & (BM_CPU_AVX2 | BM_CPU_FMA | BM_CPU_F16C)) == (BM_CPU_AVX2 | BM_CPU_FMA | BM_CPU_F16C)) ? 1u : 0u;
     const char * cpu_path_name = use_simd ? "AVX2_FMA" : "SSE2";
 #endif
     uart_kv_str("BM1 CPU_PATH path=", cpu_path_name);

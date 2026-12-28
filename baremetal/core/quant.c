@@ -2,13 +2,13 @@
 
 static inline uint32_t q_f32_to_bits(float f) {
     uint32_t u = 0;
-    bm_memcpy(&u, &f, sizeof(u));
+    __builtin_memcpy(&u, &f, sizeof(u));
     return u;
 }
 
 static inline float q_bits_to_f32(uint32_t u) {
     float f = 0.0f;
-    bm_memcpy(&f, &u, sizeof(f));
+    __builtin_memcpy(&f, &u, sizeof(f));
     return f;
 }
 

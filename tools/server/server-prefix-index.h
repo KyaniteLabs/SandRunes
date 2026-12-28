@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -190,6 +191,9 @@ private:
         size_t operator()(const hash_t & h) const noexcept;
     };
 
+    static std::string make_fp_key(const fingerprint & fp);
+    void add_prefix_len_unlocked(const fingerprint & fp, uint64_t prefix_len);
+    void remove_prefix_len_unlocked(const fingerprint & fp, uint64_t prefix_len);
     void clear_unlocked(std::vector<std::string> * removed = nullptr);
     std::vector<std::string> evict_to_budget_unlocked(uint64_t incoming_bytes, const std::string * exclude_filename);
     static void append_u16_le(std::vector<uint8_t> & buf, uint16_t v);
@@ -202,6 +206,8 @@ private:
     mutable std::mutex mutex_;
     std::unordered_map<hash_t, entry, hash_t_hasher> map_;
     std::unordered_map<std::string, hash_t> filenames_; // enforces unique slot filenames
+    // Per-fingerprint descending active prefix_len -> refcount (avoids full map scans in lookup_longest).
+    std::unordered_map<std::string, std::map<uint64_t, size_t, std::greater<uint64_t>>> fp_prefix_lens_;
     uint64_t max_bytes_ = 0;
     uint64_t cur_bytes_ = 0;
     uint64_t tick_      = 0;

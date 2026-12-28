@@ -56,6 +56,7 @@ static void llama_sampler_accept(llama_sampler * smpl, llama_token tok) {
     }
 }
 
+#include "../common/sandrune_mobile_autotune.h"
 #include "../common/sandrune_mobile_sampler.h"
 #include "../common/sandrune_mobile_reasoning_budget.h"
 
@@ -242,5 +243,16 @@ int main() {
     }
 
     std::cout << "4/4 mobile reasoning budget cases passed\n";
+
+    const int32_t lcp_prev[] = {1, 2, 100, 10, 11};
+    const int32_t lcp_ext[] = {1, 2, 100, 10, 11, 12, 13};
+    const int32_t lcp_div[] = {1, 2, 100, 99, 11};
+    check(sandrune_mobile_lcp_reuse(lcp_prev, 5, lcp_ext, 7) == 5U, "lcp exact prefix");
+    check(sandrune_mobile_lcp_reuse(lcp_prev, 5, lcp_div, 5) == 3U, "lcp <think> divergence");
+    check(sandrune_mobile_lcp_reuse(lcp_prev, 5, lcp_prev, 5) == 4U, "lcp identical regenerate clamps to cur_n-1");
+    check(sandrune_mobile_lcp_reuse(nullptr, 0, lcp_prev, 5) == 0U &&
+          sandrune_mobile_lcp_reuse(lcp_prev, 5, lcp_prev, 0) == 0U &&
+          sandrune_mobile_lcp_reuse(lcp_prev, 5, lcp_prev, 1) == 0U, "lcp empty/single clamps to 0");
+    std::cout << "4/4 mobile lcp reuse cases passed\n";
     return 0;
 }

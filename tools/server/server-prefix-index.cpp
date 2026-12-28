@@ -610,6 +610,39 @@ bool server_prefix_index::read_u64_le(const uint8_t * data, size_t len, size_t &
     return true;
 }
 
+std::string server_prefix_index::make_fp_key(const fingerprint & fp) {
+    std::string out;
+    out.reserve(fp.model.size() + fp.kv_policy.size() + fp.rope.size());
+    out.append(reinterpret_cast<const char *>(fp.model.data()), fp.model.size());
+    out.append(reinterpret_cast<const char *>(fp.kv_policy.data()), fp.kv_policy.size());
+    out.append(reinterpret_cast<const char *>(fp.rope.data()), fp.rope.size());
+    return out;
+}
+
+void server_prefix_index::add_prefix_len_unlocked(const fingerprint & fp, uint64_t prefix_len) {
+    fp_prefix_lens_[make_fp_key(fp)][prefix_len] += 1;
+}
+
+void server_prefix_index::remove_prefix_len_unlocked(const fingerprint & fp, uint64_t prefix_len) {
+    const std::string fp_key = make_fp_key(fp);
+    auto fp_it = fp_prefix_lens_.find(fp_key);
+    if (fp_it == fp_prefix_lens_.end()) {
+        return;
+    }
+    auto len_it = fp_it->second.find(prefix_len);
+    if (len_it == fp_it->second.end()) {
+        return;
+    }
+    if (len_it->second <= 1) {
+        fp_it->second.erase(len_it);
+        if (fp_it->second.empty()) {
+            fp_prefix_lens_.erase(fp_it);
+        }
+    } else {
+        --len_it->second;
+    }
+}
+
 void server_prefix_index::clear_unlocked(std::vector<std::string> * removed) {
     if (removed != nullptr) {
         removed->clear();
@@ -621,6 +654,7 @@ void server_prefix_index::clear_unlocked(std::vector<std::string> * removed) {
     }
     map_.clear();
     filenames_.clear();
+    fp_prefix_lens_.clear();
     cur_bytes_ = 0;
     tick_      = 0;
 }
@@ -646,6 +680,7 @@ std::vector<std::string> server_prefix_index::evict_to_budget_unlocked(
             evicted.push_back(victim->second.slot_filename);
         }
         filenames_.erase(victim->second.slot_filename);
+        remove_prefix_len_unlocked(victim->second.key_fp, victim->second.prefix_len);
         cur_bytes_ -= victim->second.byte_size;
         map_.erase(victim);
     }
@@ -686,6 +721,7 @@ server_prefix_index::insert_result server_prefix_index::insert(const entry & e) 
             replaced_old_filename = existing->second.slot_filename;
         }
         filenames_.erase(existing->second.slot_filename);
+        remove_prefix_len_unlocked(existing->second.key_fp, existing->second.prefix_len);
         cur_bytes_ -= existing->second.byte_size;
         map_.erase(existing);
         res.replaced = true;
@@ -705,6 +741,7 @@ server_prefix_index::insert_result server_prefix_index::insert(const entry & e) 
     stored.last_used_tick = ++tick_;
     stored.hit_cost_score = compute_hit_cost_score(stored.prefix_len, stored.hit_count, stored.byte_size);
 
+    add_prefix_len_unlocked(stored.key_fp, stored.prefix_len);
     filenames_.emplace(stored.slot_filename, key);
     map_.emplace(key, std::move(stored));
     cur_bytes_ += e.byte_size;
@@ -768,41 +805,58 @@ server_prefix_index::status server_prefix_index::lookup_longest(
         return status::not_found;
     }
 
-    std::lock_guard<std::mutex> lock(mutex_);
-    std::vector<std::unordered_map<hash_t, entry, hash_t_hasher>::iterator> candidates;
-    for (auto it = map_.begin(); it != map_.end(); ++it) {
-        if (it->second.key_fp == fp &&
-            it->second.prefix_len > 0 &&
-            it->second.prefix_len <= query_len) {
-            candidates.push_back(it);
+    const std::string fp_key = make_fp_key(fp);
+    std::vector<uint64_t> active_lens;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto fp_it = fp_prefix_lens_.find(fp_key);
+        if (fp_it == fp_prefix_lens_.end() || fp_it->second.empty()) {
+            return status::not_found;
+        }
+        // Map is ordered descending via std::greater<uint64_t>, so lower_bound(query_len)
+        // starts at the largest active prefix_len <= query_len.
+        for (auto it = fp_it->second.lower_bound(query_len); it != fp_it->second.end(); ++it) {
+            if (it->first > 0 && it->second > 0) {
+                active_lens.push_back(it->first);
+            }
         }
     }
-    if (candidates.empty()) {
+    if (active_lens.empty()) {
         return status::not_found;
     }
 
-    std::sort(candidates.begin(), candidates.end(), [](const auto & a, const auto & b) {
-        if (a->second.prefix_len != b->second.prefix_len) {
-            return a->second.prefix_len > b->second.prefix_len;
-        }
-        if (a->second.last_used_tick != b->second.last_used_tick) {
-            return a->second.last_used_tick > b->second.last_used_tick;
-        }
-        return a->second.hit_count > b->second.hit_count;
-    });
+    for (uint64_t len : active_lens) {
+        const hash_t h   = hash_tokens(query_tokens, static_cast<size_t>(len));
+        const hash_t key = compute_composite_key(fp, h, len);
 
-    std::unordered_map<uint64_t, hash_t> prefix_hash_cache;
-    for (auto it : candidates) {
-        const uint64_t len = it->second.prefix_len;
-        auto hc_it = prefix_hash_cache.find(len);
-        if (hc_it == prefix_hash_cache.end()) {
-            const hash_t h = hash_tokens(query_tokens, static_cast<size_t>(len));
-            hc_it = prefix_hash_cache.emplace(len, h).first;
+        entry cand;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            auto it = map_.find(key);
+            if (it == map_.end()) {
+                continue;
+            }
+            if (it->second.key_fp != fp ||
+                it->second.prefix_len != len ||
+                it->second.prefix_token_hash != h) {
+                continue;
+            }
+            cand = it->second;
         }
-        if (hc_it->second != it->second.prefix_token_hash) {
+
+        // Release mutex_ before verify_fn so disk open/fstat/read never stalls concurrent slots.
+        if (!verify_fn(cand, query_tokens, query_len)) {
             continue;
         }
-        if (!verify_fn(it->second, query_tokens, query_len)) {
+
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = map_.find(key);
+        if (it == map_.end() ||
+            it->second.slot_filename != cand.slot_filename ||
+            it->second.key_fp != fp ||
+            it->second.prefix_len != len ||
+            it->second.prefix_token_hash != h) {
+            // Entry was evicted or replaced while verify_fn ran without the lock.
             continue;
         }
 
@@ -840,6 +894,7 @@ server_prefix_index::status server_prefix_index::remove(
         *removed_filename = it->second.slot_filename;
     }
     filenames_.erase(it->second.slot_filename);
+    remove_prefix_len_unlocked(it->second.key_fp, it->second.prefix_len);
     cur_bytes_ -= it->second.byte_size;
     map_.erase(it);
     return status::ok;
@@ -974,6 +1029,7 @@ server_prefix_index::status server_prefix_index::load(
 
     std::unordered_map<hash_t, entry, hash_t_hasher> loaded_map;
     std::unordered_map<std::string, hash_t> loaded_filenames;
+    std::unordered_map<std::string, std::map<uint64_t, size_t, std::greater<uint64_t>>> loaded_fp_prefix_lens;
     uint64_t loaded_bytes = 0;
     uint64_t max_entry_tick = 0;
 
@@ -1039,6 +1095,7 @@ server_prefix_index::status server_prefix_index::load(
 
         max_entry_tick = std::max(max_entry_tick, e.last_used_tick);
         loaded_bytes += e.byte_size;
+        loaded_fp_prefix_lens[make_fp_key(e.key_fp)][e.prefix_len] += 1;
         loaded_filenames.emplace(e.slot_filename, key);
         loaded_map.emplace(key, std::move(e));
     }
@@ -1048,10 +1105,11 @@ server_prefix_index::status server_prefix_index::load(
     }
 
     std::lock_guard<std::mutex> lock(mutex_);
-    map_       = std::move(loaded_map);
-    filenames_ = std::move(loaded_filenames);
-    cur_bytes_ = loaded_bytes;
-    tick_      = std::max(next_tick, max_entry_tick);
+    map_            = std::move(loaded_map);
+    filenames_      = std::move(loaded_filenames);
+    fp_prefix_lens_ = std::move(loaded_fp_prefix_lens);
+    cur_bytes_      = loaded_bytes;
+    tick_           = std::max(next_tick, max_entry_tick);
 
     auto evicted = evict_to_budget_unlocked(0, nullptr);
     if (evicted_filenames != nullptr) {

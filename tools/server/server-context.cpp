@@ -85,8 +85,17 @@ static common_speculative_output_limits server_output_limits(const common_params
         return { params.n_batch, 1 };
     }
 
+    int32_t n_spec_max = common_speculative_n_max(&params.speculative);
+    if (n_spec_max == 0) {
+        common_speculative_tier23_config t23_cfg;
+        std::string t23_err;
+        if (common_speculative_load_tier23_config(t23_cfg, t23_err) &&
+            (t23_cfg.loop_draft || t23_cfg.self_spec)) {
+            n_spec_max = params.speculative.draft.n_max > 0 ? params.speculative.draft.n_max : 4;
+        }
+    }
     auto result = common_speculative_get_output_limits(
-            params.n_batch, params.n_parallel, common_speculative_n_max(&params.speculative));
+            params.n_batch, params.n_parallel, n_spec_max);
 
     result.total   = std::max<int32_t>(1, result.total);
     result.per_seq = std::max<int32_t>(1, result.per_seq);
@@ -1568,6 +1577,43 @@ public:
     mtmd_helper_init_opt init_opt = mtmd_helper_init_opt_default();
     const llama_vocab * vocab = nullptr;
 
+    std::string          oecp_vocab_fp_cached;
+    std::vector<int32_t> oecp_eos_ids_cached;
+
+    void cache_oecp_meta() {
+        oecp_vocab_fp_cached.clear();
+        oecp_eos_ids_cached.clear();
+        if (!vocab) {
+            return;
+        }
+        const auto eos_id = llama_vocab_eos(vocab);
+        std::vector<uint32_t> oecp_eos_u32;
+        if (eos_id != LLAMA_TOKEN_NULL && eos_id >= 0) {
+            oecp_eos_ids_cached.push_back(eos_id);
+            oecp_eos_u32.push_back(static_cast<uint32_t>(eos_id));
+        }
+        const int32_t n_vocab_oecp = llama_vocab_n_tokens(vocab);
+        if (n_vocab_oecp > 0) {
+            llama_tokens probe_toks = tokenize_mixed(vocab, OECP_VOCAB_PROBE_V1, false, true);
+            std::vector<uint32_t> probe_u32;
+            probe_u32.reserve(probe_toks.size());
+            for (llama_token tok : probe_toks) {
+                if (tok >= 0) {
+                    probe_u32.push_back(static_cast<uint32_t>(tok));
+                }
+            }
+            const uint64_t fp = oecp_vocab_fingerprint_v1(
+                    static_cast<uint32_t>(n_vocab_oecp),
+                    oecp_eos_u32.empty() ? nullptr : oecp_eos_u32.data(),
+                    oecp_eos_u32.size(),
+                    probe_u32.empty() ? nullptr : probe_u32.data(),
+                    probe_u32.size());
+            char fp_buf[17];
+            std::snprintf(fp_buf, sizeof(fp_buf), "%016" PRIx64, fp);
+            oecp_vocab_fp_cached = fp_buf;
+        }
+    }
+
     // prompt of the "asr" chat template, for live ASR
     llama_tokens asr_prompt;
 
@@ -2359,14 +2405,16 @@ private:
                         ? std::min<uint32_t>(4u, max_ctx_pages - protected_pages - 1u)
                         : 1u;
             }
-            sandrune_block_sparse_cfg.expected_head_dim  = static_cast<uint32_t>(n_embd_head_k);
+            sandrune_block_sparse_cfg.expected_head_dim     = static_cast<uint32_t>(n_embd_head_k);
+            sandrune_block_sparse_cfg.dual_channel_midpoint = (sandrune_block_sparse_cfg.top_k_middle >= 2);
             sandrune_block_sparse_active = true;
-            SRV_INF("KV-05 server_block_sparse_attn active (head_dim=%u page_tokens=%u sink=%u local=%u top_k=%u prune=%d)\n",
+            SRV_INF("KV-05 server_block_sparse_attn active (head_dim=%u page_tokens=%u sink=%u local=%u top_k=%u dc_box=%d prune=%d)\n",
                     sandrune_block_sparse_cfg.expected_head_dim,
                     k_sandrune_block_sparse_page_tokens,
                     sandrune_block_sparse_cfg.sink_pages,
                     sandrune_block_sparse_cfg.local_window_pages,
                     sandrune_block_sparse_cfg.top_k_middle,
+                    sandrune_block_sparse_cfg.dual_channel_midpoint ? 1 : 0,
                     sandrune_opt_block_sparse_prune ? 1 : 0);
         }
 
@@ -2547,8 +2595,11 @@ private:
             { "last_total_pages",   sandrune_block_sparse_last_total_pages },
             { "last_selected_pages", sandrune_block_sparse_last_sel_pages },
             { "last_skipped_pages", sandrune_block_sparse_last_skip_pages },
-            { "last_saved_ratio",   sandrune_block_sparse_last_saved_ratio },
-            { "scoring_basis",      "token_feature_envelope" },
+            { "last_saved_ratio",    sandrune_block_sparse_last_saved_ratio },
+            { "scoring_basis",       "token_feature_envelope" },
+            { "dual_channel_dc_box", sandrune_block_sparse_cfg.dual_channel_midpoint },
+            { "execution_scope",     sandrune_opt_block_sparse_prune ? "kv_seq_rm_compaction" : "control_plane_selector" },
+            { "kv_buffer_resized",   false },
         } : json { { "active", false }, { "status", "disabled" } };
 
         plans["mla_latent"] = sandrune_mla_latent_active ? json {
@@ -2568,6 +2619,8 @@ private:
             { "mla_bytes",         sandrune_mla_eligible ? sandrune_mla_last_slot_plan.selected_mla_bytes : static_cast<uint64_t>(0) },
             { "saved_bytes",       sandrune_mla_eligible ? sandrune_mla_est_saved_bytes : static_cast<uint64_t>(0) },
             { "absorbed_q_bytes",  sandrune_mla_eligible ? sandrune_mla_last_absorbed_q_bytes : static_cast<uint64_t>(0) },
+            { "execution_scope",   "control_plane_estimator" },
+            { "kv_buffer_resized", false },
         } : json { { "active", false }, { "status", "disabled" } };
 
         plans["kv_crosslayer"] = sandrune_kv_crosslayer_active ? json {
@@ -3544,10 +3597,10 @@ private:
                 meta->tokens.size() < check_len) {
                 return false;
             }
-            if (!file_is_safe(cand.slot_filename)) {
+            if (!std::equal(meta->tokens.begin(), meta->tokens.begin() + static_cast<ptrdiff_t>(check_len), query_tokens)) {
                 return false;
             }
-            return std::equal(meta->tokens.begin(), meta->tokens.begin() + static_cast<ptrdiff_t>(check_len), query_tokens);
+            return file_is_safe(cand.slot_filename);
         };
 
         server_prefix_index::entry hit_entry;
@@ -3563,17 +3616,22 @@ private:
         // Fallback: if the shared prefix ends between block boundaries, scan sidecar for longest LCP >= 32.
         if (lookup_st != server_prefix_index::status::ok) {
             const auto all_entries = sandrune_prefix_index->entries();
-            size_t best_sidecar_lcp = 0;
-            const server_prefix_index::entry * best_cand = nullptr;
+            struct sidecar_cand {
+                size_t lcp = 0;
+                const server_prefix_index::entry * entry = nullptr;
+                const server_prefix_sidecar::entry * meta = nullptr;
+            };
+            std::vector<sidecar_cand> sidecar_cands;
             for (const auto & cand : all_entries) {
-                if (cand.key_fp != expected_fp || !file_is_safe(cand.slot_filename)) {
+                if (cand.key_fp != expected_fp) {
                     continue;
                 }
                 const auto * meta = sandrune_prefix_sidecar.find(cand.slot_filename);
                 if (meta == nullptr ||
                     meta->key_fp != expected_fp ||
                     meta->kloop_plan_index != task.kloop_plan_index ||
-                    (task.kloop_plan_index >= 0 && meta->kloop_plan_digest != task.kloop_plan_digest)) {
+                    (task.kloop_plan_index >= 0 && meta->kloop_plan_digest != task.kloop_plan_digest) ||
+                    meta->tokens.size() < static_cast<size_t>(cand.prefix_len)) {
                     continue;
                 }
                 const size_t limit = std::min(req_toks.size(), meta->tokens.size());
@@ -3581,36 +3639,43 @@ private:
                 while (lcp < limit && req_toks[lcp] == meta->tokens[lcp]) {
                     ++lcp;
                 }
-                if (lcp >= k_sandrune_min_auto_prefix_tokens && lcp > best_sidecar_lcp) {
-                    best_sidecar_lcp = lcp;
-                    best_cand        = &cand;
+                if (lcp >= k_sandrune_min_auto_prefix_tokens) {
+                    sidecar_cands.push_back({ lcp, &cand, meta });
                 }
             }
-            if (best_cand == nullptr) {
-                return false;
+            std::stable_sort(sidecar_cands.begin(), sidecar_cands.end(),
+                    [](const sidecar_cand & a, const sidecar_cand & b) {
+                        return a.lcp > b.lcp;
+                    });
+
+            bool found = false;
+            for (const auto & sc : sidecar_cands) {
+                if (!file_is_safe(sc.entry->slot_filename)) {
+                    continue;
+                }
+                auto verify_exact = [&](const server_prefix_index::entry & cand,
+                                        const int32_t * query_tokens,
+                                        size_t query_len) -> bool {
+                    return cand.slot_filename == sc.entry->slot_filename &&
+                           cand.key_fp == expected_fp &&
+                           query_len == static_cast<size_t>(cand.prefix_len) &&
+                           sc.meta->tokens.size() >= query_len &&
+                           std::equal(sc.meta->tokens.begin(), sc.meta->tokens.begin() + static_cast<ptrdiff_t>(query_len), query_tokens);
+                };
+                lookup_st = sandrune_prefix_index->lookup_exact(
+                        sc.entry->key_fp,
+                        sc.entry->prefix_token_hash,
+                        sc.entry->prefix_len,
+                        sc.meta->tokens.data(),
+                        static_cast<size_t>(sc.entry->prefix_len),
+                        verify_exact,
+                        hit_entry);
+                if (lookup_st == server_prefix_index::status::ok) {
+                    found = true;
+                    break;
+                }
             }
-            const auto * best_meta = sandrune_prefix_sidecar.find(best_cand->slot_filename);
-            if (best_meta == nullptr || best_meta->tokens.size() < static_cast<size_t>(best_cand->prefix_len)) {
-                return false;
-            }
-            auto verify_exact = [&](const server_prefix_index::entry & cand,
-                                    const int32_t * query_tokens,
-                                    size_t query_len) -> bool {
-                return cand.slot_filename == best_cand->slot_filename &&
-                       cand.key_fp == expected_fp &&
-                       query_len == static_cast<size_t>(cand.prefix_len) &&
-                       best_meta->tokens.size() >= query_len &&
-                       std::equal(best_meta->tokens.begin(), best_meta->tokens.begin() + static_cast<ptrdiff_t>(query_len), query_tokens);
-            };
-            lookup_st = sandrune_prefix_index->lookup_exact(
-                    best_cand->key_fp,
-                    best_cand->prefix_token_hash,
-                    best_cand->prefix_len,
-                    best_meta->tokens.data(),
-                    static_cast<size_t>(best_cand->prefix_len),
-                    verify_exact,
-                    hit_entry);
-            if (lookup_st != server_prefix_index::status::ok) {
+            if (!found) {
                 return false;
             }
         }
@@ -4291,6 +4356,8 @@ private:
 
         llama_init.reset();
 
+        oecp_vocab_fp_cached.clear();
+        oecp_eos_ids_cached.clear();
         ctx_tgt = nullptr;
         model_tgt = nullptr;
 
@@ -4793,6 +4860,7 @@ private:
         }
 
         vocab = llama_model_get_vocab(model_tgt);
+        cache_oecp_meta();
 
         try {
             decision.init(model_tgt);
@@ -6605,8 +6673,9 @@ private:
                                 send_error(task, "minicpm5 .kloop v3 auto routing requires a non-empty text-only prompt span", ERROR_TYPE_INVALID_REQUEST);
                                 break;
                             }
-                            const llama_tokens prompt_toks = task.tokens.get_text_tokens();
-                            if (prompt_toks.empty() || prompt_toks.size() != task.tokens.size()) {
+                            const llama_tokens & prompt_toks = task.tokens.get_tokens();
+                            const bool has_null_token = std::find(prompt_toks.begin(), prompt_toks.end(), LLAMA_TOKEN_NULL) != prompt_toks.end();
+                            if (prompt_toks.empty() || has_null_token) {
                                 send_error(task, "minicpm5 .kloop v3 auto routing requires an explicit text-only prompt span", ERROR_TYPE_INVALID_REQUEST);
                                 break;
                             }
@@ -7299,6 +7368,12 @@ private:
             if (all_idle) {
                 SRV_TRC("%s", "all slots are idle\n");
 
+                if (llama_init) {
+                    llama_init->pause_threadpools();
+                }
+                if (kloop_threadpools) {
+                    kloop_threadpools->pause();
+                }
                 metrics_flush_idle();
 
                 return; // skip further processing
@@ -8813,7 +8888,9 @@ private:
 
         if (victim->state != SLOT_STATE_PREEMPTED || !victim->preempt) {
             server_slot::preempt_snapshot snap;
-            snap.tokens      = victim->prompt.tokens.get_text_tokens();
+            snap.tokens      = victim->prompt.tokens.has_mtmd
+                ? victim->prompt.tokens.get_text_tokens()
+                : victim->prompt.tokens.get_tokens();
             snap.checkpoints = std::move(victim->prompt.checkpoints);
             snap.state       = victim->state == SLOT_STATE_GENERATING ? SLOT_STATE_GENERATING : SLOT_STATE_PROCESSING_PROMPT;
             snap.epoch       = get_slot_release_epoch(victim->kloop_plan_index);
@@ -9459,33 +9536,8 @@ server_context_meta server_context::get_meta() const {
         oecp_topology = "ssm_mamba";
     }
 
-    const int32_t n_vocab_oecp = llama_vocab_n_tokens(impl->vocab);
-    std::vector<int32_t> oecp_eos_ids;
-    std::vector<uint32_t> oecp_eos_u32;
-    if (eos_id != LLAMA_TOKEN_NULL && eos_id >= 0) {
-        oecp_eos_ids.push_back(eos_id);
-        oecp_eos_u32.push_back(static_cast<uint32_t>(eos_id));
-    }
-    std::string oecp_vocab_fp;
-    if (n_vocab_oecp > 0) {
-        llama_tokens probe_toks = tokenize_mixed(impl->vocab, OECP_VOCAB_PROBE_V1, false, true);
-        std::vector<uint32_t> probe_u32;
-        probe_u32.reserve(probe_toks.size());
-        for (llama_token tok : probe_toks) {
-            if (tok >= 0) {
-                probe_u32.push_back(static_cast<uint32_t>(tok));
-            }
-        }
-        const uint64_t fp = oecp_vocab_fingerprint_v1(
-                static_cast<uint32_t>(n_vocab_oecp),
-                oecp_eos_u32.empty() ? nullptr : oecp_eos_u32.data(),
-                oecp_eos_u32.size(),
-                probe_u32.empty() ? nullptr : probe_u32.data(),
-                probe_u32.size());
-        char fp_buf[17];
-        std::snprintf(fp_buf, sizeof(fp_buf), "%016" PRIx64, fp);
-        oecp_vocab_fp = fp_buf;
-    }
+    std::vector<int32_t> oecp_eos_ids = impl->oecp_eos_ids_cached;
+    std::string oecp_vocab_fp = impl->oecp_vocab_fp_cached;
 
     std::vector<std::string> oecp_spec_mechs;
     std::vector<std::string> oecp_draft_srcs;

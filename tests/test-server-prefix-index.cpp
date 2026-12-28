@@ -3,6 +3,7 @@
 #include "server-prefix-index.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -10,6 +11,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -482,6 +484,149 @@ void test_atomic_persistence_and_fail_closed_recovery(testing & t) {
             static_cast<int>(writer.save(dir.path / "no-such-dir" / "idx.bin")));
 }
 
+void test_active_lens_sync_reentrancy_and_concurrency(testing & t) {
+    temp_dir dir("active-lens");
+    const auto idx_path = dir.path / "lens-index.bin";
+    const auto fp = make_fp("model-lens", "kv-f16", "rope-std");
+
+    const std::vector<int32_t> p4   = { 1, 2, 3, 4 };
+    const std::vector<int32_t> p8a  = { 1, 2, 3, 4, 5, 6, 7, 8 };
+    const std::vector<int32_t> p8b  = { 9, 9, 9, 9, 5, 6, 7, 8 };
+    const std::vector<int32_t> p12  = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+    const std::vector<int32_t> q_a  = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 99 };
+    const std::vector<int32_t> q_b  = { 9, 9, 9, 9, 5, 6, 7, 8, 42 };
+
+    // 1. Refcount safety when two distinct entries share the same prefix_len under one fp.
+    idx_t index(0);
+    t.assert_true("insert p4",  index.insert(make_entry(fp, p4,  "p4.slot",  100)).inserted);
+    t.assert_true("insert p8a", index.insert(make_entry(fp, p8a, "p8a.slot", 100)).inserted);
+    t.assert_true("insert p8b", index.insert(make_entry(fp, p8b, "p8b.slot", 100)).inserted);
+    t.assert_true("insert p12", index.insert(make_entry(fp, p12, "p12.slot", 100)).inserted);
+
+    auto allow_all = [](const idx_t::entry &, const int32_t *, size_t) { return true; };
+    idx_t::entry hit;
+
+    // Removing p8a must keep len=8 active for p8b.
+    std::string removed_fn;
+    t.assert_equal("remove p8a ok",
+            static_cast<int>(idx_t::status::ok),
+            static_cast<int>(index.remove(fp, idx_t::hash_tokens(p8a), p8a.size(), &removed_fn)));
+    t.assert_equal("p8b still hits after p8a removed",
+            static_cast<int>(idx_t::status::ok),
+            static_cast<int>(index.lookup_longest(fp, q_b, allow_all, hit)));
+    t.assert_equal("p8b slot matches", std::string("p8b.slot"), hit.slot_filename);
+
+    // Removing p8b drops len=8 refcount to 0; removing p12 falls back to p4 for q_a.
+    t.assert_equal("remove p8b ok",
+            static_cast<int>(idx_t::status::ok),
+            static_cast<int>(index.remove(fp, idx_t::hash_tokens(p8b), p8b.size(), &removed_fn)));
+    t.assert_equal("remove p12 ok",
+            static_cast<int>(idx_t::status::ok),
+            static_cast<int>(index.remove(fp, idx_t::hash_tokens(p12), p12.size(), &removed_fn)));
+    t.assert_equal("q_a falls back to p4",
+            static_cast<int>(idx_t::status::ok),
+            static_cast<int>(index.lookup_longest(fp, q_a, allow_all, hit)));
+    t.assert_equal("q_a fallback is p4.slot", std::string("p4.slot"), hit.slot_filename);
+
+    // 2. Re-entrant verify_fn: replacing p12 while verify_fn runs must not deadlock,
+    //    must reject the stale p12.slot match, and must fall back cleanly to p8a.slot.
+    t.assert_true("reinsert p8a", index.insert(make_entry(fp, p8a, "p8a.slot", 100)).inserted);
+    t.assert_true("reinsert p12", index.insert(make_entry(fp, p12, "p12.slot", 100)).inserted);
+    bool mutated_in_hook = false;
+    auto mutating_verifier = [&](const idx_t::entry & cand, const int32_t *, size_t) {
+        if (cand.slot_filename == "p12.slot" && !mutated_in_hook) {
+            mutated_in_hook = true;
+            // Calling insert() from inside verify_fn proves mutex_ is released.
+            (void) index.insert(make_entry(fp, p12, "p12_new.slot", 100));
+            return true;
+        }
+        return true;
+    };
+    t.assert_equal("lookup falls back when candidate replaced mid-verify",
+            static_cast<int>(idx_t::status::ok),
+            static_cast<int>(index.lookup_longest(fp, q_a, mutating_verifier, hit)));
+    t.assert_true("mutating verifier ran", mutated_in_hook);
+    t.assert_equal("stale p12 skipped in favor of p8a", std::string("p8a.slot"), hit.slot_filename);
+
+    // Subsequent lookup sees p12_new.slot at longest prefix 12.
+    t.assert_equal("subsequent lookup hits p12_new.slot",
+            static_cast<int>(idx_t::status::ok),
+            static_cast<int>(index.lookup_longest(fp, q_a, allow_all, hit)));
+    t.assert_equal("hit returns p12_new.slot", std::string("p12_new.slot"), hit.slot_filename);
+
+    // 3. Eviction, save/load round-trip, and clear keep active-length map consistent.
+    t.assert_equal("save lens index",
+            static_cast<int>(idx_t::status::ok),
+            static_cast<int>(index.save(idx_path)));
+    idx_t reloaded(0);
+    t.assert_equal("reload lens index",
+            static_cast<int>(idx_t::status::ok),
+            static_cast<int>(reloaded.load(idx_path)));
+    t.assert_equal("reloaded lookup hits p12_new.slot",
+            static_cast<int>(idx_t::status::ok),
+            static_cast<int>(reloaded.lookup_longest(fp, q_a, allow_all, hit)));
+    t.assert_equal("reloaded slot matches", std::string("p12_new.slot"), hit.slot_filename);
+
+    (void) reloaded.set_max_bytes(100);
+    t.assert_equal("evicted index still resolves surviving entry",
+            static_cast<int>(idx_t::status::ok),
+            static_cast<int>(reloaded.lookup_longest(fp, q_a, allow_all, hit)));
+
+    reloaded.clear();
+    t.assert_equal("cleared index misses lookup_longest",
+            static_cast<int>(idx_t::status::not_found),
+            static_cast<int>(reloaded.lookup_longest(fp, q_a, allow_all, hit)));
+
+    // 4. Multi-threaded lookup_longest + concurrent insert/remove/evict stress test.
+    idx_t mt_idx(400);
+    mt_idx.insert(make_entry(fp, p4, "mt_p4.slot", 100, 100));
+    std::atomic<bool> stop{false};
+    std::atomic<bool> bad_hit{false};
+    std::atomic<uint64_t> ok_hits{0};
+
+    std::vector<std::thread> readers;
+    for (int r = 0; r < 2; ++r) {
+        readers.emplace_back([&]() {
+            auto slow_verify = [](const idx_t::entry &, const int32_t *, size_t) {
+                std::this_thread::yield();
+                return true;
+            };
+            for (int iter = 0; iter < 500 && !stop.load(std::memory_order_relaxed); ++iter) {
+                idx_t::entry local_hit;
+                if (mt_idx.lookup_longest(fp, q_a, slow_verify, local_hit) == idx_t::status::ok) {
+                    if (local_hit.prefix_len != 4 && local_hit.prefix_len != 8 && local_hit.prefix_len != 12) {
+                        bad_hit.store(true, std::memory_order_relaxed);
+                    }
+                    ok_hits.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        });
+    }
+
+    std::thread writer([&]() {
+        for (int iter = 0; iter < 400; ++iter) {
+            const std::string fn8  = "mt_p8_" + std::to_string(iter % 4) + ".slot";
+            const std::string fn12 = "mt_p12_" + std::to_string(iter % 4) + ".slot";
+            (void) mt_idx.insert(make_entry(fp, p8a, fn8, 100));
+            (void) mt_idx.insert(make_entry(fp, p12, fn12, 100));
+            if (iter % 3 == 0) {
+                (void) mt_idx.remove(fp, idx_t::hash_tokens(p8a), p8a.size());
+            }
+            if (iter % 5 == 0) {
+                (void) mt_idx.remove(fp, idx_t::hash_tokens(p12), p12.size());
+            }
+        }
+        stop.store(true, std::memory_order_relaxed);
+    });
+
+    writer.join();
+    for (auto & th : readers) {
+        th.join();
+    }
+    t.assert_true("concurrent lookup_longest returned only valid prefix lengths", !bad_hit.load());
+    t.assert_true("concurrent lookup_longest observed hits", ok_hits.load() > 0);
+}
+
 } // namespace
 
 int main() {
@@ -492,5 +637,6 @@ int main() {
     t.test("hit_cost_aware_lru_eviction", test_hit_cost_aware_lru_eviction);
     t.test("path_traversal_rejection", test_path_traversal_rejection);
     t.test("atomic_persistence_and_fail_closed_recovery", test_atomic_persistence_and_fail_closed_recovery);
+    t.test("active_lens_sync_reentrancy_and_concurrency", test_active_lens_sync_reentrancy_and_concurrency);
     return t.summary();
 }

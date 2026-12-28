@@ -438,6 +438,34 @@ def _validate_local_server_url(value: Any, default: str | None = None) -> str | 
     return url
 
 
+def _open_local_upstream_conn(
+    scheme: str,
+    hostname: str | None,
+    port: int | None,
+    *,
+    timeout_s: float,
+) -> http.client.HTTPConnection:
+    mesh_mod = _load_mesh_module()
+    attach_nodelay = getattr(mesh_mod, "_attach_tcp_nodelay", None) if mesh_mod is not None else None
+    raw_host = hostname or "127.0.0.1"
+    eff_port = port or (443 if scheme == "https" else 80)
+    if scheme == "https":
+        # Preserve original hostname so TLS SNI and cert validation match localhost.
+        conn = http.client.HTTPSConnection(raw_host, eff_port, timeout=timeout_s)
+        return attach_nodelay(conn) if callable(attach_nodelay) else conn
+    if raw_host.lower() == "localhost":
+        conn = http.client.HTTPConnection("127.0.0.1", eff_port, timeout=timeout_s)
+        if callable(attach_nodelay):
+            conn = attach_nodelay(conn)
+        try:
+            conn.connect()
+            return conn
+        except OSError:
+            conn.close()
+    conn = http.client.HTTPConnection(raw_host, eff_port, timeout=timeout_s)
+    return attach_nodelay(conn) if callable(attach_nodelay) else conn
+
+
 def _validate_code_session_id(value: Any) -> str | None:
     return _validate_bounded_str(value, "session_id", CODE_SESSION_ID_MAX_LEN)
 
@@ -785,7 +813,9 @@ class LiveProbeProvider:
         self.ui_meta, self.models_dir, self.cache_dir, self.evolve_dir, self.control_state_path = dict(ui_meta), models_dir, cache_dir, evolve_dir, control_state_path
         self._cached_vk = self._cached_local_entries = self._cached_peers = self._cached_topo = self._router = None
         self._cached_vk_at = self._cached_local_entries_at = self._cached_peers_at = self._cached_topo_at = 0.0
-        self._vk_lock, self._entries_lock, self._peers_lock, self._topo_lock, self._router_lock = (threading.Lock() for _ in range(5))
+        self._cached_evolve = None
+        self._cached_evolve_at = 0.0
+        self._vk_lock, self._entries_lock, self._peers_lock, self._topo_lock, self._router_lock, self._evolve_lock = (threading.Lock() for _ in range(6))
 
     def _clear_mesh_caches(self) -> None:
         with self._peers_lock:
@@ -843,11 +873,19 @@ class LiveProbeProvider:
         ]
         return {"memory": {"total_gib": round(mem.total_gib, 3), "available_gib": round(mem.available_gib, 3), "safe_budget_gib": round(mem.safe_budget_gib, 3)}, "model_dirs": [sanitize_path_display(d) for d in dirs], "models": models_out}
 
+    def _get_evolve_cached(self, tui: Any) -> Any:
+        with self._evolve_lock:
+            now = time.monotonic()
+            if self._cached_evolve is None or (now - self._cached_evolve_at) > 2.0:
+                self._cached_evolve = tui.collect_evolve_summary(cache_dir=self.cache_dir, evolve_dir=self.evolve_dir)
+                self._cached_evolve_at = time.monotonic()
+            return self._cached_evolve
+
     def get_evolve(self) -> dict[str, Any]:
         tui = _hardware
         if tui is None:
             return {"has_runs": False, "receipt_count": 0, "floor_pct": 99.0, "goal_pct": 99.9, "climb_history": [], "entries": []}
-        ev = tui.collect_evolve_summary(cache_dir=self.cache_dir, evolve_dir=self.evolve_dir)
+        ev = self._get_evolve_cached(tui)
         rnd = lambda v: round(v, 3) if v is not None else None
         return {
             "has_runs": bool(ev.has_runs), "receipt_count": int(ev.receipt_count), "latest_source": sanitize_text(ev.latest_source), "device": sanitize_text(ev.device),
@@ -900,7 +938,7 @@ class LiveProbeProvider:
         tui, machines = _hardware, []
         if tui is not None:
             vk = self._get_vulkan(tui)
-            ev = tui.collect_evolve_summary(cache_dir=self.cache_dir, evolve_dir=self.evolve_dir)
+            ev = self._get_evolve_cached(tui)
             dev = sanitize_text(vk.device if vk.device and vk.device != "unknown" else "Local Host")
             bw, pct = vk.peak_bw_gbs, ev.best_roof_pct
             txt = (f"Reference DRAM bandwidth is {bw:.1f} GB/s. " + (f"Latest evolution receipt reports {pct:.1f}% of roof." if pct is not None else "Run a local memory-roof probe to measure roof percentage.")) if bw is not None else "Live local telemetry active. Run 'sandrunes doctor' or 'sandrunes bench' to measure local memory bandwidth."
@@ -1367,8 +1405,7 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
         if base_u.endswith("/v1"):
             base_u = base_u[:-3]
         pt = urllib.parse.urlsplit(base_u)
-        conn_cls = http.client.HTTPSConnection if pt.scheme == "https" else http.client.HTTPConnection
-        conn = conn_cls(pt.hostname or "127.0.0.1", pt.port or (443 if pt.scheme == "https" else 80), timeout=timeout_s)
+        conn = _open_local_upstream_conn(pt.scheme, pt.hostname, pt.port, timeout_s=timeout_s)
         headers = {"Accept": "application/json", "Connection": "close"}
         req_bytes: bytes | None = None
         if body_obj is not None:
@@ -2056,8 +2093,7 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
             if pinned["pinned_ip"] != pinned["host"]:
                 req_headers["Host"] = pinned["host_header"]
         else:
-            transport = http.client.HTTPSConnection if target.scheme == "https" else http.client.HTTPConnection
-            conn = transport("127.0.0.1" if (target.hostname or "").lower() == "localhost" else target.hostname, target.port, timeout=60)
+            conn = _open_local_upstream_conn(target.scheme, target.hostname, target.port, timeout_s=60)
         if peer_token:
             req_headers["Authorization"] = f"Bearer {peer_token}"
         return conn, req_headers, pool, reused

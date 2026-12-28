@@ -77,6 +77,30 @@ class TestControlOrigin(unittest.TestCase):
                 client._do_request_json("http://127.0.0.1:8080", "POST", "/v1/chat/completions", b"{}")
         self.assertEqual(calls["n"], 1)
 
+    def test_stream_chat_chunked_done_reuses_socket(self):
+        import http.server
+        import threading
+        class _H(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            def log_message(self, *args):
+                return
+            def do_POST(self):
+                body = b'data: {"ok": 1}\n\ndata: [DONE]\n\n'
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                self.wfile.write(f"{len(body):x}\r\n".encode("ascii") + body + b"\r\n0\r\n\r\n")
+                self.wfile.flush()
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _H)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        with SandRunesClient(f"http://127.0.0.1:{srv.server_address[1]}") as cli:
+            self.assertEqual(list(cli.stream_chat([{"role": "user", "content": "hi"}])), [{"ok": 1}])
+            self.assertEqual(len(cli._conns.get(("http", "127.0.0.1", srv.server_address[1]), [])), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -4,25 +4,63 @@
 #pragma clang fp contract(fast)
 #endif
 
-__extension__ typedef float v8f32 __attribute__((vector_size(32), aligned(1)));
-__extension__ typedef int32_t v8i32 __attribute__((vector_size(32), aligned(1)));
-__extension__ typedef int16_t v16i16 __attribute__((vector_size(32), aligned(1)));
-__extension__ typedef char v32c __attribute__((vector_size(32), aligned(1)));
-__extension__ typedef int8_t v32i8 __attribute__((vector_size(32), aligned(1)));
-__extension__ typedef uint8_t v32u8 __attribute__((vector_size(32), aligned(1)));
-__extension__ typedef int8_t v16i8 __attribute__((vector_size(16), aligned(1)));
-__extension__ typedef uint8_t v16u8 __attribute__((vector_size(16), aligned(1)));
+__extension__ typedef float v8f32 __attribute__((vector_size(32), aligned(1), may_alias));
+__extension__ typedef uint32_t v8u32 __attribute__((vector_size(32), aligned(1), may_alias));
+__extension__ typedef int32_t v8i32 __attribute__((vector_size(32), aligned(1), may_alias));
+__extension__ typedef int16_t v16i16 __attribute__((vector_size(32), aligned(1), may_alias));
+__extension__ typedef int16_t v8i16 __attribute__((vector_size(16), aligned(1), may_alias));
+__extension__ typedef uint16_t v8u16 __attribute__((vector_size(16), aligned(1), may_alias));
+__extension__ typedef char v32c __attribute__((vector_size(32), aligned(1), may_alias));
+__extension__ typedef int8_t v32i8 __attribute__((vector_size(32), aligned(1), may_alias));
+__extension__ typedef uint8_t v32u8 __attribute__((vector_size(32), aligned(1), may_alias));
+__extension__ typedef int8_t v16i8 __attribute__((vector_size(16), aligned(1), may_alias));
+__extension__ typedef uint8_t v16u8 __attribute__((vector_size(16), aligned(1), may_alias));
 
 static inline float hsum_v8f32(v8f32 v) {
-    float arr[8];
-    bm_memcpy(arr, &v, sizeof(arr));
-    return ((arr[0] + arr[1]) + (arr[2] + arr[3])) + ((arr[4] + arr[5]) + (arr[6] + arr[7]));
+    v = v + __builtin_shufflevector(v, v, 4, 5, 6, 7, 0, 1, 2, 3);
+    v = v + __builtin_shufflevector(v, v, 2, 3, 0, 1, 6, 7, 4, 5);
+    v = v + __builtin_shufflevector(v, v, 1, 0, 3, 2, 5, 4, 7, 6);
+    return v[0];
 }
 
 static inline int32_t hsum_v8i32(v8i32 v) {
-    int32_t arr[8];
-    bm_memcpy(arr, &v, sizeof(arr));
-    return ((arr[0] + arr[1]) + (arr[2] + arr[3])) + ((arr[4] + arr[5]) + (arr[6] + arr[7]));
+    v = v + __builtin_shufflevector(v, v, 4, 5, 6, 7, 0, 1, 2, 3);
+    v = v + __builtin_shufflevector(v, v, 2, 3, 0, 1, 6, 7, 4, 5);
+    v = v + __builtin_shufflevector(v, v, 1, 0, 3, 2, 5, 4, 7, 6);
+    return v[0];
+}
+
+#if !defined(__F16C__)
+static inline v8f32 v8u32_as_f32(v8u32 u) {
+    v8f32 f;
+    __builtin_memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+static inline v8u32 v8f32_as_u32(v8f32 f) {
+    v8u32 u;
+    __builtin_memcpy(&u, &f, sizeof(u));
+    return u;
+}
+#endif
+
+static inline v8f32 fp16x8_to_f32x8(v8u16 vh) {
+#if defined(__F16C__)
+    return (v8f32)__builtin_ia32_vcvtph2ps256((v8i16)vh);
+#else
+    v8u32 w = __builtin_convertvector(vh, v8u32) << 16u;
+    v8u32 sign = w & 0x80000000u;
+    v8u32 two_w = w + w;
+    v8u32 exp_scale_u = {
+        0x07800000u, 0x07800000u, 0x07800000u, 0x07800000u,
+        0x07800000u, 0x07800000u, 0x07800000u, 0x07800000u
+    };
+    v8f32 norm = v8u32_as_f32((two_w >> 4u) + (0xE0u << 23u)) * v8u32_as_f32(exp_scale_u);
+    v8f32 den = v8u32_as_f32((two_w >> 17u) | (126u << 23u)) - 0.5f;
+    v8u32 is_den = (v8u32)(two_w < (1u << 27u));
+    v8u32 mag = (is_den & v8f32_as_u32(den)) | (~is_den & v8f32_as_u32(norm));
+    return v8u32_as_f32(sign | mag);
+#endif
 }
 
 static inline void get_scale_min_k4_avx2(uint32_t j, const uint8_t q[BM_K_SCALE_SIZE], uint8_t * out_d, uint8_t * out_m) {
@@ -36,16 +74,17 @@ static inline void get_scale_min_k4_avx2(uint32_t j, const uint8_t q[BM_K_SCALE_
 }
 
 float bm_dot_f32_avx2(const float * a, const float * b, uint32_t n) {
-    v8f32 acc = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    v8f32 acc0 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    v8f32 acc1 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     uint32_t i = 0;
-    for (; i + 8u <= n; i += 8u) {
-        v8f32 va;
-        v8f32 vb;
-        bm_memcpy(&va, a + i, sizeof(va));
-        bm_memcpy(&vb, b + i, sizeof(vb));
-        acc = va * vb + acc;
+    for (; i + 16u <= n; i += 16u) {
+        acc0 = *(const v8f32 *)(a + i) * *(const v8f32 *)(b + i) + acc0;
+        acc1 = *(const v8f32 *)(a + i + 8u) * *(const v8f32 *)(b + i + 8u) + acc1;
     }
-    float sum = hsum_v8f32(acc);
+    for (; i + 8u <= n; i += 8u) {
+        acc0 = *(const v8f32 *)(a + i) * *(const v8f32 *)(b + i) + acc0;
+    }
+    float sum = hsum_v8f32(acc0 + acc1);
     for (; i < n; ++i) {
         sum += a[i] * b[i];
     }
@@ -57,19 +96,8 @@ float bm_dot_f16_avx2(const uint16_t * a, const float * b, uint32_t n) {
     v8f32 acc = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     uint32_t i = 0;
     for (; i + 8u <= n; i += 8u) {
-        v8f32 va = {
-            bm_fp16_to_f32(a[i + 0u]),
-            bm_fp16_to_f32(a[i + 1u]),
-            bm_fp16_to_f32(a[i + 2u]),
-            bm_fp16_to_f32(a[i + 3u]),
-            bm_fp16_to_f32(a[i + 4u]),
-            bm_fp16_to_f32(a[i + 5u]),
-            bm_fp16_to_f32(a[i + 6u]),
-            bm_fp16_to_f32(a[i + 7u])
-        };
-        v8f32 vb;
-        bm_memcpy(&vb, b + i, sizeof(vb));
-        acc = va * vb + acc;
+        v8f32 va = fp16x8_to_f32x8(*(const v8u16 *)(a + i));
+        acc = va * *(const v8f32 *)(b + i) + acc;
     }
     float sum = hsum_v8f32(acc);
     for (; i < n; ++i) {
@@ -89,8 +117,7 @@ float bm_dot_q4_0_q8_0_avx2(const struct bm_block_q4_0 * w, const struct bm_bloc
     v8f32 acc = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
 
     for (uint32_t ib = 0; ib < nb; ++ib) {
-        v16u8 raw16;
-        bm_memcpy(&raw16, w[ib].qs, sizeof(raw16));
+        v16u8 raw16 = *(const v16u8 *)w[ib].qs;
         v16u8 lo = raw16 & (uint8_t)0x0Fu;
         v16u8 hi = raw16 >> (uint8_t)4;
         v32i8 qx = __builtin_shufflevector(
@@ -99,8 +126,7 @@ float bm_dot_q4_0_q8_0_avx2(const struct bm_block_q4_0 * w, const struct bm_bloc
             16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31);
         qx = qx - off;
 
-        v32i8 qy;
-        bm_memcpy(&qy, x[ib].qs, sizeof(qy));
+        v32i8 qy = *(const v32i8 *)x[ib].qs;
 
         v32c qxc = (v32c)qx;
         v32c qyc = (v32c)qy;
@@ -126,10 +152,8 @@ float bm_dot_q8_0_q8_0_avx2(const struct bm_block_q8_0 * w, const struct bm_bloc
     v8f32 acc = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
 
     for (uint32_t ib = 0; ib < nb; ++ib) {
-        v32i8 qx;
-        v32i8 qy;
-        bm_memcpy(&qx, w[ib].qs, sizeof(qx));
-        bm_memcpy(&qy, x[ib].qs, sizeof(qy));
+        v32i8 qx = *(const v32i8 *)w[ib].qs;
+        v32i8 qy = *(const v32i8 *)x[ib].qs;
 
         v32c qxc = (v32c)qx;
         v32c qyc = (v32c)qy;
@@ -151,7 +175,6 @@ float bm_dot_q8_0_q8_0_avx2(const struct bm_block_q8_0 * w, const struct bm_bloc
 
 float bm_dot_q4_K_q8_K_avx2(const struct bm_block_q4_K * w, const struct bm_block_q8_K * x, uint32_t k) {
     const uint32_t nb = k / BM_QK_K;
-    const v16i16 ones = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
     v8f32 acc = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     float sum_min_f = 0.0f;
 
@@ -172,12 +195,9 @@ float bm_dot_q4_K_q8_K_avx2(const struct bm_block_q4_K * w, const struct bm_bloc
         const int8_t * q8 = x[ib].qs;
 
         for (uint32_t g = 0; g < 4u; ++g) {
-            v32u8 raw32;
-            v32i8 q8_lo;
-            v32i8 q8_hi;
-            bm_memcpy(&raw32, q4, sizeof(raw32));
-            bm_memcpy(&q8_lo, q8, sizeof(q8_lo));
-            bm_memcpy(&q8_hi, q8 + 32u, sizeof(q8_hi));
+            v32u8 raw32 = *(const v32u8 *)q4;
+            v32i8 q8_lo = *(const v32i8 *)q8;
+            v32i8 q8_hi = *(const v32i8 *)(q8 + 32u);
 
             v32u8 lo = raw32 & (uint8_t)0x0Fu;
             v32u8 hi = raw32 >> (uint8_t)4;
@@ -197,7 +217,6 @@ float bm_dot_q4_K_q8_K_avx2(const struct bm_block_q4_K * w, const struct bm_bloc
             q4 += 32u;
             q8 += 64u;
         }
-        (void)ones;
 
         const float d = bm_fp16_to_f32(w[ib].d) * x[ib].d;
         const float dmin = bm_fp16_to_f32(w[ib].dmin) * x[ib].d;
@@ -229,15 +248,13 @@ float bm_dot_q6_K_q8_K_avx2(const struct bm_block_q6_K * w, const struct bm_bloc
         v8i32 acc_i = {0, 0, 0, 0, 0, 0, 0, 0};
 
         for (uint32_t half = 0; half < 2u; ++half) {
-            v32u8 ql0, ql1, qhv;
-            v32i8 y0, y1, y2, y3;
-            bm_memcpy(&ql0, ql + 0u, sizeof(ql0));
-            bm_memcpy(&ql1, ql + 32u, sizeof(ql1));
-            bm_memcpy(&qhv, qh, sizeof(qhv));
-            bm_memcpy(&y0, q8 + 0u, sizeof(y0));
-            bm_memcpy(&y1, q8 + 32u, sizeof(y1));
-            bm_memcpy(&y2, q8 + 64u, sizeof(y2));
-            bm_memcpy(&y3, q8 + 96u, sizeof(y3));
+            v32u8 ql0 = *(const v32u8 *)(ql + 0u);
+            v32u8 ql1 = *(const v32u8 *)(ql + 32u);
+            v32u8 qhv = *(const v32u8 *)qh;
+            v32i8 y0 = *(const v32i8 *)(q8 + 0u);
+            v32i8 y1 = *(const v32i8 *)(q8 + 32u);
+            v32i8 y2 = *(const v32i8 *)(q8 + 64u);
+            v32i8 y3 = *(const v32i8 *)(q8 + 96u);
 
             /* Unsigned 6-bit quants in [0..63]; max pair sum 2*63*127=16002 < 32767 */
             v32u8 u0 = (ql0 & (uint8_t)0x0Fu) | ((qhv & (uint8_t)0x03u) << (uint8_t)4);
