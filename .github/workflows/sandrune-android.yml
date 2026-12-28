@@ -4,37 +4,49 @@ on:
   push:
     branches: [main]
     paths:
+      - ".github/workflows/sandrune-android.yml"
+      - "CMakeLists.txt"
+      - "cmake/**"
+      - "common/**"
+      - "ggml/**"
+      - "ggml/src/ggml-vulkan/ggml-vulkan.cpp"
+      - "include/**"
       - "mobile/android/**"
       - "mobile/common/**"
       - "mobile/tests/**"
-      - "ggml/src/ggml-vulkan/ggml-vulkan.cpp"
+      - "mobile/tests/test_mobile_v41_ui.py"
+      - "src/**"
       - "src/models/kyanite_engram_v2.hpp"
       - "tests/test-kyanite-engram-v2.cpp"
-      - "tools/sandrune/vk_roof_probe.cpp"
       - "tools/sandrune/bench_memory_roof.py"
-      - "tools/sandrune/test_bench_memory_roof.py"
-      - "tools/sandrune/test_android_portability.py"
-      - "tools/sandrune/evolve/vk_runner.cpp"
       - "tools/sandrune/evolve/hardware_eval.py"
-      - "mobile/tests/test_mobile_v41_ui.py"
-      - ".github/workflows/sandrune-android.yml"
+      - "tools/sandrune/evolve/vk_runner.cpp"
+      - "tools/sandrune/test_android_portability.py"
+      - "tools/sandrune/test_bench_memory_roof.py"
+      - "tools/sandrune/vk_roof_probe.cpp"
   pull_request:
     branches: [main]
     paths:
+      - ".github/workflows/sandrune-android.yml"
+      - "CMakeLists.txt"
+      - "cmake/**"
+      - "common/**"
+      - "ggml/**"
+      - "ggml/src/ggml-vulkan/ggml-vulkan.cpp"
+      - "include/**"
       - "mobile/android/**"
       - "mobile/common/**"
       - "mobile/tests/**"
-      - "ggml/src/ggml-vulkan/ggml-vulkan.cpp"
+      - "mobile/tests/test_mobile_v41_ui.py"
+      - "src/**"
       - "src/models/kyanite_engram_v2.hpp"
       - "tests/test-kyanite-engram-v2.cpp"
-      - "tools/sandrune/vk_roof_probe.cpp"
       - "tools/sandrune/bench_memory_roof.py"
-      - "tools/sandrune/test_bench_memory_roof.py"
-      - "tools/sandrune/test_android_portability.py"
-      - "tools/sandrune/evolve/vk_runner.cpp"
       - "tools/sandrune/evolve/hardware_eval.py"
-      - "mobile/tests/test_mobile_v41_ui.py"
-      - ".github/workflows/sandrune-android.yml"
+      - "tools/sandrune/evolve/vk_runner.cpp"
+      - "tools/sandrune/test_android_portability.py"
+      - "tools/sandrune/test_bench_memory_roof.py"
+      - "tools/sandrune/vk_roof_probe.cpp"
 
 permissions:
   contents: read
@@ -46,6 +58,7 @@ concurrency:
 jobs:
   android-arm64-verify:
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
