@@ -45,7 +45,9 @@ We compared SandRunes Vulkan (`MoltenVK` and `KosmicKrisp`) against native Metal
 
 ## Benchmarks
 
-We measured these operations on hardware through `v0.7.0`. The older tile sizes and release numbers identify historical baselines.
+Late-December 2026 `N=12` paired pre-`v1.0` cross-vendor receipts on the `v0.10.3` line live in [BENCHMARKS.md](../../BENCHMARKS.md) and the summary table in [README.md](../../README.md#benchmarks). Highlights include Apple M1 `8 GiB` `KosmicKrisp` Vulkan (`Qwen3.5-4B Q4_K_M` `119.9 pp512 / 16.11 tg64`, `3.24x` `pp512` / `+5.1%` `tg64` vs `stock`), Apple M1 Pro `0x6f` (`Cascade-3-30B-A3B` `254.6 / 30.10`, `Qwen4-35B-A3B` native `8x8` GDN `191.3 / 19.92`), Apple M4 Metal `MTL0` (`Qwen4-35B-A3B IQ2_XXS` `35.29 tg128`, `Qwen4-REAP-E176` + `--ple-memory` `29.78 chat_256`), AMD RDNA2 (`Qwen4-35B-A3B` `164.9 / 21.57`, `Inkling-2-Mini` `18.32 tg64`), RTX 2060 Vulkan `Bonsai-27B Q1_0` (`34.56 tg64`) and CUDA `Dory 2.0-4B` (`608.8 / 28.41`), NVIDIA `L40S` (`Inkling-2-Mini` `5,101 pp2048 / 110.6 tg256`, `Qwen4 Q4_K_M` `116.84 tg` at `23.4 GiB`), edge CUDA (`GTX 1060` `91.55 tg64`, `Jetson Orin Nano` `40.06 tg64`), `OECP-1.0` KV-state restore (`5.3x-43.6x` GPU / `236x-782x` AVX-512 CPU), and `FITQ 2.0` `T4` VRAM compression (`1.845x` `fq4` / `2.148x` `fq2`, throughput trade-off noted).
+
+The sections below retain the operation-level and hardware baseline measurements recorded through `v0.7.0`. Older tile sizes and release numbers identify those historical baselines.
 
 ### 1. Apple Silicon Linux (M1 Pro `G13S C0`, `15.3 GiB` UMA, Mesa Honeykrisp)
 
@@ -228,6 +230,10 @@ SandRunes layers a cross-platform control plane and an evolutionary verification
 | **MoE Width & Layer `k(l)` Scaling** | `--moe-k <k>` / `--moe-k-schedule <k0,k1,...>` (`MINICPM5_LAYER_K_SCHEDULE`) | Adjusts uniform or per-layer active experts at runtime with zero retraining and zero extra RAM. |
 | **Optional Looped Depth Loader (`.kloop`)** | `--loop <file.kloop> --loop-passes <T> --loop-repulsion-beta <B>` | Optional runtime adapter loader (`LFM2_LOOP_*` / `MINICPM5_LOOP_*`) supporting recurrent passes with sparse-loop difficulty control and zero extra VRAM weight copies. |
 | **Optional CPU Engram Loader (`.keng`)** | `--engram <file.keng>` (`KYANITE_ENGRAM_PATH`) | Optional CPU-resident Q8 lookup table loader served from host RAM/L2 with zero GPU VRAM overhead (POSIX & Win32 mmap). |
+| **`FITQ 2.0` Trellis Runtime & Bridge** | [`tools/sandrune/fitq_bridge.py`](../../tools/sandrune/fitq_bridge.py), [`ggml/src/ggml-fitq2.c`](../../ggml/src/ggml-fitq2.c) | Container v2 verifier/transcoder plus native C11/NEON/AVX2 trellis decoder, FWHT, and A8 GEMM. On `T4` `LFM3-1.7B`, `fq4` reaches `1.845x` and `fq2` reaches `2.148x` VRAM compression with a decode throughput trade-off. |
+| **`OECP-1.0` (`NeuralSplice`) State Splicing** | `/v1/oecp/*` HTTP L0, native UDS L1 ([`OECP.md`](OECP.md)) | Capability discovery and KV-state restore (`5.3x-43.6x` GPU, `236x-782x` AVX-512 CPU). |
+| **`Dory 2.0` Elastic Latent Recurrence** | `k=1..4`, `last_loop`/`per_loop`, `--loop-draft` | Recurrent loop depth control with optional loop-draft speculation; CUDA `sm_75` runs `Dory 2.0-4B Q4_K_M` at `608.8 pp512 / 28.41 tg64` under `2.96 GiB` VRAM. |
+| **`KosmicKrisp` Vulkan (macOS)** | `VK_DRIVER_FILES` / macOS Vulkan backend | Native Apple Silicon Vulkan path alongside Metal and MoltenVK; hits `119.9 pp512 / 16.11 tg64` (`3.24x` `pp512` / `+5.1%` `tg64` vs `stock`) on Apple M1 `8 GiB` `Qwen3.5-4B Q4_K_M`. |
 | **Multimodal VLM, Audio & Embeddings** | `--mmproj <mmproj.gguf>` (`llama-mtmd-cli` / `llama-server`) | Vision, omni, TTS, hybrid SSM/GDN, and OpenAI `/v1/embeddings` across 185 architectures. |
 | **Drop-In `libggml-vulkan.so`** | `sandrune preload [--coopmat] -- <cmd>` | Prepends SandRunes' `libggml-vulkan.so` via `LD_LIBRARY_PATH`/`LD_PRELOAD` for dynamically linked GGML apps (`whisper.cpp`, `stable-diffusion.cpp`). Packaging convenience only, not a sandbox. |
 

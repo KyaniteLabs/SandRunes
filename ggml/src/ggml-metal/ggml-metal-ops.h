@@ -21,6 +21,9 @@ ggml_metal_op_t ggml_metal_op_init(
         bool use_capture,
         int  debug_graph);
 
+struct ggml_metal_fusion_gdn_cache;
+void ggml_metal_op_set_gdn_cache(ggml_metal_op_t ctx, const struct ggml_metal_fusion_gdn_cache * gdn_cache);
+
 void ggml_metal_op_free(ggml_metal_op_t ctx);
 
 int ggml_metal_op_n_nodes(ggml_metal_op_t ctx);

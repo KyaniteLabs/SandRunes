@@ -483,8 +483,8 @@ static void test_view_inplace() {
     GGML_ASSERT(backend.context->allocated_total() <= 24);
 }
 
-// Check that a split GLU reuses the memory of its gate input
-static void test_glu_inplace() {
+// Check that split GLU does not alias its gate or up inputs when inplace GLU is disabled
+static void test_glu_no_inplace() {
     dummy_backend backend      = dummy_backend_init(64);
     auto [ctx, graph, ctx_ptr] = make_context();
 
@@ -493,14 +493,16 @@ static void test_glu_inplace() {
     x[1] = make_input_1d(ctx, 4);               // chunk 0, [16, 32)
     x[2] = ggml_scale(ctx, x[0], 2.0f);         // reuse (inplace scale)
     x[3] = ggml_scale(ctx, x[1], 2.0f);         // reuse (inplace scale)
-    x[4] = ggml_swiglu_split(ctx, x[2], x[3]);  // reuse (inplace glu)
+    x[4] = ggml_swiglu_split(ctx, x[2], x[3]);  // must not alias x[2] or x[3]
     assign_names(ctx);
 
     ggml_gallocr_ptr galloc = allocate_graph(graph, x[4], &backend.buffer_type);
     check_all_allocated(graph);
     check_no_overlap(graph);
     check_max_size(ctx);
-    GGML_ASSERT(backend.context->allocated_total() <= 32);
+    GGML_ASSERT(x[4]->data != x[2]->data);
+    GGML_ASSERT(x[4]->data != x[3]->data);
+    GGML_ASSERT(backend.context->allocated_total() == 48);
 }
 
 static void test_reuse_and_free() {
@@ -1755,7 +1757,7 @@ int main() {
     run("test_not_enough_chunks", test_not_enough_chunks);
     run("test_fill_leftover_space", test_fill_leftover_space);
     run("test_view_inplace", test_view_inplace);
-    run("test_glu_inplace", test_glu_inplace);
+    run("test_glu_no_inplace", test_glu_no_inplace);
     run("test_reuse_and_free", test_reuse_and_free);
     run("test_merge_free_block(32)", []() { test_merge_free_block(32); });
     run("test_merge_free_block(SIZE_MAX)", []() { test_merge_free_block(SIZE_MAX); });

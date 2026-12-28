@@ -784,7 +784,8 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net(
         (ne20 % 16) == 0 &&
         ne30 == 1 &&
         K == 1 &&
-        ne22 >= 32 &&
+        // M4 GDN crossover: chunk16 is 5.4%-24.1% slower at T<=1024 but 1.08x-2.66x faster at T>=2048.
+        ne22 >= 2048 &&
         !keep;
 
     GGML_ASSERT(op->src[5]->type == GGML_TYPE_F32);

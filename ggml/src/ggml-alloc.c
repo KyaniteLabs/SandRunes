@@ -32,7 +32,7 @@ bool ggml_op_can_inplace(enum ggml_op op) {
         case GGML_OP_SQRT:
         case GGML_OP_LOG:
         case GGML_OP_UNARY:
-        case GGML_OP_GLU:
+        // GGML_OP_GLU excluded: inplace aliasing constrains Metal graph_optimize concurrency (-1.2% to -1.7% pp on M4).
         case GGML_OP_ROPE:
         case GGML_OP_ROPE_BACK:
         case GGML_OP_SILU_BACK:

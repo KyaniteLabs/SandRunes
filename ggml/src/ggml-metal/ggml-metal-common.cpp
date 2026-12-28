@@ -649,13 +649,14 @@ void ggml_graph_optimize(ggml_cgraph * gf) {
     //
     // the fusable sequences are declared in the fusion table (ggml-metal-fuse.cpp), so the
     // packing here is driven by the same patterns that the op encoders will later use
+    struct ggml_metal_fusion_gdn_cache * gdn_cache = ggml_metal_fusion_gdn_cache_init(gf);
     for (int i = 0; i < n; i++) {
         node_info node = {
             /*.node =*/ gf->nodes[i],
             /*.fused =*/ {},
         };
 
-        const int f = ggml_metal_fusion_max(gf, i);
+        const int f = ggml_metal_fusion_max_ext(gf, i, gdn_cache);
 
         // add the fused tensors into the node info so we can unfuse them later
         for (int k = 1; k < f; k++) {
@@ -667,6 +668,7 @@ void ggml_graph_optimize(ggml_cgraph * gf) {
 
         nodes.push_back(std::move(node));
     }
+    ggml_metal_fusion_gdn_cache_free(gdn_cache);
 
 #if 1
     // reorder to improve concurrency

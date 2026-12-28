@@ -47,6 +47,7 @@ struct ggml_metal_op {
         this->enc             = ggml_metal_encoder_init(cmd_buf, use_concurrency);
         this->mem_ranges      = ggml_mem_ranges_init(debug_graph);
         this->finfo           = finfo;
+        this->gdn_cache       = nullptr;
         this->idx_start       = idx_start;
         this->idx_end         = idx_end;
         this->use_concurrency = use_concurrency;
@@ -87,7 +88,7 @@ struct ggml_metal_op {
         GGML_ASSERT(use_fusion());
         GGML_ASSERT(i0 >= 0 && i0 < n_nodes());
 
-        return ggml_metal_fusion_next(gf, idxs.data(), (int) idxs.size(), i0, mode, n_out);
+        return ggml_metal_fusion_next_ext(gf, idxs.data(), (int) idxs.size(), i0, mode, gdn_cache, n_out);
     }
 
     // whether to attempt fusion; the toggle lives in the shared fusion debugging context owned
@@ -108,6 +109,7 @@ struct ggml_metal_op {
 
     // shared fusion debugging context
     ggml_metal_fusion_info * finfo;
+    const ggml_metal_fusion_gdn_cache * gdn_cache;
 
     bool use_concurrency;
     bool use_capture;
@@ -146,6 +148,10 @@ ggml_metal_op_t ggml_metal_op_init(
         debug_graph);
 
     return res;
+}
+
+void ggml_metal_op_set_gdn_cache(ggml_metal_op_t ctx, const struct ggml_metal_fusion_gdn_cache * gdn_cache) {
+    ctx->gdn_cache = gdn_cache;
 }
 
 void ggml_metal_op_free(ggml_metal_op_t ctx) {

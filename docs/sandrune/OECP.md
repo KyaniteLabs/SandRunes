@@ -78,6 +78,13 @@ The writers are in [llama-kv-cache.cpp](../../src/llama-kv-cache.cpp),
 [llama-memory-recurrent.cpp](../../src/llama-memory-recurrent.cpp) and
 [llama-memory-hybrid-idx.cpp](../../src/llama-memory-hybrid-idx.cpp).
 
+On `LFM3`, `state_write` hits a sliding-window attention (SWA) pruning boundary
+at `ctx=1536 -> 1537` (`+1` token past `2 * size_swa = 1536`). State drift stays
+`0.0` at `ctx=1536`, then jumps to `0.206754` on CUDA at `ctx=1537` and
+`0.458205` on CPU at `ctx=2048`. In-memory and file-serialized comparisons match
+across backends (`d_mem == d_file`), so the divergence comes from the SWA-pruning
+boundary rather than serialization format or backend math.
+
 ## Credits and protocol parity
 
 SandRunes implements `OECP-1.0`, `XKV1`, `OCXL`/`cxl_shm`, and `LayerSplice`
