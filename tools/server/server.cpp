@@ -519,6 +519,10 @@ static int server_run_measure(common_params & params, server_role & role, common
         return 1;
     }
 
+    // as server_context::load_model: the draft context is created with the target context as its ctx_other,
+    // so the measurement counts the compute buffers of the two contexts once
+    params.speculative.draft.ctx_paired = true;
+
     const std::string model_name = params.model.get_name();
 
     // TODO: mmproj is not in llama_get_memory_breakdown, a multimodal model is underestimated
