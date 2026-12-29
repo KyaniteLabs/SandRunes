@@ -368,7 +368,7 @@ def discover_formal_scripts(repo_root: Path = REPO) -> list[Path]:
     )
 
 
-def check_formal(errors: list[str], skip_formal: bool) -> int | None:
+def check_formal(errors: list[str], skip_formal: bool, *, require_tools: bool = False) -> int | None:
     if skip_formal:
         print("[SKIP] verify_formal.py (--skip-formal)", flush=True)
         return None
@@ -390,8 +390,11 @@ def check_formal(errors: list[str], skip_formal: bool) -> int | None:
         fail(errors, f"verify_formal.py failed:\n{out}\n{err}".strip())
         return None
     m = re.search(r"ALL (\d+) CHECKS PASSED", out)
-    count = int(m.group(1)) if m else None
-    print(f"[PASS] verify_formal.py ({count}/{count} PASS, {dt:.1f}s)" if count else f"[PASS] verify_formal.py PASS ({dt:.1f}s)", flush=True)
+    if not m:
+        fail(errors, "verify_formal.py exited 0 without emitting 'ALL N CHECKS PASSED' summary")
+        return None
+    count = int(m.group(1))
+    print(f"[PASS] verify_formal.py ({count}/{count} PASS, {dt:.1f}s)", flush=True)
 
     has_shader_tools = all(
         shutil.which(t) or (Path("/usr/bin") / t).is_file()
@@ -400,7 +403,10 @@ def check_formal(errors: list[str], skip_formal: bool) -> int | None:
     jobs: list[tuple[str, list[str], str]] = []
     for extra in discover_formal_scripts(REPO):
         if extra.name == "verify_agx_pipeline.py" and not has_shader_tools:
-            print(f"[SKIP] {extra.name} (glslc/spirv-val/spirv-opt not installed on host)", flush=True)
+            if require_tools:
+                fail(errors, f"{extra.name} required (--require-tools) but glslc/spirv-val/spirv-opt missing")
+            else:
+                print(f"[SKIP] {extra.name} (glslc/spirv-val/spirv-opt not installed on host)", flush=True)
             continue
         jobs.append((extra.name, _cmd_for(extra), str(REPO)))
 
@@ -1019,12 +1025,15 @@ def check_ci_unit_coverage(errors: list[str]) -> None:
         logical.append(pending)
 
     built: set[str] = set()
+    active_lines: list[str] = []
     for logical_line in logical:
-        if "cmake --build" in logical_line and "--target" in logical_line:
-            _, _, targets = logical_line.partition("--target")
+        code_only = re.sub(r"(?:^|\s)#.*$", "", logical_line)
+        active_lines.append(code_only)
+        if "cmake --build" in code_only and "--target" in code_only:
+            _, _, targets = code_only.partition("--target")
             built.update(targets.split())
 
-    block = "\n".join(block_lines)
+    block = "\n".join(active_lines)
     not_built = [name for name in CI_ASAN_UNIT_TESTS if name not in built]
     not_run = [
         name
@@ -1847,14 +1856,21 @@ def check_world_b_fleet_leaks(errors: list[str]) -> None:
 
 
 def _compute_cache_key(args: argparse.Namespace) -> str | None:
-    """Compute a content-addressed cache key covering HEAD, index/worktree diff, untracked stats, and flags."""
+    """Compute a content-addressed cache key covering HEAD, resolved base SHA, index/worktree diff, untracked files, tools, and flags."""
     head_res = run(["git", "rev-parse", "HEAD"])
-    status_res = run(["git", "status", "--porcelain", "-z"])
-    if head_res.returncode != 0 or status_res.returncode != 0:
+    base_res = run(["git", "rev-parse", args.base])
+    status_res = run(["git", "status", "--porcelain", "-z", "-uall"])
+    if head_res.returncode != 0 or base_res.returncode != 0 or status_res.returncode != 0:
         return None
+    has_shader_tools = int(all(
+        shutil.which(t) or (Path("/usr/bin") / t).is_file()
+        for t in ("glslc", "spirv-val", "spirv-opt")
+    ))
     h = hashlib.sha256()
     h.update(CACHE_SCHEMA.encode("utf-8"))
-    h.update(f"|base={args.base}|sf={int(args.skip_formal)}|rt={int(args.require_tools)}|si={int(args.strict_invariants)}|".encode("utf-8"))
+    h.update(
+        f"|base={args.base}:{base_res.stdout.strip()}|sf={int(args.skip_formal)}|rt={int(args.require_tools)}|si={int(args.strict_invariants)}|st={has_shader_tools}|".encode("utf-8")
+    )
     h.update(head_res.stdout.strip().encode("utf-8"))
     h.update(b"\0")
     h.update(status_res.stdout.encode("utf-8", errors="replace"))
@@ -1929,7 +1945,7 @@ def main() -> int:
     # with zero Python GIL contention while the main thread runs pure-Python checks.
     with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
         f_lint = pool.submit(_run_bucket, lambda e: check_python_syntax_and_lint(e, require_tools=args.require_tools, strict=args.strict_invariants))
-        f_formal = pool.submit(_run_bucket, lambda e: check_formal(e, args.skip_formal))
+        f_formal = pool.submit(_run_bucket, lambda e: check_formal(e, args.skip_formal, require_tools=args.require_tools))
         f_leaks = pool.submit(_run_bucket, check_world_b_fleet_leaks)
 
         check_shift_left_v1_guardrails(errors)

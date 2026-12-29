@@ -13,6 +13,8 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  merge_group:
+    types: [checks_requested]
   schedule:
     - cron: "23 6 * * 1,4"
   workflow_dispatch:
@@ -37,22 +39,31 @@ jobs:
       - name: Did this change touch the build or anything under ggml/?
         id: f
         run: |
+          set -euo pipefail
           if [ "${{ github.event_name }}" = "schedule" ] || [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             echo "ggml=true" >> "$GITHUB_OUTPUT"
             echo "scheduled full run"
             exit 0
           fi
           if [ "${{ github.event_name }}" = "pull_request" ]; then
-            git diff --name-only --no-renames "origin/${{ github.event.pull_request.base.ref }}...HEAD" > /tmp/changed.txt
-          else
-            BEFORE="${{ github.event.before }}"
-            if [ -z "$BEFORE" ] || [ "$BEFORE" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
+            if ! git diff --name-only --no-renames "origin/${{ github.event.pull_request.base.ref }}...HEAD" > /tmp/changed.txt; then
               echo "ggml=true" >> "$GITHUB_OUTPUT"
               exit 0
             fi
-            git diff --name-only --no-renames "${BEFORE}...HEAD" > /tmp/changed.txt
+          elif [ "${{ github.event_name }}" = "merge_group" ]; then
+            BASE_SHA="${{ github.event.merge_group.base_sha }}"
+            if [ -z "$BASE_SHA" ] || ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null || ! git diff --name-only --no-renames "${BASE_SHA}...HEAD" > /tmp/changed.txt; then
+              echo "ggml=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          else
+            BEFORE="${{ github.event.before }}"
+            if [ -z "$BEFORE" ] || [ "$BEFORE" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "${BEFORE}^{commit}" 2>/dev/null || ! git diff --name-only --no-renames "${BEFORE}...HEAD" > /tmp/changed.txt; then
+              echo "ggml=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
           fi
-          if grep -E '^(CMakeLists\.txt$|cmake/|ggml/|include/|\.github/workflows/sandrune-backends\.yml$)' /tmp/changed.txt >/dev/null; then
+          if grep -E '^(CMakeLists\.txt$|cmake/|ggml/|include/|tests/test-backend-ops\.cpp$|\.github/workflows/sandrune-backends\.yml$)' /tmp/changed.txt >/dev/null; then
             echo "ggml=true" >> "$GITHUB_OUTPUT"
           else
             echo "ggml=false" >> "$GITHUB_OUTPUT"
@@ -270,15 +281,30 @@ jobs:
       - name: Run CPU op tests on the host's fastest variant
         run: |
           set -euo pipefail
+          check_min_passed() {
+            local log_file="$1" min_cases="$2" label="$3"
+            local line passed total
+            line="$(grep -Eo "[0-9]+/[0-9]+ tests passed" "${log_file}" | tail -n 1 || true)"
+            if [ -z "${line}" ]; then
+              echo "ERROR: ${label} emitted no 'X/Y tests passed' summary" >&2
+              return 1
+            fi
+            passed="${line%%/*}"
+            total="${line#*/}"; total="${total%% *}"
+            if [ "${passed}" -ne "${total}" ] || [ "${passed}" -lt "${min_cases}" ]; then
+              echo "ERROR: ${label} passed=${passed}/${total} (expected passed==total and >= ${min_cases})" >&2
+              return 1
+            fi
+          }
           for op in RMS_NORM ROPE SOFT_MAX; do
             LOG_FILE="$(mktemp)"
             ./build-cpu/bin/test-backend-ops test -b CPU -o "${op}" 2>&1 | tee "${LOG_FILE}"
-            grep -E "[1-9][0-9]*/[1-9][0-9]* tests passed" "${LOG_FILE}" >/dev/null
+            check_min_passed "${LOG_FILE}" 4 "CPU:${op}"
             rm -f "${LOG_FILE}"
           done
           LOG_MM="$(mktemp)"
           ./build-cpu/bin/test-backend-ops test -b CPU -o MUL_MAT -p "type_a=f16,type_b=f32,m=16,n=1,k=256" 2>&1 | tee "${LOG_MM}"
-          grep -E "[1-9][0-9]*/[1-9][0-9]* tests passed" "${LOG_MM}" >/dev/null
+          check_min_passed "${LOG_MM}" 1 "CPU:MUL_MAT(f16)"
           rm -f "${LOG_MM}"
 
   clang-build:
@@ -321,13 +347,28 @@ jobs:
       - name: Run CPU op tests on the Clang build
         run: |
           set -euo pipefail
+          check_min_passed() {
+            local log_file="$1" min_cases="$2" label="$3"
+            local line passed total
+            line="$(grep -Eo "[0-9]+/[0-9]+ tests passed" "${log_file}" | tail -n 1 || true)"
+            if [ -z "${line}" ]; then
+              echo "ERROR: ${label} emitted no 'X/Y tests passed' summary" >&2
+              return 1
+            fi
+            passed="${line%%/*}"
+            total="${line#*/}"; total="${total%% *}"
+            if [ "${passed}" -ne "${total}" ] || [ "${passed}" -lt "${min_cases}" ]; then
+              echo "ERROR: ${label} passed=${passed}/${total} (expected passed==total and >= ${min_cases})" >&2
+              return 1
+            fi
+          }
           for op in RMS_NORM ROPE SOFT_MAX; do
             LOG_FILE="$(mktemp)"
             ./build-clang/bin/test-backend-ops test -b CPU -o "${op}" 2>&1 | tee "${LOG_FILE}"
-            grep -E "[1-9][0-9]*/[1-9][0-9]* tests passed" "${LOG_FILE}" >/dev/null
+            check_min_passed "${LOG_FILE}" 4 "Clang-CPU:${op}"
             rm -f "${LOG_FILE}"
           done
           LOG_MM="$(mktemp)"
           ./build-clang/bin/test-backend-ops test -b CPU -o MUL_MAT -p "type_a=f16,type_b=f32,m=16,n=1,k=256" 2>&1 | tee "${LOG_MM}"
-          grep -E "[1-9][0-9]*/[1-9][0-9]* tests passed" "${LOG_MM}" >/dev/null
+          check_min_passed "${LOG_MM}" 1 "Clang-CPU:MUL_MAT(f16)"
           rm -f "${LOG_MM}"

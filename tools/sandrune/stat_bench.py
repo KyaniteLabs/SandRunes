@@ -25,6 +25,21 @@ DEFAULT_SEED = 20261226
 DEFAULT_BOOT_RESAMPLES = 10_000
 
 
+def _require_finite_floats(vals: Sequence[float], name: str, *, positive: bool = False) -> list[float]:
+    """Validate that every element is a non-bool finite float (and > 0 when positive=True)."""
+    out: list[float] = []
+    for idx, v in enumerate(vals):
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            raise ValueError(f"{name}[{idx}] must be numeric (non-bool), got {type(v).__name__}")
+        fv = float(v)
+        if not math.isfinite(fv):
+            raise ValueError(f"{name}[{idx}] must be finite, got {v!r}")
+        if positive and fv <= 0.0:
+            raise ValueError(f"{name}[{idx}] must be > 0, got {v!r}")
+        out.append(fv)
+    return out
+
+
 def _betacf(a: float, b: float, x: float) -> float:
     """Continued fraction for regularized incomplete beta I_x(a, b)."""
     max_iter = 200
@@ -123,8 +138,16 @@ def wilcoxon_signed_rank_exact(a_vals: Sequence[float], b_vals: Sequence[float])
     """
     if len(a_vals) != len(b_vals):
         raise ValueError("sample lengths must match")
-    diffs = [float(b) - float(a) for a, b in zip(a_vals, b_vals)]
-    nz = [d for d in diffs if d != 0.0]
+    fa = _require_finite_floats(a_vals, "a_vals")
+    fb = _require_finite_floats(b_vals, "b_vals")
+    diffs = [b - a for a, b in zip(fa, fb)]
+    return wilcoxon_signed_rank_diffs_exact(diffs)
+
+
+def wilcoxon_signed_rank_diffs_exact(diffs: Sequence[float]) -> tuple[float, float]:
+    """Return (W_plus, exact_two_sided_p) for paired difference array."""
+    fdiffs = _require_finite_floats(diffs, "diffs")
+    nz = [d for d in fdiffs if d != 0.0]
     m = len(nz)
     if m == 0:
         return 0.0, 1.0
@@ -173,6 +196,163 @@ def wilcoxon_signed_rank_exact(a_vals: Sequence[float], b_vals: Sequence[float])
         return w_plus, 1.0
     p = math.erfc(z / math.sqrt(2.0))
     return w_plus, max(0.0, min(1.0, p))
+
+
+def sign_test_one_sided_gt(diffs: Sequence[float]) -> tuple[int, float]:
+    """Exact one-sided sign test for H0: median(diffs) <= 0 vs H1: median(diffs) > 0."""
+    fdiffs = _require_finite_floats(diffs, "diffs")
+    nz = [d for d in fdiffs if d != 0.0]
+    m = len(nz)
+    if m == 0:
+        return 0, 1.0
+    k_pos = sum(1 for d in nz if d > 0.0)
+    tail_num = sum(math.comb(m, k) for k in range(k_pos, m + 1))
+    return k_pos, min(1.0, max(0.0, tail_num / float(1 << m)))
+
+
+def wilcoxon_signed_rank_one_sided_gt(diffs: Sequence[float]) -> tuple[float, float]:
+    """Return (W_plus, exact_one_sided_p) for H0: median(diffs) <= 0 vs H1: median(diffs) > 0."""
+    fdiffs = _require_finite_floats(diffs, "diffs")
+    nz = [d for d in fdiffs if d != 0.0]
+    m = len(nz)
+    if m == 0:
+        return 0.0, 1.0
+    abs_nz = [abs(d) for d in nz]
+    # All-equal-magnitude ties reduce exactly to the binomial sign test for any m.
+    if min(abs_nz) == max(abs_nz):
+        ranks = _average_ranks(abs_nz)
+        w_plus = sum(r for d, r in zip(nz, ranks) if d > 0.0)
+        _, p_sign = sign_test_one_sided_gt(nz)
+        return w_plus, p_sign
+    ranks = _average_ranks(abs_nz)
+    w_plus = sum(r for d, r in zip(nz, ranks) if d > 0.0)
+    if m <= 60:
+        int_ranks = [int(round(2.0 * r)) for r in ranks]
+        total_int = sum(int_ranks)
+        obs_int = int(round(2.0 * w_plus))
+        dp = [0] * (total_int + 1)
+        dp[0] = 1
+        cur_max = 0
+        for r in int_ranks:
+            for s in range(cur_max, -1, -1):
+                dp[s + r] += dp[s]
+            cur_max += r
+        tail = sum(dp[obs_int:])
+        return w_plus, min(1.0, max(0.0, tail / float(1 << m)))
+    mu = 0.25 * m * (m + 1)
+    tie_corr = 0.0
+    sorted_abs = sorted(abs_nz)
+    i = 0
+    while i < m:
+        j = i
+        while j + 1 < m and sorted_abs[j + 1] == sorted_abs[i]:
+            j += 1
+        t = j - i + 1
+        if t > 1:
+            tie_corr += (t * t * t - t) / 48.0
+        i = j + 1
+    sigma_sq = m * (m + 1) * (2 * m + 1) / 24.0 - tie_corr
+    if sigma_sq <= 0.0:
+        return w_plus, 1.0
+    z = (w_plus - mu - 0.5) / math.sqrt(sigma_sq)
+    return w_plus, min(1.0, max(0.0, 0.5 * math.erfc(z / math.sqrt(2.0))))
+
+
+def evaluate_non_inferiority_log_ratio(
+    a_blocks: Sequence[float],
+    b_blocks: Sequence[float],
+    *,
+    higher_is_better: bool = True,
+    floor_ratio: float = 0.990,
+    promotion_ratio: float = 1.015,
+    alpha: float = 0.05,
+    n_resamples: int = DEFAULT_BOOT_RESAMPLES,
+    seed: int = DEFAULT_SEED,
+) -> dict[str, Any]:
+    """Evaluate paired observations on direction-normalized log ratios d_i.
+
+    Combines exact one-sided signed-rank and exact one-sided sign tests with
+    measured median, geometric mean, and bootstrap CI guards so asymmetric
+    outliers cannot certify a regressing candidate as NON_INFERIOR or PROMOTION_ELIGIBLE.
+    """
+    if len(a_blocks) != len(b_blocks) or len(a_blocks) < 1:
+        raise ValueError("a_blocks and b_blocks must be non-empty and equal length")
+    if not (math.isfinite(floor_ratio) and floor_ratio > 0.0):
+        raise ValueError(f"floor_ratio must be finite and > 0, got {floor_ratio!r}")
+    if not (math.isfinite(promotion_ratio) and promotion_ratio >= floor_ratio):
+        raise ValueError(f"promotion_ratio must be finite and >= floor_ratio, got {promotion_ratio!r}")
+    if not (math.isfinite(alpha) and 0.0 < alpha < 0.5):
+        raise ValueError(f"alpha must be in (0, 0.5), got {alpha!r}")
+
+    fa = _require_finite_floats(a_blocks, "a_blocks", positive=True)
+    fb = _require_finite_floats(b_blocks, "b_blocks", positive=True)
+    log_ratios = [
+        math.log(b / a) if higher_is_better else math.log(a / b)
+        for a, b in zip(fa, fb)
+    ]
+    floor_log = math.log(floor_ratio)
+    promo_log = math.log(promotion_ratio)
+    mean_log = sum(log_ratios) / len(log_ratios)
+    geomean_speedup = math.exp(mean_log)
+    median_log = quantile(sorted(log_ratios), 0.5)
+    median_speedup = math.exp(median_log)
+
+    ni_diffs = [d - floor_log for d in log_ratios]
+    reg_diffs = [floor_log - d for d in log_ratios]
+    promo_diffs = [d - promo_log for d in log_ratios]
+
+    _, p_ni_w = wilcoxon_signed_rank_one_sided_gt(ni_diffs)
+    _, p_ni_s = sign_test_one_sided_gt(ni_diffs)
+    p_non_inferior = max(p_ni_w, p_ni_s)
+
+    _, p_reg_w = wilcoxon_signed_rank_one_sided_gt(reg_diffs)
+    _, p_reg_s = sign_test_one_sided_gt(reg_diffs)
+    p_regression = min(p_reg_w, p_reg_s) if (median_speedup < floor_ratio or geomean_speedup < floor_ratio) else max(p_reg_w, p_reg_s)
+
+    _, p_promo_w = wilcoxon_signed_rank_one_sided_gt(promo_diffs)
+    _, p_promo_s = sign_test_one_sided_gt(promo_diffs)
+    p_promotion = max(p_promo_w, p_promo_s)
+
+    _, p_two_sided = wilcoxon_signed_rank_diffs_exact(log_ratios)
+
+    rng = random.Random(seed)
+    n = len(log_ratios)
+    boot = sorted(math.exp(sum(log_ratios[rng.randrange(n)] for _ in range(n)) / n) for _ in range(n_resamples))
+    ci_lo = quantile(boot, 0.5 * alpha)
+    ci_hi = quantile(boot, 1.0 - 0.5 * alpha)
+
+    ni_effects_ok = median_speedup >= floor_ratio and geomean_speedup >= floor_ratio and ci_lo >= floor_ratio
+    promo_effects_ok = median_speedup >= promotion_ratio and geomean_speedup >= promotion_ratio and ci_lo >= floor_ratio
+
+    if p_regression < alpha and (median_speedup < floor_ratio or geomean_speedup < floor_ratio):
+        verdict = "REGRESSION"
+    elif p_promotion < alpha and p_non_inferior < alpha and promo_effects_ok:
+        verdict = "PROMOTION_ELIGIBLE"
+    elif p_non_inferior < alpha and ni_effects_ok:
+        verdict = "NON_INFERIOR"
+    else:
+        verdict = "INCONCLUSIVE"
+
+    return {
+        "n_pairs": n,
+        "higher_is_better": bool(higher_is_better),
+        "floor_ratio": floor_ratio,
+        "promotion_ratio": promotion_ratio,
+        "alpha": alpha,
+        "geomean_speedup": geomean_speedup,
+        "median_speedup": median_speedup,
+        "mean_log_ratio": mean_log,
+        "speedup_ci_low": ci_lo,
+        "speedup_ci_high": ci_hi,
+        "p_non_inferior": p_non_inferior,
+        "p_non_inferior_wilcoxon": p_ni_w,
+        "p_non_inferior_sign": p_ni_s,
+        "p_regression": p_regression,
+        "p_promotion": p_promotion,
+        "p_two_sided": p_two_sided,
+        "non_inferior": verdict in ("NON_INFERIOR", "PROMOTION_ELIGIBLE"),
+        "verdict": verdict,
+    }
 
 
 def mann_whitney_u_exact(a_vals: Sequence[float], b_vals: Sequence[float]) -> tuple[float, float]:
@@ -277,8 +457,8 @@ def analyze_unpaired_samples(
     """Analyze two independent (unpaired) sample arrays (arm B vs baseline arm A)."""
     if len(a_vals) < 2 or len(b_vals) < 2:
         raise ValueError("need at least 2 samples per arm")
-    fa = [float(x) for x in a_vals]
-    fb = [float(x) for x in b_vals]
+    fa = _require_finite_floats(a_vals, "a_vals")
+    fb = _require_finite_floats(b_vals, "b_vals")
     stats_a = summary_stats(fa)
     stats_b = summary_stats(fb)
     ratios_ok = stats_a["mean"] > 0.0 and stats_b["mean"] > 0.0 and all(x > 0.0 for x in fa) and all(x > 0.0 for x in fb)
@@ -345,7 +525,7 @@ def summary_stats(vals: Sequence[float]) -> dict[str, float]:
     """Compute descriptive statistics for a sample list."""
     if not vals:
         raise ValueError("empty sample list")
-    fvals = [float(v) for v in vals]
+    fvals = _require_finite_floats(vals, "vals")
     svals = sorted(fvals)
     mean_v = statistics.fmean(fvals)
     sd_v = statistics.stdev(fvals) if len(fvals) >= 2 else 0.0
@@ -377,9 +557,11 @@ def paired_bootstrap_ci(
     n = len(a_blocks)
     if n != len(b_blocks) or n < 1:
         raise ValueError("paired blocks must be non-empty and equal length")
-    ratios_ok = all(a > 0.0 and b > 0.0 for a, b in zip(a_blocks, b_blocks))
-    log_ratios = [math.log(b / a) for a, b in zip(a_blocks, b_blocks)] if ratios_ok else []
-    diffs = [float(b) - float(a) for a, b in zip(a_blocks, b_blocks)]
+    fa = _require_finite_floats(a_blocks, "a_blocks")
+    fb = _require_finite_floats(b_blocks, "b_blocks")
+    ratios_ok = all(a > 0.0 and b > 0.0 for a, b in zip(fa, fb))
+    log_ratios = [math.log(b / a) for a, b in zip(fa, fb)] if ratios_ok else []
+    diffs = [b - a for a, b in zip(fa, fb)]
     rng = random.Random(seed)
     boot_diffs: list[float] = []
     boot_geo: list[float] = []
@@ -410,12 +592,16 @@ def holm_bonferroni(p_values: Sequence[float]) -> list[float]:
     m = len(p_values)
     if m == 0:
         return []
-    indexed = sorted(enumerate(p_values), key=lambda pair: pair[1])
+    fp = _require_finite_floats(p_values, "p_values")
+    for idx, p_val in enumerate(fp):
+        if p_val < 0.0 or p_val > 1.0:
+            raise ValueError(f"p_values[{idx}] out of [0, 1]: {p_val!r}")
+    indexed = sorted(enumerate(fp), key=lambda pair: pair[1])
     adj = [0.0] * m
     running_max = 0.0
     for rank, (orig_idx, p_val) in enumerate(indexed):
         factor = m - rank
-        p_adj = min(1.0, max(0.0, float(p_val)) * factor)
+        p_adj = min(1.0, max(0.0, p_val) * factor)
         if p_adj < running_max:
             p_adj = running_max
         running_max = p_adj
@@ -432,8 +618,15 @@ def classify_verdict(
     alpha: float = 0.05,
 ) -> str:
     """Classify paired comparison verdict using Holm-adjusted p and 95% CI."""
-    if not (math.isfinite(ci95_low) and math.isfinite(ci95_high)):
-        return "NO_SIGNIFICANT_DIFF"
+    if (
+        isinstance(ci95_low, bool)
+        or isinstance(ci95_high, bool)
+        or isinstance(p_holm, bool)
+        or not (math.isfinite(ci95_low) and math.isfinite(ci95_high) and math.isfinite(p_holm))
+        or p_holm < 0.0
+        or p_holm > 1.0
+    ):
+        return "INVALID_INPUT"
     if p_holm >= alpha:
         return "NO_SIGNIFICANT_DIFF"
     if higher_is_better:
@@ -464,8 +657,12 @@ def analyze_paired_blocks(
     """Analyze paired ABBA block means (arm B vs baseline arm A)."""
     if len(a_blocks) != len(b_blocks) or len(a_blocks) < 2:
         raise ValueError("need at least 2 equal-length paired blocks")
-    fa = [float(x) for x in a_blocks]
-    fb = [float(x) for x in b_blocks]
+    fa = _require_finite_floats(a_blocks, "a_blocks")
+    fb = _require_finite_floats(b_blocks, "b_blocks")
+    if raw_a is not None:
+        raw_a = _require_finite_floats(raw_a, "raw_a")
+    if raw_b is not None:
+        raw_b = _require_finite_floats(raw_b, "raw_b")
     stats_a = summary_stats(raw_a if raw_a is not None else fa)
     stats_b = summary_stats(raw_b if raw_b is not None else fb)
     block_stats_a = summary_stats(fa)

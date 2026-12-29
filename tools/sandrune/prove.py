@@ -43,6 +43,10 @@ _LEAK_RE = re.compile(
     r"(/Users/[^\s\"']+|/home/[^\s\"']+|[A-Za-z]:\\Users\\[^\s\"']+"
     r"|\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b"
     r"|\b(?:10|192\.168)\.\d{1,3}\.\d{1,3}\b"
+    r"|\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b"
+    r"|\bgithub_pat_[A-Za-z0-9_]{20,}\b"
+    r"|\bAKIA[0-9A-Z]{16}\b"
+    r"|\bxox[baprs]-[A-Za-z0-9-]{10,}\b"
     r"|(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@(?:[A-Za-z0-9-]{1,63}\.)+[A-Za-z]{2,24})",
     re.IGNORECASE,
 )
@@ -75,7 +79,9 @@ def _canonical_receipt_digest(receipt: dict[str, Any]) -> str:
 
 def _assert_no_leaks(payload: dict[str, Any]) -> None:
     if (m := _LEAK_RE.search(json.dumps(payload, sort_keys=True, allow_nan=False))):
-        raise ValueError(f"prove receipt leak check failed (disallowed host/user/network token): {m.group(0)!r}")
+        tok = m.group(0)
+        kind = "secret_credential" if re.match(r"^(?:gh[pousr]_|github_pat_|AKIA|xox[baprs]-)", tok, re.I) else "host_or_network_token"
+        raise ValueError(f"prove receipt leak check failed (disallowed {kind}; redacted)")
     if isinstance(payload.get("hardware"), dict):
         silicon_receipt.sanitize_and_validate_receipt(payload["hardware"])
 
@@ -159,6 +165,38 @@ def validate_prove_receipt(payload: dict[str, Any]) -> dict[str, Any]:
     _assert_no_leaks(payload)
     if str(payload.get("receipt_sha256", "")) != _canonical_receipt_digest(payload):
         raise ValueError("prove receipt SHA-256 integrity check failed")
+    res = payload.get("results")
+    roof = payload.get("roofline")
+    if not isinstance(res, dict) or not isinstance(res.get("sandrunes"), dict) or not isinstance(roof, dict):
+        raise ValueError("prove receipt results/roofline malformed")
+    sr = res["sandrunes"]
+    sb = res.get("stock_baseline")
+    for arm_name, arm in (("sandrunes", sr), ("stock_baseline", sb)):
+        if arm is None:
+            continue
+        if not isinstance(arm, dict):
+            raise ValueError(f"prove receipt {arm_name} must be an object or null")
+        for m in ("pp_tps", "tg_tps"):
+            val = arm.get(m)
+            if val is not None and (isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)) or float(val) <= 0.0):
+                raise ValueError(f"prove receipt {arm_name}.{m} must be positive finite float or null, got {val!r}")
+    if sb is not None:
+        exp_dpp = _delta_pct(sr.get("pp_tps"), sb.get("pp_tps"))
+        exp_dtg = _delta_pct(sr.get("tg_tps"), sb.get("tg_tps"))
+        if res.get("delta_pp_pct") != exp_dpp:
+            raise ValueError(f"prove receipt delta_pp_pct={res.get('delta_pp_pct')!r} != recomputed={exp_dpp!r}")
+        if res.get("delta_tg_pct") != exp_dtg:
+            raise ValueError(f"prove receipt delta_tg_pct={res.get('delta_tg_pct')!r} != recomputed={exp_dtg!r}")
+    else:
+        if res.get("delta_pp_pct") is not None or res.get("delta_tg_pct") is not None:
+            raise ValueError("prove receipt comparison deltas must be null when stock_baseline is null")
+    ceil = roof.get("predicted_decode_ceiling_tps")
+    sr_tg = sr.get("tg_tps")
+    if sr_tg is not None and isinstance(ceil, (int, float)) and not isinstance(ceil, bool) and ceil > 0.0:
+        exp_pct = round((float(sr_tg) / float(ceil)) * 100.0, 1)
+        got_pct = roof.get("achieved_roof_pct")
+        if got_pct is None or abs(float(got_pct) - exp_pct) > 0.2:
+            raise ValueError(f"prove receipt achieved_roof_pct={got_pct!r} != recomputed={exp_pct!r}")
     return payload
 
 

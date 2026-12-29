@@ -610,29 +610,33 @@ static ScopedPipeline build_pipeline(
             for (auto& p : props) p.sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_PROPERTIES_KHR;
             vk.vkGetPipelineExecutablePropertiesKHR(dev, &pinfo, &ec, props.data());
             bp.subgroup_size = props[0].subgroupSize;
-            VkPipelineExecutableInfoKHR einfo{VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INFO_KHR, nullptr, bp.pipeline, 0};
-            uint32_t sc = 0;
-            if (vk.vkGetPipelineExecutableStatisticsKHR(dev, &einfo, &sc, nullptr) == VK_SUCCESS && sc > 0) {
-                std::vector<VkPipelineExecutableStatisticKHR> stats(sc);
-                for (auto& s : stats) s.sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_STATISTIC_KHR;
-                vk.vkGetPipelineExecutableStatisticsKHR(dev, &einfo, &sc, stats.data());
-                auto stat_to_u64 = [](const VkPipelineExecutableStatisticKHR& st) -> uint64_t {
-                    if (st.format == 0) return uint64_t(st.value.b32);
-                    if (st.format == 1) return st.value.i64 >= 0 ? uint64_t(st.value.i64) : 0ULL;
-                    if (st.format == 3) return st.value.f64 >= 0.0 ? uint64_t(st.value.f64) : 0ULL;
-                    return st.value.u64;
-                };
-                auto is_any = [](const char* n, std::initializer_list<const char*> xs) { for (const char* x : xs) if (std::strcmp(n, x) == 0) return true; return false; };
-                for (const auto& s : stats) {
-                    uint64_t v = stat_to_u64(s);
-                    if (is_any(s.name, {"Register Count", "GPRs", "VGPRs", "GRF count", "Max live registers"})) { bp.reg_count = uint32_t(v); bp.has_reg_count = true; }
-                    else if (is_any(s.name, {"Shared Memory Size", "LDS Size", "Workgroup Memory Size"})) { bp.shmem_bytes = uint32_t(v); bp.has_shmem_bytes = true; }
-                    else if (is_any(s.name, {"Stack Size", "Spills", "Scratch Memory Size", "Scratch Size"})) { bp.stack_bytes = uint32_t(v); bp.has_stack_bytes = true; }
-                    else if (is_any(s.name, {"Spill Count", "Spilled VGPRs"})) { bp.spill_count = uint32_t(v); bp.has_spill_count = true; }
-                    else if (std::strcmp(s.name, "Fill Count") == 0) { bp.fill_count = uint32_t(v); bp.has_fill_count = true; }
-                    else if (std::strcmp(s.name, "Max dispatch width") == 0) { bp.dispatch_width = uint32_t(v); bp.has_dispatch_width = true; }
-                    else if (std::strcmp(s.name, "Local Memory Size") == 0) { bp.local_mem_bytes = v; bp.has_local_mem_bytes = true; }
-                    else if (is_any(s.name, {"Binary Size", "Code size", "Code Size", "Shader Size"})) { bp.binary_size = v; bp.has_binary_size = true; }
+            auto stat_to_u64 = [](const VkPipelineExecutableStatisticKHR& st, uint64_t& out) -> bool {
+                if (st.format == 0) { out = uint64_t(st.value.b32); return true; }
+                if (st.format == 1) { if (st.value.i64 < 0) return false; out = uint64_t(st.value.i64); return true; }
+                if (st.format == 3) { if (!std::isfinite(st.value.f64) || st.value.f64 < 0.0) return false; out = uint64_t(st.value.f64); return true; }
+                out = st.value.u64;
+                return true;
+            };
+            auto is_any = [](const char* n, std::initializer_list<const char*> xs) { for (const char* x : xs) if (std::strcmp(n, x) == 0) return true; return false; };
+            for (uint32_t ei = 0; ei < ec; ++ei) {
+                VkPipelineExecutableInfoKHR einfo{VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INFO_KHR, nullptr, bp.pipeline, ei};
+                uint32_t sc = 0;
+                if (vk.vkGetPipelineExecutableStatisticsKHR(dev, &einfo, &sc, nullptr) == VK_SUCCESS && sc > 0) {
+                    std::vector<VkPipelineExecutableStatisticKHR> stats(sc);
+                    for (auto& s : stats) s.sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_STATISTIC_KHR;
+                    vk.vkGetPipelineExecutableStatisticsKHR(dev, &einfo, &sc, stats.data());
+                    for (const auto& s : stats) {
+                        uint64_t v = 0;
+                        if (!stat_to_u64(s, v)) continue;
+                        if (is_any(s.name, {"Register Count", "GPRs", "VGPRs", "GRF count", "Max live registers"})) { bp.reg_count = bp.has_reg_count ? std::max(bp.reg_count, uint32_t(v)) : uint32_t(v); bp.has_reg_count = true; }
+                        else if (is_any(s.name, {"Shared Memory Size", "LDS Size", "Workgroup Memory Size"})) { bp.shmem_bytes = bp.has_shmem_bytes ? std::max(bp.shmem_bytes, uint32_t(v)) : uint32_t(v); bp.has_shmem_bytes = true; }
+                        else if (is_any(s.name, {"Stack Size", "Scratch Memory Size", "Scratch Size"})) { bp.stack_bytes = bp.has_stack_bytes ? std::max(bp.stack_bytes, uint32_t(v)) : uint32_t(v); bp.has_stack_bytes = true; }
+                        else if (is_any(s.name, {"Spill Count", "Spills", "Spilled VGPRs"})) { bp.spill_count = bp.has_spill_count ? std::max(bp.spill_count, uint32_t(v)) : uint32_t(v); bp.has_spill_count = true; }
+                        else if (std::strcmp(s.name, "Fill Count") == 0) { bp.fill_count = bp.has_fill_count ? std::max(bp.fill_count, uint32_t(v)) : uint32_t(v); bp.has_fill_count = true; }
+                        else if (std::strcmp(s.name, "Max dispatch width") == 0) { bp.dispatch_width = bp.has_dispatch_width ? std::min(bp.dispatch_width, uint32_t(v)) : uint32_t(v); bp.has_dispatch_width = true; }
+                        else if (std::strcmp(s.name, "Local Memory Size") == 0) { bp.local_mem_bytes = bp.has_local_mem_bytes ? std::max(bp.local_mem_bytes, v) : v; bp.has_local_mem_bytes = true; }
+                        else if (is_any(s.name, {"Binary Size", "Code size", "Code Size", "Shader Size"})) { bp.binary_size = bp.has_binary_size ? std::max(bp.binary_size, v) : v; bp.has_binary_size = true; }
+                    }
                 }
             }
         }

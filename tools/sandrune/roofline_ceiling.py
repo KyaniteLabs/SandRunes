@@ -1256,16 +1256,26 @@ def validate_abba_receipt(receipt: Any) -> list[str]:
         except (TypeError, ValueError):
             errors.append("field 'context' must be an integer")
     errors.extend(
-        f"field {k!r} must be numeric" for k in ("delta_tps", "delta_kld", "delta_ram_gib")
-        if k in receipt and not isinstance(receipt[k], (int, float))
+        f"field {k!r} must be finite numeric"
+        for k in ("delta_tps", "delta_kld", "delta_ram_gib")
+        if k in receipt
+        and (
+            isinstance(receipt[k], bool)
+            or not isinstance(receipt[k], (int, float))
+            or not math.isfinite(float(receipt[k]))
+        )
     )
-    if "delta_spills" in receipt and not isinstance(receipt["delta_spills"], int):
-        errors.append("field 'delta_spills' must be an integer")
+    if "delta_spills" in receipt and (isinstance(receipt["delta_spills"], bool) or not isinstance(receipt["delta_spills"], int)):
+        errors.append("field 'delta_spills' must be a non-bool integer")
     errors.extend(f"field {k!r} must be an object" for k in ("draft_config", "config") if k in receipt and not isinstance(receipt[k], dict))
     if "stacking_interaction" in receipt and str(receipt["stacking_interaction"]) not in ABBA_STACKING_INTERACTIONS:
         errors.append(f"field 'stacking_interaction' must be one of {', '.join(ABBA_STACKING_INTERACTIONS)}")
-    if receipt.get("quality_gate") is not None and (not isinstance(receipt["quality_gate"], dict) or "verdict" not in receipt["quality_gate"]):
-        errors.append("field 'quality_gate' must be null or an object with a 'verdict'")
+    if receipt.get("quality_gate") is not None and (
+        not isinstance(receipt["quality_gate"], dict)
+        or not isinstance(receipt["quality_gate"].get("verdict"), str)
+        or not str(receipt["quality_gate"].get("verdict")).strip()
+    ):
+        errors.append("field 'quality_gate' must be null or an object with a non-empty string 'verdict'")
     return errors
 
 
@@ -1289,12 +1299,72 @@ def build_abba_receipt(
     return receipt
 
 
-def abba_receipt_verdict(receipt: dict[str, Any], *, max_regression_pct: float = 3.0, win_epsilon_tps: float = 0.0) -> str:
+def abba_receipt_verdict(
+    receipt: dict[str, Any],
+    *,
+    max_regression_pct: float = 3.0,
+    max_regression_tps: float | None = None,
+    baseline_tps: float | None = None,
+    win_epsilon_tps: float = 0.0,
+    require_quality_gate: bool = False,
+) -> str:
     gate = receipt.get("quality_gate")
-    if isinstance(gate, dict) and gate.get("verdict") not in (None, "PASS"):
+    if gate is None:
+        if require_quality_gate:
+            return "BLOCKED_QUALITY"
+    elif not isinstance(gate, dict) or gate.get("verdict") != "PASS":
         return "BLOCKED_QUALITY"
-    delta = float(receipt.get("delta_tps", 0.0))
-    return "FAIL_REGRESSION" if delta < -abs(max_regression_pct) else ("PASS_WIN" if delta > abs(win_epsilon_tps) else "HOLD_NO_DOMINANCE")
+    raw_spills = receipt.get("delta_spills", 0)
+    if isinstance(raw_spills, bool) or not isinstance(raw_spills, int):
+        return "FAIL_INVALID_METRIC"
+    if raw_spills > 0:
+        return "FAIL_SPILLS"
+    raw_delta = receipt.get("delta_tps")
+    if isinstance(raw_delta, bool) or not isinstance(raw_delta, (int, float)) or not math.isfinite(float(raw_delta)):
+        return "FAIL_INVALID_METRIC"
+    delta = float(raw_delta)
+    base = baseline_tps if baseline_tps is not None else receipt.get("baseline_tps")
+    delta_pct = receipt.get("delta_tps_pct")
+    if base is not None:
+        if isinstance(base, bool) or not isinstance(base, (int, float)) or not math.isfinite(float(base)) or float(base) <= 0.0:
+            return "FAIL_INVALID_METRIC"
+        computed_pct = (delta / float(base)) * 100.0
+        if delta_pct is not None:
+            if isinstance(delta_pct, bool) or not isinstance(delta_pct, (int, float)) or not math.isfinite(float(delta_pct)):
+                return "FAIL_INVALID_METRIC"
+            if abs(float(delta_pct) - computed_pct) > 0.5:
+                return "FAIL_INVALID_METRIC"
+        if computed_pct < -abs(max_regression_pct):
+            return "FAIL_REGRESSION"
+    elif delta_pct is not None:
+        if isinstance(delta_pct, bool) or not isinstance(delta_pct, (int, float)) or not math.isfinite(float(delta_pct)):
+            return "FAIL_INVALID_METRIC"
+        if float(delta_pct) < -abs(max_regression_pct):
+            return "FAIL_REGRESSION"
+    else:
+        lim = abs(max_regression_tps) if max_regression_tps is not None else abs(max_regression_pct)
+        if delta < -lim:
+            return "FAIL_REGRESSION"
+    return "PASS_WIN" if delta > abs(win_epsilon_tps) else "HOLD_NO_DOMINANCE"
+
+
+def abba_promotion_verdict(
+    receipt: dict[str, Any],
+    *,
+    baseline_tps: float,
+    max_regression_pct: float = 3.0,
+    win_epsilon_tps: float = 0.0,
+) -> str:
+    """Strict promotion verdict requiring quality_gate PASS and trusted positive baseline_tps."""
+    if isinstance(baseline_tps, bool) or not isinstance(baseline_tps, (int, float)) or not math.isfinite(float(baseline_tps)) or float(baseline_tps) <= 0.0:
+        return "FAIL_INVALID_METRIC"
+    return abba_receipt_verdict(
+        receipt,
+        max_regression_pct=max_regression_pct,
+        baseline_tps=float(baseline_tps),
+        win_epsilon_tps=win_epsilon_tps,
+        require_quality_gate=True,
+    )
 
 
 def load_abba_ledger(path: Path | str) -> list[dict[str, Any]]:

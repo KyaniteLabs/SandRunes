@@ -124,7 +124,7 @@ def select_device_winner(
     if not isinstance(rcpt, dict) or not rcpt or not _matches_target_metadata(rcpt, device_name=device_name, op=op, quant=quant, rk=rk):
         return None
     ek = rcpt.get("eval_kind")
-    if ek == "static" or (require_hardware and (ek != "hardware" or not _is_valid_hardware_eval_source(rcpt.get("eval_source")))):
+    if ek not in ("hardware", "replay") or (require_hardware and (ek != "hardware" or not _is_valid_hardware_eval_source(rcpt.get("eval_source")))):
         return None
     ma, rnd = rcpt.get("map_elites_abba"), rcpt.get("random_search_control")
     if not isinstance(ma, dict) or not isinstance(rnd, dict) or rnd.get("completed") is not True:
@@ -145,8 +145,9 @@ def select_device_winner(
     if (winner.device_profile, winner.quant_type, winner.op) != (device_name, quant, op) or winner.genome_id() == baseline_genome(get_device_profile(device_name), op, quant, m, n, k).genome_id():
         return None
     e2e = rcpt.get("e2e_kill_gate")
-    if isinstance(e2e, dict) and e2e.get("genome_id") == winner.genome_id() and e2e.get("passed") is False:
-        return None
+    if e2e is not None:
+        if not isinstance(e2e, dict) or e2e.get("genome_id") != winner.genome_id() or e2e.get("passed") is not True:
+            return None
 
     grid, ab = archive.regimes.get(rk), archive.best_entry(rk, feasible_only=True)
     if ab is not None:
@@ -734,7 +735,10 @@ def record_e2e_kill_gate_feedback(archive: ConstrainedMapElitesArchive, e2e_entr
         rk, gid = str(ent.get("regime", "")), str(ent.get("archive_winner_genome_id", ent.get("genome_id", "")))
         if not rk or not gid or rk not in archive.abba_receipts:
             continue
-        passed, spd = bool(ent.get("passed", ent.get("all_gates_passed", False))), float(ent.get("e2e_abba_speedup_pct", 0.0))
+        raw_passed = ent["passed"] if "passed" in ent else ent.get("all_gates_passed", False)
+        if not isinstance(raw_passed, bool):
+            raise ValueError(f"e2e_kill_gate passed flag must be strict bool, got {raw_passed!r}")
+        passed, spd = raw_passed, float(ent.get("e2e_abba_speedup_pct", 0.0))
         rec: Dict[str, Any] = {
             "genome_id": gid, "passed": passed, "e2e_abba_speedup_pct": round(spd, 2),
             "stock_us": round(float(ent.get("stock_us", 0.0)), 2), "patched_us": round(float(ent.get("patched_us", 0.0)), 2),
