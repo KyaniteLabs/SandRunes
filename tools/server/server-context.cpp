@@ -6381,6 +6381,69 @@ private:
                 cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
     }
 
+    bool can_skip_speculative_batch(const common_batch & view, int32_t n_batch_cur) {
+        const int32_t spec_swa_bound = common_speculative_swa_bound(spec.get());
+        if (spec_swa_bound <= 0 || view.size() <= 0 || view.has_embd()) {
+            return false;
+        }
+
+        // keep a full window before near_prompt_end checkpoints (up to n_batch + n_ubatch before end)
+        const int64_t margin = (int64_t) spec_swa_bound +
+            (params_base.n_ctx_checkpoints > 0 ? (int64_t) n_batch_cur + (int64_t) llama_n_ubatch(ctx_tgt) : 0);
+        const bool is_hybrid_or_recurrent = model_tgt != nullptr &&
+            (llama_model_is_recurrent(model_tgt) || llama_model_is_hybrid(model_tgt));
+
+        std::vector<llama_pos> seq_pos_max(slots.size(), -1);
+        for (int32_t k = 0; k < view.size(); ++k) {
+            const llama_seq_id seq_id = view.tokens[k].seq_id;
+            if (seq_id < 0 || seq_id >= (llama_seq_id) slots.size()) {
+                return false;
+            }
+            seq_pos_max[seq_id] = std::max(seq_pos_max[seq_id], view.tokens[k].pos[0]);
+        }
+
+        for (size_t id = 0; id < slots.size(); ++id) {
+            if (seq_pos_max[id] < 0) {
+                continue;
+            }
+            const server_slot * s = get_slot_by_id((int32_t) id);
+            if (!s || !s->task || s->state != SLOT_STATE_PROCESSING_PROMPT ||
+                s->task->is_parent() || s->need_embd() || s->task->n_tokens_shared > 0 ||
+                s->task->tokens.n_media() != 0 || s->prompt.tokens.n_media() != 0) {
+                return false;
+            }
+            const int64_t p_max = seq_pos_max[id];
+            if ((int64_t) s->task->n_tokens() - 1 - p_max < margin) {
+                return false;
+            }
+            if (params_base.n_ctx_checkpoints > 0) {
+                for (const auto & sp : s->task->params.message_spans.spans) {
+                    if (sp.role == COMMON_CHAT_ROLE_USER &&
+                        (int64_t) sp.pos > p_max &&
+                        (int64_t) sp.pos <= p_max + spec_swa_bound) {
+                        return false;
+                    }
+                }
+                if (s->task->type == SERVER_TASK_TYPE_COMPLETION) {
+                    const int64_t last_ckpt_n_tokens = s->prompt.checkpoints.empty()
+                            ? -1
+                            : s->prompt.checkpoints.back()->n_tokens;
+                    if (server_checkpoint_policy::periodic_anchor_within_window(
+                            is_hybrid_or_recurrent,
+                            params_base.n_ctx_checkpoints,
+                            params_base.checkpoint_min_step,
+                            p_max,
+                            spec_swa_bound,
+                            last_ckpt_n_tokens)) {
+                        return false;
+                    }
+                }
+            }
+        }
+
+        return true;
+    }
+
     // checkpoints are appended to the slot save file, after the llama state payload
     // they cannot be recreated from the final state alone (a recurrent state cannot be rewound)
     static constexpr uint32_t SLOT_CKPT_MAGIC   = 0x504b4353; // "SCKP"
@@ -8994,7 +9057,7 @@ private:
         // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
         //       for now, always re-evaluate for simplicity
         //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
-        if (spec) {
+        if (spec && !can_skip_speculative_batch(batch.view, n_batch)) {
             bool ok = true;
             queue_tasks.yield_to_queue([&]() {
                 ok = common_speculative_process(spec.get(), batch.view);
