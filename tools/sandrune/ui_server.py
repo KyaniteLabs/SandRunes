@@ -1429,6 +1429,26 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
             except OSError:
                 pass
 
+    def _serve_brand_asset(self, filename: str, content_type: str, head_only: bool) -> None:
+        here = Path(__file__).resolve().parent
+        brand_name = "sandrune-64.png" if filename == "icon-64.png" else filename
+        for cand in (
+            here / "ui_assets" / filename,
+            here.parent / "share" / "sandrune" / "ui_assets" / filename,
+            here.parent.parent / "assets" / "branding" / brand_name,
+            Path("/usr/share/sandrune/ui_assets") / filename,
+            Path("/opt/sandrune/share/sandrune/ui_assets") / filename,
+        ):
+            try:
+                if cand.is_file() and not cand.is_symlink():
+                    data = _read_regular_file_nofollow(cand, max_bytes=65536)
+                    if data:
+                        self._send_bytes(200, content_type, data, head_only=head_only, extra_headers={"Cache-Control": "public, max-age=86400"})
+                        return
+            except OSError:
+                continue
+        self._send_err(404, "not_found", filename, head_only=head_only)
+
     def _serve_index(self, head_only: bool) -> None:
         srv: _SandruneUIHTTPServer = self.server  # type: ignore[assignment]
         inm = (self.headers.get("If-None-Match") or "").strip()
@@ -1469,6 +1489,10 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
         try:
             if route in ("/", "/index.html"):
                 self._serve_index(head_only)
+            elif route == "/favicon.ico":
+                self._serve_brand_asset("favicon.ico", "image/x-icon", head_only)
+            elif route == "/icon-64.png":
+                self._serve_brand_asset("icon-64.png", "image/png", head_only)
             elif route in cached_routes:
                 self._send_cached_json(*cached_routes[route], head_only=head_only)
             elif route == "/api/health":

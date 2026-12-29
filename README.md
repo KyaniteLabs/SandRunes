@@ -20,6 +20,10 @@ Upstream's kernels are written for the average GPU. On a 16 GB laptop or a handh
 
 The same engine runs across a Fleet Mesh: phones and tablets as clients, a handheld or mini PC as the model server, and a router that sends each request to the peer with the matching cached prefix or fails over when one goes offline.
 
+<p align="center">
+  <img src="docs/sandrune/charts/v1-readme-terminal-demo.svg" alt="SandRunes 1.0 three-step workflow: install and doctor, discover and run Qwen3.5-4B up to 2.29x faster prefill and 2.00x faster decode, and prove 93.7% DRAM roof with 25,721/25,721 Vulkan ops and 17/17 Z3 proofs" width="840">
+</p>
+
 ## Quick start
 
 Two steps, under 60 seconds on macOS, Linux, or Windows:
