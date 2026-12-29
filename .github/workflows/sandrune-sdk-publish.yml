@@ -1,0 +1,298 @@
+name: SandRunes SDK Dry-Run & Publish
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "sdk/**"
+      - ".github/workflows/sandrune-sdk-publish.yml"
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish SDK packages via OIDC Trusted Publishing (requires repository variables and an existing tag)"
+        required: false
+        type: boolean
+        default: false
+      tag:
+        description: "Optional release tag for verification when publishing via workflow_dispatch (e.g. v1.0.1)"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sdk-publish-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  validate-typescript:
+    name: Validate @sandrunes/sdk (build, test, pack dry-run)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+
+      - name: Verify @sandrunes/sdk version sync with PKGBUILD
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, re
+          from pathlib import Path
+
+          pkgbuild = Path("tools/sandrune/omarchy/PKGBUILD").read_text(encoding="utf-8")
+          m = re.search(r"^pkgver=([0-9]+\.[0-9]+\.[0-9]+)", pkgbuild, re.M)
+          assert m, "PKGBUILD missing semver pkgver=X.Y.Z"
+          pkg_ver = m.group(1)
+          ts_pkg = json.loads(Path("sdk/typescript/package.json").read_text(encoding="utf-8"))
+          assert ts_pkg["version"] == pkg_ver, f"@sandrunes/sdk version {ts_pkg['version']} != PKGBUILD {pkg_ver}"
+          print(f"TS_SDK_VERSION_OK {pkg_ver}")
+          PY
+
+      - name: Build, test, and dry-run pack @sandrunes/sdk
+        working-directory: sdk/typescript
+        shell: bash
+        run: |
+          set -euo pipefail
+          npx -y npm@11.21.3 install --no-audit --no-fund
+          npx tsc -p tsconfig.json
+          node --test tests/control-origin.test.mjs
+          npx -y npm@11.21.3 pack --dry-run --json > "$RUNNER_TEMP/npm-pack.json"
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+
+          data = json.loads(Path(os.environ["RUNNER_TEMP"], "npm-pack.json").read_text(encoding="utf-8"))
+          assert isinstance(data, list) and len(data) == 1, f"unexpected npm pack json shape: {type(data)}"
+          paths = {entry["path"] for entry in data[0].get("files", [])}
+          for required in ("package.json", "README.md", "dist/index.js", "dist/index.d.ts"):
+              assert required in paths, f"missing {required} in npm tarball: {sorted(paths)}"
+          bad = sorted(p for p in paths if p.startswith("tests/") or "/tests/" in p)
+          assert not bad, f"npm tarball unexpectedly contains tests: {bad}"
+          print(f"NPM_PACK_DRY_RUN_OK ({len(paths)} files)")
+          PY
+
+  validate-python:
+    name: Validate sandrunes-sdk (build, verify, test)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Verify sandrunes-sdk version sync with PKGBUILD
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import re, tomllib
+          from pathlib import Path
+
+          pkgbuild = Path("tools/sandrune/omarchy/PKGBUILD").read_text(encoding="utf-8")
+          m = re.search(r"^pkgver=([0-9]+\.[0-9]+\.[0-9]+)", pkgbuild, re.M)
+          assert m, "PKGBUILD missing semver pkgver=X.Y.Z"
+          pkg_ver = m.group(1)
+          py_ver = tomllib.loads(Path("sdk/python/pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+          init_txt = Path("sdk/python/sandrunes_sdk/__init__.py").read_text(encoding="utf-8")
+          m_init = re.search(r'^__version__\s*=\s*"([^"]+)"', init_txt, re.M)
+          assert m_init, "sandrunes_sdk/__init__.py missing __version__"
+          assert py_ver == pkg_ver, f"sandrunes-sdk pyproject version {py_ver} != PKGBUILD {pkg_ver}"
+          assert m_init.group(1) == pkg_ver, f"sandrunes_sdk.__version__ {m_init.group(1)} != PKGBUILD {pkg_ver}"
+          print(f"PY_SDK_VERSION_OK {pkg_ver}")
+          PY
+
+      - name: Build sdist and wheel from sdk/python
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip build setuptools wheel
+          python -m build sdk/python --outdir dist-python-sdk
+          ls -lh dist-python-sdk/
+
+      - name: Verify sdist/wheel contents and smoke-test in clean venv
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDIST="$(ls dist-python-sdk/sandrunes_sdk-*.tar.gz)"
+          WHEEL="$(ls dist-python-sdk/sandrunes_sdk-*.whl)"
+          python - "$SDIST" "$WHEEL" <<'PY'
+          import sys, tarfile, zipfile
+
+          sdist_path, wheel_path = sys.argv[1], sys.argv[2]
+          with tarfile.open(sdist_path, "r:gz") as tf:
+              sdist_names = tf.getnames()
+          bad_sdist = [n for n in sdist_names if "/test_" in n or n.startswith("test_")]
+          assert not bad_sdist, f"sdist contains test files: {bad_sdist[:5]}"
+          assert any(n.endswith("sandrunes_sdk/__init__.py") for n in sdist_names), "missing __init__.py in sdist"
+          assert any(n.endswith("sandrunes_sdk/client.py") for n in sdist_names), "missing client.py in sdist"
+          assert any(n.endswith("README.md") for n in sdist_names), "missing README.md in sdist"
+          with zipfile.ZipFile(wheel_path) as zf:
+              whl_names = zf.namelist()
+          bad_whl = [n for n in whl_names if "/test_" in n or n.startswith("test_")]
+          assert not bad_whl, f"wheel contains test files: {bad_whl[:5]}"
+          assert "sandrunes_sdk/__init__.py" in whl_names, "missing __init__.py in wheel"
+          assert "sandrunes_sdk/client.py" in whl_names, "missing client.py in wheel"
+          print(f"PY_SDK_DIST_OK ({len(sdist_names)} sdist, {len(whl_names)} wheel)")
+          PY
+          python -m venv "$RUNNER_TEMP/sr-py-sdk-venv"
+          "$RUNNER_TEMP/sr-py-sdk-venv/bin/pip" install --no-deps "$WHEEL"
+          "$RUNNER_TEMP/sr-py-sdk-venv/bin/python" -c "import sandrunes_sdk; print(sandrunes_sdk.__version__)"
+
+      - name: Run Python SDK contract tests
+        shell: bash
+        run: python -m unittest tools/sandrune/tests/test_sdk_control_origin.py -v
+
+      - name: Upload sandrunes-sdk dist artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sdk-python-dist
+          path: dist-python-sdk/*
+          if-no-files-found: error
+          retention-days: 14
+
+  publish-npm:
+    name: Publish @sandrunes/sdk to npm (OIDC Trusted Publishing)
+    needs: [validate-typescript, validate-python]
+    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.publish == true)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Resolve immutable release tag and verify @sandrunes/sdk version
+        id: identity
+        shell: bash
+        env:
+          RELEASE_INPUT_TAG: ${{ inputs.tag }}
+          RELEASE_ATTACH: ${{ inputs.publish }}
+        run: |
+          set -euo pipefail
+          bash tools/sandrune/packaging/resolve_release_identity.sh resolve
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+
+          out = dict(
+              line.split("=", 1)
+              for line in Path(os.environ["GITHUB_OUTPUT"]).read_text(encoding="utf-8").splitlines()
+              if "=" in line
+          )
+          tag = out["tag"]
+          expected = tag[1:] if tag.startswith("v") else tag
+          pkg_ver = json.loads(Path("sdk/typescript/package.json").read_text(encoding="utf-8"))["version"]
+          assert pkg_ver == expected, f"@sandrunes/sdk version {pkg_ver} != release tag {tag}"
+          print(f"NPM_RELEASE_VERSION_OK {tag}")
+          PY
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: steps.identity.outputs.publish == 'true' && vars.SANDRUNES_NPM_ENABLED == 'true'
+        with:
+          node-version: "22"
+
+      - name: Build, test, and publish @sandrunes/sdk via npm OIDC
+        if: steps.identity.outputs.publish == 'true' && vars.SANDRUNES_NPM_ENABLED == 'true'
+        working-directory: sdk/typescript
+        shell: bash
+        run: |
+          set -euo pipefail
+          npx -y npm@11.21.3 install --no-audit --no-fund
+          npx tsc -p tsconfig.json
+          node --test tests/control-origin.test.mjs
+          npx -y npm@11.21.3 publish --provenance --access public
+          echo "- **npm (\`@sandrunes/sdk\`)**: \`PUBLISHED\` (${{ steps.identity.outputs.tag }}) with OIDC provenance." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Report unconfigured npm publish door
+        if: steps.identity.outputs.publish == 'true' && vars.SANDRUNES_NPM_ENABLED != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "::warning::SANDRUNES_NPM_ENABLED is not 'true'; @sandrunes/sdk was built and dry-run verified only (not published to npm)."
+          echo "- **npm (\`@sandrunes/sdk\`)**: \`SKIPPED_UNCONFIGURED\` (configure npm Trusted Publishing for \`@sandrunes/sdk\` and set repo variable \`SANDRUNES_NPM_ENABLED=true\` to publish automatically)." >> "$GITHUB_STEP_SUMMARY"
+
+  publish-pypi:
+    name: Publish sandrunes-sdk to PyPI (OIDC Trusted Publishing)
+    needs: [validate-typescript, validate-python]
+    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.publish == true)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Resolve immutable release tag and verify sandrunes-sdk version
+        id: identity
+        shell: bash
+        env:
+          RELEASE_INPUT_TAG: ${{ inputs.tag }}
+          RELEASE_ATTACH: ${{ inputs.publish }}
+        run: |
+          set -euo pipefail
+          bash tools/sandrune/packaging/resolve_release_identity.sh resolve
+          python3 - <<'PY'
+          import os, re, tomllib
+          from pathlib import Path
+
+          out = dict(
+              line.split("=", 1)
+              for line in Path(os.environ["GITHUB_OUTPUT"]).read_text(encoding="utf-8").splitlines()
+              if "=" in line
+          )
+          tag = out["tag"]
+          expected = tag[1:] if tag.startswith("v") else tag
+          py_ver = tomllib.loads(Path("sdk/python/pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+          init_txt = Path("sdk/python/sandrunes_sdk/__init__.py").read_text(encoding="utf-8")
+          m_init = re.search(r'^__version__\s*=\s*"([^"]+)"', init_txt, re.M)
+          assert m_init, "sandrunes_sdk/__init__.py missing __version__"
+          assert py_ver == expected, f"sandrunes-sdk pyproject version {py_ver} != release tag {tag}"
+          assert m_init.group(1) == expected, f"sandrunes_sdk.__version__ {m_init.group(1)} != release tag {tag}"
+          print(f"PYPI_RELEASE_VERSION_OK {tag}")
+          PY
+
+      - name: Download validated sandrunes-sdk dist artifacts
+        if: steps.identity.outputs.publish == 'true' && vars.SANDRUNES_PYPI_ENABLED == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sdk-python-dist
+          path: dist-python-sdk
+
+      - name: Publish sandrunes-sdk to PyPI (OIDC Trusted Publishing)
+        if: steps.identity.outputs.publish == 'true' && vars.SANDRUNES_PYPI_ENABLED == 'true'
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
+        with:
+          packages-dir: dist-python-sdk/
+
+      - name: Report PyPI publish status
+        if: steps.identity.outputs.publish == 'true' && vars.SANDRUNES_PYPI_ENABLED == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "- **PyPI (\`sandrunes-sdk\`)**: \`PUBLISHED\` (${{ steps.identity.outputs.tag }}) via OIDC Trusted Publishing." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Report unconfigured PyPI publish door
+        if: steps.identity.outputs.publish == 'true' && vars.SANDRUNES_PYPI_ENABLED != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "::warning::SANDRUNES_PYPI_ENABLED is not 'true'; sandrunes-sdk sdist/wheel uploaded as artifact only (not published to PyPI)."
+          echo "- **PyPI (\`sandrunes-sdk\`)**: \`SKIPPED_UNCONFIGURED\` (configure PyPI Trusted Publisher for \`sandrunes-sdk\` and set repo variable \`SANDRUNES_PYPI_ENABLED=true\` to publish automatically)." >> "$GITHUB_STEP_SUMMARY"
