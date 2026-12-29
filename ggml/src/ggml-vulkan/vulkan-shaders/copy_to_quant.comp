@@ -12,7 +12,7 @@ const uint BLOCK_SIZE = 32;
 
 layout (binding = 0) readonly buffer S {S_TYPE data_s[];};
 
-#if defined(A_TYPE_PACKED16) && (defined(DATA_A_Q4_0) || defined(DATA_A_Q4_1) || defined(DATA_A_Q5_0) || defined(DATA_A_Q5_1) || defined(DATA_A_Q8_0) || defined(DATA_A_Q1_0) || defined(DATA_A_Q2_0) || defined(DATA_A_IQ4_NL))
+#if defined(A_TYPE_PACKED16) && (defined(DATA_A_Q4_0) || defined(DATA_A_Q4_1) || defined(DATA_A_Q5_0) || defined(DATA_A_Q5_1) || defined(DATA_A_Q8_0) || defined(DATA_A_Q1_0) || defined(DATA_A_Q2_0) || defined(DATA_A_IQ4_NL) || defined(DATA_A_SPH3_KV) || defined(DATA_A_SPH2_KV) || defined(DATA_A_SPH3_PAIR64) || defined(DATA_A_SPH2_PAIR16))
 #undef A_TYPE
 #define A_TYPE A_TYPE_PACKED16
 #endif
@@ -318,9 +318,10 @@ void quantize(uint dst_idx, uint src_idx)
 
     data_q[dst_idx].d = float16_t(norm);
 
-    // Pack 8 elements per iteration: 2 qs bytes (low 2 bits) + 1 qh byte (high bit)
-    [[dont_unroll]] for (int g = 0; g < QUANT_K_SPH3_KV / 8; ++g) {
-        const int base = 8 * g;
+    // Pack 16 elements per iteration into 2 qs words (low 2 bits) + 1 qh word (high bit).
+    // Each uint16_t holds two consecutive bytes little-endian, matching the block_sph3_kv byte layout.
+    [[dont_unroll]] for (int g = 0; g < QUANT_K_SPH3_KV / 16; ++g) {
+        const int base = 16 * g;
         const uint q0 = quantize_sph3(float(data_s[src_idx + base + 0]) * inv_norm);
         const uint q1 = quantize_sph3(float(data_s[src_idx + base + 1]) * inv_norm);
         const uint q2 = quantize_sph3(float(data_s[src_idx + base + 2]) * inv_norm);
@@ -329,10 +330,9 @@ void quantize(uint dst_idx, uint src_idx)
         const uint q5 = quantize_sph3(float(data_s[src_idx + base + 5]) * inv_norm);
         const uint q6 = quantize_sph3(float(data_s[src_idx + base + 6]) * inv_norm);
         const uint q7 = quantize_sph3(float(data_s[src_idx + base + 7]) * inv_norm);
-
-        data_q[dst_idx].qs[2 * g + 0] = uint8_t((q0 & 3u) | ((q1 & 3u) << 2u) | ((q2 & 3u) << 4u) | ((q3 & 3u) << 6u));
-        data_q[dst_idx].qs[2 * g + 1] = uint8_t((q4 & 3u) | ((q5 & 3u) << 2u) | ((q6 & 3u) << 4u) | ((q7 & 3u) << 6u));
-        data_q[dst_idx].qh[g] = uint8_t(
+        const uint qs0 = (q0 & 3u) | ((q1 & 3u) << 2u) | ((q2 & 3u) << 4u) | ((q3 & 3u) << 6u);
+        const uint qs1 = (q4 & 3u) | ((q5 & 3u) << 2u) | ((q6 & 3u) << 4u) | ((q7 & 3u) << 6u);
+        const uint qh0 =
             ((q0 >> 2u) & 1u)       |
             (((q1 >> 2u) & 1u) << 1u) |
             (((q2 >> 2u) & 1u) << 2u) |
@@ -340,7 +340,31 @@ void quantize(uint dst_idx, uint src_idx)
             (((q4 >> 2u) & 1u) << 4u) |
             (((q5 >> 2u) & 1u) << 5u) |
             (((q6 >> 2u) & 1u) << 6u) |
-            (((q7 >> 2u) & 1u) << 7u));
+            (((q7 >> 2u) & 1u) << 7u);
+
+        const uint q8  = quantize_sph3(float(data_s[src_idx + base + 8]) * inv_norm);
+        const uint q9  = quantize_sph3(float(data_s[src_idx + base + 9]) * inv_norm);
+        const uint q10 = quantize_sph3(float(data_s[src_idx + base + 10]) * inv_norm);
+        const uint q11 = quantize_sph3(float(data_s[src_idx + base + 11]) * inv_norm);
+        const uint q12 = quantize_sph3(float(data_s[src_idx + base + 12]) * inv_norm);
+        const uint q13 = quantize_sph3(float(data_s[src_idx + base + 13]) * inv_norm);
+        const uint q14 = quantize_sph3(float(data_s[src_idx + base + 14]) * inv_norm);
+        const uint q15 = quantize_sph3(float(data_s[src_idx + base + 15]) * inv_norm);
+        const uint qs2 = (q8 & 3u) | ((q9 & 3u) << 2u) | ((q10 & 3u) << 4u) | ((q11 & 3u) << 6u);
+        const uint qs3 = (q12 & 3u) | ((q13 & 3u) << 2u) | ((q14 & 3u) << 4u) | ((q15 & 3u) << 6u);
+        const uint qh1 =
+            ((q8 >> 2u) & 1u)       |
+            (((q9 >> 2u) & 1u) << 1u) |
+            (((q10 >> 2u) & 1u) << 2u) |
+            (((q11 >> 2u) & 1u) << 3u) |
+            (((q12 >> 2u) & 1u) << 4u) |
+            (((q13 >> 2u) & 1u) << 5u) |
+            (((q14 >> 2u) & 1u) << 6u) |
+            (((q15 >> 2u) & 1u) << 7u);
+
+        data_q[dst_idx].qs[2 * g + 0] = uint16_t(qs0 | (qs1 << 8));
+        data_q[dst_idx].qs[2 * g + 1] = uint16_t(qs2 | (qs3 << 8));
+        data_q[dst_idx].qh[g] = uint16_t(qh0 | (qh1 << 8));
     }
 }
 #endif
@@ -367,13 +391,20 @@ void quantize(uint dst_idx, uint src_idx)
 
     data_q[dst_idx].d = float16_t(norm);
 
-    [[dont_unroll]] for (int g = 0; g < QUANT_K_SPH2_KV / 4; ++g) {
-        const int base = 4 * g;
+    // Pack 8 elements per iteration into 1 qs word; uint16_t holds two consecutive bytes little-endian.
+    [[dont_unroll]] for (int g = 0; g < QUANT_K_SPH2_KV / 8; ++g) {
+        const int base = 8 * g;
         const uint q0 = quantize_sph2(float(data_s[src_idx + base + 0]) * inv_norm);
         const uint q1 = quantize_sph2(float(data_s[src_idx + base + 1]) * inv_norm);
         const uint q2 = quantize_sph2(float(data_s[src_idx + base + 2]) * inv_norm);
         const uint q3 = quantize_sph2(float(data_s[src_idx + base + 3]) * inv_norm);
-        data_q[dst_idx].qs[g] = uint8_t(q0 | (q1 << 2u) | (q2 << 4u) | (q3 << 6u));
+        const uint q4 = quantize_sph2(float(data_s[src_idx + base + 4]) * inv_norm);
+        const uint q5 = quantize_sph2(float(data_s[src_idx + base + 5]) * inv_norm);
+        const uint q6 = quantize_sph2(float(data_s[src_idx + base + 6]) * inv_norm);
+        const uint q7 = quantize_sph2(float(data_s[src_idx + base + 7]) * inv_norm);
+        const uint qs0 = q0 | (q1 << 2u) | (q2 << 4u) | (q3 << 6u);
+        const uint qs1 = q4 | (q5 << 2u) | (q6 << 4u) | (q7 << 6u);
+        data_q[dst_idx].qs[g] = uint16_t(qs0 | (qs1 << 8));
     }
 }
 #endif
@@ -461,23 +492,35 @@ void quantize(uint dst_idx, uint src_idx) {
     const bool valid = sph_pair_compute_scale(src_idx, QUANT_K_SPH3_PAIR64, sat_norm, s0, s1, inv_root);
     data_q[dst_idx].d = float16_t(sat_norm);
     if (!valid) {
-        [[dont_unroll]] for (int g = 0; g < QUANT_K_SPH3_PAIR64 / 8; ++g) {
-            data_q[dst_idx].qs[2 * g + 0] = uint8_t(0);
-            data_q[dst_idx].qs[2 * g + 1] = uint8_t(0);
-            data_q[dst_idx].qh[g] = uint8_t(0);
+        [[dont_unroll]] for (int g = 0; g < QUANT_K_SPH3_PAIR64 / 16; ++g) {
+            data_q[dst_idx].qs[2 * g + 0] = uint16_t(0);
+            data_q[dst_idx].qs[2 * g + 1] = uint16_t(0);
+            data_q[dst_idx].qh[g] = uint16_t(0);
         }
         return;
     }
 
-    [[dont_unroll]] for (int g = 0; g < QUANT_K_SPH3_PAIR64 / 8; ++g) {
-        const int base = 8 * g;
+    // Pack 16 elements (8 pairs) per iteration into 2 qs words + 1 qh word;
+    // each uint16_t holds two consecutive bytes little-endian, matching the block_sph3_pair64 byte layout.
+    [[dont_unroll]] for (int g = 0; g < QUANT_K_SPH3_PAIR64 / 16; ++g) {
+        const int base = 16 * g;
         const uint q0 = quantize_sph3_pair64(sph_pair_ldexp2_v2(vec2(float(data_s[src_idx + base + 0]), float(data_s[src_idx + base + 1])), s0, s1) * inv_root);
         const uint q1 = quantize_sph3_pair64(sph_pair_ldexp2_v2(vec2(float(data_s[src_idx + base + 2]), float(data_s[src_idx + base + 3])), s0, s1) * inv_root);
         const uint q2 = quantize_sph3_pair64(sph_pair_ldexp2_v2(vec2(float(data_s[src_idx + base + 4]), float(data_s[src_idx + base + 5])), s0, s1) * inv_root);
         const uint q3 = quantize_sph3_pair64(sph_pair_ldexp2_v2(vec2(float(data_s[src_idx + base + 6]), float(data_s[src_idx + base + 7])), s0, s1) * inv_root);
-        data_q[dst_idx].qs[2 * g + 0] = uint8_t((q0 & 0xFu) | ((q1 & 0xFu) << 4u));
-        data_q[dst_idx].qs[2 * g + 1] = uint8_t((q2 & 0xFu) | ((q3 & 0xFu) << 4u));
-        data_q[dst_idx].qh[g] = uint8_t(((q0 >> 4u) & 3u) | (((q1 >> 4u) & 3u) << 2u) | (((q2 >> 4u) & 3u) << 4u) | (((q3 >> 4u) & 3u) << 6u));
+        const uint qs0 = (q0 & 0xFu) | ((q1 & 0xFu) << 4u);
+        const uint qs1 = (q2 & 0xFu) | ((q3 & 0xFu) << 4u);
+        const uint qh0 = ((q0 >> 4u) & 3u) | (((q1 >> 4u) & 3u) << 2u) | (((q2 >> 4u) & 3u) << 4u) | (((q3 >> 4u) & 3u) << 6u);
+        const uint q4 = quantize_sph3_pair64(sph_pair_ldexp2_v2(vec2(float(data_s[src_idx + base + 8]), float(data_s[src_idx + base + 9])), s0, s1) * inv_root);
+        const uint q5 = quantize_sph3_pair64(sph_pair_ldexp2_v2(vec2(float(data_s[src_idx + base + 10]), float(data_s[src_idx + base + 11])), s0, s1) * inv_root);
+        const uint q6 = quantize_sph3_pair64(sph_pair_ldexp2_v2(vec2(float(data_s[src_idx + base + 12]), float(data_s[src_idx + base + 13])), s0, s1) * inv_root);
+        const uint q7 = quantize_sph3_pair64(sph_pair_ldexp2_v2(vec2(float(data_s[src_idx + base + 14]), float(data_s[src_idx + base + 15])), s0, s1) * inv_root);
+        const uint qs2 = (q4 & 0xFu) | ((q5 & 0xFu) << 4u);
+        const uint qs3 = (q6 & 0xFu) | ((q7 & 0xFu) << 4u);
+        const uint qh1 = ((q4 >> 4u) & 3u) | (((q5 >> 4u) & 3u) << 2u) | (((q6 >> 4u) & 3u) << 4u) | (((q7 >> 4u) & 3u) << 6u);
+        data_q[dst_idx].qs[2 * g + 0] = uint16_t(qs0 | (qs1 << 8));
+        data_q[dst_idx].qs[2 * g + 1] = uint16_t(qs2 | (qs3 << 8));
+        data_q[dst_idx].qh[g] = uint16_t(qh0 | (qh1 << 8));
     }
 }
 #endif
@@ -505,17 +548,23 @@ void quantize(uint dst_idx, uint src_idx) {
     const bool valid = sph_pair_compute_scale(src_idx, QUANT_K_SPH2_PAIR16, sat_norm, s0, s1, inv_root);
     data_q[dst_idx].d = float16_t(sat_norm);
     if (!valid) {
-        [[dont_unroll]] for (int g = 0; g < QUANT_K_SPH2_PAIR16 / 4; ++g) {
-            data_q[dst_idx].qs[g] = uint8_t(0);
+        [[dont_unroll]] for (int g = 0; g < QUANT_K_SPH2_PAIR16 / 8; ++g) {
+            data_q[dst_idx].qs[g] = uint16_t(0);
         }
         return;
     }
 
-    [[dont_unroll]] for (int g = 0; g < QUANT_K_SPH2_PAIR16 / 4; ++g) {
-        const int base = 4 * g;
+    // Pack 8 elements (4 pairs) per iteration into 1 qs word;
+    // each uint16_t holds two consecutive bytes little-endian, matching the block_sph2_pair16 byte layout.
+    [[dont_unroll]] for (int g = 0; g < QUANT_K_SPH2_PAIR16 / 8; ++g) {
+        const int base = 8 * g;
         const uint q0 = quantize_sph2_pair16(sph_pair_ldexp2_v2(vec2(float(data_s[src_idx + base + 0]), float(data_s[src_idx + base + 1])), s0, s1) * inv_root);
         const uint q1 = quantize_sph2_pair16(sph_pair_ldexp2_v2(vec2(float(data_s[src_idx + base + 2]), float(data_s[src_idx + base + 3])), s0, s1) * inv_root);
-        data_q[dst_idx].qs[g] = uint8_t((q0 & 0xFu) | ((q1 & 0xFu) << 4u));
+        const uint q2 = quantize_sph2_pair16(sph_pair_ldexp2_v2(vec2(float(data_s[src_idx + base + 4]), float(data_s[src_idx + base + 5])), s0, s1) * inv_root);
+        const uint q3 = quantize_sph2_pair16(sph_pair_ldexp2_v2(vec2(float(data_s[src_idx + base + 6]), float(data_s[src_idx + base + 7])), s0, s1) * inv_root);
+        const uint qs0 = (q0 & 0xFu) | ((q1 & 0xFu) << 4u);
+        const uint qs1 = (q2 & 0xFu) | ((q3 & 0xFu) << 4u);
+        data_q[dst_idx].qs[g] = uint16_t(qs0 | (qs1 << 8));
     }
 }
 #endif
