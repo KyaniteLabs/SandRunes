@@ -12,11 +12,11 @@
   },
   "bin": [
     [
-      "tools\\sandrune\\sandrune",
+      "bin\\sandrunes.cmd",
       "sandrunes"
     ],
     [
-      "tools\\sandrune\\sandrune",
+      "bin\\sandrune.cmd",
       "sandrune"
     ],
     "bin\\llama-server.exe",

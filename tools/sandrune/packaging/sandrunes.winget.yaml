@@ -15,6 +15,8 @@ Installers:
     InstallerType: zip
     NestedInstallerType: portable
     NestedInstallerFiles:
+      - RelativeFilePath: sandrunes-v1.0.0-windows-x64-vulkan\bin\sandrunes.cmd
+        PortableCommandAlias: sandrunes
       - RelativeFilePath: sandrunes-v1.0.0-windows-x64-vulkan\bin\llama-server.exe
         PortableCommandAlias: sandrunes-server
       - RelativeFilePath: sandrunes-v1.0.0-windows-x64-vulkan\bin\llama-cli.exe

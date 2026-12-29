@@ -1,6 +1,6 @@
 # SandRunes Python / `uv` Distribution (`packaging/pypi`)
 
-Pure-stdlib wheel packaging for `uv tool install sandrunes`, `uvx sandrunes`, and `pip install sandrunes`, paired with a SHA-256-pinned on-demand runtime/cubin bootstrapper (`sandrunes-bootstrap`).
+Pure-stdlib wheel and sdist packaging for the `sandrunes` CLI/TUI control plane (**not yet published to PyPI** — build and install locally below until Trusted Publishing is enabled), paired with a SHA-256-pinned on-demand runtime/cubin bootstrapper (`sandrunes-bootstrap`).
 
 > Note: `sdk/python/` ships the standalone `sandrunes_sdk` HTTP client library. This directory builds the CLI/TUI control-plane wheel from `tools/sandrune/` without duplicating source files or bundling `test_*.py`.
 

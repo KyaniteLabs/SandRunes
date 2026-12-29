@@ -62,6 +62,9 @@ class ModelAliasesTests(unittest.TestCase):
             "cascade3:30b": "bartowski/Nemotron-Labs-Cascade-3-30B-A3B-GGUF:IQ2_XS",
             "muse1.5:30b": "unsloth/Muse-Glimmer-1.5-30B-GGUF:UD-Q4_K_XL",
             "qwen3.8:27b": "unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL",
+            "minicpm5:15b": "openbmb/MiniCPM5-15B-A2.5B-GGUF:Q4_K_M",
+            "lfm2.5:1.2b": "LiquidAI/LFM2.5-1.2B-Instruct-GGUF:Q8_0",
+            "bonsai:27b": "prism-ml/Bonsai-27B-gguf:Q1_0",
         }
         for alias, hf_spec in expected.items():
             self.assertEqual(hub_cli.resolve_remote_model_spec(alias)["hf_spec"], hf_spec)
@@ -296,6 +299,43 @@ class CheckPublicTextBotTests(unittest.TestCase):
             commit_msg="Contact foo@github.com for access\n",
         )
         self.assertIn("mail address outside the allowlist", {f.rule for f in bad if f.blocking})
+
+    def test_blocks_internal_audit_narration_and_priority_tags(self):
+        bad = self._run_pr(
+            login="contributor",
+            title="fix: resolve truth-audit P0 and P1 issues",
+            body="P0 - fix thing caught in the wild.\n\nAI usage disclosure: assisted.",
+        )
+        rules = {f.rule for f in bad if f.blocking}
+        self.assertIn("internal audit narration", rules)
+        self.assertIn("internal priority tag", rules)
+        clean = self._run_pr(
+            login="contributor",
+            title="fix: update SECURITY.md and model aliases",
+            body="Updates SECURITY.md and P2P docs.\n\nAI usage disclosure: assisted.",
+        )
+        self.assertEqual([f for f in clean if f.blocking], [])
+
+
+class WindowsManifestsAndServeHelpTests(unittest.TestCase):
+    def test_windows_manifests_expose_sandrunes_cmd(self):
+        scoop = json.loads((REPO_ROOT / "tools/sandrune/packaging/sandrunes.scoop.json").read_text(encoding="utf-8"))
+        self.assertIn(["bin\\sandrunes.cmd", "sandrunes"], scoop["bin"])
+        self.assertIn(["bin\\sandrune.cmd", "sandrune"], scoop["bin"])
+        winget = (REPO_ROOT / "tools/sandrune/packaging/sandrunes.winget.yaml").read_text(encoding="utf-8")
+        self.assertIn("bin\\sandrunes.cmd", winget)
+        self.assertIn("PortableCommandAlias: sandrunes", winget)
+
+    def test_serve_help_documents_ple_state_and_spec_adapt_flags(self):
+        import subprocess
+        proc = subprocess.run(
+            [sys.executable, str(REPO_ROOT / "tools/sandrune/sandrune"), "serve", "--help-advanced"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        for flag in ("--ple-memory", "--state-type", "--spec-draft-adapt", "--spec-draft-adapt-window"):
+            self.assertIn(flag, proc.stdout)
 
 
 class CitationCffTests(unittest.TestCase):

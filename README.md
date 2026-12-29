@@ -15,14 +15,14 @@
 
 # SandRunes
 
-**SandRunes is a [llama.cpp](https://github.com/ggml-org/llama.cpp) fork that runs local GGUF language, vision and audio models faster on the silicon you already own: Apple Silicon under Linux or macOS, AMD RDNA, NVIDIA, and Intel.** It keeps the upstream tools (`llama-cli`, `llama-bench`, `llama-server`, the converters) and replaces the parts that read weights and compute each token with kernels tuned per GPU vendor. Your existing GGUF files work unchanged across 185 architectures and all 29 GGUF data types.
+**SandRunes is a [llama.cpp](https://github.com/ggml-org/llama.cpp) fork that runs local GGUF language, vision and audio models faster on the silicon you already own: Apple Silicon under Linux or macOS, AMD RDNA, NVIDIA, and Intel.** It keeps the upstream tools (`llama-cli`, `llama-bench`, `llama-server`, the converters) and replaces the parts that read weights and compute each token with kernels tuned per GPU vendor. Your existing GGUF files work unchanged across 187 architectures and all 40 GGML/GGUF data types.
 
 Upstream's kernels are written for the average GPU. On a 16 GB laptop or a handheld that leaves real speed on the table: a matrix-core path the driver exposes but the shader never asks for, a decode kernel that reads one weight block per lane instead of four, a KV cache that stays `f16` when `q8_0` would be indistinguishable. SandRunes finds those gaps with on-device measurement, closes them with vendor-scoped shader and graph changes, and proves each one against the operator test matrix before it ships. Decode kernels routinely run at 89 to 98 percent of the measured memory bandwidth of the device they were tuned on.
 
 The same engine runs across a Fleet Mesh: phones and tablets as clients, a handheld or mini PC as the model server, and a router that sends each request to the peer with the matching cached prefix or fails over when one goes offline.
 
 <p align="center">
-  <img src="docs/sandrune/charts/v1-readme-terminal-demo.svg" alt="SandRunes 1.0 three-step workflow: install and doctor, discover and run Qwen3.5-4B up to 2.29x faster prefill and 2.00x faster decode, and prove 93.7% DRAM roof with 25,721/25,721 Vulkan ops and 17/17 Z3 proofs" width="840">
+  <img src="docs/sandrune/charts/v1-readme-terminal-demo.svg" alt="SandRunes 1.0 three-step workflow: install and doctor, discover and run Qwen3.5-4B up to 2.29x faster prefill and 2.00x faster decode, and prove 93.7% DRAM roof with 25,721/25,721 Vulkan ops and 17/17 formal proofs" width="840">
 </p>
 
 ## Quick start
@@ -55,7 +55,7 @@ irm https://sandrunes.dev/install.ps1 | iex
 sandrunes doctor               # Check GPU, driver, memory, and cache health
 sandrunes discover             # Reuse existing Ollama, LM Studio, or HF GGUFs
 sandrunes run qwen3.5:4b       # Auto-sized context and GPU offload straight to chat
-sandrunes ui serve --open      # Open the local Web GUI (< 160 KB, zero Electron)
+sandrunes ui serve --open      # Open the local Web GUI (< 200 KB, zero Electron)
 ```
 
 Type `sandrunes` with no arguments for this starter card, or `sandrunes serve model.gguf --foreground` for an OpenAI-compatible API on `127.0.0.1:8080`.
@@ -128,8 +128,8 @@ The table below summarizes verified `v1.0.0` `N=12` paired results across 12 sil
 | Apple M1 Pro `16 GiB`, Honeykrisp `0x6f` | `Qwen4-35B-A3B` native `8x8` GDN | **191.3** `pp512` / **19.92** `tg64` | **1.36x** `pp512` / **1.08x** `tg64` vs `v0.10.3` |
 | Apple M4 `16 GiB`, Metal `MTL0` | `Qwen4-35B-A3B IQ2_XXS` | **35.29** `tg128` | **+3.65%** standalone |
 | Apple M4 `16 GiB`, Metal `MTL0` | `Qwen4-REAP-E176` + `--ple-memory` | **276.6** `pp` / **33.00** `tg` / **29.78** `chat_256` | **1.022x** `chat_256` |
-| AMD RDNA2 `14 GiB`, `RADV` | `Qwen4-35B-A3B` | **164.9** `pp512` / **21.57** `tg64` | **+31.0%** `pp512` / **+8.6%** `tg64` vs `v0.10.3` |
-| AMD RDNA2 `14 GiB`, `RADV` | `Inkling-2-Mini` | **18.32** `tg64` | **+7.5%** vs `stock` |
+| AMD RDNA2 `14 GiB`, `RADV` | `Qwen4-35B-A3B` | **171.95** `pp512` / **21.57** `tg64` | **+37.0%** `pp512` / **+8.7%** `tg64` vs `v0.10.3` |
+| AMD RDNA2 `14 GiB`, `RADV` | `Inkling-2-Mini` | **73.19** `pp512` / **18.79** `tg64` | **+10.3%** `tg64` vs `stock` |
 | NVIDIA RTX 2060 Max-Q `6 GiB`, Vulkan | `Bonsai-27B Q1_0` | **325.8** `pp512` / **35.12** `tg64` | **2.54x** `tg64` / **+18.7%** `pp512` vs `stock` (+33.1% vs `v0.10.3`) |
 | NVIDIA RTX 2060 Max-Q `6 GiB`, CUDA `sm_75` | `Dory 2.0-4B Q4_K_M` | **608.8** `pp512` / **28.41** `tg64` | `k=1..4` Elastic Latent Recurrence under `2.96 GiB` VRAM |
 | NVIDIA `L40S 48 GiB`, CUDA `sm_89` | `Inkling-2-Mini` | **5,101** `pp2048` / **110.6** `tg256` | **1.64x** `pp2048` / **1.27x** `tg256` vs `v0.10.3`, `stock` parity |
@@ -153,7 +153,7 @@ Read the curated [Release Notes & Performance Guide](docs/sandrune/RELEASE-NOTES
 - **Weight layouts that read faster.** Lossless superblock SoA repacks (`Q1_0` SB8 popcount, `Q4_0`/`Q8_0`/`Q6_K`/`IQ4_NL`/`IQ3_XXS`/`IQ3_S`/`Q2_K`/`Q3_K`/`MXFP4` SB4/SB8/SB16) pack weights so each lane reads a full 128-bit vector; chunked async uploads on iGPUs repack on the way in. `FITQ 2.0` Container v2 adds a verified transcoder ([`tools/sandrune/fitq_bridge.py`](tools/sandrune/fitq_bridge.py)) and native C11/NEON/AVX2 trellis, FWHT, and A8 GEMM kernels ([`ggml/src/ggml-fitq2.c`](ggml/src/ggml-fitq2.c)).
 - **Graph fusions.** Fused QKV and gate-up decode matvecs, RMSNorm and LayerNorm chains, SwiGLU, `ReLU^2`, SSM conv and `GATED_DELTA_NET` state writes into the recurrent cache, FlashAttention with partial grouped-query folding and a base-2 softmax, MoE `MUL_MAT_ID` and weighted expert reduction, and a crash-atomic pipeline cache that stays valid across restarts.
 - **Memory that fits.** Zero-Bounce UMA loading (`posix_fadvise` plus `madvise(MADV_DONTNEED)`, `--load-mode dio`) avoids double residency on 16 GB machines; `--cache-ram auto`, `--ple-memory` (`Qwen4`/`Inkling-2`), `--state-type`, per-layer SKVP/SPH KV policies, `q8_0`/`q4_0`/`iq4_nl` KV caches, a protected-LRU prompt cache with exact token matching, and `OECP-1.0` (`NeuralSplice`) `/v1/oecp/*` HTTP L0 plus UDS L1 KV-state splicing ([`docs/sandrune/OECP.md`](docs/sandrune/OECP.md)) keep long sessions within budget.
-- **More tokens per weight read.** Thirteen speculative decoding types (`draft-eagle3`, `draft-mtp`, `draft-dflash`, `draft-dflash2`, `draft-dspark`, `draft-lilicorr`, ngram and suffix-retrieval drafters), shared target/draft buffers, adaptive draft length, `--loop-draft`, and drafter placement on a second GPU or CPU.
+- **More tokens per weight read.** Fourteen speculative decoding types (`draft-eagle3`, `draft-mtp`, `draft-dflash`, `draft-dflash2`, `draft-dspark`, `draft-lilicorr`, ngram and suffix-retrieval drafters), shared target/draft buffers, adaptive draft length, `--loop-draft`, and drafter placement on a second GPU or CPU.
 - **Sparse, recurrent, and memory-augmented models.** `Dory 2.0` Elastic Latent Recurrence (`k=1..4`, `last_loop`/`per_loop`, `--loop-draft`), `Qwen4`/`Inkling-2` `--ple-memory` and native `8x8` GDN coopmat, per-layer MoE expert `k` schedules, confidence-gated expert-k, a MoE cache with CPU share and predictive prefetch, `.kloop` recurrent loop adapters for LFM2 and MiniCPM5, CPU-resident `.keng` Engram v2 lookup tables with zero VRAM cost, Nemotron-H expert padding, and Metal `ssm_conv` and GDN chunked prefill.
 - **Verification and Monotonic Ratchet Suite.** `python3 tools/sandrune/preflight_check.py` runs the 17/17 formal suite (Z3 models of the `0x6f` register rules, `Q1_0` popcount identity, and `IQ4_XS` prescale; BFS models of the pipeline cache and mesh gate; SymPy and Hypothesis fuzzers), the consolidated invariant verifier (`tools/sandrune/verifiers/verify_invariants.py`, replacing 30 prior standalone scripts) plus `verify_agx_pipeline.py`, `verify_prefill_fusion.py`, and 7 C++/Vulkan feature verifiers under `tests/`, the deterministic SVG drift check (`tools/sandrune/generate_benchmark_svgs.py --check`), `pyflakes`, PKGBUILD, version and doc sync, and the leak scan across public docs. Alongside preflight, the **Monotonic Ratchet Suite** (`python3 -m tools.sandrune.ratchet self-test`, CI: [`.github/workflows/sandrune-ratchet.yml`](.github/workflows/sandrune-ratchet.yml)) enforces `7/7` historical regression replay at `100%` sensitivity and specificity, `4/4` metamorphic graph checks, planning invariants, and fail-closed promotion evidence compilation via [`tools/sandrune/ratchet_evidence.py`](tools/sandrune/ratchet_evidence.py). The [verification guide](docs/sandrune/HARDWARE.md#verification) lists the on-hardware gates (`test-backend-ops` sweeps, ABBA benchmarks under `SANDRUNE_PROF=1`).
 
