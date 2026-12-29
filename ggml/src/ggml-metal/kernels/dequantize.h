@@ -131,9 +131,9 @@ void dequantize_q2_0_t4(device const block_q2_0 * xb, short il, thread type4 & r
 template <typename type4x4>
 void dequantize_q4_0(device const block_q4_0 * xb, short il, thread type4x4 & reg) {
     device const uint16_t * qs = ((device const uint16_t *)xb + 1);
-    const float d1 = il ? (xb->d / 16.h) : xb->d;
+    const float d1 = il ? (xb->d / 16.f) : xb->d;
     const float d2 = d1 / 256.f;
-    const float md = -8.h * xb->d;
+    const float md = -8.f * xb->d;
     const ushort mask0 = il ? 0x00F0 : 0x000F;
     const ushort mask1 = mask0 << 8;
 
@@ -150,9 +150,9 @@ void dequantize_q4_0(device const block_q4_0 * xb, short il, thread type4x4 & re
 template <typename type4>
 void dequantize_q4_0_t4(device const block_q4_0 * xb, short il, thread type4 & reg) {
     device const uint16_t * qs = ((device const uint16_t *)xb + 1);
-    const float d1 = (il/4) ? (xb->d / 16.h) : xb->d;
+    const float d1 = (il/4) ? (xb->d / 16.f) : xb->d;
     const float d2 = d1 / 256.f;
-    const float md = -8.h * xb->d;
+    const float md = -8.f * xb->d;
     const ushort mask0 = (il/4) ? 0x00F0 : 0x000F;
     const ushort mask1 = mask0 << 8;
 
@@ -167,7 +167,7 @@ void dequantize_q4_0_t4(device const block_q4_0 * xb, short il, thread type4 & r
 template <typename type4x4>
 void dequantize_q4_1(device const block_q4_1 * xb, short il, thread type4x4 & reg) {
     device const uint16_t * qs = ((device const uint16_t *)xb + 2);
-    const float d1 = il ? (xb->d / 16.h) : xb->d;
+    const float d1 = il ? (xb->d / 16.f) : xb->d;
     const float d2 = d1 / 256.f;
     const float  m = xb->m;
     const ushort mask0 = il ? 0x00F0 : 0x000F;
@@ -186,7 +186,7 @@ void dequantize_q4_1(device const block_q4_1 * xb, short il, thread type4x4 & re
 template <typename type4>
 void dequantize_q4_1_t4(device const block_q4_1 * xb, short il, thread type4 & reg) {
     device const uint16_t * qs = ((device const uint16_t *)xb + 2);
-    const float d1 = (il/4) ? (xb->d / 16.h) : xb->d;
+    const float d1 = (il/4) ? (xb->d / 16.f) : xb->d;
     const float d2 = d1 / 256.f;
     const float  m = xb->m;
     const ushort mask0 = (il/4) ? 0x00F0 : 0x000F;
@@ -202,7 +202,7 @@ template <typename type4x4>
 void dequantize_q5_0(device const block_q5_0 * xb, short il, thread type4x4 & reg) {
     device const uint16_t * qs = ((device const uint16_t *)xb + 3);
     const float d = xb->d;
-    const float md = -16.h * xb->d;
+    const float md = -16.f * d;
     const ushort mask = il ? 0x00F0 : 0x000F;
 
     const uint32_t qh = *((device const uint32_t *)xb->qh);
@@ -234,7 +234,7 @@ template <typename type4>
 void dequantize_q5_0_t4(device const block_q5_0 * xb, short il, thread type4 & reg) {
     device const uint16_t * qs = ((device const uint16_t *)xb + 3);
     const float d = xb->d;
-    const float md = -16.h * xb->d;
+    const float md = -16.f * d;
     const ushort mask = (il/4) ? 0x00F0 : 0x000F;
 
     const uint32_t qh = *((device const uint32_t *)xb->qh);
