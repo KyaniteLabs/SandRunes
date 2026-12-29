@@ -326,12 +326,15 @@ def evaluate_upstream_cts_gate(cts_results: dict[str, Any], patch_stats: dict[st
     failed_b: list[str] = []
     bucket_summary: dict[str, dict[str, int]] = {}
     total_passed = total_failed = total_skipped = spills_detected = 0
+    spills_reported = False
 
     for key in ("agx_register_spills", "register_spills"):
         if key in cts_results:
             spills_detected += _require_int(cts_results[key], f"cts_results.{key}", min_value=0)
+            spills_reported = True
         if key in patch_stats:
             spills_detected += _require_int(patch_stats[key], f"patch_stats.{key}", min_value=0)
+            spills_reported = True
 
     buckets_src = cts_results.get("buckets", cts_results)
     if not isinstance(buckets_src, dict):
@@ -346,11 +349,14 @@ def evaluate_upstream_cts_gate(cts_results: dict[str, Any], patch_stats: dict[st
         p = _require_int(entry.get("passed"), f"{bucket}.passed", min_value=0)
         f = _require_int(entry.get("failed"), f"{bucket}.failed", min_value=0)
         s = _require_int(entry.get("skipped", 0), f"{bucket}.skipped", min_value=0)
-        sp = _require_int(entry.get("spills", 0), f"{bucket}.spills", min_value=0)
+        has_sp = "spills" in entry
+        sp = _require_int(entry["spills"], f"{bucket}.spills", min_value=0) if has_sp else 0
+        if has_sp and bucket == "register_pressure_zero_spill":
+            spills_reported = True
         total_passed, total_failed, total_skipped, spills_detected = (
             total_passed + p, total_failed + f, total_skipped + s, spills_detected + sp,
         )
-        bucket_summary[bucket] = {"passed": p, "failed": f, "skipped": s, "spills": sp}
+        bucket_summary[bucket] = {"passed": p, "failed": f, "skipped": s, "spills": sp if has_sp else None}
         if f > 0:
             failed_b.append(bucket)
         elif p == 0:
@@ -363,6 +369,8 @@ def evaluate_upstream_cts_gate(cts_results: dict[str, Any], patch_stats: dict[st
         verdict = "HOLD_SPILLS_DETECTED"
     elif failed_b:
         verdict = "HOLD_CTS_FAILURE"
+    elif not spills_reported:
+        verdict = "HOLD_SPILLS_UNREPORTED"
     elif missing or incomplete or files_touched == 0:
         verdict = "HOLD_CTS_INCOMPLETE"
     else:

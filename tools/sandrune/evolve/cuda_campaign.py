@@ -175,7 +175,17 @@ def run_cuda_campaign(archive, device, args, *, roof=None):
         roof = cuda.run_probe(device=device["index"], size_mib=args.roof_size_mib, max_vram_mib=args.max_vram_mib, discovery=device)
     require(type(args.max_vram_mib) is int and 1 <= args.max_vram_mib <= cuda.MAX_VRAM_MIB, "invalid CUDA memory cap")
     profile = bootstrap_cuda_device(device, roof, args.max_vram_mib)
-    require(roof.get("vram_peak_bytes", 0) <= args.max_vram_mib * cuda.MIB, "CUDA roof exceeds campaign VRAM cap")
+    unlaunched_insufficient = (
+        roof.get("calibration_status") == "insufficient_budget"
+        and (roof.get("config") or {}).get("size_bytes") == 0
+        and "vram_peak_bytes" not in roof
+    )
+    if not unlaunched_insufficient:
+        vram_peak = roof.get("vram_peak_bytes")
+        require(
+            isinstance(vram_peak, int) and not isinstance(vram_peak, bool) and 0 < vram_peak <= args.max_vram_mib * cuda.MIB,
+            "CUDA roof missing or exceeds campaign VRAM cap",
+        )
     base = baseline(profile, args.op, args.quant)
     geometry(base)
     try:

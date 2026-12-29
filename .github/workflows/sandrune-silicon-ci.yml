@@ -5,6 +5,8 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  merge_group:
+    types: [checks_requested]
   workflow_dispatch:
 
 permissions:
@@ -27,21 +29,32 @@ jobs:
       - name: Check silicon CI paths
         id: f
         run: |
+          set -euo pipefail
           if [ "${{ github.event_name }}" = "workflow_dispatch" ] || [ "${{ github.event_name }}" = "schedule" ]; then
             echo "run=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           if [ "${{ github.event_name }}" = "pull_request" ]; then
-            git diff --name-only --no-renames "origin/${{ github.event.pull_request.base.ref }}...HEAD" > /tmp/changed.txt
-          else
-            BEFORE="${{ github.event.before }}"
-            if [ -z "$BEFORE" ] || [ "$BEFORE" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
+            if ! git diff --name-only --no-renames "origin/${{ github.event.pull_request.base.ref }}...HEAD" > /tmp/changed.txt; then
               echo "run=true" >> "$GITHUB_OUTPUT"
               exit 0
             fi
-            git diff --name-only --no-renames "${BEFORE}...HEAD" > /tmp/changed.txt
+          elif [ "${{ github.event_name }}" = "merge_group" ]; then
+            BASE_SHA="${{ github.event.merge_group.base_sha }}"
+            if [ -z "$BASE_SHA" ] || ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null || ! git diff --name-only --no-renames "${BASE_SHA}...HEAD" > /tmp/changed.txt; then
+              echo "run=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          else
+            BEFORE="${{ github.event.before }}"
+            if [ -z "$BEFORE" ] || [ "$BEFORE" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "${BEFORE}^{commit}" 2>/dev/null || ! git diff --name-only --no-renames "${BEFORE}...HEAD" > /tmp/changed.txt; then
+              echo "run=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
           fi
-          if grep -E '^(\.github/workflows/sandrune-silicon-ci\.yml$|CMakeLists\.txt$|cmake/|ggml/CMakeLists\.txt$|ggml/include/|ggml/src/CMakeLists\.txt$|ggml/src/[^/]+\.(c|cpp|h|h\.in)$|ggml/src/(ggml-cpu|ggml-opencl|ggml-vulkan)/|include/|tools/sandrune/(autoconfig_serve\.py|evolve/seeded_autotune_db\.json|silicon_receipt\.py)$)' /tmp/changed.txt >/dev/null; then
+          if [ ! -s /tmp/changed.txt ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          elif grep -E '^(\.github/workflows/sandrune-silicon-ci\.yml$|CMakeLists\.txt$|cmake/|ggml/CMakeLists\.txt$|ggml/include/|ggml/src/CMakeLists\.txt$|ggml/src/[^/]+\.(c|cpp|h|h\.in)$|ggml/src/(ggml-cpu|ggml-opencl|ggml-vulkan)/|include/|src/|tests/test-backend-ops\.cpp$|tools/sandrune/(autoconfig_serve\.py|evolve/seeded_autotune_db\.json|silicon_receipt\.py)$)' /tmp/changed.txt >/dev/null; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
             echo "run=false" >> "$GITHUB_OUTPUT"
@@ -91,15 +104,30 @@ jobs:
           VK_ICD_FILENAMES="${ICD}" GGML_VK_VISIBLE_DEVICES=0 ./build-vk/bin/test-vk-fusion --mode parity
           # GGML_VK_VISIBLE_DEVICES=0 explicitly selects the software lavapipe Vulkan device
           # (ggml-vulkan skips CPU-type Vulkan devices by default when unspecified).
+          check_min_passed() {
+            local log_file="$1" min_cases="$2" label="$3"
+            local line passed total
+            line="$(grep -Eo "[0-9]+/[0-9]+ tests passed" "${log_file}" | tail -n 1 || true)"
+            if [ -z "${line}" ]; then
+              echo "ERROR: ${label} emitted no 'X/Y tests passed' summary" >&2
+              return 1
+            fi
+            passed="${line%%/*}"
+            total="${line#*/}"; total="${total%% *}"
+            if [ "${passed}" -ne "${total}" ] || [ "${passed}" -lt "${min_cases}" ]; then
+              echo "ERROR: ${label} passed=${passed}/${total} (expected passed==total and >= ${min_cases})" >&2
+              return 1
+            fi
+          }
           for op in RMS_NORM ROPE ADD; do
             LOG_FILE="$(mktemp)"
             VK_ICD_FILENAMES="${ICD}" GGML_VK_VISIBLE_DEVICES=0 ./build-vk/bin/test-backend-ops test -b Vulkan0 -o "${op}" 2>&1 | tee "${LOG_FILE}"
-            grep -E "[1-9][0-9]*/[1-9][0-9]* tests passed" "${LOG_FILE}" >/dev/null
+            check_min_passed "${LOG_FILE}" 4 "Vulkan0:${op}"
             rm -f "${LOG_FILE}"
           done
           LOG_MM="$(mktemp)"
           VK_ICD_FILENAMES="${ICD}" GGML_VK_VISIBLE_DEVICES=0 ./build-vk/bin/test-backend-ops test -b Vulkan0 -o MUL_MAT -p "type_a=f16,type_b=f32,m=16,n=1,k=256" 2>&1 | tee "${LOG_MM}"
-          grep -E "[1-9][0-9]*/[1-9][0-9]* tests passed" "${LOG_MM}" >/dev/null
+          check_min_passed "${LOG_MM}" 1 "Vulkan0:MUL_MAT(f16)"
           rm -f "${LOG_MM}"
 
   qemu-aarch64-cpu-verify:
@@ -140,9 +168,18 @@ jobs:
         run: |
           set -euo pipefail
           LOG_FILE="$(mktemp)"
+          trap 'rm -f "${LOG_FILE}"' EXIT
           ./build-arm64/bin/test-backend-ops test -b CPU -o RMS_NORM 2>&1 | tee "${LOG_FILE}"
-          grep -E "[1-9][0-9]*/[1-9][0-9]* tests passed" "${LOG_FILE}" >/dev/null
-          rm -f "${LOG_FILE}"
+          LINE="$(grep -Eo "[0-9]+/[0-9]+ tests passed" "${LOG_FILE}" | tail -n 1 || true)"
+          if [ -z "${LINE}" ]; then
+            echo "ERROR: ARM64 CPU:RMS_NORM emitted no 'X/Y tests passed' summary" >&2
+            exit 1
+          fi
+          PASSED="${LINE%%/*}"; TOTAL="${LINE#*/}"; TOTAL="${TOTAL%% *}"
+          if [ "${PASSED}" -ne "${TOTAL}" ] || [ "${PASSED}" -lt 4 ]; then
+            echo "ERROR: ARM64 CPU:RMS_NORM passed=${PASSED}/${TOTAL} (expected passed==total and >= 4)" >&2
+            exit 1
+          fi
 
   qemu-riscv64-rvv-verify:
     name: RISC-V RVV 1.0 CPU Kernels (QEMU user-mode riscv64)
@@ -175,10 +212,19 @@ jobs:
         run: |
           set -euo pipefail
           LOG_FILE="$(mktemp)"
+          trap 'rm -f "${LOG_FILE}"' EXIT
           qemu-riscv64 -cpu rv64,v=true,vlen=128 -L /usr/riscv64-linux-gnu \
             ./build-rv64/bin/test-backend-ops test -b CPU -o RMS_NORM 2>&1 | tee "${LOG_FILE}"
-          grep -E "[1-9][0-9]*/[1-9][0-9]* tests passed" "${LOG_FILE}" >/dev/null
-          rm -f "${LOG_FILE}"
+          LINE="$(grep -Eo "[0-9]+/[0-9]+ tests passed" "${LOG_FILE}" | tail -n 1 || true)"
+          if [ -z "${LINE}" ]; then
+            echo "ERROR: RV64 CPU:RMS_NORM emitted no 'X/Y tests passed' summary" >&2
+            exit 1
+          fi
+          PASSED="${LINE%%/*}"; TOTAL="${LINE#*/}"; TOTAL="${TOTAL%% *}"
+          if [ "${PASSED}" -ne "${TOTAL}" ] || [ "${PASSED}" -lt 4 ]; then
+            echo "ERROR: RV64 CPU:RMS_NORM passed=${PASSED}/${TOTAL} (expected passed==total and >= 4)" >&2
+            exit 1
+          fi
 
   opencl-compile-guard:
     name: Multi-Backend Compile Guard (GGML_OPENCL)

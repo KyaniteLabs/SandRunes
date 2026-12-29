@@ -479,10 +479,12 @@ def static_prefilter(
                 spv_b = emitted.spv_path.read_bytes()
             except OSError:
                 spv_b = None
-        try:
-            pred = surrogate.predict(SpirvStaticFeatureExtractor.extract_vector(spv_bytes=spv_b, genome=genome))
-        except ValueError:
-            pred = None
+        pred = None
+        if spv_b is not None:
+            try:
+                pred = surrogate.predict(SpirvStaticFeatureExtractor.extract_vector(spv_bytes=spv_b, genome=genome))
+            except ValueError:
+                pred = None
         if pred is not None and math.isfinite(pred):
             surr_score = eff_score = pred
     return PrefilterVerdict(True, "none", "ok", shmem, est_vgprs, est_spills, occ, bank_a, bank_b, coal, emitted, eff_score, surr_score)

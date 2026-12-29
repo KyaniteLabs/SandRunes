@@ -119,10 +119,10 @@ class StatBenchTest(unittest.TestCase):
         self.assertAlmostEqual(recs[1]["p_holm"], 0.04, places=12)
         self.assertEqual(recs[1]["verdict"], "SIGNIFICANT_WIN")
 
-        # NaN CI, p_holm == 0.05 boundary, and CI spanning 1.0 must return NO_SIGNIFICANT_DIFF.
+        # NaN CI must fail closed as INVALID_INPUT; p_holm == 0.05 boundary and CI spanning 1.0 return NO_SIGNIFICANT_DIFF.
         self.assertEqual(
             sb.classify_verdict(higher_is_better=True, ci95_low=float("nan"), ci95_high=1.2, p_holm=0.001),
-            "NO_SIGNIFICANT_DIFF",
+            "INVALID_INPUT",
         )
         self.assertEqual(
             sb.classify_verdict(higher_is_better=True, ci95_low=1.1, ci95_high=1.2, p_holm=0.05),
