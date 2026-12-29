@@ -3,7 +3,7 @@ plugins {
     // Kotlin compiles through AGP 9 built-in Kotlin (KGP 2.2.10, the same 2.2
     // line the Compose BOM 2026.12.00 artifacts carry); this plugin provides
     // the Compose compiler and keeps KGP aligned to 2.2.10.
-    id("org.jetbrains.kotlin.plugin.compose") version "2.2.10"
+    id("org.jetbrains.kotlin.plugin.compose") version "2.2.21"
 }
 
 val skipNativeBuild = providers.gradleProperty("sandrune.skipNativeBuild")
