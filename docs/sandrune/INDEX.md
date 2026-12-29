@@ -10,6 +10,7 @@ Canonical documentation, driver RFC patches, `SandRunes-Evolve` kernel search, m
 
 | Question | Exact File(s) | Exact Command / Env |
 | :--- | :--- | :--- |
+| **Where are the curated release notes and optimization catalog?** | [`RELEASE-NOTES.md`](RELEASE-NOTES.md), [`CHANGELOG.md`](../../CHANGELOG.md) | 6-pillar guide, rejected experiments, SHA-256/SLSA verification (`v0.10.3`) |
 | **How do I enable Apple AGX `0x6f` matrix cores on Linux?** | [`MESA-HONEYKRISP-COOPMAT-RFC.md`](MESA-HONEYKRISP-COOPMAT-RFC.md), [`mesa-honeykrisp-coopmat-rfc.patch`](patches/mesa-honeykrisp-coopmat-rfc.patch) | `HK_ENABLE_COOPMAT=1` + `VK_DRIVER_FILES=~/.local/opt/mesa-hk-coopmat/share/vulkan/icd.d/asahi_icd.aarch64.json`, or `sandrune bench --coopmat <model>` |
 | **How do I run `SandRunes-Evolve` or calibrate my GPU's true DRAM roof?** | [`tools/sandrune/evolve/README.md`](../../tools/sandrune/evolve/README.md), [`tools/sandrune/bench_memory_roof.py`](../../tools/sandrune/bench_memory_roof.py) | `python3 -m tools.sandrune.evolve self-test` and `python3 tools/sandrune/bench_memory_roof.py --device 0` |
 | **How do I build or QEMU-test OS-less Bare-Metal UEFI mode?** | [`baremetal/README.md`](../../baremetal/README.md), [`baremetal/docs/STEAMDECK-BAREMETAL.md`](../../baremetal/docs/STEAMDECK-BAREMETAL.md) | `python3 tools/sandrune/sandrune baremetal build --arch x86_64 --out /tmp/bm-out` (`--arch aarch64` / `--target steamdeck`) |
@@ -34,6 +35,7 @@ Canonical documentation, driver RFC patches, `SandRunes-Evolve` kernel search, m
 
 ## Core Architecture & Engineering Documents
 
+- **[SandRunes Release Notes & Performance Guide (`RELEASE-NOTES.md`)](RELEASE-NOTES.md)**: Curated 6-pillar performance and efficiency optimization catalog with hardware receipts, rejected experiments, milestone summaries (`v0.6.0` through `v0.10.3`), and SHA-256/SLSA download verification.
 - **[SandRunes Benchmarks (`BENCHMARKS.md`)](../../BENCHMARKS.md)**: Verified `v0.10.3`-line speeds across 12 silicon targets (`46` paired `N=12` cold `ABCCBA` receipts, `436` rows, `301/301` stored Holm values reconciled), covering `Qwen3.8-27B`, `Muse-Glimmer-1.5-30B`, `Inkling-2-Mini`, `LFM3-1.7B`, `Qwen3.5-4B`, `Bonsai-27B Q1_0`, `Qwen4-35B-A3B`, `Cascade-3-30B-A3B`, and `Dory 2.0-4B`, plus inline light/dark SVGs under [`docs/sandrune/charts/`](charts/), official manufacturer sampling parameters, and an archived `v0.8.0` scorecard.
 - **[SandRunes README (`README.md`)](../../README.md)**: What SandRunes changes per GPU vendor, Quick start, the `sandrune` CLI, verified benchmarks, Fleet Mesh, and multi-platform support.
 - **[Changelog (`CHANGELOG.md`)](../../CHANGELOG.md)**: Release history through `v0.10.3` (full 96/96 compute multiplier rollout, Structured Workflows, plural `sandrunes` CLI, Radar ports & release packaging).

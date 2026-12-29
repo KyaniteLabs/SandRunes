@@ -8,6 +8,7 @@
   <a href="#the-sandrunes-cli">CLI</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
   <a href="docs/sandrune/INDEX.md">Docs</a> ·
+  <a href="docs/sandrune/RELEASE-NOTES.md">Release notes</a> ·
   <a href="https://github.com/KyaniteLabs/SandRunes/releases/tag/v0.10.3">v0.10.3</a> ·
   <a href="LICENSE">MIT</a>
 </p>
@@ -145,6 +146,8 @@ The table below summarizes late-December 2026 `N=12` paired pre-`v1.0` results o
 Per-kernel results from the hardware kernel-bandwidth receipts: the Steam Deck decode kernels reach 95.4 to 98.5 percent of the Deck's measured 84.11 GB/s, the RTX 2060 Max-Q `Q5_K` decode kernel reads 243.92 GB/s (98.7 percent of measured copy bandwidth), and the M1 Pro `Q8_0` decode kernel reads 156.41 GB/s of a measured 167 GB/s. [SandRunes-Evolve](tools/sandrune/evolve/README.md) runs that search on your GPU: it tries different weight layouts and work divisions, checks each output, times each candidate, and exports the winners as a patch.
 
 ## What SandRunes changes
+
+Read the curated [Release Notes & Performance Guide](docs/sandrune/RELEASE-NOTES.md) for the full six-pillar optimization catalog with hardware receipts, or browse [CHANGELOG.md](CHANGELOG.md) for chronological history.
 
 - **Vendor-tuned matmul and decode kernels.** Apple Silicon Linux gets Honeykrisp tiles for the AGX `0x6f` matrix cores (16-warp `128x128 BK=64` cooperative-matrix tiles plus `BN=8`/`BN=16` narrow tiles and native `8x8` GDN coopmat for `Qwen4`, with a scalar fallback on stock Mesa), macOS adds tuned `KosmicKrisp` Vulkan and Metal `MTL0` paths, NVIDIA Turing and newer get DP4A `MMVQ` and `cm1` paths alongside CUDA `sm_61`/`sm_75`/`sm_87`/`sm_89` tuning, AMD RDNA2 gets wave64 `MMVQ`/`MMQ` and 9-quant MoE tiles, Intel Gen9 gets zero-spill SIMD8/16 tiles and an `i915` pending-work guard that ends silent 20-second hangs on long prefills, and Apple Metal gets Apple9 64x64 wide tiles and quantized-KV FlashAttention decode.
 - **Weight layouts that read faster.** Lossless superblock SoA repacks (`Q1_0` SB8 popcount, `Q4_0`/`Q8_0`/`Q6_K`/`IQ4_NL`/`IQ3_XXS`/`IQ3_S`/`Q2_K`/`Q3_K`/`MXFP4` SB4/SB8/SB16) pack weights so each lane reads a full 128-bit vector; chunked async uploads on iGPUs repack on the way in. `FITQ 2.0` Container v2 adds a verified transcoder ([`tools/sandrune/fitq_bridge.py`](tools/sandrune/fitq_bridge.py)) and native C11/NEON/AVX2 trellis, FWHT, and A8 GEMM kernels ([`ggml/src/ggml-fitq2.c`](ggml/src/ggml-fitq2.c)).
