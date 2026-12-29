@@ -98,10 +98,10 @@ PUBLIC_DOCS = discover_public_docs()
 # Historical docs that predate the expanded PUBLIC_DOCS leak gate (private IP/host/path
 # checks still run unconditionally against every doc including these).
 LEGACY_SPRINT_LABEL_ALLOWLIST: frozenset[str] = frozenset({
-    "docs/sandrune/M3-GEOMETRIC-KV-PHASE1-REPORT.md",
-    "docs/sandrune/M3-GEOMETRIC-KV-PHASE2-REPORT.md",
-    "docs/sandrune/V1-UI-COMPETITIVE-AUDIT.md",
-    "docs/sandrune/V1-VIRAL-REASSESSMENT-ASTRA63.md",
+    "docs/sandrune/archive/M3-GEOMETRIC-KV-PHASE1-REPORT.md",
+    "docs/sandrune/archive/M3-GEOMETRIC-KV-PHASE2-REPORT.md",
+    "docs/sandrune/archive/V1-UI-COMPETITIVE-AUDIT.md",
+    "docs/sandrune/archive/V1-VIRAL-REASSESSMENT-ASTRA63.md",
 })
 
 # Fast CPU-only C++ unit test targets that the ASan/UBSan CI step must both build
@@ -1912,6 +1912,62 @@ def _try_replay_cache(cache_key: str) -> bool:
     return False
 
 
+def check_benchmark_svgs(errors: list[str]) -> None:
+    """Verify the 4 deterministic v1 benchmark SVGs exist, parse cleanly, leak nothing, and stay in sync."""
+    import xml.etree.ElementTree as ET
+
+    charts_dir = REPO / "docs/sandrune/charts"
+    expected_svgs = (
+        "v1-cross-silicon-speedup.svg",
+        "v1-qwen35-7quant-pareto.svg",
+        "v1-big-dense-and-vram.svg",
+        "v1-dram-roofline-saturation.svg",
+    )
+    svg_leak_pat = re.compile(
+        r"/(?:Users|home)/(?!runner\b|ubuntu\b|user\b|alice\b|bob\b|devcontainer\b|secret-user\b|abc\b|REDACTED\b)[A-Za-z0-9._-]{3,}/"
+        r"|:4681[0]\b|:4685[0]\b"
+        r"|\bWave\s+[0-9]+[A-Z]?\b"
+        r"|t3[_-]thread|t3[-]code|\bworld[-_]?[ab]\b"
+        r"|\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b"
+        r"|\b192\.168\.\d{1,3}\.\d{1,3}\b",
+        re.IGNORECASE,
+    )
+    bad = False
+    for name in expected_svgs:
+        svg_path = charts_dir / name
+        if not svg_path.is_file():
+            fail(errors, f"Benchmark SVG missing: {svg_path.relative_to(REPO)}")
+            bad = True
+            continue
+        raw = svg_path.read_text(encoding="utf-8")
+        try:
+            root = ET.fromstring(raw)
+        except ET.ParseError as exc:
+            fail(errors, f"Benchmark SVG XML parse error in {name}: {exc}")
+            bad = True
+            continue
+        if not root.tag.endswith("svg"):
+            fail(errors, f"Benchmark SVG root is not <svg> in {name}")
+            bad = True
+            continue
+        m = svg_leak_pat.search(raw)
+        if m:
+            fail(errors, f"Benchmark SVG leak token {m.group(0)!r} in {name}")
+            bad = True
+
+    gen_script = REPO / "tools/sandrune/generate_benchmark_svgs.py"
+    if not gen_script.is_file():
+        fail(errors, "Missing tools/sandrune/generate_benchmark_svgs.py")
+        return
+    res = run([sys.executable, str(gen_script), "--check"])
+    if res.returncode != 0:
+        detail = (res.stderr or res.stdout).strip()
+        fail(errors, f"Benchmark SVGs out of sync with generator: {detail}")
+        bad = True
+    if not bad:
+        ok(f"Benchmark SVGs valid XML, leak-free, and generator-synced ({len(expected_svgs)} charts)")
+
+
 def check_silicon_receipt_template(errors: list[str]) -> None:
     """Guard .github/ISSUE_TEMPLATE/050-silicon-receipt.yml against closed hardware enums."""
     tpl = REPO / ".github/ISSUE_TEMPLATE/050-silicon-receipt.yml"
@@ -2000,6 +2056,7 @@ def main() -> int:
     errors: list[str] = []
     pkg_ver = check_pkgbuild(errors)
     check_readme_dashes(errors)
+    check_benchmark_svgs(errors)
     check_silicon_receipt_template(errors)
     if args.check_diffs:
         check_markdown_diff_blocks(args.check_diffs, errors)

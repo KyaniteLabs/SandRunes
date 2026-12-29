@@ -1,0 +1,165 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 538" width="980" height="538" role="img" aria-labelledby="title desc">
+  <title id="title">27B-30B Big-Dense Throughput and VRAM Compression</title>
+  <desc id="desc">Three-panel Tufte chart showing Qwen3.8-27B and Muse-Glimmer-1.5-30B tg128 throughput on RTX PRO 6000 and 2x Tesla T4, exact MiB VRAM savings vs v0.10.3, and L40S Qwen4 plus FITQ 2.0 LFM3 VRAM compression.</desc>
+  <style>
+    .card { fill: #FAF8F1; stroke: #D4CCBA; stroke-width: 1; }
+        .title { fill: #12171D; font: 700 17px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+        .subtitle { fill: #4A5560; font: 400 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+        .panel-title { fill: #12171D; font: 700 12.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+        .label { fill: #12171D; font: 600 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+        .sublabel { fill: #4A5560; font: 400 10.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+        .mono { fill: #12171D; font: 600 11px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; paint-order: stroke fill; stroke: #FAF8F1; stroke-width: 3.5px; stroke-linejoin: round; }
+        .mono-muted { fill: #4A5560; font: 400 10px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+        .label-halo { fill: #12171D; font: 600 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; paint-order: stroke fill; stroke: #FAF8F1; stroke-width: 4px; stroke-linejoin: round; }
+        .footnote { fill: #4A5560; font: 400 10px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+        .axis { stroke: #8B949E; stroke-width: 1; }
+        .grid { stroke: #E4DDD0; stroke-width: 1; }
+        .parity { stroke: #59636E; stroke-width: 1.25; stroke-dasharray: 4,3; }
+        .bar-stock { fill: #09586B; }
+        .bar-scalar { fill: #08634B; }
+        .bar-v0103 { fill: #7A6320; }
+        .bar-base { fill: #9AA3AD; }
+        .bar-ctrl { fill: #6B7785; }
+        .bar-cache { fill: url(#hatchLight); stroke: #7A6320; stroke-width: 1.5; }
+        .dot-c1 { fill: #09586B; }
+        .dot-c2 { fill: #08634B; }
+        .dot-c3 { fill: #7A6320; }
+        .dot-stock { fill: #FAF8F1; stroke: #59636E; stroke-width: 1.6; }
+        .dot-stock-alt { fill: #FAF8F1; stroke: #7A6320; stroke-width: 1.6; }
+        .stem { stroke: #C8C0AE; stroke-width: 1.5; }
+        .band { fill: #09586B; fill-opacity: 0.28; }
+        .band-cap { stroke: #09586B; stroke-width: 1.6; }
+        .hatch-line { stroke: #7A6320; stroke-width: 1.3; stroke-opacity: 0.65; }
+        .divider { stroke: #D4CCBA; stroke-width: 1; }
+        @media (prefers-color-scheme: dark) {
+          .card { fill: #0B0E12; stroke: #242E3A; }
+          .title { fill: #F4EFE2; }
+          .subtitle { fill: #A3B0BE; }
+          .panel-title { fill: #F4EFE2; }
+          .label { fill: #F4EFE2; }
+          .sublabel { fill: #A3B0BE; }
+          .mono { fill: #F4EFE2; stroke: #0B0E12; }
+          .mono-muted { fill: #A3B0BE; }
+          .label-halo { fill: #F4EFE2; stroke: #0B0E12; }
+          .footnote { fill: #A3B0BE; }
+          .axis { stroke: #4D5B6B; }
+          .grid { stroke: #1B232D; }
+          .parity { stroke: #AAB6C2; }
+          .bar-stock { fill: #4BC2D6; }
+          .bar-scalar { fill: #56D6B4; }
+          .bar-v0103 { fill: #DFC896; }
+          .bar-base { fill: #475566; }
+          .bar-ctrl { fill: #5F6F82; }
+          .bar-cache { fill: url(#hatchDark); stroke: #DFC896; stroke-width: 1.5; }
+          .dot-c1 { fill: #4BC2D6; }
+          .dot-c2 { fill: #56D6B4; }
+          .dot-c3 { fill: #DFC896; }
+          .dot-stock { fill: #0B0E12; stroke: #AAB6C2; stroke-width: 1.6; }
+          .dot-stock-alt { fill: #0B0E12; stroke: #DFC896; stroke-width: 1.6; }
+          .stem { stroke: #313D4C; }
+          .band { fill: #4BC2D6; fill-opacity: 0.25; }
+          .band-cap { stroke: #4BC2D6; stroke-width: 1.6; }
+          .hatch-line { stroke: #DFC896; stroke-width: 1.3; stroke-opacity: 0.65; }
+          .divider { stroke: #242E3A; }
+        }
+  </style>
+  <rect class="card" x="0.5" y="0.5" width="979" height="537" rx="8"/>
+  <text class="title" x="28" y="34">27B-30B Big-Dense Throughput &amp; Verified VRAM Compression</text>
+  <text class="subtitle" x="28" y="54">Top: paired N=12 decode throughput and peak VRAM savings vs v0.10.3. Bottom: zero-flag Qwen4 &amp; FITQ 2.0 footprint compression.</text>
+  <text class="panel-title" x="28" y="88">A. 27B-30B Decode Throughput (tg128, tok/s)</text>
+  <rect class="bar-stock" x="28" y="98" width="10" height="8" rx="1.5"/>
+  <text class="sublabel" x="42" y="106">c700721</text>
+  <rect class="bar-v0103" x="102" y="98" width="10" height="8" rx="1.5"/>
+  <text class="sublabel" x="116" y="106">v0.10.3</text>
+  <rect class="bar-base" x="172" y="98" width="10" height="8" rx="1.5"/>
+  <text class="sublabel" x="186" y="106">stock</text>
+  <line class="axis" x1="28.0" y1="118" x2="28.0" y2="302"/>
+  <text class="mono-muted" x="28.0" y="316" text-anchor="middle">0</text>
+  <line class="grid" x1="151.0" y1="118" x2="151.0" y2="302"/>
+  <text class="mono-muted" x="151.0" y="316" text-anchor="middle">15</text>
+  <line class="grid" x1="274.0" y1="118" x2="274.0" y2="302"/>
+  <text class="mono-muted" x="274.0" y="316" text-anchor="middle">30</text>
+  <line class="grid" x1="397.0" y1="118" x2="397.0" y2="302"/>
+  <text class="mono-muted" x="397.0" y="316" text-anchor="middle">45</text>
+  <line class="grid" x1="520.0" y1="118" x2="520.0" y2="302"/>
+  <text class="mono-muted" x="520.0" y="316" text-anchor="middle">60</text>
+  <text class="label-halo" x="28" y="131">RTX PRO 6000 · Qwen3.8-27B Q8_0</text>
+  <text class="mono-muted" x="524" y="131" text-anchor="end">pp512 4794</text>
+  <rect class="bar-stock" x="28" y="136" width="415.5" height="6.5" rx="1"/>
+  <rect class="bar-v0103" x="28" y="144" width="403.0" height="6.5" rx="1"/>
+  <rect class="bar-base" x="28" y="152" width="415.2" height="6.5" rx="1"/>
+  <text class="mono" x="449.5" y="143">50.67</text>
+  <text class="label-halo" x="28" y="177">RTX PRO 6000 · Muse-Glimmer-30B Q8_0</text>
+  <text class="mono-muted" x="524" y="177" text-anchor="end">pp512 5056</text>
+  <rect class="bar-stock" x="28" y="182" width="407.2" height="6.5" rx="1"/>
+  <rect class="bar-v0103" x="28" y="190" width="399.4" height="6.5" rx="1"/>
+  <rect class="bar-base" x="28" y="198" width="406.7" height="6.5" rx="1"/>
+  <text class="mono" x="441.2" y="189">49.66</text>
+  <text class="label-halo" x="28" y="223">2x Tesla T4 · Muse-Glimmer-30B Q4_K_XL</text>
+  <text class="mono-muted" x="524" y="223" text-anchor="end">pp512 322</text>
+  <rect class="bar-stock" x="28" y="228" width="123.2" height="6.5" rx="1"/>
+  <rect class="bar-v0103" x="28" y="236" width="122.2" height="6.5" rx="1"/>
+  <rect class="bar-base" x="28" y="244" width="121.5" height="6.5" rx="1"/>
+  <text class="mono" x="157.2" y="235">15.02</text>
+  <text class="label-halo" x="28" y="269">2x Tesla T4 · Qwen3.8-27B Q4_K_XL</text>
+  <text class="mono-muted" x="524" y="269" text-anchor="end">pp512 304</text>
+  <rect class="bar-stock" x="28" y="274" width="105.6" height="6.5" rx="1"/>
+  <rect class="bar-v0103" x="28" y="282" width="104.5" height="6.5" rx="1"/>
+  <rect class="bar-base" x="28" y="290" width="102.5" height="6.5" rx="1"/>
+  <text class="mono" x="139.6" y="281">12.88</text>
+  <line class="divider" x1="560" y1="74" x2="560" y2="320"/>
+  <text class="panel-title" x="582" y="88">B. Peak VRAM Saved vs v0.10.3 (MiB)</text>
+  <text class="sublabel" x="582" y="106">Lower footprint on every 27B-30B target (M4 Qwen3.8: -148 MiB)</text>
+  <line class="axis" x1="582.0" y1="122" x2="582.0" y2="294"/>
+  <text class="mono-muted" x="582.0" y="308" text-anchor="middle">0</text>
+  <line class="grid" x1="651.8" y1="122" x2="651.8" y2="294"/>
+  <text class="mono-muted" x="651.8" y="308" text-anchor="middle">100</text>
+  <line class="grid" x1="721.5" y1="122" x2="721.5" y2="294"/>
+  <text class="mono-muted" x="721.5" y="308" text-anchor="middle">200</text>
+  <line class="grid" x1="791.3" y1="122" x2="791.3" y2="294"/>
+  <text class="mono-muted" x="791.3" y="308" text-anchor="middle">300</text>
+  <line class="grid" x1="861.0" y1="122" x2="861.0" y2="294"/>
+  <text class="mono-muted" x="861.0" y="308" text-anchor="middle">400</text>
+  <text class="label-halo" x="582" y="136">RTX PRO 6000 · Qwen3.8-27B Q8_0</text>
+  <rect class="bar-scalar" x="582" y="141" width="259.5" height="14" rx="2"/>
+  <text class="mono" x="847.5" y="152">-372 MiB</text>
+  <text class="label-halo" x="582" y="180">2x Tesla T4 · Qwen3.8-27B UD-Q4_K_XL</text>
+  <rect class="bar-scalar" x="582" y="185" width="259.5" height="14" rx="2"/>
+  <text class="mono" x="847.5" y="196">-372 MiB</text>
+  <text class="label-halo" x="582" y="224">RTX PRO 6000 · Muse-Glimmer-30B Q8_0</text>
+  <rect class="bar-scalar" x="582" y="229" width="192.5" height="14" rx="2"/>
+  <text class="mono" x="780.5" y="240">-276 MiB</text>
+  <text class="label-halo" x="582" y="268">2x Tesla T4 · Muse-Glimmer-30B UD-Q4_K_XL</text>
+  <rect class="bar-scalar" x="582" y="273" width="175.8" height="14" rx="2"/>
+  <text class="mono" x="763.8" y="284">-252 MiB</text>
+  <line class="divider" x1="28" y1="334" x2="952" y2="334"/>
+  <text class="panel-title" x="28" y="358">C. Major VRAM Footprint Compression (GiB, zero baseline)</text>
+  <line class="axis" x1="300.0" y1="372" x2="300.0" y2="482"/>
+  <text class="mono-muted" x="300.0" y="497" text-anchor="middle">0 GiB</text>
+  <line class="grid" x1="403.0" y1="372" x2="403.0" y2="482"/>
+  <text class="mono-muted" x="403.0" y="497" text-anchor="middle">10 GiB</text>
+  <line class="grid" x1="506.0" y1="372" x2="506.0" y2="482"/>
+  <text class="mono-muted" x="506.0" y="497" text-anchor="middle">20 GiB</text>
+  <line class="grid" x1="609.0" y1="372" x2="609.0" y2="482"/>
+  <text class="mono-muted" x="609.0" y="497" text-anchor="middle">30 GiB</text>
+  <line class="grid" x1="712.0" y1="372" x2="712.0" y2="482"/>
+  <text class="mono-muted" x="712.0" y="497" text-anchor="middle">40 GiB</text>
+  <line class="grid" x1="815.0" y1="372" x2="815.0" y2="482"/>
+  <text class="mono-muted" x="815.0" y="497" text-anchor="middle">50 GiB</text>
+  <text class="label" x="288" y="394" text-anchor="end">L40S sm_89 · Qwen4 Q4_K_M</text>
+  <text class="sublabel" x="288" y="407" text-anchor="end">Zero-flag (116.84 tg)</text>
+  <rect class="bar-base" x="300" y="384" width="458.4" height="12" rx="1.5"/>
+  <text class="mono-muted" x="765.4" y="394">44.5 GiB stock</text>
+  <rect class="bar-stock" x="300" y="399" width="241.0" height="12" rx="1.5"/>
+  <text class="mono" x="548.0" y="409">23.4 GiB (1.90x smaller)</text>
+  <text class="label" x="288" y="445" text-anchor="end">2x T4 · LFM3-1.7B FITQ 2.0</text>
+  <text class="sublabel" x="288" y="458" text-anchor="end">vs F16 ctrl (decode trade-off)</text>
+  <rect class="bar-base" x="300" y="434" width="46.0" height="10" rx="1.5"/>
+  <text class="mono-muted" x="353.0" y="443">4.47 GiB F16 ctrl (4577 MiB)</text>
+  <rect class="bar-scalar" x="300" y="447" width="25.0" height="10" rx="1.5"/>
+  <text class="mono" x="332.0" y="456">2.42 GiB fq4 (1.845x)</text>
+  <rect class="bar-v0103" x="300" y="460" width="21.4" height="10" rx="1.5"/>
+  <text class="mono" x="328.4" y="469">2.08 GiB fq2 (2.148x)</text>
+  <text class="footnote" x="28" y="513">Sources: site/benchmarks.json (Panels A &amp; C FITQ 2.0), BENCHMARKS.md Option B s3 (Panel B MiB deltas), README.md (L40S Qwen4 23.4 vs 44.5 GiB).</text>
+  <text class="footnote" x="28" y="527">FITQ 2.0 preserves PPL vs F16 ctrl at lower decode throughput than K-quants. M4 16 GiB standing-server-active run: -148 MiB on Qwen3.8-27B.</text>
+</svg>
