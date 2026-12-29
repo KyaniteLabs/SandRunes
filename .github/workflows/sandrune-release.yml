@@ -33,7 +33,7 @@ jobs:
       source_sha: ${{ steps.identity.outputs.source_sha }}
       publish: ${{ steps.identity.outputs.publish }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
       - name: Verify event checkout and release tag
@@ -101,7 +101,7 @@ jobs:
             cmake_args: -DGGML_NATIVE=ON -DGGML_VULKAN=OFF -DGGML_RPC=ON -DBUILD_SHARED_LIBS=ON -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF
             ext: zip
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Confirm immutable source checkout
         shell: bash
         run: test "$(git rev-parse HEAD)" = "$RELEASE_SOURCE_SHA"
@@ -299,7 +299,7 @@ jobs:
           ls -lh dist/
 
       - name: Upload release artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-${{ matrix.target }}
           path: |
@@ -330,7 +330,7 @@ jobs:
           apt-get update
           apt-get install -y --no-install-recommends cmake ninja-build build-essential pkg-config libssl-dev python3 git ca-certificates curl
 
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Confirm immutable source checkout
         shell: bash
         run: test "$(git rev-parse HEAD)" = "$RELEASE_SOURCE_SHA"
@@ -422,7 +422,7 @@ jobs:
           ls -lh dist/
 
       - name: Upload CUDA release artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-linux-x86_64-cuda
           path: |
@@ -441,7 +441,7 @@ jobs:
     # 3.2x the slowest successful run measured over the last six releases (56.9 min).
     timeout-minutes: 180
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Confirm immutable source checkout
         shell: bash
         run: test "$(git rev-parse HEAD)" = "$RELEASE_SOURCE_SHA"
@@ -540,7 +540,7 @@ jobs:
           ls -lh dist/
 
       - name: Upload ROCm release artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-linux-x86_64-rocm
           path: |
@@ -558,19 +558,19 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Confirm immutable source checkout
         shell: bash
         run: test "$(git rev-parse HEAD)" = "$RELEASE_SOURCE_SHA"
 
       - name: Set up JDK 17
-        uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00 # v4.7.1
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: "17"
 
       - name: Set up Gradle 9.6.0
-        uses: gradle/actions/setup-gradle@017a9effdb900e5b5b2fddfb590a105619dca3c3 # v4.4.2
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
         with:
           gradle-version: "9.6.0"
           cache-disabled: true
@@ -633,7 +633,7 @@ jobs:
           ls -lh dist/
 
       - name: Upload Android release artifacts
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-android-arm64
           path: |
@@ -653,7 +653,7 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Confirm immutable source checkout
         shell: bash
         run: test "$(git rev-parse HEAD)" = "$RELEASE_SOURCE_SHA"
@@ -690,7 +690,7 @@ jobs:
           ls -lh dist/
 
       - name: Upload iOS XCFramework release artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-ios-xcframework
           path: |
@@ -708,7 +708,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Confirm immutable source checkout
         shell: bash
         run: test "$(git rev-parse HEAD)" = "$RELEASE_SOURCE_SHA"
@@ -751,7 +751,7 @@ jobs:
           ls -lh dist/
 
       - name: Upload Bare-Metal UEFI release artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-baremetal-uefi
           path: |
@@ -775,12 +775,12 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           path: release-source
       - name: Download all 12 target artifacts
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: release-assets
           merge-multiple: true

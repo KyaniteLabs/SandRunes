@@ -23,7 +23,7 @@ jobs:
     outputs:
       run: ${{ steps.f.outputs.run }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
       - name: Check silicon CI paths
@@ -68,7 +68,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Vulkan SDK tools and Mesa lavapipe
         run: |
@@ -80,7 +80,7 @@ jobs:
           ccache --set-config max_size=1G
 
       - name: Restore ccache (lavapipe)
-        uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ccache
           key: ccache-lavapipe-${{ runner.os }}-v3-${{ hashFiles('CMakeLists.txt', 'ggml/CMakeLists.txt', 'ggml/src/ggml-vulkan/CMakeLists.txt', 'ggml/src/ggml-vulkan/**/*.cpp', 'ggml/src/ggml-vulkan/**/*.h', 'ggml/src/ggml-vulkan/**/*.comp', 'ggml/src/ggml-vulkan/**/*.glsl') }}
@@ -137,7 +137,7 @@ jobs:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install native ARM64 build tools
         run: |
@@ -148,7 +148,7 @@ jobs:
           ccache --set-config max_size=512M
 
       - name: Restore ccache (arm64)
-        uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ccache
           key: ccache-arm64-${{ runner.os }}-v2-${{ hashFiles('CMakeLists.txt', 'ggml/CMakeLists.txt', 'ggml/src/ggml-cpu/CMakeLists.txt', 'ggml/src/ggml-cpu/**/*.c', 'ggml/src/ggml-cpu/**/*.cpp', 'ggml/src/ggml-cpu/**/*.h') }}
@@ -188,7 +188,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install riscv64 cross-toolchain (GCC 14 for RVV 1.0 v0.12 intrinsics) and qemu-user
         run: |
@@ -233,7 +233,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install OpenCL headers & ICD loader
         run: |
