@@ -839,7 +839,13 @@ jobs:
           if ! gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             (cd ../release-source && bash tools/sandrune/packaging/resolve_release_identity.sh verify)
             if [ -f ../release-source/docs/sandrune/RELEASE-NOTES.md ]; then
-              gh release create "${TAG}" --repo "${GITHUB_REPOSITORY}" --verify-tag --title "SandRunes ${TAG}" --draft --notes-file ../release-source/docs/sandrune/RELEASE-NOTES.md
+              NOTES_RENDERED="${RUNNER_TEMP}/release-notes-${TAG}.md"
+              python3 ../release-source/tools/sandrune/packaging/prepare_release_notes.py \
+                --tag "${TAG}" \
+                --repo "${GITHUB_REPOSITORY}" \
+                --repo-root ../release-source \
+                --out "${NOTES_RENDERED}"
+              gh release create "${TAG}" --repo "${GITHUB_REPOSITORY}" --verify-tag --title "SandRunes ${TAG}" --draft --notes-file "${NOTES_RENDERED}"
             else
               gh release create "${TAG}" --repo "${GITHUB_REPOSITORY}" --verify-tag --title "SandRunes ${TAG}" --draft --generate-notes
             fi

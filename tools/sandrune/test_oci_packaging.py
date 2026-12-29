@@ -31,6 +31,17 @@ class TestOciPackaging(unittest.TestCase):
         self.assertEqual(df.count("rm -rf /opt/sandrunes/tools/sandrune/tests"), 2)
         self.assertIn("HEALTHCHECK", df)
         self.assertIn("ARG BASE_IMAGE=ubuntu:24.04", df)
+        # GPU runtime smoke guards: catch missing ROCm/CUDA shared libraries before a multi-minute OCI build.
+        rocm_stage = df[df.index("FROM runtime-common AS rocm"):df.index("FROM ${BASE_IMAGE} AS builder-vulkan")]
+        self.assertIn("/opt/rocm/lib", rocm_stage)
+        self.assertIn("LD_LIBRARY_PATH", rocm_stage)
+        cuda_stage = df[df.index("FROM ${CUDA_RUNTIME_IMAGE} AS cuda"):df.index("FROM ubuntu:24.04 AS builder-rocm")]
+        self.assertIn("/opt/sandrunes/cuda-stubs/libcuda.so.1", cuda_stage)
+        for line in cuda_stage.splitlines():
+            if "LD_LIBRARY_PATH" in line:
+                self.assertNotIn("/opt/sandrunes/cuda-stubs", line)
+        build_sh = (REPO / "packaging/oci/build_image.sh").read_text(encoding="utf-8")
+        self.assertIn("/opt/sandrunes/cuda-stubs", build_sh)
 
     def test_oci_workflow_is_dry_run_by_default_and_least_privilege(self) -> None:
         wf_text = (REPO / ".github/workflows/sandrune-oci.yml").read_text(encoding="utf-8")
