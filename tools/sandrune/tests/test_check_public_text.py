@@ -86,5 +86,35 @@ class FindingShape(unittest.TestCase):
         self.assertEqual((f.where, f.rule, f.match, f.blocking), ("commit abc", "tracker id", "td-123456", True))
 
 
+class LocalPreflightMode(unittest.TestCase):
+    def test_local_text_requires_disclosure_and_blocks_leaks(self):
+        missing = cpt.check_local_text(title="fix: clean docs", body="Updated docs.")
+        self.assertIn("no AI usage disclosure line", {f.rule for f in missing if f.blocking})
+
+        ok = cpt.check_local_text(
+            title="fix: clean docs",
+            body="Updated docs.\n\nAI usage disclosure: Drafted with AI assistance.",
+            commits=["fix: clean docs"],
+        )
+        self.assertEqual([f for f in ok if f.blocking], [])
+
+        leaked = cpt.check_local_text(
+            title="fix: clean docs",
+            body="See /Users/alice/work\nAI usage disclosure: yes",
+        )
+        self.assertIn("home path", {f.rule for f in leaked if f.blocking})
+
+    def test_cli_body_file_exit_codes(self):
+        import pathlib
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            p = pathlib.Path(td) / "pr.md"
+            p.write_text("Clean body without disclosure.\n", encoding="utf-8")
+            self.assertEqual(cpt.main(["--body-file", str(p), "--title", "fix: test"]), 1)
+            p.write_text("Clean body.\n\nAI usage disclosure: Reviewed locally.\n", encoding="utf-8")
+            self.assertEqual(cpt.main(["--body-file", str(p), "--title", "fix: test"]), 0)
+
+
 if __name__ == "__main__":
     unittest.main()

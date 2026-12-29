@@ -163,6 +163,7 @@ Violating any invariant below causes silent numerical corruption, major regressi
 ## 6. Code Style & Upstream Git Hygiene
 
 - **Git confirmation gate:** Ask the human before `git commit`, `git push`, `gh pr create`, `gh pr comment`, `gh pr review`, `gh issue create`, or `gh issue comment`.
+- **PR public-text gate:** Include an `AI usage disclosure:` line per `.github/pull_request_template.md` and pre-check with `python3 tools/sandrune/check_public_text.py --body-file <file> --title <title>`.
 - **Upstream PR hygiene :** When preparing PRs for `ggml-org/llama.cpp` or Mesa:
   - One logical change per PR; check for duplicate open PRs/issues first.
   - Use ASCII in C/C++/GLSL code comments (`-`, `->`, `x`, `...` — no Unicode arrows or em-dashes); keep comments concise and only for non-obvious invariants.
