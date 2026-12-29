@@ -26,6 +26,8 @@ import urllib.request
 DEFAULT_REPO = "KyaniteLabs/SandRunes"
 DEFAULT_TAP_REPO = "KyaniteLabs/homebrew-tap"
 DEFAULT_OCI_REPO = "kyanitelabs/sandrunes"
+DEFAULT_SITE_URL = "https://sandrunes.dev"
+ALL_OCI_TARGETS: tuple[str, ...] = ("cpu", "vulkan", "cuda", "rocm")
 DEFAULT_INSTALL_SH = Path(__file__).resolve().parent / "install.sh"
 
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
@@ -418,28 +420,128 @@ def check_pypi(
     )
 
 
+def check_website(
+    *,
+    site_url: str = DEFAULT_SITE_URL,
+    opener: HttpOpener = default_http_open,
+    timeout: float = 20.0,
+) -> DoorResult:
+    """Verify the public SandRunes website returns HTTP 200."""
+    res = _check_archive_reachable(site_url, opener, timeout)
+    if res.status in (200, 206):
+        return DoorResult(
+            door="public_website",
+            ok=True,
+            status=f"HTTP {res.status}",
+            detail=f"{site_url} reachable",
+        )
+    return DoorResult(
+        door="public_website",
+        ok=False,
+        status=f"HTTP {res.status}" if res.status else "NETWORK_ERROR",
+        detail=f"{site_url} failed ({res.error or 'unexpected status'})",
+        hint="Check site deployment status and DNS/TLS configuration.",
+    )
+
+
+def check_tag_parity(
+    *,
+    tag: str,
+    repo_root: Path | None = None,
+    remote: str = "origin",
+) -> DoorResult:
+    """Verify local git tag commit matches the remote tag commit."""
+    cwd = str(repo_root) if repo_root is not None else None
+    local_proc = subprocess.run(
+        ["git", "rev-parse", "--verify", f"refs/tags/{tag}^{{commit}}"],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    if local_proc.returncode != 0:
+        return DoorResult(
+            door="git_tag_parity",
+            ok=False,
+            status="LOCAL_MISSING",
+            detail=f"Local tag {tag} not found",
+            hint=f"Run: git fetch {remote} --tags --force",
+        )
+    local_sha = local_proc.stdout.strip()
+    remote_proc = subprocess.run(
+        ["git", "ls-remote", "--tags", remote, f"refs/tags/{tag}", f"refs/tags/{tag}^{{}}"],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    if remote_proc.returncode != 0:
+        return DoorResult(
+            door="git_tag_parity",
+            ok=False,
+            status="REMOTE_ERROR",
+            detail=f"git ls-remote {remote} failed: {(remote_proc.stderr or remote_proc.stdout).strip()[:200]}",
+        )
+    remote_sha = ""
+    peeled_sha = ""
+    for line in remote_proc.stdout.splitlines():
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        if parts[1] == f"refs/tags/{tag}^{{}}":
+            peeled_sha = parts[0]
+        elif parts[1] == f"refs/tags/{tag}":
+            remote_sha = parts[0]
+    expected_sha = peeled_sha or remote_sha
+    if not expected_sha:
+        return DoorResult(
+            door="git_tag_parity",
+            ok=False,
+            status="REMOTE_MISSING",
+            detail=f"Tag {tag} not found on {remote}",
+        )
+    if local_sha != expected_sha:
+        return DoorResult(
+            door="git_tag_parity",
+            ok=False,
+            status="DRIFT",
+            detail=f"Local tag {tag} points to {local_sha[:10]}, {remote} points to {expected_sha[:10]}",
+            hint=f"Run: git fetch {remote} --tags --force",
+        )
+    return DoorResult(
+        door="git_tag_parity",
+        ok=True,
+        status="MATCH",
+        detail=f"Local and {remote} tag {tag} both resolve to {local_sha[:10]}",
+    )
+
+
 def verify_doors(
     *,
     tag: str,
     repo: str = DEFAULT_REPO,
     tap_repo: str = DEFAULT_TAP_REPO,
     oci_repo: str = DEFAULT_OCI_REPO,
+    site_url: str = DEFAULT_SITE_URL,
     require_github_release: bool = False,
     require_oci_targets: list[str] | None = None,
     require_homebrew: bool = False,
     require_pypi: bool = False,
+    require_site: bool = False,
+    require_tag_parity: bool = False,
     install_sh: Path | None = DEFAULT_INSTALL_SH,
-    opener: HttpOpener = default_http_open,
+    opener: HttpOpener | None = None,
     timeout: float = 20.0,
 ) -> list[DoorResult]:
     """Run all requested release-door checks and return structured DoorResult items."""
+    http_open = opener or default_http_open
     results: list[DoorResult] = []
     checksums: dict[str, str] | None = None
     if require_github_release:
         gh_results, checksums = check_github_release(
             repo=repo,
             tag=tag,
-            opener=opener,
+            opener=http_open,
             timeout=timeout,
             install_sh=install_sh,
         )
@@ -450,7 +552,7 @@ def verify_doors(
                 tap_repo=tap_repo,
                 tag=tag,
                 expected_checksums=checksums,
-                opener=opener,
+                opener=http_open,
                 timeout=timeout,
             )
         )
@@ -460,21 +562,31 @@ def verify_doors(
                 oci_repo=oci_repo,
                 tag=tag,
                 target=target,
-                opener=opener,
+                opener=http_open,
                 timeout=timeout,
             )
         )
     if require_pypi:
-        results.append(check_pypi(tag=tag, opener=opener, timeout=timeout))
+        results.append(check_pypi(tag=tag, opener=http_open, timeout=timeout))
+    if require_site:
+        results.append(check_website(site_url=site_url, opener=http_open, timeout=timeout))
+    if require_tag_parity:
+        results.append(check_tag_parity(tag=tag))
     return results
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
-    parser.add_argument("--tag", required=True, help="Release tag to verify (e.g. v0.10.3)")
+    parser.add_argument("--tag", required=True, help="Release tag to verify (e.g. v1.0.0)")
     parser.add_argument("--repo", default=DEFAULT_REPO, help="GitHub repository (OWNER/NAME)")
     parser.add_argument("--tap-repo", default=DEFAULT_TAP_REPO, help="Homebrew tap repository (OWNER/NAME)")
     parser.add_argument("--oci-repo", default=DEFAULT_OCI_REPO, help="GHCR repository path (owner/name)")
+    parser.add_argument("--site-url", default=DEFAULT_SITE_URL, help="Public website URL")
+    parser.add_argument(
+        "--all-doors",
+        action="store_true",
+        help="Verify GitHub Release, Homebrew tap, all 4 GHCR OCI targets (cpu/vulkan/cuda/rocm), and public website",
+    )
     parser.add_argument("--require-github-release", action="store_true", help="Check Release SHA256SUMS.txt + assets")
     parser.add_argument(
         "--require-oci-target",
@@ -485,13 +597,24 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--require-homebrew", action="store_true", help="Check Homebrew tap formula version/SHA parity")
     parser.add_argument("--require-pypi", action="store_true", help="Check PyPI project version parity")
+    parser.add_argument("--require-site", action="store_true", help="Check public website HTTP 200")
+    parser.add_argument("--require-tag-parity", action="store_true", help="Check local git tag matches origin")
     parser.add_argument("--install-sh", type=Path, default=DEFAULT_INSTALL_SH, help="Path to install.sh for --dry-run")
     parser.add_argument("--timeout", type=float, default=20.0, help="Per-request timeout in seconds")
     parser.add_argument("--json", action="store_true", help="Emit JSON report")
     args = parser.parse_args(argv)
 
-    if not (args.require_github_release or args.require_oci_targets or args.require_homebrew or args.require_pypi):
-        print("ERROR: select at least one --require-* check", file=sys.stderr)
+    req_gh = args.require_github_release or args.all_doors
+    req_hb = args.require_homebrew or args.all_doors
+    req_site = args.require_site or args.all_doors
+    req_oci = list(args.require_oci_targets)
+    if args.all_doors:
+        for t in ALL_OCI_TARGETS:
+            if t not in req_oci:
+                req_oci.append(t)
+
+    if not (req_gh or req_oci or req_hb or args.require_pypi or req_site or args.require_tag_parity):
+        print("ERROR: select --all-doors or at least one --require-* check", file=sys.stderr)
         return 2
 
     results = verify_doors(
@@ -499,10 +622,13 @@ def main(argv: list[str] | None = None) -> int:
         repo=args.repo,
         tap_repo=args.tap_repo,
         oci_repo=args.oci_repo,
-        require_github_release=args.require_github_release,
-        require_oci_targets=args.require_oci_targets,
-        require_homebrew=args.require_homebrew,
+        site_url=args.site_url,
+        require_github_release=req_gh,
+        require_oci_targets=req_oci,
+        require_homebrew=req_hb,
         require_pypi=args.require_pypi,
+        require_site=req_site,
+        require_tag_parity=args.require_tag_parity,
         install_sh=args.install_sh,
         timeout=args.timeout,
     )

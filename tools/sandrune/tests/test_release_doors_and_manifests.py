@@ -199,6 +199,53 @@ class VerifyReleaseDoorsTests(unittest.TestCase):
         self.assertEqual(res.status, "HTTP 404")
         self.assertIn("Trusted Publishing", res.hint)
 
+    def test_website_and_all_doors_cli_expand_all_four_oci_targets(self):
+        seen_urls: list[str] = []
+        sha_mac = "a" * 64
+
+        def fake_open(url: str, method: str, headers: dict[str, str], timeout: float) -> vrd.HttpResult:
+            seen_urls.append(url)
+            if url.endswith("SHA256SUMS.txt"):
+                return vrd.HttpResult(200, f"{sha_mac}  sandrunes-v1.0.0-macos-arm64-metal.tar.gz\n".encode(), {})
+            if "Formula/sandrunes.rb" in url:
+                return vrd.HttpResult(
+                    200,
+                    (
+                        'version "1.0.0"\n'
+                        'url "https://example.invalid/sandrunes-v#{version}-macos-arm64-metal.tar.gz"\n'
+                        f'sha256 "{sha_mac}"\n'
+                    ).encode(),
+                    {},
+                )
+            if url.startswith("https://ghcr.io/token"):
+                return vrd.HttpResult(200, json.dumps({"token": "tok"}).encode(), {})
+            return vrd.HttpResult(200, b"{}", {"docker-content-digest": "sha256:" + "d" * 64})
+
+        with mock.patch.object(vrd, "default_http_open", side_effect=fake_open), mock.patch.object(
+            vrd, "DEFAULT_INSTALL_SH", None
+        ):
+            rc = vrd.main(["--tag", "v1.0.0", "--all-doors", "--json"])
+        self.assertEqual(rc, 0)
+        for target in ("cpu", "vulkan", "cuda", "rocm"):
+            expected_suffix = "manifests/v1.0.0" if target == "vulkan" else f"manifests/v1.0.0-{target}"
+            self.assertTrue(any(u.endswith(expected_suffix) for u in seen_urls), (target, seen_urls))
+        self.assertTrue(any(u == vrd.DEFAULT_SITE_URL for u in seen_urls))
+
+    def test_tag_parity_detects_local_drift(self):
+        local_sha = "1" * 40
+        remote_sha = "2" * 40
+
+        def fake_run(cmd, **kwargs):
+            if "rev-parse" in cmd:
+                return mock.Mock(returncode=0, stdout=local_sha + "\n", stderr="")
+            return mock.Mock(returncode=0, stdout=f"{remote_sha}\trefs/tags/v1.0.0^{{}}\n", stderr="")
+
+        with mock.patch.object(vrd.subprocess, "run", side_effect=fake_run):
+            res = vrd.check_tag_parity(tag="v1.0.0")
+        self.assertFalse(res.ok)
+        self.assertEqual(res.status, "DRIFT")
+        self.assertIn("git fetch origin --tags --force", res.hint)
+
 
 class CheckPublicTextBotTests(unittest.TestCase):
     def _run_pr(self, *, login: str, title: str, body: str, commit_msg: str = "clean commit") -> list[cpt.Finding]:
