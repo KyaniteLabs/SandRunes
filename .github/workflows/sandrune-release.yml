@@ -180,7 +180,7 @@ jobs:
           cmake --build build-rel --config Release -j 4 \
             --target llama-server llama-bench llama-cli llama-quantize ggml-rpc-server llama-perplexity llama-mtmd-cli
           if [ "${{ matrix.ext }}" = "tar.gz" ]; then
-            cmake --build build-rel --config Release -j 4 --target sandrunes-fast || true
+            cmake --build build-rel --config Release -j 4 --target sandrunes-fast
           fi
 
       - name: Package release archive, smoke-test & SHA-256 checksum

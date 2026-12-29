@@ -18,9 +18,12 @@ def _rehydrate_cegis(raw_list: list[dict[str, Any]]) -> list[CegisResult]:
     return [CegisResult.from_dict(item) for item in raw_list]
 
 def _summarize_checks(checks: list[dict[str, Any]], res: dict[str, Any], n_shaders: int, t0: float, extra: dict[str, Any] | None = None) -> dict[str, Any]:
-    counts = {k: sum(1 for c in checks if c["status"] == s) for k, s in (("pass", "PASS"), ("host_guarded", "HOST-GUARDED"), ("fail", "FAIL"))}
+    counts = {k: sum(1 for c in checks if c.get("status") == s) for k, s in (("pass", "PASS"), ("host_guarded", "HOST-GUARDED"), ("fail", "FAIL"))}
+    unknown = len(checks) - (counts["pass"] + counts["host_guarded"] + counts["fail"])
+    counts["unknown"] = unknown
+    ok = len(checks) > 0 and counts["fail"] == 0 and unknown == 0 and counts["pass"] > 0
     return {
-        "ok": counts["fail"] == 0, "shaders_compiled": n_shaders, "counts": counts,
+        "ok": ok, "shaders_compiled": n_shaders, "counts": counts,
         "execution": res.get("execution", {}), "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 2),
         "results": checks, **(extra or {}),
     }

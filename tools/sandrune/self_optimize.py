@@ -134,7 +134,11 @@ def _load_store(path: Path) -> dict[str, Any]:
             return data
     except (OSError, ValueError):
         pass
-    return {"schema": SCHEMA, "profiles": {}}
+    # Preserve corrupt profile store before resetting so rollback history is never silently wiped.
+    backup = path.with_name(f"{path.name}.corrupt.{int(time.time())}")
+    if not backup.exists():
+        backup.write_bytes(path.read_bytes())
+    return {"schema": SCHEMA, "profiles": {}, "corrupt_store_backed_up": True}
 
 
 def _save_store_atomic(path: Path, data: dict[str, Any]) -> None:
@@ -196,6 +200,7 @@ def run_self_optimize(
         trials.append({"candidate_id": cand.candidate_id, "description": cand.description, "a1": a1, "b1": b1, "b2": b2, "a2": a2, **verdict})
         if verdict["state"] == "aborted_thermal_drift":
             final_state = "aborted_thermal_drift"
+            best_win = None
             break
         if verdict["accepted"]:
             gain = float(verdict["gain_pct"] or 0.0)

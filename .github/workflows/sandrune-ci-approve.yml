@@ -19,31 +19,96 @@ concurrency:
 jobs:
   approve:
     name: Approve waiting test runs (label ci-approved)
-    if: github.event.label.name == 'ci-approved'
+    if: github.event.label.name == 'ci-approved' && github.event.pull_request.state == 'open'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       actions: write
+      pull-requests: read
     steps:
-      - name: Approve the runs that wait for approval on this head
+      - name: Verify maintainer permission and approve allowlisted hosted runs
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          ACTOR: ${{ github.actor }}
         run: |
           set -euo pipefail
+          perm="$(gh api "repos/${REPO}/collaborators/${ACTOR}/permission" --jq '.permission' 2>/dev/null || echo 'none')"
+          case "${perm}" in
+            admin|maintain|write) ;;
+            *)
+              echo "ERROR: actor '${ACTOR}' has permission '${perm}'; admin/maintain/write required to approve CI runs" >&2
+              exit 1
+              ;;
+          esac
+          # Refuse auto-approval when a PR modifies workflow files (could alter runs-on or permissions).
+          pr_files="$(gh api --paginate "repos/${REPO}/pulls/${PR_NUMBER}/files?per_page=100" --jq '.[].filename')"
+          if printf '%s\n' "${pr_files}" | grep -Eq '^\.github/workflows/'; then
+            echo "ERROR: PR #${PR_NUMBER} modifies .github/workflows/; manual maintainer approval required" >&2
+            exit 1
+          fi
+          # Only hosted-runner workflows may be approved through label automation.
+          # Self-hosted or hardware-execution workflows must never be added here.
+          ALLOWED_PATHS=(
+            ".github/workflows/sandrune-ci.yml"
+            ".github/workflows/sandrune-ratchet.yml"
+            ".github/workflows/sandrune-silicon-ci.yml"
+            ".github/workflows/sandrune-backends.yml"
+            ".github/workflows/sandrune-android.yml"
+            ".github/workflows/sandrune-ios.yml"
+            ".github/workflows/sandrune-windows.yml"
+            ".github/workflows/sandrune-oci.yml"
+            ".github/workflows/sandrune-baremetal.yml"
+            ".github/workflows/sandrune-packaging.yml"
+            ".github/workflows/sandrune-public-text.yml"
+          )
+          is_allowed() {
+            local p="$1"
+            for allowed in "${ALLOWED_PATHS[@]}"; do
+              [ "${p}" = "${allowed}" ] && return 0
+            done
+            return 1
+          }
           total=0
+          skipped=0
+          failed_posts=0
+          list_ok=0
           # A push creates its runs a few seconds after the event fires, so look again.
           for attempt in 1 2 3 4 5 6; do
-            ids="$(gh api --paginate "repos/${REPO}/actions/runs?head_sha=${HEAD_SHA}&event=pull_request&status=action_required&per_page=100" --jq '.workflow_runs[].id')"
-            for id in ${ids}; do
+            if ! runs_tsv="$(gh api --paginate "repos/${REPO}/actions/runs?head_sha=${HEAD_SHA}&event=pull_request&status=action_required&per_page=100" --jq '.workflow_runs[] | "\(.id)\t\(.path)"')"; then
+              echo "ERROR: failed to list waiting runs on attempt ${attempt}" >&2
+              [ "${attempt}" -lt 6 ] && sleep 10
+              continue
+            fi
+            list_ok=1
+            failed_posts=0
+            while IFS=$'\t' read -r id wf_path; do
               [ -n "${id}" ] || continue
+              if ! is_allowed "${wf_path}"; then
+                echo "skip: workflow '${wf_path}' (run ${id}) is not in hosted allowlist"
+                skipped=$((skipped + 1))
+                continue
+              fi
               if gh api -X POST "repos/${REPO}/actions/runs/${id}/approve"; then
                 total=$((total + 1))
               else
-                echo "note: could not approve run ${id} (may already be approved or closed)"
+                echo "ERROR: failed to approve run ${id} (${wf_path}) on attempt ${attempt}" >&2
+                failed_posts=$((failed_posts + 1))
               fi
-            done
+            done <<< "${runs_tsv}"
+            if [ "${failed_posts}" -eq 0 ] && [ "${total}" -gt 0 ]; then
+              break
+            fi
             [ "${attempt}" -lt 6 ] && sleep 10
           done
-          echo "approved ${total} run(s) waiting for approval on ${HEAD_SHA}"
+          if [ "${list_ok}" -eq 0 ]; then
+            echo "ERROR: could not query GitHub Actions runs API after 6 attempts" >&2
+            exit 1
+          fi
+          if [ "${failed_posts}" -gt 0 ]; then
+            echo "ERROR: ${failed_posts} allowlisted workflow approval POST(s) remained unresolved" >&2
+            exit 1
+          fi
+          echo "approved ${total} allowlisted run(s) (skipped ${skipped}) on ${HEAD_SHA} by ${ACTOR} (${perm})"

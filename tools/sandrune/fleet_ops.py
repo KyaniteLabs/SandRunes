@@ -65,12 +65,18 @@ def evaluate_overlay_route(status_text: str, target_ip: str, *, size_bytes: int 
     """Detect WAN hairpin or relay endpoints on overlay peers before bulk (>1 GiB) transfers."""
     bulk = size_bytes >= 1024 * 1024 * 1024
     matched_line = ""
+    target_tok = target_ip.strip()
     for line in status_text.splitlines():
-        if target_ip in line:
+        if target_tok and target_tok in line.split():
             matched_line = line.strip()
             break
     if not matched_line:
-        return {"ok": True, "route": "unknown", "warning": "target IP absent from status output"}
+        return {
+            "ok": not bulk,
+            "route": "unknown",
+            "warning": "target IP absent from status output",
+            **({"reason": "refusing >= 1 GiB transfer over unverified overlay route"} if bulk else {}),
+        }
     low = matched_line.lower()
     if "relay " in low:
         return {
@@ -219,7 +225,11 @@ def cmd_parity(args: argparse.Namespace) -> int:
             for tok in cfg.split():
                 if ":" in tok:
                     fname, mode = tok.split(":", 1)
-                    if mode not in ("600", "400", "MISSING") and mode.isdigit():
+                    if mode == "MISSING":
+                        continue
+                    if not mode.isdigit():
+                        failures.append(f"{name}: {fname} stat/permission probe failed ({mode})")
+                    elif mode not in ("600", "400"):
                         failures.append(f"{name}: {fname} mode {mode} exceeds 0600")
     payload = {"ok": len(failures) == 0, "expected_git_sha": exp_sha, "failures": failures, "hosts": rows}
     if args.json:
@@ -237,6 +247,10 @@ def cmd_check_route(args: argparse.Namespace) -> int:
     else:
         try:
             res = subprocess.run(["tailscale", "status"], text=True, capture_output=True, timeout=10)
+            if res.returncode != 0:
+                err = (res.stderr or res.stdout or f"exit {res.returncode}").strip()
+                print(json.dumps({"ok": False, "error": f"tailscale status failed: {err}"}))
+                return 1
             text = res.stdout
         except (OSError, subprocess.SubprocessError) as exc:
             print(json.dumps({"ok": False, "error": str(exc)}))

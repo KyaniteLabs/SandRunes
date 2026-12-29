@@ -26,8 +26,9 @@ DEFAULT_INTEL_RECEIPT_PATH = Path(__file__).resolve().parent / "receipts" / "kil
 _PROF_STAT_PATTERNS = (
     ("reg_count", re.compile(r"(?:Register Count|GPRs|GRF count|Max live registers):\s*(\d+)")),
     ("shmem_bytes", re.compile(r"(?:Shared Memory Size|LDS Size|Workgroup Memory Size):\s*(\d+)")),
-    ("stack_bytes", re.compile(r"(?:Stack Size|Spills|Scratch Memory Size):\s*(\d+)")),
-    ("spill_count", re.compile(r"Spill Count:\s*(\d+)")), ("fill_count", re.compile(r"Fill Count:\s*(\d+)")),
+    ("stack_bytes", re.compile(r"(?:Stack Size|Scratch Memory Size|Scratch Size):\s*(\d+)")),
+    ("spill_count", re.compile(r"(?:Spill Count|Spills|Spilled VGPRs):\s*(\d+)")),
+    ("fill_count", re.compile(r"Fill Count:\s*(\d+)")),
     ("dispatch_width", re.compile(r"Max dispatch width:\s*(\d+)")),
 )
 
@@ -106,13 +107,51 @@ def _parse_perf_and_prof(output: str) -> Dict[str, Any]:
     cur: Optional[Dict[str, Any]] = None
     for ln in output.splitlines():
         if mp := re.search(r"ggml_vulkan:\s+pipeline stats for\s+(\S+):", ln):
-            cur = {"pipeline": mp.group(1), "reg_count": 0, "shmem_bytes": 0, "stack_bytes": 0, "spill_count": 0, "fill_count": 0, "dispatch_width": 0}
+            cur = {
+                "pipeline": mp.group(1),
+                "reg_count": None,
+                "shmem_bytes": None,
+                "stack_bytes": None,
+                "spill_count": None,
+                "fill_count": None,
+                "dispatch_width": None,
+                "observed_stats": [],
+                "contradictory_stats": [],
+            }
             pipelines.append(cur)
         elif cur is not None:
             for key, pat in _PROF_STAT_PATTERNS:
                 if mm := pat.search(ln):
-                    cur[key] = int(mm.group(1))
+                    val = int(mm.group(1))
+                    prev = cur[key]
+                    if prev is not None and prev != val:
+                        cur["contradictory_stats"].append(f"{key}:{prev}!={val}")
+                        cur[key] = max(prev, val)
+                    else:
+                        cur[key] = val
+                    if key not in cur["observed_stats"]:
+                        cur["observed_stats"].append(key)
     return {"us": us_val, "gflops": gflops_val, "pipelines": pipelines}
+
+
+def _prof_zero_spills_observed(pipelines: List[Dict[str, Any]], *, require_spill_count: bool = False) -> bool:
+    """Return True only when pipeline stats are consistent, observed, and report zero spills/stack."""
+    if not pipelines:
+        return False
+    for p in pipelines:
+        if p.get("contradictory_stats"):
+            return False
+        sb = p.get("stack_bytes")
+        sc = p.get("spill_count")
+        if sb is None and sc is None:
+            return False
+        if sb is not None and int(sb) != 0:
+            return False
+        if sc is not None and int(sc) != 0:
+            return False
+        if require_spill_count and sc is None:
+            return False
+    return True
 
 def _parse_vram_telemetry(raw_out: str, before_mib: int) -> Tuple[int, int, int]:
     mc, mp = re.search(r"__VRAM_SAMPLES__=(\d+)", raw_out), re.search(r"__VRAM_PEAK_MIB__=(\d+)", raw_out)
@@ -171,12 +210,12 @@ def _run_abba_perf_rounds(
         pa1, pb1, pb2, pa2 = [_parse_perf_and_prof(res.stdout + "\n" + res.stderr) for bdir, bpath, flt in ((stock_lib, stock_bin, pf), (patched_lib, patched_bin, pf), (patched_lib, patched_bin, ""), (stock_lib, stock_bin, "")) for res in [_run_ssh(host, f"{env_fn(bdir, flt)} {bpath} perf -b Vulkan0 -o MUL_MAT -p {p_regex}")]]
         if r == 0:
             prof_a, prof_b = pa1["pipelines"], pb1["pipelines"]
-        if pa1["us"] > 0 and pa2["us"] > 0:
+        # Fail closed on partial/unparsed rounds so arm A and arm B never pair mismatched blocks.
+        if pa1["us"] > 0 and pa2["us"] > 0 and pb1["us"] > 0 and pb2["us"] > 0:
             sa.append(0.5 * (pa1["us"] + pa2["us"]))
-        if pb1["us"] > 0 and pb2["us"] > 0:
             sb.append(0.5 * (pb1["us"] + pb2["us"]))
     med_a, med_b = (sorted(sa)[len(sa) // 2] if sa else 0.0), (sorted(sb)[len(sb) // 2] if sb else 0.0)
-    return sa, sb, prof_a, prof_b, med_a, med_b, (((med_a - med_b) / med_b * 100.0) if (med_a > 0 and med_b > 0) else 0.0)
+    return sa, sb, prof_a, prof_b, med_a, med_b, (((med_a - med_b) / med_b * 100.0) if (len(sa) == rounds and med_a > 0 and med_b > 0) else 0.0)
 
 def _abba_parity_ok(res: Any) -> bool:
     return bool(res.ok and res.a_parity_ok and res.b_parity_ok and res.ab_parity_ok)
@@ -255,8 +294,20 @@ def _run_kill_gate_common(*, intel: bool, patch_path: Path, receipt_path: Path, 
         matches_runner = bool(primary_b is not None and exp_vs_base.b_reg_count == primary_b["reg_count"] and exp_vs_base.b_shmem_bytes == primary_b["shmem_bytes"])
         rnd_prod_ok = exported_g.genome_id() == rnd_prod_g.genome_id() or (exp_vs_rnd_prod.ci95_high_pct >= 0.0 if (intel and exported_g.genome_id() == winner_g.genome_id()) else (exp_vs_rnd_prod.speedup_pct > 0.0 and exp_vs_rnd_prod.ci95_low_pct > 0.0))
         cm1_ex = True if (intel or not winner_g.op.startswith("mul_mm")) else not any("stream_k" in str(p.get("pipeline", "")) for p in prof_b)
-        extra_ok = (max((int(p.get("spill_count", 0)) for p in prof_b), default=0) == 0 and 0 < max((int(p.get("reg_count", 0)) for p in prof_b), default=0) <= 128 and max((int(p.get("dispatch_width", 0)) for p in prof_b), default=0) >= 16) if intel else (exp_vs_base.vram_peak_mib < MAX_RTX2060_VRAM_MIB and cm1_ex)
-        all_ok = (e2e_spd >= 5.0 and vk_spd >= 5.0 and vk_spd > rnd_spd and _abba_parity_ok(exp_vs_base) and exp_vs_base.speedup_pct >= 5.0 and exp_vs_base.speedup_pct > rnd_spd and _abba_parity_ok(exp_vs_rnd_raw) and exp_vs_rnd_raw.speedup_pct > 0.0 and exp_vs_rnd_raw.ci95_low_pct > 0.0 and _abba_parity_ok(exp_vs_rnd_prod) and rnd_prod_ok and bool(prof_b) and max((int(p.get("stack_bytes", 0)) for p in prof_b), default=0) == 0 and matches_runner and extra_ok)
+        zero_spills_ok = _prof_zero_spills_observed(prof_b, require_spill_count=intel)
+        regs_observed = [int(p["reg_count"]) for p in prof_b if p.get("reg_count") is not None]
+        widths_observed = [int(p["dispatch_width"]) for p in prof_b if p.get("dispatch_width") is not None]
+        extra_ok = (
+            zero_spills_ok
+            and bool(regs_observed) and 0 < max(regs_observed) <= 128
+            and bool(widths_observed) and max(widths_observed) >= 16
+        ) if intel else (
+            zero_spills_ok
+            and bool(regs_observed) and max(regs_observed) > 0
+            and exp_vs_base.vram_peak_mib < MAX_RTX2060_VRAM_MIB
+            and cm1_ex
+        )
+        all_ok = (len(sa) == 3 and len(sb) == 3 and e2e_spd >= 5.0 and vk_spd >= 5.0 and vk_spd > rnd_spd and _abba_parity_ok(exp_vs_base) and exp_vs_base.speedup_pct >= 5.0 and exp_vs_base.speedup_pct > rnd_spd and _abba_parity_ok(exp_vs_rnd_raw) and exp_vs_rnd_raw.speedup_pct > 0.0 and exp_vs_rnd_raw.ci95_low_pct > 0.0 and _abba_parity_ok(exp_vs_rnd_prod) and rnd_prod_ok and bool(prof_b) and zero_spills_ok and matches_runner and extra_ok)
         flops = 2.0 * e2e_m * e2e_n * e2e_k
         perf_by_regime[rkey] = {
             "slot": slot, "regime": rkey, "archive_winner_genome_id": winner_g.genome_id(), "exported_genome_id": exported_g.genome_id(),
@@ -267,7 +318,7 @@ def _run_kill_gate_common(*, intel: bool, patch_path: Path, receipt_path: Path, 
             "exported_vs_random_prod_abba": asdict(exp_vs_rnd_prod), "exported_prof_matches_runner": matches_runner,
             "stock_us": round(med_a, 2), "patched_us": round(med_b, 2),
             "stock_gflops": round(flops / (med_a * 1e3), 1) if med_a > 0 else 0.0, "patched_gflops": round(flops / (med_b * 1e3), 1) if med_b > 0 else 0.0,
-            "e2e_abba_speedup_pct": round(e2e_spd, 2), "samples_stock_us": sa, "samples_patched_us": sb,
+            "op_perf_abba_speedup_pct": round(e2e_spd, 2), "e2e_abba_speedup_pct": round(e2e_spd, 2), "samples_stock_us": sa, "samples_patched_us": sb,
             "stock_prof": prof_a, "patched_prof": prof_b, "all_gates_passed": all_ok,
             **({"evo_shape": f"{ta} {evo_m}x{evo_n}x{evo_k}", "e2e_shape": f"{ta} {e2e_m}x{e2e_n}x{e2e_k}"} if intel else {"est_vram_mib": round(est_mib, 1), "cm1_exercised": cm1_ex}),
         }
@@ -281,12 +332,14 @@ def _run_kill_gate_common(*, intel: bool, patch_path: Path, receipt_path: Path, 
         sa_s, sb_s, pa_s, pb_s, med_a_s, med_b_s, sib_spd = _run_abba_perf_rounds(host, gpu_index, vram_cap, env_fn, stock_bin, stock_lib, patched_bin, patched_lib, f"type_a={ta},type_b=f32,m={m},n={n},k={k}", "matmul", 2 if intel else 3)
         flops_s = 2.0 * m * n * k
         cm1_s = not any("stream_k" in str(p.get("pipeline", "")) for p in pb_s)
-        extra_s = (max((int(p.get("spill_count", 0)) for p in pb_s), default=0) == 0) if intel else cm1_s
+        sib_zero_spills = _prof_zero_spills_observed(pb_s, require_spill_count=intel)
+        extra_s = sib_zero_spills if intel else (sib_zero_spills and cm1_s)
+        expected_rounds = 2 if intel else 3
         sibling_results.append({
             "shape": f"{ta} {m}x{n}x{k}", "stock_us": round(med_a_s, 2), "patched_us": round(med_b_s, 2),
             "stock_gflops": round(flops_s / (med_a_s * 1e3), 1) if med_a_s > 0 else 0.0, "patched_gflops": round(flops_s / (med_b_s * 1e3), 1) if med_b_s > 0 else 0.0,
-            "e2e_abba_speedup_pct": round(sib_spd, 2), "samples_stock_us": sa_s, "samples_patched_us": sb_s, "stock_prof": pa_s, "patched_prof": pb_s,
-            "no_regression_ok": bool(sa_s and sb_s and pb_s and max((int(p.get("stack_bytes", 0)) for p in pb_s), default=0) == 0 and extra_s and sib_spd >= -1.0),
+            "op_perf_abba_speedup_pct": round(sib_spd, 2), "e2e_abba_speedup_pct": round(sib_spd, 2), "samples_stock_us": sa_s, "samples_patched_us": sb_s, "stock_prof": pa_s, "patched_prof": pb_s,
+            "no_regression_ok": bool(len(sa_s) == expected_rounds and len(sb_s) == expected_rounds and pb_s and sib_zero_spills and extra_s and sib_spd >= -1.0),
             **({} if intel else {"est_vram_mib": round(est_mib, 1), "cm1_exercised": cm1_s}),
         })
 
@@ -298,13 +351,18 @@ def _run_kill_gate_common(*, intel: bool, patch_path: Path, receipt_path: Path, 
             pcm2 = _parse_perf_and_prof(rcm2.stdout + "\n" + rcm2.stderr)
             cm2_ref = {"shape": "q4_K 4096x32x14336", "us": round(pcm2["us"], 2), "gflops": round((2.0 * 4096 * 32 * 14336) / (pcm2["us"] * 1e3), 1) if pcm2["us"] > 0 else 0.0, "prof": pcm2["pipelines"]}
 
-    suites_ok = all(s["ram_guard_ok"] and s["failed"] == 0 and s["returncode"] == 0 for s in test_results) if intel else all(_suite_vram_ok(s, MAX_RTX2060_VRAM_MIB) for s in test_results)
+    suites_ok = (
+        all(s["ram_guard_ok"] and s["failed"] == 0 and s["returncode"] == 0 and s["passed"] > 0 for s in test_results)
+        if intel
+        else all(_suite_vram_ok(s, MAX_RTX2060_VRAM_MIB) and s["failed"] == 0 and s["returncode"] == 0 and s["passed"] > 0 for s in test_results)
+    )
+    siblings_ok = bool(sibling_results) and len(sibling_results) == len(sib_shapes) and all(s["no_regression_ok"] for s in sibling_results)
     receipt: Dict[str, Any] = {
         **({"device_profile": "intel_uhd_gen9", "build_provenance_sha256": prov_sha} if intel else {"coopmat2_disabled_for_cm1_parity": True, "nv_coopmat2_reference": cm2_ref}),
         "patch_path": str(patch_path), "patch_sha256": p_sha,
         "test_backend_ops_correctness": {"total_passed": total_passed, "total_failed": total_failed, "suites": test_results},
         "test_backend_ops_perf_abba": list(perf_by_regime.values()), "sibling_generalization_abba": sibling_results,
-        "kill_gate_passed": (total_failed == 0 and total_passed > 0 and suites_ok and (len(perf_by_regime) == len(intel_dims) if intel else bool(perf_by_regime)) and all(v["all_gates_passed"] for v in perf_by_regime.values()) and (all(s["no_regression_ok"] for s in sibling_results) if (intel or sibling_results) else True)),
+        "kill_gate_passed": (total_failed == 0 and total_passed > 0 and suites_ok and (len(perf_by_regime) == len(intel_dims) if intel else bool(perf_by_regime)) and all(v["all_gates_passed"] for v in perf_by_regime.values()) and siblings_ok),
     }
     receipt_path.parent.mkdir(parents=True, exist_ok=True)
     receipt_path.write_text(json.dumps(receipt, indent=2), encoding="utf-8")

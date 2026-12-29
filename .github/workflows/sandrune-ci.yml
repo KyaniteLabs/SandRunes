@@ -5,6 +5,8 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  merge_group:
+    types: [checks_requested]
 
 permissions:
   contents: read
@@ -30,10 +32,32 @@ jobs:
       - name: Is any C/C++ or build input changed?
         id: f
         run: |
+          set -euo pipefail
+          fail_closed_all() {
+            echo "cpp=true" >> "$GITHUB_OUTPUT"
+            echo "m3=true" >> "$GITHUB_OUTPUT"
+            echo "ui=true" >> "$GITHUB_OUTPUT"
+            echo "chat=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          }
           if [ "${{ github.event_name }}" = "pull_request" ]; then
-            git diff --name-only "origin/${{ github.event.pull_request.base.ref }}...HEAD" > /tmp/changed.txt
+            git diff --name-only "origin/${{ github.event.pull_request.base.ref }}...HEAD" > /tmp/changed.txt || fail_closed_all
+          elif [ "${{ github.event_name }}" = "merge_group" ]; then
+            BASE_SHA="${{ github.event.merge_group.base_sha }}"
+            if [ -z "${BASE_SHA}" ] || ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+              fail_closed_all
+            fi
+            git diff --name-only "${BASE_SHA}...HEAD" > /tmp/changed.txt || fail_closed_all
           else
-            git diff --name-only "HEAD~1...HEAD" > /tmp/changed.txt || : > /tmp/changed.txt
+            BEFORE="${{ github.event.before }}"
+            if [ -n "${BEFORE}" ] && [ "${BEFORE}" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
+              git diff --name-only "${BEFORE}...HEAD" > /tmp/changed.txt || fail_closed_all
+            else
+              git diff --name-only "HEAD~1...HEAD" > /tmp/changed.txt || fail_closed_all
+            fi
+          fi
+          if [ ! -s /tmp/changed.txt ]; then
+            fail_closed_all
           fi
           # Docs and pure-Python/JSON/shell tooling skip the ASan C++ build, except the seven
           # live llama-server tests executed at the end of cpp-sanitizers and mobile C++ tests.
