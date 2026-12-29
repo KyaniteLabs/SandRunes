@@ -8,6 +8,107 @@
 
 ---
 
+<!-- OPTB_ZEROREG_START -->
+## Option B & Zero-Regression Fair Iso-Config Verification (`c700721`, Version Held `0.10.3`)
+
+Every row below comes from paired cold-launch `N=12` `ABCCBA` (`-r 1`, `5,000` bootstrap resamples at seed `20261227`), exact doubled-rank DP two-sided Wilcoxon, and Holm-Bonferroni `p_holm_primary` inside the audited ledger (`46` receipts, `436` rows, `416` active, `281` active verified `iso_config_engine`, `40` active `iso_declared_partial_evidence`, `24` quarantined `diagnostic_gate_failed`, `301/301` stored receipt Holm values reconciled with `0` mismatches, `0` serialized leaks). Candidate head: `c7007216a06180dac972f9d0c9425701d311e8b0` (`0.10.3` held).
+
+### 1. Four-Host Zero-Regression Verification (`c700721`)
+
+| Platform & Backend | Model | Baseline | `pp512` (ctrl -> `c700721`) | `tg64` (ctrl -> `c700721`) | Ratio (`pp` / `tg`) | `p_holm` (`pp` / `tg`) | Verdicts |
+| :--- | :--- | :--- | ---: | ---: | :--- | :--- | :--- |
+| **Apple M1 Pro `0x6f` (`KHR_coopmat`)** | `Inkling-2-Mini` | `v0.10.3` | `140.26` -> **`140.73`** | `11.72` -> **`11.70`** | `1.0034x` / `0.9987x` | `0.000977` / `0.026855` | `WIN` / `REGRESSION` |
+| **Apple M1 8 GiB (`Metal MTL0`)** | `Qwen3.5-4B Q4_K_M` | `v0.10.3` | `212.75` -> **`214.26`** | `19.26` -> **`19.21`** | `1.0075x` / `0.9974x` | `0.004883` / `0.151367` | `WIN` / `EQUIVALENT_2PCT` |
+| **AMD RDNA2 (`RADV` 3-arm)** | `Qwen4-35B-A3B` | `v0.10.3` | `125.58` -> **`171.95`** | `19.87` -> **`21.57`** | `1.3698x` / `1.0872x` | `0.005859` / `0.005859` | `WIN` / `WIN` |
+| **AMD RDNA2 (`RADV` 3-arm)** | `Qwen4-35B-A3B` | `upstream_stock` | `172.55` -> **`171.95`** | `21.09` -> **`21.57`** | `0.9969x` / `1.0212x` | `0.005859` / `0.006836` | `REGRESSION` / `WIN` |
+| **AMD RDNA2 (`RADV` 3-arm)** | `Inkling-2-Mini` | `v0.10.3` | `66.55` -> **`73.19`** | `18.39` -> **`18.79`** | `1.0996x` / `1.0221x` | `0.005859` / `0.005859` | `WIN` / `WIN` |
+| **AMD RDNA2 (`RADV` 3-arm)** | `Inkling-2-Mini` | `upstream_stock` | `68.91` -> **`73.19`** | `17.05` -> **`18.79`** | `1.0616x` / `1.1033x` | `0.005859` / `0.005859` | `WIN` / `WIN` |
+| **RTX 2060 Max-Q (`Vulkan` `_bcol`)** | `Bonsai-27B Q1_0` | `v0.10.3` | `244.77` -> **`325.78`** | `35.43` -> **`35.12`** | `1.3314x` / `0.9891x` | `0.003906` / `0.016113` | `WIN` / `REGRESSION` |
+| **RTX 2060 Max-Q (`Vulkan` `_bcol`)** | `Bonsai-27B Q1_0` | `upstream_stock` | `274.49` -> **`325.78`** | `13.84` -> **`35.12`** | `1.1871x` / `2.5367x` | `0.003906` / `0.003906` | `WIN` / `WIN` |
+| **RTX 2060 Max-Q (`CUDA sm_75`)** | `Bonsai-27B Q1_0` | `v0.10.3` | `344.69` -> **`348.17`** | `20.76` -> **`21.62`** | `1.0097x` / `1.0403x` | `0.003906` / `0.003906` | `WIN` / `WIN` |
+| **RTX 2060 Max-Q (`CUDA sm_75`)** | `Bonsai-27B Q1_0` | `upstream_stock` | `347.88` -> **`348.17`** | `21.72` -> **`21.62`** | `1.0014x` / `0.9980x` | `0.010254` / `0.010254` | `WIN` / `REGRESSION` |
+
+### 2. `Qwen3.5-4B` 7-Quant + `q8_0` KV Sweep Across Three Paths (`pp512` / `tg128`, `N=12` cold `ABCCBA`)
+
+The same 7 `Qwen3.5-4B` GGUFs (`Q8_0`, `Q6_K`, `Q5_K_M`, `Q4_K_M` `f16` + `q8_0` KV, `IQ4_XS`, `Q3_K_M`, `UD-IQ3_XXS`) ran on Apple M1 Pro Honeykrisp (both `0x6f KHR_coopmat` and stock Mesa scalar `matrix cores: none` for direct ablation), NVIDIA RTX 2060 Max-Q Vulkan, and NVIDIA RTX 2060 Max-Q CUDA.
+
+#### Apple M1 Pro `16 GiB` Honeykrisp `0x6f` (`KHR_coopmat` enabled on all 3 arms, `-lm mmap`)
+
+| Quant (KV) | `c700721` `pp512`/`tg128` | `v0.10.3` `pp512`/`tg128` | `stock` `pp512`/`tg128` | vs `stock` (`pp`/`tg` ratio, `p_holm`) | vs `v0.10.3` (`pp`/`tg` ratio, `p_holm`) |
+| :--- | ---: | ---: | ---: | :--- | :--- |
+| `Q8_0` (`f16`) | **`350.50` / `25.56`** | `349.71` / `25.59` | `199.14` / `12.79` | `1.7599x`/`1.9987x` (`0.015625` / `0.015625`) | `1.0019x`/`0.9996x` (`0.015625` / `1.000000`) |
+| `Q6_K` (`f16`) | **`343.61` / `25.97`** | `342.98` / `25.94` | `150.17` / `19.59` | `2.2881x`/`1.3238x` (`0.015625` / `0.015625`) | `1.0020x`/`1.0010x` (`0.341797` / `0.738281`) |
+| `Q5_K_M` (`f16`) | **`341.90` / `25.25`** | `341.22` / `25.21` | `169.73` / `19.31` | `2.0148x`/`1.3075x` (`0.015625` / `0.015625`) | `1.0015x`/`1.0014x` (`0.088867` / `1.000000`) |
+| `Q4_K_M` (`f16`) | **`344.22` / `28.46`** | `343.42` / `28.46` | `184.14` / `20.36` | `1.8692x`/`1.3978x` (`0.015625` / `0.015625`) | `1.0027x`/`0.9996x` (`0.088867` / `1.000000`) |
+| `Q4_K_M` (`q8_0`) | **`345.17` / `27.68`** | `343.90` / `27.67` | `183.62` / `19.97` | `1.8794x`/`1.3819x` (`0.015625` / `0.015625`) | `1.0040x`/`1.0005x` (`0.015625` / `1.000000`) |
+| `IQ4_XS` (`f16`) | **`336.57` / `28.97`** | `336.18` / `28.95` | `197.98` / `14.96` | `1.6997x`/`1.9364x` (`0.015625` / `0.015625`) | `1.0018x`/`1.0003x` (`0.694336` / `1.000000`) |
+| `Q3_K_M` (`f16`) | **`345.87` / `29.19`** | `344.90` / `29.21` | `161.50` / `16.68` | `2.1428x`/`1.7476x` (`0.015625` / `0.015625`) | `1.0027x`/`0.9989x` (`0.102051` / `1.000000`) |
+| `UD-IQ3_XXS` (`f16`) | **`342.52` / `27.76`** | `341.72` / `27.75` | `192.40` / `18.91` | `1.7808x`/`1.4689x` (`0.015625` / `0.015625`) | `1.0023x`/`0.9999x` (`0.020508` / `1.000000`) |
+
+#### Apple M1 Pro `16 GiB` Honeykrisp Scalar (`matrix cores: none`, stock Mesa ICD ablation)
+
+| Quant (KV) | `c700721` `pp512`/`tg128` | `v0.10.3` `pp512`/`tg128` | `stock` `pp512`/`tg128` | vs `stock` (`pp`/`tg` ratio, `p_holm`) | vs `v0.10.3` (`pp`/`tg` ratio, `p_holm`) |
+| :--- | ---: | ---: | ---: | :--- | :--- |
+| `Q8_0` (`f16`) | **`216.17` / `25.14`** | `213.18` / `25.08` | `135.71` / `12.76` | `1.5915x`/`1.9705x` (`0.015625` / `0.015625`) | `1.0138x`/`1.0025x` (`0.015625` / `0.034180`) |
+| `Q6_K` (`f16`) | **`209.02` / `25.88`** | `206.18` / `25.82` | `100.60` / `19.55` | `2.0766x`/`1.3217x` (`0.015625` / `0.015625`) | `1.0139x`/`1.0029x` (`0.015625` / `0.205078`) |
+| `Q5_K_M` (`f16`) | **`210.22` / `24.78`** | `207.43` / `24.72` | `116.88` / `19.30` | `1.7980x`/`1.2840x` (`0.015625` / `0.015625`) | `1.0132x`/`1.0020x` (`0.015625` / `0.528809`) |
+| `Q4_K_M` (`f16`) | **`212.43` / `27.60`** | `209.62` / `27.53` | `128.27` / `20.79` | `1.6565x`/`1.3275x` (`0.015625` / `0.015625`) | `1.0135x`/`1.0022x` (`0.015625` / `0.528809`) |
+| `Q4_K_M` (`q8_0`) | **`212.62` / `27.14`** | `209.62` / `27.04` | `128.07` / `20.50` | `1.6584x`/`1.3227x` (`0.015625` / `0.015625`) | `1.0142x`/`1.0032x` (`0.015625` / `0.205078`) |
+| `IQ4_XS` (`f16`) | **`211.53` / `28.44`** | `208.83` / `28.40` | `131.60` / `15.20` | `1.6064x`/`1.8698x` (`0.015625` / `0.015625`) | `1.0131x`/`1.0018x` (`0.015625` / `0.439453`) |
+| `Q3_K_M` (`f16`) | **`187.89` / `28.05`** | `185.60` / `27.93` | `112.66` / `16.86` | `1.6676x`/`1.6629x` (`0.015625` / `0.015625`) | `1.0123x`/`1.0033x` (`0.015625` / `0.015625`) |
+| `UD-IQ3_XXS` (`f16`) | **`208.22` / `27.32`** | `205.21` / `27.23` | `122.02` / `18.99` | `1.7066x`/`1.4389x` (`0.015625` / `0.015625`) | `1.0146x`/`1.0032x` (`0.015625` / `0.528809`) |
+
+#### NVIDIA RTX 2060 Max-Q `6 GiB` Vulkan (`coopmat1`, `-lm none`)
+
+| Quant (KV) | `c700721` `pp512`/`tg128` | `v0.10.3` `pp512`/`tg128` | `stock` `pp512`/`tg128` | vs `stock` (`pp`/`tg` ratio, `p_holm`) | vs `v0.10.3` (`pp`/`tg` ratio, `p_holm`) |
+| :--- | ---: | ---: | ---: | :--- | :--- |
+| `Q8_0` (`f16`) | **`1165.34` / `43.18`** | `1158.98` / `43.08` | `1301.19` / `35.41` | `0.8957x`/`1.2198x` (`0.015625` / `0.015625`) | `1.0055x`/`1.0016x` (`0.015625` / `1.000000`) |
+| `Q6_K` (`f16`) | **`1063.50` / `47.82`** | `1058.68` / `47.84` | `1083.13` / `49.81` | `0.9826x`/`0.9607x` (`0.015625` / `0.015625`) | `1.0070x`/`1.0001x` (`0.053711` / `1.000000`) |
+| `Q5_K_M` (`f16`) | **`1121.10` / `50.03`** | `1114.29` / `50.13` | `1151.38` / `50.82` | `0.9739x`/`0.9866x` (`0.015625` / `0.015625`) | `1.0066x`/`1.0020x` (`0.015625` / `1.000000`) |
+| `Q4_K_M` (`f16`) | **`1170.86` / `54.10`** | `1164.93` / `54.01` | `1210.12` / `54.35` | `0.9676x`/`0.9963x` (`0.015625` / `1.000000`) | `1.0050x`/`1.0024x` (`0.015625` / `1.000000`) |
+| `Q4_K_M` (`q8_0`) | **`1161.87` / `53.55`** | `1153.48` / `53.68` | `1207.98` / `53.84` | `0.9619x`/`0.9967x` (`0.015625` / `1.000000`) | `1.0071x`/`0.9981x` (`0.015625` / `1.000000`) |
+| `IQ4_XS` (`f16`) | **`1203.40` / `51.23`** | `1197.24` / `51.14` | `1253.25` / `39.82` | `0.9606x`/`1.2877x` (`0.015625` / `0.015625`) | `1.0050x`/`1.0026x` (`0.015625` / `1.000000`) |
+| `Q3_K_M` (`f16`) | **`1110.75` / `52.78`** | `1105.01` / `52.39` | `1168.11` / `44.69` | `0.9508x`/`1.1797x` (`0.015625` / `0.015625`) | `1.0052x`/`1.0050x` (`0.015625` / `0.268555`) |
+| `UD-IQ3_XXS` (`f16`) | **`1197.93` / `52.92`** | `1190.53` / `52.82` | `1317.41` / `46.40` | `0.9096x`/`1.1404x` (`0.015625` / `0.015625`) | `1.0068x`/`1.0014x` (`0.015625` / `1.000000`) |
+
+#### NVIDIA RTX 2060 Max-Q `6 GiB` CUDA (`sm_75`, `-lm none`)
+
+| Quant (KV) | `c700721` `pp512`/`tg128` | `v0.10.3` `pp512`/`tg128` | `stock` `pp512`/`tg128` | vs `stock` (`pp`/`tg` ratio, `p_holm`) | vs `v0.10.3` (`pp`/`tg` ratio, `p_holm`) |
+| :--- | ---: | ---: | ---: | :--- | :--- |
+| `Q8_0` (`f16`) | **`1681.77` / `47.60`** | `1700.71` / `45.31` | `1682.32` / `47.31` | `0.9995x`/`1.0062x` (`1.000000` / `0.015625`) | `0.9885x`/`1.0505x` (`0.015625` / `0.015625`) |
+| `Q6_K` (`f16`) | **`1539.44` / `54.39`** | `1549.90` / `52.78` | `1541.71` / `54.16` | `0.9986x`/`1.0047x` (`1.000000` / `0.015625`) | `0.9927x`/`1.0313x` (`0.015625` / `0.015625`) |
+| `Q5_K_M` (`f16`) | **`1546.09` / `59.28`** | `1560.36` / `57.39` | `1547.23` / `59.23` | `0.9997x`/`0.9994x` (`1.000000` / `1.000000`) | `0.9921x`/`1.0356x` (`0.015625` / `0.015625`) |
+| `Q4_K_M` (`f16`) | **`1600.89` / `66.21`** | `1592.02` / `64.30` | `1599.68` / `66.35` | `1.0005x`/`0.9980x` (`1.000000` / `0.039062`) | `1.0056x`/`1.0298x` (`0.016602` / `0.015625`) |
+| `Q4_K_M` (`q8_0`) | **`1587.76` / `65.88`** | `1583.92` / `63.86` | `1588.96` / `66.01` | `0.9995x`/`0.9987x` (`1.000000` / `0.225586`) | `1.0024x`/`1.0317x` (`0.272949` / `0.015625`) |
+| `IQ4_XS` (`f16`) | **`1741.68` / `73.15`** | `1742.14` / `68.09` | `1741.17` / `73.74` | `1.0000x`/`0.9917x` (`1.000000` / `0.015625`) | `0.9996x`/`1.0735x` (`1.000000` / `0.015625`) |
+| `Q3_K_M` (`f16`) | **`1604.08` / `60.43`** | `1599.41` / `58.89` | `1602.05` / `59.81` | `1.0011x`/`1.0112x` (`1.000000` / `0.015625`) | `1.0029x`/`1.0276x` (`0.272949` / `0.015625`) |
+| `UD-IQ3_XXS` (`f16`) | **`1587.78` / `51.67`** | `1592.51` / `50.54` | `1586.91` / `51.71` | `0.9995x`/`0.9991x` (`1.000000` / `0.703613`) | `0.9969x`/`1.0234x` (`0.183105` / `0.015625`) |
+
+- **Root-caused RTX 2060 Vulkan vs CUDA trade-off (`ggml/src/ggml-vulkan/ggml-vulkan.cpp`):** On the exact same RTX 2060 Max-Q, `c700721` CUDA recovers `+2.0%` to `+7.4%` decode lost in `v0.10.3` and tracks upstream `stock`. Pre-existing `v0.10.3` Turing Vulkan `Qwen3.5-4B` `pp512` trails `stock` (`525dba5`) by `-1.8%` to `-10.4%` across the 7 quants because `use_b_rm` (`ggml-vulkan.cpp:2996`) globally forces row-major `buf_b_rm` onto Turing `coopmat1` for every quant except `Q1_0` (which jumped `+33.14%` once excluded via `ggml_vk_nv_q1_0_bcol` at `:2951-2957`), compounded by `wt_nv_l` (`128x128 BK=64`, `1` WG/SM on Turing, `:5847-5863`). On Vulkan `tg128`, `Q6_K` (`-4.0%` vs `stock`) misses `nv_turing_q6_f16b_n1` (`:7349-7365`, `:14291`, `:14484-14492`, gated to `k >= 4096` vs `Qwen3.5-4B`'s `k=2560`/`m=9216`), and `Q5_K_M` (`-1.6%` vs `stock`) uses `SHMEM rows=8` (`:7653-7661`), while `IQ4_XS`/`Q8_0`/`Q3_K_M`/`UD-IQ3_XXS` beat `stock` decode by `+14.0%` to `+28.7%`.
+
+### 3. `27B-30B` Big-Dense Cross-Silicon Sweep (`Qwen3.8-27B` & `Muse-Glimmer-1.5-30B`)
+
+| Silicon & Backend | Model & Quant | `c700721` `pp512`/`tg` | `v0.10.3` `pp512`/`tg` | `stock` `pp512`/`tg` | Peak VRAM (`c700721` vs `v0.10.3`) | vs `stock` (`pp`/`tg` ratio, `p_holm`, verdict) |
+| :--- | :--- | ---: | ---: | ---: | ---: | :--- |
+| RTX PRO 6000 `96 GiB` (`sm_120`, `CUDA 13.0`) | `Qwen3.8-27B` `Q8_0` | **`4793.76` / `50.67`** | `4713.07` / `49.15` | `4807.44` / `50.64` | `26963` vs `27335` MiB (`-372`) | `0.9970x`/`1.0006x` (`0.003906` `REGRESSION` / `0.003906` `WIN`) |
+| RTX PRO 6000 `96 GiB` (`sm_120`, `CUDA 13.0`) | `Muse-Glimmer-1.5-30B` `Q8_0` | **`5055.62` / `49.66`** | `5104.72` / `48.71` | `5052.08` / `49.60` | `27715` vs `27991` MiB (`-276`) | `1.0004x`/`1.0013x` (`0.016113` `WIN` / `0.003906` `WIN`) |
+| 2x Tesla T4 `sm_75` (`-sm layer -ts 1/1`) | `Qwen3.8-27B` `UD-Q4_K_XL` | **`304.28` / `12.88`** | `307.42` / `12.74` | `297.58` / `12.50` | `16686` vs `17058` MiB (`-372`) | `1.0150x`/`1.0235x` (`0.212402` `INCONCLUSIVE` / `0.212402` `INCONCLUSIVE`) |
+| 2x Tesla T4 `sm_75` (`-sm layer -ts 1/1`) | `Muse-Glimmer-1.5-30B` `UD-Q4_K_XL` | **`322.32` / `15.02`** | `321.23` / `14.90` | `320.00` / `14.82` | `15078` vs `15330` MiB (`-252`) | `1.0063x`/`1.0127x` (`0.096680` `EQUIVALENT_2PCT` / `0.003906` `WIN`) |
+| Apple M4 `16 GiB` (`Metal MTL0`, standing server active) | `Qwen3.8-27B` `UD-IQ3_XXS` | **`56.55` / `7.01`** | `56.06` / `6.84` | `56.34` / `6.94` | `11975` vs `12123` MiB (`-148`) | `1.0114x`/`1.0128x` (`1.000000` `INCONCLUSIVE` / `1.000000` `INCONCLUSIVE`) |
+| Apple M4 `16 GiB` (`Metal MTL0`, standing server active) | `Muse-Glimmer-1.5-30B` `UD-IQ2_XS` | **`55.04` / `6.47`** | `55.01` / `6.16` | `52.92` / `6.32` | `12168` vs `12176` MiB (`-9`) | `1.0250x`/`1.0013x` (`0.769043` `INCONCLUSIVE` / `1.000000` `INCONCLUSIVE`) |
+
+- **Apple M4 `16 GiB` host note:** The complete 2-cell M4 receipt ran while a standing server (`Qwen4-REAP-E176`) was resident alongside desktop apps, leaving wide `~25%` page-fault swings (`8/8 INCONCLUSIVE`). Standalone standing-server-paused Cell 1 (`Qwen3.8-27B UD-IQ3_XXS`) cross-check measured `53.80/6.69` (`head`) vs `54.78/6.72` (`v0.10.3`) and `53.02/6.55` (`stock`), confirming the flat band under external USB `mmap` latency.
+
+### 4. Empirical Quant Selection & Cleanup Guide (`v1.0` / `v1.1` Recommendation)
+
+- **Keep & test this 7-quant Pareto basis:** `Q8_0` (near-FP16 reference), `Q6_K` (high-precision sweet spot), `Q5_K_M` (balanced mid-size), `Q4_K_M` (default quality/speed pick), `IQ4_XS` (strongest small-footprint `tg128` on Honeykrisp `0x6f` & CUDA `sm_75`), `Q3_K_M` (sub-4-bit K-quant fallback), and `UD-IQ3_XXS` (dynamic-quantized minimal footprint).
+- **Default KV cache:** Use `-ctk q8_0 -ctv q8_0` for long sessions; measured `Q4_K_M` `q8_0` KV stays within `~1-3%` of `f16` KV speed across Honeykrisp `0x6f`, RTX 2060 VK, and RTX 2060 CUDA while cutting KV RAM roughly in half.
+- **Skip or clean up (dominated / redundant):** legacy non-K quants (`Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`), uncalibrated `Q2_K` without imatrix, and `IQ1_*` on dense models `<= 8B` (quality degrades faster than speed/size improves; reserve `Q1_0` for `Bonsai-27B` native 1-bit popcount).
+- **Voluntary Community Silicon Receipts (privacy-preserving):** Have hardware we do not own (`Apple M5 / M5 Pro / M5 Max / M5 Ultra / M6 / M7+`, AMD RDNA3/4/Strix Halo, Intel Arc/Battlemage/Lunar Lake, NVIDIA Ada/Hopper/Blackwell, Qualcomm Snapdragon X, Arm/RISC-V SBCs)? Sharing is strictly voluntary with zero auto-upload. Strip home paths, usernames, hostnames, and private IPs before submitting a local JSON via `.github/ISSUE_TEMPLATE/050-silicon-receipt.yml`.
+<!-- OPTB_ZEROREG_END -->
+
+---
+
 ## `v0.10.3` Elastic Latent Recurrence: NVIDIA Dory 2.0 4B Receipts (December 2026)
 
 Uncontended live silicon measurements for `NVIDIA-Nemotron-Labs-Dory2.0-4B` (`Q4_K_M`, quantized by `Xylolabs`, `2.503 GiB`, `52` physical layers: `14` input / `24` recurrent / `14` output, expanding to `124` effective layers at `k=4`) at `8192` context, `f16` KV cache, FlashAttention enabled, and `0` competing GPU compute processes.

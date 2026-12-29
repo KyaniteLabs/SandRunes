@@ -119,11 +119,17 @@ The table below summarizes late-December 2026 `N=12` paired pre-`v1.0` results o
 | Apple M4 `16 GiB`, Metal `MTL0` | `Qwen4-REAP-E176` + `--ple-memory` | **276.6** `pp` / **33.00** `tg` / **29.78** `chat_256` | **1.022x** `chat_256` |
 | AMD RDNA2 `14 GiB`, `RADV` | `Qwen4-35B-A3B` | **164.9** `pp512` / **21.57** `tg64` | **+31.0%** `pp512` / **+8.6%** `tg64` vs `v0.10.3` |
 | AMD RDNA2 `14 GiB`, `RADV` | `Inkling-2-Mini` | **18.32** `tg64` | **+7.5%** vs `stock` |
-| NVIDIA RTX 2060 Max-Q `6 GiB`, Vulkan | `Bonsai-27B Q1_0` | **34.56** `tg64` | **2.46x** vs `stock`, **1.61x** vs `CUDA0`; `-10.6%` `pp512` trade-off |
+| NVIDIA RTX 2060 Max-Q `6 GiB`, Vulkan | `Bonsai-27B Q1_0` | **325.8** `pp512` / **35.12** `tg64` | **2.54x** `tg64` / **+18.7%** `pp512` vs `stock` (+33.1% vs `v0.10.3`) |
 | NVIDIA RTX 2060 Max-Q `6 GiB`, CUDA `sm_75` | `Dory 2.0-4B Q4_K_M` | **608.8** `pp512` / **28.41** `tg64` | `k=1..4` Elastic Latent Recurrence under `2.96 GiB` VRAM |
 | NVIDIA `L40S 48 GiB`, CUDA `sm_89` | `Inkling-2-Mini` | **5,101** `pp2048` / **110.6** `tg256` | **1.64x** `pp2048` / **1.27x** `tg256` vs `v0.10.3`, `stock` parity |
 | NVIDIA `L40S 48 GiB`, CUDA `sm_89` | Zero-flag `Qwen4 Q4_K_M` | **116.84** `tg` at `23.4 GiB` | vs `44.5 GiB` `stock` |
 | Edge CUDA (`GTX 1060 sm_61` / `Jetson Orin Nano sm_87`) | `LFM3-1.7B Q4_K_M` | **91.55** `tg64` / **40.06** `tg64` | **+5.9%** (`GTX 1060`) / **+5.8%** (`Orin Nano`, `NO_VMM`) |
+<!-- README_OPTB_START -->
+| Apple M1 Pro `16 GiB`, Honeykrisp `0x6f` | `Qwen3.5-4B Q4_K_M` (`KHR_coopmat`) | **344.2** `pp512` / **28.46** `tg128` | **1.87x** `pp512` / **1.40x** `tg128` vs `stock` |
+| Apple M1 Pro `16 GiB`, Honeykrisp `0x6f` | `Qwen3.5-4B Q8_0` (`KHR_coopmat`) | **350.5** `pp512` / **25.56** `tg128` | **1.76x** `pp512` / **2.00x** `tg128` vs `stock` |
+| 2x NVIDIA `T4 sm_75` (`-sm layer -ts 1/1`) | `Muse-Glimmer-1.5-30B UD-Q4_K_XL` | **322.3** `pp512` / **15.02** `tg128` | **1.013x** `tg128` WIN vs `stock` (-252 MiB vs `v0.10.3`) |
+| NVIDIA `RTX PRO 6000 sm_120` `96 GiB` | `Qwen3.8-27B Q8_0` | **4794** `pp512` / **50.67** `tg128` | **1.031x** `tg128` WIN vs `v0.10.3` (-372 MiB VRAM) |
+<!-- README_OPTB_END -->
 | `OECP-1.0` (`NeuralSplice`) & `FITQ 2.0` | KV-state restore & `LFM3-1.7B` `T4` VRAM | **5.3x-43.6x** GPU / **236x-782x** AVX-512 CPU restore | `FITQ 2.0`: **1.845x** (`fq4`) / **2.148x** (`fq2`) VRAM compression (lower decode throughput trade-off) |
 
 Per-kernel results from the hardware kernel-bandwidth receipts: the Steam Deck decode kernels reach 95.4 to 98.5 percent of the Deck's measured 84.11 GB/s, the RTX 2060 Max-Q `Q5_K` decode kernel reads 243.92 GB/s (98.7 percent of measured copy bandwidth), and the M1 Pro `Q8_0` decode kernel reads 156.41 GB/s of a measured 167 GB/s. [SandRunes-Evolve](tools/sandrune/evolve/README.md) runs that search on your GPU: it tries different weight layouts and work divisions, checks each output, times each candidate, and exports the winners as a patch.
@@ -149,6 +155,11 @@ Everything above is default-on only where it won on the target hardware. Every o
 ## Contributing
 
 Found a slowdown? [Report it](https://github.com/KyaniteLabs/SandRunes/issues/new/choose) with the GPU, driver, OS, model filename, commit, command, and both benchmark runs. Remove private paths before sharing.
+
+<!-- README_QUANT_INVITE_START -->
+- **Quant selection tip:** Start with `Q4_K_M` or `IQ4_XS` and `-ctk q8_0 -ctv q8_0` KV (nearly matches `f16` KV speed at half the KV RAM). Skip legacy non-K quants (`Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`) and uncalibrated `Q2_K`. Full 7-quant curves and Vulkan vs CUDA RTX 2060 trade-offs live in [BENCHMARKS.md](BENCHMARKS.md).
+- **Share your silicon (voluntary, privacy-first):** Running hardware we do not own (`Apple M5`, `M6`, `M7+`, AMD RDNA3/4/Strix Halo, Intel Arc/Battlemage, Blackwell, Snapdragon X, Arm/RISC-V)? Submit a sanitized local receipt with zero auto-upload and zero paths, usernames, or IPs via [the Silicon Receipt issue template](.github/ISSUE_TEMPLATE/050-silicon-receipt.yml).
+<!-- README_QUANT_INVITE_END -->
 
 For patches, see [CONTRIBUTING.md](CONTRIBUTING.md), [AGENTS.md](AGENTS.md), and the [review checklist](docs/sandrune/REVIEW-CHECKLIST.md). The [docs hub](docs/sandrune/INDEX.md) maps every engineering question to the file or command that answers it, and [CHANGELOG.md](CHANGELOG.md) records the `v0.10.3` release notes.
 
