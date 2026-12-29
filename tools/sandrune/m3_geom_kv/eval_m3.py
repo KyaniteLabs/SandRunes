@@ -39,7 +39,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 from . import EVAL_STRATA
 from .artifact_framing import emit_json_artifact
 from .attention_hook import CalibrationCollector, HeadProbeResult, M3QuantizedDynamicCache, use_m3_kv_codecs
-from .codecs import BaseKVCodec, IdentityKVCodec, build_codec
+from .codecs import BaseKVCodec, IdentityKVCodec, build_codec, plan_selective_d4_tiers
 from .corpora import CorpusBundle, LongBenchMCQSample, NIAHSample, TokenWindowSample, load_corpus_bundle
 
 
@@ -368,6 +368,7 @@ def _build_selective_schedules(
     eq_q8 = build_codec("equil_sandrune_rot_q8_0", **kw)
     eq3 = build_codec("geom_equil_rht_sph_3b", **kw)
     eq2 = build_codec("geom_equil_rht_sph_2b", **kw)
+    d4_tier_codecs = {"iq4_nl": eq_iq4, "sph3": eq3, "d4_2b": build_codec("geom_equil_d4_2b", **kw)}
     schedules: dict[str, tuple[str, dict[int, tuple[BaseKVCodec, BaseKVCodec]], dict[str, Any]]] = {}
 
     def _by_seq(cmap: dict[int, tuple[BaseKVCodec, BaseKVCodec]]) -> dict[str, dict[str, float]]:
@@ -436,6 +437,22 @@ def _build_selective_schedules(
     upgraded = _try_upgrade(surg_map, ranked, prot_codec, 3.50, want_safe=None)
     _register("selective_surgical_top_le3.5b", f"Surgical selective (<=3.50 bpb exact & padded): {len(upgraded)} top components ({upgraded[:4]}) at {'Equil-Q8_0' if model_key == 'qwen3' else 'Equil-IQ4_NL'}, rest at Equil-Sph-3b", surg_map, 3.50)
 
+    # Law-23 Type II rescue: uniform D4-2b collapsed Qwen3-4B 8K NIAH only when forced onto every Key layer, so
+    # route safe=false components to Equil-IQ4_NL and only safe=true components to Equil-D4-2b (slot-weighted).
+    safety = {(il, r): bool(comps[f"layer_{il:02d}_{r}"].get("safe", False)) for il in attn_layers for r in ("k", "v")}
+    sens = {(il, r): float(comps[f"layer_{il:02d}_{r}"]["delta_metric"]) for il in attn_layers for r in ("k", "v")}
+
+    def _tier_bpb(tiers: dict[int, tuple[str, str]]) -> float:
+        cmap_t = {il: (d4_tier_codecs[tiers[il][0]], d4_tier_codecs[tiers[il][1]]) for il in attn_layers}
+        return max(max(st.values()) for st in _by_seq(cmap_t).values())
+
+    for sname, three_tier, sdesc in (
+        ("selective_sens_safe_iq4_d4_2b", False, "Component-selective D4 rescue (<=3.125 bpb exact & padded): safe=false at Equil-IQ4_NL, safe=true at Equil-D4-2b (2.125 bpb)"),
+        ("selective_sens_safe_iq4_sph3_d4_2b", True, "3-tier selective D4 rescue (<=3.125 bpb exact & padded): safe=false at Equil-IQ4_NL, top-sensitivity safe at Equil-Sph-3b, rest at Equil-D4-2b"),
+    ):
+        tiers, d4_upgraded = plan_selective_d4_tiers(safety, attn_layers, effective_bpb=_tier_bpb, budget_bpb=3.125, sensitivity=sens, three_tier=three_tier)
+        _register(sname, f"{sdesc}; {len(d4_upgraded)} sph3 upgrades", {il: (d4_tier_codecs[tiers[il][0]], d4_tier_codecs[tiers[il][1]]) for il in attn_layers}, 3.125)
+
     if model_key == "lfm3" and sliding_layers:
         _register(
             "lfm3_sliding_lossless_full_eq3b",
@@ -451,10 +468,11 @@ _ARM_LISTS: dict[str, list[str]] = {
         "sandrune_rot_u3_qk32", "sandrune_rot_ll3_qk32", "sandrune_rot_u2_qk32", "sandrune_rot_ll2_qk32",
         "geom_rht_spherical_4b", "geom_rht_spherical_3b", "geom_rht_spherical_2b",
         "geom_rht_turbo_prod_4b", "geom_rht_turbo_prod_3b", "geom_rht_turbo_prod_2b",
+        "geom_rht_turbo_fwht_2b", "geom_rht_turbo_fwht_3b",
         "geom_polar_recursive_4b", "geom_polar_recursive_3b", "geom_polar_recursive_2b",
         "geom_d4_lattice_4b", "geom_d4_lattice_3b", "geom_d4_lattice_2b",
         "geom_equil_rht_sph_4b", "geom_equil_rht_sph_3b", "geom_equil_rht_sph_2b",
-        "geom_equil_turbo_prod_3b", "geom_equil_turbo_prod_2b",
+        "geom_equil_turbo_prod_3b", "geom_equil_turbo_prod_2b", "geom_equil_turbo_fwht_2b", "geom_equil_turbo_fwht_3b",
     ],
     "task_gate_2b": ["sandrune_rot_ll2_qk32", "equil_sandrune_rot_ll2_qk32", "geom_equil_rht_sph_2b", "geom_equil_d4_2b"],
     "wide": [
@@ -462,7 +480,7 @@ _ARM_LISTS: dict[str, list[str]] = {
         "sandrune_rot_ll3_qk32", "sandrune_rot_ll2_qk32", "equil_sandrune_rot_q8_0",
         "equil_sandrune_rot_q4_0", "equil_sandrune_rot_iq4_nl", "equil_sandrune_rot_ll3_qk32",
         "equil_sandrune_rot_ll2_qk32", "equil_rht_ll3_qk32", "geom_rht_spherical_3b",
-        "geom_equil_rht_sph_4b", "geom_equil_rht_sph_3b", "geom_equil_rht_sph_2b", "geom_equil_d4_2b",
+        "geom_equil_rht_sph_4b", "geom_equil_rht_sph_3b", "geom_equil_rht_sph_2b", "geom_equil_d4_2b", "geom_equil_turbo_fwht_2b",
     ],
 }
 
@@ -542,9 +560,9 @@ def _select_task_arms(mode: str, arm_maps: dict[str, Any]) -> list[str]:
         return ["identity", "sandrune_rot_ll2_qk32", "equil_sandrune_rot_ll2_qk32", "geom_equil_rht_sph_2b", "geom_equil_d4_2b"]
     base = ["identity", "sandrune_rot_q4_0", "sandrune_rot_iq4_nl", "sandrune_rot_ll3_qk32", "sandrune_rot_ll2_qk32"]
     cands = (
-        ("geom_rht_spherical_4b", "geom_rht_spherical_3b", "geom_rht_turbo_prod_4b", "geom_rht_turbo_prod_3b", "geom_equil_rht_sph_3b", "geom_split_rope_nope_3b")
+        ("geom_rht_spherical_4b", "geom_rht_spherical_3b", "geom_rht_turbo_prod_4b", "geom_rht_turbo_prod_3b", "geom_rht_turbo_fwht_2b", "geom_equil_rht_sph_3b", "geom_split_rope_nope_3b")
         if mode == "diagnostic"
-        else ("sandrune_rot_u3_qk32", "equil_sandrune_rot_iq4_nl", "equil_rc_sandrune_rot_iq4_nl", "equil_sandrune_rot_ll3_qk32", "equil_rht_ll3_qk32", "geom_equil_rht_sph_4b", "geom_equil_rht_sph_3b", "asym_k_eq_iq4_v_eq_sph3", "selective_sens_safe_q8_eq3_le4.5b", "selective_sens_safe_iq4_eq2_le3.5b", "selective_surgical_top_le3.5b", "lfm3_sliding_lossless_full_eq3b")
+        else ("sandrune_rot_u3_qk32", "equil_sandrune_rot_iq4_nl", "equil_rc_sandrune_rot_iq4_nl", "equil_sandrune_rot_ll3_qk32", "equil_rht_ll3_qk32", "geom_equil_rht_sph_4b", "geom_equil_rht_sph_3b", "asym_k_eq_iq4_v_eq_sph3", "selective_sens_safe_q8_eq3_le4.5b", "selective_sens_safe_iq4_eq2_le3.5b", "selective_surgical_top_le3.5b", "selective_sens_safe_iq4_d4_2b", "selective_sens_safe_iq4_sph3_d4_2b", "lfm3_sliding_lossless_full_eq3b")
     )
     return base + [c for c in cands if c in arm_maps]
 

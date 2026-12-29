@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import math
 import time
+import unittest
 from pathlib import Path
 
 import pytest
@@ -1168,3 +1170,330 @@ def test_pass2_export_skv_and_artifact_framing_guards() -> None:
         artifact_framing.parse_framed_artifacts(frame + "\n" + frame)
     with pytest.raises(ValueError):
         artifact_framing.parse_framed_artifacts(frame, max_artifact_bytes=1)
+
+
+# --------------------------------------------------------------------------------------------------
+# Law-23 Type II falsification rescue (Tracks 1 & 2). These classes subclass unittest.TestCase so they run under
+# both `pytest` and `PYTHONPATH=tools/sandrune:. python3 -m unittest tools/sandrune/m3_geom_kv/test_m3_unit.py`.
+# --------------------------------------------------------------------------------------------------
+
+
+def _rescue_results_dir() -> Path | None:
+    p = Path(__file__).resolve().parent / "results"
+    return p if p.is_dir() else None
+
+
+_RI = {"k": 0, "v": 1}  # (K tier, V tier) tuple index per role
+
+
+def _qwen3_mirror_smap(layers: list[int]) -> dict:
+    return {"components": {f"layer_{il:02d}_{role}": {"delta_metric": 1.1 if (il == 0 and role == "k") else float(36 - il) * 0.001, "safe": not (role == "k" and il < 18)} for il in layers for role in ("k", "v")}}
+
+
+def _lfm3_mirror_smap(layers: list[int]) -> dict:
+    return {"components": {
+        f"layer_{il:02d}_{role}": {
+            "delta_metric": 0.28 if (il == 2 and role == "k") else (0.14 if (il == 2 and role == "v") else float(30 - il) * 0.002),
+            "safe": f"layer_{il:02d}_{role}" not in {"layer_02_k", "layer_02_v", "layer_06_k", "layer_04_k", "layer_06_v", "layer_14_k"},
+        }
+        for il in layers for role in ("k", "v")
+    }}
+
+
+class TestTurboFwht2BResidualCodec(unittest.TestCase):
+    """Track 2: 2-bit structured FWHT antipodal residual KV (`turbo_fwht_2b`) vs 1-bit Gaussian-QJL `turbo_prod` at iso-bpb."""
+
+    def test_exact_byte_budget_structured_transform_and_no_dense_projection(self) -> None:
+        from m3_geom_kv import codecs
+        from m3_geom_kv.codecs import fwht_butterfly, rademacher_signs, rht_forward, turbo_fwht_bytes, turbo_fwht_quant
+        from m3_geom_kv.roofline_vulkan_fa import evaluate_roofline
+
+        self.assertEqual(turbo_fwht_bytes(2), (52.0, 50.0))
+        self.assertEqual(turbo_fwht_bytes(3), (68.0, 66.0))
+        pairs = (("geom_rht_turbo_fwht_2b", "geom_rht_turbo_prod_3b", 52.0, 50.0, 3.1875), ("geom_equil_turbo_fwht_2b", "geom_equil_turbo_prod_3b", 52.0, 50.0, 3.1875), ("geom_rht_turbo_fwht_3b", "geom_rht_turbo_prod_4b", 68.0, 66.0, 4.1875))
+        for fw_name, tp_name, bk, bv, bpb in pairs:
+            fw, tp = build_codec(fw_name), build_codec(tp_name)
+            self.assertEqual((fw.spec.bytes_k_per_vec, fw.spec.bytes_v_per_vec), (bk, bv))
+            self.assertEqual((tp.spec.bytes_k_per_vec, tp.spec.bytes_v_per_vec), (bk, bv))
+            self.assertEqual((fw.spec.bpb_k, fw.spec.bpb_v, fw.spec.bpb_avg), (bk * 8.0 / 128.0, bv * 8.0 / 128.0, bpb))
+            self.assertEqual(fw.spec.bpb_avg, tp.spec.bpb_avg)
+        self.assertEqual(build_codec("geom_rht_turbo_fwht_2b").spec.family, "G6_turbo_fwht")
+        self.assertEqual(build_codec("geom_equil_turbo_fwht_2b").spec.family, "G6_equil_turbo_fwht")
+
+        # K = fp16 norm (2 B) + 128 x 1b signs (16 B) + fp16 ||r||_2 (2 B) + 128 x 2b (32 B) = 52 B exactly.
+        self.assertEqual(2.0 + 16.0 * 1 + 2.0 + 16.0 * 2, 52.0)
+
+        gen = torch.Generator().manual_seed(11)
+        x = torch.randn(1, 4, 8, 128, generator=gen)
+        probe_layer = 777  # fresh (tag, layer) so the QJL projection cache key cannot pre-exist from earlier tests
+        n_proj = len(codecs._QJL_PROJ_CACHE)
+        k_fw = build_codec("geom_rht_turbo_fwht_2b")(x, probe_layer, "k")
+        self.assertEqual(len(codecs._QJL_PROJ_CACHE), n_proj, "turbo_fwht must not materialise a dense D x D projection")
+        self.assertTrue(torch.isfinite(k_fw).all())
+        _ = build_codec("geom_rht_turbo_prod_3b")(x, probe_layer, "k")
+        self.assertEqual(len(codecs._QJL_PROJ_CACHE), n_proj + 1)
+        new_key = next(k for k in codecs._QJL_PROJ_CACHE if k[0] == "shared_qjl_k" and k[1] == probe_layer)
+        self.assertEqual(tuple(codecs._QJL_PROJ_CACHE[new_key].shape), (4, 128, 128))
+
+        # The residual rotation is the exact structured O(D log D) butterfly FWHT with an independent Rademacher seed.
+        y = torch.randn(1, 1, 16, 128, generator=gen)
+        y_hat = turbo_fwht_quant(y, bits=2, layer_idx=5, tag="shared_fwht_k")
+        self.assertTrue(torch.isfinite(y_hat).all())
+        self.assertTrue(torch.equal(y_hat, turbo_fwht_quant(y, bits=2, layer_idx=5, tag="shared_fwht_k")))
+        main_signs = rademacher_signs("shared_rht_k", 5, 1, 128, "cpu")
+        res_signs = rademacher_signs("shared_fwht_k_fwht_res", 5, 1, 128, "cpu")
+        self.assertFalse(torch.equal(main_signs, res_signs))
+        res = y - spherical_mse_quant(y, bits=1)
+        rot, signs = rht_forward(res, layer_idx=5, tag="shared_fwht_k_fwht_res", block_size=128)
+        self.assertTrue(torch.allclose(rot, fwht_butterfly(res * signs, block_size=128), atol=1e-5))
+        y_hat_2d = turbo_fwht_quant(y[0, 0], bits=2, layer_idx=5, tag="shared_fwht_k")
+        self.assertEqual(y_hat_2d.shape, y[0, 0].shape)
+        self.assertTrue(torch.isfinite(y_hat_2d).all())
+        d4_variant = turbo_fwht_quant(y, bits=2, layer_idx=5, tag="shared_fwht_k", residual_quant="d4")
+        self.assertTrue(torch.isfinite(d4_variant).all())
+        with self.assertRaises(ValueError):
+            turbo_fwht_quant(y, bits=1, layer_idx=5, tag="shared_fwht_k")
+        with self.assertRaises(ValueError):
+            turbo_fwht_quant(y, bits=2, layer_idx=5, tag="shared_fwht_k", residual_quant="qjl")
+
+        # Analytical roofline: the O(D^2) Pi@Q online projection (2 * 128 * 128 FLOPs/head) disappears.
+        by_name = {r["codec_name"]: r for r in evaluate_roofline(kv_len=8192, gqa_ratio=4)["codecs"]}
+        self.assertEqual(by_name["geom_rht_turbo_prod_3b"]["q_online_flops_per_qhead"], 2 * 896 + 2 * 128 * 128)
+        self.assertEqual(by_name["geom_rht_turbo_fwht_2b"]["q_online_flops_per_qhead"], 2 * 896)
+        self.assertEqual(by_name["geom_equil_turbo_fwht_2b"]["q_online_flops_per_qhead"], 2 * 896 + 128)
+        self.assertLess(by_name["geom_rht_turbo_fwht_2b"]["q_online_flops_per_qhead"] * 16, by_name["geom_rht_turbo_prod_3b"]["q_online_flops_per_qhead"])
+        self.assertEqual(by_name["geom_rht_turbo_fwht_2b"]["total_kv_bytes_per_tok"], by_name["geom_rht_turbo_prod_3b"]["total_kv_bytes_per_tok"])
+        self.assertTrue(by_name["geom_rht_turbo_fwht_2b"]["shmem_ok_all_gpus"] and by_name["geom_equil_turbo_fwht_2b"]["shmem_ok_all_gpus"])
+
+    def test_unbiased_inner_product_reconstruction(self) -> None:
+        from m3_geom_kv.law23_rescue import turbo_fwht_unbiasedness
+
+        unb = turbo_fwht_unbiasedness()
+        t = unb["table"]
+        self.assertTrue(unb["passed"], unb["checks"])
+        # 1-bit base alone shrinks aligned inner products by ~36%; the 2-bit residual removes all but <5% of it.
+        self.assertGreater(abs(t["sph1_base_only"]["aligned_bias"]), 0.3)
+        self.assertLess(abs(t["turbo_fwht_2b"]["aligned_bias"]), 0.05 * abs(t["sph1_base_only"]["aligned_bias"]))
+        self.assertLess(t["turbo_fwht_2b"]["random_q_rmse"], 0.5 * t["sph1_base_only"]["random_q_rmse"])
+        self.assertLess(t["turbo_fwht_2b"]["random_q_rmse"], t["turbo_prod_2b_qjl"]["random_q_rmse"])
+        self.assertLess(t["turbo_fwht_2b"]["mse"], 0.5 * t["turbo_prod_2b_qjl"]["mse"])
+        self.assertGreater(t["turbo_fwht_2b"]["cosine"], t["turbo_prod_2b_qjl"]["cosine"])
+
+    def test_strict_dominance_vs_qjl_on_measured_outlier_profiles(self) -> None:
+        from m3_geom_kv.law23_rescue import load_measured_qwen3, turbo_fwht_dominance
+
+        measured = load_measured_qwen3(_rescue_results_dir())
+        self.assertEqual(len(measured.profiles), 36)
+        self.assertEqual(sum(1 for (il, r), s in measured.safety.items() if not s and r == "k"), 18)
+        self.assertFalse(any(not s for (il, r), s in measured.safety.items() if r == "v"))
+        dom = turbo_fwht_dominance(measured, layer_indices=(0, 5, 2, 30), seq_len=512, n_queries=12)
+        self.assertTrue(dom["passed"], dom["checks"])
+        t = dom["table"]
+        for fw_name, tp_name in (("geom_rht_turbo_fwht_2b", "geom_rht_turbo_prod_3b"), ("geom_equil_turbo_fwht_2b", "geom_equil_turbo_prod_3b"), ("geom_rht_turbo_fwht_3b", "geom_rht_turbo_prod_4b")):
+            self.assertLess(t[fw_name]["logit_rmse"], t[tp_name]["logit_rmse"])
+            self.assertGreater(t[fw_name]["cosine"], t[tp_name]["cosine"])
+            self.assertLess(t[fw_name]["attn_kl"], t[tp_name]["attn_kl"])
+            self.assertLess(t[fw_name]["mse"], 0.5 * t[tp_name]["mse"])
+        # Phase 1 root cause reproduced: the QJL residual is noisier than its own spherical base ...
+        self.assertGreater(t["geom_rht_turbo_prod_3b"]["mse"], t["geom_rht_spherical_2b"]["mse"])
+        self.assertGreater(t["geom_rht_turbo_prod_3b"]["attn_kl"], t["geom_rht_spherical_2b"]["attn_kl"])
+        # ... while the FWHT residual beats the 2-bit spherical reference at +2 B and approaches 3-bit at -2 B.
+        self.assertLess(t["geom_rht_turbo_fwht_2b"]["attn_kl"], t["geom_rht_spherical_2b"]["attn_kl"])
+        self.assertLess(t["geom_rht_turbo_fwht_2b"]["mse"], t["geom_rht_spherical_2b"]["mse"])
+        self.assertTrue(all(s["residual_kurtosis_after_residual_rht"] < s["residual_kurtosis_raw"] for s in dom["rotation_stats"]))
+
+
+class TestSelectiveD4Rescue(unittest.TestCase):
+    """Track 1: selective `D4-2b` lattice KV (`selective_sens_safe_iq4_d4_2b`) vs uniform `geom_equil_d4_2b`."""
+
+    def test_d4_strictly_below_sph2_at_iso_bpb_on_sphere(self) -> None:
+        from m3_geom_kv.law23_rescue import spherical_iso_bpb_distortion
+
+        res = spherical_iso_bpb_distortion()
+        self.assertTrue(res["passed"], res["checks"])
+        self.assertEqual((res["bytes_per_vec"], res["bpb"]), (34.0, 2.125))
+        self.assertLess(res["d4_2b_mse"], res["sph2_mse"])
+        self.assertGreater(res["d4_2b_inner_product_retention"], res["sph2_inner_product_retention"])
+        d4 = build_codec("geom_equil_d4_2b")
+        sph2 = build_codec("geom_equil_rht_sph_2b")
+        self.assertEqual((d4.spec.bytes_k_per_vec, d4.spec.bytes_v_per_vec), (sph2.spec.bytes_k_per_vec, sph2.spec.bytes_v_per_vec))
+
+    def test_selective_schedule_routing_and_budgets(self) -> None:
+        from m3_geom_kv.codecs import SELECTIVE_D4_TIER_BYTES, plan_selective_d4_tiers
+        from m3_geom_kv.eval_m3 import _build_selective_schedules
+
+        root = Path(__file__).resolve().parent / "results"
+        q_smap_path, l_smap_path = root / "wide_v1" / "sensitivity_map_qwen3.json", root / "wide_v1" / "sensitivity_map_lfm3.json"
+        qwen_layers = list(range(36))
+        lfm_layers = [2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22]
+        lfm_sliding = {4, 8, 12, 16, 20}
+        qwen_smap = json.loads(q_smap_path.read_text()) if q_smap_path.is_file() else _qwen3_mirror_smap(qwen_layers)
+        lfm_smap = json.loads(l_smap_path.read_text()) if l_smap_path.is_file() else _lfm3_mirror_smap(lfm_layers)
+        qwen_sched = _build_selective_schedules(
+            "qwen3", qwen_layers, set(), qwen_smap, seq_lens=(4096, 8192), sliding_window=None,
+            calib_scales_k={il: torch.ones(1, 8, 1, 128) for il in qwen_layers}, calib_scales_v={il: torch.ones(1, 8, 1, 128) for il in qwen_layers}, partial_rope_layers=set(),
+        )
+        lfm_sched = _build_selective_schedules(
+            "lfm3", lfm_layers, lfm_sliding, lfm_smap, seq_lens=(4096, 8192, 16384), sliding_window=256,
+            calib_scales_k={il: torch.ones(1, 4, 1, 128) for il in lfm_layers}, calib_scales_v={il: torch.ones(1, 4, 1, 128) for il in lfm_layers}, partial_rope_layers={2, 6, 10, 14, 18, 22},
+        )
+        for label, sched, smap, layers in (("qwen3", qwen_sched, qwen_smap, qwen_layers), ("lfm3", lfm_sched, lfm_smap, lfm_layers)):
+            for sname in ("selective_sens_safe_iq4_d4_2b", "selective_sens_safe_iq4_sph3_d4_2b"):
+                desc, cmap, meta = sched[sname]
+                self.assertLessEqual(meta["tier_bpb"], 3.125 + 1e-6, f"{label}:{sname}")
+                for skey, st in meta["effective_bpb_by_seq_len"].items():
+                    self.assertLessEqual(st["effective_bpb"], 3.125 + 1e-6, f"{label}:{sname}@{skey}")
+                    self.assertLessEqual(st["sandrune_padded_bpb"], 3.125 + 1e-6, f"{label}:{sname}@{skey}")
+                for il in layers:
+                    k_safe = smap["components"][f"layer_{il:02d}_k"]["safe"]
+                    v_safe = smap["components"][f"layer_{il:02d}_v"]["safe"]
+                    ck, cv = cmap[il]
+                    if not k_safe:
+                        self.assertEqual(ck.spec.name, "equil_sandrune_rot_iq4_nl", f"{label}:{sname}: L{il:02d}_k must be protected")
+                        self.assertEqual((ck.spec.bytes_k_per_vec, ck.spec.bpb_k), (72.0, 4.5))
+                    else:
+                        self.assertIn(ck.spec.name, ("geom_equil_d4_2b", "geom_equil_rht_sph_3b"), f"{label}:{sname}: L{il:02d}_k must be compressed")
+                        self.assertLessEqual(ck.spec.bpb_k, 3.125 + 1e-9)
+                    if not v_safe:
+                        self.assertEqual(cv.spec.name, "equil_sandrune_rot_iq4_nl")
+                    else:
+                        self.assertIn(cv.spec.name, ("geom_equil_d4_2b", "geom_equil_rht_sph_3b"))
+                for comp in meta["compressed_components"]:
+                    self.assertTrue(smap["components"][comp]["safe"], f"{label}:{sname} compressed unsafe {comp}")
+                for comp in meta["protected_components"]:
+                    self.assertFalse(smap["components"][comp]["safe"], f"{label}:{sname} protected safe {comp}")
+            two_desc, two_map, two_meta = sched["selective_sens_safe_iq4_d4_2b"]
+            for il in layers:
+                self.assertEqual(two_map[il][0].spec.name, "equil_sandrune_rot_iq4_nl" if not smap["components"][f"layer_{il:02d}_k"]["safe"] else "geom_equil_d4_2b")
+                self.assertEqual(two_map[il][1].spec.name, "equil_sandrune_rot_iq4_nl" if not smap["components"][f"layer_{il:02d}_v"]["safe"] else "geom_equil_d4_2b")
+            three_map = sched["selective_sens_safe_iq4_sph3_d4_2b"][1]
+            n_sph3 = sum(1 for il in layers for c in three_map[il] if c.spec.name == "geom_equil_rht_sph_3b")
+            self.assertGreaterEqual(n_sph3, 1)
+            self.assertGreaterEqual(sched["selective_sens_safe_iq4_sph3_d4_2b"][2]["tier_bpb"], two_meta["tier_bpb"])
+
+        # Standalone allocator: uniform slot weighting reproduces 18 x (72 + 34) + 18 x (34 + 34) = 87 B/slot -> 2.71875 bpb.
+        safety = {(il, r): qwen_smap["components"][f"layer_{il:02d}_{r}"]["safe"] for il in qwen_layers for r in ("k", "v")}
+        eff = lambda tiers: sum(SELECTIVE_D4_TIER_BYTES[t[0]][0] + SELECTIVE_D4_TIER_BYTES[t[1]][1] for t in tiers.values()) * 8.0 / (36 * 256.0)  # noqa: E731
+        two, upgraded_two = plan_selective_d4_tiers(safety, qwen_layers, effective_bpb=eff, budget_bpb=3.125)
+        self.assertEqual(upgraded_two, [])
+        self.assertAlmostEqual(eff(two), 2.71875, places=6)
+        with self.assertRaises(ValueError):
+            plan_selective_d4_tiers(safety, qwen_layers, effective_bpb=eff, budget_bpb=2.0)
+        three, upgraded_three = plan_selective_d4_tiers(safety, qwen_layers, effective_bpb=eff, budget_bpb=3.0, sensitivity={(il, r): qwen_smap["components"][f"layer_{il:02d}_{r}"]["delta_metric"] for il in qwen_layers for r in ("k", "v")}, three_tier=True)
+        self.assertTrue(upgraded_three and all(safety[(int(u[1:3]), u[4])] for u in upgraded_three))
+        self.assertLessEqual(eff(three), 3.125 + 1e-9)
+        self.assertGreater(eff(three), eff(two))
+        for il in qwen_layers:
+            for role in ("k", "v"):
+                self.assertEqual(three[il][_RI[role]], "iq4_nl" if not safety[(il, role)] else three[il][_RI[role]])
+                if safety[(il, role)]:
+                    self.assertIn(three[il][_RI[role]], ("d4_2b", "sph3"))
+                    self.assertEqual(two[il][_RI[role]], "d4_2b")
+
+    def test_export_skv_plan_selective_d4_2b_tiers(self) -> None:
+        from m3_geom_kv.export_skv import build_layout_from_args, compute_skv_effective_bpb, plan_selective_d4_2b_tiers
+        from m3_geom_kv.eval_m3 import compute_effective_model_bpb
+
+        qwen_layers = list(range(36))
+        q_smap_path = Path(__file__).resolve().parent / "results" / "wide_v1" / "sensitivity_map_qwen3.json"
+        qwen_smap = json.loads(q_smap_path.read_text()) if q_smap_path.is_file() else _qwen3_mirror_smap(qwen_layers)
+        layout = build_layout_from_args(36, None, n_head_kv=8, head_dim_k=128, head_dim_v=128)
+        tiers, by_seq, upgraded = plan_selective_d4_2b_tiers(layout, qwen_smap, eval_seq_lens=(4096, 8192, 16384), budget_bpb=3.125)
+        self.assertEqual(upgraded, [])
+        for il in qwen_layers:
+            self.assertEqual(tiers[il], ("d4_2b" if qwen_smap["components"][f"layer_{il:02d}_k"]["safe"] else "iq4_nl", "d4_2b" if qwen_smap["components"][f"layer_{il:02d}_v"]["safe"] else "iq4_nl"))
+        for st in by_seq.values():
+            self.assertAlmostEqual(st["effective_bpb"], 2.71875, places=3)
+            self.assertAlmostEqual(st["sandrune_padded_bpb"], 2.71875, places=3)
+        # Byte-identical native stand-in (sph2_kv = 34 B like d4_2b) reproduces the tier-name budget exactly.
+        native = {il: tuple(45 if tiers[il][_RI[r]] == "d4_2b" else 20 for r in ("k", "v")) for il in qwen_layers}
+        self.assertEqual(compute_skv_effective_bpb(layout, native, seq_lens=(4096, 8192, 16384)), by_seq)
+        with self.assertRaises(ValueError):
+            plan_selective_d4_2b_tiers(layout, qwen_smap, budget_bpb=2.5)
+        three, by_seq3, upgraded3 = plan_selective_d4_2b_tiers(layout, qwen_smap, budget_bpb=3.125, three_tier=True)
+        self.assertTrue(upgraded3)
+        for st in by_seq3.values():
+            self.assertLessEqual(st["effective_bpb"], 3.125 + 1e-6)
+            self.assertLessEqual(st["sandrune_padded_bpb"], 3.125 + 1e-6)
+            self.assertGreater(st["effective_bpb"], 2.71875)
+        for il in qwen_layers:
+            for role in ("k", "v"):
+                tier = three[il][_RI[role]]
+                if not qwen_smap["components"][f"layer_{il:02d}_{role}"]["safe"]:
+                    self.assertEqual(tier, "iq4_nl")
+                else:
+                    self.assertIn(tier, ("d4_2b", "sph3_kv"))
+
+        # LFM3 hybrid layout (sliding=256) with the real map when present: protection still fits <= 3.125 bpb (exact 3.105 at 16K).
+        lfm_layers = [2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22]
+        l_smap_path = Path(__file__).resolve().parent / "results" / "wide_v1" / "sensitivity_map_lfm3.json"
+        lfm_smap = json.loads(l_smap_path.read_text()) if l_smap_path.is_file() else _lfm3_mirror_smap(lfm_layers)
+        llayout = build_layout_from_args(24, lfm_layers, n_head_kv=4, head_dim_k=128, head_dim_v=128)
+        ltiers, lby_seq, _ = plan_selective_d4_2b_tiers(llayout, lfm_smap, sliding_layers={4, 8, 12, 16, 20}, sliding_window=256, eval_seq_lens=(4096, 8192, 16384), budget_bpb=3.125)
+        for il in lfm_layers:
+            for role in ("k", "v"):
+                self.assertEqual(ltiers[il][_RI[role]], "iq4_nl" if not lfm_smap["components"][f"layer_{il:02d}_{role}"]["safe"] else "d4_2b")
+        for st in lby_seq.values():
+            self.assertLessEqual(st["effective_bpb"], 3.125 + 1e-6)
+            self.assertLessEqual(st["sandrune_padded_bpb"], 3.125 + 1e-6)
+
+        # Cross-check: eval_m3 slot accounting and the stdlib SKVP planner agree byte-for-byte on the Qwen3 (no-SWA) plan.
+        tier_codec = {"iq4_nl": build_codec("equil_sandrune_rot_iq4_nl"), "sph3_kv": build_codec("geom_equil_rht_sph_3b"), "d4_2b": build_codec("geom_equil_d4_2b")}
+        cmap = {il: (tier_codec[three[il][0]], tier_codec[three[il][1]]) for il in qwen_layers}
+        for sl in (4096, 8192, 16384):
+            em = compute_effective_model_bpb(cmap, qwen_layers, set(), sl, sliding_window=None)
+            self.assertEqual(em["effective_bpb"], by_seq3[str(sl)]["effective_bpb"])
+            self.assertEqual(em["sandrune_padded_bpb"], by_seq3[str(sl)]["sandrune_padded_bpb"])
+
+    def test_simulated_multilayer_niah_rescue_and_quality_gate(self) -> None:
+        import copy
+
+        from m3_geom_kv.law23_rescue import NiahConfig, load_measured_qwen3, rescue_schedules, selective_d4_quality_gate, simulate_multilayer_niah
+
+        measured = load_measured_qwen3(_rescue_results_dir())
+        schedules = rescue_schedules(measured)
+        self.assertEqual(len(schedules["selective_sens_safe_iq4_d4_2b"]), 36)
+        for il in range(36):
+            k_safe = measured.safety[(il, "k")]
+            self.assertEqual(schedules["selective_sens_safe_iq4_d4_2b"][il][0], "d4_2b" if k_safe else "iq4_nl")
+            self.assertEqual(schedules["selective_sens_safe_iq4_d4_2b"][il][1], "d4_2b")
+        niah = simulate_multilayer_niah(NiahConfig(seq_len=1024, n_needles=10, n_queries=2), measured, schedules)
+        s = niah["schedules"]
+        self.assertEqual(len(niah["critical_layers"]), 18)
+        self.assertEqual(s["identity"]["needle_top1_critical"], 10)
+        self.assertEqual(s["identity"]["critical_layer_misses"], 0)
+        self.assertGreaterEqual(s["equil_iq4_nl"]["needle_top1_critical"], 9)
+        sel = s["selective_sens_safe_iq4_d4_2b"]
+        uni = s["uniform_geom_equil_d4_2b"]
+        iso = s["uniform_geom_equil_rht_sph_2b"]
+        self.assertGreaterEqual(sel["needle_top1_critical"], 8, f"selective retrieval {sel['needle_top1_critical']}/10 (uniform D4 {uni['needle_top1_critical']}/10)")
+        self.assertLess(uni["needle_top1_critical"], 8, f"uniform D4-2b must collapse on the simulated chain (got {uni['needle_top1_critical']}/10)")
+        self.assertLessEqual(iso["needle_top1_critical"], uni["needle_top1_critical"])
+        self.assertLess(sel["attn_kl_critical_mean"], 0.1 * uni["attn_kl_critical_mean"])
+        self.assertLess(sel["attn_kl_mean"], uni["attn_kl_mean"])
+        self.assertLess(abs(sel["needle_score_critical_mean"] - sel["reference_needle_score"]), 0.1)
+        self.assertGreater(sel["needle_score_critical_mean"], uni["needle_score_critical_mean"] + 0.2)
+        self.assertLess(sel["logit_rmse_critical_mean"], 0.5 * uni["logit_rmse_critical_mean"])
+        # Iso-bpb safe-slice dominance: D4-2b beats scalar SPH2 on safe=true Key slices inside the same simulation.
+        self.assertGreater(sel["cosine_safe_k_mean"], iso["cosine_safe_k_mean"])
+        self.assertLess(sel["mse_safe_k_mean"], iso["mse_safe_k_mean"])
+        self.assertLessEqual(niah["effective_bpb"]["selective_sens_safe_iq4_d4_2b"], 3.125)
+        self.assertAlmostEqual(niah["effective_bpb"]["uniform_geom_equil_d4_2b"], 2.125)
+        self.assertEqual(niah["effective_bpb"]["uniform_geom_equil_rht_sph_2b"], 2.125)
+        gate = selective_d4_quality_gate(niah)
+        self.assertTrue(gate["passed"], gate["abort_reason"])
+        self.assertTrue(gate["uniform_d4_2b_abort"])
+
+        # Fail-closed early abort: a degraded selective arm (retrieval < 8/10) or a leaked unsafe slice must trip the gate.
+        bad = copy.deepcopy(niah)
+        bad["schedules"]["selective_sens_safe_iq4_d4_2b"]["needle_top1_critical"] = 3
+        gate_bad = selective_d4_quality_gate(bad)
+        self.assertFalse(gate_bad["passed"])
+        self.assertIn("selective_retrieval_ge_min", gate_bad["abort_reason"])
+        bad2 = copy.deepcopy(niah)
+        crit0 = str(niah["critical_layers"][0])
+        bad2["schedules"]["selective_sens_safe_iq4_d4_2b"]["layer_logit_rmse"][crit0] = uni["layer_logit_rmse"][crit0] + 1.0
+        self.assertIn("protected_critical_slices_never_worse_than_uniform", selective_d4_quality_gate(bad2)["abort_reason"])
+        bad3 = copy.deepcopy(niah)
+        bad3["schedules"]["uniform_geom_equil_d4_2b"]["needle_top1_critical"] = 10
+        self.assertFalse(selective_d4_quality_gate(bad3)["checks"]["uniform_d4_2b_collapsed"])
