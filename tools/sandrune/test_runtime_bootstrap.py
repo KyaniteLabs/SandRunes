@@ -42,6 +42,13 @@ def _make_runtime_tar(dest: pathlib.Path, *, version: str = "v0.10.3", include_e
 
 
 class TestRuntimeBootstrap(unittest.TestCase):
+    def test_pinned_v100_digests_are_valid_hex(self) -> None:
+        table = rb.PINNED_DIGESTS["v1.0.0"]
+        self.assertEqual(len(table), 9)
+        for target, digest in table.items():
+            self.assertEqual(len(digest), 64, target)
+            int(digest, 16)
+
     def test_pinned_v0103_digests_are_valid_hex(self) -> None:
         table = rb.PINNED_DIGESTS["v0.10.3"]
         self.assertEqual(len(table), 9)
@@ -136,7 +143,7 @@ class TestRuntimeBootstrap(unittest.TestCase):
         self.assertTrue(res["url"].startswith("https://github.com/KyaniteLabs/SandRunes/releases/download/v0.10.3/"))
         self.assertIn("cuda", json.dumps(rb.PINNED_DIGESTS))
         with mock.patch("urllib.request.urlopen", side_effect=AssertionError("dry_run must not touch network")):
-            unpinned = rb.download_and_install(version="v1.0.0", os_name="linux", arch="x86_64", backend="cuda", dry_run=True)
+            unpinned = rb.download_and_install(version="v9.9.9", os_name="linux", arch="x86_64", backend="cuda", dry_run=True)
         self.assertTrue(unpinned["ok"])
         self.assertIsNone(unpinned["sha256"])
         self.assertEqual(unpinned["sha256_source"], "release-sha256sums")
@@ -144,12 +151,12 @@ class TestRuntimeBootstrap(unittest.TestCase):
     def test_unpinned_release_fetches_and_verifies_sha256sums(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
-            tar_path = root / "runtime-v1.tar.gz"
-            good_sha = _make_runtime_tar(tar_path, version="v1.0.0")
+            tar_path = root / "runtime-v9.tar.gz"
+            good_sha = _make_runtime_tar(tar_path, version="v9.9.9")
             payload = tar_path.read_bytes()
-            filename = "sandrunes-v1.0.0-linux-x86_64-cuda.tar.gz"
-            sums_url = "https://github.com/KyaniteLabs/SandRunes/releases/download/v1.0.0/SHA256SUMS.txt"
-            dl_url = f"https://github.com/KyaniteLabs/SandRunes/releases/download/v1.0.0/{filename}"
+            filename = "sandrunes-v9.9.9-linux-x86_64-cuda.tar.gz"
+            sums_url = "https://github.com/KyaniteLabs/SandRunes/releases/download/v9.9.9/SHA256SUMS.txt"
+            dl_url = f"https://github.com/KyaniteLabs/SandRunes/releases/download/v9.9.9/{filename}"
 
             class _FakeResp(io.BytesIO):
                 def __enter__(self) -> "_FakeResp":
@@ -168,7 +175,7 @@ class TestRuntimeBootstrap(unittest.TestCase):
                     raise AssertionError(f"unexpected url: {url}")
                 return _open
 
-            kw = dict(version="v1.0.0", os_name="linux", arch="x86_64", backend="cuda")
+            kw = dict(version="v9.9.9", os_name="linux", arch="x86_64", backend="cuda")
             with mock.patch("urllib.request.urlopen", side_effect=make_opener(f"{good_sha}  {filename}\n")):
                 res = rb.download_and_install(**kw, cache_dir=root / "ok")
             self.assertTrue(res["ok"])

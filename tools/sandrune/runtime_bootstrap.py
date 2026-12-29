@@ -31,8 +31,19 @@ DEFAULT_REPO = "KyaniteLabs/SandRunes"
 DEFAULT_VERSION = "v1.0.0"
 VALID_BACKENDS = ("auto", "metal", "cuda", "rocm", "vulkan", "cpu")
 
-# Verified against SHA256SUMS.txt from the public v0.10.3 GitHub Release.
+# Verified against SHA256SUMS.txt from the public v1.0.0 and v0.10.3 GitHub Releases.
 PINNED_DIGESTS: dict[str, dict[str, str]] = {
+    "v1.0.0": {
+        "macos-arm64-metal": "9728f3bb688407250883c6d3af9ff4b2f3c70ed831dde86de2cf2d451373efe3",
+        "linux-x86_64-cuda": "9d5aa6c0d03251ca50c65a0c8eefd74ff6378ea0f2e68cab8c8a16aa38db5b6f",
+        "linux-x86_64-rocm": "978fd9f657f381a89ce520295b030b0fd9d6f179c7916b54059ae0aca4f5aa75",
+        "linux-x86_64-vulkan": "3a82f70b25fe3b4d11dfb297a560d17fc83a8fa26fa06534acc4a6f77498d901",
+        "linux-x86_64-cpu": "233c211afedc2f1836c0c520690c6186d42cbae651eca81897730237a23c8a20",
+        "linux-arm64-vulkan": "40289cf8a3241d5115c4134a02696425ae6ad2e49508930f34a9d89f5d7b9d85",
+        "linux-arm64-cpu": "750afe7c3456578c25ff82089c9816ae3d63f972a9d59f7b4c99fc92dd01916f",
+        "windows-x64-vulkan": "be32c94ae9053b484d580654ca9cd22c10c0792e216dec78ec3faad9e9cc13da",
+        "windows-arm64-cpu": "9fc62b7179cab09f8532cad9c474fb9054b613018353b11cd73e512302b7a415",
+    },
     "v0.10.3": {
         "macos-arm64-metal": "cc7fc81204a3993fbcf333acfc51a15a9c71017126f309b08e00911a6a6a7e0f",
         "linux-x86_64-cuda": "5d224e1899c2b7d17f34398b9db103619bc68315e9bd7e350f674096d65cd99f",
@@ -46,7 +57,7 @@ PINNED_DIGESTS: dict[str, dict[str, str]] = {
     },
 }
 
-SUPPORTED_TARGETS: tuple[str, ...] = tuple(sorted(PINNED_DIGESTS["v0.10.3"]))
+SUPPORTED_TARGETS: tuple[str, ...] = tuple(sorted(PINNED_DIGESTS["v1.0.0"]))
 
 REQUIRED_BINARIES_UNIX = ("llama-server", "llama-cli", "llama-quantize", "ggml-rpc-server")
 REQUIRED_BINARIES_WIN = ("llama-server.exe", "llama-cli.exe", "llama-quantize.exe", "ggml-rpc-server.exe")
