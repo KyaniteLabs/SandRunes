@@ -146,7 +146,7 @@ const bool XE2 = DEVICE_ARCH == VK_ARCH_INTEL_XE2;
 #ifdef MUL_MAT_ID
 const uint BK_STEP = 2;
 #else
-const uint BK_STEP = XE2 ? 2 : 4;
+const uint BK_STEP = (XE2 || DEVICE_ARCH == VK_ARCH_AMD_RDNA3) ? 2 : 4;
 #endif
 #define GROUP_A_BUDGET (16u * 1024u * 1024u)
 
