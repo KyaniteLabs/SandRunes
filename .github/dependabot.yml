@@ -5,13 +5,31 @@ updates:
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
+    groups:
+      github-actions-weekly:
+        patterns:
+          - "*"
   - package-ecosystem: "gradle"
     directory: "/mobile/android"
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
+    groups:
+      gradle-weekly:
+        patterns:
+          - "*"
+    # Keep Kotlin Compose plugin locked to AGP and Compose BOM until coordinated upgrades.
+    ignore:
+      - dependency-name: "org.jetbrains.kotlin.plugin.compose"
+        update-types:
+          - "version-update:semver-minor"
+          - "version-update:semver-major"
   - package-ecosystem: "npm"
     directory: "/sdk/typescript"
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
+    groups:
+      npm-weekly:
+        patterns:
+          - "*"

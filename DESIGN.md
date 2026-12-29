@@ -5,7 +5,7 @@
 - **Last refreshed:** 2026-12-21
 - **Primary product surfaces:** Standalone Public Website (`sandrunes-site/`), Local Web GUI (`tools/sandrune/ui_assets/index.html`, `tools/sandrune/ui_server.py`), Terminal TUI (`tools/sandrune/sandrune-tui`), Omarchy Waybar HUD (`tools/sandrune/omarchy/waybar-sandrune.css`), Android Jetpack Compose (`mobile/android/kotlin/tech/kyanitelabs/sandrune/ui/`), iOS/iPadOS SwiftUI (`mobile/ios/Sources/SandruneKit/UI/`).
 - **Canonical visual & token specification:** [`DESIGN-SYSTEM.md`](DESIGN-SYSTEM.md) (v6.2, "Pale Silica Dunes & Kyanite Photolithography" -- unified Website + App Workspace contract)
-- **Competitive audit baseline:** [`docs/sandrune/V1-UI-COMPETITIVE-AUDIT.md`](docs/sandrune/V1-UI-COMPETITIVE-AUDIT.md)
+- **Competitive audit baseline:** [`docs/sandrune/archive/V1-UI-COMPETITIVE-AUDIT.md`](docs/sandrune/archive/V1-UI-COMPETITIVE-AUDIT.md)
 - **Evidence reviewed:** Standalone v6.2 Website (`sandrunes-site`), v6.2 alpha app ports across Web/TUI/Waybar/Android/iOS, live `@kyanitelabs/tastecheck@2.0.1` audits, and live competitive inspection across LM Studio, Ollama, Jan, Msty, Open WebUI, `llama-server` Svelte UI, PocketPal AI, Locally AI, Private LLM, Exo Labs, vLLM, Zed, and Teenage Engineering.
 
 ## Brand

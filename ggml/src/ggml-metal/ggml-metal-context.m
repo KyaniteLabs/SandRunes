@@ -58,6 +58,7 @@ struct ggml_metal {
     int cb_start[GGML_METAL_MAX_COMMAND_BUFFERS + 1];
 
     struct ggml_cgraph * gf;
+    struct ggml_metal_fusion_gdn_cache * gdn_cache;
 
     // the callback given to the thread pool
     void (^encode_async)(size_t ith);
@@ -499,6 +500,8 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
 
     @autoreleasepool {
         ctx->gf = gf;
+        struct ggml_metal_fusion_gdn_cache * gdn_cache = ggml_metal_fusion_gdn_cache_init(gf);
+        ctx->gdn_cache = gdn_cache;
 
         // the main thread encodes [0, cb_start[0]) and the extra command buffer i encodes [cb_start[i], cb_start[i + 1])
         // a fusion cannot span two command buffers, so each boundary moves to the end of the fusable group it falls
@@ -511,7 +514,7 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
             for (int cb_idx = 0; cb_idx < n_cb; ++cb_idx) {
                 const int target = MIN(n_main + cb_idx*n_per_cb, gf->n_nodes);
                 while (i < target) {
-                    i += ggml_metal_fusion_max(gf, i);
+                    i += ggml_metal_fusion_max_ext(gf, i, gdn_cache);
                 }
                 ctx->cb_start[cb_idx] = MIN(i, gf->n_nodes);
             }
@@ -573,7 +576,7 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
                 // a fusion cannot span two command buffers, so a chunk ends at the end of a fusable group
                 int i1 = i0;
                 while (i1 < MIN(i0 + n_nodes_chunk, gf->n_nodes)) {
-                    i1 += ggml_metal_fusion_max(gf, i1);
+                    i1 += ggml_metal_fusion_max_ext(gf, i1, gdn_cache);
                 }
                 i1 = MIN(i1, gf->n_nodes);
 
@@ -583,6 +586,7 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
 
                 ggml_metal_op_t ctx_op = ggml_metal_op_init(ctx->dev, cmd_buf, gf, ctx->finfo, i0, i1,
                         ctx->use_concurrency, false, ctx->debug_graph);
+                ggml_metal_op_set_gdn_cache(ctx_op, gdn_cache);
 
                 for (int idx = 0; idx < ggml_metal_op_n_nodes(ctx_op); ++idx) {
                     const int res = ggml_metal_op_encode(ctx_op, idx);
@@ -605,6 +609,8 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
                 i0 = i1;
             }
 
+            ctx->gdn_cache = NULL;
+            ggml_metal_fusion_gdn_cache_free(gdn_cache);
             return GGML_STATUS_SUCCESS;
         }
 
@@ -650,6 +656,9 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
         }
 
         dispatch_apply(n_cb, ctx->d_queue, ctx->encode_async);
+
+        ctx->gdn_cache = NULL;
+        ggml_metal_fusion_gdn_cache_free(gdn_cache);
 
         // for debugging: block until graph is computed
         //[ctx->cmd_buf_last waitUntilCompleted];
@@ -815,6 +824,7 @@ void ggml_metal_set_n_cb(ggml_metal_t ctx, int n_cb) {
             ctx->use_concurrency,
             ctx->capture_compute == 0,
             ctx->debug_graph);
+        ggml_metal_op_set_gdn_cache(ctx_op, ctx->gdn_cache);
 
         for (int idx = 0; idx < ggml_metal_op_n_nodes(ctx_op); ++idx) {
             const int res = ggml_metal_op_encode(ctx_op, idx);

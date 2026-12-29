@@ -371,6 +371,7 @@ extern "C" {
         // optional explicit paths replacing ambient env vars (NULL = fallback to env)
         const char * engram_path;       // nonempty: require explicit attached runtime on LFM2MoE/MiniCPM5MoE; null/empty: legacy env fallback
         const char * loop_adapter_path; // overrides LFM2_LOOP_ADAPTER / MINICPM5_LOOP_ADAPTER
+        const char * dory2_kv_mode;     // overrides SANDRUNE_DORY2_KV_MODE / GGUF mode ("last_loop" or "per_loop")
 
         // bounded direct-I/O LRU cache cap in bytes for TENSOR_READ_LAZY PLE tables
         // (default: 64 MiB; 0 = legacy unbounded mmap)

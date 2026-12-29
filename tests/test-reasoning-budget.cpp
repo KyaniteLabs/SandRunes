@@ -350,6 +350,58 @@ static void test_reasoning_budget_end_match() {
     fprintf(stderr, "  Test 'matched end sequence' passed\n");
 }
 
+static void test_reasoning_budget_zero_and_forced_no_loop() {
+    const std::vector<llama_tokens> start = {{11}};
+    const std::vector<llama_tokens> end   = {{13}};
+    const llama_tokens forced = {13};
+
+    // (a) IDLE with budget=0 suppresses 1-token start tag 11 so content token 12 wins.
+    {
+        auto * sampler = common_reasoning_budget_init(nullptr, start, end, forced, 0, REASONING_BUDGET_IDLE);
+        GGML_ASSERT(common_reasoning_budget_active(sampler));
+        llama_token_data cands[] = {{11, 5.0f, 0.0f}, {12, 1.0f, 0.0f}, {13, 0.5f, 0.0f}};
+        llama_token_data_array arr = {cands, 3, -1, false};
+        llama_sampler_apply(sampler, &arr);
+        GGML_ASSERT(!std::isfinite(cands[0].logit) && cands[0].logit < 0.0f);
+        GGML_ASSERT(std::isfinite(cands[1].logit));
+        llama_sampler_free(sampler);
+    }
+
+    // (b) After FORCING -> DONE (forced_once=true), DONE suppresses 11 and does not re-arm.
+    {
+        auto * sampler = common_reasoning_budget_init(nullptr, start, end, forced, 1, REASONING_BUDGET_IDLE);
+        GGML_ASSERT(!common_reasoning_budget_active(sampler));
+        llama_sampler_accept(sampler, 11); // COUNTING rem=1
+        llama_sampler_accept(sampler, 50); // rem=0 -> FORCING (forced_once=true)
+        GGML_ASSERT(common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_FORCING);
+        llama_sampler_accept(sampler, 13); // DONE
+        GGML_ASSERT(common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_DONE);
+        GGML_ASSERT(common_reasoning_budget_active(sampler));
+        llama_token_data cands[] = {{11, 5.0f, 0.0f}, {12, 1.0f, 0.0f}};
+        llama_token_data_array arr = {cands, 2, -1, false};
+        llama_sampler_apply(sampler, &arr);
+        GGML_ASSERT(!std::isfinite(cands[0].logit) && cands[0].logit < 0.0f);
+        GGML_ASSERT(std::isfinite(cands[1].logit));
+        llama_sampler_accept(sampler, 11); // must NOT re-arm
+        GGML_ASSERT(common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_DONE);
+        llama_sampler_free(sampler);
+    }
+
+    // (c) Natural close with positive budget stays inactive and still re-arms.
+    {
+        auto * sampler = common_reasoning_budget_init(nullptr, start, end, forced, 2, REASONING_BUDGET_IDLE);
+        llama_sampler_accept(sampler, 11); // COUNTING rem=2
+        llama_sampler_accept(sampler, 13); // natural end -> DONE (forced_once=false)
+        GGML_ASSERT(!common_reasoning_budget_active(sampler));
+        llama_sampler_accept(sampler, 11); // re-arms cleanly
+        GGML_ASSERT(common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_COUNTING);
+        llama_sampler_free(sampler);
+    }
+
+    GGML_ASSERT(!common_reasoning_budget_active(nullptr));
+    fprintf(stderr, "  Test 'zero/forced no-loop suppression' passed\n");
+}
+
 // UTF-8 boundary detection unit test
 // Tests common_utf8_is_complete() from reasoning-budget.h
 static void test_utf8_boundary_detection() {
@@ -511,8 +563,9 @@ int main(void) {
     test_reasoning_budget_clone_mid_forcing();
     test_reasoning_budget_force_manual();
     test_reasoning_budget_end_match();
+    test_reasoning_budget_zero_and_forced_no_loop();
 
-    printf("OK (12 tests passed)\n");
+    printf("OK (13 tests passed)\n");
 
     printf("Testing UTF-8 boundary detection... ");
     test_utf8_boundary_detection();

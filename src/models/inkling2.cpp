@@ -1,6 +1,21 @@
 #include "models.h"
 #include "../llama-memory-hybrid-iswa.h"
 
+#include <cstring>
+
+static bool inkling2_tensor_on_cuda(const ggml_tensor * t) {
+    const ggml_tensor * base = (t && t->view_src) ? t->view_src : t;
+    if (!base || !base->buffer) {
+        return false;
+    }
+    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(base->buffer);
+    if (!buft || ggml_backend_buft_is_host(buft)) {
+        return false;
+    }
+    const char * name = ggml_backend_buft_name(buft);
+    return name && std::strncmp(name, "CUDA", 4) == 0;
+}
+
 void llama_model_inkling2::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
     ml.get_key(LLM_KV_ATTENTION_QK_CLIP,           hparams.f_qk_clip);
@@ -201,7 +216,9 @@ ggml_tensor * llama_model_inkling2::graph::mix(const std::vector<ggml_tensor *> 
 
     ggml_tensor * scores = ggml_mul_mat(ctx0, states, queries);
     scores = ggml_soft_max_ext(ctx0, scores, nullptr, 1.0f/sqrtf(n_embd), 0.0f);
-    ggml_build_forward_expand(gf, scores);
+    if (!inkling2_tensor_on_cuda(query)) {
+        ggml_build_forward_expand(gf, scores);
+    }
 
     // without OUT_PROD, the weighted sum is a mul_mat over a transposed copy of states
     if (!cparams.fused_out_prod) {
@@ -286,13 +303,19 @@ ggml_tensor * llama_model_inkling2::graph::control(ggml_tensor * cur, ggml_tenso
     gate = ggml_reshape_2d(ctx0, ggml_rms_norm(ctx0, gate, 1e-6f), 2*n_embd, n_tokens);
     gate = build_lora_mm(loop.ctrl_down[ctrl], gate);
 
-    ggml_tensor * gain_raw   = build_lora_mm(loop.ctrl_gain[ctrl],   gate);
-    ggml_tensor * forget_raw = build_lora_mm(loop.ctrl_forget[ctrl], gate);
-    ggml_build_forward_expand(gf, gain_raw);
-    ggml_build_forward_expand(gf, forget_raw);
-
-    ggml_tensor * forget = ggml_tanh(ctx0, forget_raw);
-    ggml_tensor * gain   = ggml_tanh(ctx0, gain_raw);
+    ggml_tensor * gain = nullptr;
+    ggml_tensor * forget = nullptr;
+    if (inkling2_tensor_on_cuda(loop.ctrl_gain[ctrl])) {
+        gain   = ggml_tanh(ctx0, build_lora_mm(loop.ctrl_gain[ctrl],   gate));
+        forget = ggml_tanh(ctx0, build_lora_mm(loop.ctrl_forget[ctrl], gate));
+    } else {
+        ggml_tensor * gain_raw   = build_lora_mm(loop.ctrl_gain[ctrl],   gate);
+        ggml_tensor * forget_raw = build_lora_mm(loop.ctrl_forget[ctrl], gate);
+        ggml_build_forward_expand(gf, gain_raw);
+        ggml_build_forward_expand(gf, forget_raw);
+        forget = ggml_tanh(ctx0, forget_raw);
+        gain   = ggml_tanh(ctx0, gain_raw);
+    }
 
     return ggml_add(ctx0, ggml_sub(ctx0, cur, ggml_mul(ctx0, forget, cur)), ggml_mul(ctx0, gain, message));
 }
@@ -396,19 +419,36 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         cb(Vcur, "Vcur", il);
         cb(Rcur, "Rcur", il);
 
-        ggml_tensor * sinks = build_lora_mm(layer.attn_sink_proj, inputs[0]);
+        ggml_tensor * bias = nullptr;
+        if (inkling2_tensor_on_cuda(layer.attn_sink_proj)) {
+            ggml_tensor * sinks = ggml_reshape_3d(ctx0, build_lora_mm(layer.attn_sink_proj, inputs[0]), 1, n_head, n_tokens);
 
-        ggml_tensor * bias = ggml_mul_mat(ctx0, ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0), Rcur);
+            // Rcur and the sinks first, so PAD, MUL_MAT, and SUB stay consecutive for CUDA fusion
+            ggml_build_forward_expand(gf, Rcur);
+            ggml_build_forward_expand(gf, sinks);
 
-        // the sink logit t is per query: exp(s - t)/(1 + sum(exp(s - t))) = exp(s)/(exp(t) + sum(exp(s))), with a zero sink
-        bias = ggml_sub(ctx0, bias, ggml_reshape_3d(ctx0, sinks, 1, n_head, n_tokens));
+            bias = ggml_mul_mat(ctx0, ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0), Rcur);
+
+            // the sink logit t is per query: exp(s - t)/(1 + sum(exp(s - t))) = exp(s)/(exp(t) + sum(exp(s))), with a zero sink
+            bias = ggml_sub(ctx0, bias, sinks);
+
+            // before KV stores, so attention stays with its KV cache under partial offload
+            ggml_build_forward_expand(gf, bias);
+        } else {
+            ggml_tensor * sinks = build_lora_mm(layer.attn_sink_proj, inputs[0]);
+
+            bias = ggml_mul_mat(ctx0, ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0), Rcur);
+
+            // the sink logit t is per query: exp(s - t)/(1 + sum(exp(s - t))) = exp(s)/(exp(t) + sum(exp(s))), with a zero sink
+            bias = ggml_sub(ctx0, bias, ggml_reshape_3d(ctx0, sinks, 1, n_head, n_tokens));
+        }
 
         // one zero tensor per head count for the whole graph
         ggml_tensor *& zero = zero_sinks[n_head];
         if (!zero) {
             zero = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_head), 0.0f);
         }
-        sinks = zero;
+        ggml_tensor * sinks = zero;
 
         cur = build_attn(inp,
                 nullptr, nullptr,

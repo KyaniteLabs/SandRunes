@@ -356,6 +356,15 @@ server_tokens process_mtmd_chat_prompt(
         const mtmd_helper_init_opt & init_opt,
         bool is_placeholder = false);
 
+// segment-aware chat prompt tokenization: user input parts keep parse_special=false
+server_tokens tokenize_chat_prompt(
+        const llama_vocab * vocab,
+        mtmd_context * mctx,
+        const common_chat_session & session,
+        const std::vector<raw_buffer> & files,
+        const mtmd_helper_init_opt & init_opt,
+        bool is_placeholder = false);
+
 // decode one media url (http/file/data-uri) into out_files; throws on failure
 void handle_media(std::vector<raw_buffer> & out_files, const std::string & url, const std::string & media_path, bool allow_private_urls);
 

@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -310,9 +311,12 @@ std::vector<float> decode_partitioned_logits(
     return std::vector<float>(logits, logits + k_n_vocab);
 }
 
-void run_parity_for_mode(const char * cache_mode, bool cpu_only) {
+void run_parity_for_mode(const char * cache_mode, bool cpu_only, int n_max = 3) {
     const bool is_last_loop = (std::strcmp(cache_mode, "last_loop") == 0);
-    const std::string tag = std::string(cache_mode) + (cpu_only ? "/cpu" : "/default");
+    // On Ampere+ CUDA (mmvf.cu), F32 matmul uses IEEE FP32 MMVF for ne11 <= 3
+    // (1-token RECORD_DRAFT and k=2 verify) and TF32 MMF for ne11 >= 4 (k=3 verify).
+    const float cross_batch_tol = (cpu_only || n_max <= 2) ? 1e-4f : 1e-2f;
+    const std::string tag = std::string(cache_mode) + (cpu_only ? "/cpu" : "/default") + "/k" + std::to_string(n_max);
     auto gguf = build_dory2_gguf(4, cache_mode);
     auto model_ref = make_model(gguf.get(), cpu_only, 42u);
     auto model_spec = make_model(gguf.get(), cpu_only, 42u);
@@ -331,7 +335,7 @@ void run_parity_for_mode(const char * cache_mode, bool cpu_only) {
 
     common_params_speculative sparams;
     sparams.types = { COMMON_SPECULATIVE_TYPE_DRAFT_LOOP };
-    sparams.draft.n_max = 3;
+    sparams.draft.n_max = n_max;
     sparams.draft.n_min = 1;
     sparams.draft.p_min = 0.0f;
     sparams.draft.p_cum_min = 0.0f;
@@ -427,7 +431,7 @@ void run_parity_for_mode(const char * cache_mode, bool cpu_only) {
             llama_tokens draft;
             auto & dp = common_speculative_get_draft_params(spec.get(), 0);
             dp.drafting = true;
-            dp.n_max = std::min(3, n_gen - static_cast<int>(generated.size()));
+            dp.n_max = std::min(n_max, n_gen - static_cast<int>(generated.size()));
             dp.pos0 = pos_anchor;
             dp.id_last = id_anchor;
             dp.prompt = &spec_seq;
@@ -549,7 +553,7 @@ void run_parity_for_mode(const char * cache_mode, bool cpu_only) {
     } else {
         check_true(spec_seq == ref_seq, ("greedy token parity " + tag).c_str());
     }
-    check_true(worst_diff < 1e-4f, ("logit max_abs_diff < 1e-4 " + tag).c_str());
+    check_true(worst_diff < cross_batch_tol, ("logit max_abs_diff < cross_batch_tol " + tag).c_str());
     const uint64_t skips = llama_dory2_get_input_block_skips(ctx_tgt.get());
     check_true(skips > 0, ("input block skips > 0 " + tag).c_str());
 
@@ -580,7 +584,7 @@ void run_parity_for_mode(const char * cache_mode, bool cpu_only) {
         llama_tokens draft;
         auto & dp = common_speculative_get_draft_params(spec.get(), 0);
         dp.drafting = true;
-        dp.n_max = 3;
+        dp.n_max = n_max;
         dp.pos0 = static_cast<llama_pos>(prompt.size());
         dp.id_last = 2;
         dp.prompt = &prompt;
@@ -634,7 +638,7 @@ void run_parity_for_mode(const char * cache_mode, bool cpu_only) {
         llama_tokens draft;
         auto & dp = common_speculative_get_draft_params(spec.get(), 0);
         dp.drafting = true;
-        dp.n_max = 3;
+        dp.n_max = n_max;
         dp.pos0 = static_cast<llama_pos>(prompt.size());
         dp.id_last = 2;
         dp.prompt = &prompt;
@@ -666,7 +670,7 @@ void run_parity_for_mode(const char * cache_mode, bool cpu_only) {
         const float * got_lg = llama_get_logits_ith(ctx_tgt.get(), 0);
         const float * ref_lg = llama_get_logits_ith(ctx_ref.get(), 0);
         const float d = max_abs_diff(got_lg, ref_lg, k_n_vocab);
-        check_true(d < 1e-4f, ("no-rollback 100%-accept GDN state parity " + tag).c_str());
+        check_true(d < cross_batch_tol, ("no-rollback 100%-accept GDN state parity " + tag).c_str());
     }
 }
 
@@ -731,6 +735,158 @@ void run_fail_closed_checks() {
             "accept SANDRUNE_LOOP_DRAFT=1 and K=2");
 }
 
+struct EnvGuard {
+    std::string name;
+    bool had_prev = false;
+    std::string prev;
+
+    EnvGuard(const char * key, const char * val) : name(key) {
+        if (const char * old = std::getenv(key)) {
+            had_prev = true;
+            prev = old;
+        }
+        set(val);
+    }
+
+    ~EnvGuard() {
+        set(had_prev ? prev.c_str() : nullptr);
+    }
+
+    void set(const char * val) const {
+#ifdef _WIN32
+        _putenv_s(name.c_str(), val ? val : "");
+#else
+        if (val) {
+            setenv(name.c_str(), val, 1);
+        } else {
+            unsetenv(name.c_str());
+        }
+#endif
+    }
+};
+
+llama_model_ptr make_model_with_kv_mode(gguf_context * gguf_ctx, const char * kv_mode, uint32_t seed) {
+    llama_model_params mp = llama_model_default_params();
+    ggml_backend_dev_t devs[1] = { nullptr };
+    mp.devices = devs;
+    mp.n_gpu_layers = 0;
+    mp.dory2_kv_mode = kv_mode;
+    return llama_model_ptr(llama_model_init_from_user(gguf_ctx, fill_tensor_data, &seed, mp));
+}
+
+llama_context_ptr make_tgt_ctx_loops(llama_model * model, uint32_t active_loops) {
+    llama_context_params cp = llama_context_default_params();
+    cp.n_ctx = 128;
+    cp.n_batch = 64;
+    cp.n_ubatch = 64;
+    cp.n_threads = 2;
+    cp.n_threads_batch = 2;
+    cp.type_k = GGML_TYPE_F32;
+    cp.type_v = GGML_TYPE_F32;
+    cp.dory2_active_loops = active_loops;
+    return llama_context_ptr(llama_init_from_model(model, cp));
+}
+
+void run_dory2_runtime_flag_checks() {
+    auto gguf_2 = build_dory2_gguf(2, "per_loop");
+    auto gguf_4 = build_dory2_gguf(4, "per_loop");
+    auto m2 = make_model(gguf_2.get(), true, 11u);
+    auto m4 = make_model(gguf_4.get(), true, 13u);
+    check_true(m2 != nullptr && m4 != nullptr, "load 2-loop and 4-loop models for runtime flag checks");
+    if (!m2 || !m4) {
+        return;
+    }
+
+    // Direct param bounds checks (> 4 and > n_loops).
+    check_true(make_tgt_ctx_loops(m4.get(), 5) == nullptr, "reject dory2_active_loops=5");
+    check_true(make_tgt_ctx_loops(m2.get(), 3) == nullptr, "reject dory2_active_loops=3 > n_loops=2");
+
+    // SANDRUNE_DORY2_LOOPS fail-closed checks: "", "0", "5", "abc", "2x", " 2", and > n_loops.
+    const char * bad_loops[] = { "", "0", "5", "abc", "2x", " 2" };
+    for (const char * bad : bad_loops) {
+        EnvGuard g("SANDRUNE_DORY2_LOOPS", bad);
+        const std::string msg = std::string("reject SANDRUNE_DORY2_LOOPS=") + (bad[0] ? bad : "<empty>");
+        check_true(make_tgt_ctx(m4.get()) == nullptr, msg.c_str());
+    }
+    {
+        EnvGuard g("SANDRUNE_DORY2_LOOPS", "3");
+        check_true(make_tgt_ctx(m2.get()) == nullptr, "reject SANDRUNE_DORY2_LOOPS=3 > n_loops=2");
+    }
+
+    // Valid SANDRUNE_DORY2_LOOPS=2 keeps loop_draft k_draft=1 while rejecting k_draft >= target active_loops.
+    {
+        EnvGuard g("SANDRUNE_DORY2_LOOPS", "2");
+        auto tgt2 = make_tgt_ctx(m4.get());
+        check_true(tgt2 != nullptr, "accept SANDRUNE_DORY2_LOOPS=2 on 4-loop model");
+        if (tgt2) {
+            check_true(make_dft_ctx(m4.get(), tgt2.get(), 2) == nullptr,
+                    "reject loop_draft k_draft=2 >= target active_loops=2");
+            auto dft1 = make_dft_ctx(m4.get(), tgt2.get(), 1);
+            check_true(dft1 != nullptr,
+                    "accept loop_draft k_draft=1 < target active_loops=2 (skips env fallback)");
+
+            // Verify common_speculative_init_from_params rejects k_draft >= params.dory2_loops.
+            common_params cparams;
+            cparams.n_batch = 64;
+            cparams.n_ubatch = 64;
+            cparams.cpuparams.n_threads = 2;
+            cparams.cpuparams_batch.n_threads = 2;
+            cparams.cache_type_k = GGML_TYPE_F32;
+            cparams.cache_type_v = GGML_TYPE_F32;
+            cparams.dory2_loops = 2;
+            cparams.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_LOOP };
+            {
+                EnvGuard gk("SANDRUNE_LOOP_DRAFT_K", "2");
+                auto sres_bad = common_speculative_init_from_params(cparams, m4.get(), tgt2.get());
+                check_true(sres_bad != nullptr && sres_bad->context() == nullptr,
+                        "speculative init rejects k_draft=2 >= params.dory2_loops=2");
+            }
+            {
+                EnvGuard gk("SANDRUNE_LOOP_DRAFT_K", "1");
+                auto sres_ok = common_speculative_init_from_params(cparams, m4.get(), tgt2.get());
+                check_true(sres_ok != nullptr && sres_ok->context() != nullptr,
+                        "speculative init accepts k_draft=1 < params.dory2_loops=2");
+            }
+        }
+    }
+
+    // LLAMA_CONTEXT_TYPE_LOOP_DRAFT skips SANDRUNE_DORY2_LOOPS fallback when k_draft is valid.
+    {
+        auto tgt4 = make_tgt_ctx(m4.get());
+        check_true(tgt4 != nullptr, "init full 4-loop target");
+        if (tgt4) {
+            EnvGuard g("SANDRUNE_DORY2_LOOPS", "4");
+            check_true(make_dft_ctx(m4.get(), tgt4.get(), 1) != nullptr,
+                    "loop_draft skips SANDRUNE_DORY2_LOOPS=4 fallback");
+        }
+    }
+
+    // SANDRUNE_DORY2_KV_MODE and llama_model_params::dory2_kv_mode checks.
+    {
+        EnvGuard g("SANDRUNE_DORY2_KV_MODE", "bad");
+        check_true(make_model(gguf_4.get(), true, 17u) == nullptr, "reject SANDRUNE_DORY2_KV_MODE=bad");
+    }
+    {
+        EnvGuard g("SANDRUNE_DORY2_KV_MODE", "");
+        check_true(make_model(gguf_4.get(), true, 19u) == nullptr, "reject SANDRUNE_DORY2_KV_MODE=<empty>");
+    }
+    {
+        EnvGuard g("SANDRUNE_DORY2_KV_MODE", "last_loop");
+        auto m_env = make_model(gguf_4.get(), true, 23u);
+        bool is_last = false;
+        const bool ok = m_env && llama_model_dory2_params(m_env.get(), nullptr, nullptr, nullptr, nullptr, &is_last);
+        check_true(ok && is_last, "SANDRUNE_DORY2_KV_MODE=last_loop overrides GGUF per_loop");
+
+        // Explicit struct field takes precedence over ambient env var.
+        auto m_param = make_model_with_kv_mode(gguf_4.get(), "per_loop", 29u);
+        bool is_last_p = true;
+        const bool ok_p = m_param && llama_model_dory2_params(m_param.get(), nullptr, nullptr, nullptr, nullptr, &is_last_p);
+        check_true(ok_p && !is_last_p, "dory2_kv_mode=per_loop overrides SANDRUNE_DORY2_KV_MODE=last_loop");
+    }
+    check_true(make_model_with_kv_mode(gguf_4.get(), "bad", 31u) == nullptr, "reject dory2_kv_mode=bad");
+    check_true(make_model_with_kv_mode(gguf_4.get(), "", 37u) == nullptr, "reject dory2_kv_mode=<empty>");
+}
+
 } // namespace
 
 int main() {
@@ -743,11 +899,14 @@ int main() {
     ggml_backend_load_all();
     llama_backend_init();
 
-    run_parity_for_mode("per_loop", true);
-    run_parity_for_mode("last_loop", true);
-    run_parity_for_mode("per_loop", false);
-    run_parity_for_mode("last_loop", false);
+    run_parity_for_mode("per_loop", true, 3);
+    run_parity_for_mode("last_loop", true, 3);
+    run_parity_for_mode("per_loop", false, 2);
+    run_parity_for_mode("last_loop", false, 2);
+    run_parity_for_mode("per_loop", false, 3);
+    run_parity_for_mode("last_loop", false, 3);
     run_fail_closed_checks();
+    run_dory2_runtime_flag_checks();
 
     llama_backend_free();
     std::printf("test-dory2-loop-draft: %d passed, %d failed\n", g_pass, g_fail);

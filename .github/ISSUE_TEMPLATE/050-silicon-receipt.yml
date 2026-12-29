@@ -1,0 +1,72 @@
+name: Share a Hardware Benchmark (Silicon Receipt)
+description: Voluntarily share an offline, privacy-scrubbed sandrunes prove benchmark receipt from hardware not in our test lab.
+title: "[Silicon Receipt]: "
+labels: ["benchmark-receipt"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ### 100% Voluntary & Full Data Privacy
+
+        SandRunes sends **zero telemetry** and performs **zero automatic uploads**.
+        To share benchmarks from hardware we do not own, run `sandrunes prove` completely offline on your machine, **inspect the plain-text output locally**, and paste it here only if you choose to.
+
+        The command strips and rejects local file paths, OS usernames, hostnames, MAC addresses, private/Tailnet IPs, emails, and API tokens before printing.
+
+        ```bash
+        # Built-in stock-baseline toggle (cold paired ABBA, offline):
+        sandrunes prove /path/to/model.gguf --compare-stock --reps 12 --markdown
+
+        # Or compare against an upstream stock llama-bench binary:
+        sandrunes prove /path/to/model.gguf --baseline-bin /path/to/stock/bin --reps 12 --markdown
+
+        # Optional: label unlisted or future silicon (e.g. Apple M7+, custom boards)
+        sandrunes prove /path/to/model.gguf --compare-stock --reps 12 --device-label "Apple M5 Ultra" --markdown
+
+        # Optional: save verifiable JSON + shareable PNG card
+        sandrunes prove /path/to/model.gguf --compare-stock --out-json receipt.json --out-card receipt.png --markdown
+        sandrunes prove --verify receipt.json
+        ```
+
+  - type: input
+    id: silicon-hardware
+    attributes:
+      label: Silicon / Accelerator / SoC / Board
+      description: Free-text name of the chip, GPU, NPU, CPU, SBC, or future silicon you tested (no dropdown restrictions - hardware we do not have in our lab is the whole point).
+      placeholder: "e.g. Apple M5 / M5 Ultra / M6 / M7+, AMD RX 9070 XT / Strix Halo, RTX 5090, Arc B580, Snapdragon X2, SpacemiT K1 RISC-V"
+    validations:
+      required: true
+
+  - type: input
+    id: backend-os-driver
+    attributes:
+      label: Backend, OS & Driver
+      description: Compute backend and driver/runtime stack used for the run (optional if already shown in your receipt).
+      placeholder: "e.g. Vulkan (Mesa 25.1), Metal (macOS), CUDA 12.8, ROCm 6.3, SYCL, OpenCL, Hexagon NPU, CPU RVV"
+    validations:
+      required: false
+
+  - type: textarea
+    id: silicon-receipt
+    attributes:
+      label: SandRunes Prove Markdown & Signed JSON Receipt
+      description: Paste the full output of `sandrunes prove ... --markdown` after reviewing it for privacy.
+      placeholder: "> Privacy verified locally ..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: notes
+    attributes:
+      label: Optional Notes (OS/driver version, cooling, anomalies, or PNG card)
+      description: Share anything useful for reproducing your run (do not include paths, usernames, hostnames, or IPs).
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: voluntary-consent
+    attributes:
+      label: Voluntary Sharing Confirmation
+      options:
+        - label: I inspected the plain-text output locally and am sharing this receipt voluntarily.
+          required: true

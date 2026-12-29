@@ -41,12 +41,28 @@
           "hf_hint": "unsloth/Muse-Glimmer-1.5-30B-GGUF"
         },
         {
-          "quant": "Q4_K_M",
-          "size_gib": 17.92,
-          "active_gb": 17.92,
+          "quant": "UD-Q6_K_XL",
+          "size_gib": 24.44,
+          "active_gb": 24.44,
+          "quality_mult": 0.99,
+          "note": "Unsloth dynamic 6-bit (mixed-precision)",
+          "hf_hint": "unsloth/Muse-Glimmer-1.5-30B-GGUF"
+        },
+        {
+          "quant": "UD-Q5_K_M",
+          "size_gib": 17.88,
+          "active_gb": 17.88,
+          "quality_mult": 0.98,
+          "note": "Unsloth dynamic 5-bit (mixed-precision)",
+          "hf_hint": "unsloth/Muse-Glimmer-1.5-30B-GGUF"
+        },
+        {
+          "quant": "NVFP4",
+          "size_gib": 15.24,
+          "active_gb": 15.24,
           "quality_mult": 0.97,
-          "note": "standard 4-bit",
-          "hf_hint": "ggml-org/Muse-Glimmer-1.5-30B-GGUF"
+          "note": "native FP4 checkpoint quant",
+          "hf_hint": "unsloth/Muse-Glimmer-1.5-30B-GGUF"
         },
         {
           "quant": "UD-Q4_K_XL",
@@ -57,20 +73,36 @@
           "hf_hint": "unsloth/Muse-Glimmer-1.5-30B-GGUF"
         },
         {
-          "quant": "INT4-Q4_K",
-          "size_gib": 14.61,
-          "active_gb": 14.61,
+          "quant": "UD-IQ4_XS",
+          "size_gib": 14.6,
+          "active_gb": 14.6,
           "quality_mult": 0.96,
-          "note": "Meta INT4 Q4_K (96.59% QAT / 77.57% DFlash-2 match; 24 GiB fit)",
-          "hf_hint": "meta-models/Muse-Glimmer-1.5-30B-GGUF"
+          "note": "Unsloth dynamic compact 4-bit imatrix",
+          "hf_hint": "unsloth/Muse-Glimmer-1.5-30B-GGUF"
         },
         {
-          "quant": "IQ3_S",
-          "size_gib": 11.82,
-          "active_gb": 11.82,
-          "quality_mult": 0.93,
-          "note": "compact 3-bit (16 GiB fit; pair with 1.48-1.75 GiB DFlash-2 drafter)",
-          "hf_hint": null
+          "quant": "UD-Q3_K_XL",
+          "size_gib": 13.15,
+          "active_gb": 13.15,
+          "quality_mult": 0.94,
+          "note": "Unsloth dynamic 3-bit (16 GiB fit; pair with DFlash-2 drafter)",
+          "hf_hint": "unsloth/Muse-Glimmer-1.5-30B-GGUF"
+        },
+        {
+          "quant": "UD-IQ3_XXS",
+          "size_gib": 12.22,
+          "active_gb": 12.22,
+          "quality_mult": 0.92,
+          "note": "Unsloth dynamic compact 3-bit (iq3xxs_grid LUT)",
+          "hf_hint": "unsloth/Muse-Glimmer-1.5-30B-GGUF"
+        },
+        {
+          "quant": "UD-IQ2_XS",
+          "size_gib": 10.72,
+          "active_gb": 10.72,
+          "quality_mult": 0.85,
+          "note": "tight-memory 2-bit dynamic (>=27B under 12-16 GiB ceiling only)",
+          "hf_hint": "unsloth/Muse-Glimmer-1.5-30B-GGUF"
         }
       ],
       "release_date": "2026-12-16",
@@ -78,10 +110,14 @@
       "swa_window": 2048,
       "min_free_mem_gib": {
         "Q8_0": 29.58,
-        "Q4_K_M": 19.92,
+        "UD-Q6_K_XL": 26.44,
+        "UD-Q5_K_M": 19.88,
+        "NVFP4": 17.24,
         "UD-Q4_K_XL": 16.61,
-        "INT4-Q4_K": 16.61,
-        "IQ3_S": 13.82
+        "UD-IQ4_XS": 16.6,
+        "UD-Q3_K_XL": 15.15,
+        "UD-IQ3_XXS": 14.22,
+        "UD-IQ2_XS": 12.72
       },
       "expected_decode_tps": {
         "apple_agx_m1": 9.0,
@@ -936,7 +972,7 @@
         "reasoning"
       ],
       "base_quality": 91.0,
-      "hf_hint": "nvidia/Nemotron-Labs-Cascade-3-30B-A3B-GGUF",
+      "hf_hint": "bartowski/Nemotron-Labs-Cascade-3-30B-A3B-GGUF",
       "summary": "NVIDIA Cascade-3 sparse MoE (30B total, 3B active): SWE/agentic coder at small-model decode cost",
       "quants": [
         {
@@ -990,65 +1026,110 @@
       }
     },
     {
-      "id": "qwen4-8b",
-      "name": "Qwen4-8B",
-      "family": "Qwen4",
+      "id": "qwen38-27b",
+      "name": "Qwen3.8-27B",
+      "family": "Qwen3.5",
       "release_year": 2026,
       "arch": "dense",
-      "total_params_b": 8.0,
-      "active_params_b": 8.0,
-      "n_layers": 36,
+      "total_params_b": 27.0,
+      "active_params_b": 27.0,
+      "n_layers": 64,
       "full_attn_frac": 0.25,
       "n_kv_heads": 4,
-      "head_dim": 128,
+      "head_dim": 256,
       "tasks": [
         "general",
         "coding",
         "reasoning"
       ],
-      "base_quality": 88.0,
-      "hf_hint": "unsloth/Qwen4-8B-GGUF",
-      "summary": "Qwen4 8B dense sibling: strong coding/writing with a small KV footprint for 8-12 GiB GPUs",
+      "base_quality": 95.5,
+      "hf_hint": "unsloth/Qwen3.8-27B-GGUF",
+      "summary": "Flagship Qwen 3.8 dense 27B hybrid GDN (qwen3_5 arch, 3:1 linear/full attn, optional MTP-Q4_0 1.28 GiB drafter)",
       "quants": [
         {
           "quant": "Q8_0",
-          "size_gib": 8.6,
-          "active_gb": 8.6,
+          "size_gib": 27.05,
+          "active_gb": 27.05,
           "quality_mult": 1.0,
           "note": "near-lossless 8-bit",
-          "hf_hint": null
+          "hf_hint": "unsloth/Qwen3.8-27B-GGUF"
         },
         {
-          "quant": "Q4_K_M",
-          "size_gib": 4.9,
-          "active_gb": 4.9,
+          "quant": "UD-Q6_K_XL",
+          "size_gib": 23.56,
+          "active_gb": 23.56,
+          "quality_mult": 0.99,
+          "note": "Unsloth dynamic 6-bit (mixed-precision)",
+          "hf_hint": "unsloth/Qwen3.8-27B-GGUF"
+        },
+        {
+          "quant": "UD-Q5_K_M",
+          "size_gib": 18.51,
+          "active_gb": 18.51,
+          "quality_mult": 0.98,
+          "note": "Unsloth dynamic 5-bit (mixed-precision)",
+          "hf_hint": "unsloth/Qwen3.8-27B-GGUF"
+        },
+        {
+          "quant": "UD-Q4_K_XL",
+          "size_gib": 16.45,
+          "active_gb": 16.45,
+          "quality_mult": 0.97,
+          "note": "Unsloth dynamic 4-bit (mixed-precision)",
+          "hf_hint": "unsloth/Qwen3.8-27B-GGUF"
+        },
+        {
+          "quant": "UD-Q4_K_M",
+          "size_gib": 15.43,
+          "active_gb": 15.43,
           "quality_mult": 0.96,
-          "note": "balanced 4-bit",
-          "hf_hint": null
+          "note": "Unsloth dynamic Q4_K_M",
+          "hf_hint": "unsloth/Qwen3.8-27B-GGUF"
         },
         {
-          "quant": "IQ4_XS",
-          "size_gib": 4.4,
-          "active_gb": 4.4,
+          "quant": "UD-IQ4_XS",
+          "size_gib": 13.37,
+          "active_gb": 13.37,
           "quality_mult": 0.95,
           "note": "compact 4-bit imatrix",
-          "hf_hint": null
+          "hf_hint": "unsloth/Qwen3.8-27B-GGUF"
+        },
+        {
+          "quant": "UD-Q3_K_XL",
+          "size_gib": 12.24,
+          "active_gb": 12.24,
+          "quality_mult": 0.92,
+          "note": "Unsloth dynamic 3-bit",
+          "hf_hint": "unsloth/Qwen3.8-27B-GGUF"
+        },
+        {
+          "quant": "UD-IQ3_XXS",
+          "size_gib": 10.18,
+          "active_gb": 10.18,
+          "quality_mult": 0.9,
+          "note": "compact 3-bit (12-16 GiB UMA fit; iq3xxs_grid LUT)",
+          "hf_hint": "unsloth/Qwen3.8-27B-GGUF"
         }
       ],
-      "release_date": "2026-12-08",
+      "release_date": "2026-08-13",
       "evidence": "estimated",
       "min_free_mem_gib": {
-        "Q8_0": 10.6,
-        "Q4_K_M": 6.9,
-        "IQ4_XS": 6.4
+        "Q8_0": 29.05,
+        "UD-Q6_K_XL": 25.56,
+        "UD-Q5_K_M": 20.51,
+        "UD-Q4_K_XL": 18.45,
+        "UD-Q4_K_M": 17.43,
+        "UD-IQ4_XS": 15.37,
+        "UD-Q3_K_XL": 14.24,
+        "UD-IQ3_XXS": 12.18
       },
       "expected_decode_tps": {
-        "apple_agx_m1": 16.0,
-        "apple_agx_m4": 29.0,
-        "amd_rdna2_steam_deck": 12.0,
-        "nvidia_turing_plus": 49.0,
+        "apple_agx_m1": 9.0,
+        "apple_agx_m4": 18.0,
+        "amd_rdna2_steam_deck": 7.0,
+        "nvidia_turing_plus": 30.0,
         "intel_gen9": 4.0,
-        "cpu": 1.8
+        "cpu": 1.2
       }
     },
     {
@@ -1131,7 +1212,7 @@
         "edge"
       ],
       "base_quality": 81.0,
-      "hf_hint": "LiquidAI/LFM2-MoE-24B-A2B-GGUF",
+      "hf_hint": "LiquidAI/LFM2.5-24B-A2B-GGUF",
       "summary": "LiquidAI LFM2 sparse MoE (24B total, 2B active) hybrid conv+attention for 16-24 GiB laptops",
       "quants": [
         {
@@ -1202,9 +1283,17 @@
         "edge"
       ],
       "base_quality": 83.0,
-      "hf_hint": "Xylolabs/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF",
-      "summary": "NVIDIA Nemotron Labs looped hybrid decoder (14+24x1..4+14 nominal 52 layers, GDP recurrence + NoPE attention + squared-ReLU; 256K ctx; GGUFs by Xylolabs; Xylolabs card T4/GTX 1060 Q4_K_M: 25.47/16.83 tok/s)",
+      "hf_hint": "nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF",
+      "summary": "NVIDIA Nemotron Labs looped hybrid decoder (14+24x1..4+14 nominal 52 layers, GDP recurrence + NoPE attention + squared-ReLU; 256K ctx)",
       "quants": [
+        {
+          "quant": "BF16",
+          "size_gib": 7.68,
+          "active_gb": 7.68,
+          "quality_mult": 1.0,
+          "note": "official NVIDIA BF16 GGUF",
+          "hf_hint": "nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF"
+        },
         {
           "quant": "Q8_0",
           "size_gib": 4.09,
@@ -1241,6 +1330,7 @@
       "release_date": "2026-12-19",
       "evidence": "estimated",
       "min_free_mem_gib": {
+        "BF16": 9.2,
         "Q8_0": 5.6,
         "Q6_K": 4.6,
         "Q5_K_M": 4.3,

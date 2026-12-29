@@ -269,19 +269,52 @@ def _patch_ggml_vulkan_cpp(cpp_src: str, winners: Dict[str, Tuple[KernelGenome, 
         if sk in winners for g, spd, _, _ in (winners[sk],)
     }
     if incoming_nv_l:
-        cm1_tail = (
-            "            if (device->coopmat_acc_f16_support) {\n"
-            "                cm1_create_quant({type, GGML_TYPE_F32, false, true},  %s, \"matmul_quant_f32_f16acc\", matmul_quant_f32_f16acc_cm1_len, matmul_quant_f32_f16acc_cm1_data, sizeof(vk_mat_mat_push_constants), 3);\n"
-            "                cm1_create_quant({type, GGML_TYPE_F16, false, true},  %s, \"matmul_quant_f16_f16acc\", matmul_quant_f16_f16acc_cm1_len, matmul_quant_f16_f16acc_cm1_data, sizeof(vk_mat_mat_push_constants), 3);\n            }\n"
-            "            if (device->coopmat_acc_f32_support) {\n"
-            "                cm1_create_quant({type, GGML_TYPE_F32, false, false}, %s, \"matmul_quant_f32\",        matmul_quant_f32_cm1_len,        matmul_quant_f32_cm1_data,        sizeof(vk_mat_mat_push_constants), 3);\n"
-            "                cm1_create_quant({type, GGML_TYPE_F16, false, false}, %s, \"matmul_quant_f16\",        matmul_quant_f16_cm1_len,        matmul_quant_f16_cm1_data,        sizeof(vk_mat_mat_push_constants), 3);\n            }\n        }"
-        )
-        ex_nv_re = re.compile(
-            r"        for \(const auto type : non_lut_quant_types\) \{\n            const std::vector<vk_tile_config> \* tc_q = &tc_mmq;\n            std::vector<vk_tile_config> tc_mmq_(?:q8_nv|nv_l);.*?"
-            r"            if \(device->coopmat_acc_f32_support\) \{\n                cm1_create_quant\(\{type, GGML_TYPE_F32, false, false\}, \*tc_q, \"matmul_quant_f32\",        matmul_quant_f32_cm1_len,        matmul_quant_f32_cm1_data,        sizeof\(vk_mat_mat_push_constants\), 3\);\n"
-            r"                cm1_create_quant\(\{type, GGML_TYPE_F16, false, false\}, \*tc_q, \"matmul_quant_f16\",        matmul_quant_f16_cm1_len,        matmul_quant_f16_cm1_data,        sizeof\(vk_mat_mat_push_constants\), 3\);\n            \}\n        \}", re.DOTALL,
-        )
+        has_bcol = "const bool use_bcol = device->fp16 && ggml_vk_nv_q1_0_bcol(device, type, false);" in src
+        if has_bcol:
+            cm1_tail = (
+                "            const bool use_bcol = device->fp16 && ggml_vk_nv_q1_0_bcol(device, type, false);\n"
+                "            if (device->coopmat_acc_f16_support) {\n"
+                "                if (use_bcol) {\n"
+                "                    cm1_create_quant({type, GGML_TYPE_F32, false, true},  %s, \"matmul_quant_f32_f16acc_bcol\", matmul_quant_f32_f16acc_cm1_bcol_len, matmul_quant_f32_f16acc_cm1_bcol_data, sizeof(vk_mat_mat_push_constants), 3);\n"
+                "                    cm1_create_quant({type, GGML_TYPE_F16, false, true},  %s, \"matmul_quant_f16_f16acc_bcol\", matmul_quant_f16_f16acc_cm1_bcol_len, matmul_quant_f16_f16acc_cm1_bcol_data, sizeof(vk_mat_mat_push_constants), 3);\n"
+                "                } else {\n"
+                "                    cm1_create_quant({type, GGML_TYPE_F32, false, true},  %s, \"matmul_quant_f32_f16acc\", matmul_quant_f32_f16acc_cm1_len, matmul_quant_f32_f16acc_cm1_data, sizeof(vk_mat_mat_push_constants), 3);\n"
+                "                    cm1_create_quant({type, GGML_TYPE_F16, false, true},  %s, \"matmul_quant_f16_f16acc\", matmul_quant_f16_f16acc_cm1_len, matmul_quant_f16_f16acc_cm1_data, sizeof(vk_mat_mat_push_constants), 3);\n"
+                "                }\n"
+                "            }\n"
+                "            if (device->coopmat_acc_f32_support) {\n"
+                "                if (use_bcol) {\n"
+                "                    cm1_create_quant({type, GGML_TYPE_F32, false, false}, %s, \"matmul_quant_f32_bcol\", matmul_quant_f32_cm1_bcol_len, matmul_quant_f32_cm1_bcol_data, sizeof(vk_mat_mat_push_constants), 3);\n"
+                "                    cm1_create_quant({type, GGML_TYPE_F16, false, false}, %s, \"matmul_quant_f16_bcol\", matmul_quant_f16_cm1_bcol_len, matmul_quant_f16_cm1_bcol_data, sizeof(vk_mat_mat_push_constants), 3);\n"
+                "                } else {\n"
+                "                    cm1_create_quant({type, GGML_TYPE_F32, false, false}, %s, \"matmul_quant_f32\", matmul_quant_f32_cm1_len, matmul_quant_f32_cm1_data, sizeof(vk_mat_mat_push_constants), 3);\n"
+                "                    cm1_create_quant({type, GGML_TYPE_F16, false, false}, %s, \"matmul_quant_f16\", matmul_quant_f16_cm1_len, matmul_quant_f16_cm1_data, sizeof(vk_mat_mat_push_constants), 3);\n"
+                "                }\n"
+                "            }\n        }"
+            )
+            n_tail_slots = 8
+            ex_nv_re = re.compile(
+                r"        for \(const auto type : non_lut_quant_types\) \{\n            const std::vector<vk_tile_config> \* tc_q = &tc_mmq;\n            std::vector<vk_tile_config> tc_mmq_(?:q8_nv|nv_l);.*?"
+                r"            const bool use_bcol = device->fp16 && ggml_vk_nv_q1_0_bcol\(device, type, false\);.*?"
+                r"                \} else \{\n                    cm1_create_quant\(\{type, GGML_TYPE_F32, false, false\}, \*tc_q, \"matmul_quant_f32\", matmul_quant_f32_cm1_len, matmul_quant_f32_cm1_data, sizeof\(vk_mat_mat_push_constants\), 3\);\n"
+                r"                    cm1_create_quant\(\{type, GGML_TYPE_F16, false, false\}, \*tc_q, \"matmul_quant_f16\", matmul_quant_f16_cm1_len, matmul_quant_f16_cm1_data, sizeof\(vk_mat_mat_push_constants\), 3\);\n                \}\n            \}\n        \}",
+                re.DOTALL,
+            )
+        else:
+            cm1_tail = (
+                "            if (device->coopmat_acc_f16_support) {\n"
+                "                cm1_create_quant({type, GGML_TYPE_F32, false, true},  %s, \"matmul_quant_f32_f16acc\", matmul_quant_f32_f16acc_cm1_len, matmul_quant_f32_f16acc_cm1_data, sizeof(vk_mat_mat_push_constants), 3);\n"
+                "                cm1_create_quant({type, GGML_TYPE_F16, false, true},  %s, \"matmul_quant_f16_f16acc\", matmul_quant_f16_f16acc_cm1_len, matmul_quant_f16_f16acc_cm1_data, sizeof(vk_mat_mat_push_constants), 3);\n            }\n"
+                "            if (device->coopmat_acc_f32_support) {\n"
+                "                cm1_create_quant({type, GGML_TYPE_F32, false, false}, %s, \"matmul_quant_f32\",        matmul_quant_f32_cm1_len,        matmul_quant_f32_cm1_data,        sizeof(vk_mat_mat_push_constants), 3);\n"
+                "                cm1_create_quant({type, GGML_TYPE_F16, false, false}, %s, \"matmul_quant_f16\",        matmul_quant_f16_cm1_len,        matmul_quant_f16_cm1_data,        sizeof(vk_mat_mat_push_constants), 3);\n            }\n        }"
+            )
+            n_tail_slots = 4
+            ex_nv_re = re.compile(
+                r"        for \(const auto type : non_lut_quant_types\) \{\n            const std::vector<vk_tile_config> \* tc_q = &tc_mmq;\n            std::vector<vk_tile_config> tc_mmq_(?:q8_nv|nv_l);.*?"
+                r"            if \(device->coopmat_acc_f32_support\) \{\n                cm1_create_quant\(\{type, GGML_TYPE_F32, false, false\}, \*tc_q, \"matmul_quant_f32\",        matmul_quant_f32_cm1_len,        matmul_quant_f32_cm1_data,        sizeof\(vk_mat_mat_push_constants\), 3\);\n"
+                r"                cm1_create_quant\(\{type, GGML_TYPE_F16, false, false\}, \*tc_q, \"matmul_quant_f16\",        matmul_quant_f16_cm1_len,        matmul_quant_f16_cm1_data,        sizeof\(vk_mat_mat_push_constants\), 3\);\n            \}\n        \}", re.DOTALL,
+            )
         merged = {**(_parse_existing_nv_l_overrides(m.group(0)) if (m := ex_nv_re.search(src)) else {}), **incoming_nv_l}
         canon = ["GGML_TYPE_Q8_0", "GGML_TYPE_Q4_K", "GGML_TYPE_Q5_K", "GGML_TYPE_Q6_K"]
         ordered = [t for t in canon if t in merged] + sorted(t for t in merged if t not in canon)
@@ -292,8 +325,8 @@ def _patch_ggml_vulkan_cpp(cpp_src: str, winners: Dict[str, Tuple[KernelGenome, 
             f"                    tc_mmq_nv_l = tc_mmq;\n                    {cmt}\n                    tc_mmq_nv_l[2] = {{ wt_nv_l_{i}, {{ {den[0]}u, {den[1]}u, {den[2]}u }}, {al}u }};\n                    tc_q = &tc_mmq_nv_l;\n                }}"
             for i, es in enumerate(ordered) for wt, den, al, cmt in (merged[es],)
         ] + ["            }"]
-        nv_blk = "        for (const auto type : non_lut_quant_types) {\n            const std::vector<vk_tile_config> * tc_q = &tc_mmq;\n            std::vector<vk_tile_config> tc_mmq_nv_l;\n" + "\n".join(brs) + "\n" + (cm1_tail % (("*tc_q",) * 4))
-        src = _subn_or_replace(src, ex_nv_re, "        for (const auto type : non_lut_quant_types) {\n" + (cm1_tail % (("tc_mmq",) * 4)), nv_blk, "cm1 non_lut_quant_types loop anchor in ggml-vulkan.cpp")
+        nv_blk = "        for (const auto type : non_lut_quant_types) {\n            const std::vector<vk_tile_config> * tc_q = &tc_mmq;\n            std::vector<vk_tile_config> tc_mmq_nv_l;\n" + "\n".join(brs) + "\n" + (cm1_tail % (("*tc_q",) * n_tail_slots))
+        src = _subn_or_replace(src, ex_nv_re, "        for (const auto type : non_lut_quant_types) {\n" + (cm1_tail % (("tc_mmq",) * n_tail_slots)), nv_blk, "cm1 non_lut_quant_types loop anchor in ggml-vulkan.cpp")
 
     mm_n32, mm_n16 = winners.get("mm_n32"), winners.get("mm_n16")
     if mm_n32 is not None or mm_n16 is not None:

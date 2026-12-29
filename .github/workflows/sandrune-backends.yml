@@ -32,6 +32,7 @@ jobs:
     timeout-minutes: 10
     outputs:
       ggml: ${{ steps.f.outputs.ggml }}
+      ane: ${{ steps.f.outputs.ane }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -40,35 +41,51 @@ jobs:
         id: f
         run: |
           set -euo pipefail
-          if [ "${{ github.event_name }}" = "schedule" ] || [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+          emit_all_true() {
             echo "ggml=true" >> "$GITHUB_OUTPUT"
+            if [ -d ggml/src/ggml-ane ]; then
+              echo "ane=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "ane=false" >> "$GITHUB_OUTPUT"
+            fi
+          }
+          if [ "${{ github.event_name }}" = "schedule" ] || [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            emit_all_true
             echo "scheduled full run"
             exit 0
           fi
           if [ "${{ github.event_name }}" = "pull_request" ]; then
             if ! git diff --name-only --no-renames "origin/${{ github.event.pull_request.base.ref }}...HEAD" > /tmp/changed.txt; then
-              echo "ggml=true" >> "$GITHUB_OUTPUT"
+              emit_all_true
               exit 0
             fi
           elif [ "${{ github.event_name }}" = "merge_group" ]; then
             BASE_SHA="${{ github.event.merge_group.base_sha }}"
             if [ -z "$BASE_SHA" ] || ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null || ! git diff --name-only --no-renames "${BASE_SHA}...HEAD" > /tmp/changed.txt; then
-              echo "ggml=true" >> "$GITHUB_OUTPUT"
+              emit_all_true
               exit 0
             fi
           else
             BEFORE="${{ github.event.before }}"
             if [ -z "$BEFORE" ] || [ "$BEFORE" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "${BEFORE}^{commit}" 2>/dev/null || ! git diff --name-only --no-renames "${BEFORE}...HEAD" > /tmp/changed.txt; then
-              echo "ggml=true" >> "$GITHUB_OUTPUT"
+              emit_all_true
               exit 0
             fi
           fi
           if [ ! -s /tmp/changed.txt ]; then
+            GGML_CHANGED=true
             echo "ggml=true" >> "$GITHUB_OUTPUT"
           elif grep -E '^(CMakeLists\.txt$|cmake/|ggml/|include/|tests/test-backend-ops\.cpp$|\.github/workflows/sandrune-backends\.yml$)' /tmp/changed.txt >/dev/null; then
+            GGML_CHANGED=true
             echo "ggml=true" >> "$GITHUB_OUTPUT"
           else
+            GGML_CHANGED=false
             echo "ggml=false" >> "$GITHUB_OUTPUT"
+          fi
+          if [ -d ggml/src/ggml-ane ] && { [ "${GGML_CHANGED}" = "true" ] || grep -E '^tests/.*ane' /tmp/changed.txt >/dev/null; }; then
+            echo "ane=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ane=false" >> "$GITHUB_OUTPUT"
           fi
           cat /tmp/changed.txt
 
@@ -374,3 +391,44 @@ jobs:
           ./build-clang/bin/test-backend-ops test -b CPU -o MUL_MAT -p "type_a=f16,type_b=f32,m=16,n=1,k=256" 2>&1 | tee "${LOG_MM}"
           check_min_passed "${LOG_MM}" 1 "Clang-CPU:MUL_MAT(f16)"
           rm -f "${LOG_MM}"
+
+  ane-linux-arm64:
+    name: Linux ARM64 ANE backend and mock/stub ctests
+    needs: changes
+    if: needs.changes.outputs.ane == 'true'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install ARM64 build tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build ccache build-essential
+          ccache --set-config cache_dir="$HOME/.cache/ccache"
+          ccache --set-config max_size=512M
+
+      - name: Restore ccache (ane-arm64)
+        uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-ane-arm64-${{ runner.os }}-v1-${{ hashFiles('CMakeLists.txt', 'ggml/CMakeLists.txt', 'ggml/src/ggml-ane/CMakeLists.txt') }}
+          restore-keys: ccache-ane-arm64-${{ runner.os }}-v1-
+
+      - name: Build and test GGML_ANE=ON (shared and static)
+        run: |
+          set -euo pipefail
+          for mode in shared static; do
+            shared_flag="ON"
+            [ "${mode}" = "static" ] && shared_flag="OFF"
+            bdir="build-ane-${mode}"
+            echo "=== Building ${bdir} (BUILD_SHARED_LIBS=${shared_flag}) ==="
+            cmake -B "${bdir}" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+              -DGGML_NATIVE=OFF -DGGML_ANE=ON -DGGML_VULKAN=OFF -DGGML_RPC=OFF \
+              -DBUILD_SHARED_LIBS="${shared_flag}" \
+              -DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_EXAMPLES=OFF \
+              -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+            cmake --build "${bdir}" -j "$(nproc)"
+            ctest --test-dir "${bdir}" --output-on-failure -R ane
+          done

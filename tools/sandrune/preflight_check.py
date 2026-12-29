@@ -98,10 +98,10 @@ PUBLIC_DOCS = discover_public_docs()
 # Historical docs that predate the expanded PUBLIC_DOCS leak gate (private IP/host/path
 # checks still run unconditionally against every doc including these).
 LEGACY_SPRINT_LABEL_ALLOWLIST: frozenset[str] = frozenset({
-    "docs/sandrune/M3-GEOMETRIC-KV-PHASE1-REPORT.md",
-    "docs/sandrune/M3-GEOMETRIC-KV-PHASE2-REPORT.md",
-    "docs/sandrune/V1-UI-COMPETITIVE-AUDIT.md",
-    "docs/sandrune/V1-VIRAL-REASSESSMENT-ASTRA63.md",
+    "docs/sandrune/archive/M3-GEOMETRIC-KV-PHASE1-REPORT.md",
+    "docs/sandrune/archive/M3-GEOMETRIC-KV-PHASE2-REPORT.md",
+    "docs/sandrune/archive/V1-UI-COMPETITIVE-AUDIT.md",
+    "docs/sandrune/archive/V1-VIRAL-REASSESSMENT-ASTRA63.md",
 })
 
 # Fast CPU-only C++ unit test targets that the ASan/UBSan CI step must both build
@@ -1912,6 +1912,130 @@ def _try_replay_cache(cache_key: str) -> bool:
     return False
 
 
+def check_benchmark_svgs(errors: list[str]) -> None:
+    """Verify the 4 deterministic v1 benchmark SVGs exist, parse cleanly, leak nothing, and stay in sync."""
+    import xml.etree.ElementTree as ET
+
+    charts_dir = REPO / "docs/sandrune/charts"
+    expected_svgs = (
+        "v1-cross-silicon-speedup.svg",
+        "v1-qwen35-7quant-pareto.svg",
+        "v1-big-dense-and-vram.svg",
+        "v1-dram-roofline-saturation.svg",
+    )
+    svg_leak_pat = re.compile(
+        r"/(?:Users|home)/(?!runner\b|ubuntu\b|user\b|alice\b|bob\b|devcontainer\b|secret-user\b|abc\b|REDACTED\b)[A-Za-z0-9._-]{3,}/"
+        r"|:4681[0]\b|:4685[0]\b"
+        r"|\bWave\s+[0-9]+[A-Z]?\b"
+        r"|t3[_-]thread|t3[-]code|\bworld[-_]?[ab]\b"
+        r"|\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b"
+        r"|\b192\.168\.\d{1,3}\.\d{1,3}\b",
+        re.IGNORECASE,
+    )
+    bad = False
+    for name in expected_svgs:
+        svg_path = charts_dir / name
+        if not svg_path.is_file():
+            fail(errors, f"Benchmark SVG missing: {svg_path.relative_to(REPO)}")
+            bad = True
+            continue
+        raw = svg_path.read_text(encoding="utf-8")
+        try:
+            root = ET.fromstring(raw)
+        except ET.ParseError as exc:
+            fail(errors, f"Benchmark SVG XML parse error in {name}: {exc}")
+            bad = True
+            continue
+        if not root.tag.endswith("svg"):
+            fail(errors, f"Benchmark SVG root is not <svg> in {name}")
+            bad = True
+            continue
+        m = svg_leak_pat.search(raw)
+        if m:
+            fail(errors, f"Benchmark SVG leak token {m.group(0)!r} in {name}")
+            bad = True
+
+    gen_script = REPO / "tools/sandrune/generate_benchmark_svgs.py"
+    if not gen_script.is_file():
+        fail(errors, "Missing tools/sandrune/generate_benchmark_svgs.py")
+        return
+    res = run([sys.executable, str(gen_script), "--check"])
+    if res.returncode != 0:
+        detail = (res.stderr or res.stdout).strip()
+        fail(errors, f"Benchmark SVGs out of sync with generator: {detail}")
+        bad = True
+    if not bad:
+        ok(f"Benchmark SVGs valid XML, leak-free, and generator-synced ({len(expected_svgs)} charts)")
+
+
+def check_silicon_receipt_template(errors: list[str]) -> None:
+    """Guard .github/ISSUE_TEMPLATE/050-silicon-receipt.yml against closed hardware enums."""
+    tpl = REPO / ".github/ISSUE_TEMPLATE/050-silicon-receipt.yml"
+    if not tpl.is_file():
+        fail(errors, f"Silicon receipt template missing: {tpl.relative_to(REPO)}")
+        return
+    txt = tpl.read_text(encoding="utf-8")
+    low = txt.lower()
+    issues: list[str] = []
+    if "voluntary" not in low or "privacy" not in low:
+        issues.append("template must explicitly state voluntary sharing and privacy guarantees")
+    hw_kw = re.compile(r"\b(?:hardware|silicon|chip|device|soc|gpu|accelerator|board)\b", re.IGNORECASE)
+    for block in re.split(r"(?m)^\s*-\s+type:\s*", txt)[1:]:
+        lines = block.splitlines()
+        item_type = lines[0].strip().strip("'\"").lower() if lines else ""
+        if item_type != "dropdown":
+            continue
+        id_m = re.search(r"(?m)^\s*id:\s*([^\n]+)", block)
+        lbl_m = re.search(r"(?m)^\s*label:\s*([^\n]+)", block)
+        meta = f"{id_m.group(1) if id_m else ''} {lbl_m.group(1) if lbl_m else ''}"
+        if hw_kw.search(meta):
+            issues.append(f"closed dropdown forbidden on hardware field: {meta.strip()!r}")
+    if issues:
+        fail(errors, "050-silicon-receipt.yml guard failed: " + "; ".join(issues))
+    else:
+        ok("050-silicon-receipt.yml uses open hardware input with voluntary/privacy notice")
+
+
+def check_markdown_diff_blocks(paths: list[str], errors: list[str]) -> None:
+    """Run git apply --check on fenced diff/patch blocks containing --- a/ and +++ b/ headers."""
+    md_files: list[Path] = []
+    for raw_p in paths:
+        p = Path(raw_p).expanduser()
+        if not p.is_absolute():
+            p = REPO / p
+        if p.is_file():
+            md_files.append(p)
+        elif p.is_dir():
+            md_files.extend(sorted(p.rglob("*.md")))
+        else:
+            fail(errors, f"--check-diffs path not found: {raw_p}")
+            return
+    fence_re = re.compile(r"```(?:diff|patch)[ \t]*\r?\n(.*?)\r?\n```", re.DOTALL)
+    checked = 0
+    failed = 0
+    for mf in md_files:
+        txt = mf.read_text(encoding="utf-8", errors="replace")
+        for bi, m in enumerate(fence_re.finditer(txt), 1):
+            body = m.group(1)
+            if "--- a/" not in body or "+++ b/" not in body:
+                continue
+            checked += 1
+            patch_bytes = (body if body.endswith("\n") else body + "\n").encode("utf-8")
+            res = subprocess.run(
+                ["git", "-C", str(REPO), "apply", "--check", "-"],
+                input=patch_bytes,
+                capture_output=True,
+                check=False,
+            )
+            if res.returncode != 0:
+                failed += 1
+                detail = res.stderr.decode("utf-8", errors="replace").strip().splitlines()
+                head_msg = detail[0] if detail else f"exit {res.returncode}"
+                fail(errors, f"markdown diff check failed: {mf.name} block #{bi}: {head_msg}")
+    if failed == 0:
+        ok(f"markdown diff check passed ({checked} patch block(s) across {len(md_files)} file(s))")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Sandrune deterministic preflight check")
     ap.add_argument("--skip-formal", action="store_true", help="Skip verify_formal.py")
@@ -1919,10 +2043,11 @@ def main() -> int:
     ap.add_argument("--require-tools", action="store_true", help="Fail closed if pyflakes/uv is missing")
     ap.add_argument("--strict-invariants", action="store_true", help="Treat cross-PR Wave 1/2B invariants as hard failures")
     ap.add_argument("--no-cache", action="store_true", help="Bypass git-state preflight memoization cache")
+    ap.add_argument("--check-diffs", action="append", default=[], help="Validate fenced diff/patch blocks in file or directory via git apply --check")
     args = ap.parse_args()
 
     cache_key: str | None = None
-    if not args.no_cache:
+    if not args.no_cache and not args.check_diffs:
         cache_key = _compute_cache_key(args)
         if cache_key and _try_replay_cache(cache_key):
             return 0
@@ -1931,6 +2056,10 @@ def main() -> int:
     errors: list[str] = []
     pkg_ver = check_pkgbuild(errors)
     check_readme_dashes(errors)
+    check_benchmark_svgs(errors)
+    check_silicon_receipt_template(errors)
+    if args.check_diffs:
+        check_markdown_diff_blocks(args.check_diffs, errors)
     check_tp07_dmabuf_contract(errors)
     check_ui_v62_semantic_parity(errors)
     check_ci_unit_coverage(errors)

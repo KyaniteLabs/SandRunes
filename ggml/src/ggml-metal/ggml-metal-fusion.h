@@ -89,6 +89,12 @@ void ggml_metal_fusion_info_stats_reset(      struct ggml_metal_fusion_info * fi
 int  ggml_metal_fusion_info_stats_get  (const struct ggml_metal_fusion_info * finfo, const char ** labels, uint64_t * counts, int n);
 void ggml_metal_fusion_info_labels_init(      struct ggml_metal_fusion_info * finfo);
 
+// Per-graph lazy index for O(1)-amortized GDN snapshot-tail reader checks.
+struct ggml_metal_fusion_gdn_cache;
+
+struct ggml_metal_fusion_gdn_cache * ggml_metal_fusion_gdn_cache_init(const struct ggml_cgraph * gf);
+void ggml_metal_fusion_gdn_cache_free(struct ggml_metal_fusion_gdn_cache * cache);
+
 // compute phase: longest fusion starting at idx (a position in node_idxs) that matches in `mode` on a device with
 // props. returns the matching pattern (nullptr if no fusion) and sets *n_out to the number of nodes consumed.
 const ggml_metal_fusion * ggml_metal_fusion_next(
@@ -99,9 +105,19 @@ const ggml_metal_fusion * ggml_metal_fusion_next(
         ggml_metal_fusion_mode mode,
         int * n_out);
 
+const ggml_metal_fusion * ggml_metal_fusion_next_ext(
+        const struct ggml_cgraph * gf,
+        const int * node_idxs,
+        int n_idxs,
+        int idx,
+        ggml_metal_fusion_mode mode,
+        const struct ggml_metal_fusion_gdn_cache * gdn_cache,
+        int * n_out);
+
 // optimize phase: maximum number of nodes starting at idx (a raw sequential graph index) that
 // could be fused on a device with props, chaining patterns back-to-back. returns at least 1.
 int ggml_metal_fusion_max(const struct ggml_cgraph * gf, int idx);
+int ggml_metal_fusion_max_ext(const struct ggml_cgraph * gf, int idx, const struct ggml_metal_fusion_gdn_cache * gdn_cache);
 
 #ifdef __cplusplus
 }

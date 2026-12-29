@@ -349,10 +349,11 @@ fout.add_bool("clip.use_gelu", use_gelu)
 if has_llava_projector:
     # By default, we drop the last layer for llava projector
     # models unless we have explicitly set vision feature layers
+    vision_backbone = model.vision_model if hasattr(model, "vision_model") else model
     if feature_layers is None:
-        model.vision_model.encoder.layers.pop(-1)
+        vision_backbone.encoder.layers.pop(-1)
     else:
-        model.vision_model.encoder.layers = model.vision_model.encoder.layers[:max(feature_layers)]
+        vision_backbone.encoder.layers = vision_backbone.encoder.layers[:max(feature_layers)]
 
     projector = torch.load(args.llava_projector)
     for name, data in projector.items():
@@ -369,6 +370,23 @@ if has_llava_projector:
 
 state_dict = model.state_dict()
 for name, data in state_dict.items():
+    if (
+        isinstance(model, (CLIPVisionModel, SiglipVisionModel))
+        and not hasattr(model, "vision_model")
+        and not name.startswith((
+            "vision_model.",
+            "text_model.",
+            "visual_projection",
+            "text_projection",
+            "logit_scale",
+            "multi_modal_projector",
+            "mm_projector",
+            "model.mm_projector",
+            "image_newline",
+        ))
+    ):
+        # transformers 5.x flattened CLIPVisionModel/SiglipVisionModel onto root.
+        name = f"vision_model.{name}"
     if should_skip_tensor(name, has_text_encoder, has_vision_encoder, has_llava_projector):
         # we don't need this
         print(f"skipping parameter: {name}")

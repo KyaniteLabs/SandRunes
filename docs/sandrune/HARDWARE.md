@@ -17,7 +17,7 @@
 
 ## Hardware overview
 
-The [December 2026 matrix](../../BENCHMARKS.md) covers 5 machines / 6 GPU targets. The Dell XPS 17 houses both the Intel and NVIDIA GPUs.
+The [`v0.10.3` benchmark matrix](../../BENCHMARKS.md) covers 12 verified silicon targets (`46` paired `N=12` cold `ABCCBA` receipts, `436` rows, `301/301` stored Holm values reconciled), including Apple `M1`/`M1 Pro`/`M4`, AMD RDNA2 `RADV`, Intel UHD Gen9 `ANV`, NVIDIA `RTX 2060 Max-Q`, `GTX 1060`, `Jetson Orin Nano`, `Tesla T4`/`T4x2`, `L40S`, `RTX PRO 6000 sm_120`, and AMD `EPYC Zen 4` AVX-512 CPU. The Dell XPS 17 houses both the Intel and NVIDIA RTX 2060 Max-Q GPUs.
 
 The tables here trace individual changes through v0.7.0. Each row gives its own baseline. Kernel bandwidth measures how fast a GPU reads data during one operation. Model throughput includes all the work needed to produce tokens.
 
@@ -45,7 +45,9 @@ We compared SandRunes Vulkan (`MoltenVK` and `KosmicKrisp`) against native Metal
 
 ## Benchmarks
 
-We measured these operations on hardware through `v0.7.0`. The older tile sizes and release numbers identify historical baselines.
+Late-December 2026 `N=12` paired pre-`v1.0` cross-vendor receipts on the `v0.10.3` line live in [BENCHMARKS.md](../../BENCHMARKS.md) (with inline light/dark SVGs under [`docs/sandrune/charts/`](charts/)) and the summary table in [README.md](../../README.md#benchmarks). Highlights include Apple M1 `8 GiB` `KosmicKrisp` Vulkan (`Qwen3.5-4B Q4_K_M` `119.9 pp512 / 16.11 tg64`, `3.24x` `pp512` / `+5.1%` `tg64` vs `stock`), Apple M1 Pro `0x6f` (`Cascade-3-30B-A3B` `254.6 / 30.10`, `Qwen4-35B-A3B` native `8x8` GDN `191.3 / 19.92`, `Qwen3.5-4B Q6_K` `2.29x` pp / `Q8_0` `2.00x` tg vs `stock`), Apple M4 Metal `MTL0` (`Qwen4-35B-A3B IQ2_XXS` `35.29 tg128`, `Qwen4-REAP-E176` + `--ple-memory` `29.78 chat_256`), AMD RDNA2 (`Qwen4-35B-A3B` `171.95 / 21.57` `+37.0%` pp / `+8.7%` tg vs `v0.10.3`, `Inkling-2-Mini` `18.79 tg64` `+10.3%` vs `stock`), RTX 2060 Vulkan `Bonsai-27B Q1_0 _bcol` (`325.8 pp512 / 35.12 tg64`, `+18.7% pp512` & `2.54x tg64` vs `stock`; general non-`Q1_0` Turing Vulkan `use_b_rm` tracked as a `v1.1` follow-up) and CUDA `Dory 2.0-4B` (`608.8 / 28.41`), NVIDIA `RTX PRO 6000 sm_120` & `2x Tesla T4 sm_75` (`Qwen3.8-27B` / `Muse-Glimmer-1.5-30B`, `-252..-372 MiB` VRAM vs `v0.10.3`), NVIDIA `L40S` (`Inkling-2-Mini` `5,101 pp2048 / 110.6 tg256`, `Qwen4 Q4_K_M` `116.84 tg` at `23.4 GiB` vs `44.5 GiB` `stock`), edge CUDA (`GTX 1060` `91.55 tg64`, `Jetson Orin Nano` `40.06 tg64`), `OECP-1.0` KV-state restore (`5.3x-43.6x` GPU / `236x-782x` AVX-512 CPU), and `FITQ 2.0` `T4` VRAM compression (`1.845x` `fq4` / `2.148x` `fq2`, throughput trade-off noted).
+
+The sections below retain the operation-level and hardware baseline measurements recorded through `v0.7.0`. Older tile sizes and release numbers identify those historical baselines.
 
 ### 1. Apple Silicon Linux (M1 Pro `G13S C0`, `15.3 GiB` UMA, Mesa Honeykrisp)
 
@@ -228,6 +230,10 @@ SandRunes layers a cross-platform control plane and an evolutionary verification
 | **MoE Width & Layer `k(l)` Scaling** | `--moe-k <k>` / `--moe-k-schedule <k0,k1,...>` (`MINICPM5_LAYER_K_SCHEDULE`) | Adjusts uniform or per-layer active experts at runtime with zero retraining and zero extra RAM. |
 | **Optional Looped Depth Loader (`.kloop`)** | `--loop <file.kloop> --loop-passes <T> --loop-repulsion-beta <B>` | Optional runtime adapter loader (`LFM2_LOOP_*` / `MINICPM5_LOOP_*`) supporting recurrent passes with sparse-loop difficulty control and zero extra VRAM weight copies. |
 | **Optional CPU Engram Loader (`.keng`)** | `--engram <file.keng>` (`KYANITE_ENGRAM_PATH`) | Optional CPU-resident Q8 lookup table loader served from host RAM/L2 with zero GPU VRAM overhead (POSIX & Win32 mmap). |
+| **`FITQ 2.0` Trellis Runtime & Bridge** | [`tools/sandrune/fitq_bridge.py`](../../tools/sandrune/fitq_bridge.py), [`ggml/src/ggml-fitq2.c`](../../ggml/src/ggml-fitq2.c) | Container v2 verifier/transcoder plus native C11/NEON/AVX2 trellis decoder, FWHT, and A8 GEMM. On `T4` `LFM3-1.7B`, `fq4` reaches `1.845x` and `fq2` reaches `2.148x` VRAM compression with a decode throughput trade-off. |
+| **`OECP-1.0` (`NeuralSplice`) State Splicing** | `/v1/oecp/*` HTTP L0, native UDS L1 ([`OECP.md`](OECP.md)) | Capability discovery and KV-state restore (`5.3x-43.6x` GPU, `236x-782x` AVX-512 CPU). |
+| **`Dory 2.0` Elastic Latent Recurrence** | `k=1..4`, `last_loop`/`per_loop`, `--loop-draft` | Recurrent loop depth control with optional loop-draft speculation; CUDA `sm_75` runs `Dory 2.0-4B Q4_K_M` at `608.8 pp512 / 28.41 tg64` under `2.96 GiB` VRAM. |
+| **`KosmicKrisp` Vulkan (macOS)** | `VK_DRIVER_FILES` / macOS Vulkan backend | Native Apple Silicon Vulkan path alongside Metal and MoltenVK; hits `119.9 pp512 / 16.11 tg64` (`3.24x` `pp512` / `+5.1%` `tg64` vs `stock`) on Apple M1 `8 GiB` `Qwen3.5-4B Q4_K_M`. |
 | **Multimodal VLM, Audio & Embeddings** | `--mmproj <mmproj.gguf>` (`llama-mtmd-cli` / `llama-server`) | Vision, omni, TTS, hybrid SSM/GDN, and OpenAI `/v1/embeddings` across 185 architectures. |
 | **Drop-In `libggml-vulkan.so`** | `sandrune preload [--coopmat] -- <cmd>` | Prepends SandRunes' `libggml-vulkan.so` via `LD_LIBRARY_PATH`/`LD_PRELOAD` for dynamically linked GGML apps (`whisper.cpp`, `stable-diffusion.cpp`). Packaging convenience only, not a sandbox. |
 
@@ -341,16 +347,17 @@ Full `test-backend-ops` runs verify operator correctness across 29 GGUF quant ty
 | **AMD Steam Deck (`RADV`) & Intel UHD Gen9 (`ANV`)** | **`1,584 / 1,584`** (RADV) / **`2,848 / 2,848`** FA + **`116 / 116`** fusion (ANV) | `0` VGPR spills (RADV), `0:0` GRF spills (ANV), `10/10` exact `F16xF32` extreme precision (`B=2^-26`, `B=131072`) |
 | **Bare-Metal UEFI (`x86-64` OVMF & `ARM64` AAVMF `EL1`/`EL2`)** | **`0.000e+00` NMSE** (`1` vs `4` cores) | QEMU boot, strict W^X page-table verification, `stories260K.gguf` + `Q8_0`/`Q4_K`/`Q6_K` reference logit parity |
 
-### 2. Formal Verification, SPIR-V Proofs & Property-Testing (`17 / 17` + `10` Standalone Verifiers)
+### 2. Formal Verification, SPIR-V Proofs & Monotonic Ratchet Suite (`17 / 17` + `3` Verifier Scripts + `7` `tests/verify_*.py`)
 
 ```bash
 python3 tools/sandrune/preflight_check.py
+python3 -m tools.sandrune.ratchet self-test
 ```
 
-`tools/sandrune/preflight_check.py` runs `tools/sandrune/verify_formal.py` (`17 / 17` checks) plus the consolidated formal verifier suite (`verify_invariants.py` and `verify_agx_pipeline.py`), alongside `pyflakes`, `PKGBUILD` syntax, dash hygiene, documentation and version sync, and strict ASCII checks.
+`tools/sandrune/preflight_check.py` runs `tools/sandrune/verify_formal.py` (`17 / 17` checks), the consolidated formal verifier suite (`verify_invariants.py`, `verify_agx_pipeline.py`, and `verify_prefill_fusion.py`), deterministic benchmark SVG sync (`generate_benchmark_svgs.py --check`), `pyflakes`, `PKGBUILD` syntax, dash hygiene, documentation and version sync, and strict ASCII checks. The **Monotonic Ratchet Suite** (`tools/sandrune/ratchet/`, CI: [`.github/workflows/sandrune-ratchet.yml`](../../.github/workflows/sandrune-ratchet.yml)) adds `7/7` historical regression replay (`100%` sensitivity/specificity), `4/4` metamorphic graph checks, planning invariants, and fail-closed evidence compilation via [`tools/sandrune/ratchet_evidence.py`](../../tools/sandrune/ratchet_evidence.py).
 
 - **Core `verify_formal.py` (`17 / 17` checks):** 11 Z3 SMT models (`0x6f` 32-lane bijection, `0x6f` 64-bit encoder, `Q1_0` two's-complement popcount identity, `agx_ra` non-overlap guard, per-unit cgroup bounds, zero-`i2f` FP16 bit-cast identities, `COOPMAT_STAGE_ALIAS_BUF_A` OOB-impossibility, `COOPMAT_B_ROW_MAJOR` bounds, `Q1_0_SB8` bit-unpacking & `B4`/`B6`/`B8` zero-bias, `IQ4_XS` `1/16` FP16 prescale safe to `|b|=2,063` & exact at `2^-19` + DP4A `uvec4 packed128` bijection, and `mesh_split` `[RPC..., Local]` tensor-split parity, layer conservation, and free-memory bounds), 2 explicit-state BFS model checks (`206`-state `VkPipelineCache` protocol + `276`-state `PriorityGate` dispatch & monotonic circuit-breaker TTL), 2 SymPy analytical checks (`144n mod 16 == 0` SB8 alignment, Higham FP32 bound `1.53e-5`), and 2 Hypothesis fuzz suites (`2,500` CLI input-hygiene cases on `tools/sandrune/sandrune` + `700` mesh trust/SSRF cases on `tools/sandrune/mesh.py`).
-- **Consolidated Verifiers in `preflight_check.py`:** [`verify_invariants.py`](../../tools/sandrune/verifiers/verify_invariants.py) (table-driven Z3/SymPy/BFS/source-contract suite consolidating 30 standalone verifiers), [`verify_agx_pipeline.py`](../../tools/sandrune/verifiers/verify_agx_pipeline.py), and the [`verify_prefill_fusion.py`](../../tools/sandrune/verifiers/verify_prefill_fusion.py) compatibility wrapper.
+- **Consolidated Verifiers & Feature Suites:** [`verify_invariants.py`](../../tools/sandrune/verifiers/verify_invariants.py) (table-driven Z3/SymPy/BFS/source-contract suite consolidating 30 standalone verifiers), [`verify_agx_pipeline.py`](../../tools/sandrune/verifiers/verify_agx_pipeline.py), the [`verify_prefill_fusion.py`](../../tools/sandrune/verifiers/verify_prefill_fusion.py) compatibility wrapper, and `7` C++/Vulkan feature verifiers under `tests/` (`verify_ke04_graph_concurrency.py`, `verify_kv06_paged_offload.py`, `verify_kv09_fa_autotune.py`, `verify_mo10_ssm_coverage.py`, `verify_sp05_ngram_pool.py`, `verify_sp06_spec_verify_batch.py`, `verify_sv07_shared_prefix.py`).
 - **Compiled-SPIR-V Verifier (`tools/sandrune/verify_spirv/`):** Lifts compiled SPIR-V binaries into Z3 SMT with a compositional DAG proof cache and negative mutation tests.
 - **Scope transparency:** The pure mathematical and protocol checks in `verify_formal.py` verify Python models rather than C++ compiler code or silicon gates; the `mesh_split`, `PriorityGate`, CLI (`Check 14`), and mesh-trust (`Check 17`) checks exercise production `tools/sandrune/` code directly alongside `tools/sandrune/verify_spirv/` and the AST/preprocessor checks in the standalone verifiers.
 
@@ -378,7 +385,7 @@ SandRunes builds on work by the following projects and contributors.
 - **[Asahi Linux](https://asahilinux.org/) & [Mesa](https://gitlab.freedesktop.org/mesa/mesa):** Alyssa Rosenzweig, Faith Ekstrand, Asahi Lina, Hector Martin, and Mesa contributors for Honeykrisp, KosmicKrisp, RADV, and ANV.
 - **[ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp):** Core GGML tensor library, `ggml-vulkan` / `ggml-metal` backends, `llama-server`, and `llama-bench` (MIT License).
 - **[PrismML-Eng/llama.cpp](https://github.com/PrismML-Eng/llama.cpp) & [prism-ml/Bonsai-27B-gguf](https://huggingface.co/prism-ml/Bonsai-27B-gguf):** `Q1_0` 1-bit quantization format, upstream base tree, and the Bonsai-27B 1-bit model.
-- **NVIDIA Nemotron Labs / Shantanu Acharya (`shan18/llama.cpp` `#32765`/`#32766`, `arXiv:2610.12582`) & `Xylolabs`:** Dory 2.0 looped hybrid architecture, upstream reference PRs, and community `Dory 2.0` GGUF releases.
+- **NVIDIA Nemotron Labs / Shantanu Acharya (`shan18/llama.cpp` `#32765`/`#32766`, `arXiv:2610.12582`):** Dory 2.0 looped hybrid architecture and upstream reference PRs.
 - **Prime Intellect:** `INTELLECT-4`, `Inkling-2-Mini`, and `DSpark` research and open models.
 - **MBZUAI Oryx:** `LoopedWSP` research.
 - **`n4ze3m/dizione`, `paradigma-inc/limite-violetto`, and `Belluxx`:** Open-source tooling and community contributions acknowledged alongside SandRunes.

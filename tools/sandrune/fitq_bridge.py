@@ -1157,6 +1157,21 @@ def _pack_gguf_str(s: str) -> bytes:
     return struct.pack("<Q", len(raw)) + raw
 
 
+_GGUF_NUM_TYPES: dict[str, tuple[int, str, Any]] = {
+    "u8": (0, "B", int),
+    "i8": (1, "b", int),
+    "u16": (2, "H", int),
+    "i16": (3, "h", int),
+    "u32": (4, "I", int),
+    "i32": (5, "i", int),
+    "f32": (6, "f", float),
+    "bool": (7, "B", lambda x: int(bool(x))),
+    "u64": (10, "Q", int),
+    "i64": (11, "q", int),
+    "f64": (12, "d", float),
+}
+
+
 def _pack_gguf_kv(key: str, val: Any) -> bytes:
     kb = _pack_gguf_str(key)
     try:
@@ -1166,27 +1181,35 @@ def _pack_gguf_kv(key: str, val: Any) -> bytes:
                 items = list(body)
                 if tag == "str":
                     return kb + struct.pack("<IIQ", 9, 8, len(items)) + b"".join(_pack_gguf_str(str(x)) for x in items)
-                if tag in ("f32", "i32"):
-                    tcode, fc, cast = (6, "f", float) if tag == "f32" else (5, "i", int)
+                spec = _GGUF_NUM_TYPES.get(tag)
+                if spec is not None:
+                    tcode, fc, cast = spec
                     return kb + struct.pack("<IIQ", 9, tcode, len(items)) + struct.pack(f"<{len(items)}{fc}", *(cast(x) for x in items))
             elif tag == "str":
                 return kb + struct.pack("<I", 8) + _pack_gguf_str(str(body))
-            elif tag in ("u32", "i32", "f32", "bool"):
-                if tag == "u32":
-                    tcode, fc, cv = 4, "I", int(body)
-                elif tag == "i32":
-                    tcode, fc, cv = 5, "i", int(body)
-                elif tag == "f32":
-                    tcode, fc, cv = 6, "f", float(body)
-                else:
-                    tcode, fc, cv = 7, "B", int(bool(body))
-                return kb + struct.pack(f"<I{fc}", tcode, cv)
+            else:
+                spec = _GGUF_NUM_TYPES.get(tag)
+                if spec is not None:
+                    tcode, fc, cast = spec
+                    return kb + struct.pack(f"<I{fc}", tcode, cast(body))
+        elif isinstance(val, Sequence) and not isinstance(val, (str, bytes, bytearray)):
+            items = list(val)
+            if items and all(isinstance(x, bool) for x in items):
+                return kb + struct.pack("<IIQ", 9, 7, len(items)) + struct.pack(f"<{len(items)}B", *(int(x) for x in items))
+            if items and all(isinstance(x, str) for x in items):
+                return kb + struct.pack("<IIQ", 9, 8, len(items)) + b"".join(_pack_gguf_str(x) for x in items)
         elif isinstance(val, bool):
             return kb + struct.pack("<IB", 7, int(val))
         elif isinstance(val, str):
             return kb + struct.pack("<I", 8) + _pack_gguf_str(val)
         elif isinstance(val, int):
-            return kb + struct.pack("<Ii" if val < 0 else "<II", 5 if val < 0 else 4, val)
+            if 0 <= val <= 0xFFFFFFFF:
+                return kb + struct.pack("<II", 4, val)
+            if -0x80000000 <= val < 0:
+                return kb + struct.pack("<Ii", 5, val)
+            if val < 0:
+                return kb + struct.pack("<Iq", 11, val)
+            return kb + struct.pack("<IQ", 10, val)
         elif isinstance(val, float):
             return kb + struct.pack("<If", 6, val)
     except (struct.error, ValueError, TypeError, OverflowError) as exc:

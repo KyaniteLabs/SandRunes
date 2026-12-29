@@ -1,0 +1,114 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 374" width="960" height="374" role="img" aria-labelledby="title desc">
+  <title id="title">Empirical DRAM Bandwidth Roof Saturation</title>
+  <desc id="desc">Zero-baseline horizontal bar chart showing measured decode bandwidth as a percentage of each GPU&#x27;s empirical cold DRAM read/copy roof, with dashed 100% roof line and cache-assisted styling for Apple M4 q4_0 KV.</desc>
+  <style>
+    .card { fill: #FAF8F1; stroke: #D4CCBA; stroke-width: 1; }
+        .title { fill: #12171D; font: 700 17px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+        .subtitle { fill: #4A5560; font: 400 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+        .panel-title { fill: #12171D; font: 700 12.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+        .label { fill: #12171D; font: 600 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+        .sublabel { fill: #4A5560; font: 400 10.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+        .mono { fill: #12171D; font: 600 11px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; paint-order: stroke fill; stroke: #FAF8F1; stroke-width: 3.5px; stroke-linejoin: round; }
+        .mono-muted { fill: #4A5560; font: 400 10px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+        .label-halo { fill: #12171D; font: 600 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; paint-order: stroke fill; stroke: #FAF8F1; stroke-width: 4px; stroke-linejoin: round; }
+        .footnote { fill: #4A5560; font: 400 10px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+        .axis { stroke: #8B949E; stroke-width: 1; }
+        .grid { stroke: #E4DDD0; stroke-width: 1; }
+        .parity { stroke: #59636E; stroke-width: 1.25; stroke-dasharray: 4,3; }
+        .bar-stock { fill: #09586B; }
+        .bar-scalar { fill: #08634B; }
+        .bar-v0103 { fill: #7A6320; }
+        .bar-base { fill: #9AA3AD; }
+        .bar-ctrl { fill: #6B7785; }
+        .bar-cache { fill: url(#hatchLight); stroke: #7A6320; stroke-width: 1.5; }
+        .dot-c1 { fill: #09586B; }
+        .dot-c2 { fill: #08634B; }
+        .dot-c3 { fill: #7A6320; }
+        .dot-stock { fill: #FAF8F1; stroke: #59636E; stroke-width: 1.6; }
+        .dot-stock-alt { fill: #FAF8F1; stroke: #7A6320; stroke-width: 1.6; }
+        .stem { stroke: #C8C0AE; stroke-width: 1.5; }
+        .band { fill: #09586B; fill-opacity: 0.28; }
+        .band-cap { stroke: #09586B; stroke-width: 1.6; }
+        .hatch-line { stroke: #7A6320; stroke-width: 1.3; stroke-opacity: 0.65; }
+        .divider { stroke: #D4CCBA; stroke-width: 1; }
+        @media (prefers-color-scheme: dark) {
+          .card { fill: #0B0E12; stroke: #242E3A; }
+          .title { fill: #F4EFE2; }
+          .subtitle { fill: #A3B0BE; }
+          .panel-title { fill: #F4EFE2; }
+          .label { fill: #F4EFE2; }
+          .sublabel { fill: #A3B0BE; }
+          .mono { fill: #F4EFE2; stroke: #0B0E12; }
+          .mono-muted { fill: #A3B0BE; }
+          .label-halo { fill: #F4EFE2; stroke: #0B0E12; }
+          .footnote { fill: #A3B0BE; }
+          .axis { stroke: #4D5B6B; }
+          .grid { stroke: #1B232D; }
+          .parity { stroke: #AAB6C2; }
+          .bar-stock { fill: #4BC2D6; }
+          .bar-scalar { fill: #56D6B4; }
+          .bar-v0103 { fill: #DFC896; }
+          .bar-base { fill: #475566; }
+          .bar-ctrl { fill: #5F6F82; }
+          .bar-cache { fill: url(#hatchDark); stroke: #DFC896; stroke-width: 1.5; }
+          .dot-c1 { fill: #4BC2D6; }
+          .dot-c2 { fill: #56D6B4; }
+          .dot-c3 { fill: #DFC896; }
+          .dot-stock { fill: #0B0E12; stroke: #AAB6C2; stroke-width: 1.6; }
+          .dot-stock-alt { fill: #0B0E12; stroke: #DFC896; stroke-width: 1.6; }
+          .stem { stroke: #313D4C; }
+          .band { fill: #4BC2D6; fill-opacity: 0.25; }
+          .band-cap { stroke: #4BC2D6; stroke-width: 1.6; }
+          .hatch-line { stroke: #DFC896; stroke-width: 1.3; stroke-opacity: 0.65; }
+          .divider { stroke: #242E3A; }
+        }
+  </style>
+  <defs>
+    <pattern id="hatchLight" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+      <rect width="8" height="8" fill="#EDE7D7"/>
+      <line class="hatch-line" x1="0" y1="0" x2="0" y2="8"/>
+    </pattern>
+    <pattern id="hatchDark" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+      <rect width="8" height="8" fill="#161D26"/>
+      <line class="hatch-line" x1="0" y1="0" x2="0" y2="8"/>
+    </pattern>
+  </defs>
+  <rect class="card" x="0.5" y="0.5" width="959" height="373" rx="8"/>
+  <text class="title" x="28" y="34">Empirical DRAM Bandwidth Roof Saturation (Decode Kernels)</text>
+  <text class="subtitle" x="28" y="54">Share of measured cold read/copy DRAM roof (vk_roof_probe / STREAM). Hatched bar reflects SLC/L2 cache assist.</text>
+  <line class="axis" x1="290.0" y1="88" x2="290.0" y2="312"/>
+  <text class="mono-muted" x="290.0" y="328" text-anchor="middle">0%</text>
+  <line class="grid" x1="384.6" y1="88" x2="384.6" y2="312"/>
+  <text class="mono-muted" x="384.6" y="328" text-anchor="middle">25%</text>
+  <line class="grid" x1="479.1" y1="88" x2="479.1" y2="312"/>
+  <text class="mono-muted" x="479.1" y="328" text-anchor="middle">50%</text>
+  <line class="grid" x1="573.7" y1="88" x2="573.7" y2="312"/>
+  <text class="mono-muted" x="573.7" y="328" text-anchor="middle">75%</text>
+  <line class="parity" x1="668.3" y1="84" x2="668.3" y2="312"/>
+  <text class="mono" x="668.3" y="79" text-anchor="middle">100% cold roof</text>
+  <text class="mono-muted" x="668.3" y="328" text-anchor="middle">100%</text>
+  <text class="label" x="278" y="111" text-anchor="end">Apple M4 · q4_0 KV decode</text>
+  <text class="sublabel" x="278" y="124" text-anchor="end">SLC/L2 cache-assisted (&gt;100% cold roof)</text>
+  <rect class="bar-cache" x="290.0" y="103" width="391.9" height="22" rx="2"/>
+  <text class="mono" x="689.9" y="118">103.6% of 106.5 GB/s</text>
+  <text class="label" x="278" y="155" text-anchor="end">RTX 2060 Max-Q · Q5_K decode</text>
+  <text class="sublabel" x="278" y="168" text-anchor="end">Turing Vulkan (0 spills)</text>
+  <rect class="bar-stock" x="290.0" y="147" width="373.3" height="22" rx="2"/>
+  <text class="mono" x="671.3" y="162">98.7% (243.92 / 247.12 GB/s)</text>
+  <text class="label" x="278" y="199" text-anchor="end">Steam Deck RDNA2 · 7-format peak</text>
+  <text class="sublabel" x="278" y="212" text-anchor="end">RADV LPDDR5 (band: 95.4%-98.5%)</text>
+  <rect class="bar-stock" x="290.0" y="191" width="372.6" height="22" rx="2"/>
+  <rect class="band" x="650.9" y="188" width="11.7" height="28" rx="1"/>
+  <line class="band-cap" x1="650.9" y1="188" x2="650.9" y2="216"/>
+  <text class="mono" x="670.6" y="206">95.4-98.5% of 84.11 GB/s</text>
+  <text class="label" x="278" y="243" text-anchor="end">Apple M1 Pro 0x6f · Q8_0 decode</text>
+  <text class="sublabel" x="278" y="256" text-anchor="end">Honeykrisp SB8 (0 spills)</text>
+  <rect class="bar-stock" x="290.0" y="235" width="354.4" height="22" rx="2"/>
+  <text class="mono" x="652.4" y="250">93.7% (156.41 / 167.0 GB/s)</text>
+  <text class="label" x="278" y="287" text-anchor="end">Apple M1 Pro 0x6f · Q4_K decode</text>
+  <text class="sublabel" x="278" y="300" text-anchor="end">Honeykrisp SB8 (0 spills)</text>
+  <rect class="bar-stock" x="290.0" y="279" width="308.7" height="22" rx="2"/>
+  <text class="mono" x="606.7" y="294">81.6% (136.2 / 167.0 GB/s)</text>
+  <text class="footnote" x="28" y="349">Sources: README.md, BENCHMARKS.md, and docs/sandrune/HARDWARE.md empirical hardware bandwidth receipts.</text>
+  <text class="footnote" x="28" y="363">Cold DRAM saturation cannot exceed 100%; Apple M4 q4_0 KV exceeds cold roof via L2/SLC cache hits.</text>
+</svg>

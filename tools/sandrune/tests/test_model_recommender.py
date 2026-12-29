@@ -210,6 +210,8 @@ class TestModelRecommender(unittest.TestCase):
             ("Cascade-3-30B-A3B-XS-IQ4NL-IQ2XS.gguf", {}, ("temp", "top_p", "top_k", "min_p", "repeat_penalty", "reasoning"), (1.0, 0.95, 64, 0.0, 1.0, "on")),
             ("Cascade-3-30B-A3B-XS-IQ4NL-IQ2XS.gguf", {"mode": "official"}, ("temp", "top_p", "top_k", "min_p", "repeat_penalty", "reasoning"), (1.0, 0.95, 0, 0.0, 1.0, "on")),
             ("Nemotron-Labs-Cascade-3-30B-A3B.gguf", {"mode": "instruct"}, ("temp", "top_p", "top_k", "min_p", "reasoning"), (1.0, 0.95, 64, 0.0, "off")),
+            ("Inkling-2-Mini-Q2_K.gguf", {}, ("temp", "top_p", "top_k", "min_p", "presence_penalty", "repeat_penalty"), (1.0, 1.0, 0, 0.0, 0.0, 1.0)),
+            ("Inkling-2-Mini-Q2_K.gguf", {"mode": "thinking"}, ("temp", "top_p", "top_k", "min_p", "presence_penalty", "repeat_penalty", "reasoning"), (1.0, 1.0, 0, 0.0, 0.0, 1.0, "on")),
         ):
             sp = mr.lookup_sampling_profile(fam, **kw)
             self.assertEqual(tuple(getattr(sp, a) for a in attrs), expected, (fam, kw))
@@ -285,9 +287,9 @@ class TestModelRecommender(unittest.TestCase):
         hw24 = mr.build_hardware_profile(vk={"device": "Apple M4", "driver": "Metal", "coopmat": False, "int_dot": True}, mem={"total": 24.0, "available": 20.5}, vram_guard={"backend": "darwin_metal", "total_gib": 24.0, "free_gib": 20.5}, platform_name="darwin")
         self.assertEqual([r["quant"] for r in mr.recommend_models(hw24, task="coding", min_tps=4.0, ctx=16384, top=20)["recommendations"] if r["model_id"] == "muse-glimmer-1.5-30b"][0], "UD-Q4_K_XL")
         hw16m = mr.build_hardware_profile(vk={"device": "Apple M4", "driver": "Metal", "coopmat": False, "int_dot": True}, mem={"total": 16.0, "available": 14.5}, vram_guard={"backend": "darwin_metal", "total_gib": 16.0, "free_gib": 14.5}, platform_name="darwin")
-        self.assertEqual([r for r in mr.recommend_models(hw16m, task="coding", min_tps=5.0, ctx=8192, top=20)["recommendations"] if r["model_id"] == "muse-glimmer-1.5-30b"], [])
+        self.assertEqual([(r["quant"], r["fit"]) for r in mr.recommend_models(hw16m, task="coding", min_tps=5.0, ctx=8192, top=20)["recommendations"] if r["model_id"] == "muse-glimmer-1.5-30b"], [("UD-IQ2_XS", "TIGHT_FIT")])
         hw16v = mr.build_hardware_profile(vk={"device": "NVIDIA GeForce RTX 4080", "driver": "NVIDIA 570", "coopmat": True, "int_dot": True}, mem={"total": 32.0, "available": 28.0}, vram_guard={"backend": "nvidia_vram", "total_gib": 16.0, "free_gib": 15.2}, platform_name="linux")
-        self.assertEqual([r["quant"] for r in mr.recommend_models(hw16v, task="coding", min_tps=15.0, ctx=8192, top=20)["recommendations"] if r["model_id"] == "muse-glimmer-1.5-30b"][0], "IQ3_S")
+        self.assertEqual([r["quant"] for r in mr.recommend_models(hw16v, task="coding", min_tps=15.0, ctx=8192, top=20)["recommendations"] if r["model_id"] == "muse-glimmer-1.5-30b"][0], "UD-Q3_K_XL")
         kv2 = mr.estimate_kv_cache_gib(52, 0.25, 2, 128, 2048, "q8_0", swa_window=2048)
         self.assertAlmostEqual(kv2, 4.0 * mr.estimate_kv_cache_gib(52, 0.25, 2, 128, 2048, "q8_0"), places=6)
         self.assertAlmostEqual(kv2, 0.053955, places=4)
@@ -319,7 +321,7 @@ class LatestCatalogTests(unittest.TestCase):
             self.assertTrue(e["evidence"] in ("measured", "estimated") and e["evidence"] == m.evidence and e["expected_decode_tps"])
             for qv in m.quants:
                 self.assertIn(qv.quant, e["min_free_mem_gib"])
-        for exp in ("cascade-3-30b-a3b", "qwen4-8b", "inkling-2-mini", "lfm2-moe-24b-a2b"):
+        for exp in ("cascade-3-30b-a3b", "qwen38-27b", "inkling-2-mini", "lfm2-moe-24b-a2b"):
             self.assertIn(exp, by_id)
         for fn, fam in (("LFM2-MoE-24B-A2B-Q4_K_M.gguf", "LFM2"), ("Inkling-2-Mini-Q4_K_M.gguf", "Inkling2")):
             self.assertEqual(mr.detect_sampling_family(fn), fam)

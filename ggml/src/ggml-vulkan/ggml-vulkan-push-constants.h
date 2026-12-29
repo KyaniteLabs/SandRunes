@@ -864,6 +864,9 @@ struct vk_op_loop_ctrl_tanh_push_constants {
     uint32_t g_off;
     uint32_t m_off;
     uint32_t d_off;
+    uint32_t ne0;
+    uint32_t c_nb1;
+    uint32_t m_nb1;
 };
 
 struct vk_op_pool1d_push_constants {

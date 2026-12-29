@@ -9,6 +9,7 @@ from pathlib import Path
 import struct
 import sys
 import tempfile
+from typing import Any
 import unittest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -277,6 +278,81 @@ class TestFitq2NativeGguf(unittest.TestCase):
             self.assertEqual(m2[6], 0)
             mp8 = struct.unpack_from("<8i", raw, dstart + infos["blk.0.p8.weight.fq2_m"][2])
             self.assertEqual(mp8[6], 0)
+
+    def test_pack_gguf_kv_all_v3_types(self) -> None:
+        def decode_kv(blob: bytes) -> tuple[str, int, Any]:
+            pos = 0
+            (klen,) = struct.unpack_from("<Q", blob, pos)
+            pos += 8
+            key = blob[pos:pos + klen].decode("utf-8")
+            pos += klen
+            (vt,) = struct.unpack_from("<I", blob, pos)
+            pos += 4
+            fmts = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "B", 10: "Q", 11: "q", 12: "d"}
+            if vt == 8:
+                (vlen,) = struct.unpack_from("<Q", blob, pos)
+                pos += 8
+                val: Any = blob[pos:pos + vlen].decode("utf-8")
+                pos += vlen
+            elif vt == 9:
+                et, cnt = struct.unpack_from("<IQ", blob, pos)
+                pos += 12
+                if et == 8:
+                    vals = []
+                    for _ in range(cnt):
+                        (vlen,) = struct.unpack_from("<Q", blob, pos)
+                        pos += 8
+                        vals.append(blob[pos:pos + vlen].decode("utf-8"))
+                        pos += vlen
+                    val = (et, vals)
+                else:
+                    fc = fmts[et]
+                    raw_vals = list(struct.unpack_from(f"<{cnt}{fc}", blob, pos))
+                    pos += struct.calcsize(f"<{cnt}{fc}")
+                    val = (et, [bool(x) for x in raw_vals] if et == 7 else raw_vals)
+            else:
+                fc = fmts[vt]
+                raw_val = struct.unpack_from(f"<{fc}", blob, pos)[0]
+                pos += struct.calcsize(f"<{fc}")
+                val = bool(raw_val) if vt == 7 else raw_val
+            self.assertEqual(pos, len(blob))
+            return key, vt, val
+
+        cases = [
+            ("k.u8", ("u8", 250), 0, 250),
+            ("k.i8", ("i8", -12), 1, -12),
+            ("k.u16", ("u16", 65000), 2, 65000),
+            ("k.i16", ("i16", -1234), 3, -1234),
+            ("k.u32", ("u32", 4000000000), 4, 4000000000),
+            ("k.i32", ("i32", -123456), 5, -123456),
+            ("k.f32", ("f32", 1.5), 6, 1.5),
+            ("k.bool", ("bool", True), 7, True),
+            ("k.str", ("str", "hello"), 8, "hello"),
+            ("k.u64", ("u64", 1 << 40), 10, 1 << 40),
+            ("k.i64", ("i64", -(1 << 40)), 11, -(1 << 40)),
+            ("k.f64", ("f64", 2.25), 12, 2.25),
+            ("lfm3.attention.sliding_window_pattern", ("bool", [True, False, True, False]), 9, (7, [True, False, True, False])),
+            ("lfm3.attention.sliding_window_pattern", [True, False, True], 9, (7, [True, False, True])),
+            ("arr.u8", ("u8", [0, 7, 255]), 9, (0, [0, 7, 255])),
+            ("arr.i8", ("i8", [-128, 0, 127]), 9, (1, [-128, 0, 127])),
+            ("arr.u16", ("u16", [1, 65535]), 9, (2, [1, 65535])),
+            ("arr.i16", ("i16", [-32768, 32767]), 9, (3, [-32768, 32767])),
+            ("arr.u32", ("u32", [1, 3000000000]), 9, (4, [1, 3000000000])),
+            ("arr.i32", ("i32", [-10, 20]), 9, (5, [-10, 20])),
+            ("arr.f32", ("f32", [0.5, -1.25]), 9, (6, [0.5, -1.25])),
+            ("arr.str", ("str", ["a", "b"]), 9, (8, ["a", "b"])),
+            ("arr.u64", ("u64", [0, 1 << 50]), 9, (10, [0, 1 << 50])),
+            ("arr.i64", ("i64", [-(1 << 50), 1 << 50]), 9, (11, [-(1 << 50), 1 << 50])),
+            ("arr.f64", ("f64", [3.5, -7.25]), 9, (12, [3.5, -7.25])),
+            ("arr.empty", ("bool", []), 9, (7, [])),
+            ("bare.u64", 1 << 42, 10, 1 << 42),
+            ("bare.i64", -(1 << 42), 11, -(1 << 42)),
+        ]
+        for key, raw_in, exp_vt, exp_val in cases:
+            got_k, got_vt, got_v = decode_kv(fb._pack_gguf_kv(key, raw_in))
+            self.assertEqual((got_k, got_vt, got_v), (key, exp_vt, exp_val))
+        with self.assertRaises(fb.FitqFormatError):
+            fb._pack_gguf_kv("bad.type", ("nope", [1, 2]))
 
 
 if __name__ == "__main__":

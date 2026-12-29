@@ -69,7 +69,24 @@ struct common_reasoning_budget_ctx {
     size_t force_pos;         // next position in forced_tokens to force
 
     int32_t end_match;        // index into end_matcher.seqs of the sequence that transitioned to DONE, -1 if none
+    bool forced_once = false; // true after entering FORCING; prevents re-arming forced-close loops
 };
+
+static bool reasoning_budget_has_single_token_start(const common_reasoning_budget_ctx * ctx) {
+    for (const auto & seq : ctx->start_matcher.seqs) {
+        if (seq.size() == 1) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool reasoning_budget_should_suppress_start(const common_reasoning_budget_ctx * ctx) {
+    const bool suppress_state =
+        (ctx->state == REASONING_BUDGET_IDLE && ctx->budget <= 0) ||
+        (ctx->state == REASONING_BUDGET_DONE && (ctx->forced_once || ctx->budget <= 0));
+    return suppress_state && reasoning_budget_has_single_token_start(ctx);
+}
 
 static const char * common_reasoning_budget_name(const struct llama_sampler * /*smpl*/) {
     return "reasoning-budget";
@@ -88,6 +105,7 @@ static void common_reasoning_budget_accept(struct llama_sampler * smpl, llama_to
 
                 if (ctx->remaining <= 0) {
                     ctx->state = REASONING_BUDGET_FORCING;
+                    ctx->forced_once = true;
                     ctx->force_pos = 0;
                     COM_TRC("%s", "budget=0, forcing immediately\n");
                 }
@@ -114,6 +132,7 @@ static void common_reasoning_budget_accept(struct llama_sampler * smpl, llama_to
             if (ctx->state == REASONING_BUDGET_WAITING_UTF8) {
                 if (utf8_complete) {
                     ctx->state = REASONING_BUDGET_FORCING;
+                    ctx->forced_once = true;
                     ctx->force_pos = 0;
                     ctx->end_matcher.reset();
                     COM_TRC("%s", "UTF-8 complete, now forcing end sequence\n");
@@ -123,6 +142,7 @@ static void common_reasoning_budget_accept(struct llama_sampler * smpl, llama_to
                 if (ctx->remaining <= 0) {
                     if (utf8_complete) {
                         ctx->state = REASONING_BUDGET_FORCING;
+                        ctx->forced_once = true;
                         ctx->force_pos = 0;
                         ctx->end_matcher.reset();
                         COM_TRC("%s", "budget exhausted, forcing end sequence\n");
@@ -171,20 +191,14 @@ static void common_reasoning_budget_accept(struct llama_sampler * smpl, llama_to
             break;
         }
         case REASONING_BUDGET_DONE:
-            // Re-arm on a new start tag: some models emit multiple <think> blocks
-            // per response, and each should get a fresh budget window.
-            if (ctx->start_matcher.advance(token) >= 0) {
+            // Re-arm on a new start tag only after a natural close with positive budget,
+            // so budget=0 or already-forced responses cannot loop empty thinking blocks.
+            if (!ctx->forced_once && ctx->budget > 0 && ctx->start_matcher.advance(token) >= 0) {
                 ctx->state = REASONING_BUDGET_COUNTING;
                 ctx->remaining = ctx->budget;
                 ctx->end_matcher.reset();
                 ctx->end_match = -1;
                 COM_TRC("re-activated on new start tag, budget=%d tokens\n", ctx->budget);
-
-                if (ctx->remaining <= 0) {
-                    ctx->state = REASONING_BUDGET_FORCING;
-                    ctx->force_pos = 0;
-                    COM_TRC("%s", "budget=0, forcing immediately\n");
-                }
             }
             break;
     }
@@ -194,7 +208,31 @@ static void common_reasoning_budget_apply(struct llama_sampler * smpl, llama_tok
     auto * ctx = (common_reasoning_budget_ctx *) smpl->ctx;
 
     if (ctx->state != REASONING_BUDGET_FORCING) {
-        // passthrough — don't modify logits
+        if (!reasoning_budget_should_suppress_start(ctx)) {
+            return;
+        }
+        auto is_single_start = [&](llama_token id) -> bool {
+            for (const auto & seq : ctx->start_matcher.seqs) {
+                if (seq.size() == 1 && seq[0] == id) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        bool has_alt = false;
+        for (size_t i = 0; i < cur_p->size; i++) {
+            if (std::isfinite(cur_p->data[i].logit) && !is_single_start(cur_p->data[i].id)) {
+                has_alt = true;
+                break;
+            }
+        }
+        if (has_alt) {
+            for (size_t i = 0; i < cur_p->size; i++) {
+                if (is_single_start(cur_p->data[i].id)) {
+                    cur_p->data[i].logit = -INFINITY;
+                }
+            }
+        }
         return;
     }
 
@@ -220,6 +258,7 @@ static void common_reasoning_budget_reset(struct llama_sampler * smpl) {
     ctx->end_matcher.reset();
     ctx->force_pos = 0;
     ctx->end_match = -1;
+    ctx->forced_once = false;
 }
 
 static struct llama_sampler * common_reasoning_budget_init_state(
@@ -291,6 +330,7 @@ static struct llama_sampler * common_reasoning_budget_init_state(
             /* .state         = */ initial_state,
             /* .force_pos     = */ 0,
             /* .end_match     = */ -1,
+            /* .forced_once   = */ initial_state == REASONING_BUDGET_FORCING,
         }
     );
 }
@@ -339,9 +379,18 @@ bool common_reasoning_budget_force(struct llama_sampler * smpl) {
     }
 
     ctx->state = REASONING_BUDGET_FORCING;
+    ctx->forced_once = true;
     ctx->force_pos = 0;
     ctx->end_matcher.reset();
     COM_TRC("%s", "forced into forcing state (manual transition)\n");
 
     return true;
+}
+
+bool common_reasoning_budget_active(const struct llama_sampler * smpl) {
+    if (!smpl) {
+        return false;
+    }
+    const auto * ctx = (const common_reasoning_budget_ctx *) smpl->ctx;
+    return ctx->state == REASONING_BUDGET_FORCING || reasoning_budget_should_suppress_start(ctx);
 }

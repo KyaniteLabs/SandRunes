@@ -344,6 +344,8 @@ SANDRUNE_OVERRIDE_VARS = (
     "SANDRUNE_KV_CROSSLAYER",
     "SANDRUNE_SPEC_TREE",
     "SANDRUNE_SELF_SPEC",
+    "SANDRUNE_DORY2_KV_MODE",
+    "SANDRUNE_DORY2_LOOPS",
     "SANDRUNE_LOOP_DRAFT",
     "SANDRUNE_LOOP_DRAFT_K",
     "SANDRUNE_VOCAB_SHORTLIST",
@@ -2852,6 +2854,12 @@ def _validate_serve_levers(args, *, ctx: int, has_draft: bool, default_batch: in
     if place is not None and not has_draft:
         _die("--spec-draft-place requires --draft-model <drafter.gguf>")
     reuse, cp, kvp, moe_mib = getattr(args, "cache_reuse", None), getattr(args, "ctx_checkpoints", None), getattr(args, "kv_policy", None), getattr(args, "moe_cache_mib", None)
+    dory2_loops = getattr(args, "dory2_loops", None)
+    if dory2_loops is not None:
+        dory2_loops = _serve_int(dory2_loops, "--dory2-loops", 1, 4)
+    dory2_kv_mode = getattr(args, "dory2_kv_mode", None)
+    if dory2_kv_mode is not None and dory2_kv_mode not in ("last_loop", "per_loop"):
+        _die(f"invalid --dory2-kv-mode {dory2_kv_mode!r} (valid: last_loop, per_loop)")
     return {
         "parallel": parallel, "batch": eff_batch, "ubatch": eff_ub, "ubatch_explicit": ubatch is not None,
         "cache_ram_request": cache_req, "cache_reuse": None if reuse is None else _serve_int(reuse, "--cache-reuse", 0, ctx),
@@ -2860,6 +2868,7 @@ def _validate_serve_levers(args, *, ctx: int, has_draft: bool, default_batch: in
         "overflow": overflow or "error", "kv_policy": require_model_file(kvp, check_gguf_magic=False) if kvp else None,
         "moe_cache_mib": None if moe_mib is None else _serve_int(moe_mib, "--moe-cache-mib", 0, 1048576),
         "moe_cache_cpu_share": share, "spec_place": place, "spec": spec,
+        "dory2_loops": dory2_loops, "dory2_kv_mode": dory2_kv_mode,
     }
 
 
@@ -3516,7 +3525,7 @@ def cmd_serve(args):
     if recipe_mode == "off" and not getattr(args, "no_autoconfig", False):
         try:
             _ac_plan = _load_planner_module("autoconfig_serve").autoconfig_serve(
-                model_path, safe_budget_override_gib=float(mem_high) if nvidia_vram else safe_serve_budget,
+                model_path, safe_budget_override_gib=safe_serve_budget,
                 is_metal=metal_device, is_cpu_only=is_cpu_only, ctx=args.ctx, parallel=levers["parallel"],
                 kv_type=effective_kv_type, host_bind=host, port=args.port, ubatch=levers["ubatch"],
                 draft_enabled=draft_path is not None, draft_disabled=draft_disabled,
@@ -3607,6 +3616,8 @@ def cmd_serve(args):
         ("--ctx-checkpoints", str(levers["ctx_checkpoints"]) if levers["ctx_checkpoints"] is not None else None),
         ("--moe-cache-mib", str(levers["moe_cache_mib"]) if levers["moe_cache_mib"] is not None else None),
         ("--moe-cache-cpu-share", repr(float(levers["moe_cache_cpu_share"])) if levers["moe_cache_cpu_share"] is not None else None),
+        ("--dory2-loops", str(levers["dory2_loops"]) if levers["dory2_loops"] is not None else None),
+        ("--dory2-kv-mode", levers["dory2_kv_mode"]),
     ):
         if val is not None:
             exec_args.extend([flag, val])
@@ -4333,10 +4344,13 @@ def cmd_prove(args):
         return
     model_arg = args.model or "dry-run-model.gguf"
     reject_control_chars(model_arg, "model")
+    device_label = getattr(args, "device_label", None)
+    if device_label is not None:
+        reject_control_chars(str(device_label), "--device-label")
     if args.dry_run:
         receipt = prove_mod.build_prove_receipt(model_name=model_arg, model_size_bytes=2_500_000_000, model_quant="Q4_K_M",
                                                 model_sha256_prefix="dryrun0000000000", pp_tokens=args.pp, tg_tokens=args.tg,
-                                                reps=args.reps, compare_stock=args.compare_stock)
+                                                reps=args.reps, compare_stock=args.compare_stock, device_label=device_label)
     else:
         mp = Path(model_arg).expanduser()
         if not mp.is_file():
@@ -4345,16 +4359,24 @@ def cmd_prove(args):
                 _die(f"model not found locally or in discovered GGUF caches: {model_arg}")
             mp = Path(hit["path"])
         bdir = find_sandrune_bin("llama-bench")
+        baseline_bin = getattr(args, "baseline_bin", None)
+        if baseline_bin:
+            reject_control_chars(str(baseline_bin), "--baseline-bin")
         receipt = prove_mod.run_prove_live(mp, bench_bin=bdir / _exe_name("llama-bench"),
                                            base_env=sandrune_env(bdir, coopmat=args.coopmat, allow_env_coopmat=True),
-                                           pp_tokens=args.pp, tg_tokens=args.tg, reps=args.reps, compare_stock=args.compare_stock)
+                                           pp_tokens=args.pp, tg_tokens=args.tg, reps=args.reps,
+                                           compare_stock=args.compare_stock, baseline_bench_bin=baseline_bin,
+                                           device_label=device_label)
     if args.out_json:
         out_j = Path(args.out_json)
         out_j.parent.mkdir(parents=True, exist_ok=True)
         out_j.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     if args.out_card:
         prove_mod.render_prove_card_png(receipt, args.out_card)
-    print(json.dumps(receipt, sort_keys=True) if args.json else json.dumps(receipt, indent=2, sort_keys=True))
+    if getattr(args, "markdown", False):
+        print(prove_mod.format_prove_markdown(receipt), end="")
+    else:
+        print(json.dumps(receipt, sort_keys=True) if args.json else json.dumps(receipt, indent=2, sort_keys=True))
 
 
 def cmd_fleet(args):
@@ -5233,6 +5255,8 @@ def _build_cli_commands(sub, _sadv, tasks):
                  ("--loop-passes", dict(type=int, default=None, help=_sadv("Number of recurrent loop passes T (1..16)"))),
                  ("--loop-repulsion-beta", dict(type=float, default=None, help=_sadv("Cumulative cross-pass MoE expert repulsion beta (MINICPM5_LOOP_REPULSION_BETA)"))),
                  ("--loop-moe-route-replay", dict(action="store_true", help=_sadv("Replay pass-0 MoE router logits across recurrent passes (SANDRUNE_LOOP_MOE_ROUTE_REPLAY=1)"))),
+                 ("--dory2-loops", dict(type=int, default=None, help=_sadv("Dory 2.0 active recurrent loop count 1..4 (SANDRUNE_DORY2_LOOPS)"))),
+                 ("--dory2-kv-mode", dict(choices=["last_loop", "per_loop"], default=None, help=_sadv("Dory 2.0 recurrent KV cache mode override (last_loop or per_loop; SANDRUNE_DORY2_KV_MODE)"))),
                  ("--engram", dict(default=None, help="Explicitly attach trusted .keng Engram v2 table intended for the target model (never auto-selected)")),
              ]),
              ('Mesh, RPC & Security', [
@@ -5304,6 +5328,9 @@ def _build_cli_commands(sub, _sadv, tasks):
             ("--tg", dict(type=int, default=64, help="Token-generation tokens (default: 64)")),
             ("--reps", dict(type=int, default=3, help="Benchmark repetitions (default: 3)")),
             ("--compare-stock", dict(action="store_true", help="Also run matched stock baseline for A/B delta")),
+            ("--baseline-bin", dict(default=None, metavar="PATH", help="Optional directory or path to an upstream stock llama-bench binary for cold ABBA comparison")),
+            ("--markdown", dict(action="store_true", help="Print a human-inspectable, privacy-scrubbed Markdown table and signed JSON receipt ready to paste into a GitHub Issue")),
+            ("--device-label", dict(default=None, metavar="TEXT", help="Optional free-text silicon label override for new or unlisted hardware (e.g. 'Apple M5 Max', 'AMD RX 9070 XT', 'SpacemiT K1 RISC-V')")),
             _A_COOPMAT_14,
             ("--constrained", dict(action="store_true", help="Run universal constrained-hardware memory/swap/task proof suite")),
             ("--matrix", dict(action="store_true", help="Emit universal constrained quant/scale fit matrix for this host/tier")),

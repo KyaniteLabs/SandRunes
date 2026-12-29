@@ -2,7 +2,9 @@
 
 // Fused gated residual highway update (Inkling-2-Mini):
 //   dst = (cur - tanh(forget_raw) * cur) + tanh(gain_raw) * msg
-// Contiguous F32 tensors with identical shape and optional element offsets for view alignment.
+// F32 tensors with identical shape and optional element offsets for view alignment.
+// When ne0 == 0, cur and msg are contiguous (1D flat dispatch); otherwise cur and msg
+// are 2D row-strided (c_nb1/m_nb1 in elements) with a 2D dispatch over (ceil(ne0/256), ne1).
 
 layout (binding = 0) readonly  buffer Cur    { float data_cur[];    };
 layout (binding = 1) readonly  buffer Forget { float data_forget[]; };
@@ -19,16 +21,31 @@ layout (push_constant) uniform parameter {
     uint g_off;
     uint m_off;
     uint d_off;
+    uint ne0;
+    uint c_nb1;
+    uint m_nb1;
 } p;
 
 void main() {
-    const uint idx = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 256u + gl_LocalInvocationID.x;
-    if (idx >= p.ne) {
-        return;
+    uint row, col, idx;
+    if (p.ne0 == 0u) {
+        idx = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 256u + gl_LocalInvocationID.x;
+        if (idx >= p.ne) {
+            return;
+        }
+        row = 0u;
+        col = idx;
+    } else {
+        col = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+        row = gl_WorkGroupID.y;
+        if (col >= p.ne0) {
+            return;
+        }
+        idx = row * p.ne0 + col;
     }
-    const float c = data_cur[p.c_off + idx];
+    const float c = data_cur[p.c_off + row * p.c_nb1 + col];
     const float f = tanh(data_forget[p.f_off + idx]);
     const float g = tanh(data_gain[p.g_off + idx]);
-    const float m = data_msg[p.m_off + idx];
+    const float m = data_msg[p.m_off + row * p.m_nb1 + col];
     data_dst[p.d_off + idx] = (c - f * c) + g * m;
 }

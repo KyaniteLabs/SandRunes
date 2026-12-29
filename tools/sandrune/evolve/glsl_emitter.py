@@ -517,7 +517,12 @@ def _emit_evolved_mul_mm_glsl(genome: KernelGenome, profile: DeviceProfile, incl
     if genome.stage_alias_buf_a == 0:
         mm_src = _replace_exact(mm_src, "#if defined(COOPMAT) && defined(ACC_TYPE_MAX) && defined(FLOAT16) && !defined(DATA_A_BF16)", "#if 0", 1, "COOPMAT_STAGE_ALIAS_BUF_A guard")
     if genome.b_row_major == 0:
-        mm_src = _replace_exact(mm_src, "#if defined(COOPMAT) && defined(FLOAT16)\n#define COOPMAT_B_ROW_MAJOR 1", "#if 0\n#define COOPMAT_B_ROW_MAJOR 1", 1, "COOPMAT_B_ROW_MAJOR guard")
+        b_rm_anc = (
+            "#if defined(COOPMAT) && defined(FLOAT16) && !defined(COOPMAT_DISABLE_B_RM)\n#define COOPMAT_B_ROW_MAJOR 1"
+            if "!defined(COOPMAT_DISABLE_B_RM)" in mm_src
+            else "#if defined(COOPMAT) && defined(FLOAT16)\n#define COOPMAT_B_ROW_MAJOR 1"
+        )
+        mm_src = _replace_exact(mm_src, b_rm_anc, "#if 0\n#define COOPMAT_B_ROW_MAJOR 1", 1, "COOPMAT_B_ROW_MAJOR guard")
     if not is_cm1 and genome.shmem_pad != 1:
         mm_src = _replace_exact(mm_src, "#else\nconst uint SHMEM_STRIDE_PAD = 1;\nconst bool APPLY_SLM_A_RESHAPE = false;", f"#else\nconst uint SHMEM_STRIDE_PAD = {int(genome.shmem_pad)}u;\nconst bool APPLY_SLM_A_RESHAPE = false;", 1, "scalar SHMEM_STRIDE_PAD")
     if swizzle_is_active(genome.swizzle_b) and genome.swizzle_b is not None:

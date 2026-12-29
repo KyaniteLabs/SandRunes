@@ -324,6 +324,7 @@ inline void ggml_vk_dispatch_pipeline(ggml_backend_vk_context* ctx, vk_context& 
     GGML_ASSERT(pipeline->push_constant_size == push_constant_size(push_constants));
 
     subctx->s->buffer->buf.pushConstants(pipeline->layout, vk::ShaderStageFlagBits::eCompute, 0, push_constant_size(push_constants), push_constant_data(push_constants));
+    GGML_ASSERT(pipeline->pipeline);
     subctx->s->buffer->buf.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline->pipeline);
 
     if (ctx->device->push_descriptor && ctx->device->pfn_vkCmdPushDescriptorSetKHR != nullptr) {

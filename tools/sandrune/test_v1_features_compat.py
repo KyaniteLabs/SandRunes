@@ -315,7 +315,7 @@ class TestViralBetsOneTwoThree(unittest.TestCase):
             self.assertEqual({s["kind"] for s in inv2["sidecars"]}, {"lora", "engram_v2", "kloop"})
 
     def test_bet2_prove_and_bet3_self_optimize(self) -> None:
-        import prove, self_optimize
+        import prove, re, self_optimize
         host = autoconfig_serve.HostProfile(device_id="m1pro_hk_0x6f", label="Apple M1 Pro 16 GiB (Honeykrisp)", total_ram_gib=16.0, vram_gib=16.0, is_uma=True, vendor="honeykrisp", bw_gbs=166.9, bw_is_empirical=True)
         rec = prove.build_prove_receipt(model_name="/Users/secret-user/models/Qwen3-4B-Q4_K_M.gguf", model_size_bytes=int(2.5 * 1024 ** 3), model_quant="Q4_K_M", model_sha256_prefix="deadbeef01234567", sandrunes_pp_tps=390.4, sandrunes_tg_tps=48.0, stock_pp_tps=161.0, stock_tg_tps=50.0, correctness_verdict="PASS", measured_dram_bw_gbs=166.9, host=host, compare_stock=True)
         self.assertEqual((rec["schema"], rec["model"]["name"]), ("sandrune.prove_receipt.v1", "Qwen3-4B-Q4_K_M.gguf"))
@@ -333,6 +333,60 @@ class TestViralBetsOneTwoThree(unittest.TestCase):
             self.assertEqual(_ts.run_cli(["prove", "qwen3-4b.gguf", "--dry-run", "--json", "--out-json", str(out_j), "--out-card", str(card)]).returncode, 0)
             pv = _ts.run_cli(["prove", "--verify", str(out_j)])
             self.assertTrue(pv.returncode == 0 and json.loads(pv.stdout)["valid"])
+            md_proc = _ts.run_cli(["prove", "qwen3-4b.gguf", "--dry-run", "--compare-stock", "--markdown"])
+            self.assertEqual(md_proc.returncode, 0, md_proc.stderr)
+            self.assertIn("Privacy verified locally", md_proc.stdout)
+            self.assertIn("<details>", md_proc.stdout)
+            m_json = re.search(r"```json\s*(\{.*?\})\s*```", md_proc.stdout, flags=re.S)
+            self.assertIsNotNone(m_json)
+            assert m_json is not None
+            prove.validate_prove_receipt(json.loads(m_json.group(1)))
+            for leak in (
+                "172.20.10.2",
+                "mybox.tail99.ts.net",
+                "laptop.local",
+                "aa:bb:cc:dd:ee:ff",
+                "hf_abcdefghijklmnopqrstuv",
+                "/Users/alice/m.gguf",
+            ):
+                bad = json.loads(json.dumps(rec))
+                bad["hardware"]["label"] = f"Test GPU {leak}"
+                with self.assertRaises(ValueError, msg=f"failed to reject leak: {leak}"):
+                    prove.validate_prove_receipt(bad)
+            # Open-ended silicon intake: shipped M6/M5 Ultra detection, driver metadata extraction, Generic upgrade, M7+ labels, no dropdown.
+            for brand_s, ram_g, exp_bw in (("Apple M6", 16.0, 153.0), ("Apple M6", 32.0, 170.0), ("Apple M5 Ultra", 96.0, 1200.0)):
+                with mock.patch("autoconfig_serve.subprocess.check_output", return_value=f"{brand_s}\n"):
+                    got_name, got_bw = autoconfig_serve._detect_darwin_apple_chip(ram_g)
+                self.assertEqual((got_name, got_bw), (brand_s, exp_bw))
+            parsed_hw = prove.parse_llama_bench_json(json.dumps([
+                {"n_prompt": 512, "n_gen": 0, "avg_ts": 412.5, "gpu_info": "Apple M6", "cpu_info": "Apple M6", "backends": "Metal,BLAS"},
+                {"n_prompt": 0, "n_gen": 64, "avg_ts": 58.2, "stddev_ts": 0.4, "gpu_info": "Apple M6", "cpu_info": "Apple M6", "backends": "Metal,BLAS"},
+            ]))
+            self.assertEqual((parsed_hw["gpu_info"], parsed_hw["cpu_info"], parsed_hw["backends"]), ("Apple M6", "Apple M6", "Metal,BLAS"))
+            gen_mac = autoconfig_serve.HostProfile(device_id="generic_darwin_arm64", label="Generic darwin arm64 32 GiB", total_ram_gib=32.0, vram_gib=24.0, is_uma=True, vendor="apple", bw_gbs=170.0)
+            up_mac = prove.build_prove_receipt(model_name="qwen3-4b.gguf", host=gen_mac, reported_gpu_info="Apple M6", reported_cpu_info="Apple M6", reported_backends="Metal,BLAS")
+            self.assertEqual(up_mac["hardware"]["label"], "Apple M6 (32 GiB)")
+            self.assertEqual(up_mac["hardware"]["reported_backends"], "Metal,BLAS")
+            self.assertIn("Driver / CPU Info", prove.format_prove_markdown(up_mac))
+            gen_rv = autoconfig_serve.HostProfile(device_id="generic_linux_riscv64", label="Generic linux riscv64 16 GiB", total_ram_gib=16.0, vram_gib=0.0, is_uma=True, vendor="riscv", bw_gbs=20.0)
+            up_rv = prove.build_prove_receipt(model_name="qwen3-4b.gguf", host=gen_rv, reported_cpu_info="SpacemiT K1-X 8-Core RISC-V")
+            self.assertEqual(up_rv["hardware"]["label"], "SpacemiT K1-X 8-Core RISC-V (16 GiB)")
+            for custom_lbl in ("Apple M5 Ultra", "Apple M7 Ultra", "SpacemiT K1 RISC-V"):
+                lbl_proc = _ts.run_cli(["prove", "qwen3-4b.gguf", "--dry-run", "--device-label", custom_lbl, "--markdown"])
+                self.assertEqual(lbl_proc.returncode, 0, lbl_proc.stderr)
+                self.assertIn(custom_lbl, lbl_proc.stdout)
+                m_lbl = re.search(r"```json\s*(\{.*?\})\s*```", lbl_proc.stdout, flags=re.S)
+                self.assertIsNotNone(m_lbl)
+                assert m_lbl is not None
+                lbl_rec = json.loads(m_lbl.group(1))
+                self.assertEqual(lbl_rec["hardware"]["label"], custom_lbl)
+                prove.validate_prove_receipt(lbl_rec)
+            for bad_lbl in ("/Users/alice/m5", "192.168.1.5", "myhost.local", "node.tail99.ts.net"):
+                bad_proc = _ts.run_cli(["prove", "qwen3-4b.gguf", "--dry-run", "--device-label", bad_lbl, "--json"])
+                self.assertNotEqual(bad_proc.returncode, 0, f"CLI failed to reject leaky --device-label: {bad_lbl}")
+            tmpl_text = (REPO / ".github/ISSUE_TEMPLATE/050-silicon-receipt.yml").read_text(encoding="utf-8")
+            self.assertNotIn("type: dropdown", tmpl_text)
+            self.assertIn("Apple M5 / M5 Ultra / M6 / M7+", tmpl_text)
             pd = _ts.run_cli(["discover", "--source", "local", "--sanitized", "--json"])
             self.assertTrue(pd.returncode == 0 and json.loads(pd.stdout)["schema"] == "sandrune.discovered_models.v1")
 
