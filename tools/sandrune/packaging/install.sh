@@ -24,7 +24,7 @@ Usage:
              [--prefix <dir>] [--bin-dir <dir>] [--sha256 <hex>] [--dry-run] [--help]
 
 Options:
-  --version <tag>   Release tag to install (default: latest), e.g. v0.10.3
+  --version <tag>   Release tag to install (default: latest), e.g. v1.0.0
   --backend <name>  Force backend: auto, cuda, rocm, vulkan, metal, cpu (default: auto)
   --prefix <dir>    Absolute user-local install dir (default: ~/.local/opt/sandrunes)
   --bin-dir <dir>   Absolute user-local symlink dir (default: ~/.local/bin)

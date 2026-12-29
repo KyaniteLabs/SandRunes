@@ -68,6 +68,18 @@ _RULES: tuple[tuple[str, re.Pattern[str], bool, bool], ...] = (
         True,
         False,
     ),
+    (
+        "internal audit narration",
+        re.compile(r"\b(?:adversarial\s+)?truth[- ]audit\b|\bcaught in the wild\b", re.I),
+        True,
+        False,
+    ),
+    (
+        "internal priority tag",
+        re.compile(r"\bP[012]\s*(?:\u2014|--|-|:|\band\b\s*P[012])"),
+        True,
+        False,
+    ),
     ("word 'orchestrator'", re.compile(r"\borchestrat(?:or|ion|ing)\b", re.I), False, False),
     ("numbered item or loop", re.compile(r"\b(?:item|loop)\s+#?\d+\b", re.I), False, False),
     ("seat count", re.compile(r"\b\d+[- ]seats?\b", re.I), False, False),

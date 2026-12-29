@@ -18,7 +18,7 @@ Subcommands (canonical: sandrunes; alias: sandrune):
   sandrunes preload [--coopmat] -- cmd Run any GGML app (whisper.cpp, sd.cpp, etc.) on SandRunes
   sandrunes evolve [opts]              Discover a compute backend and run native kernel search
   sandrunes bootstrap [opts]           Zero-knowledge unseen-chip probe + CPU NEON/AVX2 arbitration
-  sandrunes ui {status|install|uninstall|serve}  Opt-in local Web GUI (< 280 KB, zero Electron)
+  sandrunes ui {status|install|uninstall|serve}  Opt-in local Web GUI (< 200 KB, zero Electron)
 """
 
 import argparse
@@ -3607,6 +3607,16 @@ def cmd_serve(args):
                 chat_tpl_path = resolved_cand
                 print(f"INFO: auto-attaching sidecar chat template {resolved_cand.name}", file=sys.stderr)
                 break
+    ple_memory = getattr(args, "ple_memory", None)
+    if ple_memory is not None:
+        ple_memory = str(ple_memory).strip()
+        if not re.match(r"^[0-9]+(?:[BKMGbkmg])?$", ple_memory):
+            _die(f"invalid --ple-memory value {ple_memory!r} (expected e.g. 64M, 128M, 64, or 0)")
+    state_type = getattr(args, "state_type", None)
+    spec_draft_adapt = getattr(args, "spec_draft_adapt", None)
+    spec_draft_adapt_window = getattr(args, "spec_draft_adapt_window", None)
+    if spec_draft_adapt_window is not None:
+        _check_int(spec_draft_adapt_window, "--spec-draft-adapt-window", 1, 256)
     for flag, val in (
         ("--chat-template-file", str(chat_tpl_path) if chat_tpl_path is not None else None),
         ("--reasoning-format", str(reasoning_format) if reasoning_format is not None else None),
@@ -3618,11 +3628,16 @@ def cmd_serve(args):
         ("--moe-cache-cpu-share", repr(float(levers["moe_cache_cpu_share"])) if levers["moe_cache_cpu_share"] is not None else None),
         ("--dory2-loops", str(levers["dory2_loops"]) if levers["dory2_loops"] is not None else None),
         ("--dory2-kv-mode", levers["dory2_kv_mode"]),
+        ("--ple-memory", ple_memory),
+        ("--state-type", state_type),
+        ("--spec-draft-adapt-window", str(int(spec_draft_adapt_window)) if spec_draft_adapt_window is not None else None),
     ):
         if val is not None:
             exec_args.extend([flag, val])
     if levers["cache_idle_slots"] is not None:
         exec_args.append("--cache-idle-slots" if levers["cache_idle_slots"] else "--no-cache-idle-slots")
+    if spec_draft_adapt is not None:
+        exec_args.append("--spec-draft-adapt" if spec_draft_adapt else "--no-spec-draft-adapt")
     exec_args.extend(rpc_split_args)
     for spec_flag, spec_val in levers["spec"].items():
         exec_args.extend([spec_flag, spec_val])
@@ -4507,12 +4522,12 @@ def cmd_ui(args):
                 print(f"SandRunes Web GUI: not installed ({st['install_dir']})\n{hint}")
                 return
             if st.get("verified"):
-                print(f"SandRunes Web GUI: installed (v{st.get('version')})\n  Path   : {st['install_dir']}\n  Size   : {st['bundle_bytes']} bytes (< 280 KB)\n  SHA256 : {st['sha256']}")
+                print(f"SandRunes Web GUI: installed (v{st.get('version')})\n  Path   : {st['install_dir']}\n  Size   : {st['bundle_bytes']} bytes (< 200 KB)\n  SHA256 : {st['sha256']}")
                 return
             print(f"SandRunes Web GUI: corrupt ({st['install_dir']})\n  Detail : {st.get('error', 'verification failed')}", file=sys.stderr)
             raise SystemExit(1)
         if args.ui_cmd == "install":
-            print(f"Installed SandRunes opt-in Web GUI v{st.get('version')} to {st['install_dir']}\n  Size   : {st['bundle_bytes']} bytes (< 280 KB, zero Electron)\n  SHA256 : {st['sha256']} (verified)\n  Start  : sandrunes ui serve")
+            print(f"Installed SandRunes opt-in Web GUI v{st.get('version')} to {st['install_dir']}\n  Size   : {st['bundle_bytes']} bytes (< 200 KB, zero Electron)\n  SHA256 : {st['sha256']} (verified)\n  Start  : sandrunes ui serve")
             return
         print(f"Removed SandRunes opt-in Web GUI from {st['install_dir']}" if st.get("removed") else f"SandRunes Web GUI is not installed ({st['install_dir']})")
         return
@@ -4956,7 +4971,7 @@ def _print_quickstart(prog_name: str) -> None:
         f"  {prog_name} discover             Reuse existing Ollama, LM Studio, or HF GGUFs\n"
         f"  {prog_name} run qwen3:4b         Auto-sized context and GPU offload straight to chat\n"
         f"  {prog_name} serve <model.gguf>   OpenAI-compatible API on 127.0.0.1:8080\n"
-        f"  {prog_name} ui serve --open      Open the local Web GUI (< 160 KB, zero Electron)\n\n"
+        f"  {prog_name} ui serve --open      Open the local Web GUI (< 200 KB, zero Electron)\n\n"
         f"More: '{prog_name} --help' (primary commands) or '{prog_name} lab' (all tools)."
     )
 
@@ -5233,6 +5248,8 @@ def _build_cli_commands(sub, _sadv, tasks):
                  ("--ctx-overflow", dict(choices=["error", "shift"], default=None, help=_sadv("When the prompt reaches --ctx: 'error' (default, explicit API error, history never silently dropped) or 'shift' (opt-in context shift)"))),
                  ("--ctx-shift", dict(action="store_true", help=_sadv("Alias for --ctx-overflow shift (silently drops the oldest tokens)"))),
                  ("--kv-policy", dict(default=None, help=_sadv("Per-layer KV policy file (SANDRUNE_KV_POLICY)"))),
+                 ("--ple-memory", dict(default=None, metavar="SIZE", help=_sadv("Bound Qwen4/Inkling-2 PLE cache memory (e.g. 64M, 128M, 64, or 0)"))),
+                 ("--state-type", dict(choices=["f32", "bf16", "f16"], default=None, help=_sadv("Recurrent/hybrid state cache dtype (f32, bf16, f16; SANDRUNE_STATE_TYPE)"))),
                  ("--moe-cache-mib", dict(type=int, default=None, help=_sadv("GPU cache MiB for MoE experts kept on the CPU (MoE GGUF only)"))),
                  ("--moe-cache-cpu-share", dict(type=float, default=None, help=_sadv("Share 0..1 of MoE cache misses computed on the CPU (MoE GGUF only)"))),
                  ("--prefix-index-dir", dict(default=None, metavar="DIR", help=_sadv("Persistent prefix index directory (SANDRUNE_PREFIX_INDEX_DIR)"))),
@@ -5245,6 +5262,8 @@ def _build_cli_commands(sub, _sadv, tasks):
                  ("--spec-draft-ubatch", dict(type=int, default=None, help=_sadv("Draft context micro-batch (requires --draft-model)"))),
                  ("--spec-draft-threads", dict(type=int, default=None, help=_sadv("Draft CPU threads (requires --draft-model)"))),
                  ("--spec-draft-place", dict(default=None, choices=list(SERVE_SPEC_DRAFT_PLACEMENTS), help=_sadv("Opt-in SP-07 draft placement: gpu (target device), second-gpu, cpu, auto " "(second-gpu if it fits, else cpu for small drafters); env SANDRUNE_SPEC_DRAFT_PLACE"))),
+                 ("--spec-draft-adapt", dict(action=argparse.BooleanOptionalAction, default=None, help=_sadv("Adapt speculative draft length to live acceptance rate (--no-spec-draft-adapt to disable)"))),
+                 ("--spec-draft-adapt-window", dict(type=int, default=None, metavar="N", help=_sadv("Rolling draft-round window for --spec-draft-adapt (1..256)"))),
                  (("--draft-model", "-md"), dict(default=None, help="Optional speculative / DFlash-2 draft model GGUF")),
                  ("--draft-vocab-limit", dict(type=int, default=None, help=_sadv("Optional lossless draft LM-head top-M vocab cap for every full-vocab drafter (DFlash-2, EAGLE-3, DSpark, Qwen4 MTP; SANDRUNE_DRAFT_VOCAB_LIMIT)"))),
                  ("--spec-type", dict(default=None, help="Optional speculative type override (default: inferred from draft GGUF metadata)")),
@@ -5530,7 +5549,7 @@ def _build_cli_commands(sub, _sadv, tasks):
              ]),
          ],
          None),
-        ('ui', {'help': "Opt-in local Web GUI (< 150 KB, zero Electron: install, serve, status)"}, {},
+        ('ui', {'help': "Opt-in local Web GUI (< 200 KB, zero Electron: install, serve, status)"}, {},
          [],
          [],
          [],
