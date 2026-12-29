@@ -1514,6 +1514,9 @@ _GLSL_TEMPLATE_MACRO_RE = re.compile(
 # vulkan-shaders-gen.cpp injects through an included template header. The
 # values mirror the corresponding dict in process_shaders().
 _GLSL_STANDALONE_DEFINES: dict[str, tuple[str, ...]] = {
+    "ggml/src/ggml-vulkan/vulkan-shaders/gated_delta_net.comp": (
+        "FLOAT_TYPE=float", "USE_SUBGROUP_ADD=1", "USE_SUBGROUP_CLUSTERED=1",
+    ),
     "ggml/src/ggml-vulkan/vulkan-shaders/lightning_indexer.comp": (
         "FLOAT_TYPE=float", "FLOAT_TYPEV4=vec4", "DATA_A_IQ4_NL=1",
     ),
@@ -1761,7 +1764,7 @@ def check_diff_scoped_guards(errors: list[str], base: str, run_diff_tests: bool 
         fp = REPO / rel
         txt = fp.read_text(encoding="utf-8", errors="replace")
         glsl_issues.extend(check_glsl_syntax_text(rel, txt))
-        if rel.endswith(".comp") and glslc_bin and is_standalone_comp_shader(txt):
+        if rel.endswith(".comp") and glslc_bin and (rel in _GLSL_STANDALONE_DEFINES or is_standalone_comp_shader(txt)):
             with tempfile.TemporaryDirectory() as tmp:
                 spv = Path(tmp) / "shader.spv"
                 define_args = [f"-D{d}" for d in _GLSL_STANDALONE_DEFINES.get(rel, ())]
