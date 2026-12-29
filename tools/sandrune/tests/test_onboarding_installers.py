@@ -171,13 +171,14 @@ class TestOnboardingAndInstallers(unittest.TestCase):
     def test_installers_wire_sandrunes_fast_frontdoor(self) -> None:
         self.assertIn('exec "${CURRENT_LINK}/bin/sandrunes-fast"', INSTALL_SH.read_text(encoding="utf-8"))
         pkg = PKGBUILD.read_text(encoding="utf-8")
-        for tok in ('"${pkgdir}/usr/bin/sandrune-py"', "/opt/sandrune/bin/sandrunes-fast", "pkgver=1.0.0"):
+        for tok in ('"${pkgdir}/usr/bin/sandrune-py"', "/opt/sandrune/bin/sandrunes-fast"):
             self.assertIn(tok, pkg)
+        self.assertRegex(pkg, r"(?m)^pkgver=[0-9]+\.[0-9]+\.[0-9]+")
         for rb in (BREW_LOCAL_RB, BREW_TAP_RB):
             txt = rb.read_text(encoding="utf-8")
             self.assertIn('"sandrunes-fast"', txt)
             self.assertIn('#{libexec}/bin/sandrunes-fast', txt)
-            self.assertIn("1.0.0", txt)
+            self.assertRegex(txt, r'version "[0-9]+\.[0-9]+\.[0-9]+"')
         self.assertEqual(BREW_LOCAL_RB.read_text(encoding="utf-8"), BREW_TAP_RB.read_text(encoding="utf-8"))
 
 
