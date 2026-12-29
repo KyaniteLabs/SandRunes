@@ -1728,6 +1728,32 @@ def _line_of(txt: str, pos: int) -> int:
     return txt.count("\n", 0, pos) + 1
 
 
+_SPLIT_SEP_RE = re.compile(r"[._-]+")
+_SPLIT_DOT_RE = re.compile(r"\.+")
+_NON_WS_WORD_SPLIT_RE = re.compile(r"[^a-z0-9\s]+")
+
+
+def _token_hits_digests(tok: str, digests: frozenset[str]) -> str | None:
+    if _token_digest(tok) in digests:
+        return "token"
+    if len(tok) >= 12 and _token_digest(tok[:12]) in digests:
+        return "token-prefix"
+    if "." in tok or "_" in tok or "-" in tok:
+        for part in _SPLIT_SEP_RE.split(tok):
+            if len(part) >= 3 and _token_digest(part) in digests:
+                return "token-segment"
+            if len(part) >= 12 and _token_digest(part[:12]) in digests:
+                return "token-prefix"
+        if "." in tok:
+            for p in _SPLIT_DOT_RE.split(tok):
+                if len(p) >= 3:
+                    if _token_digest(p) in digests:
+                        return "token-segment"
+                    if len(p) >= 12 and _token_digest(p[:12]) in digests:
+                        return "token-prefix"
+    return None
+
+
 def _find_hashed_token_hit(
     txt: str,
     token_pat: re.Pattern[str],
@@ -1737,52 +1763,74 @@ def _find_hashed_token_hit(
     alias_digests: frozenset[str] = frozenset(),
     word_pat: re.Pattern[str] | None = None,
     bigram_digests: frozenset[str] = frozenset(),
+    safe_tokens: set[str] | None = None,
+    safe_aliases: set[str] | None = None,
+    safe_bigrams: set[str] | None = None,
 ) -> tuple[int, str] | None:
+    txt_lower = txt.lower()
     if digests:
-        for tm in token_pat.finditer(txt):
-            tok = tm.group(0).lower()
-            pos = tm.start()
-            if _token_digest(tok) in digests:
-                return (_line_of(txt, pos), "token")
-            if len(tok) >= 12 and _token_digest(tok[:12]) in digests:
-                return (_line_of(txt, pos), "token-prefix")
-            if any(sep in tok for sep in "._-"):
-                for part in re.split(r"[._-]+", tok):
-                    if len(part) >= 3 and _token_digest(part) in digests:
-                        return (_line_of(txt, pos), "token-segment")
-                    if len(part) >= 12 and _token_digest(part[:12]) in digests:
-                        return (_line_of(txt, pos), "token-prefix")
-                parts = [p for p in re.split(r"\.+", tok) if len(p) >= 3]
-                for p in parts:
-                    if _token_digest(p) in digests:
-                        return (_line_of(txt, pos), "token-segment")
-                    if len(p) >= 12 and _token_digest(p[:12]) in digests:
-                        return (_line_of(txt, pos), "token-prefix")
-    if alias_pat and alias_digests:
-        for am in alias_pat.finditer(txt):
-            host = am.group(1).lower()
+        tokens = set(token_pat.findall(txt_lower))
+        unseen = tokens - safe_tokens if safe_tokens is not None else tokens
+        hit_tok = False
+        for tok in unseen:
+            if _token_hits_digests(tok, digests) is not None:
+                hit_tok = True
+                break
+            if safe_tokens is not None:
+                safe_tokens.add(tok)
+        if hit_tok:
+            for tm in token_pat.finditer(txt):
+                tok = tm.group(0).lower()
+                if safe_tokens is not None and tok in safe_tokens:
+                    continue
+                kind = _token_hits_digests(tok, digests)
+                if kind is not None:
+                    return (_line_of(txt, tm.start()), kind)
+    if alias_pat and alias_digests and (":/" in txt_lower or ":~/" in txt_lower):
+        hosts = set(alias_pat.findall(txt_lower))
+        unseen_hosts = hosts - safe_aliases if safe_aliases is not None else hosts
+        hit_alias = False
+        for host in unseen_hosts:
             if _token_digest(host) in alias_digests:
-                return (_line_of(txt, am.start()), "host-alias")
+                hit_alias = True
+                break
+            if safe_aliases is not None:
+                safe_aliases.add(host)
+        if hit_alias:
+            for am in alias_pat.finditer(txt):
+                host = am.group(1).lower()
+                if _token_digest(host) in alias_digests:
+                    return (_line_of(txt, am.start()), "host-alias")
     if word_pat and bigram_digests:
-        prev: str | None = None
-        prev_end = -1
-        for wm in word_pat.finditer(txt):
-            w = wm.group(0).lower()
-            if prev is not None and txt[prev_end:wm.start()].isspace():
-                if _token_digest(f"{prev} {w}") in bigram_digests:
-                    return (_line_of(txt, wm.start()), "bigram")
-            prev = w
-            prev_end = wm.end()
+        bigrams: set[str] = set()
+        for chunk in _NON_WS_WORD_SPLIT_RE.split(txt_lower):
+            ws = chunk.split()
+            if len(ws) > 1:
+                bigrams.update(f"{a} {b}" for a, b in zip(ws, ws[1:]))
+        unseen_bigrams = bigrams - safe_bigrams if safe_bigrams is not None else bigrams
+        hit_bigram = False
+        for bg in unseen_bigrams:
+            if _token_digest(bg) in bigram_digests:
+                hit_bigram = True
+                break
+            if safe_bigrams is not None:
+                safe_bigrams.add(bg)
+        if hit_bigram:
+            prev: str | None = None
+            prev_end = -1
+            for wm in word_pat.finditer(txt):
+                w = wm.group(0).lower()
+                if prev is not None and txt[prev_end:wm.start()].isspace():
+                    if _token_digest(f"{prev} {w}") in bigram_digests:
+                        return (_line_of(txt, wm.start()), "bigram")
+                prev = w
+                prev_end = wm.end()
     return None
 
 
-def check_world_b_fleet_leaks(errors: list[str]) -> None:
-    """Enforce the public repo vs private fleet firewall on ALL non-binary tracked text files."""
-    ls_res = run(["git", "ls-files"])
-    if ls_res.returncode != 0:
-        fail(errors, f"git ls-files failed in fleet leak check: {ls_res.stderr.strip()}")
-        return
-
+def _scan_fleet_leak_chunk(args: tuple[str, list[str], frozenset[str]]) -> tuple[int, list[str]]:
+    repo_str, rels, pub_doc_rels = args
+    repo_root = Path(repo_str)
     cgnat_pat = re.compile(r"\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b")
     cgnat_low_test_pat = re.compile(r"^100\.64\.(?:0|1|2|10)\.\d{1,2}$")
     cgnat_test_allowlist = frozenset({
@@ -1822,17 +1870,20 @@ def check_world_b_fleet_leaks(errors: list[str]) -> None:
         ".png", ".jpg", ".jpeg", ".gif", ".webp", ".gguf", ".bin",
         ".ico", ".woff2", ".ttf", ".pt", ".safetensors",
     )
-    pub_doc_rels = {str(p.relative_to(REPO)).replace("\\", "/") for p in PUBLIC_DOCS}
-    tracked = ls_res.stdout.splitlines()
+
     hits: list[str] = []
     scanned = 0
+    safe_tokens: set[str] = set()
+    safe_aliases: set[str] = set()
+    safe_bigrams: set[str] = set()
+    safe_doc_tokens: set[str] = set()
 
-    for rel in tracked:
+    for rel in rels:
         if rel.startswith("docs/sandrune/patches/"):
             continue
         if rel.lower().endswith(binary_suffixes):
             continue
-        path = REPO / rel
+        path = repo_root / rel
         if not path.is_file():
             continue
         raw = path.read_bytes()
@@ -1854,6 +1905,7 @@ def check_world_b_fleet_leaks(errors: list[str]) -> None:
                 txt, token_pat, _PRIVATE_TOKEN_DIGESTS,
                 alias_pat=alias_pat, alias_digests=_PRIVATE_ALIAS_DIGESTS,
                 word_pat=word_pat, bigram_digests=_PRIVATE_BIGRAM_DIGESTS,
+                safe_tokens=safe_tokens, safe_aliases=safe_aliases, safe_bigrams=safe_bigrams,
             )
             if tok_hit:
                 hits.append(f"{rel}:{tok_hit[0]}: private-leak-gate ({tok_hit[1]})")
@@ -1862,40 +1914,70 @@ def check_world_b_fleet_leaks(errors: list[str]) -> None:
             (rel.startswith("tools/sandrune/test_") or rel.startswith("tools/sandrune/tests/test_"))
             and rel.endswith(".py")
         )
-        ip_line = None
-        for rm in rfc1918_pat.finditer(txt):
-            ip = rm.group(0)
-            if rfc1918_doc_ok.match(ip):
+        if "192.168." in txt:
+            ip_line = None
+            for rm in rfc1918_pat.finditer(txt):
+                ip = rm.group(0)
+                if rfc1918_doc_ok.match(ip):
+                    continue
+                if is_cgnat_test_file and rfc1918_test_ok.match(ip):
+                    continue
+                if rel == "tools/rpc/README.md" and rfc1918_rpc_doc_ok.match(ip):
+                    continue
+                ip_line = _line_of(txt, rm.start())
+                break
+            if ip_line is not None:
+                hits.append(f"{rel}:{ip_line}: private-leak-gate (rfc1918-ip)")
                 continue
-            if is_cgnat_test_file and rfc1918_test_ok.match(ip):
+        if "100." in txt:
+            cgnat_line = None
+            for cm in cgnat_pat.finditer(txt):
+                ip = cm.group(0)
+                if ip == "100.64.0.0":
+                    continue
+                if is_cgnat_test_file and (cgnat_low_test_pat.match(ip) or ip == "100.127." + "255.254"):
+                    continue
+                cgnat_line = _line_of(txt, cm.start())
+                break
+            if cgnat_line is not None:
+                hits.append(f"{rel}:{cgnat_line}: private-leak-gate (cgnat-ip)")
                 continue
-            if rel == "tools/rpc/README.md" and rfc1918_rpc_doc_ok.match(ip):
-                continue
-            ip_line = _line_of(txt, rm.start())
-            break
-        if ip_line is not None:
-            hits.append(f"{rel}:{ip_line}: private-leak-gate (rfc1918-ip)")
-            continue
-        cgnat_line = None
-        for cm in cgnat_pat.finditer(txt):
-            ip = cm.group(0)
-            if ip == "100.64.0.0":
-                continue
-            if is_cgnat_test_file and (cgnat_low_test_pat.match(ip) or ip == "100.127." + "255.254"):
-                continue
-            cgnat_line = _line_of(txt, cm.start())
-            break
-        if cgnat_line is not None:
-            hits.append(f"{rel}:{cgnat_line}: private-leak-gate (cgnat-ip)")
-            continue
         if rel in pub_doc_rels:
             m2 = doc_extra_pat.search(txt)
             if m2:
                 hits.append(f"{rel}:{_line_of(txt, m2.start())}: private-leak-gate (doc-marker)")
                 continue
-            doc_tok_hit = _find_hashed_token_hit(txt, token_pat, _DOC_EXTRA_TOKEN_DIGESTS)
+            doc_tok_hit = _find_hashed_token_hit(
+                txt, token_pat, _DOC_EXTRA_TOKEN_DIGESTS, safe_tokens=safe_doc_tokens,
+            )
             if doc_tok_hit:
                 hits.append(f"{rel}:{doc_tok_hit[0]}: private-leak-gate (doc-{doc_tok_hit[1]})")
+    return scanned, hits
+
+
+def check_world_b_fleet_leaks(errors: list[str]) -> None:
+    """Enforce the public repo vs private fleet firewall on ALL non-binary tracked text files."""
+    ls_res = run(["git", "ls-files"])
+    if ls_res.returncode != 0:
+        fail(errors, f"git ls-files failed in fleet leak check: {ls_res.stderr.strip()}")
+        return
+
+    pub_doc_rels = frozenset(str(p.relative_to(REPO)).replace("\\", "/") for p in PUBLIC_DOCS)
+    tracked = ls_res.stdout.splitlines()
+    n_workers = max(1, min(4, os.cpu_count() or 2))
+    if len(tracked) < 256 or n_workers == 1:
+        scanned, hits = _scan_fleet_leak_chunk((str(REPO), tracked, pub_doc_rels))
+    else:
+        chunks = [tracked[i::n_workers] for i in range(n_workers)]
+        scanned = 0
+        hits = []
+        with concurrent.futures.ProcessPoolExecutor(max_workers=n_workers) as pool:
+            for c_scanned, c_hits in pool.map(
+                _scan_fleet_leak_chunk,
+                [(str(REPO), ch, pub_doc_rels) for ch in chunks if ch],
+            ):
+                scanned += c_scanned
+                hits.extend(c_hits)
     if hits:
         fail(errors, "Private fleet leak(s) detected:\n  " + "\n  ".join(hits[:15]))
     else:
