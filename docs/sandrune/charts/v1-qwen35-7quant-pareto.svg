@@ -1,0 +1,330 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 580" width="980" height="580" role="img" aria-labelledby="title desc">
+  <title id="title">Qwen3.5-4B 7-Quant + q8_0 KV Cross-Backend Pareto</title>
+  <desc id="desc">2x2 faceted Cleveland dot plot comparing Qwen3.5-4B pp512 and tg128 across 7 quants plus q8_0 KV on Apple M1 Pro Honeykrisp (0x6f vs Scalar vs stock) and RTX 2060 Max-Q (CUDA vs Vulkan vs stock).</desc>
+  <style>
+    .card { fill: #FAF8F1; stroke: #D4CCBA; stroke-width: 1; }
+        .title { fill: #12171D; font: 700 17px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+        .subtitle { fill: #4A5560; font: 400 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+        .panel-title { fill: #12171D; font: 700 12.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+        .label { fill: #12171D; font: 600 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+        .sublabel { fill: #4A5560; font: 400 10.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+        .mono { fill: #12171D; font: 600 11px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; paint-order: stroke fill; stroke: #FAF8F1; stroke-width: 3.5px; stroke-linejoin: round; }
+        .mono-muted { fill: #4A5560; font: 400 10px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+        .label-halo { fill: #12171D; font: 600 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; paint-order: stroke fill; stroke: #FAF8F1; stroke-width: 4px; stroke-linejoin: round; }
+        .footnote { fill: #4A5560; font: 400 10px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+        .axis { stroke: #8B949E; stroke-width: 1; }
+        .grid { stroke: #E4DDD0; stroke-width: 1; }
+        .parity { stroke: #59636E; stroke-width: 1.25; stroke-dasharray: 4,3; }
+        .bar-stock { fill: #09586B; }
+        .bar-scalar { fill: #08634B; }
+        .bar-v0103 { fill: #7A6320; }
+        .bar-base { fill: #9AA3AD; }
+        .bar-ctrl { fill: #6B7785; }
+        .bar-cache { fill: url(#hatchLight); stroke: #7A6320; stroke-width: 1.5; }
+        .dot-c1 { fill: #09586B; }
+        .dot-c2 { fill: #08634B; }
+        .dot-c3 { fill: #7A6320; }
+        .dot-stock { fill: #FAF8F1; stroke: #59636E; stroke-width: 1.6; }
+        .dot-stock-alt { fill: #FAF8F1; stroke: #7A6320; stroke-width: 1.6; }
+        .stem { stroke: #C8C0AE; stroke-width: 1.5; }
+        .band { fill: #09586B; fill-opacity: 0.28; }
+        .band-cap { stroke: #09586B; stroke-width: 1.6; }
+        .hatch-line { stroke: #7A6320; stroke-width: 1.3; stroke-opacity: 0.65; }
+        .divider { stroke: #D4CCBA; stroke-width: 1; }
+        @media (prefers-color-scheme: dark) {
+          .card { fill: #0B0E12; stroke: #242E3A; }
+          .title { fill: #F4EFE2; }
+          .subtitle { fill: #A3B0BE; }
+          .panel-title { fill: #F4EFE2; }
+          .label { fill: #F4EFE2; }
+          .sublabel { fill: #A3B0BE; }
+          .mono { fill: #F4EFE2; stroke: #0B0E12; }
+          .mono-muted { fill: #A3B0BE; }
+          .label-halo { fill: #F4EFE2; stroke: #0B0E12; }
+          .footnote { fill: #A3B0BE; }
+          .axis { stroke: #4D5B6B; }
+          .grid { stroke: #1B232D; }
+          .parity { stroke: #AAB6C2; }
+          .bar-stock { fill: #4BC2D6; }
+          .bar-scalar { fill: #56D6B4; }
+          .bar-v0103 { fill: #DFC896; }
+          .bar-base { fill: #475566; }
+          .bar-ctrl { fill: #5F6F82; }
+          .bar-cache { fill: url(#hatchDark); stroke: #DFC896; stroke-width: 1.5; }
+          .dot-c1 { fill: #4BC2D6; }
+          .dot-c2 { fill: #56D6B4; }
+          .dot-c3 { fill: #DFC896; }
+          .dot-stock { fill: #0B0E12; stroke: #AAB6C2; stroke-width: 1.6; }
+          .dot-stock-alt { fill: #0B0E12; stroke: #DFC896; stroke-width: 1.6; }
+          .stem { stroke: #313D4C; }
+          .band { fill: #4BC2D6; fill-opacity: 0.25; }
+          .band-cap { stroke: #4BC2D6; stroke-width: 1.6; }
+          .hatch-line { stroke: #DFC896; stroke-width: 1.3; stroke-opacity: 0.65; }
+          .divider { stroke: #242E3A; }
+        }
+  </style>
+  <rect class="card" x="0.5" y="0.5" width="979" height="579" rx="8"/>
+  <text class="title" x="28" y="34">Qwen3.5-4B: 7-Quant + q8_0 KV Sweep (pp512 &amp; tg128, N=12 Cold ABCCBA)</text>
+  <text class="subtitle" x="28" y="54">Hollow markers show upstream stock; filled markers show c700721. q8_0 KV stays within ~1-3% of f16 KV at half the KV RAM.</text>
+  <circle class="dot-c1" cx="34" cy="74" r="4.5"/>
+  <text class="sublabel" x="44" y="77.5">M1 Pro 0x6f / RTX CUDA (c700721)</text>
+  <polygon class="dot-c2" points="266,69 271,74 266,79 261,74"/>
+  <text class="sublabel" x="277" y="77.5">M1 Pro Scalar / RTX Vulkan (c700721)</text>
+  <circle class="dot-stock" cx="515" cy="74" r="4.2"/>
+  <text class="sublabel" x="525" y="77.5">stock (0x6f / CUDA)</text>
+  <polygon class="dot-stock-alt" points="658,69.2 662.8,74 658,78.8 653.2,74"/>
+  <text class="sublabel" x="669" y="77.5">stock (Scalar / Vulkan)</text>
+  <line class="divider" x1="556" y1="96" x2="556" y2="528"/>
+  <text class="panel-title" x="158" y="102">M1 Pro Honeykrisp · pp512 (tok/s)</text>
+  <line class="axis" x1="158.0" y1="116" x2="158.0" y2="290"/>
+  <text class="mono-muted" x="158.0" y="304" text-anchor="middle">0</text>
+  <line class="grid" x1="244.0" y1="116" x2="244.0" y2="290"/>
+  <text class="mono-muted" x="244.0" y="304" text-anchor="middle">100</text>
+  <line class="grid" x1="330.0" y1="116" x2="330.0" y2="290"/>
+  <text class="mono-muted" x="330.0" y="304" text-anchor="middle">200</text>
+  <line class="grid" x1="416.0" y1="116" x2="416.0" y2="290"/>
+  <text class="mono-muted" x="416.0" y="304" text-anchor="middle">300</text>
+  <line class="grid" x1="502.0" y1="116" x2="502.0" y2="290"/>
+  <text class="mono-muted" x="502.0" y="304" text-anchor="middle">400</text>
+  <text class="label" x="148" y="130" text-anchor="end">Q8_0 (f16 KV)</text>
+  <line class="stem" x1="274.7" y1="126" x2="459.4" y2="126"/>
+  <polygon class="dot-stock-alt" points="274.7,121.7 279.0,126 274.7,130.3 270.4,126"/>
+  <circle class="dot-stock" cx="329.3" cy="126" r="3.9"/>
+  <polygon class="dot-c2" points="343.9,121.2 348.7,126 343.9,130.8 339.1,126"/>
+  <circle class="dot-c1" cx="459.4" cy="126" r="4.4"/>
+  <text class="mono-muted" x="466.4" y="129.5">350</text>
+  <text class="label" x="148" y="152" text-anchor="end">Q6_K (f16 KV)</text>
+  <line class="stem" x1="244.5" y1="148" x2="453.5" y2="148"/>
+  <polygon class="dot-stock-alt" points="244.5,143.7 248.8,148 244.5,152.3 240.2,148"/>
+  <circle class="dot-stock" cx="287.1" cy="148" r="3.9"/>
+  <polygon class="dot-c2" points="337.8,143.2 342.6,148 337.8,152.8 333.0,148"/>
+  <circle class="dot-c1" cx="453.5" cy="148" r="4.4"/>
+  <text class="mono-muted" x="460.5" y="151.5">344</text>
+  <text class="label" x="148" y="174" text-anchor="end">Q5_K_M (f16 KV)</text>
+  <line class="stem" x1="258.5" y1="170" x2="452.0" y2="170"/>
+  <polygon class="dot-stock-alt" points="258.5,165.7 262.8,170 258.5,174.3 254.2,170"/>
+  <circle class="dot-stock" cx="304.0" cy="170" r="3.9"/>
+  <polygon class="dot-c2" points="338.8,165.2 343.6,170 338.8,174.8 334.0,170"/>
+  <circle class="dot-c1" cx="452.0" cy="170" r="4.4"/>
+  <text class="mono-muted" x="459.0" y="173.5">342</text>
+  <text class="label" x="148" y="196" text-anchor="end">Q4_K_M (f16 KV)</text>
+  <line class="stem" x1="268.3" y1="192" x2="454.0" y2="192"/>
+  <polygon class="dot-stock-alt" points="268.3,187.7 272.6,192 268.3,196.3 264.0,192"/>
+  <circle class="dot-stock" cx="316.4" cy="192" r="3.9"/>
+  <polygon class="dot-c2" points="340.7,187.2 345.5,192 340.7,196.8 335.9,192"/>
+  <circle class="dot-c1" cx="454.0" cy="192" r="4.4"/>
+  <text class="mono-muted" x="461.0" y="195.5">344</text>
+  <text class="label" x="148" y="218" text-anchor="end">Q4_K_M (q8_0 KV)</text>
+  <line class="stem" x1="268.1" y1="214" x2="454.8" y2="214"/>
+  <polygon class="dot-stock-alt" points="268.1,209.7 272.4,214 268.1,218.3 263.8,214"/>
+  <circle class="dot-stock" cx="315.9" cy="214" r="3.9"/>
+  <polygon class="dot-c2" points="340.9,209.2 345.7,214 340.9,218.8 336.1,214"/>
+  <circle class="dot-c1" cx="454.8" cy="214" r="4.4"/>
+  <text class="mono-muted" x="461.8" y="217.5">345</text>
+  <text class="label" x="148" y="240" text-anchor="end">IQ4_XS (f16 KV)</text>
+  <line class="stem" x1="271.2" y1="236" x2="447.5" y2="236"/>
+  <polygon class="dot-stock-alt" points="271.2,231.7 275.5,236 271.2,240.3 266.9,236"/>
+  <circle class="dot-stock" cx="328.3" cy="236" r="3.9"/>
+  <polygon class="dot-c2" points="339.9,231.2 344.7,236 339.9,240.8 335.1,236"/>
+  <circle class="dot-c1" cx="447.5" cy="236" r="4.4"/>
+  <text class="mono-muted" x="454.5" y="239.5">337</text>
+  <text class="label" x="148" y="262" text-anchor="end">Q3_K_M (f16 KV)</text>
+  <line class="stem" x1="254.9" y1="258" x2="455.4" y2="258"/>
+  <polygon class="dot-stock-alt" points="254.9,253.7 259.2,258 254.9,262.3 250.6,258"/>
+  <circle class="dot-stock" cx="296.9" cy="258" r="3.9"/>
+  <polygon class="dot-c2" points="319.6,253.2 324.4,258 319.6,262.8 314.8,258"/>
+  <circle class="dot-c1" cx="455.4" cy="258" r="4.4"/>
+  <text class="mono-muted" x="462.4" y="261.5">346</text>
+  <text class="label" x="148" y="284" text-anchor="end">UD-IQ3_XXS (f16)</text>
+  <line class="stem" x1="262.9" y1="280" x2="452.6" y2="280"/>
+  <polygon class="dot-stock-alt" points="262.9,275.7 267.2,280 262.9,284.3 258.6,280"/>
+  <circle class="dot-stock" cx="323.5" cy="280" r="3.9"/>
+  <polygon class="dot-c2" points="337.1,275.2 341.9,280 337.1,284.8 332.3,280"/>
+  <circle class="dot-c1" cx="452.6" cy="280" r="4.4"/>
+  <text class="mono-muted" x="459.6" y="283.5">343</text>
+  <text class="panel-title" x="158" y="334">M1 Pro Honeykrisp · tg128 (tok/s)</text>
+  <line class="axis" x1="158.0" y1="348" x2="158.0" y2="522"/>
+  <text class="mono-muted" x="158.0" y="536" text-anchor="middle">0</text>
+  <line class="grid" x1="256.3" y1="348" x2="256.3" y2="522"/>
+  <text class="mono-muted" x="256.3" y="536" text-anchor="middle">10</text>
+  <line class="grid" x1="354.6" y1="348" x2="354.6" y2="522"/>
+  <text class="mono-muted" x="354.6" y="536" text-anchor="middle">20</text>
+  <line class="grid" x1="452.9" y1="348" x2="452.9" y2="522"/>
+  <text class="mono-muted" x="452.9" y="536" text-anchor="middle">30</text>
+  <text class="label" x="148" y="362" text-anchor="end">Q8_0 (f16 KV)</text>
+  <line class="stem" x1="283.4" y1="358" x2="409.2" y2="358"/>
+  <polygon class="dot-stock-alt" points="283.4,353.7 287.7,358 283.4,362.3 279.1,358"/>
+  <circle class="dot-stock" cx="283.7" cy="358" r="3.9"/>
+  <polygon class="dot-c2" points="405.1,353.2 409.9,358 405.1,362.8 400.3,358"/>
+  <circle class="dot-c1" cx="409.2" cy="358" r="4.4"/>
+  <text class="mono-muted" x="416.2" y="361.5">25.6</text>
+  <text class="label" x="148" y="384" text-anchor="end">Q6_K (f16 KV)</text>
+  <line class="stem" x1="350.1" y1="380" x2="413.2" y2="380"/>
+  <polygon class="dot-stock-alt" points="350.1,375.7 354.4,380 350.1,384.3 345.8,380"/>
+  <circle class="dot-stock" cx="350.5" cy="380" r="3.9"/>
+  <polygon class="dot-c2" points="412.4,375.2 417.2,380 412.4,384.8 407.6,380"/>
+  <circle class="dot-c1" cx="413.2" cy="380" r="4.4"/>
+  <text class="mono-muted" x="420.2" y="383.5">26.0</text>
+  <text class="label" x="148" y="406" text-anchor="end">Q5_K_M (f16 KV)</text>
+  <line class="stem" x1="347.7" y1="402" x2="406.2" y2="402"/>
+  <polygon class="dot-stock-alt" points="347.7,397.7 352.0,402 347.7,406.3 343.4,402"/>
+  <circle class="dot-stock" cx="347.8" cy="402" r="3.9"/>
+  <polygon class="dot-c2" points="401.6,397.2 406.4,402 401.6,406.8 396.8,402"/>
+  <circle class="dot-c1" cx="406.2" cy="402" r="4.4"/>
+  <text class="mono-muted" x="413.2" y="405.5">25.2</text>
+  <text class="label" x="148" y="428" text-anchor="end">Q4_K_M (f16 KV)</text>
+  <line class="stem" x1="358.1" y1="424" x2="437.7" y2="424"/>
+  <polygon class="dot-stock-alt" points="362.3,419.7 366.6,424 362.3,428.3 358.0,424"/>
+  <circle class="dot-stock" cx="358.1" cy="424" r="3.9"/>
+  <polygon class="dot-c2" points="429.3,419.2 434.1,424 429.3,428.8 424.5,424"/>
+  <circle class="dot-c1" cx="437.7" cy="424" r="4.4"/>
+  <text class="mono-muted" x="444.7" y="427.5">28.5</text>
+  <text class="label" x="148" y="450" text-anchor="end">Q4_K_M (q8_0 KV)</text>
+  <line class="stem" x1="354.3" y1="446" x2="430.1" y2="446"/>
+  <polygon class="dot-stock-alt" points="359.5,441.7 363.8,446 359.5,450.3 355.2,446"/>
+  <circle class="dot-stock" cx="354.3" cy="446" r="3.9"/>
+  <polygon class="dot-c2" points="424.7,441.2 429.5,446 424.7,450.8 419.9,446"/>
+  <circle class="dot-c1" cx="430.1" cy="446" r="4.4"/>
+  <text class="mono-muted" x="437.1" y="449.5">27.7</text>
+  <text class="label" x="148" y="472" text-anchor="end">IQ4_XS (f16 KV)</text>
+  <line class="stem" x1="305.0" y1="468" x2="442.7" y2="468"/>
+  <polygon class="dot-stock-alt" points="307.4,463.7 311.7,468 307.4,472.3 303.1,468"/>
+  <circle class="dot-stock" cx="305.0" cy="468" r="3.9"/>
+  <polygon class="dot-c2" points="437.5,463.2 442.3,468 437.5,472.8 432.7,468"/>
+  <circle class="dot-c1" cx="442.7" cy="468" r="4.4"/>
+  <text class="mono-muted" x="449.7" y="471.5">29.0</text>
+  <text class="label" x="148" y="494" text-anchor="end">Q3_K_M (f16 KV)</text>
+  <line class="stem" x1="321.9" y1="490" x2="444.9" y2="490"/>
+  <polygon class="dot-stock-alt" points="323.7,485.7 328.0,490 323.7,494.3 319.4,490"/>
+  <circle class="dot-stock" cx="321.9" cy="490" r="3.9"/>
+  <polygon class="dot-c2" points="433.7,485.2 438.5,490 433.7,494.8 428.9,490"/>
+  <circle class="dot-c1" cx="444.9" cy="490" r="4.4"/>
+  <text class="mono-muted" x="451.9" y="493.5">29.2</text>
+  <text class="label" x="148" y="516" text-anchor="end">UD-IQ3_XXS (f16)</text>
+  <line class="stem" x1="343.9" y1="512" x2="430.8" y2="512"/>
+  <polygon class="dot-stock-alt" points="344.6,507.7 348.9,512 344.6,516.3 340.3,512"/>
+  <circle class="dot-stock" cx="343.9" cy="512" r="3.9"/>
+  <polygon class="dot-c2" points="426.5,507.2 431.3,512 426.5,516.8 421.7,512"/>
+  <circle class="dot-c1" cx="430.8" cy="512" r="4.4"/>
+  <text class="mono-muted" x="437.8" y="515.5">27.8</text>
+  <text class="panel-title" x="584" y="102">RTX 2060 Max-Q · pp512 (tok/s)</text>
+  <line class="axis" x1="584.0" y1="116" x2="584.0" y2="290"/>
+  <text class="mono-muted" x="584.0" y="304" text-anchor="middle">0</text>
+  <line class="grid" x1="670.0" y1="116" x2="670.0" y2="290"/>
+  <text class="mono-muted" x="670.0" y="304" text-anchor="middle">500</text>
+  <line class="grid" x1="756.0" y1="116" x2="756.0" y2="290"/>
+  <text class="mono-muted" x="756.0" y="304" text-anchor="middle">1000</text>
+  <line class="grid" x1="842.0" y1="116" x2="842.0" y2="290"/>
+  <text class="mono-muted" x="842.0" y="304" text-anchor="middle">1500</text>
+  <line class="grid" x1="928.0" y1="116" x2="928.0" y2="290"/>
+  <text class="mono-muted" x="928.0" y="304" text-anchor="middle">2000</text>
+  <line class="stem" x1="784.4" y1="126" x2="873.4" y2="126"/>
+  <polygon class="dot-stock-alt" points="807.8,121.7 812.1,126 807.8,130.3 803.5,126"/>
+  <circle class="dot-stock" cx="873.4" cy="126" r="3.9"/>
+  <polygon class="dot-c2" points="784.4,121.2 789.2,126 784.4,130.8 779.6,126"/>
+  <circle class="dot-c1" cx="873.3" cy="126" r="4.4"/>
+  <text class="mono-muted" x="880.4" y="129.5">1682</text>
+  <line class="stem" x1="766.9" y1="148" x2="849.2" y2="148"/>
+  <polygon class="dot-stock-alt" points="770.3,143.7 774.6,148 770.3,152.3 766.0,148"/>
+  <circle class="dot-stock" cx="849.2" cy="148" r="3.9"/>
+  <polygon class="dot-c2" points="766.9,143.2 771.7,148 766.9,152.8 762.1,148"/>
+  <circle class="dot-c1" cx="848.8" cy="148" r="4.4"/>
+  <text class="mono-muted" x="856.2" y="151.5">1539</text>
+  <line class="stem" x1="776.8" y1="170" x2="850.1" y2="170"/>
+  <polygon class="dot-stock-alt" points="782.0,165.7 786.3,170 782.0,174.3 777.7,170"/>
+  <circle class="dot-stock" cx="850.1" cy="170" r="3.9"/>
+  <polygon class="dot-c2" points="776.8,165.2 781.6,170 776.8,174.8 772.0,170"/>
+  <circle class="dot-c1" cx="849.9" cy="170" r="4.4"/>
+  <text class="mono-muted" x="857.1" y="173.5">1546</text>
+  <line class="stem" x1="785.4" y1="192" x2="859.4" y2="192"/>
+  <polygon class="dot-stock-alt" points="792.1,187.7 796.4,192 792.1,196.3 787.8,192"/>
+  <circle class="dot-stock" cx="859.1" cy="192" r="3.9"/>
+  <polygon class="dot-c2" points="785.4,187.2 790.2,192 785.4,196.8 780.6,192"/>
+  <circle class="dot-c1" cx="859.4" cy="192" r="4.4"/>
+  <text class="mono-muted" x="866.4" y="195.5">1601</text>
+  <line class="stem" x1="783.8" y1="214" x2="857.3" y2="214"/>
+  <polygon class="dot-stock-alt" points="791.8,209.7 796.1,214 791.8,218.3 787.5,214"/>
+  <circle class="dot-stock" cx="857.3" cy="214" r="3.9"/>
+  <polygon class="dot-c2" points="783.8,209.2 788.6,214 783.8,218.8 779.0,214"/>
+  <circle class="dot-c1" cx="857.1" cy="214" r="4.4"/>
+  <text class="mono-muted" x="864.3" y="217.5">1588</text>
+  <line class="stem" x1="791.0" y1="236" x2="883.6" y2="236"/>
+  <polygon class="dot-stock-alt" points="799.6,231.7 803.9,236 799.6,240.3 795.3,236"/>
+  <circle class="dot-stock" cx="883.5" cy="236" r="3.9"/>
+  <polygon class="dot-c2" points="791.0,231.2 795.8,236 791.0,240.8 786.2,236"/>
+  <circle class="dot-c1" cx="883.6" cy="236" r="4.4"/>
+  <text class="mono-muted" x="890.6" y="239.5">1742</text>
+  <line class="stem" x1="775.0" y1="258" x2="859.9" y2="258"/>
+  <polygon class="dot-stock-alt" points="784.9,253.7 789.2,258 784.9,262.3 780.6,258"/>
+  <circle class="dot-stock" cx="859.6" cy="258" r="3.9"/>
+  <polygon class="dot-c2" points="775.0,253.2 779.8,258 775.0,262.8 770.2,258"/>
+  <circle class="dot-c1" cx="859.9" cy="258" r="4.4"/>
+  <text class="mono-muted" x="866.9" y="261.5">1604</text>
+  <line class="stem" x1="790.0" y1="280" x2="857.1" y2="280"/>
+  <polygon class="dot-stock-alt" points="810.6,275.7 814.9,280 810.6,284.3 806.3,280"/>
+  <circle class="dot-stock" cx="856.9" cy="280" r="3.9"/>
+  <polygon class="dot-c2" points="790.0,275.2 794.8,280 790.0,284.8 785.2,280"/>
+  <circle class="dot-c1" cx="857.1" cy="280" r="4.4"/>
+  <text class="mono-muted" x="864.1" y="283.5">1588</text>
+  <text class="panel-title" x="584" y="334">RTX 2060 Max-Q · tg128 (tok/s)</text>
+  <line class="axis" x1="584.0" y1="348" x2="584.0" y2="522"/>
+  <text class="mono-muted" x="584.0" y="536" text-anchor="middle">0</text>
+  <line class="grid" x1="664.9" y1="348" x2="664.9" y2="522"/>
+  <text class="mono-muted" x="664.9" y="536" text-anchor="middle">20</text>
+  <line class="grid" x1="745.9" y1="348" x2="745.9" y2="522"/>
+  <text class="mono-muted" x="745.9" y="536" text-anchor="middle">40</text>
+  <line class="grid" x1="826.8" y1="348" x2="826.8" y2="522"/>
+  <text class="mono-muted" x="826.8" y="536" text-anchor="middle">60</text>
+  <line class="grid" x1="907.8" y1="348" x2="907.8" y2="522"/>
+  <text class="mono-muted" x="907.8" y="536" text-anchor="middle">80</text>
+  <line class="stem" x1="727.3" y1="358" x2="776.6" y2="358"/>
+  <polygon class="dot-stock-alt" points="727.3,353.7 731.6,358 727.3,362.3 723.0,358"/>
+  <circle class="dot-stock" cx="775.5" cy="358" r="3.9"/>
+  <polygon class="dot-c2" points="758.8,353.2 763.6,358 758.8,362.8 754.0,358"/>
+  <circle class="dot-c1" cx="776.6" cy="358" r="4.4"/>
+  <text class="mono-muted" x="783.6" y="361.5">47.6</text>
+  <line class="stem" x1="777.5" y1="380" x2="804.1" y2="380"/>
+  <polygon class="dot-stock-alt" points="785.6,375.7 789.9,380 785.6,384.3 781.3,380"/>
+  <circle class="dot-stock" cx="803.2" cy="380" r="3.9"/>
+  <polygon class="dot-c2" points="777.5,375.2 782.3,380 777.5,384.8 772.7,380"/>
+  <circle class="dot-c1" cx="804.1" cy="380" r="4.4"/>
+  <text class="mono-muted" x="811.1" y="383.5">54.4</text>
+  <line class="stem" x1="786.5" y1="402" x2="823.9" y2="402"/>
+  <polygon class="dot-stock-alt" points="789.7,397.7 794.0,402 789.7,406.3 785.4,402"/>
+  <circle class="dot-stock" cx="823.7" cy="402" r="3.9"/>
+  <polygon class="dot-c2" points="786.5,397.2 791.3,402 786.5,406.8 781.7,402"/>
+  <circle class="dot-c1" cx="823.9" cy="402" r="4.4"/>
+  <text class="mono-muted" x="830.9" y="405.5">59.3</text>
+  <line class="stem" x1="802.9" y1="424" x2="852.5" y2="424"/>
+  <polygon class="dot-stock-alt" points="804.0,419.7 808.3,424 804.0,428.3 799.7,424"/>
+  <circle class="dot-stock" cx="852.5" cy="424" r="3.9"/>
+  <polygon class="dot-c2" points="802.9,419.2 807.7,424 802.9,428.8 798.1,424"/>
+  <circle class="dot-c1" cx="852.0" cy="424" r="4.4"/>
+  <text class="mono-muted" x="859.5" y="427.5">66.2</text>
+  <line class="stem" x1="800.7" y1="446" x2="851.1" y2="446"/>
+  <polygon class="dot-stock-alt" points="801.9,441.7 806.2,446 801.9,450.3 797.6,446"/>
+  <circle class="dot-stock" cx="851.1" cy="446" r="3.9"/>
+  <polygon class="dot-c2" points="800.7,441.2 805.5,446 800.7,450.8 795.9,446"/>
+  <circle class="dot-c1" cx="850.6" cy="446" r="4.4"/>
+  <text class="mono-muted" x="858.1" y="449.5">65.9</text>
+  <line class="stem" x1="745.2" y1="468" x2="882.4" y2="468"/>
+  <polygon class="dot-stock-alt" points="745.2,463.7 749.5,468 745.2,472.3 740.9,468"/>
+  <circle class="dot-stock" cx="882.4" cy="468" r="3.9"/>
+  <polygon class="dot-c2" points="791.3,463.2 796.1,468 791.3,472.8 786.5,468"/>
+  <circle class="dot-c1" cx="880.0" cy="468" r="4.4"/>
+  <text class="mono-muted" x="889.4" y="471.5">73.2</text>
+  <line class="stem" x1="764.9" y1="490" x2="828.6" y2="490"/>
+  <polygon class="dot-stock-alt" points="764.9,485.7 769.2,490 764.9,494.3 760.6,490"/>
+  <circle class="dot-stock" cx="826.1" cy="490" r="3.9"/>
+  <polygon class="dot-c2" points="797.6,485.2 802.4,490 797.6,494.8 792.8,490"/>
+  <circle class="dot-c1" cx="828.6" cy="490" r="4.4"/>
+  <text class="mono-muted" x="835.6" y="493.5">60.4</text>
+  <line class="stem" x1="771.8" y1="512" x2="798.2" y2="512"/>
+  <polygon class="dot-stock-alt" points="771.8,507.7 776.1,512 771.8,516.3 767.5,512"/>
+  <circle class="dot-stock" cx="793.3" cy="512" r="3.9"/>
+  <polygon class="dot-c2" points="798.2,507.2 803.0,512 798.2,516.8 793.4,512"/>
+  <circle class="dot-c1" cx="793.1" cy="512" r="4.4"/>
+  <text class="mono-muted" x="805.2" y="515.5">52.9</text>
+  <text class="footnote" x="28" y="554">Source: site/benchmarks.json (c700721). Numeric end-label = highest candidate tok/s in each row.</text>
+  <text class="footnote" x="28" y="568">RTX 2060 Vulkan pp512 trails stock -1.8%..-10.4% (global use_b_rm + wt_nv_l v1.1 follow-up); CUDA recovers +2.0%..+7.4% tg128 vs v0.10.3.</text>
+</svg>

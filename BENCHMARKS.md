@@ -1,10 +1,22 @@
 # SandRunes Benchmarks (`v0.10.3`, December 2026)
 
-**Real speeds for models people actually run, across six machines (seven GPU targets).** Every `v0.10.3` and `v0.8.0` row below comes from uncontended live hardware runs (`08f1c76` vs `v0.7.0` `01875f0`, `llama-bench -ngl 99 -fa 1 -r 3`) with background GPU workloads paused. Every model family also ships with its official manufacturer sampling profile verified from the upstream model card and checked with a live generation smoke test.
+**Real speeds across 12 verified silicon targets (`46` paired `N=12` cold-launch `ABCCBA` `-r 1` Holm-Bonferroni receipts, `436` rows, `301/301` stored Holm values reconciled).** Every active row below comes from uncontended live hardware runs with background GPU workloads paused (except where explicitly noted in the host notes), and every model family ships with its official manufacturer sampling profile checked with a live generation smoke test.
 
-- **Active release line:** `v0.10.3` (prior baseline scorecard: `v0.8.0` `095cad3` / `08f1c76` vs `v0.7.0` `01875f0`)
-- **Models tested:** `NVIDIA-Nemotron-Labs-Dory2.0-4B`, `Qwen4-35B-A3B` (`IQ2_XXS-192E` & `GSQ-RCO IQ3_XXS`), `MiniCPM5-15B-A2.5B`, `LFM2.5-24B-A2B`, `Bonsai-27B-Q1_0`, `LFM2.5-8B-A1B`, `Gemma4-E4B-it`, `Qwen3.5-9B`, `Qwen3.5-4B`, `Qwen3-4B`, `kg2-2547`, and `LFM2.5-1.2B`
-- **Reproduce or add your machine:** [`tools/sandrune/bench_matrix.py`](tools/sandrune/bench_matrix.py), [`site/benchmarks.json`](site/benchmarks.json), and `sandrune bench`
+- **Active release line:** `v0.10.3` (12 verified silicon targets: Apple `M1`, `M1 Pro` Honeykrisp `0x6f` + scalar, `M4` Metal/MoltenVK/KosmicKrisp, AMD RDNA2 `RADV`, Intel UHD Gen9 `ANV`, NVIDIA `RTX 2060 Max-Q` CUDA + Vulkan, `GTX 1060 sm_61`, `Jetson Orin Nano sm_87`, `Tesla T4`/`T4x2 sm_75`, `L40S sm_89`, `RTX PRO 6000 sm_120`, and AMD `EPYC Zen 4` AVX-512 CPU)
+- **Models tested:** `Qwen3.8-27B`, `Muse-Glimmer-1.5-30B`, `Inkling-2-Mini`, `LFM3-1.7B`, `Qwen3.5-4B`, `Bonsai-27B Q1_0`, `Qwen4-35B-A3B` (`IQ2_XXS-192E`, `GSQ-RCO IQ3_XXS`, `REAP-E176`, `Q4_K_M`), `Cascade-3-30B-A3B`, `Dory 2.0-4B`, `MiniCPM5-15B-A2.5B`, `LFM2.5-24B-A2B`, `LFM2.5-8B-A1B`, `Gemma4-E4B-it`, `Qwen3.5-9B`, `Qwen3-4B`, `kg2-2547`, and `LFM2.5-1.2B`
+- **Reproduce or contribute a receipt:** `sandrunes prove <model.gguf> --compare-stock --markdown [--device-label ...]`, [`tools/sandrune/bench_matrix.py`](tools/sandrune/bench_matrix.py), [`tools/sandrune/bench_ledger_validate.py`](tools/sandrune/bench_ledger_validate.py), and [`site/benchmarks.json`](site/benchmarks.json)
+
+## Visual Summary (`v0.10.3` Line)
+
+Generated deterministically from [`site/benchmarks.json`](site/benchmarks.json) and documented empirical roof constants via [`tools/sandrune/generate_benchmark_svgs.py`](tools/sandrune/generate_benchmark_svgs.py) (`--check` enforced in `preflight_check.py`).
+
+![Cross-Silicon Flagship Speedups (N=12 Cold ABCCBA, Holm-Bonferroni)](docs/sandrune/charts/v1-cross-silicon-speedup.svg)
+
+![Qwen3.5-4B 7-Quant + q8_0 KV Cross-Backend Pareto](docs/sandrune/charts/v1-qwen35-7quant-pareto.svg)
+
+![27B-30B Big-Dense Throughput and Verified VRAM Compression](docs/sandrune/charts/v1-big-dense-and-vram.svg)
+
+![Empirical DRAM Bandwidth Roof Saturation](docs/sandrune/charts/v1-dram-roofline-saturation.svg)
 
 ---
 
@@ -173,6 +185,9 @@ Every row below summarizes the `34`-receipt (`33` primary + `w2_fitq2_native_v1r
 
 ---
 
+<details>
+<summary>Archived v0.8.0 vs v0.7.0 Release Scorecard (08f1c76)</summary>
+
 ## `v0.8.0` (`08f1c76`) vs `v0.7.0` (`01875f0`) Uncontended Release Scorecard
 
 ### 1. Apple M1 Pro Linux (`15 GiB`, Mesa Honeykrisp: Stock Mesa vs `v0.7.0` vs `v0.8.0` Scalar vs `v0.8.0` + `0x6f`)
@@ -245,6 +260,8 @@ Correctness: `1,372 / 1,372` `MUL_MAT_ID` PASS (`08f1c76`, `Vulkan0` Intel UHD C
 | **`Gemma4-E4B-it Q4_K_M`** | 4.62 GiB | 43.11 / 3.93 t/s | **43.46 / 3.71 t/s** | Completes cleanly in 11.8 s |
 | **`Qwen3.5-4B Q4_K_M`** | 2.80 GiB | 29.41 / 3.56 t/s | **28.34 / 3.54 t/s** | `0:0` GRF spills |
 | **`Bonsai-27B Q1_0`** | 3.53 GiB | *25.29 (i915 20s kill!)* / 2.86 t/s | **5.66 / 2.92 t/s** | **PR #116 fixed silent 20s `ErrorDeviceLost` hang**; full 27.6 TFLOPs at 281-288 GFLOP/s |
+
+</details>
 
 ---
 
