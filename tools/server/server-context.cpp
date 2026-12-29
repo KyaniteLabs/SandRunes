@@ -4504,6 +4504,13 @@ private:
         // it is created with the target context as its ctx_other below (common_speculative_init_from_params)
         params_base.speculative.draft.ctx_paired = true;
 
+        // the prompt cache grows up to --cache-ram after the load, --moe-cache-fit leaves this RAM free
+        // without a limit it is counted with the default one
+        if (params_base.moe_cache_fit) {
+            const int32_t cache_ram_mib = params_base.cache_ram_mib < 0 ? common_params().cache_ram_mib : params_base.cache_ram_mib;
+            params_base.moe_cache_fit_ram = (size_t) cache_ram_mib*1024*1024;
+        }
+
         // attach a progress callback
         {
             params_base.load_progress_callback = load_progress_callback;

@@ -8,6 +8,7 @@
 
 struct llama_model;
 struct llm_graph_context;
+struct llama_test_moe_cache_host_info;
 
 // the experts of a MoE layer, as llm_graph_context::build_moe_ffn passes them to the MoE cache
 struct llama_moe_cache_layer {
@@ -38,12 +39,18 @@ enum llama_moe_cache_scale {
 
 // keeps recently and repeatedly used experts of host-resident MoE layers in a device buffer
 // each layer has a slot map in host memory: when the scheduler copies it to the device, the copy callback uploads the missing experts
+// host_size > 0 adds a tier in host memory between the device cache and the model files: a miss of the device cache that the tier holds is
+// uploaded from it, a miss of both is read from the mapped file into a slot of the tier and uploaded from there
 class llama_moe_cache {
 public:
     // backends are all the backends of the context, each GPU gets its own cache of the given size for the layers assigned to it
     // cpu_share is the share of the misses computed on the CPU instead of uploaded
-    llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share);
+    // host_size is the size of the host tier, split among the GPUs like the cache
+    llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, size_t host_size);
     ~llama_moe_cache();
+
+    // the host experts that a cache of the model would cache, before a cache exists (see llama_model_moe_cache_host_experts_size)
+    static size_t host_experts_size(const llama_model & model);
 
     // the experts of w on the device of layer il, nullptr if w is not cached there
     ggml_tensor * get_experts(const ggml_tensor * w, int32_t il) const;
@@ -72,7 +79,13 @@ public:
     // returns the number of experts copied, 0 if expert e is not in the cache
     int64_t copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last);
 
+    // for large batches: upload size bytes at offset of the host experts w to the copy dst of w, from the host tier, which this also fills
+    // returns false if w has no host tier
+    bool upload_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, size_t offset, size_t size);
+
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
+
+    llama_test_moe_cache_host_info host_info() const;
 
 private:
     struct impl;

@@ -387,6 +387,25 @@ struct moe_cache_lru {
         return true;
     }
 
+    // an unused slot, -1 if all the slots are in use
+    // slots move to the end of a list when they are filled, so the unused ones are at the start of list 0
+    int32_t unused() const {
+        return n_filled < n_slots ? head[0] : -1;
+    }
+
+    // give slot s to expert e of layer il, in place of the expert that it has, after use()
+    void assign(int32_t s, int32_t il, int32_t e) {
+        if (key_of[s] >= 0) {
+            slot_map[key_layer(key_of[s])][key_expert(key_of[s])] = empty;
+        } else {
+            n_filled++;
+        }
+        const int32_t key = make_key(il, e);
+        key_of[s] = key;
+        slot_map[il][e] = s;
+        move(s, class_of(key));
+    }
+
     // check whether a slot must be protected from speculative prefetch eviction
     bool is_protected_for_prefetch(int32_t s, int32_t target_layer, int32_t active_layer,
             const std::vector<int32_t> & candidates) const {

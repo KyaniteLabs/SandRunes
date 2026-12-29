@@ -188,6 +188,7 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         common_fit_measure_context_breakdown(model.get(), cparams, nullptr, &ctx_shareable, loaded != nullptr ? &ctx : nullptr);
 
     ret.back().model_lazy = llama_model_lazy_size(model.get());
+    ret.back().moe_host_experts = llama_model_moe_cache_host_experts_size(model.get());
     for (size_t i = 0; i < nd; i++) {
         ret[i].moe_borrow_n_tokens = llama_model_moe_cache_borrow_n_tokens(model.get(), llama_model_get_device(model.get(), i));
         // moe_borrow stays 0: the MoE cache of the contexts lends no compute buffer, see llama_get_moe_cache_borrow_size
@@ -424,6 +425,7 @@ common_device_memory_data_vec common_get_device_memory_data(
         ret[i].context = impl[i].mb.context;
         ret[i].compute = impl[i].mb.compute;
         ret[i].model_lazy = impl[i].model_lazy;
+        ret[i].moe_host_experts = impl[i].moe_host_experts;
         ret[i].moe_borrow_n_tokens = impl[i].moe_borrow_n_tokens;
         ret[i].moe_borrow = impl[i].moe_borrow;
         ret[i].compute_shareable = impl[i].compute_shareable;

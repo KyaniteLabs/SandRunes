@@ -655,8 +655,10 @@ struct common_params {
     std::string dory2_kv_mode = ""; // Dory 2.0 recurrent KV cache mode ("last_loop" or "per_loop")
 
     size_t moe_cache_size      = 0;    // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
+    size_t moe_cache_host_size = 0;    // host cache size in bytes for routed MoE experts read from the model files
     float  moe_cache_cpu_share = 0.0f; // share of the MoE cache misses computed on the CPU instead of uploaded
     bool   moe_cache_fit       = false; // pick the MoE cache parameters that are not set, see common_moe_cache_fit
+    size_t moe_cache_fit_ram   = 0;    // RAM in bytes that the program fills after the load, moe_cache_fit leaves it out of the host cache (e.g. the prompt cache of the server)
 
     // parameters set by the user, which moe_cache_fit keeps
     struct {
@@ -666,6 +668,7 @@ struct common_params {
         bool n_ubatch      = false;
         bool n_batch       = false;
         bool cpu_share     = false;
+        bool host_size     = false;
     } moe_cache_fit_keep;
 
     common_conversation_mode conversation_mode = COMMON_CONVERSATION_MODE_AUTO;

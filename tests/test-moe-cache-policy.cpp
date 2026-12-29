@@ -1032,6 +1032,47 @@ static void test_tier2_ram_cache_prefill_bypass_and_gen_pin(testing & t) {
     });
 }
 
+static void check_host_tier(testing & t) {
+    t.test("host tier: unused() and assign() fill the tier for large batches, plan() looks up the misses of the device", [&](testing & t) {
+        // 2 layers, 8 experts, 4 slots of the host tier, as fill_host_slots / prepare_host_cache use it
+        lru_fixture f(2, 8, 4);
+
+        // the misses of the device cache of layer 0 are read into the tier: experts 0 and 1 take the first two slots
+        const auto r0 = f.run(0, { 0, 1 }, 1, 2);
+        t.assert_true("lookup of two misses plans two fills", r0.ok && r0.n_hit == 0 && r0.fills.size() == 2);
+        t.assert_true("invariants hold after the fills", f.full_invariant());
+
+        // a large batch fills the unused slots first, in order
+        t.assert_true("the next unused slot is the first empty one", f.lru.unused() == 2);
+        int32_t s = f.lru.unused();
+        f.lru.use(1, f.lru.make_key(1, 5));
+        f.lru.assign(s, 1, 5);
+        t.assert_true("assigned expert maps to its slot", f.maps[1][5] == s && f.lru.key_of[s] == f.lru.make_key(1, 5) && f.lru.n_filled == 3);
+        t.assert_true("invariants hold after assign", f.full_invariant());
+        t.assert_true("the next unused slot follows", f.lru.unused() == 3);
+        s = f.lru.unused();
+        f.lru.use(1, f.lru.make_key(1, 6));
+        f.lru.assign(s, 1, 6);
+        t.assert_true("no unused slot once the tier is full", f.lru.n_filled == 4 && f.lru.unused() == -1);
+
+        // a full tier gives a large batch the slot of an expert that the device cache also has: the old expert maps to empty again
+        f.lru.use(0, f.lru.make_key(0, 3));
+        f.lru.assign(0, 0, 3);
+        t.assert_true("replaced expert is no longer in the tier", f.maps[0][0] == 4 && f.maps[0][3] == 0 && f.lru.n_filled == 4);
+        t.assert_true("invariants hold after a replacement", f.full_invariant());
+
+        // the device misses of layer 1: the two filled experts hit, the third takes the victim of plan()
+        const auto r1 = f.run(1, { 5, 6, 7 }, 1, 3);
+        t.assert_true("two hits and one miss", r1.ok && r1.n_hit == 2 && r1.fills.size() == 1 && r1.fills[0].expert == 7);
+        t.assert_true("invariants hold after the lookup", f.full_invariant());
+
+        // a lookup that demands more distinct experts than the tier holds fails, the caller reads without the tier
+        const auto r2 = f.run(0, { 0, 1, 2, 3, 4 }, 1, 5);
+        t.assert_true("more misses than slots fails", !r2.ok);
+        t.assert_true("invariants hold after the failed lookup", f.full_invariant());
+    });
+}
+
 int main() {
     testing t;
     t.test("normal_decode", [&](testing & t) { check_normal_decode(t); });
@@ -1045,6 +1086,7 @@ int main() {
     t.test("prefetch_bijection_fuzz", [&](testing & t) { check_prefetch_bijection_fuzz(t); });
     t.test("prefetch_hit_rate_gain", [&](testing & t) { check_prefetch_hit_rate_gain(t); });
     t.test("prefetch_disabled_parity", [&](testing & t) { check_prefetch_disabled_parity(t); });
+    t.test("host_tier", [&](testing & t) { check_host_tier(t); });
     t.test("tier2_ram_cache_lru", [&](testing & t) { test_tier2_ram_cache_lru_and_invariants(t); });
     t.test("tier2_ram_cache_crf_admit", [&](testing & t) { test_tier2_ram_cache_crf_admit_and_decay(t); });
     t.test("tier2_ram_cache_prefill_pin", [&](testing & t) { test_tier2_ram_cache_prefill_bypass_and_gen_pin(t); });
