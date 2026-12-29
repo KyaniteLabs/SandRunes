@@ -469,6 +469,8 @@ class common_chat_session {
     const common_chat_msg & finish(const common_chat_input & chunk = {});
 
   private:
+    bool                                 forbid_tool_calls = false;
+    std::vector<std::string>             forbidden_tool_markers;
     common_chat_prompt                  prompt_parts;
     std::string                         grammar_text;
     bool                                grammar_lazy = false;

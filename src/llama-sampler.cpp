@@ -3088,6 +3088,16 @@ static void llama_sampler_grammar_free(struct llama_sampler * smpl) {
     delete ctx;
 }
 
+static void llama_sampler_grammar_copy_state(const llama_sampler * src, llama_sampler * dst) {
+    const auto * from = static_cast<const llama_sampler_grammar *>(src->ctx);
+    auto * to = static_cast<llama_sampler_grammar *>(dst->ctx);
+    // The sampler copy contract requires identical configuration.
+    GGML_ASSERT(bool(from->grammar) == bool(to->grammar));
+    if (from->grammar) {
+        llama_grammar_copy(*to->grammar, *from->grammar);
+    }
+}
+
 static struct llama_sampler_i llama_sampler_grammar_i = {
     /* .name              = */ llama_sampler_grammar_name,
     /* .accept            = */ llama_sampler_grammar_accept_impl,
@@ -3100,7 +3110,7 @@ static struct llama_sampler_i llama_sampler_grammar_i = {
     /* .backend_apply     = */ nullptr,
     /* .backend_set_input = */ nullptr,
     /* .backend_reset     = */ nullptr,
-    /* .copy_state        = */ nullptr,
+    /* .copy_state        = */ llama_sampler_grammar_copy_state,
 };
 
 static struct llama_sampler * llama_sampler_init_grammar_impl(

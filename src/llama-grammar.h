@@ -137,6 +137,8 @@ struct llama_grammar_trigger_pattern {
     size_t find(const std::string & input) const;
 };
 
+struct llama_grammar_identity;
+
 struct llama_grammar {
     // maintain a list of llama_tokens and their positions in the trigger_buffer
     using token_pos = std::pair<llama_token, std::pair<size_t, size_t>>;
@@ -144,7 +146,7 @@ struct llama_grammar {
     // note: allow null vocab for testing (not great)
     const llama_vocab * vocab;
 
-    const std::shared_ptr<const llama_grammar_rules> rules;
+    std::shared_ptr<const llama_grammar_rules> rules;
     llama_grammar_stacks stacks;
 
     // buffer for partially generated UTF-8 sequence from accepted tokens
@@ -164,6 +166,11 @@ struct llama_grammar {
 
     // token ids named by token rules, as sorted inclusive ranges. char rules never match these tokens.
     std::vector<std::pair<uint32_t, uint32_t>> opaque_tokens;
+    std::shared_ptr<const llama_grammar_identity> identity;
+};
+
+struct llama_grammar_cache_stats {
+    size_t hits, misses, evictions, bytes;
 };
 
 //
@@ -192,9 +199,16 @@ void llama_grammar_free_impl(struct llama_grammar * grammar);
 struct llama_grammar * llama_grammar_clone_impl(const struct llama_grammar & grammar);
 
 // TODO: move the API below as member functions of llama_grammar
+// Packed allow bits indexed by token id, or null while awaiting a trigger.
+std::shared_ptr<const std::vector<uint64_t>> llama_grammar_get_mask(const llama_grammar & grammar, bool cache = true);
+
+// Internal parity oracle and benchmark hooks.
+void llama_grammar_apply_reference(const llama_grammar & grammar, llama_token_data_array * cur_p);
+llama_grammar_cache_stats llama_grammar_cache_info(const llama_vocab & vocab);
+void llama_grammar_copy(llama_grammar & dst, const llama_grammar & src);
 void llama_grammar_apply_impl(
         const struct llama_grammar & grammar,
-            llama_token_data_array * cur_p);
+            llama_token_data_array * cur_p, bool cache = true);
 
 void llama_grammar_accept_impl(
               struct llama_grammar & grammar,

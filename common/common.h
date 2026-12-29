@@ -281,6 +281,7 @@ struct common_params_sampling {
 
     common_grammar                      grammar;          // optional grammar constraint (user / output-format / tool-calls)
     bool                                grammar_lazy = false;
+    std::vector<std::string> forbidden_tool_markers; // literal openers for tool_choice=none
     std::vector<common_grammar_trigger> grammar_triggers; // optional triggers (for lazy grammars)
     std::string                         json_schema;      // schema the output-format grammar was built from, applied through the chat template
     std::set<llama_token>               preserved_tokens;

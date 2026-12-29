@@ -197,6 +197,64 @@ std::string common_params_sampling::print() const {
     return std::string(result);
 }
 
+// A marker can be embedded in one piece or completed across many pieces.
+// Keep only the suffix that could still participate in a future match.
+struct tool_marker_guard {
+    const llama_vocab * vocab;
+    std::vector<std::string> markers;
+    std::string suffix;
+    size_t keep = 0;
+
+    bool banned(const std::string & text) const {
+        for (const auto & marker : markers) {
+            if (text.find(marker) != std::string::npos) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static tool_marker_guard & state(const llama_sampler * s) {
+        return *static_cast<tool_marker_guard *>(s->ctx);
+    }
+
+    static llama_sampler * create(const llama_vocab * vocab, const std::vector<std::string> & markers) {
+        static llama_sampler_i iface = {
+            [](const llama_sampler *) { return "tool-marker-guard"; },
+            [](llama_sampler * s, llama_token id) {
+                auto & self = state(s);
+                auto text = self.suffix + common_token_to_piece(self.vocab, id);
+                if (self.banned(text)) {
+                    throw std::runtime_error("tool marker forbidden by tool_choice");
+                }
+                self.suffix = text.substr(text.size() - std::min(self.keep, text.size()));
+            },
+            [](llama_sampler * s, llama_token_data_array * candidates) {
+                const auto & self = state(s);
+                for (size_t i = 0; i < candidates->size; ++i) {
+                    auto & token = candidates->data[i];
+                    if (self.banned(self.suffix + common_token_to_piece(self.vocab, token.id))) {
+                        token.logit = -INFINITY;
+                    }
+                }
+            },
+            [](llama_sampler * s) { state(s).suffix.clear(); },
+            [](const llama_sampler * s) { return llama_sampler_init(s->iface, new tool_marker_guard(state(s))); },
+            [](llama_sampler * s) { delete &state(s); },
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+        };
+        auto guard = std::make_unique<tool_marker_guard>();
+        guard->vocab = vocab;
+        for (const auto & marker : markers) {
+            if (!marker.empty()) {
+                guard->markers.push_back(marker);
+                guard->keep = std::max(guard->keep, marker.size() - 1);
+            }
+        }
+        return llama_sampler_init(&iface, guard.release());
+    }
+};
+
 struct common_sampler * common_sampler_init(
         const struct llama_model * model,
         struct common_params_sampling & params) {
@@ -326,6 +384,18 @@ struct common_sampler * common_sampler_init(
             LOG_ERR("%s: error initializing grammar sampler for grammar:\n%s\n\nGeneration prompt:\n'%s'\n", __func__,
                 common_grammar_value(params.grammar).c_str(), params.generation_prompt.c_str());
             throw e;
+        }
+    }
+
+    if (!params.forbidden_tool_markers.empty()) {
+        auto * guard = tool_marker_guard::create(vocab, params.forbidden_tool_markers);
+        if (grmr) {
+            auto * both = llama_sampler_chain_init(lparams);
+            llama_sampler_chain_add(both, grmr);
+            llama_sampler_chain_add(both, guard);
+            grmr = both;
+        } else {
+            grmr = guard;
         }
     }
 
@@ -610,7 +680,7 @@ void common_sampler_reset(struct common_sampler * gsmpl) {
 }
 
 struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
-    return new common_sampler {
+    auto * clone = new common_sampler {
         /* .params  = */ gsmpl->params,
         /* .grmr    = */ llama_sampler_clone(gsmpl->grmr),
         /* .rbudget = */ llama_sampler_clone(gsmpl->rbudget),
@@ -622,6 +692,8 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
         /* .is_pure_greedy = */ gsmpl->is_pure_greedy,
         /* .k_first = */ gsmpl->k_first,
     };
+    clone->cur_p.data = gsmpl->cur_p.data ? clone->cur.data() : nullptr;
+    return clone;
 }
 
 void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
@@ -901,6 +973,11 @@ static float prob_of(const llama_token_data * data, size_t n, llama_token id) {
 // draft samples instead of taking its argmax.
 std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, const std::vector<std::vector<llama_token_data>> & draft_q, bool grammar_first) {
     GGML_ASSERT(idxs.size()    == draft.size() + 1 && "idxs.size() must be draft.size() + 1");
+    // Use the very same target draws as ordinary decoding, including while
+    // a lazy grammar is suspended by the reasoning budget.
+    if (gsmpl->grmr) {
+        return common_sampler_sample_and_accept_n(gsmpl, ctx, idxs, draft, grammar_first);
+    }
     GGML_ASSERT(draft_q.size() == draft.size() && "draft_q must have one entry per draft token");
 
     std::vector<llama_token> result;
@@ -911,8 +988,6 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
 
     std::vector<llama_token_data> residual;
 
-    std::vector<llama_token_data> cand; // candidate array masked by the grammar, if there is one
-
     size_t i = 0;
     for (; i < draft.size(); i++) {
         // leaves the target distribution in the candidate array
@@ -921,39 +996,13 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
         const auto * cur_p = common_sampler_get_candidates(gsmpl, true);
         const auto & q     = draft_q[i];
 
-        const bool masked = !grammar_first && grammar_should_apply(gsmpl);
-        if (masked) {
-            cand.assign(cur_p->data, cur_p->data + cur_p->size);
-            llama_token_data_array arr = { cand.data(), cand.size(), -1, false };
-            llama_sampler_apply(gsmpl->grmr, &arr);
-        }
-
-        // a candidate the grammar rejects carries no probability, whatever the target thinks
-        auto p_raw = [&](size_t k) {
-            return masked && cand[k].logit == -INFINITY ? 0.0f : cur_p->data[k].p;
-        };
-
-        // masking drops probability mass, so rescale what is left or the residual is over-weighted
-        float p_sum = 0.0f;
-        if (masked) {
-            for (size_t k = 0; k < cur_p->size; ++k) {
-                p_sum += p_raw(k);
-            }
-        }
-
-        const float p_norm = masked && p_sum > 0.0f ? 1.0f/p_sum : 1.0f;
-
-        auto p_of = [&](size_t k) {
-            return p_raw(k)*p_norm;
-        };
-
         // q_x is never 0 for a token the draft produced, but guard the divide
         const float q_x = prob_of(q.data(), q.size(), draft[i]);
 
         float p_x = 0.0f;
         for (size_t k = 0; k < cur_p->size; ++k) {
             if (cur_p->data[k].id == draft[i]) {
-                p_x = p_of(k);
+                p_x = cur_p->data[k].p;
                 break;
             }
         }
@@ -968,7 +1017,7 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
         residual.clear();
         float sum = 0.0f;
         for (size_t k = 0; k < cur_p->size; ++k) {
-            const float r = p_of(k) - prob_of(q.data(), q.size(), cur_p->data[k].id);
+            const float r = cur_p->data[k].p - prob_of(q.data(), q.size(), cur_p->data[k].id);
             if (r > 0.0f) {
                 residual.push_back({ cur_p->data[k].id, 0.0f, r });
                 sum += r;

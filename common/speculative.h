@@ -74,6 +74,12 @@ struct common_speculative_tree_node {
     float       q_prob = 1.0f;
 };
 
+// Independent state after a legal DFlash2 edge, null for a pruned branch.
+llama_sampler_ptr common_speculative_grammar_branch(const llama_sampler * parent, llama_token token);
+
+// Number of legal tokens before the first rejected draft. Never advances the target.
+size_t common_speculative_grammar_prefix(const llama_sampler * grammar, const llama_tokens & draft);
+
 struct common_speculative_draft_params {
     // this flag is used to chain the drafts through all the available implementations
     // after the first successful draft from an implementation, we set it
