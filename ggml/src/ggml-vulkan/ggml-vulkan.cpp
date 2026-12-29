@@ -4596,6 +4596,14 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         m_warptile_mmqid_int_k = { 128,                      64,  64, 32, mul_mat_mm_warp_16,     32, 1, 2, 2, 1, mul_mat_mm_warp_16 };
         s_warptile_mmqid_int_k = { mul_mat_subgroup_size_32, 32,  32, 32, mul_mat_s_warptile_wm_16, 32, 1, 2, 1, 1, mul_mat_subgroup_size_16 };
 
+        // MoE prefill gives each expert few rows, so most columns of the 64x64 mul_mat_id tile are empty. Use a tall 128x32 s tile instead.
+        if ((device->architecture == AMD_RDNA1 || device->architecture == AMD_RDNA2) &&
+            !device->coopmat_support && !device->tunables.agx_tuning_disabled) {
+            device->mmid_tall_s_tile = true;
+            s_warptile_id    = { 128, 128, 32, 16, mul_mat_mm_warp_16, 32, 2, tm_m, tn_m, tk_m, mul_mat_mm_warp_16 };
+            s_warptile_mmqid = { 128, 128, 32, 32, mul_mat_mm_warp_8,  32, 2, tm_m, tn_m, tk_m, mul_mat_mm_warp_8 };
+        }
+
         // chip specific tuning
         if ((device->architecture == AMD_GCN) && (device->driver_id != vk::DriverId::eAmdProprietary)) {
             m_warptile_mmq = m_warptile_mmq_int = { 256, 64, 64, 32, 16, 16, 2, 2, 2, 1, 16 };
@@ -6316,12 +6324,14 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         };
 
         const bool intel_gen9_moe_tiles = ggml_vk_intel_gen9_moe_tiles_eligible(device);
+        const std::array<uint32_t, 3> s_id_wg_denoms     = device->mmid_tall_s_tile ? std::array<uint32_t, 3>{ s_warptile_id[1],    s_warptile_id[2],    1 } : s_wg_denoms;
+        const std::array<uint32_t, 3> s_id_mmq_wg_denoms = device->mmid_tall_s_tile ? std::array<uint32_t, 3>{ s_warptile_mmqid[1], s_warptile_mmqid[2], 1 } : s_mmq_wg_denoms;
         std::vector<vk_tile_config> tc_id = intel_gen9_moe_tiles
             ? std::vector<vk_tile_config>{{s_warptile_id, s_mmqid_wg_denoms, 32u}, {m_warptile_id, m_mmqid_wg_denoms, 32u}, {l_warptile_id, l_mmqid_wg_denoms, 32u}}
-            : std::vector<vk_tile_config>{{s_warptile_id, s_wg_denoms, s_align}, {m_warptile_id, m_wg_denoms, m_align}, {l_warptile_id, l_wg_denoms, l_align}};
+            : std::vector<vk_tile_config>{{s_warptile_id, s_id_wg_denoms, s_align}, {m_warptile_id, m_wg_denoms, m_align}, {l_warptile_id, l_wg_denoms, l_align}};
         std::vector<vk_tile_config> tc_mmqid = intel_gen9_moe_tiles
             ? std::vector<vk_tile_config>{{s_warptile_mmqid, s_mmqid_wg_denoms, 32u}, {m_warptile_mmqid, m_mmqid_wg_denoms, 32u}, {l_warptile_mmqid, l_mmqid_wg_denoms, 32u}}
-            : std::vector<vk_tile_config>{{s_warptile_mmqid, s_mmq_wg_denoms, s_align}, {m_warptile_mmqid, m_mmq_wg_denoms, m_align}, {l_warptile_mmqid, l_mmq_wg_denoms, l_align}};
+            : std::vector<vk_tile_config>{{s_warptile_mmqid, s_id_mmq_wg_denoms, s_align}, {m_warptile_mmqid, m_mmq_wg_denoms, m_align}, {l_warptile_mmqid, l_mmq_wg_denoms, l_align}};
         const bool rdna2_iq4_nl_mmq = !device->tunables.agx_tuning_disabled &&
                                       device->vendor_id == VK_VENDOR_ID_AMD &&
                                       device->architecture == vk_device_architecture::AMD_RDNA2;
@@ -13284,6 +13294,15 @@ static uint32_t ggml_vk_select_matmul_cfg_idx(
         uint32_t rows_per_expert = 0) {
     auto& selector = mul_mat_id ? ctx->device->matmul_id_tile_selector : ctx->device->matmul_tile_selector;
     uint32_t idx = selector(m, n, k, ctx->device->shader_core_count, configs);
+    if (mul_mat_id && ctx->device->mmid_tall_s_tile && !ctx->device->tunables.moe_tpe_tile_disabled &&
+        b_type != GGML_TYPE_Q8_1 && !configs.empty() && configs[0].unaligned &&
+        configs[0].unaligned->wg_denoms[0] >= 128u && configs[0].unaligned->wg_denoms[1] == 32u) {
+        // few rows per expert: the tall s tile has fewer empty columns than the m tile
+        const auto & s = configs[0].unaligned->wg_denoms;
+        if (rows_per_expert != 0 && rows_per_expert <= 2 * s[1] && m >= s[0]) {
+            idx = 0;
+        }
+    }
     if (idx >= configs.size()) idx = (uint32_t)configs.size() - 1;
     if (ctx->device->cm1_int_xe2 && b_type == GGML_TYPE_Q8_1) {
         if (!mul_mat_id && idx == XE2_MMQ_TILE_L_2X_SUBGROUPS && configs.size() > XE2_MMQ_TILE_L_2X_SUBGROUPS) {
@@ -13330,9 +13349,11 @@ static uint32_t ggml_vk_guess_matmul_pipeline_align_map(ggml_backend_vk_context 
         ggml_type src0_type = GGML_TYPE_COUNT,
         ggml_type b_type = GGML_TYPE_F16,
         bool f16acc = true,
-        bool count_stats = false) {
+        bool count_stats = false,
+        uint32_t raw_n = 0,
+        uint32_t rows_per_expert = 0) {
     const uint32_t idx = ggml_vk_select_matmul_cfg_idx(
-        ctx, configs, m, n, mul_mat_id, k, src0_type, b_type, f16acc, count_stats);
+        ctx, configs, m, n, mul_mat_id, k, src0_type, b_type, f16acc, count_stats, raw_n, rows_per_expert);
     return configs[idx].align;
 }
 
@@ -16179,12 +16200,12 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
             static_cast<int64_t>(ne01), static_cast<int64_t>(tile_n_eff), static_cast<int64_t>(ne10),
             mmp_f16acc, true, false);
     }
-    const uint32_t kpad = quantize_y ? 0 : ggml_vk_align_size(ne10, ggml_vk_guess_matmul_pipeline_align_map(ctx, *mmp_map, ne01, tile_n_eff, true, (uint32_t)ne10, mmp_type_a, y_kernel_type, mmp_f16acc, false));
+    const uint32_t rows_per_expert = n_as > 0 ? uint32_t(CEIL_DIV(nei0 * nei1, n_as)) : 0u;
+    const uint32_t kpad = quantize_y ? 0 : ggml_vk_align_size(ne10, ggml_vk_guess_matmul_pipeline_align_map(ctx, *mmp_map, ne01, tile_n_eff, true, (uint32_t)ne10, mmp_type_a, y_kernel_type, mmp_f16acc, false, (uint32_t)nei1, rows_per_expert));
     const bool batch_aligned_a = qx_needs_dequant || (n_as <= 1) || (ggml_vk_batch_stride(src0) % 8) == 0;
     const bool batch_aligned_b = qy_needs_dequant || (ne12 * ne13 <= 1) || (ggml_vk_batch_stride(src1) % 8) == 0;
     const bool aligned = !quantize_y && ne10 == kpad && ne01 > 8 && nei1 > 8 && batch_aligned_a && batch_aligned_b;
 
-    const uint32_t rows_per_expert = n_as > 0 ? uint32_t(CEIL_DIV(nei0 * nei1, n_as)) : 0u;
     vk_pipeline pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, *mmp_map, ne01, tile_n_eff, aligned, true, (uint32_t)ne10, mmp_type_a, y_kernel_type, mmp_f16acc, true, (uint32_t)nei1, rows_per_expert);
 
     const uint32_t bn = pipeline->wg_denoms[1];
