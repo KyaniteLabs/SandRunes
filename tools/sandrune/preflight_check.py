@@ -1510,6 +1510,14 @@ _PLATFORM_ONLY_PATH_RE = re.compile(
 _GLSL_TEMPLATE_MACRO_RE = re.compile(
     r"\b(?:A_TYPE|B_TYPE|D_TYPE|ACC_TYPE|FLOAT_TYPE|LOAD_VEC_A|LOAD_VEC_B|BLOCK_SIZE|QUANT_K|DEQUANT_FUNC|MUL_MAT_ID|DATA_A_|K_QUANTS_PER_ITERATION|NEED_COMMON_DEFS)\b"
 )
+# Shaders that pass the standalone heuristic above but still need the defines
+# vulkan-shaders-gen.cpp injects through an included template header. The
+# values mirror the corresponding dict in process_shaders().
+_GLSL_STANDALONE_DEFINES: dict[str, tuple[str, ...]] = {
+    "ggml/src/ggml-vulkan/vulkan-shaders/lightning_indexer.comp": (
+        "FLOAT_TYPE=float", "FLOAT_TYPEV4=vec4", "DATA_A_IQ4_NL=1",
+    ),
+}
 
 
 def select_diff_scoped_tests(changed_files: list[str]) -> list[str]:
@@ -1756,8 +1764,9 @@ def check_diff_scoped_guards(errors: list[str], base: str, run_diff_tests: bool 
         if rel.endswith(".comp") and glslc_bin and is_standalone_comp_shader(txt):
             with tempfile.TemporaryDirectory() as tmp:
                 spv = Path(tmp) / "shader.spv"
+                define_args = [f"-D{d}" for d in _GLSL_STANDALONE_DEFINES.get(rel, ())]
                 comp_res = subprocess.run(
-                    [glslc_bin, "-fshader-stage=compute", "-I", str(fp.parent), "--target-env=vulkan1.2", str(fp), "-o", str(spv)],
+                    [glslc_bin, "-fshader-stage=compute", "-I", str(fp.parent), "--target-env=vulkan1.2", *define_args, str(fp), "-o", str(spv)],
                     cwd=REPO,
                     text=True,
                     capture_output=True,
