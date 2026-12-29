@@ -333,7 +333,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Confirm immutable source checkout
         shell: bash
-        run: test "$(git rev-parse HEAD)" = "$RELEASE_SOURCE_SHA"
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          test "$(git rev-parse HEAD)" = "$RELEASE_SOURCE_SHA"
 
       - name: Configure and build CUDA release (sm_75/80/86/89/90)
         run: |
