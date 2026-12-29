@@ -177,7 +177,7 @@ class TestOnboardingAndInstallers(unittest.TestCase):
             txt = rb.read_text(encoding="utf-8")
             self.assertIn('"sandrunes-fast"', txt)
             self.assertIn('#{libexec}/bin/sandrunes-fast', txt)
-            self.assertIn("0.10.3", txt)
+            self.assertIn("1.0.0", txt)
         self.assertEqual(BREW_LOCAL_RB.read_text(encoding="utf-8"), BREW_TAP_RB.read_text(encoding="utf-8"))
 
 
