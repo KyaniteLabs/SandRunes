@@ -76,5 +76,27 @@ class TestFleetOps(unittest.TestCase):
                     self.assertTrue(any("open_policy.json mode 644" in f for f in pl["failures"]))
 
 
+    def test_bounded_remote_cmd_guards(self) -> None:
+        script = fleet_ops.build_bounded_remote_script("find /tmp -name foo", timeout_s=60)
+        self.assertIn("REMOTE_PID=$$", script)
+        self.assertIn("timeout 60 bash -lc", script)
+        for bad_t in (0, -5, 3601):
+            with self.assertRaises(ValueError):
+                fleet_ops.build_bounded_remote_script("uptime", timeout_s=bad_t)
+        with self.assertRaises(ValueError):
+            fleet_ops.build_bounded_remote_script("   ", timeout_s=30)
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = fleet_ops.cmd_bounded_cmd(
+                argparse.Namespace(target="user@192.0.2.10", timeout_s=45, remote_cmd="uptime", dry_run=True)
+            )
+        pl = json.loads(buf.getvalue())
+        self.assertEqual(rc, 0)
+        self.assertIn("-n", pl["argv"])
+        self.assertIn("REMOTE_PID=$$", pl["argv"][-1])
+        self.assertIn("timeout 45", pl["argv"][-1])
+
+
 if __name__ == "__main__":
     unittest.main()

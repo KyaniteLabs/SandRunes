@@ -19,8 +19,10 @@
 #include "llama.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cinttypes>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <limits>
@@ -264,7 +266,31 @@ llama_context::llama_context(
     cparams.ctx_type           = params.ctx_type;
     cparams.rope_scaling_type  = params.rope_scaling_type;
     cparams.pooling_type       = params.pooling_type;
-    cparams.dory2_active_loops = params.dory2_active_loops;
+    uint32_t eff_dory2_loops = params.dory2_active_loops;
+    if (eff_dory2_loops == 0 && params.ctx_type != LLAMA_CONTEXT_TYPE_LOOP_DRAFT) {
+        if (const char * env_loops = std::getenv("SANDRUNE_DORY2_LOOPS"); env_loops != nullptr) {
+            if (env_loops[0] < '0' || env_loops[0] > '9') {
+                throw std::runtime_error("SANDRUNE_DORY2_LOOPS must be an integer in [1, 4]");
+            }
+            char * end = nullptr;
+            errno = 0;
+            const long v = std::strtol(env_loops, &end, 10);
+            if (errno != 0 || end == env_loops || *end != '\0' || v < 1 || v > 4) {
+                throw std::runtime_error("SANDRUNE_DORY2_LOOPS must be an integer in [1, 4]");
+            }
+            eff_dory2_loops = (uint32_t) v;
+        }
+    }
+    if (eff_dory2_loops != 0) {
+        if (model.arch != LLM_ARCH_DORY2) {
+            throw std::runtime_error("dory2_active_loops / SANDRUNE_DORY2_LOOPS requires LLM_ARCH_DORY2");
+        }
+        const auto & d2 = static_cast<const llama_model_dory2 &>(model);
+        if (eff_dory2_loops > 4 || eff_dory2_loops > d2.n_loops) {
+            throw std::runtime_error(format("invalid dory2_active_loops=%u (expected 1..min(4, n_loops=%u))", eff_dory2_loops, d2.n_loops));
+        }
+    }
+    cparams.dory2_active_loops = eff_dory2_loops;
     cparams.type_r             = params.type_r;
     cparams.type_s             = params.type_s;
 
@@ -312,15 +338,18 @@ llama_context::llama_context(
             throw std::runtime_error("LLAMA_CONTEXT_TYPE_LOOP_DRAFT requires LLM_ARCH_DORY2");
         }
         const auto & d2 = static_cast<const llama_model_dory2 &>(model);
-        if (d2.n_loops < 2 || params.dory2_active_loops == 0 || params.dory2_active_loops >= d2.n_loops) {
-            throw std::runtime_error("LLAMA_CONTEXT_TYPE_LOOP_DRAFT requires n_loops >= 2 and 1 <= dory2_active_loops < n_loops");
+        const uint32_t target_loops = (params.ctx_other != nullptr && params.ctx_other->get_cparams().dory2_active_loops > 0)
+            ? params.ctx_other->get_cparams().dory2_active_loops
+            : d2.n_loops;
+        if (target_loops < 2 || params.dory2_active_loops == 0 || params.dory2_active_loops >= target_loops) {
+            throw std::runtime_error("LLAMA_CONTEXT_TYPE_LOOP_DRAFT requires target active loops >= 2 and 1 <= dory2_active_loops < target active loops");
         }
         if (params.ctx_other == nullptr) {
             throw std::runtime_error("LLAMA_CONTEXT_TYPE_LOOP_DRAFT requires ctx_other (target context)");
         }
         cparams.ctx_other = params.ctx_other;
-        LLAMA_LOG_INFO("%s: Dory 2.0 loop_draft context active_loops=%u (target n_loops=%u)\n",
-                __func__, params.dory2_active_loops, d2.n_loops);
+        LLAMA_LOG_INFO("%s: Dory 2.0 loop_draft context active_loops=%u (target active_loops=%u, n_loops=%u)\n",
+                __func__, params.dory2_active_loops, target_loops, d2.n_loops);
     }
 
     if (model.arch == LLM_ARCH_EAGLE3 || model.arch == LLM_ARCH_DFLASH) {
@@ -5861,10 +5890,13 @@ static llama_context * llama_init_from_model_impl(
             return nullptr;
         }
         const auto & d2 = static_cast<const llama_model_dory2 &>(*model);
-        if (d2.n_loops < 2 || params.dory2_active_loops == 0 || params.dory2_active_loops >= d2.n_loops ||
+        const uint32_t target_loops = (params.ctx_other != nullptr && params.ctx_other->get_cparams().dory2_active_loops > 0)
+            ? params.ctx_other->get_cparams().dory2_active_loops
+            : d2.n_loops;
+        if (target_loops < 2 || params.dory2_active_loops == 0 || params.dory2_active_loops >= target_loops ||
             params.ctx_other == nullptr) {
-            LLAMA_LOG_WARN("%s: context type LOOP_DRAFT invalid config (n_loops=%u, active=%u, ctx_other=%p)\n",
-                    __func__, d2.n_loops, params.dory2_active_loops, (const void *) params.ctx_other);
+            LLAMA_LOG_WARN("%s: context type LOOP_DRAFT invalid config (n_loops=%u, target_active=%u, active=%u, ctx_other=%p)\n",
+                    __func__, d2.n_loops, target_loops, params.dory2_active_loops, (const void *) params.ctx_other);
             return nullptr;
         }
     }

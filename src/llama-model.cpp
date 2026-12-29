@@ -4041,6 +4041,7 @@ llama_model_params llama_model_default_params() {
         /*.disable_uma_fadvise         =*/ false,
         /*.engram_path                 =*/ nullptr,
         /*.loop_adapter_path           =*/ nullptr,
+        /*.dory2_kv_mode               =*/ nullptr,
         /*.ple_memory_bytes            =*/ llama_ple_cache::DEFAULT_MEMORY_BYTES,
     };
 

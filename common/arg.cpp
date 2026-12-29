@@ -14,10 +14,12 @@
 #include "preset.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cinttypes>
 #include <climits>
 #include <cmath>
 #include <cstdarg>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <list>
@@ -2505,6 +2507,32 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.cache_type_s = type;
         }
     ).set_env("SANDRUNE_STATE_TYPE"));
+    add_opt(common_arg(
+        {"--dory2-loops"}, "N",
+        "override Dory 2.0 active recurrent loop count (1..4; unset uses model default)",
+        [](common_params & params, const std::string & value) {
+            if (value.empty() || value[0] < '0' || value[0] > '9') {
+                throw std::invalid_argument("--dory2-loops must be an integer in [1, 4]");
+            }
+            char * end = nullptr;
+            errno = 0;
+            const long v = std::strtol(value.c_str(), &end, 10);
+            if (errno != 0 || end == value.c_str() || *end != '\0' || v < 1 || v > 4) {
+                throw std::invalid_argument("--dory2-loops must be an integer in [1, 4]");
+            }
+            params.dory2_loops = (uint32_t) v;
+        }
+    ).set_env("SANDRUNE_DORY2_LOOPS"));
+    add_opt(common_arg(
+        {"--dory2-kv-mode"}, "MODE",
+        "override Dory 2.0 recurrent KV cache mode (last_loop or per_loop)",
+        [](common_params & params, const std::string & value) {
+            if (value != "last_loop" && value != "per_loop") {
+                throw std::invalid_argument("--dory2-kv-mode must be last_loop or per_loop");
+            }
+            params.dory2_kv_mode = value;
+        }
+    ).set_env("SANDRUNE_DORY2_KV_MODE"));
     add_opt(common_arg(
         {"--hellaswag"},
         "compute HellaSwag score over random tasks from datafile supplied with -f",

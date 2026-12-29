@@ -35,6 +35,7 @@ When adding or modifying a fused op in `ggml-vulkan.cpp`:
 ## 4. Multi-Seat Review Hygiene
 
 - Run **one live delegate per review seat**; never spawn a duplicate review while another is still running on the same scope.
+- Cap external semantic audits at **1 round** after deterministic validators (`preflight_check.py` and `bench_ledger_validate.py`) pass. Reopen only for a new math, crash, or leak blocker.
 - Keep review prompts scoped (`git diff <base>..<head>`) with explicit tool-call bounds for high-iteration models so reviews finish cleanly with concrete `file:line` verdicts.
 - Verify every P0/P1 fix on real hardware across both `KHR_coopmat` and scalar/non-DP4A paths before merging.
 

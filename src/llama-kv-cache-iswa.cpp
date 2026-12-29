@@ -107,6 +107,8 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
             v_trans, offload, unified, size_swa, n_seq_max,
             hparams.n_swa, hparams.swa_type, mem_other_swa, filter_swa, reuse, share,
             "", false, nullptr, kv_policy_path);
+    // Preserve SWA-masked cells during state_write when swa_full keeps full history.
+    kv_swa->set_preserve_swa_state(swa_full);
 }
 
 void llama_kv_cache_iswa::clear(bool data) {

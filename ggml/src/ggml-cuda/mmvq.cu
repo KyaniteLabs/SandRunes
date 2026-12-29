@@ -896,9 +896,9 @@ static inline bool mmvq_fits_i32_and_full_rows(
 // Fast small_k=true kernel restoring stock register footprint (avoiding the 64->96 Q4_K / 72->116 Q5_K
 // / 104->144 Q6_K occupancy cliff caused by 64-bit vx_rows/vgate_rows arrays and per-row clamps).
 // Dispatched only when mmvq_fits_i32_and_full_rows() proves no overflow and no partial tail CTA.
-template <ggml_type type, bool has_fusion>
-__launch_bounds__(calc_nwarps(type, 1, get_device_table_id(), true, false)*ggml_cuda_get_physical_warp_size(), 1)
-static __global__ void mul_mat_vec_q_small_k_fast(
+template <ggml_type type, bool has_fusion, bool small_k = true>
+__launch_bounds__(calc_nwarps(type, 1, get_device_table_id(), small_k, false)*ggml_cuda_get_physical_warp_size(), 1)
+static __global__ void mul_mat_vec_q_i32_fast(
         const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion, void * dst_ptr,
         const ggml_type type_dst, const uint32_t ncols_x, uint32_t nrows_dst, const uint3 nchannels_y, const uint32_t stride_row_x, const uint32_t stride_col_y,
         uint32_t stride_col_dst, const uint3 channel_ratio, const uint32_t stride_channel_x,
@@ -913,8 +913,8 @@ static __global__ void mul_mat_vec_q_small_k_fast(
     constexpr int qi  = ggml_cuda_type_traits<type>::qi;
     constexpr int vdr = get_vdr_mmvq(type);
     constexpr mmvq_parameter_table_id table_id = get_device_table_id();
-    constexpr int nwarps = calc_nwarps(type, 1, table_id, true, false);
-    constexpr int rows_per_cuda_block = calc_rows_per_block(type, 1, table_id, true, nwarps);
+    constexpr int nwarps = calc_nwarps(type, 1, table_id, small_k, false);
+    constexpr int rows_per_cuda_block = calc_rows_per_block(type, 1, table_id, small_k, nwarps);
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
 
@@ -1035,10 +1035,15 @@ static __global__ void mul_mat_vec_q_small_k_fast(
 #pragma unroll
         for (int i = 0; i < rows_per_cuda_block; ++i) {
             tmp[i] += vec_dot_q_cuda(vx, &y[kby], kbx_offset + i*stride_row_x + kbx, kqs);
+            if constexpr (has_fusion && !small_k) {
+                if (use_gate) {
+                    tmp_gate[i] += vec_dot_q_cuda(vgate, &y[kby], kbx_offset + i*stride_row_x + kbx, kqs);
+                }
+            }
         }
     }
 
-    if constexpr (has_fusion) {
+    if constexpr (has_fusion && small_k) {
         if (use_gate) {
             for (int kbx = tid / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
                 const int kby = kbx * (qk/QK8_1);
@@ -1902,15 +1907,17 @@ static void mul_mat_vec_q_switch_ncols_dst(
     if (ncols_dst == 1) {
         const auto launch_single = [&](auto fusion_tag) {
             constexpr bool fused = decltype(fusion_tag)::value;
-            if (small_k) {
-                const bool fast_ok = (!fused || !shared_expert || (fusion.shared_stride_col_dst == (uint32_t) nrows_x)) &&
+            const auto can_use_i32_fast = [&]() {
+                return (!fused || !shared_expert || (fusion.shared_stride_col_dst == (uint32_t) nrows_x)) &&
                     mmvq_fits_i32_and_full_rows(
                         ncols_x, nrows_x, nrows_dst, stride_row_x, stride_col_y, stride_col_dst,
                         nchannels_x, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
                         nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst,
                         rpb, ggml_cuda_type_traits<type>::qk, 1, has_ids, ids_stride, nchannels_y);
-                if (fast_ok) {
-                    ggml_cuda_kernel_launch(mul_mat_vec_q_small_k_fast<type, fused>, launch_params,
+            };
+            if (small_k) {
+                if (can_use_i32_fast()) {
+                    ggml_cuda_kernel_launch(mul_mat_vec_q_i32_fast<type, fused, true>, launch_params,
                         vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_dst, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
                         channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
                         sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst);
@@ -1924,9 +1931,22 @@ static void mul_mat_vec_q_switch_ncols_dst(
                         rpb == 1 && nchannels_dst == 1 && nsamples_dst == 1 && nchannels_x == 1 && nsamples_x == 1) {
                     ggml_cuda_kernel_launch(mul_mat_vec_q4_k_f32_pascal_2d, launch_params,
                         vx, vy, (float *) dst, ncols_x, stride_row_x);
+                } else if (GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_TURING && cc < GGML_CUDA_CC_AMPERE &&
+                           can_use_i32_fast()) {
+                    ggml_cuda_kernel_launch(mul_mat_vec_q_i32_fast<type, fused, false>, launch_params,
+                        vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_dst, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+                        channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
+                        sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst);
                 } else {
                     launch(mul_mat_vec_q<type, 1, fused>);
                 }
+            } else if (GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_TURING && cc < GGML_CUDA_CC_AMPERE &&
+                       can_use_i32_fast()) {
+                // Restore stock 32-bit offset math on sm_75 (Q1_0 unfused 54 -> 52 regs, eliminating 64-bit vx_rows indirection).
+                ggml_cuda_kernel_launch(mul_mat_vec_q_i32_fast<type, fused, false>, launch_params,
+                    vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_dst, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+                    channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
+                    sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst);
             } else {
                 launch(mul_mat_vec_q<type, 1, fused>);
             }

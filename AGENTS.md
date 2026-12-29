@@ -11,9 +11,14 @@ If `AGENTS.local.md` exists at the repository root, read it first (git-ignored, 
 ```bash
 cmake -B build-sandrune -DGGML_VULKAN=ON -DCMAKE_BUILD_TYPE=Release && cmake --build build-sandrune -j 3
 VK_DRIVER_FILES=~/.local/opt/mesa-hk-coopmat/share/vulkan/icd.d/asahi_icd.aarch64.json HK_ENABLE_COOPMAT=1 ./build-sandrune/bin/test-backend-ops test -b Vulkan0 -o MUL_MAT_ID
-python3 tools/sandrune/preflight_check.py
+python3 tools/sandrune/preflight_check.py [--check-diffs docs/path]
+python3 tools/sandrune/bench_ledger_validate.py <ledger_or_receipt.json>
+python3 tools/sandrune/fleet_ops.py bounded-cmd --target <host> --timeout-s 60 --cmd "<cmd>"
+PYTHONPATH=tools/sandrune python3 -m unittest tools.sandrune.tests.<module>
 sandrune doctor --coopmat && sandrune-tui --once
 ```
+
+Standalone guardrail CLI index: [tools/sandrune/CATALOG.md](tools/sandrune/CATALOG.md). Always run Python `unittest` from the repo root with dotted module names (never filesystem paths with `/`).
 
 ## 1. Repository Map (SandRunes-Specific Files)
 
@@ -164,7 +169,8 @@ Violating any invariant below causes silent numerical corruption, major regressi
   - Use `Assisted-by: <model>` trailer (never `Co-authored-by:`) when targeting `ggml-org/llama.cpp`.
   - Never open batch/automated PRs or submit Mesa `0x6f` upstream before `dEQP-VK.compute.cooperative_matrix.*` CTS passes cleanly on real hardware.
 - **Note on Jinja:** `llama.cpp` uses its built-in Jinja engine in `common/jinja`, not Minja.
-- **Agent answers to the operator:** Respond in ISO 24495-1:2023 plain language: lead with the result, keep the technical facts, use short active sentences, and cut filler and meta-discourse.
+- **Agent answers to the operator:** Use peer-to-peer data-analyst framing (never condescend or imply the operator is overwhelmed by data). Lead with a 1-line delta BLUF -> top verified wins -> active regressions with root-cause status -> link to raw tables or receipts. Use short active sentences in plain English.
+- **Critical-path parallelism (`§24`):** Check local/fleet vaults and LAN peers before any WAN download. Pre-stage model weights across every target host at `t=0` (plan approval); compile, correctness-test, and idle phases stay open for NIC/disk staging, and only the active timed-measurement loop holds an exclusive host lock. Overlap local prep (preflight, aggregator, dataviz, docs) with remote tails, overlap cloud CPU builds with background NIC prefetch and `/dev/shm` staging, and shard suites across parallel slots while preserving full-arena Holm `m`.
 
 ---
 

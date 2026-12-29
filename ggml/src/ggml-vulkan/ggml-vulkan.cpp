@@ -2945,6 +2945,17 @@ static uint32_t ggml_vk_quant_lut_bytes(ggml_type src0_type) {
     }
 }
 
+// On NVIDIA Turing+ coopmat1 (non-coopmat2), AoS Q1_0 + column-major buf_b outperforms
+// Q1_0_SB8 + row-major buf_b_rm by +32% on Bonsai-27B pp512 (+18% vs upstream llama.cpp)
+// while keeping AoS mul_mat_vec_q1_0_pc decode fast. Leaves Honeykrisp 0x6f, AMD, and Intel untouched.
+static bool ggml_vk_nv_q1_0_bcol(const vk_device & device, ggml_type src0_type, bool mul_mat_id) {
+    return device && !device->tunables.agx_tuning_disabled &&
+           device->vendor_id == VK_VENDOR_ID_NVIDIA &&
+           device->architecture != vk_device_architecture::NVIDIA_PRE_TURING &&
+           device->coopmat_support && !device->coopmat2 &&
+           !mul_mat_id && src0_type == GGML_TYPE_Q1_0;
+}
+
 // Single source of truth for effective BK, COOPMAT_STAGE_ALIAS_BUF_A (matching mul_mm.comp),
 // double-buffer bank count, and total shared-memory footprint.
 static vk_effective_mm_layout ggml_vk_effective_mm_layout(
@@ -2982,7 +2993,8 @@ static vk_effective_mm_layout ggml_vk_effective_mm_layout(
     const uint32_t stride_bytes = (eff_bk / 2u + shmem_stride_pad) * 2u * type_size;
     const uint32_t ba_base = banks * warptile[1] * stride_bytes;
     const uint32_t ba_sz   = alias_buf_a ? std::max(ba_base, stage_f16) : ba_base;
-    const uint32_t bb_sz   = (device->coopmat_support && device->fp16)
+    const bool use_b_rm    = device->coopmat_support && device->fp16 && !ggml_vk_nv_q1_0_bcol(device, src0_type, mul_mat_id);
+    const uint32_t bb_sz   = use_b_rm
                                  ? (banks * eff_bk * (warptile[2] + bank_conflict_offset) * type_size)
                                  : (warptile[2] * stride_bytes);
     return { eff_bk, alias_buf_a, banks, ba_sz + bb_sz + mmid_row_ids + stage_bytes + lut_size };
@@ -3315,7 +3327,7 @@ static uint64_t ggml_vk_q1_0_plane_block_bytes(uint32_t num_planes) {
 }
 
 static bool ggml_vk_q1_0_shape_sb8_eligible(const vk_device & dev, const ggml_tensor * tensor) {
-    if (!tensor || !dev || dev->tunables.disable_q1_0_sb8) {
+    if (!tensor || !dev || dev->tunables.disable_q1_0_sb8 || ggml_vk_nv_q1_0_bcol(dev, GGML_TYPE_Q1_0, false)) {
         return false;
     }
     const ggml_tensor * base = tensor->view_src ? tensor->view_src : tensor;
@@ -5850,13 +5862,24 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                     tc_q = &tc_mmq_nv_l;
                 }
             }
+            const bool use_bcol = device->fp16 && ggml_vk_nv_q1_0_bcol(device, type, false);
             if (device->coopmat_acc_f16_support) {
-                cm1_create_quant({type, GGML_TYPE_F32, false, true},  *tc_q, "matmul_quant_f32_f16acc", matmul_quant_f32_f16acc_cm1_len, matmul_quant_f32_f16acc_cm1_data, sizeof(vk_mat_mat_push_constants), 3);
-                cm1_create_quant({type, GGML_TYPE_F16, false, true},  *tc_q, "matmul_quant_f16_f16acc", matmul_quant_f16_f16acc_cm1_len, matmul_quant_f16_f16acc_cm1_data, sizeof(vk_mat_mat_push_constants), 3);
+                if (use_bcol) {
+                    cm1_create_quant({type, GGML_TYPE_F32, false, true},  *tc_q, "matmul_quant_f32_f16acc_bcol", matmul_quant_f32_f16acc_cm1_bcol_len, matmul_quant_f32_f16acc_cm1_bcol_data, sizeof(vk_mat_mat_push_constants), 3);
+                    cm1_create_quant({type, GGML_TYPE_F16, false, true},  *tc_q, "matmul_quant_f16_f16acc_bcol", matmul_quant_f16_f16acc_cm1_bcol_len, matmul_quant_f16_f16acc_cm1_bcol_data, sizeof(vk_mat_mat_push_constants), 3);
+                } else {
+                    cm1_create_quant({type, GGML_TYPE_F32, false, true},  *tc_q, "matmul_quant_f32_f16acc", matmul_quant_f32_f16acc_cm1_len, matmul_quant_f32_f16acc_cm1_data, sizeof(vk_mat_mat_push_constants), 3);
+                    cm1_create_quant({type, GGML_TYPE_F16, false, true},  *tc_q, "matmul_quant_f16_f16acc", matmul_quant_f16_f16acc_cm1_len, matmul_quant_f16_f16acc_cm1_data, sizeof(vk_mat_mat_push_constants), 3);
+                }
             }
             if (device->coopmat_acc_f32_support) {
-                cm1_create_quant({type, GGML_TYPE_F32, false, false}, *tc_q, "matmul_quant_f32",        matmul_quant_f32_cm1_len,        matmul_quant_f32_cm1_data,        sizeof(vk_mat_mat_push_constants), 3);
-                cm1_create_quant({type, GGML_TYPE_F16, false, false}, *tc_q, "matmul_quant_f16",        matmul_quant_f16_cm1_len,        matmul_quant_f16_cm1_data,        sizeof(vk_mat_mat_push_constants), 3);
+                if (use_bcol) {
+                    cm1_create_quant({type, GGML_TYPE_F32, false, false}, *tc_q, "matmul_quant_f32_bcol", matmul_quant_f32_cm1_bcol_len, matmul_quant_f32_cm1_bcol_data, sizeof(vk_mat_mat_push_constants), 3);
+                    cm1_create_quant({type, GGML_TYPE_F16, false, false}, *tc_q, "matmul_quant_f16_bcol", matmul_quant_f16_cm1_bcol_len, matmul_quant_f16_cm1_bcol_data, sizeof(vk_mat_mat_push_constants), 3);
+                } else {
+                    cm1_create_quant({type, GGML_TYPE_F32, false, false}, *tc_q, "matmul_quant_f32", matmul_quant_f32_cm1_len, matmul_quant_f32_cm1_data, sizeof(vk_mat_mat_push_constants), 3);
+                    cm1_create_quant({type, GGML_TYPE_F16, false, false}, *tc_q, "matmul_quant_f16", matmul_quant_f16_cm1_len, matmul_quant_f16_cm1_data, sizeof(vk_mat_mat_push_constants), 3);
+                }
             }
         }
         if (device->fp16 && !device->ocp_fp4) {
@@ -17504,7 +17527,10 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     }
 
     // Only use mask opt when the mask is fairly large. This hasn't been tuned extensively.
-    bool use_mask_opt = mask && !use_sparse && nem1 >= 32 && nem0 * nem1 > 32768 && nem0 >= tuning_params.block_cols * 16
+    // K/V row lists often end in padding that the mask hides, so use it for them even with few rows per list.
+    // With GQA every tile reads the mask opt bits of row block 0, so that block has to hold all query rows.
+    bool use_mask_opt = mask && !use_sparse && (nem1 >= 32 || use_kv_rows) && (gqa_ratio == 1 || neq1 <= tuning_params.block_rows)
+                        && nem0 * nem1 > 32768 && nem0 >= tuning_params.block_cols * 16
                         && (ctx->device->architecture != vk_device_architecture::AMD_GCN || HSK > 256 || HSV > 256);
     vk_fa_pipeline_state fa_pipeline_state = get_fa_pipeline_state(ctx->device, tuning_params, HSK, HSV, aligned, f32acc,
                                                                    mask != nullptr, use_mask_opt, logit_softcap != 0, use_sparse, use_kv_rows, k_type_eff, v_type_eff,
@@ -22446,9 +22472,22 @@ static void ggml_vk_loop_ctrl_tanh_dispatch_fused(ggml_backend_vk_context * ctx,
     if (pc.ne == 0u) {
         return;
     }
-    const uint32_t n_wg = CEIL_DIV(pc.ne, 256u);
-    const uint32_t wg_x = std::min(n_wg, 65535u);
-    const uint32_t wg_y = CEIL_DIV(n_wg, wg_x);
+    uint32_t wg_x = 0u;
+    uint32_t wg_y = 1u;
+    if (ggml_is_contiguous(cur) && ggml_is_contiguous(msg)) {
+        pc.ne0   = 0u;
+        pc.c_nb1 = 0u;
+        pc.m_nb1 = 0u;
+        const uint32_t n_wg = CEIL_DIV(pc.ne, 256u);
+        wg_x = std::min(n_wg, 65535u);
+        wg_y = CEIL_DIV(n_wg, wg_x);
+    } else {
+        pc.ne0   = static_cast<uint32_t>(dst->ne[0]);
+        pc.c_nb1 = static_cast<uint32_t>(cur->nb[1] / sizeof(float));
+        pc.m_nb1 = static_cast<uint32_t>(msg->nb[1] / sizeof(float));
+        wg_x = CEIL_DIV(pc.ne0, 256u);
+        wg_y = static_cast<uint32_t>(dst->ne[1]);
+    }
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
         { ggml_vk_tensor_subbuffer(ctx, cur, true),
           ggml_vk_tensor_subbuffer(ctx, forget_raw, true),
@@ -27343,11 +27382,26 @@ bool ggml_vk_can_fuse_loop_ctrl_tanh(ggml_backend_vk_context * ctx, const struct
         ggml_vk_fused_input_dst_hazard(ctx, msg, n5)) {
         return false;
     }
-    const ggml_tensor * ts[10] = { cur, forget_raw, gain_raw, msg, n0, n1, n2, n3, n4, n5 };
-    for (const ggml_tensor * t : ts) {
+    const ggml_tensor * cont_ts[8] = { forget_raw, gain_raw, n0, n1, n2, n3, n4, n5 };
+    for (const ggml_tensor * t : cont_ts) {
         if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) || !ggml_are_same_shape(t, n5)) {
             return false;
         }
+    }
+    const auto is_cont_or_row_strided_2d = [&](const ggml_tensor * t) -> bool {
+        if (t->type != GGML_TYPE_F32 || !ggml_are_same_shape(t, n5)) {
+            return false;
+        }
+        if (ggml_is_contiguous(t)) {
+            return true;
+        }
+        return t->ne[2] == 1 && t->ne[3] == 1 &&
+               t->nb[0] == sizeof(float) &&
+               (t->nb[1] % sizeof(float)) == 0 &&
+               t->nb[1] >= (size_t) t->ne[0] * sizeof(float);
+    };
+    if (!is_cont_or_row_strided_2d(cur) || !is_cont_or_row_strided_2d(msg)) {
+        return false;
     }
     const int64_t ne_total = ggml_nelements(n5);
     if (ne_total <= 0 || (uint64_t) ne_total > UINT32_MAX) {
@@ -27356,6 +27410,34 @@ bool ggml_vk_can_fuse_loop_ctrl_tanh(ggml_backend_vk_context * ctx, const struct
     const ggml_tensor * operands[5] = { cur, forget_raw, gain_raw, msg, n5 };
     for (const ggml_tensor * t : operands) {
         if ((get_misalign_bytes(ctx, t) % sizeof(float)) != 0) {
+            return false;
+        }
+    }
+    if (!ggml_is_contiguous(cur) || !ggml_is_contiguous(msg)) {
+        if (n5->ne[0] <= 0 || n5->ne[1] <= 0 || n5->ne[2] != 1 || n5->ne[3] != 1) {
+            return false;
+        }
+        const uint64_t wg_x = ((uint64_t) n5->ne[0] + 255ull) / 256ull;
+        if (wg_x > (uint64_t) limits.maxComputeWorkGroupCount[0] ||
+            (uint64_t) n5->ne[1] > (uint64_t) limits.maxComputeWorkGroupCount[1]) {
+            return false;
+        }
+        const uint64_t c_nb1 = (uint64_t) (cur->nb[1] / sizeof(float));
+        const uint64_t m_nb1 = (uint64_t) (msg->nb[1] / sizeof(float));
+        const uint64_t c_off = (uint64_t) (get_misalign_bytes(ctx, cur) / sizeof(float));
+        const uint64_t m_off = (uint64_t) (get_misalign_bytes(ctx, msg) / sizeof(float));
+        const uint64_t rows_m1 = (uint64_t) (n5->ne[1] - 1);
+        const uint64_t cols_m1 = (uint64_t) (n5->ne[0] - 1);
+        if (c_nb1 > UINT32_MAX || m_nb1 > UINT32_MAX) {
+            return false;
+        }
+        if (rows_m1 > 0 && (c_nb1 > UINT32_MAX / rows_m1 || m_nb1 > UINT32_MAX / rows_m1)) {
+            return false;
+        }
+        const uint64_t c_span = rows_m1 * c_nb1 + cols_m1;
+        const uint64_t m_span = rows_m1 * m_nb1 + cols_m1;
+        if (c_span > UINT32_MAX || c_off > UINT32_MAX - c_span ||
+            m_span > UINT32_MAX || m_off > UINT32_MAX - m_span) {
             return false;
         }
     }
@@ -30930,8 +31012,8 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
         case GGML_OP_OPT_STEP_SGD:
             return ggml_is_contiguous(op->src[0]) && op->src[0]->type == GGML_TYPE_F32;
         case GGML_OP_OUT_PROD:
-            return ggml_is_contiguous(op->src[0]) && op->src[0]->type == GGML_TYPE_F32
-                && ggml_is_contiguous(op->src[1]) && op->src[1]->type == GGML_TYPE_F32
+            return op->src[0]->type == GGML_TYPE_F32
+                && op->src[1]->type == GGML_TYPE_F32
                 && op->type == GGML_TYPE_F32;
         case GGML_OP_ARGSORT:
             {

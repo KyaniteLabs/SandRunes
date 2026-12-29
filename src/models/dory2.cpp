@@ -2,6 +2,7 @@
 #include "dory2_cond_hoist.hpp"
 #include "llama-memory-recurrent.h"
 
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -171,6 +172,14 @@ void llama_model_dory2::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_SSM_HOUSEHOLDER_COUNT, hparams.ssm_n_householder);
     std::string cache_mode;
     ml.get_key(LLM_KV_RECURRENT_KV_CACHE_MODE, cache_mode);
+    if (params.dory2_kv_mode != nullptr) {
+        cache_mode = params.dory2_kv_mode;
+    } else if (const char * env_kv_mode = std::getenv("SANDRUNE_DORY2_KV_MODE"); env_kv_mode != nullptr) {
+        if (env_kv_mode[0] == '\0') {
+            throw std::runtime_error("SANDRUNE_DORY2_KV_MODE must be per_loop or last_loop");
+        }
+        cache_mode = env_kv_mode;
+    }
     if (cache_mode != "per_loop" && cache_mode != "last_loop") {
         throw std::runtime_error("Dory 2.0 recurrent_kv_cache_mode must be per_loop or last_loop");
     }
@@ -327,9 +336,10 @@ ggml_tensor * llama_model_dory2::graph::build_condition(float progress, float bu
 
 llama_model_dory2::graph::graph(const llama_model_dory2 & model, const llm_graph_params & params) :
     llm_build_delta_net_base(params), model(model) {
-    active_loops = (cparams.dory2_active_loops > 0 && cparams.dory2_active_loops <= model.n_loops)
-        ? cparams.dory2_active_loops
-        : model.n_loops;
+    if (cparams.dory2_active_loops > model.n_loops) {
+        throw std::runtime_error("invalid dory2_active_loops for model.n_loops");
+    }
+    active_loops = cparams.dory2_active_loops > 0 ? cparams.dory2_active_loops : model.n_loops;
     const bool skip_input   = (dory2_mode == LLAMA_DORY2_MODE_VERIFY_SKIP_INPUT && dory2_share != nullptr);
     const bool record_draft = (dory2_mode == LLAMA_DORY2_MODE_RECORD_DRAFT && dory2_share != nullptr && dory2_record_col != nullptr);
     const bool record_only  = (dory2_mode == LLAMA_DORY2_MODE_RECORD_INPUT_ONLY && dory2_share != nullptr && dory2_record_col != nullptr);

@@ -350,7 +350,7 @@ shared FLOAT_TYPEV2 buf_a[(AGX_SHMEM_BANKS * BM * SHMEM_STRIDE >= NUM_WARPS * (T
 #else
 shared FLOAT_TYPEV2 buf_a[AGX_SHMEM_BANKS * BM * SHMEM_STRIDE];
 #endif
-#if defined(COOPMAT) && defined(FLOAT16)
+#if defined(COOPMAT) && defined(FLOAT16) && !defined(COOPMAT_DISABLE_B_RM)
 #define COOPMAT_B_ROW_MAJOR 1
 #define B_RM_STRIDE (BN + 2 * SHMEM_STRIDE_PAD)
 #ifdef AGX_CAN_BK32_PINGPONG
@@ -767,11 +767,19 @@ void main() {
                 }
 
                 const uint a_bank_off = read_bank * BUF_A_BANK_STRIDE;
+#ifdef COOPMAT_B_ROW_MAJOR
                 const uint b_bank_off = read_bank * BUF_B_RM_BANK_STRIDE;
+#else
+                const uint b_bank_off = 0u;
+#endif
                 [[unroll]] for (uint i = 0; i < BK; i += TK) {
                     coopmat<FLOAT_TYPE, gl_ScopeSubgroup, TK, TN, gl_MatrixUseB> cache_b_col[cms_per_col];
                     [[unroll]] for (uint cm_col = 0; cm_col < cms_per_col; cm_col++) {
+#ifdef COOPMAT_B_ROW_MAJOR
                         coopMatLoad(cache_b_col[cm_col], buf_b_rm, b_bank_off + i * B_RM_STRIDE + warp_c * WN + cm_col * TN, B_RM_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+#else
+                        coopMatLoad(cache_b_col[cm_col], buf_b, (warp_c * WN + cm_col * TN) * SHMEM_STRIDE + i / 2, SHMEM_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+#endif
                     }
                     [[unroll]] for (uint cm_row = 0; cm_row < cms_per_row; cm_row++) {
                         coopMatLoad(cache_a, buf_a, a_bank_off + a_shmem_index(warp_r * WM + cm_row * TM, i / 2), a_shmem_stride(), gl_CooperativeMatrixLayoutRowMajor);
@@ -829,7 +837,11 @@ void main() {
             [[unroll]] for (uint i = 0; i < BK; i += TK) {
                 coopmat<FLOAT_TYPE, gl_ScopeSubgroup, TK, TN, gl_MatrixUseB> cache_b_col[cms_per_col];
                 [[unroll]] for (uint cm_col = 0; cm_col < cms_per_col; cm_col++) {
+#ifdef COOPMAT_B_ROW_MAJOR
                     coopMatLoad(cache_b_col[cm_col], buf_b_rm, i * B_RM_STRIDE + warp_c * WN + cm_col * TN, B_RM_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+#else
+                    coopMatLoad(cache_b_col[cm_col], buf_b, (warp_c * WN + cm_col * TN) * SHMEM_STRIDE + i / 2, SHMEM_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+#endif
                 }
                 if (i + TK >= BK && do_prefetch_next_b) {
                     if (ALIGNED != 0) {

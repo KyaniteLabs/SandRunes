@@ -18,6 +18,8 @@ Checked automatically by `tools/sandrune/preflight_check.py` (`Closes #291`).
 | `SANDRUNE_DISABLE_NGRAM_LIVE_SHARE` | `common/speculative.cpp` | Disable SP-05 live cross-slot shared dynamic/static n-gram pool and periodic atomic persistence |
 | `SANDRUNE_DISABLE_SV07_SHARED_PREFIX` | `tools/server/server-shared-prefix.h` | Disable SV-07 automatic shared-prefix multi-prompt batch coalescing (`seq_cp` parent/child KV sharing) |
 | `SANDRUNE_DISABLE_UMA_FADVISE` | `src/llama-model-loader.cpp` | Disable Zero-Bounce UMA `posix_fadvise(POSIX_FADV_DONTNEED)` / `madvise` |
+| `SANDRUNE_DORY2_KV_MODE` | `src/models/dory2.cpp` | Override Dory 2.0 recurrent KV cache mode (`last_loop` or `per_loop`; fail-closed on empty or invalid values) |
+| `SANDRUNE_DORY2_LOOPS` | `src/llama-context.cpp` | Override Dory 2.0 active recurrent loop count (`1..4`, must be `<= n_loops`; skipped for `LLAMA_CONTEXT_TYPE_LOOP_DRAFT`) |
 | `SANDRUNE_DRAFT_VOCAB_LIMIT` | `src/llama-graph.cpp` | Lossless draft LM-head vocabulary tail cap (SP-09, floor 256) |
 | `SANDRUNE_EARLY_EXIT_LAYERS` | `src/llama-graph.cpp` | Optional dense early-exit layer cap for speculative drafting |
 | `SANDRUNE_KLOOP_AUTO_POOL_BUDGET_MB` | `tools/server/server-context.cpp` | Memory pool budget (MiB) for adaptive `.kloop` auto-tier scheduler |

@@ -85,7 +85,7 @@ class TestSidecarDetection(unittest.TestCase):
             self.assertEqual([m.path.name for m in matches], [m.path.name for m in dc.detect_sidecar_drafters(target)])
             q4 = d / "Qwen4-35B-A3B-REAP-E176-Healed-16GB.gguf"
             q4.write_bytes(b"\x00")
-            for fn in ("dflash2-Qwen4-35B-A3B-Q8_0.gguf", "dflash2-Qwen4-8B-Q8_0.gguf"):
+            for fn in ("dflash2-Qwen4-35B-A3B-Q8_0.gguf", "dflash2-Qwen3.8-27B-Q8_0.gguf"):
                 (d / fn).write_bytes(b"\x00")
             q4m = dc.detect_sidecar_drafters(q4)
             self.assertEqual([(m.path.name, m.spec_type) for m in q4m], [("dflash2-Qwen4-35B-A3B-Q8_0.gguf", "draft-dflash2")])

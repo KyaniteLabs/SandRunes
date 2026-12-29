@@ -4622,19 +4622,41 @@ common_speculative_init_result::common_speculative_init_result(
             LOG_ERR("%s: loop-draft requires a Dory 2.0 target model with n_loops >= 2\n", __func__);
             return;
         }
+        uint32_t target_active_loops = params.dory2_loops > 0 ? params.dory2_loops : d2_loops;
+        if (params.dory2_loops == 0) {
+            if (const char * env_tgt = std::getenv("SANDRUNE_DORY2_LOOPS"); env_tgt != nullptr) {
+                if (env_tgt[0] < '0' || env_tgt[0] > '9') {
+                    LOG_ERR("%s: invalid SANDRUNE_DORY2_LOOPS='%s' (expected integer in [1, 4])\n", __func__, env_tgt);
+                    return;
+                }
+                char * end = nullptr;
+                errno = 0;
+                const long v = std::strtol(env_tgt, &end, 10);
+                if (errno != 0 || end == env_tgt || *end != '\0' || v < 1 || v > 4) {
+                    LOG_ERR("%s: invalid SANDRUNE_DORY2_LOOPS='%s' (expected integer in [1, 4])\n", __func__, env_tgt);
+                    return;
+                }
+                target_active_loops = (uint32_t) v;
+            }
+        }
+        if (target_active_loops > d2_loops || target_active_loops < 2) {
+            LOG_ERR("%s: loop-draft requires target active loops in [2, n_loops=%u], got %u\n",
+                    __func__, d2_loops, target_active_loops);
+            return;
+        }
         uint32_t k_draft = 1;
         std::string k_err;
         if (!common_speculative_parse_loop_draft_k(std::getenv("SANDRUNE_LOOP_DRAFT_K"), k_draft, k_err) ||
-            k_draft >= d2_loops) {
-            LOG_ERR("%s: invalid SANDRUNE_LOOP_DRAFT_K=%u for n_loops=%u (%s)\n",
-                    __func__, k_draft, d2_loops, k_err.c_str());
+            k_draft >= target_active_loops) {
+            LOG_ERR("%s: invalid SANDRUNE_LOOP_DRAFT_K=%u for target active_loops=%u (n_loops=%u) (%s)\n",
+                    __func__, k_draft, target_active_loops, d2_loops, k_err.c_str());
             return;
         }
         cparams.ctx_type           = LLAMA_CONTEXT_TYPE_LOOP_DRAFT;
         cparams.dory2_active_loops = k_draft;
         cparams.ctx_other          = ctx_tgt;
-        LOG_INF("%s: creating Dory 2.0 loop-draft context (k_draft=%u, k_verify=%u)\n",
-                __func__, k_draft, d2_loops);
+        LOG_INF("%s: creating Dory 2.0 loop-draft context (k_draft=%u, k_verify=%u, n_loops=%u)\n",
+                __func__, k_draft, target_active_loops, d2_loops);
         llama_context * ctx_dft = llama_init_from_model(model_tgt, cparams);
         if (ctx_dft == nullptr) {
             LOG_ERR("%s: failed to create loop-draft context\n", __func__);

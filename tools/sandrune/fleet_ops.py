@@ -13,6 +13,7 @@ import hashlib
 import ipaddress
 import json
 import pathlib
+import shlex
 import subprocess
 import sys
 from typing import Any
@@ -34,6 +35,15 @@ def build_ssh_cmd(ssh_target: str, remote_cmd: str, *, use_stdin: bool = False) 
         inner_q = remote_cmd.replace("'", "'\"'\"'")
         return ["ssh", *flags, jump, f"ssh -o BatchMode=yes -o ConnectTimeout=8 {inner} '{inner_q}'"]
     return ["ssh", *flags, ssh_target, remote_cmd]
+
+
+def build_bounded_remote_script(remote_cmd: str, timeout_s: int = 60) -> str:
+    """Wrap a remote command with PID logging and a hard timeout (1..3600s)."""
+    if isinstance(timeout_s, bool) or not isinstance(timeout_s, int) or not (1 <= timeout_s <= 3600):
+        raise ValueError(f"timeout_s must be an integer in 1..3600, got {timeout_s!r}")
+    if not remote_cmd or not remote_cmd.strip():
+        raise ValueError("remote_cmd must be non-empty")
+    return f'echo "REMOTE_PID=$$"; timeout {timeout_s} bash -lc {shlex.quote(remote_cmd)}'
 
 
 def validate_ssh_args(argv: list[str], *, has_stdin: bool) -> list[str]:
@@ -263,6 +273,28 @@ def cmd_safe_rm(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_bounded_cmd(args: argparse.Namespace) -> int:
+    try:
+        script = build_bounded_remote_script(args.remote_cmd, timeout_s=args.timeout_s)
+    except ValueError as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)
+        return 2
+    argv = build_ssh_cmd(args.target, script, use_stdin=False)
+    if args.dry_run:
+        print(json.dumps({"ok": True, "dry_run": True, "timeout_s": args.timeout_s, "argv": argv}, indent=2))
+        return 0
+    try:
+        res = subprocess.run(argv, text=True, capture_output=True, timeout=args.timeout_s + 10, check=False)
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)
+        return 1
+    if res.stdout:
+        sys.stdout.write(res.stdout)
+    if res.stderr:
+        sys.stderr.write(res.stderr)
+    return int(res.returncode)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="SandRunes fleet operations guardrail CLI")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -281,6 +313,13 @@ def main() -> int:
     p_r.add_argument("--size-gib", type=float, default=1.0)
     p_r.add_argument("--status-file", help="Read overlay status output from file instead of live CLI")
     p_r.set_defaults(func=cmd_check_route)
+
+    p_b = sub.add_parser("bounded-cmd", help="Run a remote command with ssh -n, REMOTE_PID logging, and hard timeout")
+    p_b.add_argument("--target", required=True)
+    p_b.add_argument("--timeout-s", type=int, default=60)
+    p_b.add_argument("--cmd", dest="remote_cmd", required=True)
+    p_b.add_argument("--dry-run", action="store_true")
+    p_b.set_defaults(func=cmd_bounded_cmd)
 
     p_s = sub.add_parser("safe-rm", help="Verify zero inbound symlinks and identical SHA-256 manifest before deleting staging")
     p_s.add_argument("--src", required=True)

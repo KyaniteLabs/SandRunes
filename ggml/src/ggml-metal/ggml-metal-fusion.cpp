@@ -1,3 +1,4 @@
+#include <memory>
 #include "ggml-metal-fusion.h"
 
 #include "ggml-metal-common.h"
@@ -12,7 +13,6 @@
 #include <mutex>
 #include <set>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 // derive the non-empty op sequence from the raw `ops_all` sequence
@@ -238,23 +238,138 @@ struct ggml_metal_fusion_gdn_cache {
         int                 node_idx;
         const ggml_tensor * node;
         const ggml_tensor * src; // matching src[s] for non-view ops; nullptr for pure view ops
+        int                 next;
+    };
+
+    struct bucket {
+        const ggml_tensor * gdn;
+        int                 head;
+    };
+
+    struct storage {
+        static constexpr size_t k_inline_buckets = 128;
+        static constexpr size_t k_inline_readers = 256;
+
+        bucket                  inline_buckets[k_inline_buckets];
+        reader_ref              inline_readers[k_inline_readers];
+        std::vector<bucket>     heap_buckets;
+        std::vector<reader_ref> heap_readers;
+        bucket *                tbl      = nullptr;
+        size_t                  tbl_cap  = 0;
+        size_t                  tbl_mask = 0;
+        size_t                  n_gdn    = 0;
+        reader_ref *            refs     = nullptr;
+        size_t                  refs_len = 0;
+        size_t                  refs_cap = 0;
+
+        static size_t ptr_hash(const ggml_tensor * p) {
+            uint64_t x = (uint64_t) (uintptr_t) p;
+            x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+            x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+            x = x ^ (x >> 31);
+            return (size_t) x;
+        }
+
+        void reset_inline() {
+            tbl = inline_buckets;
+            tbl_cap = k_inline_buckets;
+            tbl_mask = k_inline_buckets - 1;
+            n_gdn = 0;
+            for (size_t i = 0; i < tbl_cap; ++i) {
+                tbl[i].gdn = nullptr;
+                tbl[i].head = -1;
+            }
+            refs = inline_readers;
+            refs_len = 0;
+            refs_cap = k_inline_readers;
+        }
+
+        void grow_buckets() {
+            const size_t new_cap = tbl_cap * 2;
+            const size_t new_mask = new_cap - 1;
+            std::vector<bucket> nb(new_cap, { nullptr, -1 });
+            for (size_t i = 0; i < tbl_cap; ++i) {
+                if (tbl[i].gdn != nullptr) {
+                    size_t idx = ptr_hash(tbl[i].gdn) & new_mask;
+                    while (nb[idx].gdn != nullptr) {
+                        idx = (idx + 1) & new_mask;
+                    }
+                    nb[idx] = tbl[i];
+                }
+            }
+            heap_buckets.swap(nb);
+            tbl = heap_buckets.data();
+            tbl_cap = new_cap;
+            tbl_mask = new_mask;
+        }
+
+        void push_reader(const ggml_tensor * gdn, int node_idx, const ggml_tensor * node, const ggml_tensor * src) {
+            if ((n_gdn + 1) * 2 > tbl_cap) {
+                grow_buckets();
+            }
+            size_t slot = ptr_hash(gdn) & tbl_mask;
+            while (tbl[slot].gdn != nullptr && tbl[slot].gdn != gdn) {
+                slot = (slot + 1) & tbl_mask;
+            }
+            if (tbl[slot].gdn == nullptr) {
+                tbl[slot].gdn = gdn;
+                tbl[slot].head = -1;
+                n_gdn++;
+            }
+            if (refs_len == refs_cap) {
+                const size_t new_cap = refs_cap * 2;
+                if (heap_readers.empty()) {
+                    heap_readers.resize(new_cap);
+                    std::memcpy(heap_readers.data(), inline_readers, refs_len * sizeof(reader_ref));
+                } else {
+                    heap_readers.resize(new_cap);
+                }
+                refs_cap = new_cap;
+                refs = heap_readers.data();
+            }
+            const int ridx = (int) refs_len++;
+            refs[ridx] = { node_idx, node, src, tbl[slot].head };
+            tbl[slot].head = ridx;
+        }
+
+        int find_head(const ggml_tensor * gdn) const {
+            if (tbl == nullptr || n_gdn == 0) {
+                return -1;
+            }
+            size_t slot = ptr_hash(gdn) & tbl_mask;
+            while (tbl[slot].gdn != nullptr) {
+                if (tbl[slot].gdn == gdn) {
+                    return tbl[slot].head;
+                }
+                slot = (slot + 1) & tbl_mask;
+            }
+            return -1;
+        }
     };
 
     const ggml_cgraph * gf;
     mutable std::once_flag once;
-    mutable std::unordered_map<const ggml_tensor *, std::vector<reader_ref>> by_gdn;
+    mutable std::unique_ptr<storage> st;
 
     explicit ggml_metal_fusion_gdn_cache(const ggml_cgraph * gf_) : gf(gf_) {}
 
-    void ensure_built() const {
+    const storage * ensure_built() const {
         std::call_once(once, [this]() {
             if (gf == nullptr || gf->n_nodes <= 0) {
                 return;
             }
-            by_gdn.reserve(64);
+            std::unique_ptr<storage> local(new storage());
+            local->reset_inline();
+            bool seen_gdn = false;
             for (int k = 0; k < gf->n_nodes; ++k) {
                 const ggml_tensor * n = gf->nodes[k];
                 if (n == nullptr) {
+                    continue;
+                }
+                if (n->op == GGML_OP_GATED_DELTA_NET) {
+                    seen_gdn = true;
+                }
+                if (!seen_gdn) {
                     continue;
                 }
                 if (ggml_metal_is_pure_view_op(n->op)) {
@@ -262,12 +377,12 @@ struct ggml_metal_fusion_gdn_cache {
                     if (n->view_src != nullptr) {
                         if (n->view_src->op == GGML_OP_GATED_DELTA_NET) {
                             pushed_gdn = n->view_src;
-                            by_gdn[pushed_gdn].push_back({ k, n, nullptr });
+                            local->push_reader(pushed_gdn, k, n, nullptr);
                         } else if (ggml_metal_is_pure_view_op(n->view_src->op) &&
                                    n->view_src->view_src != nullptr &&
                                    n->view_src->view_src->op == GGML_OP_GATED_DELTA_NET) {
                             pushed_gdn = n->view_src->view_src;
-                            by_gdn[pushed_gdn].push_back({ k, n, nullptr });
+                            local->push_reader(pushed_gdn, k, n, nullptr);
                         }
                     }
                     if (n->src[0] != nullptr && n->src[0] != n->view_src &&
@@ -275,7 +390,7 @@ struct ggml_metal_fusion_gdn_cache {
                         n->src[0]->view_src != nullptr &&
                         n->src[0]->view_src->op == GGML_OP_GATED_DELTA_NET &&
                         n->src[0]->view_src != pushed_gdn) {
-                        by_gdn[n->src[0]->view_src].push_back({ k, n, nullptr });
+                        local->push_reader(n->src[0]->view_src, k, n, nullptr);
                     }
                     continue;
                 }
@@ -285,15 +400,17 @@ struct ggml_metal_fusion_gdn_cache {
                         continue;
                     }
                     if (src->op == GGML_OP_GATED_DELTA_NET) {
-                        by_gdn[src].push_back({ k, n, src });
+                        local->push_reader(src, k, n, src);
                     } else if (ggml_metal_is_pure_view_op(src->op) &&
                                src->view_src != nullptr &&
                                src->view_src->op == GGML_OP_GATED_DELTA_NET) {
-                        by_gdn[src->view_src].push_back({ k, n, src });
+                        local->push_reader(src->view_src, k, n, src);
                     }
                 }
             }
+            st = std::move(local);
         });
+        return st.get();
     }
 };
 
@@ -367,13 +484,36 @@ static bool ggml_metal_snapshot_tail_has_other_reader(
         return false;
     };
 
+    // O(1) fast proof using ggml_cgraph::use_counts: if tail_view has only 1 consumer (cpy_node)
+    // and op_node has only 2 consumers (tail_view and an adjacent non-tail head view), no other
+    // node in gf can read op_node's snapshot tail. Falls back to the full O(N) index otherwise.
+    if (gf != nullptr &&
+        tail_view->src[0] == op_node && tail_view->view_src == op_node &&
+        cpy_node->src[0] == tail_view) {
+        const size_t h_tail = ggml_hash_find(&gf->visited_hash_set, tail_view);
+        const size_t h_gdn  = ggml_hash_find(&gf->visited_hash_set, op_node);
+        if (h_tail != GGML_HASHSET_FULL && gf->use_counts[h_tail] == 1 &&
+            h_gdn  != GGML_HASHSET_FULL && gf->use_counts[h_gdn]  == 2) {
+            const int k_end = std::min(gf->n_nodes, gdn_raw_idx + 8);
+            for (int k = gdn_raw_idx + 1; k < k_end; ++k) {
+                const ggml_tensor * n = gf->nodes[k];
+                if (n == nullptr || n == tail_view || n == cpy_node) {
+                    continue;
+                }
+                if (is_pure_view_op(n->op) && n->view_src == op_node && n->src[0] == op_node && !reads_tail(n)) {
+                    return false;
+                }
+            }
+        }
+    }
+
     if (gdn_cache != nullptr && gdn_cache->gf == gf) {
-        gdn_cache->ensure_built();
-        const auto it = gdn_cache->by_gdn.find(op_node);
-        if (it == gdn_cache->by_gdn.end()) {
+        const auto * st = gdn_cache->ensure_built();
+        if (st == nullptr) {
             return false;
         }
-        for (const auto & ref : it->second) {
+        for (int ri = st->find_head(op_node); ri >= 0; ri = st->refs[ri].next) {
+            const auto & ref = st->refs[ri];
             if (ref.node_idx <= gdn_raw_idx || ref.node == tail_view || ref.node == cpy_node) {
                 continue;
             }
@@ -462,11 +602,6 @@ static bool ggml_metal_fusion_check_gdn_cache_ext(
         return false;
     }
 
-    // Do not elide writing the gdn snapshot tail if any later node also reads it.
-    if (ggml_metal_snapshot_tail_has_other_reader(gf, gdn_raw_idx, gdn, src, tail_off, cpy, gdn_cache)) {
-        return false;
-    }
-
     const int64_t expected_ne[GGML_MAX_DIMS] = { D, n_seqs, n_written, 1 };
     if (dst->type != GGML_TYPE_F32 ||
         !std::equal(expected_ne, expected_ne + GGML_MAX_DIMS, dst->ne) ||
@@ -478,6 +613,11 @@ static bool ggml_metal_fusion_check_gdn_cache_ext(
     if (mode == GGML_METAL_FUSION_FULL) {
         // the cache must be allocated so the kernel can write straight to its buffer
         if (dst->data == nullptr) {
+            return false;
+        }
+        // Do not elide writing the gdn snapshot tail if any later node also reads it.
+        // STRUCTURAL mode only groups GDN + CPY for optimizer/CB boundaries and never elides writes.
+        if (ggml_metal_snapshot_tail_has_other_reader(gf, gdn_raw_idx, gdn, src, tail_off, cpy, gdn_cache)) {
             return false;
         }
     }

@@ -205,6 +205,7 @@ public:
     //
 
     uint32_t get_n_kv(const slot_info & sinfo) const;
+    void set_preserve_swa_state(bool v) { preserve_swa_state = v; }
 
     // attention over the cells of each sequence of the ubatch instead of the whole cache (see ggml_flash_attn_ext_rows)
     // the ubatch splits into n_slices groups of tokens with one sequence each
@@ -354,6 +355,7 @@ private:
 
     // SWA
     const uint32_t n_swa = 0;
+    bool preserve_swa_state = false;
 
     const bool is_indexer = false;
 

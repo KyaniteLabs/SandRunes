@@ -41,7 +41,7 @@ jobs:
             fi
             git diff --name-only --no-renames "${BEFORE}...HEAD" > /tmp/changed.txt
           fi
-          if grep -E '^(\.github/workflows/sandrune-silicon-ci\.yml$|CMakeLists\.txt$|cmake/|ggml/CMakeLists\.txt$|ggml/include/|ggml/src/CMakeLists\.txt$|ggml/src/[^/]+\.(c|cpp|h|h\.in)$|ggml/src/(ggml-cpu|ggml-opencl|ggml-vulkan)/|include/|tools/sandrune/(autoconfig_serve\.py|evolve/seeded_autotune_db\.json|silicon_receipt\.py)$)' /tmp/changed.txt >/dev/null; then
+          if grep -E '^(\.github/workflows/sandrune-silicon-ci\.yml$|CMakeLists\.txt$|cmake/|ggml/CMakeLists\.txt$|ggml/include/|ggml/src/CMakeLists\.txt$|ggml/src/[^/]+\.(c|cpp|h|h\.in)$|ggml/src/(ggml-ane|ggml-cpu|ggml-opencl|ggml-vulkan)/|include/|tools/sandrune/(autoconfig_serve\.py|evolve/seeded_autotune_db\.json|silicon_receipt\.py)$)' /tmp/changed.txt >/dev/null; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
             echo "run=false" >> "$GITHUB_OUTPUT"

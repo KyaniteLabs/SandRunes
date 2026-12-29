@@ -1896,6 +1896,74 @@ def _try_replay_cache(cache_key: str) -> bool:
     return False
 
 
+def check_silicon_receipt_template(errors: list[str]) -> None:
+    """Guard .github/ISSUE_TEMPLATE/050-silicon-receipt.yml against closed hardware enums."""
+    tpl = REPO / ".github/ISSUE_TEMPLATE/050-silicon-receipt.yml"
+    if not tpl.is_file():
+        fail(errors, f"Silicon receipt template missing: {tpl.relative_to(REPO)}")
+        return
+    txt = tpl.read_text(encoding="utf-8")
+    low = txt.lower()
+    issues: list[str] = []
+    if "voluntary" not in low or "privacy" not in low:
+        issues.append("template must explicitly state voluntary sharing and privacy guarantees")
+    hw_kw = re.compile(r"\b(?:hardware|silicon|chip|device|soc|gpu|accelerator|board)\b", re.IGNORECASE)
+    for block in re.split(r"(?m)^\s*-\s+type:\s*", txt)[1:]:
+        lines = block.splitlines()
+        item_type = lines[0].strip().strip("'\"").lower() if lines else ""
+        if item_type != "dropdown":
+            continue
+        id_m = re.search(r"(?m)^\s*id:\s*([^\n]+)", block)
+        lbl_m = re.search(r"(?m)^\s*label:\s*([^\n]+)", block)
+        meta = f"{id_m.group(1) if id_m else ''} {lbl_m.group(1) if lbl_m else ''}"
+        if hw_kw.search(meta):
+            issues.append(f"closed dropdown forbidden on hardware field: {meta.strip()!r}")
+    if issues:
+        fail(errors, "050-silicon-receipt.yml guard failed: " + "; ".join(issues))
+    else:
+        ok("050-silicon-receipt.yml uses open hardware input with voluntary/privacy notice")
+
+
+def check_markdown_diff_blocks(paths: list[str], errors: list[str]) -> None:
+    """Run git apply --check on fenced diff/patch blocks containing --- a/ and +++ b/ headers."""
+    md_files: list[Path] = []
+    for raw_p in paths:
+        p = Path(raw_p).expanduser()
+        if not p.is_absolute():
+            p = REPO / p
+        if p.is_file():
+            md_files.append(p)
+        elif p.is_dir():
+            md_files.extend(sorted(p.rglob("*.md")))
+        else:
+            fail(errors, f"--check-diffs path not found: {raw_p}")
+            return
+    fence_re = re.compile(r"```(?:diff|patch)[ \t]*\r?\n(.*?)\r?\n```", re.DOTALL)
+    checked = 0
+    failed = 0
+    for mf in md_files:
+        txt = mf.read_text(encoding="utf-8", errors="replace")
+        for bi, m in enumerate(fence_re.finditer(txt), 1):
+            body = m.group(1)
+            if "--- a/" not in body or "+++ b/" not in body:
+                continue
+            checked += 1
+            patch_bytes = (body if body.endswith("\n") else body + "\n").encode("utf-8")
+            res = subprocess.run(
+                ["git", "-C", str(REPO), "apply", "--check", "-"],
+                input=patch_bytes,
+                capture_output=True,
+                check=False,
+            )
+            if res.returncode != 0:
+                failed += 1
+                detail = res.stderr.decode("utf-8", errors="replace").strip().splitlines()
+                head_msg = detail[0] if detail else f"exit {res.returncode}"
+                fail(errors, f"markdown diff check failed: {mf.name} block #{bi}: {head_msg}")
+    if failed == 0:
+        ok(f"markdown diff check passed ({checked} patch block(s) across {len(md_files)} file(s))")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Sandrune deterministic preflight check")
     ap.add_argument("--skip-formal", action="store_true", help="Skip verify_formal.py")
@@ -1903,10 +1971,11 @@ def main() -> int:
     ap.add_argument("--require-tools", action="store_true", help="Fail closed if pyflakes/uv is missing")
     ap.add_argument("--strict-invariants", action="store_true", help="Treat cross-PR Wave 1/2B invariants as hard failures")
     ap.add_argument("--no-cache", action="store_true", help="Bypass git-state preflight memoization cache")
+    ap.add_argument("--check-diffs", action="append", default=[], help="Validate fenced diff/patch blocks in file or directory via git apply --check")
     args = ap.parse_args()
 
     cache_key: str | None = None
-    if not args.no_cache:
+    if not args.no_cache and not args.check_diffs:
         cache_key = _compute_cache_key(args)
         if cache_key and _try_replay_cache(cache_key):
             return 0
@@ -1915,6 +1984,9 @@ def main() -> int:
     errors: list[str] = []
     pkg_ver = check_pkgbuild(errors)
     check_readme_dashes(errors)
+    check_silicon_receipt_template(errors)
+    if args.check_diffs:
+        check_markdown_diff_blocks(args.check_diffs, errors)
     check_tp07_dmabuf_contract(errors)
     check_ui_v62_semantic_parity(errors)
     check_ci_unit_coverage(errors)

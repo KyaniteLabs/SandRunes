@@ -647,6 +647,9 @@ struct common_params {
     ggml_type cache_type_r = GGML_TYPE_F32; // recurrent conv state data type (R)
     ggml_type cache_type_s = GGML_TYPE_F32; // recurrent state data type (S)
 
+    uint32_t    dory2_loops   = 0;  // Dory 2.0 active recurrent loop count (0 = model default n_loops)
+    std::string dory2_kv_mode = ""; // Dory 2.0 recurrent KV cache mode ("last_loop" or "per_loop")
+
     size_t moe_cache_size      = 0;    // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
     float  moe_cache_cpu_share = 0.0f; // share of the MoE cache misses computed on the CPU instead of uploaded
 

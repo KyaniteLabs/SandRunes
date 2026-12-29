@@ -190,7 +190,7 @@ def _detect_nvidia_vram_gib() -> float | None:
         return None
 
 
-def _detect_darwin_apple_chip() -> tuple[str, float]:
+def _detect_darwin_apple_chip(ram_gib: float | None = None) -> tuple[str, float]:
     """Detect Apple Silicon chip marketing string and unified memory bandwidth (GB/s)."""
     sysctl_bin = "/usr/sbin/sysctl" if Path("/usr/sbin/sysctl").is_file() else "sysctl"
     try:
@@ -207,7 +207,8 @@ def _detect_darwin_apple_chip() -> tuple[str, float]:
         *(
             (f"apple {chip.lower()}", APPLE_PEAK_BW_GBS[chip])
             for chip in (
-                "M5 Max", "M5 Pro", "M5",
+                "M6",
+                "M5 Ultra", "M5 Max", "M5 Pro", "M5",
                 "M4 Max", "M4 Pro", "M4",
                 "M3 Ultra", "M3 Max", "M3 Pro", "M3",
                 "M2 Ultra", "M2 Max", "M2 Pro", "M2",
@@ -217,6 +218,8 @@ def _detect_darwin_apple_chip() -> tuple[str, float]:
     )
     for key, bw in chip_bw_table:
         if key in low:
+            if key == "apple m6" and ram_gib is not None and ram_gib < 22.0:
+                return (brand, 153.0)
             return (brand, bw)
     return (brand or "Apple Silicon", 100.0)
 
@@ -228,7 +231,7 @@ def probe_host_profile() -> HostProfile:
     ram_gib = _detect_total_ram_gib()
     if os_name == "darwin" and arch in ("arm64", "aarch64"):
         vendor = "apple"
-        chip_name, bw_gbs = _detect_darwin_apple_chip()
+        chip_name, bw_gbs = _detect_darwin_apple_chip(ram_gib)
         label = f"{chip_name} {ram_gib:.0f} GiB (Metal)"
         chip_slug = re.sub(r"[^a-z0-9]+", "_", chip_name.lower()).strip("_") or f"apple_{arch}"
         dev_id = f"{chip_slug}_{int(round(ram_gib))}g"
