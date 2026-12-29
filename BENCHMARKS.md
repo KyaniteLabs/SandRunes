@@ -1,12 +1,12 @@
-# SandRunes Benchmarks (`v0.10.3`, December 2026)
+# SandRunes Benchmarks (`v1.0.0`, December 2026)
 
 **Real speeds across 12 verified silicon targets (`46` paired `N=12` cold-launch `ABCCBA` `-r 1` Holm-Bonferroni receipts, `436` rows, `301/301` stored Holm values reconciled).** Every active row below comes from uncontended live hardware runs with background GPU workloads paused (except where explicitly noted in the host notes), and every model family ships with its official manufacturer sampling profile checked with a live generation smoke test.
 
-- **Active release line:** `v0.10.3` (12 verified silicon targets: Apple `M1`, `M1 Pro` Honeykrisp `0x6f` + scalar, `M4` Metal/MoltenVK/KosmicKrisp, AMD RDNA2 `RADV`, Intel UHD Gen9 `ANV`, NVIDIA `RTX 2060 Max-Q` CUDA + Vulkan, `GTX 1060 sm_61`, `Jetson Orin Nano sm_87`, `Tesla T4`/`T4x2 sm_75`, `L40S sm_89`, `RTX PRO 6000 sm_120`, and AMD `EPYC Zen 4` AVX-512 CPU)
+- **Active release line:** `v1.0.0` (12 verified silicon targets: Apple `M1`, `M1 Pro` Honeykrisp `0x6f` + scalar, `M4` Metal/MoltenVK/KosmicKrisp, AMD RDNA2 `RADV`, Intel UHD Gen9 `ANV`, NVIDIA `RTX 2060 Max-Q` CUDA + Vulkan, `GTX 1060 sm_61`, `Jetson Orin Nano sm_87`, `Tesla T4`/`T4x2 sm_75`, `L40S sm_89`, `RTX PRO 6000 sm_120`, and AMD `EPYC Zen 4` AVX-512 CPU)
 - **Models tested:** `Qwen3.8-27B`, `Muse-Glimmer-1.5-30B`, `Inkling-2-Mini`, `LFM3-1.7B`, `Qwen3.5-4B`, `Bonsai-27B Q1_0`, `Qwen4-35B-A3B` (`IQ2_XXS-192E`, `GSQ-RCO IQ3_XXS`, `REAP-E176`, `Q4_K_M`), `Cascade-3-30B-A3B`, `Dory 2.0-4B`, `MiniCPM5-15B-A2.5B`, `LFM2.5-24B-A2B`, `LFM2.5-8B-A1B`, `Gemma4-E4B-it`, `Qwen3.5-9B`, `Qwen3-4B`, `kg2-2547`, and `LFM2.5-1.2B`
 - **Reproduce or contribute a receipt:** `sandrunes prove <model.gguf> --compare-stock --markdown [--device-label ...]`, [`tools/sandrune/bench_matrix.py`](tools/sandrune/bench_matrix.py), [`tools/sandrune/bench_ledger_validate.py`](tools/sandrune/bench_ledger_validate.py), and [`site/benchmarks.json`](site/benchmarks.json)
 
-## Visual Summary (`v0.10.3` Line)
+## Visual Summary (`v1.0.0`)
 
 Generated deterministically from [`site/benchmarks.json`](site/benchmarks.json) and documented empirical roof constants via [`tools/sandrune/generate_benchmark_svgs.py`](tools/sandrune/generate_benchmark_svgs.py) (`--check` enforced in `preflight_check.py`).
 

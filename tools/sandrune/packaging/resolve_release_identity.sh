@@ -59,7 +59,7 @@ resolve)
             assert_remote_tag "$tag" "$head"
         else
             # Branch dry-runs label a build without touching or requiring a tag.
-            tag="${input_tag:-v0.10.3}"
+            tag="${input_tag:-v1.0.0}"
             validate_tag "$tag"
         fi
         ;;

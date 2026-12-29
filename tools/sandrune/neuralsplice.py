@@ -400,7 +400,7 @@ def is_oecp_path(path: str) -> bool:
     )
 
 
-def _resolve_sandrune_version(default: str = "0.10.3") -> str:
+def _resolve_sandrune_version(default: str = "1.0.0") -> str:
     """Resolve SandRunes' canonical version from PKGBUILD or pyproject.toml."""
     here = Path(__file__).resolve().parent
     pkgbuild = here / "omarchy" / "PKGBUILD"
