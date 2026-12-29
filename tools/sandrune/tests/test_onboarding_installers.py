@@ -46,7 +46,7 @@ class TestOnboardingAndInstallers(unittest.TestCase):
         for cmd in ("doctor", "discover", "run qwen3:4b", "serve", "ui serve --open", "--help"):
             self.assertIn(cmd, r.stdout)
         readme = README_MD.read_text(encoding="utf-8")
-        for tok in ("brew install kyanitelabs/tap/sandrunes", "tools/sandrune/packaging/install.sh | sh", "tools/sandrune/packaging/install.ps1 | iex", "sandrunes doctor", "sandrunes discover", "sandrunes run qwen3:4b", "sandrunes ui serve --open"):
+        for tok in ("brew install kyanitelabs/tap/sandrunes", "https://sandrunes.dev/install.sh | sh", "https://sandrunes.dev/install.ps1 | iex", "sandrunes doctor", "sandrunes discover", "sandrunes run qwen3.5:4b", "sandrunes ui serve --open"):
             self.assertIn(tok, readme)
         self.assertTrue("\u2014" not in readme and "\u2013" not in readme)
         ps1 = INSTALL_PS1.read_text(encoding="utf-8")

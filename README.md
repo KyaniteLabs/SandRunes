@@ -3,6 +3,7 @@
 </p>
 
 <p align="center">
+  <a href="https://sandrunes.dev">Website</a> ·
   <a href="#quick-start">Quick start</a> ·
   <a href="#the-sandrunes-cli">CLI</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
@@ -19,6 +20,10 @@ Upstream's kernels are written for the average GPU. On a 16 GB laptop or a handh
 
 The same engine runs across a Fleet Mesh: phones and tablets as clients, a handheld or mini PC as the model server, and a router that sends each request to the peer with the matching cached prefix or fails over when one goes offline.
 
+<p align="center">
+  <img src="docs/sandrune/charts/v1-readme-terminal-demo.svg" alt="SandRunes 1.0 three-step workflow: install and doctor, discover and run Qwen3.5-4B up to 2.29x faster prefill and 2.00x faster decode, and prove 93.7% DRAM roof with 25,721/25,721 Vulkan ops and 17/17 Z3 proofs" width="840">
+</p>
+
 ## Quick start
 
 Two steps, under 60 seconds on macOS, Linux, or Windows:
@@ -34,13 +39,13 @@ brew install kyanitelabs/tap/sandrunes
 **Linux (auto-detects CUDA, ROCm, Vulkan, or portable CPU; zero sudo)**
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/KyaniteLabs/SandRunes/main/tools/sandrune/packaging/install.sh | sh
+curl -fsSL https://sandrunes.dev/install.sh | sh
 ```
 
 **Windows (auto-detects x64 Vulkan or ARM64 CPU; zero admin)**
 
 ```powershell
-irm https://raw.githubusercontent.com/KyaniteLabs/SandRunes/main/tools/sandrune/packaging/install.ps1 | iex
+irm https://sandrunes.dev/install.ps1 | iex
 ```
 
 ### 2. Run
@@ -48,7 +53,7 @@ irm https://raw.githubusercontent.com/KyaniteLabs/SandRunes/main/tools/sandrune/
 ```bash
 sandrunes doctor               # Check GPU, driver, memory, and cache health
 sandrunes discover             # Reuse existing Ollama, LM Studio, or HF GGUFs
-sandrunes run qwen3:4b         # Auto-sized context and GPU offload straight to chat
+sandrunes run qwen3.5:4b       # Auto-sized context and GPU offload straight to chat
 sandrunes ui serve --open      # Open the local Web GUI (< 160 KB, zero Electron)
 ```
 
@@ -59,6 +64,7 @@ Type `sandrunes` with no arguments for this starter card, or `sandrunes serve mo
 
 - **Windows package managers:** use [`tools/sandrune/packaging/sandrunes.scoop.json`](tools/sandrune/packaging/sandrunes.scoop.json) or [`tools/sandrune/packaging/sandrunes.winget.yaml`](tools/sandrune/packaging/sandrunes.winget.yaml).
 - **Arch / Omarchy:** build from [`tools/sandrune/omarchy/PKGBUILD`](tools/sandrune/omarchy/PKGBUILD).
+- **Verify release provenance (SLSA):** run `gh attestation verify <archive> -R KyaniteLabs/SandRunes` after downloading any release archive.
 - **Linux backend override:** pass `-s -- --backend cuda|rocm|vulkan|cpu` to `install.sh` (for example `... | sh -s -- --backend cpu`). Use `--dry-run` to preview the exact archive URL before downloading.
 - **macOS note:** Homebrew is recommended on Apple Silicon because the prebuilt Metal archive dynamically links Homebrew's `openssl@4` and uses Homebrew `python@3`. On Linux with NVIDIA GPUs, use `install.sh` instead of Linuxbrew so you get the CUDA archive rather than Vulkan.
 

@@ -118,6 +118,8 @@ jobs:
     permissions:
       contents: read
       packages: write
+      id-token: write
+      attestations: write
     strategy:
       fail-fast: false
       matrix:
@@ -128,6 +130,7 @@ jobs:
           fetch-depth: 0
 
       - name: Build, smoke-test, and push target to GHCR
+        id: push_oci
         if: |
           startsWith(github.ref, 'refs/tags/v') ||
           inputs.target == 'all' ||
@@ -148,6 +151,11 @@ jobs:
           printf '%s\n' "${GITHUB_TOKEN}" | docker login "${REGISTRY}" -u "${GITHUB_ACTOR}" --password-stdin
           bash tools/sandrune/packaging/resolve_release_identity.sh verify
           docker push "${IMAGE}"
+          DIGEST="$(docker inspect --format='{{index .RepoDigests 0}}' "${IMAGE}" | cut -d@ -f2)"
+          if [[ ! "${DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "ERROR: failed to resolve pushed OCI digest for ${IMAGE} (got: ${DIGEST})" >&2
+            exit 1
+          fi
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             if [[ "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
               docker tag "${IMAGE}" "${REPO_IMAGE}:latest-${MATRIX_TARGET}"
@@ -165,7 +173,37 @@ jobs:
               fi
             fi
           fi
-          echo "OCI_PUBLISH_OK=${IMAGE}"
+          echo "digest=${DIGEST}" >> "$GITHUB_OUTPUT"
+          echo "image_tag=${TAG}-${MATRIX_TARGET}" >> "$GITHUB_OUTPUT"
+          echo "OCI_PUBLISH_OK=${IMAGE}@${DIGEST}"
+
+      - name: Attest OCI image build provenance
+        if: steps.push_oci.outputs.digest != ''
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-name: ghcr.io/kyanitelabs/sandrunes
+          subject-digest: ${{ steps.push_oci.outputs.digest }}
+
+      - name: Verify anonymous GHCR pull access
+        if: steps.push_oci.outputs.digest != ''
+        shell: bash
+        env:
+          MATRIX_TARGET: ${{ matrix.target }}
+          CHECK_TAG: ${{ steps.push_oci.outputs.image_tag }}
+        run: |
+          set -euo pipefail
+          set +e
+          OUT="$(python3 tools/sandrune/packaging/verify_release_doors.py --tag "${CHECK_TAG}" --require-oci-target "${MATRIX_TARGET}" 2>&1)"
+          RC=$?
+          set -e
+          printf '%s\n' "${OUT}"
+          if [ "${RC}" -ne 0 ]; then
+            if grep -qE "HTTP 40[13]|Private|private" <<< "${OUT}"; then
+              echo "::warning::GHCR anonymous pull returned 401/403; flip package visibility to Public in GitHub Org settings."
+            else
+              exit "${RC}"
+            fi
+          fi
 
       - name: Logout from GHCR
         if: always()

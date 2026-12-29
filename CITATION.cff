@@ -1,0 +1,20 @@
+cff-version: 1.2.0
+message: "If you use SandRunes in research, benchmarks, or derivative software, please cite it using this metadata."
+title: "SandRunes"
+version: "0.10.3"
+type: software
+license: MIT
+repository-code: "https://github.com/KyaniteLabs/SandRunes"
+url: "https://sandrunes.dev"
+authors:
+  - name: "KyaniteLabs"
+keywords:
+  - llama.cpp
+  - Vulkan
+  - Apple Silicon
+  - Honeykrisp
+  - cooperative-matrix
+  - quantization
+  - MoE
+  - FlashAttention
+  - formal-verification
