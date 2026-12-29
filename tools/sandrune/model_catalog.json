@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "as_of": "2026-12-27",
+  "as_of": "2026-12-29",
   "accelerator_classes": [
     "apple_agx_m1",
     "apple_agx_m4",
@@ -1419,7 +1419,7 @@
     },
     {
       "id": "selfforge-35b-gen8.1",
-      "name": "SelfForge-35B-Gen8.1",
+      "name": "SelfForge-35B-Gen8.2",
       "family": "Qwen4",
       "release_year": 2026,
       "arch": "moe",
@@ -1435,28 +1435,292 @@
       ],
       "base_quality": 93.5,
       "hf_hint": "joshuaswarren/SelfForge-35B",
-      "summary": "Qwen4-35B-A3B qwen4exp derivative trained on self-generated GPU kernel code (35B MoE + 20B PLE n-gram table + MTP layer, ~3B active per token)",
+      "summary": "Qwen4-35B-A3B GPU-kernel coding specialist: pair Qwen4-35B-A3B UD-IQ1_S / IQ2_XXS (~10.3 GiB) with SelfForge-35B-Gen8.2-F16-LoRA.gguf (0.01 GiB; 9.78 GiB RSS on 16 GiB UMA, N=12 ABBA measured 16.98 tok/s decode, 13.75 tok/s effective +67.0% vs stock, 1,619 ms vs 5,004 ms 3.09x TTFT on Apple M1 Pro 0x6f)",
       "quants": [
         {
           "quant": "Q4_K_M",
-          "size_gib": 33.58,
+          "size_gib": 33.59,
           "active_gb": 2.8,
           "quality_mult": 0.96,
-          "note": "standard 4-bit incl. n-gram PLE table",
+          "note": "standard 4-bit incl. n-gram PLE table (+0.01 GiB SelfForge-35B-Gen8.2-F16-LoRA.gguf)",
+          "hf_hint": "joshuaswarren/SelfForge-35B"
+        },
+        {
+          "quant": "IQ2_XXS",
+          "size_gib": 10.3,
+          "active_gb": 1.31,
+          "quality_mult": 0.8,
+          "note": "16 GiB UMA fit (Qwen4-35B-A3B IQ2_XXS + 0.01 GiB SelfForge-35B-Gen8.2-F16-LoRA.gguf; 9.78 GiB RSS)",
+          "hf_hint": "joshuaswarren/SelfForge-35B"
+        },
+        {
+          "quant": "UD-IQ1_S",
+          "size_gib": 10.28,
+          "active_gb": 1.3,
+          "quality_mult": 0.79,
+          "note": "16 GiB UMA fit (Qwen4-35B-A3B UD-IQ1_S + 0.01 GiB SelfForge-35B-Gen8.2-F16-LoRA.gguf; 9.78 GiB RSS)",
           "hf_hint": "joshuaswarren/SelfForge-35B"
         }
       ],
-      "release_date": "2026-12-20",
-      "evidence": "estimated",
+      "release_date": "2026-12-29",
+      "evidence": "measured",
       "min_free_mem_gib": {
-        "Q4_K_M": 36.5
+        "Q4_K_M": 36.5,
+        "IQ2_XXS": 12.3,
+        "UD-IQ1_S": 12.28
       },
       "expected_decode_tps": {
-        "apple_agx_m1": 24.0,
-        "apple_agx_m4": 42.0,
+        "apple_agx_m1": 17.0,
+        "apple_agx_m4": 30.0,
         "amd_rdna2_steam_deck": 18.0,
         "nvidia_turing_plus": 52.0,
         "intel_gen9": 5.0,
+        "cpu": 3.0
+      }
+    },
+    {
+      "id": "selfforge-30b-dense",
+      "name": "SelfForge-30B-Dense-Gen8.2",
+      "family": "MuseGlimmer",
+      "release_year": 2026,
+      "arch": "dense",
+      "total_params_b": 30.0,
+      "active_params_b": 27.8,
+      "n_layers": 52,
+      "full_attn_frac": 0.25,
+      "n_kv_heads": 2,
+      "head_dim": 128,
+      "tasks": [
+        "coding",
+        "reasoning",
+        "general"
+      ],
+      "base_quality": 96.5,
+      "hf_hint": "joshuaswarren/SelfForge-30B-Dense",
+      "summary": "MuseGlimmer 30B dense systems/GPU-kernel coding specialist (pair base MuseGlimmer 30B GGUF with --lora SelfForge-30B-Dense-Gen8.2-F16-LoRA.gguf; IQ3_XXS 10.38 GiB fits 16 GiB UMA, Q4_K_M 15.77 GiB fits 24+ GiB)",
+      "quants": [
+        {
+          "quant": "Q4_K_M",
+          "size_gib": 15.77,
+          "active_gb": 15.77,
+          "quality_mult": 0.96,
+          "note": "balanced 4-bit (+0.01 GiB SelfForge-30B-Dense-Gen8.2-F16-LoRA.gguf; 24 GiB fit)",
+          "hf_hint": "joshuaswarren/SelfForge-30B-Dense"
+        },
+        {
+          "quant": "IQ3_XXS",
+          "size_gib": 10.38,
+          "active_gb": 10.38,
+          "quality_mult": 0.91,
+          "note": "16 GiB UMA fit (+0.01 GiB SelfForge-30B-Dense-Gen8.2-F16-LoRA.gguf)",
+          "hf_hint": "joshuaswarren/SelfForge-30B-Dense"
+        }
+      ],
+      "release_date": "2026-12-29",
+      "evidence": "estimated",
+      "swa_window": 2048,
+      "min_free_mem_gib": {
+        "Q4_K_M": 17.77,
+        "IQ3_XXS": 12.38
+      },
+      "expected_decode_tps": {
+        "apple_agx_m1": 9.2,
+        "apple_agx_m4": 16.5,
+        "amd_rdna2_steam_deck": 6.2,
+        "nvidia_turing_plus": 21.0,
+        "intel_gen9": 4.0,
+        "cpu": 1.5
+      }
+    },
+    {
+      "id": "selfforge-12b-dense",
+      "name": "SelfForge-12B-Dense-Gen8.2",
+      "family": "Gemma4",
+      "release_year": 2026,
+      "arch": "dense",
+      "total_params_b": 12.2,
+      "active_params_b": 12.2,
+      "n_layers": 48,
+      "full_attn_frac": 0.1667,
+      "n_kv_heads": 8,
+      "head_dim": 256,
+      "vocab": 262144,
+      "tasks": [
+        "coding",
+        "reasoning",
+        "general"
+      ],
+      "base_quality": 89.5,
+      "hf_hint": "unsloth/gemma-4-12B-it-GGUF",
+      "summary": "Apache-2.0 systems/GPU-kernel coding LoRA (133/157 OptBench, 48/50 Apple Silicon coding canary): pair base unsloth/gemma-4-12B-it-GGUF with --lora SelfForge-12B-Dense-Gen8.2-F16-LoRA.gguf from joshuaswarren/SelfForge-12B-Dense (and optional MTP/mtp-gemma-4-12b-it-Q8_0.gguf 0.43 GiB native MTP drafter when validated against LoRA)",
+      "quants": [
+        {
+          "quant": "Q8_0",
+          "size_gib": 11.81,
+          "active_gb": 11.81,
+          "quality_mult": 1.0,
+          "note": "near-lossless 8-bit (+0.01 GiB SelfForge-12B-Dense-Gen8.2-F16-LoRA.gguf)",
+          "hf_hint": "unsloth/gemma-4-12B-it-GGUF"
+        },
+        {
+          "quant": "UD-Q6_K_XL",
+          "size_gib": 9.96,
+          "active_gb": 9.96,
+          "quality_mult": 0.99,
+          "note": "Unsloth dynamic 6-bit (+0.01 GiB SelfForge-12B-Dense-Gen8.2-F16-LoRA.gguf)",
+          "hf_hint": "unsloth/gemma-4-12B-it-GGUF"
+        },
+        {
+          "quant": "UD-Q5_K_XL",
+          "size_gib": 8.02,
+          "active_gb": 8.02,
+          "quality_mult": 0.98,
+          "note": "Unsloth dynamic 5-bit (+0.01 GiB SelfForge-12B-Dense-Gen8.2-F16-LoRA.gguf)",
+          "hf_hint": "unsloth/gemma-4-12B-it-GGUF"
+        },
+        {
+          "quant": "UD-Q4_K_XL",
+          "size_gib": 6.87,
+          "active_gb": 6.87,
+          "quality_mult": 0.97,
+          "note": "16 GiB UMA sweet spot (+0.01 GiB SelfForge-12B-Dense-Gen8.2-F16-LoRA.gguf)",
+          "hf_hint": "unsloth/gemma-4-12B-it-GGUF"
+        },
+        {
+          "quant": "Q4_K_M",
+          "size_gib": 6.64,
+          "active_gb": 6.64,
+          "quality_mult": 0.96,
+          "note": "balanced 4-bit (+0.01 GiB SelfForge-12B-Dense-Gen8.2-F16-LoRA.gguf)",
+          "hf_hint": "unsloth/gemma-4-12B-it-GGUF"
+        },
+        {
+          "quant": "IQ4_XS",
+          "size_gib": 5.95,
+          "active_gb": 5.95,
+          "quality_mult": 0.95,
+          "note": "8-12 GiB GPU fit (+0.01 GiB SelfForge-12B-Dense-Gen8.2-F16-LoRA.gguf)",
+          "hf_hint": "unsloth/gemma-4-12B-it-GGUF"
+        },
+        {
+          "quant": "UD-Q3_K_XL",
+          "size_gib": 5.62,
+          "active_gb": 5.62,
+          "quality_mult": 0.93,
+          "note": "6-8 GiB VRAM fit (+0.01 GiB SelfForge-12B-Dense-Gen8.2-F16-LoRA.gguf)",
+          "hf_hint": "unsloth/gemma-4-12B-it-GGUF"
+        },
+        {
+          "quant": "UD-IQ3_XXS",
+          "size_gib": 4.33,
+          "active_gb": 4.33,
+          "quality_mult": 0.9,
+          "note": "compact 3-bit dynamic (+0.01 GiB SelfForge-12B-Dense-Gen8.2-F16-LoRA.gguf)",
+          "hf_hint": "unsloth/gemma-4-12B-it-GGUF"
+        },
+        {
+          "quant": "UD-IQ2_M",
+          "size_gib": 3.93,
+          "active_gb": 3.93,
+          "quality_mult": 0.84,
+          "note": "6-8 GiB tight-memory fit (+0.01 GiB SelfForge-12B-Dense-Gen8.2-F16-LoRA.gguf)",
+          "hf_hint": "unsloth/gemma-4-12B-it-GGUF"
+        }
+      ],
+      "release_date": "2026-12-29",
+      "evidence": "estimated",
+      "swa_window": 1024,
+      "min_free_mem_gib": {
+        "Q8_0": 13.81,
+        "UD-Q6_K_XL": 11.96,
+        "UD-Q5_K_XL": 10.02,
+        "UD-Q4_K_XL": 8.87,
+        "Q4_K_M": 8.64,
+        "IQ4_XS": 7.95,
+        "UD-Q3_K_XL": 7.62,
+        "UD-IQ3_XXS": 6.33,
+        "UD-IQ2_M": 5.93
+      },
+      "expected_decode_tps": {
+        "apple_agx_m1": 15.8,
+        "apple_agx_m4": 24.0,
+        "amd_rdna2_steam_deck": 8.5,
+        "nvidia_turing_plus": 34.0,
+        "intel_gen9": 3.2,
+        "cpu": 2.2
+      }
+    },
+    {
+      "id": "minicpm-o-5.5",
+      "name": "MiniCPM-o-5.5",
+      "family": "MiniCPM",
+      "release_year": 2026,
+      "arch": "moe",
+      "total_params_b": 35.0,
+      "active_params_b": 3.0,
+      "n_layers": 40,
+      "full_attn_frac": 0.25,
+      "n_kv_heads": 2,
+      "head_dim": 256,
+      "vocab": 248168,
+      "max_ctx": 262144,
+      "tasks": [
+        "general",
+        "vision",
+        "coding",
+        "reasoning"
+      ],
+      "base_quality": 92.0,
+      "hf_hint": "openbmb/MiniCPM-o-5_5-gguf",
+      "summary": "OpenBMB Apache-2.0 35B-A3B MoE native full-duplex omnimodal (vision/voice/TTS) agent (qwen35moe 256x2.6B, 3:1 GDN + full attn, 256K ctx; Q4_K_M fits 24-32 GiB directly or 16 GiB UMA / 6-12 GiB dGPU via --moe-cache-fit)",
+      "quants": [
+        {
+          "quant": "Q8_0",
+          "size_gib": 34.37,
+          "active_gb": 3.1,
+          "quality_mult": 1.0,
+          "note": "official MiniCPM-o-5_5-Q8_0.gguf (near-lossless 8-bit, ~3.1 GB active)",
+          "hf_hint": "openbmb/MiniCPM-o-5_5-gguf"
+        },
+        {
+          "quant": "Q4_K_M",
+          "size_gib": 19.71,
+          "active_gb": 1.8,
+          "quality_mult": 0.96,
+          "note": "official MiniCPM-o-5_5-Q4_K_M.gguf (~1.8 GB active; fits 24-32 GiB directly or 16 GiB UMA / 6-12 GiB dGPU via --moe-cache-fit)",
+          "hf_hint": "openbmb/MiniCPM-o-5_5-gguf"
+        },
+        {
+          "quant": "IQ3_XXS",
+          "size_gib": 13.6,
+          "active_gb": 1.45,
+          "quality_mult": 0.9,
+          "note": "estimated 3-bit MoE tier quantized from BF16 via sandrune quantize (16-24 GiB fit)",
+          "hf_hint": "openbmb/MiniCPM-o-5_5"
+        },
+        {
+          "quant": "IQ2_XXS",
+          "size_gib": 10.3,
+          "active_gb": 1.15,
+          "quality_mult": 0.8,
+          "note": "estimated 2-bit MoE tier quantized from BF16 via sandrune quantize (16 GiB UMA fit alongside vision 1.03 GiB / audio 0.59 GiB / TTS 0.78 GiB encoders)",
+          "hf_hint": "openbmb/MiniCPM-o-5_5"
+        }
+      ],
+      "release_date": "2026-12-29",
+      "evidence": "estimated",
+      "min_free_mem_gib": {
+        "Q8_0": 36.37,
+        "Q4_K_M": 21.71,
+        "IQ3_XXS": 15.6,
+        "IQ2_XXS": 12.3
+      },
+      "expected_decode_tps": {
+        "apple_agx_m1": 24.0,
+        "apple_agx_m4": 38.0,
+        "amd_rdna2_steam_deck": 22.0,
+        "nvidia_turing_plus": 52.0,
+        "intel_gen9": 7.0,
         "cpu": 3.0
       }
     },

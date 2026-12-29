@@ -6,19 +6,22 @@ from __future__ import annotations
 import json
 import unittest
 
-import numpy as np
+try:
+    import numpy as np
+    from gdn_chunk_oracle import (  # noqa: E402
+        GDNInputs,
+        _solve_triangular_chunk,
+        compute_error_metrics,
+        gdn_chunked,
+        gdn_sequential_ref,
+        make_synthetic_inputs,
+        quantify_naive_reciprocal_threshold,
+    )
+except ImportError:
+    np = None  # type: ignore[assignment]
 
-from gdn_chunk_oracle import (  # noqa: E402
-    GDNInputs,
-    _solve_triangular_chunk,
-    compute_error_metrics,
-    gdn_chunked,
-    gdn_sequential_ref,
-    make_synthetic_inputs,
-    quantify_naive_reciprocal_threshold,
-)
 
-
+@unittest.skipIf(np is None, "numpy is required for gdn_chunk_oracle tests")
 class TestGDNChunkOracle(unittest.TestCase):
     def _assert_close(self, got, ref, tol=1e-12, msg=""):
         m = compute_error_metrics(got, ref)

@@ -296,5 +296,72 @@ class TestConversionPlanAndCLI(unittest.TestCase):
         self.assertEqual((src.count("json.dumps("), src.count("allow_nan=False")), (3, 3))
 
 
+class TestSpeculativeGatesTreeNodesAndSp09(unittest.TestCase):
+    def test_minicpmo55_dspark_and_selfforge12b_mtp_entries(self) -> None:
+        mc = dc.TARGET_MODELS["MiniCPM-o-5.5"]
+        self.assertEqual((mc.arch, mc.vocab_size), ("qwen35moe", 248168))
+        mc_entries = dc.catalog_entries_for("MiniCPM-o-5.5")
+        self.assertEqual([e.drafter_id for e in mc_entries], ["draft-dspark"])
+        self.assertIn("openbmb/MiniCPM-o-5_5-VL-only-DSpark", mc_entries[0].receipt)
+
+        sf = dc.TARGET_MODELS["SelfForge-12B-Dense"]
+        self.assertEqual((sf.arch, sf.vocab_size), ("gemma4", 262144))
+        sf_entries = dc.catalog_entries_for("SelfForge-12B-Dense")
+        self.assertEqual([e.drafter_id for e in sf_entries], ["draft-mtp"])
+        self.assertAlmostEqual(sf_entries[0].est_size_gib, 0.43, places=2)
+
+    def test_bandwidth_gate_lora_guard_tree_nodes_and_sp09(self) -> None:
+        for bw in (32.0, 60.0, 84.1):
+            p_moe = dc.plan_speculative_draft("Qwen4-35B-A3B", host_bw_gbs=bw, is_uma=True)
+            self.assertFalse(p_moe["enabled"])
+            self.assertFalse(p_moe["auto_recommend"])
+            self.assertEqual((p_moe["gate"], p_moe["flags"]), ("type1_bw_wall_below_100gbs", []))
+            p_loop = dc.plan_speculative_draft("inkling2_loop", host_bw_gbs=bw, is_uma=True)
+            self.assertFalse(p_loop["enabled"])
+            self.assertEqual(p_loop["gate"], "type1_bw_wall_below_100gbs")
+
+        p_exp = dc.plan_speculative_draft("Qwen4-35B-A3B", host_bw_gbs=60.0, is_uma=True, explicit_request=True, spec_type="draft-dflash2")
+        self.assertTrue(p_exp["enabled"])
+        self.assertIn("--spec-draft-tree-nodes", p_exp["flags"])
+
+        for bw in (120.0, 166.9, 247.12):
+            pm = dc.plan_speculative_draft("Qwen4-35B-A3B", host_bw_gbs=bw, is_uma=(bw < 200.0), spec_type="draft-dflash2")
+            self.assertTrue(pm["enabled"] and pm["auto_recommend"])
+            self.assertEqual((pm["n_max"], pm["p_min"], pm["tree_nodes"], pm["verify_tokens_bound"]), (3, 0.55, 4, 5))
+            fl = pm["flags"]
+            self.assertEqual(fl[fl.index("--spec-draft-n-max") + 1], "3")
+            self.assertEqual(fl[fl.index("--spec-draft-p-min") + 1], "0.55")
+            self.assertEqual(fl[fl.index("--spec-draft-tree-nodes") + 1], "4")
+
+        pd = dc.plan_speculative_draft("Qwen3-8B", host_bw_gbs=166.9, is_uma=True, spec_type="draft-dflash2")
+        self.assertTrue(pd["enabled"] and not pd["is_moe"])
+        self.assertEqual((pd["tree_nodes"], pd["verify_tokens_bound"]), (8, 9))
+        self.assertEqual(pd["flags"][pd["flags"].index("--spec-draft-tree-nodes") + 1], "8")
+        self.assertEqual(dc.plan_dflash2_tree_nodes("qwen4exp", host_bw_gbs=166.9), 4)
+        self.assertEqual(dc.plan_dflash2_tree_nodes("qwen3", host_bw_gbs=166.9), 8)
+        self.assertEqual(dc.plan_dflash2_tree_nodes("qwen4exp", host_bw_gbs=60.0), 0)
+
+        pl = dc.plan_speculative_draft("Qwen4-35B-A3B", host_bw_gbs=166.9, is_uma=True, spec_type="draft-dflash2", lora_active=True)
+        self.assertFalse(pl["enabled"])
+        self.assertTrue(pl["suppressed_lora_mismatch"])
+        self.assertEqual((pl["gate"], pl["flags"]), ("lora_drafter_mismatch", []))
+        self.assertTrue(any("9.9%" in a and "13.90 -> 7.84 tok/s" in a for a in pl["advisories"]))
+
+        pl_ok = dc.plan_speculative_draft(
+            "Qwen4-35B-A3B", host_bw_gbs=166.9, is_uma=True, spec_type="draft-dflash2",
+            lora_active=True, lora_adapted_drafter=True,
+        )
+        self.assertTrue(pl_ok["enabled"] and not pl_ok["suppressed_lora_mismatch"])
+
+        for vocab in (248168, 262144):
+            g = dc.build_sp09_vocab_guidance(vocab, spec_type="draft-mtp")
+            self.assertTrue(g["large_vocab"] and g["applies_to_drafter"])
+            self.assertEqual(
+                (g["recommended_draft_vocab_limit"], g["env_hint"], g["cli_flags"]),
+                (32768, "SANDRUNE_DRAFT_VOCAB_LIMIT=32768", ["--draft-vocab-limit", "32768"]),
+            )
+            self.assertGreater(g["head_traffic_savings_pct"], 86.0)
+
+
 if __name__ == "__main__":
     unittest.main()

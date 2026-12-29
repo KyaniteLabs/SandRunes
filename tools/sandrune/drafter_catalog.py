@@ -59,6 +59,22 @@ DEFAULT_OUT_QUANT = "q8_0"
 CONVERT_SCRIPT = "convert_hf_to_gguf.py"
 QUANTIZE_BIN = "./build-sandrune/bin/llama-quantize"
 
+SPEC_BW_TYPE1_WALL_GBS = 100.0
+SPEC_BW_AUTO_RECOMMEND_GBS = 120.0
+DFLASH2_TREE_NODES_MOE = 4
+DFLASH2_TREE_NODES_DENSE = 8
+LARGE_VOCAB_SP09_THRESHOLD = 128_000
+DEFAULT_SP09_DRAFT_VOCAB_LIMIT = 32_768
+SP09_DRAFT_VOCAB_FLOOR = 256
+MOE_TARGET_ARCHES: frozenset[str] = frozenset({
+    "moe", "qwen4exp", "qwen4moe", "qwen35moe", "afmoe", "minicpm5_moe",
+    "inkling2", "inkling2_loop", "lfm2moe", "nemotron_h_moe", "deepseek2",
+})
+FULL_VOCAB_SP09_FAMILIES: frozenset[str] = frozenset({
+    "draft-eagle3", "draft-dflash2", "draft-dspark", "draft-mtp",
+})
+LORA_BASE_DFLASH_FAMILIES: frozenset[str] = frozenset({"draft-dflash", "draft-dflash2"})
+
 _UNRESOLVED = "draft"
 _SHARD_SUFFIX_RE = re.compile(r"-\d{5}-of-\d{5}$", re.IGNORECASE)
 _QUANT_TOKEN_RE = re.compile(
@@ -134,10 +150,88 @@ def _sidecar_filename(target_model: str, spec_type: str, quant: str) -> str:
     return f"{_slug(target_model)}.{spec_type.removeprefix('draft-')}.{quant}.gguf"
 
 
-def _flags_for(spec_type: str, sidecar: str, n_max: int, vocab_cap: bool) -> tuple[str, ...]:
+def is_moe_target(target_arch: str, *, is_moe: bool | None = None) -> bool:
+    if is_moe is not None:
+        return bool(is_moe)
+    arch_norm = str(target_arch or "").strip().lower()
+    return arch_norm in MOE_TARGET_ARCHES or "moe" in arch_norm
+
+
+def plan_dflash2_tree_nodes(
+    target_arch: str,
+    *,
+    host_bw_gbs: float = 166.9,
+    is_moe: bool | None = None,
+    spec_type: str = "draft-dflash2",
+    explicit_request: bool = False,
+) -> int:
+    """Plan calibrated DFlash2 lattice tree node cap (#490 --spec-draft-tree-nodes)."""
+    bw = _pb.require_finite_float(host_bw_gbs, "host_bw_gbs", min_value=0.0, error_cls=DrafterCatalogError)
+    raw_st = str(spec_type or "").strip().lower()
+    norm_st = _DRAFTER_ALIASES.get(raw_st.removeprefix("draft-"), raw_st)
+    if norm_st != "draft-dflash2":
+        return 0
+    moe = is_moe_target(target_arch, is_moe=is_moe)
+    if moe:
+        if 0.0 < bw < SPEC_BW_TYPE1_WALL_GBS and not explicit_request:
+            return 0
+        return DFLASH2_TREE_NODES_MOE
+    if bw >= SPEC_BW_AUTO_RECOMMEND_GBS:
+        return DFLASH2_TREE_NODES_DENSE
+    return DFLASH2_TREE_NODES_MOE if explicit_request else 0
+
+
+def build_sp09_vocab_guidance(
+    vocab_size: int,
+    *,
+    spec_type: str | None = None,
+    draft_vocab_limit: int | None = None,
+) -> dict[str, Any]:
+    """Return SP-09 SANDRUNE_DRAFT_VOCAB_LIMIT guidance for large-vocab (>= 128K) targets."""
+    vocab = _pb.require_int(vocab_size, "vocab_size", min_value=0, error_cls=DrafterCatalogError)
+    raw_st = str(spec_type or "").strip().lower()
+    norm_st = _DRAFTER_ALIASES.get(raw_st.removeprefix("draft-"), raw_st) if raw_st else None
+    applies = norm_st is None or norm_st in FULL_VOCAB_SP09_FAMILIES
+    large_vocab = vocab >= LARGE_VOCAB_SP09_THRESHOLD
+    eff_limit: int | None = None
+    if draft_vocab_limit is not None:
+        lim = _pb.require_int(draft_vocab_limit, "draft_vocab_limit", min_value=SP09_DRAFT_VOCAB_FLOOR, error_cls=DrafterCatalogError)
+        if vocab == 0 or lim < vocab:
+            eff_limit = lim
+    elif large_vocab and applies and vocab > DEFAULT_SP09_DRAFT_VOCAB_LIMIT:
+        eff_limit = DEFAULT_SP09_DRAFT_VOCAB_LIMIT
+    frac = round(eff_limit / float(vocab), 4) if (eff_limit is not None and vocab > 0) else 1.0
+    savings_pct = round((1.0 - frac) * 100.0, 2) if eff_limit is not None else 0.0
+    advisory = ""
+    if large_vocab and applies:
+        cap_val = eff_limit if eff_limit is not None else DEFAULT_SP09_DRAFT_VOCAB_LIMIT
+        advisory = (
+            f"SP-09 large-vocab target (vocab={vocab}): set SANDRUNE_DRAFT_VOCAB_LIMIT={cap_val} "
+            f"(--draft-vocab-limit {cap_val}, floor {SP09_DRAFT_VOCAB_FLOOR}) on full-vocab drafters "
+            f"to cut draft LM-head traffic by {savings_pct:.1f}% once tokenizer frequency order is verified."
+        )
+    return {
+        "vocab_size": vocab,
+        "large_vocab": large_vocab,
+        "applies_to_drafter": applies,
+        "recommended_draft_vocab_limit": eff_limit,
+        "active_row_fraction": frac,
+        "head_traffic_savings_pct": savings_pct,
+        "env_hint": f"SANDRUNE_DRAFT_VOCAB_LIMIT={eff_limit}" if eff_limit is not None else None,
+        "cli_flags": ["--draft-vocab-limit", str(eff_limit)] if eff_limit is not None else [],
+        "advisory": advisory,
+    }
+
+
+def _flags_for(spec_type: str, sidecar: str, n_max: int, vocab_cap: bool, *, target_arch: str = "") -> tuple[str, ...]:
     flags = ["--draft-model", sidecar, "--spec-type", spec_type, "--spec-draft-n-max", str(n_max)]
     if spec_type in ("draft-dflash2", "draft-dspark", "draft-lilicorr"):
-        flags += ["--spec-draft-p-min", "0.35"]
+        p_min = "0.55" if (spec_type == "draft-dflash2" and target_arch and is_moe_target(target_arch)) else "0.35"
+        flags += ["--spec-draft-p-min", p_min]
+    if spec_type == "draft-dflash2" and target_arch:
+        tree_nodes = plan_dflash2_tree_nodes(target_arch, host_bw_gbs=166.9, spec_type=spec_type)
+        if tree_nodes > 0:
+            flags += ["--spec-draft-tree-nodes", str(tree_nodes)]
     if vocab_cap:
         flags += ["--draft-vocab-limit", "32768"]
     return tuple(flags)
@@ -157,7 +251,7 @@ def _build_entry(
         expected_accept_rate={"code": accept[0], "json": accept[1], "chat": accept[2]},
         recommended_n_max=recommended_n_max, supports_vocab_cap=supports_vocab_cap,
         draft_cost_ratio=DRAFT_COST_RATIO[drafter_id],
-        recommended_flags=_flags_for(drafter_id, sidecar, recommended_n_max, supports_vocab_cap),
+        recommended_flags=_flags_for(drafter_id, sidecar, recommended_n_max, supports_vocab_cap, target_arch=target.arch),
         sidecar_filename=sidecar, receipt=target.source,
     )
 
@@ -466,6 +560,7 @@ def estimate_drafter_fit(
     for nm, val in (("tokens_per_pass", tokens_per_pass), ("net_tps", net_tps), ("speedup", speedup), ("total_vram_gib", total_vram), ("vram_headroom_gib", vram_headroom)):
         if not math.isfinite(val):
             raise DrafterCatalogError(f"computed {nm} is non-finite: {val!r}")
+    sp09 = build_sp09_vocab_guidance(drafter_entry.target_vocab_size, spec_type=drafter_entry.drafter_id)
     return {
         "schema": SCHEMA, "drafter_id": drafter_entry.drafter_id, "target_model": drafter_entry.target_model,
         "task_class": task_class, "target_size_gib": tgt, "target_tps": tps, "vram_budget_gib": budget,
@@ -473,6 +568,246 @@ def estimate_drafter_fit(
         "fits": total_vram <= budget, "accept_rate": alpha, "n_max": n, "draft_cost_ratio": cost,
         "tokens_per_pass": tokens_per_pass, "net_tps": net_tps, "speedup": speedup,
         "recommended_flags": list(drafter_entry.recommended_flags),
+        "sp09_guidance": sp09,
+    }
+
+
+def _normalize_spec_family(spec_type: str | None, draft_model: str | Path | None = None) -> str | None:
+    if spec_type is not None:
+        raw = str(spec_type).strip().lower()
+        if not raw:
+            return None
+        mapped = _DRAFTER_ALIASES.get(raw.removeprefix("draft-"), raw)
+        if mapped not in DRAFTER_FAMILIES:
+            raise DrafterCatalogError(f"unknown spec_type {spec_type!r}; expected one of {DRAFTER_FAMILIES}")
+        return mapped
+    if draft_model is not None:
+        low = Path(str(draft_model)).stem.lower()
+        for tok in ("dflash2", "dflash", "dspark", "eagle3", "eagle", "lilicorr", "mtp", "simple"):
+            if re.search(rf"(?:^|[-._]){re.escape(tok)}(?:$|[-._])", low):
+                return _DRAFTER_ALIASES[tok]
+    return None
+
+
+def _match_target_for_policy(query: str) -> tuple[DrafterEntry | None, str, int]:
+    q = str(query or "").strip()
+    if not q:
+        raise DrafterCatalogError("target_model_or_arch must be a nonempty string")
+    low = Path(q).stem.lower() if q.lower().endswith(".gguf") else q.lower()
+    if "selfforge" in low and "35b" in low:
+        entries = catalog_entries_for("Qwen4-35B-A3B")
+    elif "selfforge" in low and "12b" in low:
+        entries = catalog_entries_for("SelfForge-12B-Dense")
+    elif "minicpm-o" in low or "minicpm_o" in low or "minicpmo" in low:
+        entries = catalog_entries_for("MiniCPM-o-5.5")
+    else:
+        entries = catalog_entries_for(low)
+        if not entries:
+            for tname in TARGET_MODELS:
+                if _slug(tname) in _slug(low):
+                    entries = catalog_entries_for(tname)
+                    if entries:
+                        break
+    if entries:
+        best = max(entries, key=lambda e: (e.expected_accept_rate["code"], e.drafter_id))
+        return best, best.target_arch, best.target_vocab_size
+    return None, low, 0
+
+
+def plan_speculative_draft(
+    target_model_or_arch: str,
+    *,
+    host_bw_gbs: float,
+    is_uma: bool = True,
+    is_moe: bool | None = None,
+    spec_type: str | None = None,
+    draft_model: str | Path | None = None,
+    task_class: str = "code",
+    lora_active: bool = False,
+    lora_adapted_drafter: bool = False,
+    explicit_request: bool = False,
+    vocab_size: int | None = None,
+    draft_vocab_limit: int | None = None,
+) -> dict[str, Any]:
+    """Bandwidth-aware speculative auto-gate, LoRA-mismatch guard, DFlash2 tree planner, and SP-09 guidance."""
+    bw = _pb.require_finite_float(host_bw_gbs, "host_bw_gbs", min_value=0.0, error_cls=DrafterCatalogError)
+    _pb.require_bool(is_uma, "is_uma", error_cls=DrafterCatalogError)
+    _pb.require_bool(lora_active, "lora_active", error_cls=DrafterCatalogError)
+    _pb.require_bool(lora_adapted_drafter, "lora_adapted_drafter", error_cls=DrafterCatalogError)
+    _pb.require_bool(explicit_request, "explicit_request", error_cls=DrafterCatalogError)
+    if task_class not in TASK_CLASSES:
+        raise DrafterCatalogError(f"task_class must be one of {TASK_CLASSES}, got {task_class!r}")
+
+    matched_entry, inferred_arch, inferred_vocab = _match_target_for_policy(target_model_or_arch)
+    if matched_entry is not None and spec_type is None:
+        matched_all = catalog_entries_for(matched_entry.target_model)
+        if matched_all:
+            matched_entry = best_entry_for(matched_entry.target_model, task_class)
+    moe = is_moe_target(inferred_arch, is_moe=is_moe)
+    eff_vocab = _pb.require_int(vocab_size, "vocab_size", min_value=0, error_cls=DrafterCatalogError) if vocab_size is not None else inferred_vocab
+    resolved_spec = _normalize_spec_family(spec_type, draft_model)
+    if resolved_spec is None:
+        resolved_spec = matched_entry.drafter_id if matched_entry is not None else "draft-dflash2"
+
+    sp09 = build_sp09_vocab_guidance(eff_vocab, spec_type=resolved_spec, draft_vocab_limit=draft_vocab_limit)
+    advisories: list[str] = []
+
+    if lora_active and not lora_adapted_drafter:
+        if resolved_spec in LORA_BASE_DFLASH_FAMILIES:
+            advisories.append(
+                f"LoRA mismatch guard: --lora is active with an unadapted base-model {resolved_spec} drafter "
+                "(proven on SelfForge-35B where draft acceptance fell to 9.9% and halved decode throughput "
+                "13.90 -> 7.84 tok/s); auto-enabling is suppressed unless a LoRA-adapted drafter is supplied "
+                "or --draft-model is requested explicitly."
+            )
+            if not explicit_request:
+                if sp09["advisory"]:
+                    advisories.append(sp09["advisory"])
+                return {
+                    "schema": SCHEMA,
+                    "target": target_model_or_arch,
+                    "target_arch": inferred_arch,
+                    "is_moe": moe,
+                    "host_bw_gbs": bw,
+                    "is_uma": is_uma,
+                    "spec_type": resolved_spec,
+                    "enabled": False,
+                    "auto_recommend": False,
+                    "suppressed_lora_mismatch": True,
+                    "gate": "lora_drafter_mismatch",
+                    "n_max": 0,
+                    "p_min": None,
+                    "tree_nodes": 0,
+                    "verify_tokens_bound": 1,
+                    "flags": [],
+                    "sp09_guidance": sp09,
+                    "advisories": advisories,
+                }
+        else:
+            advisories.append(
+                f"LoRA advisory: --lora is active with base drafter {resolved_spec}; validate draft acceptance "
+                "against the LoRA adapter before enabling in production."
+            )
+            if not explicit_request:
+                if sp09["advisory"]:
+                    advisories.append(sp09["advisory"])
+                return {
+                    "schema": SCHEMA,
+                    "target": target_model_or_arch,
+                    "target_arch": inferred_arch,
+                    "is_moe": moe,
+                    "host_bw_gbs": bw,
+                    "is_uma": is_uma,
+                    "spec_type": resolved_spec,
+                    "enabled": False,
+                    "auto_recommend": False,
+                    "suppressed_lora_mismatch": True,
+                    "gate": "lora_drafter_unvalidated",
+                    "n_max": 0,
+                    "p_min": None,
+                    "tree_nodes": 0,
+                    "verify_tokens_bound": 1,
+                    "flags": [],
+                    "sp09_guidance": sp09,
+                    "advisories": advisories,
+                }
+
+    if (moe or inferred_arch == "inkling2_loop") and is_uma and bw < SPEC_BW_TYPE1_WALL_GBS and not explicit_request:
+        advisories.append(
+            f"Bandwidth gate: host memory bandwidth {bw:.1f} GB/s < {SPEC_BW_TYPE1_WALL_GBS:.0f} GB/s UMA Type I wall "
+            "for MoE / inkling2_loop targets; keeping speculative drafter OFF by default."
+        )
+        return {
+            "schema": SCHEMA,
+            "target": target_model_or_arch,
+            "target_arch": inferred_arch,
+            "is_moe": moe,
+            "host_bw_gbs": bw,
+            "is_uma": is_uma,
+            "spec_type": resolved_spec,
+            "enabled": False,
+            "auto_recommend": False,
+            "suppressed_lora_mismatch": False,
+            "gate": "type1_bw_wall_below_100gbs",
+            "n_max": 0,
+            "p_min": None,
+            "tree_nodes": 0,
+            "verify_tokens_bound": 1,
+            "flags": [],
+            "sp09_guidance": sp09,
+            "advisories": advisories,
+        }
+
+    if bw < SPEC_BW_AUTO_RECOMMEND_GBS and not explicit_request:
+        advisories.append(
+            f"Bandwidth gate: host memory bandwidth {bw:.1f} GB/s < {SPEC_BW_AUTO_RECOMMEND_GBS:.0f} GB/s "
+            "auto-recommend threshold; speculative drafter remains opt-in."
+        )
+        return {
+            "schema": SCHEMA,
+            "target": target_model_or_arch,
+            "target_arch": inferred_arch,
+            "is_moe": moe,
+            "host_bw_gbs": bw,
+            "is_uma": is_uma,
+            "spec_type": resolved_spec,
+            "enabled": False,
+            "auto_recommend": False,
+            "suppressed_lora_mismatch": False,
+            "gate": "below_120gbs_auto_threshold",
+            "n_max": 0,
+            "p_min": None,
+            "tree_nodes": 0,
+            "verify_tokens_bound": 1,
+            "flags": [],
+            "sp09_guidance": sp09,
+            "advisories": advisories,
+        }
+
+    n_max = 3 if moe else (matched_entry.recommended_n_max if (matched_entry is not None and matched_entry.drafter_id == resolved_spec) else 6)
+    p_min: float | None = 0.55 if moe else (0.35 if resolved_spec in ("draft-dflash2", "draft-dspark", "draft-lilicorr") else None)
+    tree_nodes = plan_dflash2_tree_nodes(
+        inferred_arch, host_bw_gbs=bw, is_moe=moe, spec_type=resolved_spec, explicit_request=explicit_request,
+    )
+    verify_bound = (1 + tree_nodes) if tree_nodes > 0 else (1 + n_max)
+
+    sidecar_arg = (
+        str(draft_model)
+        if draft_model is not None
+        else (matched_entry.sidecar_filename if (matched_entry is not None and matched_entry.drafter_id == resolved_spec) else None)
+    )
+    flags: list[str] = []
+    if sidecar_arg is not None:
+        flags.extend(["--draft-model", sidecar_arg])
+    flags.extend(["--spec-type", resolved_spec, "--spec-draft-n-max", str(n_max)])
+    if p_min is not None:
+        flags.extend(["--spec-draft-p-min", f"{p_min:g}"])
+    if tree_nodes > 0:
+        flags.extend(["--spec-draft-tree-nodes", str(tree_nodes)])
+    if sp09["recommended_draft_vocab_limit"] is not None and resolved_spec in VOCAB_CAP_FAMILIES:
+        flags.extend(["--draft-vocab-limit", str(sp09["recommended_draft_vocab_limit"])])
+    if sp09["advisory"]:
+        advisories.append(sp09["advisory"])
+
+    return {
+        "schema": SCHEMA,
+        "target": target_model_or_arch,
+        "target_arch": inferred_arch,
+        "is_moe": moe,
+        "host_bw_gbs": bw,
+        "is_uma": is_uma,
+        "spec_type": resolved_spec,
+        "enabled": True,
+        "auto_recommend": bw >= SPEC_BW_AUTO_RECOMMEND_GBS and not explicit_request,
+        "suppressed_lora_mismatch": False,
+        "gate": "explicit_override" if explicit_request else "auto_recommended_ge_120gbs",
+        "n_max": n_max,
+        "p_min": p_min,
+        "tree_nodes": tree_nodes,
+        "verify_tokens_bound": verify_bound,
+        "flags": flags,
+        "sp09_guidance": sp09,
+        "advisories": advisories,
     }
 
 
