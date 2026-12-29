@@ -339,11 +339,16 @@ jobs:
               runner_loads[b] += weight
 
           my_units = runner_buckets[shard_idx]
-          # Build small work-stealing batches: class-level hooks run solo; methods pack 4 per batch.
+          # Build small work-stealing batches: class-level hooks and heavy compute modules run solo; fast methods pack 4 per batch.
+          heavy_mods = (
+              "tools.sandrune.evolve.test_evolve_v2.",
+              "tools.sandrune.evolve.test_evolve.",
+              "tools.sandrune.design_space.test_design_space.",
+          )
           batches = []
           buf = []
           for _weight, is_cls, uid in my_units:
-              if is_cls:
+              if is_cls or uid.startswith(heavy_mods):
                   batches.append([uid])
               else:
                   buf.append(uid)
@@ -480,7 +485,7 @@ jobs:
   cpp-sanitizers:
     needs: changes
     if: github.event_name == 'push' || needs.changes.outputs.cpp == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'blacksmith-8vcpu-ubuntu-2404' || 'ubuntu-latest' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

@@ -194,7 +194,7 @@ jobs:
     name: CUDA compile guard (sm_75, compile only)
     needs: changes
     if: needs.changes.outputs.ggml == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'blacksmith-8vcpu-ubuntu-2404' || 'ubuntu-24.04' }}
     timeout-minutes: 60
     container:
       image: nvidia/cuda:12.6.3-devel-ubuntu24.04
@@ -208,26 +208,42 @@ jobs:
         run: |
           set -euo pipefail
           apt-get update
-          apt-get install -y --no-install-recommends cmake ninja-build build-essential pkg-config git ca-certificates
+          apt-get install -y --no-install-recommends cmake ninja-build build-essential ccache pkg-config git ca-certificates
+
+      - name: Restore ccache (cuda-sm75)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ github.workspace }}/.ccache-cuda
+          key: ccache-cuda-sm75-${{ runner.os }}-v1-${{ hashFiles('CMakeLists.txt', 'ggml/CMakeLists.txt', 'ggml/src/ggml-cuda/CMakeLists.txt', 'ggml/src/ggml-cuda/**/*.cu', 'ggml/src/ggml-cuda/**/*.cuh') }}
+          restore-keys: ccache-cuda-sm75-${{ runner.os }}-v1-
 
       - name: Compile the CUDA backend and the op tests
+        env:
+          CCACHE_DIR: ${{ github.workspace }}/.ccache-cuda
+          CCACHE_MAXSIZE: 2G
+          CCACHE_SLOPPINESS: include_file_ctime,include_file_mtime
         run: |
           set -euo pipefail
+          mkdir -p "$CCACHE_DIR"
+          ccache --set-config compiler_check=content
+          ccache -s || true
           # Expose the libcuda stub for link-time resolution only, as the release build does.
           ln -sf /usr/local/cuda/lib64/stubs/libcuda.so /usr/local/cuda/lib64/stubs/libcuda.so.1
           cmake -B build-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DGGML_NATIVE=OFF -DGGML_CUDA=ON -DGGML_CUDA_NCCL=OFF -DGGML_RPC=OFF -DBUILD_SHARED_LIBS=ON \
             -DCMAKE_CUDA_ARCHITECTURES=75 \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache \
             -DCMAKE_EXE_LINKER_FLAGS="-Wl,-rpath-link,/usr/local/cuda/lib64/stubs" \
             -DCMAKE_SHARED_LINKER_FLAGS="-Wl,-rpath-link,/usr/local/cuda/lib64/stubs" \
             -DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_EXAMPLES=OFF
           cmake --build build-cuda -j "$(nproc)" --target test-backend-ops
+          ccache -s || true
 
   hip-compile:
     name: HIP compile guard (gfx1030, compile only)
     needs: changes
     if: needs.changes.outputs.ggml == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'blacksmith-8vcpu-ubuntu-2404' || 'ubuntu-24.04' }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -241,7 +257,17 @@ jobs:
           printf 'Package: *\nPin: release o=repo.radeon.com\nPin-Priority: 600\n' | sudo tee /etc/apt/preferences.d/rocm-pin-600 >/dev/null
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            rocm-core rocm-device-libs rocm-llvm hip-dev hipblas-dev rocblas-dev rocm-cmake cmake ninja-build pkg-config
+            rocm-core rocm-device-libs rocm-llvm hip-dev hipblas-dev rocblas-dev rocm-cmake cmake ninja-build ccache pkg-config
+          ccache --set-config cache_dir="$HOME/.cache/ccache"
+          ccache --set-config max_size=2G
+          ccache --set-config compiler_check=content
+
+      - name: Restore ccache (hip-gfx1030)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ccache
+          key: ccache-hip-gfx1030-${{ runner.os }}-v1-${{ hashFiles('CMakeLists.txt', 'ggml/CMakeLists.txt', 'ggml/src/ggml-cuda/CMakeLists.txt', 'ggml/src/ggml-cuda/**/*.cu', 'ggml/src/ggml-cuda/**/*.cuh') }}
+          restore-keys: ccache-hip-gfx1030-${{ runner.os }}-v1-
 
       - name: Compile the HIP backend and the op tests
         run: |
@@ -255,18 +281,20 @@ jobs:
           export HIP_PATH="${ROCM_ROOT}"
           cmake -B build-hip -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DGGML_NATIVE=OFF -DCMAKE_HIP_COMPILER="${HIP_CLANG}" \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_HIP_COMPILER_LAUNCHER=ccache \
             -DROCM_PATH="${ROCM_ROOT}" \
             -DCMAKE_PREFIX_PATH="${ROCM_ROOT}" \
             -DGGML_HIP=ON -DGGML_HIP_RCCL=OFF -DGGML_VULKAN=OFF -DGGML_RPC=OFF -DBUILD_SHARED_LIBS=ON \
             -DAMDGPU_TARGETS="gfx1030" \
             -DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_EXAMPLES=OFF
           cmake --build build-hip -j "$(nproc)" --target test-backend-ops
+          ccache -s || true
 
   x86-cpu-variants:
     name: x86 CPU kernel variants (every dispatch variant built, host variant tested)
     needs: changes
     if: needs.changes.outputs.ggml == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'blacksmith-8vcpu-ubuntu-2404' || 'ubuntu-24.04' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -330,7 +358,7 @@ jobs:
     name: Clang Linux build and CPU op tests
     needs: changes
     if: needs.changes.outputs.ggml == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'blacksmith-8vcpu-ubuntu-2404' || 'ubuntu-24.04' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
