@@ -113,7 +113,7 @@ jobs:
     env:
       RELEASE_TAG: ${{ needs.resolve-oci-publish.outputs.tag }}
       RELEASE_SOURCE_SHA: ${{ needs.resolve-oci-publish.outputs.source_sha }}
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ (matrix.target == 'cuda' || matrix.target == 'rocm') && 'blacksmith-16vcpu-ubuntu-2404' || 'blacksmith-8vcpu-ubuntu-2404' }}
     timeout-minutes: 180
     permissions:
       contents: read
@@ -123,15 +123,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - target: cpu
-            runner: blacksmith-8vcpu-ubuntu-2404
-          - target: vulkan
-            runner: blacksmith-8vcpu-ubuntu-2404
-          - target: cuda
-            runner: blacksmith-16vcpu-ubuntu-2404
-          - target: rocm
-            runner: blacksmith-16vcpu-ubuntu-2404
+        target: [cpu, vulkan, cuda, rocm]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

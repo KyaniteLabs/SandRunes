@@ -147,7 +147,7 @@ class TestIOSWorkflowAndContracts(unittest.TestCase):
         wf = IOS_WORKFLOW.read_text(encoding="utf-8")
         self.assertRegex(wf, r"(?m)^permissions:\s*\n\s+contents:\s*read\b")
         self.assertNotIn("write-all", wf)
-        self.assertIn("runs-on: macos-15", wf)
+        self.assertRegex(wf, r"(?m)^\s*runs-on:.*macos-15\b")
         self.assertIn("bash -euo pipefail", wf)
         uses = re.findall(r"^\s*uses:\s*([^\s#]+)", wf, re.M)
         self.assertGreaterEqual(len(uses), 2)
