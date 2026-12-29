@@ -53,7 +53,7 @@ jobs:
           /tmp/sr-wheel-venv/bin/sandrunes --help >/dev/null
           /tmp/sr-wheel-venv/bin/sandrunes receipt --json >/dev/null
           /tmp/sr-wheel-venv/bin/sandrunes recipes --json >/dev/null
-          /tmp/sr-wheel-venv/bin/sandrunes-bootstrap manifest --version v0.10.3 >/dev/null
+          /tmp/sr-wheel-venv/bin/sandrunes-bootstrap manifest >/dev/null
           /tmp/sr-wheel-venv/bin/sandrunes-bootstrap --backend cuda --os linux --arch x86_64 --dry-run --json | grep -F "linux-x86_64-cuda"
           echo "WHEEL_SMOKE_OK"
 
