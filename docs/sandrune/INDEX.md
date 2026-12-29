@@ -69,7 +69,7 @@ Canonical documentation, driver RFC patches, `SandRunes-Evolve` kernel search, m
 
 ## Historical Cross-Vendor Highlights (`v0.8.0` Receipts)
 
-> Note: Entries below record archived `v0.8.0` baseline runs (`08f1c76`). See [`BENCHMARKS.md`](../../BENCHMARKS.md) for current `v0.10.x` measurements.
+> Note: Entries below record archived `v0.8.0` baseline runs (`08f1c76`). See [`BENCHMARKS.md`](../../BENCHMARKS.md) for current `v1.0.0` measurements.
 
 - **Apple Silicon Linux (M1 Pro Honeykrisp, `08f1c76`):** `1,360/1,360` `MUL_MAT_ID` PASS; `Qwen3-4B Q4_K_M` `pp512` `161.1` (Stock Mesa) -> `217.3 t/s` (`+34.8%` `v0.8.0` stock Mesa scalar) -> `390.4 t/s` (`2.42x` `0x6f`), `tg64` `26.2 -> 31.0 t/s` (`+18.4%`); `MiniCPM5-15B IQ4_XS` `414.8 t/s` `pp512` (`2.17x`) / `32.7 t/s` `tg64`; `LFM2.5-24B-A2B Q3_K` `347.9 t/s` `pp512` (`2.12x`) / `32.6 t/s` `tg64` (`+20.0%`); `Qwen4-35B-A3B IQ2_XXS` `231.5 t/s` `pp512` (`2.03x`) / `20.2 t/s` `tg64` (`+42.4%`); `Bonsai-27B Q1_0` `62.0 t/s` `pp512` (`+32.8%`) / `16.8 t/s` `tg64`.
 - **Apple Silicon macOS (M4 Air 24G & M4 Mac Mini 16G Metal `Apple9`):** `9,786/9,786` (`MUL_MAT` + `MUL_MAT_ID` + `FLASH_ATTN_EXT`) PASS on both machines; `Q3_K` `n=1` decode `+67.1%` (`510.3 -> 305.3 us`); quantized-KV FlashAttention decode `+77.3%` (`q4_0 kv=2048 nb=4`) / `+52.9%` (`q4_0 kv=4096 nb=4`) / `+29.9%` (`q8_0 kv=4096 nb=4`); `Qwen4-35B-A3B IQ3_XXS` `+11.8% pp512` (`224.0 -> 250.5 t/s`); `Bonsai-27B Q1_0` `69.0 pp512 / 20.3 tg64` on M4 Mac Mini.

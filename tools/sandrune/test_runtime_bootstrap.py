@@ -200,6 +200,57 @@ class TestRuntimeBootstrap(unittest.TestCase):
         for expected in ("sandrunes", "sandrune", "sandrunes-tui", "sandrune-tui", "sandrunes-bootstrap"):
             self.assertIn(expected, proj["scripts"])
 
+    def test_pypi_setup_stages_repo_and_sdist_payload(self) -> None:
+        import importlib.util
+        import pathlib
+        import sys
+        import types
+
+        setup_path = _ts.REPO_ROOT / "packaging/pypi/setup.py"
+        spec = importlib.util.spec_from_file_location("sandrunes_pypi_setup", setup_path)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        stub_mods: dict[str, types.ModuleType] = {}
+        if importlib.util.find_spec("setuptools") is None:
+            st = types.ModuleType("setuptools")
+            st.setup = lambda **kw: None
+            st_cmd = types.ModuleType("setuptools.command")
+            st_bp = types.ModuleType("setuptools.command.build_py")
+            st_bp.build_py = type("build_py", (), {})
+            st_sd = types.ModuleType("setuptools.command.sdist")
+            st_sd.sdist = type("sdist", (), {})
+            stub_mods = {
+                "setuptools": st,
+                "setuptools.command": st_cmd,
+                "setuptools.command.build_py": st_bp,
+                "setuptools.command.sdist": st_sd,
+            }
+        with mock.patch.dict(sys.modules, stub_mods):
+            spec.loader.exec_module(mod)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            # 1. Stage from repo checkout (simulating sdist.make_release_tree).
+            sdist_root = root / "sdist_extract"
+            sdist_root.mkdir()
+            mod._stage_sandrunes_pkg(sdist_root / "sandrunes_pkg")
+            self.assertTrue((sdist_root / "sandrunes_pkg/LICENSE").is_file())
+            self.assertTrue((sdist_root / "sandrunes_pkg/tools/sandrune/sandrune").is_file())
+            self.assertTrue((sdist_root / "sandrunes_pkg/tools/sandrune/ui_assets/index.html").is_file())
+            staged_files = [
+                p.relative_to(sdist_root).as_posix()
+                for p in (sdist_root / "sandrunes_pkg").rglob("*")
+                if p.is_file()
+            ]
+            self.assertFalse([p for p in staged_files if "/test_" in p or p.startswith("test_")])
+
+            # 2. Re-stage from extracted sdist (simulating `python -m build` build_py in /tmp).
+            build_lib = root / "build_lib"
+            with mock.patch.object(mod, "HERE", sdist_root):
+                mod._stage_sandrunes_pkg(build_lib / "sandrunes_pkg")
+            self.assertTrue((build_lib / "sandrunes_pkg/tools/sandrune/runtime_bootstrap.py").is_file())
+            self.assertTrue((build_lib / "sandrunes_pkg/tools/sandrune/sandrune").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()
