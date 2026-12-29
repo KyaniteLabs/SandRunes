@@ -718,9 +718,11 @@ class TestRoutingTopkLab(unittest.TestCase):
 
 class TestMatrixMeceAndArtifactReproducibility(unittest.TestCase):
     def test_committed_artifacts_match_byte_for_byte(self) -> None:
-        ok, errs = matrix.verify_artifacts(matrix.DEFAULT_DIR)
+        fresh_receipt = matrix.build_wave1_receipt()
+        ok, errs = matrix.verify_artifacts(matrix.DEFAULT_DIR, expected_receipt=fresh_receipt)
         self.assertTrue(ok, f"Committed artifact verification failed: {errs}")
-        self.assertEqual(matrix.main(["--verify-only"]), 0)
+        with mock.patch.object(matrix, "build_wave1_receipt", side_effect=lambda: copy.deepcopy(fresh_receipt)):
+            self.assertEqual(matrix.main(["--verify-only"]), 0)
 
     def test_mece_composition_and_catalan_correction_invariants(self) -> None:
         receipt = json.loads((matrix.DEFAULT_DIR / matrix.RECEIPT_FILENAME).read_text(encoding="ascii"))
@@ -771,47 +773,50 @@ class TestMatrixMeceAndArtifactReproducibility(unittest.TestCase):
                 self.assertEqual(cmat[pa][pb]["rationale"], cmat[pb][pa]["rationale"])
 
     def test_tamper_crlf_digest_auth_and_atomic_write_p2_08_09_10(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_dir = Path(tmp)
-            rc = matrix.main(["--write-artifacts", "--out-dir", str(tmp_dir)])
-            self.assertEqual(rc, 0)
-            self.assertEqual(matrix.main(["--verify-only", "--out-dir", str(tmp_dir)]), 0)
+        # Compute Wave 1 receipt once; reuse deterministic payload across 8 tamper/recovery checks.
+        cached_receipt = matrix.build_wave1_receipt()
+        with mock.patch.object(matrix, "build_wave1_receipt", side_effect=lambda: copy.deepcopy(cached_receipt)):
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_dir = Path(tmp)
+                rc = matrix.main(["--write-artifacts", "--out-dir", str(tmp_dir)])
+                self.assertEqual(rc, 0)
+                self.assertEqual(matrix.main(["--verify-only", "--out-dir", str(tmp_dir)]), 0)
 
-            # P2-10: no leftover temp files in out_dir
-            leftovers = [p for p in tmp_dir.iterdir() if ".tmp." in p.name]
-            self.assertEqual(leftovers, [])
+                # P2-10: no leftover temp files in out_dir
+                leftovers = [p for p in tmp_dir.iterdir() if ".tmp." in p.name]
+                self.assertEqual(leftovers, [])
 
-            # P2-08: CRLF \r\n tampering must fail closed under byte-exact verify_artifacts
-            r_path = tmp_dir / matrix.RECEIPT_FILENAME
-            orig_bytes = r_path.read_bytes()
-            r_path.write_bytes(orig_bytes.replace(b"\n", b"\r\n"))
-            ok, errs = matrix.verify_artifacts(tmp_dir)
-            self.assertFalse(ok)
-            self.assertTrue(any(matrix.RECEIPT_FILENAME in e for e in errs))
-            self.assertEqual(matrix.main(["--verify-only", "--out-dir", str(tmp_dir)]), 1)
-            r_path.write_bytes(orig_bytes)
+                # P2-08: CRLF \r\n tampering must fail closed under byte-exact verify_artifacts
+                r_path = tmp_dir / matrix.RECEIPT_FILENAME
+                orig_bytes = r_path.read_bytes()
+                r_path.write_bytes(orig_bytes.replace(b"\n", b"\r\n"))
+                ok, errs = matrix.verify_artifacts(tmp_dir)
+                self.assertFalse(ok)
+                self.assertTrue(any(matrix.RECEIPT_FILENAME in e for e in errs))
+                self.assertEqual(matrix.main(["--verify-only", "--out-dir", str(tmp_dir)]), 1)
+                r_path.write_bytes(orig_bytes)
 
-            # Also test CRLF tampering on design_space_matrix.json
-            m_path = tmp_dir / matrix.MATRIX_FILENAME
-            m_orig = m_path.read_bytes()
-            m_path.write_bytes(m_orig.replace(b"\n", b"\r\n"))
-            self.assertEqual(matrix.main(["--verify-only", "--out-dir", str(tmp_dir)]), 1)
-            m_path.write_bytes(m_orig)
+                # Also test CRLF tampering on design_space_matrix.json
+                m_path = tmp_dir / matrix.MATRIX_FILENAME
+                m_orig = m_path.read_bytes()
+                m_path.write_bytes(m_orig.replace(b"\n", b"\r\n"))
+                self.assertEqual(matrix.main(["--verify-only", "--out-dir", str(tmp_dir)]), 1)
+                m_path.write_bytes(m_orig)
 
-            # P2-10: per-file replacement cleans up temp file if os.replace fails
-            with mock.patch("tools.sandrune.sandrune_common.os.replace", side_effect=OSError("disk full")):
-                with self.assertRaises(OSError):
-                    matrix._atomic_write_ascii(tmp_dir / "atomic_fail.json", "{}\n")
-            self.assertEqual([p for p in tmp_dir.iterdir() if ".tmp" in p.name], [])
+                # P2-10: per-file replacement cleans up temp file if os.replace fails
+                with mock.patch("tools.sandrune.sandrune_common.os.replace", side_effect=OSError("disk full")):
+                    with self.assertRaises(OSError):
+                        matrix._atomic_write_ascii(tmp_dir / "atomic_fail.json", "{}\n")
+                self.assertEqual([p for p in tmp_dir.iterdir() if ".tmp" in p.name], [])
 
-            # P2-10: crash between receipt and matrix write leaves detectable pair mismatch;
-            # verify_artifacts() fails closed and --write-artifacts recovers cleanly.
-            m_path.write_text('{"wave1_receipt_sha256": "stale"}\n', encoding="ascii")
-            ok_pair, pair_errs = matrix.verify_artifacts(tmp_dir)
-            self.assertFalse(ok_pair)
-            self.assertTrue(any(matrix.MATRIX_FILENAME in e for e in pair_errs))
-            self.assertEqual(matrix.main(["--write-artifacts", "--out-dir", str(tmp_dir)]), 0)
-            self.assertEqual(matrix.main(["--verify-only", "--out-dir", str(tmp_dir)]), 0)
+                # P2-10: crash between receipt and matrix write leaves detectable pair mismatch;
+                # verify_artifacts() fails closed and --write-artifacts recovers cleanly.
+                m_path.write_text('{"wave1_receipt_sha256": "stale"}\n', encoding="ascii")
+                ok_pair, pair_errs = matrix.verify_artifacts(tmp_dir)
+                self.assertFalse(ok_pair)
+                self.assertTrue(any(matrix.MATRIX_FILENAME in e for e in pair_errs))
+                self.assertEqual(matrix.main(["--write-artifacts", "--out-dir", str(tmp_dir)]), 0)
+                self.assertEqual(matrix.main(["--verify-only", "--out-dir", str(tmp_dir)]), 0)
 
         # P2-09: tampered payload_sha256 or body in receipt rejected by build_design_space_matrix
         receipt = json.loads((matrix.DEFAULT_DIR / matrix.RECEIPT_FILENAME).read_text(encoding="ascii"))

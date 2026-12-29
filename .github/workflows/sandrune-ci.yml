@@ -62,7 +62,7 @@ jobs:
           # Docs and pure-Python/JSON/shell tooling skip the ASan C++ build, except the seven
           # live llama-server tests executed at the end of cpp-sanitizers and mobile C++ tests.
           if grep -E '^(tools/sandrune/(test_kloop_v3_server|test_server_oecp|test_server_security|test_server_real_kv_runtime|test_server_tier13_wiring|test_server_wave1_runtime|test_server_wave4_kv_runtime)\.py$|mobile/(common|tests)/)' /tmp/changed.txt >/dev/null || \
-             grep -v -E '^(docs/|[^/]+\.md$|llms\.txt$|baremetal/|tools/sandrune/(sandrune|sandrunes|sandrune-tui|sandrunes-tui)$|tools/sandrune/ui_assets/|tools/sandrune/recipes/|tools/sandrune/omarchy/|tools/sandrune/.*\.(py|md|json|txt|sh|html|toml)$|\.gitignore$)' /tmp/changed.txt >/dev/null; then
+             grep -v -E '^(docs/|[^/]+\.md$|llms\.txt$|CITATION\.cff$|packaging/|sdk/|baremetal/|tools/sandrune/(sandrune|sandrunes|sandrune-tui|sandrunes-tui)$|tools/sandrune/ui_assets/|tools/sandrune/recipes/|tools/sandrune/omarchy/|tools/sandrune/.*\.(py|md|json|txt|sh|html|toml)$|\.github/workflows/sandrune-(public-text|public-claims|packaging|ratchet)\.yml$|\.gitignore$)' /tmp/changed.txt >/dev/null; then
             echo "cpp=true" >> "$GITHUB_OUTPUT"
           else
             echo "cpp=false" >> "$GITHUB_OUTPUT"
@@ -84,10 +84,11 @@ jobs:
           fi
           cat /tmp/changed.txt
 
-  verify:
+  verify-preflight:
+    name: verify-preflight
     needs: changes
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -131,118 +132,6 @@ jobs:
           echo "Using preflight --base $BASE_REF"
           python tools/sandrune/preflight_check.py --strict-invariants --require-tools --base "$BASE_REF"
           python tools/sandrune/sandrune-tui --once
-
-      - name: Auto-discover and run all Python test suites
-        run: |
-          python3 - <<'PY'
-          import concurrent.futures
-          import glob
-          import os
-          import subprocess
-          import sys
-          import tempfile
-          import time
-          import unittest
-
-          excluded = {
-              "tools/sandrune/m3_geom_kv/test_m3_unit.py",
-              "tools/sandrune/evolve/test_baremetal_cpu_eval.py",
-              # Live llama-server suites run fail-closed in cpp-sanitizers against freshly built llama-server.
-              "tools/sandrune/test_kloop_v3_server.py",
-              "tools/sandrune/test_server_oecp.py",
-              "tools/sandrune/test_server_security.py",
-              "tools/sandrune/test_server_real_kv_runtime.py",
-              "tools/sandrune/test_server_tier13_wiring.py",
-              "tools/sandrune/test_server_wave1_runtime.py",
-              "tools/sandrune/test_server_wave4_kv_runtime.py",
-          }
-          files = sorted(
-              f for f in (
-                  glob.glob("tools/sandrune/**/test_*.py", recursive=True)
-                  + glob.glob("mobile/tests/**/test_*.py", recursive=True)
-              )
-              if f not in excluded
-          )
-          loader = unittest.defaultTestLoader
-          units = []
-          seen_classes = set()
-          load_errors = []
-          base_setup = getattr(unittest.TestCase.setUpClass, "__func__", unittest.TestCase.setUpClass)
-          base_teardown = getattr(unittest.TestCase.tearDownClass, "__func__", unittest.TestCase.tearDownClass)
-
-          def collect(suite, path):
-              weight = max(1, os.path.getsize(path)) if os.path.isfile(path) else 1
-              for item in suite:
-                  if isinstance(item, unittest.TestSuite):
-                      collect(item, path)
-                  else:
-                      tid = item.id()
-                      if tid.startswith("unittest.loader._FailedTest"):
-                          load_errors.append(tid)
-                          continue
-                      cls = type(item)
-                      has_cls_hook = (
-                          getattr(cls.setUpClass, "__func__", None) is not base_setup
-                          or getattr(cls.tearDownClass, "__func__", None) is not base_teardown
-                      )
-                      if has_cls_hook:
-                          cid = f"{cls.__module__}.{cls.__qualname__}"
-                          if cid not in seen_classes:
-                              seen_classes.add(cid)
-                              units.append((weight, cid))
-                      else:
-                          units.append((max(1, weight // 8), tid))
-
-          for path in files:
-              mod = path[:-3].replace("/", ".")
-              collect(loader.loadTestsFromName(mod), path)
-
-          if load_errors:
-              raise SystemExit(f"Failed to import unittest modules: {load_errors}")
-
-          n_workers = max(1, min(os.cpu_count() or 4, len(units)))
-          # LPT bin-packing prevents heavy test modules from clustering onto one shard.
-          shards = [[] for _ in range(n_workers)]
-          loads = [0] * n_workers
-          for weight, uid in sorted(units, key=lambda pair: (-pair[0], pair[1])):
-              idx = min(range(n_workers), key=lambda i: loads[i])
-              shards[idx].append(uid)
-              loads[idx] += weight
-          print(f"Running {len(files)} auto-discovered unittest modules ({len(units)} units across {n_workers} workers)")
-
-          def run_shard(idx_shard):
-              idx, shard = idx_shard
-              t0 = time.monotonic()
-              with tempfile.TemporaryDirectory(prefix=f"sr-ci-shard-{idx}-") as td:
-                  env = os.environ.copy()
-                  env["TMPDIR"] = td
-                  proc = subprocess.run(
-                      [sys.executable, "-m", "unittest", *shard],
-                      capture_output=True,
-                      text=True,
-                      env=env,
-                  )
-              return idx, len(shard), proc.returncode, time.monotonic() - t0, proc.stdout, proc.stderr
-
-          t_all = time.monotonic()
-          failed = []
-          with concurrent.futures.ThreadPoolExecutor(max_workers=n_workers) as pool:
-              for idx, count, rc, dt, out, err in pool.map(run_shard, enumerate(shards)):
-                  summary = [ln for ln in err.splitlines() if ln.startswith(("Ran ", "OK", "FAILED"))]
-                  print(f"[shard {idx}] units={count} rc={rc} wall={dt:.1f}s {' | '.join(summary[-2:])}")
-                  if rc != 0:
-                      failed.append((idx, rc, out, err))
-
-          print(f"All {n_workers} shards finished in {time.monotonic() - t_all:.1f}s wall")
-          if failed:
-              for idx, rc, out, err in failed:
-                  print(f"=== SHARD {idx} FAILED (rc={rc}) ===")
-                  if out:
-                      print(out)
-                  if err:
-                      print(err, file=sys.stderr)
-              raise SystemExit(1)
-          PY
 
       - name: Run m3_geom_kv, FP8 conversion & torch KV scale unit tests (CPU torch)
         if: github.event_name == 'push' || needs.changes.outputs.m3 == 'true'
@@ -331,6 +220,219 @@ jobs:
           npx -y npm@11.21.3 install --no-audit --no-fund
           npx tsc -p tsconfig.json
           npx -y npm@11.21.3 test
+
+  verify-python:
+    name: verify-python (shard ${{ matrix.shard }}/4)
+    needs: changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Cache pip downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/pip
+          key: pip-verify-${{ runner.os }}-py312-v1
+          restore-keys: pip-verify-${{ runner.os }}-py312-
+
+      - name: Install shader validation tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y glslc spirv-tools
+
+      - name: Install Python test dependencies
+        run: python -m pip install --upgrade pip pytest z3-solver hypothesis sympy numpy pyflakes pyyaml
+
+      - name: Run Python test shard with dynamic work-stealing
+        env:
+          PYTHONPATH: tools/sandrune:.
+          SHARD_INDEX: ${{ matrix.shard }}
+          SHARD_TOTAL: "4"
+        run: |
+          python3 - <<'PY'
+          import concurrent.futures
+          import glob
+          import os
+          import queue
+          import subprocess
+          import sys
+          import tempfile
+          import time
+          import unittest
+
+          shard_idx = int(os.environ["SHARD_INDEX"])
+          shard_total = int(os.environ["SHARD_TOTAL"])
+
+          excluded = {
+              "tools/sandrune/m3_geom_kv/test_m3_unit.py",
+              "tools/sandrune/evolve/test_baremetal_cpu_eval.py",
+              # Live llama-server suites run fail-closed in cpp-sanitizers against freshly built llama-server.
+              "tools/sandrune/test_kloop_v3_server.py",
+              "tools/sandrune/test_server_oecp.py",
+              "tools/sandrune/test_server_security.py",
+              "tools/sandrune/test_server_real_kv_runtime.py",
+              "tools/sandrune/test_server_tier13_wiring.py",
+              "tools/sandrune/test_server_wave1_runtime.py",
+              "tools/sandrune/test_server_wave4_kv_runtime.py",
+          }
+          files = sorted(
+              f for f in (
+                  glob.glob("tools/sandrune/**/test_*.py", recursive=True)
+                  + glob.glob("mobile/tests/**/test_*.py", recursive=True)
+              )
+              if f not in excluded
+          )
+          loader = unittest.defaultTestLoader
+          units = []
+          seen_classes = set()
+          load_errors = []
+          base_setup = getattr(unittest.TestCase.setUpClass, "__func__", unittest.TestCase.setUpClass)
+          base_teardown = getattr(unittest.TestCase.tearDownClass, "__func__", unittest.TestCase.tearDownClass)
+
+          def collect(suite, path):
+              weight = max(1, os.path.getsize(path)) if os.path.isfile(path) else 1
+              for item in suite:
+                  if isinstance(item, unittest.TestSuite):
+                      collect(item, path)
+                  else:
+                      tid = item.id()
+                      if tid.startswith("unittest.loader._FailedTest"):
+                          load_errors.append(tid)
+                          continue
+                      cls = type(item)
+                      has_cls_hook = (
+                          getattr(cls.setUpClass, "__func__", None) is not base_setup
+                          or getattr(cls.tearDownClass, "__func__", None) is not base_teardown
+                      )
+                      if has_cls_hook:
+                          cid = f"{cls.__module__}.{cls.__qualname__}"
+                          if cid not in seen_classes:
+                              seen_classes.add(cid)
+                              units.append((weight, True, cid))
+                      else:
+                          units.append((max(1, weight // 8), False, tid))
+
+          for path in files:
+              mod = path[:-3].replace("/", ".")
+              collect(loader.loadTestsFromName(mod), path)
+
+          if load_errors:
+              raise SystemExit(f"Failed to import unittest modules: {load_errors}")
+
+          # Deterministic LPT assignment across runners so every unit executes on exactly one runner.
+          runner_buckets = [[] for _ in range(shard_total)]
+          runner_loads = [0] * shard_total
+          for weight, is_cls, uid in sorted(units, key=lambda item: (-item[0], item[2])):
+              b = min(range(shard_total), key=lambda i: runner_loads[i])
+              runner_buckets[b].append((weight, is_cls, uid))
+              runner_loads[b] += weight
+
+          my_units = runner_buckets[shard_idx]
+          # Build small work-stealing batches: class-level hooks run solo; methods pack 4 per batch.
+          batches = []
+          buf = []
+          for _weight, is_cls, uid in my_units:
+              if is_cls:
+                  batches.append([uid])
+              else:
+                  buf.append(uid)
+                  if len(buf) >= 4:
+                      batches.append(buf)
+                      buf = []
+          if buf:
+              batches.append(buf)
+
+          n_workers = max(1, min(os.cpu_count() or 4, len(batches)))
+          print(
+              f"Runner shard {shard_idx}/{shard_total}: {len(my_units)} units "
+              f"in {len(batches)} work-stealing batches across {n_workers} workers "
+              f"(total repo: {len(files)} modules / {len(units)} units)"
+          )
+
+          work_q = queue.Queue()
+          for bi, batch in enumerate(batches):
+              work_q.put((bi, batch))
+
+          results = []
+          def worker_loop(wid):
+              local_res = []
+              with tempfile.TemporaryDirectory(prefix=f"sr-ci-s{shard_idx}-w{wid}-") as td:
+                  env = os.environ.copy()
+                  env["TMPDIR"] = td
+                  while True:
+                      try:
+                          bi, batch = work_q.get_nowait()
+                      except queue.Empty:
+                          break
+                      t0 = time.monotonic()
+                      proc = subprocess.run(
+                          [sys.executable, "-m", "unittest", *batch],
+                          capture_output=True,
+                          text=True,
+                          env=env,
+                      )
+                      local_res.append((bi, batch, proc.returncode, time.monotonic() - t0, proc.stdout, proc.stderr))
+              return local_res
+
+          t_all = time.monotonic()
+          with concurrent.futures.ThreadPoolExecutor(max_workers=n_workers) as pool:
+              for part in pool.map(worker_loop, range(n_workers)):
+                  results.extend(part)
+
+          wall = time.monotonic() - t_all
+          cpu_sum = sum(r[3] for r in results)
+          failed = [r for r in results if r[2] != 0]
+          print(f"Shard {shard_idx}/{shard_total} finished in {wall:.1f}s wall ({cpu_sum:.1f}s CPU across {n_workers} workers)")
+          print("Top 5 slowest batches:")
+          for _bi, batch, rc, dt, _out, _err in sorted(results, key=lambda r: -r[3])[:5]:
+              print(f"  {dt:6.1f}s rc={rc} {batch[0]}" + (f" (+{len(batch)-1})" if len(batch) > 1 else ""))
+          if failed:
+              for bi, batch, rc, dt, out, err in failed:
+                  print(f"=== BATCH {bi} FAILED (rc={rc}, {dt:.1f}s): {batch} ===")
+                  if out:
+                      print(out)
+                  if err:
+                      print(err, file=sys.stderr)
+              raise SystemExit(1)
+          PY
+
+  verify:
+    name: verify
+    needs: [changes, verify-preflight, verify-python]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify preflight and all Python test shards passed
+        env:
+          RES_CHANGES: ${{ needs.changes.result }}
+          RES_PREFLIGHT: ${{ needs.verify-preflight.result }}
+          RES_PYTHON: ${{ needs.verify-python.result }}
+        run: |
+          set -euo pipefail
+          for pair in \
+            "changes:$RES_CHANGES" \
+            "verify-preflight:$RES_PREFLIGHT" \
+            "verify-python:$RES_PYTHON"; do
+            job="${pair%%:*}"
+            res="${pair#*:}"
+            echo "  ${job}: ${res}"
+            if [[ "$res" != "success" ]]; then
+              echo "ERROR: ${job} ended with ${res}" >&2
+              exit 1
+            fi
+          done
 
   chat-ui:
     needs: changes

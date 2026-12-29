@@ -453,8 +453,8 @@ def _atomic_write_ascii(target_path: Path, text: str) -> None:
     _sr_common.atomic_write_text(target_path, text, encoding="ascii", mode=0o644, refuse_symlink=True)
 
 
-def write_artifacts(out_dir: Path = DEFAULT_DIR) -> tuple[Path, Path]:
-    """Generate and atomically write wave1_receipt.json and design_space_matrix.json."""
+def _write_artifacts_with_payload(out_dir: Path = DEFAULT_DIR) -> tuple[Path, Path, dict[str, Any], dict[str, Any]]:
+    """Generate and atomically write artifacts, returning paths and built payloads."""
     out_dir.mkdir(parents=True, exist_ok=True)
     receipt = build_wave1_receipt()
     matrix_doc = build_design_space_matrix(receipt)
@@ -462,21 +462,32 @@ def write_artifacts(out_dir: Path = DEFAULT_DIR) -> tuple[Path, Path]:
     matrix_path = out_dir / MATRIX_FILENAME
     _atomic_write_ascii(receipt_path, serialize_json_strict(receipt))
     _atomic_write_ascii(matrix_path, serialize_json_strict(matrix_doc))
+    return matrix_path, receipt_path, receipt, matrix_doc
+
+
+def write_artifacts(out_dir: Path = DEFAULT_DIR) -> tuple[Path, Path]:
+    """Generate and atomically write wave1_receipt.json and design_space_matrix.json."""
+    matrix_path, receipt_path, _receipt, _matrix_doc = _write_artifacts_with_payload(out_dir)
     return matrix_path, receipt_path
 
 
-def verify_artifacts(out_dir: Path = DEFAULT_DIR) -> tuple[bool, list[str]]:
+def verify_artifacts(
+    out_dir: Path = DEFAULT_DIR,
+    *,
+    expected_receipt: dict[str, Any] | None = None,
+    expected_matrix: dict[str, Any] | None = None,
+) -> tuple[bool, list[str]]:
     """Verify exact raw byte-for-byte match against on-disk JSON artifacts."""
     receipt_path = out_dir / RECEIPT_FILENAME
     matrix_path = out_dir / MATRIX_FILENAME
     errors = [f"Missing artifact: {p}" for p in (receipt_path, matrix_path) if not p.is_file()]
     if errors:
         return False, errors
-    expected_receipt = build_wave1_receipt()
-    expected_matrix = build_design_space_matrix(expected_receipt)
+    receipt = build_wave1_receipt() if expected_receipt is None else expected_receipt
+    matrix_doc = build_design_space_matrix(receipt) if expected_matrix is None else expected_matrix
     for name, path, payload in (
-        (RECEIPT_FILENAME, receipt_path, expected_receipt),
-        (MATRIX_FILENAME, matrix_path, expected_matrix),
+        (RECEIPT_FILENAME, receipt_path, receipt),
+        (MATRIX_FILENAME, matrix_path, matrix_doc),
     ):
         if path.read_bytes() != serialize_json_strict(payload).encode("ascii"):
             errors.append(f"{name} differs byte-for-byte from deterministic regeneration")
@@ -491,8 +502,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--out-dir", type=Path, default=DEFAULT_DIR, help="Target artifact directory")
     args = ap.parse_args(argv)
     if args.write_artifacts:
-        m_path, r_path = write_artifacts(args.out_dir)
-        ok, errs = verify_artifacts(args.out_dir)
+        m_path, r_path, receipt, matrix_doc = _write_artifacts_with_payload(args.out_dir)
+        ok, errs = verify_artifacts(args.out_dir, expected_receipt=receipt, expected_matrix=matrix_doc)
         if not ok:
             for err in errs:
                 print(f"[FAIL] {err}", file=sys.stderr)
