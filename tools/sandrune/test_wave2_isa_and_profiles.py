@@ -64,7 +64,9 @@ class TestLiveMacOSAppleM4ISA(unittest.TestCase):
             self.assertIn("sme2", info["extended_features"])
             self.assertEqual(info["sme_svl_bits"], 512)
             self.assertGreaterEqual(info["p_cores"], 4)
-            self.assertGreaterEqual(info["e_cores"], 4)
+            # Virtualized macOS VMs (kern.hv_vmm_present=1) expose uniform vCPUs with e_cores=0.
+            if not _darwin_sysctl_bool("kern.hv_vmm_present"):
+                self.assertGreaterEqual(info["e_cores"], 4)
 
         prof = tp10.detect_host_cpu_profile()
         self.assertEqual(prof.arch, "aarch64")

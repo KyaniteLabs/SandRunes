@@ -188,6 +188,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && apt-get install -y --no-install-recommends rocm-core hip-runtime-amd hipblas rocblas \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=builder-rocm /build/bin/ /opt/sandrunes/bin/
+ENV LD_LIBRARY_PATH="/opt/sandrunes/bin:/opt/rocm/lib"
 USER sandrunes
 
 # ---------------------------------------------------------------------------
