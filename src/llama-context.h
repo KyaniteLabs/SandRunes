@@ -319,6 +319,15 @@ public:
 
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
 
+    // whether this context allows sched_shared_parent, as the sharing context or as ctx_partner
+    bool sched_shareable() const;
+
+    // size of the experts that the MoE cache keeps in the compute buffer of dev, 0 if none
+    size_t moe_cache_borrow_size(ggml_backend_dev_t dev) const;
+
+    // the host tier of the MoE cache
+    llama_test_moe_cache_host_info moe_cache_host_info() const;
+
 private:
     llm_graph_result * get_gf_res_prev();
     ggml_backend_sched_t get_sched_cur() const { return sched_cur ? sched_cur : sched.get(); }

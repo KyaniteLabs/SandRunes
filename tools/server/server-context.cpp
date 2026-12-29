@@ -4472,9 +4472,9 @@ private:
             mmproj_usage_t_us = ggml_time_us() - t_start;
         }
 
-        // optionally fit mmproj memory usage
+        // optionally fit mmproj memory usage, also read by --moe-cache-fit as its margin
         // on resume params_base already holds the margin from the first load
-        if (has_mmproj && params_base.fit_params && !is_resume) {
+        if (has_mmproj && (params_base.fit_params || params_base.moe_cache_fit) && !is_resume) {
             const auto & mmproj_mem = mmproj_usage.backend_mem_usage;
             const int64_t t_elapsed = mmproj_usage_t_us;
             if (!mmproj_mem.empty()) {
@@ -4501,6 +4501,15 @@ private:
         }
 
         // note: the draft / MTP context is fitted together with the target model, see common_fit_extra_model
+        // it is created with the target context as its ctx_other below (common_speculative_init_from_params)
+        params_base.speculative.draft.ctx_paired = true;
+
+        // the prompt cache grows up to --cache-ram after the load, --moe-cache-fit leaves this RAM free
+        // without a limit it is counted with the default one
+        if (params_base.moe_cache_fit) {
+            const int32_t cache_ram_mib = params_base.cache_ram_mib < 0 ? common_params().cache_ram_mib : params_base.cache_ram_mib;
+            params_base.moe_cache_fit_ram = (size_t) cache_ram_mib*1024*1024;
+        }
 
         // attach a progress callback
         {

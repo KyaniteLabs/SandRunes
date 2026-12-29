@@ -529,6 +529,7 @@ llama_context::llama_context(
 
     cparams.moe_cache_size      = params.moe_cache_size;
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
+    cparams.moe_cache_host_size = params.moe_cache_host_size;
 
     // resolved after flash attention, see resolve_fused_ops()
     {
@@ -853,7 +854,7 @@ llama_context::llama_context(
         }
 
         if (cparams.moe_cache_size > 0) {
-            moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
+            moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share, cparams.moe_cache_host_size);
         }
 
         sched_reserve();
@@ -1076,24 +1077,34 @@ void llama_context::sched_new(const sched_params & params) {
     sched_params_cur = params;
 }
 
+// whether this context allows sched_shared_parent, as the sharing context or as ctx_partner
+bool llama_context::sched_shareable() const {
+    // the MoE cache of this context keeps no experts in the compute buffers (they would have to stay its own)
+
+    {
+        const char * env = getenv("LLAMA_SHARE_COMPUTE_BUFFERS");
+        if (env && atoi(env) == 0) {
+            return false;
+        }
+    }
+
+    // pipeline parallelism keeps several copies of the split inputs in flight
+    return !cparams.pipeline_parallel;
+}
+
 ggml_backend_sched_t llama_context::sched_shared_parent() const {
     llama_context * other = ctx_partner;
     if (other == nullptr) {
         return nullptr;
     }
 
-    {
-        const char * env = getenv("LLAMA_SHARE_COMPUTE_BUFFERS");
-        if (env && atoi(env) == 0) {
-            return nullptr;
-        }
+    if (!sched_shareable() || !other->sched_shareable()) {
+        return nullptr;
     }
 
     ggml_backend_sched_t src = other->get_sched();
 
-    // pipeline parallelism keeps several copies of the split inputs in flight
-    bool ok = src != nullptr && !cparams.pipeline_parallel && !other->get_cparams().pipeline_parallel &&
-            ggml_backend_sched_get_n_backends(src) == (int) backend_ptrs.size();
+    bool ok = src != nullptr && ggml_backend_sched_get_n_backends(src) == (int) backend_ptrs.size();
 
     for (size_t i = 0; ok && i < backend_ptrs.size(); i++) {
         ggml_backend_t backend_other = ggml_backend_sched_get_backend(src, (int) i);
@@ -4350,7 +4361,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
             last++;
         }
 
-        // the experts in the MoE cache are copied from device memory, the others are uploaded
+        // the experts in the MoE cache are copied from device memory, the others are uploaded, from the host tier of the MoE cache where it has them
         int64_t next = first;
         for (int64_t e = first; e <= last && lctx->moe_cache; ) {
             const int64_t n = lctx->moe_cache->copy_experts(backend, src, dst, e, last);
@@ -4358,7 +4369,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
                 e++;
                 continue;
             }
-            if (next < e) {
+            if (next < e && !lctx->moe_cache->upload_experts(backend, src, dst, next*expert_size, (e - next)*expert_size)) {
                 ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + next*expert_size, next*expert_size, (e - next)*expert_size);
             }
             e   += n;
@@ -4369,7 +4380,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         const size_t offset  = next*expert_size;
         const size_t padding = last < n_expert - 1 ? std::min<size_t>(expert_size, 512) : 0;
         const size_t size    = (last + 1 - next)*expert_size + padding;
-        if (size > 0) {
+        if (size > 0 && !(lctx->moe_cache && lctx->moe_cache->upload_experts(backend, src, dst, offset, size))) {
             ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + offset, offset, size);
         }
 
@@ -5365,6 +5376,15 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
     return ret;
 }
 
+size_t llama_context::moe_cache_borrow_size(ggml_backend_dev_t) const {
+    // the MoE cache keeps no experts in the compute buffers
+    return 0;
+}
+
+llama_test_moe_cache_host_info llama_context::moe_cache_host_info() const {
+    return moe_cache ? moe_cache->host_info() : llama_test_moe_cache_host_info{};
+}
+
 //
 // training
 //
@@ -5637,6 +5657,7 @@ llama_context_params llama_context_default_params() {
         /*.type_v                      =*/ GGML_TYPE_F16,
         /*.moe_cache_size              =*/ 0,
         /*.moe_cache_cpu_share         =*/ 0.0f,
+        /*.moe_cache_host_size         =*/ 0,
         /*.abort_callback              =*/ nullptr,
         /*.abort_callback_data         =*/ nullptr,
         /*.embeddings                  =*/ false,
@@ -6873,6 +6894,18 @@ llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * c
 
 llama_context * llama_get_ctx_other(struct llama_context * ctx) {
     return ctx->get_cparams().ctx_other;
+}
+
+size_t llama_get_moe_cache_borrow_size(const struct llama_context * ctx, ggml_backend_dev_t dev) {
+    return ctx->moe_cache_borrow_size(dev);
+}
+
+bool llama_get_compute_shareable(const struct llama_context * ctx) {
+    return ctx->sched_shareable();
+}
+
+llama_test_moe_cache_host_info llama_test_get_moe_cache_host_info(const struct llama_context * ctx) {
+    return ctx->moe_cache_host_info();
 }
 
 bool llama_context::dory2_share_cache_alloc() {

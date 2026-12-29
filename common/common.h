@@ -363,6 +363,10 @@ struct common_params_speculative_draft {
     llama_context * ctx_tgt = nullptr;
     llama_context * ctx_dft = nullptr;
 
+    // set before the target model is loaded by a program that creates the draft context with common_speculative_init_from_params:
+    // that context has the target context as its ctx_other and can use its compute buffers, which --fit then counts once
+    bool ctx_paired = false;
+
     int32_t n_gpu_layers = -1; // number of layers to store in VRAM for the draft model (-1 - use default)
 
     int32_t n_ubatch = 0; // physical batch size of the draft context (0 - use the target's n_ubatch)
@@ -653,7 +657,21 @@ struct common_params {
     std::string dory2_kv_mode = ""; // Dory 2.0 recurrent KV cache mode ("last_loop" or "per_loop")
 
     size_t moe_cache_size      = 0;    // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
+    size_t moe_cache_host_size = 0;    // host cache size in bytes for routed MoE experts read from the model files
     float  moe_cache_cpu_share = 0.0f; // share of the MoE cache misses computed on the CPU instead of uploaded
+    bool   moe_cache_fit       = false; // pick the MoE cache parameters that are not set, see common_moe_cache_fit
+    size_t moe_cache_fit_ram   = 0;    // RAM in bytes that the program fills after the load, moe_cache_fit leaves it out of the host cache (e.g. the prompt cache of the server)
+
+    // parameters set by the user, which moe_cache_fit keeps
+    struct {
+        bool load_mode     = false;
+        bool threads       = false;
+        bool threads_batch = false;
+        bool n_ubatch      = false;
+        bool n_batch       = false;
+        bool cpu_share     = false;
+        bool host_size     = false;
+    } moe_cache_fit_keep;
 
     common_conversation_mode conversation_mode = COMMON_CONVERSATION_MODE_AUTO;
 
@@ -1087,6 +1105,10 @@ void                   common_init_prepare_sampling_params(const struct llama_mo
 
 struct llama_model_params   common_model_params_to_llama  (      common_params & params);
 struct llama_context_params common_context_params_to_llama(const common_params & params);
+
+// --moe-cache-fit: pick the MoE cache params that the user did not set (experts in the CPU, cache size, load mode, threads, ubatch)
+// from the free memory and the CPUs, no-op if params.moe_cache_fit is false
+void common_moe_cache_fit(common_params & params);
 
 // apply --fit to mparams and cparams, no-op if params.fit_params is false
 void common_fit_apply(common_params & params, struct llama_model_params & mparams, struct llama_context_params & cparams);

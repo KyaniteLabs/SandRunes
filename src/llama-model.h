@@ -1057,8 +1057,12 @@ struct llama_model {
     virtual int layer_to_physical(int il) const { return il; }
     llama_split_mode split_mode() const;
     bool no_alloc() const;
+    bool no_host() const;
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
+
+    // part of the host memory in memory_breakdown that is read on demand from the mapped file, whatever the load mode
+    size_t lazy_size() const;
 
     // total number of parameters in the model
     uint64_t n_elements() const;
