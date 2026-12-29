@@ -78,12 +78,7 @@ The writers are in [llama-kv-cache.cpp](../../src/llama-kv-cache.cpp),
 [llama-memory-recurrent.cpp](../../src/llama-memory-recurrent.cpp) and
 [llama-memory-hybrid-idx.cpp](../../src/llama-memory-hybrid-idx.cpp).
 
-On `LFM3`, `state_write` hits a sliding-window attention (SWA) pruning boundary
-at `ctx=1536 -> 1537` (`+1` token past `2 * size_swa = 1536`). State drift stays
-`0.0` at `ctx=1536`, then jumps to `0.206754` on CUDA at `ctx=1537` (`0.242099` at
-CUDA `ctx=2048`) and `0.458205` on CPU at `ctx=2048`. In-memory and file-serialized comparisons match
-across backends (`d_mem == d_file`), so the divergence comes from the SWA-pruning
-boundary rather than serialization format or backend math.
+On `LFM3` (hybrid ISWA), `swa_full=true` (the `llama_context_default_params()` default) preserves full `kv_swa` history across both `find_slot` and `state_write` (`preserve_swa_state`), keeping splice state drift at `0.0` across `ctx=512..4096` including the `ctx=1536 -> 1537` boundary (`tests/test-oecp-iswa-splice.cpp`). With `swa_full=false` (compact ring buffer, `size_swa = 768` on `LFM3-1.7B`), `state_write` intentionally prunes SWA-masked cells to `n_swa` and compacts cell indices past `2 * size_swa = 1536`; in-memory and file-serialized restores remain bit-identical (`d_mem == d_file`), while non-zero floating-point reduction-order drift against cold prefill is expected by design. Use `swa_full=true` when bit-exact splice parity is required.
 
 ## Credits and protocol parity
 

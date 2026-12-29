@@ -196,11 +196,12 @@ llama_model_ptr make_cpu_model(gguf_context * gguf_ctx, uint32_t seed) {
     return llama_model_ptr(llama_model_init_from_user(gguf_ctx, fill_tensor_data, &seed, mp));
 }
 
-llama_context_ptr make_ctx(llama_model * model, bool swa_full) {
+llama_context_ptr make_ctx(llama_model * model, bool swa_full, uint32_t n_seq_max = 1) {
     llama_context_params cp = llama_context_default_params();
     cp.n_ctx = k_n_ctx;
     cp.n_batch = k_n_batch;
     cp.n_ubatch = k_n_batch;
+    cp.n_seq_max = n_seq_max;
     cp.n_threads = 4;
     cp.n_threads_batch = 4;
     cp.type_k = GGML_TYPE_F32;
@@ -223,14 +224,14 @@ uint32_t get_n_kv_stream0(const llama_kv_cache * kv) {
     return kv->get_n_kv(sinfo);
 }
 
-bool decode_chunked(llama_context * ctx, const std::vector<llama_token> & tokens, llama_pos pos0, bool logits_last) {
+bool decode_chunked_seq(llama_context * ctx, const std::vector<llama_token> & tokens, llama_pos pos0, llama_seq_id seq_id, bool logits_last) {
     size_t off = 0;
     while (off < tokens.size()) {
         const size_t n = std::min<size_t>(k_n_batch, tokens.size() - off);
         common_batch b(ctx);
         for (size_t i = 0; i < n; ++i) {
             const bool want_logits = logits_last && (off + i + 1 == tokens.size());
-            b.add(tokens[off + i], pos0 + static_cast<llama_pos>(off + i), 0, want_logits);
+            b.add(tokens[off + i], pos0 + static_cast<llama_pos>(off + i), seq_id, want_logits);
         }
         if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, b.get()) != 0) {
             return false;
@@ -238,6 +239,10 @@ bool decode_chunked(llama_context * ctx, const std::vector<llama_token> & tokens
         off += n;
     }
     return true;
+}
+
+bool decode_chunked(llama_context * ctx, const std::vector<llama_token> & tokens, llama_pos pos0, bool logits_last) {
+    return decode_chunked_seq(ctx, tokens, pos0, 0, logits_last);
 }
 
 std::vector<float> capture_logits(llama_context * ctx, int32_t idx) {
@@ -382,9 +387,56 @@ int main() {
             std::fprintf(stderr, "  [%s] cold_n_kv=%u mem_n_kv=%u file_n_kv=%u d_mem=%.6f d_file=%.6f\n",
                     tag.c_str(), cold_n_kv, mem_n_kv, file_n_kv, d_mem, d_file);
         }
+
+        // 4. Regression: find_slot must not recycle SWA-masked cells under swa_full=true
+        //    even after another sequence finishes and resets head_cur back to 0.
+        {
+            auto ctx_multi = make_ctx(model.get(), true, 2);
+            check_true(ctx_multi != nullptr, "init multi-seq swa_full=true context");
+            if (ctx_multi) {
+                llama_kv_cache * kv_swa_m = get_swa_cache(ctx_multi.get());
+                check_true(kv_swa_m != nullptr, "locate kv_swa cache (multi-seq)");
+                const auto prompt0 = make_prompt(1537);
+                const auto prompt1 = make_prompt(1024);
+                check_true(decode_chunked_seq(ctx_multi.get(), prompt0, 0, 0, false), "multi-seq prefill seq0 L=1537");
+                check_true(decode_chunked_seq(ctx_multi.get(), prompt1, 0, 1, false), "multi-seq prefill seq1 L=1024");
+                // Dropping seq1 leaves head=2561 > used=1537 + 2*64, forcing find_slot to scan from 0.
+                check_true(llama_memory_seq_rm(llama_get_memory(ctx_multi.get()), 1, -1, -1),
+                        "multi-seq drop seq1");
+                const auto cont0 = make_prompt(64);
+                check_true(decode_chunked_seq(ctx_multi.get(), cont0, 1537, 0, true), "multi-seq decode 64 on seq0");
+                check_true(kv_swa_m && kv_swa_m->seq_pos_min(0) == 0,
+                        "swa_full=true find_slot preserves SWA-masked cells [0..255] after head reset");
+                check_true(kv_swa_m && kv_swa_m->seq_pos_max(0) == 1600,
+                        "swa_full=true find_slot advances seq0 pos_max to 1600");
+            }
+        }
+
+        // 5. Regression: llama_memory_hybrid_iswa::state_read must roll back mem_attn
+        //    if mem_recr::state_read throws on a truncated recurrent payload.
+        {
+            const auto prompt = make_prompt(512);
+            llama_memory_clear(llama_get_memory(ctx_full.get()), true);
+            check_true(decode_chunked(ctx_full.get(), prompt, 0, false), "rollback prefill L=512");
+            const size_t full_sz = llama_state_seq_get_size(ctx_full.get(), 0);
+            std::vector<uint8_t> trunc_blob(full_sz);
+            const size_t got_sz = llama_state_seq_get_data(ctx_full.get(), trunc_blob.data(), trunc_blob.size(), 0);
+            check_true(got_sz == full_sz && full_sz > 16, "rollback capture full state");
+            // Truncate the last 16 bytes (inside mem_recr payload) after mem_attn succeeds.
+            trunc_blob.resize(full_sz - 16);
+            llama_memory_clear(llama_get_memory(ctx_full.get()), true);
+            const size_t used_trunc = llama_state_seq_set_data(ctx_full.get(), trunc_blob.data(), trunc_blob.size(), 0);
+            check_true(used_trunc == 0, "truncated hybrid_iswa state fails closed");
+            auto * mem_hi = dynamic_cast<llama_memory_hybrid_iswa *>(llama_get_memory(ctx_full.get()));
+            check_true(mem_hi && mem_hi->get_mem_attn()->get_base()->seq_pos_max(0) == -1,
+                    "rollback clears kv_base on mem_recr restore failure");
+            check_true(mem_hi && mem_hi->get_mem_attn()->get_swa()->seq_pos_max(0) == -1,
+                    "rollback clears kv_swa on mem_recr restore failure");
+        }
     }
 
-    // Negative check: swa_full=false must still prune SWA-masked cells on state_write.
+    // Negative check: swa_full=false must still prune SWA-masked cells on state_write
+    // and round-trip cleanly across the 2 * size_swa ring-wrap boundary (L=1536 -> 1537).
     {
         auto ctx_compact = make_ctx(model.get(), false);
         check_true(ctx_compact != nullptr, "init swa_full=false context");
@@ -392,8 +444,43 @@ int main() {
             llama_kv_cache * kv_swa = get_swa_cache(ctx_compact.get());
             check_true(kv_swa != nullptr, "locate kv_swa cache (swa_full=false)");
 
+            for (uint32_t ring_len : { 1536u, 1537u }) {
+                const std::string tag = "compact L=" + std::to_string(ring_len);
+                const auto prompt = make_prompt(ring_len);
+                llama_memory_clear(llama_get_memory(ctx_compact.get()), true);
+                check_true(decode_chunked(ctx_compact.get(), prompt, 0, false), ("prefill " + tag).c_str());
+
+                const size_t csz = llama_state_seq_get_size(ctx_compact.get(), 0);
+                std::vector<uint8_t> cblob(csz);
+                check_true(llama_state_seq_get_data(ctx_compact.get(), cblob.data(), cblob.size(), 0) == csz && csz > 0,
+                        ("mem save " + tag).c_str());
+
+                TempFileGuard tmp { make_temp_state_path(10000u + ring_len) };
+                check_true(llama_state_seq_save_file(ctx_compact.get(), tmp.path.c_str(), 0, prompt.data(), prompt.size()) > 0,
+                        ("file save " + tag).c_str());
+
+                llama_memory_clear(llama_get_memory(ctx_compact.get()), true);
+                check_true(llama_state_seq_set_data(ctx_compact.get(), cblob.data(), cblob.size(), 0) == cblob.size(),
+                        ("mem restore " + tag).c_str());
+                check_true(decode_chunked(ctx_compact.get(), { probe_tok }, static_cast<llama_pos>(ring_len), true),
+                        ("mem probe " + tag).c_str());
+                const auto mem_logits = capture_logits(ctx_compact.get(), 0);
+
+                llama_memory_clear(llama_get_memory(ctx_compact.get()), true);
+                std::vector<llama_token> loaded(prompt.size() + 16, 0);
+                size_t n_loaded = 0;
+                check_true(llama_state_seq_load_file(ctx_compact.get(), tmp.path.c_str(), 0, loaded.data(), loaded.size(), &n_loaded) > 0
+                        && n_loaded == prompt.size(), ("file restore " + tag).c_str());
+                check_true(decode_chunked(ctx_compact.get(), { probe_tok }, static_cast<llama_pos>(ring_len), true),
+                        ("file probe " + tag).c_str());
+                const auto file_logits = capture_logits(ctx_compact.get(), 0);
+                const float d_mem_file = max_abs_diff(mem_logits, file_logits);
+                check_true(d_mem_file == 0.0f, ("compact mem vs file exact parity " + tag).c_str());
+            }
+
             const uint32_t len = 2048;
             const auto prompt = make_prompt(len);
+            llama_memory_clear(llama_get_memory(ctx_compact.get()), true);
             check_true(decode_chunked(ctx_compact.get(), prompt, 0, false), "compact prefill L=2048");
 
             const size_t compact_sz = llama_state_seq_get_size(ctx_compact.get(), 0);
