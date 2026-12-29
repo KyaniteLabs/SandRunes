@@ -17,7 +17,14 @@ For the curated release notes, optimization catalog, rejected experiments, and d
 
 <!-- CHANGELOG_OPTB_LINE -->
 
-- **PyPI sdist/wheel staging & CI round-trip (`packaging/pypi/setup.py`, `.github/workflows/sandrune-packaging.yml`):** Staged `sandrunes_pkg` into `sdist` release trees (`make_release_tree`) and reused pre-staged payloads during `build_py` so `python3 -m build packaging/pypi` succeeds cleanly from extracted sdists; updated PR packaging CI to test the full sdist-to-wheel round-trip.
+## [v1.0.1] - 2026-12-29
+
+**Maintenance & Distribution Hardening Release (`v1.0.1`):** Vulkan 16-bit `copy_to_quant.comp` writes, updated HuggingFace curated aliases, `sandrunes serve` CLI flags, Windows `bin/sandrunes.cmd` package manifests, PyPI sdist staging, `180m` CUDA/ROCm OCI publish builds, and required CI gatekeepers.
+
+- **Vulkan 16-bit `copy_to_quant.comp` writes (`#459`, upstream `ggml-org/llama.cpp#36118`):** Packed `copy_to_quant.comp` stores into 16-bit `A_TYPE_PACKED16` words across `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q1_0`, `Q2_0`, and `IQ4_NL`, eliminating quantized KV (`SET_ROWS`/`CPY`) corruption on Vulkan drivers lacking `storageBuffer8BitAccess`.
+- **Security policy, HuggingFace aliases, CLI flags & Windows manifests (`#460`):** Pointed `SECURITY.md` advisories to `KyaniteLabs/SandRunes`, updated `minicpm5:15b`, `lfm2.5:1.2b`, and `bonsai:27b` to current public GGUF repositories, wired `--ple-memory`, `--state-type`, `--spec-draft-adapt`, and `--spec-draft-adapt-window` directly into `sandrunes serve`, updated Scoop and WinGet manifests to expose `bin/sandrunes.cmd`, added `sdk/typescript/README.md`, and aligned v1.0.x documentation and counts.
+- **PyPI sdist/wheel staging & CI round-trip (`#456`, `packaging/pypi/setup.py`, `.github/workflows/sandrune-packaging.yml`):** Staged `sandrunes_pkg` into `sdist` release trees (`make_release_tree`) and reused pre-staged payloads during `build_py` so `python3 -m build packaging/pypi` succeeds cleanly from extracted sdists; updated PR packaging CI to test the full sdist-to-wheel round-trip.
+- **Release-door verification, OCI timeout & required CI gatekeepers (`#455`, `#457`, `#461`):** Raised `sandrune-oci.yml` `publish-oci` timeout to `180m` so CUDA and ROCm images complete cleanly, added local `check_public_text.py` and `verify_release_doors.py --all-doors` checks, added `backends-gate` and `silicon-gate` workflow aggregators, and wired the reusable `KyaniteLabs/.github` `public-claims-gate` workflow.
 
 ## [v1.0.0] - 2026-12-28
 
