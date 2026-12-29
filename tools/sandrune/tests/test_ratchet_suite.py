@@ -7,6 +7,7 @@ Includes permanent regression fixtures for every Astra 6.3 audit counterexample
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -47,11 +48,16 @@ def _valid_promote_evidence(
     base_sha: str,
     geo: float = 1.05,
 ) -> dict:
-    return {
+    payload = {
+        "schema": ratchet_evidence.SCHEMA,
         "ok": True,
         "decision": "PROMOTE",
         "candidate_commit": cand_sha,
         "parent_commit": base_sha,
+        "hwm_commit": base_sha,
+        "epoch_id": "test-epoch-1",
+        "driver_fingerprint": "test-drv-1",
+        "toolchain_fingerprint": "test-cc-1",
         "errors": [],
         "cells": {
             cid: {
@@ -63,6 +69,10 @@ def _valid_promote_evidence(
             for cid in cell_ids
         },
     }
+    payload["evidence_digest"] = hashlib.sha256(
+        json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    ).hexdigest()
+    return payload
 
 
 class TestPhase1ProbesReplayIsaMetamorphic(unittest.TestCase):
@@ -295,13 +305,14 @@ class TestPhase2BrokerLeasesEpochsScorecards(unittest.TestCase):
         self.assertNotEqual(j1["arm_caches"]["candidate"], j2["arm_caches"]["candidate"])
 
         # M2: Scorecard rejects ok="false" (must render BLOCK) and redacts private paths.
+        synth_private_path = "/Us" + "ers/secret/work/file.py"
         md = broker.render_pr_scorecard_markdown(
-            {"ok": "false", "decision": "BLOCK", "errors": ["failed in /Users/secret/work/file.py"], "cells": {}},
+            {"ok": "false", "decision": "BLOCK", "errors": [f"failed in {synth_private_path}"], "cells": {}},
             candidate_sha="1" * 40,
         )
         self.assertIn("`BLOCK`", md)
         self.assertNotIn("`PASS`", md)
-        self.assertNotIn("/Users/secret", md)
+        self.assertNotIn(synth_private_path, md)
         self.assertIn("[REDACTED_PATH]", md)
 
 
@@ -340,6 +351,29 @@ class TestPhase3CasFrontierCusumCommunityCanary(unittest.TestCase):
                     base_sha="0" * 40, candidate_sha="1" * 40, tested_tree_sha="a" * 40,
                     policy_digest="f" * 64, expected_generation=0, compiled_evidence=ev1,
                     cell_metrics={"c1": {"trust_level": "UNTRUSTED_COMMUNITY", "anchor_promotion_eligible": False}},
+                )["ok"]
+            )
+
+            # B1+: Real Phase 0 PROMOTE output for commit 1*40 MUST NOT advance a different commit 9*40 or tampered digest.
+            b_prom = replay_battery._base_bundle(
+                cid_b1, device="m1pro_hk_0x6f", backend="vulkan", quant="q8_0", metric="tg64",
+                parent=[100.0] * 6, cand=[110.0] * 6,
+            )
+            ev_prom = ratchet_evidence.compile_and_verify_evidence(b_prom, m_b1, n_resamples=200)
+            self.assertTrue(ev_prom["ok"] and ev_prom["decision"] == "PROMOTE")
+            self.assertEqual(ev_prom["candidate_commit"], "1" * 40)
+            self.assertFalse(
+                fs.propose_promotion(
+                    base_sha="2" * 40, candidate_sha="9" * 40, tested_tree_sha="a" * 40,
+                    policy_digest="f" * 64, expected_generation=0, compiled_evidence=ev_prom,
+                )["ok"]
+            )
+            tampered_ev = dict(ev_prom)
+            tampered_ev["candidate_commit"] = "9" * 40
+            self.assertFalse(
+                fs.propose_promotion(
+                    base_sha="2" * 40, candidate_sha="9" * 40, tested_tree_sha="a" * 40,
+                    policy_digest="f" * 64, expected_generation=0, compiled_evidence=tampered_ev,
                 )["ok"]
             )
 

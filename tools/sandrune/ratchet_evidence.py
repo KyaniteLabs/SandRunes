@@ -18,6 +18,7 @@ Pure Python 3.10+ stdlib.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -439,15 +440,34 @@ def compile_and_verify_evidence(
             if not isinstance(cv, str) or cv not in VALID_CLAIMED_VERDICTS or cv != cell_final:
                 contradiction_errors.append(f"cell[{cid}].claimed_verdict={cv!r} != final_cell_verdict={cell_final!r}")
 
+    def _emit_result(ok: bool, decision: str, errs: list[str]) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "schema": SCHEMA,
+            "ok": ok,
+            "decision": decision,
+            "candidate_commit": bundle["candidate_commit"],
+            "parent_commit": bundle["parent_commit"],
+            "hwm_commit": bundle["hwm_commit"],
+            "epoch_id": bundle["epoch_id"],
+            "driver_fingerprint": bundle["driver_fingerprint"],
+            "toolchain_fingerprint": bundle["toolchain_fingerprint"],
+            "errors": errs,
+            "cells": compiled_cells,
+        }
+        payload["evidence_digest"] = hashlib.sha256(
+            json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        ).hexdigest()
+        return payload
+
     if contradiction_errors:
-        return {"ok": False, "decision": "BLOCK_INVALID_EVIDENCE", "errors": contradiction_errors, "cells": compiled_cells}
+        return _emit_result(False, "BLOCK_INVALID_EVIDENCE", contradiction_errors)
     if any_regression:
-        return {"ok": False, "decision": "BLOCK_REGRESSION", "errors": ["Holm-adjusted regression detected"], "cells": compiled_cells}
+        return _emit_result(False, "BLOCK_REGRESSION", ["Holm-adjusted regression detected"])
     if not all_non_inferior:
-        return {"ok": False, "decision": "BLOCK_INCONCLUSIVE", "errors": ["one or more required cells failed non-inferiority proof"], "cells": compiled_cells}
+        return _emit_result(False, "BLOCK_INCONCLUSIVE", ["one or more required cells failed non-inferiority proof"])
     if any_promoted:
-        return {"ok": True, "decision": "PROMOTE", "errors": [], "cells": compiled_cells}
-    return {"ok": True, "decision": "NON_INFERIOR", "errors": [], "cells": compiled_cells}
+        return _emit_result(True, "PROMOTE", [])
+    return _emit_result(True, "NON_INFERIOR", [])
 
 
 def main(argv: list[str] | None = None) -> int:

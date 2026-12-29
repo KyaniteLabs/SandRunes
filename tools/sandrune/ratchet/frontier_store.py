@@ -262,11 +262,38 @@ class TransactionalFrontierStore:
         if candidate_sha == base_sha:
             return {"ok": False, "reason": "candidate_sha must differ from base_sha"}
 
-        # Optional commit bindings inside compiled_evidence must match if present.
-        if "candidate_commit" in compiled_evidence and compiled_evidence["candidate_commit"] != candidate_sha:
-            return {"ok": False, "reason": "compiled_evidence.candidate_commit mismatch"}
-        if "parent_commit" in compiled_evidence and compiled_evidence["parent_commit"] != base_sha:
-            return {"ok": False, "reason": "compiled_evidence.parent_commit mismatch"}
+        # Mandatory authenticated evidence & commit bindings (prevent cross-commit replay).
+        if not isinstance(compiled_evidence, dict):
+            return {"ok": False, "reason": "compiled_evidence must be a dict"}
+        if compiled_evidence.get("schema") != "sandrune.ratchet.evidence.v1":
+            return {"ok": False, "reason": f"compiled_evidence.schema invalid: {compiled_evidence.get('schema')!r}"}
+        if compiled_evidence.get("candidate_commit") != candidate_sha:
+            return {
+                "ok": False,
+                "reason": (
+                    f"compiled_evidence.candidate_commit={compiled_evidence.get('candidate_commit')!r} "
+                    f"!= candidate_sha={candidate_sha!r}"
+                ),
+            }
+        if compiled_evidence.get("parent_commit") != base_sha:
+            return {
+                "ok": False,
+                "reason": (
+                    f"compiled_evidence.parent_commit={compiled_evidence.get('parent_commit')!r} "
+                    f"!= base_sha={base_sha!r}"
+                ),
+            }
+        if not _is_hex40(compiled_evidence.get("hwm_commit")):
+            return {"ok": False, "reason": "compiled_evidence.hwm_commit must be 40-hex lowercase SHA"}
+        ep_id = compiled_evidence.get("epoch_id")
+        if not isinstance(ep_id, str) or not ep_id.strip():
+            return {"ok": False, "reason": "compiled_evidence.epoch_id must be a non-empty string"}
+        ev_digest = compiled_evidence.get("evidence_digest")
+        if not _is_hex64(ev_digest):
+            return {"ok": False, "reason": "compiled_evidence.evidence_digest must be 64-hex SHA-256"}
+        ev_body = {k: v for k, v in compiled_evidence.items() if k != "evidence_digest"}
+        if _canonical_hash(ev_body) != ev_digest:
+            return {"ok": False, "reason": "compiled_evidence.evidence_digest integrity mismatch"}
 
         derived_cells, err = _extract_verified_cell_snapshot(
             compiled_evidence,
