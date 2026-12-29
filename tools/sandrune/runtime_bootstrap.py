@@ -31,8 +31,19 @@ DEFAULT_REPO = "KyaniteLabs/SandRunes"
 DEFAULT_VERSION = "v1.0.1"
 VALID_BACKENDS = ("auto", "metal", "cuda", "rocm", "vulkan", "cpu")
 
-# Verified against SHA256SUMS.txt from the public v1.0.0 and v0.10.3 GitHub Releases.
+# Verified against SHA256SUMS.txt from the public v1.0.1, v1.0.0, and v0.10.3 GitHub Releases.
 PINNED_DIGESTS: dict[str, dict[str, str]] = {
+    "v1.0.1": {
+        "macos-arm64-metal": "6a77c93cb0695bbc0a9f1ed9beddcf140410bbf03331ba0d86e6b25909f2db38",
+        "linux-x86_64-cuda": "cb10ebfcad45ec5ffea00ad93825999ec529e764a4a62971c959be90e68105f6",
+        "linux-x86_64-rocm": "0c842db80401f0179d53111f9f1fe87a8e1ebe15f4bd2db0a3b432c1aa03d69d",
+        "linux-x86_64-vulkan": "7f44f3134c70307da8932a872e81016e19634be57923796e9bd2273280863a8a",
+        "linux-x86_64-cpu": "fffc82da4ac6bb530acd0ceca56f28ef93689630e6802dfd23ed8e3827f230aa",
+        "linux-arm64-vulkan": "f49333d8ca8d6723b9f00a454a143c7fd9e22c040075d2b19a65682bd1b5cf45",
+        "linux-arm64-cpu": "5c6513bbfd60e919982643300083bc4bee0f4263ce44b5fed4655b5000fbe523",
+        "windows-x64-vulkan": "6dda828f3ad2d0c384cd06822148ddb0bbb5f3583849816dfd64cb4f6a4b6a9e",
+        "windows-arm64-cpu": "47c16cb56bf3f48f67fa1159c01824572f9e6f5d591b527f3dc63bf9ff11afe3",
+    },
     "v1.0.0": {
         "macos-arm64-metal": "9728f3bb688407250883c6d3af9ff4b2f3c70ed831dde86de2cf2d451373efe3",
         "linux-x86_64-cuda": "9d5aa6c0d03251ca50c65a0c8eefd74ff6378ea0f2e68cab8c8a16aa38db5b6f",

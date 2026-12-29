@@ -31,6 +31,10 @@ if [[ -n "$version" ]]; then
         fail "OCI native executable product version mismatch"
 fi
 docker run --rm --entrypoint python3 "$image" /opt/sandrunes/tools/sandrune/sandrune --help >/dev/null
-server_version="$(docker run --rm --entrypoint /opt/sandrunes/bin/llama-server "$image" --version 2>&1)"
+server_run_args=(--rm --entrypoint /opt/sandrunes/bin/llama-server)
+if [[ "$target" == "cuda" ]]; then
+    server_run_args+=(-e "LD_LIBRARY_PATH=/opt/sandrunes/bin:/usr/local/cuda/lib64:/opt/sandrunes/cuda-stubs")
+fi
+server_version="$(docker run "${server_run_args[@]}" "$image" --version 2>&1)"
 [[ "$server_version" == *"commit $source_sha"* ]] || fail "OCI native server source commit mismatch"
 printf 'OCI_VERIFIED_LOCAL=%s\n' "$image"
