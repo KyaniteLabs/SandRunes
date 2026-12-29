@@ -33,7 +33,7 @@ jobs:
       source_sha: ${{ steps.identity.outputs.source_sha }}
       publish: ${{ steps.identity.outputs.publish }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
       - name: Verify event checkout and release tag
@@ -101,7 +101,7 @@ jobs:
             cmake_args: -DGGML_NATIVE=ON -DGGML_VULKAN=OFF -DGGML_RPC=ON -DBUILD_SHARED_LIBS=ON -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF
             ext: zip
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Confirm immutable source checkout
         shell: bash
         run: test "$(git rev-parse HEAD)" = "$RELEASE_SOURCE_SHA"
@@ -330,7 +330,7 @@ jobs:
           apt-get update
           apt-get install -y --no-install-recommends cmake ninja-build build-essential pkg-config libssl-dev python3 git ca-certificates curl
 
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Confirm immutable source checkout
         shell: bash
         run: test "$(git rev-parse HEAD)" = "$RELEASE_SOURCE_SHA"
@@ -441,7 +441,7 @@ jobs:
     # 3.2x the slowest successful run measured over the last six releases (56.9 min).
     timeout-minutes: 180
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Confirm immutable source checkout
         shell: bash
         run: test "$(git rev-parse HEAD)" = "$RELEASE_SOURCE_SHA"
@@ -558,7 +558,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Confirm immutable source checkout
         shell: bash
         run: test "$(git rev-parse HEAD)" = "$RELEASE_SOURCE_SHA"
@@ -653,7 +653,7 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Confirm immutable source checkout
         shell: bash
         run: test "$(git rev-parse HEAD)" = "$RELEASE_SOURCE_SHA"
@@ -708,7 +708,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Confirm immutable source checkout
         shell: bash
         run: test "$(git rev-parse HEAD)" = "$RELEASE_SOURCE_SHA"
@@ -775,7 +775,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           path: release-source
