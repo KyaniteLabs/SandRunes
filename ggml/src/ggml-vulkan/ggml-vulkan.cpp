@@ -13374,6 +13374,12 @@ static uint32_t ggml_vk_batch_stride(const ggml_tensor * tensor) {
     return (uint32_t)(tensor->nb[2] / ggml_type_size(tensor->type) * ggml_blck_size(tensor->type));
 }
 
+static bool ggml_vk_mat_vec_needs_b_repack(const ggml_tensor * a, const ggml_tensor * b) {
+    // Quantized matvec shaders load B in vectors of up to four elements.
+    // A contiguous copy aligns every batch without changing the weight layout or kernel.
+    return ggml_is_quantized(a->type) && (b->ne[2] > 1 || b->ne[3] > 1) && ggml_vk_batch_stride(b) % 4 != 0;
+}
+
 vk_pipeline ggml_vk_get_cpy_pipeline(ggml_backend_vk_context * ctx, const ggml_tensor * src, const ggml_tensor * dst, ggml_type to) {
 
     // Choose "contiguous copy" shader if src/dst are contiguous
@@ -14499,7 +14505,7 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
         src1->type == GGML_TYPE_F32 && ggml_vk_dim01_contiguous(src1) &&
         !swap_inputs &&
         (ne00 * ne01) >= ((f16_b_hk && ne11 >= 3) ? (4ull * 1024ull * 1024ull) : (8ull * 1024ull * 1024ull));
-    const bool y_non_contig = !ggml_vk_dim01_contiguous(src1) || widen_bf16 || cast_y_f16;
+    const bool y_non_contig = !ggml_vk_dim01_contiguous(src1) || ggml_vk_mat_vec_needs_b_repack(src0, src1) || widen_bf16 || cast_y_f16;
 
     const ggml_type y_kernel_type = widen_bf16 ? GGML_TYPE_F32 : (cast_y_f16 ? GGML_TYPE_F16 : src1->type);
     const bool f16_f32_kernel = y_kernel_type == GGML_TYPE_F32;
@@ -16502,7 +16508,7 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
     // const uint64_t ne23 = dst->ne[3];
 
     const bool x_non_contig = !ggml_vk_dim01_contiguous(src0);
-    const bool y_non_contig = !ggml_vk_dim01_contiguous(src1);
+    const bool y_non_contig = !ggml_vk_dim01_contiguous(src1) || ggml_vk_mat_vec_needs_b_repack(src0, src1);
 
     const bool f16_f32_kernel = src1->type == GGML_TYPE_F32;
     const vk_soa_layout src0_soa = ggml_vk_soa_layout_of(src0);
