@@ -858,6 +858,28 @@ static inline bool ggml_vk_hk_scalar_8w_eligible(const vk_device & device) {
            ggml_vk_device_supports_wg256(device);
 }
 
+static inline bool ggml_vk_is_macos_apple_coopmat(const vk_device & device) {
+    // Scope upstream #36137 64x128 coopmat tile + SHMEM_STRIDE_PAD=2 strictly to
+    // macOS Apple GPUs (VK_VENDOR_ID_APPLE / KosmicKrisp without AGX 0x6f tuning).
+    // Linux Honeykrisp 0x6f keeps its 16-warp 128x128 BK=64 / MoE BK=32 hierarchy.
+    if (!device || !device->coopmat_support ||
+        device->subgroup_size != 32u || !ggml_vk_device_supports_wg256(device)) {
+        return false;
+    }
+    if (device->coopmat_m == 0u || device->coopmat_n == 0u || device->coopmat_k == 0u ||
+        (32u % device->coopmat_m) != 0u || (32u % device->coopmat_n) != 0u ||
+        (16u % device->coopmat_k) != 0u) {
+        return false;
+    }
+    if (ggml_vk_is_honeykrisp(device->driver_id)) {
+        return false;
+    }
+    if (ggml_vk_is_apple_agx_tuned(device->driver_id) && !device->tunables.agx_tuning_disabled) {
+        return false;
+    }
+    return device->vendor_id == VK_VENDOR_ID_APPLE || ggml_vk_is_kosmickrisp(device->driver_id);
+}
+
 static inline bool ggml_vk_f16_b_mmv_enabled() {
     return !ggml_vk_env_is_enabled("GGML_VK_DISABLE_F16_B_MMV", false);
 }
@@ -2969,7 +2991,9 @@ static vk_effective_mm_layout ggml_vk_effective_mm_layout(
     const bool agx_pad0_sh = ggml_vk_is_apple_agx_tuned(device->driver_id) && device->coopmat_support && !device->tunables.agx_tuning_disabled;
     const bool intel_shmem_stride_pad_zero = (device->vendor_id == VK_VENDOR_ID_INTEL && device->coopmat_support &&
                                               device->driver_id == vk::DriverId::eIntelProprietaryWindows) || agx_pad0_sh;
-    const uint32_t shmem_stride_pad = intel_shmem_stride_pad_zero ? 0u : (device->coopmat_support ? 4u : 1u);
+    const bool macos_apple_pad2 = ggml_vk_is_macos_apple_coopmat(device);
+    const uint32_t shmem_stride_pad = intel_shmem_stride_pad_zero ? 0u :
+                                      (macos_apple_pad2 ? 2u : (device->coopmat_support ? 4u : 1u));
     const uint32_t bank_conflict_offset = 2u * shmem_stride_pad;
     const uint32_t type_size = device->fp16 ? sizeof(ggml_fp16_t) : sizeof(float);
     const uint32_t warps = warptile[0] / warptile[10];
@@ -4621,9 +4645,20 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             // Two 64x64 coopmat warps do not fit in 32 KB of shared memory, which disables mul_mat_id
             m_warptile_id    = { 64, 64, 64, 16, 64, 64, 1, tm_m, tn_m, tk_m, 64 };
             m_warptile_mmqid = { 64, 64, 64, 32, 64, 64, 1, tm_m, tn_m, tk_m, 64 };
+        } else if (ggml_vk_is_macos_apple_coopmat(device)) {
+            // Upstream #36137: 64x128 with 256 threads and SHMEM_STRIDE_PAD=2 fits within 16 KiB shmem
+            // for 2 WGs/core on macOS Apple coopmat GPUs (Linux Honeykrisp 0x6f keeps 16-warp 128x128 BK=64).
+            l_warptile       = { 256,  64, 128, 16, 32, 32, 2, tm_l, tn_l, tk_l, 32 };
+            m_warptile       = { 128,  64,  64, 16, 32, 32, 2, tm_m, tn_m, tk_m, 32 };
+            l_warptile_mmq   = { 256,  64, 128, 32, 32, 32, 2, tm_l, tn_l, tk_l, 32 };
+            m_warptile_mmq   = { 128,  64,  64, 32, 32, 32, 2, tm_m, tn_m, tk_m, 32 };
+            l_warptile_id    = { 256,  64, 128, 16, 32, 32, 2, tm_l, tn_l, tk_l, 32 };
+            m_warptile_id    = { 128,  64,  64, 16, 32, 32, 2, tm_m, tn_m, tk_m, 32 };
+            l_warptile_mmqid = { 256,  64, 128, 32, 32, 32, 2, tm_l, tn_l, tk_l, 32 };
+            m_warptile_mmqid = { 128,  64,  64, 32, 32, 32, 2, tm_m, tn_m, tk_m, 32 };
         }
 
-        l_mmq_wg_denoms = l_wg_denoms = {128, 128, 1 };
+        l_mmq_wg_denoms = l_wg_denoms = { l_warptile[1], l_warptile[2], 1 };
         if (device->vendor_id == VK_VENDOR_ID_AMD && device->architecture == vk_device_architecture::AMD_RDNA2 &&
             !device->coopmat_support && !device->tunables.agx_tuning_disabled &&
             device->properties.limits.maxComputeWorkGroupInvocations >= 256u) {
@@ -5101,6 +5136,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 #endif
 
     const bool agx_pad0_sp = ggml_vk_is_apple_agx_tuned(device->driver_id) && device->coopmat_support && !device->tunables.agx_tuning_disabled;
+    const bool macos_apple_pad2_sp = ggml_vk_is_macos_apple_coopmat(device);
     const bool intel_roll_scalar_k = device->vendor_id == VK_VENDOR_ID_INTEL && !device->coopmat_support && !device->integer_dot_product && !device->tunables.agx_tuning_disabled;
     // Widening 2-byte-aligned packed16 loads to 8 elements helps AGX and Intel ANV,
     // but causes L1 sector-replay regressions on NVIDIA Turing/Ampere at BK=32.
@@ -5109,7 +5145,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         mm_wide_p16 = (device->tunables.mm_wide_p16_override == 1);
     }
 
-    auto const &ggml_vk_mul_mm_spec = [&device, agx_pad0_sp, intel_roll_scalar_k](std::vector<uint32_t> spec, bool aligned) {
+    auto const &ggml_vk_mul_mm_spec = [&device, agx_pad0_sp, macos_apple_pad2_sp, intel_roll_scalar_k](std::vector<uint32_t> spec, bool aligned) {
         spec.push_back(aligned ? 1u : 0u);  // constantID=11: ALIGNED
         if (device->vendor_id == VK_VENDOR_ID_INTEL && device->coopmat_support &&
             device->driver_id == vk::DriverId::eIntelProprietaryWindows) {
@@ -5118,6 +5154,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         } else if (agx_pad0_sp) {
             spec.push_back(0u);
             spec.push_back(0u);
+        } else if (macos_apple_pad2_sp) {
+            spec.push_back(2u);  // constantID=12: SHMEM_STRIDE_PAD = 2
+            spec.push_back(0u);  // constantID=13: APPLY_SLM_A_RESHAPE = false
         } else if (intel_roll_scalar_k ||
                    (!device->coopmat_support && !device->tunables.agx_tuning_disabled &&
                     (((ggml_vk_is_kosmickrisp_apple(device) || ggml_vk_is_honeykrisp(device->driver_id)) && spec.size() >= 4 && spec[3] == 32u) ||
@@ -5137,7 +5176,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         return spec;
     };
 
-    auto const &ggml_vk_mul_mm_spec_quant = [&device, agx_pad0_sp, intel_roll_scalar_k, mm_wide_p16](std::vector<uint32_t> spec, bool aligned, uint32_t type) {
+    auto const &ggml_vk_mul_mm_spec_quant = [&device, agx_pad0_sp, macos_apple_pad2_sp, intel_roll_scalar_k, mm_wide_p16](std::vector<uint32_t> spec, bool aligned, uint32_t type) {
         spec.push_back(aligned ? 1u : 0u);  // constantID=11: ALIGNED
         spec.push_back(type);               // constantID=12: MmTypeA
         if (device->vendor_id == VK_VENDOR_ID_INTEL && device->coopmat_support &&
@@ -5146,6 +5185,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             spec.push_back(1u);  // constantID=14: APPLY_SLM_A_RESHAPE = true
         } else if (agx_pad0_sp) {
             spec.push_back(0u);  // constantID=13: SHMEM_STRIDE_PAD = 0
+            spec.push_back(0u);  // constantID=14: APPLY_SLM_A_RESHAPE = false
+        } else if (macos_apple_pad2_sp) {
+            spec.push_back(2u);  // constantID=13: SHMEM_STRIDE_PAD = 2
             spec.push_back(0u);  // constantID=14: APPLY_SLM_A_RESHAPE = false
         } else {
             spec.push_back(4u);  // constantID=13: SHMEM_STRIDE_PAD = 4
@@ -11541,14 +11583,17 @@ vk_device ggml_vk_get_device(size_t idx) {
                 device->mul_mat_id_s[i] = true;
                 break;
             }
-            case VK_VENDOR_ID_APPLE:
-                device->mul_mat_l[i] = false;
+            case VK_VENDOR_ID_APPLE: {
+                const bool enable_macos_cm_l = ggml_vk_is_macos_apple_coopmat(device) && i != GGML_TYPE_BF16;
+                device->mul_mat_l[i] = enable_macos_cm_l;
                 device->mul_mat_m[i] = true;
                 device->mul_mat_s[i] = false;
-                device->mul_mat_id_l[i] = false;
+                device->mul_mat_id_l[i] = enable_macos_cm_l;
                 device->mul_mat_id_m[i] = true;
-                device->mul_mat_id_s[i] = ggml_vk_is_apple_m4(device) && !device->tunables.agx_tuning_disabled && ggml_is_quantized((ggml_type)i);
+                device->mul_mat_id_s[i] = !device->coopmat_support && ggml_vk_is_apple_m4(device) &&
+                                          !device->tunables.agx_tuning_disabled && ggml_is_quantized((ggml_type)i);
                 break;
+            }
             case VK_VENDOR_ID_QUALCOMM:
                 device->mul_mat_l[i] = false;
                 device->mul_mat_m[i] = true;
@@ -11592,12 +11637,14 @@ vk_device ggml_vk_get_device(size_t idx) {
                 device->mul_mat_id_m[i] = true;
                 device->mul_mat_id_s[i] = !disable_agx_s;
             } else if (ggml_vk_is_kosmickrisp(device->driver_id)) {
-                device->mul_mat_l[i] = false;
+                const bool enable_macos_cm_l = ggml_vk_is_macos_apple_coopmat(device) && i != GGML_TYPE_BF16;
+                device->mul_mat_l[i] = enable_macos_cm_l;
                 device->mul_mat_m[i] = true;
                 device->mul_mat_s[i] = false;
-                device->mul_mat_id_l[i] = false;
+                device->mul_mat_id_l[i] = enable_macos_cm_l;
                 device->mul_mat_id_m[i] = true;
-                device->mul_mat_id_s[i] = ggml_vk_is_apple_m4(device) && !device->tunables.agx_tuning_disabled && ggml_is_quantized((ggml_type)i);
+                device->mul_mat_id_s[i] = !device->coopmat_support && ggml_vk_is_apple_m4(device) &&
+                                          !device->tunables.agx_tuning_disabled && ggml_is_quantized((ggml_type)i);
             }
 
             const bool rdna2_tuned_l_int = !device->tunables.agx_tuning_disabled &&
@@ -11605,10 +11652,11 @@ vk_device ggml_vk_get_device(size_t idx) {
                                            device->architecture == vk_device_architecture::AMD_RDNA2 &&
                                            !device->coopmat_support && device->integer_dot_product &&
                                            device->properties.limits.maxComputeWorkGroupInvocations >= 256u;
-            device->mul_mat_l_int[i]    = device->mul_mat_l[i] || rdna2_tuned_l_int;
+            const bool disable_macos_cm_l_int = ggml_vk_is_macos_apple_coopmat(device);
+            device->mul_mat_l_int[i]    = (device->mul_mat_l[i] && !disable_macos_cm_l_int) || rdna2_tuned_l_int;
             device->mul_mat_m_int[i]    = device->mul_mat_m[i];
             device->mul_mat_s_int[i]    = device->mul_mat_s[i];
-            device->mul_mat_id_l_int[i] = device->mul_mat_id_l[i];
+            device->mul_mat_id_l_int[i] = device->mul_mat_id_l[i] && !disable_macos_cm_l_int;
             device->mul_mat_id_m_int[i] = device->mul_mat_id_m[i];
             device->mul_mat_id_s_int[i] = device->mul_mat_id_s[i];
         }
