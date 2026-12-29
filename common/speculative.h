@@ -101,13 +101,13 @@ struct common_speculative_draft_params {
     float    temp = 1.0f;
     uint32_t seed = LLAMA_DEFAULT_SEED;
 
-    // optional prefix-shared draft tree output (e.g. DFlash2 lattice tree verification)
-    std::vector<common_speculative_tree_node> * result_tree    = nullptr;
-    int32_t                                     tree_max_nodes = 0;
-
     // optional non-owning active grammar sampler (LLGuidance or GBNF) cloned per draft round
     // to mask grammar-illegal candidates inside DFlash-2's top-K lattice (100% lossless)
     const struct llama_sampler * grmr = nullptr;
+
+    // optional prefix-shared draft tree output (e.g. DFlash2 lattice tree verification)
+    std::vector<common_speculative_tree_node> * result_tree    = nullptr;
+    int32_t                                     tree_max_nodes = 0;
 };
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);
