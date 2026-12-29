@@ -3159,7 +3159,7 @@ static bool ggml_vk_matmul_cm1_int_shmem_support(const vk_device& device, const 
 
     const uint32_t BK      = 32;
     const bool     xe2     = device->architecture == INTEL_XE2;
-    const uint32_t BK_STEP = mul_mat_id || xe2 ? 2u : 4u;
+    const uint32_t BK_STEP = mul_mat_id || xe2 || device->architecture == AMD_RDNA3 ? 2u : 4u;
     const uint32_t QSIZE   = BK_STEP * (BK / 4u) + (xe2 ? 0u : 4u);
     const uint32_t KSCALES = kscales2 ? 2u : 1u;
 
@@ -4571,6 +4571,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         m_warptile_mmq_cm1_int_k = { cm1_bs( 64,  64),  64,  64, 32, std::min(cm1_sg,  64u), 32, 2, itm, itn, itk, cm1_sg, (uint32_t)device->architecture };
         s_warptile_mmq_cm1_int_k = { cm1_bs( 32,  32),  32,  32, 32, std::min(cm1_sg,  32u), 32, 2, itm, itn, itk, cm1_sg, (uint32_t)device->architecture };
 
+        if (device->architecture == AMD_RDNA3) {
+            l_warptile_mmq_cm1_int = { cm1_bs(64, 128), 64, 128, 32, std::min(cm1_sg, 64u), 32, 2, itm, itn, itk, cm1_sg, (uint32_t)device->architecture };
+        }
+
         l_mmq_cm1_wg_denoms_k = { l_warptile_mmq_cm1_int_k[1], l_warptile_mmq_cm1_int_k[2], 1 };
         m_mmq_cm1_wg_denoms_k = { m_warptile_mmq_cm1_int_k[1], m_warptile_mmq_cm1_int_k[2], 1 };
         s_mmq_cm1_wg_denoms_k = { s_warptile_mmq_cm1_int_k[1], s_warptile_mmq_cm1_int_k[2], 1 };
@@ -5760,12 +5764,43 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 }
             }
         };
+        auto add_narrow_n_cm1_mmq_tile = [&](std::vector<vk_tile_config>& configs, ggml_type type, uint32_t bm, uint32_t bn) {
+            constexpr uint32_t bk = 32;
+            const uint32_t itm = device->coopmat_int_m;
+            const uint32_t itn = device->coopmat_int_n;
+            const uint32_t itk = device->coopmat_int_k;
+            const uint32_t wm = std::max(itm, 16u);
+            const uint32_t wn = std::min(bn, std::max(itn, 16u));
+            if (itm == 0 || itn == 0 || itk == 0 ||
+                bm % wm != 0 || bn % wn != 0 ||
+                wm % itm != 0 || wn % itn != 0 || bk % itk != 0) {
+                return;
+            }
+            const uint32_t subgroup_count = (bm / wm) * (bn / wn);
+            const uint32_t workgroup_size = subgroup_count * cm1_sg;
+            if (cm1_sg == 0 || cm1_sg > itm * itn || (itm * itn) % cm1_sg != 0 ||
+                workgroup_size > device->properties.limits.maxComputeWorkGroupInvocations ||
+                workgroup_size > device->properties.limits.maxComputeWorkGroupSize[0]) {
+                return;
+            }
+            const std::vector<uint32_t> wt = {
+                workgroup_size, bm, bn, bk, wm, wn, 2,
+                itm, itn, itk, cm1_sg, (uint32_t)device->architecture
+            };
+            if (ggml_vk_matmul_cm1_int_shmem_support(device, wt, false, type)) {
+                configs.push_back({wt, {bm, bn, 1}, bk, bn});
+            }
+        };
         // int8 MMQ helper: per-type cm1 shader, warptile passed as-is (carries DEVICE_ARCH in
         // spec constant WARP_SIZE_IDX+1), subgroup size pinned to the warptile WARP element, no aligned variant.
         auto cm1_create_mmq = [&](vk_matmul_pipeline_key key, const std::vector<vk_tile_config>& tc_base,
                                   const std::string& name, size_t len, const void* data, uint32_t pc_size, uint32_t pc) {
             spec_fn_t identity = [](const std::vector<uint32_t>& wt, bool) { return wt; };
             auto tc = filter_tc(tc_base, key.type_a, key.mul_mat_id, true);
+            if (rdna34 && !key.mul_mat_id && !tc.empty()) {
+                add_narrow_n_cm1_mmq_tile(tc, key.type_a, 16, 16);
+                add_narrow_n_cm1_mmq_tile(tc, key.type_a, 64, 32);
+            }
             if (!tc.empty()) {
                 if (cm1_int_xe2 && !key.mul_mat_id && device->mul_mat_l_int[key.type_a]) {
                     // same order as vk_xe2_mmq_tile
@@ -7483,6 +7518,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
                 const bool use_four_rows = is_rdna3_or_4 && i >= 4;
                 const bool rdna4_amd_prop = device->architecture == AMD_RDNA4 && device->driver_id == vk::DriverId::eAmdProprietary;
+                const bool intel_xe2_mesa = device->architecture == INTEL_XE2 && device->driver_id == vk::DriverId::eIntelOpenSourceMESA;
                 const bool nv_turing_plus_dmmv = !device->tunables.agx_tuning_disabled &&
                                                  device->vendor_id == VK_VENDOR_ID_NVIDIA &&
                                                  device->architecture != vk_device_architecture::NVIDIA_PRE_TURING;
@@ -7490,7 +7526,12 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                     // Four rows can be slower for these quants on the AMD proprietary driver.
                     const bool use_default_rows = rdna4_amd_prop &&
                         (shader.type == GGML_TYPE_Q3_K || shader.type == GGML_TYPE_Q5_K || shader.type == GGML_TYPE_IQ4_XS);
-                    uint32_t rows = use_four_rows && !use_default_rows ? 4u : shader.default_rows;
+                    // Two rows are slower for Q6_K with 2 and 3 columns.
+                    const bool use_two_rows_xe2 = intel_xe2_mesa &&
+                        ((i >= 1 && (shader.type == GGML_TYPE_Q3_K || shader.type == GGML_TYPE_Q4_K || shader.type == GGML_TYPE_Q5_K)) ||
+                         (i >= 3 && shader.type == GGML_TYPE_Q6_K));
+                    uint32_t rows = use_four_rows && !use_default_rows ? 4u :
+                                    use_two_rows_xe2 ? 2u : shader.default_rows;
                     const bool rdna2_q4_0_multicol = !device->tunables.agx_tuning_disabled &&
                                                      device->architecture == vk_device_architecture::AMD_RDNA2 &&
                                                      shader.type == GGML_TYPE_Q4_0 && i > 0;
@@ -7694,6 +7735,11 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                         // 128t hybrid reduction, rows=4, MMVQ_K_UNROLL=1, MMVQ_ALLOW_HOIST=0.
                         mmvq_spec.push_back(1u);
                         mmvq_spec.push_back(0u);
+                    }
+                    // Disable Q2_K hoisting for multi-token MMVQ on AMD RDNA3 (Strix Halo).
+                    if (is_rdna3_or_4 && device->architecture == AMD_RDNA3 &&
+                        shader.type == GGML_TYPE_Q2_K && i > 0) {
+                        mmvq_spec = { wg_size_subgroup_int, rows, i + 1, 4u, 0u };
                     }
                     ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_q8_1_f32[w][shader.type][i],
                                             shader.name, shader.spv_size, shader.spv_data, "main", mul_mat_vec_num_bindings,
