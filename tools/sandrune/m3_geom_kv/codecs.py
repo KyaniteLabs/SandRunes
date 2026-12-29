@@ -15,7 +15,7 @@ import dataclasses
 import hashlib
 import itertools
 import math
-from typing import Any
+from typing import Any, Callable
 
 import torch
 
@@ -346,6 +346,55 @@ def turbo_prod_quant(y_rot: torch.Tensor, bits: int, layer_idx: int, tag: str) -
     return y_mse + scale * r_res * (z @ pi_mat)
 
 
+_FWHT_RESIDUAL_PROJECTION_CACHE: dict[tuple[str, int, int], float] = {}
+
+
+def turbo_fwht_bytes(bits: int) -> tuple[float, float]:
+    """Exact per-vector byte budget of the v(N+1) FWHT-residual codec: K = fp16 norm + 1b Spherical + fp16 ||r||_2 + `bits`b residual, V = (`bits`+1)b Spherical."""
+    return 20.0 + 16.0 * int(bits), 18.0 + 16.0 * int(bits)
+
+
+def turbo_fwht_residual_projection(residual_quant: str, bits: int, head_dim: int = HEAD_DIM) -> float:
+    """Calibrated Lloyd-Max projection ratio E[<u, u_hat>] / E[|u|^2] of the residual code on S^{D-1}."""
+    key = (residual_quant, int(bits), int(head_dim))
+    cached = _FWHT_RESIDUAL_PROJECTION_CACHE.get(key)
+    if cached is not None:
+        return cached
+    g = torch.randn(4096, head_dim, generator=torch.Generator(device="cpu").manual_seed(20261229 + bits), dtype=torch.float32)
+    u = g / torch.linalg.vector_norm(g, dim=-1, keepdim=True)
+    u_hat = d4_lattice_quant(u, bits=bits) if residual_quant == "d4" else spherical_mse_quant(u, bits=bits)
+    ratio = float(((u * u_hat).sum(dim=-1) / (u * u).sum(dim=-1)).mean().item())
+    _FWHT_RESIDUAL_PROJECTION_CACHE[key] = ratio
+    return ratio
+
+
+def turbo_fwht_quant(
+    y_rot: torch.Tensor, bits: int, layer_idx: int, tag: str, *, residual_quant: str = "beta_lm", debias: bool = True,
+) -> torch.Tensor:
+    """v(N+1) structured residual codec: 1-bit Spherical base + `bits`-bit antipodal residual on an independently seeded O(D log D) RHT.
+
+    Replaces turbo_prod_quant's dense O(D^2) 1-bit Gaussian QJL (per-coordinate variance (pi/2)||r||^2/D) with a
+    deterministic Lloyd-Max (or D4) code on the Rademacher-FWHT-rotated residual r = y_rot - y_base. The residual is
+    re-rotated with an independent seed (Gaussianising it for the scalar code) and reconstructed from its exact fp16
+    ||r||_2 scale; the calibrated projection ratio compensates radial shrinkage so E[<q, k_hat>] = <q, k_rot>.
+    """
+    if bits < 2:
+        raise ValueError(f"turbo_fwht_quant requires residual bits >= 2 (got {bits})")
+    if residual_quant not in ("beta_lm", "d4"):
+        raise ValueError(f"residual_quant must be 'beta_lm' or 'd4', got {residual_quant!r}")
+    d = y_rot.shape[-1]
+    y_base = spherical_mse_quant(y_rot, bits=1)
+    res = y_rot.float() - y_base.float()
+    r_rot, signs = rht_forward(res.reshape(-1, 1, 1, d) if res.ndim != 4 else res, layer_idx=layer_idx, tag=f"{tag}_fwht_res", block_size=d)
+    r_hat = d4_lattice_quant(r_rot, bits=bits) if residual_quant == "d4" else spherical_mse_quant(r_rot, bits=bits)
+    if debias:
+        r_hat = r_hat / turbo_fwht_residual_projection(residual_quant, bits, d)
+    r_rec = rht_inverse(r_hat, signs, block_size=d)
+    if res.ndim != 4:
+        r_rec = r_rec.reshape(res.shape)
+    return y_base + r_rec.to(y_base.dtype)
+
+
 POLAR_LEVEL_BITS: dict[int, tuple[int, ...]] = {
     4: (4, 5, 5, 4, 4, 4, 4),
     3: (3, 4, 4, 3, 3, 3, 3),
@@ -631,6 +680,8 @@ class GeometricKVCodec(BaseKVCodec):
             y_hat = spherical_pair_quant(y, bits=bits)
         elif self.mode in ("turbo_prod", "equil_turbo_prod"):
             y_hat = turbo_prod_quant(y, bits=bits, layer_idx=layer_idx, tag=f"shared_qjl_{kind}") if use_turbo else spherical_mse_quant(y, bits=bits)
+        elif self.mode in ("turbo_fwht", "equil_turbo_fwht"):
+            y_hat = turbo_fwht_quant(y, bits=bits, layer_idx=layer_idx, tag=f"shared_fwht_{kind}") if use_turbo else spherical_mse_quant(y, bits=bits)
         elif self.mode == "polar":
             y_hat = polar_recursive_quant(y, bits=bits)
         elif self.mode == "d4":
@@ -643,7 +694,7 @@ class GeometricKVCodec(BaseKVCodec):
         return (x_hat * d_t if d_t is not None else x_hat).to(x.dtype)
 
     def transform_k(self, k: torch.Tensor, layer_idx: int) -> torch.Tensor:
-        return self._quant_in_mode(k, layer_idx, "k", self.bits_k, use_turbo=self.mode in ("turbo_prod", "equil_turbo_prod"))
+        return self._quant_in_mode(k, layer_idx, "k", self.bits_k, use_turbo=self.mode in ("turbo_prod", "equil_turbo_prod", "turbo_fwht", "equil_turbo_fwht"))
 
     def transform_v(self, v: torch.Tensor, layer_idx: int) -> torch.Tensor:
         return self._quant_in_mode(v, layer_idx, "v", self.bits_v, use_turbo=False)
@@ -714,6 +765,17 @@ def build_codec(
 
     tier_budget = {4: 4.5, 3: 3.5, 2: 2.5}
     max_bytes = {4: 72.0, 3: 56.0, 2: 40.0}
+    if name in ("geom_rht_turbo_fwht_2b", "geom_equil_turbo_fwht_2b", "geom_rht_turbo_fwht_3b", "geom_equil_turbo_fwht_3b"):
+        fw_bits = 3 if name.endswith("3b") else 2
+        fw_eq = name.startswith("geom_equil_")
+        fw_k, fw_v = turbo_fwht_bytes(fw_bits)
+        assert 0.5 * (fw_k + fw_v) <= max_bytes[fw_bits + 1]
+        return GeometricKVCodec(
+            name, "G6_equil_turbo_fwht" if fw_eq else "G6_turbo_fwht", "equil_turbo_fwht" if fw_eq else "turbo_fwht", fw_bits, fw_bits + 1,
+            tier_budget[fw_bits + 1], fw_k, fw_v,
+            calib_scales_k=calib_scales_k if fw_eq else None, calib_scales_v=calib_scales_v if fw_eq else None,
+            desc=f"v(N+1) TurboQuant-FWHT: K=1b Sph + {fw_bits}b FWHT-antipodal residual (O(D log D), no QJL), V={fw_bits + 1}b Sph ({fw_k:.0f}/{fw_v:.0f} B)",
+        )
     for bits in (4, 3, 2):
         b_vec = 2.0 + 16.0 * bits
         b_turbo_k = 2.0 + 16.0 * (bits - 1) + 2.0 + 16.0
@@ -748,3 +810,40 @@ def build_codec(
             return GeometricKVCodec(name, "M35_equil_sph_pair", "equil_sph_pair", bits, bits, tier_budget[bits], b_vec, b_vec, calib_scales_k=calib_scales_k, calib_scales_v=calib_scales_v, desc=f"M3.5 Equilibrated RHT + {cname} ({int(b_vec)} B/vec)")
 
     raise ValueError(f"Unknown codec name: {name!r}")
+
+
+SELECTIVE_D4_TIER_BYTES: dict[str, tuple[float, float]] = {
+    "iq4_nl": (72.0, 72.0),  # equil_sandrune_rot_iq4_nl (4.50 bpb) protected tier
+    "sph3": (50.0, 50.0),  # geom_equil_rht_sph_3b (3.125 bpb) intermediate tier
+    "d4_2b": (34.0, 34.0),  # geom_equil_d4_2b (2.125 bpb) compressed tier
+}
+
+
+def plan_selective_d4_tiers(
+    safety: dict[tuple[int, str], bool], attn_layers: list[int], *, effective_bpb: Callable[[dict[int, tuple[str, str]]], float],
+    budget_bpb: float, sensitivity: dict[tuple[int, str], float] | None = None, three_tier: bool = False,
+) -> tuple[dict[int, tuple[str, str]], list[str]]:
+    """Slot-weighted selective D4 allocator: safe=false components at 'iq4_nl', safe=true at 'd4_2b'.
+
+    `effective_bpb` receives the candidate per-layer (K tier, V tier) map and must return the maximum slot-weighted
+    exact-or-padded bpb across every evaluation sequence length. With `three_tier`, safe components are upgraded
+    greedily from 'd4_2b' to 'sph3' in descending measured sensitivity while the budget holds. Fails closed when even
+    the two-tier protection plan exceeds the budget.
+    """
+    tiers = {il: (("d4_2b" if safety.get((il, "k"), False) else "iq4_nl"), ("d4_2b" if safety.get((il, "v"), False) else "iq4_nl")) for il in attn_layers}
+    if effective_bpb(tiers) > budget_bpb + 1e-6:
+        raise ValueError(f"selective D4 protection plan exceeds budget {budget_bpb} bpb (eff={effective_bpb(tiers):.4f})")
+    upgraded: list[str] = []
+    if three_tier:
+        sens = sensitivity or {}
+        ranked = sorted(((il, r) for il in attn_layers for r in ("k", "v")), key=lambda ir: sens.get(ir, 0.0), reverse=True)
+        for il, role in ranked:
+            if not safety.get((il, role), False):
+                continue
+            prev = tiers[il]
+            tiers[il] = ("sph3", prev[1]) if role == "k" else (prev[0], "sph3")
+            if effective_bpb(tiers) <= budget_bpb + 1e-6:
+                upgraded.append(f"L{il:02d}_{role}")
+            else:
+                tiers[il] = prev
+    return tiers, upgraded

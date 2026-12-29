@@ -41,6 +41,7 @@ CANDIDATES: tuple[str, ...] = (
     "geom_d4_lattice_4b", "geom_d4_lattice_3b", "geom_d4_lattice_2b", "geom_equil_d4_2b",
     "geom_equil_rht_sph_4b", "geom_equil_rht_sph_3b", "geom_equil_rht_sph_2b",
     "geom_equil_turbo_prod_4b", "geom_equil_turbo_prod_3b", "geom_equil_turbo_prod_2b",
+    "geom_rht_turbo_fwht_2b", "geom_rht_turbo_fwht_3b", "geom_equil_turbo_fwht_2b", "geom_equil_turbo_fwht_3b",
     "geom_split_rope_nope_4b", "geom_split_rope_nope_3b", "geom_split_rope_nope_2b",
 )
 
@@ -120,6 +121,10 @@ def _codec_kernel_spec(name: str, *, br: int = 1, head_dim: int = 128) -> Kernel
         extra_ops = (2.2 if bits == 3 else 1.0) + (0.2 if is_eq else 0.0)
         q_ops = ((h64_pair_ops + h128_ops) if "split_rope_nope" in name else 2 * h128_ops) + eq_ops
         return KernelResourceSpec(name, spec.family, spec.tier_bpb, spec.bytes_k_per_vec, spec.bytes_v_per_vec, 2 * (1 << bits), 1.5 + extra_ops, 6, q_ops, splitk, "1 fp16 radius + Beta(128) LUT; O inv-RHT runs once.")
+    if "turbo_fwht" in name:
+        bits = _bits_from_name(name)
+        extra_sh = 2 * (1 << 1) + 2 * (1 << bits) + head_dim
+        return KernelResourceSpec(name, spec.family, spec.tier_bpb, spec.bytes_k_per_vec, spec.bytes_v_per_vec, extra_sh, 1.5 + 2.2 + 1.0 + (0.2 if is_eq else 0.0), 6, 2 * h128_ops + eq_ops, splitk, "1b Sph base + FWHT-antipodal residual: Q rotated by both RHT seeds (2x H128), O(D log D), no Pi@Q matmul.")
     if "turbo_prod" in name:
         bits = _bits_from_name(name)
         extra_qf = br * (head_dim // 4 + 1) * 8

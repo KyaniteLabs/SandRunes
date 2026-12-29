@@ -30,6 +30,8 @@ _TYPE_SIZE_INFO: dict[int, tuple[int, int]] = {
     0: (1, 4), 1: (1, 2), 2: (32, 18), 3: (32, 20), 6: (32, 22), 7: (32, 24),
     8: (32, 34), 20: (32, 18), 30: (1, 2), 42: (32, 10), 44: (128, 50), 45: (128, 34),
 }
+# Planned (possibly not yet native) selective D4 tiers: bytes per 128-dim vector for slot-weighted budgeting.
+PLANNED_TIER_BYTES: dict[str, float] = {"iq4_nl": 72.0, "sph3_kv": 50.0, "sph2_kv": 34.0, "d4_2b": 34.0}
 _GGUF_SCALAR_FMTS: dict[int, str] = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?", 10: "Q", 11: "q", 12: "d"}
 
 _MAX_GGUF_STR_BYTES = 16 * 1024 * 1024
@@ -249,8 +251,17 @@ def _vec_bytes(type_id: int, head_dim: int) -> float:
     return float((head_dim // blck) * tbytes)
 
 
+def _tier_bytes(spec: int | str, head_dim: int) -> float:
+    """Bytes per vector for a native ggml_type id or a planned tier name (e.g. 'd4_2b')."""
+    if isinstance(spec, str):
+        if spec not in PLANNED_TIER_BYTES:
+            raise ValueError(f"Unknown planned tier {spec!r}")
+        return PLANNED_TIER_BYTES[spec]
+    return _vec_bytes(spec, head_dim)
+
+
 def compute_skv_effective_bpb(
-    layout: ModelKVLayout, type_map: dict[int, tuple[int, int]], *,
+    layout: ModelKVLayout, type_map: dict[int, tuple[int | str, int | str]], *,
     sliding_layers: Iterable[int] = (), seq_lens: Iterable[int] = (4096, 8192, 16384),
     sliding_window: int = 256, ubatch_pad: int = 512,
 ) -> dict[str, dict[str, float]]:
@@ -262,7 +273,7 @@ def compute_skv_effective_bpb(
             hkv = float(layout.n_head_kv_per_layer[il])
             if hkv <= 0:
                 continue
-            bps = hkv * (_vec_bytes(tk, layout.head_dim_k) + _vec_bytes(tv, layout.head_dim_v))
+            bps = hkv * (_tier_bytes(tk, layout.head_dim_k) + _tier_bytes(tv, layout.head_dim_v))
             eps = hkv * float(layout.head_dim_k + layout.head_dim_v)
             se = float(min(int(sl), int(sliding_window))) if (il in swa_set and sliding_window > 0) else float(sl)
             sp = float(min(int(sl), int(sliding_window) + int(ubatch_pad))) if (il in swa_set and sliding_window > 0) else float(sl)
@@ -311,6 +322,52 @@ def _select_selective_35b_types(
         if st["effective_bpb"] > budget_bpb + 1e-6 or st["sandrune_padded_bpb"] > budget_bpb + 1e-6:
             raise ValueError(f"selective_35b exceeded budget {budget_bpb} at seq={skey}: exact={st['effective_bpb']}, padded={st['sandrune_padded_bpb']}")
     return tmap, by_seq
+
+
+def plan_selective_d4_2b_tiers(
+    layout: ModelKVLayout, sdata: dict[str, object], *,
+    sliding_layers: Iterable[int] = (), sliding_window: int = 256, eval_seq_lens: tuple[int, ...] = (4096, 8192, 16384),
+    budget_bpb: float = 3.125, ubatch_pad: int = 512, three_tier: bool = False,
+) -> tuple[dict[int, tuple[str, str]], dict[str, dict[str, float]], list[str]]:
+    """Slot-weighted selective D4-2b planner (Law-23 Type II rescue) in tier-name space.
+
+    safe=false components -> 'iq4_nl' (protected), safe=true -> 'd4_2b' (planned 2.125 bpb lattice tier, no native
+    ggml type yet). With three_tier=True the most sensitive safe components are greedily upgraded to 'sph3_kv' while
+    the exact and Sandrune-padded slot-weighted budgets hold. Fails closed if protection alone exceeds the budget.
+    """
+    kv_layers = [il for il in range(layout.n_layer) if layout.has_kv(il)]
+    if not kv_layers:
+        raise ValueError("Layout has no KV layers")
+    comps = sdata.get("components", {})
+    if not isinstance(comps, dict) or not comps:
+        raise ValueError("sensitivity_json missing non-empty 'components' map")
+    meta = {
+        (int(e["layer_idx"]), str(e["role"]).lower()): (bool(e.get("safe", False)), float(e.get("delta_metric", 0.0)))
+        for e in comps.values() if isinstance(e, dict) and "layer_idx" in e and "role" in e
+    }
+    _is_safe = lambda il, r: meta.get((il, r), (False, 0.0))[0]  # noqa: E731
+    _budget = lambda tm: compute_skv_effective_bpb(layout, tm, sliding_layers=sliding_layers, seq_lens=eval_seq_lens, sliding_window=sliding_window, ubatch_pad=ubatch_pad)  # noqa: E731
+    _fits = lambda tm: all(st["effective_bpb"] <= budget_bpb + 1e-6 and st["sandrune_padded_bpb"] <= budget_bpb + 1e-6 for st in _budget(tm).values())  # noqa: E731
+    tiers = {il: (("d4_2b" if _is_safe(il, "k") else "iq4_nl"), ("d4_2b" if _is_safe(il, "v") else "iq4_nl")) for il in kv_layers}
+    if not _fits(tiers):
+        raise ValueError(f"selective D4-2b protection exceeds budget {budget_bpb} bpb: {_budget(tiers)}")
+    upgraded: list[str] = []
+    if three_tier:
+        ranked = sorted(((il, r) for il in kv_layers for r in ("k", "v")), key=lambda ir: meta.get(ir, (False, 0.0))[1], reverse=True)
+        for il, role in ranked:
+            if not _is_safe(il, role):
+                continue
+            prev = tiers[il]
+            tiers[il] = ("sph3_kv", prev[1]) if role == "k" else (prev[0], "sph3_kv")
+            if _fits(tiers):
+                upgraded.append(f"L{il:02d}_{role}")
+            else:
+                tiers[il] = prev
+    by_seq = _budget(tiers)
+    for skey, st in by_seq.items():
+        if st["effective_bpb"] > budget_bpb + 1e-6 or st["sandrune_padded_bpb"] > budget_bpb + 1e-6:
+            raise ValueError(f"selective D4-2b exceeded budget {budget_bpb} at seq={skey}: exact={st['effective_bpb']}, padded={st['sandrune_padded_bpb']}")
+    return tiers, by_seq, upgraded
 
 
 def _default_rot_for_type(type_id: int, role: str, head_dim: int) -> int:
