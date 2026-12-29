@@ -236,8 +236,18 @@ class TransactionalFrontierStore:
         data.setdefault("committed_commits", [])
         return data
 
+    def _with_read_lock(self, fn):
+        if not self.path.is_file():
+            return fn(self._load_unlocked())
+        with self.lock_path.open("a+", encoding="utf-8") as lfh:
+            fcntl.flock(lfh.fileno(), fcntl.LOCK_SH)
+            try:
+                return fn(self._load_unlocked())
+            finally:
+                fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
+
     def snapshot(self) -> dict[str, Any]:
-        return self._with_lock(lambda state: json.loads(json.dumps(state)))
+        return self._with_read_lock(lambda state: json.loads(json.dumps(state)))
 
     def propose_promotion(
         self,
@@ -288,6 +298,13 @@ class TransactionalFrontierStore:
         ep_id = compiled_evidence.get("epoch_id")
         if not isinstance(ep_id, str) or not ep_id.strip():
             return {"ok": False, "reason": "compiled_evidence.epoch_id must be a non-empty string"}
+        for fp_key in ("driver_fingerprint", "toolchain_fingerprint"):
+            fp_val = compiled_evidence.get(fp_key)
+            if not isinstance(fp_val, str) or not fp_val.strip():
+                return {"ok": False, "reason": f"compiled_evidence.{fp_key} must be a non-empty string"}
+        ev_errors = compiled_evidence.get("errors")
+        if not isinstance(ev_errors, list) or len(ev_errors) != 0:
+            return {"ok": False, "reason": f"compiled_evidence.errors must be empty list, got {ev_errors!r}"}
         ev_digest = compiled_evidence.get("evidence_digest")
         if not _is_hex64(ev_digest):
             return {"ok": False, "reason": "compiled_evidence.evidence_digest must be 64-hex SHA-256"}
@@ -316,7 +333,7 @@ class TransactionalFrontierStore:
                 }
             if candidate_sha in set(state.get("committed_commits") or []):
                 return {"ok": False, "reason": f"rollback rejected: candidate_sha={candidate_sha} was already committed"}
-            if cur_gen > 0 and required_cell_ids is None:
+            if cur_gen > 0:
                 prev_cells = set((state.get("deployable_cells") or {}).keys())
                 missing = sorted(prev_cells - set(derived_cells.keys()))
                 if missing:

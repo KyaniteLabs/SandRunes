@@ -195,7 +195,13 @@ def validate_prove_receipt(payload: dict[str, Any]) -> dict[str, Any]:
     if sr_tg is not None and isinstance(ceil, (int, float)) and not isinstance(ceil, bool) and ceil > 0.0:
         exp_pct = round((float(sr_tg) / float(ceil)) * 100.0, 1)
         got_pct = roof.get("achieved_roof_pct")
-        if got_pct is None or abs(float(got_pct) - exp_pct) > 0.2:
+        if (
+            got_pct is None
+            or isinstance(got_pct, bool)
+            or not isinstance(got_pct, (int, float))
+            or not math.isfinite(float(got_pct))
+            or abs(float(got_pct) - exp_pct) > 0.2
+        ):
             raise ValueError(f"prove receipt achieved_roof_pct={got_pct!r} != recomputed={exp_pct!r}")
     return payload
 

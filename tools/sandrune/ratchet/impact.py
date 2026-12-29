@@ -105,6 +105,7 @@ def build_shader_reverse_include_graph(shader_dir: Path) -> tuple[dict[str, set[
                 resolved_keys.extend(name_to_rels[Path(inc_norm).name])
             if not resolved_keys:
                 unresolved.add(inc_norm)
+                unresolved.add(rel)
                 direct.setdefault(inc_norm, set()).add(rel)
                 direct.setdefault(Path(inc_norm).name, set()).add(rel)
             else:

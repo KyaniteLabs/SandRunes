@@ -24,6 +24,7 @@ jobs:
     timeout-minutes: 10
     permissions:
       actions: write
+      pull-requests: read
     steps:
       - name: Verify maintainer permission and approve allowlisted hosted runs
         env:
@@ -52,6 +53,7 @@ jobs:
           # Self-hosted or hardware-execution workflows must never be added here.
           ALLOWED_PATHS=(
             ".github/workflows/sandrune-ci.yml"
+            ".github/workflows/sandrune-ratchet.yml"
             ".github/workflows/sandrune-silicon-ci.yml"
             ".github/workflows/sandrune-backends.yml"
             ".github/workflows/sandrune-android.yml"

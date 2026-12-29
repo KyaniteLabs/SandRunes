@@ -265,16 +265,16 @@ def schedule_verification_plan(
             continue
 
         eff_det = max(0.001, det)
-        priority = (1000.0 if raw_mandatory else 0.0) + (eff_det / dur)
+        rate_per_s = eff_det / dur
         scored.append({
             "check_id": cid,
             "mandatory": raw_mandatory,
             "is_hunter": raw_hunter,
             "expected_seconds": dur,
             "historical_catch_rate": det,
-            "score": round(priority, 6),
+            "score": round(rate_per_s, 6),
         })
-    scored.sort(key=lambda x: x["score"], reverse=True)
+    scored.sort(key=lambda x: (not x["mandatory"], -x["score"], x["check_id"]))
     return {
         "schema": SCHEMA,
         "ordered_checks": scored,

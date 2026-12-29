@@ -39,7 +39,9 @@ _LEAK_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"/(?:Users|home|Volumes|srv|private|var)/[^\s|`'\"<>]+"), "[REDACTED_PATH]"),
     (re.compile(r"[A-Za-z]:\\[^\s|`'\"<>]+"), "[REDACTED_PATH]"),
     (re.compile(r"\b(?:100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])|192\.168|10\.\d{1,3})\.\d{1,3}\.\d{1,3}\b"), "[REDACTED_IP]"),
-    (re.compile(r"\b(?:ghp|gho|github_pat|sk|hf|xai)_[A-Za-z0-9_-]{8,}\b"), "[REDACTED_TOKEN]"),
+    (re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr|github_pat|sk|hf|xai)_[A-Za-z0-9_-]{8,}\b"), "[REDACTED_TOKEN]"),
+    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "[REDACTED_TOKEN]"),
+    (re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"), "[REDACTED_TOKEN]"),
 )
 
 
@@ -426,7 +428,7 @@ def plan_private_broker_job(
 
 
 def _sanitize_public_text(val: Any) -> str:
-    text = str(val).replace("\r", " ").replace("\n", " ").replace("|", "/")
+    text = str(val).replace("\r", " ").replace("\n", " ").replace("|", "/").replace("`", "'")
     for pat, repl in _LEAK_PATTERNS:
         text = pat.sub(repl, text)
     return text.strip()[:160]

@@ -277,11 +277,11 @@ def evaluate_non_inferiority_log_ratio(
     """
     if len(a_blocks) != len(b_blocks) or len(a_blocks) < 1:
         raise ValueError("a_blocks and b_blocks must be non-empty and equal length")
-    if not (math.isfinite(floor_ratio) and floor_ratio > 0.0):
+    if isinstance(floor_ratio, bool) or not isinstance(floor_ratio, (int, float)) or not (math.isfinite(float(floor_ratio)) and float(floor_ratio) > 0.0):
         raise ValueError(f"floor_ratio must be finite and > 0, got {floor_ratio!r}")
-    if not (math.isfinite(promotion_ratio) and promotion_ratio >= floor_ratio):
+    if isinstance(promotion_ratio, bool) or not isinstance(promotion_ratio, (int, float)) or not (math.isfinite(float(promotion_ratio)) and float(promotion_ratio) >= float(floor_ratio)):
         raise ValueError(f"promotion_ratio must be finite and >= floor_ratio, got {promotion_ratio!r}")
-    if not (math.isfinite(alpha) and 0.0 < alpha < 0.5):
+    if isinstance(alpha, bool) or not isinstance(alpha, (int, float)) or not (math.isfinite(float(alpha)) and 0.0 < float(alpha) < 0.5):
         raise ValueError(f"alpha must be in (0, 0.5), got {alpha!r}")
 
     fa = _require_finite_floats(a_blocks, "a_blocks", positive=True)

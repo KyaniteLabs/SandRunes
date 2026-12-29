@@ -52,7 +52,9 @@ jobs:
               exit 0
             fi
           fi
-          if grep -E '^(\.github/workflows/sandrune-silicon-ci\.yml$|CMakeLists\.txt$|cmake/|ggml/CMakeLists\.txt$|ggml/include/|ggml/src/CMakeLists\.txt$|ggml/src/[^/]+\.(c|cpp|h|h\.in)$|ggml/src/(ggml-cpu|ggml-opencl|ggml-vulkan)/|include/|src/|tests/test-backend-ops\.cpp$|tools/sandrune/(autoconfig_serve\.py|evolve/seeded_autotune_db\.json|silicon_receipt\.py)$)' /tmp/changed.txt >/dev/null; then
+          if [ ! -s /tmp/changed.txt ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          elif grep -E '^(\.github/workflows/sandrune-silicon-ci\.yml$|CMakeLists\.txt$|cmake/|ggml/CMakeLists\.txt$|ggml/include/|ggml/src/CMakeLists\.txt$|ggml/src/[^/]+\.(c|cpp|h|h\.in)$|ggml/src/(ggml-cpu|ggml-opencl|ggml-vulkan)/|include/|src/|tests/test-backend-ops\.cpp$|tools/sandrune/(autoconfig_serve\.py|evolve/seeded_autotune_db\.json|silicon_receipt\.py)$)' /tmp/changed.txt >/dev/null; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
             echo "run=false" >> "$GITHUB_OUTPUT"

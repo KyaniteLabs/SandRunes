@@ -241,6 +241,15 @@ class TestPhase1ProbesReplayIsaMetamorphic(unittest.TestCase):
             self.assertIn("vk_q80", r_inc["selected_cells"])
             r_del = impact.classify_impact(["ggml/src/ggml-vulkan/vulkan-shaders/deleted_q4_k.comp"], cells, shader_dir=sd)
             self.assertEqual(r_del["mode"], "FULL_CONSERVATIVE")
+            # Shader containing an unresolved #include must escalate to FULL_CONSERVATIVE.
+            (sd / "broken_q4_k.comp").write_text('#include "missing_shared.glsl"\n', encoding="utf-8")
+            r_unres = impact.classify_impact(
+                ["ggml/src/ggml-vulkan/vulkan-shaders/broken_q4_k.comp"],
+                cells,
+                shader_dir=sd,
+                audit_sample_fraction=0.0,
+            )
+            self.assertEqual(r_unres["mode"], "FULL_CONSERVATIVE")
 
 
 class TestPhase2BrokerLeasesEpochsScorecards(unittest.TestCase):
@@ -304,16 +313,26 @@ class TestPhase2BrokerLeasesEpochsScorecards(unittest.TestCase):
         )
         self.assertNotEqual(j1["arm_caches"]["candidate"], j2["arm_caches"]["candidate"])
 
-        # M2: Scorecard rejects ok="false" (must render BLOCK) and redacts private paths.
+        # M2: Scorecard rejects ok="false" (must render BLOCK) and redacts private paths, credentials, and backticks.
         synth_private_path = "/Us" + "ers/secret/work/file.py"
+        synth_aws = "AK" + "IAIOSFODNN7EXAMPLE"
+        synth_slack = "xo" + "xb-1234567890-abcdefghijkl"
+        synth_ghs = "gh" + "s_ABCDEFGHIJKLMNOPQRSTUVWXYZ012345"
         md = broker.render_pr_scorecard_markdown(
-            {"ok": "false", "decision": "BLOCK", "errors": [f"failed in {synth_private_path}"], "cells": {}},
+            {
+                "ok": "false",
+                "decision": "BLOCK",
+                "errors": [f"failed in {synth_private_path} {synth_aws} {synth_slack} {synth_ghs}"],
+                "cells": {},
+            },
             candidate_sha="1" * 40,
         )
         self.assertIn("`BLOCK`", md)
         self.assertNotIn("`PASS`", md)
-        self.assertNotIn(synth_private_path, md)
+        for secret in (synth_private_path, synth_aws, synth_slack, synth_ghs):
+            self.assertNotIn(secret, md)
         self.assertIn("[REDACTED_PATH]", md)
+        self.assertIn("[REDACTED_TOKEN]", md)
 
 
 class TestPhase3CasFrontierCusumCommunityCanary(unittest.TestCase):
@@ -410,12 +429,39 @@ class TestPhase3CasFrontierCusumCommunityCanary(unittest.TestCase):
                 )["ok"]
             )
 
-            # B2: Omitting existing cell c2 MUST fail (no mixed-generation frontier).
+            # Read-only snapshot() on a nonexistent store must NOT create an empty file on disk.
+            fresh_p = Path(td) / "fresh_frontier.json"
+            snap0 = frontier_store.TransactionalFrontierStore(fresh_p).snapshot()
+            self.assertEqual(snap0["generation"], 0)
+            self.assertFalse(fresh_p.exists())
+
+            # B2: Omitting existing cell c2 MUST fail EVEN when caller passes subset required_cell_ids=["c1"].
             ev_omit = _valid_promote_evidence(["c1"], cand_sha="2" * 40, base_sha="1" * 40)
             self.assertFalse(
                 fs.propose_promotion(
                     base_sha="1" * 40, candidate_sha="2" * 40, tested_tree_sha="c" * 40,
                     policy_digest="f" * 64, expected_generation=1, compiled_evidence=ev_omit,
+                )["ok"]
+            )
+            self.assertFalse(
+                fs.propose_promotion(
+                    base_sha="1" * 40, candidate_sha="2" * 40, tested_tree_sha="c" * 40,
+                    policy_digest="f" * 64, expected_generation=1, compiled_evidence=ev_omit,
+                    required_cell_ids=["c1"],
+                )["ok"]
+            )
+            # Reject blank fingerprints or non-empty errors even with matching self-digest.
+            bad_ev = _valid_promote_evidence(["c1", "c2"], cand_sha="2" * 40, base_sha="1" * 40)
+            bad_ev["driver_fingerprint"] = ""
+            bad_ev["errors"] = ["injected"]
+            bad_ev.pop("evidence_digest")
+            bad_ev["evidence_digest"] = hashlib.sha256(
+                json.dumps(bad_ev, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+            ).hexdigest()
+            self.assertFalse(
+                fs.propose_promotion(
+                    base_sha="1" * 40, candidate_sha="2" * 40, tested_tree_sha="c" * 40,
+                    policy_digest="f" * 64, expected_generation=1, compiled_evidence=bad_ev,
                 )["ok"]
             )
 
@@ -539,12 +585,15 @@ class TestPhase4HunterSynergiesDispatchLearnerPgo(unittest.TestCase):
         ]
         self.assertFalse(hunter.estimate_pairwise_interactions(trials, "a", "b", low_a=0, high_a=1, low_b=0, high_b=1)["ok"])
 
-        # M10: Mandatory hunter check MUST NOT be dropped when PR queue is nonempty; negative/NaN cost raises.
+        # M10: Mandatory hunter check MUST NOT be dropped and MUST outrank ultra-fast optional check.
         sched = hunter.schedule_verification_plan(
-            [{"check_id": "mand_h", "is_hunter": True, "mandatory": True, "expected_seconds": 5.0}],
+            [
+                {"check_id": "fast_opt", "is_hunter": False, "mandatory": False, "expected_seconds": 0.0001, "historical_catch_rate": 1.0},
+                {"check_id": "mand_h", "is_hunter": True, "mandatory": True, "expected_seconds": 60.0, "historical_catch_rate": 0.5},
+            ],
             pr_queue_nonempty=True,
         )
-        self.assertEqual(len(sched["ordered_checks"]), 1)
+        self.assertEqual([c["check_id"] for c in sched["ordered_checks"]], ["mand_h", "fast_opt"])
         for bad_cost in (-1.0, 0.0, float("nan")):
             with self.assertRaises(ValueError):
                 hunter.schedule_verification_plan([{"check_id": "c", "expected_seconds": bad_cost}])

@@ -218,6 +218,10 @@ class TestPrefilterEmitterArchiveSafety(unittest.TestCase):
         }]), 1)
         self.assertIsNone(ep.select_turing_winner(arch, "mul_mat_vecq", "q8_0", 4096, 1, 14336))
         arch.abba_receipts[rk]["e2e_kill_gate"]["genome_id"] = "0" * 16
+        # Mismatched E2E receipt genome_id MUST fail closed (never promote with another genome's receipt).
+        self.assertIsNone(ep.select_turing_winner(arch, "mul_mat_vecq", "q8_0", 4096, 1, 14336))
+        arch.abba_receipts[rk]["e2e_kill_gate"]["genome_id"] = win_q8.genome_id()
+        arch.abba_receipts[rk]["e2e_kill_gate"]["passed"] = True
         self.assertIsNotNone(ep.select_turing_winner(arch, "mul_mat_vecq", "q8_0", 4096, 1, 14336))
 
     def test_exported_production_genome_identity(self) -> None:
@@ -761,7 +765,7 @@ class TestPrefilterEmitterArchiveSafety(unittest.TestCase):
         if gxx:
             with tempfile.TemporaryDirectory() as td:
                 s0 = vk_src.index("auto stat_to_u64 =")
-                s1 = vk_src.index("            }\n        }\n    }\n    return bp;", s0)
+                s1 = vk_src.index("                }\n            }\n        }\n    }\n    return bp;", s0)
                 pc, pb = Path(td) / "probe_vk_stats.cpp", Path(td) / "probe_vk_stats"
                 pc.write_text(
                     "#include <cstdint>\n#include <cstring>\n#include <iostream>\n#include <string>\n#include <vector>\n"

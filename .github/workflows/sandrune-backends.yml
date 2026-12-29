@@ -63,7 +63,9 @@ jobs:
               exit 0
             fi
           fi
-          if grep -E '^(CMakeLists\.txt$|cmake/|ggml/|include/|tests/test-backend-ops\.cpp$|\.github/workflows/sandrune-backends\.yml$)' /tmp/changed.txt >/dev/null; then
+          if [ ! -s /tmp/changed.txt ]; then
+            echo "ggml=true" >> "$GITHUB_OUTPUT"
+          elif grep -E '^(CMakeLists\.txt$|cmake/|ggml/|include/|tests/test-backend-ops\.cpp$|\.github/workflows/sandrune-backends\.yml$)' /tmp/changed.txt >/dev/null; then
             echo "ggml=true" >> "$GITHUB_OUTPUT"
           else
             echo "ggml=false" >> "$GITHUB_OUTPUT"
