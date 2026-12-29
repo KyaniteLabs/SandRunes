@@ -1804,7 +1804,7 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
                     //    can_use = pos_cell >= pos;
                     //}
 
-                    if (!can_use) {
+                    if (!can_use && !preserve_swa_state) {
                         const llama_seq_id seq_id_cell = cells.seq_get(idx);
 
                         // SWA mask
@@ -1812,7 +1812,7 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
                             can_use = true;
                         }
                     }
-                } else if (!can_use && n_swa > 0 && swa_type != LLAMA_SWA_TYPE_NONE) {
+                } else if (!can_use && !preserve_swa_state && n_swa > 0 && swa_type != LLAMA_SWA_TYPE_NONE) {
                     const llama_pos pos_cell = cells.pos_get(idx);
                     const auto &    seq_set  = cells.seq_get_all(idx);
 

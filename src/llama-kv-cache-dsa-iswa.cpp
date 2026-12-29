@@ -75,6 +75,8 @@ llama_kv_cache_dsa_iswa::llama_kv_cache_dsa_iswa(
             v_trans, offload, unified, size_swa, n_seq_max,
             hparams.n_swa, hparams.swa_type, nullptr, filter_swa, reuse, nullptr,
             "", false, nullptr, kv_policy_path);
+    // Preserve SWA-masked cells across find_slot and state_write when swa_full keeps full history.
+    kv_swa->set_preserve_swa_state(swa_full);
 }
 
 void llama_kv_cache_dsa_iswa::clear(bool data) {
