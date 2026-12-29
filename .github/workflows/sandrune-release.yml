@@ -846,13 +846,15 @@ jobs:
           retention-days: 30
 
       - name: Push updated Formula/sandrunes.rb to KyaniteLabs/homebrew-tap (optional)
+        id: homebrew_tap
         shell: bash
         env:
           HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
         run: |
           set -euo pipefail
           if [ -z "${HOMEBREW_TAP_TOKEN}" ]; then
-            echo "HOMEBREW_TAP_TOKEN not set; skipping tap auto-push (formula uploaded as artifact)"
+            echo "::warning::HOMEBREW_TAP_TOKEN not set; KyaniteLabs/homebrew-tap was NOT updated for ${RELEASE_TAG} (sync from homebrew-tap-formula artifact or set HOMEBREW_TAP_TOKEN)."
+            echo "status=SKIPPED_UNCONFIGURED" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           TAP_DIR="$(mktemp -d)"
@@ -865,6 +867,7 @@ jobs:
           cd "${TAP_DIR}"
           if git diff --quiet Formula/sandrunes.rb; then
             echo "Formula/sandrunes.rb already up to date for ${RELEASE_TAG}"
+            echo "status=PUBLISHED" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           git config user.name "github-actions[bot]"
@@ -873,14 +876,30 @@ jobs:
           git commit -m "sandrunes ${RELEASE_TAG#v}"
           git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" \
             push origin HEAD:main
+          echo "status=PUBLISHED" >> "$GITHUB_OUTPUT"
 
       - name: Verify published GitHub Release doors
         shell: bash
+        env:
+          HOMEBREW_TAP_STATUS: ${{ steps.homebrew_tap.outputs.status }}
         run: |
           set -euo pipefail
-          python3 release-source/tools/sandrune/packaging/verify_release_doors.py \
-            --tag "${RELEASE_TAG}" \
-            --require-github-release
+          DOOR_ARGS=(--tag "${RELEASE_TAG}" --require-github-release)
+          if [ "${HOMEBREW_TAP_STATUS}" = "PUBLISHED" ]; then
+            DOOR_ARGS+=(--require-homebrew)
+          fi
+          python3 release-source/tools/sandrune/packaging/verify_release_doors.py "${DOOR_ARGS[@]}"
+          {
+            echo "## SandRunes ${RELEASE_TAG} Release Door Status"
+            echo ""
+            echo "| Door | Status | Notes |"
+            echo "| :--- | :--- | :--- |"
+            echo "| GitHub Release (12 targets + SHA256SUMS) | PUBLISHED | Verified via verify_release_doors.py |"
+            echo "| Homebrew Tap (KyaniteLabs/homebrew-tap) | ${HOMEBREW_TAP_STATUS:-UNKNOWN} | Set secret HOMEBREW_TAP_TOKEN for zero-touch sync |"
+            echo "| GHCR OCI (cpu/vulkan/cuda/rocm) | SEPARATE_WORKFLOW | See SandRunes OCI Multi-Target Build & Publish |"
+            echo ""
+            echo "Closeout audit command: \`python3 tools/sandrune/packaging/verify_release_doors.py --tag ${RELEASE_TAG} --all-doors\`"
+          } >> "$GITHUB_STEP_SUMMARY"
 
   build-and-publish-pypi:
     name: Build & publish PyPI package (optional)
@@ -930,3 +949,9 @@ jobs:
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
         with:
           packages-dir: dist-pypi/
+      - name: Report unconfigured PyPI publish door
+        if: needs.resolve-release.outputs.publish == 'true' && vars.SANDRUNES_PYPI_ENABLED != 'true'
+        shell: bash
+        run: |
+          echo "::warning::SANDRUNES_PYPI_ENABLED is not 'true'; PyPI sdist/wheel uploaded as artifact only (not published to PyPI)."
+          echo "- **PyPI (`sandrunes`)**: \`SKIPPED_UNCONFIGURED\` (set repo variable \`SANDRUNES_PYPI_ENABLED=true\` + PyPI Trusted Publisher to publish automatically)." >> "$GITHUB_STEP_SUMMARY"

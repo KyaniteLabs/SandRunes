@@ -154,14 +154,69 @@ def check_pull_request(repo: str, number: int) -> list[Finding]:
     return findings
 
 
+def check_local_text(
+    *,
+    title: str = "",
+    body: str = "",
+    commits: list[str] | None = None,
+    require_disclosure: bool = True,
+) -> list[Finding]:
+    """Scan local PR title, body, and commit messages before pushing or creating a PR."""
+    findings: list[Finding] = []
+    if title:
+        findings += scan(title, "pull request title")
+    findings += scan(body, "pull request body")
+    if require_disclosure and missing_disclosure(body):
+        findings.append(Finding("pull request body", "no AI usage disclosure line", "", True))
+    for idx, msg in enumerate(commits or [], 1):
+        findings += scan(msg, f"commit #{idx}")
+    return findings
+
+
+def _local_commits(commit_range: str) -> list[str]:
+    proc = subprocess.run(
+        ["git", "log", "--format=%B%x1e", commit_range],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if proc.returncode != 0:
+        raise SystemExit(
+            f"git log {commit_range} failed: {(proc.stderr or proc.stdout).strip()[:400]}"
+        )
+    return [chunk.strip() for chunk in proc.stdout.split("\x1e") if chunk.strip()]
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
-    parser.add_argument("--repo", required=True, help="OWNER/NAME")
-    parser.add_argument("--pull-request", required=True, type=int)
+    parser.add_argument("--repo", help="OWNER/NAME (GitHub PR mode)")
+    parser.add_argument("--pull-request", type=int, help="PR number (GitHub PR mode)")
+    parser.add_argument("--body-file", help="Path to local PR body file, or '-' for stdin (pre-PR mode)")
+    parser.add_argument("--title", default="", help="PR title for --body-file pre-PR mode")
+    parser.add_argument("--commit-range", default="", help="Optional git rev-range (e.g. origin/main..HEAD) for pre-PR mode")
+    parser.add_argument("--no-disclosure-check", action="store_true", help="Skip AI usage disclosure check in pre-PR mode")
     args = parser.parse_args(argv)
     try:
-        findings = check_pull_request(args.repo, args.pull_request)
-    except (SystemExit, json.JSONDecodeError, subprocess.TimeoutExpired) as exc:
+        if args.body_file is not None:
+            if args.repo or args.pull_request is not None:
+                raise SystemExit("cannot combine --body-file with --repo/--pull-request")
+            if args.body_file == "-":
+                body = sys.stdin.read()
+            else:
+                with open(args.body_file, encoding="utf-8") as fh:
+                    body = fh.read()
+            commits = _local_commits(args.commit_range) if args.commit_range else []
+            findings = check_local_text(
+                title=args.title,
+                body=body,
+                commits=commits,
+                require_disclosure=not args.no_disclosure_check,
+            )
+        else:
+            if not args.repo or args.pull_request is None:
+                raise SystemExit("provide either --repo OWNER/NAME --pull-request N or --body-file PATH")
+            findings = check_pull_request(args.repo, args.pull_request)
+    except (OSError, SystemExit, json.JSONDecodeError, subprocess.TimeoutExpired) as exc:
         print(exc, file=sys.stderr)
         return 2
     blocking = [f for f in findings if f.blocking]

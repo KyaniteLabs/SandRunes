@@ -453,6 +453,53 @@ def check_doc_sync(errors: list[str], pkg_ver: str | None, formal_count: int | N
                 fail(errors, f"tools/sandrune/runtime_bootstrap.py DEFAULT_VERSION out of sync with PKGBUILD ({ver_tag})")
             else:
                 ok(f"tools/sandrune/runtime_bootstrap.py DEFAULT_VERSION {ver_tag} synced with PKGBUILD")
+        cl_txt = (REPO / "CHANGELOG.md").read_text(encoding="utf-8")
+        if not re.search(rf"^## \[{re.escape(ver_tag)}\]", cl_txt, re.M):
+            fail(errors, f"CHANGELOG.md missing release section heading '## [{ver_tag}]'")
+        else:
+            ok(f"CHANGELOG.md has release heading '## [{ver_tag}]'")
+        hb_rb = REPO / "packaging/homebrew/sandrunes.rb"
+        if hb_rb.is_file() and f'version "{pkg_ver}"' in hb_rb.read_text(encoding="utf-8"):
+            stale_re = re.compile(
+                rf"remain at 0\.|stay at v0\.|tag is cut after this release PR merges|before {re.escape(ver_tag)} digests are pinned",
+                re.I,
+            )
+            stale_hits: list[str] = []
+            for rel in ("CHANGELOG.md", "docs/sandrune/RELEASE-NOTES.md", "packaging/pypi/README.md"):
+                p = REPO / rel
+                if p.is_file():
+                    m = stale_re.search(p.read_text(encoding="utf-8"))
+                    if m:
+                        stale_hits.append(f"{rel} ('{m.group(0)}')")
+            if stale_hits:
+                fail(errors, f"Stale pre-tag release wording after {ver_tag} manifests pinned: {', '.join(stale_hits)}")
+            else:
+                ok(f"Post-tag release docs clean of stale pre-{ver_tag} manifest deferral notes")
+
+    # Release-vs-PR CI parity checks (prevent silent release-only breakage)
+    pkg_wf = REPO / ".github/workflows/sandrune-packaging.yml"
+    if pkg_wf.is_file():
+        ptxt = pkg_wf.read_text(encoding="utf-8")
+        if not re.search(r"python3?\s+-m\s+build\s+packaging/pypi", ptxt):
+            fail(errors, "sandrune-packaging.yml must run `python -m build packaging/pypi` (matching sandrune-release.yml sdist round-trip)")
+        else:
+            ok("sandrune-packaging.yml runs python -m build sdist-to-wheel round-trip")
+    oci_wf = REPO / ".github/workflows/sandrune-oci.yml"
+    if oci_wf.is_file():
+        otxt = oci_wf.read_text(encoding="utf-8")
+        m_pub = re.search(r"(?ms)^  publish-oci:.*?^\s+timeout-minutes:\s*(\d+)", otxt)
+        if not m_pub or int(m_pub.group(1)) < 120:
+            found = m_pub.group(1) if m_pub else "missing"
+            fail(errors, f"sandrune-oci.yml publish-oci timeout-minutes ({found}) must be >= 120 for CUDA/ROCm builds")
+        else:
+            ok(f"sandrune-oci.yml publish-oci timeout-minutes={m_pub.group(1)} (>= 120)")
+    rel_wf = REPO / ".github/workflows/sandrune-release.yml"
+    if rel_wf.is_file():
+        rtxt = rel_wf.read_text(encoding="utf-8")
+        if "::warning::" not in rtxt or "GITHUB_STEP_SUMMARY" not in rtxt:
+            fail(errors, "sandrune-release.yml must emit ::warning:: and GITHUB_STEP_SUMMARY for unconfigured release doors")
+        else:
+            ok("sandrune-release.yml emits explicit warnings and step summary for release doors")
 
     # Formal check count sync
     if formal_count is not None:
