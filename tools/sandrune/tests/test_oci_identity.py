@@ -22,7 +22,8 @@ class OCIIdentity(unittest.TestCase):
         self.bin = self.root / "bin"
         self.bin.mkdir()
         self.log = self.root / "argv.jsonl"
-        self.env = {**os.environ, "PATH": str(self.bin) + os.pathsep + os.environ["PATH"],
+        self.env = {**{k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
+                    "PATH": str(self.bin) + os.pathsep + os.environ["PATH"],
                     "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
                     "ARGV_LOG": str(self.log)}
         for key in ("SANDRUNES_BUILD_VERSION", "SANDRUNES_SOURCE_COMMIT"):

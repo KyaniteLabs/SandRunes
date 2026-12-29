@@ -57,6 +57,13 @@ class TestOciPackaging(unittest.TestCase):
             self.assertEqual(job["strategy"]["matrix"]["target"], ["cpu", "vulkan", "cuda", "rocm"])
         self.assertEqual(" ".join(build["if"].split()),
                          "github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && !inputs.push_images)")
+        self.assertIn("blacksmith-16vcpu-ubuntu-2404", build["runs-on"])
+        self.assertIn("blacksmith-8vcpu-ubuntu-2404", build["runs-on"])
+        gpu_trigger = next((s for s in build["steps"] if s.get("id") == "gpu_trigger"), None)
+        self.assertIsNotNone(gpu_trigger, "build-oci must include gpu_trigger step for Dockerfile/packaging/oci PRs")
+        self.assertIn("Dockerfile packaging/oci/", gpu_trigger["run"])
+        dry_run_build = next(s for s in build["steps"] if "packaging/oci/build_image.sh" in s.get("run", ""))
+        self.assertIn("steps.gpu_trigger.outputs.should_build == 'true'", dry_run_build["if"])
         self.assertEqual(" ".join(resolve["if"].split()),
                          "(github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.push_images)")
         for job in (build, resolve):
@@ -100,7 +107,11 @@ class TestOciPackaging(unittest.TestCase):
             origin = root / "origin"
             checkout = root / "checkout"
             outputs = root / "outputs"
-            env = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
+            env = {
+                **{k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": "/dev/null",
+            }
             def git(cwd, *args):
                 return subprocess.run(["git", *args], cwd=cwd, env=env,
                                       capture_output=True, text=True, check=True).stdout.strip()

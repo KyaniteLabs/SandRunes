@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [ "${SANDRUNE_SKIP_PREPUSH:-0}" = "1" ]; then
+    echo "[WARN] SANDRUNE_SKIP_PREPUSH=1 set; skipping pre-push verification gates." >&2
+    exit 0
+fi
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+ZERO_SHA="0000000000000000000000000000000000000000"
+
+# Capture pushed ref tuples from stdin without failing if stdin is empty.
+PUSH_REFS=()
+if [ ! -t 0 ]; then
+    while read -r local_ref local_sha remote_ref remote_sha; do
+        [ -n "${local_ref:-}" ] || continue
+        PUSH_REFS+=("${local_ref} ${local_sha} ${remote_ref} ${remote_sha}")
+    done
+fi
+
+BASE_REF="HEAD"
+if git rev-parse --verify --quiet "origin/main^{commit}" >/dev/null 2>&1; then
+    BASE_REF="origin/main"
+fi
+
+echo "[pre-push] Running SandRunes preflight (base=${BASE_REF})..."
+python3 "${REPO_ROOT}/tools/sandrune/preflight_check.py" --skip-formal --base "${BASE_REF}"
+
+if [ "${BASE_REF}" = "origin/main" ] && [ -f "${REPO_ROOT}/tools/sandrune/check_public_text.py" ]; then
+    COMMIT_COUNT="$(git rev-list --count "${BASE_REF}..HEAD" 2>/dev/null || echo 0)"
+    if [ "${COMMIT_COUNT}" -gt 0 ]; then
+        echo "[pre-push] Scanning ${COMMIT_COUNT} outgoing commit message(s) for public text hygiene..."
+        python3 "${REPO_ROOT}/tools/sandrune/check_public_text.py" \
+            --body-file /dev/null \
+            --no-disclosure-check \
+            --commit-range "${BASE_REF}..HEAD"
+    fi
+fi
+
+CLAIMS_GATE="${HOME}/.agents/bin/public-claims-gate.py"
+if [ "${SANDRUNE_SKIP_CLAIMS_GATE:-0}" != "1" ] && [ -f "${CLAIMS_GATE}" ]; then
+    echo "[pre-push] Running offline public-claims gate..."
+    python3 "${CLAIMS_GATE}" --repo "${REPO_ROOT}" --offline
+fi
+
+# Block any v* release tag push unless release_preflight.py passes for that exact tag.
+RELEASE_PREFLIGHT="${REPO_ROOT}/tools/sandrune/packaging/release_preflight.py"
+for entry in "${PUSH_REFS[@]}"; do
+    read -r _local_ref local_sha remote_ref _remote_sha <<< "${entry}"
+    if [ "${local_sha}" = "${ZERO_SHA}" ]; then
+        continue
+    fi
+    case "${remote_ref}" in
+        refs/tags/v*)
+            TAG="${remote_ref#refs/tags/}"
+            if [ -f "${RELEASE_PREFLIGHT}" ]; then
+                echo "[pre-push] Release tag detected (${TAG}); running release_preflight.py..."
+                python3 "${RELEASE_PREFLIGHT}" --tag "${TAG}"
+            fi
+            ;;
+    esac
+done
