@@ -234,6 +234,22 @@ class CheckPublicTextBotTests(unittest.TestCase):
         rules = {f.rule for f in findings if f.blocking}
         self.assertIn("no AI usage disclosure line", rules)
 
+    def test_dependabot_dco_trailer_allowed_other_github_mail_blocked(self):
+        ok = self._run_pr(
+            login="dependabot[bot]",
+            title="build(deps): bump foo",
+            body="Bumps foo.",
+            commit_msg="build(deps): bump foo\n\nSigned-off-by: dependabot[bot] <support@github.com>\n",
+        )
+        self.assertEqual([f for f in ok if f.blocking], [])
+        bad = self._run_pr(
+            login="dependabot[bot]",
+            title="build(deps): bump foo",
+            body="Bumps foo.",
+            commit_msg="Contact foo@github.com for access\n",
+        )
+        self.assertIn("mail address outside the allowlist", {f.rule for f in bad if f.blocking})
+
 
 class CitationCffTests(unittest.TestCase):
     def test_citation_cff_has_required_fields(self):

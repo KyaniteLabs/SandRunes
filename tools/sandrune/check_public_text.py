@@ -21,6 +21,7 @@ import sys
 # Addresses anyone may write in public text.
 MAIL_ALLOWLIST: tuple[str, ...] = ("@users.noreply.github.com", "@kyanitelabs.tech")
 # The shared address range written as a range is documentation; a host inside it is not.
+_DEPENDABOT_DCO_RE = re.compile(r"^Signed-off-by:\s*dependabot\[bot\]\s*<support@github\.com>\s*$", re.M | re.I)
 _MAIL_RE = re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,63}\b")
 _RANGE_RE = re.compile(r"(?<![\d.])100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}(?![\d.])")
 _RANGE_LITERAL_RE = re.compile(r"^100\.64\.0\.0/10(?![\d./])")
@@ -98,7 +99,8 @@ def scan(text: str, where: str) -> list[Finding]:
     for rule, pattern, blocking, redact in _RULES:
         for m in pattern.finditer(text):
             findings.append(Finding(where, rule, _redact(m.group(0)) if redact else m.group(0), blocking))
-    for m in _MAIL_RE.finditer(text):
+    mail_text = _DEPENDABOT_DCO_RE.sub("", text)
+    for m in _MAIL_RE.finditer(mail_text):
         address = m.group(0)
         if not address.lower().endswith(MAIL_ALLOWLIST):
             findings.append(Finding(where, "mail address outside the allowlist", _redact_mail(address), True))

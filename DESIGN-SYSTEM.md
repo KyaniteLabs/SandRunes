@@ -134,6 +134,10 @@ The 30 tokens comprise 24 colors, three radii and three font stacks. Six translu
 
 ## 4. Cross-Platform Architecture & App-Workspace Primitives (v6.2 Unified Contract)
 
+### Brand Identity vs. Instrument Chrome Cohesion
+- **Tier 1 -- Immutable Brand Assets (never redrawn or recolored):** `assets/icon.png` (molten-amber 2x2 crystal core in a brushed-silver/gunmetal IC package) and `assets/sandrunes-hero.png` (bold `Chakra Petch` quartz-white `SAND` + gold `RUNES`, SHA-256 `7bc4b47d...`). The molten-amber core is the sole warm orange/amber jewel across the entire brand; never substitute improvised `[ S ]` wireframes, nested squares, or fake rune SVGs.
+- **Tier 2 -- Instrument Chrome (`sandrunes.dev` v6.2 palette everywhere):** All product surfaces, `sandrunes.dev`, README/benchmark SVGs (`generate_benchmark_svgs.py` and `v1-readme-terminal-demo.svg`), and HyperFrames marketing videos frame Tier 1 assets in the exact v6.2 Obsidian Basalt / Sunlit Desert Erg tokens (`--bg`, `--surface`, `--well`, `--line`, `--petrol`, `--celadon`, `--chartreuse`, `--sand`, `10px/6px` radii, `JetBrains Mono` display/metrics + `IBM Plex Sans` prose). Text mastheads echo the hero wordmark with two-tone `SAND` (`--ink`) + `RUNES` (`--sand` / `--dune-gold`) next to the official chip icon (or its CSP-safe pure-SVG miniature inside standalone SVGs served under `default-src 'none'`).
+
 ### Single-Owner Accent & Border Grammar (Zero 4-Accent Visual Noise)
 - **Primary Interactive / Selection (`--euv-cyan` Petrol `#4BC2D6` dark / `#09586B` light):** Active navigation tabs, primary CTAs, active sliders, focus links, and selected items.
 - **Verified / Healthy / Roof Pass (`--roof-ok` Celadon `#56D6B4` dark / `#08634B` light):** Floor/goal attainment, `FITS_CLEAN`, online mesh peers, active `0x6f` lock.

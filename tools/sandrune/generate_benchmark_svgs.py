@@ -29,8 +29,75 @@ REPO = Path(__file__).resolve().parents[2]
 BENCHMARKS_JSON = REPO / "site" / "benchmarks.json"
 OUT_DIR = REPO / "docs" / "sandrune" / "charts"
 
-FONT_SANS = '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif'
-FONT_MONO = 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace'
+FONT_DISPLAY = '"JetBrains Mono", "SF Mono", ui-monospace, Menlo, Consolas, monospace'
+FONT_SANS = '"IBM Plex Sans", "Space Grotesk", "DejaVu Sans", sans-serif'
+FONT_MONO = '"JetBrains Mono", "SF Mono", ui-monospace, Menlo, Consolas, monospace'
+
+_CHIP_DEFS = (
+    '    <linearGradient id="srDichroic" x1="0" y1="0" x2="1" y2="0">',
+    '      <stop offset="0%" stop-color="#EADBB8" stop-opacity="0.72"/>',
+    '      <stop offset="28%" stop-color="#DFC896" stop-opacity="0.62"/>',
+    '      <stop offset="52%" stop-color="#CBE84E" stop-opacity="0.58"/>',
+    '      <stop offset="76%" stop-color="#56D6B4" stop-opacity="0.62"/>',
+    '      <stop offset="100%" stop-color="#4BC2D6" stop-opacity="0.78"/>',
+    '    </linearGradient>',
+    '    <linearGradient id="srPinV" x1="0" y1="0" x2="1" y2="0">',
+    '      <stop offset="0%" stop-color="#64748B"/><stop offset="32%" stop-color="#F1F5F9"/>',
+    '      <stop offset="68%" stop-color="#CBD5E1"/><stop offset="100%" stop-color="#475569"/>',
+    '    </linearGradient>',
+    '    <linearGradient id="srPinH" x1="0" y1="0" x2="0" y2="1">',
+    '      <stop offset="0%" stop-color="#64748B"/><stop offset="32%" stop-color="#F1F5F9"/>',
+    '      <stop offset="68%" stop-color="#CBD5E1"/><stop offset="100%" stop-color="#475569"/>',
+    '    </linearGradient>',
+    '    <linearGradient id="srPkg" x1="0" y1="0" x2="1" y2="1">',
+    '      <stop offset="0%" stop-color="#3B4552"/><stop offset="45%" stop-color="#20262E"/><stop offset="100%" stop-color="#11161D"/>',
+    '    </linearGradient>',
+    '    <radialGradient id="srGem" cx="46%" cy="46%" r="68%">',
+    '      <stop offset="0%" stop-color="#FDE047"/><stop offset="34%" stop-color="#F59E0B"/>',
+    '      <stop offset="74%" stop-color="#B45309"/><stop offset="100%" stop-color="#5C1D07"/>',
+    '    </radialGradient>',
+    '    <pattern id="hatchLight" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">',
+    '      <rect width="8" height="8" fill="#EAE4D4"/>',
+    '      <line class="hatch-line" x1="0" y1="0" x2="0" y2="8"/>',
+    '    </pattern>',
+    '    <pattern id="hatchDark" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">',
+    '      <rect width="8" height="8" fill="#18202A"/>',
+    '      <line class="hatch-line" x1="0" y1="0" x2="0" y2="8"/>',
+    '    </pattern>',
+)
+
+
+def _chip_icon_svg(x: float, y: float, size: float = 20.0) -> str:
+    scale = size / 64.0
+    pins = []
+    for pos in (15.5, 21.5, 27.5, 33.5, 39.5, 45.5):
+        pins.append(f'<rect x="{pos - 1.6:.1f}" y="2.0" width="3.2" height="8.5" rx="0.9" fill="url(#srPinV)"/>')
+        pins.append(f'<rect x="{pos - 1.6:.1f}" y="53.5" width="3.2" height="8.5" rx="0.9" fill="url(#srPinV)"/>')
+        pins.append(f'<rect x="2.0" y="{pos - 1.6:.1f}" width="8.5" height="3.2" rx="0.9" fill="url(#srPinH)"/>')
+        pins.append(f'<rect x="53.5" y="{pos - 1.6:.1f}" width="8.5" height="3.2" rx="0.9" fill="url(#srPinH)"/>')
+    gems = []
+    for gx, gy, v1, v2 in (
+        (19.0, 19.0, "M20.2 29.8 L24.5 25.0 L27.6 26.2 L30.3 20.4", "M21.0 21.2 L24.8 25.0 L29.8 29.4"),
+        (33.0, 19.0, "M34.2 29.5 L38.6 25.4 L42.0 26.8 L44.3 20.5", "M35.0 20.8 L39.2 24.8 L43.8 29.2"),
+        (19.0, 33.0, "M20.5 43.8 L24.6 39.0 L27.8 40.4 L30.3 34.4", "M21.2 35.0 L25.4 39.2 L29.8 43.6"),
+        (33.0, 33.0, "M34.4 43.8 L38.8 39.0 L41.8 40.1 L44.2 34.4", "M35.0 34.8 L39.4 39.2 L43.8 43.4"),
+    ):
+        gems.append(
+            f'<rect x="{gx:.1f}" y="{gy:.1f}" width="12.0" height="12.0" rx="1.1" fill="url(#srGem)" stroke="#451A03" stroke-width="0.6"/>'
+            f'<polygon points="{gx+0.5:.1f},{gy+0.5:.1f} {gx+11.5:.1f},{gy+0.5:.1f} {gx+6.0:.1f},{gy+6.0:.1f}" fill="#FEF08A" opacity="0.28"/>'
+            f'<path d="{v1}" fill="none" stroke="#FDE047" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" opacity="0.85"/>'
+            f'<path d="{v1}" fill="none" stroke="#FFFBEB" stroke-width="0.65" stroke-linecap="round" stroke-linejoin="round"/>'
+            f'<path d="{v2}" fill="none" stroke="#FEF08A" stroke-width="0.7" stroke-linecap="round" opacity="0.75"/>'
+        )
+    return (
+        f'  <g transform="translate({x:.1f}, {y:.1f}) scale({scale:.5f})" aria-hidden="true">'
+        + "".join(pins)
+        + '<path d="M14.5 9 L49.5 9 L55 14.5 L55 49.5 L49.5 55 L14.5 55 L9 49.5 L9 14.5 Z" fill="url(#srPkg)" stroke="#64748B" stroke-width="1.0"/>'
+        + '<path d="M16 11.8 L48 11.8 L52.2 16 L52.2 48 L48 52.2 L16 52.2 L11.8 48 L11.8 16 Z" fill="none" stroke="#94A3B8" stroke-width="0.7" stroke-dasharray="2.1 1.6" opacity="0.62"/>'
+        + '<rect x="17.0" y="17.0" width="30.0" height="30.0" rx="2.0" fill="#070A0D" stroke="#020617" stroke-width="0.8"/>'
+        + "".join(gems)
+        + '</g>'
+    )
 
 # Documented hardware constants cited directly from README.md, BENCHMARKS.md, and HARDWARE.md
 # (values not stored as separate structured columns inside site/benchmarks.json rows).
@@ -175,65 +242,65 @@ def _lookup_row(
 
 def _svg_header(width: int, height: int, title: str, desc: str, extra_css: str = "") -> list[str]:
     css = f"""
-    .card {{ fill: #FAF8F1; stroke: #D4CCBA; stroke-width: 1; }}
-    .title {{ fill: #12171D; font: 700 17px {FONT_SANS}; }}
-    .subtitle {{ fill: #4A5560; font: 400 12px {FONT_SANS}; }}
-    .panel-title {{ fill: #12171D; font: 700 12.5px {FONT_SANS}; }}
+    .card {{ fill: #FAF8F1; stroke: #CFC6B2; stroke-width: 1; }}
+    .title {{ fill: #12171D; font: 700 16.5px {FONT_DISPLAY}; }}
+    .subtitle {{ fill: #3C4752; font: 400 12px {FONT_SANS}; }}
+    .panel-title {{ fill: #12171D; font: 700 12.5px {FONT_DISPLAY}; }}
     .label {{ fill: #12171D; font: 600 11.5px {FONT_SANS}; }}
-    .sublabel {{ fill: #4A5560; font: 400 10.5px {FONT_SANS}; }}
+    .sublabel {{ fill: #3C4752; font: 400 10.5px {FONT_SANS}; }}
     .mono {{ fill: #12171D; font: 600 11px {FONT_MONO}; paint-order: stroke fill; stroke: #FAF8F1; stroke-width: 3.5px; stroke-linejoin: round; }}
-    .mono-muted {{ fill: #4A5560; font: 400 10px {FONT_MONO}; }}
+    .mono-muted {{ fill: #3C4752; font: 400 10px {FONT_MONO}; }}
     .label-halo {{ fill: #12171D; font: 600 11.5px {FONT_SANS}; paint-order: stroke fill; stroke: #FAF8F1; stroke-width: 4px; stroke-linejoin: round; }}
-    .footnote {{ fill: #4A5560; font: 400 10px {FONT_SANS}; }}
-    .axis {{ stroke: #8B949E; stroke-width: 1; }}
-    .grid {{ stroke: #E4DDD0; stroke-width: 1; }}
-    .parity {{ stroke: #59636E; stroke-width: 1.25; stroke-dasharray: 4,3; }}
+    .footnote {{ fill: #3C4752; font: 400 10px {FONT_SANS}; }}
+    .axis {{ stroke: #9C927E; stroke-width: 1; }}
+    .grid {{ stroke: #EAE4D4; stroke-width: 1; }}
+    .parity {{ stroke: #3C4752; stroke-width: 1.25; stroke-dasharray: 4,3; }}
     .bar-stock {{ fill: #09586B; }}
     .bar-scalar {{ fill: #08634B; }}
-    .bar-v0103 {{ fill: #7A6320; }}
-    .bar-base {{ fill: #9AA3AD; }}
-    .bar-ctrl {{ fill: #6B7785; }}
-    .bar-cache {{ fill: url(#hatchLight); stroke: #7A6320; stroke-width: 1.5; }}
+    .bar-v0103 {{ fill: #425900; }}
+    .bar-base {{ fill: #9C927E; }}
+    .bar-ctrl {{ fill: #3C4752; }}
+    .bar-cache {{ fill: url(#hatchLight); stroke: #425900; stroke-width: 1.5; }}
     .dot-c1 {{ fill: #09586B; }}
     .dot-c2 {{ fill: #08634B; }}
-    .dot-c3 {{ fill: #7A6320; }}
-    .dot-stock {{ fill: #FAF8F1; stroke: #59636E; stroke-width: 1.6; }}
-    .dot-stock-alt {{ fill: #FAF8F1; stroke: #7A6320; stroke-width: 1.6; }}
-    .stem {{ stroke: #C8C0AE; stroke-width: 1.5; }}
-    .band {{ fill: #09586B; fill-opacity: 0.28; }}
+    .dot-c3 {{ fill: #425900; }}
+    .dot-stock {{ fill: #FAF8F1; stroke: #3C4752; stroke-width: 1.6; }}
+    .dot-stock-alt {{ fill: #FAF8F1; stroke: #425900; stroke-width: 1.6; }}
+    .stem {{ stroke: #CFC6B2; stroke-width: 1.5; }}
+    .band {{ fill: #09586B; fill-opacity: 0.25; }}
     .band-cap {{ stroke: #09586B; stroke-width: 1.6; }}
-    .hatch-line {{ stroke: #7A6320; stroke-width: 1.3; stroke-opacity: 0.65; }}
-    .divider {{ stroke: #D4CCBA; stroke-width: 1; }}
+    .hatch-line {{ stroke: #425900; stroke-width: 1.3; stroke-opacity: 0.65; }}
+    .divider {{ stroke: #CFC6B2; stroke-width: 1; }}
     @media (prefers-color-scheme: dark) {{
-      .card {{ fill: #0B0E12; stroke: #242E3A; }}
+      .card {{ fill: #0B0E12; stroke: #212C38; }}
       .title {{ fill: #F4EFE2; }}
-      .subtitle {{ fill: #A3B0BE; }}
+      .subtitle {{ fill: #AAB6C2; }}
       .panel-title {{ fill: #F4EFE2; }}
       .label {{ fill: #F4EFE2; }}
-      .sublabel {{ fill: #A3B0BE; }}
+      .sublabel {{ fill: #AAB6C2; }}
       .mono {{ fill: #F4EFE2; stroke: #0B0E12; }}
-      .mono-muted {{ fill: #A3B0BE; }}
+      .mono-muted {{ fill: #AAB6C2; }}
       .label-halo {{ fill: #F4EFE2; stroke: #0B0E12; }}
-      .footnote {{ fill: #A3B0BE; }}
-      .axis {{ stroke: #4D5B6B; }}
-      .grid {{ stroke: #1B232D; }}
+      .footnote {{ fill: #AAB6C2; }}
+      .axis {{ stroke: #344659; }}
+      .grid {{ stroke: #18202A; }}
       .parity {{ stroke: #AAB6C2; }}
       .bar-stock {{ fill: #4BC2D6; }}
       .bar-scalar {{ fill: #56D6B4; }}
       .bar-v0103 {{ fill: #DFC896; }}
-      .bar-base {{ fill: #475566; }}
-      .bar-ctrl {{ fill: #5F6F82; }}
+      .bar-base {{ fill: #344659; }}
+      .bar-ctrl {{ fill: #8E9CA9; }}
       .bar-cache {{ fill: url(#hatchDark); stroke: #DFC896; stroke-width: 1.5; }}
       .dot-c1 {{ fill: #4BC2D6; }}
       .dot-c2 {{ fill: #56D6B4; }}
       .dot-c3 {{ fill: #DFC896; }}
       .dot-stock {{ fill: #0B0E12; stroke: #AAB6C2; stroke-width: 1.6; }}
       .dot-stock-alt {{ fill: #0B0E12; stroke: #DFC896; stroke-width: 1.6; }}
-      .stem {{ stroke: #313D4C; }}
+      .stem {{ stroke: #212C38; }}
       .band {{ fill: #4BC2D6; fill-opacity: 0.25; }}
       .band-cap {{ stroke: #4BC2D6; stroke-width: 1.6; }}
       .hatch-line {{ stroke: #DFC896; stroke-width: 1.3; stroke-opacity: 0.65; }}
-      .divider {{ stroke: #242E3A; }}
+      .divider {{ stroke: #212C38; }}
     }}
     {extra_css}
     """.strip()
@@ -241,10 +308,15 @@ def _svg_header(width: int, height: int, title: str, desc: str, extra_css: str =
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" width="{width}" height="{height}" role="img" aria-labelledby="title desc">',
         f'  <title id="title">{_esc(title)}</title>',
         f'  <desc id="desc">{_esc(desc)}</desc>',
+        "  <defs>",
+        *_CHIP_DEFS,
+        "  </defs>",
         "  <style>",
         *[f"    {line}" for line in css.splitlines()],
         "  </style>",
-        f'  <rect class="card" x="0.5" y="0.5" width="{width - 1}" height="{height - 1}" rx="8"/>',
+        f'  <rect class="card" x="0.5" y="0.5" width="{width - 1}" height="{height - 1}" rx="10"/>',
+        f'  <rect x="10" y="0.75" width="{width - 20}" height="2" rx="1" fill="url(#srDichroic)"/>',
+        _chip_icon_svg(width - 42, 16, 22.0),
     ]
 
 
@@ -614,22 +686,6 @@ def build_dram_roofline_saturation(_data: dict[str, Any]) -> str:
         "Empirical DRAM Bandwidth Roof Saturation",
         "Zero-baseline horizontal bar chart showing measured decode bandwidth as a percentage of each GPU's empirical cold DRAM read/copy roof, with dashed 100% roof line and cache-assisted styling for Apple M4 q4_0 KV.",
     )
-    # Insert hatch patterns right after </style> (before the card <rect>)
-    defs = [
-        "  <defs>",
-        '    <pattern id="hatchLight" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">',
-        '      <rect width="8" height="8" fill="#EDE7D7"/>',
-        '      <line class="hatch-line" x1="0" y1="0" x2="0" y2="8"/>',
-        "    </pattern>",
-        '    <pattern id="hatchDark" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">',
-        '      <rect width="8" height="8" fill="#161D26"/>',
-        '      <line class="hatch-line" x1="0" y1="0" x2="0" y2="8"/>',
-        "    </pattern>",
-        "  </defs>",
-    ]
-    style_close = out.index("  </style>") + 1
-    out[style_close:style_close] = defs
-
     out.append('  <text class="title" x="28" y="34">Empirical DRAM Bandwidth Roof Saturation (Decode Kernels)</text>')
     out.append('  <text class="subtitle" x="28" y="54">Share of measured cold read/copy DRAM roof (vk_roof_probe / STREAM). Hatched bar reflects SLC/L2 cache assist.</text>')
 
