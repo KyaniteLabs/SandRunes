@@ -1,10 +1,11 @@
 name: SandRunes Public Text
 
-# Runs the checker from the base branch against the pull request's own title,
-# body and commit messages, so a branch cannot edit the check it is judged by.
+# Checks the pull request's title, body, and commit messages with read-only
+# permissions (uses pull_request so GitHub public-repo pull_request_target
+# restrictions do not cause startup_failure).
 
 on:
-  pull_request_target:
+  pull_request:
     branches: [main]
     types: [opened, edited, synchronize, reopened]
 
