@@ -65,7 +65,8 @@ static void common_memory_breakdown_print_rows(const std::vector<common_memory_b
 static llama_memory_breakdown common_fit_measure_context_breakdown(
         llama_model * model,
         const llama_context_params * cparams,
-        uint32_t * out_n_ctx) {
+        uint32_t * out_n_ctx,
+        bool * out_shareable = nullptr) {
     if (!llama_model_kloop_v3_is_auto(model)) {
         llama_context_ptr ctx(llama_init_from_model(model, *cparams));
         if (!ctx) {
@@ -73,6 +74,9 @@ static llama_memory_breakdown common_fit_measure_context_breakdown(
         }
         if (out_n_ctx != nullptr) {
             *out_n_ctx = llama_n_ctx(ctx.get());
+        }
+        if (out_shareable != nullptr) {
+            *out_shareable = llama_get_compute_shareable(ctx.get());
         }
         return llama_get_memory_breakdown(ctx.get());
     }
@@ -100,6 +104,10 @@ static llama_memory_breakdown common_fit_measure_context_breakdown(
     llama_context_ptr probe_ctx(llama_init_from_model_for_loop_probe(model, probe_cp));
     if (!probe_ctx) {
         throw std::runtime_error("failed to create .kloop v3 probe llama_context for memory fitting");
+    }
+    if (out_shareable != nullptr) {
+        // the probe and the tier contexts are created alike, the probe stands in for them
+        *out_shareable = llama_get_compute_shareable(probe_ctx.get());
     }
 
     const uint32_t base_seq    = std::max<uint32_t>(1u, cparams->n_seq_max);
@@ -165,11 +173,20 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         throw std::runtime_error("failed to load model");
     }
 
-    const llama_memory_breakdown memory_breakdown =
-        common_fit_measure_context_breakdown(model.get(), cparams, nullptr);
-
     const size_t nd = llama_model_n_devices(model.get());
     std::vector<llama_device_memory_data> ret(nd + 1);
+    bool ctx_shareable = false;
+    const llama_memory_breakdown memory_breakdown =
+        common_fit_measure_context_breakdown(model.get(), cparams, nullptr, &ctx_shareable);
+
+    ret.back().model_lazy = llama_model_lazy_size(model.get());
+    for (size_t i = 0; i < nd; i++) {
+        ret[i].moe_borrow_n_tokens = llama_model_moe_cache_borrow_n_tokens(model.get(), llama_model_get_device(model.get(), i));
+        // moe_borrow stays 0: the MoE cache of the contexts lends no compute buffer, see llama_get_moe_cache_borrow_size
+    }
+    for (llama_device_memory_data & dmd : ret) {
+        dmd.compute_shareable = ctx_shareable;
+    }
 
     for (const auto & [buft, mb] : memory_breakdown) {
         if (ggml_backend_buft_is_host(buft)) {
@@ -377,6 +394,10 @@ common_device_memory_data_vec common_get_device_memory_data(
         ret[i].model   = impl[i].mb.model;
         ret[i].context = impl[i].mb.context;
         ret[i].compute = impl[i].mb.compute;
+        ret[i].model_lazy = impl[i].model_lazy;
+        ret[i].moe_borrow_n_tokens = impl[i].moe_borrow_n_tokens;
+        ret[i].moe_borrow = impl[i].moe_borrow;
+        ret[i].compute_shareable = impl[i].compute_shareable;
     }
     return ret;
 }
@@ -454,14 +475,19 @@ static void common_params_fit_impl(
                     dmd.mb.model = 0;
                 }
             }
+            for (llama_device_memory_data & dmd : dmds_extra) {
+                dmd.compute_shareable = extra->shares_compute && devs_extra == devs && measured.back().compute_shareable;
+            }
 
             n_ctx_extra = cparams->n_ctx;
         }
 
         for (size_t id = 0; id < dmds.size(); id++) {
+            // the two contexts use the same compute buffers if both can, see llama_get_compute_shareable
+            const bool shared = dmds[id].compute_shareable && dmds_extra[id].compute_shareable;
             dmds[id].mb.model   += dmds_extra[id].mb.model;
             dmds[id].mb.context += dmds_extra[id].mb.context;
-            dmds[id].mb.compute += dmds_extra[id].mb.compute;
+            dmds[id].mb.compute  = shared ? std::max(dmds[id].mb.compute, dmds_extra[id].mb.compute) : dmds[id].mb.compute + dmds_extra[id].mb.compute;
         }
     };
 

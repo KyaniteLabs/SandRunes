@@ -1076,24 +1076,34 @@ void llama_context::sched_new(const sched_params & params) {
     sched_params_cur = params;
 }
 
+// whether this context allows sched_shared_parent, as the sharing context or as ctx_partner
+bool llama_context::sched_shareable() const {
+    // the MoE cache of this context keeps no experts in the compute buffers (they would have to stay its own)
+
+    {
+        const char * env = getenv("LLAMA_SHARE_COMPUTE_BUFFERS");
+        if (env && atoi(env) == 0) {
+            return false;
+        }
+    }
+
+    // pipeline parallelism keeps several copies of the split inputs in flight
+    return !cparams.pipeline_parallel;
+}
+
 ggml_backend_sched_t llama_context::sched_shared_parent() const {
     llama_context * other = ctx_partner;
     if (other == nullptr) {
         return nullptr;
     }
 
-    {
-        const char * env = getenv("LLAMA_SHARE_COMPUTE_BUFFERS");
-        if (env && atoi(env) == 0) {
-            return nullptr;
-        }
+    if (!sched_shareable() || !other->sched_shareable()) {
+        return nullptr;
     }
 
     ggml_backend_sched_t src = other->get_sched();
 
-    // pipeline parallelism keeps several copies of the split inputs in flight
-    bool ok = src != nullptr && !cparams.pipeline_parallel && !other->get_cparams().pipeline_parallel &&
-            ggml_backend_sched_get_n_backends(src) == (int) backend_ptrs.size();
+    bool ok = src != nullptr && ggml_backend_sched_get_n_backends(src) == (int) backend_ptrs.size();
 
     for (size_t i = 0; ok && i < backend_ptrs.size(); i++) {
         ggml_backend_t backend_other = ggml_backend_sched_get_backend(src, (int) i);
@@ -5365,6 +5375,11 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
     return ret;
 }
 
+size_t llama_context::moe_cache_borrow_size(ggml_backend_dev_t) const {
+    // the MoE cache keeps no experts in the compute buffers
+    return 0;
+}
+
 //
 // training
 //
@@ -6873,6 +6888,14 @@ llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * c
 
 llama_context * llama_get_ctx_other(struct llama_context * ctx) {
     return ctx->get_cparams().ctx_other;
+}
+
+size_t llama_get_moe_cache_borrow_size(const struct llama_context * ctx, ggml_backend_dev_t dev) {
+    return ctx->moe_cache_borrow_size(dev);
+}
+
+bool llama_get_compute_shareable(const struct llama_context * ctx) {
+    return ctx->sched_shareable();
 }
 
 bool llama_context::dory2_share_cache_alloc() {
