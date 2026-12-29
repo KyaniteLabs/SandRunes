@@ -6956,6 +6956,14 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                                w == DMMV_WG_SIZE_SUBGROUP && use_subgroups && use_subgroups16 &&
                                subgroup_size == 32u && subgroup_size16 == 32u &&
                                dmmv_max_wg_inv >= 128u && dmmv_max_wg_x >= 128u;
+        // iq2_xs matvec spec-constant toggle (constant_id 3, IQ2XS_SHMEM_GRID): pre-decoded FP16
+        // sh_grid_f16[512] codebook in TG-SRAM (2 KiB smask + 8 KiB grid = 10 KiB, still 2 WGs/core).
+        // Default ON on Honeykrisp; GGML_VK_DISABLE_IQ2_XS_SHMEM_GRID=0/1 overrides.
+        const bool iq2xs_shmem_grid_env_set = std::getenv("GGML_VK_DISABLE_IQ2_XS_SHMEM_GRID") != nullptr;
+        const bool iq2xs_shmem_grid_on = iq2xs_shmem_grid_env_set
+            ? !device->tunables.disable_iq2_xs_shmem_grid
+            : (!device->tunables.agx_tuning_disabled && ggml_vk_is_honeykrisp(device->driver_id));
+        const uint32_t iq2xs_shmem_grid = iq2xs_shmem_grid_on ? 1u : 0u;
         // Helper to resolve macOS Apple Silicon (MoltenVK / KosmicKrisp) n=1 decode WG/rows/reduction overrides
         // without altering Honeykrisp Linux, AMD, NVIDIA, Intel, or multi-column (i > 0) pipelines.
         struct apple_dmmv_ovr {
@@ -7285,7 +7293,13 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f32_f32[w][GGML_TYPE_IQ1_S][i],   "mul_mat_vec_iq1_s_f32_f32",   arr_dmmv_iq1_s_f32_f32_len[reduc16],   arr_dmmv_iq1_s_f32_f32_data[reduc16],   "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {agx_sg_mult*nr_iq_intel, 1, 1}, {wg_size_agx, nr_iq_intel, i+1}, 1, true, use_subgroups16, force_subgroup_size16);
             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f32_f32[w][GGML_TYPE_IQ1_M][i],   "mul_mat_vec_iq1_m_f32_f32",   arr_dmmv_iq1_m_f32_f32_len[reduc16],   arr_dmmv_iq1_m_f32_f32_data[reduc16],   "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {agx_sg_mult*nr_iq_intel, 1, 1}, {wg_size_agx, nr_iq_intel, i+1}, 1, true, use_subgroups16, force_subgroup_size16);
             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f32_f32[w][GGML_TYPE_IQ2_XXS][i], "mul_mat_vec_iq2_xxs_f32_f32", arr_dmmv_iq2_xxs_f32_f32_len[reduc16], arr_dmmv_iq2_xxs_f32_f32_data[reduc16], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {agx_sg_mult*nr_iq_intel, 1, 1}, {wg_size_agx, nr_iq_intel, i+1}, 1, true, use_subgroups16, force_subgroup_size16);
-            ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f32_f32[w][GGML_TYPE_IQ2_XS][i],  "mul_mat_vec_iq2_xs_f32_f32",  arr_dmmv_iq2_xs_f32_f32_len[reduc16],  arr_dmmv_iq2_xs_f32_f32_data[reduc16],  "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {agx_sg_mult*nr_iq_intel, 1, 1}, {wg_size_agx, nr_iq_intel, i+1}, 1, true, use_subgroups16, force_subgroup_size16);
+            {
+                // The f32-B NUM_COLS=2 phased variant gives up the l-unroll ILP that hides the 16 B
+                // TG-SRAM gather (A1/B1/B2/A2 coopmat: 759.87/880.26/855.55/742.60 us), so it keeps
+                // the on-the-fly SSBO decode. n=1 and the f16-B n>=4 variants all win.
+                const uint32_t iq2xs_shmem_grid_f32b = (i == 1u) ? 0u : iq2xs_shmem_grid;
+                ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f32_f32[w][GGML_TYPE_IQ2_XS][i],  "mul_mat_vec_iq2_xs_f32_f32",  arr_dmmv_iq2_xs_f32_f32_len[reduc16],  arr_dmmv_iq2_xs_f32_f32_data[reduc16],  "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {agx_sg_mult*nr_iq_intel, 1, 1}, {wg_size_agx, nr_iq_intel, i+1, iq2xs_shmem_grid_f32b}, 1, true, use_subgroups16, force_subgroup_size16);
+            }
             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f32_f32[w][GGML_TYPE_IQ2_S][i],   "mul_mat_vec_iq2_s_f32_f32",   arr_dmmv_iq2_s_f32_f32_len[ov_iq2s.active ? ov_iq2s.red : reduc16],   arr_dmmv_iq2_s_f32_f32_data[ov_iq2s.active ? ov_iq2s.red : reduc16],   "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {ov_iq2s.active ? ov_iq2s.rows_wg : agx_sg_mult*nr_iq_intel, 1, 1}, {ov_iq2s.active ? ov_iq2s.wg : wg_size_agx, ov_iq2s.active ? ov_iq2s.nr : nr_iq_intel, i+1}, 1, true, use_subgroups16, force_subgroup_size16);
             {
                 const bool iq3_xxs_agx_n1 = is_agx_sg && (i == 0);
@@ -7481,7 +7495,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f16_f32[w][GGML_TYPE_IQ1_S][i],   "mul_mat_vec_iq1_s_f16_f32",   arr_dmmv_iq1_s_f16_f32_len[reduc16],   arr_dmmv_iq1_s_f16_f32_data[reduc16],   "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {agx_sg_mult*nr_iq_intel_f16, 1, 1}, {wg_size_agx, nr_iq_intel_f16, i+1}, 1, true, use_subgroups16, force_subgroup_size16);
             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f16_f32[w][GGML_TYPE_IQ1_M][i],   "mul_mat_vec_iq1_m_f16_f32",   arr_dmmv_iq1_m_f16_f32_len[reduc16],   arr_dmmv_iq1_m_f16_f32_data[reduc16],   "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {agx_sg_mult*nr_iq_intel_f16, 1, 1}, {wg_size_agx, nr_iq_intel_f16, i+1}, 1, true, use_subgroups16, force_subgroup_size16);
             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f16_f32[w][GGML_TYPE_IQ2_XXS][i], "mul_mat_vec_iq2_xxs_f16_f32", arr_dmmv_iq2_xxs_f16_f32_len[reduc16], arr_dmmv_iq2_xxs_f16_f32_data[reduc16], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {agx_sg_mult*nr_iq_intel_f16, 1, 1}, {wg_size_agx, nr_iq_intel_f16, i+1}, 1, true, use_subgroups16, force_subgroup_size16);
-            ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f16_f32[w][GGML_TYPE_IQ2_XS][i],  "mul_mat_vec_iq2_xs_f16_f32",  arr_dmmv_iq2_xs_f16_f32_len[reduc16],  arr_dmmv_iq2_xs_f16_f32_data[reduc16],  "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {agx_sg_mult*nr_iq_intel_f16, 1, 1}, {wg_size_agx, nr_iq_intel_f16, i+1}, 1, true, use_subgroups16, force_subgroup_size16);
+            ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f16_f32[w][GGML_TYPE_IQ2_XS][i],  "mul_mat_vec_iq2_xs_f16_f32",  arr_dmmv_iq2_xs_f16_f32_len[reduc16],  arr_dmmv_iq2_xs_f16_f32_data[reduc16],  "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {agx_sg_mult*nr_iq_intel_f16, 1, 1}, {wg_size_agx, nr_iq_intel_f16, i+1, iq2xs_shmem_grid}, 1, true, use_subgroups16, force_subgroup_size16);
             const bool kk_m4_iq2s_f16b  = is_kk_m4_f16b_sg && i == 0 && ov_iq2s.active;
             const bool kk_m4_iq3s_f16b  = is_kk_m4_f16b_sg && i == 0 && ov_iq3s.active;
             const bool kk_m4_iq4xs_f16b = is_kk_m4_f16b_sg && i == 0 && ov_iq4xs.active;
@@ -7985,14 +7999,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             const uint32_t rm_iq_id = (is_agx_sg || is_rdna2_iq_id) ? 8u : rm_iq;
             const uint32_t mult_iq_id = (is_agx_sg || is_rdna2_iq_id) ? 4u : 1u;
             const uint32_t wg_iq_id = wg_size_subgroup16 * mult_iq_id;
-            // Track 4 Lever #3 (Part A): iq2_xs id matvec spec-constant toggles (constant_id 3/4).
-            // Default Honeykrisp shmem_grid off (N=11 ABBA: +0.70%, 95% CI [+0.125, +0.286], 10/11 wins;
-            // MUL_MAT 505.25 -> 499.54 us). Explicit GGML_VK_DISABLE_IQ2_XS_SHMEM_GRID=0/1 overrides.
-            const bool iq2xs_shmem_grid_env_set = std::getenv("GGML_VK_DISABLE_IQ2_XS_SHMEM_GRID") != nullptr;
-            const bool iq2xs_shmem_grid_off = iq2xs_shmem_grid_env_set
-                ? device->tunables.disable_iq2_xs_shmem_grid
-                : (!device->tunables.agx_tuning_disabled && ggml_vk_is_honeykrisp(device->driver_id));
-            const uint32_t iq2xs_shmem_grid = iq2xs_shmem_grid_off ? 0u : 1u;
+            // iq2_xs id matvec spec-constant toggles (constant_id 3 shmem grid, 4 prefetch).
+            // iq2xs_shmem_grid is resolved once per w-iteration next to is_hk_sg.
             const uint32_t iq2xs_prefetch   = device->tunables.disable_iq2_xs_prefetch   ? 0u : 1u;
             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_f32[w][GGML_TYPE_IQ1_M],   "mul_mat_vec_id_iq1_m_f32",   arr_dmmv_id_iq1_m_f32_f32_len[reduc16],   arr_dmmv_id_iq1_m_f32_f32_data[reduc16],   "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {mult_iq_id*rm_iq_id, 1, 1}, {wg_iq_id, rm_iq_id}, 1, true, use_subgroups16, force_subgroup_size16);
             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_f32[w][GGML_TYPE_IQ2_XXS], "mul_mat_vec_id_iq2_xxs_f32", arr_dmmv_id_iq2_xxs_f32_f32_len[reduc16], arr_dmmv_id_iq2_xxs_f32_f32_data[reduc16], "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {mult_iq_id*rm_iq_id, 1, 1}, {wg_iq_id, rm_iq_id}, 1, true, use_subgroups16, force_subgroup_size16);
