@@ -1493,6 +1493,10 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
                 self._serve_brand_asset("favicon.ico", "image/x-icon", head_only)
             elif route == "/icon-64.png":
                 self._serve_brand_asset("icon-64.png", "image/png", head_only)
+            elif route == "/wordmark-dark.svg":
+                self._serve_brand_asset("wordmark-dark.svg", "image/svg+xml", head_only)
+            elif route == "/wordmark-light.svg":
+                self._serve_brand_asset("wordmark-light.svg", "image/svg+xml", head_only)
             elif route in cached_routes:
                 self._send_cached_json(*cached_routes[route], head_only=head_only)
             elif route == "/api/health":

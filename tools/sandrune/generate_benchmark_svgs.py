@@ -19,6 +19,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import base64
 import html
 import json
 from pathlib import Path
@@ -33,6 +34,8 @@ FONT_DISPLAY = '"JetBrains Mono", "SF Mono", ui-monospace, Menlo, Consolas, mono
 FONT_SANS = '"IBM Plex Sans", "Space Grotesk", "DejaVu Sans", sans-serif'
 FONT_MONO = '"JetBrains Mono", "SF Mono", ui-monospace, Menlo, Consolas, monospace'
 
+_ICON_64_B64 = base64.b64encode((REPO / "assets" / "branding" / "sandrune-64.png").read_bytes()).decode("ascii")
+
 _CHIP_DEFS = (
     '    <linearGradient id="srDichroic" x1="0" y1="0" x2="1" y2="0">',
     '      <stop offset="0%" stop-color="#EADBB8" stop-opacity="0.72"/>',
@@ -41,21 +44,6 @@ _CHIP_DEFS = (
     '      <stop offset="76%" stop-color="#56D6B4" stop-opacity="0.62"/>',
     '      <stop offset="100%" stop-color="#4BC2D6" stop-opacity="0.78"/>',
     '    </linearGradient>',
-    '    <linearGradient id="srPinV" x1="0" y1="0" x2="1" y2="0">',
-    '      <stop offset="0%" stop-color="#64748B"/><stop offset="32%" stop-color="#F1F5F9"/>',
-    '      <stop offset="68%" stop-color="#CBD5E1"/><stop offset="100%" stop-color="#475569"/>',
-    '    </linearGradient>',
-    '    <linearGradient id="srPinH" x1="0" y1="0" x2="0" y2="1">',
-    '      <stop offset="0%" stop-color="#64748B"/><stop offset="32%" stop-color="#F1F5F9"/>',
-    '      <stop offset="68%" stop-color="#CBD5E1"/><stop offset="100%" stop-color="#475569"/>',
-    '    </linearGradient>',
-    '    <linearGradient id="srPkg" x1="0" y1="0" x2="1" y2="1">',
-    '      <stop offset="0%" stop-color="#3B4552"/><stop offset="45%" stop-color="#20262E"/><stop offset="100%" stop-color="#11161D"/>',
-    '    </linearGradient>',
-    '    <radialGradient id="srGem" cx="46%" cy="46%" r="68%">',
-    '      <stop offset="0%" stop-color="#FDE047"/><stop offset="34%" stop-color="#F59E0B"/>',
-    '      <stop offset="74%" stop-color="#B45309"/><stop offset="100%" stop-color="#5C1D07"/>',
-    '    </radialGradient>',
     '    <pattern id="hatchLight" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">',
     '      <rect width="8" height="8" fill="#EAE4D4"/>',
     '      <line class="hatch-line" x1="0" y1="0" x2="0" y2="8"/>',
@@ -67,36 +55,10 @@ _CHIP_DEFS = (
 )
 
 
-def _chip_icon_svg(x: float, y: float, size: float = 20.0) -> str:
-    scale = size / 64.0
-    pins = []
-    for pos in (15.5, 21.5, 27.5, 33.5, 39.5, 45.5):
-        pins.append(f'<rect x="{pos - 1.6:.1f}" y="2.0" width="3.2" height="8.5" rx="0.9" fill="url(#srPinV)"/>')
-        pins.append(f'<rect x="{pos - 1.6:.1f}" y="53.5" width="3.2" height="8.5" rx="0.9" fill="url(#srPinV)"/>')
-        pins.append(f'<rect x="2.0" y="{pos - 1.6:.1f}" width="8.5" height="3.2" rx="0.9" fill="url(#srPinH)"/>')
-        pins.append(f'<rect x="53.5" y="{pos - 1.6:.1f}" width="8.5" height="3.2" rx="0.9" fill="url(#srPinH)"/>')
-    gems = []
-    for gx, gy, v1, v2 in (
-        (19.0, 19.0, "M20.2 29.8 L24.5 25.0 L27.6 26.2 L30.3 20.4", "M21.0 21.2 L24.8 25.0 L29.8 29.4"),
-        (33.0, 19.0, "M34.2 29.5 L38.6 25.4 L42.0 26.8 L44.3 20.5", "M35.0 20.8 L39.2 24.8 L43.8 29.2"),
-        (19.0, 33.0, "M20.5 43.8 L24.6 39.0 L27.8 40.4 L30.3 34.4", "M21.2 35.0 L25.4 39.2 L29.8 43.6"),
-        (33.0, 33.0, "M34.4 43.8 L38.8 39.0 L41.8 40.1 L44.2 34.4", "M35.0 34.8 L39.4 39.2 L43.8 43.4"),
-    ):
-        gems.append(
-            f'<rect x="{gx:.1f}" y="{gy:.1f}" width="12.0" height="12.0" rx="1.1" fill="url(#srGem)" stroke="#451A03" stroke-width="0.6"/>'
-            f'<polygon points="{gx+0.5:.1f},{gy+0.5:.1f} {gx+11.5:.1f},{gy+0.5:.1f} {gx+6.0:.1f},{gy+6.0:.1f}" fill="#FEF08A" opacity="0.28"/>'
-            f'<path d="{v1}" fill="none" stroke="#FDE047" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" opacity="0.85"/>'
-            f'<path d="{v1}" fill="none" stroke="#FFFBEB" stroke-width="0.65" stroke-linecap="round" stroke-linejoin="round"/>'
-            f'<path d="{v2}" fill="none" stroke="#FEF08A" stroke-width="0.7" stroke-linecap="round" opacity="0.75"/>'
-        )
+def _chip_icon_svg(x: float, y: float, size: float = 24.0) -> str:
     return (
-        f'  <g transform="translate({x:.1f}, {y:.1f}) scale({scale:.5f})" aria-hidden="true">'
-        + "".join(pins)
-        + '<path d="M14.5 9 L49.5 9 L55 14.5 L55 49.5 L49.5 55 L14.5 55 L9 49.5 L9 14.5 Z" fill="url(#srPkg)" stroke="#64748B" stroke-width="1.0"/>'
-        + '<path d="M16 11.8 L48 11.8 L52.2 16 L52.2 48 L48 52.2 L16 52.2 L11.8 48 L11.8 16 Z" fill="none" stroke="#94A3B8" stroke-width="0.7" stroke-dasharray="2.1 1.6" opacity="0.62"/>'
-        + '<rect x="17.0" y="17.0" width="30.0" height="30.0" rx="2.0" fill="#070A0D" stroke="#020617" stroke-width="0.8"/>'
-        + "".join(gems)
-        + '</g>'
+        f'  <image href="data:image/png;base64,{_ICON_64_B64}" '
+        f'x="{x:.1f}" y="{y:.1f}" width="{size:.1f}" height="{size:.1f}"/>'
     )
 
 # Documented hardware constants cited directly from README.md, BENCHMARKS.md, and HARDWARE.md
@@ -316,7 +278,7 @@ def _svg_header(width: int, height: int, title: str, desc: str, extra_css: str =
         "  </style>",
         f'  <rect class="card" x="0.5" y="0.5" width="{width - 1}" height="{height - 1}" rx="10"/>',
         f'  <rect x="10" y="0.75" width="{width - 20}" height="2" rx="1" fill="url(#srDichroic)"/>',
-        _chip_icon_svg(width - 42, 16, 22.0),
+        _chip_icon_svg(width - 44, 14, 24.0),
     ]
 
 
