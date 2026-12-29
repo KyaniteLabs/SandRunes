@@ -7,9 +7,9 @@ Pure-stdlib wheel packaging for `uv tool install sandrunes`, `uvx sandrunes`, an
 ## Build & Verify Locally (No PyPI Upload)
 
 ```bash
+python3 -m build packaging/pypi --outdir dist-pypi
+# or wheel-only:
 uv build --wheel --no-build-isolation packaging/pypi
-# or:
-python3 -m pip wheel --no-deps --no-build-isolation packaging/pypi -w dist-pypi
 ```
 
 ## Runtime Bootstrapper (CUDA / ROCm / Vulkan / Metal / CPU)
@@ -21,8 +21,8 @@ sandrunes-bootstrap --dry-run --json
 # Explicitly select a backend (auto, cuda, rocm, vulkan, metal, cpu)
 sandrunes-bootstrap --backend cuda
 
-# Show pinned release targets and digests (e.g. v0.10.3 before v1.0.0 digests are pinned)
-sandrunes-bootstrap manifest --version v0.10.3
+# Show pinned release targets and digests
+sandrunes-bootstrap manifest --version v1.0.0
 ```
 
 `sandrunes-bootstrap` defaults to `v1.0.0`, verifies downloaded archives against a pinned SHA-256 digest when available, an explicit 64-hex `--sha256` override, or the release `SHA256SUMS.txt` fail-closed for unpinned tags, rejects path traversal and escaping symlinks/hardlinks, and installs atomically into `~/.cache/sandrunes/runtime/<version>/<target>/`.

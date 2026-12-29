@@ -4,7 +4,7 @@
 
 Upstream `llama.cpp` ships general-purpose kernels that leave hardware speed unused on laptops, handhelds, and mixed GPU servers: drivers expose matrix cores that shaders never call, decode kernels read one weight block per lane instead of four, and long sessions stay on `f16` KV caches when `q8_0` cuts KV RAM in half. SandRunes measures those bottlenecks on real hardware, replaces the slow paths with vendor-scoped kernels and graph fusions, and gates each default behind operator matrices and paired `ABCCBA` benchmarks.
 
-**Release line note:** This guide documents the **`v1.0.0`** production release (the `v1.0.0` git tag is cut after this release PR merges; archive-SHA-pinned Homebrew, Scoop, and WinGet manifests stay at `v0.10.3` until post-tag `SHA256SUMS.txt` publishes). It consolidates the flagship performance and efficiency work from `v0.6.0` through `v1.0.0` while keeping every historical `vs v0.10.3` baseline comparison intact. Full raw tables, confidence intervals, and archived scorecards live in [`BENCHMARKS.md`](../../BENCHMARKS.md), and the chronological commit log lives in [`CHANGELOG.md`](../../CHANGELOG.md).
+**Release line note:** This guide documents the **`v1.0.0`** production release (tag `v1.0.0` is published with all 12 release targets, `SHA256SUMS.txt`, SLSA build provenance, and `v1.0.0`-pinned Homebrew, Scoop, WinGet, and `sandrunes-bootstrap` manifests). It consolidates the flagship performance and efficiency work from `v0.6.0` through `v1.0.0` while keeping every historical `vs v0.10.3` baseline comparison intact. Full raw tables, confidence intervals, and archived scorecards live in [`BENCHMARKS.md`](../../BENCHMARKS.md), and the chronological commit log lives in [`CHANGELOG.md`](../../CHANGELOG.md).
 
 ---
 

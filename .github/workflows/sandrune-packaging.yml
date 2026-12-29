@@ -28,25 +28,36 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Build wheel from packaging/pypi
+      - name: Build sdist and wheel from packaging/pypi
         run: |
           set -euo pipefail
-          python -m pip install --upgrade pip setuptools wheel
-          python -m pip wheel --no-deps --no-build-isolation packaging/pypi -w dist-pypi
+          python -m pip install --upgrade pip build setuptools wheel
+          python -m build packaging/pypi --outdir dist-pypi
           ls -lh dist-pypi/
 
-      - name: Verify zero test_*.py in wheel and smoke-test in clean venv
+      - name: Verify zero test_* in sdist & wheel and smoke-test in clean venv
         run: |
           set -euo pipefail
+          SDIST="$(ls dist-pypi/sandrunes-*.tar.gz)"
           WHEEL="$(ls dist-pypi/sandrunes-*.whl)"
           python - <<PY
-          import zipfile
+          import tarfile, zipfile
+          with tarfile.open("${SDIST}", "r:gz") as tf:
+              sdist_names = tf.getnames()
+          bad_sdist = [n for n in sdist_names if "/test_" in n or n.startswith("test_")]
+          assert not bad_sdist, f"Sdist contains test files: {bad_sdist[:5]}"
+          assert any("sandrunes_pkg/tools/sandrune/sandrune" in n for n in sdist_names), "Missing CLI entrypoint in sdist"
+          assert any("sandrunes_pkg/tools/sandrune/ui_assets/index.html" in n for n in sdist_names), "Missing ui_assets/index.html in sdist"
+          assert any("sandrunes_pkg/LICENSE" in n for n in sdist_names), "Missing LICENSE in sdist"
           with zipfile.ZipFile("${WHEEL}") as zf:
-              bad = [n for n in zf.namelist() if n.split("/")[-1].startswith("test_") and n.endswith(".py")]
-              assert not bad, f"Wheel contains test files: {bad}"
-              assert any("ui_assets/index.html" in n for n in zf.namelist()), "Missing ui_assets/index.html"
-              assert any("runtime_bootstrap.py" in n for n in zf.namelist()), "Missing runtime_bootstrap.py"
-          print("WHEEL_CONTENTS_OK")
+              whl_names = zf.namelist()
+          bad_whl = [n for n in whl_names if "/test_" in n or n.startswith("test_")]
+          assert not bad_whl, f"Wheel contains test files: {bad_whl[:5]}"
+          assert any("sandrunes_pkg/tools/sandrune/sandrune" in n for n in whl_names), "Missing CLI entrypoint in wheel"
+          assert any("sandrunes_pkg/tools/sandrune/ui_assets/index.html" in n for n in whl_names), "Missing ui_assets/index.html in wheel"
+          assert any("sandrunes_pkg/tools/sandrune/runtime_bootstrap.py" in n for n in whl_names), "Missing runtime_bootstrap.py in wheel"
+          assert any("sandrunes_pkg/LICENSE" in n for n in whl_names), "Missing LICENSE in wheel"
+          print(f"SDIST_AND_WHEEL_CONTENTS_OK ({len(sdist_names)} sdist, {len(whl_names)} wheel)")
           PY
           python -m venv /tmp/sr-wheel-venv
           /tmp/sr-wheel-venv/bin/pip install --no-deps "${WHEEL}"
@@ -56,6 +67,12 @@ jobs:
           /tmp/sr-wheel-venv/bin/sandrunes-bootstrap manifest >/dev/null
           /tmp/sr-wheel-venv/bin/sandrunes-bootstrap --backend cuda --os linux --arch x86_64 --dry-run --json | grep -F "linux-x86_64-cuda"
           echo "WHEEL_SMOKE_OK"
+          python -m venv /tmp/sr-sdist-venv
+          /tmp/sr-sdist-venv/bin/pip install --upgrade setuptools wheel >/dev/null
+          /tmp/sr-sdist-venv/bin/pip install --no-build-isolation --no-deps "${SDIST}"
+          /tmp/sr-sdist-venv/bin/sandrunes --help >/dev/null
+          /tmp/sr-sdist-venv/bin/sandrunes-bootstrap manifest >/dev/null
+          echo "SDIST_SMOKE_OK"
 
       - name: Run runtime bootstrap unit tests
         run: python -m unittest tools/sandrune/test_runtime_bootstrap.py -v
