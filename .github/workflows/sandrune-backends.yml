@@ -432,3 +432,41 @@ jobs:
             cmake --build "${bdir}" -j "$(nproc)"
             ctest --test-dir "${bdir}" --output-on-failure -R ane
           done
+
+  backends-gate:
+    name: backends-gate
+    needs: [changes, macos-metal, cuda-compile, hip-compile, x86-cpu-variants, clang-build, ane-linux-arm64]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify all backend build guards passed or skipped cleanly
+        env:
+          RES_CHANGES: ${{ needs.changes.result }}
+          RES_MACOS: ${{ needs.macos-metal.result }}
+          RES_CUDA: ${{ needs.cuda-compile.result }}
+          RES_HIP: ${{ needs.hip-compile.result }}
+          RES_X86: ${{ needs.x86-cpu-variants.result }}
+          RES_CLANG: ${{ needs.clang-build.result }}
+          RES_ANE: ${{ needs.ane-linux-arm64.result }}
+        run: |
+          set -euo pipefail
+          if [[ "$RES_CHANGES" != "success" ]]; then
+            echo "ERROR: changes job did not succeed (result=$RES_CHANGES)" >&2
+            exit 1
+          fi
+          for pair in \
+            "macos-metal:$RES_MACOS" \
+            "cuda-compile:$RES_CUDA" \
+            "hip-compile:$RES_HIP" \
+            "x86-cpu-variants:$RES_X86" \
+            "clang-build:$RES_CLANG" \
+            "ane-linux-arm64:$RES_ANE"; do
+            job="${pair%%:*}"
+            res="${pair#*:}"
+            echo "  ${job}: ${res}"
+            if [[ "$res" != "success" && "$res" != "skipped" ]]; then
+              echo "ERROR: ${job} ended with ${res}" >&2
+              exit 1
+            fi
+          done
