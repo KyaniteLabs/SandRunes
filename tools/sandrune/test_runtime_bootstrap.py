@@ -147,6 +147,10 @@ class TestRuntimeBootstrap(unittest.TestCase):
         self.assertTrue(unpinned["ok"])
         self.assertIsNone(unpinned["sha256"])
         self.assertEqual(unpinned["sha256_source"], "release-sha256sums")
+        with mock.patch("sys.stdout", new_callable=io.StringIO):
+            self.assertEqual(rb.main(["manifest"]), 0)
+            self.assertEqual(rb.main(["manifest", "--version", "v1.0.0"]), 0)
+            self.assertEqual(rb.main(["manifest", "--version", "v9.9.9"]), 1)
 
     def test_unpinned_release_fetches_and_verifies_sha256sums(self) -> None:
         with tempfile.TemporaryDirectory() as td:
