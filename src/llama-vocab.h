@@ -6,6 +6,7 @@
 #include <string_view>
 #include <vector>
 #include <memory>
+#include <mutex>
 
 // pre-tokenization types
 enum llama_vocab_pre_type {
@@ -115,6 +116,10 @@ struct llama_vocab {
     enum llama_vocab_type     get_type()     const;
     enum llama_vocab_pre_type get_pre_type() const;
 
+    // Lifetime and token ids are tied to this vocabulary, including across sampler resets.
+    struct grammar_index;
+    const grammar_index & get_grammar_index() const;
+
     uint32_t n_tokens() const;
     uint32_t n_token_types() const;
 
@@ -223,4 +228,6 @@ struct llama_vocab {
 private:
     struct impl;
     std::unique_ptr<impl> pimpl;
+    mutable std::once_flag grammar_once;
+    mutable std::shared_ptr<grammar_index> grammar_data;
 };

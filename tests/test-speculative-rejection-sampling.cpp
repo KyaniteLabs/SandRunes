@@ -41,6 +41,37 @@ static int test_speculative_rejection_sampling(common_params & params, int n_tri
     sampling.samplers = { COMMON_SAMPLER_TYPE_TEMPERATURE };
     sampling.temp     = 1.0f;
 
+    // Replay the same real logit row in both paths. Force one matching
+    // proposal, then an illegal one. No later row may be touched.
+    for (bool grammar_first : {false, true}) {
+        auto constrained = sampling;
+        constrained.grammar = { COMMON_GRAMMAR_TYPE_USER, "root ::= <[3-12]>+" };
+        common_sampler_ptr plain(common_sampler_init(model_tgt, constrained));
+        common_sampler_ptr drafted(common_sampler_clone(plain.get()));
+        common_sampler_ptr saved(common_sampler_clone(plain.get()));
+        llama_tokens expected;
+        for (int i = 0; i < 3; ++i) {
+            auto tok = common_sampler_sample(plain.get(), ctx_tgt, -1, grammar_first);
+            GGML_ASSERT(tok >= 3 && tok <= 12);
+            common_sampler_accept(plain.get(), tok, true);
+            expected.push_back(tok);
+        }
+        const llama_tokens proposal = { expected[0], 20, 21 };
+        const std::vector<int> rows = { -1, -1, 99999, 99999 };
+        const std::vector<std::vector<llama_token_data>> q = {
+            {{expected[0], 0, 1}}, {{20, 0, 1}}, {{21, 0, 1}},
+        };
+        for (bool rejection : {true, false}) {
+            auto actual = rejection ?
+                common_sampler_sample_and_accept_n_rejection(drafted.get(), ctx_tgt, rows, proposal, q, grammar_first) :
+                common_sampler_sample_and_accept_n(drafted.get(), ctx_tgt, rows, proposal, grammar_first);
+            GGML_ASSERT(actual.size() == 2);
+            actual.push_back(common_sampler_sample(drafted.get(), ctx_tgt, -1, grammar_first));
+            GGML_ASSERT(expected == actual);
+            common_sampler_copy(saved.get(), drafted.get());
+        }
+    }
+
     // Initialize the sampler for the target model.
     common_sampler_ptr smpl(common_sampler_init(model_tgt, sampling));
     if (!smpl) {

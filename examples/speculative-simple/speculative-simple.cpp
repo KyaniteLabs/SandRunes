@@ -220,6 +220,7 @@ int main(int argc, char ** argv) {
             dp.result         = &draft;
             dp.temp           = params.sampling.temp;
             dp.seed           = params.sampling.seed;
+            dp.grmr           = common_sampler_get_active_grammar(smpl.get());
             dp.result_tree    = tree_nodes > 0 ? &draft_tree : nullptr;
             dp.tree_max_nodes = std::min(tree_nodes, n_draft_max);
             common_speculative_draft(spec);
@@ -283,7 +284,10 @@ int main(int argc, char ** argv) {
                     }
 
                     // walk tree: greedy when temp <= 0, lossless O(1)-Z rejection sampling otherwise
-                    const bool sample_tree = params.sampling.temp > 0.0f;
+                    // Constrained decoding follows the exact plain target draws, even
+                    // if the reasoning budget temporarily suspends a lazy grammar.
+                    const bool sample_tree = params.sampling.temp > 0.0f &&
+                        common_grammar_value(params.sampling.grammar).empty() && params.sampling.forbidden_tool_markers.empty();
                     std::uniform_real_distribution<double> u01(0.0, 1.0);
                     std::vector<double>      p_res;
                     std::vector<llama_token> seen_toks;

@@ -3,6 +3,11 @@
 #include "llama-impl.h"
 #include "llama-vocab.h"
 #include "llama-sampler.h"
+#include "models/kyanite_sha256.hpp"
+
+#include <unordered_map>
+#include <string_view>
+#include <mutex>
 
 #include <cmath>
 #include <algorithm>
@@ -990,6 +995,10 @@ static void llama_grammar_advance_stack(
         llama_grammar_stack curr_stack_candidate = std::move(todo.back());
         todo.pop_back();
 
+        if (curr_stack_candidate.size() > 1024 || seen.size() >= 16384 ||
+                todo.size() > 16384 || new_stacks.size() >= 8192) {
+            throw std::runtime_error("grammar stack expansion limit exceeded");
+        }
         auto [curr_stack_it, inserted] = seen.insert(std::move(curr_stack_candidate));
         if (!inserted) {
             continue;
@@ -1019,6 +1028,9 @@ static void llama_grammar_advance_stack(
                 if (!llama_grammar_is_end_of_sequence(subpos)) {
                     // if alternate is nonempty, add to stack
                     next_stack.push_back(subpos);
+                }
+                if (todo.size() >= 16384) {
+                    throw std::runtime_error("grammar worklist limit exceeded");
                 }
                 todo.push_back(std::move(next_stack));
                 while (!llama_grammar_is_end_of_sequence(subpos)) {
@@ -1213,6 +1225,9 @@ static bool llama_grammar_detect_left_recursion(
         std::vector<bool> * rules_in_progress,
         std::vector<bool> * rules_may_be_empty,
         uint32_t depth = 0) {
+    if ((*rules_visited)[rule_index]) {
+        return false;
+    }
     if ((*rules_in_progress)[rule_index]) {
         return true;
     }
@@ -1272,7 +1287,7 @@ llama_grammar_stacks & llama_grammar_get_stacks(struct llama_grammar * grammar) 
 }
 
 static void llama_grammar_accept_chr(
-        struct llama_grammar       & grammar,
+        const struct llama_grammar & grammar,
         const llama_grammar_stack  & stack,
               uint32_t               chr,
               llama_grammar_stacks & new_stacks) {
@@ -1454,12 +1469,63 @@ llama_grammar_candidates llama_grammar_reject_candidates_for_stack(
 
 ////////////////////
 
+// Rule storage is immutable, but addresses differ between independent compilations.
+// Hash the factored IR and number its elements in rule order for stable stack keys.
+struct llama_grammar_identity {
+    std::array<uint8_t, 32> digest;
+    std::unordered_map<const llama_grammar_element *, uint32_t> offsets;
+
+    explicit llama_grammar_identity(const llama_grammar_rules & rules) {
+        kyanite::sha256::Sha256 hash;
+        for (const auto & rule : rules) {
+            for (const auto & elem : rule) {
+                const uint32_t v = elem.value;
+                const uint8_t bytes[] = { uint8_t(elem.type), uint8_t(v), uint8_t(v >> 8), uint8_t(v >> 16), uint8_t(v >> 24) };
+                hash.update(bytes, sizeof(bytes));
+                offsets.emplace(&elem, uint32_t(offsets.size()));
+            }
+        }
+        digest = hash.finalize();
+    }
+
+    std::string key(const llama_grammar & grammar) const {
+        std::string result(reinterpret_cast<const char *>(digest.data()), digest.size());
+        auto append = [&](uint32_t x) {
+            for (unsigned shift = 0; shift < 32; shift += 8) {
+                result.push_back(char((x >> shift) & 255));
+            }
+        };
+        append(grammar.partial_utf8.n_remain);
+        append(grammar.partial_utf8.n_remain > 0 ? grammar.partial_utf8.value : 0);
+        std::vector<std::vector<uint32_t>> canonical;
+        canonical.reserve(grammar.stacks.size());
+        for (const auto & stack : grammar.stacks) {
+            auto & ids = canonical.emplace_back();
+            ids.reserve(stack.size());
+            for (auto pos : stack) {
+                ids.push_back(offsets.at(pos));
+            }
+        }
+        std::sort(canonical.begin(), canonical.end());
+        for (const auto & ids : canonical) {
+            append(uint32_t(ids.size()));
+            for (uint32_t id : ids) {
+                append(id);
+            }
+        }
+        return result;
+    }
+};
+
 struct llama_grammar * llama_grammar_init_impl(
         const struct llama_vocab * vocab,
         const llama_grammar_element ** rules,
         size_t n_rules,
         size_t start_rule_index) {
     const llama_grammar_element * pos;
+    if (start_rule_index >= n_rules) {
+        return nullptr;
+    }
 
     // copy rule definitions into vectors
     llama_grammar_rules vec_rules(n_rules);
@@ -1532,6 +1598,7 @@ struct llama_grammar * llama_grammar_init_impl(
     // Important: vec_rules has to be moved here, not copied, because stacks contains
     // pointers to elements of vec_rules. If vec_rules were copied into llama_grammar
     // then the pointers would be invalidated when the local vec_rules goes out of scope.
+    auto identity = std::make_shared<llama_grammar_identity>(vec_rules);
     return new llama_grammar {
         vocab,
         std::make_shared<const llama_grammar_rules>(std::move(vec_rules)),
@@ -1544,6 +1611,7 @@ struct llama_grammar * llama_grammar_init_impl(
         /* .trigger_tokens = */           {},
         /* .trigger_patterns = */         {},
         /* .opaque_tokens = */            std::move(opaque_tokens),
+        std::move(identity),
     };
 }
 
@@ -1650,6 +1718,7 @@ struct llama_grammar * llama_grammar_init_impl(
     // Important: vec_rules has to be moved here, not copied, because stacks contains
     // pointers to elements of vec_rules. If vec_rules were copied into llama_grammar
     // then the pointers would be invalidated when the local vec_rules goes out of scope.
+    auto identity = std::make_shared<llama_grammar_identity>(vec_rules);
     return new llama_grammar {
         vocab,
         std::make_shared<const llama_grammar_rules>(std::move(vec_rules)),
@@ -1662,6 +1731,7 @@ struct llama_grammar * llama_grammar_init_impl(
         std::move(vec_trigger_tokens),
         std::move(vec_trigger_patterns),
         std::move(opaque_tokens),
+        std::move(identity),
     };
 }
 
@@ -1677,7 +1747,14 @@ struct llama_grammar * llama_grammar_clone_impl(const struct llama_grammar & gra
     return new llama_grammar(grammar);
 }
 
-void llama_grammar_apply_impl(const struct llama_grammar & grammar, llama_token_data_array * cur_p) {
+void llama_grammar_copy(llama_grammar & dst, const llama_grammar & src) {
+    if (&dst != &src) {
+        llama_grammar snapshot(src);
+        dst = std::move(snapshot);
+    }
+}
+
+void llama_grammar_apply_reference(const struct llama_grammar & grammar, llama_token_data_array * cur_p) {
     GGML_ASSERT(grammar.vocab != nullptr);
 
     if (grammar.awaiting_trigger) {
@@ -1728,9 +1805,10 @@ void llama_grammar_accept_impl(struct llama_grammar & grammar, llama_token token
 
     if (grammar.awaiting_trigger) {
         if (std::find(grammar.trigger_tokens.begin(), grammar.trigger_tokens.end(), token) != grammar.trigger_tokens.end()) {
+            llama_grammar_accept_token(grammar, token, piece);
             grammar.awaiting_trigger = false;
             grammar.trigger_buffer.clear();
-            llama_grammar_accept_token(grammar, token, piece);
+            grammar.trigger_buffer_positions.clear();
             LLAMA_LOG_DEBUG("Grammar triggered on token %u (`%s`)", token, piece.c_str());
             return;
         } else {
@@ -1741,7 +1819,9 @@ void llama_grammar_accept_impl(struct llama_grammar & grammar, llama_token token
             for (const auto & trigger_pattern : grammar.trigger_patterns) {
                 auto start = trigger_pattern.find(grammar.trigger_buffer);
                 if (start != std::string::npos) {
-                    grammar.awaiting_trigger = false;
+                    // Replay into a private copy so a failed suffix cannot
+                    // leave any leading grammar transitions committed.
+                    auto replay = grammar;
 
                     // replay tokens that overlap with [start, end)
                     for (const auto & [tok, tok_pos] : grammar.trigger_buffer_positions) {
@@ -1753,10 +1833,19 @@ void llama_grammar_accept_impl(struct llama_grammar & grammar, llama_token token
                         size_t piece_start = (tok_start < start) ? start : tok_start; // allow for partial token pieces
                         size_t piece_len = tok_end - piece_start;
                         auto tok_piece = grammar.trigger_buffer.substr(piece_start, piece_len);
-                        llama_grammar_accept_token(grammar, tok, tok_piece);
+                        try {
+                            llama_grammar_accept_token(replay, tok, tok_piece);
+                        } catch (...) {
+                            grammar.trigger_buffer.resize(position.first);
+                            grammar.trigger_buffer_positions.pop_back();
+                            throw;
+                        }
                     }
 
                     auto constrained_str = grammar.trigger_buffer.substr(start);
+                    grammar.stacks = std::move(replay.stacks);
+                    grammar.partial_utf8 = replay.partial_utf8;
+                    grammar.awaiting_trigger = false;
                     grammar.trigger_buffer.clear();
                     grammar.trigger_buffer_positions.clear();
                     LLAMA_LOG_DEBUG("Grammar triggered on regex: '%s'\n", constrained_str.c_str());
@@ -1774,7 +1863,7 @@ void llama_grammar_accept_impl(struct llama_grammar & grammar, llama_token token
                 return;
             }
         }
-        GGML_ABORT("fatal error");
+        throw std::runtime_error("grammar cannot end at this position");
     }
 
     llama_grammar_accept_token(grammar, token, piece);
@@ -1850,11 +1939,387 @@ void llama_grammar_accept_token(struct llama_grammar & grammar, llama_token toke
         }
     }
 
-    grammar.stacks = std::move(stacks_new);
-    grammar.partial_utf8 = decoded.second;
-
-    if (grammar.stacks.empty()) {
+    if (stacks_new.empty()) {
         throw std::runtime_error("Unexpected empty grammar stack after accepting piece: " + piece + " (" + std::to_string(token) + ")");
     }
+    grammar.stacks = std::move(stacks_new);
+    grammar.partial_utf8 = decoded.second;
 }
 
+namespace {
+using grammar_mask = std::vector<uint64_t>;
+
+void grammar_set(grammar_mask & mask, uint32_t id) {
+    mask[id / 64] |= UINT64_C(1) << (id % 64);
+}
+
+bool grammar_test(const grammar_mask & mask, uint32_t id) {
+    return (mask[id / 64] >> (id % 64)) & 1;
+}
+
+// Four-way sets bound lookup time and storage, including keys and metadata.
+// Always compare the full canonical key. Readers pin immutable masks across eviction.
+class GramMaskCache {
+    struct entry {
+        std::string key;
+        std::shared_ptr<const grammar_mask> mask;
+        uint64_t age = 0;
+    };
+    static constexpr size_t ways = 4;
+    static constexpr size_t max_key = 4096;
+    static constexpr size_t budget = 16 * 1024 * 1024;
+    std::vector<entry> entries;
+    std::mutex mutex;
+    uint64_t clock = 0;
+    llama_grammar_cache_stats stats = {};
+
+public:
+    explicit GramMaskCache(size_t words) {
+        const size_t charge = sizeof(entry) + max_key + words * sizeof(uint64_t) + 256;
+        entries.resize((budget - sizeof(*this)) / charge / ways * ways);
+        stats.bytes = sizeof(*this) + entries.size() * charge;
+    }
+
+    llama_grammar_cache_stats info() {
+        std::lock_guard<std::mutex> lock(mutex);
+        return stats;
+    }
+
+    template<class Build>
+    std::shared_ptr<const grammar_mask> get(std::string key, Build build) {
+        if (entries.empty() || key.size() > max_key) {
+            return build();
+        }
+        uint64_t hash = UINT64_C(14695981039346656037);
+        for (uint8_t byte : key) {
+            hash = (hash ^ byte) * UINT64_C(1099511628211);
+        }
+        const size_t first = (hash % (entries.size() / ways)) * ways;
+        std::unique_lock<std::mutex> lock(mutex);
+        for (size_t i = first; i < first + ways; ++i) {
+            auto & e = entries[i];
+            if (e.key == key) {
+                ++stats.hits;
+                e.age = ++clock;
+                return e.mask;
+            }
+        }
+        ++stats.misses;
+        lock.unlock();
+        auto result = build();
+        entry fresh { std::string(key.data(), key.size()), result, 0 };
+        lock.lock();
+        auto * victim = &entries[first];
+        for (size_t i = first; i < first + ways; ++i) {
+            auto & e = entries[i];
+            if (e.key == key) {
+                return e.mask;
+            }
+            if (e.age < victim->age) {
+                victim = &e;
+            }
+        }
+        stats.evictions += victim->mask != nullptr;
+        fresh.age = ++clock;
+        *victim = std::move(fresh);
+        return result;
+    }
+};
+
+struct VocabTrie {
+    struct node {
+        std::string_view edge;
+        uint32_t begin, terminals, end;
+        uint32_t child, count;
+        bool plain;
+    };
+    std::vector<node> nodes;
+    std::vector<llama_token> ids, eog;
+    grammar_mask plain;
+    // A token rule only needs to know if the piece decodes, for each
+    // possible count of pending UTF-8 continuation bytes.
+    std::array<grammar_mask, 4> valid;
+
+    explicit VocabTrie(const llama_vocab & vocab) : plain((vocab.n_tokens() + 63) / 64) {
+        for (auto & bits : valid) {
+            bits.resize(plain.size());
+        }
+        auto piece = [&](llama_token id) {
+            return std::string_view(vocab.token_to_piece(id).c_str()); // same NUL boundary as decode_utf8
+        };
+        for (uint32_t id = 0; id < vocab.n_tokens(); ++id) {
+            if (vocab.is_eog(id)) {
+                eog.push_back(id);
+            } else if (!piece(id).empty()) {
+                ids.push_back(id);
+                const auto decoded = llama_grammar_decode_utf8(vocab.token_to_piece(id), {});
+                if (decoded.second.n_remain >= 0) {
+                    grammar_set(valid[0], id);
+                }
+                if ((uint8_t(piece(id).front()) >> 6) == 2) {
+                    for (int n = 1; n <= 3; ++n) {
+                        if (llama_grammar_decode_utf8(vocab.token_to_piece(id), {0, n}).second.n_remain >= 0) {
+                            grammar_set(valid[n], id);
+                        }
+                    }
+                }
+                if (decoded.second.n_remain == 0 &&
+                        std::all_of(decoded.first.begin(), decoded.first.end() - 1, [](uint32_t c) {
+                            return c >= 32 && c != 127 && c != '"' && c != '\\';
+                        })) {
+                    grammar_set(plain, id);
+                }
+            }
+        }
+        std::sort(ids.begin(), ids.end(), [&](llama_token a, llama_token b) { return piece(a) < piece(b); });
+        nodes.push_back({{}, 0, 0, uint32_t(ids.size()), 0, 0, false});
+        // During construction 'child' holds the byte depth. Siblings are contiguous.
+        for (size_t i = 0; i < nodes.size(); ++i) {
+            const auto depth = nodes[i].child;
+            const auto end = nodes[i].end;
+            nodes[i].child = uint32_t(nodes.size());
+            for (uint32_t lo = nodes[i].terminals; lo < end;) {
+                const auto first = piece(ids[lo]);
+                uint32_t hi = lo + 1;
+                while (hi < end && piece(ids[hi])[depth] == first[depth]) {
+                    ++hi;
+                }
+                const auto last = piece(ids[hi - 1]);
+                uint32_t n = depth + 1;
+                while (n < first.size() && n < last.size() && first[n] == last[n]) {
+                    ++n;
+                }
+                uint32_t terms = lo;
+                while (terms < hi && piece(ids[terms]).size() == n) {
+                    ++terms;
+                }
+                ++nodes[i].count;
+                nodes.push_back({first.substr(depth, n - depth), lo, terms, hi, n, 0, true});
+                lo = hi;
+            }
+        }
+        for (size_t i = nodes.size(); i-- > 0;) {
+            auto & v = nodes[i];
+            for (uint32_t j = v.begin; j < v.terminals; ++j) {
+                v.plain &= grammar_test(plain, ids[j]);
+            }
+            for (uint32_t j = 0; j < v.count; ++j) {
+                v.plain &= nodes[v.child + j].plain;
+            }
+        }
+    }
+
+    // A single surviving path that loops on every plain string character
+    // suffices. Do not infer a loop from a wildcard or a matching prefix alone.
+    static bool plain_loop(const llama_grammar & g) {
+        if (g.partial_utf8.n_remain || !g.opaque_tokens.empty()) {
+            return false;
+        }
+        for (const auto & stack : g.stacks) {
+            if (stack.empty()) {
+                continue;
+            }
+            auto pos = stack.back();
+            if (pos->type != LLAMA_GRETYPE_CHAR_ANY && pos->type != LLAMA_GRETYPE_CHAR_NOT) {
+                continue;
+            }
+            bool safe = true;
+            if (pos->type == LLAMA_GRETYPE_CHAR_NOT) {
+                do {
+                    uint32_t lo = pos->value, hi = lo;
+                    if ((++pos)->type == LLAMA_GRETYPE_CHAR_RNG_UPPER) {
+                        hi = (pos++)->value;
+                    }
+                    if (hi >= 32 && !(lo == hi && (lo == 127 || lo == '"' || lo == '\\'))) {
+                        safe = false;
+                    }
+                } while (pos->type == LLAMA_GRETYPE_CHAR_ALT);
+            }
+            llama_grammar_stacks next;
+            if (safe) {
+                llama_grammar_accept_chr(g, stack, 'a', next);
+                if (std::find(next.begin(), next.end(), stack) != next.end()) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    struct cursor {
+        llama_grammar_stacks stacks;
+        llama_partial_utf8 utf8;
+        bool continuing;
+        bool terminated = false;
+    };
+
+    // Match the legacy decoder exactly. Only a continuation carried across
+    // token boundaries performs the additional continuation-byte check.
+    static bool advance(const llama_grammar & g, cursor & cur, std::string_view edge) {
+        auto & p = cur.utf8;
+        for (uint8_t b : edge) {
+            if (p.n_remain > 0) {
+                if (cur.continuing && (b >> 6) != 2) {
+                    return false;
+                }
+                p.value = (p.value << 6) | (b & 63);
+                --p.n_remain;
+            } else {
+                if ((b >> 6) == 2) {
+                    return false;
+                }
+                p.n_remain = b < 0x80 ? 0 : b < 0xe0 ? 1 : b < 0xf0 ? 2 : 3;
+                p.value = b & ((1u << (7 - p.n_remain)) - 1);
+            }
+            if (!p.n_remain) {
+                cur.continuing = false;
+                // The reference walker treats a decoded zero (including an
+                // overlong zero) as its sentinel but checks final UTF-8 state.
+                cur.terminated |= p.value == 0;
+                if (cur.terminated) {
+                    continue;
+                }
+                llama_grammar_stacks next;
+                for (const auto & stack : cur.stacks) {
+                    llama_grammar_accept_chr(g, stack, p.value, next);
+                }
+                if (next.empty()) {
+                    return false;
+                }
+                cur.stacks = std::move(next);
+            }
+        }
+        return true;
+    }
+
+    static bool terminal(const cursor & cur) {
+        if (!cur.utf8.n_remain) {
+            return !cur.stacks.empty();
+        }
+        for (const auto & stack : cur.stacks) {
+            if (!stack.empty() && stack.back()->type != LLAMA_GRETYPE_TOKEN &&
+                    stack.back()->type != LLAMA_GRETYPE_TOKEN_NOT &&
+                    llama_grammar_match_partial_char(stack.back(), cur.utf8)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    std::shared_ptr<const grammar_mask> walk(const llama_grammar & g) const {
+        const bool fast = plain_loop(g);
+        auto mask = std::make_shared<grammar_mask>(plain.size());
+        if (fast) {
+            *mask = plain;
+        }
+        cursor start { {}, g.partial_utf8, g.partial_utf8.n_remain > 0 };
+        for (const auto & stack : g.stacks) {
+            if (stack.empty()) {
+                start.stacks.push_back(stack);
+                for (auto id : eog) {
+                    grammar_set(*mask, id);
+                }
+            } else if (stack.back()->type == LLAMA_GRETYPE_TOKEN || stack.back()->type == LLAMA_GRETYPE_TOKEN_NOT) {
+                // Token terminals consume an entire piece, independently of character paths.
+                const auto & bits = valid.at(std::max(0, g.partial_utf8.n_remain));
+                auto pos = stack.back();
+                const bool inverse = pos->type == LLAMA_GRETYPE_TOKEN_NOT;
+                grammar_mask ranges(bits.size());
+                do {
+                    uint32_t lo = pos->value, hi = lo;
+                    if ((++pos)->type == LLAMA_GRETYPE_TOKEN_RNG_UPPER) {
+                        hi = (pos++)->value;
+                    }
+                    for (size_t w = lo / 64; w <= hi / 64 && w < ranges.size(); ++w) {
+                        const auto left  = w == lo / 64 ? UINT64_MAX << (lo % 64) : UINT64_MAX;
+                        const auto right = w == hi / 64 ? UINT64_MAX >> (63 - hi % 64) : UINT64_MAX;
+                        ranges[w] |= left & right;
+                    }
+                } while (pos->type == LLAMA_GRETYPE_TOKEN_ALT);
+                for (size_t w = 0; w < ranges.size(); ++w) {
+                    (*mask)[w] |= bits[w] & (inverse ? ~ranges[w] : ranges[w]);
+                }
+            } else {
+                start.stacks.push_back(stack);
+            }
+        }
+        struct frame {
+            uint32_t child, end;
+            cursor state;
+        };
+        std::vector<frame> todo;
+        if (!start.stacks.empty()) {
+            todo.push_back({ nodes[0].child, nodes[0].child + nodes[0].count, std::move(start) });
+        }
+        while (!todo.empty()) {
+            auto & f = todo.back();
+            if (f.child == f.end) {
+                todo.pop_back();
+                continue;
+            }
+            const auto & v = nodes[f.child++];
+            if (fast && v.plain) {
+                continue;
+            }
+            cursor cur = f.state;
+            if (!advance(g, cur, v.edge)) {
+                continue;
+            }
+            if (v.begin != v.terminals && terminal(cur)) {
+                for (uint32_t j = v.begin; j < v.terminals; ++j) {
+                    if (!llama_grammar_is_opaque(g, ids[j])) {
+                        grammar_set(*mask, ids[j]);
+                    }
+                }
+            }
+            if (v.count) {
+                todo.push_back({v.child, v.child + v.count, std::move(cur)});
+            }
+        }
+        return mask;
+    }
+};
+} // namespace
+
+struct llama_vocab::grammar_index {
+    VocabTrie trie;
+    mutable GramMaskCache cache;
+    explicit grammar_index(const llama_vocab & vocab) : trie(vocab), cache(trie.plain.size()) {}
+};
+
+const llama_vocab::grammar_index & llama_vocab::get_grammar_index() const {
+    std::call_once(grammar_once, [&] { grammar_data = std::make_shared<grammar_index>(*this); });
+    return *grammar_data;
+}
+
+llama_grammar_cache_stats llama_grammar_cache_info(const llama_vocab & vocab) {
+    return vocab.get_grammar_index().cache.info();
+}
+
+std::shared_ptr<const std::vector<uint64_t>> llama_grammar_get_mask(const llama_grammar & grammar, bool cache) {
+    if (grammar.awaiting_trigger) {
+        return nullptr;
+    }
+    const auto & index = grammar.vocab->get_grammar_index();
+    auto build = [&] { return index.trie.walk(grammar); };
+    return cache ? index.cache.get(grammar.identity->key(grammar), build) : build();
+}
+
+void llama_grammar_apply_impl(const llama_grammar & grammar, llama_token_data_array * cur_p, bool cache) {
+    if (grammar.awaiting_trigger) {
+        return;
+    }
+    // Single-token rejection sampling and small speculative shortlists cost
+    // less to validate directly than to construct a full mask on a miss.
+    if (cur_p->size < 256) {
+        return llama_grammar_apply_reference(grammar, cur_p);
+    }
+    auto mask = llama_grammar_get_mask(grammar, cache);
+    const auto n_vocab = grammar.vocab->n_tokens();
+    for (size_t i = 0; i < cur_p->size; ++i) {
+        auto & token = cur_p->data[i];
+        if (uint32_t(token.id) >= n_vocab || !grammar_test(*mask, token.id)) {
+            token.logit = -INFINITY;
+        }
+    }
+}

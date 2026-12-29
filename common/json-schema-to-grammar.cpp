@@ -360,7 +360,10 @@ private:
     friend std::string build_grammar(const std::function<void(const common_grammar_builder &)> & cb, const common_grammar_options & options);
     bool _dotall;
     std::map<std::string, std::string> _rules;
-    std::unordered_set<std::string> _refs_being_resolved;
+    std::unordered_map<const common_chat_schema *, std::string> _ref_names;
+    std::unordered_set<std::string> _reserved_refs;
+    size_t _expansions = 0;
+    size_t _rule_bytes = 0;
     std::vector<std::string> _errors;
     std::vector<std::string> _warnings;
     int _depth = 0;
@@ -381,6 +384,10 @@ private:
     }
 
     std::string _add_rule(const std::string & name, const std::string & rule) {
+        _rule_bytes += name.size() + rule.size();
+        if (_rule_bytes > 16 * 1024 * 1024 || _rules.size() >= 32768) {
+            throw std::invalid_argument("schema grammar expansion limit exceeded");
+        }
         std::string esc_name = gbnf_format_rule_name(name);
         if (_rules.find(esc_name) == _rules.end() || _rules[esc_name] == rule) {
             _rules[esc_name] = rule;
@@ -414,10 +421,59 @@ private:
         using std::runtime_error::runtime_error;
     };
 
+    // GBNF consumes scalar values, while JSON regexes can spell a non-BMP
+    // scalar as two UTF-16 escapes. Preserve escaped backslashes verbatim.
+    static std::string normalize_pattern(const std::string & pattern) {
+        if (pattern.size() > 65536 || pattern.find('\0') != std::string::npos) {
+            throw invalid_pattern("pattern too long or contains NUL");
+        }
+        for (size_t i = 0; i < pattern.size();) {
+            auto cp = common_parse_utf8_codepoint(pattern, i);
+            const uint32_t min_cp[] = { 0, 0, 0x80, 0x800, 0x10000 };
+            if (cp.status != utf8_parse_result::SUCCESS || cp.codepoint < min_cp[cp.bytes_consumed] ||
+                    cp.codepoint > 0x10ffff || (cp.codepoint >= 0xd800 && cp.codepoint <= 0xdfff)) {
+                throw invalid_pattern("invalid UTF-8");
+            }
+            i += cp.bytes_consumed;
+        }
+        std::string out;
+        for (size_t i = 0; i < pattern.size();) {
+            if (pattern[i] != '\\' || i + 1 == pattern.size()) {
+                out += pattern[i++];
+                continue;
+            }
+            if (pattern[i + 1] != 'u' && pattern[i + 1] != 'U') {
+                out.append(pattern, i, 2);
+                i += 2;
+                continue;
+            }
+            size_t n = gbnf_escape_length(pattern, i);
+            if (!n) {
+                throw invalid_pattern("invalid Unicode escape");
+            }
+            uint32_t c = uint32_t(std::stoul(pattern.substr(i + 2, n - 2), nullptr, 16));
+            if (n == 6 && c >= 0xd800 && c <= 0xdbff && gbnf_escape_length(pattern, i + n) == 6) {
+                uint32_t low = uint32_t(std::stoul(pattern.substr(i + n + 2, 4), nullptr, 16));
+                if (low >= 0xdc00 && low <= 0xdfff) {
+                    c = 0x10000 + ((c - 0xd800) << 10) + low - 0xdc00;
+                    out += string_format("\\U%08x", c);
+                    i += 12;
+                    continue;
+                }
+            }
+            if (c > 0x10ffff || (c >= 0xd800 && c <= 0xdfff)) {
+                throw invalid_pattern("invalid Unicode scalar");
+            }
+            out.append(pattern, i, n);
+            i += n;
+        }
+        return out;
+    }
+
     std::string _visit_pattern(const std::string & pattern, const std::string & name) {
         auto rules_snapshot = _rules;
         try {
-            return _pattern_to_rule(pattern, name);
+            return _pattern_to_rule(normalize_pattern(pattern), name);
         } catch (const unsupported_pattern & err) {
             // revert rules
             _rules = std::move(rules_snapshot);
@@ -510,7 +566,7 @@ private:
                     }
                     paren_depth++;
                     if (paren_depth > COMMON_RECURSIVE_LIMIT) {
-                        throw unsupported_pattern("pattern nesting too deep");
+                        throw invalid_pattern("pattern nesting too deep");
                     }
                     seq.emplace_back("(" + to_rule(transform()) + ")", false);
                 } else if (c == ')') {
@@ -561,15 +617,20 @@ private:
                         i++;
                     }
                     if (i >= length) {
-                        throw unsupported_pattern("unterminated curly brackets");
+                        throw invalid_pattern("unterminated curly brackets");
                     }
                     curly_brackets += '}';
                     i++;
                     auto nums = string_split(curly_brackets.substr(1, curly_brackets.length() - 2), ",");
                     int min_times = 0;
                     int max_times = std::numeric_limits<int>::max();
-                    if (nums.size() != 1 && nums.size() != 2) {
-                        throw unsupported_pattern("wrong number of values in curly brackets");
+                    if ((nums.size() != 1 && nums.size() != 2) || (nums.front().empty() && nums.back().empty())) {
+                        throw invalid_pattern("wrong number of values in curly brackets");
+                    }
+                    for (const auto & num : nums) {
+                        if (num.find_first_not_of("0123456789") != std::string::npos || num.size() > 10) {
+                            throw invalid_pattern("invalid repetition count");
+                        }
                     }
                     try {
                         if (nums.size() == 1) {
@@ -583,7 +644,11 @@ private:
                             }
                         }
                     } catch (const std::logic_error &) {
-                        throw unsupported_pattern("invalid number in curly brackets");
+                        throw invalid_pattern("invalid number in curly brackets");
+                    }
+                    if (min_times > max_times || min_times > 2000 ||
+                            (max_times > 2000 && (nums.size() == 1 || !nums[1].empty()))) {
+                        throw invalid_pattern("invalid repetition range");
                     }
                     if (seq.empty()) {
                         throw invalid_pattern("nothing to repeat");
@@ -711,19 +776,32 @@ private:
     }
 
     std::string _resolve_ref(const common_chat_schema_ref & schema) {
-        auto it = schema.ref.find('#');
-        std::string ref_fragment = it != std::string::npos ? schema.ref.substr(it + 1) : schema.ref;
-        std::string ref_name = "ref" + gbnf_format_rule_name(ref_fragment);
-        if (_rules.find(ref_name) == _rules.end() && _refs_being_resolved.find(schema.ref) == _refs_being_resolved.end()) {
-            if (!schema.target) {
-                _errors.push_back("Unresolved $ref " + schema.ref);
-                return "";
-            }
-            _refs_being_resolved.insert(schema.ref);
-            ref_name = visit(*schema.target, ref_name);
-            _refs_being_resolved.erase(schema.ref);
+        if (!schema.target) {
+            throw std::invalid_argument("unresolved schema reference");
         }
-        return ref_name;
+        auto found = _ref_names.find(schema.target);
+        if (found != _ref_names.end()) {
+            return found->second;
+        }
+        // Direct aliases must terminate. Recursion through object properties
+        // and array elements is productive and uses the reserved rule name.
+        const auto * target = schema.target;
+        for (int depth = 0; target && target->kind() == common_chat_schema::KIND_REF; ++depth) {
+            if (depth >= COMMON_RECURSIVE_LIMIT) {
+                throw std::invalid_argument("cyclic or excessive schema reference chain");
+            }
+            target = as<common_chat_schema_ref>(*target).target;
+        }
+        const auto base = "ref" + gbnf_format_rule_name(schema.ref.substr(schema.ref.find('#') + 1));
+        std::string name = base;
+        for (size_t i = 0; _rules.count(name) || _reserved_refs.count(name); ++i) {
+            name = base + "-" + std::to_string(i);
+        }
+        _reserved_refs.insert(name);
+        _ref_names.emplace(schema.target, name);
+        auto actual = visit(*schema.target, name);
+        _ref_names[schema.target] = actual;
+        return actual;
     }
 
     std::string _build_object_rule(
@@ -848,6 +926,9 @@ public:
     }
 
     std::string add_schema(const std::string & name, const common_chat_schema & schema) {
+        // Separate tool schemas may reuse both addresses and local $ref names.
+        _ref_names.clear();
+        _reserved_refs.clear();
         return visit(schema, name);
     }
 
@@ -947,6 +1028,9 @@ public:
     std::string visit(const common_chat_schema & schema, const std::string & name) {
         // the $ref targets are visited too, a $ref chain is not bounded by the builder
         depth_guard guard(_depth);
+        if (++_expansions > 32768) {
+            throw std::invalid_argument("schema expansion limit exceeded");
+        }
         std::string rule_name = is_reserved_name(name) ? name + "-" : name.empty() ? "root" : name;
         std::string sub_name  = name + (name.empty() ? "" : "-");
 

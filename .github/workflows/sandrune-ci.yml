@@ -552,7 +552,7 @@ jobs:
             test-server-prefix-index test-server-prefix-snapshot test-server-radix-tree \
             test-server-result-cache test-server-slot-sched-wiring test-server-spec-sched test-server-block-sparse-attn \
             test-server-mla-latent test-ple-cache test-lazy-cpu-mmap \
-            test-qwen4-1m-remediation test-speculative-tree test-common-spec-wiring \
+            test-qwen4-1m-remediation test-speculative-tree test-common-spec-wiring test-grammar-mask \
             test-vocab-shortlist test-target-vocab-limit test-self-spec-draft \
             test-dory2-cond-hoist test-dory2-loop-draft test-kloop-v4-loader test-keng-batch-lookup \
             test-dense-early-exit test-layer-skip-runtime test-vk-fp8-guard \
@@ -589,6 +589,7 @@ jobs:
               "./build-asan/bin/test-qwen4-1m-remediation",
               "./build-asan/bin/test-speculative-tree",
               "./build-asan/bin/test-common-spec-wiring",
+              "./build-asan/bin/test-grammar-mask",
               "./build-asan/bin/test-vocab-shortlist",
               "./build-asan/bin/test-target-vocab-limit",
               "./build-asan/bin/test-self-spec-draft",

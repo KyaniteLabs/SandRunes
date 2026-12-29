@@ -1076,8 +1076,13 @@ struct server_slot {
     }
 
     // at temp 0 both p and q are point masses, so rejection is the same as sample-and-match
+    bool constrained_sampling() const {
+        return task && (!common_grammar_value(task->params.sampling.grammar).empty() ||
+                        !task->params.sampling.forbidden_tool_markers.empty());
+    }
+
     bool use_spec_rejection() const {
-        return task && task->params.sampling.temp > 0.0f;
+        return task && task->params.sampling.temp > 0.0f && !constrained_sampling();
     }
 
     void add_token(const completion_token_output & token) {
@@ -9269,7 +9274,7 @@ private:
                 const bool use_rejection = slot.use_spec_rejection() && !slot.spec_draft_q.empty();
 
                 std::vector<llama_token> accepted;
-                if (!synth_probs.empty()) {
+                if (!synth_probs.empty() && !slot.constrained_sampling()) {
                     // synthetic acceptance replaces verification entirely, so it comes first
                     accepted = server_sample_and_accept_synth(
                             slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft,

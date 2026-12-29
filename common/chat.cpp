@@ -2107,6 +2107,48 @@ common_chat_session::common_chat_session(const common_chat_templates *        tm
                                          const common_chat_session_params &   params) {
     auto applied = common_chat_templates_apply(tmpls, inputs);
 
+    // Keep the template and tool definitions identical to auto. Only the
+    // output parser and sampler enforce none, including on streamed chunks.
+    forbid_tool_calls = inputs.tool_choice.is_none();
+    if (forbid_tool_calls && !inputs.tools.empty()) {
+        const auto & tmpl = tmpls->template_tool_use ? *tmpls->template_tool_use : *tmpls->template_default;
+        std::set<std::string> markers;
+        if (tmpl.analysis) {
+            const auto & fmt = tmpl.analysis->tools.format;
+            for (const auto & marker : {fmt.section_start, fmt.per_call_start}) {
+                auto literal = trim_whitespace(marker);
+                // Bare JSON openers are also ordinary content.
+                if (literal.size() > 1 && literal != "[{") {
+                    markers.insert(literal);
+                }
+            }
+        }
+        // Specialized parsers may use a token trigger without an auto analysis.
+        for (const char * marker : {"<tool_call>", "<|tool_call>", "<|tool_call_begin|>", "<|tool_call_start|>",
+                                    "<|tools_prefix|>", "[TOOL_CALLS]", "<|tool_calls_section_begin|>",
+                                    "<|START_ACTION|>", "<|open|>tools<|sep|>"}) {
+            if (tmpl.source().find(marker) != std::string::npos ||
+                    std::find(applied.preserved_tokens.begin(), applied.preserved_tokens.end(), marker) != applied.preserved_tokens.end()) {
+                markers.insert(marker);
+            }
+        }
+        // Several specialized parsers end reasoning on either a closing tag
+        // or the first tool marker (for example, a dialect-specific call block).
+        for (size_t i = 1; i < applied.thinking_end_tags.size(); ++i) {
+            const auto & tag = applied.thinking_end_tags[i];
+            if (tag.find("call") != std::string::npos || tag.find("tool") != std::string::npos) {
+                markers.insert(tag);
+            }
+        }
+        if (tmpl.source().find("<function=") != std::string::npos) {
+            markers.insert("<function=");
+        }
+        if (tmpl.source().find("to=functions.") != std::string::npos) {
+            markers.insert(" to=functions.");
+        }
+        forbidden_tool_markers.assign(markers.begin(), markers.end());
+    }
+
     templated    = true;
     prompt_parts = std::move(applied.prompt);
     result.role  = "assistant";
@@ -2149,6 +2191,9 @@ common_chat_session::common_chat_session(const common_chat_templates *        tm
     if (inputs.continue_final_message != COMMON_CHAT_CONTINUATION_NONE && !params.echo) {
         // start from the prefill so it is not emitted as part of the first delta
         result = common_chat_parse(input, true, parser_params);
+        if (forbid_tool_calls) {
+            result.tool_calls.clear();
+        }
     }
 }
 
@@ -2162,6 +2207,7 @@ void common_chat_session::apply_sampling(common_params_sampling & sampling) cons
         // drop the schema grammar when the template does not use it, since it would reject the generation prompt
         sampling.grammar = {};
     }
+    sampling.forbidden_tool_markers = forbidden_tool_markers;
     sampling.grammar_lazy      = grammar_lazy;
     sampling.generation_prompt = generation_prompt_text;
     sampling.preserved_tokens.insert(preserved_tokens.begin(), preserved_tokens.end());
@@ -2172,6 +2218,9 @@ const common_chat_msg & common_chat_session::feed(const common_chat_input & chun
     GGML_ASSERT(!finished && "feed() after finish()");
     input.append(chunk);
     auto msg = common_chat_parse(input, true, parser_params);
+    if (forbid_tool_calls) {
+        msg.tool_calls.clear();
+    }
     if (!msg.empty()) {
         result = std::move(msg);
     }
@@ -2183,6 +2232,9 @@ const common_chat_msg & common_chat_session::finish(const common_chat_input & ch
     finished = true;
     input.append(chunk);
     auto msg = common_chat_parse(input, false, parser_params);
+    if (forbid_tool_calls) {
+        msg.tool_calls.clear();
+    }
     if (!msg.empty()) {
         result = std::move(msg);
     }

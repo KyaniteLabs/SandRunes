@@ -1765,6 +1765,50 @@ public:
     }
 };
 
+// A speculative error belongs only to this branch. If the target reaches
+// this position it evaluates the same constraint on its own live state.
+static bool draft_grammar_step(llama_sampler * state, llama_token token) {
+    try {
+        const int32_t valid = common_sampler_llg_validate_token(state, token);
+        if (valid < 0) {
+            llama_token_data candidate { token, 0.0f, 0.0f };
+            llama_token_data_array row { &candidate, 1, -1, false };
+            llama_sampler_apply(state, &row);
+            if (!std::isfinite(candidate.logit)) {
+                return false;
+            }
+        } else if (!valid) {
+            return false;
+        }
+        llama_sampler_accept(state, token);
+        return true;
+    } catch (const std::runtime_error &) {
+        return false;
+    } catch (const std::out_of_range &) {
+        return false; // proposed id outside the target vocabulary
+    }
+}
+
+llama_sampler_ptr common_speculative_grammar_branch(const llama_sampler * parent, llama_token token) {
+    llama_sampler_ptr branch(llama_sampler_clone(parent));
+    if (!branch || !draft_grammar_step(branch.get(), token)) {
+        return nullptr;
+    }
+    return branch;
+}
+
+size_t common_speculative_grammar_prefix(const llama_sampler * grammar, const llama_tokens & draft) {
+    if (!grammar || draft.empty()) {
+        return draft.size();
+    }
+    llama_sampler_ptr state(llama_sampler_clone(grammar));
+    size_t n = 0;
+    while (state && n < draft.size() && draft_grammar_step(state.get(), draft[n])) {
+        ++n;
+    }
+    return n;
+}
+
 // DFlash2: walks the lattice of the selector over the top-k candidates of the block
 struct common_speculative_impl_draft_dflash2 final : public common_speculative_impl_draft_dflash {
     int32_t selector_top_k = 0;
@@ -1937,6 +1981,8 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                     llama_token tok;
                 };
 
+                // Clone only popped candidates, never the whole K x K frontier.
+                std::vector<llama_sampler_ptr> branches;
                 std::vector<cand_node> frontier;
                 frontier.reserve((size_t) dp.tree_max_nodes * top_k);
                 std::vector<float> p_rank(top_k);
@@ -1974,6 +2020,14 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                     *best_it = frontier.back();
                     frontier.pop_back();
 
+                    if (auto * root = draft_grmrs.items[seq_id]) {
+                        const auto * parent = best.parent < 0 ? root : branches[best.parent].get();
+                        auto branch = common_speculative_grammar_branch(parent, best.tok);
+                        if (!branch) {
+                            continue;
+                        }
+                        branches.push_back(std::move(branch));
+                    }
                     const int32_t u = (int32_t) tree.size();
                     tree.push_back({ best.tok, best.parent, best.depth, best.q_prob });
 
@@ -2008,12 +2062,14 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                                 draft_grmr, ff_toks.data(), ff_toks.size());
                         if (n_ff > 0) {
                             for (int32_t j = 0; j < n_ff; ++j) {
+                                if (!draft_grammar_step(draft_grmr, ff_toks[j])) {
+                                    break;
+                                }
                                 result.push_back(ff_toks[j]);
                                 if (sample) {
                                     auto & q = dp.result_q->emplace_back();
                                     q.push_back({ ff_toks[j], 0.0f, 1.0f });
                                 }
-                                llama_sampler_accept(draft_grmr, ff_toks[j]);
                             }
                             break;
                         }
@@ -2081,7 +2137,13 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                             grmr_cands[k] = { (llama_token) row[k], scores[k], 0.0f };
                         }
                         llama_token_data_array grmr_arr = { grmr_cands.data(), grmr_cands.size(), -1, false };
-                        llama_sampler_apply(draft_grmr, &grmr_arr);
+                        try {
+                            llama_sampler_apply(draft_grmr, &grmr_arr);
+                        } catch (const std::runtime_error &) {
+                            break; // settle the earlier target rows first
+                        } catch (const std::out_of_range &) {
+                            break;
+                        }
                         int32_t best_k = -1;
                         float   best_s = -INFINITY;
                         for (int32_t k = 0; k < top_k; ++k) {
@@ -2145,10 +2207,13 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                     }
                 }
                 const llama_token tok_draft = (llama_token) row[predecessor];
-                result.push_back(tok_draft);
-                if (draft_grmr) {
-                    llama_sampler_accept(draft_grmr, tok_draft);
+                if (draft_grmr && !draft_grammar_step(draft_grmr, tok_draft)) {
+                    if (sample) {
+                        dp.result_q->pop_back();
+                    }
+                    break;
                 }
+                result.push_back(tok_draft);
             }
 
             if (result.size() < (size_t) params.n_min) {
@@ -5712,6 +5777,14 @@ void common_speculative_draft(common_speculative * spec) {
             // trim the candidates only if the drafter produced them (n-gram drafters do not)
             if (dp.result_q && !dp.result_q->empty()) {
                 dp.result_q->resize(max_len);
+            }
+        }
+
+        // DFlash2 handles its own lattice (and its explicit opt-out).
+        if (dp.grmr && winner->type != COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2) {
+            result.resize(common_speculative_grammar_prefix(dp.grmr, result));
+            if (dp.result_q && dp.result_q->size() > result.size()) {
+                dp.result_q->resize(result.size());
             }
         }
 

@@ -40,8 +40,11 @@ class common_chat_schema_builder {
             return def;
         }
         const common_json & value = schema.at(key);
-        if (!value.is_number_integer() || value.get<int>() < 0) {
+        if (!value.is_number_integer() || value.get<double>() < 0) {
             fail(path, key + " must be a non-negative integer");
+        }
+        if (value.get<double>() > 2000) {
+            fail(path, key + " exceeds the grammar repetition limit of 2000");
         }
         return value.get<int>();
     }
@@ -49,13 +52,18 @@ class common_chat_schema_builder {
     // a fractional bound is rounded inwards, towards the integers it still admits
     static int64_t get_bound(const common_json & schema, const std::string & key, const std::string & path, bool round_up) {
         const common_json & value = schema.at(key);
-        if (value.is_number_integer()) {
-            return value.get<int64_t>();
-        }
         if (!value.is_number()) {
             fail(path, key + " must be a number");
         }
-        double d = value.get<double>();
+        const double d = value.get<double>();
+        // INT64_MIN/MAX are unbounded sentinels in the converter. Leave
+        // room for the +/- 1 adjustment of an exclusive endpoint as well.
+        if (!std::isfinite(d) || d <= double(INT64_MIN) || d >= double(INT64_MAX)) {
+            fail(path, key + " outside the supported integer range");
+        }
+        if (value.is_number_integer()) {
+            return value.get<int64_t>();
+        }
         return (int64_t) (round_up ? std::ceil(d) : std::floor(d));
     }
 
@@ -87,10 +95,23 @@ class common_chat_schema_builder {
         const common_json * target = &root_;
         auto tokens = string_split(ref.substr(1), "/");
         for (size_t i = 1; i < tokens.size(); i++) {
-            const std::string & sel = tokens[i];
+            std::string sel;
+            for (size_t j = 0; j < tokens[i].size(); ++j) {
+                if (tokens[i][j] != '~') {
+                    sel += tokens[i][j];
+                } else {
+                    if (++j == tokens[i].size() || (tokens[i][j] != '0' && tokens[i][j] != '1')) {
+                        fail(path, "invalid JSON pointer escape in " + ref);
+                    }
+                    sel += tokens[i][j] == '0' ? '~' : '/';
+                }
+            }
             if (target->is_object() && target->contains(sel)) {
                 target = &target->at(sel);
             } else if (target->is_array()) {
+                if (sel.empty() || (sel.size() > 1 && sel[0] == '0') || sel.find_first_not_of("0123456789") != std::string::npos) {
+                    fail(path, "invalid JSON pointer array index in " + ref);
+                }
                 size_t idx;
                 try {
                     idx = std::stoull(sel);
@@ -237,9 +258,13 @@ class common_chat_schema_builder {
     }
 
     int depth_ = 0;
+    size_t nodes_ = 0;
 
     common_chat_schema_ptr build_node(const common_json & schema, const std::string & path) {
         depth_guard guard(depth_);
+        if (++nodes_ > 32768 || path.size() > 65536) {
+            fail(path, "schema expansion limit exceeded");
+        }
         return build_node_impl(schema, path);
     }
 
@@ -267,6 +292,9 @@ class common_chat_schema_builder {
         }
         if (type.is_array()) {
             // {"type": ["a", "b"], ...} is {"anyOf": [{"type": "a", ...}, {"type": "b", ...}]}
+            if (type.size() > 64) {
+                fail(path, "too many type alternatives");
+            }
             if (type.empty()) {
                 fail(path, "type must not be empty");
             }

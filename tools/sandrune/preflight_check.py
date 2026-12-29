@@ -135,6 +135,7 @@ CI_ASAN_UNIT_TESTS: tuple[str, ...] = (
     "test-qwen4-1m-remediation",
     "test-speculative-tree",
     "test-common-spec-wiring",
+    "test-grammar-mask",
     "test-vocab-shortlist",
     "test-target-vocab-limit",
     "test-self-spec-draft",
