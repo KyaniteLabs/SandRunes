@@ -823,6 +823,8 @@ void test_common_speculative_object_wiring() {
     params.types = { COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE };
     common_speculative_ptr spec(common_speculative_init(params, 1));
     CHECK(spec != nullptr);
+    CHECK(common_speculative_swa_bound(nullptr) == 0);
+    CHECK(common_speculative_swa_bound(spec.get()) == 0);
 
     common_speculative_tier23_config loaded_cfg;
     CHECK(common_speculative_get_tier23_config(spec.get(), loaded_cfg));

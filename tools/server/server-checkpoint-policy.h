@@ -71,6 +71,21 @@ inline bool should_break_for_periodic_anchor(
             effective_last_checkpoint_n_tokens);
 }
 
+inline bool periodic_anchor_within_window(
+        bool    is_hybrid_or_recurrent,
+        int32_t n_ctx_checkpoints,
+        int32_t checkpoint_min_step,
+        int64_t p_max,
+        int32_t window_tokens,
+        int64_t last_checkpoint_n_tokens) {
+    if (!is_hybrid_or_recurrent || n_ctx_checkpoints <= 0 || checkpoint_min_step <= 0 || window_tokens <= 0) {
+        return false;
+    }
+    const int64_t anchor_base = last_checkpoint_n_tokens > 0 ? last_checkpoint_n_tokens : 0;
+    const int64_t next_anchor = anchor_base + static_cast<int64_t>(checkpoint_min_step);
+    return next_anchor <= p_max + static_cast<int64_t>(window_tokens);
+}
+
 inline bool should_checkpoint_batch_start(
         bool      checkpoints_enabled,
         bool      is_hybrid_or_recurrent,

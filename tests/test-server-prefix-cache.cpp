@@ -451,6 +451,24 @@ static void test_hybrid_27k_periodic_anchors_and_20k_reuse(testing & t) {
     t.assert_true("enabled at exact second 16K boundary",
             server_checkpoint_policy::should_create_periodic_anchor(true, 32, 8192, false, 16384, 8192));
 
+    // Direct guard tests for periodic_anchor_within_window (SWA prefill skip safety)
+    t.assert_true("window disabled for non-hybrid/non-recurrent",
+            !server_checkpoint_policy::periodic_anchor_within_window(false, 8, 8192, 8191, 2047, -1));
+    t.assert_true("window disabled when checkpoints off",
+            !server_checkpoint_policy::periodic_anchor_within_window(true, 0, 8192, 8191, 2047, -1));
+    t.assert_true("window disabled when step <= 0",
+            !server_checkpoint_policy::periodic_anchor_within_window(true, 8, 0, 8191, 2047, -1));
+    t.assert_true("outside window strictly before anchor - swa_bound",
+            !server_checkpoint_policy::periodic_anchor_within_window(true, 8, 8192, 6144, 2047, -1));
+    t.assert_true("inside window at exact anchor - swa_bound boundary",
+            server_checkpoint_policy::periodic_anchor_within_window(true, 8, 8192, 6145, 2047, -1));
+    t.assert_true("inside window right before anchor",
+            server_checkpoint_policy::periodic_anchor_within_window(true, 8, 8192, 8191, 2047, -1));
+    t.assert_true("outside next window after anchor checkpoint recorded",
+            !server_checkpoint_policy::periodic_anchor_within_window(true, 8, 8192, 10239, 2047, 8192));
+    t.assert_true("inside next window approaching second anchor",
+            server_checkpoint_policy::periodic_anchor_within_window(true, 8, 8192, 14337, 2047, 8192));
+
     // 27K (27648 tokens = 27 * 1024) single-message hybrid prefill across aligned, unaligned, and oversized batches
     const int32_t n_prompt_27k = 27 * 1024; // 27648
     for (int32_t n_batch : {512, 2048, 3000, 16384}) {
