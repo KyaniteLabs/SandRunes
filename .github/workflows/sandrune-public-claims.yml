@@ -1,0 +1,36 @@
+name: SandRunes Public Claims Gate
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, edited, synchronize, reopened]
+  schedule:
+    - cron: "30 7 * * 1"
+  workflow_dispatch:
+    inputs:
+      site_url:
+        description: "Live site URL to verify"
+        required: false
+        type: string
+        default: "https://sandrunes.dev"
+      version:
+        description: "Expected live release version"
+        required: false
+        type: string
+        default: "1.0.0"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: public-claims-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  public-claims:
+    name: Public claims
+    uses: KyaniteLabs/.github/.github/workflows/public-claims-gate.yml@2af3807defc60dbcda5a7395d0aef9dc08876c89
+    with:
+      offline: ${{ github.event_name == 'pull_request' }}
+      site_url: ${{ github.event_name == 'pull_request' && '' || (inputs.site_url || 'https://sandrunes.dev') }}
+      version: ${{ github.event_name == 'pull_request' && '' || (inputs.version || '1.0.0') }}

@@ -246,3 +246,37 @@ jobs:
             -DGGML_OPENCL=ON -DGGML_OPENCL_USE_ADRENO_KERNELS=OFF \
             -DBUILD_SHARED_LIBS=ON -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_SERVER=OFF
           cmake --build build-ocl -j "$(nproc)" --target ggml-opencl
+
+  silicon-gate:
+    name: silicon-gate
+    needs: [changes, vulkan-lavapipe-verify, qemu-aarch64-cpu-verify, qemu-riscv64-rvv-verify, opencl-compile-guard]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify all emulated silicon guards passed or skipped cleanly
+        env:
+          RES_CHANGES: ${{ needs.changes.result }}
+          RES_VULKAN: ${{ needs.vulkan-lavapipe-verify.result }}
+          RES_ARM64: ${{ needs.qemu-aarch64-cpu-verify.result }}
+          RES_RISCV: ${{ needs.qemu-riscv64-rvv-verify.result }}
+          RES_OPENCL: ${{ needs.opencl-compile-guard.result }}
+        run: |
+          set -euo pipefail
+          if [[ "$RES_CHANGES" != "success" ]]; then
+            echo "ERROR: changes job did not succeed (result=$RES_CHANGES)" >&2
+            exit 1
+          fi
+          for pair in \
+            "vulkan-lavapipe-verify:$RES_VULKAN" \
+            "qemu-aarch64-cpu-verify:$RES_ARM64" \
+            "qemu-riscv64-rvv-verify:$RES_RISCV" \
+            "opencl-compile-guard:$RES_OPENCL"; do
+            job="${pair%%:*}"
+            res="${pair#*:}"
+            echo "  ${job}: ${res}"
+            if [[ "$res" != "success" && "$res" != "skipped" ]]; then
+              echo "ERROR: ${job} ended with ${res}" >&2
+              exit 1
+            fi
+          done
