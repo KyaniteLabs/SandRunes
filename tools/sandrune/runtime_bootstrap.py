@@ -28,7 +28,7 @@ import zipfile
 from typing import Any
 
 DEFAULT_REPO = "KyaniteLabs/SandRunes"
-DEFAULT_VERSION = "v1.0.0"
+DEFAULT_VERSION = "v1.0.1"
 VALID_BACKENDS = ("auto", "metal", "cuda", "rocm", "vulkan", "cpu")
 
 # Verified against SHA256SUMS.txt from the public v1.0.0 and v0.10.3 GitHub Releases.
@@ -522,8 +522,16 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "manifest":
         safe_ver = validate_version(args.version)
         table = PINNED_DIGESTS.get(safe_ver, {})
-        print(json.dumps({"version": safe_ver, "targets": table}, indent=2, sort_keys=True))
-        return 0 if table else 1
+        payload = {
+            "version": safe_ver,
+            "pinned": bool(table),
+            "sha256_source": "pinned-manifest" if table else "release-sha256sums",
+            "pinned_versions": sorted(PINNED_DIGESTS),
+            "supported_targets": list(SUPPORTED_TARGETS),
+            "targets": table,
+        }
+        print(json.dumps(payload, indent=2, sort_keys=True))
+        return 0 if (table or safe_ver == DEFAULT_VERSION) else 1
     if args.cmd == "verify":
         res = verify_install_dir(pathlib.Path(args.path), windows=bool(args.windows))
         print(json.dumps(res, indent=2))
