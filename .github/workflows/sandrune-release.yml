@@ -808,7 +808,11 @@ jobs:
           (cd ../release-source && bash tools/sandrune/packaging/resolve_release_identity.sh verify)
           if ! gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             (cd ../release-source && bash tools/sandrune/packaging/resolve_release_identity.sh verify)
-            gh release create "${TAG}" --repo "${GITHUB_REPOSITORY}" --verify-tag --title "SandRunes ${TAG}" --draft --generate-notes
+            if [ -f ../release-source/docs/sandrune/RELEASE-NOTES.md ]; then
+              gh release create "${TAG}" --repo "${GITHUB_REPOSITORY}" --verify-tag --title "SandRunes ${TAG}" --draft --notes-file ../release-source/docs/sandrune/RELEASE-NOTES.md
+            else
+              gh release create "${TAG}" --repo "${GITHUB_REPOSITORY}" --verify-tag --title "SandRunes ${TAG}" --draft --generate-notes
+            fi
           fi
           (cd ../release-source && bash tools/sandrune/packaging/resolve_release_identity.sh verify)
           gh release upload "${TAG}" --repo "${GITHUB_REPOSITORY}" * --clobber
