@@ -57,8 +57,8 @@ class TestOciPackaging(unittest.TestCase):
             self.assertEqual(job["strategy"]["matrix"]["target"], ["cpu", "vulkan", "cuda", "rocm"])
         self.assertEqual(" ".join(build["if"].split()),
                          "github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && !inputs.push_images)")
-        self.assertIn("blacksmith-16vcpu-ubuntu-2404", build["runs-on"])
         self.assertIn("blacksmith-8vcpu-ubuntu-2404", build["runs-on"])
+        self.assertIn("ubuntu-24.04", build["runs-on"])
         gpu_trigger = next((s for s in build["steps"] if s.get("id") == "gpu_trigger"), None)
         self.assertIsNotNone(gpu_trigger, "build-oci must include gpu_trigger step for Dockerfile/packaging/oci PRs")
         self.assertIn("Dockerfile packaging/oci/", gpu_trigger["run"])

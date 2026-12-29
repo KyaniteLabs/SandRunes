@@ -163,18 +163,31 @@ def run_release_preflight(
             else "sandrune-release.yml publishes raw RELEASE-NOTES.md with broken relative links",
         )
         has_fast_gpu = (
-            "blacksmith-16vcpu-ubuntu-2404" in rel_txt
+            ("blacksmith-8vcpu-ubuntu-2404" in rel_txt or "blacksmith-16vcpu-ubuntu-2404" in rel_txt)
             and "CMAKE_CUDA_COMPILER_LAUNCHER=ccache" in rel_txt
             and "CMAKE_HIP_COMPILER_LAUNCHER=ccache" in rel_txt
-            and "blacksmith-16vcpu-ubuntu-2404" in oci_txt
+            and ("blacksmith-8vcpu-ubuntu-2404" in oci_txt or "blacksmith-16vcpu-ubuntu-2404" in oci_txt)
         )
         _record(
             checks,
             "release_gpu_runner_and_ccache",
             has_fast_gpu,
-            "CUDA/ROCm release and OCI workflows use blacksmith-16vcpu-ubuntu-2404 with GPU ccache"
+            "CUDA/ROCm release and OCI workflows use Blacksmith Linux runners with GPU ccache"
             if has_fast_gpu
-            else "CUDA/ROCm release or OCI workflow missing blacksmith-16vcpu-ubuntu-2404 or GPU ccache",
+            else "CUDA/ROCm release or OCI workflow missing Blacksmith Linux runner or GPU ccache",
+        )
+        paid_non_linux = []
+        for wf in sorted((repo_root / ".github/workflows").glob("*.yml")):
+            wf_txt = wf.read_text(encoding="utf-8")
+            if "blacksmith-" in wf_txt and ("-macos-" in wf_txt or "-windows-" in wf_txt):
+                paid_non_linux.append(wf.name)
+        _record(
+            checks,
+            "zero_paid_macos_windows_runners",
+            not paid_non_linux,
+            "No workflows use paid Blacksmith macOS/Windows runners (free public GitHub runners active)"
+            if not paid_non_linux
+            else f"Paid Blacksmith macOS/Windows runner found in: {', '.join(paid_non_linux)}",
         )
     else:
         _record(checks, "release_workflows_present", False, "Missing sandrune-release.yml or sandrune-oci.yml")
