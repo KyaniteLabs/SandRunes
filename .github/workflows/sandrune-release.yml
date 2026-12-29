@@ -774,6 +774,8 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -812,3 +814,113 @@ jobs:
           gh release upload "${TAG}" --repo "${GITHUB_REPOSITORY}" * --clobber
           (cd ../release-source && bash tools/sandrune/packaging/resolve_release_identity.sh verify)
           gh release edit "${TAG}" --repo "${GITHUB_REPOSITORY}" --draft=false
+
+      - name: Attest SLSA build provenance for release archives
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: |
+            release-assets/sandrunes-*
+            release-assets/SHA256SUMS.txt
+
+      - name: Generate updated Homebrew tap formula
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 release-source/tools/sandrune/packaging/sync_release_manifests.py \
+            --tag "${RELEASE_TAG}" \
+            --sha256sums release-assets/SHA256SUMS.txt \
+            --homebrew-tap-out release-assets/homebrew-tap-sandrunes.rb
+
+      - name: Upload Homebrew tap formula artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: homebrew-tap-formula
+          path: release-assets/homebrew-tap-sandrunes.rb
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Push updated Formula/sandrunes.rb to KyaniteLabs/homebrew-tap (optional)
+        shell: bash
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${HOMEBREW_TAP_TOKEN}" ]; then
+            echo "HOMEBREW_TAP_TOKEN not set; skipping tap auto-push (formula uploaded as artifact)"
+            exit 0
+          fi
+          TAP_DIR="$(mktemp -d)"
+          trap 'rm -rf "${TAP_DIR}"' EXIT
+          AUTH_B64="$(printf 'x-access-token:%s' "${HOMEBREW_TAP_TOKEN}" | base64 -w0)"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" \
+            clone --depth 1 "https://github.com/KyaniteLabs/homebrew-tap.git" "${TAP_DIR}"
+          mkdir -p "${TAP_DIR}/Formula"
+          cp release-assets/homebrew-tap-sandrunes.rb "${TAP_DIR}/Formula/sandrunes.rb"
+          cd "${TAP_DIR}"
+          if git diff --quiet Formula/sandrunes.rb; then
+            echo "Formula/sandrunes.rb already up to date for ${RELEASE_TAG}"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/sandrunes.rb
+          git commit -m "sandrunes ${RELEASE_TAG#v}"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" \
+            push origin HEAD:main
+
+      - name: Verify published GitHub Release doors
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 release-source/tools/sandrune/packaging/verify_release_doors.py \
+            --tag "${RELEASE_TAG}" \
+            --require-github-release
+
+  build-and-publish-pypi:
+    name: Build & publish PyPI package (optional)
+    needs: [resolve-release, publish-release]
+    if: needs.resolve-release.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      RELEASE_TAG: ${{ needs.resolve-release.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Build sdist and wheel from packaging/pypi
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m pip install --upgrade build
+          python3 -m build packaging/pypi --outdir dist-pypi
+          python3 -c '
+          import glob, zipfile
+          wheels = glob.glob("dist-pypi/*.whl")
+          assert len(wheels) == 1, f"expected 1 wheel, got {wheels}"
+          with zipfile.ZipFile(wheels[0]) as zf:
+              names = zf.namelist()
+          bad = [n for n in names if "/test_" in n or n.startswith("test_")]
+          assert not bad, f"wheel unexpectedly contains test files: {bad[:5]}"
+          assert any("sandrunes_pkg/tools/sandrune/sandrune" in n for n in names), "missing CLI entrypoint in wheel"
+          print(f"Verified wheel {wheels[0]} ({len(names)} entries, 0 test_*.py)")
+          '
+          ls -lh dist-pypi/
+      - name: Upload PyPI dist artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pypi-dist
+          path: dist-pypi/*
+          if-no-files-found: error
+          retention-days: 30
+      - name: Publish to PyPI (OIDC Trusted Publishing)
+        if: needs.resolve-release.outputs.publish == 'true' && vars.SANDRUNES_PYPI_ENABLED == 'true'
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
+        with:
+          packages-dir: dist-pypi/

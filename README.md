@@ -3,6 +3,7 @@
 </p>
 
 <p align="center">
+  <a href="https://sandrunes.dev">Website</a> ·
   <a href="#quick-start">Quick start</a> ·
   <a href="#the-sandrunes-cli">CLI</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
@@ -34,13 +35,13 @@ brew install kyanitelabs/tap/sandrunes
 **Linux (auto-detects CUDA, ROCm, Vulkan, or portable CPU; zero sudo)**
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/KyaniteLabs/SandRunes/main/tools/sandrune/packaging/install.sh | sh
+curl -fsSL https://sandrunes.dev/install.sh | sh
 ```
 
 **Windows (auto-detects x64 Vulkan or ARM64 CPU; zero admin)**
 
 ```powershell
-irm https://raw.githubusercontent.com/KyaniteLabs/SandRunes/main/tools/sandrune/packaging/install.ps1 | iex
+irm https://sandrunes.dev/install.ps1 | iex
 ```
 
 ### 2. Run
@@ -48,7 +49,7 @@ irm https://raw.githubusercontent.com/KyaniteLabs/SandRunes/main/tools/sandrune/
 ```bash
 sandrunes doctor               # Check GPU, driver, memory, and cache health
 sandrunes discover             # Reuse existing Ollama, LM Studio, or HF GGUFs
-sandrunes run qwen3:4b         # Auto-sized context and GPU offload straight to chat
+sandrunes run qwen3.5:4b       # Auto-sized context and GPU offload straight to chat
 sandrunes ui serve --open      # Open the local Web GUI (< 160 KB, zero Electron)
 ```
 
@@ -59,6 +60,7 @@ Type `sandrunes` with no arguments for this starter card, or `sandrunes serve mo
 
 - **Windows package managers:** use [`tools/sandrune/packaging/sandrunes.scoop.json`](tools/sandrune/packaging/sandrunes.scoop.json) or [`tools/sandrune/packaging/sandrunes.winget.yaml`](tools/sandrune/packaging/sandrunes.winget.yaml).
 - **Arch / Omarchy:** build from [`tools/sandrune/omarchy/PKGBUILD`](tools/sandrune/omarchy/PKGBUILD).
+- **Verify release provenance (SLSA):** run `gh attestation verify <archive> -R KyaniteLabs/SandRunes` after downloading any release archive.
 - **Linux backend override:** pass `-s -- --backend cuda|rocm|vulkan|cpu` to `install.sh` (for example `... | sh -s -- --backend cpu`). Use `--dry-run` to preview the exact archive URL before downloading.
 - **macOS note:** Homebrew is recommended on Apple Silicon because the prebuilt Metal archive dynamically links Homebrew's `openssl@4` and uses Homebrew `python@3`. On Linux with NVIDIA GPUs, use `install.sh` instead of Linuxbrew so you get the CUDA archive rather than Vulkan.
 

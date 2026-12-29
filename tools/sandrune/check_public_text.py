@@ -76,6 +76,19 @@ _RULES: tuple[tuple[str, re.Pattern[str], bool, bool], ...] = (
 
 _DISCLOSURE_RE = re.compile(r"AI usage disclosure\s*[:\-]", re.I)
 
+BOT_PR_AUTHORS: frozenset[str] = frozenset({
+    "dependabot[bot]",
+    "app/dependabot",
+    "github-actions[bot]",
+    "app/github-actions",
+})
+
+
+def is_bot_pr_author(pr: dict) -> bool:
+    """True when the pull request author is an allowlisted automation bot."""
+    login = str((pr.get("user") or {}).get("login") or "").strip().lower()
+    return login in BOT_PR_AUTHORS
+
 
 def scan(text: str, where: str) -> list[Finding]:
     """Return every finding in one piece of public text."""
@@ -131,7 +144,7 @@ def check_pull_request(repo: str, number: int) -> list[Finding]:
     findings = scan(pr.get("title") or "", "pull request title")
     body = pr.get("body") or ""
     findings += scan(body, "pull request body")
-    if missing_disclosure(body):
+    if not is_bot_pr_author(pr) and missing_disclosure(body):
         findings.append(Finding("pull request body", "no AI usage disclosure line", "", True))
     for commit in _paged(f"repos/{repo}/pulls/{number}/commits?per_page=100"):
         sha = str(commit.get("sha") or "")[:10]
