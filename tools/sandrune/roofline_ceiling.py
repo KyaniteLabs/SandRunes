@@ -72,6 +72,9 @@ SERVE_MIN_SLOT_CTX = 256
 SERVE_CACHE_RAM_AUTO_CAP_MIB = 2048
 SERVE_CACHE_RAM_AUTO_MIN_MIB = 256
 SERVE_CACHE_RAM_HEADROOM_FRACTION = 0.5
+LARGE_VOCAB_THRESHOLD = 128_000
+DEFAULT_SP09_DRAFT_VOCAB_LIMIT = 32_768
+SP09_DRAFT_VOCAB_FLOOR = 256
 
 _ROOF_DIR = Path(__file__).resolve().parent
 GB = 1_000_000_000.0
@@ -791,19 +794,48 @@ def compute_gguf_ceiling(
             "spec_ceiling_tps": round(spec_tps, 2) if spec_tps is not None else None,
         }
 
+    lm_head_share = round(lm_head_bytes / float(max(1, active_weight_bytes)), 4)
+    large_vocab = bool(n_vocab >= LARGE_VOCAB_THRESHOLD)
+    sp09_guidance: dict[str, Any] | None = None
+    if large_vocab:
+        eff_cap = (
+            int(draft_vocab_limit)
+            if (draft_vocab_limit is not None and SP09_DRAFT_VOCAB_FLOOR <= int(draft_vocab_limit) < n_vocab)
+            else DEFAULT_SP09_DRAFT_VOCAB_LIMIT
+        )
+        savings_pct = round((1.0 - (float(eff_cap) / float(n_vocab))) * 100.0, 2)
+        sp09_guidance = {
+            "n_vocab": n_vocab,
+            "large_vocab": True,
+            "lm_head_gb": round(lm_head_bytes / 1e9, 3),
+            "lm_head_share_of_active": lm_head_share,
+            "recommended_draft_vocab_limit": eff_cap,
+            "draft_head_savings_pct": savings_pct,
+            "env_hint": f"SANDRUNE_DRAFT_VOCAB_LIMIT={eff_cap}",
+            "cli_flags": ["--draft-vocab-limit", str(eff_cap)],
+            "advisory": (
+                f"SP-09 large-vocab LM head (vocab={n_vocab}, {lm_head_bytes / 1e9:.3f} GB, "
+                f"{lm_head_share * 100.0:.1f}% of active decode weights): set "
+                f"SANDRUNE_DRAFT_VOCAB_LIMIT={eff_cap} (--draft-vocab-limit {eff_cap}) on full-vocab "
+                f"drafters to cut draft LM-head traffic by {savings_pct:.1f}%."
+            ),
+        }
+
     return {
         "valid_gguf": valid_gguf, "model": model_path.name, "arch": arch, "shards": len(shards),
-        "n_tensors": len(all_tensors), "n_vocab": n_vocab, "n_experts": n_experts, "k_used": k_used,
+        "n_tensors": len(all_tensors), "n_vocab": n_vocab, "large_vocab": large_vocab,
+        "n_experts": n_experts, "k_used": k_used,
         "kv_type": resolved_kv, "ctx": int(ctx), "file_gib": round(total_file_bytes / (1024.0 ** 3), 3),
         "dense_gb": round(dense_bytes / 1e9, 3), "moe_routed_gb": round(moe_routed_bytes / 1e9, 3),
         "moe_active_gb": round(moe_active_bytes / 1e9, 3), "lm_head_gb": round(lm_head_bytes / 1e9, 3),
+        "lm_head_share_of_active": lm_head_share,
         "vision_gb": round(vision_bytes / 1e9, 3), "ple_embd_gb": round(ple_embd_bytes / 1e9, 3),
         "kv_full_gib": round(kv_full_gib, 4), "active_weight_bytes": active_weight_bytes,
         "bytes_per_token": bytes_per_token, "bytes_per_token_gb": round(bytes_per_token / 1e9, 3),
         "unknown_tensor_types": sorted(unknown_tensor_types), "loop_passes": loop_count if has_loop else 1,
         "bw_gbs": round(bw_gbs, 2) if bw_gbs is not None else None,
         "decode_ceiling_tps": round(decode_ceiling_tps, 2) if decode_ceiling_tps is not None else None,
-        "speculative": spec_info,
+        "speculative": spec_info, "sp09_guidance": sp09_guidance,
     }
 
 
@@ -1085,8 +1117,75 @@ def active_weight_gb(model: ModelSpec) -> float:
     return (model.active_params_b * 1e9 * model_bits_per_weight(model) / 8.0) / GB
 
 
+def estimate_lm_head_gib(vocab: int, n_embd: int, *, bpw: float = 6.5625) -> float:
+    if vocab <= 0 or n_embd <= 0 or bpw <= 0.0:
+        return 0.0
+    return (float(vocab) * float(n_embd) * float(bpw) / 8.0) / GIB
+
+
+def plan_large_vocab_lm_head(
+    vocab: int,
+    n_embd: int,
+    *,
+    bpw: float = 6.5625,
+    active_weight_gb_total: float | None = None,
+    draft_vocab_limit: int | None = None,
+) -> dict[str, Any]:
+    """Account for large-vocab (>= 128K) LM-head traffic and emit SP-09 SANDRUNE_DRAFT_VOCAB_LIMIT guidance."""
+    v = _pb.require_int(vocab, "vocab", min_value=0, error_cls=RoofModelError)
+    h = _pb.require_int(n_embd, "n_embd", min_value=0, error_cls=RoofModelError)
+    bits = _pb.require_finite_float(bpw, "bpw", positive=True, error_cls=RoofModelError)
+    head_gib = estimate_lm_head_gib(v, h, bpw=bits)
+    head_gb = head_gib * GIB / GB
+    is_large = v >= LARGE_VOCAB_THRESHOLD
+    eff_limit: int | None = None
+    if draft_vocab_limit is not None:
+        lim = _pb.require_int(draft_vocab_limit, "draft_vocab_limit", min_value=SP09_DRAFT_VOCAB_FLOOR, error_cls=RoofModelError)
+        if v == 0 or lim < v:
+            eff_limit = lim
+    elif is_large and v > DEFAULT_SP09_DRAFT_VOCAB_LIMIT:
+        eff_limit = DEFAULT_SP09_DRAFT_VOCAB_LIMIT
+    capped_gb = head_gb * (float(eff_limit) / float(v)) if (eff_limit is not None and v > 0) else head_gb
+    savings_gb = max(0.0, head_gb - capped_gb)
+    savings_pct = round((1.0 - (float(eff_limit) / float(v))) * 100.0, 2) if (eff_limit is not None and v > 0) else 0.0
+    active_share = (
+        round(head_gb / float(active_weight_gb_total), 4)
+        if (active_weight_gb_total is not None and active_weight_gb_total > 0.0)
+        else None
+    )
+    advisory = ""
+    if is_large and eff_limit is not None:
+        advisory = (
+            f"SP-09 large-vocab LM head (vocab={v}, n_embd={h}, ~{head_gb:.3f} GB at {bits:g} bpw): "
+            f"set SANDRUNE_DRAFT_VOCAB_LIMIT={eff_limit} (--draft-vocab-limit {eff_limit}) on full-vocab "
+            f"drafters to reduce draft LM-head traffic from {head_gb:.3f} GB to {capped_gb:.3f} GB "
+            f"(-{savings_pct:.1f}%)."
+        )
+    return {
+        "vocab": v,
+        "n_embd": h,
+        "bpw": bits,
+        "large_vocab": is_large,
+        "lm_head_gib": round(head_gib, 4),
+        "lm_head_gb": round(head_gb, 4),
+        "lm_head_share_of_active": active_share,
+        "recommended_draft_vocab_limit": eff_limit,
+        "capped_draft_head_gb": round(capped_gb, 4),
+        "draft_head_savings_gb": round(savings_gb, 4),
+        "draft_head_savings_pct": savings_pct,
+        "env": {"SANDRUNE_DRAFT_VOCAB_LIMIT": str(eff_limit)} if eff_limit is not None else {},
+        "cli_flags": ["--draft-vocab-limit", str(eff_limit)] if eff_limit is not None else [],
+        "advisory": advisory,
+    }
+
+
 def lm_head_gb(model: ModelSpec) -> float:
-    return model.lm_head_gib_estimate * GIB / GB
+    if model.lm_head_gib_estimate > 0.0:
+        return model.lm_head_gib_estimate * GIB / GB
+    if model.vocab > 0 and model.n_embd > 0:
+        bpw = max(6.5625, model_bits_per_weight(model))
+        return estimate_lm_head_gib(model.vocab, model.n_embd, bpw=bpw) * GIB / GB
+    return 0.0
 
 
 def kv_bytes_per_token(model: ModelSpec, ctx: int, kv_type: str) -> float:
@@ -1130,10 +1229,24 @@ def evaluate_roof(anchor: DeviceAnchor, model: ModelSpec, cfg: dict, *, track: s
     w_gb = active_weight_gb(model) * float(cfg.get("w_scale", 1.0))
     kv_gb = kv_bytes_per_token(model, ctx, kv_type) / GB
     a_gb = model.act_mb_per_token / 1000.0
+    head_gb = lm_head_gb(model)
+    large_vocab = bool(model.vocab >= LARGE_VOCAB_THRESHOLD)
     flops = 2.0 * model.active_params_b * 1e9
     overhead_s = float(cfg.get("overhead_ms", 0.0)) / 1000.0
-    result: dict[str, Any] = {"track": track, "device": anchor.id, "model": model.id, "cfg": dict(cfg)}
+    result: dict[str, Any] = {
+        "track": track, "device": anchor.id, "model": model.id, "cfg": dict(cfg),
+        "lm_head_gb": round(head_gb, 4), "large_vocab": large_vocab,
+    }
     spec = cfg.get("spec")
+    if large_vocab:
+        req_dv = spec.get("draft_vocab") if isinstance(spec, dict) else None
+        eff_head_bpw = ((head_gb * GB * 8.0) / (float(model.vocab) * float(model.n_embd))) if (head_gb > 0 and model.vocab > 0 and model.n_embd > 0) else 6.5625
+        result["sp09_guidance"] = plan_large_vocab_lm_head(
+            model.vocab, model.n_embd, bpw=eff_head_bpw, active_weight_gb_total=w_gb,
+            draft_vocab_limit=int(req_dv) if (req_dv is not None and int(req_dv) >= SP09_DRAFT_VOCAB_FLOOR) else None,
+        )
+    else:
+        result["sp09_guidance"] = None
     if not spec:
         t_w, t_k, t_a = (w_gb * GB) / bw, (kv_gb * GB) / bw, (a_gb * GB) / bw
         t_c = (flops / c) if c else 0.0
@@ -1152,10 +1265,13 @@ def evaluate_roof(anchor: DeviceAnchor, model: ModelSpec, cfg: dict, *, track: s
         })
     else:
         nd, acc_rate = int(spec.get("n_draft", 4)), float(spec.get("acceptance", 0.65))
-        vt = 1 + nd
+        tree_nodes = int(spec.get("tree_nodes") or 0)
+        vt = (1 + tree_nodes) if tree_nodes > 0 else (1 + nd)
         accept_len = min(float(vt), 1.0 + acc_rate * nd)
         draft_body_gb = float(spec.get("draft_body_gib", 1.6)) * GIB / GB
-        draft_head_full_gb = float(spec.get("draft_head_gib", model.lm_head_gib_estimate)) * GIB / GB
+        draft_head_full_gb = (
+            float(spec["draft_head_gib"]) * GIB / GB if "draft_head_gib" in spec else head_gb
+        )
         draft_vocab = spec.get("draft_vocab")
         eff_head_gb = (
             draft_head_full_gb * (float(draft_vocab) / float(model.vocab))
@@ -1457,8 +1573,8 @@ def format_quality_track_tradeoff(anchor: DeviceAnchor, model: ModelSpec, lossle
 
 
 def lm_head_size_table(
-    *, vocabs: tuple[int, ...] = (131072, 151936, 202048, 262144),
-    hidden_sizes: tuple[int, ...] = (2560, 4096, 6656), quant_bpw: dict[str, float] | None = None,
+    *, vocabs: tuple[int, ...] = (131072, 151936, 202048, 248168, 262144),
+    hidden_sizes: tuple[int, ...] = (2048, 2560, 3840, 4096, 6656), quant_bpw: dict[str, float] | None = None,
 ) -> list[dict[str, Any]]:
     bpw_map = quant_bpw or {"q4_K": 4.5, "q6_K": 6.5625, "q8_0": 8.5, "f16": 16.0}
     return [

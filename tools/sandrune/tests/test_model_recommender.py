@@ -357,6 +357,99 @@ class LatestCatalogTests(unittest.TestCase):
                 matched = [e for e in cli_mod._discover_local_model_entries(models_dir=td) if e["name"] == "MiniCPM5-Test-IQ4XS.gguf"]
             self.assertEqual((len(matched), matched[0]["head_dim"], mr.infer_quant_tag(matched[0]["name"])), (1, 128, "IQ4_XS"))
 
+    def test_dec2026_catalog_selfforge_and_minicpmo55(self) -> None:
+        doc = mr.load_catalog_json()
+        self.assertEqual(doc["as_of"], "2026-12-29")
+        by_id = {m["id"]: m for m in doc["models"]}
+        cat_by_id = {m.id: m for m in mr.MODEL_CATALOG}
+
+        sf12 = by_id["selfforge-12b-dense"]
+        self.assertEqual(
+            (
+                sf12["name"], sf12["family"], sf12["arch"], sf12["total_params_b"], sf12["active_params_b"],
+                sf12["n_layers"], sf12["full_attn_frac"], sf12["swa_window"], sf12["n_kv_heads"],
+                sf12["head_dim"], sf12["vocab"], sf12["release_date"], sf12["hf_hint"],
+            ),
+            (
+                "SelfForge-12B-Dense-Gen8.2", "Gemma4", "dense", 12.2, 12.2,
+                48, 0.1667, 1024, 8,
+                256, 262144, "2026-12-29", "unsloth/gemma-4-12B-it-GGUF",
+            ),
+        )
+        self.assertEqual(sf12["tasks"], ["coding", "reasoning", "general"])
+        self.assertEqual(
+            {q["quant"]: q["size_gib"] for q in sf12["quants"]},
+            {
+                "Q8_0": 11.81, "UD-Q6_K_XL": 9.96, "UD-Q5_K_XL": 8.02, "UD-Q4_K_XL": 6.87,
+                "Q4_K_M": 6.64, "IQ4_XS": 5.95, "UD-Q3_K_XL": 5.62, "UD-IQ3_XXS": 4.33, "UD-IQ2_M": 3.93,
+            },
+        )
+        self.assertEqual(
+            sf12["min_free_mem_gib"],
+            {
+                "Q8_0": 13.81, "UD-Q6_K_XL": 11.96, "UD-Q5_K_XL": 10.02, "UD-Q4_K_XL": 8.87,
+                "Q4_K_M": 8.64, "IQ4_XS": 7.95, "UD-Q3_K_XL": 7.62, "UD-IQ3_XXS": 6.33, "UD-IQ2_M": 5.93,
+            },
+        )
+        self.assertIn("--lora SelfForge-12B-Dense-Gen8.2-F16-LoRA.gguf", sf12["summary"])
+        self.assertIn("MTP/mtp-gemma-4-12b-it-Q8_0.gguf", sf12["summary"])
+
+        mcpm = by_id["minicpm-o-5.5"]
+        self.assertEqual(
+            (
+                mcpm["name"], mcpm["family"], mcpm["arch"], mcpm["total_params_b"], mcpm["active_params_b"],
+                mcpm["n_layers"], mcpm["full_attn_frac"], mcpm["n_kv_heads"], mcpm["head_dim"],
+                mcpm["vocab"], mcpm["max_ctx"], mcpm["release_date"], mcpm["hf_hint"],
+            ),
+            (
+                "MiniCPM-o-5.5", "MiniCPM", "moe", 35.0, 3.0,
+                40, 0.25, 2, 256,
+                248168, 262144, "2026-12-29", "openbmb/MiniCPM-o-5_5-gguf",
+            ),
+        )
+        self.assertEqual(mcpm["tasks"], ["general", "vision", "coding", "reasoning"])
+        self.assertEqual({q["quant"]: q["size_gib"] for q in mcpm["quants"]}, {"Q8_0": 34.37, "Q4_K_M": 19.71, "IQ3_XXS": 13.6, "IQ2_XXS": 10.3})
+        self.assertEqual(mcpm["min_free_mem_gib"], {"Q8_0": 36.37, "Q4_K_M": 21.71, "IQ3_XXS": 15.6, "IQ2_XXS": 12.3})
+
+        sf35 = by_id["selfforge-35b-gen8.1"]
+        self.assertEqual(
+            (sf35["name"], sf35["release_date"], sf35["evidence"], sf35["expected_decode_tps"]["apple_agx_m1"]),
+            ("SelfForge-35B-Gen8.2", "2026-12-29", "measured", 17.0),
+        )
+        self.assertEqual(cat_by_id["selfforge-35b-gen8.1"].evidence, "measured")
+        self.assertEqual({q["quant"]: q["size_gib"] for q in sf35["quants"]}, {"Q4_K_M": 33.59, "IQ2_XXS": 10.3, "UD-IQ1_S": 10.28})
+        self.assertEqual(sf35["min_free_mem_gib"], {"Q4_K_M": 36.5, "IQ2_XXS": 12.3, "UD-IQ1_S": 12.28})
+        self.assertIn("16.98 tok/s", sf35["summary"])
+
+        sf30 = by_id["selfforge-30b-dense"]
+        self.assertEqual(
+            (sf30["name"], sf30["family"], sf30["arch"], sf30["release_date"], {q["quant"]: q["size_gib"] for q in sf30["quants"]}, sf30["min_free_mem_gib"]),
+            ("SelfForge-30B-Dense-Gen8.2", "MuseGlimmer", "dense", "2026-12-29", {"Q4_K_M": 15.77, "IQ3_XXS": 10.38}, {"Q4_K_M": 17.77, "IQ3_XXS": 12.38}),
+        )
+
+        for fn, fam in (
+            ("SelfForge-12B-Dense-Gen8.2-UD-Q4_K_XL.gguf", "Gemma4"),
+            ("SelfForge-30B-Dense-Gen8.2-IQ3_XXS.gguf", "MuseGlimmer"),
+            ("SelfForge-35B-Gen8.2-IQ2_XXS.gguf", "Qwen4"),
+            ("MiniCPM-o-5_5-Q4_K_M.gguf", "MiniCPM"),
+            ("MiniCPM-5-15B-A2.5B-Q4_K_M.gguf", "MiniCPM5"),
+        ):
+            self.assertEqual(mr.detect_sampling_family(fn), fam)
+            self.assertIsNotNone(mr.lookup_sampling_profile(fn))
+
+        m1_16 = mr.build_hardware_profile(
+            vk={"device": "Apple M1 Pro (Honeykrisp)", "driver": "Mesa 27.0", "coopmat": True, "int_dot": True},
+            mem={"total": 16.0, "available": 14.0},
+            vram_guard={"backend": "uma", "total_gib": None, "free_gib": None},
+            platform_name="linux",
+            coopmat_icd_ready=True,
+        )
+        rec_code = {r["model_id"]: r for r in mr.recommend_models(m1_16, task="coding", min_tps=5.0, ctx=8192, top=25)["recommendations"]}
+        for mid in ("selfforge-12b-dense", "minicpm-o-5.5", "selfforge-35b-gen8.1", "selfforge-30b-dense"):
+            self.assertIn(mid, rec_code)
+        self.assertIn(rec_code["selfforge-12b-dense"]["quant"], ("UD-Q5_K_XL", "UD-Q4_K_XL", "Q8_0", "UD-Q6_K_XL"))
+        self.assertEqual(rec_code["minicpm-o-5.5"]["quant"], "IQ2_XXS")
+
 
 if __name__ == "__main__":
     unittest.main()

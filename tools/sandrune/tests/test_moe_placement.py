@@ -126,6 +126,47 @@ class TestMoEPlacement(unittest.TestCase):
         ovf = _cli(_skewed_trace(), "1e305", "1")
         self.assertTrue(ovf.returncode == 2 and "ERROR" in ovf.stderr and "Traceback" not in ovf.stderr)
 
+    def test_moe_cache_fit_and_host_mib_planning(self) -> None:
+        partial = _plan(_skewed_trace())
+        self.assertTrue(partial.moe_cache_fit)
+        self.assertIsNone(partial.moe_cache_host_mib)
+        self.assertIn("--moe-cache-fit", mop.build_cli_argv(partial))
+
+        full = _plan(_skewed_trace(), vram_budget_bytes=1024 * MIB, shared_non_moe_bytes=32 * MIB)
+        self.assertFalse(full.moe_cache_fit)
+        self.assertNotIn("--moe-cache-fit", mop.build_cli_argv(full))
+
+        tiered = _plan(_skewed_trace(), ram_budget_bytes=64 * MIB, allow_disk_backed_host_cache=True)
+        self.assertTrue(tiered.moe_cache_fit)
+        self.assertEqual(tiered.moe_cache_host_mib, 64)
+        argv_t = mop.build_cli_argv(tiered)
+        self.assertIn("--moe-cache-fit", argv_t)
+        self.assertEqual(argv_t[argv_t.index("--moe-cache-host-mib") + 1], "64")
+
+        uma16 = mop.plan_moe_cache_fit(19.71, 0.35, vram_budget_gib=12.0, is_uma=True, active_gib=1.8)
+        self.assertTrue(uma16["fits"] and not uma16["fits_directly"] and uma16["moe_cache_fit"])
+        self.assertIsNone(uma16["moe_cache_host_mib"])
+        self.assertEqual((uma16["load_mode"], uma16["flags"]), ("mmap", ["--moe-cache-fit", "--load-mode", "mmap"]))
+
+        dgpu_32 = mop.plan_moe_cache_fit(19.71, 0.35, vram_budget_gib=5.4, host_ram_gib=32.0, is_uma=False, active_gib=1.8)
+        self.assertTrue(dgpu_32["fits"] and dgpu_32["moe_cache_fit"])
+        self.assertIsNone(dgpu_32["moe_cache_host_mib"])
+        self.assertEqual(dgpu_32["flags"], ["--moe-cache-fit"])
+
+        dgpu_16 = mop.plan_moe_cache_fit(19.71, 0.35, vram_budget_gib=5.4, host_ram_gib=16.0, is_uma=False, active_gib=1.8)
+        self.assertTrue(dgpu_16["fits"] and dgpu_16["moe_cache_fit"])
+        self.assertIsNotNone(dgpu_16["moe_cache_host_mib"])
+        self.assertGreaterEqual(int(dgpu_16["moe_cache_host_mib"]), 512)
+        self.assertIn("--moe-cache-fit", dgpu_16["flags"])
+        self.assertIn("--moe-cache-host-mib", dgpu_16["flags"])
+
+        direct = mop.plan_moe_cache_fit(19.71, 0.35, vram_budget_gib=24.0, host_ram_gib=32.0, is_uma=False, active_gib=1.8)
+        self.assertTrue(direct["fits"] and direct["fits_directly"] and not direct["moe_cache_fit"])
+        self.assertEqual(direct["flags"], [])
+
+        refused = mop.plan_moe_cache_fit(19.71, 0.35, vram_budget_gib=1.2, host_ram_gib=16.0, is_uma=False, active_gib=1.8)
+        self.assertFalse(refused["fits"] or refused["moe_cache_fit"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

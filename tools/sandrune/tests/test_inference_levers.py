@@ -854,6 +854,103 @@ class TestQt02AndP0Fixes(unittest.TestCase):
             self.assertTrue(plan_ot["policies"]["qt05"]["offload_needed"])
             self.assertIn("-ot", plan_ot["policies"]["qt05"]["flags"])
 
+    def test_catalog_roof_sp09_tree_nodes_and_serve_moe_cache_fit(self) -> None:
+        models = rc.load_model_catalog()
+        anchors = rc.load_device_anchors()
+        sf12 = models["selfforge_12b_dense_q4_k_xl"]
+        mcpm = models["minicpm_o_5p5_q4_k_m"]
+        self.assertEqual((sf12.arch, sf12.vocab, sf12.n_embd, sf12.swa_window), ("dense", 262144, 3840, 1024))
+        self.assertEqual((mcpm.arch, mcpm.vocab, mcpm.n_embd), ("moe", 248168, 2048))
+
+        m1 = anchors["m1pro_hk_0x6f"]
+        r_sf = rc.evaluate_roof(m1, sf12, {"ctx": 8192, "kv_type": "q8_0"})
+        r_mc = rc.evaluate_roof(m1, mcpm, {"ctx": 8192, "kv_type": "q8_0"})
+        self.assertTrue(r_sf["large_vocab"] and r_mc["large_vocab"])
+        self.assertEqual(r_sf["sp09_guidance"]["recommended_draft_vocab_limit"], 32768)
+        self.assertEqual(r_mc["sp09_guidance"]["cli_flags"], ["--draft-vocab-limit", "32768"])
+
+        r_tree_moe = rc.evaluate_roof(m1, mcpm, _spec_cfg(spec={"n_draft": 3, "tree_nodes": 4, "acceptance": 0.65, "draft_body_gib": 0.5, "draft_vocab": 32768}))
+        r_tree_dense = rc.evaluate_roof(m1, sf12, _spec_cfg(spec={"n_draft": 6, "tree_nodes": 8, "acceptance": 0.70, "draft_body_gib": 0.43, "draft_vocab": 32768}))
+        self.assertEqual((r_tree_moe["verify_tokens"], r_tree_dense["verify_tokens"]), (5, 9))
+
+        with tempfile.TemporaryDirectory() as td:
+            gp = Path(td) / "MiniCPM-o-5_5-Q4_K_M.gguf"
+            _write_gguf(
+                gp,
+                meta=[
+                    ("general.architecture", 8, "qwen35moe"),
+                    ("qwen35moe.block_count", 4, 40),
+                    ("qwen35moe.embedding_length", 4, 2048),
+                    ("qwen35moe.attention.head_count", 4, 16),
+                    ("qwen35moe.attention.head_count_kv", 4, 2),
+                    ("qwen35moe.attention.key_length", 4, 256),
+                    ("qwen35moe.expert_count", 4, 256),
+                    ("qwen35moe.expert_used_count", 4, 8),
+                ],
+                tensors=[
+                    ("blk.0.attn_q.weight", (2048, 2048), 12),
+                    ("blk.1.ffn_gate_exps.weight", (2048, 512, 256), 12),
+                    ("output.weight", (2048, 248168), 14),
+                ],
+            )
+            ceil = rc.compute_gguf_ceiling(gp, ctx=8192, kv_type="q8_0")
+            self.assertTrue(ceil["large_vocab"])
+            self.assertEqual(ceil["sp09_guidance"]["env_hint"], "SANDRUNE_DRAFT_VOCAB_LIMIT=32768")
+
+        moe_meta = {
+            "general.architecture": "qwen35moe",
+            "qwen35moe.block_count": 40,
+            "qwen35moe.embedding_length": 2048,
+            "qwen35moe.attention.head_count": 16,
+            "qwen35moe.attention.head_count_kv": 2,
+            "qwen35moe.attention.key_length": 256,
+            "qwen35moe.attention.value_length": 256,
+            "qwen35moe.expert_count": 256,
+            "qwen35moe.expert_used_count": 8,
+            "qwen35moe.vocab_size": 248168,
+        }
+        sel_m1 = sr.select_recipe("MiniCPM-o-5_5-Q4_K_M.gguf", "m1pro_hk_0x6f")
+        plan_m1 = sr.plan_serve_recipe(
+            sel_m1, moe_meta, 19.71, ctx=8192, parallel=1, kv_type="q8_0", budget_gib=12.0,
+            ctx_fixed=False, device_anchor=m1, model_spec=mcpm, model_filename="MiniCPM-o-5_5-Q4_K_M.gguf",
+            is_uma=True, host_bw_gbs=166.9,
+        )
+        self.assertTrue(plan_m1["fits"] and plan_m1["moe_cache_plan"]["moe_cache_fit"])
+        self.assertIn("--moe-cache-fit", plan_m1["recommended_flags"])
+        self.assertIn("--load-mode", plan_m1["recommended_flags"])
+        self.assertTrue(plan_m1["speculative_plan"]["enabled"])
+
+        rtx = anchors["rtx2060_maxq"]
+        sel_rtx = sr.select_recipe("MiniCPM-o-5_5-Q4_K_M.gguf", "rtx2060_maxq")
+        plan_rtx = sr.plan_serve_recipe(
+            sel_rtx, moe_meta, 19.71, ctx=8192, parallel=1, kv_type="q8_0", budget_gib=5.4,
+            ctx_fixed=False, device_anchor=rtx, model_spec=mcpm, model_filename="MiniCPM-o-5_5-Q4_K_M.gguf",
+            host_ram_gib=16.0, is_uma=False, host_bw_gbs=247.12,
+        )
+        self.assertTrue(plan_rtx["fits"] and plan_rtx["moe_cache_plan"]["moe_cache_fit"])
+        self.assertIn("--moe-cache-fit", plan_rtx["recommended_flags"])
+        self.assertIn("--moe-cache-host-mib", plan_rtx["recommended_flags"])
+
+        deck = anchors["steamdeck_rdna2"]
+        sel_deck = sr.select_recipe("MiniCPM-o-5_5-Q4_K_M.gguf", "steamdeck_rdna2")
+        plan_deck = sr.plan_serve_recipe(
+            sel_deck, moe_meta, 19.71, ctx=8192, parallel=1, kv_type="q8_0", budget_gib=11.0,
+            ctx_fixed=False, device_anchor=deck, model_spec=mcpm, model_filename="MiniCPM-o-5_5-Q4_K_M.gguf",
+            is_uma=True, host_bw_gbs=60.0,
+        )
+        self.assertTrue(plan_deck["fits"] and plan_deck["moe_cache_plan"]["moe_cache_fit"])
+        self.assertFalse(plan_deck["speculative_plan"]["enabled"])
+        self.assertEqual(plan_deck["speculative_plan"]["gate"], "type1_bw_wall_below_100gbs")
+
+        plan_lora = sr.plan_serve_recipe(
+            sel_m1, moe_meta, 10.30, ctx=8192, parallel=1, kv_type="q8_0", budget_gib=12.0,
+            ctx_fixed=False, device_anchor=m1, model_filename="SelfForge-35B-Gen8.2-IQ2_XXS.gguf",
+            is_uma=True, host_bw_gbs=166.9, lora_active=True, draft_spec_type="draft-dflash2",
+        )
+        self.assertFalse(plan_lora["speculative_plan"]["enabled"])
+        self.assertTrue(plan_lora["speculative_plan"]["suppressed_lora_mismatch"])
+        self.assertTrue(any("9.9%" in a for a in plan_lora["advisories"]))
+
 
 if __name__ == "__main__":
     unittest.main()

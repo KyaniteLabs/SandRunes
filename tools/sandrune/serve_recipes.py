@@ -11,11 +11,15 @@ from typing import Any, Iterable
 
 import sys
 try:
+    from . import drafter_catalog as dc
+    from . import moe_placement as mp
     from . import planner_base as _pb
     from . import roofline_ceiling as rc
 except ImportError:
     if str(Path(__file__).resolve().parent) not in sys.path:
         sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import drafter_catalog as dc  # type: ignore[no-redef]
+    import moe_placement as mp  # type: ignore[no-redef]
     import planner_base as _pb  # type: ignore[no-redef]
     import roofline_ceiling as rc  # type: ignore[no-redef]
 
@@ -39,6 +43,13 @@ RECIPE_DEVICE_BACKENDS: dict[str, str] = {
     "steamdeck_rdna2": "amd_vk",
     "rtx2060_maxq": "nvidia_vk",
     "intel_gen9": "intel_vk",
+}
+_DEVICE_DEFAULT_PROFILE: dict[str, tuple[float, float, bool]] = {
+    "m1pro_hk_0x6f": (166.9, 16.0, True),
+    "m4_metal": (120.0, 24.0, True),
+    "steamdeck_rdna2": (84.1, 16.0, True),
+    "rtx2060_maxq": (247.12, 32.0, False),
+    "intel_gen9": (32.0, 16.0, True),
 }
 CTX_LADDER: tuple[int, ...] = (2048, 4096, 8192, 16384, 32768, 65536, 131072)
 DEFAULT_UBATCH = 128
@@ -411,6 +422,14 @@ def plan_serve_recipe(
     device_anchor: rc.DeviceAnchor | None = None,
     model_spec: rc.ModelSpec | None = None,
     model_filename: str = "",
+    active_gib: float | None = None,
+    host_ram_gib: float | None = None,
+    host_bw_gbs: float | None = None,
+    is_uma: bool | None = None,
+    lora_active: bool = False,
+    lora_adapted_drafter: bool = False,
+    explicit_draft: bool = False,
+    draft_spec_type: str | None = None,
 ) -> dict[str, Any]:
     recipe = selection.recipe if selection.recipe is not None else fallback_recipe(selection.device_id, ctx)
     fallback = selection.recipe is None
@@ -443,6 +462,26 @@ def plan_serve_recipe(
             return None, kv_requested, kv_gib, f"explicit {kv_requested} kept (policy planner proposed {plan['kv_type']}: {plan['reason']})"
         return plan, str(plan["kv_type"]), float(plan["kv_gib"]), f"{plan['reason']} ({kv_requested} requested)"
 
+    arch = str(meta.get("general.architecture") or "").strip().lower()
+    is_moe = (
+        int(meta.get(f"{arch}.expert_count") or 0) > 1
+        or (model_spec is not None and model_spec.arch == "moe")
+        or (bool(arch) and dc.is_moe_target(arch))
+    )
+    def_bw, def_host_ram, def_uma = _DEVICE_DEFAULT_PROFILE.get(recipe.device, (100.0, 16.0, True))
+    if device_anchor is not None:
+        def_bw = float(device_anchor.bw_gbs)
+        if def_uma and device_anchor.ram_gib > 0:
+            def_host_ram = float(device_anchor.ram_gib)
+    eff_bw = float(host_bw_gbs) if host_bw_gbs is not None else def_bw
+    eff_uma = bool(is_uma) if is_uma is not None else def_uma
+    eff_host_ram = float(host_ram_gib) if host_ram_gib is not None else (float(budget_gib) if (eff_uma and recipe.device not in _DEVICE_DEFAULT_PROFILE) else def_host_ram)
+    eff_active_gib = (
+        float(active_gib)
+        if active_gib is not None
+        else ((rc.active_weight_gb(model_spec) * rc.GB / rc.GIB) if model_spec is not None else None)
+    )
+
     kv_plan, kv_eff, kv_gib, kv_reason = _kv_plan_at(int(ctx))
     ctx_final, ctx_reason, mem = resolve_recipe_ctx(
         meta, model_gib, ctx_target=int(ctx), ctx_fixed=ctx_fixed or fallback, parallel=parallel, kv_type=kv_eff,
@@ -454,8 +493,62 @@ def plan_serve_recipe(
             meta, model_gib, ctx=ctx_final, parallel=parallel, kv_type=kv_eff,
             budget_gib=budget_gib, ubatch=ubatch, draft_gib=draft_gib, moe_cache_mib=moe_cache_mib,
         )
+
+    moe_cache_plan: dict[str, Any] | None = None
+    if is_moe:
+        if not mem["fits"] and moe_cache_mib <= 0:
+            cand_ctxs = [int(ctx)] if (ctx_fixed or fallback) else ([c for c in reversed(CTX_LADDER) if c <= int(ctx)] or [CTX_LADDER[0]])
+            for cand_c in cand_ctxs:
+                c_kv_plan, c_kv_eff, c_kv_gib, c_kv_reason = _kv_plan_at(cand_c)
+                c_mem = plan_recipe_memory(
+                    meta, model_gib, ctx=cand_c, parallel=parallel, kv_type=c_kv_eff,
+                    budget_gib=budget_gib, ubatch=ubatch, draft_gib=draft_gib, moe_cache_mib=0,
+                )
+                c_fit = mp.plan_moe_cache_fit(
+                    float(model_gib) + float(draft_gib), float(c_mem["kv_worst_gib"]),
+                    vram_budget_gib=float(budget_gib), host_ram_gib=eff_host_ram,
+                    is_uma=eff_uma, active_gib=eff_active_gib,
+                )
+                if c_fit["fits"] and c_fit["moe_cache_fit"]:
+                    kv_plan, kv_eff, kv_gib, kv_reason = c_kv_plan, c_kv_eff, c_kv_gib, c_kv_reason
+                    ctx_final = cand_c
+                    ctx_reason = "fixed_moe_cache_fit" if (ctx_fixed or fallback) else ("target_moe_cache_fit" if cand_c == int(ctx) else f"stepped_down_from_{int(ctx)}_moe_cache_fit")
+                    mem = {**c_mem, "fits": True, "fits_via_moe_cache_fit": True}
+                    moe_cache_plan = c_fit
+                    break
+        if moe_cache_plan is None:
+            moe_cache_plan = mp.plan_moe_cache_fit(
+                float(model_gib) + float(draft_gib), float(mem["kv_worst_gib"]),
+                vram_budget_gib=float(budget_gib), host_ram_gib=eff_host_ram,
+                is_uma=eff_uma, active_gib=eff_active_gib,
+            )
+
     if not mem["fits"]:
         raise RecipeError(_format_refusal(mem, recipe, kv_eff))
+
+    vocab_est = model_spec.vocab if model_spec is not None else int(meta.get(f"{arch}.vocab_size") or 0)
+    target_hint = Path(str(model_filename)).name if model_filename else (model_spec.name if model_spec is not None else (arch or "dense"))
+    speculative_plan = dc.plan_speculative_draft(
+        target_hint,
+        host_bw_gbs=eff_bw,
+        is_uma=eff_uma,
+        is_moe=is_moe,
+        spec_type=draft_spec_type,
+        lora_active=lora_active,
+        lora_adapted_drafter=lora_adapted_drafter,
+        explicit_request=explicit_draft or (draft_gib > 0.0),
+        vocab_size=vocab_est if vocab_est > 0 else None,
+        draft_vocab_limit=recipe.draft_vocab_limit,
+    )
+    recommended_flags: list[str] = []
+    advisories: list[str] = []
+    if moe_cache_plan is not None and moe_cache_plan.get("moe_cache_fit"):
+        recommended_flags.extend(moe_cache_plan["flags"])
+        advisories.append(str(moe_cache_plan["guidance"]))
+    if speculative_plan.get("enabled") and draft_gib <= 0.0:
+        recommended_flags.extend(speculative_plan["flags"])
+    advisories.extend(str(a) for a in speculative_plan.get("advisories", []) if a)
+
     roof_tps, roof_source = _roof_estimate(device_anchor, model_spec, ctx_final, kv_eff)
     receipts = [] if fallback else [tp for tp in recipe.throughput if tp.kv == kv_eff and tp.coopmat == bool(coopmat)]
     gate = selection.gate if selection.gate is not None else (evaluate_recipe_gate(recipe) if recipe.label == "kld_gated" else None)
@@ -471,6 +564,10 @@ def plan_serve_recipe(
         "coopmat": bool(coopmat) and not fallback, "kv_plan": kv_plan,
         "kv_requested": kv_requested, "kv_type": kv_eff, "kv_gib": round(kv_gib, 4),
         "kv_reason": kv_reason, "memory": mem, "fits": bool(mem["fits"]),
+        "moe_cache_plan": moe_cache_plan,
+        "speculative_plan": speculative_plan,
+        "recommended_flags": recommended_flags,
+        "advisories": advisories,
         "predicted": {
             "receipts": [asdict(tp) for tp in receipts],
             "receipted_pp512_tps": receipts[0].pp512_tps if receipts else None,
@@ -478,25 +575,32 @@ def plan_serve_recipe(
             "receipt_depth": receipts[0].depth if receipts else None,
             "roof_tps": roof_tps, "roof_source": roof_source,
         },
-        "levers": _lever_rows(recipe, fallback, kv_requested, kv_eff, kv_gib, ctx_final, parallel, ubatch, batch, coopmat, moe_cache_mib, draft_gib),
+        "levers": _lever_rows(recipe, fallback, kv_requested, kv_eff, kv_gib, ctx_final, parallel, ubatch, batch, coopmat, moe_cache_mib, draft_gib, moe_cache_plan),
     }
 
 
 def _lever_rows(
     recipe: ServeRecipe, fallback: bool, kv_requested: str, kv_eff: str, kv_gib: float, ctx: int, parallel: int,
     ubatch: int, batch: int | None, coopmat: bool, moe_cache_mib: int, draft_gib: float,
+    moe_cache_plan: dict[str, Any] | None = None,
 ) -> list[dict[str, str]]:
     status = recipe.receipt_status
     kv_status = status["kv"]
     if not fallback and kv_requested != recipe.kv_type:
         head, tail = kv_status.split(":", 1)
         kv_status = f"{head}: explicit --kv-type {kv_requested} overrides the recipe arm {recipe.kv_type}; {tail.strip()}"
+    if moe_cache_mib > 0:
+        moe_val = f"{moe_cache_mib} MiB (explicit)"
+    elif moe_cache_plan is not None and moe_cache_plan.get("moe_cache_fit"):
+        moe_val = " ".join(moe_cache_plan["flags"])
+    else:
+        moe_val = "off"
     rows = [
         ("quant", recipe.quant, status["quant"]),
         ("kv", f"{kv_requested} -> {kv_eff} ({kv_gib:.2f} GiB at ctx {ctx}, -np {parallel})", kv_status),
         ("coopmat", "on" if coopmat else "off", status["coopmat"]),
         ("draft", "off" if draft_gib <= 0.0 else f"drafter {draft_gib:.2f} GiB (explicit)", status["draft"]),
-        ("moe_cache", "off" if moe_cache_mib <= 0 else f"{moe_cache_mib} MiB (explicit)", status["moe_cache"]),
+        ("moe_cache", moe_val, status["moe_cache"]),
         ("slots_batch_ubatch", f"-np {parallel} -b {batch if batch is not None else 'default'} -ub {ubatch}", status["slots_batch_ubatch"]),
         ("context", f"--ctx {ctx} --ctx-overflow {recipe.ctx_overflow}", status["context"]),
     ]
@@ -576,6 +680,10 @@ def format_recipe_plan(plan: dict[str, Any]) -> str:
         f"(headroom {mem['headroom_gib']:.2f} GiB) [{'FITS' if mem['fits'] else 'OVER BUDGET'}]",
         f"  slot-shared KV estimate: {mem['kv_slot_shared_gib']:.2f} GiB",
     ])
+    if plan.get("recommended_flags"):
+        lines.append("  recommended flags: " + " ".join(plan["recommended_flags"]))
+    for adv in plan.get("advisories") or ():
+        lines.append(f"  advisory: {adv}")
     return "\n".join(lines)
 
 

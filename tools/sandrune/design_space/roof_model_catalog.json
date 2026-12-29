@@ -119,6 +119,44 @@
       "lm_head_gib_estimate": 0.08,
       "measured_tg_tps": 16.77,
       "measured_source": "BENCHMARKS.md M1 Pro 0x6f tg64 16.77 t/s (ALU-bound popcount)"
+    },
+    {
+      "id": "selfforge_12b_dense_q4_k_xl",
+      "name": "SelfForge-12B-Dense-Gen8.2 UD-Q4_K_XL",
+      "arch": "dense",
+      "total_params_b": 12.2,
+      "active_params_b": 12.2,
+      "quant_gib": 6.87,
+      "n_layers": 48,
+      "full_attn_frac": 0.1667,
+      "n_kv_heads": 8,
+      "head_dim": 256,
+      "swa_window": 1024,
+      "n_embd": 3840,
+      "vocab": 262144,
+      "act_mb_per_token": 14.0,
+      "lm_head_gib_estimate": 0.77,
+      "measured_tg_tps": null,
+      "measured_source": "catalog: unsloth/gemma-4-12B-it-GGUF UD-Q4_K_XL 6.86 GiB + SelfForge-12B-Dense-Gen8.2-F16-LoRA 0.014 GiB"
+    },
+    {
+      "id": "minicpm_o_5p5_q4_k_m",
+      "name": "MiniCPM-o-5.5 Q4_K_M",
+      "arch": "moe",
+      "total_params_b": 35.0,
+      "active_params_b": 3.0,
+      "quant_gib": 19.71,
+      "n_layers": 40,
+      "full_attn_frac": 0.25,
+      "n_kv_heads": 2,
+      "head_dim": 256,
+      "swa_window": null,
+      "n_embd": 2048,
+      "vocab": 248168,
+      "act_mb_per_token": 15.0,
+      "lm_head_gib_estimate": 0.39,
+      "measured_tg_tps": null,
+      "measured_source": "catalog: openbmb/MiniCPM-o-5_5-gguf MiniCPM-o-5_5-Q4_K_M.gguf 19.71 GiB"
     }
   ]
 }
