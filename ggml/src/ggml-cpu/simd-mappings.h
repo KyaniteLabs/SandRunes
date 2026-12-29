@@ -178,6 +178,30 @@ inline static float ggml_lookup_fp16_to_fp32(ggml_fp16_t f) {
 #define GGML_CPU_FP32_TO_FP16(x) GGML_COMPUTE_FP32_TO_FP16(x)
 #endif
 
+#if defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)
+// Load F16 value assuming it's safe to read 8 bytes (so vcvtph2ps can use m64 operand)
+// Unlike m128 operands, m64 can be unaligned so it should never fault if used correctly
+// MSVC never defines __F16C__: it is implied by /arch:AVX2 and /arch:AVX512
+#if defined(__F16C__) || (defined(_MSC_VER) && (defined(__AVX2__) || defined(__AVX512F__)))
+static inline float f16c_unsafe(const ggml_fp16_t * x) {
+    #ifdef _MSC_VER
+        // This doesn't work reliably on clang so I chose __asm__
+        const __m128 result = _mm_cvtph_ps(_mm_loadu_si64(x));
+    #else
+        __m128 result;
+        typedef long long __attribute__((__may_alias__)) m64_t;
+        __asm__("vcvtph2ps %1, %0" : "=x"(result) : "m"(*(const m64_t*)x));
+    #endif
+    return _mm_cvtss_f32(result);
+}
+#else
+// x86 without F16C (Sandy Bridge class): regular conversion, no 8-byte read
+static inline float f16c_unsafe(const ggml_fp16_t * x) {
+    return GGML_CPU_FP16_TO_FP32(*x);
+}
+#endif
+#endif
+
 
 // we define a common set of C macros which map to specific intrinsics based on the current architecture
 // we then implement the fundamental computation operations below using only these macros
