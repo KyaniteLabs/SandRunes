@@ -35,6 +35,27 @@ int main() {
         GGML_ASSERT(ctz64(UINT64_MAX << bit) == bit);
     }
 
+    {
+        llama_kv_cells cells;
+        cells.resize(128);
+        auto add = [&](uint32_t i, llama_pos pos, llama_seq_id seq) {
+            cells.pos_set(i, pos);
+            cells.seq_add(i, seq);
+        };
+
+        add(70, 10, 0);
+        cells.seq_add(70, 1);
+        add(71, 11, 0);
+        add( 2, 12, 0);
+        add( 5, 10, 1);
+        add( 4, 12, 1);
+
+        GGML_ASSERT(cells.seq_n_cells_union({ 0, 1 }, -1) == 5);
+        GGML_ASSERT(cells.seq_n_cells_union({ 0, 1 }, 11) == 3);
+        GGML_ASSERT(cells.seq_n_cells_union({ 0, 1 }, 12) == 2);
+        GGML_ASSERT(cells.seq_n_cells_union({ 2 }, -1)    == 0);
+    }
+
     llama_backend_init();
 
     {
