@@ -42,8 +42,8 @@ jobs:
     if: |
       github.event_name == 'pull_request' ||
       (github.event_name == 'workflow_dispatch' && !inputs.push_images)
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'blacksmith-8vcpu-ubuntu-2404' || 'ubuntu-24.04' }}
-    timeout-minutes: 60
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && ((matrix.target == 'cuda' || matrix.target == 'rocm') && 'blacksmith-16vcpu-ubuntu-2404' || 'blacksmith-8vcpu-ubuntu-2404') || 'ubuntu-24.04' }}
+    timeout-minutes: 120
     permissions:
       contents: read
     strategy:
@@ -55,9 +55,33 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Check OCI GPU dry-run trigger
+        id: gpu_trigger
+        if: >-
+          github.event_name == 'pull_request' &&
+          (matrix.target == 'cuda' || matrix.target == 'rocm') &&
+          github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          DIFF_RANGE="origin/${BASE_REF}...HEAD"
+          if ! git rev-parse --verify --quiet "origin/${BASE_REF}^{commit}" >/dev/null 2>&1; then
+            DIFF_RANGE="HEAD~1..HEAD"
+          fi
+          CHANGED="$(git diff --name-only "${DIFF_RANGE}" -- Dockerfile packaging/oci/ || true)"
+          if [ -n "${CHANGED}" ]; then
+            echo "should_build=true" >> "${GITHUB_OUTPUT}"
+            echo "OCI GPU dry-run triggered by:"
+            printf '%s\n' "${CHANGED}"
+          else
+            echo "should_build=false" >> "${GITHUB_OUTPUT}"
+            echo "Skipping GPU OCI dry-run (Dockerfile and packaging/oci/ unchanged)."
+          fi
+
       - name: Build target (dry-run; no GHCR push)
         if: |
-          github.event_name == 'pull_request' && (matrix.target == 'cpu' || matrix.target == 'vulkan') ||
+          github.event_name == 'pull_request' && (matrix.target == 'cpu' || matrix.target == 'vulkan' || steps.gpu_trigger.outputs.should_build == 'true') ||
           (github.event_name == 'workflow_dispatch' && (inputs.target == 'all' || inputs.target == matrix.target))
         env:
           INPUT_TAG: ${{ inputs.tag }}

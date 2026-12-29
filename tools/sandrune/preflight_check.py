@@ -29,6 +29,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -1451,6 +1452,338 @@ def check_git_diff_and_ascii(errors: list[str], base: str) -> None:
         ok("No new raw assert() added in non-test C/C++/ObjC")
 
 
+DIFF_SCOPED_TEST_RULES: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
+    (
+        (
+            "Dockerfile",
+            "packaging/oci/",
+            ".github/workflows/sandrune-oci.yml",
+            "tools/sandrune/packaging/resolve_release_identity.sh",
+        ),
+        ("tools.sandrune.test_oci_packaging", "tools.sandrune.tests.test_oci_identity"),
+    ),
+    (
+        (".github/workflows/sandrune-ios.yml", "mobile/ios/"),
+        ("tools.sandrune.test_ios_portability",),
+    ),
+    (
+        (".github/workflows/sandrune-android.yml", "mobile/android/"),
+        ("tools.sandrune.test_android_portability",),
+    ),
+    (
+        (".github/workflows/sandrune-windows.yml",),
+        ("tools.sandrune.test_windows_portability",),
+    ),
+    (
+        (
+            ".github/workflows/sandrune-release.yml",
+            "packaging/",
+            "tools/sandrune/packaging/",
+            "tools/sandrune/runtime_bootstrap.py",
+        ),
+        (
+            "tools.sandrune.tests.test_release_preflight",
+            "tools.sandrune.tests.test_release_doors_and_manifests",
+            "tools.sandrune.test_runtime_bootstrap",
+        ),
+    ),
+    (
+        (
+            ".github/workflows/sandrune-ci.yml",
+            ".github/workflows/sandrune-public-claims.yml",
+            ".githooks/",
+            "tools/sandrune/install_git_hooks.sh",
+        ),
+        ("tools.sandrune.tests.test_shift_left_gates",),
+    ),
+)
+
+_POSIX_ONLY_INCLUDE_RE = re.compile(
+    r'^\s*#\s*include\s*[<"](unistd\.h|sys/mman\.h|dlfcn\.h|sys/ioctl\.h|sys/socket\.h|arpa/inet\.h|netdb\.h|pthread\.h)[>"]'
+)
+_GNU_ATTR_RE = re.compile(r"\b__attribute__\s*\(\s*\(")
+_CROSS_PLATFORM_C_PREFIXES: tuple[str, ...] = ("src/", "common/", "include/", "tools/", "ggml/src/")
+_PLATFORM_ONLY_PATH_RE = re.compile(
+    r"(?:^|[/._-])(?:tests|test|linux|posix|unix|darwin|macos|apple|metal|dmabuf|android|ios|opencl|sycl|musa|cann|ane|omarchy|vulkan-shaders)(?:/|[._-])",
+    re.IGNORECASE,
+)
+_GLSL_TEMPLATE_MACRO_RE = re.compile(
+    r"\b(?:A_TYPE|B_TYPE|D_TYPE|ACC_TYPE|FLOAT_TYPE|LOAD_VEC_A|LOAD_VEC_B|BLOCK_SIZE|QUANT_K|DEQUANT_FUNC|MUL_MAT_ID|DATA_A_|K_QUANTS_PER_ITERATION|NEED_COMMON_DEFS)\b"
+)
+
+
+def select_diff_scoped_tests(changed_files: list[str]) -> list[str]:
+    """Return deterministic, deduplicated unittest module names triggered by changed_files."""
+    selected: list[str] = []
+    seen: set[str] = set()
+    for rel in changed_files:
+        norm = rel.replace("\\", "/")
+        for patterns, modules in DIFF_SCOPED_TEST_RULES:
+            matched = any(
+                norm.startswith(pat) if pat.endswith("/") else norm == pat
+                for pat in patterns
+            )
+            if matched:
+                for mod in modules:
+                    if mod not in seen:
+                        seen.add(mod)
+                        selected.append(mod)
+    return selected
+
+
+def _changed_files_against_base(base: str) -> list[str]:
+    cmds = [
+        ["git", "diff", "--name-only"],
+        ["git", "diff", "--cached", "--name-only"],
+    ]
+    if base != "HEAD":
+        cmds.insert(0, ["git", "diff", "--name-only", f"{base}...HEAD"])
+    files: set[str] = set()
+    for cmd in cmds:
+        res = run(cmd)
+        if res.returncode == 0:
+            for line in res.stdout.splitlines():
+                line = line.strip()
+                if line:
+                    files.add(line)
+    return sorted(files)
+
+
+def _added_line_numbers_by_file(base: str, pathspecs: list[str]) -> dict[str, set[int]]:
+    """Map repo-relative file path -> set of 1-based line numbers added relative to base."""
+    res = run(["git", "diff", "-U0", base, "--", *pathspecs])
+    if res.returncode != 0:
+        return {}
+    out: dict[str, set[int]] = {}
+    cur_file = ""
+    cur_line = 0
+    hunk_re = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+    for line in res.stdout.splitlines():
+        if line.startswith("+++ b/"):
+            cur_file = line[6:]
+            out.setdefault(cur_file, set())
+        elif line.startswith("@@ "):
+            m = hunk_re.match(line)
+            if m:
+                cur_line = int(m.group(1))
+        elif line.startswith("+") and not line.startswith("+++"):
+            if cur_file and cur_line > 0:
+                out[cur_file].add(cur_line)
+                cur_line += 1
+    return {k: v for k, v in out.items() if v}
+
+
+def _preprocessor_stack_at_line(lines: list[str], lineno_1based: int) -> list[tuple[str, str, bool]]:
+    """Return active preprocessor conditional stack [(directive, expr, in_else)] at lineno_1based."""
+    stack: list[tuple[str, str, bool]] = []
+    pp_re = re.compile(r"^\s*#\s*(if|ifdef|ifndef|elif|else|endif)\b(.*)$")
+    limit = min(lineno_1based - 1, len(lines))
+    for i in range(limit):
+        m = pp_re.match(lines[i])
+        if not m:
+            continue
+        directive = m.group(1)
+        expr = m.group(2).strip()
+        if directive in ("if", "ifdef", "ifndef"):
+            stack.append((directive, expr, False))
+        elif directive == "elif" and stack:
+            stack[-1] = ("if", expr, False)
+        elif directive == "else" and stack:
+            orig_dir, orig_expr, _ = stack[-1]
+            stack[-1] = (orig_dir, orig_expr, True)
+        elif directive == "endif" and stack:
+            stack.pop()
+    return stack
+
+
+def _is_line_guarded_for_win32(lines: list[str], lineno_1based: int) -> bool:
+    for directive, expr, in_else in _preprocessor_stack_at_line(lines, lineno_1based):
+        if not in_else:
+            if directive == "ifndef" and re.search(r"\b_WIN32\b", expr):
+                return True
+            if directive == "ifdef" and re.search(r"\b(?:__linux__|__unix__|__APPLE__|__FreeBSD__|__POSIX__)\b", expr):
+                return True
+            if directive == "if":
+                if re.search(r"!\s*defined\s*\(\s*_WIN32\s*\)|!\s*defined\s+_WIN32\b", expr):
+                    return True
+                if re.search(r"defined\s*\(\s*(?:__linux__|__unix__|__APPLE__|__FreeBSD__)\s*\)", expr) and "_WIN32" not in expr:
+                    return True
+        else:
+            if directive == "ifdef" and re.search(r"\b_WIN32\b", expr):
+                return True
+            if directive == "if" and re.search(r"(?<!!)defined\s*\(\s*_WIN32\s*\)", expr):
+                return True
+    return False
+
+
+def _is_line_guarded_for_msvc(lines: list[str], lineno_1based: int) -> bool:
+    if _is_line_guarded_for_win32(lines, lineno_1based):
+        return True
+    for directive, expr, in_else in _preprocessor_stack_at_line(lines, lineno_1based):
+        if not in_else:
+            if directive == "ifndef" and re.search(r"\b_MSC_VER\b", expr):
+                return True
+            if directive == "ifdef" and re.search(r"\b(?:__GNUC__|__clang__)\b", expr):
+                return True
+            if directive == "if":
+                if re.search(r"!\s*defined\s*\(\s*_MSC_VER\s*\)|!\s*defined\s+_MSC_VER\b", expr):
+                    return True
+                if re.search(r"defined\s*\(\s*(?:__GNUC__|__clang__)\s*\)", expr) and "_MSC_VER" not in expr:
+                    return True
+        else:
+            if directive == "ifdef" and re.search(r"\b_MSC_VER\b", expr):
+                return True
+            if directive == "if" and re.search(r"(?<!!)defined\s*\(\s*_MSC_VER\s*\)", expr):
+                return True
+    return False
+
+
+def scan_msvc_portability_in_file(rel_path: str, file_text: str, added_lines: set[int]) -> list[str]:
+    """Flag newly added POSIX-only headers or unguarded GNU attributes in cross-platform C/C++."""
+    norm = rel_path.replace("\\", "/")
+    if not norm.endswith((".c", ".cpp", ".h", ".hpp")):
+        return []
+    if not norm.startswith(_CROSS_PLATFORM_C_PREFIXES):
+        return []
+    if _PLATFORM_ONLY_PATH_RE.search(norm):
+        return []
+    lines = file_text.splitlines()
+    issues: list[str] = []
+    for ln in sorted(added_lines):
+        if ln < 1 or ln > len(lines):
+            continue
+        raw = lines[ln - 1]
+        m_inc = _POSIX_ONLY_INCLUDE_RE.match(raw)
+        if m_inc and not _is_line_guarded_for_win32(lines, ln):
+            issues.append(f"{norm}:{ln}: unguarded POSIX header <{m_inc.group(1)}> (wrap in #ifndef _WIN32)")
+        if _GNU_ATTR_RE.search(raw) and not _is_line_guarded_for_msvc(lines, ln):
+            issues.append(f"{norm}:{ln}: unguarded __attribute__((...)) breaks MSVC (wrap in #if defined(__GNUC__) || defined(__clang__))")
+    return issues
+
+
+def check_glsl_syntax_text(rel_path: str, shader_text: str) -> list[str]:
+    """Fast static balance check for braces and #if/#endif blocks in GLSL/compute shaders."""
+    issues: list[str] = []
+    # Strip block comments (preserving line breaks) and line comments.
+    stripped = re.sub(r"/\*.*?\*/", lambda m: "\n" * m.group(0).count("\n"), shader_text, flags=re.DOTALL)
+    stripped = re.sub(r"//[^\n]*", "", stripped)
+    brace_depth = 0
+    pp_depth = 0
+    pp_re = re.compile(r"^\s*#\s*(if|ifdef|ifndef|endif)\b")
+    for idx, line in enumerate(stripped.splitlines(), 1):
+        m = pp_re.match(line)
+        if m:
+            if m.group(1) == "endif":
+                pp_depth -= 1
+                if pp_depth < 0:
+                    issues.append(f"{rel_path}:{idx}: unmatched #endif")
+                    pp_depth = 0
+            else:
+                pp_depth += 1
+        brace_depth += line.count("{") - line.count("}")
+        if brace_depth < 0:
+            issues.append(f"{rel_path}:{idx}: unmatched closing brace '}}'")
+            brace_depth = 0
+    if pp_depth != 0:
+        issues.append(f"{rel_path}: unbalanced preprocessor directives ({pp_depth} unclosed #if/#ifdef/#ifndef)")
+    if brace_depth != 0:
+        issues.append(f"{rel_path}: unbalanced braces ({brace_depth} unclosed '{{')")
+    return issues
+
+
+def is_standalone_comp_shader(shader_text: str) -> bool:
+    """True if a .comp shader has #version and does not rely on vulkan-shaders-gen template macros."""
+    if not re.search(r"^\s*#\s*version\b", shader_text, re.MULTILINE):
+        return False
+    return _GLSL_TEMPLATE_MACRO_RE.search(shader_text) is None
+
+
+def check_diff_scoped_guards(errors: list[str], base: str, run_diff_tests: bool = True) -> None:
+    """Run fast diff-scoped workflow/packaging tests, MSVC portability scan, and GLSL syntax/SPIR-V checks."""
+    changed = _changed_files_against_base(base)
+
+    # 1. Diff-scoped workflow/packaging unit tests.
+    triggered_mods = select_diff_scoped_tests(changed)
+    if run_diff_tests and triggered_mods:
+        # Strip git-hook inherited GIT_* env vars so unittest fixtures creating temp git repos stay isolated.
+        env = {
+            k: v for k, v in os.environ.items()
+            if not k.startswith("GIT_") or k in ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL")
+        }
+        env["PYTHONPATH"] = f"{REPO / 'tools/sandrune'}{os.pathsep}{REPO}"
+        res = subprocess.run(
+            [sys.executable, "-m", "unittest", *triggered_mods],
+            cwd=REPO,
+            env=env,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        if res.returncode != 0:
+            detail = (res.stderr or res.stdout).strip().splitlines()[-20:]
+            fail(
+                errors,
+                f"Diff-scoped workflow/packaging tests failed ({', '.join(triggered_mods)}):\n  "
+                + "\n  ".join(detail),
+            )
+        else:
+            ok(f"Diff-scoped workflow/packaging tests passed ({len(triggered_mods)} module(s))")
+    else:
+        ok("Diff-scoped workflow/packaging tests: no matching workflow/packaging diff")
+
+    # 2. Windows MSVC portability static scan on added C/C++ lines.
+    added_c = _added_line_numbers_by_file(base, ["*.c", "*.cpp", "*.h", "*.hpp"])
+    msvc_issues: list[str] = []
+    for rel, lines_set in sorted(added_c.items()):
+        fp = REPO / rel
+        if fp.is_file():
+            msvc_issues.extend(scan_msvc_portability_in_file(rel, fp.read_text(encoding="utf-8", errors="replace"), lines_set))
+    if msvc_issues:
+        fail(errors, "Windows MSVC portability issues in added C/C++ lines:\n  " + "\n  ".join(msvc_issues[:10]))
+    else:
+        ok("Windows MSVC portability static scan clean on added C/C++ lines")
+
+    # 3. Diff-scoped GLSL syntax and standalone SPIR-V compile/validation.
+    changed_shaders = [p for p in changed if p.endswith((".comp", ".glsl")) and (REPO / p).is_file()]
+    glsl_issues: list[str] = []
+    compiled_count = 0
+    glslc_bin = shutil.which("glslc")
+    spirv_val_bin = shutil.which("spirv-val")
+    for rel in changed_shaders:
+        fp = REPO / rel
+        txt = fp.read_text(encoding="utf-8", errors="replace")
+        glsl_issues.extend(check_glsl_syntax_text(rel, txt))
+        if rel.endswith(".comp") and glslc_bin and is_standalone_comp_shader(txt):
+            with tempfile.TemporaryDirectory() as tmp:
+                spv = Path(tmp) / "shader.spv"
+                comp_res = subprocess.run(
+                    [glslc_bin, "-fshader-stage=compute", "-I", str(fp.parent), "--target-env=vulkan1.2", str(fp), "-o", str(spv)],
+                    cwd=REPO,
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+                if comp_res.returncode != 0:
+                    err_txt = (comp_res.stderr or comp_res.stdout).strip()
+                    if "extension not supported" in err_txt.lower() or "is not supported" in err_txt.lower():
+                        print(f"[SKIP] glslc lacks extension required by {rel}")
+                    else:
+                        glsl_issues.append(f"{rel}: glslc failed: {err_txt.splitlines()[0] if err_txt else comp_res.returncode}")
+                else:
+                    compiled_count += 1
+                    if spirv_val_bin and spv.is_file():
+                        val_res = subprocess.run([spirv_val_bin, str(spv)], cwd=REPO, text=True, capture_output=True, check=False)
+                        if val_res.returncode != 0:
+                            v_err = (val_res.stderr or val_res.stdout).strip()
+                            glsl_issues.append(f"{rel}: spirv-val failed: {v_err.splitlines()[0] if v_err else val_res.returncode}")
+    if glsl_issues:
+        fail(errors, "GLSL/SPIR-V diff-scoped check failed:\n  " + "\n  ".join(glsl_issues[:10]))
+    elif changed_shaders:
+        ok(f"GLSL/SPIR-V diff-scoped check passed ({len(changed_shaders)} shader(s), {compiled_count} compiled)")
+    else:
+        ok("GLSL/SPIR-V diff-scoped check: no changed shaders")
+
+
 def check_shift_left_v1_guardrails(errors: list[str]) -> None:
     """Shift-left gates for #285, #288, and #292 so mobile/mesh/release regressions fail at PR time."""
     # 1. Every _sandrune*._tcp service browsed in Swift must be declared in iOS Info.plist NSBonjourServices.
@@ -1998,7 +2331,7 @@ def _compute_cache_key(args: argparse.Namespace) -> str | None:
     h = hashlib.sha256()
     h.update(CACHE_SCHEMA.encode("utf-8"))
     h.update(
-        f"|base={args.base}:{base_res.stdout.strip()}|sf={int(args.skip_formal)}|rt={int(args.require_tools)}|si={int(args.strict_invariants)}|st={has_shader_tools}|".encode("utf-8")
+        f"|base={args.base}:{base_res.stdout.strip()}|sf={int(args.skip_formal)}|rt={int(args.require_tools)}|si={int(args.strict_invariants)}|dt={int(not args.no_diff_tests)}|st={has_shader_tools}|".encode("utf-8")
     )
     h.update(head_res.stdout.strip().encode("utf-8"))
     h.update(b"\0")
@@ -2172,6 +2505,7 @@ def main() -> int:
     ap.add_argument("--require-tools", action="store_true", help="Fail closed if pyflakes/uv is missing")
     ap.add_argument("--strict-invariants", action="store_true", help="Treat cross-PR Wave 1/2B invariants as hard failures")
     ap.add_argument("--no-cache", action="store_true", help="Bypass git-state preflight memoization cache")
+    ap.add_argument("--no-diff-tests", action="store_true", help="Skip diff-scoped workflow/packaging unit tests")
     ap.add_argument("--check-diffs", action="append", default=[], help="Validate fenced diff/patch blocks in file or directory via git apply --check")
     args = ap.parse_args()
 
@@ -2210,6 +2544,7 @@ def main() -> int:
         check_cross_layer_invariants(errors, strict_invariants=args.strict_invariants)
         check_structural_invariants(errors, pkg_ver)
         check_git_diff_and_ascii(errors, args.base)
+        check_diff_scoped_guards(errors, args.base, run_diff_tests=not args.no_diff_tests)
 
         lint_errs, _ = f_lint.result()
         formal_errs, formal_count = f_formal.result()
