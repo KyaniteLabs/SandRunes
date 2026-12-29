@@ -117,6 +117,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && chown -R sandrunes:sandrunes /opt/sandrunes /models
 
 COPY --from=builder-cuda /build/bin/ /opt/sandrunes/bin/
+# Keep link-time libcuda stub outside default LD_LIBRARY_PATH (only for CPU-only CI --version smoke tests).
+COPY --from=builder-cuda /usr/local/cuda/lib64/stubs/libcuda.so /opt/sandrunes/cuda-stubs/libcuda.so.1
 COPY tools/sandrune/ /opt/sandrunes/tools/sandrune/
 RUN rm -rf /opt/sandrunes/tools/sandrune/tests && find /opt/sandrunes/tools/sandrune -type f -name 'test_*.py' -delete \
     && chown -R sandrunes:sandrunes /opt/sandrunes
