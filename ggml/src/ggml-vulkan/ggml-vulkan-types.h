@@ -1131,6 +1131,7 @@ struct vk_device_struct {
     uint32_t subgroup_max_size;
     uint32_t max_workgroup_subgroups {};
     bool cm1_int_xe2 = false;
+    bool mmid_tall_s_tile = false;
     bool subgroup_require_full_support;
 
     // floor(log2(maxComputeWorkGroupInvocations))
