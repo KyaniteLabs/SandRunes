@@ -144,5 +144,5 @@
   <text class="sublabel" x="343" y="416" text-anchor="end">Inkling-2-Mini · tg64 (vs stock)</text>
   <rect class="bar-stock" x="355.0" y="395" width="145.0" height="20" rx="2"/>
   <text class="mono" x="507.0" y="409">1.10x * pH=0.006</text>
-  <text class="footnote" x="28" y="462">Source: site/benchmarks.json (v0.10.3 line, 46 receipts / 436 rows, 301/301 stored Holm reconciled). * = N=12 Holm WIN (pH &lt; 0.05). Note: RDNA2 Qwen4 vs stock is 1.02x tg / 1.00x pp.</text>
+  <text class="footnote" x="28" y="462">Source: site/benchmarks.json (v1.0.0, 46 receipts / 436 rows, 301/301 stored Holm reconciled). * = N=12 Holm WIN (pH &lt; 0.05). Note: RDNA2 Qwen4 vs stock is 1.02x tg / 1.00x pp.</text>
 </svg>

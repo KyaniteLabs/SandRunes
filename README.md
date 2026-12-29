@@ -9,7 +9,7 @@
   <a href="#benchmarks">Benchmarks</a> ·
   <a href="docs/sandrune/INDEX.md">Docs</a> ·
   <a href="docs/sandrune/RELEASE-NOTES.md">Release notes</a> ·
-  <a href="https://github.com/KyaniteLabs/SandRunes/releases/tag/v0.10.3">v0.10.3</a> ·
+  <a href="https://github.com/KyaniteLabs/SandRunes/releases/tag/v1.0.0">v1.0.0</a> ·
   <a href="LICENSE">MIT</a>
 </p>
 
@@ -114,7 +114,7 @@ The [CLI setup guide](docs/sandrune/HARDWARE.md#additional-setup) installs the `
 
 ## Benchmarks
 
-The table below summarizes late-December 2026 `N=12` paired pre-`v1.0` results on the `v0.10.3` line across 12 verified silicon targets (Apple Silicon, AMD RDNA2, Intel UHD Gen9, NVIDIA GPUs, and AMD EPYC Zen 4 CPU; `46` receipts, `436` rows, `301/301` stored Holm values reconciled). Model rows report tokens per second (`pp` = prompt processing, `tg` = generation). Full per-device runs, confidence intervals, all four charts, and archived `v0.8.0` tables live in [BENCHMARKS.md](BENCHMARKS.md) and [docs/sandrune/HARDWARE.md#benchmarks](docs/sandrune/HARDWARE.md#benchmarks).
+The table below summarizes verified `v1.0.0` `N=12` paired results across 12 silicon targets (Apple Silicon, AMD RDNA2, Intel UHD Gen9, NVIDIA GPUs, and AMD EPYC Zen 4 CPU; `46` receipts, `436` rows, `301/301` stored Holm values reconciled). Historical `vs v0.10.3` comparisons remain intact. Model rows report tokens per second (`pp` = prompt processing, `tg` = generation). Full per-device runs, confidence intervals, all four charts, and archived `v0.8.0` tables live in [BENCHMARKS.md](BENCHMARKS.md) and [docs/sandrune/HARDWARE.md#benchmarks](docs/sandrune/HARDWARE.md#benchmarks).
 
 ![Cross-Silicon Flagship Speedups (N=12 Cold ABCCBA, Holm-Bonferroni)](docs/sandrune/charts/v1-cross-silicon-speedup.svg)
 
@@ -174,6 +174,6 @@ Found a slowdown? [Report it](https://github.com/KyaniteLabs/SandRunes/issues/ne
 - **Share your silicon (voluntary, privacy-first):** Running hardware we do not own (`Apple M5`, `M6`, `M7+`, AMD RDNA3/4/Strix Halo, Intel Arc/Battlemage, Blackwell, Snapdragon X, Arm/RISC-V)? Generate a privacy-scrubbed local Markdown table and JSON receipt with zero auto-upload (paths, usernames, hostnames, and IPs stripped) via `sandrunes prove <model.gguf> --compare-stock --markdown [--device-label "..."]`, and optionally submit it with [the Silicon Receipt issue template](.github/ISSUE_TEMPLATE/050-silicon-receipt.yml).
 <!-- README_QUANT_INVITE_END -->
 
-For patches, see [CONTRIBUTING.md](CONTRIBUTING.md), [AGENTS.md](AGENTS.md), and the [review checklist](docs/sandrune/REVIEW-CHECKLIST.md). The [docs hub](docs/sandrune/INDEX.md) maps every engineering question to the file or command that answers it, and [CHANGELOG.md](CHANGELOG.md) records the `v0.10.3` release notes.
+For patches, see [CONTRIBUTING.md](CONTRIBUTING.md), [AGENTS.md](AGENTS.md), and the [review checklist](docs/sandrune/REVIEW-CHECKLIST.md). The [docs hub](docs/sandrune/INDEX.md) maps every engineering question to the file or command that answers it, and [CHANGELOG.md](CHANGELOG.md) records the `v1.0.0` release notes.
 
 SandRunes builds on [llama.cpp](https://github.com/ggml-org/llama.cpp), [PrismML](https://github.com/PrismML-Eng/llama.cpp), [FITQ](https://github.com/Morrowmake/fitq), [NeuralSplice / OECP-1.0](https://github.com/joshuaswarren/neuralsplice), [Mesa](https://gitlab.freedesktop.org/mesa/mesa), and [Asahi Linux](https://asahilinux.org/). [Credits and AI disclosure](docs/sandrune/HARDWARE.md#credits-and-ai-disclosure) · [NOTICE](NOTICE) · [MIT license](LICENSE)

@@ -166,7 +166,7 @@ class TestReleaseCandidateIdentity(unittest.TestCase):
             expected("workflow_dispatch", "refs/tags/v1.0.0", a, "v1.0.0", True, True, "v1.0.0")
             expected("workflow_dispatch", "refs/heads/main", a, "v1.0.0", True, True, "v1.0.0")
             expected("workflow_dispatch", "refs/heads/feature", a, "v9.0.0", False, False, "v9.0.0")
-            expected("workflow_dispatch", "refs/heads/main", a, "", False, False, "v0.10.3")
+            expected("workflow_dispatch", "refs/heads/main", a, "", False, False, "v1.0.0")
             reject("workflow_dispatch", "refs/tags/v1.0.0", a, "v0.10.3", True)
             reject("workflow_dispatch", "refs/tags/v1.0.0", a, "v0.10.3", False)
             reject("workflow_dispatch", "refs/heads/main", a, "v1.0.1", True)

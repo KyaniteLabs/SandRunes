@@ -21,8 +21,8 @@ sandrunes-bootstrap --dry-run --json
 # Explicitly select a backend (auto, cuda, rocm, vulkan, metal, cpu)
 sandrunes-bootstrap --backend cuda
 
-# Show all pinned v0.10.3 release targets and digests
-sandrunes-bootstrap manifest
+# Show pinned release targets and digests (e.g. v0.10.3 before v1.0.0 digests are pinned)
+sandrunes-bootstrap manifest --version v0.10.3
 ```
 
-`sandrunes-bootstrap` verifies every downloaded archive against its pinned `v0.10.3` SHA-256 digest (or an explicit 64-hex `--sha256` override), rejects path traversal and escaping symlinks/hardlinks, and installs atomically into `~/.cache/sandrunes/runtime/<version>/<target>/`.
+`sandrunes-bootstrap` defaults to `v1.0.0`, verifies downloaded archives against a pinned SHA-256 digest when available, an explicit 64-hex `--sha256` override, or the release `SHA256SUMS.txt` fail-closed for unpinned tags, rejects path traversal and escaping symlinks/hardlinks, and installs atomically into `~/.cache/sandrunes/runtime/<version>/<target>/`.

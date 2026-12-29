@@ -1,10 +1,10 @@
-# SandRunes Release Notes & Performance Guide (`v0.10.3`)
+# SandRunes Release Notes & Performance Guide (`v1.0.0`)
 
 **SandRunes runs local GGUF language, vision, and audio models faster and inside tighter memory budgets across Apple Silicon, AMD RDNA2, NVIDIA, Intel, and AVX-512 CPUs.**
 
 Upstream `llama.cpp` ships general-purpose kernels that leave hardware speed unused on laptops, handhelds, and mixed GPU servers: drivers expose matrix cores that shaders never call, decode kernels read one weight block per lane instead of four, and long sessions stay on `f16` KV caches when `q8_0` cuts KV RAM in half. SandRunes measures those bottlenecks on real hardware, replaces the slow paths with vendor-scoped kernels and graph fusions, and gates each default behind operator matrices and paired `ABCCBA` benchmarks.
 
-**Release line note:** The current tagged release remains **`v0.10.3`**. No `v1.0.0` tag has been cut yet. This guide consolidates the flagship performance and efficiency work landed from `v0.6.0` through `v0.10.3` and the post-`v0.10.3` `main` commits ahead of `v1.0.0`. Full raw tables, confidence intervals, and archived scorecards live in [`BENCHMARKS.md`](../../BENCHMARKS.md), and the chronological commit log lives in [`CHANGELOG.md`](../../CHANGELOG.md).
+**Release line note:** This guide documents the **`v1.0.0`** production release (the `v1.0.0` git tag is cut after this release PR merges; archive-SHA-pinned Homebrew, Scoop, and WinGet manifests stay at `v0.10.3` until post-tag `SHA256SUMS.txt` publishes). It consolidates the flagship performance and efficiency work from `v0.6.0` through `v1.0.0` while keeping every historical `vs v0.10.3` baseline comparison intact. Full raw tables, confidence intervals, and archived scorecards live in [`BENCHMARKS.md`](../../BENCHMARKS.md), and the chronological commit log lives in [`CHANGELOG.md`](../../CHANGELOG.md).
 
 ---
 
@@ -113,7 +113,7 @@ SandRunes keeps defaults strictly to changes that win on real silicon. Experimen
 
 ## Milestone Release Notes
 
-- **Post-`v0.10.3` `main` (ahead of `v1.0.0`):**
+- **[`v1.0.0`](../../CHANGELOG.md#v100---2026-12-28) (2026-12-28):** Production `1.0.0` release unifying 12 verified silicon targets, the six performance pillars, SLSA build provenance, `OECP-1.0` `NeuralSplice`, `Dory 2.0`, `FITQ 2.0`, C11 `sandrunes-fast`, `< 160 KB` Web Studio, `25,721` Vulkan operator checks, `17/17` formal proofs, Monotonic Ratchet Suite, and deterministic benchmark SVGs.
   - Added launch gates, SLSA build provenance attestations, canonical branding, and reproducible benchmark SVGs ([`#450`](https://github.com/KyaniteLabs/SandRunes/pull/450)), plus the Monotonic Ratchet Suite with historical regression replay and metamorphic graph checks ([`#445`](https://github.com/KyaniteLabs/SandRunes/pull/445)).
   - Completed cross-vendor multi-quant (`Qwen3.5-4B` 7-quant + `q8_0` KV) and `27B-30B` big-dense sweeps across Honeykrisp `0x6f`/scalar, `KosmicKrisp`, Metal `M1`/`M4`, RDNA2, RTX 2060 Vulkan/CUDA, `GTX 1060`, `Jetson Orin Nano`, `2x T4`, `L40S`, `RTX PRO 6000`, Intel Gen9, and `EPYC Zen 4`.
   - Fixed `Apple M4` `REAP-E176` Metal concurrency (`O(N)` GDN fusion cache, `GGML_OP_GLU` inplace removal), restored CUDA `small_k=true` `MMVQ` occupancy, added Pascal `sm_61` 2D `Q4_K`, fixed Honeykrisp `8x8` `GATED_DELTA_NET` lazy compile, added `OECP` `1536 -> 1537` SWA boundary parity notes, and updated `FITQ 2.0` GGUF v3 packing.

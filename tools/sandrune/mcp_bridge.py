@@ -455,7 +455,7 @@ def _read_stdio_jsonrpc_message(stream: Any, max_bytes: int = MCP_MAX_WIRE_BYTES
 
 
 def _init_params() -> dict[str, Any]:
-    return {"protocolVersion": MCP_PROTOCOL_VERSION, "capabilities": {}, "clientInfo": {"name": "sandrunes", "version": "0.10.3"}}
+    return {"protocolVersion": MCP_PROTOCOL_VERSION, "capabilities": {}, "clientInfo": {"name": "sandrunes", "version": "1.0.0"}}
 
 
 def _extract_rpc_result(msg: dict[str, Any]) -> Any:

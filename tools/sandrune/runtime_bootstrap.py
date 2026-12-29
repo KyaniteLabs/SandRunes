@@ -28,7 +28,7 @@ import zipfile
 from typing import Any
 
 DEFAULT_REPO = "KyaniteLabs/SandRunes"
-DEFAULT_VERSION = "v0.10.3"
+DEFAULT_VERSION = "v1.0.0"
 VALID_BACKENDS = ("auto", "metal", "cuda", "rocm", "vulkan", "cpu")
 
 # Verified against SHA256SUMS.txt from the public v0.10.3 GitHub Release.
@@ -45,6 +45,8 @@ PINNED_DIGESTS: dict[str, dict[str, str]] = {
         "windows-arm64-cpu": "3cabe8a9954c32c0ef00651d42016cff71e94d59cba330c1d8286dc4eca43a6b",
     },
 }
+
+SUPPORTED_TARGETS: tuple[str, ...] = tuple(sorted(PINNED_DIGESTS["v0.10.3"]))
 
 REQUIRED_BINARIES_UNIX = ("llama-server", "llama-cli", "llama-quantize", "ggml-rpc-server")
 REQUIRED_BINARIES_WIN = ("llama-server.exe", "llama-cli.exe", "llama-quantize.exe", "ggml-rpc-server.exe")
@@ -183,8 +185,8 @@ def resolve_target(
         target = f"{norm_os}-{norm_arch}-{chosen}"
         ext = "tar.gz"
 
-    if target not in PINNED_DIGESTS[DEFAULT_VERSION]:
-        supported = ", ".join(sorted(PINNED_DIGESTS[DEFAULT_VERSION]))
+    if target not in SUPPORTED_TARGETS:
+        supported = ", ".join(SUPPORTED_TARGETS)
         raise ValueError(f"unsupported target {target!r}; supported release targets: {supported}")
     return target, ext
 
@@ -206,6 +208,40 @@ def resolve_pinned_sha256(version: str, target: str, override_sha256: str | None
             f"no pinned SHA-256 digest for {safe_ver}/{target}; pass --sha256 <64-hex> explicitly"
         )
     return table[target], "pinned-manifest"
+
+
+def _parse_sha256sums(text: str, filename: str) -> str:
+    found: list[str] = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split(None, 1)
+        if len(parts) != 2:
+            continue
+        digest, name = parts[0], parts[1].strip()
+        if name.startswith("*"):
+            name = name[1:]
+        if name == filename:
+            found.append(validate_sha256(digest))
+    if not found:
+        raise ValueError(f"missing SHA-256 entry for {filename!r} in SHA256SUMS.txt")
+    if len(set(found)) != 1:
+        raise ValueError(f"conflicting SHA-256 entries for {filename!r} in SHA256SUMS.txt")
+    return found[0]
+
+
+def fetch_release_sha256(repo: str, version: str, target: str, ext: str) -> str:
+    safe_repo = validate_repo(repo)
+    safe_ver = validate_version(version)
+    filename = f"sandrunes-{safe_ver}-{target}.{ext}"
+    sums_url = assert_https_url(f"https://github.com/{safe_repo}/releases/download/{safe_ver}/SHA256SUMS.txt")
+    req = urllib.request.Request(sums_url, headers={"User-Agent": f"sandrunes-bootstrap/{safe_ver}"})
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        raw = resp.read(1024 * 1024 + 1)
+    if len(raw) > 1024 * 1024:
+        raise ValueError("SHA256SUMS.txt exceeds 1 MiB limit")
+    return _parse_sha256sums(raw.decode("utf-8"), filename)
 
 
 def sha256_file(path: pathlib.Path) -> str:
@@ -349,7 +385,11 @@ def download_and_install(
     safe_repo = validate_repo(repo)
     safe_ver = validate_version(version)
     target, ext = resolve_target(os_name=os_name, arch=arch, backend=backend, sysroot=sysroot)
-    expected_sha, sha_source = resolve_pinned_sha256(safe_ver, target, override_sha256=override_sha256)
+    expected_sha: str | None
+    if override_sha256 or safe_ver in PINNED_DIGESTS:
+        expected_sha, sha_source = resolve_pinned_sha256(safe_ver, target, override_sha256=override_sha256)
+    else:
+        expected_sha, sha_source = None, "release-sha256sums"
     url = archive_url(safe_repo, safe_ver, target, ext)
     root = (cache_dir or default_cache_dir()).expanduser().resolve()
     dest = root / "runtime" / safe_ver / target
@@ -373,6 +413,10 @@ def download_and_install(
     if existing.get("ok"):
         plan.update({"ok": True, "cached": True, "bin_dir": existing["bin_dir"]})
         return plan
+
+    if expected_sha is None:
+        expected_sha = fetch_release_sha256(safe_repo, safe_ver, target, ext)
+        plan["sha256"] = expected_sha
 
     dest.parent.mkdir(parents=True, exist_ok=True)
     stage = pathlib.Path(tempfile.mkdtemp(prefix=f".sandrunes-{target}-", dir=str(dest.parent)))

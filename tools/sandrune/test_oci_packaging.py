@@ -120,7 +120,7 @@ class TestOciPackaging(unittest.TestCase):
                 self.assertEqual(values, {})
             result, values = resolve("workflow_dispatch", "refs/heads/main", a)
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(values, {"tag": "v0.10.3", "source_sha": a, "publish": "false"})
+            self.assertEqual(values, {"tag": "v1.0.0", "source_sha": a, "publish": "false"})
             reject("pull_request", "refs/pull/1/merge", a)
             reject("push", "refs/heads/main", a)
             reject("workflow_dispatch", "refs/tags/v1.0.0", a, "v1.0.1", True)

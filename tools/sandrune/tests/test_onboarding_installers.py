@@ -171,7 +171,7 @@ class TestOnboardingAndInstallers(unittest.TestCase):
     def test_installers_wire_sandrunes_fast_frontdoor(self) -> None:
         self.assertIn('exec "${CURRENT_LINK}/bin/sandrunes-fast"', INSTALL_SH.read_text(encoding="utf-8"))
         pkg = PKGBUILD.read_text(encoding="utf-8")
-        for tok in ('"${pkgdir}/usr/bin/sandrune-py"', "/opt/sandrune/bin/sandrunes-fast", "pkgver=0.10.3"):
+        for tok in ('"${pkgdir}/usr/bin/sandrune-py"', "/opt/sandrune/bin/sandrunes-fast", "pkgver=1.0.0"):
             self.assertIn(tok, pkg)
         for rb in (BREW_LOCAL_RB, BREW_TAP_RB):
             txt = rb.read_text(encoding="utf-8")

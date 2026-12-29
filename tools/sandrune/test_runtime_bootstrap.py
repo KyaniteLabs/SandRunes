@@ -22,8 +22,8 @@ from tests import _test_support as _ts  # noqa: E402
 import runtime_bootstrap as rb  # noqa: E402
 
 
-def _make_runtime_tar(dest: pathlib.Path, *, include_escape: bool = False, include_symlink_escape: bool = False) -> str:
-    root_name = "sandrunes-v0.10.3-linux-x86_64-cuda"
+def _make_runtime_tar(dest: pathlib.Path, *, version: str = "v0.10.3", include_escape: bool = False, include_symlink_escape: bool = False) -> str:
+    root_name = f"sandrunes-{version}-linux-x86_64-cuda"
     with tarfile.open(dest, "w:gz") as tf:
         for bname in rb.REQUIRED_BINARIES_UNIX:
             data = f"#!/bin/sh\necho {bname}\n".encode("utf-8")
@@ -129,15 +129,67 @@ class TestRuntimeBootstrap(unittest.TestCase):
             self.assertTrue(res2["cached"])
 
     def test_dry_run_and_manifest_json(self) -> None:
+        self.assertEqual(rb.DEFAULT_VERSION, "v1.0.0")
         res = rb.download_and_install(version="v0.10.3", os_name="linux", arch="x86_64", backend="rocm", dry_run=True)
         self.assertTrue(res["ok"])
         self.assertEqual((res["target"], res["sha256"]), ("linux-x86_64-rocm", rb.PINNED_DIGESTS["v0.10.3"]["linux-x86_64-rocm"]))
         self.assertTrue(res["url"].startswith("https://github.com/KyaniteLabs/SandRunes/releases/download/v0.10.3/"))
         self.assertIn("cuda", json.dumps(rb.PINNED_DIGESTS))
+        with mock.patch("urllib.request.urlopen", side_effect=AssertionError("dry_run must not touch network")):
+            unpinned = rb.download_and_install(version="v1.0.0", os_name="linux", arch="x86_64", backend="cuda", dry_run=True)
+        self.assertTrue(unpinned["ok"])
+        self.assertIsNone(unpinned["sha256"])
+        self.assertEqual(unpinned["sha256_source"], "release-sha256sums")
+
+    def test_unpinned_release_fetches_and_verifies_sha256sums(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            tar_path = root / "runtime-v1.tar.gz"
+            good_sha = _make_runtime_tar(tar_path, version="v1.0.0")
+            payload = tar_path.read_bytes()
+            filename = "sandrunes-v1.0.0-linux-x86_64-cuda.tar.gz"
+            sums_url = "https://github.com/KyaniteLabs/SandRunes/releases/download/v1.0.0/SHA256SUMS.txt"
+            dl_url = f"https://github.com/KyaniteLabs/SandRunes/releases/download/v1.0.0/{filename}"
+
+            class _FakeResp(io.BytesIO):
+                def __enter__(self) -> "_FakeResp":
+                    return self
+
+                def __exit__(self, *_: object) -> None:
+                    self.close()
+
+            def make_opener(sums_body: str):
+                def _open(req, timeout=0):
+                    url = req.full_url if hasattr(req, "full_url") else str(req)
+                    if url == sums_url:
+                        return _FakeResp(sums_body.encode("utf-8"))
+                    if url == dl_url:
+                        return _FakeResp(payload)
+                    raise AssertionError(f"unexpected url: {url}")
+                return _open
+
+            kw = dict(version="v1.0.0", os_name="linux", arch="x86_64", backend="cuda")
+            with mock.patch("urllib.request.urlopen", side_effect=make_opener(f"{good_sha}  {filename}\n")):
+                res = rb.download_and_install(**kw, cache_dir=root / "ok")
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["sha256"], good_sha)
+            self.assertEqual(res["sha256_source"], "release-sha256sums")
+
+            with mock.patch("urllib.request.urlopen", side_effect=make_opener(f"{'0' * 64}  {filename}\n")), self.assertRaises(ValueError):
+                rb.download_and_install(**kw, cache_dir=root / "mismatch")
+
+            with mock.patch("urllib.request.urlopen", side_effect=make_opener(f"{good_sha}  other.tar.gz\n")), self.assertRaises(ValueError):
+                rb.download_and_install(**kw, cache_dir=root / "missing")
+
+            with mock.patch("urllib.request.urlopen", side_effect=make_opener(f"not-a-digest  {filename}\n")), self.assertRaises(ValueError):
+                rb.download_and_install(**kw, cache_dir=root / "malformed")
+
+            with mock.patch("urllib.request.urlopen", side_effect=make_opener(f"{good_sha}  {filename}\n{'1' * 64}  {filename}\n")), self.assertRaises(ValueError):
+                rb.download_and_install(**kw, cache_dir=root / "conflict")
 
     def test_pypi_pyproject_contract(self) -> None:
         proj = tomllib.loads((_ts.REPO_ROOT / "packaging/pypi/pyproject.toml").read_text(encoding="utf-8"))["project"]
-        self.assertEqual((proj["name"], proj["version"], proj["dependencies"]), ("sandrunes", "0.10.3", []))
+        self.assertEqual((proj["name"], proj["version"], proj["dependencies"]), ("sandrunes", "1.0.0", []))
         for expected in ("sandrunes", "sandrune", "sandrunes-tui", "sandrune-tui", "sandrunes-bootstrap"):
             self.assertIn(expected, proj["scripts"])
 

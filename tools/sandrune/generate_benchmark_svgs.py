@@ -362,7 +362,7 @@ def build_cross_silicon_speedup(data: dict[str, Any]) -> str:
         out.append(f'  <text class="mono" x="{x0 + bw + 7:.1f}" y="{y + 17}">{ratio:.2f}x * {ph}</text>')
 
     out.append(
-        f'  <text class="footnote" x="28" y="{h - 14}">Source: site/benchmarks.json (v0.10.3 line, 46 receipts / 436 rows, 301/301 stored Holm reconciled). * = N=12 Holm WIN (pH &lt; 0.05). Note: RDNA2 Qwen4 vs stock is 1.02x tg / 1.00x pp.</text>'
+        f'  <text class="footnote" x="28" y="{h - 14}">Source: site/benchmarks.json (v1.0.0, 46 receipts / 436 rows, 301/301 stored Holm reconciled). * = N=12 Holm WIN (pH &lt; 0.05). Note: RDNA2 Qwen4 vs stock is 1.02x tg / 1.00x pp.</text>'
     )
     out.extend(_svg_footer())
     return "\n".join(out)
