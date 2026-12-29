@@ -67,6 +67,13 @@ common_speculative * common_speculative_init_with_getenv(
 
 void common_speculative_free(common_speculative * spec);
 
+struct common_speculative_tree_node {
+    llama_token token  = LLAMA_TOKEN_NULL;
+    int32_t     parent = -1; // -1 = anchor root, else index in [0, N-1]
+    int32_t     depth  = 0;
+    float       q_prob = 1.0f;
+};
+
 struct common_speculative_draft_params {
     // this flag is used to chain the drafts through all the available implementations
     // after the first successful draft from an implementation, we set it
@@ -94,6 +101,10 @@ struct common_speculative_draft_params {
     float    temp = 1.0f;
     uint32_t seed = LLAMA_DEFAULT_SEED;
 
+    // optional prefix-shared draft tree output (e.g. DFlash2 lattice tree verification)
+    std::vector<common_speculative_tree_node> * result_tree    = nullptr;
+    int32_t                                     tree_max_nodes = 0;
+
     // optional non-owning active grammar sampler (LLGuidance or GBNF) cloned per draft round
     // to mask grammar-illegal candidates inside DFlash-2's top-K lattice (100% lossless)
     const struct llama_sampler * grmr = nullptr;
@@ -106,6 +117,13 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
 
 // process the batch and update the internal state of the speculative context
 bool common_speculative_process(common_speculative * spec, const common_batch & batch);
+
+// process non-contiguous accepted rows from the target's last decode batch
+bool common_speculative_process_rows(
+        common_speculative * spec,
+        llama_seq_id seq_id,
+        const std::vector<int32_t> & rows,
+        const std::vector<llama_pos> & positions);
 
 // returns the sliding-window bound in tokens if every speculative impl only depends
 // on the last `bound` prompt positions (0 otherwise, meaning all prompt batches must run)
