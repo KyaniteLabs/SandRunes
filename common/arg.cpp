@@ -4496,7 +4496,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_SAMPLING"));
     add_opt(common_arg(
         {"--spec-draft-tree-nodes"}, "N",
-        string_format("maximum number of nodes in a speculative draft tree (0 = disabled, default: %d)",
+        string_format("maximum number of nodes in a speculative draft tree (0 = disabled, default: %d)\n"
+                      "prefix-shared tree verification runs in llama-speculative-simple; llama-server, llama-cli and llama-speculative warn and use linear draft verification",
                       params.speculative.draft.tree_max_nodes),
         [](common_params & params, int value) {
             if (value < 0) {
@@ -4504,7 +4505,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             }
             params.speculative.draft.tree_max_nodes = value;
         }
-    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE}).set_env("LLAMA_ARG_SPEC_DRAFT_TREE_NODES"));
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_TREE_NODES"));
     add_opt(common_arg(
         {"--spec-draft-device", "-devd", "--device-draft"}, "<dev1,dev2,..>",
         "comma-separated list of devices to use for offloading the draft model (none = don't offload, default: follows --device)\n"

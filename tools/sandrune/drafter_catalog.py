@@ -74,6 +74,11 @@ FULL_VOCAB_SP09_FAMILIES: frozenset[str] = frozenset({
     "draft-eagle3", "draft-dflash2", "draft-dspark", "draft-mtp",
 })
 LORA_BASE_DFLASH_FAMILIES: frozenset[str] = frozenset({"draft-dflash", "draft-dflash2"})
+TREE_NODES_FLAG = "--spec-draft-tree-nodes"
+DEFAULT_TARGET_EXAMPLE = "llama-server"
+# All --spec-draft-* binaries parse the flag (#505), but only speculative-simple consumes tree_max_nodes;
+# llama-server, llama-cli and llama-speculative warn and fall back to linear draft verification.
+TREE_NODES_EXAMPLES: frozenset[str] = frozenset({"llama-speculative-simple"})
 
 _UNRESOLVED = "draft"
 _SHARD_SUFFIX_RE = re.compile(r"-\d{5}-of-\d{5}$", re.IGNORECASE)
@@ -157,15 +162,28 @@ def is_moe_target(target_arch: str, *, is_moe: bool | None = None) -> bool:
     return arch_norm in MOE_TARGET_ARCHES or "moe" in arch_norm
 
 
-def plan_dflash2_tree_nodes(
+def _normalize_target_example(target_example: str) -> str:
+    raw = _pb.require_str(target_example, "target_example", error_cls=DrafterCatalogError)
+    base = raw.strip().replace("\\", "/").rsplit("/", 1)[-1].lower().removesuffix(".exe")
+    if not base or base in (".", ".."):
+        raise DrafterCatalogError(f"target_example must name a binary (got {target_example!r})")
+    return base
+
+
+def tree_nodes_supported(target_example: str = DEFAULT_TARGET_EXAMPLE) -> bool:
+    """Return True when target_example consumes --spec-draft-tree-nodes (#490, llama-speculative-simple only)."""
+    return _normalize_target_example(target_example) in TREE_NODES_EXAMPLES
+
+
+def _plan_dflash2_tree_nodes(
     target_arch: str,
     *,
-    host_bw_gbs: float = 166.9,
-    is_moe: bool | None = None,
-    spec_type: str = "draft-dflash2",
-    explicit_request: bool = False,
+    host_bw_gbs: float,
+    is_moe: bool | None,
+    spec_type: str,
+    explicit_request: bool,
 ) -> int:
-    """Plan calibrated DFlash2 lattice tree node cap (#490 --spec-draft-tree-nodes)."""
+    """Calibrated DFlash2 lattice tree node cap before the #505 target-binary gate."""
     bw = _pb.require_finite_float(host_bw_gbs, "host_bw_gbs", min_value=0.0, error_cls=DrafterCatalogError)
     raw_st = str(spec_type or "").strip().lower()
     norm_st = _DRAFTER_ALIASES.get(raw_st.removeprefix("draft-"), raw_st)
@@ -179,6 +197,27 @@ def plan_dflash2_tree_nodes(
     if bw >= SPEC_BW_AUTO_RECOMMEND_GBS:
         return DFLASH2_TREE_NODES_DENSE
     return DFLASH2_TREE_NODES_MOE if explicit_request else 0
+
+
+def plan_dflash2_tree_nodes(
+    target_arch: str,
+    *,
+    host_bw_gbs: float = 166.9,
+    is_moe: bool | None = None,
+    spec_type: str = "draft-dflash2",
+    explicit_request: bool = False,
+    target_example: str = DEFAULT_TARGET_EXAMPLE,
+) -> int:
+    """Plan calibrated DFlash2 lattice tree node cap (#490 --spec-draft-tree-nodes).
+
+    Returns 0 unless target_example consumes the flag: only llama-speculative-simple builds a
+    tree, so plans for the other binaries omit it and avoid the linear-verification warning (#505).
+    """
+    supported = tree_nodes_supported(target_example)
+    nodes = _plan_dflash2_tree_nodes(
+        target_arch, host_bw_gbs=host_bw_gbs, is_moe=is_moe, spec_type=spec_type, explicit_request=explicit_request,
+    )
+    return nodes if supported else 0
 
 
 def build_sp09_vocab_guidance(
@@ -223,15 +262,20 @@ def build_sp09_vocab_guidance(
     }
 
 
-def _flags_for(spec_type: str, sidecar: str, n_max: int, vocab_cap: bool, *, target_arch: str = "") -> tuple[str, ...]:
+def _flags_for(
+    spec_type: str, sidecar: str, n_max: int, vocab_cap: bool, *,
+    target_arch: str = "", target_example: str = DEFAULT_TARGET_EXAMPLE,
+) -> tuple[str, ...]:
     flags = ["--draft-model", sidecar, "--spec-type", spec_type, "--spec-draft-n-max", str(n_max)]
     if spec_type in ("draft-dflash2", "draft-dspark", "draft-lilicorr"):
         p_min = "0.55" if (spec_type == "draft-dflash2" and target_arch and is_moe_target(target_arch)) else "0.35"
         flags += ["--spec-draft-p-min", p_min]
     if spec_type == "draft-dflash2" and target_arch:
-        tree_nodes = plan_dflash2_tree_nodes(target_arch, host_bw_gbs=166.9, spec_type=spec_type)
+        tree_nodes = plan_dflash2_tree_nodes(
+            target_arch, host_bw_gbs=166.9, spec_type=spec_type, target_example=target_example,
+        )
         if tree_nodes > 0:
-            flags += ["--spec-draft-tree-nodes", str(tree_nodes)]
+            flags += [TREE_NODES_FLAG, str(tree_nodes)]
     if vocab_cap:
         flags += ["--draft-vocab-limit", "32768"]
     return tuple(flags)
@@ -628,13 +672,18 @@ def plan_speculative_draft(
     explicit_request: bool = False,
     vocab_size: int | None = None,
     draft_vocab_limit: int | None = None,
+    target_example: str = DEFAULT_TARGET_EXAMPLE,
 ) -> dict[str, Any]:
-    """Bandwidth-aware speculative auto-gate, LoRA-mismatch guard, DFlash2 tree planner, and SP-09 guidance."""
+    """Bandwidth-aware speculative auto-gate, LoRA-mismatch guard, DFlash2 tree planner, and SP-09 guidance.
+
+    target_example gates --spec-draft-tree-nodes (#505): the default llama-server never receives it.
+    """
     bw = _pb.require_finite_float(host_bw_gbs, "host_bw_gbs", min_value=0.0, error_cls=DrafterCatalogError)
     _pb.require_bool(is_uma, "is_uma", error_cls=DrafterCatalogError)
     _pb.require_bool(lora_active, "lora_active", error_cls=DrafterCatalogError)
     _pb.require_bool(lora_adapted_drafter, "lora_adapted_drafter", error_cls=DrafterCatalogError)
     _pb.require_bool(explicit_request, "explicit_request", error_cls=DrafterCatalogError)
+    norm_example = _normalize_target_example(target_example)
     if task_class not in TASK_CLASSES:
         raise DrafterCatalogError(f"task_class must be one of {TASK_CLASSES}, got {task_class!r}")
 
@@ -678,6 +727,8 @@ def plan_speculative_draft(
                     "n_max": 0,
                     "p_min": None,
                     "tree_nodes": 0,
+                    "tree_nodes_planned": 0,
+                    "target_example": norm_example,
                     "verify_tokens_bound": 1,
                     "flags": [],
                     "sp09_guidance": sp09,
@@ -706,6 +757,8 @@ def plan_speculative_draft(
                     "n_max": 0,
                     "p_min": None,
                     "tree_nodes": 0,
+                    "tree_nodes_planned": 0,
+                    "target_example": norm_example,
                     "verify_tokens_bound": 1,
                     "flags": [],
                     "sp09_guidance": sp09,
@@ -732,6 +785,8 @@ def plan_speculative_draft(
             "n_max": 0,
             "p_min": None,
             "tree_nodes": 0,
+            "tree_nodes_planned": 0,
+            "target_example": norm_example,
             "verify_tokens_bound": 1,
             "flags": [],
             "sp09_guidance": sp09,
@@ -758,6 +813,8 @@ def plan_speculative_draft(
             "n_max": 0,
             "p_min": None,
             "tree_nodes": 0,
+            "tree_nodes_planned": 0,
+            "target_example": norm_example,
             "verify_tokens_bound": 1,
             "flags": [],
             "sp09_guidance": sp09,
@@ -766,9 +823,17 @@ def plan_speculative_draft(
 
     n_max = 3 if moe else (matched_entry.recommended_n_max if (matched_entry is not None and matched_entry.drafter_id == resolved_spec) else 6)
     p_min: float | None = 0.55 if moe else (0.35 if resolved_spec in ("draft-dflash2", "draft-dspark", "draft-lilicorr") else None)
-    tree_nodes = plan_dflash2_tree_nodes(
+    planned_tree_nodes = _plan_dflash2_tree_nodes(
         inferred_arch, host_bw_gbs=bw, is_moe=moe, spec_type=resolved_spec, explicit_request=explicit_request,
     )
+    tree_supported = tree_nodes_supported(target_example)
+    tree_nodes = planned_tree_nodes if tree_supported else 0
+    if planned_tree_nodes > 0 and not tree_supported:
+        advisories.append(
+            f"tree_nodes_server_unsupported: {TREE_NODES_FLAG} {planned_tree_nodes} (#490) is consumed only by "
+            f"llama-speculative-simple; {norm_example} accepts it but warns and falls back to linear draft "
+            f"verification; suppressed. Use llama-speculative-simple for DFlash2 tree drafting."
+        )
     verify_bound = (1 + tree_nodes) if tree_nodes > 0 else (1 + n_max)
 
     sidecar_arg = (
@@ -783,7 +848,7 @@ def plan_speculative_draft(
     if p_min is not None:
         flags.extend(["--spec-draft-p-min", f"{p_min:g}"])
     if tree_nodes > 0:
-        flags.extend(["--spec-draft-tree-nodes", str(tree_nodes)])
+        flags.extend([TREE_NODES_FLAG, str(tree_nodes)])
     if sp09["recommended_draft_vocab_limit"] is not None and resolved_spec in VOCAB_CAP_FAMILIES:
         flags.extend(["--draft-vocab-limit", str(sp09["recommended_draft_vocab_limit"])])
     if sp09["advisory"]:
@@ -804,6 +869,8 @@ def plan_speculative_draft(
         "n_max": n_max,
         "p_min": p_min,
         "tree_nodes": tree_nodes,
+        "tree_nodes_planned": planned_tree_nodes,
+        "target_example": norm_example,
         "verify_tokens_bound": verify_bound,
         "flags": flags,
         "sp09_guidance": sp09,

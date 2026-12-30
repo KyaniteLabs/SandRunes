@@ -102,6 +102,15 @@ llama-server -m target.gguf -md DFlash2.gguf \
 With `--spec-draft-sampling probabilistic`, the draft samples the path at the request's temperature
 and the target verifies it by rejection sampling.
 
+`--spec-draft-tree-nodes N` caps the nodes of a DFlash2 draft tree (#490). The flag is registered for
+`LLAMA_EXAMPLE_SPECULATIVE`, `LLAMA_EXAMPLE_SERVER` and `LLAMA_EXAMPLE_CLI` (`common/arg.cpp`), like the
+other `--spec-draft-*` options: `llama-speculative-simple` consumes it for tree drafting, while
+`llama-server`, `llama-cli` and `llama-speculative` accept it, log a warning and fall back to linear
+draft verification with `tree_max_nodes` clamped to 0 (#505). The `drafter_catalog` and
+`serve_recipes` planners still keep it out of non-tree flag sets (`llama-server`, `llama-cli`, and
+`llama-speculative`), where it would only trigger that warning, and surface the planned cap as a
+`tree_nodes_server_unsupported` advisory instead.
+
 See:
 
 - #27816, #30663
