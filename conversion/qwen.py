@@ -899,7 +899,7 @@ class DFlashModel(Qwen3Model):
         super().__init__(*args, **kwargs)
         self._target_is_inkling2 = False
         if self.target_model_dir is not None:
-            target_hparams = ModelBase.load_hparams(self.target_model_dir, False)
+            target_hparams = ModelBase.load_hparams(self.target_model_dir, False, trust_remote_code=self.trust_remote_code)
             self._target_is_inkling2 = get_model_architecture(target_hparams, ModelType.TEXT).startswith("Inkling2")
             if self._target_is_inkling2:
                 # the target GGUF keeps only the tokenizer rows of the padded vocab
@@ -921,11 +921,10 @@ class DFlashModel(Qwen3Model):
         original_dir = self.dir_model
         self.dir_model = self.target_model_dir
 
-        # Reuse the target model's own vocab handler (e.g. Gemma-4 needs its
-        # own tokenizer logic, not the Qwen default).
+        # Reuse the target model's own vocab handler (e.g. Gemma-4 or MiniCPMO needs
+        # load_hparams normalization rather than raw config.json).
         from . import get_model_class
-        with open(self.target_model_dir / "config.json", "r", encoding="utf-8") as f:
-            target_hparams = json.load(f)
+        target_hparams = ModelBase.load_hparams(self.target_model_dir, False, trust_remote_code=self.trust_remote_code)
         target_arch = get_model_architecture(target_hparams, ModelType.TEXT)
         target_cls = get_model_class(target_arch)
 
@@ -981,7 +980,7 @@ class DFlashModel(Qwen3Model):
         )
         if embedding_scale is None and self.target_model_dir is not None:
             # the draft shares the target's token embeddings, and Gemma scales them by sqrt(hidden_size) in the forward pass
-            target_hparams = ModelBase.load_hparams(self.target_model_dir, False)
+            target_hparams = ModelBase.load_hparams(self.target_model_dir, False, trust_remote_code=self.trust_remote_code)
             if get_model_architecture(target_hparams, ModelType.TEXT).startswith("Gemma"):
                 target_hparams = {**target_hparams, **target_hparams.get("text_config", {})}
                 embedding_scale = target_hparams["hidden_size"] ** 0.5
@@ -1063,7 +1062,7 @@ class DFlashModel(Qwen3Model):
         if "model.lm_head.weight" not in self.model_tensors:
             if self.target_model_dir is None:
                 raise ValueError("mask_embedding.pt requires --target-model-dir to obtain the output head")
-            target_config = ModelBase.load_hparams(self.target_model_dir, False)
+            target_config = ModelBase.load_hparams(self.target_model_dir, False, trust_remote_code=self.trust_remote_code)
             target_config = {**target_config, **target_config.get("text_config", {})}
             head_name = embedding_name if target_config.get("tie_word_embeddings", False) else "lm_head.weight"
             # Keep the output head separate from the patched input embedding table.
@@ -1138,7 +1137,7 @@ class DSparkModel(DFlashModel):
     def __init__(self, dir_model, *args, **kwargs):
         hparams = kwargs.pop("hparams", None)
         if hparams is None:
-            hparams = ModelBase.load_hparams(dir_model, False)
+            hparams = ModelBase.load_hparams(dir_model, False, trust_remote_code=bool(kwargs.get("trust_remote_code", False)))
 
         # EAGLE3-style exports use the 1+N bonus-anchor block, DFlash-lineage exports sample from the anchor
         self._sample_from_anchor = hparams.get(

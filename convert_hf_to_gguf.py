@@ -27,6 +27,21 @@ from conversion import (
 )
 
 
+# Architectures whose registered model class already is the DSpark draft exporter, so
+# --dspark keeps that class instead of swapping a target class for a dedicated draft class.
+# Any model class derived from conversion.qwen.DSparkModel is accepted as well.
+DSPARK_NATIVE_ARCHES = frozenset({
+    "Qwen3DSparkModel",
+    "DSparkDraftModel",
+    "DSparkSpeculator",
+    "Lfm2DSparkDraftModel",
+    "LingDSparkModel",
+    "DSparkMiniMaxDraftModel",
+    "DeepseekV4DSparkModel",
+    "Gemma4DSparkModel",
+})
+
+
 def split_str_to_n_bytes(split_str: str) -> int:
     if split_str.endswith("K"):
         n = int(split_str[:-1]) * 1000
@@ -43,6 +58,37 @@ def split_str_to_n_bytes(split_str: str) -> int:
         raise ValueError(f"Invalid split size: {split_str}, must be positive")
 
     return n
+
+
+def resolve_dspark_model_class(model_class: type, model_architecture: str | None, is_mistral_format: bool) -> type:
+    """Return the model class that exports the DSpark draft for the resolved architecture.
+
+    Target checkpoints swap to their dedicated draft class; a checkpoint that already is a
+    registered DSpark draft keeps the class get_model_class() returned.
+    """
+    if is_mistral_format or model_architecture == "MistralLarge4ForConditionalGeneration":
+        if model_class.__name__ != "MistralLarge4Model":
+            raise ValueError("--dspark is only supported for Mistral Large 4 among Mistral-format models")
+        from conversion.mistral4 import MistralLarge4DSparkModel
+        return MistralLarge4DSparkModel
+    if model_architecture in ("Inkling2ForConditionalGeneration", "Inkling2ForCausalLM", "Inkling2LoopForConditionalGeneration", "Inkling2LoopForCausalLM"):
+        from conversion.inkling2 import Inkling2DSparkModel
+        return Inkling2DSparkModel
+    if model_architecture == "DeepseekV41ForCausalLM":
+        from conversion.deepseek41 import DeepseekV41DSparkModel
+        return DeepseekV41DSparkModel
+    if model_architecture == "DeepseekV4ForCausalLM":
+        from conversion.deepseek import DeepseekV4DSparkModel
+        return DeepseekV4DSparkModel
+    if model_architecture not in DSPARK_NATIVE_ARCHES:
+        from conversion.qwen import DSparkModel
+        if not issubclass(model_class, DSparkModel):
+            raise ValueError(
+                "--dspark is only supported for DeepseekV4ForCausalLM, DeepseekV41ForCausalLM, Mistral Large 4, "
+                "Inkling 2 and natively registered DSpark drafts (DSparkModel subclasses and "
+                f"{', '.join(sorted(DSPARK_NATIVE_ARCHES))}); got {model_architecture}"
+            )
+    return model_class
 
 
 def parse_args() -> argparse.Namespace:
@@ -114,6 +160,10 @@ def parse_args() -> argparse.Namespace:
         help="(Experimental) Read safetensors file remotely without downloading to disk. Config and tokenizer files will still be downloaded. To use this feature, you need to specify Hugging Face model repo name instead of a local directory. For example: 'HuggingFaceTB/SmolLM2-1.7B-Instruct'. Note: To access gated repo, set HF_TOKEN environment variable to your Hugging Face token.",
     )
     parser.add_argument(
+        "--trust-remote-code", default=False, action="store_true",
+        help="trust remote code in the model",
+    )
+    parser.add_argument(
         "--mmproj", action="store_true",
         help="Export multimodal projector (mmproj) for vision models. This will only work on some vision models. An 'mmproj-' prefix will be added to the output file name.",
     )
@@ -136,7 +186,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--dspark", action="store_true",
-        help="Export only the DeepSeek-V4, Mistral Large 4 or Inkling 2 DSpark draft tensors as a separate GGUF.",
+        help="Export only the DSpark draft tensors as a separate GGUF: DeepSeek-V4/V4.1, Mistral Large 4 and Inkling 2 targets, or a checkpoint that already is a registered DSpark draft architecture.",
     )
     parser.add_argument(
         "--mistral-format", action="store_true",
@@ -191,6 +241,8 @@ def parse_args() -> argparse.Namespace:
         parser.error("--ple-only / --no-ple cannot be combined with --vocab-only, --mmproj, --mtp, or --dspark")
     if args.ple_only and args.no_tensor_first_split:
         parser.error("--ple-only cannot be combined with --no-tensor-first-split")
+    if args.mmproj and args.dspark:
+        parser.error("--mmproj cannot be combined with --dspark")
     return args
 
 
@@ -260,7 +312,8 @@ def main() -> None:
     with torch.inference_mode():
         output_type = ftype_map[args.outtype]
         model_type = ModelType.MMPROJ if args.mmproj else ModelType.TEXT
-        hparams = ModelBase.load_hparams(dir_model, is_mistral_format)
+        hparams = ModelBase.load_hparams(dir_model, is_mistral_format, trust_remote_code=args.trust_remote_code)
+        model_architecture: str | None = None
         if not is_mistral_format:
             model_architecture = get_model_architecture(hparams, model_type)
             logger.info(f"Model architecture: {model_architecture}")
@@ -288,24 +341,11 @@ def main() -> None:
             sys.exit(1)
 
         if args.dspark:
-            if is_mistral_format or model_architecture == "MistralLarge4ForConditionalGeneration":
-                if model_class.__name__ != "MistralLarge4Model":
-                    logger.error("--dspark is only supported for Mistral Large 4 among Mistral-format models")
-                    sys.exit(1)
-                from conversion.mistral4 import MistralLarge4DSparkModel
-                model_class = MistralLarge4DSparkModel
-            elif model_architecture in ("Inkling2ForConditionalGeneration", "Inkling2ForCausalLM", "Inkling2LoopForConditionalGeneration", "Inkling2LoopForCausalLM"):
-                from conversion.inkling2 import Inkling2DSparkModel
-                model_class = Inkling2DSparkModel
-            elif model_architecture not in ("DeepseekV4ForCausalLM", "DeepseekV41ForCausalLM"):
-                logger.error("--dspark is only supported for DeepseekV4ForCausalLM, DeepseekV41ForCausalLM, Mistral Large 4 and Inkling 2")
+            try:
+                model_class = resolve_dspark_model_class(model_class, model_architecture, is_mistral_format)
+            except ValueError as exc:
+                logger.error(str(exc))
                 sys.exit(1)
-            elif model_architecture == "DeepseekV41ForCausalLM":
-                from conversion.deepseek41 import DeepseekV41DSparkModel
-                model_class = DeepseekV41DSparkModel
-            else:
-                from conversion.deepseek import DeepseekV4DSparkModel
-                model_class = DeepseekV4DSparkModel
 
         if args.mtp or args.no_mtp:
             if not model_class.supports_mtp_export:
@@ -328,7 +368,7 @@ def main() -> None:
                                      metadata_override=args.metadata, model_name=args.model_name,
                                      split_max_tensors=args.split_max_tensors,
                                      split_max_size=split_str_to_n_bytes(args.split_max_size), dry_run=args.dry_run,
-                                     small_first_shard=args.no_tensor_first_split,
+                                     small_first_shard=args.no_tensor_first_split, hparams=hparams,
                                      remote_hf_model_id=hf_repo_id, disable_mistral_community_chat_template=disable_mistral_community_chat_template,
                                      sentence_transformers_dense_modules=args.sentence_transformers_dense_modules,
                                      target_model_dir=Path(args.target_model_dir) if args.target_model_dir else None,
@@ -336,6 +376,7 @@ def main() -> None:
                                      fp8_as_q8=args.fp8_as_q8,
                                      fuse_qkv=args.fuse_qkv,
                                      ple_only=args.ple_only, no_ple=args.no_ple,
+                                     trust_remote_code=args.trust_remote_code,
                                      )
 
         if args.vocab_only:

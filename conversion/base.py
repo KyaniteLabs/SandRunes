@@ -141,7 +141,8 @@ class ModelBase:
                  fuse_gate_up_exps: bool = False,
                  fp8_as_q8: bool = False,
                  fuse_qkv: bool = False,
-                 ple_only: bool = False, no_ple: bool = False):
+                 ple_only: bool = False, no_ple: bool = False,
+                 trust_remote_code: bool = False):
         if type(self) is ModelBase or \
                 type(self) is TextModel or \
                 type(self) is MmprojModel:
@@ -166,6 +167,7 @@ class ModelBase:
         self.remote_hf_model_id = remote_hf_model_id
         self.sentence_transformers_dense_modules = sentence_transformers_dense_modules
         self.target_model_dir = target_model_dir
+        self.trust_remote_code = bool(trust_remote_code)
         self.fuse_gate_up_exps = fuse_gate_up_exps
         self._gate_exp_buffer: dict[int, Tensor] = {}
         self._up_exp_buffer: dict[int, Tensor] = {}
@@ -179,7 +181,7 @@ class ModelBase:
         self._v_bias_buffer: dict[int, Tensor] = {}
         self._fusable_qkv_weight_layers: set[int] = set()
         self._fusable_qkv_bias_layers: set[int] = set()
-        self.hparams = ModelBase.load_hparams(self.dir_model, self.is_mistral_format) if hparams is None else hparams
+        self.hparams = ModelBase.load_hparams(self.dir_model, self.is_mistral_format, trust_remote_code=self.trust_remote_code) if hparams is None else hparams
         # source tensor name to filtered tensor name mapping.
         self._source_tensor_names: dict[str, str | None] = {}
         self.model_tensors = self.index_tensors(remote_hf_model_id=remote_hf_model_id)
@@ -1845,7 +1847,7 @@ class ModelBase:
         return inner
 
     @staticmethod
-    def load_hparams(dir_model: Path, is_mistral_format: bool, guess: bool = True):
+    def load_hparams(dir_model: Path, is_mistral_format: bool, guess: bool = True, trust_remote_code: bool = False):
         if is_mistral_format:
             with open(dir_model / "params.json", "r", encoding="utf-8") as f:
                 config = json.load(f)
@@ -1858,17 +1860,25 @@ class ModelBase:
             return config
 
         try:
-            # for security reason, we don't allow loading remote code by default
+            # for security reason, we don't allow loading remote code unless the caller explicitly opts in
             # if a model need remote code, we will fallback to config.json
-            config = AutoConfig.from_pretrained(dir_model, trust_remote_code=False).to_dict()
+            config = AutoConfig.from_pretrained(dir_model, trust_remote_code=trust_remote_code).to_dict()
         except Exception as e:
             logger.warning(f"Failed to load model config from {dir_model}: {e}")
             logger.warning("Trying to load config.json instead")
             with open(dir_model / "config.json", "r", encoding="utf-8") as f:
                 config = json.load(f)
         if "llm_config" in config:
-            # rename for InternVL
+            # rename for InternVL and unwrap legacy MiniCPMO llm_config text wrappers
             config["text_config"] = config["llm_config"]
+            if config.get("architectures") == ["MiniCPMO"] and isinstance(config["llm_config"], dict):
+                llm_cfg = config["llm_config"]
+                inner_archs = llm_cfg.get("architectures")
+                for k, v in llm_cfg.items():
+                    if k != "architectures":
+                        config.setdefault(k, v)
+                if isinstance(inner_archs, list) and inner_archs and inner_archs != ["MiniCPMO"]:
+                    config["architectures"] = list(inner_archs)
         if "lm_config" in config:
             # rename for GlmASR
             config["text_config"] = config["lm_config"]
@@ -1966,11 +1976,14 @@ class TextModel(ModelBase):
     def filter_tensors(cls, item: tuple[str, Callable[[], Tensor]]) -> tuple[str, Callable[[], Tensor]] | None:
         name, gen = item
 
-        # Skip multimodal tensors
+        # Skip multimodal / audio / TTS wrapper tensors and unwrap "llm." text tower prefix
+        if name.startswith("llm."):
+            name = name[4:]
+            item = (name, gen)
         # strip the "model." wrapper so the prefixes below match (name is not returned)
         if name.startswith("model."):
             name = name[len("model."):]
-        if name.startswith(("mlp", "vit.", "vpm.", "siglip2.", "conformer.", "connector.", "merger.", "resampler.", "sound_encoder.", "sound_projection.", "speech_embeddings.")) \
+        if name.startswith(("mlp", "vit.", "vpm.", "apm.", "tts.", "siglip2.", "conformer.", "connector.", "merger.", "resampler.", "sound_encoder.", "sound_projection.", "speech_embeddings.")) \
                 or "visual." in name or "vision." in name or "audio." in name or "talker." in name \
                 or "vision_" in name or "audio_" in name \
                 or "token2wav." in name or "code2wav." in name \
@@ -2171,13 +2184,30 @@ class TextModel(ModelBase):
 
         return seems_special
 
+    def _load_hf_tokenizer_safe(self):
+        """Load HF AutoTokenizer without blocking on interactive auto_map prompts when trust_remote_code is False."""
+        from transformers import AutoTokenizer, PreTrainedTokenizerFast
+        try:
+            return AutoTokenizer.from_pretrained(self.dir_model, trust_remote_code=self.trust_remote_code)
+        except (ValueError, KeyError, OSError):
+            if self.trust_remote_code or not (self.dir_model / "tokenizer.json").is_file():
+                raise
+            logger.warning(
+                "AutoTokenizer requires remote code while --trust-remote-code is off; "
+                "falling back to local tokenizer.json via PreTrainedTokenizerFast"
+            )
+            return PreTrainedTokenizerFast.from_pretrained(
+                self.dir_model,
+                tokenizer_class="PreTrainedTokenizerFast",
+                trust_remote_code=False,
+            )
+
     # used for GPT-2 BPE and WordPiece vocabs
     def get_vocab_base(self) -> tuple[list[str], list[int], str]:
         tokens: list[str] = []
         toktypes: list[int] = []
 
-        from transformers import AutoTokenizer
-        tokenizer = AutoTokenizer.from_pretrained(self.dir_model)
+        tokenizer = self._load_hf_tokenizer_safe()
         assert tokenizer is not None
         vocab_size = self.hparams.get("vocab_size", len(tokenizer.vocab))
         assert max(tokenizer.vocab.values()) < vocab_size

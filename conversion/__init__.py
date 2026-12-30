@@ -222,6 +222,7 @@ TEXT_MODEL_MAP: dict[str, str] = {
     "MiniCPM3ForCausalLM": "minicpm",
     "MiniCPM5MoEForCausalLM": "minicpm",
     "MiniCPMForCausalLM": "minicpm",
+    "MiniCPMO": "minicpm",
     "MiniCPMV4_6ForConditionalGeneration": "minicpm",
     "MiniCPMV4_7ForConditionalGeneration": "minicpm",
     "MiniCPMOCRForSequenceClassification": "qwen",
