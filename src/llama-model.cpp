@@ -1539,6 +1539,7 @@ struct llama_model::impl {
 
     // model memory mapped files
     llama_mmaps mappings;
+    std::vector<std::string> mapping_paths;
 
     // objects representing data potentially being locked in memory
     llama_mlocks mlock_bufs;
@@ -2188,6 +2189,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     ml.init_mappings(!has_host_exps, use_mlock ? &pimpl->mlock_mmaps : nullptr);
     pimpl->mappings.reserve(ml.mappings.size());
+    pimpl->mapping_paths.reserve(ml.mappings.size());
 
     // create the backend buffers
     // note: the buffers are owned by pimpl->ctxs_bufs, this is a raw-pointer view used to load the data
@@ -2377,9 +2379,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 #endif
 
     if (use_mmap_buffer) {
-        for (auto & mapping : ml.mappings) {
-            if (mapping) {
-                pimpl->mappings.emplace_back(std::move(mapping));
+        for (size_t idx = 0; idx < ml.mappings.size(); ++idx) {
+            if (ml.mappings[idx]) {
+                pimpl->mapping_paths.emplace_back(ml.files.at(idx)->path());
+                pimpl->mappings.emplace_back(std::move(ml.mappings[idx]));
             }
         }
     }
@@ -2892,6 +2895,15 @@ uint32_t llama_model::n_gpu_layers() const {
 
 llama_split_mode llama_model::split_mode() const {
     return params.split_mode;
+}
+
+std::vector<llama_model::mapping> llama_model::get_mappings() const {
+    std::vector<mapping> res;
+    res.reserve(pimpl->mappings.size());
+    for (size_t i = 0; i < pimpl->mappings.size(); ++i) {
+        res.push_back({ pimpl->mapping_paths[i], pimpl->mappings[i]->addr(), pimpl->mappings[i]->size() });
+    }
+    return res;
 }
 
 bool llama_model::no_alloc() const {
