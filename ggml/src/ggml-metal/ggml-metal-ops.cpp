@@ -3277,21 +3277,26 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
             ggml_metal_encoder_dispatch_threadgroups(enc, max_tiles, (ne01 + 63)/64, 1, 128, 1, 1);
         }
     } else {
-        // Zero-barrier SIMD-dedup + bitwise-exact multi-token weight reuse for IQ3_XXS MoE verify (n=2..4).
-        // Separate compiled kernel keeps ne21 == 1 decode register pressure unchanged.
+        // Zero-barrier SIMD-dedup + bitwise-exact multi-token weight reuse for MoE verify (2 <= ne21 < 32).
+        // Separate compiled kernels keep ne21 == 1 decode register pressure unchanged, and collision-density
+        // gating (2 * ne20 * ne21 >= ne02) keeps sparse low-collision MoEs (e.g. 192E top-8 n=4) on the
+        // non-batch path with zero overhead.
         // Kill-switch: GGML_METAL_MOE_DEDUP=0 for same-binary symmetric ABBA.
         static const bool moe_dedup_enabled = []() {
             const char * env = getenv("GGML_METAL_MOE_DEDUP");
             return env == nullptr || atoi(env) != 0;
         }();
+        const ggml_type tsrc0 = op->src[0]->type;
+        const int64_t n_slots = (int64_t) ne20 * (int64_t) ne21;
+
         constexpr size_t iq3_xxs_batch_smem = 256*4 + 128;
         const bool use_iq3_xxs_batch =
             moe_dedup_enabled &&
-            op->src[0]->type == GGML_TYPE_IQ3_XXS &&
+            tsrc0 == GGML_TYPE_IQ3_XXS &&
             op->src[1]->type == GGML_TYPE_F32 &&
             ne21 >= 2 &&
             ne20 >= 1 &&
-            (int64_t) ne20 * (int64_t) ne21 <= 32 &&
+            n_slots <= 32 &&
             nb20 == sizeof(int32_t) &&
             nb00 == ggml_type_size(GGML_TYPE_IQ3_XXS) &&
             nb01 % sizeof(uint16_t) == 0 &&
@@ -3300,9 +3305,35 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
             ne01 >= 1 &&
             iq3_xxs_batch_smem <= props_dev->max_theadgroup_memory_size;
 
+        const bool is_dedup_quant =
+            tsrc0 == GGML_TYPE_IQ2_XXS ||
+            tsrc0 == GGML_TYPE_Q4_0    ||
+            tsrc0 == GGML_TYPE_Q8_0    ||
+            tsrc0 == GGML_TYPE_Q4_K;
+        const size_t dedup_smem = tsrc0 == GGML_TYPE_IQ2_XXS ? (size_t) (256*8 + 128) : 0;
+        const bool use_collision_dedup =
+            moe_dedup_enabled &&
+            is_dedup_quant &&
+            op->src[1]->type == GGML_TYPE_F32 &&
+            ne21 >= 2 &&
+            ne20 >= 1 &&
+            ne02 >= 1 &&
+            ne01 >= 1 &&
+            n_slots <= 128 &&
+            2 * n_slots >= (int64_t) ne02 &&
+            nb20 == sizeof(int32_t) &&
+            nb10 == sizeof(float) &&
+            nb00 == ggml_type_size(tsrc0) &&
+            nb01 % sizeof(uint16_t) == 0 &&
+            ne00 >= ggml_blck_size(tsrc0) &&
+            ne00 % ggml_blck_size(tsrc0) == 0 &&
+            dedup_smem <= props_dev->max_theadgroup_memory_size;
+
         auto pipeline = use_iq3_xxs_batch
             ? ggml_metal_library_get_pipeline_mul_mv_id_iq3_xxs_batch(lib)
-            : ggml_metal_library_get_pipeline_mul_mv_id(lib, op);
+            : (use_collision_dedup
+                ? ggml_metal_library_get_pipeline_mul_mv_id_dedup(lib, tsrc0)
+                : ggml_metal_library_get_pipeline_mul_mv_id(lib, op));
 
         const int nr0 = pipeline.nr0;
         const int nr1 = pipeline.nr1;
@@ -3349,10 +3380,11 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
 
         ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
 
-        if (op->src[0]->type == GGML_TYPE_F32 ||
-            op->src[0]->type == GGML_TYPE_F16 ||
+        if (!use_collision_dedup && (
+            op->src[0]->type == GGML_TYPE_F32  ||
+            op->src[0]->type == GGML_TYPE_F16  ||
             op->src[0]->type == GGML_TYPE_BF16 ||
-            op->src[0]->type == GGML_TYPE_Q8_0) {
+            op->src[0]->type == GGML_TYPE_Q8_0)) {
             ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + nr0 - 1)/(nr0), (_ne1 + nr1 - 1)/nr1, ne123, 32, nsg, 1);
         } else {
             ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + nr0*nsg - 1)/(nr0*nsg), (_ne1 + nr1 - 1)/nr1, ne123, 32, nsg, 1);
