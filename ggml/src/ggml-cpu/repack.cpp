@@ -31,6 +31,131 @@ static inline int nearest_int(float fval) {
     return (i & 0x007fffff) - 0x00400000;
 }
 
+// The q2_K 8x8 tile is laid out for the kernels that consume it (see make_block_q2_Kx8):
+//   - aarch64 NEON (baseline / SDOT / I8MM): lane-grouped so one 16-byte load + (vshr 2p & 3)
+//     yields 4 columns x 4 weights aligned with the 4-byte Q8_K activation interleave
+//     (ggml_{gemv,gemm}_q2_K_8x{4,8}_q8_K in arch/arm/repack.cpp use the same layout);
+//   - otherwise: the AVX-512 8-byte interleave consumed by arch/x86/repack.cpp.
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#define GGML_Q2_KX8_NEON_LAYOUT 1
+#else
+#define GGML_Q2_KX8_NEON_LAYOUT 0
+#endif
+
+// Scalar decoders of the q2_K 8x8 tile, shared by the reference kernels below so they stay valid for
+// both layouts. `w` indexes the QK_K weights of a source block, `c` the 8 interleaved columns and
+// `sb` the 16 QK_K/16 sub-blocks (scale = low nibble, min = high nibble of scales[..]).
+static inline int ggml_q2_Kx8_weight(const block_q2_Kx8 & t, int c, int w) {
+#if GGML_Q2_KX8_NEON_LAYOUT
+    // qs[sb*32 + cg*16 + 4*c4 + l4], bit-pair p == weight 16*sb + 4*p + l4 of column 4*cg + c4
+    return (t.qs[(w / 16) * 32 + (c / 4) * 16 + (c % 4) * 4 + (w % 4)] >> (2 * ((w % 16) / 4))) & 3;
+#else
+    // qs[(b/8)*64 + c*8 + b%8] == src[c].qs[b]; byte b, bit-pair p holds weight 128*(b/32) + 32*p + 16*((b%32)/16) + b%16
+    const int b = 32 * (w / 128) + 16 * ((w % 32) / 16) + (w % 16);
+    const int p = (w % 128) / 32;
+    return (t.qs[(b / 8) * 64 + c * 8 + (b % 8)] >> (2 * p)) & 3;
+#endif
+}
+
+static inline int ggml_q2_Kx8_scale(const block_q2_Kx8 & t, int c, int sb) {
+#if GGML_Q2_KX8_NEON_LAYOUT
+    return t.scales[sb * 8 + c] & 0xF;
+#else
+    // scales[16*(sb/2) + 2*c + sb%2] == src[c].scales[sb]
+    return t.scales[16 * (sb / 2) + 2 * c + (sb % 2)] & 0xF;
+#endif
+}
+
+static inline int ggml_q2_Kx8_min(const block_q2_Kx8 & t, int c, int sb) {
+#if GGML_Q2_KX8_NEON_LAYOUT
+    return t.scales[sb * 8 + c] >> 4;
+#else
+    return t.scales[16 * (sb / 2) + 2 * c + (sb % 2)] >> 4;
+#endif
+}
+
+// Reference kernels: tile x column x weight decoded with the helpers above, activations either a
+// plain block_q8_K (gemv) or the 4-row block_q8_Kx4 interleaved by INTER_SIZE bytes (gemm).
+static void ggml_gemv_q2_K_8x_q8_K_ref(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx,
+                                       const void * GGML_RESTRICT vy, int nr, int nc) {
+    const int qk = QK_K;
+    const int nb = n / qk;
+
+    GGML_ASSERT(n % qk == 0);
+    GGML_ASSERT(nc % 8 == 0);
+    UNUSED(bs);
+    UNUSED(nr);
+
+    const block_q8_K * GGML_RESTRICT a = (const block_q8_K *) vy;
+
+    for (int x = 0; x < nc / 8; x++) {
+        const block_q2_Kx8 * GGML_RESTRICT b = (const block_q2_Kx8 *) vx + (x * nb);
+        for (int j = 0; j < 8; j++) {
+            float sumf = 0.0f;
+            float sum_minf = 0.0f;
+            for (int l = 0; l < nb; l++) {
+                int isum = 0;
+                int summs = 0;
+                for (int sb = 0; sb < qk / 16; sb++) {
+                    int isuml = 0;
+                    for (int k = 0; k < 16; k++) {
+                        isuml += a[l].qs[sb * 16 + k] * ggml_q2_Kx8_weight(b[l], j, sb * 16 + k);
+                    }
+                    isum  += ggml_q2_Kx8_scale(b[l], j, sb) * isuml;
+                    summs += a[l].bsums[sb] * ggml_q2_Kx8_min(b[l], j, sb);
+                }
+                sumf     += GGML_FP16_TO_FP32(b[l].d[j]) * a[l].d * isum;
+                sum_minf += GGML_FP16_TO_FP32(b[l].dmin[j]) * a[l].d * summs;
+            }
+            s[x * 8 + j] = sumf - sum_minf;
+        }
+    }
+}
+
+template <int INTER_SIZE>
+static void ggml_gemm_q2_K_8x_q8_K_ref(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx,
+                                       const void * GGML_RESTRICT vy, int nr, int nc) {
+    const int qk = QK_K;
+    const int nb = n / qk;
+
+    GGML_ASSERT(n % qk == 0);
+    GGML_ASSERT(nr % 4 == 0);
+    GGML_ASSERT(nc % 8 == 0);
+
+    // qs[4*INTER_SIZE*(w/INTER_SIZE) + INTER_SIZE*row + w%INTER_SIZE] == activation `w` of `row`;
+    // bsums[4*row + 16*(sb/4) + sb%4] == sum of the 16 activations of sub-block `sb` for `row`.
+    const auto q8_at = [](int row, int w) { return 4 * INTER_SIZE * (w / INTER_SIZE) + INTER_SIZE * row + (w % INTER_SIZE); };
+    const auto bsum_at = [](int row, int sb) { return 4 * row + 16 * (sb / 4) + sb % 4; };
+
+    for (int y = 0; y < nr / 4; y++) {
+        const block_q8_Kx4 * GGML_RESTRICT a = (const block_q8_Kx4 *) vy + (y * nb);
+        for (int x = 0; x < nc / 8; x++) {
+            const block_q2_Kx8 * GGML_RESTRICT b = (const block_q2_Kx8 *) vx + (x * nb);
+            for (int r = 0; r < 4; r++) {
+                for (int j = 0; j < 8; j++) {
+                    float sumf = 0.0f;
+                    float sum_minf = 0.0f;
+                    for (int l = 0; l < nb; l++) {
+                        int isum = 0;
+                        int summs = 0;
+                        for (int sb = 0; sb < qk / 16; sb++) {
+                            int isuml = 0;
+                            for (int k = 0; k < 16; k++) {
+                                isuml += a[l].qs[q8_at(r, sb * 16 + k)] * ggml_q2_Kx8_weight(b[l], j, sb * 16 + k);
+                            }
+                            isum  += ggml_q2_Kx8_scale(b[l], j, sb) * isuml;
+                            summs += a[l].bsums[bsum_at(r, sb)] * ggml_q2_Kx8_min(b[l], j, sb);
+                        }
+                        sumf     += GGML_FP16_TO_FP32(b[l].d[j]) * a[l].d[r] * isum;
+                        sum_minf += GGML_FP16_TO_FP32(b[l].dmin[j]) * a[l].d[r] * summs;
+                    }
+                    s[(y * 4 + r) * bs + x * 8 + j] = sumf - sum_minf;
+                }
+            }
+        }
+    }
+}
+
 // Functions to create the interleaved data layout formats
 
 // interleave 4 block_q4_0s in blocks of blck_size_interleave
@@ -1045,6 +1170,10 @@ void ggml_gemv_q2_K_8x8_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, 
     UNUSED(ncols_interleaved);
     UNUSED(blocklen);
 
+#if GGML_Q2_KX8_NEON_LAYOUT
+    // gemv reads a plain block_q8_K, so it is the same for the 8x4 (INTER_SIZE 4) and 8x8 tiles
+    ggml_gemv_q2_K_8x_q8_K_ref(n, s, bs, vx, vy, nr, nc);
+#else
     float sumf[8];
     float sum_minf[8];
     int sumi1,sumi2,sumi3,sumi4;
@@ -1100,6 +1229,11 @@ void ggml_gemv_q2_K_8x8_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, 
             s[x * ncols_interleaved + j] = sumf[j] - sum_minf[j];
         }
     }
+#endif  // GGML_Q2_KX8_NEON_LAYOUT
+}
+
+void ggml_gemv_q2_K_8x4_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+    ggml_gemv_q2_K_8x8_q8_K_generic(n, s, bs, vx, vy, nr, nc);
 }
 
 void ggml_gemv_q5_K_8x4_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
@@ -2130,6 +2264,10 @@ void ggml_gemm_q2_K_8x8_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, 
     UNUSED(ncols_interleaved);
     UNUSED(blocklen);
 
+#if GGML_Q2_KX8_NEON_LAYOUT
+    // 8x8 tile: activations interleaved 8 bytes per row (ggml_quantize_mat_q8_K_4x8)
+    ggml_gemm_q2_K_8x_q8_K_ref<8>(n, s, bs, vx, vy, nr, nc);
+#else
     float sumf[4][8];
     float sum_minf[4][8];
     int sumi1, sumi2, sumi3, sumi4;
@@ -2198,6 +2336,12 @@ void ggml_gemm_q2_K_8x8_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, 
             }
         }
     }
+#endif  // GGML_Q2_KX8_NEON_LAYOUT
+}
+
+void ggml_gemm_q2_K_8x4_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+    // 8x4 tile: activations interleaved 4 bytes per row (ggml_quantize_mat_q8_K_4x4)
+    ggml_gemm_q2_K_8x_q8_K_ref<4>(n, s, bs, vx, vy, nr, nc);
 }
 
 void ggml_gemm_q5_K_8x4_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
@@ -3315,6 +3459,53 @@ static block_q2_Kx8 make_block_q2_Kx8(block_q2_K * in, unsigned int blck_size_in
         out.dmin[i] = in[i].GGML_COMMON_AGGR_U.GGML_COMMON_AGGR_S.dmin;
     }
 
+#if GGML_Q2_KX8_NEON_LAYOUT
+    // Lane-grouped SDOT/I8MM layout for the aarch64 ggml_{gemv,gemm}_q2_K_8x{4,8}_q8_K kernels.
+    // Q2_K stores the 16 weights of sub-block sb (16*sb .. 16*sb+16) of a source block in the 16
+    // consecutive bytes qs[32*(sb/8) + 16*(sb%2)] at bit-pair (sb%8)/2, so one (vshr & 3) expands
+    // them in order. The tile packs, for every sub-block and column group cg (columns 4*cg .. 4*cg+4):
+    //   qs[sb*32 + cg*16 + 4*c + l], bit-pair p == weight 16*sb + 4*p + l of column 4*cg + c
+    // so a 16-byte load + (vshr 2p & 3) gives the 4 columns' weights [4p, 4p+4) in the 4 lanes
+    // groups, matching the 4-byte Q8_K activation interleave of ggml_quantize_mat_q8_K_4x4.
+    // Scales/mins stay in the source nibble packing: scales[8*sb + c] == src[c].scales[sb].
+    // The layout is independent of blck_size_interleave (only the activation interleave differs
+    // between the 8x4 and 8x8 tiles).
+    const uint8x16_t m3 = vdupq_n_u8(0x3);
+    for (int sb = 0; sb < QK_K / 16; sb++) {
+        const int src_base = 32 * (sb / 8) + 16 * (sb % 2);
+        const int shift    = 2 * ((sb % 8) / 2);
+        const int8x16_t neg_shift = vdupq_n_s8(-shift);
+        for (int cg = 0; cg < 2; cg++) {
+            // w[c][l] == weight l of column 4*cg + c (as 32-bit lane p: weights 4p .. 4p+3)
+            uint8x16_t w[4];
+            for (int c = 0; c < 4; c++) {
+                w[c] = vandq_u8(vshlq_u8(vld1q_u8(in[4 * cg + c].qs + src_base), neg_shift), m3);
+            }
+            // zipping 32-bit lanes groups the same weight quarter of two columns:
+            // z01.val[0] == [w0.q0, w1.q0, w0.q1, w1.q1]
+            // z01.val[1] == [w0.q2, w1.q2, w0.q3, w1.q3]
+            const uint32x4x2_t z01 = vzipq_u32(vreinterpretq_u32_u8(w[0]), vreinterpretq_u32_u8(w[1]));
+            const uint32x4x2_t z23 = vzipq_u32(vreinterpretq_u32_u8(w[2]), vreinterpretq_u32_u8(w[3]));
+            // u[p][4*c + l] == w[c][4*p + l]
+            const uint8x16_t u[4] = {
+                vreinterpretq_u8_u32(vcombine_u32(vget_low_u32(z01.val[0]),  vget_low_u32(z23.val[0]))),
+                vreinterpretq_u8_u32(vcombine_u32(vget_high_u32(z01.val[0]), vget_high_u32(z23.val[0]))),
+                vreinterpretq_u8_u32(vcombine_u32(vget_low_u32(z01.val[1]),  vget_low_u32(z23.val[1]))),
+                vreinterpretq_u8_u32(vcombine_u32(vget_high_u32(z01.val[1]), vget_high_u32(z23.val[1]))),
+            };
+            uint8x16_t t = u[0];
+            t = vorrq_u8(t, vshlq_n_u8(u[1], 2));
+            t = vorrq_u8(t, vshlq_n_u8(u[2], 4));
+            t = vorrq_u8(t, vshlq_n_u8(u[3], 6));
+            vst1q_u8(out.qs + sb * 32 + cg * 16, t);
+        }
+        for (int c = 0; c < 8; c++) {
+            out.scales[sb * 8 + c] = in[c].scales[sb];
+        }
+    }
+    UNUSED(blck_size_interleave);
+    return out;
+#else
     const int end = QK_K * 2 / blck_size_interleave;
 
     // Interleave Q2_K quants by taking 8 bytes at a time
@@ -3343,6 +3534,7 @@ static block_q2_Kx8 make_block_q2_Kx8(block_q2_K * in, unsigned int blck_size_in
         out.scales[i] = in[src1].scales[src2];
     }
     return out;
+#endif  // GGML_Q2_KX8_NEON_LAYOUT
 }
 
 static block_q5_Kx8 make_block_q5_Kx8(block_q5_K * in, unsigned int blck_size_interleave) {
@@ -3632,7 +3824,8 @@ static int repack_q4_K_to_q4_K_16_bl(struct ggml_tensor * t, int interleave_bloc
 
 static int repack_q2_K_to_q2_K_8_bl(struct ggml_tensor * t, int interleave_block, const void * GGML_RESTRICT data, size_t data_size) {
     GGML_ASSERT(t->type == GGML_TYPE_Q2_K);
-    GGML_ASSERT(interleave_block == 8);
+    // 8: AVX-512 / I8MM tile (8-byte activation interleave), 4: SDOT tile (4-byte activation interleave)
+    GGML_ASSERT(interleave_block == 4 || interleave_block == 8);
     constexpr int nrows_interleaved = 8;
 
     block_q2_Kx8 * dst = (block_q2_Kx8*)t->data;
@@ -4270,6 +4463,10 @@ template <> int repack<block_q2_K, 8, 8>(struct ggml_tensor * t, const void * da
     return repack_q2_K_to_q2_K_8_bl(t, 8, data, data_size);
 }
 
+template <> int repack<block_q2_K, 4, 8>(struct ggml_tensor * t, const void * data, size_t data_size) {
+    return repack_q2_K_to_q2_K_8_bl(t, 4, data, data_size);
+}
+
 template <> int repack<block_q5_K, 4, 8>(struct ggml_tensor * t, const void * data, size_t data_size) {
     return repack_q5_K_to_q5_K_8_bl(t, 4, data, data_size);
 }
@@ -4370,6 +4567,16 @@ void gemv<block_q2_K, 8, 8, GGML_TYPE_Q8_K>(int          n,
                                             int          nr,
                                             int          nc) {
     ggml_gemv_q2_K_8x8_q8_K(n, s, bs, vx, vy, nr, nc);
+}
+
+template <> void gemv<block_q2_K, 4, 8, GGML_TYPE_Q8_K>(int          n,
+                                                         float *      s,
+                                                         size_t       bs,
+                                                         const void * vx,
+                                                         const void * vy,
+                                                         int          nr,
+                                                         int          nc) {
+    ggml_gemv_q2_K_8x4_q8_K(n, s, bs, vx, vy, nr, nc);
 }
 
 template <> void gemv<block_q4_K, 4, 8, GGML_TYPE_Q8_K>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
@@ -4475,6 +4682,10 @@ void gemm<block_q4_0, 8, 8, GGML_TYPE_Q8_0>(int          n,
 
 template <> void gemm<block_q2_K, 8, 8, GGML_TYPE_Q8_K>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
     ggml_gemm_q2_K_8x8_q8_K(n, s, bs, vx, vy, nr, nc);
+}
+
+template <> void gemm<block_q2_K, 4, 8, GGML_TYPE_Q8_K>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
+    ggml_gemm_q2_K_8x4_q8_K(n, s, bs, vx, vy, nr, nc);
 }
 
 template <> void gemm<block_q4_K, 4, 8, GGML_TYPE_Q8_K>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
@@ -4951,6 +5162,7 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
 
     // instance for Q2
     static const ggml::cpu::repack::tensor_traits<block_q2_K, 8, 8, GGML_TYPE_Q8_K> q2_K_8x8_q8_K;
+    static const ggml::cpu::repack::tensor_traits<block_q2_K, 4, 8, GGML_TYPE_Q8_K> q2_K_8x4_q8_K;
 
     // instance for IQ4
     static const ggml::cpu::repack::tensor_traits<block_iq4_nl, 4, 4, GGML_TYPE_Q8_0> iq4_nl_4x4_q8_0;
@@ -5053,6 +5265,24 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
                 return &q2_K_8x8_q8_K;
             }
         }
+        // aarch64: I8MM tile (vmmlaq), SDOT tile, or baseline NEON tile
+        if (ggml_cpu_has_neon() && ggml_cpu_has_matmul_int8()) {
+            if (cur->ne[1] % 8 == 0) {
+                return &q2_K_8x8_q8_K;
+            }
+        }
+        if (ggml_cpu_has_neon() && ggml_cpu_has_dotprod()) {
+            if (cur->ne[1] % 8 == 0) {
+                return &q2_K_8x4_q8_K;
+            }
+        }
+#if defined(__aarch64__) && !defined(__APPLE__)
+        if (ggml_cpu_has_neon() && !ggml_cpu_has_dotprod()) {
+            if (cur->ne[1] % 8 == 0) {
+                return &q2_K_8x4_q8_K;
+            }
+        }
+#endif
         if (ggml_cpu_has_riscv_v()) {
             #if defined __riscv_zvfh
             switch (__riscv_vlenb() * 8) {
