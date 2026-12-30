@@ -108,7 +108,7 @@ Checked automatically by `tools/sandrune/preflight_check.py` (`Closes #291`).
 | `GGML_VK_DISABLE_GRAPH_OPTIMIZE` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Disable Vulkan graph optimization passes |
 | `GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Disable host-visible device-local BAR allocations |
 | `GGML_VK_DISABLE_INTEGER_DOT_PRODUCT` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Disable DP4A `VK_KHR_shader_integer_dot_product` |
-| `GGML_VK_DISABLE_IQ2_XS_SHMEM_GRID` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Override `iq2_xs` shared-memory grid table in `mul_mat_vec_id` (`0` forces on, `1` forces off; defaults off on Apple Mesa Honeykrisp) |
+| `GGML_VK_DISABLE_IQ2_XS_SHMEM_GRID` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Override the pre-decoded FP16 `iq2_xs` `sh_grid_f16[512]` TG-SRAM codebook in `mul_mat_vec` / `mul_mat_vec_id` (`0` forces on, `1` forces off; defaults on on Apple Mesa Honeykrisp, off elsewhere) |
 | `GGML_VK_DISABLE_MULTI_ADD` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Disable multi-add fusion |
 | `GGML_VK_DISABLE_NARROW_MUL_MAT` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Disable narrow `mul_mat` tile selection |
 | `GGML_VK_DISABLE_OCP_FP4` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Disable OCP FP4 / MXFP4 hardware path |
