@@ -463,6 +463,7 @@ def plan_serve_recipe(
         return plan, str(plan["kv_type"]), float(plan["kv_gib"]), f"{plan['reason']} ({kv_requested} requested)"
 
     arch = str(meta.get("general.architecture") or "").strip().lower()
+    n_layers = int(meta.get(f"{arch}.block_count") or 0) or None
     is_moe = (
         int(meta.get(f"{arch}.expert_count") or 0) > 1
         or (model_spec is not None and model_spec.arch == "moe")
@@ -507,7 +508,7 @@ def plan_serve_recipe(
                 c_fit = mp.plan_moe_cache_fit(
                     float(model_gib) + float(draft_gib), float(c_mem["kv_worst_gib"]),
                     vram_budget_gib=float(budget_gib), host_ram_gib=eff_host_ram,
-                    is_uma=eff_uma, active_gib=eff_active_gib,
+                    is_uma=eff_uma, active_gib=eff_active_gib, n_layers=n_layers,
                 )
                 if c_fit["fits"] and c_fit["moe_cache_fit"]:
                     kv_plan, kv_eff, kv_gib, kv_reason = c_kv_plan, c_kv_eff, c_kv_gib, c_kv_reason
@@ -520,7 +521,7 @@ def plan_serve_recipe(
             moe_cache_plan = mp.plan_moe_cache_fit(
                 float(model_gib) + float(draft_gib), float(mem["kv_worst_gib"]),
                 vram_budget_gib=float(budget_gib), host_ram_gib=eff_host_ram,
-                is_uma=eff_uma, active_gib=eff_active_gib,
+                is_uma=eff_uma, active_gib=eff_active_gib, n_layers=n_layers,
             )
 
     if not mem["fits"]:

@@ -1,8 +1,11 @@
 #include "arg.h"
 #include "common.h"
 #include "download.h"
+#include "fit.h"
 #include "llama.h"
 #include "speculative.h"
+
+#include "../ggml/src/ggml-backend-impl.h"
 
 #include <cmath>
 #include <limits>
@@ -13,6 +16,118 @@
 
 #undef NDEBUG
 #include <cassert>
+
+static std::vector<char *> list_str_to_char(std::vector<std::string> & argv) {
+    std::vector<char *> res;
+    for (auto & arg : argv) {
+        res.push_back(arg.data());
+    }
+    return res;
+}
+
+// Run the fitter with fixed measurements so the memory boundaries are repeatable.
+void common_moe_cache_fit(common_params & params, decltype(common_get_device_memory_data) * measure_memory);
+
+static void test_uma_moe_cache_fit() {
+    if (SIZE_MAX <= UINT32_MAX || !llama_supports_mmap()) {
+        return;
+    }
+
+    constexpr size_t mib = 1024*1024;
+    constexpr int n_layers = 8;
+    static ggml_backend_reg reg = [] {
+        ggml_backend_reg r = {};
+        r.iface.get_name = [](ggml_backend_reg_t) { return "Vulkan"; };
+        return r;
+    }();
+    static ggml_backend_device dev = [] {
+        ggml_backend_device d = {};
+        d.reg = &reg;
+        d.iface.get_type = [](ggml_backend_dev_t) { return GGML_BACKEND_DEVICE_TYPE_IGPU; };
+        d.iface.get_props = [](ggml_backend_dev_t, ggml_backend_dev_props * props) { *props = {}; };
+        return d;
+    }();
+    static ggml_backend_device discrete_dev = [] {
+        ggml_backend_device d = dev;
+        d.iface.get_type = [](ggml_backend_dev_t) { return GGML_BACKEND_DEVICE_TYPE_GPU; };
+        return d;
+    }();
+
+    const auto measure = [](const std::vector<std::string> & paths, const llama_model_params * mparams,
+            const llama_context_params * cparams, std::vector<ggml_backend_dev_t> & devs,
+            uint32_t & layers, uint32_t &, uint32_t &, uint32_t & experts, common_fit_loaded *, ggml_log_level) {
+        layers = n_layers;
+        experts = 8;
+        devs = { paths.front() == "discrete.gguf" ? &discrete_dev : &dev };
+
+        size_t cpu_layers = 0;
+        const auto * overrides = mparams->tensor_buft_overrides;
+        if (overrides && overrides[0].pattern) {
+            if (std::string(overrides[0].pattern) == LLM_FFN_EXPS_REGEX) {
+                cpu_layers = n_layers;
+            } else {
+                while (overrides[cpu_layers].pattern) {
+                    GGML_ASSERT(overrides[cpu_layers].pattern == llm_ffn_block_regex(cpu_layers, LLM_FFN_EXPS_REGEX));
+                    ++cpu_layers;
+                }
+            }
+        }
+
+        common_device_memory_data_vec memory(2);
+        memory[0].free = (paths.front() == "no-room.gguf" ? 4096 : (paths.front() == "cmoe-only.gguf" ? 5120 : 7168))*mib;
+        memory[0].model = (512 + (n_layers - cpu_layers)*1024)*mib;
+        memory[0].context = 256*mib + cparams->moe_cache_size;
+        memory[1].moe_host_experts = cpu_layers*1024*mib;
+        memory[1].model = 128*mib + memory[1].moe_host_experts;
+        if (paths.front() == "tight.gguf" && cpu_layers == n_layers) {
+            memory[1].compute = 2048*mib;
+        }
+        return memory;
+    };
+
+    const auto fit = [&](const char * model, std::vector<std::string> extra) {
+        std::vector<std::string> argv = { "binary_name", "-m", model, "--moe-cache-fit", "-lm", "mmap", "-fitt", "64", "-ub", "256" };
+        argv.insert(argv.end(), extra.begin(), extra.end());
+        common_params params;
+        GGML_ASSERT(common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
+        common_moe_cache_fit(params, measure);
+        return params;
+    };
+
+    const auto partial = fit("model.gguf", {});
+    GGML_ASSERT(partial.moe_cache_size == 0);
+    for (int i = 0; i < 6; ++i) {
+        GGML_ASSERT(partial.tensor_buft_overrides[i].pattern != nullptr);
+        GGML_ASSERT(partial.tensor_buft_overrides[i].pattern == llm_ffn_block_regex(i, LLM_FFN_EXPS_REGEX));
+    }
+    GGML_ASSERT(partial.tensor_buft_overrides[6].pattern == nullptr);
+
+    const auto explicit_placement = fit("model.gguf", { "-cmoe", "--moe-cache-host-mib", "256" });
+    GGML_ASSERT(explicit_placement.tensor_buft_overrides[0].pattern != nullptr);
+    GGML_ASSERT(std::string(explicit_placement.tensor_buft_overrides[0].pattern) == LLM_FFN_EXPS_REGEX);
+    GGML_ASSERT(explicit_placement.moe_cache_host_size == 256*mib);
+    GGML_ASSERT(explicit_placement.moe_cache_size == 1784*mib);
+
+    const auto tight = fit("tight.gguf", {});
+    GGML_ASSERT(tight.moe_cache_size == 0);
+    GGML_ASSERT(tight.tensor_buft_overrides[5].pattern != nullptr);
+    GGML_ASSERT(tight.tensor_buft_overrides[5].pattern == llm_ffn_block_regex(5, LLM_FFN_EXPS_REGEX));
+    GGML_ASSERT(tight.tensor_buft_overrides[6].pattern == nullptr);
+
+    const auto cmoe_only = fit("cmoe-only.gguf", {});
+    GGML_ASSERT(cmoe_only.moe_cache_size == 0);
+    GGML_ASSERT(cmoe_only.tensor_buft_overrides[0].pattern != nullptr);
+    GGML_ASSERT(std::string(cmoe_only.tensor_buft_overrides[0].pattern) == LLM_FFN_EXPS_REGEX);
+    GGML_ASSERT(cmoe_only.tensor_buft_overrides[1].pattern == nullptr);
+
+    const auto no_room = fit("no-room.gguf", {});
+    GGML_ASSERT(no_room.moe_cache_size == 0);
+    GGML_ASSERT(no_room.tensor_buft_overrides[0].pattern == nullptr);
+
+    const auto discrete = fit("discrete.gguf", { "-cmoe", "--moe-cache-host-mib", "256" });
+    GGML_ASSERT(discrete.moe_cache_host_size == 256*mib);
+    GGML_ASSERT(discrete.moe_cache_size == 6264*mib);
+}
 
 static void test(void) {
     common_params params;
@@ -182,14 +297,6 @@ static void test(void) {
         }
     }
 
-    auto list_str_to_char = [](std::vector<std::string> & argv) -> std::vector<char *> {
-        std::vector<char *> res;
-        for (auto & arg : argv) {
-            res.push_back(const_cast<char *>(arg.data()));
-        }
-        return res;
-    };
-
     std::vector<std::string> argv;
 
     printf("test-arg-parser: test invalid usage\n\n");
@@ -284,7 +391,7 @@ static void test(void) {
     assert(params.model.path == "model_file.gguf");
 
     {
-        auto parse_shards = [&list_str_to_char](std::vector<std::string> args) {
+        auto parse_shards = [](std::vector<std::string> args) {
             common_params shard_params;
             args.insert(args.begin(), {"binary_name", "-m", "model_file.gguf"});
             assert(common_params_parse(args.size(), list_str_to_char(args).data(), shard_params, LLAMA_EXAMPLE_COMMON));
@@ -409,6 +516,8 @@ static void test(void) {
         assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), moe_cache_params, LLAMA_EXAMPLE_COMMON));
 #endif
     }
+
+    test_uma_moe_cache_fit();
 
     // multi-value args (CSV)
     argv = {"binary_name", "--lora", "file1.gguf,\"file2,2.gguf\",\"file3\"\"3\"\".gguf\",file4\".gguf"};

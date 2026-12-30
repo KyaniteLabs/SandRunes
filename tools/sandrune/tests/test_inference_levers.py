@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+from dataclasses import replace
 import io
 import json
 import os
@@ -664,7 +665,7 @@ class TestServeRecipesAndCli(unittest.TestCase):
                 self.assertIn("--engram", p_explicit.stdout)
                 self.assertIn(str(trusted), p_explicit.stdout)
                 self.assertNotIn("KYANITE_ENGRAM_PATH=", p_explicit.stdout)
-                # 5. Offloaded discrete-GPU MoE sets SANDRUNE_MOE_PREFETCH=1.
+                # 5. Expert offload alone does not configure a MoE cache.
                 moe_big = root / "BigMoE.gguf"
                 _write_gguf(moe_big, meta=MUSE_SERVE_META + [("muse_glimmer.expert_count", 4, 64)], tensors=[("blk.0.ffn_gate_exps.weight", (4096, 4096, 64), 12), ("output.weight", (4096, 65536), 14)])
                 hp = ac.HostProfile(device_id="rtx_test", label="RTX Test", total_ram_gib=32.0, vram_gib=4.0, is_uma=False, vendor="nvidia", bw_gbs=300.0)
@@ -672,7 +673,19 @@ class TestServeRecipesAndCli(unittest.TestCase):
                     self.assertEqual(ac._lookup_lossless_recipe_hints(moe_big, hp), {})
                     select.assert_not_called()
                 plan_moe = ac.autoconfig_serve(moe_big, host_profile=hp, safe_budget_override_gib=1.0, ctx=2048)
-                self.assertEqual(plan_moe["env"].get("SANDRUNE_MOE_PREFETCH"), "1")
+                self.assertNotIn("SANDRUNE_MOE_PREFETCH", plan_moe["env"])
+                hints = {"moe_cache_mib": 64, "moe_cache_cpu_share": 0.25}
+                with mock.patch.object(ac, "_lookup_lossless_recipe_hints", return_value=hints):
+                    full = ac.autoconfig_serve(moe_big, host_profile=hp, safe_budget_override_gib=4.0, ctx=2048)
+                    cached = ac.autoconfig_serve(moe_big, host_profile=hp, safe_budget_override_gib=1.0, ctx=2048)
+                    uma = ac.autoconfig_serve(moe_big, host_profile=replace(hp, is_uma=True), safe_budget_override_gib=1.0, ctx=2048)
+                for plan in (full, uma):
+                    self.assertNotIn("--moe-cache-mib", plan["argv"])
+                    self.assertNotIn("--moe-cache-cpu-share", plan["argv"])
+                    self.assertNotIn("SANDRUNE_MOE_PREFETCH", plan["env"])
+                self.assertIn("-cmoe", cached["argv"])
+                self.assertIn("--moe-cache-mib", cached["argv"])
+                self.assertEqual(cached["env"]["SANDRUNE_MOE_PREFETCH"], "1")
                 # 6. Explicit env=0 or --no-autoconfig suppresses auto-env cleanly.
                 p_opt = _ts.run_cli(["serve", str(self.model), "--alias", "zf", "--dry-run"], env={**clean_env, **env_base, "SANDRUNE_RESULT_CACHE": "0"})
                 self.assertNotIn("SANDRUNE_RESULT_CACHE=1", p_opt.stdout)
@@ -918,6 +931,8 @@ class TestQt02AndP0Fixes(unittest.TestCase):
         self.assertTrue(plan_m1["fits"] and plan_m1["moe_cache_plan"]["moe_cache_fit"])
         self.assertIn("--moe-cache-fit", plan_m1["recommended_flags"])
         self.assertIn("--load-mode", plan_m1["recommended_flags"])
+        self.assertGreater(plan_m1["moe_cache_plan"]["partial_ncmoe"], 0)
+        self.assertEqual(plan_m1["moe_cache_plan"]["est_device_cache_mib"], 0)
         self.assertTrue(plan_m1["speculative_plan"]["enabled"])
 
         rtx = anchors["rtx2060_maxq"]

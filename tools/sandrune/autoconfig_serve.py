@@ -50,6 +50,7 @@ VOCAB_CAP_FLOOR = 256
 _LM_HEAD_NAMES = frozenset({"output.weight", "lm_head.weight"})
 _BLK_RE = re.compile(r"^blk\.(\d+)\.")
 _EXPERT_RE = re.compile(r"(?:^|\.)ffn_(?:gate|up|down|gate_up)_exps\.")
+_ROUTED_EXPERT_CPU_OVERRIDE = r"\.ffn_(gate|up|down|gate_up)_exps\.=CPU"
 _FFN_RE = re.compile(r"(?:^|\.)ffn_(?:gate|up|down|gate_up)\.")
 _HYBRID_ARCHES = frozenset({
     "lfm2", "lfm2moe", "qwen35", "qwen35moe", "qwen4", "qwen4exp", "qwen4moe",
@@ -575,7 +576,7 @@ def plan_qt05_tensor_overrides(
 
     # First protect MoE shared/attention/embedding layers by offloading routed expert tensors to CPU.
     if geom["is_moe"] and geom["expert_gib"] > 0.0:
-        overrides.append(r"\.ffn_(gate|up|down|gate_up)_exps\.=CPU")
+        overrides.append(_ROUTED_EXPERT_CPU_OVERRIDE)
         offloaded_gib += float(geom["expert_gib"])
 
     # If still over budget, offload upper transformer blocks' FFN tensors while keeping attn/norms/embd on GPU.
@@ -1078,8 +1079,16 @@ def autoconfig_serve(
     policy_flags.extend(sidecar_draft["flags"])
     policy_flags.extend(sv11["flags"])
     recipe_hints = _lookup_lossless_recipe_hints(gp, host)
-    if geom.get("is_moe") and recipe_hints.get("moe_cache_mib") and "--moe-cache-mib" not in policy_flags:
-        policy_flags.extend(["--moe-cache-mib", str(recipe_hints["moe_cache_mib"])])
+    cache_mib = recipe_hints.get("moe_cache_mib", 0)
+    cache_configured = (
+        not is_cpu_only and not host.is_uma and cache_mib > 0
+        and _ROUTED_EXPERT_CPU_OVERRIDE in qt05["overrides"]
+        and qt05["est_gpu_gib"] + cache_mib / 1024 <= safe_budget
+    )
+    if cache_configured:
+        expert_override = policy_flags.index(_ROUTED_EXPERT_CPU_OVERRIDE)
+        policy_flags[expert_override - 1:expert_override + 1] = ["-cmoe"]
+        policy_flags.extend(["--moe-cache-mib", str(cache_mib)])
         if "moe_cache_cpu_share" in recipe_hints and "--moe-cache-cpu-share" not in policy_flags:
             policy_flags.extend(["--moe-cache-cpu-share", repr(recipe_hints["moe_cache_cpu_share"])])
     if (
@@ -1116,7 +1125,7 @@ def autoconfig_serve(
     # SANDRUNE_SELF_SPEC stays opt-in via --self-spec or SANDRUNE_SELF_SPEC=1:
     # default-on loop_draft slowed Dory 2.0-4B -3.4%..-15.8% decode and -30% prefill
     # on Pascal sm_61 and Intel Vulkan0 due to full prompt reset in ctx_dft.
-    if geom["is_moe"] and qt05.get("offload_needed") and not is_cpu_only:
+    if cache_configured:
         env["SANDRUNE_MOE_PREFETCH"] = "1"
     # KENG v1 integrity/geometry is not a binding to the target model checkpoint.
     # Never infer the sidecar from a sibling filename. The operator may explicitly
