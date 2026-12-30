@@ -760,6 +760,138 @@ class TestBenchRigorGate(unittest.TestCase):
         s["waived_surfaces"] = [{"tag": "fitq2", "reason": "skip"}]
         self._assert_fails(s, "UNEXERCISED_GIT_DIFF_SURFACE")
 
+    # ------------------------------------------------------------------ plan-only pre-spend manifest
+
+    def _make_plan_manifest(self, *, planned_pairs: int = N_PAIRS) -> dict:
+        s = _make_clean_suite()
+        s.pop("summary", None)
+        for cell in s["cells"]:
+            cell.pop("pairs", None)
+            cell.pop("comparisons", None)
+            cell.pop("roofline", None)
+            cell.pop("baseline_passed", None)
+            cell.pop("candidate_passed", None)
+            cell.pop("n_pairs", None)
+            cell["planned_pairs"] = planned_pairs
+            cell["n_ctx"] = cell.pop("ctx")
+            if cell.get("kind") == "task_arena":
+                cell["planned_metrics"] = list(brg.TASK_EFFICIENCY_METRICS)
+        return s
+
+    def test_plan_only_passes_on_skeleton_manifest_without_measured_arrays(self) -> None:
+        m = self._make_plan_manifest()
+        res_plan = brg.validate_suite(m, mode="release", plan_only=True)
+        self.assertTrue(res_plan["ok"], res_plan["errors"])
+        self.assertTrue(res_plan["plan_only"])
+        self.assertEqual(res_plan["n_cells"], 3)
+
+        # Full post-run validation must still fail on a skeleton manifest.
+        res_full = brg.validate_suite(m, mode="release", plan_only=False)
+        self.assertFalse(res_full["ok"])
+        self.assertIn("UNDERPOWERED_PAIRS", res_full["codes"])
+        self.assertIn("STAT_MISMATCH_OR_OVERCLAIM", res_full["codes"])
+
+    def test_plan_only_pr_mode_allows_6_pairs_and_rejects_fewer(self) -> None:
+        m6 = self._make_plan_manifest(planned_pairs=6)
+        res_pr = brg.validate_suite(m6, mode="pr", plan_only=True)
+        self.assertTrue(res_pr["ok"], res_pr["errors"])
+        self._assert_fails(m6, "UNDERPOWERED_PAIRS", mode="release", plan_only=True)
+
+        m5 = self._make_plan_manifest(planned_pairs=5)
+        self._assert_fails(m5, "UNDERPOWERED_PAIRS", mode="pr", plan_only=True)
+
+    def test_plan_only_enforces_arms_sha_collision_schedule_iso_config_and_leaks(self) -> None:
+        # Missing upstream_stock arm
+        m_no_up = self._make_plan_manifest()
+        del _cell(m_no_up, TG_CELL)["arms"]["upstream_stock"]
+        self._assert_fails(m_no_up, "MISSING_UPSTREAM_STOCK_ARM", mode="release", plan_only=True)
+
+        # SHA collision across arms within one cell
+        m_collide = self._make_plan_manifest()
+        _cell(m_collide, TG_CELL)["arms"]["candidate"]["sha"] = PRIOR_SHA
+        self._assert_fails(m_collide, "MIXED_BASELINE_SHAS", mode="release", plan_only=True)
+
+        # Non-ABCCBA schedule rejected in release and pr
+        m_sched = self._make_plan_manifest()
+        _cell(m_sched, TG_CELL)["schedule"] = "ABBA"
+        self._assert_fails(m_sched, "NON_COLD_INTERLEAVED", mode="release", plan_only=True)
+
+        # Missing backend fails iso-config check
+        m_iso = self._make_plan_manifest()
+        _cell(m_iso, TG_CELL)["backend"] = ""
+        self._assert_fails(m_iso, "NON_ISO_CONFIG", mode="release", plan_only=True)
+
+        # Leak scan still active in plan-only mode
+        m_leak = self._make_plan_manifest()
+        _cell(m_leak, TG_CELL)["note"] = "/" + "home" + "/" + "qu" + "incy" + "/models/x.gguf"
+        self._assert_fails(m_leak, "LEAK_DETECTED", mode="release", plan_only=True)
+
+    def test_plan_only_enforces_task_arena_and_git_diff_surface_with_real_repo(self) -> None:
+        import subprocess
+
+        # Missing task_arena cell rejected in release plan-only
+        m_no_ta = self._make_plan_manifest()
+        m_no_ta["cells"] = [c for c in m_no_ta["cells"] if c.get("kind") != "task_arena"]
+        self._assert_fails(m_no_ta, "MISSING_TASK_ARENA_CELLS", mode="release", plan_only=True)
+
+        # Missing planned task-efficiency metric rejected
+        m_bad_ta = self._make_plan_manifest()
+        _cell(m_bad_ta, TASK_CELL)["planned_metrics"] = ["sec_per_solved_task"]
+        self._assert_fails(m_bad_ta, "TASK_ARENA_CONTRACT", mode="release", plan_only=True)
+
+        # Real git repo diff surface coverage check in plan-only mode
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            def git(*args: str) -> str:
+                proc = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=True)
+                return proc.stdout.strip()
+
+            git("init")
+            git("config", "user.email", "test@example.invalid")
+            git("config", "user.name", "Test User")
+            (repo / "common").mkdir()
+            (repo / "common" / "speculative.cpp").write_text("// base\n", encoding="utf-8")
+            git("add", ".")
+            git("commit", "-m", "base")
+            prior = git("rev-parse", "HEAD")
+
+            (repo / "common" / "speculative.cpp").write_text("// changed\n", encoding="utf-8")
+            git("add", ".")
+            git("commit", "-m", "cand")
+            cand = git("rev-parse", "HEAD")
+
+            m = self._make_plan_manifest()
+            for cell in m["cells"]:
+                cell["arms"]["prior_release"]["sha"] = prior
+                cell["arms"]["candidate"]["sha"] = cand
+            res_fail = self._assert_fails(m, "UNEXERCISED_GIT_DIFF_SURFACE", mode="release", plan_only=True, git_repo=repo)
+            self.assertTrue(any("speculative" in e for e in res_fail["errors"]), res_fail["errors"])
+
+            _cell(m, TASK_CELL)["exercised_tags"].append("speculative")
+            res_ok = brg.validate_suite(m, mode="release", plan_only=True, git_repo=repo)
+            self.assertTrue(res_ok["ok"], res_ok["errors"])
+
+    def test_plan_only_cli_flag_and_json(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            manifest = Path(td) / "manifest.json"
+            manifest.write_text(json.dumps(self._make_plan_manifest()), encoding="utf-8")
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = brg.main([str(manifest), "--plan-only", "--json"])
+            self.assertEqual(rc, 0, buf.getvalue())
+            parsed = json.loads(buf.getvalue())
+            self.assertTrue(parsed["ok"])
+            self.assertTrue(parsed["plan_only"])
+
+            bad = self._make_plan_manifest(planned_pairs=4)
+            bad_path = Path(td) / "bad_manifest.json"
+            bad_path.write_text(json.dumps(bad), encoding="utf-8")
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc_bad = brg.main([str(bad_path), "--mode", "pr", "--plan-only"])
+            self.assertEqual(rc_bad, 1)
+            self.assertIn("UNDERPOWERED_PAIRS", buf.getvalue())
+
 
 class TestBenchRigorGateHelpers(unittest.TestCase):
     def test_paired_bootstrap_ci_is_deterministic_and_seed_sensitive(self) -> None:

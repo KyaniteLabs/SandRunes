@@ -105,13 +105,14 @@ except ImportError:  # direct script or PYTHONPATH=tools/sandrune execution
     import bench_ledger_validate as blv  # type: ignore[no-redef]
 
 SCHEMA = "sandrunes.rigor_suite.v1"
-MODES = ("release", "micro-ablation")
+MODES = ("release", "pr", "micro-ablation")
 ARMS = ("upstream_stock", "prior_release", "candidate")
 BASELINE_ARMS = ("upstream_stock", "prior_release")
 RELEASE_SCHEDULE = "ABCCBA"
 ABLATION_SCHEDULE = "ABBA"
 SCHEDULE_ARMS = {RELEASE_SCHEDULE: 3, ABLATION_SCHEDULE: 2}
 MIN_PAIRS = 12
+MIN_PAIRS_PR = 6
 MIN_TASKS = 12
 MIN_USABLE_CTX_TOKENS = 4096
 ALPHA = blv.ALPHA
@@ -348,28 +349,37 @@ def _check_arms(cell: dict[str, Any], cid: str, rep: _Report, release: bool) -> 
     elif "candidate" not in found or not any(b in found for b in BASELINE_ARMS):
         rep.add("MISSING_REQUIRED_ARM", cid, "micro-ablation cells require candidate plus one baseline arm")
     present: list[str] = []
+    arm_shas: list[tuple[str, str]] = []
     for arm in found:
         entry = arms_raw[arm]
         if not isinstance(entry, dict):
             rep.add("MISSING_REQUIRED_ARM", cid, f"arms.{arm}: must be an object with a sha")
             continue
         present.append(arm)
-        if not _is_sha(entry.get("sha")):
-            rep.add("MIXED_BASELINE_SHAS", cid, f"arms.{arm}.sha: must be a 7..40-char hex git SHA, got {entry.get('sha')!r}")
+        raw_sha = entry.get("sha")
+        if not _is_sha(raw_sha):
+            rep.add("MIXED_BASELINE_SHAS", cid, f"arms.{arm}.sha: must be a 7..40-char hex git SHA, got {raw_sha!r}")
+        else:
+            arm_shas.append((arm, str(raw_sha).strip().lower()))
+    for i in range(len(arm_shas)):
+        arm_a, sha_a = arm_shas[i]
+        for arm_b, sha_b in arm_shas[i + 1 :]:
+            if len(_sha_groups([sha_a, sha_b])) == 1:
+                rep.add("MIXED_BASELINE_SHAS", cid, f"arms.{arm_a}.sha and arms.{arm_b}.sha collide on the same commit ({sha_a})")
     return present
 
 
-def _check_iso_config(cell: dict[str, Any], cid: str, arms: list[str], rep: _Report) -> None:
+def _check_iso_config(cell: dict[str, Any], cid: str, arms: list[str], rep: _Report, *, plan_only: bool = False) -> None:
     if cell.get("iso_config") is not True:
         rep.add("NON_ISO_CONFIG", cid, f"iso_config must be true, got {cell.get('iso_config')!r}")
-    for key in ("model_path", "quant", "kv_type"):
+    for key in ("model_path", "quant", "kv_type", "backend"):
         val = cell.get(key)
         if not isinstance(val, str) or not val.strip():
             rep.add("NON_ISO_CONFIG", cid, f"{key}: must be a non-empty string shared by all arms")
     digest = cell.get("model_sha256")
     if not isinstance(digest, str) or _HEX64_RE.fullmatch(digest) is None:
         rep.add("NON_ISO_CONFIG", cid, "model_sha256: must be the 64-hex lowercase digest shared by all arms")
-    ctx = cell.get("ctx")
+    ctx = cell.get("ctx") if cell.get("ctx") is not None else (cell.get("n_ctx") if plan_only else None)
     if not _is_int(ctx) or ctx <= 0:
         rep.add("NON_ISO_CONFIG", cid, f"ctx: must be a positive int context window, got {ctx!r}")
     flags = cell.get("cli_flags")
@@ -396,15 +406,20 @@ def _check_iso_config(cell: dict[str, Any], cid: str, arms: list[str], rep: _Rep
             rep.add("NON_ISO_CONFIG", cid, f"args_by_arm.{arm}: missing for an executed arm")
 
 
-def _check_design(cell: dict[str, Any], cid: str, rep: _Report, release: bool) -> None:
-    if _positive_int(cell.get("n_pairs")) is None or int(cell["n_pairs"]) < MIN_PAIRS:
-        rep.add("UNDERPOWERED_PAIRS", cid, f"n_pairs must be an int >= {MIN_PAIRS}, got {cell.get('n_pairs')!r}")
+def _check_design(cell: dict[str, Any], cid: str, rep: _Report, mode: str, *, plan_only: bool = False) -> None:
+    min_pairs = MIN_PAIRS_PR if mode == "pr" else MIN_PAIRS
+    raw_pairs = cell.get("n_pairs")
+    if raw_pairs is None and plan_only:
+        raw_pairs = cell.get("planned_pairs")
+    if _positive_int(raw_pairs) is None or int(raw_pairs) < min_pairs:
+        field_name = "n_pairs/planned_pairs" if plan_only else "n_pairs"
+        rep.add("UNDERPOWERED_PAIRS", cid, f"{field_name} must be an int >= {min_pairs}, got {raw_pairs!r}")
     if cell.get("cold_launch_r1") is not True:
         rep.add("NON_COLD_INTERLEAVED", cid, f"cold_launch_r1 must be true (-r 1 separate process per run), got {cell.get('cold_launch_r1')!r}")
     schedule = str(cell.get("schedule") or "")
-    allowed = (RELEASE_SCHEDULE,) if release else (RELEASE_SCHEDULE, ABLATION_SCHEDULE)
+    allowed = (RELEASE_SCHEDULE,) if mode in ("release", "pr") else (RELEASE_SCHEDULE, ABLATION_SCHEDULE)
     if schedule not in allowed:
-        rep.add("NON_COLD_INTERLEAVED", cid, f"schedule must be {' or '.join(allowed)} in --mode {'release' if release else 'micro-ablation'}, got {schedule!r}")
+        rep.add("NON_COLD_INTERLEAVED", cid, f"schedule must be {' or '.join(allowed)} in --mode {mode}, got {schedule!r}")
         return
     arms_raw = cell.get("arms")
     n_arms = sum(1 for arm in ARMS if isinstance(arms_raw, dict) and arm in arms_raw)
@@ -418,7 +433,7 @@ def _check_quant(cell: dict[str, Any], cid: str, rep: _Report, allow_diagnostic_
         rep.add("IMPRACTICAL_WEIGHT_QUANT", cid, f"weight quant {quant} exceeds Q8_0; --allow-diagnostic-fp is for diagnostic runs only")
 
 
-def _check_task_arena(cell: dict[str, Any], cid: str, rep: _Report) -> bool:
+def _check_task_arena(cell: dict[str, Any], cid: str, rep: _Report, *, plan_only: bool = False) -> bool:
     """Task-arena contract; returns True when the cell is a 0 -> N pass rescue."""
     n_tasks = cell.get("n_tasks")
     if not _is_int(n_tasks):
@@ -428,6 +443,16 @@ def _check_task_arena(cell: dict[str, Any], cid: str, rep: _Report) -> bool:
     usable = cell.get("usable_ctx_tokens")
     if not _is_int(usable) or usable < MIN_USABLE_CTX_TOKENS:
         rep.add("TASK_ARENA_CONTRACT", cid, f"usable_ctx_tokens: must be an int >= {MIN_USABLE_CTX_TOKENS}, got {usable!r}")
+    if plan_only:
+        metrics = {str(c.get("metric") or "") for c in _comparisons(cell)}
+        for key in ("metrics", "planned_metrics"):
+            raw = cell.get(key)
+            if isinstance(raw, list):
+                metrics.update(str(m) for m in raw if isinstance(m, str) and m.strip())
+        for metric in TASK_EFFICIENCY_METRICS:
+            if metric not in metrics:
+                rep.add("TASK_ARENA_CONTRACT", cid, f"metrics/planned_metrics: missing primary task-efficiency endpoint {metric!r}")
+        return False
     passed: dict[str, int] = {}
     for key in ("baseline_passed", "candidate_passed"):
         val = cell.get(key)
@@ -774,6 +799,7 @@ def validate_suite(
     mode: str = "release",
     allow_diagnostic_fp: bool = False,
     git_repo: Path | None = None,
+    plan_only: bool = False,
 ) -> dict[str, Any]:
     """Validate a rigor suite (or inspect a legacy ledger) and return a structured report."""
     if mode not in MODES:
@@ -781,7 +807,7 @@ def validate_suite(
     rep = _Report()
     if not isinstance(data, dict):
         rep.add("SCHEMA_MISMATCH", "suite", "root JSON value must be an object")
-        return _summary(rep, mode, 0, allow_diagnostic_fp)
+        return _summary(rep, mode, 0, allow_diagnostic_fp, plan_only=plan_only)
     leaks: list[str] = []
     blv._scan_leaks(data, leaks)
     for msg in leaks:
@@ -792,6 +818,7 @@ def validate_suite(
     if not cells:
         rep.add("SCHEMA_MISMATCH", "suite", "no cells found (expected a top-level 'cells' list)")
     release = mode == "release"
+    require_three_arms = mode in ("release", "pr")
     summary = data.get("summary")
     hyps: list[_Hypothesis] = []
     shas: dict[str, list[tuple[str, str]]] = {arm: [] for arm in ARMS}
@@ -801,16 +828,18 @@ def validate_suite(
             rep.add("SCHEMA_MISMATCH", f"cells[{idx}]", "cell must be an object")
             continue
         cid = _cell_id(cell, idx)
-        arms = _check_arms(cell, cid, rep, release)
-        _check_iso_config(cell, cid, arms, rep)
-        _check_design(cell, cid, rep, release)
+        arms = _check_arms(cell, cid, rep, require_three_arms)
+        _check_iso_config(cell, cid, arms, rep, plan_only=plan_only)
+        _check_design(cell, cid, rep, mode, plan_only=plan_only)
         _check_quant(cell, cid, rep, allow_diagnostic_fp)
         rescue = False
         if str(cell.get("kind") or "") == TASK_ARENA_KIND:
-            rescue = _check_task_arena(cell, cid, rep)
-            _check_stratum(cell, cid, rescue, summary, rep)
-        _check_stats(cell, cid, arms, rep, hyps, waive_comparisons=rescue and cell.get("stratum") == RESCUE_STRATUM)
-        _check_roofline(cell, cid, arms, rep)
+            rescue = _check_task_arena(cell, cid, rep, plan_only=plan_only)
+            if not plan_only:
+                _check_stratum(cell, cid, rescue, summary, rep)
+        if not plan_only:
+            _check_stats(cell, cid, arms, rep, hyps, waive_comparisons=rescue and cell.get("stratum") == RESCUE_STRATUM)
+            _check_roofline(cell, cid, arms, rep)
         arms_raw = cell.get("arms")
         for arm in ARMS:
             entry = arms_raw.get(arm) if isinstance(arms_raw, dict) else None
@@ -821,7 +850,8 @@ def validate_suite(
                     key = (str(cell.get("platform") or ""), str(cell.get("backend") or ""))
                     upstream_by_platform.setdefault(key, []).append((cid, sha))
     _check_sha_consistency(shas, upstream_by_platform, rep)
-    _check_holm(hyps, rep, _positive_int(data.get("planned_holm_family_m")))
+    if not plan_only:
+        _check_holm(hyps, rep, _positive_int(data.get("planned_holm_family_m")))
     _check_claimed_changes(data, cells, rep, release)
     if release and cells and data.get("schema") == SCHEMA:
         if not any(isinstance(c, dict) and str(c.get("kind") or "") == TASK_ARENA_KIND for c in cells):
@@ -832,13 +862,14 @@ def validate_suite(
                 "solved_tasks_per_sec, and tokens_per_solved_task; pure tok/s llama-bench suites are rejected",
             )
     _check_git_diff_surfaces(data, cells, shas, rep, release, git_repo=git_repo)
-    return _summary(rep, mode, len(cells), allow_diagnostic_fp)
+    return _summary(rep, mode, len(cells), allow_diagnostic_fp, plan_only=plan_only)
 
 
-def _summary(rep: _Report, mode: str, n_cells: int, allow_diagnostic_fp: bool) -> dict[str, Any]:
+def _summary(rep: _Report, mode: str, n_cells: int, allow_diagnostic_fp: bool, *, plan_only: bool = False) -> dict[str, Any]:
     return {
         "ok": not rep.violations,
         "mode": mode,
+        "plan_only": plan_only,
         "allow_diagnostic_full_precision": allow_diagnostic_fp,
         "n_cells": n_cells,
         "n_violations": len(rep.violations),
@@ -851,7 +882,8 @@ def _summary(rep: _Report, mode: str, n_cells: int, allow_diagnostic_fp: bool) -
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Fail-closed SandRunes release benchmark rigor gate")
     ap.add_argument("suite_path", help="Path to a sandrunes.rigor_suite.v1 JSON or a legacy ledger JSON")
-    ap.add_argument("--mode", choices=MODES, default="release", help="release (default, 3-arm ABCCBA) or micro-ablation (ABBA allowed)")
+    ap.add_argument("--mode", choices=MODES, default="release", help="release (default, 3-arm ABCCBA), pr (3-arm ABCCBA, >=6 pairs), or micro-ablation (ABBA allowed)")
+    ap.add_argument("--plan-only", action="store_true", help="Pre-run manifest check: enforce structural, arm, schedule, iso-config, task_arena, and git-diff gates while skipping post-run stats")
     ap.add_argument("--allow-diagnostic-fp", action="store_true", help="Allow F16/BF16/F32 weight quants for diagnostic runs")
     ap.add_argument("--git-repo", type=Path, default=None, help="Repository path to mechanically verify git diff prior_release..candidate surface coverage")
     ap.add_argument("--json", action="store_true", help="Emit JSON report")
@@ -864,7 +896,13 @@ def main(argv: list[str] | None = None) -> int:
         print(f"FAIL: could not load {path}: {exc}", file=sys.stderr)
         return 1
 
-    res = validate_suite(data, mode=args.mode, allow_diagnostic_fp=args.allow_diagnostic_fp, git_repo=args.git_repo)
+    res = validate_suite(
+        data,
+        mode=args.mode,
+        allow_diagnostic_fp=args.allow_diagnostic_fp,
+        git_repo=args.git_repo,
+        plan_only=args.plan_only,
+    )
     if args.json:
         print(json.dumps(res, indent=2))
     else:
