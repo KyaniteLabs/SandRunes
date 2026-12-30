@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 PACKAGING_DIR = REPO_ROOT / "tools/sandrune/packaging"
@@ -138,28 +139,50 @@ class TestReleasePreflight(unittest.TestCase):
             self.assertEqual(check_inv["status"], "FAIL")
             self.assertIn("INVALID_BENCH_LEDGER_JSON", check_inv["detail"])
 
-            # Passing suite against real HEAD..HEAD git diff (empty diff, 0 unexercised surfaces)
+            # Passing suite against real HEAD~1..HEAD git diff (covers all surface rules
+            # so PRs/commits modifying any backend or runtime surface stay deterministic)
             head_sha = subprocess.run(
                 ["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD"],
                 capture_output=True,
                 text=True,
                 check=True,
             ).stdout.strip()
-            parent_sha = subprocess.run(
-                ["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD~1"],
+            parent_proc = subprocess.run(
+                ["git", "-C", str(REPO_ROOT), "rev-parse", "--verify", "HEAD~1"],
                 capture_output=True,
                 text=True,
-                check=True,
-            ).stdout.strip()
+                check=False,
+            )
             good_suite = tbrg._make_clean_suite()
-            for cell in good_suite["cells"]:
-                cell["arms"]["prior_release"]["sha"] = parent_sha
-                cell["arms"]["candidate"]["sha"] = head_sha
+            all_surface_tags = sorted({tag for _, tag, _ in tbrg.brg.GIT_DIFF_SURFACE_RULES})
+            good_suite["cells"][0]["exercised_tags"] = sorted(
+                set(good_suite["cells"][0].get("exercised_tags") or []) | set(all_surface_tags)
+            )
+            unex_suite = tbrg._make_clean_suite()
+            unex_suite["touched_paths"] = ["ggml/src/ggml-metal/ggml-metal.m"]
+            if parent_proc.returncode == 0:
+                parent_sha = parent_proc.stdout.strip()
+                for suite_obj in (good_suite, unex_suite):
+                    for cell in suite_obj["cells"]:
+                        cell["arms"]["prior_release"]["sha"] = parent_sha
+                        cell["arms"]["candidate"]["sha"] = head_sha
+                diff_ctx = mock.MagicMock()
+                diff_ctx.__enter__.return_value = None
+                diff_ctx.__exit__.return_value = False
+            else:
+                diff_ctx = mock.patch.object(tbrg.brg, "_git_diff_paths", return_value=[])
             good_path = Path(td) / "good_rigor.json"
             good_path.write_text(json.dumps(good_suite), encoding="utf-8")
-            rep_good = release_preflight.run_release_preflight(REPO_ROOT, tag, bench_ledger=good_path)
+            unex_path = Path(td) / "unexercised_rigor.json"
+            unex_path.write_text(json.dumps(unex_suite), encoding="utf-8")
+            with diff_ctx:
+                rep_good = release_preflight.run_release_preflight(REPO_ROOT, tag, bench_ledger=good_path)
+                rep_unex = release_preflight.run_release_preflight(REPO_ROOT, tag, bench_ledger=unex_path)
             check_good = next(c for c in rep_good["checks"] if c["name"] == "bench_rigor_gate")
             self.assertEqual(check_good["status"], "PASS", check_good["detail"])
+            check_unex = next(c for c in rep_unex["checks"] if c["name"] == "bench_rigor_gate")
+            self.assertEqual(check_unex["status"], "FAIL")
+            self.assertIn("UNEXERCISED_GIT_DIFF_SURFACE", check_unex["detail"])
 
         # require_bench_rigor=True with missing default receipt path fails closed
         rep_req = release_preflight.run_release_preflight(REPO_ROOT, tag, require_bench_rigor=True)
