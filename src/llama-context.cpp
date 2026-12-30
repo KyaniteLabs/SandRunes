@@ -4387,6 +4387,10 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         first = last + 1;
     }
 
+    if (lctx->moe_cache) {
+        lctx->moe_cache->flush_uploads(backend);
+    }
+
     return true;
 }
 
