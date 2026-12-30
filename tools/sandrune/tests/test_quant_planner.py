@@ -397,5 +397,89 @@ class TestQuantPlannerRejectionAndCli(unittest.TestCase):
             self.assertTrue(rm.returncode == 1 and "ERROR [INVALID_SPEC]" in rm.stderr)
 
 
+class TestSlimQTiedEmbeddingAdvisor(unittest.TestCase):
+    def test_slimq_large_vocab_q6k_to_q4k_exact_savings(self) -> None:
+        # Qwen3.5 / Qwen4 248,320 vocab, n_embd=2560, tied embeddings (Q6_K -> Q4_K)
+        vocab, n_embd = 248_320, 2560
+        expected_q6k = qp.dtype_nbytes(vocab * n_embd, "q6_k")
+        expected_q4k = qp.dtype_nbytes(vocab * n_embd, "q4_k")
+        expected_saved = expected_q6k - expected_q4k
+        # 248320 * (2560 / 256) * (210 - 144) = 248320 * 10 * 66 = 163,891,200 B (~0.1526 GiB)
+        self.assertEqual(expected_saved, 248_320 * 10 * (210 - 144))
+
+        total_model_bytes = 4 * 1024 ** 3
+        adv = qp.advise_slimq_tied_embedding(
+            vocab_size=vocab,
+            n_embd=n_embd,
+            total_model_bytes=total_model_bytes,
+            tied_embeddings=True,
+            current_dtype="q6_k",
+            target_dtype="q4_k",
+            bw_gbs=200.0,
+        )
+        self.assertEqual(adv["schema"], qp.SLIMQ_ADVISORY_SCHEMA)
+        self.assertTrue(adv["recommended"])
+        self.assertTrue(adv["keep_tied"])
+        self.assertFalse(adv["untie_embeddings"])
+        self.assertTrue(adv["row_block_aligned"])
+        self.assertEqual(adv["current_bytes"], expected_q6k)
+        self.assertEqual(adv["target_bytes"], expected_q4k)
+        self.assertEqual(adv["saved_bytes"], expected_saved)
+        self.assertAlmostEqual(adv["saved_gib"], expected_saved / qp.GIB, places=6)
+        self.assertAlmostEqual(adv["embd_reduction_pct"], 100.0 * (210 - 144) / 210, places=3)
+        self.assertAlmostEqual(adv["gguf_reduction_pct"], 100.0 * expected_saved / total_model_bytes, places=4)
+        self.assertEqual(adv["quantize_flags"], ["--token-embedding-type", "q4_k"])
+        self.assertGreater(adv["bandwidth_impact"]["lm_head_ms_saved_per_tok"], 0.0)
+
+        # Gemma 4 262,144 vocab, n_embd=3840
+        g4 = qp.advise_slimq_tied_embedding(vocab_size=262_144, n_embd=3840, tied_embeddings=True)
+        self.assertTrue(g4["recommended"])
+        self.assertEqual(g4["saved_bytes"], 262_144 * (3840 // 256) * (210 - 144))
+
+        # Below threshold (151,936 vocab) or untied -> not recommended
+        small = qp.advise_slimq_tied_embedding(vocab_size=151_936, n_embd=2560, tied_embeddings=True)
+        self.assertFalse(small["recommended"])
+        self.assertEqual(small["reason"], "below_vocab_threshold")
+        self.assertEqual(small["quantize_flags"], [])
+
+        untied = qp.advise_slimq_tied_embedding(vocab_size=248_320, n_embd=2560, tied_embeddings=False)
+        self.assertFalse(untied["recommended"])
+        self.assertEqual(untied["reason"], "untied_embeddings")
+
+    def test_plan_quant_attaches_slimq_advisory_for_tied_large_vocab(self) -> None:
+        spec = {
+            "schema": qp.QUANT_PLANNER_SCHEMA,
+            "quality_track": "default",
+            "device": "m1pro_hk_0x6f",
+            "tensors": [
+                {"name": "token_embd.weight", "shape": [512, 248_320], "dtype": "f16"},
+                {"name": "blk.0.attn_norm.weight", "shape": [512], "dtype": "f16"},
+                {"name": "blk.0.attn_q.weight", "shape": [512, 512], "dtype": "f16"},
+                {"name": "blk.0.ffn_gate.weight", "shape": [512, 1376], "dtype": "f16"},
+            ],
+        }
+        rec = qp.plan_quant(spec, max_model_gib=0.12)
+        adv = rec["slimq_advisory"]
+        self.assertIsNotNone(adv)
+        self.assertTrue(adv["recommended"])
+        self.assertTrue(adv["keep_tied"])
+        self.assertIn("SLIM-Q tied-embd advisory", qp.format_plan(rec))
+
+        # Untied or small-vocab plan leaves slimq_advisory as None
+        self.assertIsNone(qp.plan_quant(_dense_spec(), max_model_gib=0.011)["slimq_advisory"])
+
+    def test_slimq_advisory_fail_closed(self) -> None:
+        for fn in (
+            lambda: qp.advise_slimq_tied_embedding(vocab_size=0, n_embd=2560),
+            lambda: qp.advise_slimq_tied_embedding(vocab_size=248_320, n_embd=2560, tied_embeddings=1),  # type: ignore[arg-type]
+            lambda: qp.advise_slimq_tied_embedding(vocab_size=248_320, n_embd=2560, current_dtype="bogus"),
+            lambda: qp.advise_slimq_tied_embedding(vocab_size=248_320, n_embd=2560, total_model_bytes=1024),
+            lambda: qp.advise_slimq_tied_embedding(vocab_size=248_320, n_embd=2560, bw_gbs=math.nan),
+        ):
+            with self.assertRaises(qp.QuantPlanError) as ctx:
+                fn()
+            self.assertEqual(ctx.exception.code, "INVALID_SPEC")
+
+
 if __name__ == "__main__":
     unittest.main()

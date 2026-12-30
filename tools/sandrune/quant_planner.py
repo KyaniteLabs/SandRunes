@@ -35,6 +35,8 @@ import roofline_ceiling as rc  # noqa: E402
 atomic_write_json = _pb.atomic_write_json
 
 QUANT_PLANNER_SCHEMA = "sandrune.quant_planner_qt01.v1"
+SLIMQ_ADVISORY_SCHEMA = "sandrune.slimq_tied_embd_advisory.v1"
+SLIMQ_LARGE_VOCAB_THRESHOLD = 200_000
 PLANNER_ID = "qt01_greedy_marginal_kld_per_byte_v1"
 GIB = rc.GIB
 DEFAULT_DEVICE_ID = "m1pro_hk_0x6f"
@@ -799,6 +801,137 @@ def _class_summary(tensors: tuple[TensorInput, ...], indices: list[int]) -> list
     ]
 
 
+def advise_slimq_tied_embedding(
+    *,
+    vocab_size: int,
+    n_embd: int,
+    total_model_bytes: int | None = None,
+    tied_embeddings: bool = True,
+    current_dtype: str = "q6_k",
+    target_dtype: str = "q4_k",
+    bw_gbs: float | None = None,
+    vocab_threshold: int = SLIMQ_LARGE_VOCAB_THRESHOLD,
+) -> dict[str, Any]:
+    """SLIM-Q (arxiv:2612.46551) large-vocab tied-embedding Q6_K -> Q4_K advisor.
+
+    Quantifies exact GiB, percent GGUF, and per-token lm_head bandwidth savings
+    for large-vocabulary models (vocab_size >= 200000, e.g. Qwen3.5/Qwen4 248K,
+    Gemma 4 262K, SelfForge) while keeping input/output embeddings tied.
+    """
+    v_size = _positive_int(vocab_size, "vocab_size")
+    embd = _positive_int(n_embd, "n_embd")
+    v_thresh = _positive_int(vocab_threshold, "vocab_threshold")
+    if not isinstance(tied_embeddings, bool):
+        raise _inv(f"tied_embeddings must be a boolean (got {tied_embeddings!r})")
+    if not isinstance(current_dtype, str) or current_dtype not in DTYPE_GGML_TYPE:
+        raise _inv(f"current_dtype must be a known dtype (got {current_dtype!r})")
+    if not isinstance(target_dtype, str) or target_dtype not in DTYPE_GGML_TYPE:
+        raise _inv(f"target_dtype must be a known dtype (got {target_dtype!r})")
+
+    cur_qk, _ = _pb.GGML_TYPE_SPEC[DTYPE_GGML_TYPE[current_dtype]]
+    tgt_qk, _ = _pb.GGML_TYPE_SPEC[DTYPE_GGML_TYPE[target_dtype]]
+    row_block_aligned = (embd % cur_qk == 0) and (embd % tgt_qk == 0)
+
+    embd_params = embd * v_size
+    current_bytes = dtype_nbytes(embd_params, current_dtype)
+    target_bytes = dtype_nbytes(embd_params, target_dtype)
+
+    tot_bytes: int | None = None
+    if total_model_bytes is not None:
+        tot_bytes = _positive_int(total_model_bytes, "total_model_bytes")
+        if tot_bytes < current_bytes:
+            raise _inv(
+                f"total_model_bytes ({tot_bytes}) cannot be smaller than current embedding bytes ({current_bytes})"
+            )
+
+    bw: float | None = None
+    if bw_gbs is not None:
+        bw = _positive_float(bw_gbs, "bw_gbs")
+
+    saved_bytes = max(0, current_bytes - target_bytes)
+    saved_gib = saved_bytes / GIB
+    embd_reduction_pct = (100.0 * saved_bytes / current_bytes) if current_bytes > 0 else 0.0
+    gguf_reduction_pct = (100.0 * saved_bytes / tot_bytes) if tot_bytes is not None else None
+
+    if not tied_embeddings:
+        recommended = False
+        reason = "untied_embeddings"
+    elif v_size < v_thresh:
+        recommended = False
+        reason = "below_vocab_threshold"
+    elif target_bytes >= current_bytes:
+        recommended = False
+        reason = "no_byte_savings"
+    else:
+        recommended = True
+        reason = f"slimq_large_vocab_tied_{current_dtype}_to_{target_dtype}"
+
+    bw_impact: dict[str, Any] = {
+        "lm_head_read_mb_before": round(current_bytes / 1e6, 4),
+        "lm_head_read_mb_after": round(target_bytes / 1e6, 4),
+        "lm_head_read_saved_mb_per_tok": round(saved_bytes / 1e6, 4),
+        "bw_gbs": bw,
+        "lm_head_ms_before": round((current_bytes / 1e9) / bw * 1000.0, 4) if bw is not None else None,
+        "lm_head_ms_after": round((target_bytes / 1e9) / bw * 1000.0, 4) if bw is not None else None,
+        "lm_head_ms_saved_per_tok": round((saved_bytes / 1e9) / bw * 1000.0, 4) if bw is not None else None,
+    }
+
+    return {
+        "schema": SLIMQ_ADVISORY_SCHEMA,
+        "paper_ref": "arxiv:2612.46551",
+        "recommended": recommended,
+        "reason": reason,
+        "vocab_size": v_size,
+        "vocab_threshold": v_thresh,
+        "n_embd": embd,
+        "embd_params": embd_params,
+        "tied_embeddings": tied_embeddings,
+        "keep_tied": True,
+        "untie_embeddings": False,
+        "row_block_aligned": row_block_aligned,
+        "current_dtype": current_dtype,
+        "target_dtype": target_dtype,
+        "current_bytes": current_bytes,
+        "target_bytes": target_bytes,
+        "saved_bytes": saved_bytes,
+        "current_gib": round(current_bytes / GIB, 6),
+        "target_gib": round(target_bytes / GIB, 6),
+        "saved_gib": round(saved_gib, 6),
+        "embd_reduction_pct": round(embd_reduction_pct, 4),
+        "total_model_bytes": tot_bytes,
+        "gguf_reduction_pct": round(gguf_reduction_pct, 4) if gguf_reduction_pct is not None else None,
+        "bandwidth_impact": bw_impact,
+        "quantize_flags": ["--token-embedding-type", target_dtype] if recommended else [],
+    }
+
+
+def _maybe_slimq_advisory(
+    tensors: tuple[TensorInput, ...],
+    indices: list[int],
+    plan_bytes: int,
+    roof: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    has_output = any(t.tensor_class == "output" for t in tensors)
+    if has_output:
+        return None
+    for t, j in zip(tensors, indices):
+        if t.tensor_class == "token_embd" and len(t.shape) == 2:
+            n_embd, vocab = t.shape
+            if vocab >= SLIMQ_LARGE_VOCAB_THRESHOLD:
+                cur_dt = _effective_dtype(t, j)
+                bw = float(roof["bw_gbs"]) if roof is not None and roof.get("bw_gbs") else None
+                return advise_slimq_tied_embedding(
+                    vocab_size=vocab,
+                    n_embd=n_embd,
+                    total_model_bytes=plan_bytes,
+                    tied_embeddings=True,
+                    current_dtype=cur_dt,
+                    target_dtype="q4_k",
+                    bw_gbs=bw,
+                )
+    return None
+
+
 def plan_quant(
     spec: Any,
     *,
@@ -862,6 +995,7 @@ def plan_quant(
         for t, j in zip(tensors, indices)
     ]
     argv = build_quantize_argv(flags, tensors, indices)
+    slimq_advisory = _maybe_slimq_advisory(tensors, indices, plan_bytes, roof)
     return {
         "schema": QUANT_PLANNER_SCHEMA,
         "kind": "quant_plan_receipt",
@@ -907,6 +1041,7 @@ def plan_quant(
         "quantize_argv": argv,
         "quantize_command": shlex.join(argv),
         "roof": roof,
+        "slimq_advisory": slimq_advisory,
         "tensors": tensor_rows,
         "solver": {
             "method": "greedy_marginal_kld_per_byte",
@@ -936,6 +1071,14 @@ def format_plan(receipt: dict[str, Any]) -> str:
         lines.append(
             f"decode roof on {roof['device_label']}: {roof['baseline_decode_tps']:.2f} -> {roof['plan_decode_tps']:.2f} t/s "
             f"({roof['delta_tps']:+.2f}, {roof['speedup']:.2f}x) at ctx {roof['ctx']}, {roof['kv_type']} KV"
+        )
+    slimq = receipt.get("slimq_advisory")
+    if slimq and slimq.get("recommended"):
+        gguf_pct = f" ({slimq['gguf_reduction_pct']:.2f}% GGUF)" if slimq.get("gguf_reduction_pct") is not None else ""
+        lines.append(
+            f"SLIM-Q tied-embd advisory (vocab {slimq['vocab_size']}): "
+            f"{slimq['current_dtype']} -> {slimq['target_dtype']} saves {slimq['saved_gib']:.4f} GiB{gguf_pct} "
+            f"and {slimq['bandwidth_impact']['lm_head_read_saved_mb_per_tok']:.2f} MB/tok (keep tied)"
         )
     lines.append("per class:")
     lines.extend(

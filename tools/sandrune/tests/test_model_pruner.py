@@ -182,5 +182,140 @@ class TestJsonAndCli(unittest.TestCase):
             self.assertTrue(rd.stderr.startswith("ERROR: ") and "regular file" in rd.stderr)
 
 
+class TestSlimQVocabPruning(unittest.TestCase):
+    # Mini BPE merge DAG:
+    # Base atoms: 0..5 ("a","b","c","d","e","f"), special: 6, CJK atom: 7..8
+    # Merges:
+    #   (0, 1) -> 9  ("ab")
+    #   (9, 2) -> 10 ("abc")
+    #   (3, 4) -> 11 ("de")
+    #   (10, 11) -> 12 ("abcde")
+    #   (7, 8) -> 13 (CJK merged token)
+    MERGES = [
+        (0, 1, 9),
+        (9, 2, 10),
+        (3, 4, 11),
+        (10, 11, 12),
+        (7, 8, 13),
+    ]
+
+    def test_bpe_closure_transitive_and_mutation_rejection(self):
+        # Keeping only deep merged token 12 must transitively pull in {0, 1, 2, 3, 4, 9, 10, 11, 12}
+        res = mp.compute_bpe_closure(self.MERGES, [12], required_token_ids=[6], vocab_size=14)
+        self.assertTrue(res["closure_valid"])
+        self.assertEqual(res["closed_token_ids"], [0, 1, 2, 3, 4, 6, 9, 10, 11, 12])
+        self.assertEqual(res["closure_added_ids"], [0, 1, 2, 3, 4, 9, 10, 11])
+        self.assertEqual(res["kept_merges"], [[0, 1, 9], [9, 2, 10], [3, 4, 11], [10, 11, 12]])
+        self.assertNotIn(13, res["closed_token_ids"])
+
+        # Remapped merges stay strictly valid and closed in compact 0..K-1 ID space
+        remapped_check = mp.validate_bpe_closure(
+            res["remapped_merges"],
+            list(range(len(res["closed_token_ids"]))),
+            vocab_size=len(res["closed_token_ids"]),
+            strict=True,
+        )
+        self.assertTrue(remapped_check["valid"])
+        self.assertEqual(remapped_check["checked_merges"], 4)
+
+        # Mutation test: removing ANY constituent merge parent from closed_token_ids MUST fail validation
+        for parent in (0, 1, 2, 3, 4, 9, 10, 11):
+            mutated = [tid for tid in res["closed_token_ids"] if tid != parent]
+            report = mp.validate_bpe_closure(self.MERGES, mutated, vocab_size=14, strict=False)
+            self.assertFalse(report["valid"], f"removing constituent parent {parent} should fail closure")
+            self.assertTrue(any(parent in v["missing_parents"] for v in report["violations"]))
+            with self.assertRaisesRegex(mp.PruneError, "BPE closure violated"):
+                mp.validate_bpe_closure(self.MERGES, mutated, vocab_size=14, strict=True)
+
+        # Mapping form of merges is also accepted
+        mapping_res = mp.compute_bpe_closure({m: (l, r) for l, r, m in self.MERGES}, [10], vocab_size=14)
+        self.assertEqual(mapping_res["closed_token_ids"], [0, 1, 2, 9, 10])
+
+    def test_script_selection_and_zero_dequant_row_splicing(self):
+        vocab = ["a", "b", "c", "d", "e", "f", "<|endoftext|>", "\u4e2d", "\u6587", "ab", "abc", "de", "abcde", "\u4e2d\u6587"]
+        latin_ids = mp.select_tokens_by_script(vocab, allowed_scripts=("latin", "ascii", "common"))
+        self.assertNotIn(7, latin_ids)
+        self.assertNotIn(8, latin_ids)
+        self.assertNotIn(13, latin_ids)
+        self.assertIn(6, latin_ids)
+
+        # Zero-dequant raw-block row splicing for Q4_K (QK=256, blk_bytes=144) with n_embd=512 (2 blocks/row = 288 B/row)
+        n_embd, n_vocab = 512, 14
+        row_nbytes = (n_embd // 256) * 144
+        raw = b"".join(bytes([(tid * 17 + b) % 256 for b in range(row_nbytes)]) for tid in range(n_vocab))
+        plan = mp.plan_vocab_pruning(
+            merges=self.MERGES,
+            keep_token_ids=[12],
+            required_token_ids=[6],
+            n_embd=n_embd,
+            n_vocab=n_vocab,
+            ggml_type="q4_k",
+            tied_embeddings=True,
+        )
+        self.assertEqual(plan["schema"], mp.VOCAB_PRUNE_SCHEMA)
+        self.assertTrue(plan["lossless_bpe_closure"])
+        self.assertEqual(plan["splicing"]["pruned_vocab"], 10)
+        self.assertEqual(plan["splicing"]["saved_total_bytes"], 4 * row_nbytes)
+        self.assertTrue(plan["splicing"]["zero_dequant_eligible"])
+
+        spliced = mp.splice_quantized_rows(
+            raw,
+            n_embd=n_embd,
+            n_vocab=n_vocab,
+            kept_token_ids=plan["closure"]["kept_token_ids"],
+            ggml_type="q4_k",
+        )
+        self.assertEqual(len(spliced), 10 * row_nbytes)
+        for new_idx, old_id in enumerate(plan["closure"]["kept_token_ids"]):
+            expected_row = raw[old_id * row_nbytes:(old_id + 1) * row_nbytes]
+            actual_row = spliced[new_idx * row_nbytes:(new_idx + 1) * row_nbytes]
+            self.assertEqual(actual_row, expected_row)
+
+        # Untied embeddings slice both token_embd.weight and output.weight
+        untied = mp.plan_vocab_row_splicing(
+            n_embd=512,
+            n_vocab=14,
+            kept_token_ids=[0, 1, 2, 6],
+            ggml_type="q4_k",
+            tied_embeddings=False,
+            output_ggml_type="q6_k",
+        )
+        self.assertEqual([t["name"] for t in untied["tensors"]], ["token_embd.weight", "output.weight"])
+        self.assertEqual(untied["saved_total_bytes"], 10 * (2 * 144 + 2 * 210))
+
+        # CLI roundtrip for vocab pruning
+        rv = _cli(json.dumps({
+            "merges": self.MERGES,
+            "keep_token_ids": [12],
+            "required_token_ids": [6],
+            "n_embd": 512,
+            "n_vocab": 14,
+            "ggml_type": "q4_k",
+        }), ["--json"])
+        self.assertEqual(rv.returncode, 0, rv.stderr)
+        pv = json.loads(rv.stdout)
+        self.assertEqual(pv["closure"]["kept_token_ids"], [0, 1, 2, 3, 4, 6, 9, 10, 11, 12])
+
+    def test_vocab_pruning_fail_closed_validation(self):
+        for fn in (
+            # Non-block-aligned n_embd for Q4_K (QK=256)
+            lambda: mp.plan_vocab_row_splicing(n_embd=300, n_vocab=10, kept_token_ids=[0, 1], ggml_type="q4_k"),
+            # Cycle in BPE merge graph
+            lambda: mp.compute_bpe_closure([(0, 1, 2), (2, 3, 0)], [2]),
+            # Self-merge
+            lambda: mp.compute_bpe_closure([(0, 1, 0)], [0]),
+            # Conflicting merge parents
+            lambda: mp.compute_bpe_closure([(0, 1, 2), (3, 4, 2)], [2]),
+            # Out-of-range token ID
+            lambda: mp.compute_bpe_closure([(0, 1, 2)], [99], vocab_size=10),
+            # Wrong raw_tensor byte length
+            lambda: mp.splice_quantized_rows(b"\x00" * 16, n_embd=256, n_vocab=4, kept_token_ids=[0, 1], ggml_type="q4_k"),
+            # Duplicate kept_token_ids
+            lambda: mp.plan_vocab_row_splicing(n_embd=256, n_vocab=4, kept_token_ids=[0, 0], ggml_type="q4_k"),
+        ):
+            with self.assertRaises(mp.PruneError):
+                fn()
+
+
 if __name__ == "__main__":
     unittest.main()
