@@ -1609,6 +1609,18 @@ def _select_kloop_adaptive_plan(features: dict, v3_q: int, loop_path: Path):
         raise SystemExit(f"ERROR: --kloop-adaptive selection failed for {loop_path.name}: {exc}") from exc
 
 
+def _cache_sched_doctor_state() -> str:
+    """SV-02 SANDRUNE_CACHE_SCHED as llama-server will see it (singular wins over the plural alias, mirroring _normalize_sr_env)."""
+    probe = {k: os.environ[k] for k in ("SANDRUNE_CACHE_SCHED", "SANDRUNES_CACHE_SCHED") if k in os.environ}
+    _normalize_sr_env(probe)
+    raw = probe.get("SANDRUNE_CACHE_SCHED")
+    if raw is None:
+        return "off (SV-02 cache-aware slot scheduling; opt in with `sandrunes serve --cache-sched`)"
+    if raw in ("0", "1"):
+        return f"SANDRUNE_CACHE_SCHED={raw} ({'on' if raw == '1' else 'off'})"
+    return f"INVALID SANDRUNE_CACHE_SCHED={raw!r} (strict '0'/'1' parser; llama-server fails closed)"
+
+
 def cmd_doctor(args):
     dev_sel = validate_device_arg(getattr(args, "device", "auto"))
     mem, smc = get_mem_info_gib(), get_macsmc_telemetry()
@@ -1659,6 +1671,7 @@ def cmd_doctor(args):
     ac_str = "YES" if smc["ac_online"] is True else ("NO" if smc["ac_online"] is False else "n/a")
     print(f"Power / Thermal : AC={ac_str} | sys={sys_w} | {'heatpipe' if is_apple else 'gpu'}={hp_w} | fans={smc['fan_rpms']} RPM (src={smc['source']})")
     print(f"Pipeline Cache  : {valid_caches} file(s), {cache_kb:.1f} KiB in {cache_dir}")
+    print(f"Cache Sched     : {_cache_sched_doctor_state()}")
     print("Vulkan Levers:")
     print(f"  VK_KHR_push_descriptor               : {'YES' + (' (active)' if is_apple else ' (supported)') if vk['push_descriptor'] else 'NO'}")
     print(f"  VK_KHR_shader_integer_dot_product    : {'YES (DP4A MMVQ active)' if vk['int_dot'] else 'NO'}")
