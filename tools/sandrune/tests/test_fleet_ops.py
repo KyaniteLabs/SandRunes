@@ -8,6 +8,7 @@ import io
 import json
 import os
 import pathlib
+import subprocess
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -115,6 +116,142 @@ class TestFleetOps(unittest.TestCase):
             with self.assertRaises(SystemExit) as ctx_l:
                 fleet_ops.load_topology(non_obj)
             self.assertIn("must be a JSON object", str(ctx_l.exception))
+
+    def test_parse_ccache_size_gib(self) -> None:
+        self.assertAlmostEqual(fleet_ops._parse_ccache_size_gib("4Gi"), 4.0, places=4)
+        self.assertAlmostEqual(fleet_ops._parse_ccache_size_gib("5.0G"), 5.0 * 1000**3 / 1024**3, places=4)
+        self.assertAlmostEqual(fleet_ops._parse_ccache_size_gib("2048MiB"), 2.0, places=4)
+        self.assertEqual(fleet_ops._parse_ccache_size_gib("0"), float("inf"))
+        self.assertIsNone(fleet_ops._parse_ccache_size_gib("bogus"))
+        self.assertIsNone(fleet_ops._parse_ccache_size_gib("4X"))
+
+    def test_build_doctor_health_and_remediation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            cfg = root / "config"
+            cfg.mkdir()
+            cc_dir = cfg / "ccache"
+            cc_dir.mkdir()
+            cc_conf = cc_dir / "ccache.conf"
+            cc_conf.write_text("max_size = 5.0Gi\nhash_dir = false\n", encoding="utf-8")
+
+            ok_rep = fleet_ops.check_local_build_health(
+                config_dir=cfg,
+                min_ccache_gib=4.0,
+                ccache_conf=cc_conf,
+                use_ccache_cli=False,
+            )
+            self.assertTrue(ok_rep["ok"], ok_rep)
+            self.assertEqual(ok_rep["failures"], [])
+
+            bad_uid_rep = fleet_ops.check_local_build_health(
+                config_dir=cfg,
+                min_ccache_gib=4.0,
+                ccache_conf=cc_conf,
+                uid=os.getuid() + 1,
+                use_ccache_cli=False,
+            )
+            self.assertFalse(bad_uid_rep["ok"])
+            self.assertTrue(any("chown" in r for r in bad_uid_rep["remediation"]))
+
+            cc_conf.write_text("max_size = 1.0Gi\nhash_dir = true\n", encoding="utf-8")
+            bad_cc = fleet_ops.check_local_build_health(
+                config_dir=cfg,
+                min_ccache_gib=4.0,
+                ccache_conf=cc_conf,
+                use_ccache_cli=False,
+            )
+            self.assertFalse(bad_cc["ok"])
+            self.assertTrue(any("max_size=4Gi" in r for r in bad_cc["remediation"]))
+            self.assertTrue(any("hash_dir=false" in r for r in bad_cc["remediation"]))
+
+            missing_rep = fleet_ops.check_local_build_health(
+                config_dir=root / "does_not_exist",
+                min_ccache_gib=4.0,
+                ccache_conf=cc_conf,
+                use_ccache_cli=False,
+            )
+            self.assertFalse(missing_rep["ok"])
+            self.assertTrue(any("mkdir -p" in r for r in missing_rep["remediation"]))
+
+            with self.assertRaises(SystemExit):
+                fleet_ops.cmd_build_doctor(argparse.Namespace(local=False, min_ccache_gib=4.0, json=True))
+
+    def test_stack_check_zero_checkout_conflicts_and_waves(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = pathlib.Path(td) / "repo"
+            repo.mkdir()
+
+            def git(*args: str) -> None:
+                subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True)
+
+            git("init", "-b", "main")
+            git("config", "user.email", "test@example.com")
+            git("config", "user.name", "Test User")
+            (repo / "a.txt").write_text("line1\n", encoding="utf-8")
+            (repo / "b.txt").write_text("base\n", encoding="utf-8")
+            git("add", ".")
+            git("commit", "-m", "base")
+
+            git("checkout", "-b", "v1.2/branch-a")
+            (repo / "a.txt").write_text("change-a\n", encoding="utf-8")
+            git("commit", "-am", "branch a")
+
+            git("checkout", "-b", "v1.2/branch-b", "main")
+            (repo / "a.txt").write_text("change-b\n", encoding="utf-8")
+            git("commit", "-am", "branch b")
+
+            git("checkout", "-b", "v1.2/branch-c", "main")
+            (repo / "b.txt").write_text("change-c\n", encoding="utf-8")
+            git("commit", "-am", "branch c")
+
+            git("checkout", "main")
+            discovered = fleet_ops.discover_branches_with_prefix(repo, "refs/heads/v1.2/")
+            self.assertEqual(
+                discovered,
+                ["refs/heads/v1.2/branch-a", "refs/heads/v1.2/branch-b", "refs/heads/v1.2/branch-c"],
+            )
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc_fail = fleet_ops.cmd_stack_check(
+                    argparse.Namespace(
+                        repo=str(repo),
+                        base="main",
+                        branches=None,
+                        prefix="refs/heads/v1.2/",
+                        report_only=False,
+                        json=True,
+                    )
+                )
+            pl = json.loads(buf.getvalue())
+            self.assertEqual(rc_fail, 1)
+            self.assertFalse(pl["ok"])
+            self.assertEqual(len(pl["conflicts"]), 1)
+            self.assertEqual(pl["conflicts"][0]["files"], ["a.txt"])
+            self.assertEqual(len(pl["waves"]), 2)
+            self.assertIn("refs/heads/v1.2/branch-a", pl["waves"][0])
+            self.assertIn("refs/heads/v1.2/branch-c", pl["waves"][0])
+            self.assertEqual(pl["waves"][1], ["refs/heads/v1.2/branch-b"])
+
+            buf_ro = io.StringIO()
+            with redirect_stdout(buf_ro):
+                rc_ro = fleet_ops.cmd_stack_check(
+                    argparse.Namespace(
+                        repo=str(repo),
+                        base="main",
+                        branches=["v1.2/branch-a", "v1.2/branch-b"],
+                        prefix=None,
+                        report_only=True,
+                        json=False,
+                    )
+                )
+            self.assertEqual(rc_ro, 0)
+            self.assertIn("CONFLICT:", buf_ro.getvalue())
+            self.assertIn("WAVE 1:", buf_ro.getvalue())
+
+            # Working tree must remain untouched on main
+            self.assertEqual((repo / "a.txt").read_text(encoding="utf-8"), "line1\n")
 
 
 if __name__ == "__main__":

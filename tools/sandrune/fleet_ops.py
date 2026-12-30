@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pure-stdlib fleet operations guardrail CLI: census, parity, check-route, and safe-rm.
+"""Pure-stdlib fleet operations guardrail CLI: census, parity, check-route, safe-rm, build-doctor, stack-check.
 
 Reads host topology from JSON (default: ~/.config/sandrune/fleet_topology.json) so public
 repository code carries zero private hostnames, IPs, or usernames.
@@ -12,8 +12,11 @@ import concurrent.futures
 import hashlib
 import ipaddress
 import json
+import os
 import pathlib
+import re
 import shlex
+import shutil
 import subprocess
 import sys
 from typing import Any
@@ -321,6 +324,325 @@ def cmd_bounded_cmd(args: argparse.Namespace) -> int:
     return int(res.returncode)
 
 
+_CCACHE_SIZE_RE = re.compile(r"^\s*([0-9]+(?:\.[0-9]+)?)\s*([a-zA-Z]*)\s*$")
+
+
+def _parse_ccache_size_gib(raw: str) -> float | None:
+    """Parse a ccache max_size string (e.g. '5.0G', '10Gi', '512M', '0') into GiB.
+
+    Returns float('inf') for 0 (ccache unlimited), or None if unparseable.
+    """
+    m = _CCACHE_SIZE_RE.match(raw)
+    if not m:
+        return None
+    val = float(m.group(1))
+    unit = m.group(2).lower()
+    if val == 0.0:
+        return float("inf")
+    scale_bytes = {
+        "": 1.0,
+        "b": 1.0,
+        "k": 1000.0,
+        "kb": 1000.0,
+        "ki": 1024.0,
+        "kib": 1024.0,
+        "m": 1000.0**2,
+        "mb": 1000.0**2,
+        "mi": 1024.0**2,
+        "mib": 1024.0**2,
+        "g": 1000.0**3,
+        "gb": 1000.0**3,
+        "gi": 1024.0**3,
+        "gib": 1024.0**3,
+        "t": 1000.0**4,
+        "tb": 1000.0**4,
+        "ti": 1024.0**4,
+        "tib": 1024.0**4,
+    }
+    factor = scale_bytes.get(unit)
+    if factor is None:
+        return None
+    return (val * factor) / float(1024**3)
+
+
+def _read_ccache_conf(path: pathlib.Path) -> dict[str, str]:
+    out: dict[str, str] = {}
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return out
+    for line in text.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#") or "=" not in s:
+            continue
+        k, v = s.split("=", 1)
+        out[k.strip().lower()] = v.strip()
+    return out
+
+
+def _probe_ccache_config(
+    config_dir: pathlib.Path,
+    *,
+    ccache_conf: pathlib.Path | None = None,
+    use_ccache_cli: bool = True,
+) -> tuple[dict[str, str], str]:
+    """Return (config_map, source) for max_size and hash_dir."""
+    cfg: dict[str, str] = {}
+    if use_ccache_cli and shutil.which("ccache"):
+        sources: list[str] = []
+        for key in ("max_size", "hash_dir"):
+            try:
+                res = subprocess.run(
+                    ["ccache", "--get-config", key],
+                    text=True,
+                    capture_output=True,
+                    timeout=5,
+                    check=False,
+                )
+            except (OSError, subprocess.SubprocessError):
+                break
+            if res.returncode == 0 and res.stdout.strip():
+                cfg[key] = res.stdout.strip()
+                sources.append(key)
+        if len(sources) == 2:
+            return cfg, "ccache-cli"
+
+    candidates: list[pathlib.Path] = []
+    if ccache_conf is not None:
+        candidates.append(ccache_conf)
+    else:
+        env_conf = os.environ.get("CCACHE_CONFIGPATH")
+        if env_conf:
+            candidates.append(pathlib.Path(env_conf))
+        env_dir = os.environ.get("CCACHE_DIR")
+        if env_dir:
+            candidates.append(pathlib.Path(env_dir) / "ccache.conf")
+        candidates.append(config_dir / "ccache" / "ccache.conf")
+        candidates.append(pathlib.Path.home() / ".ccache" / "ccache.conf")
+
+    for cand in candidates:
+        if cand.is_file():
+            parsed = _read_ccache_conf(cand)
+            for key in ("max_size", "hash_dir"):
+                if key not in cfg and key in parsed:
+                    cfg[key] = parsed[key]
+            if "max_size" in cfg and "hash_dir" in cfg:
+                return cfg, f"file:{cand}"
+    return cfg, "fallback" if cfg else "missing"
+
+
+def check_local_build_health(
+    config_dir: pathlib.Path | None = None,
+    min_ccache_gib: float = 4.0,
+    *,
+    ccache_conf: pathlib.Path | None = None,
+    uid: int | None = None,
+    use_ccache_cli: bool = True,
+) -> dict[str, Any]:
+    """Inspect local XDG config dir ownership/writability and ccache config."""
+    if config_dir is None:
+        xdg = os.environ.get("XDG_CONFIG_HOME")
+        config_dir = pathlib.Path(xdg) if xdg else pathlib.Path.home() / ".config"
+    my_uid = os.getuid() if uid is None else uid
+    my_gid = os.getgid()
+
+    failures: list[str] = []
+    remediation: list[str] = []
+    checks: dict[str, Any] = {}
+
+    if not config_dir.exists():
+        failures.append(f"config dir missing: {config_dir}")
+        remediation.append(f"mkdir -p {shlex.quote(str(config_dir))}")
+        checks["config_dir"] = {"ok": False, "path": str(config_dir), "exists": False}
+    else:
+        st = config_dir.stat()
+        owned = st.st_uid == my_uid
+        writable = os.access(config_dir, os.W_OK | os.X_OK)
+        cfg_ok = owned and writable
+        checks["config_dir"] = {
+            "ok": cfg_ok,
+            "path": str(config_dir),
+            "exists": True,
+            "uid": st.st_uid,
+            "expected_uid": my_uid,
+            "writable": writable,
+        }
+        if not owned:
+            failures.append(f"config dir {config_dir} owned by uid {st.st_uid}, expected {my_uid}")
+            remediation.append(f"sudo chown -R {my_uid}:{my_gid} {shlex.quote(str(config_dir))}")
+        if not writable:
+            failures.append(f"config dir {config_dir} is not writable/traversable by current user")
+            remediation.append(f"chmod u+rwx {shlex.quote(str(config_dir))}")
+
+    cc_cfg, cc_src = _probe_ccache_config(
+        config_dir,
+        ccache_conf=ccache_conf,
+        use_ccache_cli=use_ccache_cli,
+    )
+    raw_max = cc_cfg.get("max_size", "")
+    parsed_gib = _parse_ccache_size_gib(raw_max) if raw_max else None
+    raw_hash_dir = cc_cfg.get("hash_dir", "").strip().lower()
+
+    size_ok = parsed_gib is not None and parsed_gib >= min_ccache_gib
+    hash_dir_ok = raw_hash_dir == "false"
+
+    rec_gib = max(1, int(min_ccache_gib) if float(min_ccache_gib).is_integer() else int(min_ccache_gib) + 1)
+    if not size_ok:
+        failures.append(
+            f"ccache max_size ({raw_max or 'unset'}) is below required {min_ccache_gib:g} GiB (source: {cc_src})"
+        )
+        remediation.append(f"ccache --set-config max_size={rec_gib}Gi")
+    if not hash_dir_ok:
+        failures.append(
+            f"ccache hash_dir ({raw_hash_dir or 'unset'}) must be false (source: {cc_src})"
+        )
+        remediation.append("ccache --set-config hash_dir=false")
+
+    checks["ccache"] = {
+        "ok": size_ok and hash_dir_ok,
+        "source": cc_src,
+        "max_size_raw": raw_max or None,
+        "max_size_gib": None if parsed_gib is None else ("unlimited" if parsed_gib == float("inf") else round(parsed_gib, 3)),
+        "min_ccache_gib": min_ccache_gib,
+        "hash_dir": raw_hash_dir or None,
+    }
+
+    return {
+        "ok": len(failures) == 0,
+        "checks": checks,
+        "failures": failures,
+        "remediation": remediation,
+    }
+
+
+def cmd_build_doctor(args: argparse.Namespace) -> int:
+    if not args.local:
+        raise SystemExit("ERROR: build-doctor requires --local")
+    if args.min_ccache_gib <= 0:
+        raise SystemExit("ERROR: --min-ccache-gib must be positive")
+    report = check_local_build_health(min_ccache_gib=args.min_ccache_gib)
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        for f in report["failures"]:
+            print(f"FAIL: {f}")
+        for r in report["remediation"]:
+            print(f"FIX: {r}")
+        print(f"BUILD_DOCTOR={'PASS' if report['ok'] else 'FAIL'}")
+    return 0 if report["ok"] else 1
+
+
+def _git_run(repo: pathlib.Path, args: list[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", "-C", str(repo), *args],
+        text=True,
+        capture_output=True,
+        timeout=30,
+        check=False,
+    )
+
+
+def discover_branches_with_prefix(repo: pathlib.Path, prefix: str) -> list[str]:
+    res = _git_run(repo, ["for-each-ref", "--format=%(refname)", prefix])
+    if res.returncode != 0:
+        raise SystemExit(f"ERROR: git for-each-ref failed for prefix {prefix!r}: {res.stderr.strip()}")
+    return [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
+
+
+def check_pairwise_merge(repo: pathlib.Path, base: str, ref_a: str, ref_b: str) -> dict[str, Any]:
+    """Run a zero-checkout in-memory 3-way merge via git merge-tree --write-tree."""
+    mb_res = _git_run(repo, ["merge-base", ref_a, ref_b])
+    if mb_res.returncode != 0 or not mb_res.stdout.strip():
+        mb_res = _git_run(repo, ["merge-base", base, ref_a])
+    if mb_res.returncode != 0 or not mb_res.stdout.strip():
+        raise SystemExit(
+            f"ERROR: could not compute merge-base for {ref_a} and {ref_b}: {mb_res.stderr.strip()}"
+        )
+    mb = mb_res.stdout.strip()
+    mt_res = _git_run(repo, ["merge-tree", "--write-tree", "--name-only", f"--merge-base={mb}", ref_a, ref_b])
+    if mt_res.returncode == 0:
+        return {"branch_a": ref_a, "branch_b": ref_b, "merge_base": mb, "conflict": False, "files": []}
+    if mt_res.returncode == 1:
+        lines = mt_res.stdout.splitlines()
+        files: list[str] = []
+        for ln in lines[1:]:
+            if not ln.strip():
+                break
+            files.append(ln.strip())
+        return {"branch_a": ref_a, "branch_b": ref_b, "merge_base": mb, "conflict": True, "files": files}
+    raise SystemExit(
+        f"ERROR: git merge-tree failed for {ref_a} vs {ref_b}: {(mt_res.stderr or mt_res.stdout).strip()}"
+    )
+
+
+def compute_merge_waves(branches: list[str], conflicts: list[dict[str, Any]]) -> list[list[str]]:
+    """Group branches into conflict-free sequential merge waves using greedy coloring."""
+    adj: dict[str, set[str]] = {b: set() for b in branches}
+    for c in conflicts:
+        a, b = c["branch_a"], c["branch_b"]
+        if a in adj and b in adj:
+            adj[a].add(b)
+            adj[b].add(a)
+    waves: list[list[str]] = []
+    for branch in branches:
+        placed = False
+        for wave in waves:
+            if not any(other in adj[branch] for other in wave):
+                wave.append(branch)
+                placed = True
+                break
+        if not placed:
+            waves.append([branch])
+    return waves
+
+
+def run_stack_check(repo: pathlib.Path, base: str, branches: list[str]) -> dict[str, Any]:
+    conflicts: list[dict[str, Any]] = []
+    for i in range(len(branches)):
+        for j in range(i + 1, len(branches)):
+            res = check_pairwise_merge(repo, base, branches[i], branches[j])
+            if res["conflict"]:
+                conflicts.append(res)
+    waves = compute_merge_waves(branches, conflicts)
+    return {
+        "ok": len(conflicts) == 0,
+        "base": base,
+        "branches": branches,
+        "conflicts": conflicts,
+        "waves": waves,
+    }
+
+
+def cmd_stack_check(args: argparse.Namespace) -> int:
+    repo = pathlib.Path(args.repo).resolve()
+    branches: list[str] = []
+    seen: set[str] = set()
+    for ref in list(args.branches or []):
+        if ref not in seen:
+            branches.append(ref)
+            seen.add(ref)
+    if args.prefix:
+        for ref in discover_branches_with_prefix(repo, args.prefix):
+            if ref not in seen:
+                branches.append(ref)
+                seen.add(ref)
+    if not branches:
+        raise SystemExit("ERROR: stack-check requires --branches <ref>... or --prefix <ref-prefix>")
+    report = run_stack_check(repo, args.base, branches)
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        for c in report["conflicts"]:
+            fstr = ", ".join(c["files"]) if c["files"] else "(unknown files)"
+            print(f"CONFLICT: {c['branch_a']} <-> {c['branch_b']} [{fstr}]")
+        for idx, wave in enumerate(report["waves"], 1):
+            print(f"WAVE {idx}: {', '.join(wave)}")
+        print(f"STACK_CHECK={'PASS' if report['ok'] else 'FAIL'} ({len(report['conflicts'])} conflict pair(s))")
+    if report["ok"] or args.report_only:
+        return 0
+    return 1
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="SandRunes fleet operations guardrail CLI")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -352,6 +674,21 @@ def main() -> int:
     p_s.add_argument("--dst", required=True)
     p_s.add_argument("--scan-root", action="append", help="Directory to scan for symlinks targeting --src")
     p_s.set_defaults(func=cmd_safe_rm)
+
+    p_d = sub.add_parser("build-doctor", help="Check local config dir ownership/writability and ccache config")
+    p_d.add_argument("--local", action="store_true", help="Inspect the local machine directly without a topology file")
+    p_d.add_argument("--min-ccache-gib", type=float, default=4.0, help="Minimum ccache max_size in GiB (default: 4.0)")
+    p_d.add_argument("--json", action="store_true")
+    p_d.set_defaults(func=cmd_build_doctor)
+
+    p_k = sub.add_parser("stack-check", help="Zero-checkout pairwise branch conflict check via git merge-tree")
+    p_k.add_argument("--base", default="origin/main", help="Base ref for merge-base fallback (default: origin/main)")
+    p_k.add_argument("--branches", nargs="+", help="Explicit branch/ref list to check pairwise")
+    p_k.add_argument("--prefix", help="Discover refs matching this prefix (e.g. refs/remotes/origin/v1.2/)")
+    p_k.add_argument("--repo", default=".", help="Git repository path (default: .)")
+    p_k.add_argument("--report-only", action="store_true", help="Always exit 0 even when conflicts are found")
+    p_k.add_argument("--json", action="store_true")
+    p_k.set_defaults(func=cmd_stack_check)
 
     args = ap.parse_args()
     return args.func(args)
