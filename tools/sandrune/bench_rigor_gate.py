@@ -53,9 +53,17 @@ Violation codes (each fails closed with rc=1):
 ``UNEXERCISED_CLAIMED_CHANGE``
     a ``claimed_changes[].required_tags`` set is not covered by any executed
     cell's ``exercised_tags`` (or ``claimed_changes`` is empty in release mode).
+``MISSING_TASK_ARENA_CELLS``
+    a ``--mode release`` suite contains zero ``kind == "task_arena"`` cells
+    (pure ``llama-bench`` ``tok/s`` proxy suites cannot pass release verification).
+``UNEXERCISED_GIT_DIFF_SURFACE``
+    runtime files modified in ``prior_release..candidate`` (from ``touched_paths``
+    or ``--git-repo``) map to a subsystem tag that zero executed cells exercise
+    and no explicit ``waived_surfaces`` entry documents.
 ``TASK_ARENA_CONTRACT``
     a task-arena cell lacks ``usable_ctx_tokens >= 4096``, pass counts, or the
-    ``sec_per_solved_task`` / ``tokens_per_solved_task`` endpoints.
+    ``sec_per_solved_task`` / ``solved_tasks_per_sec`` / ``tokens_per_solved_task``
+    endpoints.
 ``SCHEMA_MISMATCH``
     the document is not a ``sandrunes.rigor_suite.v1`` suite (legacy inspection).
 ``LEAK_DETECTED``
@@ -84,6 +92,7 @@ import math
 import random
 import re
 import statistics
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -115,8 +124,31 @@ STRATA = ("iso_passing_speedup", "correctness_rescue")
 RESCUE_STRATUM = "correctness_rescue"
 SPEEDUP_STRATUM = "iso_passing_speedup"
 TASK_ARENA_KIND = "task_arena"
-TASK_EFFICIENCY_METRICS = ("sec_per_solved_task", "tokens_per_solved_task")
+TASK_EFFICIENCY_METRICS = ("sec_per_solved_task", "solved_tasks_per_sec", "tokens_per_solved_task")
 OVERCLAIM_VERDICTS = ("WIN", "REGRESSION")
+
+GIT_DIFF_SURFACE_RULES: tuple[tuple[re.Pattern[str], str, str], ...] = (
+    (re.compile(r"^(common/speculative|src/models/dflash|tools/server/server-spec)"), "speculative", "speculative decoding / DFlash"),
+    (re.compile(r"^src/llama-grammar"), "grammar_schema", "constrained grammar / VocabTrie / GramMaskCache"),
+    (re.compile(r"^(src/llama-moe-cache|common/fit)"), "moe_cache_fit", "MoE host/VRAM cache and fitter"),
+    (re.compile(r"^ggml/.*fitq2"), "fitq2", "FITQ 2.0 quantized decode"),
+    (re.compile(r"^tools/sandrune/m3_geom_kv/"), "geom_kv", "M3 geometric KV compression"),
+    (re.compile(r"^ggml/src/ggml-vulkan/"), "vulkan", "Vulkan backend"),
+    (re.compile(r"^ggml/src/ggml-metal/"), "metal", "Metal backend"),
+    (re.compile(r"^ggml/src/ggml-cuda/"), "cuda", "CUDA backend"),
+    (re.compile(r"^ggml/src/ggml-cpu/arch/x86/"), "cpu_x86", "x86 AVX2/AVX-512 CPU kernels"),
+    (re.compile(r"^ggml/src/ggml-cpu/arch/arm/"), "cpu_arm", "ARM64 NEON/I8MM CPU kernels"),
+    (re.compile(r"^src/models/(llada|dream|rnd1)"), "dllm", "diffusion text dLLM"),
+    (re.compile(r"^tools/mtmd/models/(music|yue2|drama3|snake-vae)"), "music_gen", "music generation"),
+    (
+        re.compile(
+            r"^(src/models/(kokoro|qwen3tts|pockettts|zonos3|moshi)|"
+            r"tools/mtmd/models/(parakeet|voxtral|chatterbox|fish-s2|voxcpm2|vibevoice|nemotron-omni|mimo-audio))"
+        ),
+        "audio_speech",
+        "audio/speech/omni",
+    ),
+)
 ROOFLINE_FIELDS = (
     "active_bytes_per_tok",
     "pin_peak_gbs",
@@ -615,6 +647,102 @@ def _check_sha_consistency(
         report("upstream_stock", f"the {platform or '?'}/{backend or '?'}", entries)
 
 
+def _required_surfaces_from_paths(paths: list[str]) -> dict[str, tuple[str, list[str]]]:
+    """Map touched repository paths to required ``exercised_tags`` -> (label, sample_paths)."""
+    required: dict[str, tuple[str, list[str]]] = {}
+    for raw_p in paths:
+        norm = str(raw_p).strip().lstrip("./")
+        if not norm:
+            continue
+        for pat, tag, label in GIT_DIFF_SURFACE_RULES:
+            if pat.search(norm):
+                if tag not in required:
+                    required[tag] = (label, [norm])
+                elif len(required[tag][1]) < 3 and norm not in required[tag][1]:
+                    required[tag][1].append(norm)
+    return required
+
+
+def _git_diff_paths(git_repo: Path, prior_sha: str, cand_sha: str) -> list[str]:
+    proc = subprocess.run(
+        ["git", "-C", str(git_repo), "diff", "--name-only", f"{prior_sha}..{cand_sha}"],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError((proc.stderr or proc.stdout or f"git diff exit {proc.returncode}").strip())
+    return [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+
+
+def _check_git_diff_surfaces(
+    data: dict[str, Any],
+    cells: list[Any],
+    shas: dict[str, list[tuple[str, str]]],
+    rep: _Report,
+    release: bool,
+    *,
+    git_repo: Path | None,
+) -> None:
+    paths: list[str] = []
+    raw_touched = data.get("touched_paths")
+    if raw_touched is not None:
+        if not isinstance(raw_touched, list) or not all(isinstance(p, str) for p in raw_touched):
+            rep.add("UNEXERCISED_GIT_DIFF_SURFACE", "suite", "touched_paths: must be a list of repository-relative file paths")
+            return
+        paths.extend(raw_touched)
+    if git_repo is not None:
+        prior_groups = _sha_groups([sha for _, sha in shas["prior_release"]])
+        cand_groups = _sha_groups([sha for _, sha in shas["candidate"]])
+        if len(prior_groups) == 1 and len(cand_groups) == 1:
+            prior_sha = max(prior_groups[0], key=len)
+            cand_sha = max(cand_groups[0], key=len)
+            try:
+                paths.extend(_git_diff_paths(git_repo, prior_sha, cand_sha))
+            except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
+                rep.add("UNEXERCISED_GIT_DIFF_SURFACE", "suite", f"git diff {prior_sha}..{cand_sha} failed in {git_repo}: {exc}")
+                return
+        elif release:
+            rep.add("UNEXERCISED_GIT_DIFF_SURFACE", "suite", "cannot resolve unique prior_release..candidate git range for surface check")
+            return
+    if not paths:
+        return
+
+    waived: set[str] = set()
+    raw_waivers = data.get("waived_surfaces")
+    if raw_waivers is not None:
+        if not isinstance(raw_waivers, list):
+            rep.add("UNEXERCISED_GIT_DIFF_SURFACE", "suite", "waived_surfaces: must be a list of {tag, reason} objects")
+        else:
+            for idx, entry in enumerate(raw_waivers):
+                scope = f"waived_surfaces[{idx}]"
+                if not isinstance(entry, dict):
+                    rep.add("UNEXERCISED_GIT_DIFF_SURFACE", scope, "waiver must be an object {tag, reason}")
+                    continue
+                tag = str(entry.get("tag") or "").strip()
+                reason = str(entry.get("reason") or "").strip()
+                if not tag or len(reason) < 12:
+                    rep.add("UNEXERCISED_GIT_DIFF_SURFACE", scope, "waiver requires non-empty 'tag' and 'reason' (>= 12 chars)")
+                    continue
+                waived.add(tag)
+
+    exercised_all = {
+        str(t)
+        for cell in cells
+        if isinstance(cell, dict) and isinstance(cell.get("exercised_tags"), list)
+        for t in (cell.get("exercised_tags") or [])
+    }
+    for tag, (label, sample_files) in sorted(_required_surfaces_from_paths(paths).items()):
+        if tag not in exercised_all and tag not in waived:
+            rep.add(
+                "UNEXERCISED_GIT_DIFF_SURFACE",
+                f"surface:{tag}",
+                f"modified {label} ({', '.join(sample_files)}) is not exercised by any cell's exercised_tags",
+            )
+
+
 def _check_claimed_changes(data: dict[str, Any], cells: list[Any], rep: _Report, release: bool) -> None:
     claimed = data.get("claimed_changes")
     if not isinstance(claimed, list) or not claimed:
@@ -640,7 +768,13 @@ def _check_claimed_changes(data: dict[str, Any], cells: list[Any], rep: _Report,
             rep.add("UNEXERCISED_CLAIMED_CHANGE", label, f"no executed cell has exercised_tags covering {sorted(required)}")
 
 
-def validate_suite(data: Any, *, mode: str = "release", allow_diagnostic_fp: bool = False) -> dict[str, Any]:
+def validate_suite(
+    data: Any,
+    *,
+    mode: str = "release",
+    allow_diagnostic_fp: bool = False,
+    git_repo: Path | None = None,
+) -> dict[str, Any]:
     """Validate a rigor suite (or inspect a legacy ledger) and return a structured report."""
     if mode not in MODES:
         raise ValueError(f"mode must be one of {MODES}, got {mode!r}")
@@ -689,6 +823,15 @@ def validate_suite(data: Any, *, mode: str = "release", allow_diagnostic_fp: boo
     _check_sha_consistency(shas, upstream_by_platform, rep)
     _check_holm(hyps, rep, _positive_int(data.get("planned_holm_family_m")))
     _check_claimed_changes(data, cells, rep, release)
+    if release and cells and data.get("schema") == SCHEMA:
+        if not any(isinstance(c, dict) and str(c.get("kind") or "") == TASK_ARENA_KIND for c in cells):
+            rep.add(
+                "MISSING_TASK_ARENA_CELLS",
+                "suite",
+                "release suites must include at least one kind='task_arena' cell measuring sec_per_solved_task, "
+                "solved_tasks_per_sec, and tokens_per_solved_task; pure tok/s llama-bench suites are rejected",
+            )
+    _check_git_diff_surfaces(data, cells, shas, rep, release, git_repo=git_repo)
     return _summary(rep, mode, len(cells), allow_diagnostic_fp)
 
 
@@ -710,6 +853,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("suite_path", help="Path to a sandrunes.rigor_suite.v1 JSON or a legacy ledger JSON")
     ap.add_argument("--mode", choices=MODES, default="release", help="release (default, 3-arm ABCCBA) or micro-ablation (ABBA allowed)")
     ap.add_argument("--allow-diagnostic-fp", action="store_true", help="Allow F16/BF16/F32 weight quants for diagnostic runs")
+    ap.add_argument("--git-repo", type=Path, default=None, help="Repository path to mechanically verify git diff prior_release..candidate surface coverage")
     ap.add_argument("--json", action="store_true", help="Emit JSON report")
     args = ap.parse_args(argv)
 
@@ -720,7 +864,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"FAIL: could not load {path}: {exc}", file=sys.stderr)
         return 1
 
-    res = validate_suite(data, mode=args.mode, allow_diagnostic_fp=args.allow_diagnostic_fp)
+    res = validate_suite(data, mode=args.mode, allow_diagnostic_fp=args.allow_diagnostic_fp, git_repo=args.git_repo)
     if args.json:
         print(json.dumps(res, indent=2))
     else:

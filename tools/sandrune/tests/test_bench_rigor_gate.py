@@ -127,6 +127,10 @@ def _make_task_cell(
 ) -> dict:
     up_tps, prior_tps = _levels(19.0, 0.05), _levels(18.6, 0.05)
     up_sec, prior_sec = _levels(120.0, 0.5), _levels(118.0, 0.5)
+    cand_sec = [u * 0.90 for u in up_sec]
+    up_rate = [1.0 / s for s in up_sec]
+    prior_rate = [1.0 / s for s in prior_sec]
+    cand_rate = [1.0 / s for s in cand_sec]
     up_tok, prior_tok = _levels(900.0, 1.0), _levels(905.0, 1.0)
     alternating = [1.01 if i % 2 else 0.99 for i in range(N_PAIRS)]
     cell = _base_cell(cell_id, kind="task_arena", task="task_arena", platform="apple_m1_pro", backend="vulkan", tags=["vulkan", "honeykrisp", "task_arena"])
@@ -135,11 +139,22 @@ def _make_task_cell(
     cell["baseline_passed"] = baseline_passed
     cell["candidate_passed"] = candidate_passed
     cell["pairs"] = {
-        "upstream_stock": {"tg_tps": up_tps, "sec_per_solved_task": up_sec, "tokens_per_solved_task": up_tok},
-        "prior_release": {"tg_tps": prior_tps, "sec_per_solved_task": prior_sec, "tokens_per_solved_task": prior_tok},
+        "upstream_stock": {
+            "tg_tps": up_tps,
+            "sec_per_solved_task": up_sec,
+            "solved_tasks_per_sec": up_rate,
+            "tokens_per_solved_task": up_tok,
+        },
+        "prior_release": {
+            "tg_tps": prior_tps,
+            "sec_per_solved_task": prior_sec,
+            "solved_tasks_per_sec": prior_rate,
+            "tokens_per_solved_task": prior_tok,
+        },
         "candidate": {
             "tg_tps": [u * 1.08 for u in up_tps],
-            "sec_per_solved_task": [u * 0.90 for u in up_sec],
+            "sec_per_solved_task": cand_sec,
+            "solved_tasks_per_sec": cand_rate,
             "tokens_per_solved_task": [u * r for u, r in zip(up_tok, alternating)],
         },
     }
@@ -148,6 +163,8 @@ def _make_task_cell(
         _comparison("prior_release", "tg_tps"),
         _comparison("upstream_stock", "sec_per_solved_task", higher_is_better=False),
         _comparison("prior_release", "sec_per_solved_task", higher_is_better=False),
+        _comparison("upstream_stock", "solved_tasks_per_sec", higher_is_better=True),
+        _comparison("prior_release", "solved_tasks_per_sec", higher_is_better=True),
         _comparison("upstream_stock", "tokens_per_solved_task", higher_is_better=False),
         _comparison("prior_release", "tokens_per_solved_task", higher_is_better=False),
     ]
@@ -467,7 +484,7 @@ class TestBenchRigorGate(unittest.TestCase):
         overclaims = [v for v in res["violations"] if v["code"] == "STAT_OVERCLAIM"]
         self.assertEqual(
             {v["scope"] for v in overclaims},
-            {f"{TASK_CELL}#c{i} (tokens_per_solved_task vs {arm})" for i, arm in ((4, "upstream_stock"), (5, "prior_release"))},
+            {f"{TASK_CELL}#c{i} (tokens_per_solved_task vs {arm})" for i, arm in ((6, "upstream_stock"), (7, "prior_release"))},
         )
         for scope in {v["scope"] for v in overclaims}:
             messages = [v["message"] for v in overclaims if v["scope"] == scope]
@@ -581,6 +598,9 @@ class TestBenchRigorGate(unittest.TestCase):
             "candidate_passed_over_n_tasks": lambda cell: cell.__setitem__("candidate_passed", 13),
             "sec_endpoint_missing": lambda cell: cell.__setitem__(
                 "comparisons", [c for c in cell["comparisons"] if c["metric"] != "sec_per_solved_task"]
+            ),
+            "rate_endpoint_missing": lambda cell: cell.__setitem__(
+                "comparisons", [c for c in cell["comparisons"] if c["metric"] != "solved_tasks_per_sec"]
             ),
             "tok_endpoint_missing": lambda cell: cell.__setitem__(
                 "comparisons", [c for c in cell["comparisons"] if c["metric"] != "tokens_per_solved_task"]
@@ -706,6 +726,39 @@ class TestBenchRigorGate(unittest.TestCase):
             self.assertIn(code, res["codes"], res["errors"])
         self._assert_code_count(res, "UNEXERCISED_CLAIMED_CHANGE", 3)
         self._assert_code_count(res, "UNSTRATIFIED_CORRECTNESS_RESCUE", 2)
+
+    def test_release_rejects_pure_tok_per_sec_suite_without_task_arena(self) -> None:
+        s = _make_clean_suite()
+        s["cells"] = [c for c in s["cells"] if c.get("kind") != "task_arena"]
+        s["summary"]["iso_passing_speedup"]["cell_ids"] = [c["cell_id"] for c in s["cells"]]
+        _finalize(s)
+        res = self._assert_fails(s, "MISSING_TASK_ARENA_CELLS")
+        self._assert_code_count(res, "MISSING_TASK_ARENA_CELLS", 1)
+        # Micro-ablation mode still permits targeted kernel-only microbenchmarks
+        s_ab = _to_two_arm(copy.deepcopy(s))
+        _finalize(s_ab)
+        self.assertTrue(brg.validate_suite(s_ab, mode="micro-ablation")["ok"])
+
+    def test_git_diff_surface_rejects_unexercised_touched_subsystems(self) -> None:
+        s = _make_clean_suite()
+        s["touched_paths"] = [
+            "ggml/src/ggml-vulkan/ggml-vulkan.cpp",
+            "common/speculative.cpp",
+            "src/llama-grammar.cpp",
+            "ggml/src/ggml-fitq2.c",
+        ]
+        res = self._assert_fails(s, "UNEXERCISED_GIT_DIFF_SURFACE")
+        # vulkan is exercised; speculative, grammar_schema, and fitq2 are not
+        self._assert_code_count(res, "UNEXERCISED_GIT_DIFF_SURFACE", 3)
+
+        # Exercising speculative + grammar_schema and explicitly waiving fitq2 passes cleanly
+        _cell(s, TASK_CELL)["exercised_tags"].extend(["speculative", "grammar_schema"])
+        s["waived_surfaces"] = [{"tag": "fitq2", "reason": "Timed in separate CUDA sm_75 micro-ablation receipt"}]
+        self.assertTrue(brg.validate_suite(s)["ok"])
+
+        # Short/empty waiver reason fails closed
+        s["waived_surfaces"] = [{"tag": "fitq2", "reason": "skip"}]
+        self._assert_fails(s, "UNEXERCISED_GIT_DIFF_SURFACE")
 
 
 class TestBenchRigorGateHelpers(unittest.TestCase):
