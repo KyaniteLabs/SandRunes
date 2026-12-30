@@ -132,6 +132,7 @@ def strict_json_loads(raw: str) -> Any:
     _pb.reject_control_chars(raw, "JSON input", allow_newline=True)
     if not raw.isascii():
         raise ValueError("JSON input must be strictly ASCII")
+    _pb.check_json_nesting_depth(raw)
     try:
         return json.loads(raw, parse_constant=_pb.reject_json_constant, parse_float=_strict_parse_float, object_pairs_hook=_pb.reject_duplicate_json_keys)
     except (json.JSONDecodeError, RecursionError) as exc:

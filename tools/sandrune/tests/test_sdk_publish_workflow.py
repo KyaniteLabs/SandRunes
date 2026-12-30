@@ -9,7 +9,10 @@ import tomllib
 import unittest
 from pathlib import Path
 
-import yaml
+try:
+    import yaml
+except ImportError:
+    yaml = None  # type: ignore[assignment]
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 WORKFLOW_PATH = REPO_ROOT / ".github/workflows/sandrune-sdk-publish.yml"
@@ -42,6 +45,7 @@ def _pkgbuild_base_version() -> str:
 
 
 class TestSdkPublishWorkflow(unittest.TestCase):
+    @unittest.skipIf(yaml is None, "PyYAML not installed")
     def test_workflow_yaml_triggers_and_dry_run_default(self) -> None:
         raw, wf = _load_workflow()
         self.assertTrue(raw.strip())
@@ -64,6 +68,7 @@ class TestSdkPublishWorkflow(unittest.TestCase):
         self.assertEqual(publish_input.get("type"), "boolean")
         self.assertIs(publish_input.get("default"), False)
 
+    @unittest.skipIf(yaml is None, "PyYAML not installed")
     def test_least_privilege_permissions_concurrency_and_sha_pinning(self) -> None:
         raw, wf = _load_workflow()
         self.assertEqual(wf.get("permissions"), {"contents": "read"})
@@ -95,6 +100,7 @@ class TestSdkPublishWorkflow(unittest.TestCase):
             self.assertIn("inputs.publish == true", job_if)
             self.assertIn("refs/tags/v", job_if)
 
+    @unittest.skipIf(yaml is None, "PyYAML not installed")
     def test_validation_steps_cover_dry_run_pack_tests_and_python_build(self) -> None:
         _raw, wf = _load_workflow()
         ts_runs = "\n".join(str(s.get("run", "")) for s in wf["jobs"]["validate-typescript"]["steps"])
@@ -106,6 +112,7 @@ class TestSdkPublishWorkflow(unittest.TestCase):
         self.assertIn("python -m build sdk/python", py_runs)
         self.assertIn("test_sdk_control_origin.py", py_runs)
 
+    @unittest.skipIf(yaml is None, "PyYAML not installed")
     def test_oidc_provenance_and_unconfigured_warnings(self) -> None:
         _raw, wf = _load_workflow()
 

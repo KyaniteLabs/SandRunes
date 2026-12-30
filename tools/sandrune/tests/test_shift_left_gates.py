@@ -11,7 +11,10 @@ import subprocess
 import tempfile
 import unittest
 
-import yaml
+try:
+    import yaml
+except ImportError:
+    yaml = None  # type: ignore[assignment]
 
 REPO = pathlib.Path(__file__).resolve().parents[3]
 import sys
@@ -156,6 +159,7 @@ class TestShiftLeftGates(unittest.TestCase):
         bad_issues = preflight_check.check_glsl_syntax_text("broken.comp", bad)
         self.assertEqual(len(bad_issues), 2)
 
+    @unittest.skipIf(yaml is None, "PyYAML not installed")
     def test_public_claims_workflow_runs_daily(self) -> None:
         wf = yaml.load(
             (REPO / ".github/workflows/sandrune-public-claims.yml").read_text(encoding="utf-8"),

@@ -159,7 +159,7 @@ class TestFailClosedValidation(unittest.TestCase):
                 mp.strict_json_loads(raw)
         with self.assertRaises(ValueError) as cm:
             mp.strict_json_loads("[" * 20000 + "]" * 20000)
-        self.assertIn("recursion", str(cm.exception).lower())
+        self.assertRegex(str(cm.exception).lower(), r"nesting|recursion")
         with self.assertRaises(ValueError):
             mp.strict_json_dumps({"bad": float("nan")})
         self.assertEqual(mp.strict_json_loads(mp.strict_json_dumps({"ok": 1, "arr": [2, 3]})), {"ok": 1, "arr": [2, 3]})

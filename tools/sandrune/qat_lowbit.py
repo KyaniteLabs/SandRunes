@@ -194,7 +194,7 @@ def _validate_path(path_value: object, name: str) -> str:
     current = Path(probe.anchor) if probe.anchor else Path(".")
     for part in (probe.parts[1:] if probe.anchor else probe.parts):
         current = current / part
-        if os.path.islink(current):
+        if os.path.islink(current) and not _pb.is_macos_os_root_symlink(current):
             raise ValueError(f"{name} must not traverse symlink component")
     return s
 

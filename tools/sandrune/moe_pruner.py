@@ -105,6 +105,7 @@ def load_json_document(path: str | os.PathLike[str], what: str) -> object:
         raise ValueError(f"{what} file {os.fspath(path)!r} starts with a UTF-8 BOM")
     try:
         text = raw.decode("utf-8")
+        _pb.check_json_nesting_depth(text)
         return json.loads(text, parse_constant=_pb.reject_json_constant, parse_float=_parse_json_float, object_pairs_hook=_pb.reject_duplicate_json_keys)
     except (UnicodeDecodeError, RecursionError, json.JSONDecodeError, ValueError, OverflowError) as exc:
         raise ValueError(f"{what} file {os.fspath(path)!r} was rejected: {exc}") from exc
@@ -402,7 +403,7 @@ def _validate_gguf_path(value: object, name: str) -> str:
         if p.is_symlink():
             raise ValueError(f"{name} must not be a symlink (got {raw!r})")
         for parent in p.parents:
-            if parent.is_symlink():
+            if parent.is_symlink() and not _pb.is_macos_os_root_symlink(parent):
                 raise ValueError(f"{name} must not traverse a symlinked directory (got {raw!r})")
     except OSError as exc:
         raise ValueError(f"{name} cannot be inspected for symlinks: {exc}") from exc

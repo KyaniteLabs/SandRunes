@@ -410,6 +410,7 @@ def _strict_parse_float(token: str) -> float:
 
 def loads_strict(text: str) -> Any:
     """RFC-8259-strict JSON load: no duplicate keys, no inf/nan, bounded floats."""
+    _pb.check_json_nesting_depth(text)
     try:
         return json.loads(text, object_pairs_hook=_pb.reject_duplicate_json_keys, parse_float=_strict_parse_float, parse_constant=_pb.reject_json_constant)
     except RecursionError as exc:
