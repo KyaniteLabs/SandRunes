@@ -94,6 +94,22 @@ class TestCapture(unittest.TestCase):
                 self.fail(self.speech.status)
             time.sleep(0.002)
 
+    def wait_for(self, predicate, timeout=2):
+        # unlike wait(), never drives poll_speech(): for states the UI must not observe yet
+        deadline = time.monotonic() + timeout
+        while not predicate():
+            if time.monotonic() > deadline:
+                self.fail("condition not reached")
+            time.sleep(0.002)
+
+    def drain_events(self):
+        out = []
+        while True:
+            try:
+                out.append(self.speech.events.get_nowait())
+            except queue.Empty:
+                return out
+
     def listen(self):
         self.cm.prompt_key(22 if self.cm.editing else ord("v"))
         self.wait(lambda: self.speech.status == "Listening")
@@ -304,6 +320,126 @@ class TestCapture(unittest.TestCase):
             if kind == "error":
                 err_msgs.append(msg)
         self.assertTrue(err_msgs and stt.STT_RUNTIME_ERROR in err_msgs[-1] and "RuntimeError" in err_msgs[-1] and err_msgs[-1] != stt.UNAVAILABLE)
+
+    def test_stop_joins_decode_worker(self):
+        d = self.speech
+        d.start("draft")
+        worker = d._worker
+        self.assertIsInstance(worker, threading.Thread)
+        self.assertTrue(worker.is_alive())
+        self.wait_for(lambda: d.events.qsize() >= 1)  # "ready" is queued, the UI has not polled yet
+        d.stop()
+        self.assertIsNone(d._worker)
+        self.assertFalse(worker.is_alive())
+        self.assertIsNone(d.active_session_id)
+        self.assertEqual(self.drain_events(), [])
+
+    def test_stop_join_does_not_deadlock(self):
+        # _decode re-takes self._lock (active_session_id) right after feed(); a stop() that joined
+        # while holding the lock would stall for the whole join timeout and emit the warning.
+        d = self.speech
+        in_feed, release = threading.Event(), threading.Event()
+        dec = self.vosk.KaldiRecognizer.return_value
+
+        def feed(pcm):
+            in_feed.set()
+            release.wait(2)
+            return False
+
+        dec.AcceptWaveform.side_effect = feed
+        dec.PartialResult.return_value = '{"partial":"word"}'
+        d.start("draft")
+        worker = d._worker
+        d.frames.put(b"\x00\x00")
+        self.assertTrue(in_feed.wait(2))
+        stopper = threading.Thread(target=d.stop)
+        stopper.start()
+        self.wait_for(lambda: d.active_session_id is None)  # stop() retired the session and is joining
+        release.set()
+        stopper.join(3)
+        self.assertFalse(stopper.is_alive() or worker.is_alive())
+        self.assertEqual(self.drain_events(), [])
+
+    def test_stop_bounds_join_and_warns_when_model_load_hangs(self):
+        d = self.speech
+        entered, release = threading.Event(), threading.Event()
+
+        def hanging_recognizer():
+            entered.set()
+            release.wait(4)
+            raise RuntimeError("model loaded too late")
+
+        with mock.patch.object(stt, "Recognizer", side_effect=hanging_recognizer):
+            d.start("draft")
+            sid, worker = d.active_session_id, d._worker
+            self.assertTrue(entered.wait(2))
+            started = time.monotonic()
+            d.stop()
+            self.assertLess(time.monotonic() - started, 3.5)
+            release.set()
+            worker.join(2)
+        self.assertFalse(worker.is_alive())
+        events = self.drain_events()
+        self.assertEqual(events[0], (sid, "warn", "decode worker did not stop within 2.0s"))
+        # the late failure of the retired session is reported, but never delivered to the UI
+        self.assertEqual(events[1][:2], (sid, "error"))
+        self.assertEqual((d.active_session_id, d._worker, d.status), (None, None, ""))
+
+    def test_rapid_start_stop_bounds_workers(self):
+        # Protocol B: 100 rapid start/stop cycles leak no decode thread and no retired-session event.
+        d = self.speech
+        baseline = threading.active_count()
+        workers, peak = [], baseline
+        for i in range(100):
+            d.start(f"loop {i}")
+            workers.append(d._worker)
+            peak = max(peak, threading.active_count())
+            d.stop()
+        self.assertLessEqual(peak, baseline + 2)
+        self.assertTrue(all(not w.is_alive() for w in workers))
+        self.assertIsNone(d._worker)
+        self.assertLessEqual(d.events.qsize(), 2)
+        self.assertEqual((d.text, d.active_session_id, d.status), ("loop 99", None, ""))
+
+    def test_stale_ready_after_stop_is_dropped(self):
+        d = self.speech
+        d.start("stale")
+        stale_sid = d.active_session_id
+        self.wait_for(lambda: d.events.qsize() >= 1)  # "ready" is queued, the UI never polled
+        d.stop()
+        self.assertEqual(self.drain_events(), [])
+        d.poll()
+        self.audio.RawInputStream.assert_not_called()
+        # a session started afterwards still gets its own ready delivered
+        self.listen()
+        self.audio.RawInputStream.assert_called_once()
+        # active-session "warn" string events must not crash poll()
+        d.events.put((d.active_session_id, "warn", "transient stream warning"))
+        d.poll()
+        self.assertEqual(d.status, "Listening")
+        with mock.patch.object(d, "_listen", wraps=d._listen) as listen:
+            d.events.put((stale_sid, "ready", None))
+            d.poll()
+            listen.assert_not_called()
+
+    def test_decode_runtime_error_surfaces_from_worker_thread(self):
+        # threaded variant of the inline _decode() check above: the worker reports the failure
+        # through events on its own and stop() has nothing left to join.
+        d = self.speech
+        fake_rec = mock.Mock()
+        fake_rec.feed.side_effect = RuntimeError("decode boom")
+        with mock.patch.object(stt, "Recognizer", return_value=fake_rec):
+            d.start("init")
+            sid, worker = d.active_session_id, d._worker
+            d.frames.put(b"\x00\x00")
+            self.wait_for(lambda: d.events.qsize() >= 2)
+        events = self.drain_events()
+        self.assertEqual([(s, k) for s, k, _ in events], [(sid, "ready"), (sid, "error")])
+        self.assertTrue(stt.STT_RUNTIME_ERROR in events[1][2] and "RuntimeError" in events[1][2] and events[1][2] != stt.UNAVAILABLE)
+        worker.join(2)
+        self.assertFalse(worker.is_alive())
+        d.stop()
+        self.assertIsNone(d._worker)
 
 
 if __name__ == "__main__":
