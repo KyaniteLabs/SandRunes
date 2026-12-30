@@ -147,6 +147,23 @@ class TestMoEPlacement(unittest.TestCase):
         self.assertTrue(uma16["fits"] and not uma16["fits_directly"] and uma16["moe_cache_fit"])
         self.assertIsNone(uma16["moe_cache_host_mib"])
         self.assertEqual((uma16["load_mode"], uma16["flags"]), ("mmap", ["--moe-cache-fit", "--load-mode", "mmap"]))
+        self.assertEqual(uma16["est_device_cache_mib"], 5248)
+
+        partial = mop.plan_moe_cache_fit(19.71, 0.35, vram_budget_gib=12.0, is_uma=True, active_gib=1.8, n_layers=40)
+        self.assertTrue(partial["fits"])
+        self.assertEqual(partial["partial_ncmoe"], 29)
+        self.assertEqual(partial["est_device_cache_mib"], 0)
+        self.assertEqual(partial["flags"], ["--moe-cache-fit", "--load-mode", "mmap"])
+
+        # Two thin GPU expert layers can fit even when there is less than 512 MiB for a cache.
+        tight_uma = mop.plan_moe_cache_fit(6.0, vram_budget_gib=5.5, is_uma=True, n_layers=36)
+        self.assertTrue(tight_uma["fits"])
+        self.assertEqual(tight_uma["partial_ncmoe"], 34)
+
+        # Reserving all mapped experts can consume all the remaining shared RAM.
+        small_uma = mop.plan_moe_cache_fit(3.0, vram_budget_gib=3.2, is_uma=True, n_layers=8)
+        self.assertFalse(small_uma["fits"])
+        self.assertEqual(small_uma["flags"], [])
 
         dgpu_32 = mop.plan_moe_cache_fit(19.71, 0.35, vram_budget_gib=5.4, host_ram_gib=32.0, is_uma=False, active_gib=1.8)
         self.assertTrue(dgpu_32["fits"] and dgpu_32["moe_cache_fit"])

@@ -1239,7 +1239,9 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
     return info;
 }
 
-void common_moe_cache_fit(common_params & params) {
+void common_moe_cache_fit(common_params & params, decltype(common_get_device_memory_data) * measure_memory);
+
+void common_moe_cache_fit(common_params & params, decltype(common_get_device_memory_data) * measure_memory) {
     if (!params.moe_cache_fit) {
         return;
     }
@@ -1269,6 +1271,7 @@ void common_moe_cache_fit(common_params & params) {
     struct measurement {
         std::vector<ggml_backend_dev_t> devs;
         common_device_memory_data_vec   mem;
+        uint32_t n_layers = 0;
         uint32_t n_expert = 0;
         // per device: what a draft context needs more if it cannot share the compute buffers of the main context, 0 if mem has it
         std::vector<int64_t> dft_own;
@@ -1280,7 +1283,6 @@ void common_moe_cache_fit(common_params & params) {
     uint32_t n_ctx_fit = 0; // not known before the first measurement
     bool     igpu      = false; // a device is an integrated GPU, not known before the first measurement
     auto measure = [&](measurement & m) {
-        uint32_t n_gpu_layers = 0;
         uint32_t n_skip       = 0;
         uint32_t n_ctx_train  = 0;
         try {
@@ -1300,11 +1302,11 @@ void common_moe_cache_fit(common_params & params) {
             if (n_ctx_auto) {
                 cparams.n_ctx = n_ctx_fit;
             }
-            m.mem = common_get_device_memory_data(paths, &mparams, &cparams, m.devs, n_gpu_layers, n_skip, n_ctx_train, m.n_expert, keep_main, log_level);
+            m.mem = measure_memory(paths, &mparams, &cparams, m.devs, m.n_layers, n_skip, n_ctx_train, m.n_expert, keep_main, log_level);
             if (n_ctx_auto && n_ctx_fit == 0) {
                 n_ctx_fit     = (uint32_t) std::min<uint64_t>((uint64_t) n_ctx_train*n_streams, UINT32_MAX);
                 cparams.n_ctx = n_ctx_fit;
-                m.mem = common_get_device_memory_data(paths, &mparams, &cparams, m.devs, n_gpu_layers, n_skip, n_ctx_train, m.n_expert, keep_main, log_level);
+                m.mem = measure_memory(paths, &mparams, &cparams, m.devs, m.n_layers, n_skip, n_ctx_train, m.n_expert, keep_main, log_level);
             }
             m.dft_own.assign(m.devs.size(), 0);
             m.dft_host = 0;
@@ -1327,9 +1329,10 @@ void common_moe_cache_fit(common_params & params) {
                 cparams_dft.ctx_other = loaded_main.ctx.get();
 
                 std::vector<ggml_backend_dev_t> devs_dft;
+                uint32_t n_layers_dft = 0;
                 uint32_t n_expert_dft = 0;
-                const auto mem_dft = common_get_device_memory_data(params_dft.model.get_paths(), &mparams_dft, &cparams_dft, devs_dft,
-                    n_gpu_layers, n_skip, n_ctx_train, n_expert_dft, nullptr, log_level);
+                const auto mem_dft = measure_memory(params_dft.model.get_paths(), &mparams_dft, &cparams_dft, devs_dft,
+                    n_layers_dft, n_skip, n_ctx_train, n_expert_dft, nullptr, log_level);
                 // it allocates its graphs in the compute buffers of the main context if the program pairs the two contexts,
                 // unless the cache keeps experts in them
                 const bool shared = params.speculative.draft.ctx_paired && devs_dft == m.devs &&
@@ -1420,10 +1423,9 @@ void common_moe_cache_fit(common_params & params) {
         }
         return shared;
     };
-    // CUDA reports all of the available RAM as the free memory of an integrated GPU: 4 GiB of the mapped experts still count there,
-    // for the page cache and what the program needs besides
+    // Mapped experts still take RAM when accessed. Keep up to 4 GiB for their resident pages on shared-memory devices.
     auto ram_reserve = [&](const measurement & m, size_t i) {
-        const bool reserve = ggml_backend_dev_type(m.devs[i]) == GGML_BACKEND_DEVICE_TYPE_IGPU && is_cuda(m.devs[i]) && pageable(m);
+        const bool reserve = shares_ram(m.devs[i]) && pageable(m);
         return reserve ? std::min<int64_t>(4096*MiB, (int64_t) m.mem.back().moe_host_experts) : (int64_t) 0;
     };
     // what device i has left after the margin, and 64 MiB less so that --fit still sees the margin when the free memory moves a little
@@ -1572,6 +1574,54 @@ void common_moe_cache_fit(common_params & params) {
             }
         }
     }
+
+    // On a single UMA device, keep whole expert layers on the GPU when they fit alongside the mapped CPU experts.
+    // This spends the remaining shared RAM on weights that the device can use without filling a duplicate cache.
+    if (!placement_user && size_user == 0 && host_user == 0 && cpu_share_user == 0.0f &&
+            m.devs.size() == 1 && ram_dev && pageable(m) && m.mem.back().moe_host_experts > 0 &&
+            m.n_layers > 1 && m.n_layers <= tbo.size()) {
+        const int n_layers = (int) m.n_layers;
+        std::vector<llama_model_tensor_buft_override> partial;
+        llm_add_n_cpu_ffn_overrides(n_layers - 1, LLM_FFN_EXPS_REGEX, partial);
+        int lo = 0;
+        int hi = n_layers;
+        size_t host_partial = 0;
+        while (hi - lo > 1) {
+            const int mid = lo + (hi - lo)/2;
+            std::copy_n(partial.begin(), mid, tbo.begin());
+            tbo[mid] = { nullptr, nullptr };
+            measurement probe;
+            if (!measure_no_cache(probe)) {
+                hi = n_layers;
+                break;
+            }
+            if (fits(probe)) {
+                hi = mid;
+                host_partial = probe.mem.back().moe_host_experts;
+            } else {
+                lo = mid;
+            }
+        }
+        if (hi < n_layers && host_partial > 0 && host_partial < m.mem.back().moe_host_experts) {
+            std::copy_n(partial.begin(), hi, tbo.begin());
+            std::fill(tbo.begin() + hi, tbo.end(), llama_model_tensor_buft_override{ nullptr, nullptr });
+            params.moe_cache_size = 0;
+            LOG_INF("%s: %d of %d layers keep their experts in the CPU (%zu MiB); the remaining experts fit on the device without a MoE cache\n",
+                __func__, hi, n_layers, host_partial/MiB);
+            LOG_INF("%s: same as: -ncmoe %d -lm %s\n", __func__, hi, llama_load_mode_name(params.load_mode));
+            return;
+        }
+        std::fill(tbo.begin() + 1, tbo.end(), llama_model_tensor_buft_override{ nullptr, nullptr });
+        tbo[0] = llm_ffn_exps_cpu_override();
+        if (fits(m)) {
+            params.moe_cache_size = 0;
+            LOG_INF("%s: all %d layers keep their experts in the CPU (%zu MiB); the non-expert weights fit on the device without a MoE cache\n",
+                __func__, n_layers, m.mem.back().moe_host_experts/MiB);
+            LOG_INF("%s: same as: -cmoe -lm %s\n", __func__, llama_load_mode_name(params.load_mode));
+            return;
+        }
+    }
+
     if (!placement_user && room(m) <= 0 && size_user == 0) {
         restore();
         LOG_WRN("%s: the model does not fit in the device memory without its experts either, nothing is changed\n", __func__);
@@ -1873,6 +1923,10 @@ void common_moe_cache_fit(common_params & params) {
                 "scripts/moe-cache-tune.py measures it (see docs/moe-cache.md)\n",
                 __func__, 100.0*std::min(part, 1.0));
     }
+}
+
+void common_moe_cache_fit(common_params & params) {
+    common_moe_cache_fit(params, common_get_device_memory_data);
 }
 
 void common_fit_apply(common_params & params, llama_model_params & mparams, llama_context_params & cparams) {

@@ -187,16 +187,18 @@ def plan_moe_cache_fit(
     host_ram_gib: float | None = None,
     is_uma: bool = False,
     active_gib: float | None = None,
+    n_layers: int | None = None,
     cache_ram_mib: int = 0,
     host_reserve_gib: float = HOST_CACHE_RESERVE_GIB,
 ) -> dict[str, Any]:
-    """Plan #491 --moe-cache-fit and --moe-cache-host-mib when MoE weights + KV exceed device VRAM or UMA budget."""
+    """Plan MoE cache or partial expert offload when weights and KV exceed device memory."""
     m_gib = _pb.require_finite_float(model_gib, "model_gib", positive=True)
     k_gib = _pb.require_finite_float(kv_gib, "kv_gib", min_value=0.0)
     v_gib = _pb.require_finite_float(vram_budget_gib, "vram_budget_gib", positive=True)
     h_gib = None if host_ram_gib is None else _pb.require_finite_float(host_ram_gib, "host_ram_gib", positive=True)
     _pb.require_bool(is_uma, "is_uma")
     act_gib = None if active_gib is None else _pb.require_finite_float(active_gib, "active_gib", positive=True)
+    layers = None if n_layers is None else _pb.require_int(n_layers, "n_layers", min_value=1)
     cram_mib = _pb.require_int(cache_ram_mib, "cache_ram_mib", min_value=0)
     res_gib = _pb.require_finite_float(host_reserve_gib, "host_reserve_gib", min_value=0.0)
 
@@ -208,6 +210,7 @@ def plan_moe_cache_fit(
             "fits": True,
             "fits_directly": True,
             "moe_cache_fit": False,
+            "partial_ncmoe": None,
             "moe_cache_host_mib": None,
             "est_device_cache_mib": 0,
             "load_mode": None,
@@ -222,14 +225,28 @@ def plan_moe_cache_fit(
         if act_gib is not None
         else min(m_gib, max(0.75, m_gib * 0.14))
     )
+    host_experts_gib = m_gib - shared_spine_gib
+    mapped_reserve_gib = min(HOST_CACHE_RESERVE_GIB, host_experts_gib) if is_uma else 0.0
+    base_need_gib = shared_spine_gib + k_gib + overhead_gib + mapped_reserve_gib
+    room_for_cache_gib = v_gib - base_need_gib
     min_cache_gib = MIN_DEVICE_MOE_CACHE_MIB / 1024.0
-    min_device_need_gib = shared_spine_gib + k_gib + overhead_gib + min_cache_gib
-    if min_device_need_gib > v_gib:
+    min_device_need_gib = base_need_gib + min_cache_gib
+
+    partial_ncmoe: int | None = None
+    if is_uma and layers is not None and host_experts_gib > 0 and room_for_cache_gib > 0:
+        # If full offload exceeds the budget, keeping GPU experts still leaves more than
+        # the mapped reserve on the CPU. Use the remaining room for whole expert layers.
+        gpu_layers = min(layers - 1, int(room_for_cache_gib / (host_experts_gib / layers)))
+        if gpu_layers > 0:
+            partial_ncmoe = layers - gpu_layers
+
+    if partial_ncmoe is None and room_for_cache_gib < min_cache_gib:
         return {
             "schema": SCHEMA,
             "fits": False,
             "fits_directly": False,
             "moe_cache_fit": False,
+            "partial_ncmoe": None,
             "moe_cache_host_mib": None,
             "est_device_cache_mib": 0,
             "load_mode": None,
@@ -238,13 +255,12 @@ def plan_moe_cache_fit(
             "min_device_need_gib": round(min_device_need_gib, 4),
             "flags": [],
             "guidance": (
-                f"MoE shared spine + KV + min device cache ({min_device_need_gib:.2f} GiB) exceeds "
+                f"MoE shared spine, KV, reserves and minimum device cache ({min_device_need_gib:.2f} GiB) exceed "
                 f"device budget ({v_gib:.2f} GiB); use a smaller quant or lower --ctx."
             ),
         }
 
-    room_for_cache_gib = max(min_cache_gib, v_gib - (shared_spine_gib + k_gib + overhead_gib))
-    est_device_cache_mib = max(MIN_DEVICE_MOE_CACHE_MIB, (int(room_for_cache_gib * 1024.0) // 64) * 64)
+    est_device_cache_mib = 0 if partial_ncmoe is not None else (int(room_for_cache_gib * 1024.0) // 64) * 64
     flags: list[str] = ["--moe-cache-fit"]
     host_mib: int | None = None
     load_mode: str | None = None
@@ -254,11 +270,16 @@ def plan_moe_cache_fit(
     if is_uma:
         load_mode = "mmap"
         flags.extend(["--load-mode", "mmap"])
-        guidance = (
-            f"MoE weights + KV ({total_need_gib:.2f} GiB) exceed UMA/iGPU safe budget ({v_gib:.2f} GiB); "
-            f"emit --moe-cache-fit --load-mode mmap to stream unlocked mapped experts with ~{est_device_cache_mib} MiB "
-            "device MoE cache (leave --moe-cache-host-mib unset on UMA because pinned host cache counts against unified RAM)."
-        )
+        if partial_ncmoe is not None:
+            guidance = (
+                f"Estimate -ncmoe {partial_ncmoe} with zero device cache within the {v_gib:.2f} GiB UMA budget. "
+                "Use --moe-cache-fit --load-mode mmap to measure the actual layer sizes and choose the CPU layers."
+            )
+        else:
+            guidance = (
+                f"Use --moe-cache-fit --load-mode mmap with an estimated {est_device_cache_mib} MiB device MoE cache "
+                f"after reserving {mapped_reserve_gib:.2f} GiB for mapped experts in the shared RAM."
+            )
     elif eff_host_ram is not None and (m_gib + res_gib + cram_gib) > eff_host_ram:
         avail_tier_gib = eff_host_ram - res_gib - cram_gib - overhead_gib
         if avail_tier_gib >= 0.5:
@@ -287,6 +308,7 @@ def plan_moe_cache_fit(
         "fits": True,
         "fits_directly": False,
         "moe_cache_fit": True,
+        "partial_ncmoe": partial_ncmoe,
         "moe_cache_host_mib": host_mib,
         "est_device_cache_mib": est_device_cache_mib,
         "load_mode": load_mode,
