@@ -5039,6 +5039,13 @@ private:
             slots.emplace_back();
         }
 
+        if (params_base.speculative.draft.tree_max_nodes > 0) {
+            SRV_WRN("--spec-draft-tree-nodes=%d requested; falling back to linear draft verification "
+                    "(prefix-shared tree verification is currently supported in llama-speculative-simple)\n",
+                    params_base.speculative.draft.tree_max_nodes);
+            params_base.speculative.draft.tree_max_nodes = 0;
+        }
+
         // try speculative decoding (forbidden in .kloop v3 auto mode)
         if (!kloop_v3_auto_active && ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_NO) {
             try {

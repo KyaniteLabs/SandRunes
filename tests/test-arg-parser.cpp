@@ -322,6 +322,18 @@ static void test(void) {
     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_SPECULATIVE));
     assert(params.speculative.draft.n_max == 123);
 
+    // --spec-draft-tree-nodes parses like the other --spec-draft-* options (#505); only llama-speculative-simple
+    // verifies a tree, llama-server, llama-cli and llama-speculative warn and fall back to linear verification
+    for (const auto ex : {LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}) {
+        common_params tree_params;
+        argv = {"binary_name", "-m", "abc.gguf", "--spec-draft-tree-nodes", "4"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), tree_params, ex));
+        assert(tree_params.speculative.draft.tree_max_nodes == 4);
+        common_params neg_tree_params;
+        argv = {"binary_name", "-m", "abc.gguf", "--spec-draft-tree-nodes", "-1"};
+        assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), neg_tree_params, ex));
+    }
+
     {
         common_params synth_params;
         argv = {"binary_name", "--spec-synth-len", "3.4"};

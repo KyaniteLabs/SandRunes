@@ -41,6 +41,13 @@ int llama_cli(int argc, char ** argv) {
         return 1;
     }
 
+    if (params.speculative.draft.tree_max_nodes > 0) {
+        LOG_WRN("--spec-draft-tree-nodes=%d requested; falling back to linear draft verification "
+                "(prefix-shared tree verification is currently supported in llama-speculative-simple)\n",
+                params.speculative.draft.tree_max_nodes);
+        params.speculative.draft.tree_max_nodes = 0;
+    }
+
     llama_backend_init();
     llama_numa_init(params.numa);
 

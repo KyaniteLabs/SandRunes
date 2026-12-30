@@ -320,12 +320,12 @@ class TestSpeculativeGatesTreeNodesAndSp09(unittest.TestCase):
             self.assertFalse(p_loop["enabled"])
             self.assertEqual(p_loop["gate"], "type1_bw_wall_below_100gbs")
 
-        p_exp = dc.plan_speculative_draft("Qwen4-35B-A3B", host_bw_gbs=60.0, is_uma=True, explicit_request=True, spec_type="draft-dflash2")
+        p_exp = dc.plan_speculative_draft("Qwen4-35B-A3B", host_bw_gbs=60.0, is_uma=True, explicit_request=True, spec_type="draft-dflash2", target_example="llama-speculative-simple")
         self.assertTrue(p_exp["enabled"])
         self.assertIn("--spec-draft-tree-nodes", p_exp["flags"])
 
         for bw in (120.0, 166.9, 247.12):
-            pm = dc.plan_speculative_draft("Qwen4-35B-A3B", host_bw_gbs=bw, is_uma=(bw < 200.0), spec_type="draft-dflash2")
+            pm = dc.plan_speculative_draft("Qwen4-35B-A3B", host_bw_gbs=bw, is_uma=(bw < 200.0), spec_type="draft-dflash2", target_example="llama-speculative-simple")
             self.assertTrue(pm["enabled"] and pm["auto_recommend"])
             self.assertEqual((pm["n_max"], pm["p_min"], pm["tree_nodes"], pm["verify_tokens_bound"]), (3, 0.55, 4, 5))
             fl = pm["flags"]
@@ -333,13 +333,13 @@ class TestSpeculativeGatesTreeNodesAndSp09(unittest.TestCase):
             self.assertEqual(fl[fl.index("--spec-draft-p-min") + 1], "0.55")
             self.assertEqual(fl[fl.index("--spec-draft-tree-nodes") + 1], "4")
 
-        pd = dc.plan_speculative_draft("Qwen3-8B", host_bw_gbs=166.9, is_uma=True, spec_type="draft-dflash2")
+        pd = dc.plan_speculative_draft("Qwen3-8B", host_bw_gbs=166.9, is_uma=True, spec_type="draft-dflash2", target_example="llama-speculative-simple")
         self.assertTrue(pd["enabled"] and not pd["is_moe"])
         self.assertEqual((pd["tree_nodes"], pd["verify_tokens_bound"]), (8, 9))
         self.assertEqual(pd["flags"][pd["flags"].index("--spec-draft-tree-nodes") + 1], "8")
-        self.assertEqual(dc.plan_dflash2_tree_nodes("qwen4exp", host_bw_gbs=166.9), 4)
-        self.assertEqual(dc.plan_dflash2_tree_nodes("qwen3", host_bw_gbs=166.9), 8)
-        self.assertEqual(dc.plan_dflash2_tree_nodes("qwen4exp", host_bw_gbs=60.0), 0)
+        self.assertEqual(dc.plan_dflash2_tree_nodes("qwen4exp", host_bw_gbs=166.9, target_example="llama-speculative-simple"), 4)
+        self.assertEqual(dc.plan_dflash2_tree_nodes("qwen3", host_bw_gbs=166.9, target_example="llama-speculative-simple"), 8)
+        self.assertEqual(dc.plan_dflash2_tree_nodes("qwen4exp", host_bw_gbs=60.0, target_example="llama-speculative-simple"), 0)
 
         pl = dc.plan_speculative_draft("Qwen4-35B-A3B", host_bw_gbs=166.9, is_uma=True, spec_type="draft-dflash2", lora_active=True)
         self.assertFalse(pl["enabled"])
@@ -361,6 +361,89 @@ class TestSpeculativeGatesTreeNodesAndSp09(unittest.TestCase):
                 (32768, "SANDRUNE_DRAFT_VOCAB_LIMIT=32768", ["--draft-vocab-limit", "32768"]),
             )
             self.assertGreater(g["head_traffic_savings_pct"], 86.0)
+
+
+class TestTreeNodesExampleGuard(unittest.TestCase):
+    """#505: --spec-draft-tree-nodes is consumed only by llama-speculative-simple."""
+
+    TREE_CONSUMERS = (
+        "llama-speculative-simple",
+        "./build-sandrune/bin/llama-speculative-simple",
+        "LLAMA-SPECULATIVE-SIMPLE",
+        "llama-speculative-simple.exe",
+        r"C:\build\bin\Release\llama-speculative-simple.exe",
+        "LLAMA-SPECULATIVE-SIMPLE.EXE",
+    )
+
+    def test_server_and_non_tree_binaries_suppress_tree_nodes_and_advise(self) -> None:
+        self.assertEqual(dc.DEFAULT_TARGET_EXAMPLE, "llama-server")
+        self.assertEqual(dc.TREE_NODES_EXAMPLES, frozenset({"llama-speculative-simple"}))
+        for target, bw, planned in (("Qwen4-35B-A3B", 166.9, 4), ("Qwen3-8B", 166.9, 8)):
+            for ex in (None, "llama-server", r"C:\bin\llama-server.exe", "llama-cli", "llama-speculative", r"C:\bin\llama-speculative.exe"):
+                with self.subTest(target=target, target_example=ex):
+                    kw = {} if ex is None else {"target_example": ex}
+                    p = dc.plan_speculative_draft(target, host_bw_gbs=bw, is_uma=True, spec_type="draft-dflash2", **kw)
+                    self.assertTrue(p["enabled"])
+                    self.assertEqual((p["tree_nodes"], p["tree_nodes_planned"]), (0, planned))
+                    self.assertEqual(p["verify_tokens_bound"], 1 + p["n_max"])
+                    self.assertNotIn("--spec-draft-tree-nodes", p["flags"])
+                    adv = [a for a in p["advisories"] if "tree_nodes_server_unsupported" in a]
+                    self.assertEqual(len(adv), 1)
+                    self.assertIn("llama-speculative-simple", adv[0])
+                    self.assertIn("#490", adv[0])
+                    self.assertIn(str(planned), adv[0])
+                    self.assertIn("linear draft verification", adv[0])
+
+        p_exp = dc.plan_speculative_draft("Qwen4-35B-A3B", host_bw_gbs=60.0, is_uma=True, explicit_request=True, spec_type="draft-dflash2")
+        self.assertTrue(p_exp["enabled"])
+        self.assertEqual((p_exp["tree_nodes"], p_exp["tree_nodes_planned"]), (0, 4))
+        self.assertNotIn("--spec-draft-tree-nodes", p_exp["flags"])
+        self.assertTrue(any("tree_nodes_server_unsupported" in a for a in p_exp["advisories"]))
+
+    def test_speculative_simple_preserves_tree_nodes_across_platforms(self) -> None:
+        for ex in self.TREE_CONSUMERS:
+            with self.subTest(target_example=ex):
+                p = dc.plan_speculative_draft("Qwen4-35B-A3B", host_bw_gbs=166.9, is_uma=True, spec_type="draft-dflash2", target_example=ex)
+                self.assertTrue(p["enabled"])
+                self.assertEqual((p["tree_nodes"], p["tree_nodes_planned"], p["verify_tokens_bound"]), (4, 4, 5))
+                self.assertEqual(p["flags"][p["flags"].index("--spec-draft-tree-nodes") + 1], "4")
+                self.assertFalse(any("tree_nodes_server_unsupported" in a for a in p["advisories"]))
+        dense = dc.plan_speculative_draft("Qwen3-8B", host_bw_gbs=166.9, is_uma=True, spec_type="draft-dflash2", target_example="llama-speculative-simple")
+        self.assertEqual((dense["tree_nodes"], dense["verify_tokens_bound"]), (8, 9))
+
+    def test_plan_dflash2_tree_nodes_example_gate_and_validation(self) -> None:
+        self.assertEqual(dc.plan_dflash2_tree_nodes("qwen4exp", host_bw_gbs=166.9), 0)
+        self.assertEqual(dc.plan_dflash2_tree_nodes("qwen4exp", host_bw_gbs=166.9, target_example="llama-speculative-simple"), 4)
+        self.assertEqual(dc.plan_dflash2_tree_nodes("qwen4exp", host_bw_gbs=166.9, target_example=r"C:\bin\llama-speculative-simple.exe"), 4)
+        self.assertEqual(dc.plan_dflash2_tree_nodes("qwen3", host_bw_gbs=166.9, target_example="llama-speculative-simple"), 8)
+        self.assertEqual(dc.plan_dflash2_tree_nodes("qwen3", host_bw_gbs=166.9, target_example="llama-speculative"), 0)
+        self.assertEqual(dc.plan_dflash2_tree_nodes("qwen4exp", host_bw_gbs=60.0, target_example="llama-speculative-simple"), 0)
+        self.assertEqual(dc.plan_dflash2_tree_nodes("qwen3", host_bw_gbs=166.9, spec_type="draft-mtp", target_example="llama-speculative-simple"), 0)
+        self.assertTrue(dc.tree_nodes_supported("./bin/llama-speculative-simple"))
+        self.assertTrue(dc.tree_nodes_supported(r"C:\bin\llama-speculative-simple.exe"))
+        self.assertFalse(dc.tree_nodes_supported("llama-speculative"))
+        self.assertFalse(dc.tree_nodes_supported("llama-server"))
+        self.assertFalse(dc.tree_nodes_supported("llama-cli"))
+        for bad in ("", "   ", None, 123, "llama-server\n", "llama\x7fserver", "/", "./bin/", r"C:\bin\\", ".", "..", ".exe"):
+            calls = (
+                lambda: dc.tree_nodes_supported(bad),
+                lambda: dc.plan_dflash2_tree_nodes("qwen4exp", host_bw_gbs=166.9, target_example=bad),
+                lambda: dc.plan_speculative_draft("Qwen4-35B-A3B", host_bw_gbs=166.9, is_uma=True, spec_type="draft-dflash2", target_example=bad),
+            )
+            for i, call in enumerate(calls):
+                with self.subTest(bad=bad, call=i), self.assertRaises(dc.DrafterCatalogError):
+                    call()
+
+    def test_catalog_entry_flags_stay_server_safe(self) -> None:
+        for e in dc.CATALOG_ENTRIES:
+            self.assertNotIn("--spec-draft-tree-nodes", e.recommended_flags)
+            self.assertTrue(len(e.recommended_flags) % 2 == 0 and all(f.startswith("--") for f in e.recommended_flags[0::2]))
+        dflash2 = [e for e in dc.CATALOG_ENTRIES if e.drafter_id == "draft-dflash2"]
+        self.assertTrue(dflash2)
+        for e in dflash2:
+            self.assertIn("--spec-draft-p-min", e.recommended_flags)
+            fit = dc.estimate_drafter_fit(dc.TARGET_MODELS[e.target_model].ref_size_gib, 8.0, 64.0, e, task_class="code")
+            self.assertNotIn("--spec-draft-tree-nodes", fit["recommended_flags"])
 
 
 if __name__ == "__main__":
