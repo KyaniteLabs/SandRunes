@@ -4536,6 +4536,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
     uint32_t l_align, m_align, s_align;
 
+    std::vector<uint32_t> l_warptile_xe2;
+
     // RDNA3.5 preferred wave32 here
     const bool cm1_use_wave32 = device->vendor_id == VK_VENDOR_ID_AMD &&
                                 device->subgroup_size_control &&
@@ -4829,6 +4831,18 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 l_warptile_mmq  = { 512, 128, 256, 32, 32, 32, 2, tm_l, tn_l, tk_l, 16 };
                 l_mmq_wg_denoms = { 128, 256, 1 };
                 l_align         = 32;  //set as BK
+            }
+
+            constexpr uint32_t sg = 16;
+            if (device->architecture == INTEL_XE2 &&
+                device->driver_id == vk::DriverId::eIntelOpenSourceMESA &&
+                device->subgroup_size_control &&
+                device->subgroup_min_size <= sg && sg <= device->subgroup_max_size &&
+                tm_l == 8 && tn_l == 16 && tk_l == 16) {
+                // SIMD16 matches the native 8x16x16 matrix width. Use it for dense F16 f16acc and BF16 only.
+                // BK=16 applies to BF16; the F16 shader uses BK=32.
+                const uint32_t bm = 128, bn = 128, wm = 32, wn = 32;
+                l_warptile_xe2 = { (bm / wm) * (bn / wn) * sg, bm, bn, 16, wm, wn, 2, tm_l, tn_l, tk_l, sg };
             }
         }
 
@@ -5955,11 +5969,18 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         // Some quants are not performant on RDNA4, those fall back to FP16 matmul
         const bool rdna4 = device->architecture == AMD_RDNA4;
 
+        std::vector<vk_tile_config> tc_mm_xe2;
+        if (!l_warptile_xe2.empty()) {
+            tc_mm_xe2 = tc_mm;
+            tc_mm_xe2[2] = { l_warptile_xe2, { l_warptile_xe2[1], l_warptile_xe2[2], 1 }, l_align };
+        }
+        const auto& tc_mm_f16acc_bf16 = tc_mm_xe2.empty() ? tc_mm : tc_mm_xe2;
+
         cm1_create({GGML_TYPE_F32, GGML_TYPE_F32, false, false}, tc_mm, "matmul_f32_f32",     matmul_f32_f32_cm1_len,     matmul_f32_f32_cm1_data,     sizeof(vk_mat_mat_push_constants), 3);
         cm1_create({GGML_TYPE_F32, GGML_TYPE_F16, false, false}, tc_mm, "matmul_f32_f16",     matmul_f32_f16_cm1_len,     matmul_f32_f16_cm1_data,     sizeof(vk_mat_mat_push_constants), 3);
         if (device->coopmat_acc_f16_support) {
-            cm1_create({GGML_TYPE_F16, GGML_TYPE_F16, false, true},  tc_mm, "matmul_f16_f16acc", matmul_f16_f16acc_cm1_len, matmul_f16_f16acc_cm1_data, sizeof(vk_mat_mat_push_constants), 3);
-            cm1_create({GGML_TYPE_F16, GGML_TYPE_F32, false, true},  tc_mm, "matmul_f16_f32_f16acc", matmul_f16_f32_f16acc_cm1_len, matmul_f16_f32_f16acc_cm1_data, sizeof(vk_mat_mat_push_constants), 3);
+            cm1_create({GGML_TYPE_F16, GGML_TYPE_F16, false, true},  tc_mm_f16acc_bf16, "matmul_f16_f16acc", matmul_f16_f16acc_cm1_len, matmul_f16_f16acc_cm1_data, sizeof(vk_mat_mat_push_constants), 3);
+            cm1_create({GGML_TYPE_F16, GGML_TYPE_F32, false, true},  tc_mm_f16acc_bf16, "matmul_f16_f32_f16acc", matmul_f16_f32_f16acc_cm1_len, matmul_f16_f32_f16acc_cm1_data, sizeof(vk_mat_mat_push_constants), 3);
         }
         if (device->coopmat_acc_f32_support) {
             cm1_create({GGML_TYPE_F16, GGML_TYPE_F16, false, false}, tc_mm, "matmul_f16",      matmul_f16_cm1_len,      matmul_f16_cm1_data,      sizeof(vk_mat_mat_push_constants), 3);
@@ -5967,7 +5988,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         }
 #if defined(GGML_VULKAN_BFLOAT16_GLSLC_SUPPORT)
         if (device->coopmat_bf16_support) {
-            cm1_create({GGML_TYPE_BF16, GGML_TYPE_BF16, false, false}, tc_mm, "matmul_bf16", matmul_bf16_cm1_len, matmul_bf16_cm1_data, sizeof(vk_mat_mat_push_constants), 3);
+            cm1_create({GGML_TYPE_BF16, GGML_TYPE_BF16, false, false}, tc_mm_f16acc_bf16, "matmul_bf16", matmul_bf16_cm1_len, matmul_bf16_cm1_data, sizeof(vk_mat_mat_push_constants), 3);
         }
 #endif
         for (const auto type : non_lut_quant_types) {
