@@ -2,12 +2,31 @@
 #include "dory2_cond_hoist.hpp"
 #include "llama-memory-recurrent.h"
 
+#include <cerrno>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <string>
 
 namespace {
+
+// opt-in non-negative integer override; unset -> def, anything else fails closed
+uint32_t dory2_env_u32(const char * name, uint32_t def) {
+    const char * env = std::getenv(name);
+    if (env == nullptr) {
+        return def;
+    }
+    if (env[0] >= '0' && env[0] <= '9') {
+        errno = 0;
+        char * end = nullptr;
+        const unsigned long v = std::strtoul(env, &end, 10);
+        if (errno == 0 && end != env && *end == '\0' && v <= std::numeric_limits<uint32_t>::max()) {
+            return (uint32_t) v;
+        }
+    }
+    throw std::runtime_error(std::string(name) + " must be a non-negative integer");
+}
 
 bool dory2_read_tensor_f32(const ggml_tensor * t, std::vector<float> & out) {
     // common_fit_params probes tensors before allocation (buffer set, data null),
@@ -185,6 +204,13 @@ void llama_model_dory2::load_arch_hparams(llama_model_loader & ml) {
     }
     is_last_loop_kv = (cache_mode == "last_loop");
 
+    // ROLM loop KV reuse (opt-in): windowed recurrent passes keep attention sinks by default
+    loop_kv_window = dory2_env_u32("SANDRUNE_LOOP_KV_REUSE_WINDOW", 0);
+    loop_kv_sink   = dory2_env_u32("SANDRUNE_LOOP_KV_REUSE_SINK", loop_kv_window > 0 ? 4 : 0);
+    if (loop_kv_window > uint32_t(INT32_MAX / 2) || loop_kv_sink > uint32_t(INT32_MAX / 2)) {
+        throw std::runtime_error("SANDRUNE_LOOP_KV_REUSE_WINDOW/SINK must be at most " + std::to_string(INT32_MAX / 2));
+    }
+
     const uint64_t n_physical = uint64_t(n_input) + n_recurrent + n_output;
     const uint64_t n_virtual = uint64_t(n_input) + uint64_t(n_recurrent)*n_loops + n_output;
     if (!n_recurrent || !n_loops || !max_loops || n_virtual > LLAMA_MAX_LAYERS ||
@@ -348,6 +374,11 @@ llama_model_dory2::graph::graph(const llama_model_dory2 & model, const llm_graph
     auto * out_ids = record_only ? nullptr : build_inp_out_ids();
     auto * inp = build_inp_mem_hybrid();
 
+    // ROLM loop KV reuse: one explicit window mask per graph, read only by recurrent passes >= 1
+    if (!record_only && model.loop_kv_window > 0 && active_loops >= 2) {
+        build_attn_inp_window_mask(inp->get_attn(), model.loop_kv_window, model.loop_kv_sink);
+    }
+
     if (record_draft || record_only) {
         auto inp_col = std::make_unique<llm_graph_input_dory2_col>(dory2_mode, dory2_record_col);
         dory2_col_idx = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, 1);
@@ -490,6 +521,12 @@ llama_model_dory2::graph::graph(const llama_model_dory2 & model, const llm_graph
     cb(res->t_logits, "result_output", -1);
 }
 
+int llama_model_dory2::graph::loop_index(int il) const {
+    const int first_core = (int) model.n_input;
+    const int last_core  = first_core + (int) active_loops * (int) model.n_recurrent;
+    return (il >= first_core && il < last_core) ? (il - first_core) / (int) model.n_recurrent : 0;
+}
+
 ggml_tensor * llama_model_dory2::graph::build_layer(llm_graph_input_mem_hybrid * inp, ggml_tensor * cur, ggml_tensor * condition, int il, int cond_il) {
     const auto & l = model.layers[il];
     const auto & c = model.cond[il];
@@ -529,7 +566,10 @@ ggml_tensor * llama_model_dory2::graph::build_layer(llm_graph_input_mem_hybrid *
                 ggml_build_forward_expand(gf, ggml_set_rows(ctx0, dory2_share->input_k[il], dory2_share::stage_source(ctx0, sched, k_2d, dory2_share->input_k[il]), dory2_col_idx));
                 ggml_build_forward_expand(gf, ggml_set_rows(ctx0, dory2_share->input_v[il], dory2_share::stage_source(ctx0, sched, v_2d, dory2_share->input_v[il]), dory2_col_idx));
             }
-            cur = build_attn(inp->get_attn(), l.wo, nullptr, q, k, v, nullptr, nullptr, nullptr, 1.0f/sqrtf(hparams.n_embd_head_k()), model.cache_layer[il]);
+            // pass 0 reads the full KV context; recurrent passes >= 1 read sinks + the trailing window
+            const llm_attn_mask * window_mask =
+                (loop_index(il) >= 1 && inp->get_attn()->self_attn_mask_window.raw) ? &inp->get_attn()->self_attn_mask_window : nullptr;
+            cur = build_attn(inp->get_attn(), l.wo, nullptr, q, k, v, nullptr, nullptr, nullptr, 1.0f/sqrtf(hparams.n_embd_head_k()), model.cache_layer[il], window_mask);
         } break;
         case 'M':
             cur = build_gdp(inp->get_recr(), cur, il);

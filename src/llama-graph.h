@@ -406,6 +406,10 @@ struct llm_attn_mask {
     ggml_tensor * rows = nullptr; // I32 [n_kv_rows, n_slices]
     uint32_t      n_kv = 0;
     uint32_t      n_swa = 0; // window applied by the mask, 0 -> the one of the KV cache
+    // n_swa is a STANDARD trailing window even when the KV cache is not SWA (e.g. ROLM loop KV reuse)
+    bool          swa_explicit = false;
+    // leading positions [0, n_sink) stay visible next to an explicit window (attention sinks)
+    uint32_t      n_sink = 0;
 
     // fill every token of a sequence with the mask row of its first token (dspark draft blocks)
     bool block_uniform = false;
@@ -452,6 +456,8 @@ public:
     ggml_tensor * self_v_idxs = nullptr; // I64 [n_batch] or [n_batch*n_embd_v_gqa]
 
     llm_attn_mask self_attn_mask;
+    // optional explicit window mask over the same cells (raw == nullptr when unused)
+    llm_attn_mask self_attn_mask_window;
 
     // note: assumes v_rot^2 == I
     std::vector<ggml_tensor *> self_k_rot;
@@ -1616,6 +1622,10 @@ struct llm_graph_context {
 
     llm_graph_input_attn_kv * build_attn_inp_kv() const;
 
+    // fill inp->self_attn_mask_window once per graph: an explicit trailing window of n_window KV positions
+    // plus the first n_sink attention-sink positions, over the same cells as inp->self_attn_mask
+    void build_attn_inp_window_mask(llm_graph_input_attn_kv * inp, uint32_t n_window, uint32_t n_sink) const;
+
     ggml_tensor * build_prokv_center_k(
             llm_graph_input_attn_kv * inp,
             ggml_tensor * k_cur, // [n_embd_head_k, n_head_k, n_tokens] (pre-RoPE)
@@ -1632,7 +1642,9 @@ struct llm_graph_context {
             ggml_tensor * sinks, // [n_head_q]
             ggml_tensor * v_mla, // [n_embd_head_v_mla, n_embd_head_v, n_head_v] // TODO: remove
                   float   kq_scale,
-                    int   il) const;
+                    int   il,
+            // per-call mask override (e.g. self_attn_mask_window); nullptr -> inp->self_attn_mask
+            const llm_attn_mask * attn_mask = nullptr) const;
 
     // Store pre-computed K/V into the attention cache without computing Q*K^T (used by Dory 2.0 loop_draft).
     void build_attn_store_kv_only(

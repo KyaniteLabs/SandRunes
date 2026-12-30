@@ -105,6 +105,27 @@ static bool can_reuse_attn_mask(
     return res;
 }
 
+// the optional explicit window mask mirrors the layout of the base mask of the same input
+static void set_input_attn_mask_window(
+        const llama_kv_cache_context * mctx,
+        const llm_graph_input_attn_kv * inp,
+        const llama_ubatch * ubatch,
+        bool causal_attn) {
+    const auto & mask = inp->self_attn_mask_window;
+    if (mask.raw && mask.raw->buffer) {
+        mctx->set_input_attn_mask(mask, ubatch, causal_attn);
+    }
+}
+
+static bool can_reuse_attn_mask_window(
+        const llm_graph_input_attn_kv * inp,
+        const llama_kv_cache_context * mctx,
+        const llama_ubatch & ubatch,
+        const llama_cparams & cparams) {
+    return !inp->self_attn_mask_window.raw ||
+           can_reuse_attn_mask(inp->self_attn_mask_window, mctx, ubatch, cparams);
+}
+
 // KQ mask over the cell lists of kv_rows, or over the whole cache if kv_rows is not used
 static llm_attn_mask build_attn_inp_attn_mask(
         ggml_context * ctx,
@@ -773,6 +794,7 @@ void llm_graph_input_attn_kv::set_input(const llama_ubatch * ubatch) {
     if (self_attn_mask.raw && self_attn_mask.raw->buffer) {
         mctx->set_input_attn_mask(self_attn_mask, ubatch, cparams.causal_attn);
     }
+    set_input_attn_mask_window(mctx, this, ubatch, cparams.causal_attn);
     if (self_prokv_basis && (self_prokv_basis->buffer || (self_prokv_basis->view_src && self_prokv_basis->view_src->buffer))) {
         mctx->set_input_prokv_basis(cparams);
     }
@@ -789,6 +811,7 @@ bool llm_graph_input_attn_kv::can_reuse(const llm_graph_params & params) {
   //res &= self_v_idxs->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
 
     res &= can_reuse_attn_mask(self_attn_mask, mctx, params.ubatch, params.cparams);
+    res &= can_reuse_attn_mask_window(this, mctx, params.ubatch, params.cparams);
 
     const bool want_prokv = mctx->is_prokv_enabled() && !params.cparams.training;
     res &= ((self_prokv_basis != nullptr) == want_prokv);
@@ -1362,6 +1385,7 @@ void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
 
     // kv_rows and the mask stay unallocated if all attention layers have their own (e.g. qwen4exp QSA)
     mctx->get_attn()->set_input_attn_mask(inp_attn->self_attn_mask, ubatch, cparams.causal_attn);
+    set_input_attn_mask_window(mctx->get_attn(), inp_attn.get(), ubatch, cparams.causal_attn);
 
     const int64_t n_rs = mctx->get_recr()->get_n_rs();
 
@@ -1389,6 +1413,7 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
   //res &= inp_attn->self_v_idxs->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
 
     res &= can_reuse_attn_mask(inp_attn->self_attn_mask, mctx->get_attn(), params.ubatch, params.cparams);
+    res &= can_reuse_attn_mask_window(inp_attn.get(), mctx->get_attn(), params.ubatch, params.cparams);
 
     res &= inp_rs->s_copy->ne[0] == mctx->get_recr()->get_n_rs();
 
@@ -4409,6 +4434,23 @@ llm_graph_input_attn_kv * llm_graph_context::build_attn_inp_kv() const {
     return (llm_graph_input_attn_kv *) res->add_input(std::move(inp));
 }
 
+void llm_graph_context::build_attn_inp_window_mask(llm_graph_input_attn_kv * inp, uint32_t n_window, uint32_t n_sink) const {
+    GGML_ASSERT(inp && n_window > 0 && !inp->self_attn_mask_window.raw);
+
+    auto & mask = inp->self_attn_mask_window;
+    mask = build_attn_inp_attn_mask(ctx0, inp->mctx, ubatch, cparams);
+    mask.n_swa        = n_window;
+    mask.swa_explicit = true;
+    mask.n_sink       = n_sink;
+
+    if (mask.raw) {
+        ggml_set_name(mask.raw, "attn_inp_kq_mask_window");
+    }
+    if (mask.rows) {
+        ggml_set_name(mask.rows, "attn_inp_kv_rows_window");
+    }
+}
+
 ggml_tensor * llm_graph_context::build_prokv_center_k(
         llm_graph_input_attn_kv * inp,
         ggml_tensor * k_cur,
@@ -4567,7 +4609,8 @@ ggml_tensor * llm_graph_context::build_attn(
         ggml_tensor * sinks,
         ggml_tensor * v_mla, // TODO: remove
             float     kq_scale,
-            int       il) const {
+            int       il,
+            const llm_attn_mask * attn_mask) const {
     GGML_ASSERT(v_mla == nullptr);
 
     emit_skv_calib_nodes(*this, q_cur, k_cur, v_cur, il);
@@ -4658,10 +4701,17 @@ ggml_tensor * llm_graph_context::build_attn(
         v = mctx_cur->get_v(ctx0, il);
     }
 
-    const auto & kq_mask = inp->self_attn_mask.raw;
-    const auto & kv_rows = inp->self_attn_mask.rows;
+    const llm_attn_mask & mask = attn_mask ? *attn_mask : inp->self_attn_mask;
+    const auto & kq_mask = mask.raw;
+    const auto & kv_rows = mask.rows;
 
-    ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il,
+    // an explicit causal 1D window leaves at most n_sink + n_swa finite cells in every mask row,
+    // so flash attention may gather only those (the mask itself stays exact on every backend)
+    const int64_t n_kv_max_raw = static_cast<int64_t>(mask.n_sink) + static_cast<int64_t>(mask.n_swa);
+    const int64_t n_kv_max = (mask.swa_explicit && cparams.causal_attn && !ubatch.is_pos_2d() && !hparams.use_alibi && n_kv_max_raw <= INT32_MAX)
+        ? n_kv_max_raw : 0;
+
+    ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, n_kv_max, kq_scale, il,
             mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il), prokv_pq, prokv_basis);
     cb(cur, "kqv_out", il);
 

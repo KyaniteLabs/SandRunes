@@ -2838,6 +2838,8 @@ struct args_set_input_attn_mask {
 
     uint32_t       n_swa;
     llama_swa_type swa_type;
+    // leading positions [0, n_sink) are never windowed (attention sinks)
+    uint32_t       n_sink;
 
     int64_t n_kv;
     int64_t n_stream;
@@ -2860,6 +2862,7 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
 
     const uint32_t       n_swa    = args.n_swa;
     const llama_swa_type swa_type = args.swa_type;
+    const uint32_t       n_sink   = args.n_sink;
 
     const int64_t n_kv     = args.n_kv;
     const int64_t n_stream = args.n_stream;
@@ -2994,11 +2997,11 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
                     }
                 }
 
-                // apply SWA if any
+                // apply SWA if any, the first n_sink positions are attention sinks that stay visible
                 if (swa) {
                     // see llama_non_causal_type
                     const bool in_span = !causal && args.hparams.non_causal_type == LLAMA_NON_CAUSAL_TYPE_SWA_FULL && p0 >= seq_pos_min[seq_id];
-                    if (!in_span && llama_hparams::is_masked_swa(n_swa, swa_type, p0, p1)) {
+                    if (!in_span && p0 >= (llama_pos) n_sink && llama_hparams::is_masked_swa(n_swa, swa_type, p0, p1)) {
                         goto skip;
                     }
                 }
@@ -3101,6 +3104,10 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
             causal_attn = swa_type != LLAMA_SWA_TYPE_NONE;
         }
 
+        // an explicit per-mask window (e.g. ROLM loop KV reuse) is a STANDARD window even on a non-SWA cache
+        const bool explicit_swa = attn_mask.swa_explicit && attn_mask.n_swa > 0;
+        const llama_swa_type swa_type_eff = explicit_swa ? LLAMA_SWA_TYPE_STANDARD : swa_type;
+
         //const int64_t t_start = ggml_time_us();
 
         const args_set_input_attn_mask args = {
@@ -3109,7 +3116,8 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
             /*.v_cells          =*/ v_cells,
             /*.seq_to_stream    =*/ seq_to_stream,
             /*.n_swa            =*/ attn_mask.n_swa > 0 ? attn_mask.n_swa : n_swa,
-            /*.swa_type         =*/ swa_type,
+            /*.swa_type         =*/ swa_type_eff,
+            /*.n_sink           =*/ explicit_swa ? attn_mask.n_sink : 0,
             /*.n_kv             =*/ n_kv,
             /*.n_stream         =*/ n_stream,
             /*.n_tps            =*/ n_tps,
