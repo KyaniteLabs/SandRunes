@@ -10,6 +10,7 @@ Checked automatically by `tools/sandrune/preflight_check.py` (`Closes #291`).
 | :--- | :--- | :--- |
 | `SANDRUNE_ANDROID_MIN_MEM_MIB` | `mobile/android/jni/sandrune_jni.cpp` | Minimum free RAM headroom floor (MiB, clamped 128..4096) before Android JNI load/generate |
 | `SANDRUNE_AUTOTUNE_DB` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Path to KE-05 `autotune_db.json` (defaults to user cache or shipped seeded DB) |
+| `SANDRUNE_CACHE_SCHED` | `tools/server/server-context.cpp` | Enable SV-02 cache-aware slot scheduling and multi-peer fleet routing (`SANDRUNE_CACHE_SCHED=1` or `sandrunes serve --cache-sched`; `0` or `1`, strict parser; empty, control-character, or any other value fails llama-server closed). Ranks slots and peers by prefill cost, queue-wait penalty, cached-prefix eviction penalty, and network latency under strict policy-fingerprint isolation (a mismatched fingerprint yields zero saved tokens). Opt-in only; not auto-enabled by the SV-13 `sandrunes serve` autoconfig |
 | `SANDRUNE_DENSE_EARLY_EXIT` | `src/llama-graph.cpp` | Enable MO-11 dense early-exit drafting (`1`; defaults draft contexts to `3/4` depth when `SANDRUNE_EARLY_EXIT_LAYERS` is unset) |
 | `SANDRUNE_DISABLE_AUTOTUNE_DB` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Disable KE-05 Vulkan autotune DB lookup |
 | `SANDRUNE_DISABLE_DFLASH2_GRAMMAR` | `common/speculative.cpp` | Disable native LLGuidance grammar routing inside DFlash-2 (`SANDRUNES_DISABLE_DFLASH2_GRAMMAR` alias) |

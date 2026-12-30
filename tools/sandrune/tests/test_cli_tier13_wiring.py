@@ -10,6 +10,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import struct
 import subprocess
 import sys
@@ -387,6 +388,76 @@ class TestServeKloopAdaptive(unittest.TestCase):
         ph = _ts.run_cli(["serve", "--help-advanced"], timeout=60)
         self.assertTrue(ph.returncode == 0 and "--kloop-adaptive" in ph.stdout and "MO-08" in ph.stdout, ph.stderr[-400:])
         self.assertNotIn("--kloop-adaptive", _ts.run_cli(["serve", "--help"], timeout=60).stdout)
+
+
+class TestCacheSchedDocAndDoctorSync(unittest.TestCase):
+    """SV-02 SANDRUNE_CACHE_SCHED: C++ wiring, ENV-VARS.md row, --cache-sched flag, and doctor visibility."""
+
+    def test_env_doc_row_matches_cpp_wiring_and_cli_flag(self) -> None:
+        doc = (_ts.REPO_ROOT / "docs/sandrune/ENV-VARS.md").read_text(encoding="utf-8")
+        rows = [ln for ln in doc.splitlines() if ln.startswith("| `SANDRUNE_CACHE_SCHED` |")]
+        self.assertEqual(len(rows), 1, rows)
+        m = re.match(r"^\| `SANDRUNE_CACHE_SCHED` \| `(?P<owner>[^`]+)` \| (?P<purpose>.+) \|$", rows[0])
+        self.assertIsNotNone(m, rows[0])
+        self.assertEqual(m.group("owner"), "tools/server/server-context.cpp")
+        for tok in ("SV-02", "`0` or `1`", "strict parser", "--cache-sched", "not auto-enabled"):
+            self.assertIn(tok, m.group("purpose"))
+        self.assertTrue(rows[0].isascii() and "\x00" not in rows[0])
+        cpp = (_ts.REPO_ROOT / "tools/server/server-context.cpp").read_text(encoding="utf-8")
+        self.assertIn('sandrune_parse_strict_bool01_env("SANDRUNE_CACHE_SCHED", sandrune_opt_cache_sched, err)', cpp)
+        self.assertRegex(cpp, r"slot_sched\.enable_cache_sched\s*=\s*sandrune_opt_cache_sched;")
+        for sib in ("SANDRUNE_RADIX_PREFIX", "SANDRUNE_CACHE_SCHED", "SANDRUNE_RESULT_CACHE"):
+            self.assertEqual(sum(1 for ln in doc.splitlines() if ln.startswith(f"| `{sib}` |")), 1, sib)
+        lines = doc.splitlines()
+        self.assertLess(next(i for i, ln in enumerate(lines) if ln.startswith("| `SANDRUNE_AUTOTUNE_DB` |")), next(i for i, ln in enumerate(lines) if ln.startswith("| `SANDRUNE_CACHE_SCHED` |")))
+        self.assertLess(next(i for i, ln in enumerate(lines) if ln.startswith("| `SANDRUNE_CACHE_SCHED` |")), next(i for i, ln in enumerate(lines) if ln.startswith("| `SANDRUNE_DENSE_EARLY_EXIT` |")))
+        cli = _load_cli()
+        self.assertIn(("--cache-sched", "cache_sched", "SANDRUNE_CACHE_SCHED"), cli.SERVE_TIER13_BOOL_FLAGS)
+        self.assertIn("SANDRUNE_CACHE_SCHED", cli.SANDRUNE_OVERRIDE_VARS)
+        proc = _ts.run_cli(["serve", "--help-advanced"], timeout=60)
+        self.assertTrue(proc.returncode == 0 and "--cache-sched" in proc.stdout, proc.stderr[-400:])
+
+    def test_doctor_surfaces_cache_sched_state(self) -> None:
+        cli = _ts.load_cli_module("sandrune_cli_tier13_doctor")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            bdir = _make_bins(root, ("llama-bench",))
+
+            def doctor(env_extra: dict[str, str]) -> str:
+                out = io.StringIO()
+                with mock.patch.dict(os.environ, {"SANDRUNE_BIN_DIR": str(bdir), "XDG_CACHE_HOME": str(root / "cache"), **env_extra}, clear=False), \
+                     mock.patch.object(cli, "get_vulkan_summary", return_value=dict(_MOCK_VK)), \
+                     mock.patch.object(cli, "get_mem_info_gib", return_value={"total": 16.0, "available": 12.0, "swap_total": 0.0, "swap_free": 0.0}), \
+                     mock.patch.object(cli, "get_live_vram_guard_gib", return_value={"free_gib": None, "total_gib": None, "gtt_free_gib": None, "backend": "none", "active_llm_units": [], "active_llm_pids": []}), \
+                     mock.patch.object(cli, "get_macsmc_telemetry", return_value={"ac_online": True, "system_w": None, "heatpipe_w": None, "fan_rpms": [], "source": "mock"}), \
+                     mock.patch.object(cli, "detect_peak_bw", return_value=None), \
+                     mock.patch.object(cli, "find_default_coopmat_icd", return_value=None), \
+                     mock.patch.object(cli, "_lazy_mod", return_value=None), \
+                     contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                    os.environ.pop("SANDRUNE_CACHE_SCHED", None)
+                    os.environ.pop("SANDRUNES_CACHE_SCHED", None)
+                    os.environ.update(env_extra)
+                    cli.cmd_doctor(argparse.Namespace(coopmat=False, device="auto"))
+                return out.getvalue()
+
+            off = doctor({})
+            self.assertEqual(sum(1 for ln in off.splitlines() if ln.startswith("Cache Sched     :")), 1, off)
+            self.assertIn("Cache Sched     : off", off)
+            self.assertIn("--cache-sched", off)
+            self.assertIn("SV-02", off)
+            self.assertLess(off.index("Pipeline Cache  :"), off.index("Cache Sched     :"))
+            self.assertLess(off.index("Cache Sched     :"), off.index("Vulkan Levers:"))
+            self.assertIn("SANDRUNE_CACHE_SCHED=1 (on)", doctor({"SANDRUNE_CACHE_SCHED": "1"}))
+            self.assertIn("SANDRUNE_CACHE_SCHED=0 (off)", doctor({"SANDRUNE_CACHE_SCHED": "0"}))
+            self.assertIn("SANDRUNE_CACHE_SCHED=1 (on)", doctor({"SANDRUNES_CACHE_SCHED": "1"}))
+            self.assertIn("SANDRUNE_CACHE_SCHED=0 (off)", doctor({"SANDRUNES_CACHE_SCHED": "1", "SANDRUNE_CACHE_SCHED": "0"}))
+            self.assertIn("SANDRUNE_CACHE_SCHED=1 (on)", doctor({"SANDRUNES_CACHE_SCHED": "1", "SANDRUNE_CACHE_SCHED": ""}))
+            for bad in ("yes", "true", "2", " 1", "1 ", ""):
+                for env_k in ("SANDRUNE_CACHE_SCHED", "SANDRUNES_CACHE_SCHED"):
+                    res = doctor({env_k: bad})
+                    self.assertTrue("INVALID" in res and "fails closed" in res and repr(bad) in res, (env_k, bad, [ln for ln in res.splitlines() if "Cache Sched" in ln]))
+            self.assertNotIn("\x1b", doctor({"SANDRUNE_CACHE_SCHED": "\x1b[31m"}))
+            self.assertIn(repr("\x1b[31m"), doctor({"SANDRUNE_CACHE_SCHED": "\x1b[31m"}))
 
 
 if __name__ == "__main__":
