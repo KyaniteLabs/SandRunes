@@ -97,6 +97,25 @@ class TestFleetOps(unittest.TestCase):
         self.assertIn("REMOTE_PID=$$", pl["argv"][-1])
         self.assertIn("timeout 45", pl["argv"][-1])
 
+    def test_load_topology_missing_and_invalid_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            missing = pathlib.Path(td) / "absent_topology.json"
+            with self.assertRaises(SystemExit) as ctx_m:
+                fleet_ops.load_topology(missing)
+            self.assertIn("fleet topology file not found", str(ctx_m.exception))
+
+            bad_json = pathlib.Path(td) / "bad.json"
+            bad_json.write_text("{not valid json", encoding="utf-8")
+            with self.assertRaises(SystemExit) as ctx_j:
+                fleet_ops.load_topology(bad_json)
+            self.assertIn("invalid fleet topology JSON", str(ctx_j.exception))
+
+            non_obj = pathlib.Path(td) / "list.json"
+            non_obj.write_text("[]", encoding="utf-8")
+            with self.assertRaises(SystemExit) as ctx_l:
+                fleet_ops.load_topology(non_obj)
+            self.assertIn("must be a JSON object", str(ctx_l.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

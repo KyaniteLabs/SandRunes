@@ -22,7 +22,19 @@ DEFAULT_TOPOLOGY = pathlib.Path.home() / ".config/sandrune/fleet_topology.json"
 
 
 def load_topology(path: str | pathlib.Path) -> dict[str, Any]:
-    return json.loads(pathlib.Path(path).expanduser().read_text(encoding="utf-8"))
+    resolved = pathlib.Path(path).expanduser()
+    if not resolved.is_file():
+        raise SystemExit(
+            f"ERROR: fleet topology file not found at {resolved} "
+            "(pass --topology <path> or create ~/.config/sandrune/fleet_topology.json)"
+        )
+    try:
+        data = json.loads(resolved.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"ERROR: invalid fleet topology JSON at {resolved}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise SystemExit(f"ERROR: fleet topology root at {resolved} must be a JSON object")
+    return data
 
 
 def build_ssh_cmd(ssh_target: str, remote_cmd: str, *, use_stdin: bool = False) -> list[str]:
