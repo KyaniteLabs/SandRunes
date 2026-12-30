@@ -2988,15 +2988,38 @@ static uint32_t ggml_vk_quant_lut_bytes(ggml_type src0_type) {
     }
 }
 
-// On NVIDIA Turing+ coopmat1 (non-coopmat2), AoS Q1_0 + column-major buf_b outperforms
-// Q1_0_SB8 + row-major buf_b_rm by +32% on Bonsai-27B pp512 (+18% vs upstream llama.cpp)
-// while keeping AoS mul_mat_vec_q1_0_pc decode fast. Leaves Honeykrisp 0x6f, AMD, and Intel untouched.
+static bool ggml_vk_is_non_lut_cm1_quant(ggml_type t) {
+    switch (t) {
+        case GGML_TYPE_Q1_0:
+        case GGML_TYPE_Q2_0:
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q4_1:
+        case GGML_TYPE_Q5_0:
+        case GGML_TYPE_Q5_1:
+        case GGML_TYPE_Q8_0:
+        case GGML_TYPE_Q2_K:
+        case GGML_TYPE_Q3_K:
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+        case GGML_TYPE_Q6_K:
+        case GGML_TYPE_TQ1_0:
+        case GGML_TYPE_TQ2_0:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// On NVIDIA Turing+ coopmat1 (non-coopmat2), column-major buf_b (COOPMAT_DISABLE_B_RM)
+// avoids scattered 272B-stride scalar f16 store_b transposes into buf_b_rm and uses native
+// ldmatrix column-major loads across all non-LUT MULMAT_QUANT pipelines (+18%..+47% on RTX 2060).
+// Also keeps Q1_0 on AoS (+32% on Bonsai-27B pp512). Leaves Honeykrisp 0x6f, AMD, and Intel untouched.
 static bool ggml_vk_nv_q1_0_bcol(const vk_device & device, ggml_type src0_type, bool mul_mat_id) {
     return device && !device->tunables.agx_tuning_disabled &&
            device->vendor_id == VK_VENDOR_ID_NVIDIA &&
            device->architecture != vk_device_architecture::NVIDIA_PRE_TURING &&
            device->coopmat_support && !device->coopmat2 &&
-           !mul_mat_id && src0_type == GGML_TYPE_Q1_0;
+           !mul_mat_id && ggml_vk_is_non_lut_cm1_quant(src0_type);
 }
 
 // Single source of truth for effective BK, COOPMAT_STAGE_ALIAS_BUF_A (matching mul_mm.comp),
@@ -5950,7 +5973,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         for (const auto type : non_lut_quant_types) {
             const std::vector<vk_tile_config> * tc_q = &tc_mmq;
             std::vector<vk_tile_config> tc_mmq_nv_l;
-            if ((type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K) &&
+            if ((type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K ||
+                 type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q4_1 || type == GGML_TYPE_Q5_0 || type == GGML_TYPE_Q5_1 ||
+                 type == GGML_TYPE_Q2_0 || type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q3_K) &&
                 !device->tunables.agx_tuning_disabled &&
                 device->vendor_id == VK_VENDOR_ID_NVIDIA &&
                 device->architecture != vk_device_architecture::NVIDIA_PRE_TURING &&
