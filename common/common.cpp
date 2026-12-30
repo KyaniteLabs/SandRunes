@@ -1607,7 +1607,7 @@ void common_moe_cache_fit(common_params & params, decltype(common_get_device_mem
             std::fill(tbo.begin() + hi, tbo.end(), llama_model_tensor_buft_override{ nullptr, nullptr });
             params.moe_cache_size = 0;
             LOG_INF("%s: %d of %d layers keep their experts in the CPU (%zu MiB); the remaining experts fit on the device without a MoE cache\n",
-                __func__, hi, n_layers, host_partial/MiB);
+                __func__, hi, n_layers, (size_t) (host_partial/MiB));
             LOG_INF("%s: same as: -ncmoe %d -lm %s\n", __func__, hi, llama_load_mode_name(params.load_mode));
             return;
         }
@@ -1616,7 +1616,7 @@ void common_moe_cache_fit(common_params & params, decltype(common_get_device_mem
         if (fits(m)) {
             params.moe_cache_size = 0;
             LOG_INF("%s: all %d layers keep their experts in the CPU (%zu MiB); the non-expert weights fit on the device without a MoE cache\n",
-                __func__, n_layers, m.mem.back().moe_host_experts/MiB);
+                __func__, n_layers, (size_t) (m.mem.back().moe_host_experts/MiB));
             LOG_INF("%s: same as: -cmoe -lm %s\n", __func__, llama_load_mode_name(params.load_mode));
             return;
         }
