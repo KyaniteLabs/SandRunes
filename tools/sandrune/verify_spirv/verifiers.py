@@ -467,7 +467,7 @@ def _verify_extended_kquants_decode(mods: dict[str, SpvModule]) -> list[CheckRes
                 for wj in range(4) for o0, o1 in ((0, 2), (1, 3)) for k, nh, nl, hb in (("q5l", 3, 0, 0), ("q5h", 7, 4, 1))
             ]
         return [
-            ("q6", 1.0, s16((z3.ZeroExt(28, z3.Extract(7, 4, _bv8_read(mem_a, qlb + o0)) if hn else z3.Extract(3, 0, _bv8_read(mem_a, qlb + o0))) | (z3.ZeroExt(30, z3.Extract(qhl + 1, qhl, _bv8_read(mem_a, 128 + o0))) << 4)) - z3.BitVecVal(32, 32)), s16((z3.ZeroExt(28, z3.Extract(7, 4, _bv8_read(mem_a, qlb + o1)) if hn else z3.Extract(3, 0, _bv8_read(mem_a, qlb + o1))) | (z3.ZeroExt(30, z3.Extract(qhl + 1, qhl, _bv8_read(mem_a, 128 + o1))) << 4)) - z3.BitVecVal(32, 32)), {qlb + o0, qlb + o1, 128 + o0, 128 + o1})
+            ("q6", 32.0, s16((z3.ZeroExt(28, z3.Extract(7, 4, _bv8_read(mem_a, qlb + o0)) if hn else z3.Extract(3, 0, _bv8_read(mem_a, qlb + o0))) | (z3.ZeroExt(30, z3.Extract(qhl + 1, qhl, _bv8_read(mem_a, 128 + o0))) << 4)) - z3.BitVecVal(32, 32)), s16((z3.ZeroExt(28, z3.Extract(7, 4, _bv8_read(mem_a, qlb + o1)) if hn else z3.Extract(3, 0, _bv8_read(mem_a, qlb + o1))) | (z3.ZeroExt(30, z3.Extract(qhl + 1, qhl, _bv8_read(mem_a, 128 + o1))) << 4)) - z3.BitVecVal(32, 32)), {qlb + o0, qlb + o1, 128 + o0, 128 + o1})
             for qlb, hn, qhl in ((0, False, 0), (32, False, 2), (0, True, 4), (32, True, 6)) for o0, o1 in ((0, 2), (1, 3))
         ]
 
@@ -479,7 +479,7 @@ def _verify_extended_kquants_decode(mods: dict[str, SpvModule]) -> list[CheckRes
             refs = _ext_refs(qn)
             assert len(refs) == ec
             require(len(zf) == len(refs), z_fadds=len(zf), expected=len(refs))
-            einfo = [(ev, set(_collect_select_offsets(z3.simplify(ev.result_val[0]), "mem_b0")) | set(_collect_select_offsets(z3.simplify(ev.result_val[1]), "mem_b0")), 16.0 if (qn == "Q2_K" and _try_concrete_int(z3.simplify(fsmt.fp16_to_bv16(ev.args[1][0]))) == b_m64) else (32.0 if (qn == "Q3_K" and _try_concrete_int(z3.simplify(fsmt.fp16_to_bv16(ev.args[1][0]))) == b_m33) else 1.0)) for ev in zf]
+            einfo = [(ev, set(_collect_select_offsets(z3.simplify(ev.result_val[0]), "mem_b0")) | set(_collect_select_offsets(z3.simplify(ev.result_val[1]), "mem_b0")), 16.0 if (qn == "Q2_K" and _try_concrete_int(z3.simplify(fsmt.fp16_to_bv16(ev.args[1][0]))) == b_m64) else (32.0 if (qn in ("Q3_K", "Q6_K") and _try_concrete_int(z3.simplify(fsmt.fp16_to_bv16(ev.args[1][0]))) == b_m33) else 1.0)) for ev in zf]
             used: set[int] = set()
             for ri, (rk, rsm, r0, r1, ro) in enumerate(refs):
                 matched, last_c = None, {}
@@ -654,7 +654,7 @@ def verify_numeric_hazards(mods: dict[str, SpvModule]) -> list[CheckResult]:
         ("Q5_K(nc=1)", "mul_mat_vec_q5_k_f32_sg", 528.0, 2.0**-24, 1.0, 1.0, 1, 1, 64, None),
         ("Q2_K(nc=1)", "mul_mat_vec_q2_k_f32_sg", 2908.0, 2.0**-20, 16.0, 1.0, 1, 1, 64, None),
         ("Q3_K(nc=1)", "mul_mat_vec_q3_k_f32_sg", 2046.0, 2.0**-19, 32.0, 1.0, 1, 1, 64, None),
-        ("Q6_K(nc=1)", "mul_mat_vec_q6_k_f32_sg", 1023.0, 2.0**-24, 1.0, 1.0, 1, 1, 64, None),
+        ("Q6_K(nc=1)", "mul_mat_vec_q6_k_f32_sg", 32752.0, 2.0**-19, 32.0, 1.0, 1, 1, 64, None),
         ("IQ4_XS(nc=1)", "mul_mat_vec_iq4_xs_f32_sg", 2062.0, 2.0**-19, 16.0, 1.0, 1, 1, 128, None),
         ("Q4_K(nc=2,|dm|<=1)", "mul_mat_vec_q4_k_f32_sg", 8.0, 2.0**-24, 1.0, 1.0, 2, 1, 128, 144),
         ("Q5_K(nc=2,|dm|<=1)", "mul_mat_vec_q5_k_f32_sg", 4.0, 2.0**-24, 1.0, 1.0, 2, 1, 128, 176),

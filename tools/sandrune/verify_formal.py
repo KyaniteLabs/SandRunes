@@ -835,8 +835,18 @@ def z3_prove_v05_zero_i2f_identities():
             assert f16_from_u16(0x6400 | (qs | (hm << 2))) - 1028.0 == float(qs - 4 * (1 - hm))
     for q6 in range(64):
         assert f16_from_u16(0x6400 | q6) - 1056.0 == float(q6 - 32)
-        # Q3_K scaled matvec: 0x5000 has exp=20 (32.0, ULP=1/32) -> val - 33.0 == (sc - 32) / 32.0 exact
-        assert (f16_from_u16(0x5000 | q6) - 33.0) * 32.0 == float(q6 - 32)
+        # Q3_K & Q6_K 1/32 scaled matvec: 0x5000 has exp=20 (32.0, ULP=1/32) -> val - 33.0 == (q6 - 32) / 32.0 exact
+        q6_scaled = f16_from_u16(0x5000 | q6) - 33.0
+        assert q6_scaled * 32.0 == float(q6 - 32)
+        assert abs(q6_scaled) <= 1.0
+    # Two-sided FP16 bounds for 1/32 pre-scaled Q6_K fma(q_e, by_e, q_o * by_o):
+    # (a) Overflow ceiling: 2 * 1.0 * 32,752.0 == 65,504.0 (exact FP16_MAX, 32x above legacy 1,023.0 SwiGLU overflow)
+    assert 2.0 * 1.0 * struct.unpack("<e", struct.pack("<e", 32752.0))[0] <= 65504.0
+    # (b) Subnormal underflow floor: |q|=1 -> 1/32 = 2^-5 preserves 2^-19 (product 2^-24) and 17*2^-18 with 0 error
+    for b_sub in (2.0 ** -19, 17.0 * (2.0 ** -18)):
+        b_f16 = struct.unpack("<e", struct.pack("<e", b_sub))[0]
+        prod_f16 = struct.unpack("<e", struct.pack("<e", b_f16 * (f16_from_u16(0x5000 | 33) - 33.0)))[0]
+        assert prod_f16 * 32.0 == b_f16
     print("[PASS] Z3 Model 1.6: zero-i2f FP16 bit-cast & power-of-2 overflow-safe scaling identities (Q8_0, Q4_K, Q3_K, Q2_K, Q6_K) exact across 100% of inputs")
 
 

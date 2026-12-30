@@ -321,7 +321,8 @@ def _verify_v07_iq4_q6_phased(mods: dict[str, SpvModule]) -> list[CheckResult]:
                             if (bsh, ec.sexpr()) not in sh_ok:
                                 rlo = z3.fpSignedToFP(fsmt.rne(), z3.ZeroExt(24, z3.Concat(z3.BitVecVal(0, 2), z3.Extract(bsh + 1, bsh, qhs), z3.Extract(3, 0, qls))) - z3.BitVecVal(32, 32), z3.Float16())
                                 rhi = z3.fpSignedToFP(fsmt.rne(), z3.ZeroExt(24, z3.Concat(z3.BitVecVal(0, 2), z3.Extract(bsh + 5, bsh + 4, qhs), z3.Extract(7, 4, qls))) - z3.BitVecVal(32, 32), z3.Float16())
-                                prove_or_fail([z3.And(_fp_mismatch(ec, rlo), _fp_mismatch(ec, rhi))], tid=tid, ql_off=qlo[0])
+                                ec_s = ec * fsmt.fp16_from_float(32.0)
+                                prove_or_fail([z3.And(_fp_mismatch(ec_s, rlo), _fp_mismatch(ec_s, rhi))], tid=tid, ql_off=qlo[0])
                                 sh_ok.add((bsh, ec.sexpr()))
                             q_chk += 1
                 cov_b |= b_load_elems(tr, bs_, limit=256)

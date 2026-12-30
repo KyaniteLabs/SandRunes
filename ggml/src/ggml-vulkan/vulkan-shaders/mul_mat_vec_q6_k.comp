@@ -39,7 +39,7 @@ void calc_superblock_sb8_n1(const uint a_offset, const uint b_offset, const uint
         const B_TYPEV4 v7 = data_b_v4[b0 + 25u]; by96_e1 = f16vec2(v7.xz); by96_o1 = f16vec2(v7.yw);
     }
 
-    const f16vec2 c1056 = f16vec2(-1056.0);
+    const f16vec2 c33 = f16vec2(-33.0);
     const uint ql0_off  = (v_im << 3u) | q_sub;
     const uint ql32_off = (v_im << 3u) | 4u | q_sub;
     const uint qh_off   = 16u + ((v_im << 2u) | q_sub);
@@ -64,45 +64,45 @@ void calc_superblock_sb8_n1(const uint a_offset, const uint b_offset, const uint
         {
             const uint32_t qx = (ql0.x & 0x0F0F0F0Fu) | ((qh.x & 0x03030303u) << 4u);
             const uint32_t qy = (ql0.y & 0x0F0F0F0Fu) | ((qh.y & 0x03030303u) << 4u);
-            const f16vec2 px  = fma(unpackFloat2x16((qx & 0x003F003Fu) | 0x64006400u) + c1056, by0_e0,
-                                   (unpackFloat2x16(((qx >> 8u) & 0x003F003Fu) | 0x64006400u) + c1056) * by0_o0);
-            const f16vec2 py  = fma(unpackFloat2x16((qy & 0x003F003Fu) | 0x64006400u) + c1056, by0_e1,
-                                   (unpackFloat2x16(((qy >> 8u) & 0x003F003Fu) | 0x64006400u) + c1056) * by0_o1);
+            const f16vec2 px  = fma(unpackFloat2x16((qx & 0x003F003Fu) | 0x50005000u) + c33, by0_e0,
+                                   (unpackFloat2x16(((qx >> 8u) & 0x003F003Fu) | 0x50005000u) + c33) * by0_o0);
+            const f16vec2 py  = fma(unpackFloat2x16((qy & 0x003F003Fu) | 0x50005000u) + c33, by0_e1,
+                                   (unpackFloat2x16(((qy >> 8u) & 0x003F003Fu) | 0x50005000u) + c33) * by0_o1);
             row_sum = fma((FLOAT_TYPE(px.x) + FLOAT_TYPE(px.y)) + (FLOAT_TYPE(py.x) + FLOAT_TYPE(py.y)),
                           FLOAT_TYPE(is == 0u ? sc02.x : sc02.y), row_sum);
         }
         {
             const uint32_t qx = ((ql0.x >> 4u) & 0x0F0F0F0Fu) | (qh.x & 0x30303030u);
             const uint32_t qy = ((ql0.y >> 4u) & 0x0F0F0F0Fu) | (qh.y & 0x30303030u);
-            const f16vec2 px  = fma(unpackFloat2x16((qx & 0x003F003Fu) | 0x64006400u) + c1056, by64_e0,
-                                   (unpackFloat2x16(((qx >> 8u) & 0x003F003Fu) | 0x64006400u) + c1056) * by64_o0);
-            const f16vec2 py  = fma(unpackFloat2x16((qy & 0x003F003Fu) | 0x64006400u) + c1056, by64_e1,
-                                   (unpackFloat2x16(((qy >> 8u) & 0x003F003Fu) | 0x64006400u) + c1056) * by64_o1);
+            const f16vec2 px  = fma(unpackFloat2x16((qx & 0x003F003Fu) | 0x50005000u) + c33, by64_e0,
+                                   (unpackFloat2x16(((qx >> 8u) & 0x003F003Fu) | 0x50005000u) + c33) * by64_o0);
+            const f16vec2 py  = fma(unpackFloat2x16((qy & 0x003F003Fu) | 0x50005000u) + c33, by64_e1,
+                                   (unpackFloat2x16(((qy >> 8u) & 0x003F003Fu) | 0x50005000u) + c33) * by64_o1);
             row_sum = fma((FLOAT_TYPE(px.x) + FLOAT_TYPE(px.y)) + (FLOAT_TYPE(py.x) + FLOAT_TYPE(py.y)),
                           FLOAT_TYPE(is == 0u ? sc46.x : sc46.y), row_sum);
         }
         {
             const uint32_t qx = (ql32.x & 0x0F0F0F0Fu) | ((qh.x & 0x0C0C0C0Cu) << 2u);
             const uint32_t qy = (ql32.y & 0x0F0F0F0Fu) | ((qh.y & 0x0C0C0C0Cu) << 2u);
-            const f16vec2 px  = fma(unpackFloat2x16((qx & 0x003F003Fu) | 0x64006400u) + c1056, by32_e0,
-                                   (unpackFloat2x16(((qx >> 8u) & 0x003F003Fu) | 0x64006400u) + c1056) * by32_o0);
-            const f16vec2 py  = fma(unpackFloat2x16((qy & 0x003F003Fu) | 0x64006400u) + c1056, by32_e1,
-                                   (unpackFloat2x16(((qy >> 8u) & 0x003F003Fu) | 0x64006400u) + c1056) * by32_o1);
+            const f16vec2 px  = fma(unpackFloat2x16((qx & 0x003F003Fu) | 0x50005000u) + c33, by32_e0,
+                                   (unpackFloat2x16(((qx >> 8u) & 0x003F003Fu) | 0x50005000u) + c33) * by32_o0);
+            const f16vec2 py  = fma(unpackFloat2x16((qy & 0x003F003Fu) | 0x50005000u) + c33, by32_e1,
+                                   (unpackFloat2x16(((qy >> 8u) & 0x003F003Fu) | 0x50005000u) + c33) * by32_o1);
             row_sum = fma((FLOAT_TYPE(px.x) + FLOAT_TYPE(px.y)) + (FLOAT_TYPE(py.x) + FLOAT_TYPE(py.y)),
                           FLOAT_TYPE(is == 0u ? sc02.z : sc02.w), row_sum);
         }
         {
             const uint32_t qx = ((ql32.x >> 4u) & 0x0F0F0F0Fu) | ((qh.x & 0xC0C0C0C0u) >> 2u);
             const uint32_t qy = ((ql32.y >> 4u) & 0x0F0F0F0Fu) | ((qh.y & 0xC0C0C0C0u) >> 2u);
-            const f16vec2 px  = fma(unpackFloat2x16((qx & 0x003F003Fu) | 0x64006400u) + c1056, by96_e0,
-                                   (unpackFloat2x16(((qx >> 8u) & 0x003F003Fu) | 0x64006400u) + c1056) * by96_o0);
-            const f16vec2 py  = fma(unpackFloat2x16((qy & 0x003F003Fu) | 0x64006400u) + c1056, by96_e1,
-                                   (unpackFloat2x16(((qy >> 8u) & 0x003F003Fu) | 0x64006400u) + c1056) * by96_o1);
+            const f16vec2 px  = fma(unpackFloat2x16((qx & 0x003F003Fu) | 0x50005000u) + c33, by96_e0,
+                                   (unpackFloat2x16(((qx >> 8u) & 0x003F003Fu) | 0x50005000u) + c33) * by96_o0);
+            const f16vec2 py  = fma(unpackFloat2x16((qy & 0x003F003Fu) | 0x50005000u) + c33, by96_e1,
+                                   (unpackFloat2x16(((qy >> 8u) & 0x003F003Fu) | 0x50005000u) + c33) * by96_o1);
             row_sum = fma((FLOAT_TYPE(px.x) + FLOAT_TYPE(px.y)) + (FLOAT_TYPE(py.x) + FLOAT_TYPE(py.y)),
                           FLOAT_TYPE(is == 0u ? sc46.z : sc46.w), row_sum);
         }
 
-        temp[0][n] = fma(row_sum, FLOAT_TYPE(data_a_q6_sb8_f16[((sb_u64 + 208u) << 2u) | bi]), temp[0][n]);
+        temp[0][n] = fma(row_sum, FLOAT_TYPE(data_a_q6_sb8_f16[((sb_u64 + 208u) << 2u) | bi]) * FLOAT_TYPE(32.0), temp[0][n]);
     }
 }
 
@@ -113,7 +113,7 @@ void calc_superblock_sb8_multi(const uint a_offset, const uint b_offset, const u
     const uint is    = v_in >> 2u;
     const uint y_idx = i * QUANT_K + (v_im << 7u) + (v_in << 2u);
 
-    const f16vec2 c1056 = f16vec2(-1056.0);
+    const f16vec2 c33 = f16vec2(-33.0);
     const uint ib_base = a_offset + first_row * num_blocks_per_row + i;
 
     if (SB8_PHASED_MULTI == 0u || NUM_COLS <= 4u) {
@@ -147,12 +147,12 @@ void calc_superblock_sb8_multi(const uint a_offset, const uint b_offset, const u
 
                 const uint32_t ql = data_a_q6_sb8_u32[body_u32 + ql_idx];
                 const uint32_t qh = data_a_q6_sb8_u32[body_u32 + qh_idx];
-                const FLOAT_TYPE d = FLOAT_TYPE(data_a_q6_sb8_f16[((sb_u32 + 416u) << 1u) | bi]);
+                const FLOAT_TYPE d = FLOAT_TYPE(data_a_q6_sb8_f16[((sb_u32 + 416u) << 1u) | bi]) * FLOAT_TYPE(32.0);
 
                 {
                     const uint32_t qa = (ql & 0x0F0F0F0Fu) | (((qh >> qh_sh_a) & 0x03030303u) << 4u);
-                    const f16vec2 qe  = unpackFloat2x16((qa & 0x003F003Fu) | 0x64006400u) + c1056;
-                    const f16vec2 qo  = unpackFloat2x16(((qa >> 8u) & 0x003F003Fu) | 0x64006400u) + c1056;
+                    const f16vec2 qe  = unpackFloat2x16((qa & 0x003F003Fu) | 0x50005000u) + c33;
+                    const f16vec2 qo  = unpackFloat2x16(((qa >> 8u) & 0x003F003Fu) | 0x50005000u) + c33;
                     const FLOAT_TYPE da = d * FLOAT_TYPE(bitfieldExtract(int(data_a_q6_sb8_u32[body_u32 + sc_a_idx]), sc_bit, 8));
                     [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
                         const f16vec2 p0 = fma(qe, by_a_e[j], qo * by_a_o[j]);
@@ -161,8 +161,8 @@ void calc_superblock_sb8_multi(const uint a_offset, const uint b_offset, const u
                 }
                 {
                     const uint32_t qb = ((ql >> 4u) & 0x0F0F0F0Fu) | (((qh >> qh_sh_b) & 0x03030303u) << 4u);
-                    const f16vec2 qe  = unpackFloat2x16((qb & 0x003F003Fu) | 0x64006400u) + c1056;
-                    const f16vec2 qo  = unpackFloat2x16(((qb >> 8u) & 0x003F003Fu) | 0x64006400u) + c1056;
+                    const f16vec2 qe  = unpackFloat2x16((qb & 0x003F003Fu) | 0x50005000u) + c33;
+                    const f16vec2 qo  = unpackFloat2x16(((qb >> 8u) & 0x003F003Fu) | 0x50005000u) + c33;
                     const FLOAT_TYPE db = d * FLOAT_TYPE(bitfieldExtract(int(data_a_q6_sb8_u32[body_u32 + sc_b_idx]), sc_bit, 8));
                     [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
                         const f16vec2 p1 = fma(qe, by_b_e[j], qo * by_b_o[j]);
@@ -199,9 +199,9 @@ void calc_superblock_sb8_multi(const uint a_offset, const uint b_offset, const u
                 const uint32_t ql = data_a_q6_sb8_u32[body_u32 + ql_idx];
                 const uint32_t qh = data_a_q6_sb8_u32[body_u32 + qh_idx];
                 const uint32_t q  = ((ql >> ql_shift) & 0x0F0F0F0Fu) | (((qh >> qh_shift) & 0x03030303u) << 4u);
-                const f16vec2 qe  = unpackFloat2x16((q & 0x003F003Fu) | 0x64006400u) + c1056;
-                const f16vec2 qo  = unpackFloat2x16(((q >> 8u) & 0x003F003Fu) | 0x64006400u) + c1056;
-                const FLOAT_TYPE dg = FLOAT_TYPE(data_a_q6_sb8_f16[((sb_u32 + 416u) << 1u) | bi]) *
+                const f16vec2 qe  = unpackFloat2x16((q & 0x003F003Fu) | 0x50005000u) + c33;
+                const f16vec2 qo  = unpackFloat2x16(((q >> 8u) & 0x003F003Fu) | 0x50005000u) + c33;
+                const FLOAT_TYPE dg = (FLOAT_TYPE(data_a_q6_sb8_f16[((sb_u32 + 416u) << 1u) | bi]) * FLOAT_TYPE(32.0)) *
                                       FLOAT_TYPE(bitfieldExtract(int(data_a_q6_sb8_u32[body_u32 + sc_idx]), sc_bit, 8));
                 [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
                     const f16vec2 pg = fma(qe, by_e[j], qo * by_o[j]);
@@ -214,7 +214,7 @@ void calc_superblock_sb8_multi(const uint a_offset, const uint b_offset, const u
 #else
 void calc_superblock(const uint a_offset, const uint b_offset, const uint ql_offset, const uint qh_offset, const uint s_offset, const uint y_offset, const uint i, const uint num_blocks_per_row, const uint first_row, const uint num_rows, const uint row_stride) {
     const uint y_idx = i * QUANT_K + y_offset;
-    const f16vec2 c1056 = f16vec2(-1056.0);
+    const f16vec2 c33 = f16vec2(-33.0);
 
     f16vec2 by0_e[NUM_COLS], by0_o[NUM_COLS];
     f16vec2 by32_e[NUM_COLS], by32_o[NUM_COLS];
@@ -247,14 +247,14 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint ql_off
         const uint32_t q2_u32 = ((ql0_u32  >> 4u) & 0x0F0F0F0Fu) | (qh_u32 & 0x30303030u);
         const uint32_t q3_u32 = ((ql32_u32 >> 4u) & 0x0F0F0F0Fu) | ((qh_u32 & 0xC0C0C0C0u) >> 2u);
 
-        const f16vec2 q0_e = unpackFloat2x16((q0_u32 & 0x003F003Fu) | 0x64006400u) + c1056;
-        const f16vec2 q0_o = unpackFloat2x16(((q0_u32 >> 8u) & 0x003F003Fu) | 0x64006400u) + c1056;
-        const f16vec2 q1_e = unpackFloat2x16((q1_u32 & 0x003F003Fu) | 0x64006400u) + c1056;
-        const f16vec2 q1_o = unpackFloat2x16(((q1_u32 >> 8u) & 0x003F003Fu) | 0x64006400u) + c1056;
-        const f16vec2 q2_e = unpackFloat2x16((q2_u32 & 0x003F003Fu) | 0x64006400u) + c1056;
-        const f16vec2 q2_o = unpackFloat2x16(((q2_u32 >> 8u) & 0x003F003Fu) | 0x64006400u) + c1056;
-        const f16vec2 q3_e = unpackFloat2x16((q3_u32 & 0x003F003Fu) | 0x64006400u) + c1056;
-        const f16vec2 q3_o = unpackFloat2x16(((q3_u32 >> 8u) & 0x003F003Fu) | 0x64006400u) + c1056;
+        const f16vec2 q0_e = unpackFloat2x16((q0_u32 & 0x003F003Fu) | 0x50005000u) + c33;
+        const f16vec2 q0_o = unpackFloat2x16(((q0_u32 >> 8u) & 0x003F003Fu) | 0x50005000u) + c33;
+        const f16vec2 q1_e = unpackFloat2x16((q1_u32 & 0x003F003Fu) | 0x50005000u) + c33;
+        const f16vec2 q1_o = unpackFloat2x16(((q1_u32 >> 8u) & 0x003F003Fu) | 0x50005000u) + c33;
+        const f16vec2 q2_e = unpackFloat2x16((q2_u32 & 0x003F003Fu) | 0x50005000u) + c33;
+        const f16vec2 q2_o = unpackFloat2x16(((q2_u32 >> 8u) & 0x003F003Fu) | 0x50005000u) + c33;
+        const f16vec2 q3_e = unpackFloat2x16((q3_u32 & 0x003F003Fu) | 0x50005000u) + c33;
+        const f16vec2 q3_o = unpackFloat2x16(((q3_u32 >> 8u) & 0x003F003Fu) | 0x50005000u) + c33;
 
         const uint s_h = (s_offset >> 1u);
         const uint s_odd = (s_offset & 1u);
@@ -264,7 +264,7 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint ql_off
         const FLOAT_TYPE sc2 = FLOAT_TYPE(s_odd == 0u ? sc02.z : sc02.w);
         const FLOAT_TYPE sc4 = FLOAT_TYPE(s_odd == 0u ? sc46.x : sc46.y);
         const FLOAT_TYPE sc6 = FLOAT_TYPE(s_odd == 0u ? sc46.z : sc46.w);
-        const FLOAT_TYPE d   = FLOAT_TYPE(data_a_packed16[ib].d);
+        const FLOAT_TYPE d   = FLOAT_TYPE(data_a_packed16[ib].d) * FLOAT_TYPE(32.0);
 
         [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
             const f16vec2 p0 = fma(q0_e, by0_e[j],  q0_o * by0_o[j]);

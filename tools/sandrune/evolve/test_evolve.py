@@ -1270,8 +1270,8 @@ class TestLlmAsmHighRoiUpgrades(unittest.TestCase):
         once = ep._patch_ggml_vulkan_cpp(cpp3, wins)
         self.assertTrue(once != cpp3 and once == ep._patch_ggml_vulkan_cpp(once, wins))
         ns = once.index("std::vector<vk_tile_config> tc_mmq_nv_l;")
-        nblk = once[ns:ns + 3500]
-        self.assertTrue(all(f"type == GGML_TYPE_{q}" in nblk for q in ("Q6_K", "Q8_0", "Q4_K", "Q5_K")) and "type == GGML_TYPE_Q4_0" not in nblk)
+        nblk = once[ns:once.index("const bool use_bcol =", ns)]
+        self.assertTrue(all(f"type == GGML_TYPE_{q}" in nblk for q in ("Q6_K", "Q8_0", "Q4_K", "Q5_K", "Q4_0")) and "type == GGML_TYPE_TQ1_0" not in nblk)
 
     def test_rdna2_export_mixed_subgroup_q40_isolation_and_idempotency(self) -> None:
         vk_cpp, rdna2 = VK_CPP_PATH.read_text(encoding="utf-8"), dp.get_device_profile("amd_rdna2")
