@@ -548,10 +548,10 @@ jobs:
             test-minicpm5-compounding-loop test-kv-cache test-server-component \
             test-llama-mmap test-server-prefix-cache test-speculative-policy \
             test-moe-cache-policy test-sandrune-multiplier-fsm test-server-kv-evict \
-            test-server-cache-sched test-server-kv-head-alloc test-server-kv-crosslayer \
+            test-server-cache-sched \
             test-server-prefix-index test-server-prefix-snapshot test-server-radix-tree \
             test-server-result-cache test-server-slot-sched-wiring test-server-spec-sched test-server-block-sparse-attn \
-            test-server-mla-latent test-ple-cache test-lazy-cpu-mmap \
+            test-ple-cache test-lazy-cpu-mmap \
             test-qwen4-1m-remediation test-speculative-tree test-common-spec-wiring test-grammar-mask \
             test-vocab-shortlist test-target-vocab-limit test-self-spec-draft \
             test-dory2-cond-hoist test-dory2-loop-draft test-kloop-v4-loader test-keng-batch-lookup \
@@ -574,8 +574,6 @@ jobs:
               "./build-asan/bin/test-sandrune-multiplier-fsm",
               "./build-asan/bin/test-server-kv-evict",
               "./build-asan/bin/test-server-cache-sched",
-              "./build-asan/bin/test-server-kv-head-alloc",
-              "./build-asan/bin/test-server-kv-crosslayer",
               "./build-asan/bin/test-server-prefix-index",
               "./build-asan/bin/test-server-prefix-snapshot",
               "./build-asan/bin/test-server-radix-tree",
@@ -583,7 +581,6 @@ jobs:
               "./build-asan/bin/test-server-slot-sched-wiring",
               "./build-asan/bin/test-server-spec-sched",
               "./build-asan/bin/test-server-block-sparse-attn",
-              "./build-asan/bin/test-server-mla-latent",
               "./build-asan/bin/test-ple-cache",
               "./build-asan/bin/test-lazy-cpu-mmap",
               "./build-asan/bin/test-qwen4-1m-remediation",

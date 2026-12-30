@@ -70,17 +70,7 @@ int main() {
         check(fsm.phase() == fsm_phase::REJECTED_FAIL_CLOSED, "P2 fail-closed");
     }
 
-    /* 4. Rule P3: mla_latent + kv_head_alloc mutually exclusive. */
-    {
-        multiplier_fsm fsm;
-        multiplier_options opts{};
-        opts.mla_latent = true;
-        opts.kv_head_alloc = true;
-        check(!fsm.validate(opts, valid_dense_caps()), "P3 rejects mla_latent + kv_head_alloc");
-        check(fsm.phase() == fsm_phase::REJECTED_FAIL_CLOSED, "P3 fail-closed");
-    }
-
-    /* 5. Rule M1: KV eviction/pruning rejected on recurrent/hybrid and ISWA models. */
+    /* 4. Rule M1: KV eviction/pruning rejected on recurrent/hybrid and ISWA models. */
     {
         auto rec_caps = valid_dense_caps();
         rec_caps.is_recurrent_or_hybrid = true;

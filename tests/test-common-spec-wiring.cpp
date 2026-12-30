@@ -980,8 +980,8 @@ void test_draft_loop_spec_tree_and_vocab_shortlist_wiring() {
         CHECK(st.vocab_shortlist_calls == 0);
     }
 
-    // 2. SANDRUNE_SPEC_TREE=1: common_speculative_draft() builds & validates
-    //    a candidate verification tree + causal mask and records real stats.
+    // 2. Post-draft simulation structs are removed from common_speculative_draft()
+    //    so zero disconnected telemetry work runs on decode steps.
     {
         scoped_env_var g_tree("SANDRUNE_SPEC_TREE", "1");
         scoped_env_var g_vs("SANDRUNE_VOCAB_SHORTLIST", "1");
@@ -1007,44 +1007,14 @@ void test_draft_loop_spec_tree_and_vocab_shortlist_wiring() {
 
         spec_draft_tree tree;
         spec_tree_attention_mask mask;
-        CHECK(common_speculative_get_draft_tree(spec.get(), 0, tree, mask));
-        CHECK(tree.size() == 1 + draft.size());
-        CHECK(mask.base_pos == 9);
-        CHECK(tree.verify_invariants(&mask, nullptr));
-
+        CHECK(!common_speculative_get_draft_tree(spec.get(), 0, tree, mask));
         common_speculative_tier23_stats st;
         CHECK(common_speculative_get_tier23_stats(spec.get(), st));
-        CHECK(st.tree_draft_builds == 1);
-        CHECK(st.tree_draft_nodes == tree.size());
-        CHECK(st.tree_verify_calls == 0);
-        // N-gram lookup drafters must not trigger model-drafter vocab shortlist.
+        CHECK(st.tree_draft_builds == 0);
+        CHECK(st.tree_draft_nodes == 0);
         CHECK(st.vocab_shortlist_calls == 0);
 
-        // 2b. With candidate distributions attached, draft tree adds sibling branches.
-        std::vector<std::vector<llama_token_data>> draft_q = {
-            { { 3, 4.0f, 0.7f }, { 9, 2.5f, 0.25f } },
-            { { 4, 4.0f, 0.8f }, { 8, 2.0f, 0.15f } },
-            { { 5, 4.0f, 0.9f }, { 7, 1.5f, 0.10f } },
-        };
-        const size_t first_tree_nodes = tree.size();
-        draft.clear();
-        dp.drafting = true;
-        dp.pos0     = 9;
-        dp.id_last  = 2;
-        dp.prompt   = &prompt;
-        dp.result   = &draft;
-        dp.result_q = &draft_q;
-        dp.n_max    = 3;
-        common_speculative_draft(spec.get());
-        CHECK(draft.size() == 3);
-        CHECK(common_speculative_get_draft_tree(spec.get(), 0, tree, mask));
-        CHECK(tree.size() == 1 + 2 * draft.size());
-        CHECK(tree.verify_invariants(&mask, nullptr));
-        CHECK(common_speculative_get_tier23_stats(spec.get(), st));
-        CHECK(st.tree_draft_builds == 2);
-        CHECK(st.tree_draft_nodes == first_tree_nodes + 1 + 2 * draft.size());
-
-        // 3. Vocab shortlist draft check: hit, tie fallback, sparse hit, and
+        // 3. Vocab shortlist draft check helper: hit, tie fallback, sparse hit, and
         //    greedy null-candidates fallback.
         CHECK(common_speculative_init_vocab_shortlist(spec.get(), 6) == vocab_shortlist_status::ok);
         const std::vector<int32_t> ctx = { 0, 1 };

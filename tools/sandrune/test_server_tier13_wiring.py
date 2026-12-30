@@ -20,9 +20,8 @@ from tests import _test_support as _ts  # noqa: E402
 
 TIER_ENV_KEYS = (
     "SANDRUNE_RADIX_PREFIX", "SANDRUNE_CACHE_SCHED", "SANDRUNE_PREFIX_SNAPSHOTS",
-    "SANDRUNE_PREFIX_INDEX_DIR", "SANDRUNE_SPEC_SCHED", "SANDRUNE_KV_HEAD_ALLOC",
-    "SANDRUNE_KV_EVICT", "SANDRUNE_BLOCK_SPARSE_ATTN", "SANDRUNE_MLA_LATENT",
-    "SANDRUNE_KV_CROSSLAYER",
+    "SANDRUNE_PREFIX_INDEX_DIR", "SANDRUNE_SPEC_SCHED",
+    "SANDRUNE_KV_EVICT", "SANDRUNE_BLOCK_SPARSE_ATTN",
 )
 
 
@@ -85,7 +84,7 @@ class TestServerTier13Wiring(unittest.TestCase):
         bad_envs = [
             {"SANDRUNE_RADIX_PREFIX": ""}, {"SANDRUNE_PREFIX_INDEX_DIR": ""},
             {"SANDRUNE_RADIX_PREFIX": "true"}, {"SANDRUNE_CACHE_SCHED": "2"},
-            {"SANDRUNE_SPEC_SCHED": "yes"}, {"SANDRUNE_KV_CROSSLAYER": "-1"},
+            {"SANDRUNE_SPEC_SCHED": "yes"}, {"SANDRUNE_BLOCK_SPARSE_ATTN": "-1"},
             {"SANDRUNE_PREFIX_INDEX_DIR": "/tmp/bad\tdir"}, {"SANDRUNE_PREFIX_INDEX_DIR": "/tmp/../tmp"},
             {"SANDRUNE_PREFIX_INDEX_DIR": str(self.fixtures / "mcpm5.gguf")},
             {"SANDRUNE_PREFIX_INDEX_DIR": str(self.fixtures / "does_not_exist")},
@@ -134,9 +133,9 @@ class TestServerTier13Wiring(unittest.TestCase):
         env_extra = {
             "SANDRUNE_RADIX_PREFIX": "1", "SANDRUNE_CACHE_SCHED": "1",
             "SANDRUNE_PREFIX_SNAPSHOTS": "1", "SANDRUNE_PREFIX_INDEX_DIR": str(idx_dir),
-            "SANDRUNE_SPEC_SCHED": "1", "SANDRUNE_KV_HEAD_ALLOC": "1",
+            "SANDRUNE_SPEC_SCHED": "1",
             "SANDRUNE_KV_EVICT": "1", "SANDRUNE_BLOCK_SPARSE_ATTN": "1",
-            "SANDRUNE_KV_CROSSLAYER": "1",
+            "SANDRUNE_BLOCK_SPARSE_PRUNE": "0",
         }
         launch_args = [*self._base_args(), "--slot-save-path", f"{save_dir}/"]
         port1 = _ts.pick_free_port()
@@ -145,11 +144,11 @@ class TestServerTier13Wiring(unittest.TestCase):
             self.assertEqual(st, 200)
             sm = props["sandrune_multipliers"]
             for key in ("radix_prefix", "cache_sched", "prefix_snapshots", "prefix_index",
-                        "spec_sched", "kv_head_alloc", "kv_evict", "block_sparse_attn", "kv_crosslayer"):
+                        "spec_sched", "kv_evict", "block_sparse_attn"):
                 self.assertTrue(sm["enabled_flags"][key], key)
-            self.assertFalse(sm["enabled_flags"]["mla_latent"])
-            self.assertTrue(sm["plans"]["kv_crosslayer"]["active"])
-            self.assertGreaterEqual(sm["plans"]["kv_crosslayer"]["n_layers"], 2)
+            self.assertNotIn("mla_latent", sm["enabled_flags"])
+            self.assertNotIn("kv_crosslayer", sm["enabled_flags"])
+            self.assertNotIn("kv_head_alloc", sm["enabled_flags"])
             self.assertTrue((idx_dir / "prefix-index.bin").is_file())
 
             stop_poll = threading.Event()

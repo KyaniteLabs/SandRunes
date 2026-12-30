@@ -174,6 +174,10 @@ struct llama_model_loader {
     size_t size_done = 0;
     size_t size_data = 0;
     bool   has_loaded_gpu_buf = false;
+#if defined(__linux__)
+    bool   has_copied_from_mmap = false;
+    std::vector<std::vector<std::pair<size_t, size_t>>> copied_mmap_ranges;
+#endif
     bool   final_cleanup_done = false;
     std::set<std::string> lazy_mapped;
     std::vector<std::pair<size_t, size_t>> mmaps_used;

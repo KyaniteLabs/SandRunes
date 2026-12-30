@@ -154,7 +154,7 @@ SOURCE_CONTRACTS: dict[str, list[tuple[str, tuple[str, ...]]]] = {
             (
                 "iq2xs_shmem_grid",
                 'getenv("GGML_VK_DISABLE_IQ2_XS_SHMEM_GRID")',
-                "const uint32_t iq2xs_shmem_grid_f32b = (i == 1u) ? 0u : iq2xs_shmem_grid;",
+                "const uint32_t iq2xs_shmem_grid_f32b = (i <= 1u) ? 0u : iq2xs_shmem_grid;",
                 "{wg_size_agx, nr_iq_intel, i+1, iq2xs_shmem_grid_f32b}",
                 "{wg_size_agx, nr_iq_intel_f16, i+1, iq2xs_shmem_grid}",
                 "{wg_iq_id, rm_iq_id, 1u, iq2xs_shmem_grid, iq2xs_prefetch}",

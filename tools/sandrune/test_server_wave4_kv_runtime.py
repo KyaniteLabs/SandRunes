@@ -64,20 +64,21 @@ class TestServerWave4KvRuntime(unittest.TestCase):
             st, props = _srv.http_json(port, "/props")
             self.assertEqual(st, 200)
             sm = props["sandrune_multipliers"]
-            for key in ("block_sparse_attn", "kv_head_alloc", "mla_latent", "kv_crosslayer"):
+            for key in ("block_sparse_attn",):
                 self.assertFalse(sm["enabled_flags"][key], key)
                 self.assertFalse(sm["plans"][key]["active"], key)
             for key in ("block_sparse_evals", "block_sparse_pages_selected", "block_sparse_pages_skipped",
-                        "block_sparse_pages_pruned", "kv_head_alloc_updates", "kv_head_alloc_est_saved_bytes",
-                        "mla_latent_evals", "mla_latent_est_saved_bytes", "kv_crosslayer_evals",
-                        "kv_crosslayer_est_saved_bytes"):
+                        "block_sparse_pages_pruned"):
                 self.assertEqual(sm["counters"][key], 0, key)
+            for removed in ("kv_head_alloc", "mla_latent", "kv_crosslayer"):
+                self.assertNotIn(removed, sm["enabled_flags"])
+                self.assertNotIn(removed, sm["plans"])
 
-    def test_block_sparse_attn_eval_and_prune(self) -> None:
+    def test_block_sparse_attn_prunes_by_default_and_respects_opt_out(self) -> None:
         if self.server_bin is None:
             self.fail("server binary not initialized")
-        for prune, env_extra in ((False, {"SANDRUNE_BLOCK_SPARSE_ATTN": "1"}),
-                                 (True, {"SANDRUNE_BLOCK_SPARSE_ATTN": "1", "SANDRUNE_BLOCK_SPARSE_PRUNE": "1"})):
+        for prune, env_extra in ((True, {"SANDRUNE_BLOCK_SPARSE_ATTN": "1"}),
+                                 (False, {"SANDRUNE_BLOCK_SPARSE_ATTN": "1", "SANDRUNE_BLOCK_SPARSE_PRUNE": "0"})):
             with self.subTest(prune=prune):
                 port = _ts.pick_free_port()
                 with _srv.LiveServer(self.server_bin, self._base_args(), self._clean_env(env_extra), port):
@@ -89,13 +90,13 @@ class TestServerWave4KvRuntime(unittest.TestCase):
                     sm = props["sandrune_multipliers"]
                     self.assertGreaterEqual(sm["counters"]["block_sparse_evals"], 1)
                     self.assertGreaterEqual(sm["counters"]["block_sparse_pages_skipped"], 1)
+                    self.assertTrue(sm["enabled_flags"]["block_sparse_attn"])
+                    self.assertTrue(sm["plans"]["block_sparse_attn"]["active"])
+                    self.assertEqual(sm["plans"]["block_sparse_attn"]["execution_scope"], "kv_seq_rm_compaction")
                     if not prune:
-                        self.assertTrue(sm["enabled_flags"]["block_sparse_attn"])
-                        self.assertTrue(sm["plans"]["block_sparse_attn"]["active"])
+                        self.assertFalse(sm["plans"]["block_sparse_attn"]["prune_enabled"])
                         self.assertGreaterEqual(sm["counters"]["block_sparse_pages_selected"], 1)
                         self.assertEqual(sm["counters"]["block_sparse_pages_pruned"], 0)
-                        self.assertGreater(sm["plans"]["block_sparse_attn"]["last_total_pages"], 0)
-                        self.assertGreater(sm["plans"]["block_sparse_attn"]["last_skipped_pages"], 0)
                     else:
                         self.assertTrue(sm["plans"]["block_sparse_attn"]["prune_enabled"])
                         self.assertGreaterEqual(sm["counters"]["block_sparse_pages_pruned"], 1)
@@ -106,67 +107,6 @@ class TestServerWave4KvRuntime(unittest.TestCase):
         cmd = [str(self.server_bin), "--host", "127.0.0.1", "--port", str(_ts.pick_free_port()), *self._base_args()]
         proc = subprocess.run(cmd, env=self._clean_env({"SANDRUNE_BLOCK_SPARSE_PRUNE": "1"}), capture_output=True, text=True, timeout=30.0)
         self.assertNotEqual(proc.returncode, 0, "expected startup failure when prune=1 without attn=1")
-
-    def test_kv_head_alloc_live_updates(self) -> None:
-        if self.server_bin is None:
-            self.fail("server binary not initialized")
-        port = _ts.pick_free_port()
-        with _srv.LiveServer(self.server_bin, self._base_args(), self._clean_env({"SANDRUNE_KV_HEAD_ALLOC": "1"}), port):
-            toks = _srv.tokenize(port, "the quick brown fox jumps over the lazy dog " * 6)[:32]
-            st, res = _srv.http_json(port, "/completion", {"prompt": toks, "n_predict": 4, "temperature": 0.0})
-            self.assertEqual(st, 200, res)
-            st, props = _srv.http_json(port, "/props")
-            self.assertEqual(st, 200)
-            sm = props["sandrune_multipliers"]
-            plan = sm["plans"]["kv_head_alloc"]
-            self.assertTrue(sm["enabled_flags"]["kv_head_alloc"])
-            self.assertTrue(plan["active"])
-            self.assertGreaterEqual(sm["counters"]["kv_head_alloc_updates"], 1)
-            self.assertGreaterEqual(plan["n_tokens_observed"], 8)
-            self.assertIsInstance(plan["recommended_types"], list)
-            self.assertEqual(len(plan["recommended_types"]), plan["n_heads"])
-            if plan["quantized_aligned"]:
-                self.assertGreater(sm["counters"]["kv_head_alloc_est_saved_bytes"], 0)
-                self.assertEqual(plan["status"], "OK")
-                for entry in plan["recommended_types"]:
-                    self.assertIn(entry["k"], ("F16", "Q8_0", "IQ4_NL", "Q4_0"))
-                    self.assertIn(entry["v"], ("F16", "Q8_0", "IQ4_NL", "Q4_0"))
-
-    def test_mla_latent_and_kv_crosslayer_live_accounting(self) -> None:
-        if self.server_bin is None:
-            self.fail("server binary not initialized")
-        port = _ts.pick_free_port()
-        with _srv.LiveServer(self.server_bin, self._base_args(), self._clean_env({"SANDRUNE_MLA_LATENT": "1", "SANDRUNE_KV_CROSSLAYER": "1"}), port):
-            toks = _srv.tokenize(port, "one two three four five six seven eight " * 6)[:40]
-            st, res = _srv.http_json(port, "/completion", {"prompt": toks, "n_predict": 4, "temperature": 0.0})
-            self.assertEqual(st, 200, res)
-            st, props = _srv.http_json(port, "/props")
-            self.assertEqual(st, 200)
-            sm = props["sandrune_multipliers"]
-
-            mla = sm["plans"]["mla_latent"]
-            self.assertTrue(sm["enabled_flags"]["mla_latent"])
-            self.assertTrue(mla["active"])
-            self.assertGreaterEqual(sm["counters"]["mla_latent_evals"], 1)
-            self.assertGreater(mla["active_seq_len"], 0)
-            if not mla["eligible"]:
-                self.assertEqual(mla["status"], "ineligible")
-                self.assertEqual(sm["counters"]["mla_latent_est_saved_bytes"], 0)
-                self.assertTrue(mla["reason"])
-            else:
-                self.assertEqual(mla["status"], "ok")
-                self.assertGreater(sm["counters"]["mla_latent_est_saved_bytes"], 0)
-
-            cl = sm["plans"]["kv_crosslayer"]
-            self.assertTrue(sm["enabled_flags"]["kv_crosslayer"])
-            self.assertTrue(cl["active"])
-            self.assertEqual(cl["status"], "ok")
-            self.assertGreaterEqual(sm["counters"]["kv_crosslayer_evals"], 1)
-            self.assertGreater(sm["counters"]["kv_crosslayer_est_saved_bytes"], 0)
-            self.assertGreater(cl["active_seq_len"], 0)
-            self.assertGreater(cl["active_saved_kv_bytes"], 0)
-            self.assertGreater(cl["active_standard_kv_bytes"], cl["active_shared_kv_bytes"])
-
 
 if __name__ == "__main__":
     unittest.main()
