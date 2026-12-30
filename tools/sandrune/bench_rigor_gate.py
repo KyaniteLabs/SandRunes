@@ -1,0 +1,741 @@
+#!/usr/bin/env python3
+"""Fail-closed scientific-rigor gate for SandRunes release benchmark suites.
+
+Validates a ``sandrunes.rigor_suite.v1`` release suite, or inspects a legacy /
+scratch ledger and enumerates every violation deterministically. The gate passes
+only when every throughput, continuity, and task-arena cell is a cold-launch
+interleaved 3-arm comparison (``upstream_stock`` vs ``prior_release`` vs
+``candidate``) whose stored statistics can be recomputed exactly from the raw
+per-pair arrays.
+
+Reused from ``bench_ledger_validate`` (no duplication): the exact doubled-rank
+two-sided Wilcoxon signed-rank test, Holm-Bonferroni step-down adjustment, and
+the privacy leak scan.
+
+Violation codes (each fails closed with rc=1):
+
+``MISSING_UPSTREAM_STOCK_ARM``
+    a release cell lacks the ``upstream_stock`` arm (2-arm scratch design).
+``MISSING_REQUIRED_ARM``
+    ``candidate`` or ``prior_release`` is absent from a release cell.
+``MIXED_BASELINE_SHAS``
+    a baseline or candidate git SHA drifts across cells (``91be8fb9`` next to
+    ``1212d814``), or an arm SHA is not 7..40 hex characters.
+``NON_ISO_CONFIG``
+    ``iso_config`` is not ``true`` or ``args_by_arm`` differ beyond the binary.
+``UNDERPOWERED_PAIRS``
+    ``n_pairs < 12``, truncated raw arrays, or ``n_tasks < 12``.
+``NON_COLD_INTERLEAVED``
+    ``cold_launch_r1`` is not ``true`` (``-r 1`` separate process per run) or the
+    schedule is not ``ABCCBA`` (``ABBA`` only under ``--mode micro-ablation``).
+``STAT_MISMATCH_OR_OVERCLAIM``
+    stored ``p_wilcoxon`` / ``median_ratio`` / CI / ``p_holm`` disagree with the
+    recomputed values (tolerance ``1e-4``), raw values are not finite ``> 0``,
+    the bootstrap is under-resampled or off-seed, or ``comparisons`` is empty.
+``STAT_OVERCLAIM``
+    ``WIN`` / ``REGRESSION`` verdict with ``p_holm >= 0.05`` or a 95% CI that
+    straddles ``1.0``, or a verdict that contradicts the ratio direction.
+``IMPOSSIBLE_PIN_CEILING``
+    ``pin_peak_pct`` outside ``(0, 100]``, ``stream_copy_roof_pct <= 0``,
+    ``stream_copy_roof_gbs > pin_peak_gbs``, or stored percentages that disagree
+    with ``100 * bw_gbs / peak`` by more than ``0.15`` points.
+``MISSING_DUAL_ROOFLINE``
+    a decode (``tg`` / task) cell lacks ``active_bytes_per_tok``,
+    ``pin_peak_gbs``, ``stream_copy_roof_gbs``, ``pin_peak_pct``, or
+    ``stream_copy_roof_pct`` for any arm, or ``median_tps`` cannot be derived.
+``IMPRACTICAL_WEIGHT_QUANT``
+    ``F16`` / ``BF16`` / ``F32`` / ``FP16`` / ``FP32`` weight quant without
+    ``--allow-diagnostic-fp``.
+``UNSTRATIFIED_CORRECTNESS_RESCUE``
+    a ``baseline_passed == 0 -> candidate_passed > 0`` rescue is not tagged
+    ``stratum == "correctness_rescue"`` or is pooled into the
+    ``summary.iso_passing_speedup`` geomean.
+``UNEXERCISED_CLAIMED_CHANGE``
+    a ``claimed_changes[].required_tags`` set is not covered by any executed
+    cell's ``exercised_tags`` (or ``claimed_changes`` is empty in release mode).
+``TASK_ARENA_CONTRACT``
+    a task-arena cell lacks ``usable_ctx_tokens >= 4096``, pass counts, or the
+    ``sec_per_solved_task`` / ``tokens_per_solved_task`` endpoints.
+``SCHEMA_MISMATCH``
+    the document is not a ``sandrunes.rigor_suite.v1`` suite (legacy inspection).
+``LEAK_DETECTED``
+    privacy leak scan hit (home paths, private markers, tokens).
+
+Statistics conventions
+----------------------
+* Wilcoxon diffs are ``log(cand_i / base_i)``; ``median_ratio = median(cand_i / base_i)``.
+* 95% paired bootstrap CI: ``random.Random(20261227)``, ``2000`` resamples
+  (``bootstrap_resamples`` may raise it, never lower it), pair ratios resampled
+  with replacement, median ratio per resample, linear-interpolated 2.5 / 97.5
+  percentiles.
+* ``p_holm`` is Holm-Bonferroni across ALL primary hypotheses in the suite.
+* Roofline bandwidth uses decimal GB, matching ``roofline_ceiling.py``:
+  ``bw_gbs = active_bytes_per_tok / 1e9 * median_tps``.
+
+Zero third-party dependencies (Python 3.10+ stdlib).
+"""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+import json
+import math
+import random
+import re
+import statistics
+import sys
+from pathlib import Path
+from typing import Any
+
+try:
+    from . import bench_ledger_validate as blv  # type: ignore[no-redef]
+except ImportError:  # direct script or PYTHONPATH=tools/sandrune execution
+    if str(Path(__file__).resolve().parent) not in sys.path:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import bench_ledger_validate as blv  # type: ignore[no-redef]
+
+SCHEMA = "sandrunes.rigor_suite.v1"
+MODES = ("release", "micro-ablation")
+ARMS = ("upstream_stock", "prior_release", "candidate")
+BASELINE_ARMS = ("upstream_stock", "prior_release")
+RELEASE_SCHEDULE = "ABCCBA"
+ABLATION_SCHEDULE = "ABBA"
+SCHEDULE_ARMS = {RELEASE_SCHEDULE: 3, ABLATION_SCHEDULE: 2}
+MIN_PAIRS = 12
+MIN_TASKS = 12
+MIN_USABLE_CTX_TOKENS = 4096
+ALPHA = blv.ALPHA
+STAT_TOL = 1e-4
+PCT_TOL = 0.15
+BOOTSTRAP_SEED = 20261227
+BOOTSTRAP_MIN_RESAMPLES = 2000
+FULL_PRECISION_QUANTS = frozenset({"F16", "BF16", "F32", "FP16", "FP32"})
+STRATA = ("iso_passing_speedup", "correctness_rescue")
+RESCUE_STRATUM = "correctness_rescue"
+SPEEDUP_STRATUM = "iso_passing_speedup"
+TASK_ARENA_KIND = "task_arena"
+TASK_EFFICIENCY_METRICS = ("sec_per_solved_task", "tokens_per_solved_task")
+OVERCLAIM_VERDICTS = ("WIN", "REGRESSION")
+ROOFLINE_FIELDS = (
+    "active_bytes_per_tok",
+    "pin_peak_gbs",
+    "stream_copy_roof_gbs",
+    "pin_peak_pct",
+    "stream_copy_roof_pct",
+)
+_SHA_RE = re.compile(r"^[0-9a-f]{7,40}$")
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+class _Report:
+    """Ordered violation collector; one entry per (code, scope, message)."""
+
+    def __init__(self) -> None:
+        self.violations: list[dict[str, str]] = []
+
+    def add(self, code: str, scope: str, message: str) -> None:
+        self.violations.append({"code": code, "scope": scope, "message": message})
+
+    @property
+    def codes(self) -> list[str]:
+        return sorted({v["code"] for v in self.violations})
+
+    def errors(self) -> list[str]:
+        return [f"{v['code']} [{v['scope']}]: {v['message']}" for v in self.violations]
+
+
+@dataclass(frozen=True)
+class _Hypothesis:
+    """One recomputed primary hypothesis (candidate vs one baseline on one metric)."""
+
+    label: str
+    comparison: dict[str, Any]
+    p_wilcoxon: float
+    median_ratio: float
+    ci_lo: float
+    ci_hi: float
+
+
+def _percentile(sorted_vals: list[float], q: float) -> float:
+    """Linear-interpolated percentile of an already sorted list (numpy ``linear``)."""
+    pos = q * (len(sorted_vals) - 1)
+    lo = int(math.floor(pos))
+    hi = int(math.ceil(pos))
+    if lo == hi:
+        return sorted_vals[lo]
+    frac = pos - lo
+    return sorted_vals[lo] * (1.0 - frac) + sorted_vals[hi] * frac
+
+
+def _median_of_sorted(vals: list[float]) -> float:
+    """Median of an already sorted list; identical to ``statistics.median``."""
+    half = len(vals) >> 1
+    return vals[half] if len(vals) & 1 else (vals[half - 1] + vals[half]) / 2.0
+
+
+def paired_bootstrap_ci(
+    base: list[float],
+    cand: list[float],
+    *,
+    resamples: int = BOOTSTRAP_MIN_RESAMPLES,
+    seed: int = BOOTSTRAP_SEED,
+) -> tuple[float, float]:
+    """Deterministic 95% paired bootstrap CI on ``median(cand / base)``.
+
+    Pair ratios are resampled with replacement from ``random.Random(seed)``;
+    each resample contributes one median ratio. The 2.5% and 97.5% percentiles
+    of the sorted resample medians bound the interval.
+    """
+    n = len(base)
+    if n == 0 or len(cand) != n:
+        raise ValueError("paired bootstrap needs equally sized non-empty arrays")
+    if resamples <= 0:
+        raise ValueError("resamples must be positive")
+    ratios = [c / b for b, c in zip(base, cand)]
+    rng = random.Random(seed)
+    meds: list[float] = []
+    for _ in range(resamples):
+        meds.append(_median_of_sorted(sorted(rng.choices(ratios, k=n))))
+    meds.sort()
+    return _percentile(meds, 0.025), _percentile(meds, 0.975)
+
+
+def _is_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def _is_finite_num(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+
+
+def _positive_int(val: Any) -> int | None:
+    return val if _is_int(val) and val > 0 else None
+
+
+def _is_sha(val: Any) -> bool:
+    return isinstance(val, str) and _SHA_RE.fullmatch(val.strip().lower()) is not None
+
+
+def _sha_groups(shas: list[str]) -> list[list[str]]:
+    """Group SHAs so abbreviated and full forms of one commit share a group."""
+    groups: list[list[str]] = []
+    for sha in sorted(set(shas)):
+        for grp in groups:
+            if any(sha.startswith(g) or g.startswith(sha) for g in grp):
+                grp.append(sha)
+                break
+        else:
+            groups.append([sha])
+    return groups
+
+
+def _extract_cells(data: dict[str, Any]) -> list[Any]:
+    """Cells of a rigor suite, or the row/comparison lists of a legacy ledger."""
+    for key in ("cells", "rows", "comparisons", "receipts"):
+        raw = data.get(key)
+        if isinstance(raw, dict):
+            return [
+                {**entry, "cell_id": cid} if isinstance(entry, dict) and not entry.get("cell_id") else entry
+                for cid, entry in raw.items()
+            ]
+        if isinstance(raw, list):
+            return list(raw)
+    return []
+
+
+def _cell_id(cell: dict[str, Any], idx: int) -> str:
+    return str(cell.get("cell_id") or cell.get("id") or f"cells[{idx}]")
+
+
+def _comparisons(cell: dict[str, Any]) -> list[dict[str, Any]]:
+    raw = cell.get("comparisons")
+    return [c for c in raw if isinstance(c, dict)] if isinstance(raw, list) else []
+
+
+def _is_decode_cell(cell: dict[str, Any]) -> bool:
+    if str(cell.get("kind") or "") == TASK_ARENA_KIND:
+        return True
+    for key in ("task", "primary_metric", "metric"):
+        if str(cell.get(key) or "").lower().startswith("tg"):
+            return True
+    return False
+
+
+def _series(cell: dict[str, Any], arm: str, metric: str) -> list[Any] | None:
+    pairs = cell.get("pairs")
+    if not isinstance(pairs, dict):
+        return None
+    arm_pairs = pairs.get(arm)
+    if not isinstance(arm_pairs, dict):
+        return None
+    arr = arm_pairs.get(metric)
+    return arr if isinstance(arr, list) else None
+
+
+def _tps_metric(cell: dict[str, Any]) -> str | None:
+    """The single comparison metric carrying tokens/s, or None when absent/ambiguous."""
+    names = {str(c.get("metric") or "") for c in _comparisons(cell) if "tps" in str(c.get("metric") or "").lower()}
+    return names.pop() if len(names) == 1 else None
+
+
+def _speedup_pool(summary: Any) -> set[str]:
+    if not isinstance(summary, dict):
+        return set()
+    pool = summary.get(SPEEDUP_STRATUM)
+    ids: Any = pool.get("cell_ids", pool.get("cells")) if isinstance(pool, dict) else pool
+    return {str(x) for x in ids} if isinstance(ids, list) else set()
+
+
+def _iso_args(raw: Any) -> Any:
+    """Normalize one arm's CLI args with the binary path removed."""
+    if isinstance(raw, list):
+        if not raw or not all(isinstance(tok, str) for tok in raw):
+            return None
+        return tuple(raw[1:])
+    if isinstance(raw, dict):
+        trimmed = {k: v for k, v in raw.items() if k not in ("binary", "binary_path")}
+        return json.dumps(trimmed, sort_keys=True)
+    return None
+
+
+def _check_arms(cell: dict[str, Any], cid: str, rep: _Report, release: bool) -> list[str]:
+    """Required-arm presence and SHA syntax; returns the arms with object entries."""
+    arms_raw = cell.get("arms")
+    if not isinstance(arms_raw, dict) or not arms_raw:
+        code = "MISSING_UPSTREAM_STOCK_ARM" if release else "MISSING_REQUIRED_ARM"
+        design = "release cells are 3-arm (upstream_stock, prior_release, candidate)" if release else "micro-ablation cells need candidate plus one baseline arm"
+        rep.add(code, cid, f"arms: must be a non-empty object; {design}")
+        return []
+    found = [arm for arm in ARMS if arm in arms_raw]
+    if release:
+        for arm in ARMS:
+            if arm not in found:
+                code = "MISSING_UPSTREAM_STOCK_ARM" if arm == "upstream_stock" else "MISSING_REQUIRED_ARM"
+                rep.add(code, cid, f"arms.{arm}: absent from release cell (found arms: {sorted(arms_raw)})")
+    elif "candidate" not in found or not any(b in found for b in BASELINE_ARMS):
+        rep.add("MISSING_REQUIRED_ARM", cid, "micro-ablation cells require candidate plus one baseline arm")
+    present: list[str] = []
+    for arm in found:
+        entry = arms_raw[arm]
+        if not isinstance(entry, dict):
+            rep.add("MISSING_REQUIRED_ARM", cid, f"arms.{arm}: must be an object with a sha")
+            continue
+        present.append(arm)
+        if not _is_sha(entry.get("sha")):
+            rep.add("MIXED_BASELINE_SHAS", cid, f"arms.{arm}.sha: must be a 7..40-char hex git SHA, got {entry.get('sha')!r}")
+    return present
+
+
+def _check_iso_config(cell: dict[str, Any], cid: str, arms: list[str], rep: _Report) -> None:
+    if cell.get("iso_config") is not True:
+        rep.add("NON_ISO_CONFIG", cid, f"iso_config must be true, got {cell.get('iso_config')!r}")
+    for key in ("model_path", "quant", "kv_type"):
+        val = cell.get(key)
+        if not isinstance(val, str) or not val.strip():
+            rep.add("NON_ISO_CONFIG", cid, f"{key}: must be a non-empty string shared by all arms")
+    digest = cell.get("model_sha256")
+    if not isinstance(digest, str) or _HEX64_RE.fullmatch(digest) is None:
+        rep.add("NON_ISO_CONFIG", cid, "model_sha256: must be the 64-hex lowercase digest shared by all arms")
+    ctx = cell.get("ctx")
+    if not _is_int(ctx) or ctx <= 0:
+        rep.add("NON_ISO_CONFIG", cid, f"ctx: must be a positive int context window, got {ctx!r}")
+    flags = cell.get("cli_flags")
+    if not isinstance(flags, list) or not all(isinstance(f, str) for f in flags):
+        rep.add("NON_ISO_CONFIG", cid, "cli_flags: must be a list of strings identical across arms")
+    args_by_arm = cell.get("args_by_arm")
+    if args_by_arm is None:
+        return
+    if not isinstance(args_by_arm, dict):
+        rep.add("NON_ISO_CONFIG", cid, "args_by_arm: must be an object mapping arm -> args")
+        return
+    normalized: dict[str, Any] = {}
+    for arm, raw in args_by_arm.items():
+        norm = _iso_args(raw)
+        if norm is None:
+            rep.add("NON_ISO_CONFIG", cid, f"args_by_arm.{arm}: must be a token list (binary first) or an object with 'binary'")
+        else:
+            normalized[str(arm)] = norm
+    values = list(normalized.values())
+    if len(values) >= 2 and any(v != values[0] for v in values[1:]):
+        rep.add("NON_ISO_CONFIG", cid, f"args_by_arm: arms differ beyond binary path: {json.dumps(normalized, sort_keys=True)}")
+    for arm in arms:
+        if arm not in args_by_arm:
+            rep.add("NON_ISO_CONFIG", cid, f"args_by_arm.{arm}: missing for an executed arm")
+
+
+def _check_design(cell: dict[str, Any], cid: str, rep: _Report, release: bool) -> None:
+    if _positive_int(cell.get("n_pairs")) is None or int(cell["n_pairs"]) < MIN_PAIRS:
+        rep.add("UNDERPOWERED_PAIRS", cid, f"n_pairs must be an int >= {MIN_PAIRS}, got {cell.get('n_pairs')!r}")
+    if cell.get("cold_launch_r1") is not True:
+        rep.add("NON_COLD_INTERLEAVED", cid, f"cold_launch_r1 must be true (-r 1 separate process per run), got {cell.get('cold_launch_r1')!r}")
+    schedule = str(cell.get("schedule") or "")
+    allowed = (RELEASE_SCHEDULE,) if release else (RELEASE_SCHEDULE, ABLATION_SCHEDULE)
+    if schedule not in allowed:
+        rep.add("NON_COLD_INTERLEAVED", cid, f"schedule must be {' or '.join(allowed)} in --mode {'release' if release else 'micro-ablation'}, got {schedule!r}")
+        return
+    arms_raw = cell.get("arms")
+    n_arms = sum(1 for arm in ARMS if isinstance(arms_raw, dict) and arm in arms_raw)
+    if SCHEDULE_ARMS[schedule] != n_arms:
+        rep.add("NON_COLD_INTERLEAVED", cid, f"schedule {schedule} interleaves {SCHEDULE_ARMS[schedule]} arms, cell carries {n_arms}")
+
+
+def _check_quant(cell: dict[str, Any], cid: str, rep: _Report, allow_diagnostic_fp: bool) -> None:
+    quant = str(cell.get("quant") or "").strip().upper()
+    if quant in FULL_PRECISION_QUANTS and not allow_diagnostic_fp:
+        rep.add("IMPRACTICAL_WEIGHT_QUANT", cid, f"weight quant {quant} exceeds Q8_0; --allow-diagnostic-fp is for diagnostic runs only")
+
+
+def _check_task_arena(cell: dict[str, Any], cid: str, rep: _Report) -> bool:
+    """Task-arena contract; returns True when the cell is a 0 -> N pass rescue."""
+    n_tasks = cell.get("n_tasks")
+    if not _is_int(n_tasks):
+        rep.add("TASK_ARENA_CONTRACT", cid, f"n_tasks: must be an int, got {n_tasks!r}")
+    elif n_tasks < MIN_TASKS:
+        rep.add("UNDERPOWERED_PAIRS", cid, f"n_tasks must be >= {MIN_TASKS}, got {n_tasks}")
+    usable = cell.get("usable_ctx_tokens")
+    if not _is_int(usable) or usable < MIN_USABLE_CTX_TOKENS:
+        rep.add("TASK_ARENA_CONTRACT", cid, f"usable_ctx_tokens: must be an int >= {MIN_USABLE_CTX_TOKENS}, got {usable!r}")
+    passed: dict[str, int] = {}
+    for key in ("baseline_passed", "candidate_passed"):
+        val = cell.get(key)
+        if not _is_int(val) or val < 0 or (_is_int(n_tasks) and val > n_tasks):
+            rep.add("TASK_ARENA_CONTRACT", cid, f"{key}: must be an int in [0, n_tasks], got {val!r}")
+        else:
+            passed[key] = val
+    rescue = passed.get("baseline_passed") == 0 and passed.get("candidate_passed", 0) > 0
+    if not (rescue and cell.get("stratum") == RESCUE_STRATUM):
+        metrics = {str(c.get("metric") or "") for c in _comparisons(cell)}
+        for metric in TASK_EFFICIENCY_METRICS:
+            if metric not in metrics:
+                rep.add("TASK_ARENA_CONTRACT", cid, f"comparisons: missing primary task-efficiency endpoint {metric!r}")
+    return rescue
+
+
+def _check_stratum(cell: dict[str, Any], cid: str, rescue: bool, summary: Any, rep: _Report) -> None:
+    stratum = cell.get("stratum", SPEEDUP_STRATUM)
+    if stratum not in STRATA:
+        rep.add("TASK_ARENA_CONTRACT", cid, f"stratum: must be one of {STRATA}, got {stratum!r}")
+        return
+    if rescue:
+        if stratum != RESCUE_STRATUM:
+            rep.add(
+                "UNSTRATIFIED_CORRECTNESS_RESCUE",
+                cid,
+                f"baseline_passed=0 -> candidate_passed>0 rescue must set stratum='{RESCUE_STRATUM}', got {stratum!r}",
+            )
+        if cid in _speedup_pool(summary):
+            rep.add("UNSTRATIFIED_CORRECTNESS_RESCUE", cid, f"correctness rescue cell must not be pooled into summary.{SPEEDUP_STRATUM}")
+    elif stratum == RESCUE_STRATUM:
+        rep.add("UNSTRATIFIED_CORRECTNESS_RESCUE", cid, f"stratum='{RESCUE_STRATUM}' but the baseline solved tasks (not a rescue)")
+
+
+def _require_close(stored: Any, exact: float, name: str, label: str, rep: _Report) -> None:
+    if not _is_finite_num(stored):
+        rep.add("STAT_MISMATCH_OR_OVERCLAIM", label, f"{name}: missing or non-numeric, recomputed {exact:.6f}")
+    elif abs(float(stored) - exact) > STAT_TOL:
+        rep.add("STAT_MISMATCH_OR_OVERCLAIM", label, f"{name}: stored {stored!r} != recomputed {exact:.6f} (tol {STAT_TOL})")
+
+
+def _check_stats(
+    cell: dict[str, Any],
+    cid: str,
+    arms: list[str],
+    rep: _Report,
+    hyps: list[_Hypothesis],
+    *,
+    waive_comparisons: bool,
+) -> None:
+    n_pairs = _positive_int(cell.get("n_pairs"))
+    comparisons = cell.get("comparisons")
+    if not isinstance(comparisons, list) or not comparisons:
+        if not waive_comparisons:
+            rep.add("STAT_MISMATCH_OR_OVERCLAIM", cid, "comparisons: must be a non-empty list of primary hypotheses")
+        return
+    resamples = cell.get("bootstrap_resamples", BOOTSTRAP_MIN_RESAMPLES)
+    if not _is_int(resamples) or resamples < BOOTSTRAP_MIN_RESAMPLES:
+        rep.add("STAT_MISMATCH_OR_OVERCLAIM", cid, f"bootstrap_resamples: must be an int >= {BOOTSTRAP_MIN_RESAMPLES}, got {resamples!r}")
+        resamples = BOOTSTRAP_MIN_RESAMPLES
+    seed = cell.get("bootstrap_seed", BOOTSTRAP_SEED)
+    if seed != BOOTSTRAP_SEED:
+        rep.add("STAT_MISMATCH_OR_OVERCLAIM", cid, f"bootstrap_seed: must be {BOOTSTRAP_SEED}, got {seed!r}")
+        seed = BOOTSTRAP_SEED
+    if n_pairs is None:
+        return
+    for cidx, comp in enumerate(comparisons):
+        label = f"{cid}#c{cidx}"
+        if not isinstance(comp, dict):
+            rep.add("SCHEMA_MISMATCH", label, "comparison must be an object")
+            continue
+        metric = str(comp.get("metric") or "")
+        baseline_arm = str(comp.get("baseline_arm") or "")
+        if not metric or baseline_arm not in BASELINE_ARMS:
+            rep.add("SCHEMA_MISMATCH", label, f"comparison needs metric and baseline_arm in {BASELINE_ARMS}, got {metric!r}/{baseline_arm!r}")
+            continue
+        label = f"{label} ({metric} vs {baseline_arm})"
+        if baseline_arm not in arms or "candidate" not in arms:
+            continue
+        base = _series(cell, baseline_arm, metric)
+        cand = _series(cell, "candidate", metric)
+        valid = True
+        for arm_name, arr in ((baseline_arm, base), ("candidate", cand)):
+            if arr is None:
+                rep.add("UNDERPOWERED_PAIRS", label, f"pairs.{arm_name}.{metric}: missing raw per-pair array")
+                valid = False
+            elif len(arr) != n_pairs:
+                rep.add("UNDERPOWERED_PAIRS", label, f"pairs.{arm_name}.{metric}: len {len(arr)} != n_pairs {n_pairs}")
+                valid = False
+            elif not all(_is_finite_num(x) and float(x) > 0.0 for x in arr):
+                rep.add("STAT_MISMATCH_OR_OVERCLAIM", label, f"pairs.{arm_name}.{metric}: every value must be finite and > 0")
+                valid = False
+        if not valid:
+            continue
+        fb = [float(x) for x in base]
+        fc = [float(x) for x in cand]
+        ratios = [c / b for b, c in zip(fb, fc)]
+        try:
+            p_wil, _ = blv.exact_wilcoxon_signed_rank([math.log(r) for r in ratios])
+        except ValueError as exc:
+            rep.add("STAT_MISMATCH_OR_OVERCLAIM", label, f"exact Wilcoxon unavailable for {len(ratios)} pairs: {exc}")
+            continue
+        median_ratio = statistics.median(ratios)
+        ci_lo, ci_hi = paired_bootstrap_ci(fb, fc, resamples=int(resamples), seed=int(seed))
+        _require_close(comp.get("p_wilcoxon"), p_wil, "p_wilcoxon", label, rep)
+        _require_close(comp.get("median_ratio"), median_ratio, "median_ratio", label, rep)
+        _require_close(comp.get("ci_lo"), ci_lo, "ci_lo", label, rep)
+        _require_close(comp.get("ci_hi"), ci_hi, "ci_hi", label, rep)
+        hyps.append(_Hypothesis(label, comp, p_wil, median_ratio, ci_lo, ci_hi))
+
+
+def _check_holm(hyps: list[_Hypothesis], rep: _Report, planned_m: int | None) -> None:
+    if not hyps:
+        return
+    adjusted = blv.holm_bonferroni([h.p_wilcoxon for h in hyps], family_m=planned_m)
+    for hyp, p_holm in zip(hyps, adjusted):
+        comp = hyp.comparison
+        _require_close(comp.get("p_holm"), p_holm, "p_holm", hyp.label, rep)
+        verdict = str(comp.get("verdict") or "")
+        if verdict not in OVERCLAIM_VERDICTS:
+            continue
+        higher_is_better = comp.get("higher_is_better", True) is not False
+        better = hyp.median_ratio > 1.0 if higher_is_better else hyp.median_ratio < 1.0
+        problems: list[str] = []
+        if p_holm >= ALPHA:
+            problems.append(f"p_holm={p_holm:.6g} >= {ALPHA}")
+        if hyp.ci_lo <= 1.0 <= hyp.ci_hi:
+            problems.append(f"95% CI [{hyp.ci_lo:.4f}, {hyp.ci_hi:.4f}] straddles 1.0")
+        if verdict == "WIN" and not better:
+            problems.append(f"median_ratio={hyp.median_ratio:.4f} is not an improvement (higher_is_better={higher_is_better})")
+        if verdict == "REGRESSION" and better:
+            problems.append(f"median_ratio={hyp.median_ratio:.4f} is an improvement (higher_is_better={higher_is_better})")
+        for problem in problems:
+            rep.add("STAT_OVERCLAIM", hyp.label, f"verdict={verdict}: {problem}")
+
+
+def _check_roofline(cell: dict[str, Any], cid: str, arms: list[str], rep: _Report) -> None:
+    roof = cell.get("roofline")
+    if roof is None:
+        if _is_decode_cell(cell):
+            rep.add("MISSING_DUAL_ROOFLINE", cid, f"decode cell must report {', '.join(ROOFLINE_FIELDS)} for every arm")
+        return
+    if not isinstance(roof, dict):
+        rep.add("MISSING_DUAL_ROOFLINE", cid, "roofline: must be an object mapping arm -> dual-roofline fields")
+        return
+    medians: dict[str, float] = {}
+    tps_metric = _tps_metric(cell)
+    if tps_metric is not None:
+        for arm in arms:
+            arr = _series(cell, arm, tps_metric)
+            if isinstance(arr, list) and arr and all(_is_finite_num(x) and float(x) > 0.0 for x in arr):
+                medians[arm] = statistics.median(float(x) for x in arr)
+    for arm in arms:
+        entry = roof.get(arm)
+        if not isinstance(entry, dict):
+            rep.add("MISSING_DUAL_ROOFLINE", cid, f"roofline.{arm}: missing")
+            continue
+        vals: dict[str, float] = {}
+        for field in ROOFLINE_FIELDS:
+            raw = entry.get(field)
+            if _is_finite_num(raw):
+                vals[field] = float(raw)
+            else:
+                rep.add("MISSING_DUAL_ROOFLINE", cid, f"roofline.{arm}.{field}: missing or non-numeric, got {raw!r}")
+        if len(vals) < len(ROOFLINE_FIELDS):
+            continue
+        if vals["active_bytes_per_tok"] <= 0.0 or vals["pin_peak_gbs"] <= 0.0 or vals["stream_copy_roof_gbs"] <= 0.0:
+            rep.add(
+                "MISSING_DUAL_ROOFLINE",
+                cid,
+                f"roofline.{arm}: active_bytes_per_tok, pin_peak_gbs and stream_copy_roof_gbs must be > 0",
+            )
+            continue
+        if vals["stream_copy_roof_gbs"] > vals["pin_peak_gbs"]:
+            rep.add(
+                "IMPOSSIBLE_PIN_CEILING",
+                cid,
+                f"roofline.{arm}: stream_copy_roof_gbs {vals['stream_copy_roof_gbs']} > pin_peak_gbs {vals['pin_peak_gbs']}",
+            )
+        if vals["pin_peak_pct"] > 100.0 or vals["pin_peak_pct"] <= 0.0 or vals["stream_copy_roof_pct"] <= 0.0:
+            rep.add(
+                "IMPOSSIBLE_PIN_CEILING",
+                cid,
+                f"roofline.{arm}: pin_peak_pct must be in (0, 100] and stream_copy_roof_pct > 0, "
+                f"got {vals['pin_peak_pct']} / {vals['stream_copy_roof_pct']}",
+            )
+        median_tps = medians.get(arm)
+        if median_tps is None:
+            rep.add("MISSING_DUAL_ROOFLINE", cid, f"roofline.{arm}: cannot derive median_tps from a single tps comparison with valid pairs")
+            continue
+        bw_gbs = vals["active_bytes_per_tok"] / 1e9 * median_tps
+        for field, peak_key in (("pin_peak_pct", "pin_peak_gbs"), ("stream_copy_roof_pct", "stream_copy_roof_gbs")):
+            expected = 100.0 * bw_gbs / vals[peak_key]
+            if abs(vals[field] - expected) > PCT_TOL:
+                rep.add(
+                    "IMPOSSIBLE_PIN_CEILING",
+                    cid,
+                    f"roofline.{arm}.{field}: stored {vals[field]} != 100 * bw_gbs / {peak_key} = {expected:.3f} "
+                    f"(bw_gbs={bw_gbs:.3f}, tol {PCT_TOL})",
+                )
+
+
+def _check_sha_consistency(
+    shas: dict[str, list[tuple[str, str]]],
+    upstream_by_platform: dict[tuple[str, str], list[tuple[str, str]]],
+    rep: _Report,
+) -> None:
+    def report(arm: str, scope: str, entries: list[tuple[str, str]]) -> None:
+        groups = _sha_groups([sha for _, sha in entries])
+        if len(groups) > 1:
+            detail = ", ".join(f"{cid}={sha}" for cid, sha in entries)
+            rep.add("MIXED_BASELINE_SHAS", "suite", f"{arm} SHA must be identical across {scope} cells: {detail}")
+
+    for arm in ("prior_release", "candidate"):
+        report(arm, "all suite", shas[arm])
+    for (platform, backend), entries in sorted(upstream_by_platform.items()):
+        report("upstream_stock", f"the {platform or '?'}/{backend or '?'}", entries)
+
+
+def _check_claimed_changes(data: dict[str, Any], cells: list[Any], rep: _Report, release: bool) -> None:
+    claimed = data.get("claimed_changes")
+    if not isinstance(claimed, list) or not claimed:
+        if release:
+            rep.add("UNEXERCISED_CLAIMED_CHANGE", "suite", "claimed_changes: must be a non-empty list in --mode release")
+        return
+    exercised = [
+        {str(t) for t in cell.get("exercised_tags") or []}
+        for cell in cells
+        if isinstance(cell, dict) and isinstance(cell.get("exercised_tags"), list)
+    ]
+    for idx, claim in enumerate(claimed):
+        if not isinstance(claim, dict):
+            rep.add("UNEXERCISED_CLAIMED_CHANGE", f"claimed_changes[{idx}]", "claim must be an object {id, required_tags}")
+            continue
+        label = str(claim.get("id") or f"claimed_changes[{idx}]")
+        tags = claim.get("required_tags")
+        if not isinstance(tags, list) or not tags or not all(isinstance(t, str) and t for t in tags):
+            rep.add("UNEXERCISED_CLAIMED_CHANGE", label, "required_tags: must be a non-empty list of strings")
+            continue
+        required = set(tags)
+        if not any(required <= tags_cell for tags_cell in exercised):
+            rep.add("UNEXERCISED_CLAIMED_CHANGE", label, f"no executed cell has exercised_tags covering {sorted(required)}")
+
+
+def validate_suite(data: Any, *, mode: str = "release", allow_diagnostic_fp: bool = False) -> dict[str, Any]:
+    """Validate a rigor suite (or inspect a legacy ledger) and return a structured report."""
+    if mode not in MODES:
+        raise ValueError(f"mode must be one of {MODES}, got {mode!r}")
+    rep = _Report()
+    if not isinstance(data, dict):
+        rep.add("SCHEMA_MISMATCH", "suite", "root JSON value must be an object")
+        return _summary(rep, mode, 0, allow_diagnostic_fp)
+    leaks: list[str] = []
+    blv._scan_leaks(data, leaks)
+    for msg in leaks:
+        rep.add("LEAK_DETECTED", "suite", msg)
+    if data.get("schema") != SCHEMA:
+        rep.add("SCHEMA_MISMATCH", "suite", f"schema must be '{SCHEMA}', got {data.get('schema')!r}")
+    cells = _extract_cells(data)
+    if not cells:
+        rep.add("SCHEMA_MISMATCH", "suite", "no cells found (expected a top-level 'cells' list)")
+    release = mode == "release"
+    summary = data.get("summary")
+    hyps: list[_Hypothesis] = []
+    shas: dict[str, list[tuple[str, str]]] = {arm: [] for arm in ARMS}
+    upstream_by_platform: dict[tuple[str, str], list[tuple[str, str]]] = {}
+    for idx, cell in enumerate(cells):
+        if not isinstance(cell, dict):
+            rep.add("SCHEMA_MISMATCH", f"cells[{idx}]", "cell must be an object")
+            continue
+        cid = _cell_id(cell, idx)
+        arms = _check_arms(cell, cid, rep, release)
+        _check_iso_config(cell, cid, arms, rep)
+        _check_design(cell, cid, rep, release)
+        _check_quant(cell, cid, rep, allow_diagnostic_fp)
+        rescue = False
+        if str(cell.get("kind") or "") == TASK_ARENA_KIND:
+            rescue = _check_task_arena(cell, cid, rep)
+            _check_stratum(cell, cid, rescue, summary, rep)
+        _check_stats(cell, cid, arms, rep, hyps, waive_comparisons=rescue and cell.get("stratum") == RESCUE_STRATUM)
+        _check_roofline(cell, cid, arms, rep)
+        arms_raw = cell.get("arms")
+        for arm in ARMS:
+            entry = arms_raw.get(arm) if isinstance(arms_raw, dict) else None
+            if isinstance(entry, dict) and _is_sha(entry.get("sha")):
+                sha = str(entry["sha"]).strip().lower()
+                shas[arm].append((cid, sha))
+                if arm == "upstream_stock":
+                    key = (str(cell.get("platform") or ""), str(cell.get("backend") or ""))
+                    upstream_by_platform.setdefault(key, []).append((cid, sha))
+    _check_sha_consistency(shas, upstream_by_platform, rep)
+    _check_holm(hyps, rep, _positive_int(data.get("planned_holm_family_m")))
+    _check_claimed_changes(data, cells, rep, release)
+    return _summary(rep, mode, len(cells), allow_diagnostic_fp)
+
+
+def _summary(rep: _Report, mode: str, n_cells: int, allow_diagnostic_fp: bool) -> dict[str, Any]:
+    return {
+        "ok": not rep.violations,
+        "mode": mode,
+        "allow_diagnostic_full_precision": allow_diagnostic_fp,
+        "n_cells": n_cells,
+        "n_violations": len(rep.violations),
+        "codes": rep.codes,
+        "violations": rep.violations,
+        "errors": rep.errors(),
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Fail-closed SandRunes release benchmark rigor gate")
+    ap.add_argument("suite_path", help="Path to a sandrunes.rigor_suite.v1 JSON or a legacy ledger JSON")
+    ap.add_argument("--mode", choices=MODES, default="release", help="release (default, 3-arm ABCCBA) or micro-ablation (ABBA allowed)")
+    ap.add_argument("--allow-diagnostic-fp", action="store_true", help="Allow F16/BF16/F32 weight quants for diagnostic runs")
+    ap.add_argument("--json", action="store_true", help="Emit JSON report")
+    args = ap.parse_args(argv)
+
+    path = Path(args.suite_path)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        print(f"FAIL: could not load {path}: {exc}", file=sys.stderr)
+        return 1
+
+    res = validate_suite(data, mode=args.mode, allow_diagnostic_fp=args.allow_diagnostic_fp)
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        print(
+            f"RIGOR_GATE={'PASS' if res['ok'] else 'FAIL'} mode={res['mode']} n_cells={res['n_cells']} "
+            f"violations={res['n_violations']}"
+        )
+        if res["codes"]:
+            print(f"  codes: {', '.join(res['codes'])}")
+        for err in res["errors"][:40]:
+            print(f"  FAIL: {err}")
+        if len(res["errors"]) > 40:
+            print(f"  ... ({len(res['errors']) - 40} more)")
+    return 0 if res["ok"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
