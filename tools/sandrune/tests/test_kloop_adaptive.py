@@ -110,6 +110,55 @@ class TestPlanSelection(unittest.TestCase):
         self.assertEqual(ka.select_kloop_plan(good, plans=[2, 0, 1, 0]).plan_index, 0)
 
 
+class TestServeHintAndV3Env(unittest.TestCase):
+    """MO-08 helpers consumed by `sandrunes serve --kloop-adaptive` (hint grammar + v3-safe env)."""
+
+    def test_parse_task_hint_grammar_and_fail_closed_inputs(self) -> None:
+        self.assertEqual(ka.parse_task_hint("chat"), {"task_class": "chat", "prompt_tokens": 0})
+        self.assertEqual(ka.parse_task_hint(" reasoning:4096 "), {"task_class": "reasoning", "prompt_tokens": 4096})
+        self.assertEqual(ka.parse_task_hint("tool-use: 64"), {"task_class": "tool_use", "prompt_tokens": 64})
+        self.assertEqual(ka.parse_task_hint("Question Answering"), {"task_class": "question_answering", "prompt_tokens": 0})
+        self.assertEqual(ka.parse_task_hint("chat:" + str(ka.MAX_PROMPT_TOKENS)), {"task_class": "chat", "prompt_tokens": ka.MAX_PROMPT_TOKENS})
+        for raw in ("chat", "reasoning:4096", "code:8192"):
+            self.assertEqual(set(ka.parse_task_hint(raw)), {"task_class", "prompt_tokens"})
+        for bad in (
+            "", "  ", ":", "::", "chat:", "chat: ", "chat:abc", "chat:1.5", "chat:-1", "chat:10:20", "chat:0x10",
+            "chat:" + str(ka.MAX_PROMPT_TOKENS + 1), "chat\n", "chat\r", "chat\t", "chat\x00", "chat\x7f", "chat:4\n",
+            "tier=3", "easy", "medium", "hard", "sorcery", "chat;id", None, 7, 1.5, b"chat", ["chat"], {"task_class": "chat"},
+        ):
+            with self.subTest(bad=repr(bad)[:40]), self.assertRaises(ka.KloopAdaptiveError):
+                ka.parse_task_hint(bad)
+        with self.assertRaises(ka.KloopAdaptiveError):
+            ka.parse_task_hint("chat:" + "9" * 400)
+        with self.assertRaises(ka.OversizedNumberError):
+            ka.parse_task_hint("chat:" + "9" * 400)
+
+    def test_hint_to_v3_env_selection(self) -> None:
+        for hint, plans, exp in (
+            ("chat", 3, {"MINICPM5_LOOP_PASS_SPEC": "tier=0", "MINICPM5_LOOP_PLAN_IDX": "0"}),
+            ("summarization:1024", 3, {"MINICPM5_LOOP_PASS_SPEC": "tier=1", "MINICPM5_LOOP_PLAN_IDX": "1"}),
+            ("reasoning:4096", 3, {"MINICPM5_LOOP_PASS_SPEC": "tier=2", "MINICPM5_LOOP_PLAN_IDX": "2"}),
+            ("code", 3, {"MINICPM5_LOOP_PASS_SPEC": "tier=2", "MINICPM5_LOOP_PLAN_IDX": "2"}),
+            ("math:9000", [0, 1], {"MINICPM5_LOOP_PASS_SPEC": "tier=1", "MINICPM5_LOOP_PLAN_IDX": "1"}),
+            ("reasoning:4096", 1, {"MINICPM5_LOOP_PASS_SPEC": "fixed", "MINICPM5_LOOP_PLAN_IDX": "0"}),
+        ):
+            with self.subTest(hint=hint, plans=plans):
+                plan = ka.select_kloop_plan(ka.parse_task_hint(hint), plans=plans)
+                self.assertEqual(plan.kloop_v3_env, exp)
+                self.assertEqual(plan.kloop_v3_env, {k: v for k, v in plan.env.items() if k != ka.ENV_LOOP_PASSES})
+                self.assertEqual(set(plan.kloop_v3_env), {ka.ENV_PASS_SPEC, ka.ENV_PLAN_IDX})
+                self.assertEqual(plan.to_dict()["env"][ka.ENV_LOOP_PASSES], str(plan.loop_passes))
+        self.assertEqual(ka.select_kloop_plan(ka.parse_task_hint("chat"), plans=3).kloop_v3_env, ka.select_kloop_plan(ka.parse_task_hint("Chat "), plans=3).kloop_v3_env)
+
+    def test_v3_env_omission_matches_runtime_guard(self) -> None:
+        """The .kloop v3 runtime rejects MINICPM5_LOOP_PASSES next to a v3 adapter, so kloop_v3_env must never emit it."""
+        src = (_ts.REPO_ROOT / "src/models/minicpm5-kloop-v3.cpp").read_text(encoding="utf-8")
+        st = src.index("void reject_conflicting_v3_env(")
+        body = src[st : src.index("\n}\n", st)]
+        self.assertIn('detail::fail_msg("MINICPM5_LOOP_PASSES"', body)
+        self.assertIn("env.has_loop_passes", body)
+
+
 class TestAdaptiveLoopController(unittest.TestCase):
     def test_stability_lifecycle_and_entropy(self) -> None:
         ctl = ka.AdaptiveLoopController(2, 8, stability_k=3)
