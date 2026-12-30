@@ -1,0 +1,120 @@
+name: SandRunes CUDA Benchmark Bundle
+
+# Manual $0 CPU-hosted prebuilder for Linux CUDA benchmark binaries (sm_75;86;89).
+# Produces a SHA-256 manifested tarball via tools/sandrune/cuda_prebuild_bundle.py
+# so rented GPU hosts skip compiling and only run timed benchmarks.
+
+on:
+  workflow_dispatch:
+    inputs:
+      arm:
+        description: "Experiment arm label recorded in manifest.json"
+        required: false
+        default: "main"
+        type: string
+      ref:
+        description: "Optional git ref/SHA to build (defaults to workflow dispatch ref)"
+        required: false
+        default: ""
+        type: string
+      cuda_archs:
+        description: "CMake CUDA architectures (semicolon-separated)"
+        required: false
+        default: "75;86;89"
+        type: string
+      retention_days:
+        description: "Artifact retention days"
+        required: false
+        default: "7"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cuda-bench-bundle-${{ github.ref }}-${{ inputs.arm || 'main' }}
+  cancel-in-progress: false
+
+jobs:
+  build-cuda-bundle:
+    name: Build CUDA benchmark bundle (sm_75;86;89)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    container:
+      image: nvidia/cuda:12.6.3-devel-ubuntu24.04
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            cmake ninja-build build-essential ccache pkg-config python3 git ca-certificates
+
+      - name: Restore ccache (cuda-bench-bundle)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ github.workspace }}/.ccache-cuda-bundle
+          key: ccache-cuda-bundle-${{ runner.os }}-v1-${{ hashFiles('CMakeLists.txt', 'ggml/CMakeLists.txt', 'ggml/src/ggml-cuda/CMakeLists.txt', 'ggml/src/ggml-cuda/**/*.cu', 'ggml/src/ggml-cuda/**/*.cuh') }}
+          restore-keys: ccache-cuda-bundle-${{ runner.os }}-v1-
+
+      - name: Configure and build CUDA benchmark binaries
+        env:
+          CCACHE_DIR: ${{ github.workspace }}/.ccache-cuda-bundle
+          CCACHE_MAXSIZE: 4G
+          CCACHE_SLOPPINESS: include_file_ctime,include_file_mtime
+          CUDA_ARCHS: ${{ inputs.cuda_archs || '75;86;89' }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$CCACHE_DIR"
+          ccache --set-config compiler_check=content
+          ccache --set-config hash_dir=false
+          ccache -s || true
+          # Expose the libcuda stub for link-time resolution only.
+          ln -sf /usr/local/cuda/lib64/stubs/libcuda.so /usr/local/cuda/lib64/stubs/libcuda.so.1
+          cmake -B build-cuda-bundle -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DGGML_NATIVE=OFF -DGGML_CUDA=ON -DGGML_CUDA_NCCL=OFF -DGGML_RPC=OFF \
+            -DBUILD_SHARED_LIBS=ON \
+            -DCMAKE_CUDA_ARCHITECTURES="${CUDA_ARCHS}" \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_EXE_LINKER_FLAGS="-Wl,-rpath-link,/usr/local/cuda/lib64/stubs" \
+            -DCMAKE_SHARED_LINKER_FLAGS="-Wl,-rpath-link,/usr/local/cuda/lib64/stubs" \
+            -DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_EXAMPLES=OFF
+          TARGETS=(llama-bench test-backend-ops)
+          if cmake --build build-cuda-bundle --target help 2>/dev/null | grep -Eq '^test-fitq2-conformance:'; then
+            TARGETS+=(test-fitq2-conformance)
+          fi
+          cmake --build build-cuda-bundle -j "$(nproc)" --target "${TARGETS[@]}"
+          ccache -s || true
+
+      - name: Pack CUDA benchmark bundle with SHA-256 manifest
+        env:
+          BUNDLE_ARM: ${{ inputs.arm || 'main' }}
+          CUDA_ARCHS: ${{ inputs.cuda_archs || '75;86;89' }}
+        run: |
+          set -euo pipefail
+          COMMIT_SHA="$(git rev-parse HEAD)"
+          OUT_TAR="dist/sandrune-cuda-bundle-${BUNDLE_ARM}-${COMMIT_SHA:0:12}.tar.gz"
+          python3 tools/sandrune/cuda_prebuild_bundle.py pack \
+            --arm "${BUNDLE_ARM}" \
+            --commit "${COMMIT_SHA}" \
+            --build-dir build-cuda-bundle \
+            --cuda-archs "${CUDA_ARCHS}" \
+            --out "${OUT_TAR}"
+          ls -lh "${OUT_TAR}"
+          echo "bundle_path=${OUT_TAR}" >> "$GITHUB_ENV"
+
+      - name: Upload CUDA benchmark bundle artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sandrune-cuda-bundle-${{ inputs.arm || 'main' }}
+          path: ${{ env.bundle_path }}
+          retention-days: ${{ fromJSON(inputs.retention_days || '7') }}
+          if-no-files-found: error

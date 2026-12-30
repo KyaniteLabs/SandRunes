@@ -3,7 +3,7 @@ name: SandRunes Public Claims Gate
 on:
   pull_request:
     branches: [main]
-    types: [opened, edited, synchronize, reopened]
+    types: [opened, synchronize, reopened]
   schedule:
     - cron: "30 7 * * *"
   workflow_dispatch:
@@ -17,7 +17,7 @@ on:
         description: "Expected live release version"
         required: false
         type: string
-        default: "1.0.0"
+        default: "1.0.1"
 
 permissions:
   contents: read
@@ -33,4 +33,4 @@ jobs:
     with:
       offline: ${{ github.event_name == 'pull_request' }}
       site_url: ${{ github.event_name == 'pull_request' && '' || (inputs.site_url || 'https://sandrunes.dev') }}
-      version: ${{ github.event_name == 'pull_request' && '' || (inputs.version || '1.0.0') }}
+      version: ${{ github.event_name == 'pull_request' && '' || (inputs.version || '1.0.1') }}
