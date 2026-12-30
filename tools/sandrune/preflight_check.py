@@ -1524,10 +1524,16 @@ _GLSL_STANDALONE_DEFINES: dict[str, tuple[str, ...]] = {
 }
 
 
-def select_diff_scoped_tests(changed_files: list[str]) -> list[str]:
+def select_diff_scoped_tests(changed_files: list[str], repo_root: Path = REPO) -> list[str]:
     """Return deterministic, deduplicated unittest module names triggered by changed_files."""
     selected: list[str] = []
     seen: set[str] = set()
+
+    def _add(mod: str) -> None:
+        if mod not in seen:
+            seen.add(mod)
+            selected.append(mod)
+
     for rel in changed_files:
         norm = rel.replace("\\", "/")
         for patterns, modules in DIFF_SCOPED_TEST_RULES:
@@ -1537,10 +1543,462 @@ def select_diff_scoped_tests(changed_files: list[str]) -> list[str]:
             )
             if matched:
                 for mod in modules:
-                    if mod not in seen:
-                        seen.add(mod)
-                        selected.append(mod)
+                    _add(mod)
+
+        # Auto-map changed Python modules and test files under tools/sandrune/.
+        if norm == "tools/sandrune/sandrune":
+            if (repo_root / "tools/sandrune/tests/test_cli_tier13_wiring.py").is_file():
+                _add("tools.sandrune.tests.test_cli_tier13_wiring")
+            continue
+        if norm.startswith("tools/sandrune/tests/") and norm.endswith(".py"):
+            name = norm[len("tools/sandrune/tests/"):-3]
+            if "/" not in name and name.startswith("test_"):
+                _add(f"tools.sandrune.tests.{name}")
+            continue
+        if norm.startswith("tools/sandrune/packaging/") and norm.endswith(".py"):
+            stem = norm[len("tools/sandrune/packaging/"):-3]
+            if "/" not in stem and stem != "__init__":
+                if (repo_root / "tools/sandrune/tests" / f"test_{stem}.py").is_file():
+                    _add(f"tools.sandrune.tests.test_{stem}")
+            continue
+        if norm.startswith("tools/sandrune/") and norm.endswith(".py"):
+            stem = norm[len("tools/sandrune/"):-3]
+            if "/" not in stem and stem != "__init__":
+                if stem.startswith("test_"):
+                    _add(f"tools.sandrune.{stem}")
+                else:
+                    if (repo_root / "tools/sandrune/tests" / f"test_{stem}.py").is_file():
+                        _add(f"tools.sandrune.tests.test_{stem}")
+                    if (repo_root / "tools/sandrune" / f"test_{stem}.py").is_file():
+                        _add(f"tools.sandrune.test_{stem}")
     return selected
+
+
+_ARG_FLAG_RE = re.compile(r'"(--[a-z0-9][a-z0-9-]*)"')
+_ARG_EXAMPLE_RE = re.compile(r"\bLLAMA_EXAMPLE_[A-Z0-9_]+\b")
+_PLANNER_FLAG_LIT_RE = re.compile(r"""(['"])(--[a-z0-9][a-z0-9-]*)(?:=[^'"]*)?\1""")
+_PLANNER_EXAMPLE_GATE_TOKENS: tuple[str, ...] = (
+    "target_example",
+    "TREE_NODES_EXAMPLES",
+    "LLAMA_EXAMPLE_",
+)
+
+
+def _skip_c_string_or_comment(text: str, i: int) -> int:
+    """Advance past a C string literal, char literal, or comment starting at i."""
+    n = len(text)
+    ch = text[i]
+    if ch == "/" and i + 1 < n and text[i + 1] == "/":
+        nl = text.find("\n", i + 2)
+        return n if nl == -1 else nl + 1
+    if ch == "/" and i + 1 < n and text[i + 1] == "*":
+        end = text.find("*/", i + 2)
+        return n if end == -1 else end + 2
+    if ch in ('"', "'"):
+        i += 1
+        while i < n:
+            if text[i] == "\\":
+                i += 2
+                continue
+            if text[i] == ch:
+                return i + 1
+            i += 1
+        return n
+    return i + 1
+
+
+def _find_matching_delim(text: str, open_idx: int, open_ch: str, close_ch: str) -> int:
+    """Return index of matching close_ch for open_ch at open_idx, or -1."""
+    depth = 0
+    i = open_idx
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch in ('"', "'") or (ch == "/" and i + 1 < n and text[i + 1] in ("/", "*")):
+            i = _skip_c_string_or_comment(text, i)
+            continue
+        if ch == open_ch:
+            depth += 1
+        elif ch == close_ch:
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return -1
+
+
+def parse_non_server_cli_flags(arg_cpp_text: str) -> set[str]:
+    """Parse common/arg.cpp and return --flags scoped exclusively outside SERVER/COMMON."""
+    flag_regs: dict[str, list[set[str] | None]] = {}
+    pos = 0
+    marker = "common_arg("
+    n = len(arg_cpp_text)
+    while True:
+        idx = arg_cpp_text.find(marker, pos)
+        if idx == -1:
+            break
+        open_paren = idx + len(marker) - 1
+        close_paren = _find_matching_delim(arg_cpp_text, open_paren, "(", ")")
+        if close_paren == -1:
+            break
+        pos = close_paren + 1
+
+        # Extract flag literals from leading braced initializer list(s) of common_arg(...).
+        flags: set[str] = set()
+        scan = open_paren + 1
+        while scan < close_paren:
+            ch = arg_cpp_text[scan]
+            if ch.isspace() or ch == ",":
+                scan += 1
+                continue
+            if ch == "/" and scan + 1 < close_paren and arg_cpp_text[scan + 1] in ("/", "*"):
+                scan = _skip_c_string_or_comment(arg_cpp_text, scan)
+                continue
+            if ch == "{":
+                close_brace = _find_matching_delim(arg_cpp_text, scan, "{", "}")
+                if close_brace == -1:
+                    break
+                list_txt = arg_cpp_text[scan + 1:close_brace]
+                flags.update(_ARG_FLAG_RE.findall(list_txt))
+                scan = close_brace + 1
+                continue
+            break
+
+        if not flags:
+            continue
+
+        # Scan chained method calls following common_arg(...) up to ';'.
+        chain_end = close_paren + 1
+        paren_depth = 0
+        while chain_end < n:
+            ch = arg_cpp_text[chain_end]
+            if ch in ('"', "'") or (ch == "/" and chain_end + 1 < n and arg_cpp_text[chain_end + 1] in ("/", "*")):
+                chain_end = _skip_c_string_or_comment(arg_cpp_text, chain_end)
+                continue
+            if ch == "(":
+                paren_depth += 1
+            elif ch == ")":
+                if paren_depth == 0:
+                    break
+                paren_depth -= 1
+            elif ch == ";" and paren_depth == 0:
+                break
+            chain_end += 1
+
+        chain_txt = arg_cpp_text[close_paren + 1:chain_end]
+        examples: set[str] | None = None
+        ex_idx = chain_txt.find(".set_examples(")
+        if ex_idx != -1:
+            ex_open = chain_txt.find("{", ex_idx)
+            if ex_open != -1:
+                ex_close = _find_matching_delim(chain_txt, ex_open, "{", "}")
+                if ex_close != -1:
+                    examples = set(_ARG_EXAMPLE_RE.findall(chain_txt[ex_open + 1:ex_close]))
+        for fl in flags:
+            flag_regs.setdefault(fl, []).append(examples)
+
+    non_server: set[str] = set()
+    for fl, regs in flag_regs.items():
+        if not regs:
+            continue
+        if all(
+            r is not None
+            and "LLAMA_EXAMPLE_SERVER" not in r
+            and "LLAMA_EXAMPLE_COMMON" not in r
+            for r in regs
+        ):
+            non_server.add(fl)
+    return non_server
+
+
+def _enclosing_scope_text(source_text: str, lines: list[str], lineno_1based: int) -> str:
+    """Return text of the innermost enclosing function/block for a line."""
+    try:
+        tree = ast.parse(source_text)
+    except SyntaxError:
+        lo = max(0, lineno_1based - 16)
+        hi = min(len(lines), lineno_1based + 15)
+        return "\n".join(lines[lo:hi])
+
+    best_span: tuple[int, int] | None = None
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.If)):
+            start = getattr(node, "lineno", 0)
+            end = getattr(node, "end_lineno", start)
+            if start <= lineno_1based <= end:
+                # Prefer innermost function; allow innermost if-block if no function encloses.
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    if best_span is None or (end - start) < (best_span[1] - best_span[0]):
+                        best_span = (start, end)
+                elif best_span is None:
+                    best_span = (start, end)
+    if best_span is not None:
+        return "\n".join(lines[best_span[0] - 1:best_span[1]])
+    lo = max(0, lineno_1based - 16)
+    hi = min(len(lines), lineno_1based + 15)
+    return "\n".join(lines[lo:hi])
+
+
+def scan_planner_non_server_flags(
+    source_text: str,
+    non_server_flags: set[str],
+    line_filter: set[int] | None = None,
+) -> list[str]:
+    """Flag string literals matching non-server CLI flags unless gated on example scope."""
+    if not non_server_flags:
+        return []
+    lines = source_text.splitlines()
+    hits: list[str] = []
+    for lineno, line in enumerate(lines, 1):
+        if line_filter is not None and lineno not in line_filter:
+            continue
+        stripped = line.lstrip()
+        if stripped.startswith("#"):
+            continue
+        for m in _PLANNER_FLAG_LIT_RE.finditer(line):
+            flag = m.group(2)
+            if flag not in non_server_flags:
+                continue
+            scope_txt = _enclosing_scope_text(source_text, lines, lineno)
+            if any(tok in scope_txt for tok in _PLANNER_EXAMPLE_GATE_TOKENS):
+                continue
+            hits.append(f"line {lineno}: non-server CLI flag '{flag}' emitted without example-scope gate")
+    return hits
+
+
+def check_planner_server_cli_flags(
+    errors: list[str],
+    added_py: dict[str, set[int]],
+    arg_cpp_path: Path | None = None,
+) -> None:
+    """Verify newly added Python planner lines do not emit non-server flags unguarded."""
+    if not added_py:
+        ok("Planner/common/arg.cpp server CLI flag-scope check: no added Python lines")
+        return
+    cpp_path = arg_cpp_path or (REPO / "common/arg.cpp")
+    if not cpp_path.is_file():
+        print("[SKIP] common/arg.cpp not found for server CLI flag-scope check")
+        return
+    non_server_flags = parse_non_server_cli_flags(cpp_path.read_text(encoding="utf-8", errors="replace"))
+    issues: list[str] = []
+    for rel, lines_set in sorted(added_py.items()):
+        norm = rel.replace("\\", "/")
+        if "/tests/" in f"/{norm}" or norm.startswith("tests/") or Path(norm).name.startswith("test_"):
+            continue
+        fp = REPO / rel
+        if not fp.is_file():
+            continue
+        txt = fp.read_text(encoding="utf-8", errors="replace")
+        for hit in scan_planner_non_server_flags(txt, non_server_flags, line_filter=lines_set):
+            issues.append(f"{rel}:{hit}")
+    if issues:
+        fail(errors, "Non-server CLI flag(s) referenced in added Python planner lines:\n  " + "\n  ".join(issues[:10]))
+    else:
+        ok(f"Planner/common/arg.cpp server CLI flag-scope check clean ({len(non_server_flags)} non-server flags)")
+
+
+_PRINTF_CALL_RE = re.compile(
+    r"\b(?:printf|fprintf|sprintf|snprintf|LOG_(?:INF|WRN|ERR|DBG|CNT)|GGML_LOG_(?:INFO|WARN|ERROR|DEBUG))\s*\("
+)
+_PRINTF_SPEC_RE = re.compile(r"%%|%(?:[-+ #0]*)(?:\*|\d+)?(?:\.(?:\*|\d+))?(hh|h|ll|l|j|z|t|L)?([diuoxXfFeEgGaAcspn])")
+_PRINTF_64_ULL_CAST_RE = re.compile(
+    r"\(\s*(?:uint64_t|int64_t|unsigned\s+long\s+long|long\s+long)\s*\)|\b\d+(?:ULL|LL|ull|ll)\b"
+)
+_PRINTF_STDINT64_CAST_RE = re.compile(r"\(\s*(?:uint64_t|int64_t)\s*\)")
+_C_STR_LIT_RE = re.compile(r'"(?:\\.|[^"\\])*"')
+
+
+def _split_top_level_args(arg_text: str) -> list[str]:
+    """Split C function call arguments on top-level commas."""
+    args: list[str] = []
+    cur: list[str] = []
+    depth = 0
+    i = 0
+    n = len(arg_text)
+    while i < n:
+        ch = arg_text[i]
+        if ch in ('"', "'"):
+            j = _skip_c_string_or_comment(arg_text, i)
+            cur.append(arg_text[i:j])
+            i = j
+            continue
+        if ch in ("(", "[", "{"):
+            depth += 1
+        elif ch in (")", "]", "}"):
+            if depth > 0:
+                depth -= 1
+        elif ch == "," and depth == 0:
+            args.append("".join(cur).strip())
+            cur = []
+            i += 1
+            continue
+        cur.append(ch)
+        i += 1
+    tail = "".join(cur).strip()
+    if tail:
+        args.append(tail)
+    return args
+
+
+def scan_darwin_arm64_printf_portability(rel_path: str, text: str, added_lines: set[int]) -> list[str]:
+    """Flag added printf-family calls with Darwin arm64 -Wformat mismatches on 64-bit/size_t types."""
+    norm = rel_path.replace("\\", "/")
+    if not norm.endswith((".c", ".cc", ".cpp", ".h", ".hpp", ".m", ".mm")):
+        return []
+    if not added_lines:
+        return []
+    clean = _strip_c_comments(text)
+    issues: list[str] = []
+    seen_hits: set[tuple[int, str]] = set()
+    for m in _PRINTF_CALL_RE.finditer(clean):
+        open_paren = m.end() - 1
+        close_paren = _find_matching_delim(clean, open_paren, "(", ")")
+        if close_paren == -1:
+            continue
+        start_line = clean.count("\n", 0, m.start()) + 1
+        end_line = clean.count("\n", 0, close_paren) + 1
+        if not any(start_line <= ln <= end_line for ln in added_lines):
+            continue
+        args = _split_top_level_args(clean[open_paren + 1:close_paren])
+        if len(args) < 2:
+            continue
+        # Find the format string argument (0 for printf/LOG_*, 1 for fprintf/sprintf, 2 for snprintf).
+        fmt_idx = -1
+        for idx, arg in enumerate(args):
+            if idx > 2:
+                break
+            if '"' in arg and not re.search(r"\bPRI[udi]64\b", arg):
+                if _C_STR_LIT_RE.search(arg):
+                    fmt_idx = idx
+                    break
+        if fmt_idx == -1:
+            continue
+        fmt_arg = args[fmt_idx]
+        # Skip formats using PRI*64 macros (portable across LP64 Linux and Darwin arm64).
+        fmt_parts = _C_STR_LIT_RE.findall(fmt_arg)
+        if not fmt_parts:
+            continue
+        fmt_str = "".join(p[1:-1] for p in fmt_parts)
+        val_args = args[fmt_idx + 1:]
+        arg_pos = 0
+        for sm in _PRINTF_SPEC_RE.finditer(fmt_str):
+            tok = sm.group(0)
+            if tok == "%%":
+                continue
+            # Skip dynamic width/precision '*' arguments.
+            arg_pos += tok.count("*")
+            length_mod = sm.group(1) or ""
+            conv = sm.group(2)
+            if arg_pos >= len(val_args):
+                break
+            val_expr = val_args[arg_pos]
+            arg_pos += 1
+            if length_mod == "z" and conv in ("u", "d"):
+                if _PRINTF_64_ULL_CAST_RE.search(val_expr):
+                    key = (start_line, f"%z{conv}")
+                    if key not in seen_hits:
+                        seen_hits.add(key)
+                        issues.append(
+                            f"{norm}:{start_line}: Darwin arm64 -Wformat hazard: '%z{conv}' paired with 64-bit/long-long arg '{val_expr}' (use PRIu64/PRId64 or (size_t))"
+                        )
+            elif length_mod == "l" and conv in ("u", "d"):
+                if _PRINTF_STDINT64_CAST_RE.search(val_expr):
+                    key = (start_line, f"%l{conv}")
+                    if key not in seen_hits:
+                        seen_hits.add(key)
+                        issues.append(
+                            f"{norm}:{start_line}: Darwin arm64 -Wformat hazard: '%l{conv}' paired with fixed-width 64-bit arg '{val_expr}' (use PRIu64/PRId64)"
+                        )
+    return issues
+
+
+_JSON_DEPTH_HELPERS: tuple[str, ...] = (
+    "_check_json_nesting_depth",
+    "check_json_nesting_depth",
+    "MAX_JSON_DEPTH",
+    "loads_strict_json",
+)
+
+
+def _node_calls_json_loads(node: ast.AST) -> list[int]:
+    """Return line numbers of json.loads(...) calls inside node."""
+    lines: list[int] = []
+    for sub in ast.walk(node):
+        if (
+            isinstance(sub, ast.Call)
+            and isinstance(sub.func, ast.Attribute)
+            and sub.func.attr == "loads"
+            and isinstance(sub.func.value, ast.Name)
+            and sub.func.value.id == "json"
+        ):
+            lines.append(getattr(sub, "lineno", 0))
+    return lines
+
+
+def _handler_catches_recursion_error(handler: ast.ExceptHandler) -> bool:
+    if handler.type is None:
+        return False
+    if isinstance(handler.type, ast.Name) and handler.type.id == "RecursionError":
+        return True
+    if isinstance(handler.type, ast.Tuple):
+        return any(isinstance(elt, ast.Name) and elt.id == "RecursionError" for elt in handler.type.elts)
+    return False
+
+
+def scan_unbounded_json_loads(rel_path: str, text: str, added_lines: set[int]) -> list[str]:
+    """Fail closed when added code catches RecursionError around json.loads without a depth guard."""
+    norm = rel_path.replace("\\", "/")
+    if not norm.endswith(".py") or not added_lines:
+        return []
+    if norm.endswith("/planner_base.py") or norm == "planner_base.py":
+        return []
+    if "/tests/" in f"/{norm}" or norm.startswith("tests/"):
+        return []
+    try:
+        tree = ast.parse(text, filename=norm)
+    except SyntaxError:
+        return []
+
+    issues: list[str] = []
+    lines = text.splitlines()
+    # Map each Try node to its innermost enclosing function (if any).
+    parent_fn: dict[ast.AST, ast.AST] = {}
+    for fn in ast.walk(tree):
+        if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for child in ast.walk(fn):
+                if isinstance(child, ast.Try):
+                    prev = parent_fn.get(child)
+                    if prev is None or (
+                        (getattr(fn, "end_lineno", 0) - getattr(fn, "lineno", 0))
+                        < (getattr(prev, "end_lineno", 0) - getattr(prev, "lineno", 0))
+                    ):
+                        parent_fn[child] = fn
+
+    for stmt in ast.walk(tree):
+        if not isinstance(stmt, ast.Try):
+            continue
+        if not any(_handler_catches_recursion_error(h) for h in stmt.handlers):
+            continue
+        try_start = getattr(stmt, "lineno", 0)
+        try_end = getattr(stmt, "end_lineno", try_start)
+        if not any(try_start <= ln <= try_end for ln in added_lines):
+            continue
+        loads_lines: list[int] = []
+        for body_stmt in stmt.body:
+            loads_lines.extend(_node_calls_json_loads(body_stmt))
+        if not loads_lines:
+            continue
+        owner = parent_fn.get(stmt)
+        if owner is not None:
+            ctx_txt = "\n".join(lines[getattr(owner, "lineno", 1) - 1:getattr(owner, "end_lineno", try_end)])
+        else:
+            ctx_txt = "\n".join(lines[max(0, try_start - 1):try_end])
+        if any(helper in ctx_txt for helper in _JSON_DEPTH_HELPERS):
+            continue
+        issues.append(
+            f"{norm}:{loads_lines[0]}: RecursionError around json.loads() without bounded depth guard (Python 3.15 _json may not raise RecursionError)"
+        )
+    return issues
 
 
 def _changed_files_against_base(base: str) -> list[str]:
@@ -1714,15 +2172,18 @@ def check_diff_scoped_guards(errors: list[str], base: str, run_diff_tests: bool 
     """Run fast diff-scoped workflow/packaging tests, MSVC portability scan, and GLSL syntax/SPIR-V checks."""
     changed = _changed_files_against_base(base)
 
-    # 1. Diff-scoped workflow/packaging unit tests.
+    # 1. Diff-scoped workflow/packaging/Python unit tests.
     triggered_mods = select_diff_scoped_tests(changed)
-    if run_diff_tests and triggered_mods:
+    if os.environ.get("SANDRUNE_IN_DIFF_TESTS") == "1":
+        ok("Diff-scoped tests skipped (SANDRUNE_IN_DIFF_TESTS=1 recursion guard)")
+    elif run_diff_tests and triggered_mods:
         # Strip git-hook inherited GIT_* env vars so unittest fixtures creating temp git repos stay isolated.
         env = {
             k: v for k, v in os.environ.items()
             if not k.startswith("GIT_") or k in ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL")
         }
         env["PYTHONPATH"] = f"{REPO / 'tools/sandrune'}{os.pathsep}{REPO}"
+        env["SANDRUNE_IN_DIFF_TESTS"] = "1"
         res = subprocess.run(
             [sys.executable, "-m", "unittest", *triggered_mods],
             cwd=REPO,
@@ -1743,17 +2204,38 @@ def check_diff_scoped_guards(errors: list[str], base: str, run_diff_tests: bool 
     else:
         ok("Diff-scoped workflow/packaging tests: no matching workflow/packaging diff")
 
-    # 2. Windows MSVC portability static scan on added C/C++ lines.
+    # 2. Windows MSVC portability and Darwin arm64 printf static scans on added C/C++ lines.
     added_c = _added_line_numbers_by_file(base, ["*.c", "*.cpp", "*.h", "*.hpp"])
     msvc_issues: list[str] = []
+    darwin_printf_issues: list[str] = []
     for rel, lines_set in sorted(added_c.items()):
         fp = REPO / rel
         if fp.is_file():
-            msvc_issues.extend(scan_msvc_portability_in_file(rel, fp.read_text(encoding="utf-8", errors="replace"), lines_set))
+            c_txt = fp.read_text(encoding="utf-8", errors="replace")
+            msvc_issues.extend(scan_msvc_portability_in_file(rel, c_txt, lines_set))
+            darwin_printf_issues.extend(scan_darwin_arm64_printf_portability(rel, c_txt, lines_set))
     if msvc_issues:
         fail(errors, "Windows MSVC portability issues in added C/C++ lines:\n  " + "\n  ".join(msvc_issues[:10]))
     else:
         ok("Windows MSVC portability static scan clean on added C/C++ lines")
+    if darwin_printf_issues:
+        fail(errors, "Darwin arm64 printf -Wformat issues in added C/C++ lines:\n  " + "\n  ".join(darwin_printf_issues[:10]))
+    else:
+        ok("Darwin arm64 printf -Wformat static scan clean on added C/C++ lines")
+
+    # 2b. Python planner <-> common/arg.cpp CLI flag-scope sync & bounded JSON depth guard.
+    added_py = _added_line_numbers_by_file(base, ["tools/sandrune/*.py", "tools/sandrune/sandrune"])
+    check_planner_server_cli_flags(errors, added_py)
+    json_depth_issues: list[str] = []
+    for rel, lines_set in sorted(added_py.items()):
+        fp = REPO / rel
+        if fp.is_file():
+            py_txt = fp.read_text(encoding="utf-8", errors="replace")
+            json_depth_issues.extend(scan_unbounded_json_loads(rel, py_txt, lines_set))
+    if json_depth_issues:
+        fail(errors, "Unbounded json.loads() RecursionError guard(s) in added Python lines:\n  " + "\n  ".join(json_depth_issues[:10]))
+    else:
+        ok("Python 3.15 bounded JSON depth guard clean on added Python lines")
 
     # 3. Diff-scoped GLSL syntax and standalone SPIR-V compile/validation.
     changed_shaders = [p for p in changed if p.endswith((".comp", ".glsl")) and (REPO / p).is_file()]
