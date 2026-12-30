@@ -17,6 +17,21 @@ layout(constant_id = 2) const uint SUBGROUP_SIZE = 32;
 layout(constant_id = 3) const uint LANES_PER_COLUMN = 32;
 layout(constant_id = 4) const bool PACKED_ROWS = false;
 layout(constant_id = 5) const uint REPLAY = 0;
+
+// Register-only multi-column sharding for the single-subgroup (!USE_SLM_CHUNK) scan: each column
+// slot owns COLS_PER_GROUP adjacent V columns in registers (a vec4 at 4) and shares k/q/g/beta
+// across them, cutting those loads and the exp() work by COLS_PER_GROUP. The dispatch divides S_v
+// by COLS_PER_WG * COLS_PER_GROUP; columns past S_v are guarded so any S_v in 1..256 works.
+#ifndef COLS_PER_GROUP
+#define COLS_PER_GROUP 1
+#endif
+#if COLS_PER_GROUP != 1 && COLS_PER_GROUP != 4
+#error "gated_delta_net.comp: COLS_PER_GROUP must be 1 or 4"
+#endif
+#if COLS_PER_GROUP == 4 && (!USE_SUBGROUP_ADD || (defined(USE_SLM_CHUNK) && USE_SLM_CHUNK))
+#error "gated_delta_net.comp: multi-column sharding needs the single-subgroup scalar subgroup path"
+#endif
+
 #if defined(USE_SLM_CHUNK) && USE_SLM_CHUNK
 layout(constant_id = 6) const uint WG_SIZE = 32;
 
@@ -27,6 +42,26 @@ const uint T_CHUNK = 8u;
 const uint COLS_PER_WG = SUBGROUP_SIZE / LANES_PER_COLUMN;
 #endif
 const uint ROWS_PER_LANE = S_K / LANES_PER_COLUMN;
+
+#if COLS_PER_GROUP == 4
+#define STATE_T vec4
+#else
+#define STATE_T FLOAT_TYPE
+#endif
+
+#if COLS_PER_GROUP == 4
+// Guarded 4-column access: component c addresses column col + c and is skipped past S_v.
+#define LOAD_COLS4(buf, base) \
+    vec4(col_ok.x ? FLOAT_TYPE(buf[(base).x]) : FLOAT_TYPE(0.0), \
+         col_ok.y ? FLOAT_TYPE(buf[(base).y]) : FLOAT_TYPE(0.0), \
+         col_ok.z ? FLOAT_TYPE(buf[(base).z]) : FLOAT_TYPE(0.0), \
+         col_ok.w ? FLOAT_TYPE(buf[(base).w]) : FLOAT_TYPE(0.0))
+#define STORE_COLS4(buf, base, val) \
+    if (col_ok.x) { buf[(base).x] = (val).x; } \
+    if (col_ok.y) { buf[(base).y] = (val).y; } \
+    if (col_ok.z) { buf[(base).z] = (val).z; } \
+    if (col_ok.w) { buf[(base).w] = (val).w; }
+#endif
 
 uint row_index(uint r, uint lane) {
     // Keep four adjacent rows together in each lane.
@@ -151,6 +186,16 @@ FLOAT_TYPE reduce_partial(FLOAT_TYPE partial) {
     }
 }
 
+// Multi-column shard reduction: each column keeps its own scalar subgroup shuffle chain, so the
+// per-column shuffle count matches the scalar path while the 4 independent chains interleave for ILP.
+STATE_T reduce_state(STATE_T partial) {
+#if COLS_PER_GROUP == 4
+    return vec4(reduce_partial(partial.x), reduce_partial(partial.y), reduce_partial(partial.z), reduce_partial(partial.w));
+#else
+    return reduce_partial(partial);
+#endif
+}
+
 void main() {
     const uint head_id = gl_WorkGroupID.x;
     const uint seq_id = gl_WorkGroupID.y;
@@ -161,7 +206,7 @@ void main() {
                         (gl_SubgroupInvocationID / LANES_PER_COLUMN);
     const uint col = gl_WorkGroupID.z * COLS_PER_WG + sg_col;
 #else
-    const uint col = gl_WorkGroupID.z * COLS_PER_WG + (gl_SubgroupInvocationID / LANES_PER_COLUMN);
+    const uint col = gl_WorkGroupID.z * COLS_PER_WG * COLS_PER_GROUP + (gl_SubgroupInvocationID / LANES_PER_COLUMN) * COLS_PER_GROUP;
 #endif
 
     const bool col_valid = (col < S_v);
@@ -175,9 +220,22 @@ void main() {
     const uint state_out_base      = (seq_id * H + head_id) * state_size;
     const uint state_size_per_snap = state_size * H * n_seqs;
 
-    FLOAT_TYPE s_shard[ROWS_PER_LANE];
+#if COLS_PER_GROUP == 4
+    // The 4 shard columns col + {0,1,2,3}, their S_v guard, and the per-column state bases.
+    const uvec4 col4         = uvec4(col) + uvec4(0u, 1u, 2u, 3u);
+    const bvec4 col_ok       = lessThan(col4, uvec4(S_v));
+    const uvec4 state_in_col  = uvec4(state_in_base)  + col4 * S_K;
+    const uvec4 state_out_col = uvec4(state_out_base) + col4 * S_K;
+#endif
+
+    STATE_T s_shard[ROWS_PER_LANE];
     [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+#if COLS_PER_GROUP == 4
+        // S_K is stride-1 per column, so the 32 lanes still coalesce each 128-byte row read.
+        s_shard[r] = LOAD_COLS4(data_state, state_in_col + uvec4(row_index(r, lane)));
+#else
         s_shard[r] = col_valid ? FLOAT_TYPE(data_state[state_in_base + col * S_K + row_index(r, lane)]) : FLOAT_TYPE(0.0);
+#endif
     }
 
 #if defined(USE_SLM_CHUNK) && USE_SLM_CHUNK
@@ -363,16 +421,20 @@ void main() {
                 }
             }
 
+#if COLS_PER_GROUP == 4
+            const STATE_T v_val = LOAD_COLS4(data_pv, uvec4(v_off) + col4);
+#else
             const FLOAT_TYPE v_val = col_valid ? FLOAT_TYPE(data_pv[v_off + col]) : FLOAT_TYPE(0.0);
+#endif
 
             // same update as below, without the attention output
-            FLOAT_TYPE kv_shard = 0.0;
+            STATE_T kv_shard = STATE_T(0.0);
             [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
                 kv_shard += g_exp[r] * s_shard[r] * k_reg[r];
             }
-            FLOAT_TYPE kv_col = reduce_partial(kv_shard);
+            const STATE_T kv_col = reduce_state(kv_shard);
 
-            FLOAT_TYPE delta_col = (v_val - kv_col) * beta_val;
+            const STATE_T delta_col = (v_val - kv_col) * beta_val;
 
             [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
                 s_shard[r] = g_exp[r] * s_shard[r] + k_reg[r] * delta_col;
@@ -381,7 +443,11 @@ void main() {
 
         if (keep != 0 && col_valid) {
             [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+#if COLS_PER_GROUP == 4
+                STORE_COLS4(data_state_out, state_out_col + uvec4(row_index(r, lane)), s_shard[r]);
+#else
                 data_state_out[state_out_base + col * S_K + row_index(r, lane)] = s_shard[r];
+#endif
             }
         }
     }
@@ -420,24 +486,29 @@ void main() {
             }
         }
 
+#if COLS_PER_GROUP == 4
+        // v and attn columns are contiguous across the shard (lane 0 writes 4 adjacent floats).
+        const STATE_T v_val = LOAD_COLS4(data_v, uvec4(v_off) + col4);
+#else
         const FLOAT_TYPE v_val = col_valid ? FLOAT_TYPE(data_v[v_off + col]) : FLOAT_TYPE(0.0);
+#endif
 
 #if USE_SUBGROUP_ADD || USE_SUBGROUP_CLUSTERED
         // Subgroup shuffles operate on 32-bit scalars without barriers: two scalar reductions
         // execute fewer shuffles and FMAs than a 3-component vector reduction with k*q.
-        FLOAT_TYPE kv_shard = 0.0;
+        STATE_T kv_shard = STATE_T(0.0);
         [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
             kv_shard += g_exp[r] * s_shard[r] * k_reg[r];
         }
-        const FLOAT_TYPE kv_col = reduce_partial(kv_shard);
-        const FLOAT_TYPE delta_col = (v_val - kv_col) * beta_val;
+        const STATE_T kv_col = reduce_state(kv_shard);
+        const STATE_T delta_col = (v_val - kv_col) * beta_val;
 
-        FLOAT_TYPE attn_partial = 0.0;
+        STATE_T attn_partial = STATE_T(0.0);
         [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
             s_shard[r] = g_exp[r] * s_shard[r] + k_reg[r] * delta_col;
             attn_partial += s_shard[r] * q_reg[r];
         }
-        const FLOAT_TYPE attn_col = reduce_partial(attn_partial);
+        const STATE_T attn_col = reduce_state(attn_partial);
 #else
         // For new state g*s + k*delta, attention is sum(g*s*q) + delta * sum(k*q).
         // On shared-memory barrier fallback, reduce all three terms together to halve barriers.
@@ -456,9 +527,15 @@ void main() {
         }
 #endif
 
+#if COLS_PER_GROUP == 4
+        if (lane == 0) {
+            STORE_COLS4(data_dst, uvec4(attn_off) + col4, attn_col * scale);
+        }
+#else
         if (lane == 0 && col_valid) {
             data_dst[attn_off + col] = attn_col * scale;
         }
+#endif
 
         attn_off += S_v * H;
 
@@ -467,7 +544,11 @@ void main() {
             if (target_slot >= 0 && target_slot < int(K)) {
                 const uint slot_base = uint(target_slot) * state_size_per_snap + state_out_base;
                 [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+#if COLS_PER_GROUP == 4
+                    STORE_COLS4(data_dst, uvec4(slot_base) + col4 * S_K + uvec4(row_index(r, lane)), s_shard[r]);
+#else
                     data_dst[slot_base + col * S_K + row_index(r, lane)] = s_shard[r];
+#endif
                 }
             }
         }
@@ -477,7 +558,11 @@ void main() {
     // replay with keep: the state output is the state after the replay
     if (K == 1u && !(REPLAY != 0 && keep != 0) && col_valid) {
         [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+#if COLS_PER_GROUP == 4
+            STORE_COLS4(data_state_out, state_out_col + uvec4(row_index(r, lane)), s_shard[r]);
+#else
             data_state_out[state_out_base + col * S_K + row_index(r, lane)] = s_shard[r];
+#endif
         }
     }
 }

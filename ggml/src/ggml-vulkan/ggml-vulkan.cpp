@@ -9223,6 +9223,15 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                  (ggml_vk_is_moltenvk_apple(device) && ggml_vk_is_apple_m4(device) && device->subgroup_require_full_support)) &&
                 !ggml_vk_agx_tuning_disabled() && gdn_subgroup_size == 32u && device->subgroup_arithmetic;
 
+            // Honeykrisp 0x6f: for multi-token scans (n_tokens > 8, while prefill_sg == 1), the clustered
+            // 4-lane-per-column specialization hits 255 GPRs (17-48 spills, 384 threads). Run the 4-column
+            // register shard (gated_delta_net_f32_nocluster_col4, 107-113 GPRs, 0 spills, 832-896 threads)
+            // so one 32-lane subgroup owns 4 adjacent V columns and loads k/q/g/beta once for all 4 while
+            // n_tokens <= 8 keeps the 1-column decode pipeline (55-61 GPRs, 1024 threads).
+            const bool hk_col4 = agx_dec_active && ggml_vk_is_honeykrisp(device->driver_id);
+            const uint32_t col4_cols = 4u;
+            const std::array<uint32_t, 3> col4_wg_denoms = {1u, 1u, col4_cols};
+
             bool need_multi_sg_decode = false;
             for (uint32_t kda = 0; kda < 2; kda++) {
                 uint32_t prefill_sg = base_prefill_sg;
@@ -9252,6 +9261,14 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                     : gdn_data;
                 for (uint32_t rep = 0; rep < 2; rep++) {
                     const std::string name = std::string(gdn_names[si][kda]) + (rep ? "_rep" : "");
+                    if (hk_col4 && prefill_sg == 1u) {
+                        const std::string col4_name = name + "_col4";
+                        ggml_vk_create_pipeline(device, device->pipeline_gated_delta_net[si][kda][rep],
+                            col4_name.c_str(), gated_delta_net_f32_nocluster_col4_len, (const void *)gated_delta_net_f32_nocluster_col4_data,
+                            "main", 12, sizeof(vk_op_gated_delta_net_push_constants),
+                            col4_wg_denoms, {S_V, kda, gdn_subgroup_size, gdn_subgroup_size, 0u, rep}, 1, true, true, gdn_subgroup_size);
+                        continue;
+                    }
                     const std::vector<uint32_t> spec = prefill_sg > 1u
                         ? std::vector<uint32_t>{S_V, kda, gdn_subgroup_size, lanes_per_column, uint32_t(gdn_packed_rows), rep, wg_size}
                         : std::vector<uint32_t>{S_V, kda, gdn_subgroup_size, lanes_per_column, uint32_t(gdn_packed_rows), rep};
