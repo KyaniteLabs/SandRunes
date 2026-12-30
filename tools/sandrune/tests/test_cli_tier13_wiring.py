@@ -10,6 +10,7 @@ import io
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
@@ -75,6 +76,23 @@ def _make_bins(root: Path, names: tuple[str, ...]) -> Path:
         p.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         p.chmod(0o755)
     return bd
+
+
+def _write_kloop_stub(path: Path, version: int, *, q_plans: int = 3, scoring: int = 1, magic: bytes = b"PSP3", claim_len: int | None = None, size: int = 192) -> None:
+    buf = bytearray(size)
+    buf[0:4] = b"KLOP"
+    struct.pack_into("<I", buf, 4, version)
+    if version == 3 and size >= 96:
+        buf[64:68] = magic
+        struct.pack_into("<I", buf, 68, 192)
+        struct.pack_into("<Q", buf, 72, size if claim_len is None else claim_len)
+        struct.pack_into("<I", buf, 88, q_plans)
+        struct.pack_into("<I", buf, 92, scoring)
+    path.write_bytes(bytes(buf))
+
+
+_MOCK_VK = {"device": "Lavapipe", "driver": "llvmpipe", "api": "1.3", "subgroup_size": 4, "all_devices": [], "selected_id": None, "error": None,
+            "push_descriptor": False, "int_dot": False, "calibrated_timestamps": False, "pipeline_exec_props": False, "coopmat": False, "external_memory_host": False}
 
 
 class TestPlanRegistry(unittest.TestCase):
@@ -238,6 +256,137 @@ class TestRouterChatCodeAdviseQuantizeAndHygiene(unittest.TestCase):
         txt = raw.decode("ascii")
         self.assertNotIn("shell=True", txt)
         self.assertEqual([n.lineno for n in ast.walk(ast.parse(txt, filename=str(CLI_PATH))) if isinstance(n, ast.Assert)], [])
+
+
+class TestServeKloopAdaptive(unittest.TestCase):
+    """MO-08 `sandrunes serve --kloop-adaptive`: .kloop v3 tier selection pinned via MINICPM5_LOOP_PASS_SPEC/PLAN_IDX."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.cli = _ts.load_cli_module("sandrune_cli_tier13_kloop_adaptive")
+
+    def _serve_dry_run(self, argv: list[str]) -> tuple[object, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.object(self.cli, "find_sandrune_bin", return_value=Path("/tmp/fake-sandrune-bin")),
+            mock.patch.object(self.cli, "get_vulkan_summary", return_value=dict(_MOCK_VK)),
+            mock.patch.object(self.cli, "get_mem_info_gib", return_value={"total": 32.0, "available": 24.0}),
+            mock.patch.object(self.cli, "get_live_vram_guard_gib", return_value={"free_gib": None, "backend": "none", "active_llm_units": [], "active_llm_pids": []}),
+            mock.patch.object(self.cli, "get_macsmc_telemetry", return_value={"ac_online": True}),
+            mock.patch.object(self.cli, "resolve_coopmat_icd", return_value=None),
+            mock.patch.object(self.cli.sys, "platform", "linux"),
+            mock.patch.object(self.cli.sys, "argv", ["sandrune", *argv]),
+            contextlib.redirect_stdout(out), contextlib.redirect_stderr(err),
+        ):
+            try:
+                self.cli.main()
+            except SystemExit as exc:
+                return exc.code, out.getvalue(), err.getvalue()
+        return 0, out.getvalue(), err.getvalue()
+
+    def _assert_rejected(self, argv: list[str], needle: str) -> None:
+        code, out, err = self._serve_dry_run(argv)
+        msg = code if isinstance(code, str) else ""
+        self.assertTrue(msg.startswith("ERROR:") and needle in msg and "Traceback" not in err and "MINICPM5_LOOP_PASS_SPEC" not in out, (argv, code, err[-400:]))
+
+    def test_kloop_adaptive_selects_v3_tier_and_pins_env(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            mcpm5 = root / "mcpm5.gguf"
+            _write_gguf(mcpm5, arch="minicpm5moe", name="MiniCPM5-MoE", n_layers=4, n_embd=256, n_heads=4, n_kv_heads=2)
+            v3_auto, v3_fixed = root / "auto.kloop", root / "fixed.kloop"
+            _write_kloop_stub(v3_auto, 3, q_plans=3, scoring=1)
+            _write_kloop_stub(v3_fixed, 3, q_plans=1, scoring=0)
+            for hint, loop_f, spec, idx in (
+                ("chat", v3_auto, "tier=0", "0"), ("summarization:1024", v3_auto, "tier=1", "1"), ("reasoning:4096", v3_auto, "tier=2", "2"),
+                ("code:8192", v3_auto, "tier=2", "2"), ("reasoning:4096", v3_fixed, "fixed", "0"),
+            ):
+                with self.subTest(hint=hint, loop=loop_f.name):
+                    code, out, err = self._serve_dry_run(["serve", str(mcpm5), "--alias", "m", "--loop", str(loop_f), "--kloop-adaptive", hint, "--dry-run"])
+                    self.assertTrue(code in (0, None), (code, err[-600:]))
+                    for tok in (f'Environment="MINICPM5_LOOP_ADAPTER={loop_f}"', f'Environment="MINICPM5_LOOP_PASS_SPEC={spec}"', f'Environment="MINICPM5_LOOP_PLAN_IDX={idx}"'):
+                        self.assertIn(tok, out)
+                    self.assertNotIn("MINICPM5_LOOP_PASSES", out)
+                    self.assertNotIn("MINICPM5_LOOP_PASS_SPEC=auto", out)
+                    self.assertTrue("MO-08 kloop-adaptive" in err and f"pass_spec={spec}" in err and "Traceback" not in err, err[-600:])
+            # Without --kloop-adaptive/--loop-plan the CLI pins nothing: the runtime defaults to auto on Q=3.
+            explicit = self._serve_dry_run(["serve", str(mcpm5), "--alias", "m", "--loop", str(v3_auto), "--dry-run"])[1]
+            self.assertIn('Environment="MINICPM5_LOOP_ADAPTER=', explicit)
+            self.assertNotIn("MINICPM5_LOOP_PASS_SPEC", explicit)
+            self.assertNotIn("MINICPM5_LOOP_PLAN_IDX", explicit)
+
+            # Ambient v3-forbidden vars are scrubbed in foreground sandrune_env and emit UnsetEnvironment= in systemd units.
+            with mock.patch.dict(os.environ, {"MINICPM5_LOOP_PASSES": "4", "MINICPM5_LOOP_PLAN_IDX": "0", "SANDRUNES_KV_POLICY": "bad.skv"}, clear=False):
+                fg_env = self.cli.sandrune_env(Path("/tmp/fake-sandrune-bin"), extra={
+                    "MINICPM5_LOOP_PASSES": None, "SANDRUNE_KV_POLICY": None, "SANDRUNES_KV_POLICY": None,
+                    "MINICPM5_LOOP_ADAPTER": str(v3_auto), "MINICPM5_LOOP_PASS_SPEC": "tier=2", "MINICPM5_LOOP_PLAN_IDX": "2",
+                })
+                self.assertNotIn("MINICPM5_LOOP_PASSES", fg_env)
+                self.assertNotIn("SANDRUNE_KV_POLICY", fg_env)
+                self.assertEqual(fg_env["MINICPM5_LOOP_PLAN_IDX"], "2")
+                fg_auto = self.cli.sandrune_env(Path("/tmp/fake-sandrune-bin"), extra={
+                    "MINICPM5_LOOP_PASSES": None, "MINICPM5_LOOP_PLAN_IDX": None, "MINICPM5_LOOP_PASS_SPEC": None,
+                    "MINICPM5_LOOP_ADAPTER": str(v3_auto),
+                })
+                self.assertNotIn("MINICPM5_LOOP_PLAN_IDX", fg_auto)
+                self.assertNotIn("MINICPM5_LOOP_PASSES", fg_auto)
+                unit_amb = self._serve_dry_run(["serve", str(mcpm5), "--alias", "m", "--loop", str(v3_auto), "--kloop-adaptive", "reasoning:4096", "--dry-run"])[1]
+                self.assertIn("UnsetEnvironment=", unit_amb)
+                self.assertIn("MINICPM5_LOOP_PASSES", unit_amb.split("UnsetEnvironment=", 1)[1])
+                self.assertIn('Environment="MINICPM5_LOOP_PLAN_IDX=2"', unit_amb)
+
+    def test_kloop_adaptive_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            mcpm5, other, mmproj = root / "mcpm5.gguf", root / "qwen.gguf", root / "mmproj.gguf"
+            _write_gguf(mcpm5, arch="minicpm5moe", name="MiniCPM5-MoE", n_layers=4, n_embd=256, n_heads=4, n_kv_heads=2)
+            _write_gguf(other, arch="qwen3moe", name="Qwen3-MoE")
+            _write_gguf(mmproj, arch="clip", name="clip")
+            v3_auto, v3_fixed, v2_file, v3_trunc, v3_bad_q = (root / n for n in ("auto.kloop", "fixed.kloop", "v2.kloop", "trunc.kloop", "bad_q.kloop"))
+            _write_kloop_stub(v3_auto, 3, q_plans=3, scoring=1)
+            _write_kloop_stub(v3_fixed, 3, q_plans=1, scoring=0)
+            _write_kloop_stub(v2_file, 2, size=64)
+            _write_kloop_stub(v3_trunc, 3, size=64)
+            _write_kloop_stub(v3_bad_q, 3, q_plans=2)
+            base, ka = ["serve", str(mcpm5), "--alias", "m", "--dry-run"], "--kloop-adaptive"
+            for hint in ("insane", "easy", "tier=3", "chat:abc", "chat:-1", "chat:", "chat\n", "chat\x07", "", " "):
+                with self.subTest(hint=repr(hint)):
+                    self._assert_rejected([*base, ka, hint], "--kloop-adaptive")
+            for extra, needle in (
+                ([ka, "chat"], "--kloop-adaptive requires --loop"),
+                ([ka, "chat", "--mmproj", str(mmproj)], "--kloop-adaptive requires --loop"),
+                (["--loop", str(v2_file), ka, "chat"], "--kloop-adaptive requires a .kloop v3 adapter"),
+                (["--loop", str(v3_trunc), ka, "chat"], "truncated"),
+                (["--loop", str(v3_bad_q), ka, "chat"], "plan count"),
+                (["--loop", str(v3_auto), "--loop-plan", "easy", ka, "chat"], "conflicts with --loop-plan"),
+                (["--loop", str(v3_auto), "--kloop-plan", "auto", ka, "chat"], "conflicts with --loop-plan"),
+                (["--loop", str(v3_auto), ka, "chat", "--loop-passes", "4"], "--loop-passes is forbidden"),
+                (["--loop", str(v3_auto), ka, "chat", "--loop-repulsion-beta", "1.5"], "--loop-repulsion-beta is forbidden"),
+                (["--loop", str(v3_auto), ka, "chat", "--loop-moe-route-replay"], "--loop-moe-route-replay is forbidden"),
+                (["--loop", str(v3_auto), ka, "chat", "--moe-k", "8"], "--moe-k is forbidden"),
+                (["--loop", str(v3_auto), ka, "chat", "--moe-k-schedule", "8,8,8,8"], "--moe-k-schedule is forbidden"),
+                (["--loop", str(v3_auto), ka, "chat", "--kv-policy", str(v3_auto)], "--kv-policy is forbidden"),
+                (["--loop", str(v3_auto), ka, "chat", "--dory2-loops", "2"], "--dory2-loops"),
+                (["--loop", str(v3_auto), ka, "chat", "--dory2-loops", "1"], "--dory2-loops"),
+                (["--loop", str(v3_auto), ka, "chat", "--mmproj", str(mmproj)], "--mmproj"),
+                (["--loop", str(v3_fixed), ka, "chat", "--mmproj", str(mmproj)], "--mmproj"),
+            ):
+                with self.subTest(extra=[str(e) for e in extra]):
+                    self._assert_rejected([*base, *extra], needle)
+            self._assert_rejected(["serve", str(other), "--alias", "m", "--loop", str(v3_auto), ka, "chat", "--dry-run"], "MiniCPM5")
+            self._assert_rejected(["serve", str(other), "--alias", "m", "--loop", str(v3_auto), ka, "chat", "--dry-run"], "--kloop-adaptive requires a MiniCPM5 model")
+            with mock.patch.object(self.cli, "_load_planner_module", side_effect=ImportError("planner module tools.sandrune.kloop_adaptive not found")):
+                self._assert_rejected([*base, "--loop", str(v3_auto), ka, "chat"], "kloop_adaptive")
+            cli = self.cli
+            for bad in ("chat\n", "chat\x00", "chat\r", ""):
+                with self.subTest(validate=repr(bad)), self.assertRaisesRegex(SystemExit, "ERROR: --kloop-adaptive"):
+                    cli._validate_kloop_adaptive(bad)
+            self.assertEqual(cli._validate_kloop_adaptive("Reasoning: 4096"), {"task_class": "reasoning", "prompt_tokens": 4096})
+
+    def test_kloop_adaptive_help_is_advanced_opt_in(self) -> None:
+        ph = _ts.run_cli(["serve", "--help-advanced"], timeout=60)
+        self.assertTrue(ph.returncode == 0 and "--kloop-adaptive" in ph.stdout and "MO-08" in ph.stdout, ph.stderr[-400:])
+        self.assertNotIn("--kloop-adaptive", _ts.run_cli(["serve", "--help"], timeout=60).stdout)
 
 
 if __name__ == "__main__":

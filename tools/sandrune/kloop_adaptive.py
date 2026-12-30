@@ -106,8 +106,36 @@ def decode_strict_utf8(data: bytes | str) -> str:
     return text
 
 
+MAX_JSON_DEPTH = 64
+
+
+def _check_json_nesting_depth(raw: str, max_depth: int = MAX_JSON_DEPTH) -> None:
+    """Enforce bounded nesting even on Python 3.15+ where C json.loads is iterative."""
+    depth = 0
+    in_str = False
+    esc = False
+    for ch in raw:
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch in "[{":
+            depth += 1
+            if depth > max_depth:
+                raise KloopAdaptiveError(f"JSON nesting depth exceeds limit ({max_depth})")
+        elif ch in "]}":
+            depth = max(0, depth - 1)
+
+
 def loads_strict(text: str | bytes) -> Any:
     raw = decode_strict_utf8(text)
+    _check_json_nesting_depth(raw)
     try:
         return json.loads(
             raw, parse_constant=lambda t: (_ for _ in ()).throw(KloopAdaptiveError(f"non-finite JSON constant {t} is not allowed")),
@@ -191,6 +219,17 @@ class KloopPlan:
     @property
     def plan_name(self) -> str:
         return PLAN_NAMES[self.plan_index]
+
+    @property
+    def kloop_v3_env(self) -> dict[str, str]:
+        """Return v3-safe env vars for Q=1 ('fixed') or Q=3 ('tier=0..2') .kloop v3 bundles.
+
+        The .kloop v3 runtime rejects MINICPM5_LOOP_PASSES next to a v3 adapter (the bundle owns the
+        pass schedule), and MINICPM5_LOOP_PLAN_IDX pins the tier without per-prompt auto routing.
+        """
+        if self.pass_spec != "fixed" and self.pass_spec not in ("tier=0", "tier=1", "tier=2"):
+            raise KloopAdaptiveError(f".kloop v3 runtime requires pass_spec 'fixed' or 'tier=0..2' (got {self.pass_spec!r})")
+        return {ENV_PASS_SPEC: self.pass_spec, ENV_PLAN_IDX: self.env[ENV_PLAN_IDX]}
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -442,6 +481,23 @@ def _cli_float(text: Any, name: str) -> float:
     if not math.isfinite(val):
         raise KloopAdaptiveError(f"{name} must be finite (got {text!r})")
     return val
+
+
+def parse_task_hint(text: object) -> dict[str, Any]:
+    """Parse the `sandrunes serve --kloop-adaptive` hint `TASK_CLASS[:PROMPT_TOKENS]` into prompt_complexity features.
+
+    PROMPT_TOKENS defaults to 0 (no prompt-length weight) when omitted. Control characters, unknown task
+    classes, and token counts outside 0..MAX_PROMPT_TOKENS fail closed with KloopAdaptiveError.
+    """
+    raw = _pb.require_str(text, "--kloop-adaptive", error_cls=KloopAdaptiveError)
+    _pb.reject_control_chars(raw, "--kloop-adaptive", error_cls=KloopAdaptiveError)
+    task_class, sep, tokens = raw.strip().partition(":")
+    feats: dict[str, Any] = {"task_class": _normalize_task_class(task_class)}
+    if sep:
+        feats["prompt_tokens"] = _require_int(_cli_int(tokens.strip(), "--kloop-adaptive PROMPT_TOKENS"), "prompt_tokens", min_value=0, max_value=MAX_PROMPT_TOKENS)
+    else:
+        feats["prompt_tokens"] = 0
+    return feats
 
 
 def build_parser() -> argparse.ArgumentParser:

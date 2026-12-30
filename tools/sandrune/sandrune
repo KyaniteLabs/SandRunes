@@ -1456,7 +1456,11 @@ def sandrune_env(
                 env["DYLD_INSERT_LIBRARIES"] = ":".join(preload_libs + ([existing] if existing else []))
     _configure_vulkan_driver_env(env, coopmat=coopmat, allow_env_coopmat=allow_env_coopmat, append_darwin_libs=False)
     if extra:
-        env.update(extra)
+        for k, v in extra.items():
+            if v is None:
+                env.pop(k, None)
+            else:
+                env[k] = v
     _append_darwin_vulkan_lib_dirs(env)
     return env
 
@@ -1576,6 +1580,31 @@ def _inspect_kloop_v3_header(path: Path) -> tuple[bool, int | None, int | None]:
     if q_plans not in (1, 3):
         _die(f"unsupported .kloop v3 plan count Q={q_plans} in {path} (expected 1 or 3)")
     return (True, q_plans, scoring)
+
+
+def _load_kloop_adaptive_mod():
+    try:
+        return _load_planner_module("kloop_adaptive")
+    except ImportError as exc:
+        raise SystemExit(f"ERROR: --kloop-adaptive needs the MO-08 kloop_adaptive planner: {exc}") from exc
+
+
+def _validate_kloop_adaptive(raw: str) -> dict:
+    reject_control_chars(raw, "--kloop-adaptive")
+    try:
+        return _load_kloop_adaptive_mod().parse_task_hint(raw)
+    except (ValueError, OverflowError) as exc:
+        raise SystemExit(
+            f"ERROR: --kloop-adaptive {raw!r} is invalid: {exc} "
+            "(expected TASK_CLASS[:PROMPT_TOKENS], e.g. chat, reasoning:4096; use --loop-plan for an explicit tier)"
+        ) from exc
+
+
+def _select_kloop_adaptive_plan(features: dict, v3_q: int, loop_path: Path):
+    try:
+        return _load_kloop_adaptive_mod().select_kloop_plan(features, plans=v3_q)
+    except (ValueError, OverflowError) as exc:
+        raise SystemExit(f"ERROR: --kloop-adaptive selection failed for {loop_path.name}: {exc}") from exc
 
 
 def cmd_doctor(args):
@@ -3108,8 +3137,23 @@ def _resolve_serve_rpc_split(args, model_path: Path) -> tuple[list[str], list[st
     return rpc_list, rpc_split_args, min(1.0, max(0.01, float(coord_share)))
 
 
-def _apply_serve_loop_env(extra_serve_env: dict[str, str], loop_path: Path, arch: str, args, rep_beta, route_replay: bool, moe_k_sched, loop_plan, mmproj_path) -> None:
+_KLOOP_V3_SCRUB_ENV_VARS: tuple[str, ...] = (
+    "MINICPM5_LOOP_PASSES", "LFM2_LOOP_PASSES",
+    "MINICPM5_LOOP_REPULSION_BETA",
+    "MINICPM5_LOOP_CD_OMEGA", "LFM2_LOOP_CD_OMEGA",
+    "MINICPM5_LOOP_ROUTER_DELTAS", "LFM2_LOOP_ROUTER_DELTAS",
+    "MINICPM5_LOOP_EARLY_EXIT", "LFM2_LOOP_EARLY_EXIT",
+    "MINICPM5_LOOP_HALT_THRESH", "LFM2_LOOP_HALT_THRESH",
+    "MINICPM5_LAYER_K_SCHEDULE",
+    "SANDRUNE_LOOP_MOE_ROUTE_REPLAY", "SANDRUNES_LOOP_MOE_ROUTE_REPLAY",
+    "SANDRUNE_KV_POLICY", "SANDRUNES_KV_POLICY",
+)
+
+
+def _apply_serve_loop_env(extra_serve_env: dict[str, str | None], loop_path: Path, arch: str, args, rep_beta, route_replay: bool, moe_k_sched, loop_plan, mmproj_path, kloop_adaptive) -> None:
     is_v3, v3_q, v3_scoring = _inspect_kloop_v3_header(loop_path)
+    if kloop_adaptive is not None and "minicpm5" not in arch.lower():
+        _die(f"--kloop-adaptive requires a MiniCPM5 model (got general.architecture={arch!r})")
     if is_v3:
         if "minicpm5" not in arch.lower():
             _die(f".kloop v3 adapter is only supported on MiniCPM5 models (got general.architecture={arch!r})")
@@ -3133,12 +3177,26 @@ def _apply_serve_loop_env(extra_serve_env: dict[str, str], loop_path: Path, arch
                     _die(f"--loop-plan {loop_plan} out of range for .kloop v3 bundle with Q={v3_q}")
         if mmproj_path is not None and ((loop_plan == "auto") or (loop_plan is None and v3_q == 3)):
             _die(".kloop v3 auto routing is incompatible with --mmproj (use an explicit tier --loop-plan easy|medium|hard or omit --mmproj)")
+        for _scrub_k in _KLOOP_V3_SCRUB_ENV_VARS:
+            extra_serve_env[_scrub_k] = None
+        if kloop_adaptive is not None:
+            # MO-08 picks one tier from the bundle's Q and pins it; kloop_v3_env never carries
+            # MINICPM5_LOOP_PASSES because the v3 runtime rejects it next to a v3 adapter.
+            kplan = _select_kloop_adaptive_plan(kloop_adaptive, v3_q, loop_path)
+            extra_serve_env.update(kplan.kloop_v3_env)
+            print(f"INFO: MO-08 kloop-adaptive: plan={kplan.plan_index} ({kplan.plan_name}) pass_spec={kplan.pass_spec} score={kplan.score} -> MINICPM5_LOOP_PASS_SPEC={kplan.pass_spec} MINICPM5_LOOP_PLAN_IDX={kplan.env['MINICPM5_LOOP_PLAN_IDX']}", file=sys.stderr)
+        else:
+            extra_serve_env["MINICPM5_LOOP_PLAN_IDX"] = None
+            if loop_plan is None:
+                extra_serve_env["MINICPM5_LOOP_PASS_SPEC"] = None
         extra_serve_env["MINICPM5_LOOP_ADAPTER"] = str(loop_path)
         if loop_plan is not None:
             extra_serve_env["MINICPM5_LOOP_PASS_SPEC"] = loop_plan
         return
     if loop_plan is not None:
         _die("--loop-plan requires a .kloop v3 adapter")
+    if kloop_adaptive is not None:
+        _die(f"--kloop-adaptive requires a .kloop v3 adapter (got {loop_path})")
     loop_prefix = "MINICPM5_LOOP" if "minicpm5" in arch.lower() else "LFM2_LOOP"
     extra_serve_env[f"{loop_prefix}_ADAPTER"] = str(loop_path)
     if args.loop_passes is not None:
@@ -3224,7 +3282,10 @@ def _serve_write_windows(args, exec_args, bdir, extra_serve_env, profile, gpu_de
     svc_dir = (Path(local_app) / "sandrune" / "services") if local_app else ((Path(os.environ["USERPROFILE"].strip()) if os.environ.get("USERPROFILE", "").strip() else Path.home()) / "AppData" / "Local" / "sandrune" / "services")
     ps_name = f"sandrune-{args.alias}.ps1"
     ps_path = svc_dir / ps_name
-    ps_env_lines = [f"$env:PATH = {ps_quote_arg(';'.join(_lib_dirs(bdir)) + ';')} + $env:PATH"] + [ps_env_line(k, v) for k, v in extra_serve_env.items()]
+    ps_env_lines = [f"$env:PATH = {ps_quote_arg(';'.join(_lib_dirs(bdir)) + ';')} + $env:PATH"] + [
+        f"Remove-Item Env:{k} -ErrorAction SilentlyContinue" if v is None else ps_env_line(k, v)
+        for k, v in extra_serve_env.items() if (v is not None or k in os.environ)
+    ]
     ps_text = (
         f"# SandRunes ({args.alias}, profile={profile}) on {gpu_desc} (:{args.port})\n"
         f"# Recommended memory bounds: MemoryHigh={mem_high}G MemoryMax={mem_max}G\n"
@@ -3253,7 +3314,7 @@ def _serve_write_launchd(args, exec_args, bdir, extra_serve_env, host) -> None:
     agents_dir, log_dir = Path.home() / "Library" / "LaunchAgents", _cache_dir() / "logs"
     plist_path = agents_dir / f"{plist_label}.plist"
     plist_env = {"DYLD_LIBRARY_PATH": ":".join(_lib_dirs(bdir)), "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
-                 **{str(k): str(v) for k, v in extra_serve_env.items()}}
+                 **{str(k): str(v) for k, v in extra_serve_env.items() if v is not None}}
     plist_bytes = plistlib.dumps({
         "Label": plist_label, "ProgramArguments": [str(a) for a in exec_args], "EnvironmentVariables": plist_env,
         "RunAtLoad": True, "KeepAlive": True, "ThrottleInterval": 5,
@@ -3290,12 +3351,19 @@ def _serve_write_systemd(args, exec_args, bdir, extra_serve_env, host, profile, 
     exec_cmd = " ".join(systemd_quote_arg(a) for a in exec_args)
     env_lines = [systemd_env_line("LD_LIBRARY_PATH", ":".join(_lib_dirs(bdir)))]
     secret_env_lines: list[str] = []
+    unset_env_keys: list[str] = []
     for k, v in extra_serve_env.items():
+        if v is None:
+            if k in os.environ:
+                unset_env_keys.append(k)
+            continue
         if k == "LLAMA_API_KEY":
             esc_v = v.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%").replace("$", "$$")
             secret_env_lines.append(f'LLAMA_API_KEY="{esc_v}"')
         else:
             env_lines.append(systemd_env_line(k, v))
+    if unset_env_keys:
+        env_lines.append("UnsetEnvironment=" + " ".join(systemd_quote_arg(k) for k in unset_env_keys))
     if secret_env_lines:
         env_lines.append(f"EnvironmentFile={systemd_quote_arg(str(secret_env_path))}")
     unit_text = (
@@ -3391,12 +3459,22 @@ def cmd_serve(args):
     rep_beta = _validate_repulsion_beta(args.loop_repulsion_beta) if getattr(args, "loop_repulsion_beta", None) is not None else None
     route_replay = bool(getattr(args, "loop_moe_route_replay", False))
     loop_plan = _validate_loop_plan(args.loop_plan) if getattr(args, "loop_plan", None) is not None else None
+    kloop_adaptive = _validate_kloop_adaptive(args.kloop_adaptive) if getattr(args, "kloop_adaptive", None) is not None else None
     for cond, msg in (
         (rep_beta is not None and loop_path is None, "--loop-repulsion-beta requires --loop <adapter.kloop>"),
         (route_replay and loop_path is None, "--loop-moe-route-replay requires --loop <adapter.kloop>"),
         (route_replay and rep_beta is not None and float(rep_beta) > 0.0, "--loop-moe-route-replay conflicts with --loop-repulsion-beta > 0"),
         (loop_plan is not None and loop_path is None, "--loop-plan requires --loop <adapter.kloop>"),
         (args.loop_passes is not None and loop_path is None, "--loop-passes requires --loop <adapter.kloop>"),
+        (kloop_adaptive is not None and loop_path is None, "--kloop-adaptive requires --loop <adapter.kloop>"),
+        (kloop_adaptive is not None and loop_plan is not None, "--kloop-adaptive conflicts with --loop-plan (the MO-08 planner selects the tier)"),
+        (kloop_adaptive is not None and args.loop_passes is not None, "--loop-passes is forbidden with .kloop v3 / --kloop-adaptive (adapter file owns the pass schedule)"),
+        (kloop_adaptive is not None and rep_beta is not None, "--loop-repulsion-beta is forbidden with .kloop v3 / --kloop-adaptive (adapter file owns repulsion policy)"),
+        (kloop_adaptive is not None and route_replay, "--loop-moe-route-replay is forbidden with .kloop v3 / --kloop-adaptive (adapter file owns routing policy)"),
+        (kloop_adaptive is not None and args.moe_k is not None, "--moe-k is forbidden with .kloop v3 / --kloop-adaptive (adapter file owns per-pass expert budgets)"),
+        (kloop_adaptive is not None and moe_k_sched is not None, "--moe-k-schedule is forbidden with .kloop v3 / --kloop-adaptive (adapter file owns per-pass expert budgets)"),
+        (kloop_adaptive is not None and getattr(args, "dory2_loops", None) is not None, "--kloop-adaptive conflicts with --dory2-loops (Dory 2.0 owns the recurrent loop count)"),
+        (kloop_adaptive is not None and mmproj_path is not None, "--kloop-adaptive is incompatible with --mmproj (use an explicit tier --loop-plan easy|medium|hard or omit --kloop-adaptive)"),
     ):
         if cond:
             _die(msg)
@@ -3659,7 +3737,7 @@ def cmd_serve(args):
     if moe_k_sched is not None:
         extra_serve_env["MINICPM5_LAYER_K_SCHEDULE"] = moe_k_sched
     if loop_path is not None:
-        _apply_serve_loop_env(extra_serve_env, loop_path, arch, args, rep_beta, route_replay, moe_k_sched, loop_plan, mmproj_path)
+        _apply_serve_loop_env(extra_serve_env, loop_path, arch, args, rep_beta, route_replay, moe_k_sched, loop_plan, mmproj_path, kloop_adaptive)
     if levers["kv_policy"] is not None:
         if loop_path is not None and _inspect_kloop_v3_header(loop_path)[0]:
             _die("--kv-policy is forbidden with .kloop v3 (SANDRUNE_KV_POLICY is rejected by the runtime)")
@@ -5271,6 +5349,7 @@ def _build_cli_commands(sub, _sadv, tasks):
                  ("--moe-k-schedule", dict(default=None, help=_sadv("Per-layer MiniCPM5-MoE k(l) CSV schedule (MINICPM5_LAYER_K_SCHEDULE)"))),
                  ("--loop", dict(default=None, help="Attach .kloop v2/v3 looped-depth adapter")),
                  (("--loop-plan", "--kloop-plan", "--loop-pass-spec"), dict(dest="loop_plan", default=None, help=_sadv("Select .kloop v3 plan (fixed, auto, 0/easy/tier=0, 1/medium/tier=1, 2/hard/tier=2; maps to MINICPM5_LOOP_PASS_SPEC)"))),
+                 ("--kloop-adaptive", dict(default=None, metavar="TASK[:TOKENS]", help=_sadv("Opt-in MO-08 adaptive .kloop v3 plan selection from a task-class hint (e.g. chat, summarization:1024, reasoning:4096, code; TOKENS defaults to 0). Reads the bundle's Q from the .kloop v3 header and pins MINICPM5_LOOP_PASS_SPEC + MINICPM5_LOOP_PLAN_IDX; requires --loop <v3 adapter> on MiniCPM5; conflicts with --loop-plan, --mmproj, and --dory2-loops"))),
                  ("--loop-passes", dict(type=int, default=None, help=_sadv("Number of recurrent loop passes T (1..16)"))),
                  ("--loop-repulsion-beta", dict(type=float, default=None, help=_sadv("Cumulative cross-pass MoE expert repulsion beta (MINICPM5_LOOP_REPULSION_BETA)"))),
                  ("--loop-moe-route-replay", dict(action="store_true", help=_sadv("Replay pass-0 MoE router logits across recurrent passes (SANDRUNE_LOOP_MOE_ROUTE_REPLAY=1)"))),
