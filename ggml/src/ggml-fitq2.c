@@ -478,7 +478,12 @@ static FITQ2_TARGET_AVX2 void fitq2_unpack_fine8_avx2(const uint32_t * pw, int f
         const __m256i mk2  = _mm256_setr_epi32(0, 0, 0, 0, 0, 0, (int)0x04040404u, (int)0x06060606u);
         const __m256i sh2  = _mm256_setr_epi32(0, 0, 0, 0, 0, 0, 4, 5);
         for (int t = 0; t < ns; t += 8) {
-            const __m256i u = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)(pw + 3 * (t >> 3))));
+            /* A group owns exactly 3 fine words (12 bytes); load exactly those (2 + 1 words) so the
+             * last group never reads one word past the ring buffer. Lane 3 is never selected by idx. */
+            const uint32_t * pg = pw + 3 * (t >> 3);
+            __m128i p = _mm_loadl_epi64((const __m128i *)(pg));
+            p = _mm_insert_epi32(p, (int) pg[2], 2);
+            const __m256i u = _mm256_broadcastsi128_si256(p);
             /* s < 6: 3-bit field of u_{s/2}; s = 6: (u0>>6)&3 | (u1>>4)&4; s = 7: (u1>>7)&1 | (u2>>5)&6. */
             __m256i fwv = _mm256_and_si256(_mm256_srlv_epi32(_mm256_permutevar8x32_epi32(u, idx), sh), mk);
             fwv = _mm256_or_si256(fwv, _mm256_and_si256(_mm256_srlv_epi32(_mm256_permutevar8x32_epi32(u, idx2), sh2), mk2));
