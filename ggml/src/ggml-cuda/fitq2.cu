@@ -85,9 +85,10 @@ static __device__ __forceinline__ uint32_t fitq2_extract_state_dev(
     const int off = s0 & 31;
     const uint32_t hi = w[j];
     const uint32_t lo = w[(j + 1 == wc) ? 0 : (j + 1)];
-    const uint64_t comb = ((uint64_t) hi << 32) | (uint64_t) lo;
-    const uint64_t mask = (L == 32) ? 0xFFFFFFFFull : ((1ull << L) - 1ull);
-    return (uint32_t) ((comb >> (64 - off - L)) & mask);
+    /* st = low32((w[j+1]:w[j]) >> (32 - off)) == hi << off | lo >> (32 - off): one SHF via __funnelshift_l,
+     * which is exact at off == 0 (returns w[j]) unlike the __funnelshift_r(lo, hi, 32 - off) spelling. */
+    const uint32_t st = __funnelshift_l(lo, hi, off);
+    return (L == 32) ? st : ((st >> (32 - L)) & ((1u << L) - 1u));
 }
 
 static __device__ __forceinline__ uint32_t fitq2_unpack_fine_step(
@@ -125,6 +126,8 @@ static __device__ __forceinline__ void fitq2_decode_step_v4(
     const uint32_t k0 = FITQ2_DEV_K0[t & 3];
     const uint32_t A  = st * k0;
     uint32_t cw;
+    /* NOTE: on sm_75 this 3-instruction form (SHF, LOP3, IMAD(x,-15,A)) is shorter than the
+     * per-byte equivalent (A & 0x0F0F0F0F) + ((A >> 4) & 0x0F0F0F0F), which needs 4. */
     if (cd.family == GGML_FITQ2_FAM_Q2) {
         cw = A - 15u * ((A >> 4) & 0x0F0F0F0Fu);
     } else if (cd.family == GGML_FITQ2_FAM_Q3) {
@@ -322,6 +325,8 @@ static __global__ void fitq2_gemm_packed_dp4a_kernel(
         int              k,
         int              bsz,
         int              nb,
+        int              split_k,
+        int              nb_per_split,
         double         * w_acc) {
     const int warp_in_cta = threadIdx.y;
     const int lane        = threadIdx.x;
@@ -330,6 +335,13 @@ static __global__ void fitq2_gemm_packed_dp4a_kernel(
     if (tn >= nt_n) {
         return;
     }
+
+    /* Split-K along A8 blocks: CTA (x, y, z) accumulates blocks [z*nb_per_split, ...) into
+     * w_acc[(z * m_slots + slot) * n + r]; fitq2_finalize_out_kernel sums the splits in fixed
+     * z order, so the result is deterministic (no atomics) across runs. */
+    const int b_begin = blockIdx.z * nb_per_split;
+    const int b_end   = min(nb, b_begin + nb_per_split);
+    const size_t split_off = (size_t) blockIdx.z * (size_t) m_slots * (size_t) n;
 
     const int nt_k = k / 16;
     const int tk_per_blk = bsz / 16;
@@ -341,11 +353,12 @@ static __global__ void fitq2_gemm_packed_dp4a_kernel(
     for (int slot = blockIdx.y; slot < m_slots; slot += gridDim.y) {
         int e = 0;
         int ti_x = slot;
+        double * w_row = w_acc + split_off + (size_t) slot * (size_t) n;
         if (ids != nullptr) {
             e = ids[slot];
             if (e < 0 || e >= E) {
                 if (lane < 16) {
-                    w_acc[(size_t) slot * (size_t) n + (size_t) (tn * 16 + lane)] = 0.0;
+                    w_row[(size_t) (tn * 16 + lane)] = 0.0;
                 }
                 continue;
             }
@@ -358,7 +371,7 @@ static __global__ void fitq2_gemm_packed_dp4a_kernel(
         const int8_t * a_row = a_q + (size_t) ti_x * (size_t) k;
 
         double acc_d = 0.0;
-        for (int b = 0; b < nb; ++b) {
+        for (int b = b_begin; b < b_end; ++b) {
             const int tk0 = b * tk_per_blk;
             int32_t b_acc = 0;
             for (int tk = tk0; tk < tk0 + tk_per_blk; ++tk) {
@@ -411,7 +424,7 @@ static __global__ void fitq2_gemm_packed_dp4a_kernel(
         }
 
         if ((cd.V != 16 && h == 0) || (cd.V == 16 && lane < 16)) {
-            w_acc[(size_t) slot * (size_t) n + (size_t) (tn * 16 + r)] = acc_d;
+            w_row[(size_t) (tn * 16 + r)] = acc_d;
         }
     }
 }
@@ -506,6 +519,7 @@ static __global__ void fitq2_finalize_out_kernel(
         int              n,
         int              nb,
         int              rot_out,
+        int              split_k,
         float          * dst) {
     extern __shared__ double smem_d[];
     const int half = rot_out >> 1;
@@ -546,7 +560,12 @@ static __global__ void fitq2_finalize_out_kernel(
         if (rot_out <= 1) {
             const int r = blockIdx.x * blockDim.x + threadIdx.x;
             if (r < n) {
-                const double val = (double) sr[r] * unit * (w_acc[(size_t) slot * (size_t) n + (size_t) r] - eff_centre * w_sum_a);
+                const size_t col = (size_t) slot * (size_t) n + (size_t) r;
+                double w = 0.0;
+                for (int sk = 0; sk < split_k; ++sk) {
+                    w += w_acc[(size_t) sk * (size_t) m_slots * (size_t) n + col];
+                }
+                const double val = (double) sr[r] * unit * (w - eff_centre * w_sum_a);
                 dst[(size_t) slot * (size_t) n + (size_t) r] = (float) val;
             }
             continue;
@@ -555,7 +574,12 @@ static __global__ void fitq2_finalize_out_kernel(
         const int r0 = blockIdx.x * rot_out;
         for (int j = threadIdx.x; j < rot_out; j += blockDim.x) {
             const int r = r0 + j;
-            const float y_rot = (float) ((double) sr[r] * unit * (w_acc[(size_t) slot * (size_t) n + (size_t) r] - eff_centre * w_sum_a));
+            const size_t col = (size_t) slot * (size_t) n + (size_t) r;
+            double w = 0.0;
+            for (int sk = 0; sk < split_k; ++sk) {
+                w += w_acc[(size_t) sk * (size_t) m_slots * (size_t) n + col];
+            }
+            const float y_rot = (float) ((double) sr[r] * unit * (w - eff_centre * w_sum_a));
             smem_d[j] = (double) y_rot;
         }
         __syncthreads();
@@ -755,14 +779,27 @@ static void fitq2_run_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst, b
     }
 
     cudaStream_t stream = ctx.stream();
+    const uint32_t gy_x = (uint32_t) std::min<int>(m_x, 65535);
+    const uint32_t gy_s = (uint32_t) std::min<int>(m_slots, 65535);
+
+    /* Decode SM saturation: with few slots the packed GEMM only launches ceil(nt_n/4) * m_slots CTAs
+     * of 4 warps that each walk nt_k tiles serially. Split the A8-block loop across blockIdx.z so the
+     * GPU gets ~8 such CTAs per SM; the partials are reduced deterministically in the finalize kernel. */
+    int split_k = 1;
+    int nb_per_split = nb;
+    if (p.code_idx >= 0 && m_slots <= 4 && nb >= 2) {
+        const int  nsm  = ggml_cuda_info().devices[ggml_cuda_get_device()].nsm;
+        const int  ctas = ((n / 16 + 3) / 4) * (int) gy_s;
+        const int  want = (8 * nsm + ctas - 1) / ctas;
+        split_k = std::min(std::min(want, nb), 16);
+        nb_per_split = (nb + split_k - 1) / split_k;
+        split_k = (nb + nb_per_split - 1) / nb_per_split;
+    }
     ggml_cuda_pool_alloc<int8_t>  a_q(ctx.pool(), (size_t) m_x * (size_t) k);
     ggml_cuda_pool_alloc<float>   a_scale(ctx.pool(), (size_t) m_x * (size_t) nb);
     ggml_cuda_pool_alloc<int32_t> a_bsum(ctx.pool(), (size_t) m_x * (size_t) nb);
-    ggml_cuda_pool_alloc<double>  w_acc(ctx.pool(), (size_t) m_slots * (size_t) n);
+    ggml_cuda_pool_alloc<double>  w_acc(ctx.pool(), (size_t) split_k * (size_t) m_slots * (size_t) n);
     ggml_cuda_pool_alloc<float>   x_rot(ctx.pool());
-
-    const uint32_t gy_x = (uint32_t) std::min<int>(m_x, 65535);
-    const uint32_t gy_s = (uint32_t) std::min<int>(m_slots, 65535);
 
     const float * x_for_q = (const float *) p.cur->data;
     if (p.rot_in > 1) {
@@ -801,10 +838,10 @@ static void fitq2_run_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst, b
         unit_d = (double) p.unit;
         const int nt_n = n / 16;
         const dim3 blk(32, 4);
-        const dim3 grd((nt_n + 3) / 4, gy_s);
+        const dim3 grd((nt_n + 3) / 4, gy_s, split_k);
         fitq2_gemm_packed_dp4a_kernel<<<grd, blk, 0, stream>>>(
             (const uint32_t *) p.streams->data, cd, a_q.ptr, a_scale.ptr, a_bsum.ptr, ids_ptr,
-            n_expert_used, ne11, E, m_slots, n, k, bsz, nb, w_acc.ptr);
+            n_expert_used, ne11, E, m_slots, n, k, bsz, nb, split_k, nb_per_split, w_acc.ptr);
         CUDA_CHECK(cudaGetLastError());
     }
 
@@ -815,12 +852,12 @@ static void fitq2_run_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst, b
         if (nth < 32)  nth = 32;
         fitq2_finalize_out_kernel<<<dim3(n / p.rot_out, gy_s), nth, (size_t) p.rot_out * sizeof(double), stream>>>(
             w_acc.ptr, (const float *) p.s_row->data, a_scale.ptr, a_bsum.ptr, ids_ptr, osigns_ptr,
-            unit_d, eff_centre, n_expert_used, ne11, E, m_slots, n, nb, p.rot_out, (float *) dst->data);
+            unit_d, eff_centre, n_expert_used, ne11, E, m_slots, n, nb, p.rot_out, split_k, (float *) dst->data);
         CUDA_CHECK(cudaGetLastError());
     } else {
         fitq2_finalize_out_kernel<<<dim3((n + 255) / 256, gy_s), 256, 0, stream>>>(
             w_acc.ptr, (const float *) p.s_row->data, a_scale.ptr, a_bsum.ptr, ids_ptr, osigns_ptr,
-            unit_d, eff_centre, n_expert_used, ne11, E, m_slots, n, nb, 1, (float *) dst->data);
+            unit_d, eff_centre, n_expert_used, ne11, E, m_slots, n, nb, 1, split_k, (float *) dst->data);
         CUDA_CHECK(cudaGetLastError());
     }
 }

@@ -4,10 +4,28 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* This translation unit is compiled into ggml-base with baseline ISA flags, so on x86-64 the
+ * AVX2 hot paths (ring decode, tile dot products) are reached through function-level
+ * target("avx2") + __builtin_cpu_supports runtime dispatch (GCC/Clang). MSVC has no
+ * function-level targeting and keeps compile-time gating via a TU-wide /arch:AVX2. */
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
 #include <arm_neon.h>
-#elif defined(__AVX2__)
+#elif defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
+#if defined(__AVX2__)
+#define FITQ2_AVX2_TU 1
+#elif defined(__GNUC__) || defined(__clang__)
+#define FITQ2_AVX2_RT 1
+#endif
+#endif
+
+#if defined(FITQ2_AVX2_RT) && (defined(__GNUC__) || defined(__clang__))
+#define FITQ2_TARGET_AVX2 __attribute__((target("avx2")))
+#else
+#define FITQ2_TARGET_AVX2
+#endif
+#if defined(FITQ2_AVX2_TU) || defined(FITQ2_AVX2_RT)
+#define FITQ2_AVX2_ANY 1
 #endif
 
 #if defined(_MSC_VER)
@@ -401,6 +419,328 @@ static inline int fitq2_decode_ring_mode(
     return 0;
 }
 
+/* ---- Vectorized mode-0 (L == 32 && kS_c == 8) ring decode ----
+ * st[t] is a big-endian 32-bit window over wb[t .. t+3], so 8 consecutive sliding states come
+ * from one overlapping 128-bit lane pair + pshufb (AVX2) or one vqtbl1q per 4 states (NEON).
+ * The per-byte nibble sum A - 15*((A >> 4) & 0x0F0F0F0F) collapses to
+ * (A & 0x0F0F0F0F) + ((A >> 4) & 0x0F0F0F0F): 16*hi + lo - 15*hi == hi + lo <= 30, so no
+ * cross-byte carry/borrow occurs in either direction (verified exhaustively over all 2^32).
+ * Every mode-0 code's sc*cw + dl*fw is byte-carry-free too (max 240 for fq6), so the
+ * full-width mullo_epi32 is bit-identical to the scalar decode. */
+#if defined(FITQ2_AVX2_ANY)
+static FITQ2_TARGET_AVX2 void fitq2_build_wb_avx2(const uint32_t * w, int wc, int ns, uint8_t * wb) {
+    const __m256i bs256 = _mm256_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12,
+                                           3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
+    const __m128i bs128 = _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
+    int j = 0;
+    for (; j + 8 <= wc; j += 8) {
+        __m256i v = _mm256_loadu_si256((const __m256i *)(w + j));
+        _mm256_storeu_si256((__m256i *)(wb + 3 + 4 * j), _mm256_shuffle_epi8(v, bs256));
+    }
+    for (; j + 4 <= wc; j += 4) {
+        __m128i v = _mm_loadu_si128((const __m128i *)(w + j));
+        _mm_storeu_si128((__m128i *)(wb + 3 + 4 * j), _mm_shuffle_epi8(v, bs128));
+    }
+    for (; j < wc; j++) {
+        uint32_t be = fitq2_bswap32_le(w[j]);
+        memcpy(wb + 3 + 4 * j, &be, 4);
+    }
+    wb[0] = wb[ns];
+    wb[1] = wb[ns + 1];
+    wb[2] = wb[ns + 2];
+}
+
+static FITQ2_TARGET_AVX2 void fitq2_unpack_fine8_avx2(const uint32_t * pw, int f_bits, int ns, uint32_t fw[64]) {
+    /* ns is a multiple of 8 here: 8 fine words per iteration. */
+    if (f_bits == 1) {
+        const __m256i sh = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+        const __m256i mk = _mm256_set1_epi32((int)0x01010101u);
+        for (int t = 0; t < ns; t += 8) {
+            const __m256i fwv = _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32((int)pw[t >> 3]), sh), mk);
+            _mm256_storeu_si256((__m256i *)(fw + t), fwv);
+        }
+    } else if (f_bits == 2) {
+        const __m256i sh = _mm256_setr_epi32(0, 2, 4, 6, 0, 2, 4, 6);
+        const __m256i mk = _mm256_set1_epi32((int)0x03030303u);
+        for (int t = 0; t < ns; t += 8) {
+            /* [u0 x4 | u1 x4] via two broadcasts + lane permute (avoids a stack round-trip). */
+            const __m256i b0 = _mm256_broadcastd_epi32(_mm_cvtsi32_si128((int) pw[t >> 2]));
+            const __m256i b1 = _mm256_broadcastd_epi32(_mm_cvtsi32_si128((int) pw[(t >> 2) + 1]));
+            const __m256i u  = _mm256_permute2f128_si256(b0, b1, 0x20);
+            _mm256_storeu_si256((__m256i *)(fw + t), _mm256_and_si256(_mm256_srlv_epi32(u, sh), mk));
+        }
+    } else if (f_bits == 3) {
+        const __m256i idx  = _mm256_setr_epi32(0, 0, 1, 1, 2, 2, 0, 1);
+        const __m256i idx2 = _mm256_setr_epi32(0, 0, 0, 0, 0, 0, 1, 2);
+        const __m256i sh   = _mm256_setr_epi32(0, 3, 0, 3, 0, 3, 6, 7);
+        const __m256i mk   = _mm256_setr_epi32((int)0x07070707u, (int)0x07070707u, (int)0x07070707u, (int)0x07070707u,
+                                               (int)0x07070707u, (int)0x07070707u, (int)0x03030303u, (int)0x01010101u);
+        const __m256i mk2  = _mm256_setr_epi32(0, 0, 0, 0, 0, 0, (int)0x04040404u, (int)0x06060606u);
+        const __m256i sh2  = _mm256_setr_epi32(0, 0, 0, 0, 0, 0, 4, 5);
+        for (int t = 0; t < ns; t += 8) {
+            /* A group owns exactly 3 fine words (12 bytes); load exactly those (2 + 1 words) so the
+             * last group never reads one word past the ring buffer. Lane 3 is never selected by idx. */
+            const uint32_t * pg = pw + 3 * (t >> 3);
+            __m128i p = _mm_loadl_epi64((const __m128i *)(pg));
+            p = _mm_insert_epi32(p, (int) pg[2], 2);
+            const __m256i u = _mm256_broadcastsi128_si256(p);
+            /* s < 6: 3-bit field of u_{s/2}; s = 6: (u0>>6)&3 | (u1>>4)&4; s = 7: (u1>>7)&1 | (u2>>5)&6. */
+            __m256i fwv = _mm256_and_si256(_mm256_srlv_epi32(_mm256_permutevar8x32_epi32(u, idx), sh), mk);
+            fwv = _mm256_or_si256(fwv, _mm256_and_si256(_mm256_srlv_epi32(_mm256_permutevar8x32_epi32(u, idx2), sh2), mk2));
+            _mm256_storeu_si256((__m256i *)(fw + t), fwv);
+        }
+    } else {
+        const __m128i mk = _mm_set1_epi32((int)0x0F0F0F0Fu);
+        for (int t = 0; t < ns; t += 8) {
+            const __m128i p  = _mm_loadu_si128((const __m128i *)(pw + (t >> 1)));
+            const __m128i lo = _mm_and_si128(p, mk);
+            const __m128i hi = _mm_and_si128(_mm_srli_epi32(p, 4), mk);
+            _mm256_storeu_si256((__m256i *)(fw + t), _mm256_set_m128i(_mm_unpackhi_epi32(lo, hi), _mm_unpacklo_epi32(lo, hi)));
+        }
+    }
+}
+
+static FITQ2_TARGET_AVX2 int fitq2_decode_mode0_avx2(
+        const struct ggml_fitq2_code * c,
+        const uint32_t * w,
+        const uint8_t * wb,
+        int            ns,
+        int            wc,
+        uint32_t *     fw,
+        uint8_t *      out_q) {
+    const __m256i sh_st = _mm256_setr_epi8(3, 2, 1, 0, 4, 3, 2, 1, 5, 4, 3, 2, 6, 5, 4, 3,
+                                           3, 2, 1, 0, 4, 3, 2, 1, 5, 4, 3, 2, 6, 5, 4, 3);
+    const __m256i k0v = _mm256_setr_epi32((int)FITQ2_K0[0], (int)FITQ2_K0[1], (int)FITQ2_K0[2], (int)FITQ2_K0[3],
+                                          (int)FITQ2_K0[0], (int)FITQ2_K0[1], (int)FITQ2_K0[2], (int)FITQ2_K0[3]);
+    const __m256i k1v = _mm256_setr_epi32((int)FITQ2_K1[0], (int)FITQ2_K1[1], (int)FITQ2_K1[2], (int)FITQ2_K1[3],
+                                          (int)FITQ2_K1[0], (int)FITQ2_K1[1], (int)FITQ2_K1[2], (int)FITQ2_K1[3]);
+    const __m256i m0f = _mm256_set1_epi32((int)0x0F0F0F0Fu);
+    const __m256i m03 = _mm256_set1_epi32((int)0x03030303u);
+    const int fam = c->family;
+    const int f_bits = c->f_bits;
+    const __m256i scv = _mm256_set1_epi32(c->sc);
+    const __m256i dlv = _mm256_set1_epi32(c->delta);
+
+    if (f_bits > 0) {
+        fitq2_unpack_fine8_avx2(w + wc, f_bits, ns, fw);
+    }
+
+    for (int t = 0; t < ns; t += 8) {
+        const __m128i lo = _mm_loadu_si128((const __m128i *)(wb + t));
+        const __m128i hi = _mm_loadu_si128((const __m128i *)(wb + t + 4));
+        const __m256i st = _mm256_shuffle_epi8(_mm256_set_m128i(hi, lo), sh_st);
+        const __m256i A  = _mm256_mullo_epi32(st, k0v);
+        if (fam == GGML_FITQ2_FAM_V16_LIN) {
+            const __m256i q0 = _mm256_and_si256(A, m03);
+            const __m256i q1 = _mm256_and_si256(_mm256_srli_epi32(A, 2), m03);
+            const __m256i q2 = _mm256_and_si256(_mm256_srli_epi32(A, 4), m03);
+            const __m256i q3 = _mm256_and_si256(_mm256_srli_epi32(A, 6), m03);
+            const __m256i a01lo = _mm256_unpacklo_epi32(q0, q1);
+            const __m256i a01hi = _mm256_unpackhi_epi32(q0, q1);
+            const __m256i a23lo = _mm256_unpacklo_epi32(q2, q3);
+            const __m256i a23hi = _mm256_unpackhi_epi32(q2, q3);
+            /* Low lane holds step t+0..t+3, high lane step t+4..t+7. */
+            const __m256i e = _mm256_unpacklo_epi64(a01lo, a23lo);
+            const __m256i f = _mm256_unpackhi_epi64(a01lo, a23lo);
+            const __m256i g = _mm256_unpacklo_epi64(a01hi, a23hi);
+            const __m256i h = _mm256_unpackhi_epi64(a01hi, a23hi);
+            uint8_t * o = out_q + (size_t)t * 16u;
+            _mm256_storeu2_m128i((__m128i *)(o + 64), (__m128i *)(o +  0), e);
+            _mm256_storeu2_m128i((__m128i *)(o + 80), (__m128i *)(o + 16), f);
+            _mm256_storeu2_m128i((__m128i *)(o + 96), (__m128i *)(o + 32), g);
+            _mm256_storeu2_m128i((__m128i *)(o + 112), (__m128i *)(o + 48), h);
+        } else if (fam == GGML_FITQ2_FAM_U4_V8) {
+            const __m256i q0  = _mm256_and_si256(A, m0f);
+            const __m256i q1  = _mm256_and_si256(_mm256_srli_epi32(A, 4), m0f);
+            const __m256i ilo = _mm256_unpacklo_epi32(q0, q1);
+            const __m256i ihi = _mm256_unpackhi_epi32(q0, q1);
+            uint8_t * o = out_q + (size_t)t * 8u;
+            _mm256_storeu_si256((__m256i *)(o +  0), _mm256_permute2f128_si256(ilo, ihi, 0x20));
+            _mm256_storeu_si256((__m256i *)(o + 32), _mm256_permute2f128_si256(ilo, ihi, 0x31));
+        } else {
+            __m256i cw = _mm256_add_epi32(_mm256_and_si256(A, m0f), _mm256_and_si256(_mm256_srli_epi32(A, 4), m0f));
+            if (fam != GGML_FITQ2_FAM_Q2) {
+                const __m256i Bw = _mm256_mullo_epi32(st, k1v);
+                __m256i bpart = _mm256_and_si256(Bw, m0f);
+                if (fam == GGML_FITQ2_FAM_Q4) {
+                    bpart = _mm256_add_epi32(bpart, _mm256_and_si256(_mm256_srli_epi32(Bw, 4), m0f));
+                }
+                cw = _mm256_add_epi32(cw, bpart);
+            }
+            if (f_bits > 0) {
+                const __m256i fwv = _mm256_loadu_si256((const __m256i *)(fw + t));
+                cw = _mm256_add_epi32(_mm256_mullo_epi32(cw, scv), _mm256_mullo_epi32(fwv, dlv));
+            }
+            _mm256_storeu_si256((__m256i *)(out_q + (size_t)t * 4u), cw);
+        }
+    }
+    return 0;
+}
+
+static bool fitq2_mode0_simd_ok(const struct ggml_fitq2_code * c, int ns) {
+    if ((ns & 7) != 0) {
+        return false;
+    }
+    const int fam = c->family;
+    return fam == GGML_FITQ2_FAM_Q2 || fam == GGML_FITQ2_FAM_Q3 || fam == GGML_FITQ2_FAM_Q4 ||
+           fam == GGML_FITQ2_FAM_U4_V8 || fam == GGML_FITQ2_FAM_V16_LIN;
+}
+#elif (defined(__ARM_NEON) || defined(__ARM_NEON__)) && defined(__aarch64__)
+static void fitq2_build_wb_neon(const uint32_t * w, int wc, int ns, uint8_t * wb) {
+    int j = 0;
+    for (; j + 4 <= wc; j += 4) {
+        vst1q_u8(wb + 3 + 4 * j, vrev32q_u8(vreinterpretq_u8_u32(vld1q_u32(w + j))));
+    }
+    for (; j < wc; j++) {
+        uint32_t be = fitq2_bswap32_le(w[j]);
+        memcpy(wb + 3 + 4 * j, &be, 4);
+    }
+    wb[0] = wb[ns];
+    wb[1] = wb[ns + 1];
+    wb[2] = wb[ns + 2];
+}
+
+static void fitq2_unpack_fine8_neon(const uint32_t * pw, int f_bits, int ns, uint32_t fw[64]) {
+    /* ns is a multiple of 8 here: 2 x 4 fine words per iteration. */
+    if (f_bits == 1) {
+        const uint32x4_t mk  = vdupq_n_u32(0x01010101u);
+        const int32x4_t   sh0 = (int32x4_t) { 0, -1, -2, -3 };
+        const int32x4_t   sh1 = (int32x4_t) { -4, -5, -6, -7 };
+        for (int t = 0; t < ns; t += 8) {
+            const uint32x4_t bu = vdupq_n_u32(pw[t >> 3]);
+            vst1q_u32(fw + t,     vandq_u32(vshlq_u32(bu, sh0), mk));
+            vst1q_u32(fw + t + 4, vandq_u32(vshlq_u32(bu, sh1), mk));
+        }
+    } else if (f_bits == 2) {
+        const uint32x4_t mk  = vdupq_n_u32(0x03030303u);
+        const int32x4_t   sh = (int32x4_t) { 0, -2, -4, -6 };
+        for (int t = 0; t < ns; t += 8) {
+            vst1q_u32(fw + t,     vandq_u32(vshlq_u32(vdupq_n_u32(pw[t >> 2]), sh), mk));
+            vst1q_u32(fw + t + 4, vandq_u32(vshlq_u32(vdupq_n_u32(pw[(t >> 2) + 1]), sh), mk));
+        }
+    } else if (f_bits == 3) {
+        const uint32x4_t mk  = vdupq_n_u32(0x07070707u);
+        const uint32x4_t mk1 = (uint32x4_t) { 0x07070707u, 0x07070707u, 0x03030303u, 0x01010101u };
+        const uint32x4_t mk2 = (uint32x4_t) { 0u, 0u, 0x04040404u, 0x06060606u };
+        const int32x4_t   sh0 = (int32x4_t) { 0, -3, 0, -3 };
+        const int32x4_t   sh1 = (int32x4_t) { 0, -3, -6, -7 };
+        const int32x4_t   sh2 = (int32x4_t) { 0, 0, -4, -5 };
+        for (int t = 0; t < ns; t += 8) {
+            const uint32_t u0 = pw[3 * (t >> 3) + 0], u1 = pw[3 * (t >> 3) + 1], u2 = pw[3 * (t >> 3) + 2];
+            const uint32x4_t b0 = (uint32x4_t) { u0, u0, u1, u1 };
+            const uint32x4_t b1 = (uint32x4_t) { u2, u2, u0, u1 };
+            const uint32x4_t b2 = (uint32x4_t) { 0u, 0u, u1, u2 };
+            vst1q_u32(fw + t,     vandq_u32(vshlq_u32(b0, sh0), mk));
+            vst1q_u32(fw + t + 4, vorrq_u32(vandq_u32(vshlq_u32(b1, sh1), mk1), vandq_u32(vshlq_u32(b2, sh2), mk2)));
+        }
+    } else {
+        const uint32x4_t m = vdupq_n_u32(0x0F0F0F0Fu);
+        for (int t = 0; t < ns; t += 8) {
+            const uint32x4_t   p  = (uint32x4_t) { pw[t >> 1], pw[(t >> 1) + 1], pw[(t >> 1) + 2], pw[(t >> 1) + 3] };
+            const uint32x4_t   lo = vandq_u32(p, m);
+            const uint32x4_t   hi = vandq_u32(vshrq_n_u32(p, 4), m);
+            const uint32x4x2_t z  = vzipq_u32(lo, hi);
+            vst1q_u32(fw + t,     z.val[0]);
+            vst1q_u32(fw + t + 4, z.val[1]);
+        }
+    }
+}
+
+static int fitq2_decode_mode0_neon(
+        const struct ggml_fitq2_code * c,
+        const uint32_t * w,
+        const uint8_t * wb,
+        int            ns,
+        int            wc,
+        uint32_t *     fw,
+        uint8_t *      out_q) {
+    const uint8x16_t sh_st = { 3, 2, 1, 0, 4, 3, 2, 1, 5, 4, 3, 2, 6, 5, 4, 3 };
+    const uint32x4_t k0v = { FITQ2_K0[0], FITQ2_K0[1], FITQ2_K0[2], FITQ2_K0[3] };
+    const uint32x4_t k1v = { FITQ2_K1[0], FITQ2_K1[1], FITQ2_K1[2], FITQ2_K1[3] };
+    const uint32x4_t m0f = vdupq_n_u32(0x0F0F0F0Fu);
+    const uint32x4_t m03 = vdupq_n_u32(0x03030303u);
+    const int fam = c->family;
+    const int f_bits = c->f_bits;
+    const uint32x4_t scv = vdupq_n_u32((uint32_t) c->sc);
+    const uint32x4_t dlv = vdupq_n_u32((uint32_t) c->delta);
+
+    if (f_bits > 0) {
+        fitq2_unpack_fine8_neon(w + wc, f_bits, ns, fw);
+    }
+
+    for (int t = 0; t < ns; t += 8) {
+        for (int half = 0; half < 2; half++) {
+            const int t4 = t + 4 * half;
+            const uint32x4_t st = vreinterpretq_u32_u8(vqtbl1q_u8(vld1q_u8(wb + t4), sh_st));
+            const uint32x4_t A  = vmulq_u32(st, k0v);
+            if (fam == GGML_FITQ2_FAM_V16_LIN) {
+                const uint32x4_t q0 = vandq_u32(A, m03);
+                const uint32x4_t q1 = vandq_u32(vshrq_n_u32(A, 2), m03);
+                const uint32x4_t q2 = vandq_u32(vshrq_n_u32(A, 4), m03);
+                const uint32x4_t q3 = vandq_u32(vshrq_n_u32(A, 6), m03);
+                const uint64x2_t t0 = vreinterpretq_u64_u32(vzip1q_u32(q0, q1));   /* q0_0 q1_0 q0_1 q1_1 */
+                const uint64x2_t t1 = vreinterpretq_u64_u32(vzip2q_u32(q0, q1));   /* q0_2 q1_2 q0_3 q1_3 */
+                const uint64x2_t t2 = vreinterpretq_u64_u32(vzip1q_u32(q2, q3));   /* q2_0 q3_0 q2_1 q3_1 */
+                const uint64x2_t t3 = vreinterpretq_u64_u32(vzip2q_u32(q2, q3));   /* q2_2 q3_2 q2_3 q3_3 */
+                uint64_t * o = (uint64_t *)(out_q + (size_t)t4 * 16u);
+                vst1q_u64(o + 0, vzip1q_u64(t0, t2));   /* q0_0 q1_0 q2_0 q3_0 */
+                vst1q_u64(o + 2, vzip2q_u64(t0, t2));   /* q0_1 q1_1 q2_1 q3_1 */
+                vst1q_u64(o + 4, vzip1q_u64(t1, t3));   /* q0_2 q1_2 q2_2 q3_2 */
+                vst1q_u64(o + 6, vzip2q_u64(t1, t3));   /* q0_3 q1_3 q2_3 q3_3 */
+            } else if (fam == GGML_FITQ2_FAM_U4_V8) {
+                const uint32x4_t q0 = vandq_u32(A, m0f);
+                const uint32x4_t q1 = vandq_u32(vshrq_n_u32(A, 4), m0f);
+                const uint32x4x2_t z = vzipq_u32(q0, q1);
+                uint32_t * o = (uint32_t *)(out_q + (size_t)t4 * 8u);
+                vst1q_u32(o + 0, z.val[0]);
+                vst1q_u32(o + 4, z.val[1]);
+            } else {
+                uint32x4_t cw = vaddq_u32(vandq_u32(A, m0f), vandq_u32(vshrq_n_u32(A, 4), m0f));
+                if (fam != GGML_FITQ2_FAM_Q2) {
+                    const uint32x4_t Bw = vmulq_u32(st, k1v);
+                    uint32x4_t bpart = vandq_u32(Bw, m0f);
+                    if (fam == GGML_FITQ2_FAM_Q4) {
+                        bpart = vaddq_u32(bpart, vandq_u32(vshrq_n_u32(Bw, 4), m0f));
+                    }
+                    cw = vaddq_u32(cw, bpart);
+                }
+                if (f_bits > 0) {
+                    const uint32x4_t fwv = vld1q_u32(fw + t4);
+                    cw = vaddq_u32(vmulq_u32(cw, scv), vmulq_u32(fwv, dlv));
+                }
+                vst1q_u32((uint32_t *)(out_q + (size_t)t4 * 4u), cw);
+            }
+        }
+    }
+    return 0;
+}
+
+static bool fitq2_mode0_simd_ok(const struct ggml_fitq2_code * c, int ns) {
+    if ((ns & 7) != 0) {
+        return false;
+    }
+    const int fam = c->family;
+    return fam == GGML_FITQ2_FAM_Q2 || fam == GGML_FITQ2_FAM_Q3 || fam == GGML_FITQ2_FAM_Q4 ||
+           fam == GGML_FITQ2_FAM_U4_V8 || fam == GGML_FITQ2_FAM_V16_LIN;
+}
+#endif
+
+#if defined(FITQ2_AVX2_RT)
+static bool fitq2_cpu_avx2(void) {
+    return __builtin_cpu_supports("avx2");
+}
+#elif defined(FITQ2_AVX2_TU)
+static bool fitq2_cpu_avx2(void) {
+    return true;
+}
+#endif
+
+#if defined(FITQ2_AVX2_ANY)
+#define FITQ2_MODE0_SIMD_OK(c, ns) (fitq2_mode0_simd_ok(c, ns) && fitq2_cpu_avx2())
+#elif (defined(__ARM_NEON) || defined(__ARM_NEON__)) && defined(__aarch64__)
+#define FITQ2_MODE0_SIMD_OK(c, ns) fitq2_mode0_simd_ok(c, ns)
+#endif
+
 int ggml_fitq2_decode_ring_u8(const struct ggml_fitq2_code * c, const uint32_t * w, int ring_vals, uint8_t * out_q) {
     if (!c || !w || !out_q || ring_vals <= 0 || ring_vals > 256 || (ring_vals % 32) != 0) {
         return -1;
@@ -416,6 +756,22 @@ int ggml_fitq2_decode_ring_u8(const struct ggml_fitq2_code * c, const uint32_t *
     ggml_fitq2_ring_word_counts(c, ns, &wc, &wf);
     int B = ns * c->kS_c;
     bool fast_bb = (B == 32 * wc) && (wc <= 32);
+
+#ifdef FITQ2_MODE0_SIMD_OK
+    if (fast_bb && c->L == 32 && c->kS_c == 8 && FITQ2_MODE0_SIMD_OK(c, ns)) {
+        uint8_t wb[131];
+        uint32_t fw[64];
+        /* The overlapping lane reads for t = ns - 8 reach wb[ns + 11]; zero the slack. */
+        memset(wb + ns + 3, 0, 16);
+#if defined(FITQ2_AVX2_ANY)
+        fitq2_build_wb_avx2(w, wc, ns, wb);
+        return fitq2_decode_mode0_avx2(c, w, wb, ns, wc, fw, out_q);
+#else
+        fitq2_build_wb_neon(w, wc, ns, wb);
+        return fitq2_decode_mode0_neon(c, w, wb, ns, wc, fw, out_q);
+#endif
+    }
+#endif
 
     uint32_t fw[64];
     if (c->f_bits > 0) {
@@ -932,6 +1288,40 @@ int ggml_fitq2_quantize_a8_block(const float * x_rot, int m, int k, int block_si
     return fitq2_quantize_a8_resolved(x_rot, m, k, bsz, out_q, out_scale, out_block_sum);
 }
 
+#if defined(FITQ2_AVX2_ANY)
+/* Body identical to the former TU-wide __AVX2__ path; reached via target("avx2") dispatch. */
+static FITQ2_TARGET_AVX2 void fitq2_tile16_dot_acc_avx2(const uint8_t tile[256], const int8_t a16[16], int32_t * acc, int32_t bias) {
+    __m256i va16 = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)a16));
+    __m128i vxor = _mm_set1_epi8((char)0x80u);
+    __m128i vbias = _mm_set1_epi32(bias);
+    for (int r = 0; r < 16; r += 4) {
+        __m128i q0 = _mm_xor_si128(_mm_loadu_si128((const __m128i *)(tile + (r + 0) * 16)), vxor);
+        __m128i q1 = _mm_xor_si128(_mm_loadu_si128((const __m128i *)(tile + (r + 1) * 16)), vxor);
+        __m128i q2 = _mm_xor_si128(_mm_loadu_si128((const __m128i *)(tile + (r + 2) * 16)), vxor);
+        __m128i q3 = _mm_xor_si128(_mm_loadu_si128((const __m128i *)(tile + (r + 3) * 16)), vxor);
+        __m256i p0 = _mm256_madd_epi16(_mm256_cvtepi8_epi16(q0), va16);
+        __m256i p1 = _mm256_madd_epi16(_mm256_cvtepi8_epi16(q1), va16);
+        __m256i p2 = _mm256_madd_epi16(_mm256_cvtepi8_epi16(q2), va16);
+        __m256i p3 = _mm256_madd_epi16(_mm256_cvtepi8_epi16(q3), va16);
+        __m256i h01   = _mm256_hadd_epi32(p0, p1);
+        __m256i h23   = _mm256_hadd_epi32(p2, p3);
+        __m256i h0123 = _mm256_hadd_epi32(h01, h23);
+        __m128i s4 = _mm_add_epi32(_mm256_castsi256_si128(h0123), _mm256_extracti128_si256(h0123, 1));
+        s4 = _mm_add_epi32(s4, vbias);
+        _mm_storeu_si128((__m128i *)(acc + r), _mm_add_epi32(_mm_loadu_si128((const __m128i *)(acc + r)), s4));
+    }
+}
+#endif
+
+static void fitq2_tile16_dot_acc_scalar(const uint8_t tile[256], const int8_t a16[16], int32_t * acc, int32_t bias) {
+    for (int r = 0; r < 16; r++) {
+        const uint8_t * qr = tile + r * 16;
+        int32_t s = 0;
+        for (int j = 0; j < 16; j++) { s += (int32_t)(int8_t)(qr[j] ^ 0x80u) * (int32_t)a16[j]; }
+        acc[r] += s + bias;
+    }
+}
+
 static inline void fitq2_tile16_dot_acc(const uint8_t tile[256], const int8_t a16[16], int32_t * acc, bool xor_s8) {
     int32_t bias = 0;
     if (!xor_s8) {
@@ -955,48 +1345,48 @@ static inline void fitq2_tile16_dot_acc(const uint8_t tile[256], const int8_t a1
         int32x4_t s4 = vaddq_s32(vpaddq_s32(vpaddq_s32(d0, d1), vpaddq_s32(d2, d3)), vbias);
         vst1q_s32(acc + r, vaddq_s32(vld1q_s32(acc + r), s4));
     }
-#elif defined(__AVX2__)
-    __m256i va16 = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)a16));
-    __m128i vxor = _mm_set1_epi8((char)0x80u);
-    __m128i vbias = _mm_set1_epi32(bias);
-    for (int r = 0; r < 16; r += 4) {
-        __m128i q0 = _mm_xor_si128(_mm_loadu_si128((const __m128i *)(tile + (r + 0) * 16)), vxor);
-        __m128i q1 = _mm_xor_si128(_mm_loadu_si128((const __m128i *)(tile + (r + 1) * 16)), vxor);
-        __m128i q2 = _mm_xor_si128(_mm_loadu_si128((const __m128i *)(tile + (r + 2) * 16)), vxor);
-        __m128i q3 = _mm_xor_si128(_mm_loadu_si128((const __m128i *)(tile + (r + 3) * 16)), vxor);
-        __m256i p0 = _mm256_madd_epi16(_mm256_cvtepi8_epi16(q0), va16);
-        __m256i p1 = _mm256_madd_epi16(_mm256_cvtepi8_epi16(q1), va16);
-        __m256i p2 = _mm256_madd_epi16(_mm256_cvtepi8_epi16(q2), va16);
-        __m256i p3 = _mm256_madd_epi16(_mm256_cvtepi8_epi16(q3), va16);
-        __m256i h01   = _mm256_hadd_epi32(p0, p1);
-        __m256i h23   = _mm256_hadd_epi32(p2, p3);
-        __m256i h0123 = _mm256_hadd_epi32(h01, h23);
-        __m128i s4 = _mm_add_epi32(_mm256_castsi256_si128(h0123), _mm256_extracti128_si256(h0123, 1));
-        s4 = _mm_add_epi32(s4, vbias);
-        _mm_storeu_si128((__m128i *)(acc + r), _mm_add_epi32(_mm_loadu_si128((const __m128i *)(acc + r)), s4));
+#elif defined(FITQ2_AVX2_ANY)
+    if (fitq2_cpu_avx2()) {
+        fitq2_tile16_dot_acc_avx2(tile, a16, acc, bias);
+    } else {
+        fitq2_tile16_dot_acc_scalar(tile, a16, acc, bias);
     }
 #else
-    for (int r = 0; r < 16; r++) {
-        const uint8_t * qr = tile + r * 16;
-        int32_t s = 0;
-        for (int j = 0; j < 16; j++) { s += (int32_t)(int8_t)(qr[j] ^ 0x80u) * (int32_t)a16[j]; }
-        acc[r] += s + bias;
-    }
+    fitq2_tile16_dot_acc_scalar(tile, a16, acc, bias);
 #endif
 }
 
-static inline int32_t fitq2_dot16_u8_s8_xor(const uint8_t * q, const int8_t * a) {
-#if (defined(__ARM_NEON) || defined(__ARM_NEON__)) && defined(__ARM_FEATURE_DOTPROD)
-    int8x16_t qs = vreinterpretq_s8_u8(veorq_u8(vld1q_u8(q), vdupq_n_u8(0x80u)));
-    int32x4_t d  = vdotq_s32(vdupq_n_s32(0), qs, vld1q_s8(a));
-    return vaddvq_s32(d);
-#elif defined(__AVX2__)
+#if defined(FITQ2_AVX2_ANY)
+static FITQ2_TARGET_AVX2 int32_t fitq2_dot16_u8_s8_xor_avx2(const uint8_t * q, const int8_t * a) {
     __m128i q8 = _mm_xor_si128(_mm_loadu_si128((const __m128i *)q), _mm_set1_epi8((char)0x80u));
     __m256i p32 = _mm256_madd_epi16(_mm256_cvtepi8_epi16(q8), _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)a)));
     __m128i s4 = _mm_add_epi32(_mm256_castsi256_si128(p32), _mm256_extracti128_si256(p32, 1));
     s4 = _mm_hadd_epi32(s4, s4);
     s4 = _mm_hadd_epi32(s4, s4);
     return _mm_cvtsi128_si32(s4);
+}
+
+static FITQ2_TARGET_AVX2 int32_t fitq2_dot16_s8_s8_avx2(const int8_t * q, const int8_t * a) {
+    __m256i p32 = _mm256_madd_epi16(_mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)q)), _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)a)));
+    __m128i s4 = _mm_add_epi32(_mm256_castsi256_si128(p32), _mm256_extracti128_si256(p32, 1));
+    s4 = _mm_hadd_epi32(s4, s4);
+    s4 = _mm_hadd_epi32(s4, s4);
+    return _mm_cvtsi128_si32(s4);
+}
+#endif
+
+static inline int32_t fitq2_dot16_u8_s8_xor(const uint8_t * q, const int8_t * a) {
+#if (defined(__ARM_NEON) || defined(__ARM_NEON__)) && defined(__ARM_FEATURE_DOTPROD)
+    int8x16_t qs = vreinterpretq_s8_u8(veorq_u8(vld1q_u8(q), vdupq_n_u8(0x80u)));
+    int32x4_t d  = vdotq_s32(vdupq_n_s32(0), qs, vld1q_s8(a));
+    return vaddvq_s32(d);
+#elif defined(FITQ2_AVX2_ANY)
+    if (fitq2_cpu_avx2()) {
+        return fitq2_dot16_u8_s8_xor_avx2(q, a);
+    }
+    int32_t s = 0;
+    for (int j = 0; j < 16; j++) { s += (int32_t)(int8_t)(q[j] ^ 0x80u) * (int32_t)a[j]; }
+    return s;
 #else
     int32_t s = 0;
     for (int j = 0; j < 16; j++) { s += (int32_t)(int8_t)(q[j] ^ 0x80u) * (int32_t)a[j]; }
@@ -1008,16 +1398,98 @@ static inline int32_t fitq2_dot16_s8_s8(const int8_t * q, const int8_t * a) {
 #if (defined(__ARM_NEON) || defined(__ARM_NEON__)) && defined(__ARM_FEATURE_DOTPROD)
     int32x4_t d = vdotq_s32(vdupq_n_s32(0), vld1q_s8(q), vld1q_s8(a));
     return vaddvq_s32(d);
-#elif defined(__AVX2__)
-    __m256i p32 = _mm256_madd_epi16(_mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)q)), _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)a)));
-    __m128i s4 = _mm_add_epi32(_mm256_castsi256_si128(p32), _mm256_extracti128_si256(p32, 1));
-    s4 = _mm_hadd_epi32(s4, s4);
-    s4 = _mm_hadd_epi32(s4, s4);
-    return _mm_cvtsi128_si32(s4);
+#elif defined(FITQ2_AVX2_ANY)
+    if (fitq2_cpu_avx2()) {
+        return fitq2_dot16_s8_s8_avx2(q, a);
+    }
+    int32_t s = 0;
+    for (int j = 0; j < 16; j++) { s += (int32_t)q[j] * (int32_t)a[j]; }
+    return s;
 #else
     int32_t s = 0;
     for (int j = 0; j < 16; j++) { s += (int32_t)q[j] * (int32_t)a[j]; }
     return s;
+#endif
+}
+
+/* Fused per-(A8 block, tn) tile loop for the 256-value mode-0 codes (fq0p5 fq1 fq2 fq3 fq4 fq5 fq6):
+ * ring decode + tile dot live in one SIMD function so the per-tile API validation, call overhead and
+ * constant setup of ggml_fitq2_decode_ring_u8 are paid once per block instead of once per tile. */
+#if defined(FITQ2_AVX2_ANY)
+static FITQ2_TARGET_AVX2 void fitq2_mul_mat_tiles_avx2(
+        const struct ggml_fitq2_code * c,
+        const uint32_t * streams,
+        int            nt_n,
+        int            tn,
+        int            tk0,
+        int            tk_per_blk,
+        const int8_t * a_q,
+        int            m,
+        int            k,
+        int32_t *      acc) { /* [m][16] */
+    const int ns = 256 / c->V;
+    const int wc = (ns * c->kS_c + 31) / 32;
+    uint8_t tile[256];
+    uint32_t fw[64];
+    uint8_t wb[131];
+    memset(wb + ns + 3, 0, 16);
+    for (int tk = tk0; tk < tk0 + tk_per_blk; tk++) {
+        const uint32_t * tw = streams + ((size_t)tk * (size_t)nt_n + (size_t)tn) * (size_t)c->W;
+        fitq2_build_wb_avx2(tw, wc, ns, wb);
+        fitq2_decode_mode0_avx2(c, tw, wb, ns, wc, fw, tile);
+        for (int ti = 0; ti < m; ti++) {
+            fitq2_tile16_dot_acc_avx2(tile, a_q + (size_t)ti * (size_t)k + (size_t)(tk * 16), acc + (size_t)ti * 16u, 0);
+        }
+    }
+}
+#elif (defined(__ARM_NEON) || defined(__ARM_NEON__)) && defined(__aarch64__)
+static void fitq2_mul_mat_tiles_neon(
+        const struct ggml_fitq2_code * c,
+        const uint32_t * streams,
+        int            nt_n,
+        int            tn,
+        int            tk0,
+        int            tk_per_blk,
+        const int8_t * a_q,
+        int            m,
+        int            k,
+        int32_t *      acc) { /* [m][16] */
+    const int ns = 256 / c->V;
+    const int wc = (ns * c->kS_c + 31) / 32;
+    uint8_t tile[256];
+    uint32_t fw[64];
+    uint8_t wb[131];
+    memset(wb + ns + 3, 0, 16);
+    for (int tk = tk0; tk < tk0 + tk_per_blk; tk++) {
+        const uint32_t * tw = streams + ((size_t)tk * (size_t)nt_n + (size_t)tn) * (size_t)c->W;
+        fitq2_build_wb_neon(tw, wc, ns, wb);
+        fitq2_decode_mode0_neon(c, tw, wb, ns, wc, fw, tile);
+        for (int ti = 0; ti < m; ti++) {
+            fitq2_tile16_dot_acc(tile, a_q + (size_t)ti * (size_t)k + (size_t)(tk * 16), acc + (size_t)ti * 16u, true);
+        }
+    }
+}
+#endif
+
+#if defined(FITQ2_AVX2_ANY)
+#define FITQ2_MUL_MAT_TILES_SIMD 1
+#define FITQ2_MUL_MAT_TILES_FITQ2(c, streams, nt_n, tn, tk0, tk_per_blk, a_q, m, k, acc) \
+    fitq2_mul_mat_tiles_avx2(c, streams, nt_n, tn, tk0, tk_per_blk, a_q, m, k, acc)
+#elif (defined(__ARM_NEON) || defined(__ARM_NEON__)) && defined(__aarch64__)
+#define FITQ2_MUL_MAT_TILES_SIMD 1
+#define FITQ2_MUL_MAT_TILES_FITQ2(c, streams, nt_n, tn, tk0, tk_per_blk, a_q, m, k, acc) \
+    fitq2_mul_mat_tiles_neon(c, streams, nt_n, tn, tk0, tk_per_blk, a_q, m, k, acc)
+#endif
+
+/* The fused loop is valid exactly for the 256-value rings handled by the SIMD mode-0 decoder. */
+static bool fitq2_mul_mat_tiles_simd_ok(const struct ggml_fitq2_code * c) {
+#ifdef FITQ2_MODE0_SIMD_OK
+    const int ns = 256 / c->V;
+    return c->L == 32 && c->kS_c == 8 && ns * c->kS_c == 32 * ((ns * c->kS_c + 31) / 32) &&
+           FITQ2_MODE0_SIMD_OK(c, ns);
+#else
+    (void) c;
+    return false;
 #endif
 }
 
@@ -1190,6 +1662,7 @@ int ggml_fitq2_mul_mat_a8_prepared_ith(const struct ggml_fitq2_code * c, const u
     int nb = k / bsz;
     int tk_per_blk = bsz / 16;
     bool orig_xor_s8 = (c->centre >= 64.0f);
+    const bool simd_tiles = fitq2_mul_mat_tiles_simd_ok(c);
     for (int ti = 0; ti < m; ti++) {
         memset(out_w_acc + (size_t)ti * (size_t)n + (size_t)(tn0 * 16), 0, (size_t)(tn1 - tn0) * 16u * sizeof(double));
     }
@@ -1209,14 +1682,21 @@ int ggml_fitq2_mul_mat_a8_prepared_ith(const struct ggml_fitq2_code * c, const u
                 for (int ti = 0; ti < m; ti++) {
                     memset(acc[ti], 0, sizeof(acc[ti]));
                 }
-                for (int tk = tk0; tk < tk0 + tk_per_blk; tk++) {
-                    const uint32_t * tw = streams + ((size_t)tk * (size_t)nt_n + (size_t)tn) * (size_t)c->W;
-                    if (ggml_fitq2_decode_ring_u8(c, tw, 256, tile) != 0) {
-                        rc = -1;
-                        break;
-                    }
-                    for (int ti = 0; ti < m; ti++) {
-                        fitq2_tile16_dot_acc(tile, a_q + (size_t)ti * (size_t)k + (size_t)(tk * 16), acc[ti], true);
+#ifdef FITQ2_MUL_MAT_TILES_SIMD
+                if (simd_tiles) {
+                    FITQ2_MUL_MAT_TILES_FITQ2(c, streams, nt_n, tn, tk0, tk_per_blk, a_q, m, k, &acc[0][0]);
+                } else
+#endif
+                {
+                    for (int tk = tk0; tk < tk0 + tk_per_blk; tk++) {
+                        const uint32_t * tw = streams + ((size_t)tk * (size_t)nt_n + (size_t)tn) * (size_t)c->W;
+                        if (ggml_fitq2_decode_ring_u8(c, tw, 256, tile) != 0) {
+                            rc = -1;
+                            break;
+                        }
+                        for (int ti = 0; ti < m; ti++) {
+                            fitq2_tile16_dot_acc(tile, a_q + (size_t)ti * (size_t)k + (size_t)(tk * 16), acc[ti], true);
+                        }
                     }
                 }
                 if (rc != 0) {
@@ -1238,14 +1718,21 @@ int ggml_fitq2_mul_mat_a8_prepared_ith(const struct ggml_fitq2_code * c, const u
                 int tk0 = b * tk_per_blk;
                 for (int tn = tn0; tn < tn1 && rc == 0; tn++) {
                     memset(acc_blk, 0, (size_t)mc * 16u * sizeof(int32_t));
-                    for (int tk = tk0; tk < tk0 + tk_per_blk; tk++) {
-                        const uint32_t * tw = streams + ((size_t)tk * (size_t)nt_n + (size_t)tn) * (size_t)c->W;
-                        if (ggml_fitq2_decode_ring_u8(c, tw, 256, tile) != 0) {
-                            rc = -1;
-                            break;
-                        }
-                        for (int ti = 0; ti < mc; ti++) {
-                            fitq2_tile16_dot_acc(tile, a_q + (size_t)(ti0 + ti) * (size_t)k + (size_t)(tk * 16), acc_blk + (size_t)ti * 16u, true);
+#ifdef FITQ2_MUL_MAT_TILES_SIMD
+                    if (simd_tiles) {
+                        FITQ2_MUL_MAT_TILES_FITQ2(c, streams, nt_n, tn, tk0, tk_per_blk, a_q + (size_t)ti0 * (size_t)k, mc, k, acc_blk);
+                    } else
+#endif
+                    {
+                        for (int tk = tk0; tk < tk0 + tk_per_blk; tk++) {
+                            const uint32_t * tw = streams + ((size_t)tk * (size_t)nt_n + (size_t)tn) * (size_t)c->W;
+                            if (ggml_fitq2_decode_ring_u8(c, tw, 256, tile) != 0) {
+                                rc = -1;
+                                break;
+                            }
+                            for (int ti = 0; ti < mc; ti++) {
+                                fitq2_tile16_dot_acc(tile, a_q + (size_t)(ti0 + ti) * (size_t)k + (size_t)(tk * 16), acc_blk + (size_t)ti * 16u, true);
+                            }
                         }
                     }
                     if (rc == 0) {
