@@ -1815,6 +1815,51 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id_iq3_xx
     return res;
 }
 
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id_dedup(ggml_metal_library_t lib, ggml_type tsrc0) {
+    const char * name = nullptr;
+    int nr0 = 0;
+    int nsg = 2;
+    size_t smem = 0;
+
+    switch (tsrc0) {
+        case GGML_TYPE_IQ2_XXS:
+            name = "kernel_mul_mv_id_iq2_xxs_f32_batch";
+            nr0  = N_R0_IQ2_XXS;
+            nsg  = N_SG_IQ2_XXS;
+            smem = 256*8 + 128;
+            break;
+        case GGML_TYPE_Q4_0:
+            name = "kernel_mul_mv_id_q4_0_f32_batch";
+            nr0  = N_R0_Q4_0;
+            nsg  = N_SG_Q4_0;
+            break;
+        case GGML_TYPE_Q8_0:
+            name = "kernel_mul_mv_id_q8_0_f32_batch";
+            nr0  = 4;
+            nsg  = 2;
+            break;
+        case GGML_TYPE_Q4_K:
+            name = "kernel_mul_mv_id_q4_K_f32_batch";
+            nr0  = N_R0_Q4_K;
+            nsg  = N_SG_Q4_K;
+            break;
+        default:
+            GGML_ABORT("unsupported type for mul_mv_id_dedup");
+    }
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+    }
+
+    res.nr0  = nr0;
+    res.nr1  = 1;
+    res.nsg  = nsg;
+    res.smem = smem;
+
+    return res;
+}
+
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_argmax(ggml_metal_library_t lib, const ggml_tensor * op) {
     GGML_ASSERT(op->src[0]->type == GGML_TYPE_F32);
     GGML_ASSERT(ggml_is_contiguous_1(op->src[0]));
