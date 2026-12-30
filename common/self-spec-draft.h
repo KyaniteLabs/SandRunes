@@ -1637,3 +1637,182 @@ private:
     uint64_t n_draft_len_increases_ = 0;
     uint64_t n_draft_len_decreases_ = 0;
 };
+
+// CASS Pre/Core/Coda recurrent-loop cost-priced self-speculation planner (arxiv:2612.46493).
+//
+// Prices the self_spec_loop_controller accounting in exact per-token layer-visits:
+//   - target pass : n_pre + target_loops * n_core + n_coda
+//   - draft pass  : n_pre + draft_loops  * n_core + n_coda    (r sequential draft steps)
+//   - verify pass : target_loops * n_core + n_coda            (one batched pass over the r + 1 draft
+//                                                               + bonus tokens; the drafted Pre-block
+//                                                               KV is reused, not recomputed)
+// With i.i.d. per-token acceptance alpha, a draft of r tokens emits E[r] = sum_{j=0..r} alpha^j
+// tokens (accepted prefix plus the bonus token), so the expected speedup over the target is
+//   S(r) = E[r] * cost_target / (r * cost_draft + cost_verify).
+// The optimal horizon r* maximizes S(r) over [1, r_max] (ties -> smallest r). Self-speculation
+// should pause when S(r*) <= pause_threshold; acceptance_alpha_min is the smallest alpha for
+// which some r in [1, r_max] beats the threshold (-1 when none does, e.g. when the verify pass
+// cannot pay for itself even at alpha = 1).
+//
+// kv_len is the committed KV length the draft extends. It fixes the exact KV spans
+// (verify_kv_span = kv_len + r + 1, draft_kv_span_max = kv_len + r) but not S(r): a batched
+// verify reads weights and KV once per layer-visit regardless of the batch size, so the
+// layer-visit price is KV-length-invariant by construction.
+//
+// Fail-closed: invalid geometry, loops or r_max, NaN/Inf or out-of-range alpha, a negative kv_len
+// and a non-finite or sub-1.0 pause_threshold return explicit status codes with an empty plan.
+
+struct self_spec_cass_plan {
+    self_spec_status status = self_spec_status::INVALID_STATE;
+
+    int32_t n_pre = 0;
+    int32_t n_core = 0;
+    int32_t n_coda = 0;
+    int32_t target_loops = 0;
+    int32_t draft_loops = 0;
+    double  acceptance_alpha = 0.0;
+    int64_t kv_len = 0;
+    int32_t r_max = 0;
+    double  pause_threshold = 0.0;
+
+    // exact per-token layer-visit costs
+    int64_t cost_target_pass = 0;  // n_pre + target_loops * n_core + n_coda
+    int64_t cost_draft_pass  = 0;  // n_pre + draft_loops  * n_core + n_coda
+    int64_t cost_verify_pass = 0;  // target_loops * n_core + n_coda
+
+    int32_t r_star = 0;                   // argmax S(r) over [1, r_max], ties -> smallest r
+    int64_t cost_step_star = 0;           // r_star * cost_draft_pass + cost_verify_pass
+    double  expected_tokens_star = 0.0;   // E[r_star]
+    double  expected_speedup_star = 0.0;  // S(r_star)
+
+    // pause/fallback gate
+    bool    pause = true;                 // expected_speedup_star <= pause_threshold
+    double  acceptance_alpha_min = -1.0;  // smallest alpha with max_r S(r, alpha) > pause_threshold
+
+    // exact KV bookkeeping at r_star
+    int64_t verify_kv_span_star = 0;      // kv_len + r_star + 1
+    int64_t draft_kv_span_max   = 0;      // kv_len + r_star
+
+    // S(r) for r in [1, r_max]
+    std::vector<double> speedup_by_r;
+};
+
+namespace self_spec_cass_detail {
+
+// E[r] = sum_{j=0..r} alpha^j: the closed form (1 - alpha^(r+1)) / (1 - alpha) evaluated as the
+// explicit sum so that alpha = 1 is exact and alpha next to 1 stays stable
+inline double expected_tokens(int32_t r, double alpha) {
+    double e = 0.0;
+    double a = 1.0;
+    for (int32_t j = 0; j <= r; ++j) {
+        e += a;
+        a *= alpha;
+    }
+    return e;
+}
+
+inline double speedup(int32_t r, double alpha, int64_t cost_target, int64_t cost_draft, int64_t cost_verify) {
+    const double step = static_cast<double>(r) * static_cast<double>(cost_draft) + static_cast<double>(cost_verify);
+    return expected_tokens(r, alpha) * static_cast<double>(cost_target) / step;
+}
+
+inline double best_speedup(int32_t r_max, double alpha, int64_t cost_target, int64_t cost_draft, int64_t cost_verify, int32_t * r_star) {
+    double best = 0.0;
+    int32_t best_r = 1;
+    for (int32_t r = 1; r <= r_max; ++r) {
+        const double s = speedup(r, alpha, cost_target, cost_draft, cost_verify);
+        if (s > best) {
+            best = s;
+            best_r = r;
+        }
+    }
+    if (r_star) {
+        *r_star = best_r;
+    }
+    return best;
+}
+
+} // namespace self_spec_cass_detail
+
+inline self_spec_cass_plan plan_loop_self_spec(
+        int32_t n_pre,
+        int32_t n_core,
+        int32_t n_coda,
+        int32_t target_loops,
+        int32_t draft_loops,
+        double  acceptance_alpha,
+        int64_t kv_len,
+        int32_t r_max = self_spec_loop_config::k_max_draft_len,
+        double  pause_threshold = 1.02) {
+    self_spec_cass_plan plan;
+    plan.n_pre = n_pre;
+    plan.n_core = n_core;
+    plan.n_coda = n_coda;
+    plan.target_loops = target_loops;
+    plan.draft_loops = draft_loops;
+    plan.acceptance_alpha = acceptance_alpha;
+    plan.kv_len = kv_len;
+    plan.r_max = r_max;
+    plan.pause_threshold = pause_threshold;
+
+    if (n_pre < 0 || n_core < 1 || n_coda < 0 ||
+        target_loops < 1 || target_loops > self_spec_loop_config::k_max_loops ||
+        draft_loops < 1 || draft_loops > target_loops) {
+        plan.status = self_spec_status::INVALID_CONFIG;
+        return plan;
+    }
+    if (r_max < 1 || r_max > self_spec_loop_config::k_max_draft_len ||
+        kv_len < 0 || kv_len > std::numeric_limits<int64_t>::max() - r_max - 1) {
+        plan.status = self_spec_status::INVALID_LENGTH;
+        return plan;
+    }
+    if (!self_spec_detail::is_unit_float(acceptance_alpha) ||
+        !std::isfinite(pause_threshold) || pause_threshold < 1.0) {
+        plan.status = self_spec_status::INVALID_FLOAT;
+        return plan;
+    }
+
+    const int64_t i = n_pre;
+    const int64_t r = n_core;
+    const int64_t o = n_coda;
+    plan.cost_target_pass = i + static_cast<int64_t>(target_loops) * r + o;
+    plan.cost_draft_pass  = i + static_cast<int64_t>(draft_loops)  * r + o;
+    plan.cost_verify_pass = static_cast<int64_t>(target_loops) * r + o;
+
+    plan.r_star = 1;
+    plan.expected_speedup_star = self_spec_cass_detail::best_speedup(
+            r_max, acceptance_alpha, plan.cost_target_pass, plan.cost_draft_pass, plan.cost_verify_pass, &plan.r_star);
+    plan.speedup_by_r.resize(static_cast<size_t>(r_max));
+    for (int32_t k = 1; k <= r_max; ++k) {
+        plan.speedup_by_r[static_cast<size_t>(k - 1)] = self_spec_cass_detail::speedup(
+                k, acceptance_alpha, plan.cost_target_pass, plan.cost_draft_pass, plan.cost_verify_pass);
+    }
+
+    plan.cost_step_star = static_cast<int64_t>(plan.r_star) * plan.cost_draft_pass + plan.cost_verify_pass;
+    plan.expected_tokens_star = self_spec_cass_detail::expected_tokens(plan.r_star, acceptance_alpha);
+    plan.pause = !(plan.expected_speedup_star > pause_threshold);
+    plan.verify_kv_span_star = kv_len + plan.r_star + 1;
+    plan.draft_kv_span_max   = kv_len + plan.r_star;
+
+    // f(alpha) = max_r S(r, alpha) is nondecreasing in alpha while f(0) = cost_target / (cost_draft + cost_verify) < 1
+    // (cost_draft + cost_verify - cost_target = draft_loops * n_core + n_coda >= 1): bisect the pause gate on [0, 1]
+    const double f1 = self_spec_cass_detail::best_speedup(
+            r_max, 1.0, plan.cost_target_pass, plan.cost_draft_pass, plan.cost_verify_pass, nullptr);
+    if (f1 > pause_threshold) {
+        double lo = 0.0;
+        double hi = 1.0;
+        for (int it = 0; it < 64; ++it) {
+            const double mid = 0.5 * (lo + hi);
+            if (self_spec_cass_detail::best_speedup(
+                    r_max, mid, plan.cost_target_pass, plan.cost_draft_pass, plan.cost_verify_pass, nullptr) > pause_threshold) {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        plan.acceptance_alpha_min = hi;
+    }
+
+    plan.status = self_spec_status::OK;
+    return plan;
+}

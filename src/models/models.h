@@ -202,6 +202,10 @@ struct llama_model_dory2 : public llama_model_base {
     uint32_t n_cond = 0, max_loops = 0, adapter_rank = 0;
     bool input_mixing = false;
     bool is_last_loop_kv = false;
+    // ROLM loop KV reuse: recurrent passes >= 1 attend to the first loop_kv_sink positions
+    // plus a trailing window of loop_kv_window positions (0 = full attention on every pass)
+    uint32_t loop_kv_window = 0;
+    uint32_t loop_kv_sink = 0;
     std::string pattern;
     std::vector<uint32_t> physical;
     std::vector<uint32_t> cache_layer;
@@ -243,6 +247,8 @@ struct llama_model_dory2 : public llama_model_base {
         graph(const llama_model_dory2 & model, const llm_graph_params & params);
         ggml_tensor * build_linear(const linear & layer, ggml_tensor * cur);
         ggml_tensor * build_condition(float progress, float budget);
+        // recurrent pass index of virtual layer il: 0 for the Pre block, pass 0 of the Core block, and the Coda block
+        int loop_index(int il) const;
         ggml_tensor * build_layer(llm_graph_input_mem_hybrid * inp, ggml_tensor * cur, ggml_tensor * condition, int il, int cond_il);
         ggml_tensor * build_gdp(llm_graph_input_rs * inp, ggml_tensor * cur, int il);
     };

@@ -1,4 +1,5 @@
 #include "ggml-backend-impl.h"
+#include "ggml-cpp.h"
 #include "gguf.h"
 #include "llama-context.h"
 #include "llama-io.h"
@@ -275,6 +276,183 @@ int main() {
             GGML_ASSERT(kv.seq_pos_min(0) == kv.seq_pos_min(1));
             GGML_ASSERT(kv.seq_pos_max(0) - kv.seq_pos_min(0) + 1 >= (llama_pos) n_swa);
         }
+    }
+
+    // ROLM loop KV reuse: an explicit per-mask STANDARD window with attention sinks must be position-exact on a
+    // non-SWA cache: scattered cells, the base mask untouched, short sequences equal to full attention, and
+    // multi-token ubatches that copy the previous mask row for cells outside the window bookkeeping (the sinks)
+    {
+        std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+        init_model(*model, 1);
+
+        const uint32_t kv_size   = 64;
+        const uint32_t n_window  = 4;
+        const uint32_t n_sink    = 2;
+
+        llama_kv_cache kv(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                false, false, true, kv_size, 1, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+
+        struct Batch {
+            std::vector<llama_token>    token;
+            std::vector<llama_pos>      pos;
+            std::vector<int32_t>        n_seq_id;
+            std::vector<llama_seq_id *> seq_id;
+            llama_seq_id                seq_ids[1] = { 0 };
+            llama_ubatch                ub = {};
+
+            Batch(std::vector<llama_pos> positions) : token(positions.size(), 1), pos(std::move(positions)),
+                    n_seq_id(this->pos.size(), 1), seq_id(this->pos.size(), seq_ids) {
+                ub.n_tokens     = (uint32_t) this->pos.size();
+                ub.n_seq_tokens = ub.n_tokens;
+                ub.n_seqs       = 1;
+                ub.n_seqs_unq   = 1;
+                ub.n_pos        = 1;
+                ub.token        = token.data();
+                ub.pos          = pos.data();
+                ub.n_seq_id     = n_seq_id.data();
+                ub.seq_id       = seq_id.data();
+                ub.seq_id_unq   = seq_ids;
+            }
+        };
+
+        // fill the cache with the ubatch (no attention), returning the first cell it took
+        auto fill = [&](Batch & batch) {
+            const auto sinfo = kv.find_slot(batch.ub, false);
+            GGML_ASSERT(!sinfo.empty());
+            kv.apply_ubatch(sinfo, batch.ub);
+            return sinfo.head();
+        };
+
+        std::vector<llama_pos> first(20);
+        std::iota(first.begin(), first.end(), 0);
+        Batch prefill(first);
+        GGML_ASSERT(fill(prefill) == 0);
+
+        // free positions [10, 15) and reuse their cells for [20, 25): cell index != position
+        GGML_ASSERT(kv.seq_rm(0, 10, 15));
+        std::vector<llama_pos> scattered(5);
+        std::iota(scattered.begin(), scattered.end(), 20);
+        Batch reuse(scattered);
+        GGML_ASSERT(fill(reuse) == 10);
+
+        // positions [25, 45) land in cells [20, 40)
+        std::vector<llama_pos> tail(20);
+        std::iota(tail.begin(), tail.end(), 25);
+        Batch next(tail);
+        GGML_ASSERT(fill(next) == 20);
+
+        ggml_backend_t cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
+        GGML_ASSERT(cpu != nullptr);
+
+        // apply the ubatch through a cache context like a decode graph would, then build the base mask plus two
+        // explicit window masks and verify every column; cells [20, static_end) hold positions [25, static_end + 5)
+        auto check_masks = [&](Batch & batch, uint32_t static_end, uint32_t expected_head) {
+            const uint32_t n_tokens = batch.ub.n_tokens;
+            const auto sinfo = kv.find_slot(batch.ub, false);
+            GGML_ASSERT(!sinfo.empty() && sinfo.head() == expected_head && sinfo.idxs[0].size() == n_tokens);
+
+            llama_kv_cache_context mctx(&kv, { sinfo }, { batch.ub });
+            GGML_ASSERT(mctx.apply());
+            const uint32_t n_kv = mctx.get_n_kv();
+            GGML_ASSERT(n_kv == kv_size);
+
+            // position stored in a cell after the ubatch is applied, -1 when the cell is empty
+            auto position_of = [&](uint32_t cell) -> llama_pos {
+                for (uint32_t i = 0; i < n_tokens; ++i) {
+                    if (sinfo.idxs[0][i] == cell) {
+                        return batch.pos[i];
+                    }
+                }
+                if (cell < 10) {
+                    return llama_pos(cell);          // positions [0, 10)
+                }
+                if (cell < 15) {
+                    return llama_pos(cell + 10);     // reused cells: positions [20, 25)
+                }
+                if (cell < 20) {
+                    return llama_pos(cell);          // positions [15, 20)
+                }
+                if (cell < static_end) {
+                    return llama_pos(cell + 5);      // positions [25, static_end + 5)
+                }
+                return -1;
+            };
+
+            for (const ggml_type type : { GGML_TYPE_F32, GGML_TYPE_F16 }) {
+                ggml_context_ptr gctx(ggml_init({ 16 + 3*(ggml_tensor_overhead() + GGML_MAX_NAME), nullptr, true }));
+                llm_attn_mask base;
+                base.n_kv = n_kv;
+                base.raw = ggml_new_tensor_4d(gctx.get(), type, n_kv, n_tokens, 1, 1);
+                ggml_set_input(base.raw);
+
+                llm_attn_mask win = base;
+                win.n_swa = n_window;
+                win.swa_explicit = true;
+                win.n_sink = n_sink;
+                win.raw = ggml_new_tensor_4d(gctx.get(), type, n_kv, n_tokens, 1, 1);
+                ggml_set_input(win.raw);
+
+                // a window that covers the whole cache must reproduce the base mask exactly
+                llm_attn_mask wide = base;
+                wide.n_swa = kv_size;
+                wide.swa_explicit = true;
+                wide.raw = ggml_new_tensor_4d(gctx.get(), type, n_kv, n_tokens, 1, 1);
+                ggml_set_input(wide.raw);
+
+                ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(gctx.get(), cpu));
+                GGML_ASSERT(buf && ggml_backend_buffer_is_host(buf.get()));
+
+                mctx.set_input_attn_mask(base, &batch.ub, true);
+                mctx.set_input_attn_mask(win, &batch.ub, true);
+                mctx.set_input_attn_mask(wide, &batch.ub, true);
+
+                auto kept = [&](const llm_attn_mask & m, uint32_t row, uint32_t cell) {
+                    const size_t i = size_t(row) * n_kv + cell;
+                    if (type == GGML_TYPE_F16) {
+                        return std::isfinite(ggml_fp16_to_fp32(((const ggml_fp16_t *) m.raw->data)[i]));
+                    }
+                    return std::isfinite(((const float *) m.raw->data)[i]);
+                };
+
+                for (uint32_t row = 0; row < n_tokens; ++row) {
+                    const llama_pos p1 = batch.pos[row];
+                    uint32_t n_finite = 0;
+                    for (uint32_t cell = 0; cell < n_kv; ++cell) {
+                        const llama_pos p0 = position_of(cell);
+                        const bool visible = p0 >= 0 && p0 <= p1;
+
+                        // the base mask is untouched: same sequence, no future positions, no empty cells
+                        GGML_ASSERT(kept(base, row, cell) == visible);
+
+                        // explicit window: sinks [0, n_sink) plus the n_window positions ending at p1
+                        const bool in_window = visible && (p0 < llama_pos(n_sink) || p1 - p0 < llama_pos(n_window));
+                        GGML_ASSERT(kept(win, row, cell) == in_window);
+                        n_finite += in_window;
+
+                        GGML_ASSERT(kept(wide, row, cell) == visible);
+                    }
+                    // flash attention gathers at most n_sink + n_window cells per row
+                    GGML_ASSERT(n_finite <= n_sink + n_window);
+                }
+            }
+        };
+
+        // decode: one token at 45 (cell 40)
+        {
+            Batch decode(std::vector<llama_pos>{ 45 });
+            check_masks(decode, 40, 40);
+        }
+
+        // chunk at [46, 49): seq_pos_min > n_sink + n_window + 32, so the sink cells are copied from the first
+        // mask row instead of being re-examined
+        {
+            std::vector<llama_pos> chunk(3);
+            std::iota(chunk.begin(), chunk.end(), 46);
+            Batch multi(chunk);
+            check_masks(multi, 41, 41);
+        }
+
+        ggml_backend_free(cpu);
     }
 
     // M3.5: enforce per-head quantized K divisibility even with -fa off (head_k=64, n_head_kv=2 -> 128 total)

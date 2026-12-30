@@ -1309,6 +1309,290 @@ void test_loop_draft_randomized_fuzz_2000_steps() {
     }
 }
 
+// closed-form reference for the CASS planner: E[r] = (1 - alpha^(r+1)) / (1 - alpha)
+double cass_ref_tokens(int32_t r, double alpha) {
+    if (alpha >= 1.0) {
+        return static_cast<double>(r + 1);
+    }
+    return (1.0 - std::pow(alpha, static_cast<double>(r + 1))) / (1.0 - alpha);
+}
+
+double cass_ref_speedup(int32_t r, double alpha, double c_target, double c_draft, double c_verify) {
+    return cass_ref_tokens(r, alpha) * c_target / (static_cast<double>(r) * c_draft + c_verify);
+}
+
+int32_t cass_ref_r_star(int32_t r_max, double alpha, double c_target, double c_draft, double c_verify, double * best_out) {
+    double best = 0.0;
+    int32_t best_r = 1;
+    for (int32_t r = 1; r <= r_max; ++r) {
+        const double s = cass_ref_speedup(r, alpha, c_target, c_draft, c_verify);
+        if (s > best) {
+            best = s;
+            best_r = r;
+        }
+    }
+    if (best_out) {
+        *best_out = best;
+    }
+    return best_r;
+}
+
+void test_cass_dory2_cost_pricing_and_r_star() {
+    ++g_tests_run;
+    // Dory 2.0: 14 Pre / 24 Core (4 loops) / 14 Coda, loop_draft at 1 loop
+    const int32_t n_pre = 14, n_core = 24, n_coda = 14, target = 4, draft = 1;
+    for (const double alpha : { 0.0, 0.3, 0.55, 0.7, 0.85, 0.99, 1.0 }) {
+        const int64_t kv_len = 4096;
+        const int32_t r_max = 16;
+        const auto p = plan_loop_self_spec(n_pre, n_core, n_coda, target, draft, alpha, kv_len, r_max, 1.02);
+        CHECK(p.status == self_spec_status::OK);
+        CHECK(p.cost_target_pass == 14 + 4 * 24 + 14);
+        CHECK(p.cost_draft_pass == 14 + 1 * 24 + 14);
+        CHECK(p.cost_verify_pass == 4 * 24 + 14);
+        CHECK(p.speedup_by_r.size() == static_cast<size_t>(r_max));
+
+        double best = 0.0;
+        const int32_t r_ref = cass_ref_r_star(r_max, alpha, 124.0, 52.0, 110.0, &best);
+        CHECK(p.r_star == r_ref);
+        CHECK(near(p.expected_speedup_star, best, 1e-12));
+        CHECK(near(p.expected_tokens_star, cass_ref_tokens(r_ref, alpha), 1e-12));
+        CHECK(p.cost_step_star == static_cast<int64_t>(r_ref) * 52 + 110);
+        CHECK(p.verify_kv_span_star == kv_len + r_ref + 1);
+        CHECK(p.draft_kv_span_max == kv_len + r_ref);
+        for (int32_t r = 1; r <= r_max; ++r) {
+            CHECK(near(p.speedup_by_r[static_cast<size_t>(r - 1)], cass_ref_speedup(r, alpha, 124.0, 52.0, 110.0), 1e-12));
+            CHECK(p.speedup_by_r[static_cast<size_t>(r - 1)] <= p.expected_speedup_star + 1e-12);
+        }
+        // the argmax is the first maximum: a tie never selects a larger horizon
+        for (int32_t r = 1; r < p.r_star; ++r) {
+            CHECK(p.speedup_by_r[static_cast<size_t>(r - 1)] < p.expected_speedup_star - 1e-12);
+        }
+    }
+
+    // hand-checked values: alpha = 0.7 -> E[r] = (1 - 0.7^(r+1)) / 0.3
+    {
+        const auto p = plan_loop_self_spec(n_pre, n_core, n_coda, target, draft, 0.7, 1000, 32, 1.02);
+        CHECK(p.status == self_spec_status::OK);
+        CHECK(near(p.speedup_by_r[0], 1.7 * 124.0 / 162.0, 1e-12));
+        CHECK(near(p.speedup_by_r[1], 2.19 * 124.0 / 214.0, 1e-12));
+        CHECK(near(p.speedup_by_r[2], 2.533 * 124.0 / 266.0, 1e-12));
+        CHECK(!p.pause);
+        CHECK(p.acceptance_alpha_min >= 0.0 && p.acceptance_alpha_min <= 1.0);
+    }
+
+    // alpha = 1 accepts every draft token: E[r] = r + 1 exactly, so the horizon grows to r_max
+    {
+        const auto p = plan_loop_self_spec(n_pre, n_core, n_coda, target, draft, 1.0, 0, 8, 1.02);
+        CHECK(p.status == self_spec_status::OK);
+        CHECK(p.r_star == 8);
+        CHECK(near(p.expected_tokens_star, 9.0, 0.0));
+        CHECK(near(p.expected_speedup_star, 9.0 * 124.0 / (8 * 52.0 + 110.0), 0.0));
+        CHECK(!p.pause);
+        CHECK(p.acceptance_alpha_min > 0.0 && p.acceptance_alpha_min < 1.0);
+    }
+}
+
+void test_cass_kv_length_invariance() {
+    ++g_tests_run;
+    self_spec_cass_plan ref;
+    bool have_ref = false;
+    for (const int64_t kv_len : { int64_t(0), int64_t(1), int64_t(511), int64_t(4096), int64_t(1) << 20 }) {
+        const auto p = plan_loop_self_spec(14, 24, 14, 4, 1, 0.7, kv_len, 16, 1.02);
+        CHECK(p.status == self_spec_status::OK);
+        if (!have_ref) {
+            ref = p;
+            have_ref = true;
+        } else {
+            // a batched verify reads weights and KV once per layer-visit: the price is KV-length-invariant
+            CHECK(p.r_star == ref.r_star);
+            CHECK(p.pause == ref.pause);
+            CHECK(near(p.expected_speedup_star, ref.expected_speedup_star, 0.0));
+            CHECK(p.acceptance_alpha_min == ref.acceptance_alpha_min);
+            CHECK(p.speedup_by_r == ref.speedup_by_r);
+        }
+        CHECK(p.verify_kv_span_star == kv_len + p.r_star + 1);
+        CHECK(p.draft_kv_span_max == kv_len + p.r_star);
+    }
+    CHECK(have_ref);
+}
+
+void test_cass_pause_gate_and_alpha_min() {
+    ++g_tests_run;
+    // Dory 2.0 pricing: S(1) = (1 + alpha) * 124 / 162 beats 1.02 above alpha = 1.02 * 162 / 124 - 1
+    {
+        const double alpha_min = 1.02 * 162.0 / 124.0 - 1.0;
+        const auto p = plan_loop_self_spec(14, 24, 14, 4, 1, alpha_min + 1e-6, 512, 16, 1.02);
+        CHECK(p.status == self_spec_status::OK);
+        CHECK(!p.pause);
+        CHECK(near(p.acceptance_alpha_min, alpha_min, 1e-9));
+        const auto q = plan_loop_self_spec(14, 24, 14, 4, 1, alpha_min - 1e-6, 512, 16, 1.02);
+        CHECK(q.status == self_spec_status::OK);
+        CHECK(q.pause);
+        CHECK(near(q.expected_speedup_star, q.speedup_by_r[0], 1e-12));
+    }
+
+    // alpha = 0 never accepts: only the bonus token is emitted, which never pays for the verify pass
+    {
+        const auto p = plan_loop_self_spec(14, 24, 14, 4, 1, 0.0, 512, 16, 1.02);
+        CHECK(p.status == self_spec_status::OK);
+        CHECK(p.pause);
+        CHECK(p.r_star == 1);
+        CHECK(near(p.expected_tokens_star, 1.0, 0.0));
+        CHECK(near(p.expected_speedup_star, 124.0 / 162.0, 1e-12));
+    }
+
+    // no Pre block and a draft at the target depth: the draft is the target, so even alpha = 1 stays at 1.0x
+    {
+        const auto p = plan_loop_self_spec(0, 24, 14, 4, 4, 1.0, 512, 16, 1.02);
+        CHECK(p.status == self_spec_status::OK);
+        CHECK(p.pause);
+        CHECK(near(p.expected_speedup_star, 1.0, 1e-12));
+        CHECK(p.acceptance_alpha_min == -1.0);
+        for (double s : p.speedup_by_r) {
+            CHECK(near(s, 1.0, 1e-12));
+        }
+    }
+
+    // alpha = 0 never pays for any geometry: cost_draft + cost_verify exceeds cost_target by
+    // draft_loops * n_core + n_coda, so the bonus-only speedup is structurally below 1.0x
+    {
+        const auto p = plan_loop_self_spec(0, 1, 0, 1, 1, 0.0, 512, 16, 1.0 + 1e-9);
+        CHECK(p.status == self_spec_status::OK);
+        CHECK(p.pause);
+        CHECK(near(p.expected_speedup_star, 1.0 / 2.0, 0.0));
+        CHECK(p.acceptance_alpha_min == -1.0);
+    }
+
+    // the pause gate is a strict threshold: S(r*) == pause_threshold pauses, strictly below unpauses
+    {
+        const double exact_s = 2.0 * 124.0 / 162.0;
+        const auto p = plan_loop_self_spec(14, 24, 14, 4, 1, 1.0, 512, 1, exact_s);
+        CHECK(p.status == self_spec_status::OK);
+        CHECK(p.pause);
+        const auto q = plan_loop_self_spec(14, 24, 14, 4, 1, 1.0, 512, 1, exact_s - 1e-12);
+        CHECK(q.status == self_spec_status::OK);
+        CHECK(!q.pause);
+    }
+}
+
+void test_cass_matches_loop_controller_accounting() {
+    ++g_tests_run;
+    // the planner's per-step cost equals self_spec_loop_controller's equiv-pass accounting for every (r, k)
+    for (const int32_t r : { 1, 2, 3, 4, 6, 8 }) {
+        auto cfg = make_default_loop_cfg(14, 24, 14, 1, 4, self_spec_loop_kv_mode::LAST_LOOP, 64);
+        cfg.draft_len = 8;
+        cfg.max_draft_len = 8;
+        self_spec_loop_controller ctrl;
+        CHECK(ctrl.init(cfg) == self_spec_status::OK);
+        for (int32_t k = 0; k <= r; ++k) {
+            self_spec_loop_controller c = ctrl;
+            const auto dp = c.plan_draft_step(r);
+            CHECK(dp.status == self_spec_status::OK);
+            std::vector<int32_t> draft(static_cast<size_t>(r), 0);
+            std::vector<int32_t> target(static_cast<size_t>(r) + 1, 0);
+            for (int32_t i = 0; i < r; ++i) {
+                draft[static_cast<size_t>(i)] = 10 + i;
+                target[static_cast<size_t>(i)] = (i < k) ? (10 + i) : (10 + i + 1);
+            }
+            const auto vp = c.plan_verify_and_rollback(draft, target);
+            CHECK(vp.status == self_spec_status::OK);
+            CHECK(vp.n_accepted == k);
+
+            const auto p = plan_loop_self_spec(14, 24, 14, 4, 1, 0.5, 64, 8, 1.02);
+            const double step = (static_cast<double>(r) * p.cost_draft_pass + p.cost_verify_pass) / static_cast<double>(p.cost_target_pass);
+            CHECK(near(vp.step_equiv_passes, step, 1e-12));
+            CHECK(near(vp.draft_equiv_passes, static_cast<double>(r) * p.cost_draft_pass / p.cost_target_pass, 1e-12));
+            CHECK(near(vp.verify_equiv_passes, static_cast<double>(p.cost_verify_pass) / p.cost_target_pass, 1e-12));
+            // realized speedup with k accepted tokens == planner speedup with E[r] replaced by k + 1
+            CHECK(near(static_cast<double>(k + 1) / vp.step_equiv_passes,
+                       static_cast<double>(k + 1) * static_cast<double>(p.cost_target_pass) /
+                           (static_cast<double>(r) * static_cast<double>(p.cost_draft_pass) + static_cast<double>(p.cost_verify_pass)),
+                       1e-12));
+        }
+    }
+}
+
+void test_cass_fail_closed() {
+    ++g_tests_run;
+    const auto ok = plan_loop_self_spec(14, 24, 14, 4, 1, 0.7, 128, 8, 1.02);
+    CHECK(ok.status == self_spec_status::OK);
+
+    struct Case {
+        self_spec_status want;
+        int32_t n_pre, n_core, n_coda, target, draft;
+        double alpha;
+        int64_t kv_len;
+        int32_t r_max;
+        double thr;
+    };
+    const Case cases[] = {
+        { self_spec_status::INVALID_CONFIG,  -1, 24, 14, 4, 1, 0.7, 128, 8, 1.02 },
+        { self_spec_status::INVALID_CONFIG,  14,  0, 14, 4, 1, 0.7, 128, 8, 1.02 },
+        { self_spec_status::INVALID_CONFIG,  14, 24, -1, 4, 1, 0.7, 128, 8, 1.02 },
+        { self_spec_status::INVALID_CONFIG,  14, 24, 14, 0, 1, 0.7, 128, 8, 1.02 },
+        { self_spec_status::INVALID_CONFIG,  14, 24, 14, 4, 0, 0.7, 128, 8, 1.02 },
+        { self_spec_status::INVALID_CONFIG,  14, 24, 14, 4, 5, 0.7, 128, 8, 1.02 },
+        { self_spec_status::INVALID_CONFIG,  14, 24, 14, 65, 1, 0.7, 128, 8, 1.02 },
+        { self_spec_status::INVALID_LENGTH,  14, 24, 14, 4, 1, 0.7,  -1, 8, 1.02 },
+        { self_spec_status::INVALID_LENGTH,  14, 24, 14, 4, 1, 0.7, 128, 0, 1.02 },
+        { self_spec_status::INVALID_LENGTH,  14, 24, 14, 4, 1, 0.7, 128, 33, 1.02 },
+        { self_spec_status::INVALID_LENGTH,  14, 24, 14, 4, 1, 0.7, std::numeric_limits<int64_t>::max(), 8, 1.02 },
+        { self_spec_status::INVALID_FLOAT,   14, 24, 14, 4, 1, -0.01, 128, 8, 1.02 },
+        { self_spec_status::INVALID_FLOAT,   14, 24, 14, 4, 1, 1.01, 128, 8, 1.02 },
+        { self_spec_status::INVALID_FLOAT,   14, 24, 14, 4, 1, std::numeric_limits<double>::quiet_NaN(), 128, 8, 1.02 },
+        { self_spec_status::INVALID_FLOAT,   14, 24, 14, 4, 1, 0.7, 128, 8, 0.99 },
+        { self_spec_status::INVALID_FLOAT,   14, 24, 14, 4, 1, 0.7, 128, 8, std::numeric_limits<double>::infinity() },
+    };
+    for (const auto & c : cases) {
+        const auto p = plan_loop_self_spec(c.n_pre, c.n_core, c.n_coda, c.target, c.draft, c.alpha, c.kv_len, c.r_max, c.thr);
+        CHECK(p.status == c.want);
+        CHECK(p.r_star == 0 && p.speedup_by_r.empty());
+        CHECK(p.cost_target_pass == 0 && p.cost_step_star == 0 && p.pause);
+    }
+}
+
+void test_cass_randomized_parity_with_closed_form() {
+    ++g_tests_run;
+    std::mt19937 rng(261246493u);
+    auto geom = std::uniform_int_distribution<int32_t>(0, 64);
+    auto loops = std::uniform_int_distribution<int32_t>(1, 16);
+    auto alpha_dist = std::uniform_real_distribution<double>(0.0, 1.0);
+    for (int iter = 0; iter < 500; ++iter) {
+        const int32_t n_pre = geom(rng), n_core = 1 + geom(rng), n_coda = geom(rng);
+        const int32_t target = loops(rng);
+        const int32_t draft = std::uniform_int_distribution<int32_t>(1, target)(rng);
+        const double alpha = alpha_dist(rng);
+        const int32_t r_max = std::uniform_int_distribution<int32_t>(1, 32)(rng);
+        const auto p = plan_loop_self_spec(n_pre, n_core, n_coda, target, draft, alpha, 0, r_max, 1.02);
+        CHECK(p.status == self_spec_status::OK);
+        const double c_t = static_cast<double>(p.cost_target_pass);
+        const double c_d = static_cast<double>(p.cost_draft_pass);
+        const double c_v = static_cast<double>(p.cost_verify_pass);
+        CHECK(p.cost_target_pass == n_pre + static_cast<int64_t>(target) * n_core + n_coda);
+        CHECK(p.cost_draft_pass == n_pre + static_cast<int64_t>(draft) * n_core + n_coda);
+        CHECK(p.cost_verify_pass == static_cast<int64_t>(target) * n_core + n_coda);
+        double best = 0.0;
+        const int32_t r_ref = cass_ref_r_star(r_max, alpha, c_t, c_d, c_v, &best);
+        CHECK(p.r_star == r_ref);
+        CHECK(near(p.expected_speedup_star, best, 1e-9));
+        CHECK(p.pause == !(best > 1.02));
+        if (p.acceptance_alpha_min >= 0.0) {
+            double s_above = 0.0;
+            cass_ref_r_star(r_max, std::min(1.0, p.acceptance_alpha_min + 1e-9), c_t, c_d, c_v, &s_above);
+            CHECK(s_above > 1.02);
+            if (p.acceptance_alpha_min > 1e-9) {
+                double s_below = 0.0;
+                cass_ref_r_star(r_max, p.acceptance_alpha_min - 1e-9, c_t, c_d, c_v, &s_below);
+                CHECK(s_below <= 1.02);
+            }
+        } else {
+            double s_one = 0.0;
+            cass_ref_r_star(r_max, 1.0, c_t, c_d, c_v, &s_one);
+            CHECK(s_one <= 1.02);
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1323,6 +1607,13 @@ int main() {
     test_loop_draft_adaptive_draft_len_and_speedup();
     test_loop_draft_fail_closed_validation();
     test_loop_draft_randomized_fuzz_2000_steps();
+
+    test_cass_dory2_cost_pricing_and_r_star();
+    test_cass_kv_length_invariance();
+    test_cass_pause_gate_and_alpha_min();
+    test_cass_matches_loop_controller_accounting();
+    test_cass_fail_closed();
+    test_cass_randomized_parity_with_closed_form();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "test-self-spec-draft: %d failure(s) across %d test groups\n", g_failures, g_tests_run);
