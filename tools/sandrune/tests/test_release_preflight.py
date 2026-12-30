@@ -108,6 +108,82 @@ class TestReleasePreflight(unittest.TestCase):
         self.assertIn("pyproject_version", failed_names)
         self.assertIn("bootstrap_default_version", failed_names)
 
+    def test_release_preflight_bench_ledger_pass_and_fail(self) -> None:
+        import tomllib
+        ver = tomllib.loads((REPO_ROOT / "packaging/pypi/pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+        tag = f"v{ver}"
+
+        # Reuse the test_bench_rigor_gate clean suite fixture
+        tests_dir = REPO_ROOT / "tools/sandrune/tests"
+        if str(tests_dir) not in sys.path:
+            sys.path.insert(0, str(tests_dir))
+        import test_bench_rigor_gate as tbrg
+
+        with tempfile.TemporaryDirectory() as td:
+            # Failing suite: missing upstream_stock arm
+            bad_suite = tbrg._to_two_arm(tbrg._make_clean_suite())
+            bad_path = Path(td) / "bad_rigor.json"
+            bad_path.write_text(json.dumps(bad_suite), encoding="utf-8")
+            rep_bad = release_preflight.run_release_preflight(REPO_ROOT, tag, bench_ledger=bad_path)
+            self.assertFalse(rep_bad["passed"])
+            check_bad = next(c for c in rep_bad["checks"] if c["name"] == "bench_rigor_gate")
+            self.assertEqual(check_bad["status"], "FAIL")
+            self.assertIn("MISSING_UPSTREAM_STOCK_ARM", check_bad["detail"])
+
+            # Invalid JSON ledger fails closed
+            inv_path = Path(td) / "invalid.json"
+            inv_path.write_text("{not json", encoding="utf-8")
+            rep_inv = release_preflight.run_release_preflight(REPO_ROOT, tag, bench_ledger=inv_path)
+            check_inv = next(c for c in rep_inv["checks"] if c["name"] == "bench_rigor_gate")
+            self.assertEqual(check_inv["status"], "FAIL")
+            self.assertIn("INVALID_BENCH_LEDGER_JSON", check_inv["detail"])
+
+            # Passing suite against real HEAD..HEAD git diff (empty diff, 0 unexercised surfaces)
+            head_sha = subprocess.run(
+                ["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD"],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip()
+            parent_sha = subprocess.run(
+                ["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD~1"],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip()
+            good_suite = tbrg._make_clean_suite()
+            for cell in good_suite["cells"]:
+                cell["arms"]["prior_release"]["sha"] = parent_sha
+                cell["arms"]["candidate"]["sha"] = head_sha
+            good_path = Path(td) / "good_rigor.json"
+            good_path.write_text(json.dumps(good_suite), encoding="utf-8")
+            rep_good = release_preflight.run_release_preflight(REPO_ROOT, tag, bench_ledger=good_path)
+            check_good = next(c for c in rep_good["checks"] if c["name"] == "bench_rigor_gate")
+            self.assertEqual(check_good["status"], "PASS", check_good["detail"])
+
+        # require_bench_rigor=True with missing default receipt path fails closed
+        rep_req = release_preflight.run_release_preflight(REPO_ROOT, tag, require_bench_rigor=True)
+        check_req = next(c for c in rep_req["checks"] if c["name"] == "bench_rigor_gate")
+        self.assertEqual(check_req["status"], "FAIL")
+        self.assertIn("MISSING_BENCH_LEDGER", check_req["detail"])
+
+        # CLI smoke for --bench-ledger
+        with tempfile.TemporaryDirectory() as td:
+            bad_path = Path(td) / "bad_rigor.json"
+            bad_path.write_text(json.dumps(tbrg._to_two_arm(tbrg._make_clean_suite())), encoding="utf-8")
+            proc = subprocess.run(
+                [sys.executable, str(PACKAGING_DIR / "release_preflight.py"), "--tag", tag, "--bench-ledger", str(bad_path), "--json"],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 1)
+            report = json.loads(proc.stdout)
+            check_cli = next(c for c in report["checks"] if c["name"] == "bench_rigor_gate")
+            self.assertEqual(check_cli["status"], "FAIL")
+            self.assertIn("MISSING_UPSTREAM_STOCK_ARM", check_cli["detail"])
+
 
 if __name__ == "__main__":
     unittest.main()

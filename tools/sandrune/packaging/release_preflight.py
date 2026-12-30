@@ -22,10 +22,13 @@ from pathlib import Path
 from typing import Any
 
 _THIS_DIR = Path(__file__).resolve().parent
+_SANDRUNE_DIR = _THIS_DIR.parent
 _REPO_ROOT = _THIS_DIR.parents[2]
-if str(_THIS_DIR) not in sys.path:
-    sys.path.insert(0, str(_THIS_DIR))
+for _dir in (str(_THIS_DIR), str(_SANDRUNE_DIR)):
+    if _dir not in sys.path:
+        sys.path.insert(0, _dir)
 
+import bench_rigor_gate  # noqa: E402
 import prepare_release_notes  # noqa: E402
 
 _TAG_RE = re.compile(r"^v([0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?)$")
@@ -47,6 +50,8 @@ def run_release_preflight(
     check_org_runners: bool = False,
     check_secrets: bool = False,
     site_url: str | None = None,
+    bench_ledger: Path | None = None,
+    require_bench_rigor: bool = False,
 ) -> dict[str, Any]:
     m = _TAG_RE.match(tag)
     if not m:
@@ -248,6 +253,39 @@ def run_release_preflight(
         out_line = (proc.stdout.strip() or proc.stderr.strip() or f"rc={proc.returncode}").splitlines()[-1]
         _record(checks, "public_claims_gate", proc.returncode == 0, out_line)
 
+    # 9. Optional release benchmark rigor gate
+    if bench_ledger is not None or require_bench_rigor:
+        ledger_path = (
+            Path(bench_ledger)
+            if bench_ledger is not None
+            else repo_root / "docs" / "sandrune" / "receipts" / f"release_{tag}_rigor.json"
+        )
+        if not ledger_path.is_file():
+            _record(
+                checks,
+                "bench_rigor_gate",
+                False,
+                f"MISSING_BENCH_LEDGER: {ledger_path} does not exist",
+            )
+        else:
+            try:
+                suite_data = json.loads(ledger_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                _record(
+                    checks,
+                    "bench_rigor_gate",
+                    False,
+                    f"INVALID_BENCH_LEDGER_JSON: could not load {ledger_path}: {exc}",
+                )
+            else:
+                res = bench_rigor_gate.validate_suite(suite_data, mode="release", git_repo=repo_root)
+                if res["ok"]:
+                    detail = f"PASS {ledger_path.name} ({res['n_cells']} cells, 0 violations)"
+                else:
+                    codes = ", ".join(res["codes"]) if res["codes"] else "UNKNOWN"
+                    detail = f"FAIL {ledger_path.name}: {codes} ({res['n_violations']} violation(s))"
+                _record(checks, "bench_rigor_gate", bool(res["ok"]), detail)
+
     failed = [c for c in checks if c["status"] == "FAIL"]
     warnings = [c for c in checks if c["status"] == "WARN"]
     return {
@@ -269,6 +307,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--site-url", default=None, help="Optional live website URL for public-claims-gate")
     parser.add_argument("--check-org-runners", action="store_true", help="Query GitHub org runner groups via gh api")
     parser.add_argument("--check-secrets", action="store_true", help="Check HOMEBREW_TAP_TOKEN secret presence via gh")
+    parser.add_argument("--bench-ledger", type=Path, default=None, help="Path to release sandrunes.rigor_suite.v1 JSON to validate via bench_rigor_gate")
+    parser.add_argument("--require-bench-rigor", action="store_true", help="Require release bench_rigor_gate PASS (defaults to docs/sandrune/receipts/release_<tag>_rigor.json)")
     parser.add_argument("--json", action="store_true", help="Emit JSON report")
     args = parser.parse_args(argv)
 
@@ -279,6 +319,8 @@ def main(argv: list[str] | None = None) -> int:
         check_org_runners=args.check_org_runners,
         check_secrets=args.check_secrets,
         site_url=args.site_url,
+        bench_ledger=args.bench_ledger,
+        require_bench_rigor=args.require_bench_rigor,
     )
     if args.json:
         print(json.dumps(report, indent=2, sort_keys=True))
