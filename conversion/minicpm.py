@@ -338,3 +338,35 @@ class MiniCPMOCR1_0TextModel(MiniCPMV4_6TextModel):
 @ModelBase.example("openbmb/MiniCPM-OCR-1.0")
 class MiniCPMOCR1_0VisionModel(MiniCPMV4_6VisionModel):
     projector_type = gguf.VisionProjectorType.MINICPM_OCR_1_0
+
+
+@ModelBase.register("MiniCPMO")
+@ModelBase.example("openbmb/MiniCPM-o-5_5")
+class MiniCPMOTextModel(Qwen3_5TextModel):
+    model_arch = gguf.MODEL_ARCH.QWEN35MOE
+
+    def __init__(self, dir_model, ftype, fname_out, *, hparams: dict | None = None, **kwargs):
+        trust_rc = bool(kwargs.get("trust_remote_code", False))
+        if hparams is None:
+            hparams = ModelBase.load_hparams(dir_model, is_mistral_format=False, trust_remote_code=trust_rc)
+        text_config = hparams.get("text_config", {})
+        text_model_type = str(hparams.get("text_model_type") or text_config.get("model_type") or "")
+        if "moe" in text_model_type or "num_experts" in hparams or "num_experts" in text_config:
+            self.model_arch = gguf.MODEL_ARCH.QWEN35MOE
+        else:
+            self.model_arch = gguf.MODEL_ARCH.QWEN35
+        super().__init__(dir_model, ftype, fname_out, hparams=hparams, **kwargs)
+
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+        if self.hparams.get("mrope_mode") == "canvas":
+            self.gguf_writer.add_rope_section_order(gguf.RopeSectionOrder.ZYXT)
+
+    @classmethod
+    def filter_tensors(cls, item: tuple[str, Callable[[], Tensor]]) -> tuple[str, Callable[[], Tensor]] | None:
+        name, gen = item
+        if name.startswith(("apm.", "tts.", "vpm.", "resampler.", "audio_projection_layer.", "mtp", "model.merger.")):
+            return None
+        if name.startswith("llm."):
+            item = (name[4:], gen)
+        return super().filter_tensors(item)
