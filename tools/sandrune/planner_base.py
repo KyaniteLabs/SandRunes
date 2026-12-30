@@ -8,6 +8,7 @@ from collections.abc import Callable, Mapping, Sequence
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import sys
 from typing import Any
@@ -23,11 +24,14 @@ except ImportError:
 __all__ = [
     "GGML_TYPE_SPEC",
     "KV_BYTES_PER_ELEM",
+    "MAX_JSON_DEPTH",
     "atomic_write_bytes",
     "atomic_write_json",
     "atomic_write_text",
+    "check_json_nesting_depth",
     "dumps_strict_json",
     "has_control_chars",
+    "is_macos_os_root_symlink",
     "load_json_spec",
     "load_planner_catalog",
     "loads_strict_json",
@@ -116,6 +120,63 @@ def sanitize_text(value: Any, *, max_len: int = 256, fallback: str = "") -> str:
     return cleaned[:max_len] if max_len > 0 else cleaned
 
 
+MAX_JSON_DEPTH = 64
+
+_MACOS_ROOT_SYMLINK_TARGETS: dict[str, str] = {
+    "/var": "private/var",
+    "/tmp": "private/tmp",
+    "/etc": "private/etc",
+}
+
+
+def is_macos_os_root_symlink(path: str | os.PathLike[str]) -> bool:
+    """Return True only for exact macOS OS-root compatibility symlinks."""
+    if sys.platform != "darwin":
+        return False
+    p_str = os.fspath(path)
+    expected = _MACOS_ROOT_SYMLINK_TARGETS.get(p_str)
+    if expected is None:
+        return False
+    try:
+        return os.path.islink(p_str) and os.readlink(p_str).rstrip("/") == expected
+    except OSError:
+        return False
+
+
+def check_json_nesting_depth(
+    text: str,
+    *,
+    max_depth: int = MAX_JSON_DEPTH,
+    error_cls: type[Exception] = ValueError,
+) -> None:
+    """Reject JSON text whose lexical container nesting exceeds max_depth.
+
+    Python 3.15+ parses JSON iteratively in C and no longer raises RecursionError
+    on deeply nested payloads such as '[' * 50000.
+    """
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch == "[" or ch == "{":
+            depth += 1
+            if depth > max_depth:
+                raise error_cls(f"JSON nesting depth exceeds maximum of {max_depth}")
+        elif ch == "]" or ch == "}":
+            if depth > 0:
+                depth -= 1
+
+
 def reject_json_constant(token: str) -> Any:
     raise ValueError(f"non-finite JSON constant is not allowed: {token}")
 
@@ -139,6 +200,7 @@ def loads_strict_json(
         text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw
         if not isinstance(text, str):
             raise ValueError("JSON input must be str or bytes")
+        check_json_nesting_depth(text, error_cls=error_cls)
         kwargs: dict[str, Any] = {"parse_constant": reject_json_constant}
         if reject_duplicates:
             kwargs["object_pairs_hook"] = reject_duplicate_json_keys

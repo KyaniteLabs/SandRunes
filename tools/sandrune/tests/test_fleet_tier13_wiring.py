@@ -79,8 +79,11 @@ def _serving_node(name, nid, port, model, slots_total=1):
 
 
 class TestCodeModePlannerSdk(unittest.TestCase):
+    _ENV_CODE_MODE = {} if sys.platform == "linux" else {"SANDRUNE_ALLOW_UNSANDBOXED_CODE_MODE": "1"}
+
     def execute(self, code, **kwargs):
-        report = cm.execute_code(code, timeout_s=kwargs.pop("timeout_s", 25), **kwargs)
+        with mock.patch.dict(os.environ, self._ENV_CODE_MODE, clear=False):
+            report = cm.execute_code(code, timeout_s=kwargs.pop("timeout_s", 25), **kwargs)
         json.dumps(report, allow_nan=False)
         return report
 

@@ -7,7 +7,9 @@ import argparse
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 import io
 import json
+import os
 import socket
+import tempfile
 import threading
 import unittest
 from unittest import mock
@@ -188,7 +190,9 @@ class TestSandruneSplitCLI(unittest.TestCase):
 
         hr = _ts.run_cli(["split", "--help"], timeout=15)
         self.assertTrue(hr.returncode == 0 and all(f in hr.stdout for f in ("--dry-run", "--exec", "--verify-peers", "--allow-fallback", "--probe-timeout")), hr.stderr)
-        dr = _ts.run_cli(["split", "2G", "--dry-run", "--json", "--no-mdns", "--no-tailnet"], timeout=15)
+        with tempfile.TemporaryDirectory() as td:
+            clean_env = {**os.environ, "XDG_CONFIG_HOME": td}
+            dr = _ts.run_cli(["split", "2G", "--dry-run", "--json", "--no-mdns", "--no-tailnet"], timeout=15, env=clean_env)
         if dr.returncode == 0:
             pl = json.loads(dr.stdout)
             self.assertTrue(pl["schema"] == "sandrune.mesh_parallel_exec.v1" and pl["strategy"] == "local" and "llama_server_argv" in pl)
