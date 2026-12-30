@@ -7,15 +7,17 @@ static inline device char * cpy_dst_row(
         device char * dst,
         int32_t i01,
         int32_t i02,
-        int32_t i03) {
+        int32_t i03,
+        int32_t dstep = 1,
+        int32_t i00   = 0) {
     if (args.ne00 == args.ne0 && args.ne01 == args.ne1 && args.ne02 == args.ne2) {
-        return dst + i03*args.nb3 + i02*args.nb2 + i01*args.nb1;
+        return dst + i03*args.nb3 + i02*args.nb2 + i01*args.nb1 + (i00 / dstep)*args.nb0;
     }
 
     const uint64_t ne0   = (uint64_t) args.ne0;
     const uint64_t ne10  = (uint64_t) args.ne1 * ne0;
     const uint64_t ne210 = (uint64_t) args.ne2 * ne10;
-    const uint64_t n     = (((uint64_t) i03 * (uint64_t) args.ne02 + (uint64_t) i02) * (uint64_t) args.ne01 + (uint64_t) i01) * (uint64_t) args.ne00;
+    const uint64_t n     = (((uint64_t) i03 * (uint64_t) args.ne02 + (uint64_t) i02) * (uint64_t) args.ne01 + (uint64_t) i01) * (uint64_t) args.ne00 + (uint64_t) i00;
 
     if (n <= 0xffffffffULL && ne210 <= 0xffffffffULL) {
         const uint32_t n32    = (uint32_t) n;
@@ -27,7 +29,7 @@ static inline device char * cpy_dst_row(
         const uint32_t i2 = r2 < ne10u ? 0 : r2 / ne10u;
         const uint32_t r1 = r2 - i2 * ne10u;
         const uint32_t i1 = r1 / ne0u;
-        const uint32_t i0 = r1 - i1 * ne0u;
+        const uint32_t i0 = (r1 - i1 * ne0u) / (uint32_t) dstep;
         return dst + i3*args.nb3 + i2*args.nb2 + i1*args.nb1 + i0*args.nb0;
     }
 
@@ -36,9 +38,87 @@ static inline device char * cpy_dst_row(
     const uint64_t i2 = r2 / ne10;
     const uint64_t r1 = r2 - i2 * ne10;
     const uint64_t i1 = r1 / ne0;
-    const uint64_t i0 = r1 - i1 * ne0;
+    const uint64_t i0 = (r1 - i1 * ne0) / (uint64_t) dstep;
     return dst + i3*args.nb3 + i2*args.nb2 + i1*args.nb1 + i0*args.nb0;
 }
+
+// 16-byte float load that is safe for any byte alignment (packed fallback)
+static inline float4 cpy_load_f4(device const char * p) {
+    if (((size_t) p & 15) == 0) {
+        return *(device const float4 *) p;
+    }
+    return float4(*(device const packed_float4 *) p);
+}
+
+template<typename T, int N>
+static inline vec<T, N> cpy_load_vec(device const char * p) {
+    if (((size_t) p & (sizeof(vec<T, N>) - 1)) == 0) {
+        return *(device const vec<T, N> *) p;
+    }
+    vec<T, N> r;
+    for (int i = 0; i < N; ++i) {
+        r[i] = *(device const T *)(p + i*sizeof(T));
+    }
+    return r;
+}
+
+template<typename T, int N>
+static inline void cpy_store_vec(device char * p, const vec<T, N> v) {
+    if (((size_t) p & (sizeof(vec<T, N>) - 1)) == 0) {
+        *(device vec<T, N> *) p = v;
+        return;
+    }
+    for (int i = 0; i < N; ++i) {
+        *(device T *)(p + i*sizeof(T)) = v[i];
+    }
+}
+
+// vectorized variant of kernel_cpy_t_t for contiguous rows (nb00 == sizeof(T0), nb0 == sizeof(T1), ne00 % N == 0):
+// N elements per thread, chunk index fastest so consecutive threadgroups stream consecutive memory
+template<typename T0, typename T1, int N>
+kernel void kernel_cpy_t_t_vec(
+        constant ggml_metal_kargs_cpy & args,
+        device  const char * src0,
+        device        char * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    const int32_t i03 = tgpig[2];
+    const int32_t i02 = tgpig[1];
+    const int32_t nw0 = (int32_t) ((args.nk0 + ntg[0] - 1) / ntg[0]);
+    const int32_t i01 = (int32_t) (tgpig[0] / nw0)*ntg[1] + tpitg.y;
+    const int32_t iw0 = tgpig[0] % nw0;
+
+    if (i01 >= args.ne01) {
+        return;
+    }
+
+    const int32_t i00 = iw0*ntg[0] + tpitg.x;
+
+    if (i00 < args.nk0) {
+        device const char * src = src0 + i03*args.nb03 + i02*args.nb02 + i01*args.nb01 + (i00*N)*args.nb00;
+        device       char * d   = cpy_dst_row(args, dst, i01, i02, i03, 1, i00*N);
+
+        cpy_store_vec<T1, N>(d, vec<T1, N>(cpy_load_vec<T0, N>(src)));
+    }
+}
+
+typedef decltype(kernel_cpy_t_t_vec<float, float, 4>) kernel_cpy_t_vec;
+
+template [[host_name("kernel_cpy_f32_f32_vec")]]   kernel kernel_cpy_t_vec kernel_cpy_t_t_vec<float,   float,   4>;
+template [[host_name("kernel_cpy_f32_f16_vec")]]   kernel kernel_cpy_t_vec kernel_cpy_t_t_vec<float,   half,    8>;
+template [[host_name("kernel_cpy_f32_i32_vec")]]   kernel kernel_cpy_t_vec kernel_cpy_t_t_vec<float,   int32_t, 4>;
+template [[host_name("kernel_cpy_i32_f32_vec")]]   kernel kernel_cpy_t_vec kernel_cpy_t_t_vec<int32_t, float,   4>;
+template [[host_name("kernel_cpy_i32_i32_vec")]]   kernel kernel_cpy_t_vec kernel_cpy_t_t_vec<int32_t, int32_t, 4>;
+#if defined(GGML_METAL_HAS_BF16)
+template [[host_name("kernel_cpy_f32_bf16_vec")]]  kernel kernel_cpy_t_vec kernel_cpy_t_t_vec<float,   bfloat,  8>;
+#endif
+template [[host_name("kernel_cpy_f16_f32_vec")]]   kernel kernel_cpy_t_vec kernel_cpy_t_t_vec<half,    float,   4>;
+template [[host_name("kernel_cpy_f16_f16_vec")]]   kernel kernel_cpy_t_vec kernel_cpy_t_t_vec<half,    half,    8>;
+#if defined(GGML_METAL_HAS_BF16)
+template [[host_name("kernel_cpy_bf16_f32_vec")]]  kernel kernel_cpy_t_vec kernel_cpy_t_t_vec<bfloat,  float,   4>;
+template [[host_name("kernel_cpy_bf16_bf16_vec")]] kernel kernel_cpy_t_vec kernel_cpy_t_t_vec<bfloat,  bfloat,  8>;
+#endif
 
 template<typename T0, typename T1>
 kernel void kernel_cpy_t_t(
@@ -102,14 +182,7 @@ kernel void kernel_cpy_f32_q(
         return;
     }
 
-    const int64_t n = i03*args.ne02*args.ne01*args.ne00 + i02*args.ne01*args.ne00 + i01*args.ne00;
-
-    const int32_t i3 = n / (args.ne2*args.ne1*args.ne0);
-    const int32_t i2 = (n - i3*args.ne2*args.ne1*args.ne0) / (args.ne1*args.ne0);
-    const int32_t i1 = (n - i3*args.ne2*args.ne1*args.ne0 - i2*args.ne1*args.ne0) / args.ne0;
-    const int32_t i0 = (n - i3*args.ne2*args.ne1*args.ne0 - i2*args.ne1*args.ne0 - i1*args.ne0)/QK;
-
-    device block_q * dst_data = (device block_q *)(dst + i3*args.nb3 + i2*args.nb2 + i1*args.nb1 + i0*args.nb0);
+    device block_q * dst_data = (device block_q *)(cpy_dst_row(args, dst, i01, i02, i03, QK));
 
     for (int32_t i00 = iw0*ntg[0] + tpitg.x; i00 < args.nk0;) {
         device const float * src = (device const float *)(src0 + i03*args.nb03 + i02*args.nb02 + i01*args.nb01 + (i00*QK)*args.nb00);
@@ -132,6 +205,395 @@ template [[host_name("kernel_cpy_f32_q5_1")]]   kernel cpy_f_q_t kernel_cpy_f32_
 template [[host_name("kernel_cpy_f32_iq4_nl")]] kernel cpy_f_q_t kernel_cpy_f32_q<QK4_NL, block_iq4_nl, quantize_iq4_nl>;
 template [[host_name("kernel_cpy_f32_tq2_0")]]  kernel cpy_f_q_t kernel_cpy_f32_q<QK_K,   block_tq2_0,  quantize_tq2_0>;
 
+// SIMD-cooperative f32 -> QK32 block quantization (kernel_cpy_f32_q_simd)
+//
+// 8 lanes cooperate per 32-float block: lane sl owns src[4*sl .. 4*sl+3] which it loads with a
+// single 16 B access (the source is read exactly once). 4 blocks per 32-lane SIMD group. The
+// block-wide reductions are simd_shuffle_xor butterflies inside each 8-lane sub-group (masks
+// 4, 2, 1): no threadgroup memory, no barriers. Lanes 0..3 hold the low nibbles (elements 0..15),
+// lanes 4..7 the high nibbles (elements 16..31); the packed nibbles are exchanged with one
+// simd_shuffle_xor(., 4) so lanes 0..3 write qs[0..15] as four 2-byte-safe ushort2 stores while
+// lane 0 writes d (and m / qh). The arithmetic is identical to the scalar quantize_* helpers.
+
+// keep the value from the lowest sub-lane index on exact |x| ties (matches the sequential
+// j = 0..31 scan of quantize_q4_0 / quantize_q5_0)
+static inline float cpy_simd_max_first(thread float & max, const ushort sl, const ushort m) {
+    const float o  = simd_shuffle_xor(max, m);
+    const float ao = fabs(o);
+    const float a  = fabs(max);
+
+    if (ao > a || (ao == a && (sl & m))) {
+        max = o;
+    }
+
+    return max;
+}
+
+static inline float cpy_simd_min(thread float & v, const ushort m) {
+    return v = min(v, simd_shuffle_xor(v, m));
+}
+
+static inline float cpy_simd_max(thread float & v, const ushort m) {
+    return v = max(v, simd_shuffle_xor(v, m));
+}
+
+struct cpy_q4_0_simd {
+    static inline float scale(const float4 v, const ushort sl, thread float & aux) {
+#pragma METAL fp math_mode(safe)
+        float amax = 0.0f;
+        float max  = 0.0f;
+
+        // sequential scan of the 4 lane-local elements (lowest j wins ties)
+        {
+            const float x = v.x;
+            if (amax < fabs(x)) { amax = fabs(x); max = x; }
+        }
+        {
+            const float x = v.y;
+            if (amax < fabs(x)) { amax = fabs(x); max = x; }
+        }
+        {
+            const float x = v.z;
+            if (amax < fabs(x)) { amax = fabs(x); max = x; }
+        }
+        {
+            const float x = v.w;
+            if (amax < fabs(x)) { amax = fabs(x); max = x; }
+        }
+
+        max = cpy_simd_max_first(max, sl, 4);
+        max = cpy_simd_max_first(max, sl, 2);
+        max = cpy_simd_max_first(max, sl, 1);
+
+        aux = 0.0f;
+
+        return max / -8;
+    }
+
+    static inline uint pack(const float4 v, const float id, const thread float & aux) {
+#pragma METAL fp math_mode(safe)
+        const uint8_t xi0 = MIN(15, (int8_t)(v.x*id + 8.5f));
+        const uint8_t xi1 = MIN(15, (int8_t)(v.y*id + 8.5f));
+        const uint8_t xi2 = MIN(15, (int8_t)(v.z*id + 8.5f));
+        const uint8_t xi3 = MIN(15, (int8_t)(v.w*id + 8.5f));
+
+        return (uint) xi0 | ((uint) xi1 << 8) | ((uint) xi2 << 16) | ((uint) xi3 << 24);
+    }
+
+    static inline void store(device block_q4_0 * dst, const ushort sl, const float d, const thread float & aux,
+                             const uint nib, const bool active) {
+        const uint hi = simd_shuffle_xor(nib, 4);
+
+        if (!active || sl >= 4) {
+            return;
+        }
+
+        const uint qs = (nib & 0x0F0F0F0Fu) | ((hi & 0x0F0F0F0Fu) << 4);
+
+        *((device packed_ushort2 *)(dst->qs + 4*sl)) = packed_ushort2(ushort2(qs & 0xFFFFu, qs >> 16));
+
+        if (sl == 0) {
+            dst->d = d;
+        }
+    }
+};
+
+struct cpy_q4_1_simd {
+    static inline float scale(const float4 v, const ushort sl, thread float & minv) {
+#pragma METAL fp math_mode(safe)
+        float mn = min(min(v.x, v.y), min(v.z, v.w));
+        float mx = max(max(v.x, v.y), max(v.z, v.w));
+
+        mn = cpy_simd_min(mn, 4);
+        mn = cpy_simd_min(mn, 2);
+        mn = cpy_simd_min(mn, 1);
+
+        mx = cpy_simd_max(mx, 4);
+        mx = cpy_simd_max(mx, 2);
+        mx = cpy_simd_max(mx, 1);
+
+        minv = mn;
+
+        return (mx - mn) / ((1 << 4) - 1);
+    }
+
+    static inline uint pack(const float4 v, const float id, const thread float & minv) {
+#pragma METAL fp math_mode(safe)
+        const float x0 = (v.x - minv)*id;
+        const float x1 = (v.y - minv)*id;
+        const float x2 = (v.z - minv)*id;
+        const float x3 = (v.w - minv)*id;
+
+        const uint8_t xi0 = MIN(15, (int8_t)(x0 + 0.5f));
+        const uint8_t xi1 = MIN(15, (int8_t)(x1 + 0.5f));
+        const uint8_t xi2 = MIN(15, (int8_t)(x2 + 0.5f));
+        const uint8_t xi3 = MIN(15, (int8_t)(x3 + 0.5f));
+
+        return (uint) xi0 | ((uint) xi1 << 8) | ((uint) xi2 << 16) | ((uint) xi3 << 24);
+    }
+
+    static inline void store(device block_q4_1 * dst, const ushort sl, const float d, const thread float & minv,
+                             const uint nib, const bool active) {
+        const uint hi = simd_shuffle_xor(nib, 4);
+
+        if (!active || sl >= 4) {
+            return;
+        }
+
+        const uint qs = (nib & 0x0F0F0F0Fu) | ((hi & 0x0F0F0F0Fu) << 4);
+
+        *((device packed_ushort2 *)(dst->qs + 4*sl)) = packed_ushort2(ushort2(qs & 0xFFFFu, qs >> 16));
+
+        if (sl == 0) {
+            dst->d = d;
+            dst->m = minv;
+        }
+    }
+};
+
+struct cpy_q5_0_simd {
+    static inline float scale(const float4 v, const ushort sl, thread float & aux) {
+#pragma METAL fp math_mode(safe)
+        float amax = 0.0f;
+        float max  = 0.0f;
+
+        {
+            const float x = v.x;
+            if (amax < fabs(x)) { amax = fabs(x); max = x; }
+        }
+        {
+            const float x = v.y;
+            if (amax < fabs(x)) { amax = fabs(x); max = x; }
+        }
+        {
+            const float x = v.z;
+            if (amax < fabs(x)) { amax = fabs(x); max = x; }
+        }
+        {
+            const float x = v.w;
+            if (amax < fabs(x)) { amax = fabs(x); max = x; }
+        }
+
+        max = cpy_simd_max_first(max, sl, 4);
+        max = cpy_simd_max_first(max, sl, 2);
+        max = cpy_simd_max_first(max, sl, 1);
+
+        aux = 0.0f;
+
+        return max / -16;
+    }
+
+    static inline uint pack(const float4 v, const float id, const thread float & aux) {
+#pragma METAL fp math_mode(safe)
+        const uint8_t xi0 = MIN(31, (int8_t)(v.x*id + 16.5f));
+        const uint8_t xi1 = MIN(31, (int8_t)(v.y*id + 16.5f));
+        const uint8_t xi2 = MIN(31, (int8_t)(v.z*id + 16.5f));
+        const uint8_t xi3 = MIN(31, (int8_t)(v.w*id + 16.5f));
+
+        return (uint) xi0 | ((uint) xi1 << 8) | ((uint) xi2 << 16) | ((uint) xi3 << 24);
+    }
+
+    static inline void store(device block_q5_0 * dst, const ushort sl, const float d, const thread float & aux,
+                             const uint nib, const bool active) {
+        const uint hi = simd_shuffle_xor(nib, 4);
+
+        // qh bit 4*sl + k = bit 4 of the k-th lane-local quant
+        uint qh = ((nib >>  4) & 1u) | (((nib >> 12) & 1u) << 1) | (((nib >> 20) & 1u) << 2) | (((nib >> 28) & 1u) << 3);
+        qh <<= 4*sl;
+        qh |= simd_shuffle_xor(qh, 4);
+        qh |= simd_shuffle_xor(qh, 2);
+        qh |= simd_shuffle_xor(qh, 1);
+
+        if (!active) {
+            return;
+        }
+
+        if (sl < 4) {
+            const uint qs = (nib & 0x0F0F0F0Fu) | ((hi & 0x0F0F0F0Fu) << 4);
+
+            *((device packed_ushort2 *)(dst->qs + 4*sl)) = packed_ushort2(ushort2(qs & 0xFFFFu, qs >> 16));
+        }
+
+        if (sl == 0) {
+            dst->d = d;
+
+            *((device packed_ushort2 *)(dst->qh)) = packed_ushort2(ushort2(qh & 0xFFFFu, qh >> 16));
+        }
+    }
+};
+
+struct cpy_q5_1_simd {
+    static inline float scale(const float4 v, const ushort sl, thread float & minv) {
+#pragma METAL fp math_mode(safe)
+        float mn = min(min(v.x, v.y), min(v.z, v.w));
+        float mx = max(max(v.x, v.y), max(v.z, v.w));
+
+        mn = cpy_simd_min(mn, 4);
+        mn = cpy_simd_min(mn, 2);
+        mn = cpy_simd_min(mn, 1);
+
+        mx = cpy_simd_max(mx, 4);
+        mx = cpy_simd_max(mx, 2);
+        mx = cpy_simd_max(mx, 1);
+
+        minv = mn;
+
+        return (mx - mn) / 31;
+    }
+
+    static inline uint pack(const float4 v, const float id, const thread float & minv) {
+#pragma METAL fp math_mode(safe)
+        const float x0 = (v.x - minv)*id;
+        const float x1 = (v.y - minv)*id;
+        const float x2 = (v.z - minv)*id;
+        const float x3 = (v.w - minv)*id;
+
+        const uint8_t xi0 = (uint8_t)(x0 + 0.5f);
+        const uint8_t xi1 = (uint8_t)(x1 + 0.5f);
+        const uint8_t xi2 = (uint8_t)(x2 + 0.5f);
+        const uint8_t xi3 = (uint8_t)(x3 + 0.5f);
+
+        return (uint) xi0 | ((uint) xi1 << 8) | ((uint) xi2 << 16) | ((uint) xi3 << 24);
+    }
+
+    static inline void store(device block_q5_1 * dst, const ushort sl, const float d, const thread float & minv,
+                             const uint nib, const bool active) {
+        const uint hi = simd_shuffle_xor(nib, 4);
+
+        uint qh = ((nib >>  4) & 1u) | (((nib >> 12) & 1u) << 1) | (((nib >> 20) & 1u) << 2) | (((nib >> 28) & 1u) << 3);
+        qh <<= 4*sl;
+        qh |= simd_shuffle_xor(qh, 4);
+        qh |= simd_shuffle_xor(qh, 2);
+        qh |= simd_shuffle_xor(qh, 1);
+
+        if (!active) {
+            return;
+        }
+
+        if (sl < 4) {
+            const uint qs = (nib & 0x0F0F0F0Fu) | ((hi & 0x0F0F0F0Fu) << 4);
+
+            *((device packed_ushort2 *)(dst->qs + 4*sl)) = packed_ushort2(ushort2(qs & 0xFFFFu, qs >> 16));
+        }
+
+        if (sl == 0) {
+            dst->d = d;
+            dst->m = minv;
+
+            *((device packed_ushort2 *)(dst->qh)) = packed_ushort2(ushort2(qh & 0xFFFFu, qh >> 16));
+        }
+    }
+};
+
+struct cpy_q8_0_simd {
+    static inline float scale(const float4 v, const ushort sl, thread float & aux) {
+#pragma METAL fp math_mode(safe)
+        float amax = MAX(MAX(fabs(v.x), fabs(v.y)), MAX(fabs(v.z), fabs(v.w)));
+
+        amax = cpy_simd_max(amax, 4);
+        amax = cpy_simd_max(amax, 2);
+        amax = cpy_simd_max(amax, 1);
+
+        aux = 0.0f;
+
+        return amax / ((1 << 7) - 1);
+    }
+
+    static inline uint pack(const float4 v, const float id, const thread float & aux) {
+#pragma METAL fp math_mode(safe)
+        const int8_t q0 = round(v.x*id);
+        const int8_t q1 = round(v.y*id);
+        const int8_t q2 = round(v.z*id);
+        const int8_t q3 = round(v.w*id);
+
+        return (uint) (uint8_t) q0 | ((uint) (uint8_t) q1 << 8) | ((uint) (uint8_t) q2 << 16) | ((uint) (uint8_t) q3 << 24);
+    }
+
+    static inline void store(device block_q8_0 * dst, const ushort sl, const float d, const thread float & aux,
+                             const uint nib, const bool active) {
+        if (!active) {
+            return;
+        }
+
+        // each lane owns qs[4*sl .. 4*sl+3]
+        *((device packed_ushort2 *)(dst->qs + 4*sl)) = packed_ushort2(ushort2(nib & 0xFFFFu, nib >> 16));
+
+        if (sl == 0) {
+            dst->d = d;
+        }
+    }
+};
+
+// args.nk0 = blocks per source row (ne00 / 32). Blocks are assigned flat within each (i02, i03)
+// plane so that consecutive threadgroups always stream consecutive memory for contiguous sources.
+// Each 8-lane sub-group quantizes BPL consecutive blocks (independent chains -> latency hiding).
+template<typename block_q, typename policy, int BPL>
+kernel void kernel_cpy_f32_q_simd(
+        constant ggml_metal_kargs_cpy & args,
+        device  const char * src0,
+        device        char * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort  tiitg[[thread_index_in_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    const int32_t i03 = tgpig[2];
+    const int32_t i02 = tgpig[1];
+
+    const uint   nk0  = (uint) args.nk0;
+    const uint   nfb  = nk0*(uint) args.ne01;
+    const uint   fb0  = (tgpig[0]*(ntg[0]/8) + tiitg/8)*BPL;
+    const ushort sl   = tiisg & 7;
+
+    const uint   i010 = fb0 < nfb ? fb0 / nk0 : 0;
+    const uint   blk0 = fb0 < nfb ? fb0 - i010*nk0 : 0;
+
+    device const char * src_pl = src0 + i03*args.nb03 + i02*args.nb02;
+
+    float4  v[BPL];
+    uint    blk[BPL];
+    int32_t i01[BPL];
+    bool    act[BPL];
+
+    for (int b = 0; b < BPL; ++b) {
+        if (b == 0) {
+            i01[b] = i010;
+            blk[b] = blk0;
+        } else {
+            const bool next_row = blk[b-1] + 1 >= nk0;
+            i01[b] = next_row ? i01[b-1] + 1 : i01[b-1];
+            blk[b] = next_row ? 0 : blk[b-1] + 1;
+        }
+
+        act[b] = fb0 + b < nfb;
+        v[b]   = 0.0f;
+
+        if (act[b]) {
+            v[b] = cpy_load_f4(src_pl + i01[b]*args.nb01 + blk[b]*32*args.nb00 + 4*sl*args.nb00);
+        }
+    }
+
+    for (int b = 0; b < BPL; ++b) {
+        thread float aux = 0.0f;
+        const float d   = policy::scale(v[b], sl, aux);
+        const float id  = d ? 1.0f/d : 0.0f;
+        const uint  nib = policy::pack(v[b], id, aux);
+
+        device block_q * dst_blk = act[b]
+            ? (device block_q *) cpy_dst_row(args, dst, i01[b], i02, i03, 32, (int32_t) (blk[b]*32))
+            : nullptr;
+
+        policy::store(dst_blk, sl, d, aux, nib, act[b]);
+    }
+}
+
+typedef decltype(kernel_cpy_f32_q_simd<block_q8_0, cpy_q8_0_simd, 4>) cpy_f_q_simd_t;
+
+template [[host_name("kernel_cpy_f32_q8_0_simd")]] kernel cpy_f_q_simd_t kernel_cpy_f32_q_simd<block_q8_0, cpy_q8_0_simd, 4>;
+template [[host_name("kernel_cpy_f32_q4_0_simd")]] kernel cpy_f_q_simd_t kernel_cpy_f32_q_simd<block_q4_0, cpy_q4_0_simd, 4>;
+template [[host_name("kernel_cpy_f32_q4_1_simd")]] kernel cpy_f_q_simd_t kernel_cpy_f32_q_simd<block_q4_1, cpy_q4_1_simd, 4>;
+template [[host_name("kernel_cpy_f32_q5_0_simd")]] kernel cpy_f_q_simd_t kernel_cpy_f32_q_simd<block_q5_0, cpy_q5_0_simd, 4>;
+template [[host_name("kernel_cpy_f32_q5_1_simd")]] kernel cpy_f_q_simd_t kernel_cpy_f32_q_simd<block_q5_1, cpy_q5_1_simd, 4>;
+
 template<typename T4x4, typename block_q, short nl, void (*dequantize_func)(device const block_q *, short, thread T4x4 &)>
 kernel void kernel_cpy_q_f32(
         constant ggml_metal_kargs_cpy & args,
@@ -149,15 +611,8 @@ kernel void kernel_cpy_q_f32(
         return;
     }
 
-    const int64_t n = i03*args.ne02*args.ne01*args.ne00 + i02*args.ne01*args.ne00 + i01*args.ne00;
-
-    const int32_t i3 = n/(args.ne2*args.ne1*args.ne0);
-    const int32_t i2 = (n - i3*args.ne2*args.ne1*args.ne0)/(args.ne1*args.ne0);
-    const int32_t i1 = (n - i3*args.ne2*args.ne1*args.ne0 - i2*args.ne1*args.ne0)/args.ne0;
-    const int32_t i0 = (n - i3*args.ne2*args.ne1*args.ne0 - i2*args.ne1*args.ne0 - i1*args.ne0);
-
     device const block_q * src_data = (device const block_q *)(src0 + i03*args.nb03 + i02*args.nb02 + i01*args.nb01);
-    device       T4x4    * dst_data = (device       T4x4    *)(dst  +  i3*args.nb3  +  i2*args.nb2  +  i1*args.nb1 + i0*args.nb0);
+    device       T4x4    * dst_data = (device       T4x4    *)cpy_dst_row(args, dst, i01, i02, i03);
 
     for (int32_t i00 = iw0*ntg[0] + tpitg.x; i00 < args.nk0;) {
         T4x4 temp;

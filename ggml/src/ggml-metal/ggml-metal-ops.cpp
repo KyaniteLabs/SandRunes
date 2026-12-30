@@ -2487,35 +2487,45 @@ int ggml_metal_op_cpy(ggml_metal_op_t ctx, int idx) {
     GGML_TENSOR_LOCALS( int32_t, ne,  op,         ne);
     GGML_TENSOR_LOCALS(uint64_t, nb,  op,         nb);
 
-    auto pipeline = ggml_metal_library_get_pipeline_cpy(lib, op->src[0]->type, op->type);
+    const ggml_type tsrc = op->src[0]->type;
+    const ggml_type tdst = op->type;
 
-    GGML_ASSERT(ne00 % ggml_blck_size(op->src[0]->type) == 0);
+    GGML_ASSERT(ne00 % ggml_blck_size(tsrc) == 0);
+
+    // both tensors are contiguous along i0 (required by the vectorized kernels)
+    const bool contig_i0 = nb00 == ggml_type_size(tsrc) && nb0 == ggml_type_size(tdst);
+
+    // SIMD-cooperative f32 -> QK32 quantization: 8 lanes per block, one 16 B load per lane
+    const bool q_simd = contig_i0 && tsrc == GGML_TYPE_F32 && ne00 % 32 == 0 &&
+        (tdst == GGML_TYPE_Q4_0 || tdst == GGML_TYPE_Q4_1 || tdst == GGML_TYPE_Q5_0 ||
+         tdst == GGML_TYPE_Q5_1 || tdst == GGML_TYPE_Q8_0);
+
+    // vectorized copy for the 16/32-bit scalar types: nv elements per thread
+    const bool is_cpy_f =
+        (tsrc == GGML_TYPE_F32 || tsrc == GGML_TYPE_F16 || tsrc == GGML_TYPE_I32 || tsrc == GGML_TYPE_BF16) &&
+        (tdst == GGML_TYPE_F32 || tdst == GGML_TYPE_F16 || tdst == GGML_TYPE_I32 || tdst == GGML_TYPE_BF16);
+    const int  nv     = (ggml_type_size(tdst) == 2) ? 8 : 4;
+    const bool t_vec  = !q_simd && contig_i0 && is_cpy_f && ne00 % nv == 0 && (ne0 % nv == 0 || ggml_is_contiguous(op));
+
+    ggml_metal_pipeline_with_params pipeline;
+    if (q_simd) {
+        pipeline = ggml_metal_library_get_pipeline_cpy_simd(lib, tdst);
+    } else if (t_vec) {
+        pipeline = ggml_metal_library_get_pipeline_cpy_vec(lib, tsrc, tdst);
+    } else {
+        pipeline = ggml_metal_library_get_pipeline_cpy(lib, tsrc, tdst);
+    }
 
     int64_t nk0 = ne00;
-    if (ggml_is_quantized(op->src[0]->type)) {
+    if (q_simd) {
+        nk0 = ne00/32;
+    } else if (ggml_is_quantized(tsrc)) {
         nk0 = ne00/16;
-    } else if (ggml_is_quantized(op->type)) {
-        nk0 = ne00/ggml_blck_size(op->type);
+    } else if (ggml_is_quantized(tdst)) {
+        nk0 = ne00/ggml_blck_size(tdst);
+    } else if (t_vec) {
+        nk0 = ne00/nv;
     }
-
-    int nth = std::min<int>(nk0*ne01, 256);
-
-    // when rows are small, we can batch them together in a single threadgroup
-    int nrptg = 1;
-
-    // TODO: relax this constraint in the future
-    if (ggml_blck_size(op->src[0]->type) == 1 && ggml_blck_size(op->type) == 1) {
-        if (nth > nk0) {
-            nrptg = (nth + nk0 - 1)/nk0;
-            nth   = nk0;
-
-            if (nrptg*nth > 256) {
-                nrptg--;
-            }
-        }
-    }
-
-    nth = std::min<int>(nth, nk0);
 
     ggml_metal_kargs_cpy args = {
         /*.nk0  =*/ nk0,
@@ -2537,12 +2547,45 @@ int ggml_metal_op_cpy(ggml_metal_op_t ctx, int idx) {
         /*.nb3  =*/ nb3,
     };
 
-    const int nw0 = nrptg == 1 ? (nk0 + nth - 1)/nth : 1;
-
     ggml_metal_encoder_set_pipeline(enc, pipeline);
     ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         2);
+
+    if (q_simd) {
+        // flat block assignment within each (i02, i03) plane: 8 lanes per block, 4 blocks per SIMD group,
+        // 4 blocks per sub-group (see kernel_cpy_f32_q_simd), 32..512 threads per threadgroup
+        // (bpg blocks per threadgroup, nw0 threadgroups per plane)
+        constexpr int64_t bpl  = 4;
+        const int64_t nfb  = nk0*ne01;
+        const int     nthq = 32*std::min<int64_t>(std::max<int64_t>((nfb + 4*bpl - 1)/(4*bpl), 1), 16);
+        const int64_t bpg  = (nthq/8)*bpl;
+
+        ggml_metal_encoder_dispatch_threadgroups(enc, (nfb + bpg - 1)/bpg, ne02, ne03, nthq, 1, 1);
+
+        return 1;
+    }
+
+    // vectorized copies saturate with large threadgroups (1024 threads x 16 B = 16 KiB per threadgroup)
+    const int nth_max = t_vec ? 1024 : 256;
+
+    int nth = (int) std::min<int64_t>(nk0*ne01, nth_max);
+
+    // when rows are small, we can batch them together in a single threadgroup
+    int nrptg = 1;
+
+    if (nth > nk0) {
+        nrptg = (nth + nk0 - 1)/nk0;
+        nth   = (int) nk0;
+
+        if (nrptg*nth > nth_max) {
+            nrptg--;
+        }
+    }
+
+    nth = (int) std::min<int64_t>(nth, nk0);
+
+    const int nw0 = nrptg == 1 ? (nk0 + nth - 1)/nth : 1;
 
     ggml_metal_encoder_dispatch_threadgroups(enc, nw0*(ne01 + nrptg - 1)/nrptg, ne02, ne03, nth, nrptg, 1);
 

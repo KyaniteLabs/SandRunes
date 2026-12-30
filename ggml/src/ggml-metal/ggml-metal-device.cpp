@@ -98,6 +98,38 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_cpy(ggml_metal_l
     return res;
 }
 
+// SIMD-cooperative f32 -> QK32 quantizing copy (kernel_cpy_f32_<tdst>_simd), contiguous f32 rows only
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_cpy_simd(ggml_metal_library_t lib, ggml_type tdst) {
+    char base[256];
+    char name[256];
+
+    snprintf(base, 256, "kernel_cpy_f32_%s_simd", ggml_type_name(tdst));
+    snprintf(name, 256, "%s", base);
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, base, name, nullptr);
+    }
+
+    return res;
+}
+
+// vectorized float copy (kernel_cpy_<tsrc>_<tdst>_vec), contiguous rows only
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_cpy_vec(ggml_metal_library_t lib, ggml_type tsrc, ggml_type tdst) {
+    char base[256];
+    char name[256];
+
+    snprintf(base, 256, "kernel_cpy_%s_%s_vec", ggml_type_name(tsrc), ggml_type_name(tdst));
+    snprintf(name, 256, "%s", base);
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, base, name, nullptr);
+    }
+
+    return res;
+}
+
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mat_scale(ggml_metal_library_t lib) {
     const char * name = "kernel_mul_mat_scale";
 
