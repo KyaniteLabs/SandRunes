@@ -1497,3 +1497,92 @@ class TestSelectiveD4Rescue(unittest.TestCase):
         bad3 = copy.deepcopy(niah)
         bad3["schedules"]["uniform_geom_equil_d4_2b"]["needle_top1_critical"] = 10
         self.assertFalse(selective_d4_quality_gate(bad3)["checks"]["uniform_d4_2b_collapsed"])
+
+
+class TestModelSpecs2026FrontierAnchors(unittest.TestCase):
+    """MODEL_SPECS / CLI defaults anchor on the 2026 frontier targets; the retired 2025 Qwen3-4B weights stay only as the legacy fixture."""
+
+    def test_model_specs_anchor_on_2026_targets_with_legacy_qwen3_fixture(self) -> None:
+        from m3_geom_kv.eval_m3 import MODEL_SPECS
+
+        expected_hf = {
+            "lfm3": "LiquidAI/LFM3-1.7B",
+            "dory2_4b": "nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16",
+            "gemma4_e4b": "google/gemma-4-e4b-it",
+            "gemma4_12b": "google/gemma-4-12B-it",
+            "selfforge_12b": "joshuaswarren/SelfForge-12B-Dense",
+            "qwen38_27b": "Qwen/Qwen3.8-27B",
+            "gemma4_31b": "google/gemma-4-31B-it",
+            "selfforge_30b": "joshuaswarren/SelfForge-30B-Dense",
+            "qwen35_4b": "Qwen/Qwen3.5-4B",
+            "qwen4_35b_a3b": "Qwen/Qwen4-35B-A3B",
+            "minicpm_o_5_5": "openbmb/MiniCPM-o-5_5",
+            "qwen3": "Qwen/Qwen3-4B",
+        }
+        self.assertEqual({k: v["hf_id"] for k, v in MODEL_SPECS.items()}, expected_hf)
+        # Only Dory 2.0-4B is looped; every other spec is a single run.
+        self.assertEqual([k for k, v in MODEL_SPECS.items() if v.get("num_loops")], ["dory2_4b"])
+        for key, spec in MODEL_SPECS.items():
+            self.assertTrue(spec["seq_lens_diag"] and spec["seq_lens_wide"], key)
+            self.assertIsInstance(spec["trust_remote_code"], bool, key)
+        # The legacy qwen3 fixture keeps the exact 2025 spec the offline sensitivity_map_qwen3.json tests were built on.
+        self.assertEqual(MODEL_SPECS["qwen3"], {"hf_id": "Qwen/Qwen3-4B", "trust_remote_code": False, "seq_lens_diag": (4096,), "seq_lens_wide": (4096, 8192)})
+
+    def test_dory2_loop_sweep_runs_every_num_loops(self) -> None:
+        from m3_geom_kv.eval_m3 import MODEL_SPECS, audit_run_completion, effective_layer_count, expand_model_runs, loop_run_key
+
+        dory = MODEL_SPECS["dory2_4b"]
+        self.assertEqual(dory["num_loops"], (1, 2, 3, 4))
+        self.assertEqual((dory["n_input_layers"], dory["n_recurrent_layers"], dory["n_output_layers"]), (14, 24, 14))
+        # 14 input + 24 recurrent x L + 14 output -> 52 / 76 / 100 / 124 effective layers.
+        self.assertEqual([effective_layer_count(dory, L) for L in dory["num_loops"]], [52, 76, 100, 124])
+        self.assertEqual([loop_run_key("dory2_4b", L) for L in dory["num_loops"]], [f"dory2_4b_loops{L}" for L in (1, 2, 3, 4)])
+        self.assertEqual(
+            expand_model_runs(["lfm3", "dory2_4b", "gemma4_e4b"]),
+            [("lfm3", "lfm3", None)] + [(f"dory2_4b_loops{L}", "dory2_4b", L) for L in (1, 2, 3, 4)] + [("gemma4_e4b", "gemma4_e4b", None)],
+        )
+        # The completion audit is per loop amount: a missing loop run fails closed exactly like a missing model.
+        run_keys = [rk for rk, _, _ in expand_model_runs(["dory2_4b"])]
+        ok, audit = audit_run_completion({rk: {} for rk in run_keys[:3]}, run_keys, expected_windows_per_stratum=0)
+        self.assertFalse(ok)
+        self.assertEqual(audit["issues"], ["missing_models=['dory2_4b_loops4']"])
+        ok_full, audit_full = audit_run_completion({rk: {} for rk in run_keys}, run_keys, expected_windows_per_stratum=0)
+        self.assertTrue(ok_full, audit_full)
+
+    def test_loop_overridden_config_sets_n_recurrent_loops_and_fails_closed_above_max(self) -> None:
+        from unittest.mock import patch
+
+        import m3_geom_kv.eval_m3 as eval_m3
+
+        class _FakeCfg:
+            loop_conditioning_max_loops = 4
+
+            def __init__(self, **kw: object) -> None:
+                self.__dict__.update(kw)
+
+        calls: list[tuple[str, bool, dict]] = []
+
+        def _fake_from_pretrained(hf_id: str, trust_remote_code: bool = False, **kw: object) -> _FakeCfg:
+            calls.append((hf_id, trust_remote_code, kw))
+            return _FakeCfg(**kw)
+
+        hf_id = "nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16"
+        with patch.object(eval_m3.AutoConfig, "from_pretrained", _fake_from_pretrained):
+            cfg = eval_m3.loop_overridden_config(hf_id, trust_remote_code=True, num_loops=4)
+            self.assertEqual(cfg.n_recurrent_loops, 4)
+            self.assertEqual(calls, [(hf_id, True, {"n_recurrent_loops": 4})])
+            with self.assertRaises(ValueError):
+                eval_m3.loop_overridden_config(hf_id, trust_remote_code=True, num_loops=5)
+
+    def test_cli_default_models_name_2026_targets_only(self) -> None:
+        from m3_geom_kv.eval_m3 import DEFAULT_MODELS, MODEL_SPECS, _build_parser, main
+
+        parsed = _build_parser().parse_args([])
+        default_keys = [k.strip().lower() for k in parsed.models.split(",") if k.strip()]
+        self.assertEqual(parsed.models, DEFAULT_MODELS)
+        self.assertEqual(default_keys, ["dory2_4b", "gemma4_e4b", "selfforge_12b", "lfm3"])
+        self.assertTrue(all(k in MODEL_SPECS for k in default_keys))
+        self.assertNotIn("qwen3", default_keys)
+        # An unregistered key still fails closed before any weights are loaded.
+        with self.assertRaises(ValueError):
+            main(["--models", "qwen3_4b_retired"])

@@ -3,8 +3,8 @@
 Two geometric KV lines were killed in M3 Phase 1/2 only as *uniform* global knobs or as a 1-bit unstructured QJL
 residual (classic Type II defects, not Type I physics walls):
 
-  1. `geom_equil_d4_2b` collapsed Qwen3-4B 8K NIAH (3/10, Track 2B) when forced onto *every* Key layer, although the
-     4D D4 lattice code has strictly lower S^127 distortion than iso-bpb scalar `SPH2_KV` (34 B / 2.125 bpb).
+  1. `geom_equil_d4_2b` collapsed the legacy Qwen3-4B 8K NIAH (3/10, Track 2B) when forced onto *every* Key layer,
+     although the 4D D4 lattice code has strictly lower S^127 distortion than iso-bpb scalar `SPH2_KV` (34 B / 2.125 bpb).
      `selective_sens_safe_iq4_d4_2b` keeps the measured safe=false components at Equil-IQ4_NL and routes only
      safe=true slices to D4-2b.
   2. `turbo_prod` (dense O(D^2) 1-bit Gaussian QJL residual) injected logit variance and 32,768 extra Pi@Q FMAs per
@@ -13,12 +13,18 @@ residual (classic Type II defects, not Type I physics walls):
 
 This module is deterministic (seeded CPU torch) and provides:
   * synthetic outlier-heavy KV tensors whose per-layer channel RMS max/min ratios and kurtosis match the measured
-    Qwen3-4B `wide_v1_qwen3` calibration summary, with reciprocal Q/K channel profiles and `CalibrationCollector`
+    legacy Qwen3-4B `wide_v1_qwen3` calibration summary, with reciprocal Q/K channel profiles and `CalibrationCollector`
     equilibration scales (`D_K = (E[K^2]/E[Q^2])^{1/4}`, GM-normalised, clamped to [0.1, 10]);
   * deterministic `<q, k_hat>` RMSE / cosine / softmax attention-KL metrics for codec comparisons;
   * a simulated multi-layer needle-in-a-haystack retrieval chain (36 layers, GQA heads, measured sensitivity map)
     with a fail-closed quality gate / early-abort gauge for the selective D4 rescue;
   * a CLI that writes the full quantitative tables as strict-ASCII JSON (`allow_nan=False`).
+
+Next gate: the embedded Qwen3-4B profile is the retired 2025 fixture that keeps these proofs deterministic. The real
+8K NIAH/MCQ task gate on the selective arm must be re-run on the current 2026 frontier dense/hybrid targets
+(`eval_m3.MODEL_SPECS`: `dory2_4b` = Dory 2.0-4B swept over `num_loops=1..4`, `gemma4_e4b` = Gemma-4-E4B,
+`selfforge_12b` = SelfForge-12B-Dense-Gen8.2, `lfm3` = LFM3-1.7B) before any D4 C++/GLSL work; the measured-profile
+loaders below stay pinned to the legacy `wide_v1_qwen3` receipts until those runs land.
 
 Run: `PYTHONPATH=tools/sandrune python3 -m m3_geom_kv.law23_rescue --out rescue_results.json`
 """
@@ -58,7 +64,7 @@ TIER_CODEC_NAMES: dict[str, str] = {
 }
 TIER_BYTES: dict[str, float] = {**{tier: bytes_kv[0] for tier, bytes_kv in SELECTIVE_D4_TIER_BYTES.items()}, "sph2": 34.0, "identity": 256.0}
 
-# Measured Qwen3-4B calibration (tools/sandrune/m3_geom_kv/results/wide_v1_qwen3/wide_results.json,
+# Legacy 2025 fixture: measured Qwen3-4B calibration (tools/sandrune/m3_geom_kv/results/wide_v1_qwen3/wide_results.json,
 # models.qwen3.calibration_summary.layers): (layer_idx, k_channel_rms_ratio_max_min, k_kurtosis_mean,
 # v_channel_rms_ratio_max_min, v_kurtosis_mean). Embedded so the proofs stay deterministic when results are absent.
 QWEN3_CALIB_PROFILE: tuple[tuple[int, float, float, float, float], ...] = (
@@ -75,7 +81,7 @@ QWEN3_CALIB_PROFILE: tuple[tuple[int, float, float, float, float], ...] = (
     (30, 20.83, 3.035, 3.32, 3.951), (31, 200.07, 3.178, 2.40, 4.247), (32, 20.16, 2.938, 2.34, 4.275),
     (33, 17.85, 3.333, 2.43, 4.721), (34, 19.03, 2.958, 3.75, 4.241), (35, 93.80, 2.894, 3.00, 4.473),
 )
-# Measured Qwen3-4B sensitivity map (results/wide_v1/sensitivity_map_qwen3.json): (layer_idx, delta_kld_k, delta_kld_v).
+# Legacy 2025 fixture: measured Qwen3-4B sensitivity map (results/wide_v1/sensitivity_map_qwen3.json): (layer_idx, delta_kld_k, delta_kld_v).
 # Threshold 0.012493 nats -> 18 unsafe Key components, 0 unsafe Value components.
 QWEN3_DELTA_KLD: tuple[tuple[int, float, float], ...] = (
     (0, 1.113503, 0.006145), (1, 0.024724, 0.002244), (2, 0.006400, 0.002301), (3, 0.013444, 0.002011),
@@ -112,7 +118,7 @@ class MeasuredQwen3:
 
 
 def load_measured_qwen3(results_dir: Path | None = None) -> MeasuredQwen3:
-    """Measured Qwen3-4B per-layer calibration, delta-KLD sensitivity and safe map (embedded fallback when results are absent)."""
+    """Measured legacy Qwen3-4B (2025 fixture) per-layer calibration, delta-KLD sensitivity and safe map (embedded fallback when results are absent)."""
     profile_rows: tuple[tuple[int, float, float, float, float], ...] = QWEN3_CALIB_PROFILE
     delta_rows: tuple[tuple[int, float, float], ...] = QWEN3_DELTA_KLD
     threshold = QWEN3_SAFETY_THRESHOLD

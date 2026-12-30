@@ -281,6 +281,54 @@ class TestQuantParetoRunner(unittest.TestCase):
         gate_res = rc.evaluate_quality_gate("qwen3_4b", kld=0.02, ppl_delta_pct=0.5, niah=0.96, registry=built)
         self.assertEqual(gate_res["verdict"], "PASS")
 
+    def test_2026_frontier_quality_tracks_with_legacy_qwen3_4b_fixture(self) -> None:
+        # First-class 2026 frontier tracks (kld_max, niah_min, ppl_delta_pct_max) are registered alongside the retired 2025 fixture.
+        expected_tracks = {
+            "qwen35_4b": (0.04, 0.92, 1.0), "dory2_4b": (0.04, 0.92, 1.0), "qwen4": (0.04, 0.92, 1.0),
+            "gemma4_12b": (0.035, 0.92, 1.0), "selfforge_12b": (0.03, 0.92, 1.0), "selfforge_35b": (0.03, 0.92, 1.0),
+            "minicpm_o_5_5": (0.045, 0.9, 1.2), "lfm3": (0.045, 0.9, 1.2),
+            "qwen3_4b": (0.04, 0.92, 1.0),
+        }
+        for track, (kld_max, niah_min, ppl_max) in expected_tracks.items():
+            with self.subTest(track=track):
+                th = rc.QUALITY_GATE_REGISTRY[track]
+                self.assertEqual((th.kld_max, th.niah_min, th.ppl_delta_pct_max), (kld_max, niah_min, ppl_max))
+                # classify_kld_tier: Tier A is capped by the track (never the global 0.05) and the boundary is inclusive.
+                at_max = qpr.classify_kld_tier(kld_max, track=track)
+                self.assertEqual((at_max["tier"], at_max["tier_a_max"], at_max["track_kld_max"]), ("TIER_A", kld_max, kld_max))
+                self.assertEqual(qpr.classify_kld_tier(kld_max + 1e-4, track=track)["tier"], "TIER_B")
+                # evaluate_quality_gate: PASS exactly at the thresholds, FAIL on each first exceeded metric.
+                self.assertEqual(rc.evaluate_quality_gate(track, kld=kld_max, ppl_delta_pct=ppl_max, niah=niah_min)["verdict"], "PASS")
+                self.assertEqual(rc.evaluate_quality_gate(track, kld=kld_max + 1e-4, ppl_delta_pct=ppl_max, niah=niah_min)["failures"], ["kld"])
+                self.assertEqual(rc.evaluate_quality_gate(track, kld=kld_max, ppl_delta_pct=ppl_max + 1e-4, niah=niah_min)["failures"], ["ppl"])
+                self.assertEqual(rc.evaluate_quality_gate(track, kld=kld_max, ppl_delta_pct=ppl_max, niah=niah_min - 1e-4)["failures"], ["niah"])
+        with self.assertRaises(qpr.ParetoRunnerError) as ctx:
+            qpr.classify_kld_tier(0.01, track="qwen3_4b_retired")
+        self.assertEqual(ctx.exception.code, "UNKNOWN_QUALITY_TRACK")
+        with self.assertRaises(rc.RoofModelError):
+            rc.evaluate_quality_gate("qwen3_4b_retired", kld=0.01, ppl_delta_pct=0.1, niah=0.99)
+
+        # End-to-end: a run spec may target a 2026 track. MXFP4 (kld 0.031) is TIER_A under `default` but TIER_B
+        # under the stricter `selfforge_12b` track, so the track is threaded through every row.
+        fixture = qpr.build_synthetic_dry_run_fixture()
+        run = copy.deepcopy(fixture["runs"][0])
+        run["quality_track"] = "selfforge_12b"
+        res = qpr.evaluate_silicon_model_run(run, n_resamples=200)
+        self.assertEqual(res["quality_track"], "selfforge_12b")
+        by_id = {r["quant_id"]: r for r in res["rows"]}
+        self.assertEqual(by_id["MXFP4"]["kld_tier"], "TIER_B")
+        self.assertEqual(by_id["IQ4_NL"]["kld_tier"], "TIER_A")
+        for row in res["rows"]:
+            if row["status"] == qpr.STATUS_MEASURED:
+                self.assertEqual((row["kld_info"]["track"], row["kld_info"]["tier_a_max"]), ("selfforge_12b", 0.03))
+
+        # Emitted patches carry the full base registry (2026 tracks + legacy fixture) without loosening any gate.
+        receipt = qpr.run_suite(fixture, n_resamples=200, proposed_gates={"dory2_4b": {"kld_max": 0.09, "ppl_delta_pct_max": 5.0, "niah_min": 0.5}})
+        qgr = receipt["emitted_patches"]["quality_gate_registry"]
+        self.assertTrue(set(expected_tracks) <= set(qgr), sorted(qgr))
+        self.assertEqual(qgr["dory2_4b"], {"kld_max": 0.04, "ppl_delta_pct_max": 1.0, "niah_min": 0.92})
+        self.assertEqual(qgr["qwen3_4b"], {"kld_max": 0.04, "ppl_delta_pct_max": 1.0, "niah_min": 0.92})
+
     def test_cli_dry_run_and_layout(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             out_path = Path(td) / "receipt.json"
