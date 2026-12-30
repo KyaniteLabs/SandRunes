@@ -82,7 +82,7 @@ GIB = 1024.0 ** 3
 DEFAULT_DEVICE_ANCHORS_PATH = _ROOF_DIR / "design_space" / "roof_device_anchors.json"
 DEFAULT_MODEL_CATALOG_PATH = _ROOF_DIR / "design_space" / "roof_model_catalog.json"
 
-QUALITY_GATE_REGISTRY_VERSION = "2026-12-19"
+QUALITY_GATE_REGISTRY_VERSION = "2026-12-29"
 ABBA_RECEIPT_SCHEMA_VERSION = 1
 ABBA_RECEIPT_FIELDS: tuple[str, ...] = tuple(_pb.load_planner_catalog("roofline_ceiling.abba_receipt_fields"))
 ABBA_STACKING_INTERACTIONS: tuple[str, ...] = ("independent", "subsumed", "interacting", "unknown")

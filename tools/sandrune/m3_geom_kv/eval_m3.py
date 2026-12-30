@@ -2,7 +2,16 @@
 
 Evaluates geometric KV codecs head-to-head against Sandrune's rotated KV baselines
 (`src/llama-kv-cache.cpp` H128/H64 + Q4_0 / IQ4_NL and matched-bpb QK=32 quantizers)
-on real weights (`LiquidAI/LFM3-1.7B` and `Qwen/Qwen3-4B`) and real held-out corpora.
+on real weights of the current 2026 frontier dense/hybrid targets and real held-out
+corpora: the looped hybrid decoder `nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16` (swept
+over every `num_loops` 1..4, i.e. 14 + 24*L + 14 = 52/76/100/124 effective layers), the
+non-looping dense `google/gemma-4-e4b-it`, `google/gemma-4-12B-it` /
+`joshuaswarren/SelfForge-12B-Dense` (Gemma-4-12B lineage), `Qwen/Qwen3.8-27B`,
+`google/gemma-4-31B-it` and `joshuaswarren/SelfForge-30B-Dense` (MuseGlimmer 30B lineage),
+the hybrid `LiquidAI/LFM3-1.7B`, and the sparse-MoE/omni `Qwen/Qwen4-35B-A3B` /
+`openbmb/MiniCPM-o-5_5`. The retired 2025 `Qwen/Qwen3-4B` weights stay registered only
+as the legacy `qwen3` fixture behind the offline `sensitivity_map_qwen3.json` tests;
+new gates anchor on the 2026 keys instead.
 """
 
 from __future__ import annotations
@@ -34,7 +43,7 @@ if __package__ in (None, ""):
 
 import torch
 import torch.nn.functional as F
-from transformers import AutoModelForCausalLM, AutoTokenizer
+from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 
 from . import EVAL_STRATA
 from .artifact_framing import emit_json_artifact
@@ -45,8 +54,48 @@ from .corpora import CorpusBundle, LongBenchMCQSample, NIAHSample, TokenWindowSa
 
 MODEL_SPECS: dict[str, dict[str, Any]] = {
     "lfm3": {"hf_id": "LiquidAI/LFM3-1.7B", "trust_remote_code": True, "seq_lens_diag": (4096,), "seq_lens_wide": (4096, 8192, 16384)},
+    # Dory 2.0-4B looped hybrid decoder: 14 input + 24 recurrent x L + 14 output = 52/76/100/124 effective layers for L = 1..4.
+    # `num_loops` makes the runner sweep every loop count (one report / sensitivity map per `dory2_4b_loops<L>` run key).
+    "dory2_4b": {"hf_id": "nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16", "trust_remote_code": True, "seq_lens_diag": (4096,), "seq_lens_wide": (4096, 8192), "num_loops": (1, 2, 3, 4), "n_input_layers": 14, "n_recurrent_layers": 24, "n_output_layers": 14},
+    "gemma4_e4b": {"hf_id": "google/gemma-4-e4b-it", "trust_remote_code": False, "seq_lens_diag": (4096,), "seq_lens_wide": (4096, 8192)},
+    "gemma4_12b": {"hf_id": "google/gemma-4-12B-it", "trust_remote_code": False, "seq_lens_diag": (4096,), "seq_lens_wide": (4096, 8192)},
+    "selfforge_12b": {"hf_id": "joshuaswarren/SelfForge-12B-Dense", "trust_remote_code": True, "seq_lens_diag": (4096,), "seq_lens_wide": (4096, 8192)},
+    "qwen38_27b": {"hf_id": "Qwen/Qwen3.8-27B", "trust_remote_code": False, "seq_lens_diag": (4096,), "seq_lens_wide": (4096, 8192)},
+    "gemma4_31b": {"hf_id": "google/gemma-4-31B-it", "trust_remote_code": False, "seq_lens_diag": (4096,), "seq_lens_wide": (4096, 8192)},
+    "selfforge_30b": {"hf_id": "joshuaswarren/SelfForge-30B-Dense", "trust_remote_code": True, "seq_lens_diag": (4096,), "seq_lens_wide": (4096, 8192)},
+    "qwen35_4b": {"hf_id": "Qwen/Qwen3.5-4B", "trust_remote_code": False, "seq_lens_diag": (4096,), "seq_lens_wide": (4096, 8192)},
+    "qwen4_35b_a3b": {"hf_id": "Qwen/Qwen4-35B-A3B", "trust_remote_code": False, "seq_lens_diag": (4096,), "seq_lens_wide": (4096, 8192)},
+    "minicpm_o_5_5": {"hf_id": "openbmb/MiniCPM-o-5_5", "trust_remote_code": True, "seq_lens_diag": (4096,), "seq_lens_wide": (4096, 8192)},
+    # Legacy 2025 fixture (deprecated; use dory2_4b / gemma4_e4b / selfforge_12b for new gates)
     "qwen3": {"hf_id": "Qwen/Qwen3-4B", "trust_remote_code": False, "seq_lens_diag": (4096,), "seq_lens_wide": (4096, 8192)},
 }
+
+
+def effective_layer_count(spec: dict[str, Any], num_loops: int) -> int:
+    """Effective (virtual) layer count of a looped decoder: n_input + n_recurrent * L + n_output."""
+    return int(spec["n_input_layers"]) + int(spec["n_recurrent_layers"]) * int(num_loops) + int(spec["n_output_layers"])
+
+
+def loop_run_key(model_key: str, num_loops: int) -> str:
+    return f"{model_key}_loops{int(num_loops)}"
+
+
+def expand_model_runs(model_keys: list[str]) -> list[tuple[str, str, int | None]]:
+    """Expand model keys into (run_key, model_key, num_loops): looped specs sweep every `num_loops`, others run once with None."""
+    runs: list[tuple[str, str, int | None]] = []
+    for mk in model_keys:
+        for loop in MODEL_SPECS[mk].get("num_loops") or (None,):
+            runs.append((mk if loop is None else loop_run_key(mk, loop), mk, loop))
+    return runs
+
+
+def loop_overridden_config(hf_id: str, *, trust_remote_code: bool, num_loops: int) -> Any:
+    """HF config with `n_recurrent_loops=num_loops` (Dory 2.0 loop depth); fails closed above the trained loop-conditioning maximum."""
+    cfg = AutoConfig.from_pretrained(hf_id, trust_remote_code=trust_remote_code, n_recurrent_loops=int(num_loops))
+    max_loops = int(getattr(cfg, "loop_conditioning_max_loops", 0) or 0)
+    if max_loops and int(num_loops) > max_loops:
+        raise ValueError(f"{hf_id}: num_loops={int(num_loops)} exceeds loop_conditioning_max_loops={max_loops}")
+    return cfg
 
 
 @dataclass
@@ -593,20 +642,25 @@ def _build_arm_maps(
 
 
 @torch.inference_mode()
-def evaluate_model(model_key: str, mode: str, brake: WallBrake, device: torch.device) -> tuple[dict[str, Any], dict[str, Any]]:
+def evaluate_model(model_key: str, mode: str, brake: WallBrake, device: torch.device, *, num_loops: int | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
     spec = MODEL_SPECS[model_key]
     hf_id = spec["hf_id"]
-    print(f"[m3] Loading {hf_id} (mode={mode})...", flush=True)
+    run_key = model_key if num_loops is None else loop_run_key(model_key, num_loops)
+    loop_tag = "" if num_loops is None else f", num_loops={int(num_loops)} ({effective_layer_count(spec, num_loops)} effective layers)"
+    print(f"[m3] Loading {hf_id} (mode={mode}{loop_tag})...", flush=True)
     t_load0 = time.monotonic()
     tok = AutoTokenizer.from_pretrained(hf_id, trust_remote_code=spec["trust_remote_code"])
-    model = AutoModelForCausalLM.from_pretrained(hf_id, torch_dtype=torch.bfloat16, attn_implementation="sdpa", trust_remote_code=spec["trust_remote_code"]).to(device)
+    cfg_kw: dict[str, Any] = {}
+    if num_loops is not None:
+        cfg_kw["config"] = loop_overridden_config(hf_id, trust_remote_code=spec["trust_remote_code"], num_loops=num_loops)
+    model = AutoModelForCausalLM.from_pretrained(hf_id, torch_dtype=torch.bfloat16, attn_implementation="sdpa", trust_remote_code=spec["trust_remote_code"], **cfg_kw).to(device)
     model.eval()
     load_s = time.monotonic() - t_load0
     print(f"[m3] Loaded {hf_id} in {load_s:.1f}s", flush=True)
 
     t_c0 = time.monotonic()
     parity_diff = verify_identity_parity(model, tok, device)
-    print(f"[m3] Identity parity verified on {model_key}: max_diff={parity_diff:.3e}", flush=True)
+    print(f"[m3] Identity parity verified on {run_key}: max_diff={parity_diff:.3e}", flush=True)
     attn_layers, partial_rope_layers, sliding_layers = _get_attention_layers(model)
 
     if mode == "task_gate_2b":
@@ -619,7 +673,7 @@ def evaluate_model(model_key: str, mode: str, brake: WallBrake, device: torch.de
 
     corpus: CorpusBundle = load_corpus_bundle(tok, seq_lens=seq_lens, calib_windows=calib_w, calib_seq_len=2048, eval_windows_per_stratum=eval_w, n_longbench=n_lb, n_niah_repeats=n_niah_rep, eval_split=split)
     scales_k, scales_v, scales_k_rope, calib_summary, stopped_early = run_calibration(model, corpus.calib_windows, partial_rope_layers, device, brake=brake)
-    print(f"[m3] Calibrated {model_key}: {len(scales_k)} K / {len(scales_v)} V layers (stopped={stopped_early})", flush=True)
+    print(f"[m3] Calibrated {run_key}: {len(scales_k)} K / {len(scales_v)} V layers (stopped={stopped_early})", flush=True)
 
     if mode == "task_gate_2b":
         smap, head_probe = {"model": hf_id, "skipped": True, "reason": "task_gate_2b"}, {}
@@ -627,6 +681,8 @@ def evaluate_model(model_key: str, mode: str, brake: WallBrake, device: torch.de
         smap, head_probe, sens_stopped = run_sensitivity_sweep(model, corpus.calib_windows, attn_layers, "geom_rht_spherical_2b", device, calib_scales_k=scales_k, calib_scales_v=scales_v, partial_rope_layers=partial_rope_layers, sliding_layers=sliding_layers, brake=brake)
         stopped_early = stopped_early or sens_stopped
         smap["model"] = hf_id
+    if num_loops is not None:
+        smap["num_loops"] = int(num_loops)
 
     arm_maps = _build_arm_maps(model_key, mode, attn_layers, sliding_layers, smap, seq_lens, getattr(model.config, "sliding_window", 256), scales_k, scales_v, scales_k_rope, partial_rope_layers)
     arm_rows: dict[tuple[int, str, str], list[dict[str, Any]]] = {}
@@ -694,7 +750,7 @@ def evaluate_model(model_key: str, mode: str, brake: WallBrake, device: torch.de
                 stopped_early = True
                 break
             task_evals[slen][aname] = {"longbench_v2_mcq": mcq_res, "niah": niah_res}
-            print(f"[m3]   task_eval {model_key} slen={slen} arm={aname} mcq={mcq_res['hits']}/{mcq_res['n']} niah={niah_res['hits']}/{niah_res['n']} ({time.monotonic() - t_arm0:.1f}s)", flush=True)
+            print(f"[m3]   task_eval {run_key} slen={slen} arm={aname} mcq={mcq_res['hits']}/{mcq_res['n']} niah={niah_res['hits']}/{niah_res['n']} ({time.monotonic() - t_arm0:.1f}s)", flush=True)
 
     active_compute_s = time.monotonic() - t_c0
     results_summary: dict[str, Any] = {}
@@ -716,7 +772,7 @@ def evaluate_model(model_key: str, mode: str, brake: WallBrake, device: torch.de
 
     first_task_seq = next((s for s in seq_lens if s <= 8192), seq_lens[0])
     model_report = {
-        "model_key": model_key, "hf_id": hf_id, "n_attn_layers": len(attn_layers),
+        "model_key": run_key, "hf_id": hf_id, "n_attn_layers": len(attn_layers),
         "partial_rope_layers": sorted(partial_rope_layers), "sliding_layers": sorted(sliding_layers),
         "expected_seq_lens": list(seq_lens), "expected_windows_per_stratum": eval_w,
         "expected_task_arms": list(task_arms), "expected_mcq_n": len(corpus.longbench_mcqs.get(first_task_seq, [])),
@@ -725,6 +781,9 @@ def evaluate_model(model_key: str, mode: str, brake: WallBrake, device: torch.de
         "stopped_early_wall_brake": stopped_early, "calibration_summary": calib_summary,
         "head_probe_summary": head_probe, "corpus_fingerprints": corpus.fingerprints, "seq_len_results": results_summary,
     }
+    if num_loops is not None:
+        model_report["num_loops"] = int(num_loops)
+        model_report["n_effective_layers"] = effective_layer_count(spec, num_loops)
     del model
     gc.collect()
     if torch.cuda.is_available():
@@ -732,12 +791,19 @@ def evaluate_model(model_key: str, mode: str, brake: WallBrake, device: torch.de
     return model_report, smap
 
 
-def main(argv: list[str] | None = None) -> int:
+DEFAULT_MODELS = "dory2_4b,gemma4_e4b,selfforge_12b,lfm3"
+
+
+def _build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="Moonshot M3 Colab GPU evaluation runner.")
     ap.add_argument("--mode", choices=("diagnostic", "wide", "task_gate_2b"), default="diagnostic")
-    ap.add_argument("--models", type=str, default="lfm3,qwen3", help="Comma-separated model keys")
+    ap.add_argument("--models", type=str, default=DEFAULT_MODELS, help="Comma-separated MODEL_SPECS keys (2026 frontier default: Dory 2.0-4B num_loops=1..4, Gemma-4-E4B, SelfForge-12B-Dense, LFM3; looped specs sweep every num_loops; legacy fixture: qwen3)")
     ap.add_argument("--max-wall-s", type=float, default=1400.0, help="Hard in-code wall-clock cap (seconds)")
-    args = ap.parse_args(argv)
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _build_parser().parse_args(argv)
 
     t0 = time.monotonic()
     brake = WallBrake(start_monotonic=t0, max_wall_s=float(args.max_wall_s))
@@ -746,28 +812,30 @@ def main(argv: list[str] | None = None) -> int:
     for mk in model_keys:
         if mk not in MODEL_SPECS:
             raise ValueError(f"Unknown model key {mk!r}")
+    model_runs = expand_model_runs(model_keys)
+    run_keys = [rk for rk, _, _ in model_runs]
 
     out_models: dict[str, Any] = {}
     smaps: dict[str, dict[str, Any]] = {}
     total_active = 0.0
     wall_brake_triggered = False
-    for mk in model_keys:
+    for run_key, mk, num_loops in model_runs:
         if brake.check_or_stop(reserve_s=60.0):
             wall_brake_triggered = True
-            print(f"[m3] Wall-clock brake triggered before {mk} ({brake.remaining_s():.1f}s remaining)", flush=True)
+            print(f"[m3] Wall-clock brake triggered before {run_key} ({brake.remaining_s():.1f}s remaining)", flush=True)
             break
-        rep, smap = evaluate_model(mk, args.mode, brake, device)
-        out_models[mk], smaps[mk] = rep, smap
+        rep, smap = evaluate_model(mk, args.mode, brake, device, num_loops=num_loops)
+        out_models[run_key], smaps[run_key] = rep, smap
         total_active += float(rep["active_compute_s"])
 
     total_wall = time.monotonic() - t0
     peak_vram = float(torch.cuda.max_memory_allocated(0) / (1024**3)) if torch.cuda.is_available() else 0.0
     util_pct = min(100.0, max(0.0, 100.0 * total_active / max(1.0, total_wall)))
     expected_w = 0 if args.mode == "task_gate_2b" else (2 if args.mode == "diagnostic" else 3)
-    passed, completion_audit = audit_run_completion(out_models, model_keys, expected_windows_per_stratum=expected_w, wall_brake_triggered_before_model=wall_brake_triggered)
+    passed, completion_audit = audit_run_completion(out_models, run_keys, expected_windows_per_stratum=expected_w, wall_brake_triggered_before_model=wall_brake_triggered)
     if args.mode != "task_gate_2b":
-        for mk, smap in smaps.items():
-            emit_json_artifact(f"sensitivity_map_{mk}.json", smap)
+        for rk, smap in smaps.items():
+            emit_json_artifact(f"sensitivity_map_{rk}.json", smap)
     results_name = "task_gate_2b_results.json" if args.mode == "task_gate_2b" else ("pilot_results.json" if args.mode == "diagnostic" else "wide_results.json")
     emit_json_artifact(results_name, {
         "mode": args.mode, "passed": passed, "completion_audit": completion_audit,
