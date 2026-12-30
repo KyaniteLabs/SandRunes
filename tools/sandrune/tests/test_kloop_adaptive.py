@@ -310,6 +310,10 @@ class TestStrictJson(unittest.TestCase):
             ka.loads_strict('{"a": 1e400}')
         with self.assertRaises(ka.KloopAdaptiveError):
             ka.loads_strict("[" * 50000 + "]" * 50000)
+        with self.assertRaises(ka.KloopAdaptiveError):
+            ka.loads_strict("[" * (ka.MAX_JSON_DEPTH + 1) + "]" * (ka.MAX_JSON_DEPTH + 1))
+        # Brackets inside JSON string literals must not count toward nesting depth
+        self.assertEqual(ka.loads_strict('{"s": "' + ("[" * 120) + '"}'), {"s": "[" * 120})
 
         self.assertEqual(ka.loads_strict('{"a": [1, 2.5, "x", true, null]}'), {"a": [1, 2.5, "x", True, None]})
         self.assertEqual(ka.loads_strict(b'{"a": 0.25}'), {"a": 0.25})

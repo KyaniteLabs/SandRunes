@@ -106,8 +106,36 @@ def decode_strict_utf8(data: bytes | str) -> str:
     return text
 
 
+MAX_JSON_DEPTH = 64
+
+
+def _check_json_nesting_depth(raw: str, max_depth: int = MAX_JSON_DEPTH) -> None:
+    """Enforce bounded nesting even on Python 3.15+ where C json.loads is iterative."""
+    depth = 0
+    in_str = False
+    esc = False
+    for ch in raw:
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch in "[{":
+            depth += 1
+            if depth > max_depth:
+                raise KloopAdaptiveError(f"JSON nesting depth exceeds limit ({max_depth})")
+        elif ch in "]}":
+            depth = max(0, depth - 1)
+
+
 def loads_strict(text: str | bytes) -> Any:
     raw = decode_strict_utf8(text)
+    _check_json_nesting_depth(raw)
     try:
         return json.loads(
             raw, parse_constant=lambda t: (_ for _ in ()).throw(KloopAdaptiveError(f"non-finite JSON constant {t} is not allowed")),
