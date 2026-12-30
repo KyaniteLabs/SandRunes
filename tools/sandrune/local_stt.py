@@ -60,6 +60,7 @@ class Dictation:
         self._lock = threading.Lock()
         self.session_id = 0
         self._active = None
+        self._worker: threading.Thread | None = None
         self.stream = None
         self.events = queue.SimpleQueue()
         self._status = ""
@@ -99,17 +100,23 @@ class Dictation:
             self.finalized = []
             self._status = "Loading offline model..."
             self.frames = frames
+            worker = self._worker = threading.Thread(target=self._decode, args=(sid, frames), daemon=True)
         try:
-            threading.Thread(target=self._decode, args=(sid, frames), daemon=True).start()
+            worker.start()
         except Exception:  # noqa: silent-swallow
             self.stop(sid=sid, error=UNAVAILABLE)
             raise
 
     def _decode(self, sid, frames):
+        # stop() may retire the session before this thread runs: skip the model load entirely.
+        if sid != self.active_session_id:
+            return
         try:
             recognizer = Recognizer()
         except Exception:  # noqa: silent-swallow
             self.events.put((sid, "error", UNAVAILABLE))
+            return
+        if sid != self.active_session_id:
             return
         self.events.put((sid, "ready", None))
         while sid == self.active_session_id:
@@ -117,6 +124,8 @@ class Dictation:
                 pcm = frames.get(timeout=0.2)
             except queue.Empty:
                 continue
+            if pcm is None:  # stop() sentinel: leave now instead of after the poll timeout
+                return
             try:
                 res = recognizer.feed(pcm)
             except Exception as exc:  # noqa: silent-swallow
@@ -177,6 +186,8 @@ class Dictation:
                     self.stop(sid=sid, error=MIC_ERROR)
             elif kind == "error":
                 self.stop(sid=sid, error=value)
+            elif kind == "warn":
+                continue
             else:
                 with self._lock:
                     if sid != self._active:
@@ -195,8 +206,31 @@ class Dictation:
                 self.text = self.original
             sid, self._active = self._active, None
             self._status = error
-            self.frames = None
+            frames, self.frames = self.frames, None
             stream, self.stream = self.stream, None
+            worker, self._worker = self._worker, None
+        if frames is not None:
+            try:
+                frames.put_nowait(None)
+            except queue.Full:  # not blocked in get(); it exits on its next session check
+                pass
         # PortAudio may wait for an in-flight callback; never hold its lock here.
         if stream is not None:
             self._close_stream(stream, sid)
+        # _decode takes self._lock through active_session_id, so joining under it would deadlock.
+        # is_alive() is False for a thread whose start() failed, which join() would reject.
+        if worker is not None and worker is not threading.current_thread() and worker.is_alive():
+            worker.join(timeout=2.0)
+        # Bound the retired session's events, but never those of a session that started meanwhile.
+        kept = []
+        while True:
+            try:
+                event = self.events.get_nowait()
+            except queue.Empty:
+                break
+            if event[0] == self.active_session_id:
+                kept.append(event)
+        for event in kept:
+            self.events.put(event)
+        if worker is not None and worker is not threading.current_thread() and worker.is_alive():
+            self.events.put((sid, "warn", "decode worker did not stop within 2.0s"))
