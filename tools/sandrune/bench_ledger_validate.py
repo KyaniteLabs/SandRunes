@@ -407,6 +407,57 @@ def _validate_optb_receipt(data: dict[str, Any], errors: list[str]) -> dict[str,
     }
 
 
+VALID_CELL_KINDS = frozenset({"end_to_end_model", "microkernel_op", "task_arena"})
+
+
+def validate_stratified_and_runtime_proof(data: dict[str, Any], errors: list[str]) -> dict[str, int]:
+    """Enforce stratification, raw wall_ratio on task_arena, runtime_counter_proof, and unconfounded host."""
+    cells: list[dict[str, Any]] = []
+    if isinstance(data.get("stratified_cells"), list):
+        cells.extend(c for c in data["stratified_cells"] if isinstance(c, dict))
+    for key in ("cells", "rows", "comparisons"):
+        arr = data.get(key)
+        if isinstance(arr, list):
+            for c in arr:
+                if isinstance(c, dict) and (
+                    "kind" in c or "sec_per_solved_task" in c or "claimed_feature" in c or "claim_feature" in c
+                ):
+                    cells.append(c)
+    if not cells:
+        return {"n_stratified_checked": 0}
+
+    headline = data.get("headline_summary")
+    if isinstance(headline, dict):
+        pooled = headline.get("pooled_kinds") or []
+        if isinstance(pooled, list) and "microkernel_op" in pooled and "end_to_end_model" in pooled:
+            errors.append("stratified_pool_violation: headline_summary pools microkernel_op with end_to_end_model")
+        if headline.get("kind") == "end_to_end_model":
+            src_ids = set(str(x) for x in (headline.get("source_cell_ids") or []))
+            op_ids = {str(c.get("cell_id")) for c in cells if c.get("kind") == "microkernel_op" and c.get("cell_id")}
+            leaked = sorted(src_ids & op_ids)
+            if leaked:
+                errors.append(f"stratified_pool_violation: end_to_end_model headline includes microkernel_op cell(s): {leaked}")
+
+    for idx, cell in enumerate(cells):
+        cid = str(cell.get("cell_id") or cell.get("workload") or f"cell[{idx}]")
+        kind = cell.get("kind")
+        if kind not in VALID_CELL_KINDS:
+            errors.append(f"{cid}: invalid or missing kind={kind!r} (expected one of {sorted(VALID_CELL_KINDS)})")
+        if kind == "task_arena" and "sec_per_solved_task" in cell:
+            if not _is_finite_num(cell.get("wall_ratio")) or float(cell["wall_ratio"]) <= 0.0:
+                errors.append(f"{cid}: task_arena sec_per_solved_task requires positive finite raw iso-task wall_ratio")
+        claims_feat = bool(cell.get("claim_feature")) or bool(str(cell.get("claimed_feature") or "").strip())
+        if claims_feat:
+            proof = cell.get("runtime_counter_proof")
+            proof_ok = (isinstance(proof, str) and bool(proof.strip())) or (isinstance(proof, dict) and bool(proof))
+            if not proof_ok:
+                errors.append(f"{cid}: feature-claim cell requires non-empty runtime_counter_proof")
+            if cell.get("host_unconfounded") is not True:
+                errors.append(f"{cid}: feature-claim cell requires host_unconfounded=true")
+
+    return {"n_stratified_checked": len(cells)}
+
+
 def validate_ledger(data: Any, *, allow_single_quant: bool = False) -> dict[str, Any]:
     """Validate a ledger or Option B receipt object and return a structured report."""
     errors: list[str] = []
@@ -417,10 +468,13 @@ def validate_ledger(data: Any, *, allow_single_quant: bool = False) -> dict[str,
         summary = _validate_aggregated_ledger(data, errors)
     elif "comparisons" in data:
         summary = _validate_optb_receipt(data, errors)
+    elif "stratified_cells" in data:
+        summary = {"mode": "stratified", "n_rows": len(data.get("stratified_cells") or []), "n_cells_with_gt1_quant": 0, "multi_quant_cells": []}
     else:
-        errors.append("unrecognized schema: expected top-level 'rows' or 'comparisons'")
+        errors.append("unrecognized schema: expected top-level 'rows', 'comparisons', or 'stratified_cells'")
         summary = {"mode": "unknown", "n_rows": 0, "n_cells_with_gt1_quant": 0, "multi_quant_cells": []}
-    if not allow_single_quant and summary.get("n_cells_with_gt1_quant", 0) == 0:
+    summary.update(validate_stratified_and_runtime_proof(data, errors))
+    if not allow_single_quant and summary.get("mode") != "stratified" and summary.get("n_cells_with_gt1_quant", 0) == 0:
         errors.append(
             "single_quant_confound: n_cells_with_gt1_quant=0 (pass --allow-single-quant only for pre-sweep audits)"
         )

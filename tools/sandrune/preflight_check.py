@@ -2993,6 +2993,120 @@ def check_markdown_diff_blocks(paths: list[str], errors: list[str]) -> None:
         ok(f"markdown diff check passed ({checked} patch block(s) across {len(md_files)} file(s))")
 
 
+def check_no_unwired_or_fake_multipliers(errors: list[str], repo_root: Path = REPO) -> None:
+    """Fail closed on fake control-plane estimators, uncataloged unwired Python modules, or zero-caller C++ headers."""
+    # 1. Ban control_plane_estimator / control_plane_selector strings in tools/server/ and common/.
+    banned_tokens = ("control_plane_estimator", "control_plane_selector")
+    for sub in ("tools/server", "common"):
+        base = repo_root / sub
+        if not base.is_dir():
+            continue
+        for p in sorted(base.rglob("*")):
+            if not p.is_file() or p.suffix not in (".cpp", ".cc", ".c", ".h", ".hpp"):
+                continue
+            txt = p.read_text(encoding="utf-8", errors="replace")
+            for tok in banned_tokens:
+                if tok in txt:
+                    fail(errors, f"fake multiplier scope token '{tok}' forbidden in {p.relative_to(repo_root)}")
+
+    # 2. Every non-test .py file under tools/sandrune/ must be transitively reachable
+    #    from {sandrune, sandrune-tui, preflight_check.py} OR explicitly tagged in CATALOG.md.
+    sr = repo_root / "tools/sandrune"
+    if sr.is_dir():
+        allowed_tags = ("[CI-GATE]", "[RELEASE-TOOL]", "[OFFLINE-LAB]", "[OFFLINE-SIMULATION]", "[PROBE]", "[TEST-HELPER]")
+        catalog_path = sr / "CATALOG.md"
+        catalog_text = catalog_path.read_text(encoding="utf-8", errors="replace") if catalog_path.is_file() else ""
+        tagged_paths: set[str] = set()
+        for line in catalog_text.splitlines():
+            if not any(tag in line for tag in allowed_tags):
+                continue
+            for m in re.finditer(r"`(tools/sandrune/[^`]+?\.py)`", line):
+                tagged_paths.add(m.group(1))
+
+        py_files = sorted(
+            p for p in sr.rglob("*.py")
+            if "tests" not in p.parts and not p.name.startswith("test_")
+        )
+        all_code: dict[str, str] = {}
+        for p in py_files + [sr / "sandrune", sr / "sandrune-tui"]:
+            if p.is_file():
+                all_code[str(p.relative_to(repo_root))] = p.read_text(encoding="utf-8", errors="replace")
+        entrypoints = {"tools/sandrune/sandrune", "tools/sandrune/sandrune-tui", "tools/sandrune/preflight_check.py"}
+        reachable = {ep for ep in entrypoints if ep in all_code}
+        changed = True
+        while changed:
+            changed = False
+            for ep in list(reachable):
+                txt = all_code.get(ep, "")
+                for cand in all_code:
+                    if cand in reachable:
+                        continue
+                    stem = Path(cand).stem
+                    if stem == "__init__":
+                        stem = Path(cand).parent.name
+                    if re.search(rf"\b{re.escape(stem)}\b", txt):
+                        reachable.add(cand)
+                        changed = True
+        uncataloged = sorted(set(all_code.keys()) - reachable - tagged_paths)
+        if uncataloged:
+            fail(
+                errors,
+                f"unwired & uncataloged Python module(s) ({len(uncataloged)}): "
+                + ", ".join(uncataloged[:8])
+                + (f" (+{len(uncataloged) - 8} more)" if len(uncataloged) > 8 else "")
+                + " -- wire into sandrune/sandrune-tui or declare explicit role tag in tools/sandrune/CATALOG.md",
+            )
+
+    # 3. Every tools/server/server-*.h, ggml/src/ggml-vulkan/ggml-vulkan-*.h, and Tier-2/3 common/*.h
+    #    header must have >= 1 production reference outside tests/, OR be explicitly declared
+    #    [LIBLLAMA-STAGED] in tools/sandrune/CATALOG.md with an active tests/test-*.cpp ASan suite.
+    staged_headers: set[str] = set()
+    catalog_for_hdrs = repo_root / "tools/sandrune/CATALOG.md"
+    if catalog_for_hdrs.is_file():
+        for line in catalog_for_hdrs.read_text(encoding="utf-8", errors="replace").splitlines():
+            if "[LIBLLAMA-STAGED]" not in line:
+                continue
+            for m in re.finditer(r"`((?:tools/server|common|ggml)/[^`]+?\.h)`", line):
+                staged_headers.add(m.group(1))
+
+    hdr_candidates: list[Path] = []
+    if (repo_root / "tools/server").is_dir():
+        hdr_candidates.extend(sorted((repo_root / "tools/server").glob("server-*.h")))
+    if (repo_root / "ggml/src/ggml-vulkan").is_dir():
+        hdr_candidates.extend(sorted((repo_root / "ggml/src/ggml-vulkan").glob("ggml-vulkan-*.h")))
+    for cname in ("speculative-tree.h", "self-spec-draft.h", "vocab-shortlist.h", "dense-early-exit.h"):
+        cp = repo_root / "common" / cname
+        if cp.is_file():
+            hdr_candidates.append(cp)
+
+    if hdr_candidates:
+        prod_texts: list[tuple[str, str]] = []
+        for base_name in ("src", "ggml", "common", "tools/server", "examples"):
+            bdir = repo_root / base_name
+            if not bdir.is_dir():
+                continue
+            for ext in ("*.cpp", "*.c", "*.cc", "*.h", "*.hpp", "*.cu", "*.metal"):
+                for fp in bdir.rglob(ext):
+                    prod_texts.append((str(fp.relative_to(repo_root)), fp.read_text(encoding="utf-8", errors="replace")))
+        test_texts: list[str] = []
+        tdir = repo_root / "tests"
+        if tdir.is_dir():
+            for fp in sorted(tdir.glob("test-*.cpp")):
+                test_texts.append(fp.read_text(encoding="utf-8", errors="replace"))
+        for hp in hdr_candidates:
+            rel = str(hp.relative_to(repo_root))
+            bname = hp.name
+            has_prod_caller = any(r != rel and bname in t for r, t in prod_texts)
+            if has_prod_caller:
+                continue
+            if rel in staged_headers and any(bname in tt for tt in test_texts):
+                continue
+            fail(errors, f"zero production callers for header {rel}")
+
+    if not any("fake multiplier" in e or "unwired & uncataloged" in e or "zero production callers" in e for e in errors):
+        ok(f"no fake estimators, uncataloged modules, or zero-caller headers ({len(hdr_candidates)} headers checked)")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Sandrune deterministic preflight check")
     ap.add_argument("--skip-formal", action="store_true", help="Skip verify_formal.py")
@@ -3038,6 +3152,7 @@ def main() -> int:
         check_shift_left_v1_guardrails(errors)
         check_cross_layer_invariants(errors, strict_invariants=args.strict_invariants)
         check_structural_invariants(errors, pkg_ver)
+        check_no_unwired_or_fake_multipliers(errors)
         check_git_diff_and_ascii(errors, args.base)
         check_diff_scoped_guards(errors, args.base, run_diff_tests=not args.no_diff_tests)
 

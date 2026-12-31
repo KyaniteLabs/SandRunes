@@ -46,9 +46,8 @@ EXPECTED_PLANNERS = (
 SERVE_BOOL_FLAG_ENVS = (
     ("--radix-prefix", "SANDRUNE_RADIX_PREFIX"), ("--cache-sched", "SANDRUNE_CACHE_SCHED"),
     ("--prefix-snapshots", "SANDRUNE_PREFIX_SNAPSHOTS"), ("--spec-sched", "SANDRUNE_SPEC_SCHED"),
-    ("--kv-head-alloc", "SANDRUNE_KV_HEAD_ALLOC"), ("--kv-evict", "SANDRUNE_KV_EVICT"),
-    ("--block-sparse-attn", "SANDRUNE_BLOCK_SPARSE_ATTN"), ("--mla-latent", "SANDRUNE_MLA_LATENT"),
-    ("--kv-crosslayer", "SANDRUNE_KV_CROSSLAYER"), ("--spec-tree", "SANDRUNE_SPEC_TREE"),
+    ("--kv-evict", "SANDRUNE_KV_EVICT"),
+    ("--block-sparse-attn", "SANDRUNE_BLOCK_SPARSE_ATTN"), ("--spec-tree", "SANDRUNE_SPEC_TREE"),
     ("--self-spec", "SANDRUNE_SELF_SPEC"), ("--loop-draft", "SANDRUNE_LOOP_DRAFT"),
     ("--vocab-shortlist", "SANDRUNE_VOCAB_SHORTLIST"), ("--dense-early-exit", "SANDRUNE_DENSE_EARLY_EXIT"),
     ("--vk-tc-select", "SANDRUNE_VK_TC_SELECT"), ("--vk-fp8-guard", "SANDRUNE_VK_FP8_GUARD"),

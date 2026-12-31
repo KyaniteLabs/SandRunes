@@ -166,6 +166,59 @@ class TestBenchLedgerValidate(unittest.TestCase):
         self.assertFalse(res["ok"])
         self.assertTrue(any("leak_scan" in e for e in res["errors"]))
 
+    def test_stratified_and_runtime_proof_accepts_clean(self) -> None:
+        doc = {
+            "headline_summary": {"kind": "end_to_end_model", "source_cell_ids": ["e2e_1"]},
+            "stratified_cells": [
+                {
+                    "cell_id": "e2e_1",
+                    "kind": "end_to_end_model",
+                    "claimed_feature": "cpu_repack_q4k",
+                    "runtime_counter_proof": {"repack_tensors": 196},
+                    "host_unconfounded": True,
+                },
+                {
+                    "cell_id": "op_1",
+                    "kind": "microkernel_op",
+                    "claimed_feature": "iq2_xs_tgsram",
+                    "runtime_counter_proof": "IQ2XS_SHMEM_GRID=1",
+                    "host_unconfounded": True,
+                },
+                {
+                    "cell_id": "arena_1",
+                    "kind": "task_arena",
+                    "sec_per_solved_task": 12.5,
+                    "wall_ratio": 1.08,
+                },
+            ],
+        }
+        res = blv.validate_ledger(doc)
+        self.assertTrue(res["ok"], res["errors"])
+        self.assertEqual(res["n_stratified_checked"], 3)
+
+    def test_stratified_rejects_pooling_wall_ratio_and_confound(self) -> None:
+        doc = {
+            "headline_summary": {
+                "kind": "end_to_end_model",
+                "pooled_kinds": ["end_to_end_model", "microkernel_op"],
+                "source_cell_ids": ["op_1"],
+            },
+            "stratified_cells": [
+                {"cell_id": "op_1", "kind": "microkernel_op"},
+                {"cell_id": "arena_bad", "kind": "task_arena", "sec_per_solved_task": 9.0},
+                {"cell_id": "feat_bad", "kind": "end_to_end_model", "claimed_feature": "repack", "host_unconfounded": False},
+                {"cell_id": "kind_bad", "kind": "synthetic_guess"},
+            ],
+        }
+        res = blv.validate_ledger(doc)
+        self.assertFalse(res["ok"])
+        joined = "\n".join(res["errors"])
+        self.assertIn("stratified_pool_violation", joined)
+        self.assertIn("wall_ratio", joined)
+        self.assertIn("runtime_counter_proof", joined)
+        self.assertIn("host_unconfounded", joined)
+        self.assertIn("invalid or missing kind", joined)
+
 
 if __name__ == "__main__":
     unittest.main()

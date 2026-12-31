@@ -30,13 +30,10 @@ enum class multiplier_id : uint8_t {
     CACHE_SCHED        = 1,
     PREFIX_SNAPSHOTS   = 2,
     SPEC_SCHED         = 3,
-    KV_HEAD_ALLOC      = 4,
-    KV_EVICT           = 5,
-    BLOCK_SPARSE       = 6,
-    BLOCK_SPARSE_PRUNE = 7,
-    MLA_LATENT         = 8,
-    KV_CROSSLAYER      = 9,
-    COUNT              = 10,
+    KV_EVICT           = 4,
+    BLOCK_SPARSE       = 5,
+    BLOCK_SPARSE_PRUNE = 6,
+    COUNT              = 7,
 };
 
 inline constexpr uint32_t mult_bit(multiplier_id id) noexcept {
@@ -51,12 +48,9 @@ struct multiplier_options {
     bool cache_sched        = false;
     bool prefix_snapshots   = false;
     bool spec_sched         = false;
-    bool kv_head_alloc      = false;
     bool kv_evict           = false;
     bool block_sparse       = false;
     bool block_sparse_prune = false;
-    bool mla_latent         = false;
-    bool kv_crosslayer      = false;
 
     uint32_t to_mask() const noexcept {
         uint32_t m = 0u;
@@ -64,12 +58,9 @@ struct multiplier_options {
         if (cache_sched)        m |= mult_bit(multiplier_id::CACHE_SCHED);
         if (prefix_snapshots)   m |= mult_bit(multiplier_id::PREFIX_SNAPSHOTS);
         if (spec_sched)         m |= mult_bit(multiplier_id::SPEC_SCHED);
-        if (kv_head_alloc)      m |= mult_bit(multiplier_id::KV_HEAD_ALLOC);
         if (kv_evict)           m |= mult_bit(multiplier_id::KV_EVICT);
         if (block_sparse)       m |= mult_bit(multiplier_id::BLOCK_SPARSE);
         if (block_sparse_prune) m |= mult_bit(multiplier_id::BLOCK_SPARSE_PRUNE);
-        if (mla_latent)         m |= mult_bit(multiplier_id::MLA_LATENT);
-        if (kv_crosslayer)      m |= mult_bit(multiplier_id::KV_CROSSLAYER);
         return m;
     }
 };
@@ -108,13 +99,6 @@ inline constexpr compatibility_rule kPairwiseRules[] = {
         false,
         "SANDRUNE_KV_EVICT=1 and SANDRUNE_BLOCK_SPARSE_PRUNE=1 are mutually exclusive",
     },
-    {
-        "P3_MLA_EXCLUDES_KV_HEAD_ALLOC",
-        mult_bit(multiplier_id::MLA_LATENT),
-        mult_bit(multiplier_id::KV_HEAD_ALLOC),
-        false,
-        "SANDRUNE_MLA_LATENT=1 and SANDRUNE_KV_HEAD_ALLOC=1 are mutually exclusive",
-    },
 };
 
 inline bool check_compatibility(
@@ -144,24 +128,13 @@ inline bool check_compatibility(
         }
     }
 
-    const bool req_evict       = (req_mask & mult_bit(multiplier_id::KV_EVICT)) != 0u;
-    const bool req_prune       = (req_mask & mult_bit(multiplier_id::BLOCK_SPARSE_PRUNE)) != 0u;
-    const bool req_head_alloc  = (req_mask & mult_bit(multiplier_id::KV_HEAD_ALLOC)) != 0u;
-    const bool req_sparse      = (req_mask & mult_bit(multiplier_id::BLOCK_SPARSE)) != 0u;
-    const bool req_crosslayer  = (req_mask & mult_bit(multiplier_id::KV_CROSSLAYER)) != 0u;
+    const bool req_evict  = (req_mask & mult_bit(multiplier_id::KV_EVICT)) != 0u;
+    const bool req_prune  = (req_mask & mult_bit(multiplier_id::BLOCK_SPARSE_PRUNE)) != 0u;
+    const bool req_sparse = (req_mask & mult_bit(multiplier_id::BLOCK_SPARSE)) != 0u;
 
     if ((req_evict || req_prune) && (caps.is_recurrent_or_hybrid || caps.has_iswa)) {
         err_out = "KV eviction/pruning is incompatible with recurrent/hybrid or ISWA models";
         return false;
-    }
-
-    if (req_head_alloc) {
-        if (!caps.has_kv_memory || caps.is_recurrent_or_hybrid ||
-            caps.n_head_kv <= 0 || caps.n_embd_head_k <= 0 ||
-            caps.n_embd_head_k != caps.n_embd_head_v || caps.n_ctx <= 0) {
-            err_out = "SANDRUNE_KV_HEAD_ALLOC incompatible with model KV geometry or recurrent architecture";
-            return false;
-        }
     }
 
     if (req_evict) {
@@ -174,14 +147,6 @@ inline bool check_compatibility(
     if (req_sparse) {
         if (!caps.has_kv_memory || caps.n_head_kv <= 0 || caps.n_embd_head_k <= 0 || caps.n_ctx <= 0) {
             err_out = "SANDRUNE_BLOCK_SPARSE_ATTN incompatible model geometry";
-            return false;
-        }
-    }
-
-    if (req_crosslayer) {
-        if (!caps.has_kv_memory || caps.n_layer < 2 || caps.n_head_kv <= 0 ||
-            caps.n_embd_head_k <= 0 || caps.n_embd_head_v <= 0 || caps.n_ctx <= 0) {
-            err_out = "SANDRUNE_KV_CROSSLAYER incompatible model geometry";
             return false;
         }
     }

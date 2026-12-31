@@ -10,6 +10,7 @@ Checked automatically by `tools/sandrune/preflight_check.py` (`Closes #291`).
 | :--- | :--- | :--- |
 | `SANDRUNE_ANDROID_MIN_MEM_MIB` | `mobile/android/jni/sandrune_jni.cpp` | Minimum free RAM headroom floor (MiB, clamped 128..4096) before Android JNI load/generate |
 | `SANDRUNE_AUTOTUNE_DB` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Path to KE-05 `autotune_db.json` (defaults to user cache or shipped seeded DB) |
+| `SANDRUNE_BLOCK_SPARSE_PRUNE` | `tools/server/server-context.cpp` | Enable real KV `seq_rm` page compaction when `SANDRUNE_BLOCK_SPARSE_ATTN=1` (`0` or `1`; defaults to `0` dry-run selector unless explicitly set to `1`) |
 | `SANDRUNE_CACHE_SCHED` | `tools/server/server-context.cpp` | Enable SV-02 cache-aware slot scheduling and multi-peer fleet routing (`SANDRUNE_CACHE_SCHED=1` or `sandrunes serve --cache-sched`; `0` or `1`, strict parser; empty, control-character, or any other value fails llama-server closed). Ranks slots and peers by prefill cost, queue-wait penalty, cached-prefix eviction penalty, and network latency under strict policy-fingerprint isolation (a mismatched fingerprint yields zero saved tokens). Opt-in only; not auto-enabled by the SV-13 `sandrunes serve` autoconfig |
 | `SANDRUNE_DENSE_EARLY_EXIT` | `src/llama-graph.cpp` | Enable MO-11 dense early-exit drafting (`1`; defaults draft contexts to `3/4` depth when `SANDRUNE_EARLY_EXIT_LAYERS` is unset) |
 | `SANDRUNE_DISABLE_AUTOTUNE_DB` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Disable KE-05 Vulkan autotune DB lookup |
@@ -111,7 +112,7 @@ Checked automatically by `tools/sandrune/preflight_check.py` (`Closes #291`).
 | `GGML_VK_DISABLE_GRAPH_OPTIMIZE` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Disable Vulkan graph optimization passes |
 | `GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Disable host-visible device-local BAR allocations |
 | `GGML_VK_DISABLE_INTEGER_DOT_PRODUCT` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Disable DP4A `VK_KHR_shader_integer_dot_product` |
-| `GGML_VK_DISABLE_IQ2_XS_SHMEM_GRID` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Override the pre-decoded FP16 `iq2_xs` `sh_grid_f16[512]` TG-SRAM codebook in `mul_mat_vec` / `mul_mat_vec_id` (`0` forces on, `1` forces off; defaults on on Apple Mesa Honeykrisp, off elsewhere) |
+| `GGML_VK_DISABLE_IQ2_XS_SHMEM_GRID` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Override the pre-decoded FP16 `iq2_xs` `sh_grid_f16[512]` TG-SRAM codebook in `mul_mat_vec` / `mul_mat_vec_id` (`0` forces on, `1` forces off; defaults on on Apple Mesa Honeykrisp except f32-B `n=1..2`, off elsewhere) |
 | `GGML_VK_DISABLE_MULTI_ADD` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Disable multi-add fusion |
 | `GGML_VK_DISABLE_NARROW_MUL_MAT` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Disable narrow `mul_mat` tile selection |
 | `GGML_VK_DISABLE_OCP_FP4` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Disable OCP FP4 / MXFP4 hardware path |

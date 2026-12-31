@@ -2447,6 +2447,13 @@ bool llama_model_loader::load_all_data(
                 mmap_used.second = std::max(mmap_used.second, weight->offs + n_size);
             } else {
                 ggml_backend_tensor_set(cur, data, 0, n_size);
+#if defined(__linux__)
+                has_copied_from_mmap = true;
+                if (copied_mmap_ranges.size() < files.size()) {
+                    copied_mmap_ranges.resize(files.size());
+                }
+                copied_mmap_ranges[weight->idx].emplace_back(weight->offs, weight->offs + n_size);
+#endif
             }
             if (lazy.has(cur)) {
                 lazy_mapped.insert(ggml_get_name(cur));
@@ -2611,7 +2618,7 @@ bool llama_model_loader::load_all_data(
 #if defined(__linux__)
         const char * env_disable_fadvise = getenv("SANDRUNE_DISABLE_UMA_FADVISE");
         const bool disable_fadvise = this->disable_uma_fadvise || (env_disable_fadvise && atoi(env_disable_fadvise) != 0);
-        const bool uma_evict_ok = !disable_fadvise && !use_direct_io && has_loaded_gpu_buf && (!lmlocks || lmlocks->empty());
+        const bool uma_evict_ok = !disable_fadvise && !use_direct_io && (has_loaded_gpu_buf || has_copied_from_mmap) && (!lmlocks || lmlocks->empty());
         // Sandrune Zero-Bounce UMA: drop this process's read-only PTEs on the page-cache copy
         // of a GPU-uploaded GGUF BEFORE the fragments are unmapped, so the following
         // posix_fadvise(POSIX_FADV_DONTNEED) can actually evict the clean pages. fadvise alone
@@ -2635,6 +2642,13 @@ bool llama_model_loader::load_all_data(
                 for (const auto & dr : lazy.direct_for_file(idx)) {
                     if (dr.second > dr.first) {
                         mapping->evict_range(dr.first, dr.second - dr.first);
+                    }
+                }
+                if (idx < copied_mmap_ranges.size()) {
+                    for (const auto & cr : copied_mmap_ranges[idx]) {
+                        if (cr.second > cr.first) {
+                            mapping->evict_range(cr.first, cr.second - cr.first);
+                        }
                     }
                 }
             }
@@ -2689,6 +2703,17 @@ bool llama_model_loader::load_all_data(
                                 if (rc != 0) {
                                     LLAMA_LOG_WARN("%s: posix_fadvise(POSIX_FADV_DONTNEED) failed on fd=%d off=%zu len=%zu: %s\n",
                                         __func__, fd, dr.first, dr.second - dr.first, strerror(rc));
+                                }
+                            }
+                        }
+                        if (idx < copied_mmap_ranges.size()) {
+                            for (const auto & cr : copied_mmap_ranges[idx]) {
+                                if (cr.second > cr.first) {
+                                    const int rc = posix_fadvise(fd, (off_t) cr.first, (off_t) (cr.second - cr.first), POSIX_FADV_DONTNEED);
+                                    if (rc != 0) {
+                                        LLAMA_LOG_WARN("%s: posix_fadvise(POSIX_FADV_DONTNEED) failed on fd=%d off=%zu len=%zu: %s\n",
+                                            __func__, fd, cr.first, cr.second - cr.first, strerror(rc));
+                                    }
                                 }
                             }
                         }

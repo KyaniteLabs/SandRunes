@@ -17,3 +17,52 @@ Index of standalone guardrail and verification utilities under `tools/sandrune/`
 | `tools/sandrune/packaging/prepare_release_notes.py` | Rewrites relative links in `docs/sandrune/RELEASE-NOTES.md` to tag-pinned GitHub blob URLs and verifies all local targets exist (`--check` / `--out`, wired into `sandrune-release.yml`) | `python3 tools/sandrune/packaging/prepare_release_notes.py --tag v1.0.1 --check` |
 | `tools/sandrune/packaging/release_preflight.py` | One-shot pre-tag release readiness gate checking version parity, `runtime_bootstrap` manifest, release-note links, GPU OCI runtime smoke guards, Blacksmith+ccache release workflows, org runners, secrets, `public-claims-gate`, and optional `bench_rigor_gate` verification | `python3 tools/sandrune/packaging/release_preflight.py --tag v1.0.1 [--bench-ledger <path>] [--require-bench-rigor] [--check-org-runners] [--check-secrets]` |
 | `tools/sandrune/install_git_hooks.sh` | Activates repo-managed `.githooks/` (`pre-commit`, `commit-msg`, `pre-push`) via `core.hooksPath` so public-text, preflight, diff-scoped tests, and `v*` tag release-preflight gates run locally before push | `bash tools/sandrune/install_git_hooks.sh [--check]` |
+
+## Explicit Non-Entrypoint Module Registry (Enforced by `preflight_check.py`)
+
+Every non-test `.py` file under `tools/sandrune/` that is not transitively imported by `{sandrune, sandrune-tui, preflight_check.py}` MUST appear below with an honest role tag. Zero unclassified or fake-runtime modules are allowed.
+
+| Path | Role Tag | Honest Scope |
+| :--- | :--- | :--- |
+| `tools/sandrune/bench_ledger_validate.py` | `[CI-GATE]` | Standalone benchmark receipt & Wilcoxon/Holm validator |
+| `tools/sandrune/bench_rigor_gate.py` | `[CI-GATE]` | Fail-closed 3-arm `ABCCBA` release/PR benchmark rigor validator (`--plan-only` + `release_preflight` hook) |
+| `tools/sandrune/check_public_text.py` | `[CI-GATE]` | Pre-PR / public-text leak & AI-disclosure gate |
+| `tools/sandrune/operator_journey_gate.py` | `[CI-GATE]` | End-to-end operator UI/CLI acceptance gate |
+| `tools/sandrune/verifiers/verify_prefill_fusion.py` | `[CI-GATE]` | Standalone Vulkan prefill fusion verifier |
+| `tools/sandrune/cuda_prebuild_bundle.py` | `[RELEASE-TOOL]` | SHA-256 verified Linux CUDA benchmark tar.gz pack/unpack utility |
+| `tools/sandrune/fleet_ops.py` | `[RELEASE-TOOL]` | Multi-host census, route, timeout, and safe-rm CLI |
+| `tools/sandrune/packaging/prepare_release_notes.py` | `[RELEASE-TOOL]` | Release-notes link rewriter and validator |
+| `tools/sandrune/packaging/release_preflight.py` | `[RELEASE-TOOL]` | Pre-tag release readiness checker |
+| `tools/sandrune/packaging/sync_release_manifests.py` | `[RELEASE-TOOL]` | Release manifest synchronizer |
+| `tools/sandrune/packaging/verify_release_doors.py` | `[RELEASE-TOOL]` | Release artifact reachability verifier |
+| `tools/sandrune/asahi_udmabuf_probe.py` | `[PROBE]` | Live Linux/Asahi `/dev/udmabuf` and page-size hardware probe |
+| `tools/sandrune/engram_quant_bench.py` | `[PROBE]` | Offline `.keng` Engram table quantization micro-benchmark |
+| `tools/sandrune/corpus_ngram.py` | `[OFFLINE-LAB]` | Offline corpus n-gram static cache builder for `--lookup-cache-static` |
+| `tools/sandrune/hermes_local_router.py` | `[OFFLINE-LAB]` | Local fleet batch-routing snippet generator (not live server code) |
+| `tools/sandrune/moe_capacity_flow.py` | `[OFFLINE-LAB]` | Dual-certified min-cost flow solver for offline MoE balance studies |
+| `tools/sandrune/multipliers_wave6.py` | `[OFFLINE-LAB]` | Offline Wave-6 audit/simulator harness wrapping probes & solvers (not runtime) |
+| `tools/sandrune/offline_exec.py` | `[OFFLINE-LAB]` | Safe dry-run/subprocess helper for offline quant/bench scripts |
+| `tools/sandrune/trace_harvester.py` | `[OFFLINE-LAB]` | Sanitized local trace harvester for offline calibration |
+| `tools/sandrune/evolve/_test_helpers.py` | `[TEST-HELPER]` | Shared fixtures for `tools/sandrune/evolve` tests |
+| `tools/sandrune/lab/build_mtp_vocab_map.py` | `[OFFLINE-LAB]` | Offline MTP vocabulary map builder |
+| `tools/sandrune/lab/d1_distiller.py` | `[OFFLINE-LAB]` | Offline drafter distillation experiment runner |
+| `tools/sandrune/lab/gdn_state_envelope.py` | `[OFFLINE-LAB]` | Offline GDN recurrent-state numerical envelope analyzer |
+| `tools/sandrune/lab/merge_lora_q8_inplace.py` | `[OFFLINE-LAB]` | Offline Q8 LoRA merge utility |
+| `tools/sandrune/lab/prq_moonshot_eval.py` | `[OFFLINE-LAB]` | Offline PRQ quantization evaluation script |
+| `tools/sandrune/lab/quant_pareto_runner.py` | `[OFFLINE-LAB]` | Offline 14-quant Pareto sweep runner |
+| `tools/sandrune/lab/workload_harness.py` | `[OFFLINE-LAB]` | Offline synthetic workload driver |
+| `tools/sandrune/m3_geom_kv/artifact_framing.py` | `[OFFLINE-SIMULATION]` | Python-only `m3_geom_kv` research framing helper (NOT C++/Vulkan runtime) |
+| `tools/sandrune/m3_geom_kv/attention_hook.py` | `[OFFLINE-SIMULATION]` | Python-only PyTorch SDPA hook for `m3_geom_kv` (NOT C++/Vulkan runtime) |
+| `tools/sandrune/m3_geom_kv/eval_m3.py` | `[OFFLINE-SIMULATION]` | Python-only `m3_geom_kv` eval driver (NOT C++/Vulkan runtime) |
+| `tools/sandrune/m3_geom_kv/law23_rescue.py` | `[OFFLINE-SIMULATION]` | Python-only `D4-2b` rescue simulation (real C++ KV is `sph2_kv`/`sph3_kv`) |
+| `tools/sandrune/m3_geom_kv/roofline_vulkan_fa.py` | `[OFFLINE-SIMULATION]` | Python-only Vulkan FA analytical roofline model (NOT C++/Vulkan runtime) |
+
+## Staged C++17 Algorithm & Oracle Headers (ASan-Verified, Pending `libllama` Tensor Wiring)
+
+Headers below have standalone ASan/UBSan test binaries in `tests/` (`CI_ASAN_UNIT_TESTS`) and are retained as verified algorithmic building blocks for `src/llama-kv-cache.cpp` / `src/models/` integration (never wired as synthetic `server-context` telemetry).
+
+| Path | Role Tag | Honest Scope & Unit Test |
+| :--- | :--- | :--- |
+| `tools/server/server-kv-head-alloc.h` | `[LIBLLAMA-STAGED]` | KV-03 streaming Pebay/Terriberry 4th-moment kurtosis tracker and per-head `{F16, Q8_0, IQ4_NL, Q4_0}` dtype budget solver (`tests/test-server-kv-head-alloc.cpp`) |
+| `tools/server/server-mla-latent.h` | `[LIBLLAMA-STAGED]` | KV-07 DeepSeek MLA absorbed-query projection, `Q8_0` packed latent cache, and materialized-vs-absorbed equivalence oracle (`tests/test-server-mla-latent.cpp`) |
+| `tools/server/server-kv-crosslayer.h` | `[LIBLLAMA-STAGED]` | KV-13 YOCO / Cross-Layer Attention / hybrid-SWA producer-consumer topology planner and validator (`tests/test-server-kv-crosslayer.cpp`) |
