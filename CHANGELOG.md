@@ -17,6 +17,14 @@ For the curated release notes, optimization catalog, rejected experiments, and d
 
 <!-- CHANGELOG_OPTB_LINE -->
 
+## [v1.1.0] - 2026-12-31
+
+**Maintenance, Verified Runtime Cleanup, and Release Integrity Release (`v1.1.0`):** Honeykrisp `IQ2_XS` `n=1` regression fix (`#499`), Linux Zero-Bounce UMA copied-mmap page eviction, ARM64 `Q2_K` CPU repack improvements carried since `v1.0.1`, removal of synthetic `server-context` estimator telemetry (preserving the real ASan-verified C++ KV algorithm headers for `libllama` wiring), and fail-closed release evidence and public-distribution gates.
+
+- **Runtime fixes and cleanup (`#499`, `#527`):** Narrow Honeykrisp `iq2xs_shmem_grid_f32b` to `i <= 1u` to remove the measured `IQ2_XS` `n=1` `-5.07%` regression while keeping verified wins; evict `copied_mmap_ranges` duplicate pages on Linux UMA loads without overriding default zero-copy `mmap`; remove synthetic `sin()`/`cos()` `control_plane_estimator` telemetry from `server-context.cpp` while retaining `server-kv-head-alloc.h`, `server-mla-latent.h`, and `server-kv-crosslayer.h` and their ASan/UBSan unit suites; keep `SANDRUNE_BLOCK_SPARSE_PRUNE` opt-in.
+- **Maintenance and hardening wave (`#509`..`#526`):** Merge eighteen conflict-free maintenance, tooling, formal-gate, and platform hardening PRs plus the `W8` ARM64 `Q2_K` repack work, with shift-left static guards and release public-text and claims gates.
+- **Fail-closed release and distribution gates (`#528`):** Require 3-arm cold `ABCCBA` benchmark suites bound to the exact candidate commit and prior published release, positive per-pair runtime counters on unconfounded hosts, task success and `sec_per_solved_task` checks, and zero significant prior-release regressions; forbid skipped OCI matrix targets or `::warning::` pass-through on private/missing GHCR images; require PyPI and Homebrew door credentials before publication and verify all 13 release archives, Homebrew, all 4 GHCR targets, PyPI, visible website release version, and public wheel install after publication.
+
 ## [v1.0.1] - 2026-12-29
 
 **Maintenance & Distribution Hardening Release (`v1.0.1`):** Vulkan 16-bit `copy_to_quant.comp` writes, updated HuggingFace curated aliases, `sandrunes serve` CLI flags, Windows `bin/sandrunes.cmd` package manifests, PyPI sdist staging, `180m` CUDA/ROCm OCI publish builds, and required CI gatekeepers.

@@ -28,7 +28,7 @@ import zipfile
 from typing import Any
 
 DEFAULT_REPO = "KyaniteLabs/SandRunes"
-DEFAULT_VERSION = "v1.0.1"
+DEFAULT_VERSION = "v1.1.0"
 VALID_BACKENDS = ("auto", "metal", "cuda", "rocm", "vulkan", "cpu")
 
 # Verified against SHA256SUMS.txt from the public v1.0.1, v1.0.0, and v0.10.3 GitHub Releases.
