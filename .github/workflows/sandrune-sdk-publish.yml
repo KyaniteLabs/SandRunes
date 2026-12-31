@@ -6,9 +6,18 @@ on:
     paths:
       - "sdk/**"
       - ".github/workflows/sandrune-sdk-publish.yml"
-  push:
-    tags:
-      - "v[0-9]+.[0-9]+.[0-9]+"
+  workflow_call:
+    inputs:
+      publish:
+        description: "Publish SDK packages via OIDC Trusted Publishing (called by sandrune-release.yml after main release succeeds)"
+        required: false
+        type: boolean
+        default: false
+      tag:
+        description: "Existing release tag for verification when publishing via workflow_call"
+        required: false
+        type: string
+        default: ""
   workflow_dispatch:
     inputs:
       publish:
@@ -165,7 +174,7 @@ jobs:
   publish-npm:
     name: Publish @sandrunes/sdk to npm (OIDC Trusted Publishing)
     needs: [validate-typescript, validate-python]
-    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.publish == true)
+    if: inputs.publish == true && ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -239,7 +248,7 @@ jobs:
   publish-pypi:
     name: Publish sandrunes-sdk to PyPI (OIDC Trusted Publishing)
     needs: [validate-typescript, validate-python]
-    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.publish == true)
+    if: inputs.publish == true && ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:

@@ -327,6 +327,31 @@ class TestSiblingFailClosedFixes(unittest.TestCase):
             self.assertIsNone(res["winner"])
             self.assertFalse((Path(td) / "store.json").exists())
 
+    def test_fencing_lease_store_build_lock_and_monotonic_expiry(self) -> None:
+        from tools.sandrune.ratchet.broker import FencingLeaseStore
+
+        with tempfile.TemporaryDirectory() as td:
+            store = FencingLeaseStore(Path(td) / "leases.json")
+            lk1 = store.acquire_build_lock(build_key="abc123", worker_id="w1", ttl_seconds=60.0)
+            self.assertTrue(lk1["ok"])
+            lk2 = store.acquire_build_lock(build_key="abc123", worker_id="w2", ttl_seconds=60.0)
+            self.assertFalse(lk2["ok"])
+            self.assertIn("BUILDING", lk2["reason"])
+            bad_rel = store.release_build_lock(build_key="abc123", fencing_gen=int(lk1["lock"]["fencing_gen"]) + 99)
+            self.assertFalse(bad_rel["ok"])
+            ok_rel = store.release_build_lock(build_key="abc123", fencing_gen=int(lk1["lock"]["fencing_gen"]))
+            self.assertTrue(ok_rel["ok"])
+            lk3 = store.acquire_build_lock(build_key="abc123", worker_id="w2", ttl_seconds=60.0)
+            self.assertTrue(lk3["ok"])
+
+            # Verify monotonic expiry triggers RECOVERY_PENDING even if wall clock did not jump.
+            lease = store.acquire(gpu_slot="g0", worker_id="w1", job_id="j1", ttl_seconds=60.0)
+            self.assertTrue(lease["ok"])
+            gen = int(lease["lease"]["fencing_gen"])
+            store._mono_deadlines[("g0", gen)] = 0.0
+            q = store.reconcile_expired()
+            self.assertTrue(any(item["gpu_slot"] == "g0" and item["fencing_gen"] == gen for item in q))
+
 
 if __name__ == "__main__":
     unittest.main()

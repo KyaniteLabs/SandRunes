@@ -99,10 +99,12 @@ from typing import Any
 
 try:
     from . import bench_ledger_validate as blv  # type: ignore[no-redef]
+    from . import stat_bench as sb  # type: ignore[no-redef]
 except ImportError:  # direct script or PYTHONPATH=tools/sandrune execution
     if str(Path(__file__).resolve().parent) not in sys.path:
         sys.path.insert(0, str(Path(__file__).resolve().parent))
     import bench_ledger_validate as blv  # type: ignore[no-redef]
+    import stat_bench as sb  # type: ignore[no-redef]
 
 SCHEMA = "sandrunes.rigor_suite.v1"
 MODES = ("release", "pr", "micro-ablation")
@@ -112,7 +114,7 @@ RELEASE_SCHEDULE = "ABCCBA"
 ABLATION_SCHEDULE = "ABBA"
 SCHEDULE_ARMS = {RELEASE_SCHEDULE: 3, ABLATION_SCHEDULE: 2}
 MIN_PAIRS = 12
-MIN_PAIRS_PR = 6
+MIN_PAIRS_PR = 10
 MIN_TASKS = 12
 MIN_USABLE_CTX_TOKENS = 4096
 ALPHA = blv.ALPHA
@@ -149,7 +151,18 @@ GIT_DIFF_SURFACE_RULES: tuple[tuple[re.Pattern[str], str, str], ...] = (
         "audio_speech",
         "audio/speech/omni",
     ),
+    (re.compile(r"^(mobile/android/|mobile/common/)"), "android_mobile", "Android/mobile ARM64 JNI, autotune, CLI, and APK runtime"),
+    (re.compile(r"^(src/models/dory2|tests/test-dory2)"), "dory2_loop", "Dory 2.0 looped hybrid decoder and loop_draft"),
 )
+_DORY2_SHARED_FILES: tuple[str, ...] = (
+    "src/llama-context.cpp",
+    "src/llama-model.cpp",
+    "include/llama.h",
+    "common/speculative.cpp",
+    "common/speculative.h",
+    "tools/server/server-context.cpp",
+)
+_DORY2_SYM_RE = re.compile(r"dory2", re.I)
 ROOFLINE_FIELDS = (
     "active_bytes_per_tok",
     "pin_peak_gbs",
@@ -188,6 +201,7 @@ class _Hypothesis:
     median_ratio: float
     ci_lo: float
     ci_hi: float
+    family: str = "global"
 
 
 def _percentile(sorted_vals: list[float], q: float) -> float:
@@ -315,7 +329,15 @@ def _series(cell: dict[str, Any], arm: str, metric: str) -> list[Any] | None:
 def _tps_metric(cell: dict[str, Any]) -> str | None:
     """The single comparison metric carrying tokens/s, or None when absent/ambiguous."""
     names = {str(c.get("metric") or "") for c in _comparisons(cell) if "tps" in str(c.get("metric") or "").lower()}
-    return names.pop() if len(names) == 1 else None
+    if len(names) == 1:
+        return names.pop()
+    if not names and cell.get("stratum") == RESCUE_STRATUM:
+        cand_pairs = ((cell.get("pairs") or {}).get("candidate")) if isinstance(cell.get("pairs"), dict) else None
+        if isinstance(cand_pairs, dict):
+            fallback = {str(k) for k in cand_pairs if "tps" in str(k).lower()}
+            if len(fallback) == 1:
+                return fallback.pop()
+    return None
 
 
 def _speedup_pool(summary: Any) -> set[str]:
@@ -448,8 +470,14 @@ def validate_raw_task_observations(cell: dict[str, Any], *, require_present: boo
         return [("TASK_ARENA_CONTRACT", "raw_task_observations: must be a non-empty list")]
     n_pairs = _positive_int(cell.get("n_pairs"))
     n_tasks = _positive_int(cell.get("n_tasks"))
-    if n_pairs is None or n_tasks is None or n_pairs != n_tasks:
-        return [("TASK_ARENA_CONTRACT", f"raw_task_observations: require positive n_pairs == n_tasks, got {cell.get('n_pairs')!r}/{cell.get('n_tasks')!r}")]
+    if n_pairs is None or n_tasks is None:
+        return [("TASK_ARENA_CONTRACT", f"raw_task_observations: require positive n_pairs and n_tasks, got {cell.get('n_pairs')!r}/{cell.get('n_tasks')!r}")]
+    raw_qd = cell.get("quality_delta", False)
+    if not isinstance(raw_qd, bool):
+        return [("TASK_ARENA_CONTRACT", f"quality_delta must be a bool, got {raw_qd!r}")]
+    has_task_id = any(isinstance(rec, dict) and isinstance(rec.get("task_id"), str) and rec.get("task_id", "").strip() for rec in raw)
+    if not has_task_id and n_pairs != n_tasks:
+        return [("TASK_ARENA_CONTRACT", f"raw_task_observations: decoupling n_pairs ({n_pairs}) from n_tasks ({n_tasks}) requires task_id on each record")]
     arms_raw = cell.get("arms")
     expected_arms = (
         list(ARMS)
@@ -458,6 +486,9 @@ def validate_raw_task_observations(cell: dict[str, Any], *, require_present: boo
     )
     errors: list[tuple[str, str]] = []
     buckets: dict[tuple[str, int], list[dict[str, Any]]] = {(arm, p): [] for arm in expected_arms for p in range(n_pairs)}
+    by_task: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    task_ids_by_arm: dict[str, set[str]] = {arm: set() for arm in expected_arms}
+    sha_by_key: dict[tuple[str, int, str], list[str]] = {}
     for idx, rec in enumerate(raw):
         if not isinstance(rec, dict):
             errors.append(("TASK_ARENA_CONTRACT", f"raw_task_observations[{idx}]: must be an object"))
@@ -480,27 +511,103 @@ def validate_raw_task_observations(cell: dict[str, Any], *, require_present: boo
         if not _is_finite_num(wall_s) or float(wall_s) <= 0.0:
             errors.append(("TASK_ARENA_CONTRACT", f"raw_task_observations[{idx}].wall_s: must be finite > 0, got {wall_s!r}"))
             continue
+        if "load_s" in rec and (not _is_finite_num(rec.get("load_s")) or float(rec["load_s"]) < 0.0):
+            errors.append(("TASK_ARENA_CONTRACT", f"raw_task_observations[{idx}].load_s: must be finite >= 0, got {rec.get('load_s')!r}"))
+            continue
+        if "compute_s" in rec:
+            cs = rec.get("compute_s")
+            if not _is_finite_num(cs) or float(cs) <= 0.0:
+                errors.append(("TASK_ARENA_CONTRACT", f"raw_task_observations[{idx}].compute_s: must be finite > 0, got {cs!r}"))
+                continue
+            if float(wall_s) + 1e-6 < float(cs):
+                errors.append(("TASK_ARENA_CONTRACT", f"raw_task_observations[{idx}]: wall_s ({wall_s}) < compute_s ({cs})"))
+                continue
         if not _is_int(out_tokens) or out_tokens <= 0:
             errors.append(("TASK_ARENA_CONTRACT", f"raw_task_observations[{idx}].out_tokens: must be int > 0, got {out_tokens!r}"))
             continue
-        if not _is_finite_num(gen_tps) or float(gen_tps) <= 0.0:
-            errors.append(("TASK_ARENA_CONTRACT", f"raw_task_observations[{idx}].gen_tps: must be finite > 0, got {gen_tps!r}"))
+        allow_zero_tps = raw_qd is True and ok is False
+        if not _is_finite_num(gen_tps) or (float(gen_tps) < 0.0 if allow_zero_tps else float(gen_tps) <= 0.0):
+            errors.append(("TASK_ARENA_CONTRACT", f"raw_task_observations[{idx}].gen_tps: must be finite {'>= 0' if allow_zero_tps else '> 0'}, got {gen_tps!r}"))
             continue
+        tid = ""
+        if has_task_id:
+            raw_tid = rec.get("task_id")
+            if not isinstance(raw_tid, str) or not raw_tid.strip():
+                errors.append(("TASK_ARENA_CONTRACT", f"raw_task_observations[{idx}].task_id: must be a non-empty string"))
+                continue
+            tid = raw_tid.strip()
+            task_ids_by_arm[arm].add(tid)
+            by_task.setdefault((arm, tid), []).append(rec)
+        if isinstance(rec.get("output_sha256"), str) and rec["output_sha256"].strip():
+            osha = rec["output_sha256"].strip().lower()
+            if _HEX64_RE.fullmatch(osha) is None:
+                errors.append(("TASK_ARENA_CONTRACT", f"raw_task_observations[{idx}].output_sha256: must be 64-hex lowercase"))
+                continue
+            sha_by_key.setdefault((arm, int(pair), tid), []).append(osha)
         buckets[(arm, pair)].append(rec)
     if errors:
         return errors
 
     for arm in expected_arms:
         for p in range(n_pairs):
-            if len(buckets[(arm, p)]) != 2:
-                errors.append(("TASK_ARENA_CONTRACT", f"raw_task_observations: expected 2 attempts for ({arm}, pair={p}), got {len(buckets[(arm, p)])}"))
+            cnt = len(buckets[(arm, p)])
+            if has_task_id:
+                if cnt < 2 or cnt % 2 != 0:
+                    errors.append(("TASK_ARENA_CONTRACT", f"raw_task_observations: expected even >= 2 attempts for ({arm}, pair={p}), got {cnt}"))
+            elif cnt != 2:
+                errors.append(("TASK_ARENA_CONTRACT", f"raw_task_observations: expected 2 attempts for ({arm}, pair={p}), got {cnt}"))
+        if has_task_id and len(task_ids_by_arm[arm]) != n_tasks:
+            errors.append(("TASK_ARENA_CONTRACT", f"raw_task_observations: arm {arm} covered {len(task_ids_by_arm[arm])} unique task_id(s), expected {n_tasks}"))
     if errors:
         return errors
 
-    passed = {
-        arm: sum(1 for p in range(n_pairs) if all(r["ok"] for r in buckets[(arm, p)]))
-        for arm in expected_arms
-    }
+    if raw_qd is False:
+        if require_present or has_task_id or bool(sha_by_key):
+            for arm in expected_arms:
+                if arm not in ("prior_release", "candidate"):
+                    continue
+                for p in range(n_pairs):
+                    for rec in buckets[(arm, p)]:
+                        osha = rec.get("output_sha256")
+                        if not isinstance(osha, str) or _HEX64_RE.fullmatch(osha.strip().lower()) is None:
+                            errors.append(("TASK_ARENA_CONTRACT", f"lossless quality_delta=false arena run ({arm}, pair={p}, task_id={rec.get('task_id')!r}) requires 64-hex output_sha256"))
+                            break
+        all_keys = {k[1:] for k in sha_by_key if k[0] in ("prior_release", "candidate")}
+        for pair_k, tid_k in sorted(all_keys):
+            p_shas = sha_by_key.get(("prior_release", pair_k, tid_k), [])
+            c_shas = sha_by_key.get(("candidate", pair_k, tid_k), [])
+            if not p_shas or not c_shas or set(p_shas) != set(c_shas):
+                label = f"pair={pair_k}" + (f", task_id={tid_k}" if tid_k else "")
+                errors.append(("TASK_ARENA_CONTRACT", f"lossless quality_delta=false greedy output_sha256 mismatch at {label}"))
+    else:
+        kld = cell.get("kld_delta")
+        if kld is not None and (not _is_finite_num(kld) or float(kld) > 0.0):
+            errors.append(("TASK_ARENA_CONTRACT", f"quality_delta=true kld_delta must be <= 0.0 (non-regression), got {kld!r}"))
+        top_p = cell.get("top_p_agreement")
+        if top_p is not None and (not _is_finite_num(top_p) or not (0.0 <= float(top_p) <= 1.0)):
+            errors.append(("TASK_ARENA_CONTRACT", f"quality_delta=true top_p_agreement must be in [0, 1], got {top_p!r}"))
+        if require_present or has_task_id:
+            b_pass = cell.get("baseline_passed")
+            c_pass = cell.get("candidate_passed")
+            has_pass_gain = _is_int(b_pass) and _is_int(c_pass) and c_pass > b_pass
+            if not has_pass_gain and kld is None and top_p is None:
+                errors.append((
+                    "TASK_ARENA_CONTRACT",
+                    "quality_delta=true requires candidate_passed > baseline_passed or recorded kld_delta/top_p_agreement",
+                ))
+    if errors:
+        return errors
+
+    if has_task_id:
+        passed = {
+            arm: sum(1 for tid in task_ids_by_arm[arm] if all(r["ok"] for r in by_task[(arm, tid)]))
+            for arm in expected_arms
+        }
+    else:
+        passed = {
+            arm: sum(1 for p in range(n_pairs) if all(r["ok"] for r in buckets[(arm, p)]))
+            for arm in expected_arms
+        }
     if "prior_release" in passed and (not _is_int(cell.get("baseline_passed")) or cell.get("baseline_passed") != passed["prior_release"]):
         errors.append(("TASK_ARENA_CONTRACT", f"baseline_passed {cell.get('baseline_passed')!r} != recomputed {passed['prior_release']}"))
     if "candidate" in passed and (not _is_int(cell.get("candidate_passed")) or cell.get("candidate_passed") != passed["candidate"]):
@@ -690,6 +797,7 @@ def _check_stats(
     *,
     waive_comparisons: bool,
     require_both_baselines: bool = False,
+    stratify_holm: bool = False,
 ) -> None:
     n_pairs = _positive_int(cell.get("n_pairs"))
     comparisons = cell.get("comparisons")
@@ -741,9 +849,9 @@ def _check_stats(
         fc = [float(x) for x in cand]
         ratios = [c / b for b, c in zip(fb, fc)]
         try:
-            p_wil, _ = blv.exact_wilcoxon_signed_rank([math.log(r) for r in ratios])
+            _, p_wil = sb.wilcoxon_signed_rank_diffs_exact([math.log(r) for r in ratios])
         except ValueError as exc:
-            rep.add("STAT_MISMATCH_OR_OVERCLAIM", label, f"exact Wilcoxon unavailable for {len(ratios)} pairs: {exc}")
+            rep.add("STAT_MISMATCH_OR_OVERCLAIM", label, f"Wilcoxon unavailable for {len(ratios)} pairs: {exc}")
             continue
         median_ratio = statistics.median(ratios)
         ci_lo, ci_hi = paired_bootstrap_ci(fb, fc, resamples=int(resamples), seed=int(seed))
@@ -751,7 +859,14 @@ def _check_stats(
         _require_close(comp.get("median_ratio"), median_ratio, "median_ratio", label, rep)
         _require_close(comp.get("ci_lo"), ci_lo, "ci_lo", label, rep)
         _require_close(comp.get("ci_hi"), ci_hi, "ci_hi", label, rep)
-        hyps.append(_Hypothesis(label, comp, p_wil, median_ratio, ci_lo, ci_hi))
+        explicit_fam = str(cell.get("holm_family") or "").strip()
+        if explicit_fam:
+            family = explicit_fam
+        elif stratify_holm:
+            family = f"{cell.get('platform') or 'unknown'}:{baseline_arm}"
+        else:
+            family = "global"
+        hyps.append(_Hypothesis(label, comp, p_wil, median_ratio, ci_lo, ci_hi, family=family))
     if require_both_baselines and not waive_comparisons:
         for metric, seen in sorted(seen_baselines_by_metric.items()):
             missing = sorted(set(BASELINE_ARMS) - seen)
@@ -759,29 +874,46 @@ def _check_stats(
                 rep.add("STAT_MISMATCH_OR_OVERCLAIM", cid, f"comparisons for {metric}: missing baseline_arm {', '.join(missing)}")
 
 
-def _check_holm(hyps: list[_Hypothesis], rep: _Report, planned_m: int | None) -> None:
+def _check_holm(hyps: list[_Hypothesis], rep: _Report, planned_m: int | dict[str, int] | None) -> None:
     if not hyps:
         return
-    adjusted = blv.holm_bonferroni([h.p_wilcoxon for h in hyps], family_m=planned_m)
-    for hyp, p_holm in zip(hyps, adjusted):
-        comp = hyp.comparison
-        _require_close(comp.get("p_holm"), p_holm, "p_holm", hyp.label, rep)
-        verdict = str(comp.get("verdict") or "")
-        if verdict not in OVERCLAIM_VERDICTS:
-            continue
-        higher_is_better = comp.get("higher_is_better", True) is not False
-        better = hyp.median_ratio > 1.0 if higher_is_better else hyp.median_ratio < 1.0
-        problems: list[str] = []
-        if p_holm >= ALPHA:
-            problems.append(f"p_holm={p_holm:.6g} >= {ALPHA}")
-        if hyp.ci_lo <= 1.0 <= hyp.ci_hi:
-            problems.append(f"95% CI [{hyp.ci_lo:.4f}, {hyp.ci_hi:.4f}] straddles 1.0")
-        if verdict == "WIN" and not better:
-            problems.append(f"median_ratio={hyp.median_ratio:.4f} is not an improvement (higher_is_better={higher_is_better})")
-        if verdict == "REGRESSION" and better:
-            problems.append(f"median_ratio={hyp.median_ratio:.4f} is an improvement (higher_is_better={higher_is_better})")
-        for problem in problems:
-            rep.add("STAT_OVERCLAIM", hyp.label, f"verdict={verdict}: {problem}")
+    families: dict[str, list[_Hypothesis]] = {}
+    for hyp in hyps:
+        families.setdefault(hyp.family, []).append(hyp)
+    for fam_name, fam_hyps in families.items():
+        fam_m: int | None = None
+        if isinstance(planned_m, dict):
+            if fam_name not in planned_m or _positive_int(planned_m.get(fam_name)) is None:
+                rep.add("STAT_MISMATCH_OR_OVERCLAIM", fam_name, f"planned_holm_family_m missing positive entry for family {fam_name!r}")
+                continue
+            fam_m = int(planned_m[fam_name])
+            if fam_m < len(fam_hyps):
+                rep.add("STAT_MISMATCH_OR_OVERCLAIM", fam_name, f"planned_holm_family_m[{fam_name!r}]={fam_m} < executed hypotheses {len(fam_hyps)}")
+                continue
+        elif len(families) == 1:
+            fam_m = _positive_int(planned_m)
+        elif _positive_int(planned_m) is not None:
+            fam_m = max(len(fam_hyps), int(planned_m))
+        adjusted = blv.holm_bonferroni([h.p_wilcoxon for h in fam_hyps], family_m=fam_m)
+        for hyp, p_holm in zip(fam_hyps, adjusted):
+            comp = hyp.comparison
+            _require_close(comp.get("p_holm"), p_holm, "p_holm", hyp.label, rep)
+            verdict = str(comp.get("verdict") or "")
+            if verdict not in OVERCLAIM_VERDICTS:
+                continue
+            higher_is_better = comp.get("higher_is_better", True) is not False
+            better = hyp.median_ratio > 1.0 if higher_is_better else hyp.median_ratio < 1.0
+            problems: list[str] = []
+            if p_holm >= ALPHA:
+                problems.append(f"p_holm={p_holm:.6g} >= {ALPHA}")
+            if hyp.ci_lo <= 1.0 <= hyp.ci_hi:
+                problems.append(f"95% CI [{hyp.ci_lo:.4f}, {hyp.ci_hi:.4f}] straddles 1.0")
+            if verdict == "WIN" and not better:
+                problems.append(f"median_ratio={hyp.median_ratio:.4f} is not an improvement (higher_is_better={higher_is_better})")
+            if verdict == "REGRESSION" and better:
+                problems.append(f"median_ratio={hyp.median_ratio:.4f} is an improvement (higher_is_better={higher_is_better})")
+            for problem in problems:
+                rep.add("STAT_OVERCLAIM", hyp.label, f"verdict={verdict}: {problem}")
 
 
 def _check_roofline(cell: dict[str, Any], cid: str, arms: list[str], rep: _Report) -> None:
@@ -797,10 +929,15 @@ def _check_roofline(cell: dict[str, Any], cid: str, arms: list[str], rep: _Repor
     tps_metric = _tps_metric(cell)
     if tps_metric is not None:
         for arm in arms:
+            allow_zero_arm = cell.get("stratum") == RESCUE_STRATUM and arm != "candidate"
             arr = _series(cell, arm, tps_metric)
-            if isinstance(arr, list) and arr and all(_is_finite_num(x) and float(x) > 0.0 for x in arr):
+            if isinstance(arr, list) and arr and all(
+                _is_finite_num(x) and (float(x) >= 0.0 if allow_zero_arm else float(x) > 0.0)
+                for x in arr
+            ):
                 medians[arm] = statistics.median(float(x) for x in arr)
     for arm in arms:
+        allow_zero_arm = cell.get("stratum") == RESCUE_STRATUM and arm != "candidate"
         entry = roof.get(arm)
         if not isinstance(entry, dict):
             rep.add("MISSING_DUAL_ROOFLINE", cid, f"roofline.{arm}: missing")
@@ -827,11 +964,18 @@ def _check_roofline(cell: dict[str, Any], cid: str, arms: list[str], rep: _Repor
                 cid,
                 f"roofline.{arm}: stream_copy_roof_gbs {vals['stream_copy_roof_gbs']} > pin_peak_gbs {vals['pin_peak_gbs']}",
             )
-        if vals["pin_peak_pct"] > 100.0 or vals["pin_peak_pct"] <= 0.0 or vals["stream_copy_roof_pct"] <= 0.0:
+        pin_bad = (
+            vals["pin_peak_pct"] > 100.0
+            or (vals["pin_peak_pct"] < 0.0 if allow_zero_arm else vals["pin_peak_pct"] <= 0.0)
+            or (vals["stream_copy_roof_pct"] < 0.0 if allow_zero_arm else vals["stream_copy_roof_pct"] <= 0.0)
+        )
+        if pin_bad:
+            lo_bound = "[0, 100]" if allow_zero_arm else "(0, 100]"
+            cmp_op = ">= 0" if allow_zero_arm else "> 0"
             rep.add(
                 "IMPOSSIBLE_PIN_CEILING",
                 cid,
-                f"roofline.{arm}: pin_peak_pct must be in (0, 100] and stream_copy_roof_pct > 0, "
+                f"roofline.{arm}: pin_peak_pct must be in {lo_bound} and stream_copy_roof_pct {cmp_op}, "
                 f"got {vals['pin_peak_pct']} / {vals['stream_copy_roof_pct']}",
             )
         median_tps = medians.get(arm)
@@ -897,6 +1041,45 @@ def _git_diff_paths(git_repo: Path, prior_sha: str, cand_sha: str) -> list[str]:
     return [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
 
 
+def _git_diff_touches_symbol(
+    git_repo: Path,
+    prior_sha: str,
+    cand_sha: str,
+    rel_paths: tuple[str, ...],
+    pattern: re.Pattern[str],
+) -> list[str]:
+    """Return subset of ``rel_paths`` whose +/- diff hunks match ``pattern``."""
+    if not rel_paths:
+        return []
+    proc = subprocess.run(
+        ["git", "-C", str(git_repo), "diff", "-U0", f"{prior_sha}..{cand_sha}", "--", *rel_paths],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError((proc.stderr or proc.stdout or f"git diff -U0 exit {proc.returncode}").strip())
+    matched: list[str] = []
+    old_path = ""
+    cur_path = ""
+    for line in proc.stdout.splitlines():
+        if line.startswith("diff --git "):
+            old_path = ""
+            cur_path = ""
+        elif line.startswith("--- a/"):
+            old_path = line[6:].strip()
+        elif line.startswith("+++ b/"):
+            cur_path = line[6:].strip()
+        elif line.startswith("+++ /dev/null"):
+            cur_path = old_path
+        elif (line.startswith("+") and not line.startswith("+++")) or (line.startswith("-") and not line.startswith("---")):
+            if cur_path and pattern.search(line[1:]) and cur_path not in matched:
+                matched.append(cur_path)
+    return matched
+
+
 def _check_git_diff_surfaces(
     data: dict[str, Any],
     cells: list[Any],
@@ -941,10 +1124,10 @@ def _check_git_diff_surfaces(
                 if not isinstance(entry, dict):
                     rep.add("UNEXERCISED_GIT_DIFF_SURFACE", scope, "waiver must be an object {tag, reason}")
                     continue
-                tag = str(entry.get("tag") or "").strip()
+                tag = str(entry.get("tag") or entry.get("surface") or "").strip()
                 reason = str(entry.get("reason") or "").strip()
                 if not tag or len(reason) < 12:
-                    rep.add("UNEXERCISED_GIT_DIFF_SURFACE", scope, "waiver requires non-empty 'tag' and 'reason' (>= 12 chars)")
+                    rep.add("UNEXERCISED_GIT_DIFF_SURFACE", scope, "waiver requires non-empty 'tag'/'surface' and 'reason' (>= 12 chars)")
                     continue
                 waived.add(tag)
 
@@ -954,7 +1137,27 @@ def _check_git_diff_surfaces(
         if isinstance(cell, dict) and isinstance(cell.get("exercised_tags"), list)
         for t in (cell.get("exercised_tags") or [])
     }
-    for tag, (label, sample_files) in sorted(_required_surfaces_from_paths(paths).items()):
+    required_surfaces = _required_surfaces_from_paths(paths)
+    shared_d2 = tuple(p for p in _DORY2_SHARED_FILES if p in paths)
+    if git_repo is not None and shared_d2:
+        prior_groups = _sha_groups([sha for _, sha in shas["prior_release"]])
+        cand_groups = _sha_groups([sha for _, sha in shas["candidate"]])
+        if len(prior_groups) == 1 and len(cand_groups) == 1:
+            prior_sha = max(prior_groups[0], key=len)
+            cand_sha = max(cand_groups[0], key=len)
+            try:
+                hit_d2 = _git_diff_touches_symbol(git_repo, prior_sha, cand_sha, shared_d2, _DORY2_SYM_RE)
+            except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
+                rep.add("UNEXERCISED_GIT_DIFF_SURFACE", "suite", f"git diff -U0 {prior_sha}..{cand_sha} failed in {git_repo}: {exc}")
+                return
+            if hit_d2:
+                if "dory2_loop" not in required_surfaces:
+                    required_surfaces["dory2_loop"] = ("Dory 2.0 looped hybrid decoder and loop_draft", hit_d2[:3])
+                else:
+                    for p in hit_d2:
+                        if len(required_surfaces["dory2_loop"][1]) < 3 and p not in required_surfaces["dory2_loop"][1]:
+                            required_surfaces["dory2_loop"][1].append(p)
+    for tag, (label, sample_files) in sorted(required_surfaces.items()):
         if tag not in exercised_all and tag not in waived:
             rep.add(
                 "UNEXERCISED_GIT_DIFF_SURFACE",
@@ -1014,6 +1217,10 @@ def validate_suite(
         rep.add("SCHEMA_MISMATCH", "suite", "no cells found (expected a top-level 'cells' list)")
     release = mode == "release"
     require_three_arms = mode in ("release", "pr")
+    stratify_holm = (
+        str(data.get("holm_strategy") or "").strip() == "stratified_host"
+        or any(isinstance(c, dict) and bool(str(c.get("holm_family") or "").strip()) for c in cells)
+    )
     summary = data.get("summary")
     hyps: list[_Hypothesis] = []
     shas: dict[str, list[tuple[str, str]]] = {arm: [] for arm in ARMS}
@@ -1041,6 +1248,7 @@ def validate_suite(
                 hyps,
                 waive_comparisons=rescue and cell.get("stratum") == RESCUE_STRATUM,
                 require_both_baselines=require_three_arms,
+                stratify_holm=stratify_holm,
             )
             _check_roofline(cell, cid, arms, rep)
             if str(cell.get("kind") or "") != TASK_ARENA_KIND:
@@ -1057,7 +1265,11 @@ def validate_suite(
                     upstream_by_platform.setdefault(key, []).append((cid, sha))
     _check_sha_consistency(shas, upstream_by_platform, rep)
     if not plan_only:
-        _check_holm(hyps, rep, _positive_int(data.get("planned_holm_family_m")))
+        raw_m = data.get("planned_holm_family_m")
+        planned_m: int | dict[str, int] | None = (
+            raw_m if isinstance(raw_m, dict) else _positive_int(raw_m)
+        )
+        _check_holm(hyps, rep, planned_m)
     _check_claimed_changes(data, cells, rep, release)
     if release and cells and data.get("schema") == SCHEMA:
         if not any(isinstance(c, dict) and str(c.get("kind") or "") == TASK_ARENA_KIND for c in cells):

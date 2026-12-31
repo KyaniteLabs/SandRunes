@@ -222,6 +222,13 @@ class TestPhase1ProbesReplayIsaMetamorphic(unittest.TestCase):
         self.assertEqual(r_srv["mode"], "FULL_CONSERVATIVE")
         self.assertEqual(len(r_srv["selected_cells"]), 6)
 
+        # Frozen eval arena under docs/sandrune/evals/ must escalate FULL_SHARED_DEPENDENCY, not be skipped as docs.
+        r_arena = impact.classify_impact(["docs/sandrune/evals/sandrunes_arena_v1.json"], cells)
+        self.assertEqual(r_arena["mode"], "FULL_SHARED_DEPENDENCY")
+        self.assertEqual(len(r_arena["selected_cells"]), 6)
+        r_sop = impact.classify_impact(["docs/sandrune/SOP.md"], cells)
+        self.assertEqual(r_sop["mode"], "DOCS_OR_TOOLING_ONLY")
+
         # M8: Mixed quant Vulkan shader + Metal file must keep ALL Metal quants (Q8, F16, Q4_K).
         r_mix = impact.classify_impact(
             ["ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q4_k.comp", "ggml/src/ggml-metal/ggml-metal-ops.cpp"],

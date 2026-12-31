@@ -42,7 +42,12 @@ _ESCALATE_FULL_PREFIXES = (
     "include/",
     "tests/test-backend-ops.cpp",
     ".github/workflows/",
+    "docs/sandrune/evals/",
     "tools/sandrune/ratchet",
+    "tools/sandrune/ratchet_evidence.py",
+    "tools/sandrune/bench_rigor_gate.py",
+    "tools/sandrune/run_release_rigor_bench.py",
+    "tools/sandrune/packaging/release_preflight.py",
     "tools/sandrune/stat_bench.py",
 )
 

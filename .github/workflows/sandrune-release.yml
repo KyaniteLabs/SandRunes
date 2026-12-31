@@ -93,11 +93,12 @@ jobs:
           python3 tools/sandrune/packaging/verify_release_doors.py --tag "$TAG" --all-doors --require-tag-parity
 
   publish-images:
-    needs: [resolve-release, build-artifacts, build-linux-cuda, build-linux-rocm, build-android-arm64, build-ios-xcframework, build-baremetal-uefi]
+    needs: [resolve-release, publish-release, build-and-publish-pypi, publish-sdk]
     if: >-
       !cancelled() && needs.resolve-release.outputs.publish == 'true' &&
-      !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'skipped') &&
-      !contains(needs.*.result, 'cancelled')
+      needs.publish-release.result == 'success' &&
+      needs.build-and-publish-pypi.result == 'success' &&
+      needs.publish-sdk.result == 'success'
     permissions:
       contents: read
       packages: write
@@ -857,10 +858,9 @@ jobs:
 
   publish-release:
     name: Publish atomic GitHub Release (all 12 targets)
-    needs: [resolve-release, publish-images, build-artifacts, build-linux-cuda, build-linux-rocm, build-android-arm64, build-ios-xcframework, build-baremetal-uefi]
+    needs: [resolve-release, build-artifacts, build-linux-cuda, build-linux-rocm, build-android-arm64, build-ios-xcframework, build-baremetal-uefi]
     if: >-
       !cancelled() && needs.resolve-release.outputs.publish == 'true' &&
-      needs.publish-images.result == 'success' &&
       needs.build-artifacts.result == 'success' && needs.build-linux-cuda.result == 'success' &&
       needs.build-linux-rocm.result == 'success' && needs.build-android-arm64.result == 'success' &&
       needs.build-ios-xcframework.result == 'success' && needs.build-baremetal-uefi.result == 'success'
@@ -1002,7 +1002,7 @@ jobs:
             echo "| :--- | :--- | :--- |"
             echo "| GitHub Release (13 archives + SHA256SUMS) | PUBLISHED | Verified via verify_release_doors.py |"
             echo "| Homebrew Tap (KyaniteLabs/homebrew-tap) | ${HOMEBREW_TAP_STATUS:-UNKNOWN} | Formula version + SHA-256 verified |"
-            echo "| GHCR OCI (cpu/vulkan/cuda/rocm) | PUBLISHED BY publish-images | Final anonymous pull re-check in verify-public-release |"
+            echo "| GHCR OCI (cpu/vulkan/cuda/rocm) | PENDING (runs after GitHub Release + PyPI + SDK) | Irreversible push executes last; final anonymous pull check in verify-public-release |"
             echo ""
             echo "Closeout audit command: \`python3 tools/sandrune/packaging/verify_release_doors.py --tag ${RELEASE_TAG} --all-doors\`"
           } >> "$GITHUB_STEP_SUMMARY"
@@ -1063,9 +1063,23 @@ jobs:
         with:
           packages-dir: dist-pypi/
 
+  publish-sdk:
+    needs: [resolve-release, publish-release, build-and-publish-pypi]
+    if: >-
+      !cancelled() && needs.resolve-release.outputs.publish == 'true' &&
+      needs.publish-release.result == 'success' &&
+      needs.build-and-publish-pypi.result == 'success'
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/sandrune-sdk-publish.yml
+    with:
+      publish: true
+      tag: ${{ needs.resolve-release.outputs.tag }}
+
   verify-public-release:
     name: Verify public release and install paths
-    needs: [resolve-release, publish-release, build-and-publish-pypi]
+    needs: [resolve-release, publish-release, build-and-publish-pypi, publish-images, publish-sdk]
     if: "!cancelled() && needs.resolve-release.outputs.publish == 'true'"
     runs-on: ubuntu-24.04
     timeout-minutes: 15

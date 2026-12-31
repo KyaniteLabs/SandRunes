@@ -54,4 +54,8 @@ jobs:
             tools.sandrune.tests.test_hk_coopmat_readiness \
             tools.sandrune.tests.test_inference_levers \
             tools.sandrune.tests.test_fleet_ops \
+            tools.sandrune.tests.test_eval_arena_v1 \
+            tools.sandrune.tests.test_bench_rigor_gate \
+            tools.sandrune.tests.test_run_release_rigor_bench \
+            tools.sandrune.tests.test_release_preflight \
             -v

@@ -13,6 +13,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -92,12 +93,84 @@ def _verified_counter_tags(cell: dict[str, Any]) -> set[str]:
     return verified
 
 
+_RECEIPT_ONLY_PREFIXES = ("docs/sandrune/receipts/",)
+_RECEIPT_ONLY_FILES = frozenset({"docs/sandrune/RELEASE-NOTES.md", "CHANGELOG.md"})
+
+
+def _waiver_tag(entry: dict[str, Any]) -> str:
+    return str(entry.get("tag") or entry.get("surface") or "").strip()
+
+
+def _tree_sha_excluding_receipts(repo_root: Path, commit_sha: str) -> str:
+    """Hash git tree entries excluding receipt dirs and release docs for non-circular binding."""
+    out = subprocess.check_output(
+        ["git", "-C", str(repo_root), "ls-tree", "-r", "--full-tree", commit_sha],
+        text=True,
+        timeout=30,
+    )
+    filtered = [
+        ln for ln in out.splitlines()
+        if ln
+        and not ln.split("\t", 1)[-1].startswith(_RECEIPT_ONLY_PREFIXES)
+        and ln.split("\t", 1)[-1] not in _RECEIPT_ONLY_FILES
+    ]
+    return hashlib.sha256("\n".join(filtered).encode("utf-8")).hexdigest()
+
+
+def _verify_receipt_provenance(
+    repo_root: Path,
+    head_sha: str,
+    candidate_sha: str,
+    suite: dict[str, Any],
+) -> tuple[bool, str]:
+    """Allow direct tag equality OR a strictly descending receipt-only commit / matching source tree."""
+    if bench_rigor_gate._shas_match(head_sha, candidate_sha):
+        return True, f"direct match {candidate_sha}"
+    anc = subprocess.run(
+        ["git", "-C", str(repo_root), "merge-base", "--is-ancestor", candidate_sha, head_sha],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    if anc.returncode != 0:
+        return False, f"candidate {candidate_sha} is not HEAD {head_sha} or an ancestor of it"
+    bound_tree = suite.get("candidate_source_tree_sha")
+    if isinstance(bound_tree, str) and bench_rigor_gate._HEX64_RE.fullmatch(bound_tree):
+        try:
+            cand_tree = _tree_sha_excluding_receipts(repo_root, candidate_sha)
+            head_tree = _tree_sha_excluding_receipts(repo_root, head_sha)
+        except (OSError, subprocess.SubprocessError) as exc:
+            return False, f"cannot compute source_tree_sha for {candidate_sha}..{head_sha}: {exc}"
+        if cand_tree != bound_tree:
+            return False, f"source_tree_sha mismatch on candidate: cand={cand_tree[:12]} != suite={bound_tree[:12]}"
+        if head_tree != bound_tree:
+            return False, f"source_tree_sha mismatch on head: head={head_tree[:12]} != suite={bound_tree[:12]}"
+        return True, f"source_tree_sha match ({bound_tree[:12]})"
+    # Non-circular post-bench commit: candidate_sha is an ancestor of head_sha and
+    # diff touches only docs/sandrune/receipts/ or release docs.
+    diff_out = subprocess.check_output(
+        ["git", "-C", str(repo_root), "diff", "--name-only", f"{candidate_sha}..{head_sha}"],
+        text=True,
+        timeout=30,
+    )
+    changed = [ln.strip() for ln in diff_out.splitlines() if ln.strip()]
+    non_receipt = [
+        p for p in changed
+        if not p.startswith(_RECEIPT_ONLY_PREFIXES) and p not in _RECEIPT_ONLY_FILES
+    ]
+    if non_receipt:
+        return False, f"non-receipt paths modified between {candidate_sha} and {head_sha}: {', '.join(non_receipt[:5])}"
+    return True, f"receipt commit {head_sha[:12]} descends cleanly from {candidate_sha[:12]}"
+
+
 def _publication_errors(
     suite: dict[str, Any],
     candidate: str,
     prior: str,
     *,
     plan: dict[str, Any] | None = None,
+    git_repo: Path | None = None,
 ) -> list[str]:
     """Additional requirements for a statistically valid suite used for publication."""
     errors: list[str] = []
@@ -162,20 +235,26 @@ def _publication_errors(
                 if (hi < 1.0) if higher_better else (lo > 1.0):
                     errors.append(f"{cid}: significant prior-release regression in {comp.get('metric')}")
         observed.append(_verified_counter_tags(cell))
+    all_verified_tags = set().union(*observed) if observed else set()
     for claim in suite["claimed_changes"]:
         if not any(set(claim["required_tags"]) <= seen for seen in observed):
             errors.append(f"{claim.get('id')}: missing positive per-pair runtime counters on an unconfounded host")
     suite_waived = {
-        str(w.get("tag") or "").strip()
+        _waiver_tag(w)
         for w in (suite.get("waived_surfaces") or [])
-        if isinstance(w, dict) and str(w.get("tag") or "").strip()
+        if isinstance(w, dict) and _waiver_tag(w)
     }
+    plan_waived: set[str] = set()
     if plan is None:
         if suite.get("waived_surfaces"):
             errors.append("waived_surfaces requires an approved pre-run release plan")
     else:
         plan_cells = plan.get("cells") or []
+        plan_cell_ids = {str(p.get("cell_id") or "") for p in plan_cells if isinstance(p, dict)}
         suite_cells = {c.get("cell_id"): c for c in suite["cells"]}
+        extra_cells = sorted(str(cid) for cid in set(suite_cells) - plan_cell_ids)
+        if extra_cells:
+            errors.append(f"plan: unexpected post-hoc suite cell(s) not in pre-run plan: {', '.join(extra_cells)}")
         for pcell in plan_cells:
             pcid = pcell.get("cell_id", "unnamed")
             for arm, expected in (("candidate", candidate), ("prior_release", prior)):
@@ -206,25 +285,76 @@ def _publication_errors(
             for c in (suite.get("claimed_changes") or [])
             if isinstance(c, dict)
         }
+        plan_claim_keys: set[tuple[str, frozenset[str]]] = set()
         for claim in (plan.get("claimed_changes") or []):
             if not isinstance(claim, dict):
                 continue
             key = (str(claim.get("id") or ""), frozenset(str(t) for t in (claim.get("required_tags") or [])))
+            plan_claim_keys.add(key)
             if key not in suite_claims:
                 errors.append(f"plan:claim:{key[0]}: missing or altered required_tags vs pre-run plan")
-        plan_waived = {
-            str(w.get("tag") or "").strip()
-            for w in (plan.get("waived_surfaces") or [])
-            if isinstance(w, dict) and str(w.get("tag") or "").strip()
-        }
+        if isinstance(plan.get("claimed_changes"), list):
+            extra_claims = sorted(cid for cid, _ in (suite_claims - plan_claim_keys))
+            if extra_claims:
+                errors.append(f"plan: unexpected post-hoc claimed_changes not in pre-run plan: {', '.join(extra_claims)}")
+        for w in (plan.get("waived_surfaces") or []):
+            if not isinstance(w, dict):
+                errors.append("plan:waived_surfaces: entry must be an object {tag/surface, reason, approved_by}")
+                continue
+            wtag = _waiver_tag(w)
+            wreason = str(w.get("reason") or "").strip()
+            wapprover = str(w.get("approved_by") or "").strip()
+            if not wtag or len(wreason) < 12 or not wapprover:
+                errors.append(f"plan:waived_surfaces[{wtag or '?'}]: requires tag/surface, reason (>= 12 chars), and approved_by")
+                continue
+            plan_waived.add(wtag)
         extra_waived = sorted(suite_waived - plan_waived)
         if extra_waived:
             errors.append(f"unauthorized post-hoc waived_surfaces not in pre-run plan: {', '.join(extra_waived)}")
         plan_m = plan.get("planned_holm_family_m")
-        if bench_rigor_gate._is_int(plan_m):
-            suite_m = suite.get("planned_holm_family_m")
+        suite_m = suite.get("planned_holm_family_m")
+        if isinstance(plan_m, dict):
+            if not isinstance(suite_m, dict):
+                errors.append(f"planned_holm_family_m {suite_m!r} must be a dict matching pre-run plan")
+            else:
+                for fam, pm in sorted(plan_m.items()):
+                    if not bench_rigor_gate._is_int(pm):
+                        continue
+                    sm = suite_m.get(fam)
+                    if fam not in suite_m or not bench_rigor_gate._is_int(sm) or sm < pm:
+                        errors.append(f"planned_holm_family_m[{fam!r}] {sm!r} < pre-run plan {pm}")
+                extra_fams = sorted(str(f) for f in (set(suite_m) - set(plan_m)))
+                if extra_fams:
+                    errors.append(f"plan: unexpected post-hoc Holm family key(s) in planned_holm_family_m: {', '.join(extra_fams)}")
+        elif bench_rigor_gate._is_int(plan_m):
             if not bench_rigor_gate._is_int(suite_m) or suite_m < plan_m:
                 errors.append(f"planned_holm_family_m {suite_m!r} < pre-run plan {plan_m}")
+    # Close tag-spoofing loophole: diff-derived runtime surfaces must be backed by
+    # verified per-pair runtime counters OR pre-approved plan waivers (not only author claims).
+    diff_paths: list[str] = []
+    raw_touched = suite.get("touched_paths")
+    if isinstance(raw_touched, list):
+        diff_paths.extend(str(p) for p in raw_touched if isinstance(p, str))
+    if git_repo is not None:
+        try:
+            diff_paths.extend(bench_rigor_gate._git_diff_paths(git_repo, prior, candidate))
+        except (OSError, subprocess.SubprocessError, RuntimeError):
+            pass
+    if diff_paths:
+        required_diff_tags = set(bench_rigor_gate._required_surfaces_from_paths(diff_paths).keys())
+        shared_d2 = tuple(p for p in bench_rigor_gate._DORY2_SHARED_FILES if p in diff_paths)
+        if git_repo is not None and shared_d2:
+            try:
+                if bench_rigor_gate._git_diff_touches_symbol(git_repo, prior, candidate, shared_d2, bench_rigor_gate._DORY2_SYM_RE):
+                    required_diff_tags.add("dory2_loop")
+            except (OSError, subprocess.SubprocessError, RuntimeError):
+                pass
+        covered_tags = all_verified_tags | plan_waived
+        uncovered_diff = sorted(required_diff_tags - covered_tags)
+        if uncovered_diff:
+            errors.append(
+                f"unverified diff surfaces missing positive per-pair counters or approved plan waivers: {', '.join(uncovered_diff)}"
+            )
     return errors
 
 
@@ -505,8 +635,21 @@ def run_release_preflight(
                     try:
                         head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo_root, text=True).strip()
                         prior = _published_baseline(repo_root, repo_slug, tag)
-                        errors = _publication_errors(suite, head, prior, plan=plan)
-                        _record(checks, "release_evidence", not errors, "; ".join(errors) or f"{prior} -> {head}")
+                        cand_shas = sorted({
+                            str(c["arms"]["candidate"]["sha"]).lower()
+                            for c in (suite.get("cells") or [])
+                            if isinstance(c, dict) and isinstance(c.get("arms"), dict) and isinstance(c["arms"].get("candidate"), dict)
+                            and bench_rigor_gate._is_sha(c["arms"]["candidate"].get("sha"))
+                        })
+                        if len(cand_shas) != 1:
+                            errors = [f"expected single candidate sha across cells, got {cand_shas!r}"]
+                            cand_target = head
+                        else:
+                            cand_target = cand_shas[0]
+                            prov_ok, prov_detail = _verify_receipt_provenance(repo_root, head, cand_target, suite)
+                            errors = [] if prov_ok else [f"circular or invalid receipt provenance: {prov_detail}"]
+                        errors.extend(_publication_errors(suite, cand_target, prior, plan=plan, git_repo=repo_root))
+                        _record(checks, "release_evidence", not errors, "; ".join(errors) or f"{prior} -> {cand_target} (HEAD={head[:12]})")
                     except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as exc:
                         _record(checks, "release_evidence", False, f"Cannot verify release evidence: {exc}")
 

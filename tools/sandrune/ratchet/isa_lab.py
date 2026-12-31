@@ -70,6 +70,20 @@ DECLARED_CI_SHADER_MATRIX: tuple[dict[str, Any], ...] = (
             "D_TYPE=float", "USE_SUBGROUP_ADD_NO_SHMEM=1",
         ),
     },
+    {
+        "name": "gated_delta_net_f32_nocluster",
+        "shader": "ggml/src/ggml-vulkan/vulkan-shaders/gated_delta_net.comp",
+        "defines": (
+            "FLOAT_TYPE=float", "USE_SUBGROUP_ADD=1", "USE_SUBGROUP_CLUSTERED=0",
+        ),
+    },
+    {
+        "name": "gated_delta_net_f32_shmem",
+        "shader": "ggml/src/ggml-vulkan/vulkan-shaders/gated_delta_net.comp",
+        "defines": (
+            "FLOAT_TYPE=float", "USE_SUBGROUP_ADD=0", "USE_SUBGROUP_CLUSTERED=0",
+        ),
+    },
 )
 
 
