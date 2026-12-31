@@ -65,6 +65,33 @@ def _published_baseline(repo_root: Path, repo_slug: str, tag: str) -> str:
     ).strip()
 
 
+def _verified_counter_tags(cell: dict[str, Any]) -> set[str]:
+    """Require per-run candidate observations, independent of workload token counts."""
+    proof = cell.get("runtime_counter_proof")
+    rows = cell.get("raw_pair_observations")
+    if cell.get("host_unconfounded") is not True or not isinstance(proof, dict) or not isinstance(rows, list):
+        return set()
+    candidate = [row for row in rows if isinstance(row, dict) and row.get("arm") == "candidate"]
+    # Each ABCCBA pair contains two candidate runs. Both must activate the feature.
+    n = cell["n_pairs"]
+    if len(candidate) != 2 * n:
+        return set()
+    for i, row in enumerate(candidate):
+        if type(row.get("pair")) is not int or row["pair"] != i // 2 or not isinstance(row.get("runtime_counters"), dict):
+            return set()
+    verified = set()
+    for tag in cell.get("exercised_tags", []):
+        if not isinstance(tag, str):
+            continue
+        counts = proof.get(tag)
+        if not isinstance(counts, list) or len(counts) != n or not all(type(v) is int and v > 0 for v in counts):
+            continue
+        runs = [row["runtime_counters"].get(tag) for row in candidate]
+        if all(type(v) is int and v > 0 for v in runs) and counts == [min(a, b) for a, b in zip(runs[::2], runs[1::2])]:
+            verified.add(tag)
+    return verified
+
+
 def _publication_errors(suite: dict[str, Any], candidate: str, prior: str) -> list[str]:
     """Additional requirements for a statistically valid suite used for publication."""
     errors: list[str] = []
@@ -92,11 +119,7 @@ def _publication_errors(suite: dict[str, Any], candidate: str, prior: str) -> li
                 higher_better = comp.get("higher_is_better", True) is not False
                 if (hi < 1.0) if higher_better else (lo > 1.0):
                     errors.append(f"{cid}: significant prior-release regression in {comp.get('metric')}")
-        proof = cell.get("runtime_counter_proof")
-        if cell.get("host_unconfounded") is True and isinstance(proof, dict):
-            observed.append({key for key in cell.get("exercised_tags", []) if isinstance(key, str)
-                             and isinstance(proof.get(key), list) and len(proof[key]) == cell["n_pairs"]
-                             and all(type(v) is int and v > 0 for v in proof[key])})
+        observed.append(_verified_counter_tags(cell))
     for claim in suite["claimed_changes"]:
         if not any(set(claim["required_tags"]) <= seen for seen in observed):
             errors.append(f"{claim.get('id')}: missing positive per-pair runtime counters on an unconfounded host")
@@ -125,7 +148,7 @@ def run_release_preflight(
     version_targets: list[tuple[str, str, str]] = [
         ("pkgbuild_version", "tools/sandrune/omarchy/PKGBUILD", rf"(?m)^pkgver={re.escape(version)}(?:\.r|$)"),
         ("pyproject_version", "packaging/pypi/pyproject.toml", rf'(?m)^version\s*=\s*"{re.escape(version)}"$'),
-        ("bootstrap_default_version", "tools/sandrune/runtime_bootstrap.py", rf'(?m)^DEFAULT_VERSION\s*=\s*"{re.escape(tag)}"$'),
+        ("bootstrap_package_version", "tools/sandrune/runtime_bootstrap.py", rf'(?m)^PACKAGE_VERSION\s*=\s*"{re.escape(tag)}"$'),
         ("ios_marketing_version", "mobile/ios/App/project.yml", rf'(?m)^\s*MARKETING_VERSION:\s*"?{re.escape(version)}"?\s*$'),
         ("citation_version", "CITATION.cff", rf'(?m)^version:\s*"{re.escape(version)}"$'),
         ("changelog_heading", "CHANGELOG.md", rf"(?m)^## \[{re.escape(tag)}\]"),
@@ -139,18 +162,22 @@ def run_release_preflight(
         matched = re.search(pattern, text) is not None
         _record(checks, name, matched, f"{rel_path} matches {version}" if matched else f"{rel_path} does not match {version}")
 
-    # 2. runtime_bootstrap manifest exits 0 for DEFAULT_VERSION (catches unpinned-tag regression)
+    # 2. The default runtime must already have a published manifest.
     bootstrap_py = repo_root / "tools/sandrune/runtime_bootstrap.py"
     if bootstrap_py.is_file():
         proc = subprocess.run(
-            [sys.executable, str(bootstrap_py), "manifest", "--version", tag],
+            [sys.executable, str(bootstrap_py), "manifest"],
             cwd=str(repo_root),
             capture_output=True,
             text=True,
             check=False,
         )
-        ok_boot = proc.returncode == 0
-        detail = f"manifest --version {tag} exited {proc.returncode}"
+        try:
+            manifest = json.loads(proc.stdout)
+        except ValueError:
+            manifest = {}
+        ok_boot = proc.returncode == 0 and isinstance(manifest, dict) and manifest.get("pinned") is True
+        detail = f"default runtime {manifest['version']} pinned" if ok_boot else "default runtime has no verified manifest"
         if not ok_boot and proc.stderr.strip():
             detail = f"{detail}: {proc.stderr.strip().splitlines()[-1]}"
         _record(checks, "runtime_bootstrap_manifest", ok_boot, detail)

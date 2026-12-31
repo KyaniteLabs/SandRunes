@@ -135,6 +135,23 @@ class TestRuntimeBootstrap(unittest.TestCase):
             self.assertTrue(res2["ok"])
             self.assertTrue(res2["cached"])
 
+    def test_default_fetch_uses_complete_stable_pins(self) -> None:
+        table = rb.PINNED_DIGESTS["v1.0.1"]
+        manifests = {
+            "v1.9.0": table, "v1.10.0": table, "v1.11.0-rc1": table,
+            "v1.11.1": {"linux-x86_64-cpu": "a" * 64},
+            "v1.11.2": {**table, "linux-x86_64-cpu": "invalid"},
+        }
+        self.assertEqual(rb._default_runtime(manifests), "v1.10.0")
+        with self.assertRaises(ValueError):
+            rb._default_runtime({"v1.11.1": {}})
+        result = rb.download_and_install(os_name="linux", arch="x86_64", backend="cpu", dry_run=True)
+        self.assertEqual(result["sha256_source"], "pinned-manifest")
+        self.assertEqual(result["sha256"], rb.PINNED_DIGESTS[rb.DEFAULT_VERSION][result["target"]])
+        for args in ([], ["fetch"], ["manifest"]):
+            self.assertEqual(rb.build_parser().parse_args(args).version, result["version"])
+        self.assertEqual(rb.build_parser().parse_args(["fetch", "--version", "v0.10.3"]).version, "v0.10.3")
+
     def test_dry_run_and_manifest_json(self) -> None:
         self.assertRegex(rb.DEFAULT_VERSION, r"^v\d+\.\d+\.\d+$")
         res = rb.download_and_install(version="v0.10.3", os_name="linux", arch="x86_64", backend="rocm", dry_run=True)
@@ -200,7 +217,7 @@ class TestRuntimeBootstrap(unittest.TestCase):
 
     def test_pypi_pyproject_contract(self) -> None:
         proj = tomllib.loads((_ts.REPO_ROOT / "packaging/pypi/pyproject.toml").read_text(encoding="utf-8"))["project"]
-        self.assertEqual((proj["name"], proj["version"], proj["dependencies"]), ("sandrunes", rb.DEFAULT_VERSION.lstrip("v"), []))
+        self.assertEqual((proj["name"], proj["version"], proj["dependencies"]), ("sandrunes", rb.PACKAGE_VERSION.lstrip("v"), []))
         for expected in ("sandrunes", "sandrune", "sandrunes-tui", "sandrune-tui", "sandrunes-bootstrap"):
             self.assertIn(expected, proj["scripts"])
 

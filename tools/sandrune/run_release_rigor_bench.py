@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import platform
 from pathlib import Path
 import re
 import statistics
@@ -150,8 +151,8 @@ def task_prompt(expr: str, ans: int) -> tuple[str, int]:
 
 def grade_output(stdout: str, prompt: str, expected: int) -> bool:
     tail = stdout.split(prompt, 1)[1] if prompt in stdout else stdout
-    nums = re.findall(r"-?\d+", tail)
-    return bool(nums) and int(nums[-1]) == expected
+    answer = tail.partition("Q:")[0].strip().removesuffix("[end of text]").strip()
+    return answer == str(expected)
 
 
 def parse_perf(stderr: str) -> tuple[int, float, float]:
@@ -179,6 +180,8 @@ def run_proc(argv: list[str], cwd: Path, timeout_s: float) -> tuple[str, str, fl
 
 def external_load_clean() -> bool:
     proc = subprocess.run(["pgrep", "-fl", "llama-"], capture_output=True, text=True, check=False)
+    if proc.returncode not in (0, 1):
+        raise RuntimeError("Cannot verify competing llama processes")
     lines = [ln for ln in proc.stdout.splitlines() if "pgrep" not in ln]
     return len(lines) == 0
 
@@ -198,8 +201,9 @@ def summarize_task_pair(runs: list[dict[str, Any]]) -> dict[str, float]:
     solved = [r for r in runs if r["ok"]]
     if not solved:
         raise ValueError("Arm solved zero of two cold runs on a task pair; refusing to fabricate positive metrics")
-    mean_sec = sum(r["compute_s"] for r in solved) / len(solved)
-    mean_tok = sum(r["out_tokens"] for r in solved) / len(solved)
+    # Failed attempts and process startup still cost time and tokens.
+    mean_sec = sum(r["wall_s"] for r in runs) / len(solved)
+    mean_tok = sum(r["out_tokens"] for r in runs) / len(solved)
     mean_tps = statistics.median(r["gen_tps"] for r in runs)
     return {
         "sec_per_solved_task": mean_sec,
@@ -252,7 +256,7 @@ def build_suite(
             "schedule": "ABCCBA",
             "exercised_tags": spec["exercised_tags"],
             "host_unconfounded": bool(spec["host_unconfounded"]),
-            "runtime_counter_proof": {t: spec["proof_counts"] for t in spec["exercised_tags"]},
+            "runtime_counter_proof": spec["runtime_counter_proof"],
             "raw_pair_observations": spec["raw_observations"],
             "comparisons": [],
             "pairs": pairs,
@@ -291,7 +295,6 @@ def build_suite(
         "schedule": "ABCCBA",
         "exercised_tags": tspec["exercised_tags"],
         "host_unconfounded": bool(tspec["host_unconfounded"]),
-        "runtime_counter_proof": {t: tspec["proof_counts"] for t in tspec["exercised_tags"]},
         "task_prompts": [task_prompt(*row)[0] for row in TASK_SPECS],
         "pairs": tspec["pairs"],
         "raw_task_observations": tspec["raw_tasks"],
@@ -343,8 +346,7 @@ def build_suite(
         "suite_id": f"release-{shas['prior_release'][:12]}-to-{shas['candidate'][:12]}",
         "planned_holm_family_m": len(hyps),
         "claimed_changes": [
-            {"id": "metal-mulmv-qwen35", "required_tags": ["metal"]},
-            {"id": "w8-q2k-arm-repack", "required_tags": ["cpu_arm", "q2_k"]},
+            {"id": "w8-q2k-arm-repack", "required_tags": ["q2_k_arm_repack"]},
         ],
         "waived_surfaces": [
             {"tag": "vulkan", "reason": "Not measured on Apple Metal host; requires separate Vulkan receipt"},
@@ -369,14 +371,20 @@ def run_bench_cell(
     bins: dict[str, Path], cwd: Path,
 ) -> dict[str, Any]:
     tail = ["-m", model_rel, "-ngl", str(ngl), "-fa", "1", "-r", "1", "-p", str(n_prompt), "-n", str(n_gen), "-o", "json"]
-    argv_tail = ["-m", str(model), "-ngl", str(ngl), "-fa", "1", "-r", "1", "-p", str(n_prompt), "-n", str(n_gen), "-o", "json"]
+    measure_repack = quant == "Q2_K" and ngl == 0
+    if measure_repack:
+        if platform.machine().lower() not in ("arm64", "aarch64"):
+            raise RuntimeError("The ARM repack measurement requires an ARM64 host")
+        # ggml-cpu/repack.cpp logs the selected layout at repack time.
+        tail.append("--verbose")
+    argv_tail = ["-m", str(model), *tail[2:]]
     pairs = {arm: [] for arm in ARMS}
     raw_obs: list[dict[str, Any]] = []
-    proof: list[int] = []
+    repacked: list[int] = []
     clean = True
     for pair_idx in range(12):
         pair_vals: dict[str, list[float]] = {arm: [] for arm in ARMS}
-        pair_tokens = 0
+        candidate_counts: list[int] = []
         for arm in ABCCBA:
             if not external_load_clean():
                 clean = False
@@ -390,21 +398,29 @@ def run_bench_cell(
                 if int(r.get("n_gpu_layers", -1)) != ngl:
                     raise RuntimeError(f"n_gpu_layers {r.get('n_gpu_layers')} != expected {ngl} in {cell_id}")
             pair_vals[arm].extend(float(r["avg_ts"]) for r in matched)
-            if n_gen > 0:
-                pair_tokens += sum(int(r["n_gen"]) for r in matched)
-            else:
-                pair_tokens += sum(int(r["n_prompt"]) for r in matched)
-            raw_obs.append({"pair": pair_idx, "arm": arm, "wall_s": wall, "rows": [{"avg_ts": r["avg_ts"], "n_gen": r["n_gen"], "n_prompt": r["n_prompt"]} for r in matched]})
+            obs = {"pair": pair_idx, "arm": arm, "wall_s": wall, "rows": [
+                {"avg_ts": r["avg_ts"], "n_gen": r["n_gen"], "n_prompt": r["n_prompt"]} for r in matched
+            ]}
+            if measure_repack:
+                count = len(re.findall(r"\brepack: repack tensor \S+ with q2_K_8x[48]\s*$", err, re.M))
+                obs["runtime_counters"] = {"q2_k_arm_repack": count}
+                if arm == "candidate":
+                    if count == 0:
+                        raise RuntimeError(f"{cell_id} pair {pair_idx}: no ARM Q2_K tensor repack observed")
+                    candidate_counts.append(count)
+            raw_obs.append(obs)
         for arm in ARMS:
             pairs[arm].append(statistics.median(pair_vals[arm]))
-        proof.append(pair_tokens)
+        if measure_repack:
+            repacked.append(min(candidate_counts))
     return {
         "cell_id": cell_id, "task": task, "metric": metric, "pairs": pairs,
-        "exercised_tags": extra_tags + (["metal"] if ngl > 0 else ["cpu_arm"]),
+        "exercised_tags": extra_tags + (["metal"] if ngl > 0 else ["cpu_arm"]) + (["q2_k_arm_repack"] if repacked else []),
         "platform": "apple_m1", "backend": "Metal" if ngl > 0 else "CPU",
         "model_path": model_rel, "quant": quant, "ctx": 8192,
         "tail_flags": tail, "binary_name": binary_name,
-        "host_unconfounded": clean, "proof_counts": proof, "raw_observations": raw_obs,
+        "host_unconfounded": clean, "raw_observations": raw_obs,
+        "runtime_counter_proof": {"q2_k_arm_repack": repacked} if repacked else {},
     }
 
 
@@ -422,7 +438,6 @@ def run_task_cell(
                 raise RuntimeError(f"Untimed symmetric pilot failed on {arm} for task {expected}: tail={out[-120:]!r}")
 
     pairs: dict[str, dict[str, list[float]]] = {arm: {m: [] for m in ("tg_tps", "sec_per_solved_task", "solved_tasks_per_sec", "tokens_per_solved_task")} for arm in ARMS}
-    proof: list[int] = []
     clean = True
     raw_tasks: list[dict[str, Any]] = []
     pass_counts = {arm: 0 for arm in ARMS}
@@ -438,16 +453,12 @@ def run_task_cell(
             rec = {"ok": ok, "wall_s": wall, "compute_s": compute_s, "out_tokens": ntok, "gen_tps": gen_tps}
             runs_by_arm[arm].append(rec)
             raw_tasks.append({"pair": pair_idx, "arm": arm, **rec})
-        pair_tok_sum = 0
         for arm in ARMS:
             summary = summarize_task_pair(runs_by_arm[arm])
             for m, v in summary.items():
                 pairs[arm][m].append(v)
-            solved_runs = [r for r in runs_by_arm[arm] if r["ok"]]
-            if solved_runs:
+            if all(r["ok"] for r in runs_by_arm[arm]):
                 pass_counts[arm] += 1
-            pair_tok_sum += sum(r["out_tokens"] for r in runs_by_arm[arm])
-        proof.append(pair_tok_sum)
     tail_with_model = ["-m", "models/qwen35-4b-q4_k_m.gguf", *rest]
     backend = "Metal" if ngl > 0 else "CPU"
     return {
@@ -455,8 +466,8 @@ def run_task_cell(
         "ctx": 4096, "usable_ctx_tokens": 4096, "n_tasks": len(TASK_SPECS),
         "baseline_passed": pass_counts["prior_release"], "candidate_passed": pass_counts["candidate"],
         "exercised_tags": (["metal"] if ngl > 0 else ["cpu_arm"]) + ["task_arena"], "host_unconfounded": clean,
-        "proof_counts": proof, "pairs": pairs, "raw_tasks": raw_tasks,
-        "metric_definition": "sec_per_solved_task = mean common_perf_print total_ms/1000 over solved cold runs per task pair (model compute time; OS Metal shader setup excluded)",
+        "pairs": pairs, "raw_tasks": raw_tasks,
+        "metric_definition": "sec_per_solved_task = total elapsed wall time of both attempts divided by successful attempts",
         "tail_flags_no_prompt": tail_with_model, "first_prompt": task_prompt(*TASK_SPECS[0])[0],
     }
 
@@ -520,11 +531,10 @@ def main(argv: list[str] | None = None) -> int:
         model_sha_q4=sha_q4, model_sha_q2=sha_q2,
         model_path_q4=q4_rel, model_path_q2=q2_rel, shas=shas,
     )
-    suite["waived_surfaces"] = [w for w in suite["waived_surfaces"] if w["tag"] not in {"metal", "cpu_arm"}]
     if args.git_repo is not None:
         diff_out = subprocess.check_output(
             ["git", "diff", "--name-only", f"{args.prior_sha}..{args.candidate_sha}"],
-            cwd=args.git_repo, text=True, check=True,
+            cwd=args.git_repo, text=True,
         )
         suite["touched_paths"] = [p for p in diff_out.splitlines() if p.strip()]
     res = brg.validate_suite(suite, mode="release", git_repo=args.git_repo)

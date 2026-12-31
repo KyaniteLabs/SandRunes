@@ -433,14 +433,20 @@ def check_readme_dashes(errors: list[str]) -> None:
 
 
 def check_doc_sync(errors: list[str], pkg_ver: str | None, formal_count: int | None) -> None:
-    # Version presence across primary release docs
+    # The README links to published downloads even while a new version is in preparation.
+    readme = (REPO / "README.md").read_text(encoding="utf-8")
+    if 'href="https://github.com/KyaniteLabs/SandRunes/releases/latest">Latest release</a>' not in readme:
+        fail(errors, "README.md must link to the latest published SandRunes release")
+    else:
+        ok("README.md links to the latest published release")
     if pkg_ver:
         ver_tag = f"v{pkg_ver}"
-        for rel in ("README.md", "CHANGELOG.md", "docs/sandrune/INDEX.md", "llms.txt", "docs/sandrune/llms.txt"):
+        for rel in ("CHANGELOG.md", "docs/sandrune/INDEX.md", "llms.txt", "docs/sandrune/llms.txt"):
             txt = (REPO / rel).read_text(encoding="utf-8")
             if ver_tag not in txt:
-                fail(errors, f"{rel} missing current release tag {ver_tag}")
-        ok(f"Release version {ver_tag} synced across primary docs")
+                fail(errors, f"{rel} missing package version {ver_tag}")
+            else:
+                ok(f"{rel} includes package version {ver_tag}")
         pypi_pp = REPO / "packaging/pypi/pyproject.toml"
         if pypi_pp.is_file():
             ptxt = pypi_pp.read_text(encoding="utf-8")
@@ -460,10 +466,10 @@ def check_doc_sync(errors: list[str], pkg_ver: str | None, formal_count: int | N
         rb_py = REPO / "tools/sandrune/runtime_bootstrap.py"
         if rb_py.is_file():
             rtxt = rb_py.read_text(encoding="utf-8")
-            if f'DEFAULT_VERSION = "{ver_tag}"' not in rtxt:
-                fail(errors, f"tools/sandrune/runtime_bootstrap.py DEFAULT_VERSION out of sync with PKGBUILD ({ver_tag})")
+            if f'PACKAGE_VERSION = "{ver_tag}"' not in rtxt:
+                fail(errors, f"tools/sandrune/runtime_bootstrap.py PACKAGE_VERSION out of sync with PKGBUILD ({ver_tag})")
             else:
-                ok(f"tools/sandrune/runtime_bootstrap.py DEFAULT_VERSION {ver_tag} synced with PKGBUILD")
+                ok(f"tools/sandrune/runtime_bootstrap.py PACKAGE_VERSION {ver_tag} synced with PKGBUILD")
         cl_txt = (REPO / "CHANGELOG.md").read_text(encoding="utf-8")
         if not re.search(rf"^## \[{re.escape(ver_tag)}\]", cl_txt, re.M):
             fail(errors, f"CHANGELOG.md missing release section heading '## [{ver_tag}]'")

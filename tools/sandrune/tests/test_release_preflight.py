@@ -20,6 +20,16 @@ import prepare_release_notes  # noqa: E402
 import release_preflight  # noqa: E402
 
 
+def _add_fixture_evidence(cell):
+    cell["host_unconfounded"] = True
+    counters = {t: 1 for t in cell["exercised_tags"]}
+    cell["runtime_counter_proof"] = {t: [1] * cell["n_pairs"] for t in counters}
+    cell["raw_pair_observations"] = [
+        {"arm": "candidate", "pair": pair, "runtime_counters": counters.copy()}
+        for pair in range(cell["n_pairs"]) for _ in range(2)
+    ]
+
+
 class TestPrepareReleaseNotes(unittest.TestCase):
     def test_rewrites_relative_links_and_preserves_anchors_and_external_urls(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -90,7 +100,7 @@ class TestReleasePreflight(unittest.TestCase):
         for required in (
             "pkgbuild_version",
             "pyproject_version",
-            "bootstrap_default_version",
+            "bootstrap_package_version",
             "ios_marketing_version",
             "runtime_bootstrap_manifest",
             "release_notes_links",
@@ -107,7 +117,7 @@ class TestReleasePreflight(unittest.TestCase):
         failed_names = {c["name"] for c in report["checks"] if c["status"] == "FAIL"}
         self.assertIn("pkgbuild_version", failed_names)
         self.assertIn("pyproject_version", failed_names)
-        self.assertIn("bootstrap_default_version", failed_names)
+        self.assertIn("bootstrap_package_version", failed_names)
 
     def test_publishing_binds_receipt_to_commits_counters_and_outcomes(self):
         from tools.sandrune.tests import test_bench_rigor_gate as fixtures
@@ -115,8 +125,7 @@ class TestReleasePreflight(unittest.TestCase):
         def suite():
             data = fixtures._make_clean_suite()
             for cell in data["cells"]:
-                cell["host_unconfounded"] = True
-                cell["runtime_counter_proof"] = {t: [1] * cell["n_pairs"] for t in cell["exercised_tags"]}
+                _add_fixture_evidence(cell)
             return data
 
         def errors(data):
@@ -131,6 +140,17 @@ class TestReleasePreflight(unittest.TestCase):
             data = suite()
             data["cells"][1]["runtime_counter_proof"]["turing"] = invalid
             self.assertIn("PR-503", str(errors(data)))
+        for change in ({"runtime_counters": {"turing": 0}}, {"runtime_counters": {"turing": True}},
+                       {"arm": "prior_release"}, {"pair": 1}, {"runtime_counters": {}}):
+            data = suite()
+            data["cells"][1]["raw_pair_observations"][0].update(change)
+            self.assertIn("PR-503", str(errors(data)))
+        data = suite()
+        data["cells"][1]["runtime_counter_proof"]["turing"] = [384] * 12
+        self.assertIn("PR-503", str(errors(data)))
+        data = suite()
+        del data["cells"][1]["raw_pair_observations"]
+        self.assertIn("PR-503", str(errors(data)))
         data = suite()
         data["cells"][1]["host_unconfounded"] = False
         self.assertIn("PR-503", str(errors(data)))
@@ -334,8 +354,7 @@ class TestReleasePreflight(unittest.TestCase):
                     for cell in data["cells"]:
                         cell["arms"]["candidate"]["sha"] = cand_sha
                         cell["arms"]["prior_release"]["sha"] = prior_sha
-                        cell["host_unconfounded"] = True
-                        cell["runtime_counter_proof"] = {t: [1] * cell["n_pairs"] for t in cell["exercised_tags"]}
+                        _add_fixture_evidence(cell)
                     return data
 
                 rel_path = clone / ledger_rel

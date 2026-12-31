@@ -28,7 +28,7 @@ import zipfile
 from typing import Any
 
 DEFAULT_REPO = "KyaniteLabs/SandRunes"
-DEFAULT_VERSION = "v1.1.0"
+PACKAGE_VERSION = "v1.1.0"
 VALID_BACKENDS = ("auto", "metal", "cuda", "rocm", "vulkan", "cpu")
 
 # Verified against SHA256SUMS.txt from the public v1.0.1, v1.0.0, and v0.10.3 GitHub Releases.
@@ -76,6 +76,21 @@ REQUIRED_BINARIES_WIN = ("llama-server.exe", "llama-cli.exe", "llama-quantize.ex
 _REPO_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
 _VERSION_RE = re.compile(r"^v?[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$")
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
+def _default_runtime(manifests: dict[str, dict[str, str]]) -> str:
+    # Release prep changes PACKAGE_VERSION before the archives exist.
+    complete = [
+        tag for tag, table in manifests.items()
+        if re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag)
+        and all(_SHA256_RE.fullmatch(table.get(target, "")) for target in SUPPORTED_TARGETS)
+    ]
+    if not complete:
+        raise ValueError("No stable runtime has published checksums for all supported targets")
+    return max(complete, key=lambda tag: tuple(map(int, tag[1:].split("."))))
+
+
+DEFAULT_VERSION = _default_runtime(PINNED_DIGESTS)
 
 
 def default_cache_dir() -> pathlib.Path:
@@ -542,7 +557,7 @@ def main(argv: list[str] | None = None) -> int:
             "targets": table,
         }
         print(json.dumps(payload, indent=2, sort_keys=True))
-        return 0 if (table or safe_ver == DEFAULT_VERSION) else 1
+        return 0 if table else 1
     if args.cmd == "verify":
         res = verify_install_dir(pathlib.Path(args.path), windows=bool(args.windows))
         print(json.dumps(res, indent=2))
