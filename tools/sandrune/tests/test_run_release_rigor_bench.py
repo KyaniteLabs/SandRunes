@@ -21,6 +21,14 @@ import bench_rigor_gate as brg  # noqa: E402
 import run_release_rigor_bench as prod  # noqa: E402
 import release_preflight  # noqa: E402
 
+_CLEAN_HOST_STATE = {
+    "load1": 0.1,
+    "cpu_count": 4,
+    "load_ratio": 0.025,
+    "ac_online": True,
+    "thermal_c": 45.0,
+}
+
 
 def _gguf_str(s: str) -> bytes:
     b = s.encode("utf-8")
@@ -79,6 +87,7 @@ class TestRunReleaseRigorBench(unittest.TestCase):
 
         with mock.patch.object(prod, "TASK_SPECS", [("Compute 17 + 25.", 42)]), \
                 mock.patch.object(prod, "external_load_clean", return_value=True), \
+                mock.patch.object(prod, "sample_host_state", return_value=_CLEAN_HOST_STATE), \
                 mock.patch.object(prod, "parse_perf", return_value=(1, 10.0, 0.5)), \
                 mock.patch.object(prod, "run_proc", side_effect=completion):
             result = prod.run_task_cell(model=Path("q4.gguf"), bins={arm: Path(arm) for arm in prod.ARMS}, cwd=REPO)
@@ -111,6 +120,7 @@ class TestRunReleaseRigorBench(unittest.TestCase):
 
         with mock.patch.object(prod.platform, "machine", return_value="arm64"), \
                 mock.patch.object(prod, "external_load_clean", return_value=True), \
+                mock.patch.object(prod, "sample_host_state", return_value=_CLEAN_HOST_STATE), \
                 mock.patch.object(prod, "run_proc", side_effect=bench):
             return prod.run_bench_cell(
                 cell_id="q2", task="tg64", metric="tg64_tps", model=Path("q2.gguf"),
@@ -216,6 +226,7 @@ class TestRunReleaseRigorBench(unittest.TestCase):
                 "compute_s": tpairs[arm]["sec_per_solved_task"][p] * 0.5,
                 "out_tokens": int(round(tpairs[arm]["tokens_per_solved_task"][p])),
                 "gen_tps": tpairs[arm]["tg_tps"][p],
+                "output_sha256": "a" * 64,
             }
             for p in range(12) for arm in prod.ABCCBA
         ]
@@ -385,7 +396,8 @@ sys.stderr.write("common_perf_print: total time = 120.0 ms / 1 tokens\\n")
                 "--out", str(out_json), "--raw-dir", str(raw_dir),
             ]
             with mock.patch.object(prod.platform, "machine", return_value="arm64"), \
-                    mock.patch.object(prod, "external_load_clean", return_value=True):
+                    mock.patch.object(prod, "external_load_clean", return_value=True), \
+                    mock.patch.object(prod, "sample_host_state", return_value=_CLEAN_HOST_STATE):
                 rc = prod.main(argv)
             self.assertEqual(rc, 0)
             self.assertTrue(out_json.is_file())
@@ -407,6 +419,74 @@ sys.stderr.write("common_perf_print: total time = 120.0 ms / 1 tokens\\n")
             self.assertIn("UNDERPOWERED_PAIRS", report["codes"])
             runs = [json.loads(ln) for ln in (raw_dir / "runs.jsonl").read_text(encoding="utf-8").splitlines()]
             self.assertEqual(len(runs), 24)
+
+    def test_grade_arena_task_all_graders_and_quality_delta_pilot(self):
+        self.assertTrue(prod.grade_arena_task("P\n42\n", "P", {"grader": "exact_int", "expected": 42}))
+        self.assertFalse(prod.grade_arena_task("P\n41\n", "P", {"grader": "exact_int", "expected": 42}))
+        self.assertTrue(prod.grade_arena_task("P\nBETA\n", "P", {"grader": "exact_token", "expected": "BETA"}))
+        self.assertTrue(prod.grade_arena_task(
+            'P\n{"a": 1, "b": true}\n', "P",
+            {"grader": "json_schema_match", "expected": {"required_keys": ["a", "b"], "exact_values": {"a": 1, "b": True}}},
+        ))
+        self.assertFalse(prod.grade_arena_task(
+            'P\n{"a": 1, "b": 1}\n', "P",
+            {"grader": "json_schema_match", "expected": {"required_keys": ["a", "b"], "exact_values": {"a": 1, "b": True}}},
+        ))
+        self.assertTrue(prod.grade_arena_task(
+            "P\nvalue=XYZ-9\n", "P",
+            {"grader": "regex_group", "expected": {"pattern": r"value=([A-Z0-9-]+)", "group": 1, "value": "XYZ-9"}},
+        ))
+
+        # quality_delta=True must not abort when baseline fails pilot.
+        arena_tasks = [{"id": "t1", "category": "code_trace", "ctx_tier": "standard_4k", "max_tokens": 64, "stop_sequences": [], "prompt": "Q?", "grader": "exact_int", "expected": 7}]
+
+        def comp_fn(argv, cwd, timeout_s):
+            return ("Q? 7" if Path(argv[0]).parent.name == "candidate" else "Q? 0"), "", 2.0
+
+        with mock.patch.object(prod, "external_load_clean", return_value=True), \
+                mock.patch.object(prod, "sample_host_state", return_value=_CLEAN_HOST_STATE), \
+                mock.patch.object(prod, "parse_perf", return_value=(1, 10.0, 0.5)), \
+                mock.patch.object(prod, "run_proc", side_effect=comp_fn):
+            cell = prod.run_task_cell(
+                model=Path("q4.gguf"), bins={arm: Path(arm) for arm in prod.ARMS}, cwd=REPO,
+                arena_tasks=arena_tasks, quality_delta=True,
+            )
+        self.assertEqual(cell["baseline_passed"], 0)
+        self.assertEqual(cell["candidate_passed"], 1)
+        self.assertEqual(cell["stratum"], "correctness_rescue")
+        self.assertTrue(cell["quality_delta"])
+        self.assertIn("host_samples", cell["raw_tasks"][0])
+        self.assertGreaterEqual(cell["raw_tasks"][0]["load_s"], 0.0)
+
+        # build_suite must handle ragged correctness_rescue arrays without crashing.
+        suite = prod.build_suite(
+            cell_specs=[],
+            task_cell_spec=cell,
+            active_bytes_q4=1e9,
+            active_bytes_q2=0.5e9,
+            pin_peak_gbs=100.0,
+            stream_roof_gbs=80.0,
+            model_sha_q4="a" * 64,
+            model_sha_q2="b" * 64,
+            model_path_q4="models/q4.gguf",
+            model_path_q2="models/q2.gguf",
+            shas={"upstream_stock": "1" * 40, "prior_release": "2" * 40, "candidate": "3" * 40},
+            claimed_changes=[{"id": "rescue", "required_tags": ["cpu_arm"]}],
+        )
+        self.assertEqual(suite["cells"][0]["comparisons"], [])
+
+    def test_parse_perf_immediate_eos_inf_rate(self) -> None:
+        stderr = (
+            "0.08.653.194 I common_perf_print:        eval time =       0.00 ms /     1 runs   "
+            "(    0.00 ms per token,      inf tokens per second)\n"
+            "0.08.653.195 I common_perf_print:       total time =    5058.82 ms /    69 tokens\n"
+        )
+        with self.assertRaises(ValueError):
+            prod.parse_perf(stderr)
+        n, rate, compute_s = prod.parse_perf(stderr, allow_zero_eval=True)
+        self.assertEqual(n, 1)
+        self.assertEqual(rate, 0.0)
+        self.assertAlmostEqual(compute_s, 5.05882, places=5)
 
 
 if __name__ == "__main__":

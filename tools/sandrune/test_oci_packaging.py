@@ -74,7 +74,8 @@ class TestOciPackaging(unittest.TestCase):
                 command = step.get("run", "")
                 self.assertNotIn("docker push", command)
                 self.assertNotIn("docker login", command)
-                self.assertNotIn("GITHUB_TOKEN", str(step.get("env", {})))
+                if "release_preflight.py" not in command:
+                    self.assertNotIn("GITHUB_TOKEN", str(step.get("env", {})))
                 self.assertNotEqual(step.get("continue-on-error"), "true")
         self.assertEqual(resolve["outputs"]["publish"], "${{ steps.identity.outputs.publish }}")
         identity = next(step for step in resolve["steps"] if step.get("id") == "identity")
@@ -138,12 +139,25 @@ class TestOciPackaging(unittest.TestCase):
         self.assertEqual(jobs["publish-images"]["with"],
                          {"target": "all", "tag": "${{ needs.resolve-release.outputs.tag }}", "push_images": "true"})
         for build_job in ("build-artifacts", "build-linux-cuda", "build-linux-rocm", "build-android-arm64", "build-ios-xcframework", "build-baremetal-uefi"):
-            self.assertIn(build_job, jobs["publish-images"]["needs"])
-        self.assertIn("needs.publish-images.result == 'success'", jobs["publish-release"]["if"])
+            self.assertIn(build_job, jobs["publish-release"]["needs"])
         self.assertNotIn("workflow_dispatch')", jobs["publish-release"]["if"])
-        self.assertIn("publish-images", jobs["publish-release"]["needs"])
+        self.assertIn("publish-release", jobs["publish-images"]["needs"])
+        self.assertIn("build-and-publish-pypi", jobs["publish-images"]["needs"])
+        self.assertIn("publish-sdk", jobs["publish-images"]["needs"])
+        self.assertIn("needs.publish-release.result == 'success'", jobs["publish-images"]["if"])
+        self.assertIn("needs.build-and-publish-pypi.result == 'success'", jobs["publish-images"]["if"])
+        self.assertIn("needs.publish-sdk.result == 'success'", jobs["publish-images"]["if"])
+        self.assertIn("publish-release", jobs["publish-sdk"]["needs"])
+        self.assertIn("build-and-publish-pypi", jobs["publish-sdk"]["needs"])
+        oci_wf = yaml.load((REPO / ".github/workflows/sandrune-oci.yml").read_text(), Loader=yaml.BaseLoader)
+        oci_preflight = next(
+            s for s in oci_wf["jobs"]["resolve-oci-publish"]["steps"]
+            if "release_preflight.py" in str(s.get("run", ""))
+        )
+        self.assertEqual(oci_preflight.get("env", {}).get("GH_TOKEN"), "${{ secrets.GITHUB_TOKEN }}")
         verify = jobs["verify-public-release"]
-        self.assertIn("build-and-publish-pypi", verify["needs"])
+        for req_job in ("publish-release", "build-and-publish-pypi", "publish-images", "publish-sdk"):
+            self.assertIn(req_job, verify["needs"])
         self.assertIn("--all-doors --require-tag-parity", str(verify["steps"]))
         self.assertIn("audit-public-release", jobs)
         self.assertNotIn("needs", jobs["audit-public-release"])

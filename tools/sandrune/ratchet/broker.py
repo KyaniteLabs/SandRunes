@@ -154,6 +154,7 @@ class FencingLeaseStore:
         self.path = Path(path)
         self.lock_path = self.path.with_suffix(self.path.suffix + ".lock")
         self._explicit_groups = redundant_groups is not None
+        self._mono_deadlines: dict[tuple[str, int], float] = {}
         self.redundant_groups, self.min_live_by_group = _validate_redundant_groups(
             redundant_groups, min_live_by_group
         )
@@ -178,6 +179,7 @@ class FencingLeaseStore:
                 "redundant_groups": dict(self.redundant_groups),
                 "min_live_by_group": dict(self.min_live_by_group),
                 "leases": {},
+                "build_locks": {},
                 "recovery_queue": [],
             }
         data = json.loads(self.path.read_text(encoding="utf-8"))
@@ -195,23 +197,30 @@ class FencingLeaseStore:
             data["redundant_groups"] = dict(self.redundant_groups)
             data["min_live_by_group"] = dict(self.min_live_by_group)
         data.setdefault("recovery_queue", [])
+        data.setdefault("build_locks", {})
         return data
 
-    def _reconcile_unlocked(self, state: dict[str, Any], now: float) -> list[dict[str, Any]]:
+    def _reconcile_unlocked(self, state: dict[str, Any], now: float, *, use_monotonic: bool = False) -> list[dict[str, Any]]:
         queue: list[dict[str, Any]] = list(state.get("recovery_queue") or [])
         existing_keys = {(item["gpu_slot"], int(item["fencing_gen"])) for item in queue}
+        mono_now = time.monotonic() if use_monotonic else None
         for slot, rec in state["leases"].items():
             if rec.get("state") == "ACTIVE":
                 exp = rec.get("expires_at")
-                if isinstance(exp, bool) or not isinstance(exp, (int, float)) or not math.isfinite(float(exp)) or float(exp) <= now:
+                gen = int(rec["fencing_gen"])
+                mono_exp = self._mono_deadlines.get((slot, gen)) if mono_now is not None else None
+                wall_expired = isinstance(exp, bool) or not isinstance(exp, (int, float)) or not math.isfinite(float(exp)) or float(exp) <= now
+                mono_expired = mono_now is not None and mono_exp is not None and mono_now >= mono_exp
+                if wall_expired or mono_expired:
                     rec["state"] = "RECOVERY_PENDING"
                     rec["expired_at"] = now
-                    key = (slot, int(rec["fencing_gen"]))
+                    self._mono_deadlines.pop((slot, gen), None)
+                    key = (slot, gen)
                     if key not in existing_keys:
                         queue.append({
                             "gpu_slot": slot,
                             "job_id": rec["job_id"],
-                            "fencing_gen": int(rec["fencing_gen"]),
+                            "fencing_gen": gen,
                             "expired_at": now,
                         })
                         existing_keys.add(key)
@@ -238,7 +247,7 @@ class FencingLeaseStore:
 
         def _op(state: dict[str, Any]) -> dict[str, Any]:
             ts = time.time() if fixed_now is None else fixed_now
-            self._reconcile_unlocked(state, ts)
+            self._reconcile_unlocked(state, ts, use_monotonic=(fixed_now is None))
             existing = state["leases"].get(gpu_slot)
             if existing and existing.get("state") in ("ACTIVE", "RECOVERY_PENDING"):
                 return {
@@ -280,6 +289,8 @@ class FencingLeaseStore:
                 "state": "ACTIVE",
             }
             state["leases"][gpu_slot] = lease
+            if fixed_now is None:
+                self._mono_deadlines[(gpu_slot, gen)] = time.monotonic() + ttl
             return {"ok": True, "lease": lease}
 
         return self._with_lock(_op)
@@ -298,12 +309,14 @@ class FencingLeaseStore:
 
         def _op(state: dict[str, Any]) -> dict[str, Any]:
             ts = time.time() if fixed_now is None else fixed_now
-            self._reconcile_unlocked(state, ts)
+            self._reconcile_unlocked(state, ts, use_monotonic=(fixed_now is None))
             rec = state["leases"].get(gpu_slot)
             if not rec or rec.get("state") != "ACTIVE" or int(rec.get("fencing_gen", -1)) != gen:
                 return {"ok": False, "reason": "stale or inactive fencing generation"}
             rec["heartbeat_at"] = ts
             rec["expires_at"] = ts + ttl
+            if fixed_now is None:
+                self._mono_deadlines[(gpu_slot, gen)] = time.monotonic() + ttl
             return {"ok": True, "lease": dict(rec)}
 
         return self._with_lock(_op)
@@ -314,12 +327,13 @@ class FencingLeaseStore:
 
         def _op(state: dict[str, Any]) -> dict[str, Any]:
             ts = time.time() if fixed_now is None else fixed_now
-            self._reconcile_unlocked(state, ts)
+            self._reconcile_unlocked(state, ts, use_monotonic=(fixed_now is None))
             rec = state["leases"].get(gpu_slot)
             if not rec or rec.get("state") != "ACTIVE" or int(rec.get("fencing_gen", -1)) != gen:
                 return {"ok": False, "reason": "stale, expired, or mismatched fencing_gen on release"}
             rec["state"] = "RELEASED"
             rec["released_at"] = ts
+            self._mono_deadlines.pop((gpu_slot, gen), None)
             return {"ok": True, "lease": dict(rec)}
 
         return self._with_lock(_op)
@@ -350,7 +364,80 @@ class FencingLeaseStore:
 
         def _op(state: dict[str, Any]) -> list[dict[str, Any]]:
             ts = time.time() if fixed_now is None else fixed_now
-            return self._reconcile_unlocked(state, ts)
+            return self._reconcile_unlocked(state, ts, use_monotonic=(fixed_now is None))
+
+        return self._with_lock(_op)
+
+    def acquire_build_lock(
+        self,
+        *,
+        build_key: str,
+        worker_id: str,
+        ttl_seconds: float = 1800.0,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Acquire a durable BUILDING lock keyed by MeasurementEpoch.binary_key()."""
+        if not isinstance(build_key, str) or not build_key.strip():
+            raise ValueError("build_key must be non-empty string")
+        if not isinstance(worker_id, str) or not worker_id.strip():
+            raise ValueError("worker_id must be non-empty string")
+        ttl = _require_pos_finite("ttl_seconds", ttl_seconds)
+        fixed_now = _require_finite_now(now)
+        key = build_key.strip()
+
+        def _op(state: dict[str, Any]) -> dict[str, Any]:
+            ts = time.time() if fixed_now is None else fixed_now
+            locks = state.setdefault("build_locks", {})
+            cur = locks.get(key)
+            if isinstance(cur, dict) and cur.get("state") == "BUILDING":
+                exp = cur.get("expires_at")
+                gen_cur = int(cur.get("fencing_gen", -1))
+                mono_exp = self._mono_deadlines.get((f"build:{key}", gen_cur)) if fixed_now is None else None
+                wall_live = isinstance(exp, (int, float)) and not isinstance(exp, bool) and math.isfinite(float(exp)) and float(exp) > ts
+                mono_live = mono_exp is None or time.monotonic() < mono_exp
+                if wall_live and mono_live:
+                    return {
+                        "ok": False,
+                        "reason": f"build_key {key} is already BUILDING (owner={cur.get('worker_id')}, gen={gen_cur})",
+                    }
+            gen = int(state["next_fencing_gen"])
+            state["next_fencing_gen"] = gen + 1
+            rec = {
+                "build_key": key,
+                "worker_id": worker_id.strip(),
+                "fencing_gen": gen,
+                "acquired_at": ts,
+                "expires_at": ts + ttl,
+                "state": "BUILDING",
+            }
+            locks[key] = rec
+            if fixed_now is None:
+                self._mono_deadlines[(f"build:{key}", gen)] = time.monotonic() + ttl
+            return {"ok": True, "lock": dict(rec)}
+
+        return self._with_lock(_op)
+
+    def release_build_lock(
+        self,
+        *,
+        build_key: str,
+        fencing_gen: int,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        gen = _require_pos_int("fencing_gen", fencing_gen)
+        fixed_now = _require_finite_now(now)
+        key = build_key.strip()
+
+        def _op(state: dict[str, Any]) -> dict[str, Any]:
+            ts = time.time() if fixed_now is None else fixed_now
+            locks = state.setdefault("build_locks", {})
+            cur = locks.get(key)
+            if not isinstance(cur, dict) or cur.get("state") != "BUILDING" or int(cur.get("fencing_gen", -1)) != gen:
+                return {"ok": False, "reason": "stale or inactive BUILDING lock"}
+            cur["state"] = "RELEASED"
+            cur["released_at"] = ts
+            self._mono_deadlines.pop((f"build:{key}", gen), None)
+            return {"ok": True, "lock": dict(cur)}
 
         return self._with_lock(_op)
 

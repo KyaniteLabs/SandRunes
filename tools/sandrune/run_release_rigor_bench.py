@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+import hashlib
 import json
 import math
 import os
@@ -15,6 +16,7 @@ import statistics
 import struct
 import subprocess
 import sys
+import threading
 import time
 from typing import Any
 
@@ -25,9 +27,12 @@ for _p in (str(_THIS_DIR),):
 
 import bench_ledger_validate as blv  # noqa: E402
 import bench_rigor_gate as brg  # noqa: E402
+import stat_bench as sb  # noqa: E402
+from ratchet.broker import FencingLeaseStore, MeasurementEpoch  # noqa: E402
 
 ARMS = ("upstream_stock", "prior_release", "candidate")
 ABCCBA = ("upstream_stock", "prior_release", "candidate", "candidate", "prior_release", "upstream_stock")
+ARENA_SCHEMA = "sandrunes.eval_arena.v1"
 
 GGML_BLOCK_INFO: dict[int, tuple[int, int]] = {
     0: (4, 1), 1: (2, 1), 2: (18, 32), 3: (20, 32), 6: (22, 32), 7: (24, 32),
@@ -39,7 +44,8 @@ GGML_BLOCK_INFO: dict[int, tuple[int, int]] = {
 }
 
 PERF_EVAL_RE = re.compile(
-    r"(?:common_perf_print|llama_perf_context_print):\s+eval time\s*=\s*([\d.]+)\s*ms\s*/\s*(\d+)\s*(?:tokens|runs)\s*\([^)]*?([\d.]+)\s*tokens per second"
+    r"(?:common_perf_print|llama_perf_context_print):\s+eval time\s*=\s*([\d.]+)\s*ms\s*/\s*(\d+)\s*(?:tokens|runs)\s*\([^)]*?([+-]?(?:[\d.]+|inf|nan))\s*tokens per second",
+    re.IGNORECASE,
 )
 PERF_TOTAL_RE = re.compile(
     r"(?:common_perf_print|llama_perf_context_print):\s+total time\s*=\s*([\d.]+)\s*ms\s*/\s*(\d+)\s*tokens"
@@ -73,12 +79,15 @@ def task_rest_flags(ngl: int) -> list[str]:
 
 
 def sha256_file(path: Path) -> str:
-    import hashlib
     h = hashlib.sha256()
     with open(path, "rb") as fh:
         for chunk in iter(lambda: fh.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
 
 
 def gguf_active_weight_bytes(path: Path) -> int:
@@ -217,6 +226,122 @@ def load_tasks_file(path: Path) -> tuple[str, str, list[tuple[str, str]]]:
     return suite_id, sha256_file(path), tasks
 
 
+def load_arena_tasks_file(path: Path) -> tuple[str, str, list[dict[str, Any]]]:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or data.get("schema") != ARENA_SCHEMA:
+        raise ValueError(f"arena file schema must be {ARENA_SCHEMA!r}")
+    raw_tasks = data.get("tasks")
+    if not isinstance(raw_tasks, list) or not raw_tasks:
+        raise ValueError("arena file requires a non-empty tasks list")
+    suite_id = f"{ARENA_SCHEMA}:{data.get('version', '1.0.0')}"
+    valid_graders = {"exact_int", "exact_token", "json_schema_match", "regex_group"}
+    seen_ids: set[str] = set()
+    tasks: list[dict[str, Any]] = []
+    for idx, entry in enumerate(raw_tasks):
+        if not isinstance(entry, dict):
+            raise ValueError(f"arena tasks[{idx}] must be an object")
+        tid = str(entry.get("id") or "").strip()
+        if not tid or tid in seen_ids:
+            raise ValueError(f"arena tasks[{idx}] has missing or duplicate id {tid!r}")
+        seen_ids.add(tid)
+        grader = str(entry.get("grader") or "").strip()
+        if grader not in valid_graders:
+            raise ValueError(f"arena tasks[{idx}] has invalid grader {grader!r}")
+        prompt = entry.get("prompt")
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise ValueError(f"arena tasks[{idx}].prompt must be non-empty string")
+        max_tok = entry.get("max_tokens", 128)
+        if not brg._is_int(max_tok) or not (16 <= int(max_tok) <= 2048):
+            raise ValueError(f"arena tasks[{idx}].max_tokens must be int in [16, 2048], got {max_tok!r}")
+        stops = entry.get("stop_sequences")
+        if stops is None:
+            stops = []
+        if not isinstance(stops, list) or not all(isinstance(s, str) for s in stops):
+            raise ValueError(f"arena tasks[{idx}].stop_sequences must be a list of strings")
+        tasks.append({
+            "id": tid,
+            "category": str(entry.get("category") or "general"),
+            "ctx_tier": str(entry.get("ctx_tier") or "standard_4k"),
+            "max_tokens": int(max_tok),
+            "stop_sequences": list(stops),
+            "prompt": prompt,
+            "grader": grader,
+            "expected": entry.get("expected"),
+        })
+    return suite_id, sha256_file(path), tasks
+
+
+def extract_response_text(stdout: str, prompt: str, stop_sequences: list[str] | None = None) -> str:
+    tail = stdout.split(prompt, 1)[1] if prompt in stdout else stdout
+    answer = tail.removesuffix("[end of text]")
+    for seq in stop_sequences or []:
+        if seq and seq in answer:
+            answer = answer.split(seq, 1)[0]
+    return answer.strip().removesuffix("[end of text]").strip()
+
+
+def _extract_json_object(text: str) -> dict[str, Any] | None:
+    stripped = text.strip()
+    if stripped.startswith("```"):
+        stripped = re.sub(r"^```(?:json)?\s*|\s*```$", "", stripped, flags=re.IGNORECASE | re.DOTALL).strip()
+    start = stripped.find("{")
+    end = stripped.rfind("}")
+    if start < 0 or end <= start:
+        return None
+    try:
+        obj = json.loads(stripped[start:end + 1])
+    except ValueError:
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
+def grade_arena_task(stdout: str, prompt: str, task_spec: dict[str, Any]) -> bool:
+    grader = str(task_spec.get("grader") or "")
+    expected = task_spec.get("expected")
+    text = extract_response_text(stdout, prompt, task_spec.get("stop_sequences"))
+    if grader == "exact_int":
+        m = re.search(r"-?\d+", text)
+        if m is None or isinstance(expected, bool) or not isinstance(expected, (int, str)):
+            return False
+        return m.group(0) == str(int(expected))
+    if grader == "exact_token":
+        tok = text.split()[0].strip(".,:;\"'`") if text.split() else ""
+        return text == str(expected).strip() or tok == str(expected).strip()
+    if grader == "json_schema_match":
+        if not isinstance(expected, dict):
+            return False
+        obj = _extract_json_object(text)
+        if obj is None:
+            return False
+        req_keys = expected.get("required_keys") or []
+        if not all(k in obj for k in req_keys):
+            return False
+        exact_vals = expected.get("exact_values") or {}
+        for k, v in exact_vals.items():
+            if k not in obj:
+                return False
+            if type(v) is bool or type(obj[k]) is bool:
+                if type(obj[k]) is not type(v) or obj[k] != v:
+                    return False
+            elif obj[k] != v:
+                return False
+        return True
+    if grader == "regex_group":
+        if not isinstance(expected, dict):
+            return False
+        pattern = str(expected.get("pattern") or "")
+        grp = int(expected.get("group", 1))
+        val = str(expected.get("value") or "")
+        m = re.search(pattern, text)
+        if m is None:
+            return False
+        try:
+            return m.group(grp).strip() == val.strip()
+        except IndexError:
+            return False
+    return grade_output(stdout, prompt, str(expected))
+
+
 def task_prompt(expr: str, ans: int) -> tuple[str, int]:
     return (f"{FEWSHOT_PREFIX}Q: {expr} Give only the integer.\nA:", ans)
 
@@ -227,15 +352,24 @@ def grade_output(stdout: str, prompt: str, expected: int | str) -> bool:
     return answer == str(expected).strip()
 
 
-def parse_perf(stderr: str) -> tuple[int, float, float]:
+def parse_perf(stderr: str, *, allow_zero_eval: bool = False) -> tuple[int, float, float]:
     matches = PERF_EVAL_RE.findall(stderr)
     totals = PERF_TOTAL_RE.findall(stderr)
     if not matches or not totals:
         raise ValueError(f"Could not find perf timing lines in stderr tail: {stderr[-400:]!r}")
-    _ms, ntok, tps = matches[-1]
+    ms_str, ntok, tps = matches[-1]
+    eval_ms = float(ms_str)
     total_ms = float(totals[-1][0])
     n = int(ntok)
     rate = float(tps)
+    if (
+        allow_zero_eval
+        and n == 1
+        and eval_ms == 0.0
+        and total_ms > 0.0
+        and (not math.isfinite(rate) or rate <= 0.0)
+    ):
+        return 1, 0.0, total_ms / 1000.0
     if n <= 0 or rate <= 0.0 or total_ms <= 0.0 or not math.isfinite(rate):
         raise ValueError(f"Non-positive perf counters: n={n}, tps={rate}, total_ms={total_ms}")
     return n, rate, total_ms / 1000.0
@@ -269,6 +403,82 @@ def external_load_clean() -> bool:
             continue
         competing.append(ln)
     return len(competing) == 0
+
+
+def sample_host_state() -> dict[str, Any]:
+    """Sample load average, competing heavy processes, and best-effort thermal/AC state."""
+    load1 = -1.0
+    try:
+        load1 = round(float(os.getloadavg()[0]), 3)
+    except OSError:
+        pass
+    cpu_count = os.cpu_count() or 1
+    ac_online: bool | None = None
+    for ac_glob in ("/sys/class/power_supply/AC*/online", "/sys/class/power_supply/ACAD/online"):
+        for match in sorted(Path("/").glob(ac_glob.lstrip("/"))):
+            try:
+                ac_online = match.read_text(encoding="utf-8").strip() == "1"
+                break
+            except OSError:
+                continue
+        if ac_online is not None:
+            break
+    thermal_c: float | None = None
+    for tz in sorted(Path("/sys/class/thermal").glob("thermal_zone*/temp"))[:4]:
+        try:
+            raw_t = float(tz.read_text(encoding="utf-8").strip())
+            c_val = raw_t / 1000.0 if raw_t > 200.0 else raw_t
+            if thermal_c is None or c_val > thermal_c:
+                thermal_c = round(c_val, 1)
+        except (OSError, ValueError):
+            continue
+    return {
+        "load1": load1,
+        "cpu_count": cpu_count,
+        "load_ratio": round(load1 / max(1, cpu_count), 3) if load1 >= 0.0 else None,
+        "ac_online": ac_online,
+        "thermal_c": thermal_c,
+    }
+
+
+def _external_load_ok_with_samples() -> tuple[bool, dict[str, Any]]:
+    clean = external_load_clean()
+    state = sample_host_state()
+    if state.get("load_ratio") is not None and state["load_ratio"] > 1.5:
+        clean = False
+    if state.get("ac_online") is False:
+        clean = False
+    return clean, state
+
+
+def _run_proc_with_mid_sampling(
+    argv: list[str], cwd: Path, timeout_s: float, *, sample_interval_s: float = 2.0
+) -> tuple[str, str, float, bool, list[dict[str, Any]]]:
+    pre_ok, pre_state = _external_load_ok_with_samples()
+    samples: list[dict[str, Any]] = [{"phase": "pre", "clean": pre_ok, **pre_state}]
+    stop_evt = threading.Event()
+    mid_ok_box = [True]
+
+    def _sampler() -> None:
+        while not stop_evt.wait(sample_interval_s):
+            try:
+                ok_m, st_m = _external_load_ok_with_samples()
+            except RuntimeError:
+                ok_m, st_m = False, sample_host_state()
+            if not ok_m:
+                mid_ok_box[0] = False
+            samples.append({"phase": "mid", "clean": ok_m, **st_m})
+
+    t = threading.Thread(target=_sampler, daemon=True)
+    t.start()
+    try:
+        out, err, wall = run_proc(argv, cwd, timeout_s=timeout_s)
+    finally:
+        stop_evt.set()
+        t.join(timeout=2.0)
+    post_ok, post_state = _external_load_ok_with_samples()
+    samples.append({"phase": "post", "clean": post_ok, **post_state})
+    return out, err, wall, (pre_ok and mid_ok_box[0] and post_ok), samples
 
 
 def make_roofline(median_tps: float, active_bytes: float, pin_peak: float, stream_roof: float) -> dict[str, float]:
@@ -313,6 +523,9 @@ def build_suite(
     shas: dict[str, str],
     claimed_changes: list[dict[str, Any]] | None = None,
     waived_surfaces: list[dict[str, Any]] | None = None,
+    holm_strategy: str | None = None,
+    epoch_id: str | None = None,
+    candidate_source_tree_sha: str | None = None,
 ) -> dict[str, Any]:
     cells: list[dict[str, Any]] = []
     for spec in cell_specs:
@@ -395,7 +608,8 @@ def build_suite(
         "usable_ctx_tokens": tspec["usable_ctx_tokens"],
         "baseline_passed": tspec["baseline_passed"],
         "candidate_passed": tspec["candidate_passed"],
-        "stratum": "iso_passing_speedup",
+        "stratum": tspec.get("stratum", "iso_passing_speedup"),
+        "quality_delta": bool(tspec.get("quality_delta", False)),
         "cold_launch_r1": True,
         "schedule": "ABCCBA",
         "exercised_tags": tspec["exercised_tags"],
@@ -404,18 +618,27 @@ def build_suite(
         "pairs": tspec["pairs"],
         "raw_task_observations": tspec["raw_tasks"],
         "metric_definition": tspec["metric_definition"],
-        "comparisons": [
-            {"baseline_arm": base, "metric": m, "higher_is_better": hib}
-            for base in ("upstream_stock", "prior_release")
-            for m, hib in tmetric_names
-        ],
+        "comparisons": (
+            []
+            if tspec.get("stratum") == "correctness_rescue"
+            else [
+                {"baseline_arm": base, "metric": m, "higher_is_better": hib}
+                for base in ("upstream_stock", "prior_release")
+                for m, hib in tmetric_names
+            ]
+        ),
     }
     if tspec.get("task_suite_id"):
         tcell["task_suite_id"] = tspec["task_suite_id"]
     if tspec.get("task_suite_sha256"):
         tcell["task_suite_sha256"] = tspec["task_suite_sha256"]
     tcell["roofline"] = {
-        arm: make_roofline(statistics.median(tcell["pairs"][arm]["tg_tps"]), active_bytes_q4, pin_peak_gbs, stream_roof_gbs)
+        arm: make_roofline(
+            statistics.median(tcell["pairs"][arm]["tg_tps"]) if tcell["pairs"][arm]["tg_tps"] else 0.0,
+            active_bytes_q4,
+            pin_peak_gbs,
+            stream_roof_gbs,
+        )
         for arm in ARMS
     }
     cells.append(tcell)
@@ -429,26 +652,42 @@ def build_suite(
             for base in ("upstream_stock", "prior_release")
         ]
 
-    hyps = []
+    platforms = {str(c.get("platform") or "unknown") for c in cells}
+    effective_holm_strategy = holm_strategy or ("stratified_host" if len(platforms) > 1 else "global")
+    use_stratified = effective_holm_strategy == "stratified_host"
+    hyps_by_family: dict[str, list[dict[str, Any]]] = {}
+    total_hyps = 0
     for cell in cells:
+        valid_comps: list[dict[str, Any]] = []
         for comp in cell["comparisons"]:
-            base = cell["pairs"][comp["baseline_arm"]][comp["metric"]]
-            cand = cell["pairs"]["candidate"][comp["metric"]]
-            comp["p_wilcoxon"], _ = blv.exact_wilcoxon_signed_rank([math.log(c / b) for b, c in zip(base, cand)])
+            base = cell["pairs"][comp["baseline_arm"]].get(comp["metric"])
+            cand = cell["pairs"]["candidate"].get(comp["metric"])
+            if not base or not cand or len(base) != len(cand):
+                continue
+            _, comp["p_wilcoxon"] = sb.wilcoxon_signed_rank_diffs_exact([math.log(c / b) for b, c in zip(base, cand)])
             comp["median_ratio"] = statistics.median([c / b for b, c in zip(base, cand)])
             comp["ci_lo"], comp["ci_hi"] = brg.paired_bootstrap_ci(base, cand)
             comp["bootstrap_resamples"] = brg.BOOTSTRAP_MIN_RESAMPLES
             comp["bootstrap_seed"] = brg.BOOTSTRAP_SEED
-            hyps.append(comp)
-    pvals = [h["p_wilcoxon"] for h in hyps]
-    adj = blv.holm_bonferroni(pvals, family_m=len(pvals))
-    for comp, p_holm in zip(hyps, adj):
-        comp["p_holm"] = p_holm
-        better = comp["median_ratio"] > 1.0 if comp["higher_is_better"] else comp["median_ratio"] < 1.0
-        if p_holm >= brg.ALPHA or comp["ci_lo"] <= 1.0 <= comp["ci_hi"]:
-            comp["verdict"] = "INCONCLUSIVE"
-        else:
-            comp["verdict"] = "WIN" if better else "REGRESSION"
+            fam = (
+                str(cell.get("holm_family") or f"{cell.get('platform') or 'unknown'}:{comp['baseline_arm']}")
+                if use_stratified
+                else "global"
+            )
+            hyps_by_family.setdefault(fam, []).append(comp)
+            total_hyps += 1
+            valid_comps.append(comp)
+        cell["comparisons"] = valid_comps
+    for fam_name, fam_hyps in hyps_by_family.items():
+        pvals = [h["p_wilcoxon"] for h in fam_hyps]
+        adj = blv.holm_bonferroni(pvals, family_m=len(pvals))
+        for comp, p_holm in zip(fam_hyps, adj):
+            comp["p_holm"] = p_holm
+            better = comp["median_ratio"] > 1.0 if comp["higher_is_better"] else comp["median_ratio"] < 1.0
+            if p_holm >= brg.ALPHA or comp["ci_lo"] <= 1.0 <= comp["ci_hi"]:
+                comp["verdict"] = "INCONCLUSIVE"
+            else:
+                comp["verdict"] = "WIN" if better else "REGRESSION"
 
     effective_claims = (
         list(claimed_changes)
@@ -456,10 +695,15 @@ def build_suite(
         else [{"id": "w8-q2k-arm-repack", "required_tags": ["q2_k_arm_repack"]}]
     )
     effective_waivers = list(waived_surfaces) if waived_surfaces is not None else []
-    return {
+    suite_obj: dict[str, Any] = {
         "schema": brg.SCHEMA,
         "suite_id": f"release-{shas['prior_release'][:12]}-to-{shas['candidate'][:12]}",
-        "planned_holm_family_m": len(hyps),
+        "holm_strategy": effective_holm_strategy,
+        "planned_holm_family_m": (
+            {fam: len(fhyps) for fam, fhyps in hyps_by_family.items()}
+            if use_stratified
+            else total_hyps
+        ),
         "claimed_changes": effective_claims,
         "waived_surfaces": effective_waivers,
         "summary": {
@@ -467,6 +711,11 @@ def build_suite(
         },
         "cells": cells,
     }
+    if epoch_id:
+        suite_obj["epoch_id"] = epoch_id
+    if candidate_source_tree_sha:
+        suite_obj["candidate_source_tree_sha"] = candidate_source_tree_sha
+    return suite_obj
 
 
 def run_bench_cell(
@@ -493,11 +742,10 @@ def run_bench_cell(
         pair_vals: dict[str, list[float]] = {arm: [] for arm in ARMS}
         candidate_counts: list[int] = []
         for arm in ABCCBA:
-            obs_clean = external_load_clean()
+            argv = [str(bins[arm] / "llama-bench"), *argv_tail]
+            out, err, wall, obs_clean, host_samples = _run_proc_with_mid_sampling(argv, cwd, timeout_s=600)
             if not obs_clean:
                 clean = False
-            argv = [str(bins[arm] / "llama-bench"), *argv_tail]
-            out, err, wall = run_proc(argv, cwd, timeout_s=600)
             rows = json.loads(out[out.index("["):out.rindex("]") + 1])
             matched = [r for r in rows if int(r["n_gen"]) == n_gen and int(r["n_prompt"]) == n_prompt and float(r["avg_ts"]) > 0]
             if not matched:
@@ -531,7 +779,7 @@ def run_bench_cell(
             if len(row_commits) > 1:
                 raise RuntimeError(f"Conflicting build_commit values {sorted(row_commits)} in {cell_id} {arm}")
             pair_vals[arm].extend(float(r["avg_ts"]) for r in matched)
-            obs: dict[str, Any] = {"pair": pair_idx, "arm": arm, "wall_s": wall, "rows": row_records}
+            obs: dict[str, Any] = {"pair": pair_idx, "arm": arm, "wall_s": wall, "rows": row_records, "host_samples": host_samples}
             if row_commits:
                 obs["build_commit"] = next(iter(row_commits))
             if measure_repack:
@@ -572,41 +820,96 @@ def run_bench_cell(
 def run_task_cell(
     *, model: Path, bins: dict[str, Path], cwd: Path, ngl: int = 0,
     tasks: list[tuple[str, str]] | None = None,
+    arena_tasks: list[dict[str, Any]] | None = None,
     runs_log: Path | None = None,
     arm_meta: dict[str, dict[str, str]] | None = None,
     task_suite_id: str = TASK_SUITE_ID_DEFAULT,
     task_suite_sha256: str = "",
+    quality_delta: bool = False,
+    max_pilot_retries: int = 2,
+    platform_name: str = "apple_m1",
+    ctx: int = 4096,
 ) -> dict[str, Any]:
-    active_tasks: list[tuple[str, str]] = (
-        tasks
-        if tasks is not None
-        else [(task_prompt(expr, ans)[0], str(ans)) for expr, ans in TASK_SPECS]
-    )
+    use_arena = arena_tasks is not None
+    if use_arena:
+        work_items: list[dict[str, Any]] = list(arena_tasks or [])
+    else:
+        raw_pairs: list[tuple[str, str]] = (
+            tasks
+            if tasks is not None
+            else [(task_prompt(expr, ans)[0], str(ans)) for expr, ans in TASK_SPECS]
+        )
+        work_items = [
+            {"id": f"task_{i:02d}", "prompt": p, "expected": e, "max_tokens": 24, "stop_sequences": ["Q:"], "grader": "legacy"}
+            for i, (p, e) in enumerate(raw_pairs, 1)
+        ]
+
+    def _flags_for(item: dict[str, Any]) -> list[str]:
+        if not use_arena:
+            return ["-m", str(model), *task_rest_flags(ngl)]
+        flags = [
+            "-m", str(model), "-ngl", str(ngl), "-fa", "1", "-c", str(ctx),
+            "-n", str(item["max_tokens"]), "--temp", "0", "--seed", "1234", "-no-cnv",
+        ]
+        for seq in item.get("stop_sequences") or []:
+            if seq:
+                flags.extend(["-r", seq])
+        return flags
+
+    def _grade(stdout: str, item: dict[str, Any]) -> bool:
+        if item.get("grader") == "legacy":
+            return grade_output(stdout, item["prompt"], item["expected"])
+        return grade_arena_task(stdout, item["prompt"], item)
+
     rest = task_rest_flags(ngl)
-    base_tail = ["-m", str(model), *rest]
-    for prompt, expected in active_tasks:
+    for item in work_items:
+        base_tail = _flags_for(item)
         for arm in ARMS:
-            out, err, _wall = run_proc([str(bins[arm] / "llama-completion"), *base_tail, "-p", prompt], cwd, timeout_s=300)
-            parse_perf(err)
-            if not grade_output(out, prompt, expected):
-                raise RuntimeError(f"Untimed symmetric pilot failed on {arm} for task {expected}: tail={out[-120:]!r}")
+            last_tail = ""
+            passed_pilot = False
+            for _attempt in range(max(1, max_pilot_retries)):
+                out, err, _wall = run_proc([str(bins[arm] / "llama-completion"), *base_tail, "-p", item["prompt"]], cwd, timeout_s=300)
+                parse_perf(err, allow_zero_eval=quality_delta)
+                last_tail = out[-120:]
+                if _grade(out, item):
+                    passed_pilot = True
+                    break
+            if not passed_pilot and not quality_delta:
+                raise RuntimeError(
+                    f"Untimed symmetric pilot failed on {arm} for task {item['id']} ({item['expected']}): tail={last_tail!r}"
+                )
 
     backend = "Metal" if ngl > 0 else "CPU"
-    cell_id = f"apple_m1_{backend.lower()}_task_arena"
+    cell_id = f"{platform_name}_{backend.lower()}_task_arena"
     pairs: dict[str, dict[str, list[float]]] = {arm: {m: [] for m in ("tg_tps", "sec_per_solved_task", "solved_tasks_per_sec", "tokens_per_solved_task")} for arm in ARMS}
     clean = True
     raw_tasks: list[dict[str, Any]] = []
     pass_counts = {arm: 0 for arm in ARMS}
-    for pair_idx, (prompt, expected) in enumerate(active_tasks):
+    for pair_idx, item in enumerate(work_items):
+        base_tail = _flags_for(item)
         runs_by_arm: dict[str, list[dict[str, Any]]] = {arm: [] for arm in ARMS}
         for arm in ABCCBA:
-            obs_clean = external_load_clean()
+            out, err, wall, obs_clean, host_samples = _run_proc_with_mid_sampling(
+                [str(bins[arm] / "llama-completion"), *base_tail, "-p", item["prompt"]], cwd, timeout_s=300
+            )
             if not obs_clean:
                 clean = False
-            out, err, wall = run_proc([str(bins[arm] / "llama-completion"), *base_tail, "-p", prompt], cwd, timeout_s=300)
-            ntok, gen_tps, compute_s = parse_perf(err)
-            ok = grade_output(out, prompt, expected)
-            rec = {"ok": ok, "wall_s": wall, "compute_s": compute_s, "out_tokens": ntok, "gen_tps": gen_tps}
+            ntok, gen_tps, compute_s = parse_perf(err, allow_zero_eval=quality_delta)
+            load_s = max(0.0, wall - compute_s)
+            resp_text = extract_response_text(out, item["prompt"], item.get("stop_sequences"))
+            ok = _grade(out, item)
+            rec: dict[str, Any] = {
+                "ok": ok,
+                "wall_s": wall,
+                "compute_s": compute_s,
+                "load_s": load_s,
+                "out_tokens": ntok,
+                "gen_tps": gen_tps,
+                "output_sha256": sha256_text(resp_text),
+                "host_samples": host_samples,
+            }
+            if use_arena:
+                rec["task_id"] = item["id"]
             runs_by_arm[arm].append(rec)
             task_obs = {"pair": pair_idx, "arm": arm, **rec}
             raw_tasks.append(task_obs)
@@ -618,23 +921,31 @@ def run_task_cell(
                     **task_obs,
                 })
         for arm in ARMS:
+            if quality_delta and not any(r["ok"] for r in runs_by_arm[arm]):
+                pos_tps = [r["gen_tps"] for r in runs_by_arm[arm] if r["gen_tps"] > 0.0]
+                mean_tps = statistics.median(pos_tps) if pos_tps else 0.0
+                pairs[arm]["tg_tps"].append(mean_tps)
+                continue
             summary = summarize_task_pair(runs_by_arm[arm])
             for m, v in summary.items():
                 pairs[arm][m].append(v)
             if all(r["ok"] for r in runs_by_arm[arm]):
                 pass_counts[arm] += 1
     tail_with_model = ["-m", f"models/{model.name}", *rest]
+    stratum = "correctness_rescue" if (pass_counts["prior_release"] == 0 and pass_counts["candidate"] > 0) else "iso_passing_speedup"
     result: dict[str, Any] = {
-        "cell_id": cell_id, "platform": "apple_m1", "backend": backend,
-        "ctx": 4096, "usable_ctx_tokens": 4096, "n_tasks": len(active_tasks),
+        "cell_id": cell_id, "platform": platform_name, "backend": backend,
+        "ctx": ctx, "usable_ctx_tokens": ctx, "n_tasks": len(work_items),
         "baseline_passed": pass_counts["prior_release"], "candidate_passed": pass_counts["candidate"],
+        "stratum": stratum,
+        "quality_delta": bool(quality_delta),
         "exercised_tags": (["metal"] if ngl > 0 else ["cpu_arm"]) + ["task_arena"], "host_unconfounded": clean,
         "pairs": pairs, "raw_tasks": raw_tasks,
-        "task_prompts": [p for p, _ in active_tasks],
+        "task_prompts": [item["prompt"] for item in work_items],
         "task_suite_id": task_suite_id,
         "task_suite_sha256": task_suite_sha256,
         "metric_definition": "sec_per_solved_task = total elapsed wall time of both attempts divided by successful attempts",
-        "tail_flags_no_prompt": tail_with_model, "first_prompt": active_tasks[0][0],
+        "tail_flags_no_prompt": tail_with_model, "first_prompt": work_items[0]["prompt"],
     }
     if arm_meta is not None:
         result["arm_meta"] = arm_meta
@@ -655,6 +966,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--git-repo", type=Path, default=None, help="Git repo with prior and candidate commits for diff-surface check")
     ap.add_argument("--plan", type=Path, default=None, help="Approved pre-run release plan JSON (validated before running)")
     ap.add_argument("--tasks-file", type=Path, default=None, help="JSON file with task_suite_id and tasks [{prompt, expected}]")
+    ap.add_argument("--arena-file", type=Path, default=None, help="Frozen sandrunes.eval_arena.v1 JSON file")
+    ap.add_argument("--quality-delta", action="store_true", help="Mark task_arena cell as quality/rescue (exempt greedy token-SHA parity)")
+    ap.add_argument("--platform", default="apple_m1", help="Host platform identifier for cell IDs and stratified Holm")
+    ap.add_argument("--ctx", type=int, default=4096, help="Context size for task_arena runs")
+    ap.add_argument("--stratify-holm", action="store_true", help="Use within-host stratified Holm-Bonferroni")
+    ap.add_argument("--lease-store", type=Path, default=None, help="Path to FencingLeaseStore JSON for exclusive host/build locking")
     ap.add_argument("--smoke", action="store_true", help="Run 1 pair per cell and 1 task to verify pipeline persistence end-to-end")
     ap.add_argument("--pin-peak-gbs", type=float, default=68.25)
     ap.add_argument("--stream-roof-gbs", type=float, default=52.0)
@@ -683,67 +1000,123 @@ def main(argv: list[str] | None = None) -> int:
     task_suite_id = TASK_SUITE_ID_DEFAULT
     task_suite_sha256 = ""
     tasks_override: list[tuple[str, str]] | None = None
-    if args.tasks_file is not None:
+    arena_override: list[dict[str, Any]] | None = None
+    if args.arena_file is not None:
+        task_suite_id, task_suite_sha256, arena_override = load_arena_tasks_file(args.arena_file)
+    elif args.tasks_file is not None:
         task_suite_id, task_suite_sha256, tasks_override = load_tasks_file(args.tasks_file)
 
-    # Verify every binary reports the expected commit and has a distinct digest before spending run time.
-    metal_meta: dict[str, dict[str, str]] = {}
-    cpu_meta: dict[str, dict[str, str]] = {}
-    cli_meta: dict[str, dict[str, str]] = {}
-    for label, bin_map, bname, target_meta in (
-        ("bench-bin-dir", bench_bins, "llama-bench", metal_meta),
-        ("cpu-bench-bin-dir", cpu_bench_bins, "llama-bench", cpu_meta),
-        ("cli-bin-dir", cli_bins, "llama-completion", cli_meta),
-    ):
-        for arm in ARMS:
-            target_meta[arm] = verify_binary_commit(bin_map[arm] / bname, shas[arm], args.raw_dir)
-        digests = [target_meta[arm]["binary_sha256"] for arm in ARMS]
-        if len(set(digests)) != len(ARMS):
-            raise RuntimeError(f"{label}: expected 3 distinct binary_sha256 digests across arms")
+    cand_tree_sha: str | None = None
+    if args.git_repo is not None:
+        pkg_dir = str(_THIS_DIR / "packaging")
+        if pkg_dir not in sys.path:
+            sys.path.insert(0, pkg_dir)
+        import release_preflight as rp  # noqa: E402
+        try:
+            cand_tree_sha = rp._tree_sha_excluding_receipts(args.git_repo, args.candidate_sha)
+        except (OSError, subprocess.SubprocessError, RuntimeError, ValueError):
+            tree_proc = subprocess.run(
+                ["git", "-C", str(args.git_repo), "rev-parse", f"{args.candidate_sha}^{{tree}}"],
+                capture_output=True, text=True, check=False,
+            )
+            if tree_proc.returncode == 0 and tree_proc.stdout.strip():
+                cand_tree_sha = tree_proc.stdout.strip()
 
-    active_q4 = float(gguf_active_weight_bytes(args.model_q4))
-    active_q2 = float(gguf_active_weight_bytes(args.model_q2))
-    sha_q4 = sha256_file(args.model_q4)
-    sha_q2 = sha256_file(args.model_q2)
-    q4_rel = f"models/{args.model_q4.name}"
-    q2_rel = f"models/{args.model_q2.name}"
-    runs_log = args.raw_dir / "runs.jsonl"
-    n_pairs = 1 if args.smoke else 12
-
-    cell_defs = [
-        ("apple_m1_metal_q4km_tg64", "tg64", "tg64_tps", args.model_q4, q4_rel, "Q4_K_M", 99, 0, 64, ["decode"], "llama-bench"),
-        ("apple_m1_metal_q4km_pp512", "pp512", "pp512_tps", args.model_q4, q4_rel, "Q4_K_M", 99, 512, 0, ["prefill"], "llama-bench"),
-        ("apple_m1_cpu_q2k_tg64", "tg64", "tg64_tps", args.model_q2, q2_rel, "Q2_K", 0, 0, 64, ["decode", "q2_k"], "llama-bench"),
-    ]
-    cell_specs = []
-    for cell_id, task, metric, mp, mrel, quant, ngl, npr, ngen, tags, bname in cell_defs:
-        print(f"[release-rigor] running {cell_id} ({n_pairs} ABCCBA pair(s) = {n_pairs * 6} cold runs)", flush=True)
-        spec = run_bench_cell(
-            cell_id=cell_id, task=task, metric=metric, model=mp, model_rel=mrel, quant=quant,
-            ngl=ngl, n_prompt=npr, n_gen=ngen, extra_tags=tags, binary_name=bname,
-            bins=(bench_bins if ngl > 0 else cpu_bench_bins), cwd=args.raw_dir,
-            n_pairs=n_pairs, runs_log=runs_log, arm_shas=shas,
-            arm_meta=(metal_meta if ngl > 0 else cpu_meta),
+    lease_store = FencingLeaseStore(args.lease_store) if args.lease_store is not None else None
+    epoch_id: str | None = None
+    build_lock_gen: int | None = None
+    build_lock_key: str | None = None
+    if lease_store is not None:
+        epoch = MeasurementEpoch(
+            source_tree_sha=(cand_tree_sha or (args.candidate_sha if len(args.candidate_sha) == 40 else sha256_text(args.candidate_sha)[:40])),
+            toolchain_fp=platform.python_version(),
+            build_flags_sha=sha256_text(f"ngl={args.task_ngl}:ctx={args.ctx}"),
+            deps_sha=sha256_text(task_suite_id),
+            target_arch=platform.machine().lower(),
+            gpu_id=args.platform,
+            driver_fp="runtime",
+            firmware_fp="runtime",
+            os_fp=platform.platform(),
+            power_state="ac_unknown",
+            model_sha256=sha256_file(args.model_q4),
+            runtime_cfg_sha=sha256_text(f"quality_delta={args.quality_delta}"),
         )
-        write_json_atomic(args.raw_dir / f"{spec['cell_id']}.cell.json", spec)
-        cell_specs.append(spec)
+        epoch_id = epoch.epoch_id()
+        build_lock_key = epoch.binary_key()
+        lock_res = lease_store.acquire_build_lock(build_key=build_lock_key, worker_id=f"{platform.node()}:{os.getpid()}")
+        if not lock_res["ok"]:
+            raise RuntimeError(f"Cannot acquire build lock: {lock_res['reason']}")
+        build_lock_gen = int(lock_res["lock"]["fencing_gen"])
 
-    if args.smoke:
-        source_tasks = (
-            tasks_override
-            if tasks_override is not None
-            else [(task_prompt(expr, ans)[0], str(ans)) for expr, ans in TASK_SPECS]
+    # Wrap everything after acquire_build_lock so any pre-task failure releases the BUILDING lock.
+    try:
+        # Verify every binary reports the expected commit and has a distinct digest before spending run time.
+        metal_meta: dict[str, dict[str, str]] = {}
+        cpu_meta: dict[str, dict[str, str]] = {}
+        cli_meta: dict[str, dict[str, str]] = {}
+        for label, bin_map, bname, target_meta in (
+            ("bench-bin-dir", bench_bins, "llama-bench", metal_meta),
+            ("cpu-bench-bin-dir", cpu_bench_bins, "llama-bench", cpu_meta),
+            ("cli-bin-dir", cli_bins, "llama-completion", cli_meta),
+        ):
+            for arm in ARMS:
+                target_meta[arm] = verify_binary_commit(bin_map[arm] / bname, shas[arm], args.raw_dir)
+            digests = [target_meta[arm]["binary_sha256"] for arm in ARMS]
+            if len(set(digests)) != len(ARMS):
+                raise RuntimeError(f"{label}: expected 3 distinct binary_sha256 digests across arms")
+
+        active_q4 = float(gguf_active_weight_bytes(args.model_q4))
+        active_q2 = float(gguf_active_weight_bytes(args.model_q2))
+        sha_q4 = sha256_file(args.model_q4)
+        sha_q2 = sha256_file(args.model_q2)
+        q4_rel = f"models/{args.model_q4.name}"
+        q2_rel = f"models/{args.model_q2.name}"
+        runs_log = args.raw_dir / "runs.jsonl"
+        n_pairs = 1 if args.smoke else 12
+
+        cell_defs = [
+            ("apple_m1_metal_q4km_tg64", "tg64", "tg64_tps", args.model_q4, q4_rel, "Q4_K_M", 99, 0, 64, ["decode"], "llama-bench"),
+            ("apple_m1_metal_q4km_pp512", "pp512", "pp512_tps", args.model_q4, q4_rel, "Q4_K_M", 99, 512, 0, ["prefill"], "llama-bench"),
+            ("apple_m1_cpu_q2k_tg64", "tg64", "tg64_tps", args.model_q2, q2_rel, "Q2_K", 0, 0, 64, ["decode", "q2_k"], "llama-bench"),
+        ]
+        cell_specs = []
+        for cell_id, task, metric, mp, mrel, quant, ngl, npr, ngen, tags, bname in cell_defs:
+            print(f"[release-rigor] running {cell_id} ({n_pairs} ABCCBA pair(s) = {n_pairs * 6} cold runs)", flush=True)
+            spec = run_bench_cell(
+                cell_id=cell_id, task=task, metric=metric, model=mp, model_rel=mrel, quant=quant,
+                ngl=ngl, n_prompt=npr, n_gen=ngen, extra_tags=tags, binary_name=bname,
+                bins=(bench_bins if ngl > 0 else cpu_bench_bins), cwd=args.raw_dir,
+                n_pairs=n_pairs, runs_log=runs_log, arm_shas=shas,
+                arm_meta=(metal_meta if ngl > 0 else cpu_meta),
+            )
+            write_json_atomic(args.raw_dir / f"{spec['cell_id']}.cell.json", spec)
+            cell_specs.append(spec)
+
+        if args.smoke:
+            source_tasks = (
+                tasks_override
+                if tasks_override is not None
+                else [(task_prompt(expr, ans)[0], str(ans)) for expr, ans in TASK_SPECS]
+            )
+            selected_tasks: list[tuple[str, str]] | None = source_tasks[:1]
+        else:
+            selected_tasks = tasks_override
+
+        selected_arena: list[dict[str, Any]] | None = arena_override[:1] if (args.smoke and arena_override is not None) else arena_override
+        print(f"[release-rigor] running symmetric untimed pilot + {'1-pair smoke' if args.smoke else '12-pair'} task arena", flush=True)
+        tcell = run_task_cell(
+            model=args.model_q4, bins=cli_bins, cwd=args.raw_dir, ngl=args.task_ngl,
+            tasks=(None if selected_arena is not None else selected_tasks),
+            arena_tasks=selected_arena,
+            runs_log=runs_log, arm_meta=cli_meta,
+            task_suite_id=task_suite_id, task_suite_sha256=task_suite_sha256,
+            quality_delta=args.quality_delta,
+            platform_name=args.platform,
+            ctx=args.ctx,
         )
-        selected_tasks: list[tuple[str, str]] | None = source_tasks[:1]
-    else:
-        selected_tasks = tasks_override
-
-    print(f"[release-rigor] running symmetric untimed pilot + {'1-pair smoke' if args.smoke else '12-pair'} task arena", flush=True)
-    tcell = run_task_cell(
-        model=args.model_q4, bins=cli_bins, cwd=args.raw_dir, ngl=args.task_ngl,
-        tasks=selected_tasks, runs_log=runs_log, arm_meta=cli_meta,
-        task_suite_id=task_suite_id, task_suite_sha256=task_suite_sha256,
-    )
+    finally:
+        if lease_store is not None and build_lock_key is not None and build_lock_gen is not None:
+            lease_store.release_build_lock(build_key=build_lock_key, fencing_gen=build_lock_gen)
     write_json_atomic(args.raw_dir / f"{tcell['cell_id']}.cell.json", tcell)
 
     suite = build_suite(
@@ -754,6 +1127,9 @@ def main(argv: list[str] | None = None) -> int:
         model_path_q4=q4_rel, model_path_q2=q2_rel, shas=shas,
         claimed_changes=plan.get("claimed_changes") if plan is not None else None,
         waived_surfaces=plan.get("waived_surfaces") if plan is not None else None,
+        holm_strategy=("stratified_host" if args.stratify_holm else None),
+        epoch_id=epoch_id,
+        candidate_source_tree_sha=cand_tree_sha,
     )
     if args.smoke:
         suite["smoke_run"] = True

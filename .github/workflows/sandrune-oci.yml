@@ -152,10 +152,10 @@ jobs:
           RELEASE_INPUT_TAG: ${{ inputs.tag }}
           RELEASE_ATTACH: ${{ inputs.push_images }}
         run: bash tools/sandrune/packaging/resolve_release_identity.sh resolve
-      - name: Verify candidate evidence for non-tag-event publishing
-        if: github.event_name != 'push'
+      - name: Verify candidate evidence before OCI publishing
         env:
           TAG: ${{ steps.identity.outputs.tag }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: python3 tools/sandrune/packaging/release_preflight.py --tag "$TAG" --publish
 
   publish-oci:

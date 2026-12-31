@@ -14,6 +14,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 _SANDRUNE_DIR = Path(__file__).resolve().parents[1]
 if str(_SANDRUNE_DIR) not in sys.path:
@@ -21,6 +22,7 @@ if str(_SANDRUNE_DIR) not in sys.path:
 
 import bench_ledger_validate as blv  # noqa: E402
 import bench_rigor_gate as brg  # noqa: E402
+import stat_bench as sb  # noqa: E402
 
 N_PAIRS = 12
 UP_SHA = "525dba5c3a1f0b9e7d6c5b4a39281706f5e4d3c2"
@@ -174,28 +176,33 @@ def _make_task_cell(
     return cell
 
 
-def _finalize(data: dict) -> dict:
-    """Recompute and store p_wilcoxon / median_ratio / CI / p_holm / verdict like a real producer."""
-    comparisons: list[dict] = []
-    pvals: list[float] = []
+def _finalize_with_stat_bench(data: dict) -> dict:
+    """Recompute stats using stat_bench (supports m > 20 and stratified Holm)."""
+    strat = str(data.get("holm_strategy") or "") == "stratified_host"
+    fams: dict[str, list[dict]] = {}
     for cell in data["cells"]:
         for comp in cell["comparisons"]:
             base = cell["pairs"][comp["baseline_arm"]][comp["metric"]]
             cand = cell["pairs"]["candidate"][comp["metric"]]
-            p_wil, _ = blv.exact_wilcoxon_signed_rank([math.log(c / b) for b, c in zip(base, cand)])
-            comp["p_wilcoxon"] = p_wil
+            _, comp["p_wilcoxon"] = sb.wilcoxon_signed_rank_diffs_exact([math.log(c / b) for b, c in zip(base, cand)])
             comp["median_ratio"] = statistics.median([c / b for b, c in zip(base, cand)])
             comp["ci_lo"], comp["ci_hi"] = brg.paired_bootstrap_ci(base, cand)
-            comparisons.append(comp)
-            pvals.append(p_wil)
-    for comp, p_holm in zip(comparisons, blv.holm_bonferroni(pvals)):
-        comp["p_holm"] = p_holm
-        better = comp["median_ratio"] > 1.0 if comp.get("higher_is_better", True) else comp["median_ratio"] < 1.0
-        if p_holm >= blv.ALPHA or comp["ci_lo"] <= 1.0 <= comp["ci_hi"]:
-            comp["verdict"] = "INCONCLUSIVE"
-        else:
-            comp["verdict"] = "WIN" if better else "REGRESSION"
+            fam = str(cell.get("holm_family") or f"{cell.get('platform') or 'unknown'}:{comp['baseline_arm']}") if strat else "global"
+            fams.setdefault(fam, []).append(comp)
+    for fam_hyps in fams.values():
+        pvals = [h["p_wilcoxon"] for h in fam_hyps]
+        for comp, p_holm in zip(fam_hyps, blv.holm_bonferroni(pvals)):
+            comp["p_holm"] = p_holm
+            better = comp["median_ratio"] > 1.0 if comp.get("higher_is_better", True) else comp["median_ratio"] < 1.0
+            if p_holm >= blv.ALPHA or comp["ci_lo"] <= 1.0 <= comp["ci_hi"]:
+                comp["verdict"] = "INCONCLUSIVE"
+            else:
+                comp["verdict"] = "WIN" if better else "REGRESSION"
     return data
+
+
+def _finalize(data: dict) -> dict:
+    return _finalize_with_stat_bench(data)
 
 
 def _make_suite() -> dict:
@@ -451,18 +458,259 @@ class TestBenchRigorGate(unittest.TestCase):
                 mutate(_cell(s, TG_CELL))
                 self._assert_fails(s, "STAT_MISMATCH_OR_OVERCLAIM")
 
-    def test_exact_wilcoxon_beyond_20_pairs_fails_closed(self) -> None:
+    def test_exact_wilcoxon_beyond_20_pairs_succeeds_via_stat_bench(self) -> None:
         s = _make_clean_suite()
         cell = _cell(s, TG_CELL)
-        cell["n_pairs"] = 21
+        cell["n_pairs"] = 24
         for arm in ALL_ARMS:
             arr = cell["pairs"][arm]["tg64_tps"]
-            cell["pairs"][arm]["tg64_tps"] = arr + [x + 0.013 for x in arr[:9]]
+            cell["pairs"][arm]["tg64_tps"] = arr + [x + 0.013 for x in arr]
             cell["roofline"][arm] = _roofline(cell["pairs"][arm]["tg64_tps"])
-        for comp in cell["comparisons"]:
-            comp.update({"p_wilcoxon": 0.5, "median_ratio": 1.0, "ci_lo": 0.9, "ci_hi": 1.1, "p_holm": 1.0, "verdict": "INCONCLUSIVE"})
-        res = self._assert_fails(s, "STAT_MISMATCH_OR_OVERCLAIM")
-        self.assertTrue(any("exact Wilcoxon unavailable" in e for e in res["errors"]), res["errors"])
+        _finalize_with_stat_bench(s)
+        res = brg.validate_suite(s)
+        self.assertTrue(res["ok"], res["errors"])
+
+    def test_pr_mode_requires_10_pairs_and_blocks_6(self) -> None:
+        self.assertEqual(brg.MIN_PAIRS_PR, 10)
+        s = _make_clean_suite()
+        cell = _cell(s, TG_CELL)
+        cell["n_pairs"] = 6
+        for arm in ALL_ARMS:
+            cell["pairs"][arm]["tg64_tps"] = cell["pairs"][arm]["tg64_tps"][:6]
+            cell["roofline"][arm] = _roofline(cell["pairs"][arm]["tg64_tps"])
+        s["cells"] = [cell]
+        _finalize_with_stat_bench(s)
+        res = brg.validate_suite(s, mode="pr")
+        self.assertFalse(res["ok"])
+        self.assertIn("UNDERPOWERED_PAIRS", res["codes"])
+
+        s10 = _make_clean_suite()
+        c10 = _cell(s10, TG_CELL)
+        c10["n_pairs"] = 10
+        for arm in ALL_ARMS:
+            c10["pairs"][arm]["tg64_tps"] = c10["pairs"][arm]["tg64_tps"][:10]
+            c10["roofline"][arm] = _roofline(c10["pairs"][arm]["tg64_tps"])
+        s10["cells"] = [c10]
+        s10["claimed_changes"] = [{"id": "PR-504", "required_tags": ["vulkan", "honeykrisp"]}]
+        _finalize_with_stat_bench(s10)
+        res10 = brg.validate_suite(s10, mode="pr")
+        self.assertTrue(res10["ok"], res10["errors"])
+
+    def test_decoupled_pairs_tasks_latency_and_quality_delta_sha(self) -> None:
+        s = _make_clean_suite()
+        tcell = _cell(s, TASK_CELL)
+        tcell["n_pairs"] = 12
+        tcell["n_tasks"] = 24
+        tcell["quality_delta"] = False
+        raw = []
+        for arm in ALL_ARMS:
+            for p in range(12):
+                for offset in (0, 1):
+                    tid = f"t_{p * 2 + offset:02d}"
+                    for _ in range(2):
+                        raw.append({
+                            "arm": arm, "pair": p, "task_id": tid, "ok": True,
+                            "wall_s": 2.0, "compute_s": 1.0, "load_s": 1.0,
+                            "out_tokens": 10, "gen_tps": 10.0,
+                            "output_sha256": "a" * 64,
+                        })
+        tcell["raw_task_observations"] = raw
+        tcell["baseline_passed"] = 24
+        tcell["candidate_passed"] = 24
+        errs = brg.validate_raw_task_observations(tcell, require_present=True)
+        # Stored pairs arrays intentionally differ from synthetic 2.0/1.0 above; confirm no schema/sha/task_id errors.
+        self.assertFalse(any("TASK_ARENA_CONTRACT" == c for c, _ in errs), errs)
+
+        bad_load = copy.deepcopy(tcell)
+        bad_load["raw_task_observations"][0]["load_s"] = -0.1
+        self.assertTrue(any("load_s" in m for _, m in brg.validate_raw_task_observations(bad_load, require_present=True)))
+
+        bad_wall = copy.deepcopy(tcell)
+        bad_wall["raw_task_observations"][0]["wall_s"] = 0.5
+        self.assertTrue(any("wall_s" in m for _, m in brg.validate_raw_task_observations(bad_wall, require_present=True)))
+
+        sha_mismatch = copy.deepcopy(tcell)
+        for rec in sha_mismatch["raw_task_observations"]:
+            if rec["arm"] == "candidate" and rec["pair"] == 0:
+                rec["output_sha256"] = "b" * 64
+        self.assertTrue(any("output_sha256 mismatch" in m for _, m in brg.validate_raw_task_observations(sha_mismatch, require_present=True)))
+
+        sha_mismatch["quality_delta"] = True
+        self.assertFalse(any("output_sha256 mismatch" in m for _, m in brg.validate_raw_task_observations(sha_mismatch, require_present=True)))
+
+        # Non-boolean quality_delta must fail closed.
+        bad_qd = copy.deepcopy(tcell)
+        bad_qd["quality_delta"] = "false"
+        self.assertTrue(any("must be a bool" in m for _, m in brg.validate_raw_task_observations(bad_qd, require_present=True)))
+
+        # Missing output_sha256 on lossless v2 arena run (has task_id) must fail closed when require_present=True.
+        no_sha = copy.deepcopy(tcell)
+        for rec in no_sha["raw_task_observations"]:
+            if rec["arm"] == "candidate" and rec["pair"] == 0:
+                rec.pop("output_sha256", None)
+        self.assertTrue(any("requires 64-hex output_sha256" in m for _, m in brg.validate_raw_task_observations(no_sha, require_present=True)))
+
+    def test_stratified_holm_groups_within_host_and_baseline(self) -> None:
+        s = _make_clean_suite()
+        s["holm_strategy"] = "stratified_host"
+        _finalize_with_stat_bench(s)
+        res = brg.validate_suite(s)
+        self.assertTrue(res["ok"], res["errors"])
+
+        # Missing family key in dict planned_holm_family_m must fail closed.
+        s_bad = copy.deepcopy(s)
+        s_bad["planned_holm_family_m"] = {"apple_m1:prior_release": 4}
+        res_bad = brg.validate_suite(s_bad)
+        self.assertFalse(res_bad["ok"])
+        self.assertTrue(any("planned_holm_family_m missing positive entry" in e for e in res_bad["errors"]), res_bad["errors"])
+
+    def test_git_diff_surface_rules_cover_android_mobile_and_dory2_loop(self) -> None:
+        required = brg._required_surfaces_from_paths([
+            "mobile/android/jni/sandrune_jni.cpp",
+            "mobile/common/sandrune_mobile_autotune.h",
+            "src/models/dory2.cpp",
+            "tests/test-dory2-loop-draft.cpp",
+        ])
+        self.assertIn("android_mobile", required)
+        self.assertIn("dory2_loop", required)
+        self.assertIn("mobile/android/jni/sandrune_jni.cpp", required["android_mobile"][1])
+        self.assertIn("src/models/dory2.cpp", required["dory2_loop"][1])
+
+    def test_rescue_suite_with_empty_comparisons_passes_dual_roofline(self) -> None:
+        s = _make_clean_suite()
+        tcell = _cell(s, TASK_CELL)
+        tcell["stratum"] = brg.RESCUE_STRATUM
+        tcell["baseline_passed"] = 0
+        tcell["candidate_passed"] = tcell["n_tasks"]
+        tcell["comparisons"] = []
+        s["summary"][brg.SPEEDUP_STRATUM]["cell_ids"] = [
+            cid for cid in s["summary"][brg.SPEEDUP_STRATUM]["cell_ids"] if cid != TASK_CELL
+        ]
+        res = brg.validate_suite(s, mode="release")
+        self.assertNotIn("MISSING_DUAL_ROOFLINE", res["codes"], res["errors"])
+
+    def test_lossless_sha_and_quality_delta_fail_closed_even_when_require_present_false(self) -> None:
+        s = _make_clean_suite()
+        tcell = _cell(s, TASK_CELL)
+        tcell["n_pairs"] = 12
+        tcell["n_tasks"] = 24
+        tcell["quality_delta"] = False
+        raw = []
+        for arm in ALL_ARMS:
+            for p in range(12):
+                for offset in (0, 1):
+                    tid = f"t_{p * 2 + offset:02d}"
+                    for _ in range(2):
+                        raw.append({
+                            "arm": arm, "pair": p, "task_id": tid, "ok": True,
+                            "wall_s": 2.0, "compute_s": 1.0, "load_s": 1.0,
+                            "out_tokens": 10, "gen_tps": 10.0,
+                            "output_sha256": "a" * 64,
+                        })
+        tcell["raw_task_observations"] = raw
+        tcell["baseline_passed"] = 24
+        tcell["candidate_passed"] = 24
+
+        # One-sided candidate SHA omission fails closed even with require_present=False.
+        cand_drop = copy.deepcopy(tcell)
+        for rec in cand_drop["raw_task_observations"]:
+            if rec["arm"] == "candidate" and rec["pair"] == 0:
+                rec.pop("output_sha256", None)
+        errs_drop = brg.validate_raw_task_observations(cand_drop, require_present=False)
+        self.assertTrue(any("output_sha256" in m for _, m in errs_drop), errs_drop)
+
+        # Prior omitted + candidate present fails closed via union key iteration.
+        prior_drop = copy.deepcopy(tcell)
+        for rec in prior_drop["raw_task_observations"]:
+            if rec["arm"] == "prior_release" and rec["pair"] == 0:
+                rec.pop("output_sha256", None)
+        errs_prior = brg.validate_raw_task_observations(prior_drop, require_present=False)
+        self.assertTrue(any("output_sha256" in m for _, m in errs_prior), errs_prior)
+
+        # quality_delta=True with equal pass counts and no KLD/top-p fails closed.
+        qd_empty = copy.deepcopy(tcell)
+        qd_empty["quality_delta"] = True
+        errs_qd = brg.validate_raw_task_observations(qd_empty, require_present=False)
+        self.assertTrue(any("quality_delta=true requires" in m for _, m in errs_qd), errs_qd)
+
+        # Passes quality evidence rule when kld_delta <= 0.0 or candidate_passed > baseline_passed.
+        qd_kld = copy.deepcopy(qd_empty)
+        qd_kld["kld_delta"] = -0.01
+        self.assertFalse(any("quality_delta=true requires" in m for _, m in brg.validate_raw_task_observations(qd_kld, require_present=False)))
+
+    def test_dory2_shared_file_hunk_detection(self) -> None:
+        s = _make_clean_suite()
+        s["touched_paths"] = ["src/llama-context.cpp"]
+        for cell in s["cells"]:
+            cell["exercised_tags"] = [t for t in cell["exercised_tags"] if t != "dory2_loop"]
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            with mock.patch.object(brg, "_git_diff_paths", return_value=["src/llama-context.cpp"]), \
+                 mock.patch.object(brg, "_git_diff_touches_symbol", return_value=["src/llama-context.cpp"]):
+                res_hit = brg.validate_suite(s, git_repo=repo)
+                self.assertIn("UNEXERCISED_GIT_DIFF_SURFACE", res_hit["codes"], res_hit["errors"])
+                self.assertTrue(any("surface:dory2_loop" in e for e in res_hit["errors"]), res_hit["errors"])
+            with mock.patch.object(brg, "_git_diff_paths", return_value=["src/llama-context.cpp"]), \
+                 mock.patch.object(brg, "_git_diff_touches_symbol", return_value=[]):
+                res_miss = brg.validate_suite(s, git_repo=repo)
+                self.assertFalse(any("surface:dory2_loop" in e for e in res_miss["errors"]), res_miss["errors"])
+
+    def test_immediate_eos_zero_tps_allowed_only_for_failing_quality_delta_and_rescue_baseline(self) -> None:
+        s = _make_clean_suite()
+        tcell = _cell(s, TASK_CELL)
+        tcell["n_pairs"] = 12
+        tcell["n_tasks"] = 24
+        tcell["stratum"] = brg.RESCUE_STRATUM
+        tcell["quality_delta"] = True
+        tcell["baseline_passed"] = 0
+        tcell["candidate_passed"] = 24
+        tcell["comparisons"] = []
+        s["summary"][brg.SPEEDUP_STRATUM]["cell_ids"] = [
+            cid for cid in s["summary"][brg.SPEEDUP_STRATUM]["cell_ids"] if cid != TASK_CELL
+        ]
+        tcell["pairs"]["prior_release"]["tg_tps"] = [0.0] * 12
+        tcell["roofline"]["prior_release"]["pin_peak_pct"] = 0.0
+        tcell["roofline"]["prior_release"]["stream_copy_roof_pct"] = 0.0
+        raw = []
+        for arm in ALL_ARMS:
+            for p in range(12):
+                for offset in (0, 1):
+                    tid = f"t_{p * 2 + offset:02d}"
+                    for _ in range(2):
+                        is_prior = arm == "prior_release"
+                        raw.append({
+                            "arm": arm, "pair": p, "task_id": tid,
+                            "ok": not is_prior,
+                            "wall_s": 2.0, "compute_s": 1.0, "load_s": 1.0,
+                            "out_tokens": 1 if is_prior else 10,
+                            "gen_tps": 0.0 if is_prior else 10.0,
+                            "output_sha256": "a" * 64,
+                        })
+        tcell["raw_task_observations"] = raw
+        errs_ok = brg.validate_raw_task_observations(tcell, require_present=True)
+        self.assertFalse(any("gen_tps" in m for _, m in errs_ok), errs_ok)
+        res_ok = brg.validate_suite(s, mode="release")
+        self.assertNotIn("IMPOSSIBLE_PIN_CEILING", res_ok["codes"], res_ok["errors"])
+        self.assertNotIn("MISSING_DUAL_ROOFLINE", res_ok["codes"], res_ok["errors"])
+
+        # Candidate arm with 0.0 tg_tps / pin_peak_pct must still fail closed.
+        bad_cand = copy.deepcopy(s)
+        bt = _cell(bad_cand, TASK_CELL)
+        bt["pairs"]["candidate"]["tg_tps"] = [0.0] * 12
+        bt["roofline"]["candidate"]["pin_peak_pct"] = 0.0
+        bt["roofline"]["candidate"]["stream_copy_roof_pct"] = 0.0
+        res_bad_cand = brg.validate_suite(bad_cand, mode="release")
+        self.assertIn("IMPOSSIBLE_PIN_CEILING", res_bad_cand["codes"], res_bad_cand["errors"])
+
+        # Passing run or quality_delta=False with gen_tps=0.0 must fail closed.
+        bad_pass = copy.deepcopy(tcell)
+        bad_pass["raw_task_observations"][0]["gen_tps"] = 0.0
+        bad_pass["raw_task_observations"][0]["ok"] = True
+        self.assertTrue(any("gen_tps" in m for _, m in brg.validate_raw_task_observations(bad_pass, require_present=True)))
+
+        bad_lossless = copy.deepcopy(tcell)
+        bad_lossless["quality_delta"] = False
+        self.assertTrue(any("gen_tps" in m for _, m in brg.validate_raw_task_observations(bad_lossless, require_present=True)))
 
     def test_bootstrap_resamples_may_only_go_up(self) -> None:
         s = _make_clean_suite()
@@ -791,14 +1039,17 @@ class TestBenchRigorGate(unittest.TestCase):
         self.assertIn("UNDERPOWERED_PAIRS", res_full["codes"])
         self.assertIn("STAT_MISMATCH_OR_OVERCLAIM", res_full["codes"])
 
-    def test_plan_only_pr_mode_allows_6_pairs_and_rejects_fewer(self) -> None:
-        m6 = self._make_plan_manifest(planned_pairs=6)
-        res_pr = brg.validate_suite(m6, mode="pr", plan_only=True)
+    def test_plan_only_pr_mode_allows_10_pairs_and_rejects_fewer(self) -> None:
+        m10 = self._make_plan_manifest(planned_pairs=10)
+        res_pr = brg.validate_suite(m10, mode="pr", plan_only=True)
         self.assertTrue(res_pr["ok"], res_pr["errors"])
-        self._assert_fails(m6, "UNDERPOWERED_PAIRS", mode="release", plan_only=True)
+        self._assert_fails(m10, "UNDERPOWERED_PAIRS", mode="release", plan_only=True)
 
-        m5 = self._make_plan_manifest(planned_pairs=5)
-        self._assert_fails(m5, "UNDERPOWERED_PAIRS", mode="pr", plan_only=True)
+        m9 = self._make_plan_manifest(planned_pairs=9)
+        self._assert_fails(m9, "UNDERPOWERED_PAIRS", mode="pr", plan_only=True)
+
+        m6 = self._make_plan_manifest(planned_pairs=6)
+        self._assert_fails(m6, "UNDERPOWERED_PAIRS", mode="pr", plan_only=True)
 
     def test_plan_only_enforces_arms_sha_collision_schedule_iso_config_and_leaks(self) -> None:
         # Missing upstream_stock arm

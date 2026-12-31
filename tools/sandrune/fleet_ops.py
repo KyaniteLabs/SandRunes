@@ -17,6 +17,7 @@ import pathlib
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 from typing import Any
@@ -58,7 +59,7 @@ def build_bounded_remote_script(remote_cmd: str, timeout_s: int = 60) -> str:
         raise ValueError(f"timeout_s must be an integer in 1..3600, got {timeout_s!r}")
     if not remote_cmd or not remote_cmd.strip():
         raise ValueError("remote_cmd must be non-empty")
-    return f'echo "REMOTE_PID=$$"; timeout {timeout_s} bash -lc {shlex.quote(remote_cmd)}'
+    return f'echo "REMOTE_PID=$$"; timeout -k 5s --signal=TERM {timeout_s} bash -lc {shlex.quote(remote_cmd)}'
 
 
 def validate_ssh_args(argv: list[str], *, has_stdin: bool) -> list[str]:
@@ -313,15 +314,35 @@ def cmd_bounded_cmd(args: argparse.Namespace) -> int:
         print(json.dumps({"ok": True, "dry_run": True, "timeout_s": args.timeout_s, "argv": argv}, indent=2))
         return 0
     try:
-        res = subprocess.run(argv, text=True, capture_output=True, timeout=args.timeout_s + 10, check=False)
+        proc = subprocess.Popen(
+            argv,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        try:
+            stdout, stderr = proc.communicate(timeout=args.timeout_s + 10)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+                proc.wait(timeout=5)
+            except (ProcessLookupError, subprocess.TimeoutExpired):
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                proc.wait(timeout=5)
+            print(json.dumps({"ok": False, "error": f"bounded-cmd local timeout after {args.timeout_s + 10}s"}), file=sys.stderr)
+            return 124
     except (OSError, subprocess.SubprocessError) as exc:
         print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)
         return 1
-    if res.stdout:
-        sys.stdout.write(res.stdout)
-    if res.stderr:
-        sys.stderr.write(res.stderr)
-    return int(res.returncode)
+    if stdout:
+        sys.stdout.write(stdout)
+    if stderr:
+        sys.stderr.write(stderr)
+    return int(proc.returncode)
 
 
 _CCACHE_SIZE_RE = re.compile(r"^\s*([0-9]+(?:\.[0-9]+)?)\s*([a-zA-Z]*)\s*$")

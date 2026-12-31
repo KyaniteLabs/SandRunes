@@ -80,7 +80,7 @@ class TestFleetOps(unittest.TestCase):
     def test_bounded_remote_cmd_guards(self) -> None:
         script = fleet_ops.build_bounded_remote_script("find /tmp -name foo", timeout_s=60)
         self.assertIn("REMOTE_PID=$$", script)
-        self.assertIn("timeout 60 bash -lc", script)
+        self.assertIn("timeout -k 5s --signal=TERM 60 bash -lc", script)
         for bad_t in (0, -5, 3601):
             with self.assertRaises(ValueError):
                 fleet_ops.build_bounded_remote_script("uptime", timeout_s=bad_t)
@@ -96,7 +96,7 @@ class TestFleetOps(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIn("-n", pl["argv"])
         self.assertIn("REMOTE_PID=$$", pl["argv"][-1])
-        self.assertIn("timeout 45", pl["argv"][-1])
+        self.assertIn("timeout -k 5s --signal=TERM 45", pl["argv"][-1])
 
     def test_load_topology_missing_and_invalid_fail_closed(self) -> None:
         with tempfile.TemporaryDirectory() as td:

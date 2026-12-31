@@ -57,10 +57,13 @@ class TestSdkPublishWorkflow(unittest.TestCase):
         self.assertIn("sdk/**", pr.get("paths", []))
         self.assertIn(".github/workflows/sandrune-sdk-publish.yml", pr.get("paths", []))
 
-        push = on_block.get("push")
-        self.assertIsInstance(push, dict)
-        self.assertTrue(push.get("tags"), "push trigger must be scoped to version tags")
-        self.assertNotIn("branches", push)
+        self.assertNotIn("push", on_block, "independent tag push trigger must be removed to prevent racing sandrune-release.yml")
+
+        wcall = on_block.get("workflow_call")
+        self.assertIsInstance(wcall, dict)
+        call_publish = wcall["inputs"]["publish"]
+        self.assertEqual(call_publish.get("type"), "boolean")
+        self.assertIs(call_publish.get("default"), False)
 
         dispatch = on_block.get("workflow_dispatch")
         self.assertIsInstance(dispatch, dict)

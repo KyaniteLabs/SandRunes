@@ -1,0 +1,428 @@
+{
+  "schema": "sandrunes.eval_arena.v1",
+  "version": "1.0.0",
+  "description": "Compact deterministic 24-task evaluation arena covering code tracing, structured JSON, long-context recall, and quantitative reasoning.",
+  "defaults": {
+    "temp": 0,
+    "seed": 1234,
+    "standard_ctx": 4096,
+    "long_ctx": 16384
+  },
+  "tasks": [
+    {
+      "id": "code_01",
+      "category": "code_trace",
+      "ctx_tier": "standard_4k",
+      "max_tokens": 64,
+      "stop_sequences": [
+        "\n\n"
+      ],
+      "prompt": "Trace this Python code and output only the integer it prints.\n\nx = 0\nfor i in range(1, 13):\n    if i % 3 == 0 or (i & 4) != 0:\n        x ^= (i * 2 + 1)\nprint(x)\n\nOutput only the integer.",
+      "grader": "exact_int",
+      "expected": 13,
+      "verify_note": "Expected value was computed by executing the identical Python loop in the generator."
+    },
+    {
+      "id": "code_02",
+      "category": "code_trace",
+      "ctx_tier": "standard_4k",
+      "max_tokens": 64,
+      "stop_sequences": [
+        "\n\n"
+      ],
+      "prompt": "Trace this C code (uint8_t arithmetic wraps modulo 256) and output only the integer printed.\n\n#include <stdint.h>\nuint8_t x = 250;\nfor (int i = 0; i < 5; i++) {\n    x = (uint8_t)(x + 9);\n}\nprintf(\"%u\\n\", x);\n\nOutput only the integer.",
+      "grader": "exact_int",
+      "expected": 39,
+      "verify_note": "Expected value was computed with the same modulo-256 unsigned byte update in Python."
+    },
+    {
+      "id": "code_03",
+      "category": "code_trace",
+      "ctx_tier": "standard_4k",
+      "max_tokens": 64,
+      "stop_sequences": [
+        "\n\n"
+      ],
+      "prompt": "Trace this Python code (note the loop bounds) and output only the integer it prints.\n\ntotal = 0\nfor i in range(2, 11):\n    total += i * (i - 1)\nprint(total)\n\nOutput only the integer.",
+      "grader": "exact_int",
+      "expected": 330,
+      "verify_note": "Expected value was computed by executing the exact range(2, 11) accumulation in Python."
+    },
+    {
+      "id": "code_04",
+      "category": "code_trace",
+      "ctx_tier": "standard_4k",
+      "max_tokens": 64,
+      "stop_sequences": [
+        "\n\n"
+      ],
+      "prompt": "Trace this Python code and output only the integer it prints.\n\ndef mix(n):\n    r = 0\n    while n > 0:\n        r = (r << 1) | (n & 1)\n        n >>= 1\n    return r\n\nprint(mix(41) ^ mix(19))\n\nOutput only the integer.",
+      "grader": "exact_int",
+      "expected": 60,
+      "verify_note": "Expected value was computed by running the identical mix function and XOR in Python."
+    },
+    {
+      "id": "code_05",
+      "category": "code_trace",
+      "ctx_tier": "standard_4k",
+      "max_tokens": 64,
+      "stop_sequences": [
+        "\n\n"
+      ],
+      "prompt": "Trace this Python code and output only the resulting token with no quotes.\n\ns = \"sandrune\"\nout = []\nfor i, ch in enumerate(s[1:8]):\n    if i % 2 == 0:\n        out.append(ch.upper())\n    else:\n        out.append(ch)\nprint(\"\".join(out))\n\nOutput only the token.",
+      "grader": "exact_token",
+      "expected": "AnDrUnE",
+      "verify_note": "Expected token was computed by executing the identical slicing and case loop in Python."
+    },
+    {
+      "id": "code_06",
+      "category": "code_trace",
+      "ctx_tier": "standard_4k",
+      "max_tokens": 64,
+      "stop_sequences": [
+        "\n\n"
+      ],
+      "prompt": "Trace this Python code and output only the integer it prints.\n\na, b = 1105, 425\ncount = 0\nwhile b != 0:\n    a, b = b, a % b\n    count += 1\nprint(a * 10 + count)\n\nOutput only the integer.",
+      "grader": "exact_int",
+      "expected": 854,
+      "verify_note": "Expected value was computed by running the identical Euclidean loop and final expression in Python."
+    },
+    {
+      "id": "json_01",
+      "category": "structured_json",
+      "ctx_tier": "standard_4k",
+      "max_tokens": 160,
+      "stop_sequences": [
+        "\n\n"
+      ],
+      "prompt": "Extract the record below into one JSON object with exactly these keys: name (string), role (string), level (integer), active (boolean), tags (array of strings). Output only the JSON object.\n\nrecord: name=orion; role=planner; level=7; active=true; tags=fast,local",
+      "grader": "json_schema_match",
+      "expected": {
+        "required_keys": [
+          "name",
+          "role",
+          "level",
+          "active",
+          "tags"
+        ],
+        "exact_values": {
+          "name": "orion",
+          "role": "planner",
+          "level": 7,
+          "active": true,
+          "tags": [
+            "fast",
+            "local"
+          ]
+        }
+      },
+      "verify_note": "Expected JSON values were derived by parsing the record and converting integer, boolean, and list fields in Python."
+    },
+    {
+      "id": "json_02",
+      "category": "structured_json",
+      "ctx_tier": "standard_4k",
+      "max_tokens": 160,
+      "stop_sequences": [
+        "\n\n"
+      ],
+      "prompt": "Compute summary statistics for the CSV below and return one JSON object with exactly these keys: rows (integer), total_batches (integer), total_latency_ms (integer), best_region (string, lowest latency_ms), worst_region (string, highest latency_ms). Output only the JSON object.\n\nregion,batches,latency_ms\nnorth,4,18\nsouth,6,25\neast,3,12\nwest,7,30",
+      "grader": "json_schema_match",
+      "expected": {
+        "required_keys": [
+          "rows",
+          "total_batches",
+          "total_latency_ms",
+          "best_region",
+          "worst_region"
+        ],
+        "exact_values": {
+          "rows": 4,
+          "total_batches": 20,
+          "total_latency_ms": 85,
+          "best_region": "east",
+          "worst_region": "west"
+        }
+      },
+      "verify_note": "Expected summary values were computed by parsing the CSV rows and aggregating in Python."
+    },
+    {
+      "id": "json_03",
+      "category": "structured_json",
+      "ctx_tier": "standard_4k",
+      "max_tokens": 160,
+      "stop_sequences": [
+        "\n\n"
+      ],
+      "prompt": "Transform the JSON input below into one JSON object with exactly these keys: service (string), total_cpu (integer = replicas * limits.cpu), total_mem_mb (integer = replicas * limits.mem_mb), flag_count (integer), has_trace (boolean, whether \"trace\" is in flags). Output only the JSON object.\n\n{\"service\":\"api\",\"replicas\":4,\"limits\":{\"cpu\":2,\"mem_mb\":512},\"flags\":[\"cache\",\"metrics\",\"trace\"],\"enabled\":true}",
+      "grader": "json_schema_match",
+      "expected": {
+        "required_keys": [
+          "service",
+          "total_cpu",
+          "total_mem_mb",
+          "flag_count",
+          "has_trace"
+        ],
+        "exact_values": {
+          "service": "api",
+          "total_cpu": 8,
+          "total_mem_mb": 2048,
+          "flag_count": 3,
+          "has_trace": true
+        }
+      },
+      "verify_note": "Expected values were computed by loading the input JSON and applying the specified transforms in Python."
+    },
+    {
+      "id": "json_04",
+      "category": "structured_json",
+      "ctx_tier": "standard_4k",
+      "max_tokens": 160,
+      "stop_sequences": [
+        "\n\n"
+      ],
+      "prompt": "Analyze the whitespace-separated words below and return one JSON object with exactly these keys: total_words (integer), unique_words (integer), most_common (string), most_common_count (integer). Break ties alphabetically if any. Output only the JSON object.\n\nred green blue green red amber blue green cyan",
+      "grader": "json_schema_match",
+      "expected": {
+        "required_keys": [
+          "total_words",
+          "unique_words",
+          "most_common",
+          "most_common_count"
+        ],
+        "exact_values": {
+          "total_words": 9,
+          "unique_words": 5,
+          "most_common": "green",
+          "most_common_count": 3
+        }
+      },
+      "verify_note": "Expected word metrics were computed with Python Counter over the literal word sequence."
+    },
+    {
+      "id": "json_05",
+      "category": "structured_json",
+      "ctx_tier": "standard_4k",
+      "max_tokens": 160,
+      "stop_sequences": [
+        "\n\n"
+      ],
+      "prompt": "Transform the array below into one JSON object with exactly these keys: passed_names (array of names with passed=true, sorted alphabetically), passed_count (integer), top_name (string, name with highest score among passed entries), failed_count (integer). Output only the JSON object.\n\n[{\"name\":\"delta\",\"score\":71,\"passed\":true},{\"name\":\"alpha\",\"score\":88,\"passed\":true},{\"name\":\"gamma\",\"score\":54,\"passed\":false},{\"name\":\"beta\",\"score\":79,\"passed\":true}]",
+      "grader": "json_schema_match",
+      "expected": {
+        "required_keys": [
+          "passed_names",
+          "passed_count",
+          "top_name",
+          "failed_count"
+        ],
+        "exact_values": {
+          "passed_names": [
+            "alpha",
+            "beta",
+            "delta"
+          ],
+          "passed_count": 3,
+          "top_name": "alpha",
+          "failed_count": 1
+        }
+      },
+      "verify_note": "Expected values were computed by loading the array, filtering, sorting, and selecting extrema in Python."
+    },
+    {
+      "id": "json_06",
+      "category": "structured_json",
+      "ctx_tier": "standard_4k",
+      "max_tokens": 160,
+      "stop_sequences": [
+        "\n\n"
+      ],
+      "prompt": "Summarize the event array below as one JSON object with exactly these keys: total_ms (integer sum of ms), ok_count (integer), failed_ids (array of ids with ok=false in input order), needs_retry (boolean, true if any event failed). Output only the JSON object.\n\n[{\"id\":\"e1\",\"ok\":true,\"ms\":120},{\"id\":\"e2\",\"ok\":false,\"ms\":300},{\"id\":\"e3\",\"ok\":true,\"ms\":80}]",
+      "grader": "json_schema_match",
+      "expected": {
+        "required_keys": [
+          "total_ms",
+          "ok_count",
+          "failed_ids",
+          "needs_retry"
+        ],
+        "exact_values": {
+          "total_ms": 500,
+          "ok_count": 2,
+          "failed_ids": [
+            "e2"
+          ],
+          "needs_retry": true
+        }
+      },
+      "verify_note": "Expected values were computed by loading the event array and aggregating/filtering in Python."
+    },
+    {
+      "id": "niah_01",
+      "category": "long_context",
+      "ctx_tier": "standard_4k",
+      "max_tokens": 96,
+      "stop_sequences": [
+        "\n\n"
+      ],
+      "prompt": "Read the haystack below carefully.\n\nENTRY 0002 | node=N14 | lane=L22 | metric=087 | state=stable\nENTRY 0003 | node=N21 | lane=L04 | metric=124 | state=stable\nENTRY 0004 | node=N28 | lane=L15 | metric=161 | state=stable\nENTRY 0005 | node=N35 | lane=L26 | metric=198 | state=stable\nENTRY 0006 | node=N42 | lane=L08 | metric=235 | state=stable\nENTRY 0007 | node=N49 | lane=L19 | metric=272 | state=stable\nENTRY 0008 | node=N03 | lane=L01 | metric=309 | state=stable\nENTRY 0009 | node=N10 | lane=L12 | metric=346 | state=stable\nENTRY 0010 | node=N17 | lane=L23 | metric=383 | state=stable\nENTRY 0011 | node=N24 | lane=L05 | metric=420 | state=stable\nENTRY 0012 | node=N31 | lane=L16 | metric=457 | state=stable\nENTRY 0013 | node=N38 | lane=L27 | metric=494 | state=stable\nENTRY 0014 | node=N45 | lane=L09 | metric=531 | state=stable\nENTRY 0015 | node=N52 | lane=L20 | metric=568 | state=stable\nENTRY 0016 | node=N06 | lane=L02 | metric=605 | state=stable\nENTRY 0017 | node=N13 | lane=L13 | metric=642 | state=stable\nENTRY 0018 | node=N20 | lane=L24 | metric=679 | state=stable\nENTRY 0019 | node=N27 | lane=L06 | metric=716 | state=stable\nENTRY 0020 | node=N34 | lane=L17 | metric=753 | state=stable\nENTRY 0021 | node=N41 | lane=L28 | metric=790 | state=stable\nENTRY 0022 | node=N48 | lane=L10 | metric=827 | state=stable\nSPECIAL RECORD | relay=kestrel | access_code=KESTREL-7429 | verified\nENTRY 0023 | node=N02 | lane=L21 | metric=864 | state=stable\nENTRY 0024 | node=N09 | lane=L03 | metric=901 | state=stable\nENTRY 0025 | node=N16 | lane=L14 | metric=938 | state=stable\nENTRY 0026 | node=N23 | lane=L25 | metric=975 | state=stable\nENTRY 0027 | node=N30 | lane=L07 | metric=015 | state=stable\nENTRY 0028 | node=N37 | lane=L18 | metric=052 | state=stable\nENTRY 0029 | node=N44 | lane=L00 | metric=089 | state=stable\nENTRY 0030 | node=N51 | lane=L11 | metric=126 | state=stable\nENTRY 0031 | node=N05 | lane=L22 | metric=163 | state=stable\nENTRY 0032 | node=N12 | lane=L04 | metric=200 | state=stable\nENTRY 0033 | node=N19 | lane=L15 | metric=237 | state=stable\nENTRY 0034 | node=N26 | lane=L26 | metric=274 | state=stable\nENTRY 0035 | node=N33 | lane=L08 | metric=311 | state=stable\nENTRY 0036 | node=N40 | lane=L19 | metric=348 | state=stable\nENTRY 0037 | node=N47 | lane=L01 | metric=385 | state=stable\nENTRY 0038 | node=N01 | lane=L12 | metric=422 | state=stable\nENTRY 0039 | node=N08 | lane=L23 | metric=459 | state=stable\nENTRY 0040 | node=N15 | lane=L05 | metric=496 | state=stable\nENTRY 0041 | node=N22 | lane=L16 | metric=533 | state=stable\nENTRY 0042 | node=N29 | lane=L27 | metric=570 | state=stable\n\nQuestion: What is the access code for the kestrel relay? Output only the access code token with no punctuation.",
+      "grader": "exact_token",
+      "expected": "KESTREL-7429",
+      "verify_note": "Single needle embedded at 52 percent of deterministic filler; expected token is the literal fact value defined in the generator."
+    },
+    {
+      "id": "niah_02",
+      "category": "long_context",
+      "ctx_tier": "standard_4k",
+      "max_tokens": 96,
+      "stop_sequences": [
+        "\n\n"
+      ],
+      "prompt": "Read the haystack below carefully.\n\nENTRY 0003 | node=N21 | lane=L04 | metric=137 | state=stable\nENTRY 0004 | node=N28 | lane=L15 | metric=174 | state=stable\nENTRY 0005 | node=N35 | lane=L26 | metric=211 | state=stable\nENTRY 0006 | node=N42 | lane=L08 | metric=248 | state=stable\nENTRY 0007 | node=N49 | lane=L19 | metric=285 | state=stable\nENTRY 0008 | node=N03 | lane=L01 | metric=322 | state=stable\nENTRY 0009 | node=N10 | lane=L12 | metric=359 | state=stable\nENTRY 0010 | node=N17 | lane=L23 | metric=396 | state=stable\nENTRY 0011 | node=N24 | lane=L05 | metric=433 | state=stable\nENTRY 0012 | node=N31 | lane=L16 | metric=470 | state=stable\nENTRY 0013 | node=N38 | lane=L27 | metric=507 | state=stable\nENTRY 0014 | node=N45 | lane=L09 | metric=544 | state=stable\nENTRY 0015 | node=N52 | lane=L20 | metric=581 | state=stable\nENTRY 0016 | node=N06 | lane=L02 | metric=618 | state=stable\nENTRY 0017 | node=N13 | lane=L13 | metric=655 | state=stable\nENTRY 0018 | node=N20 | lane=L24 | metric=692 | state=stable\nNOTICE | depot=nine | maintenance_window_utc=0315 | duration_min=45\nENTRY 0019 | node=N27 | lane=L06 | metric=729 | state=stable\nENTRY 0020 | node=N34 | lane=L17 | metric=766 | state=stable\nENTRY 0021 | node=N41 | lane=L28 | metric=803 | state=stable\nENTRY 0022 | node=N48 | lane=L10 | metric=840 | state=stable\nENTRY 0023 | node=N02 | lane=L21 | metric=877 | state=stable\nENTRY 0024 | node=N09 | lane=L03 | metric=914 | state=stable\nENTRY 0025 | node=N16 | lane=L14 | metric=951 | state=stable\nENTRY 0026 | node=N23 | lane=L25 | metric=988 | state=stable\nENTRY 0027 | node=N30 | lane=L07 | metric=028 | state=stable\nENTRY 0028 | node=N37 | lane=L18 | metric=065 | state=stable\nENTRY 0029 | node=N44 | lane=L00 | metric=102 | state=stable\nENTRY 0030 | node=N51 | lane=L11 | metric=139 | state=stable\nENTRY 0031 | node=N05 | lane=L22 | metric=176 | state=stable\nENTRY 0032 | node=N12 | lane=L04 | metric=213 | state=stable\nENTRY 0033 | node=N19 | lane=L15 | metric=250 | state=stable\nENTRY 0034 | node=N26 | lane=L26 | metric=287 | state=stable\nENTRY 0035 | node=N33 | lane=L08 | metric=324 | state=stable\nENTRY 0036 | node=N40 | lane=L19 | metric=361 | state=stable\nENTRY 0037 | node=N47 | lane=L01 | metric=398 | state=stable\nENTRY 0038 | node=N01 | lane=L12 | metric=435 | state=stable\nENTRY 0039 | node=N08 | lane=L23 | metric=472 | state=stable\nENTRY 0040 | node=N15 | lane=L05 | metric=509 | state=stable\nENTRY 0041 | node=N22 | lane=L16 | metric=546 | state=stable\nENTRY 0042 | node=N29 | lane=L27 | metric=583 | state=stable\nENTRY 0043 | node=N36 | lane=L09 | metric=620 | state=stable\n\nQuestion: At what UTC time does the maintenance window for depot nine start? Output only the four-digit time token.",
+      "grader": "exact_token",
+      "expected": "0315",
+      "verify_note": "Single four-digit time needle at 41 percent of deterministic filler; expected token is the fact value."
+    },
+    {
+      "id": "niah_03",
+      "category": "long_context",
+      "ctx_tier": "standard_4k",
+      "max_tokens": 96,
+      "stop_sequences": [
+        "\n\n"
+      ],
+      "prompt": "Read the haystack below carefully.\n\nENTRY 0004 | node=N28 | lane=L15 | metric=187 | state=stable\nENTRY 0005 | node=N35 | lane=L26 | metric=224 | state=stable\nENTRY 0006 | node=N42 | lane=L08 | metric=261 | state=stable\nENTRY 0007 | node=N49 | lane=L19 | metric=298 | state=stable\nENTRY 0008 | node=N03 | lane=L01 | metric=335 | state=stable\nENTRY 0009 | node=N10 | lane=L12 | metric=372 | state=stable\nENTRY 0010 | node=N17 | lane=L23 | metric=409 | state=stable\nENTRY 0011 | node=N24 | lane=L05 | metric=446 | state=stable\nENTRY 0012 | node=N31 | lane=L16 | metric=483 | state=stable\nENTRY 0013 | node=N38 | lane=L27 | metric=520 | state=stable\nENTRY 0014 | node=N45 | lane=L09 | metric=557 | state=stable\nENTRY 0015 | node=N52 | lane=L20 | metric=594 | state=stable\nENTRY 0016 | node=N06 | lane=L02 | metric=631 | state=stable\nENTRY 0017 | node=N13 | lane=L13 | metric=668 | state=stable\nENTRY 0018 | node=N20 | lane=L24 | metric=705 | state=stable\nENTRY 0019 | node=N27 | lane=L06 | metric=742 | state=stable\nENTRY 0020 | node=N34 | lane=L17 | metric=779 | state=stable\nENTRY 0021 | node=N41 | lane=L28 | metric=816 | state=stable\nENTRY 0022 | node=N48 | lane=L10 | metric=853 | state=stable\nENTRY 0023 | node=N02 | lane=L21 | metric=890 | state=stable\nENTRY 0024 | node=N09 | lane=L03 | metric=927 | state=stable\nENTRY 0025 | node=N16 | lane=L14 | metric=964 | state=stable\nENTRY 0026 | node=N23 | lane=L25 | metric=004 | state=stable\nENTRY 0027 | node=N30 | lane=L07 | metric=041 | state=stable\nENTRY 0028 | node=N37 | lane=L18 | metric=078 | state=stable\nARCHIVE NOTE | integrity_check | CHECKSUM: QX-81C7 | status=sealed\nENTRY 0029 | node=N44 | lane=L00 | metric=115 | state=stable\nENTRY 0030 | node=N51 | lane=L11 | metric=152 | state=stable\nENTRY 0031 | node=N05 | lane=L22 | metric=189 | state=stable\nENTRY 0032 | node=N12 | lane=L04 | metric=226 | state=stable\nENTRY 0033 | node=N19 | lane=L15 | metric=263 | state=stable\nENTRY 0034 | node=N26 | lane=L26 | metric=300 | state=stable\nENTRY 0035 | node=N33 | lane=L08 | metric=337 | state=stable\nENTRY 0036 | node=N40 | lane=L19 | metric=374 | state=stable\nENTRY 0037 | node=N47 | lane=L01 | metric=411 | state=stable\nENTRY 0038 | node=N01 | lane=L12 | metric=448 | state=stable\nENTRY 0039 | node=N08 | lane=L23 | metric=485 | state=stable\nENTRY 0040 | node=N15 | lane=L05 | metric=522 | state=stable\nENTRY 0041 | node=N22 | lane=L16 | metric=559 | state=stable\nENTRY 0042 | node=N29 | lane=L27 | metric=596 | state=stable\nENTRY 0043 | node=N36 | lane=L09 | metric=633 | state=stable\nENTRY 0044 | node=N43 | lane=L20 | metric=670 | state=stable\n\nQuestion: What is the archive checksum? Reply in the exact form 'CHECKSUM: <value>' and nothing else.",
+      "grader": "regex_group",
+      "expected": {
+        "pattern": "CHECKSUM:\\s*([A-Z0-9-]+)",
+        "group": 1,
+        "value": "QX-81C7"
+      },
+      "verify_note": "Checksum marker embedded at 63 percent of deterministic filler; regex extracts the value from the required CHECKSUM: format.",
+      "sample_match": "CHECKSUM: QX-81C7"
+    },
+    {
+      "id": "niah_04",
+      "category": "long_context",
+      "ctx_tier": "standard_4k",
+      "max_tokens": 64,
+      "stop_sequences": [
+        "\n\n"
+      ],
+      "prompt": "Read the haystack below carefully.\n\nENTRY 0005 | node=N35 | lane=L26 | metric=237 | state=stable\nENTRY 0006 | node=N42 | lane=L08 | metric=274 | state=stable\nENTRY 0007 | node=N49 | lane=L19 | metric=311 | state=stable\nENTRY 0008 | node=N03 | lane=L01 | metric=348 | state=stable\nENTRY 0009 | node=N10 | lane=L12 | metric=385 | state=stable\nENTRY 0010 | node=N17 | lane=L23 | metric=422 | state=stable\nENTRY 0011 | node=N24 | lane=L05 | metric=459 | state=stable\nENTRY 0012 | node=N31 | lane=L16 | metric=496 | state=stable\nENTRY 0013 | node=N38 | lane=L27 | metric=533 | state=stable\nENTRY 0014 | node=N45 | lane=L09 | metric=570 | state=stable\nENTRY 0015 | node=N52 | lane=L20 | metric=607 | state=stable\nENTRY 0016 | node=N06 | lane=L02 | metric=644 | state=stable\nENTRY 0017 | node=N13 | lane=L13 | metric=681 | state=stable\nENTRY 0018 | node=N20 | lane=L24 | metric=718 | state=stable\nINVENTORY NOTE: vault cedar contains 37 crates and is marked counted.\nENTRY 0019 | node=N27 | lane=L06 | metric=755 | state=stable\nENTRY 0020 | node=N34 | lane=L17 | metric=792 | state=stable\nENTRY 0021 | node=N41 | lane=L28 | metric=829 | state=stable\nENTRY 0022 | node=N48 | lane=L10 | metric=866 | state=stable\nENTRY 0023 | node=N02 | lane=L21 | metric=903 | state=stable\nENTRY 0024 | node=N09 | lane=L03 | metric=940 | state=stable\nENTRY 0025 | node=N16 | lane=L14 | metric=977 | state=stable\nENTRY 0026 | node=N23 | lane=L25 | metric=017 | state=stable\nENTRY 0027 | node=N30 | lane=L07 | metric=054 | state=stable\nENTRY 0028 | node=N37 | lane=L18 | metric=091 | state=stable\nENTRY 0029 | node=N44 | lane=L00 | metric=128 | state=stable\nENTRY 0030 | node=N51 | lane=L11 | metric=165 | state=stable\nENTRY 0031 | node=N05 | lane=L22 | metric=202 | state=stable\nINVENTORY NOTE: vault birch contains 12 more crates than vault cedar and is marked counted.\nENTRY 0032 | node=N12 | lane=L04 | metric=239 | state=stable\nENTRY 0033 | node=N19 | lane=L15 | metric=276 | state=stable\nENTRY 0034 | node=N26 | lane=L26 | metric=313 | state=stable\nENTRY 0035 | node=N33 | lane=L08 | metric=350 | state=stable\nENTRY 0036 | node=N40 | lane=L19 | metric=387 | state=stable\nENTRY 0037 | node=N47 | lane=L01 | metric=424 | state=stable\nENTRY 0038 | node=N01 | lane=L12 | metric=461 | state=stable\nENTRY 0039 | node=N08 | lane=L23 | metric=498 | state=stable\nENTRY 0040 | node=N15 | lane=L05 | metric=535 | state=stable\nENTRY 0041 | node=N22 | lane=L16 | metric=572 | state=stable\nENTRY 0042 | node=N29 | lane=L27 | metric=609 | state=stable\nENTRY 0043 | node=N36 | lane=L09 | metric=646 | state=stable\nENTRY 0044 | node=N43 | lane=L20 | metric=683 | state=stable\nENTRY 0045 | node=N50 | lane=L02 | metric=720 | state=stable\n\nQuestion: What is the total number of crates in vaults cedar and birch combined? Output only the integer.",
+      "grader": "exact_token",
+      "expected": "86",
+      "verify_note": "Two facts at 35 and 68 percent of deterministic filler; expected total was computed from the parsed relation (37 + (37 + 12)) in Python."
+    },
+    {
+      "id": "niah_05",
+      "category": "long_context",
+      "ctx_tier": "long_16k",
+      "max_tokens": 96,
+      "stop_sequences": [
+        "\n\n"
+      ],
+      "prompt": "Read the long haystack below carefully.\n\nENTRY 0006 | node=N42 | lane=L08 | metric=287 | state=stable\nENTRY 0007 | node=N49 | lane=L19 | metric=324 | state=stable\nENTRY 0008 | node=N03 | lane=L01 | metric=361 | state=stable\nENTRY 0009 | node=N10 | lane=L12 | metric=398 | state=stable\nENTRY 0010 | node=N17 | lane=L23 | metric=435 | state=stable\nENTRY 0011 | node=N24 | lane=L05 | metric=472 | state=stable\nENTRY 0012 | node=N31 | lane=L16 | metric=509 | state=stable\nENTRY 0013 | node=N38 | lane=L27 | metric=546 | state=stable\nENTRY 0014 | node=N45 | lane=L09 | metric=583 | state=stable\nENTRY 0015 | node=N52 | lane=L20 | metric=620 | state=stable\nENTRY 0016 | node=N06 | lane=L02 | metric=657 | state=stable\nENTRY 0017 | node=N13 | lane=L13 | metric=694 | state=stable\nENTRY 0018 | node=N20 | lane=L24 | metric=731 | state=stable\nENTRY 0019 | node=N27 | lane=L06 | metric=768 | state=stable\nENTRY 0020 | node=N34 | lane=L17 | metric=805 | state=stable\nENTRY 0021 | node=N41 | lane=L28 | metric=842 | state=stable\nENTRY 0022 | node=N48 | lane=L10 | metric=879 | state=stable\nENTRY 0023 | node=N02 | lane=L21 | metric=916 | state=stable\nENTRY 0024 | node=N09 | lane=L03 | metric=953 | state=stable\nENTRY 0025 | node=N16 | lane=L14 | metric=990 | state=stable\nENTRY 0026 | node=N23 | lane=L25 | metric=030 | state=stable\nENTRY 0027 | node=N30 | lane=L07 | metric=067 | state=stable\nENTRY 0028 | node=N37 | lane=L18 | metric=104 | state=stable\nENTRY 0029 | node=N44 | lane=L00 | metric=141 | state=stable\nENTRY 0030 | node=N51 | lane=L11 | metric=178 | state=stable\nENTRY 0031 | node=N05 | lane=L22 | metric=215 | state=stable\nENTRY 0032 | node=N12 | lane=L04 | metric=252 | state=stable\nENTRY 0033 | node=N19 | lane=L15 | metric=289 | state=stable\nENTRY 0034 | node=N26 | lane=L26 | metric=326 | state=stable\nENTRY 0035 | node=N33 | lane=L08 | metric=363 | state=stable\nENTRY 0036 | node=N40 | lane=L19 | metric=400 | state=stable\nENTRY 0037 | node=N47 | lane=L01 | metric=437 | state=stable\nENTRY 0038 | node=N01 | lane=L12 | metric=474 | state=stable\nENTRY 0039 | node=N08 | lane=L23 | metric=511 | state=stable\nENTRY 0040 | node=N15 | lane=L05 | metric=548 | state=stable\nENTRY 0041 | node=N22 | lane=L16 | metric=585 | state=stable\nENTRY 0042 | node=N29 | lane=L27 | metric=622 | state=stable\nENTRY 0043 | node=N36 | lane=L09 | metric=659 | state=stable\nENTRY 0044 | node=N43 | lane=L20 | metric=696 | state=stable\nENTRY 0045 | node=N50 | lane=L02 | metric=733 | state=stable\nENTRY 0046 | node=N04 | lane=L13 | metric=770 | state=stable\nENTRY 0047 | node=N11 | lane=L24 | metric=807 | state=stable\nENTRY 0048 | node=N18 | lane=L06 | metric=844 | state=stable\nENTRY 0049 | node=N25 | lane=L17 | metric=881 | state=stable\nENTRY 0050 | node=N32 | lane=L28 | metric=918 | state=stable\nENTRY 0051 | node=N39 | lane=L10 | metric=955 | state=stable\nENTRY 0052 | node=N46 | lane=L21 | metric=992 | state=stable\nENTRY 0053 | node=N00 | lane=L03 | metric=032 | state=stable\nENTRY 0054 | node=N07 | lane=L14 | metric=069 | state=stable\nENTRY 0055 | node=N14 | lane=L25 | metric=106 | state=stable\nENTRY 0056 | node=N21 | lane=L07 | metric=143 | state=stable\nENTRY 0057 | node=N28 | lane=L18 | metric=180 | state=stable\nENTRY 0058 | node=N35 | lane=L00 | metric=217 | state=stable\nENTRY 0059 | node=N42 | lane=L11 | metric=254 | state=stable\nENTRY 0060 | node=N49 | lane=L22 | metric=291 | state=stable\nENTRY 0061 | node=N03 | lane=L04 | metric=328 | state=stable\nENTRY 0062 | node=N10 | lane=L15 | metric=365 | state=stable\nENTRY 0063 | node=N17 | lane=L26 | metric=402 | state=stable\nENTRY 0064 | node=N24 | lane=L08 | metric=439 | state=stable\nENTRY 0065 | node=N31 | lane=L19 | metric=476 | state=stable\nENTRY 0066 | node=N38 | lane=L01 | metric=513 | state=stable\nENTRY 0067 | node=N45 | lane=L12 | metric=550 | state=stable\nENTRY 0068 | node=N52 | lane=L23 | metric=587 | state=stable\nENTRY 0069 | node=N06 | lane=L05 | metric=624 | state=stable\nENTRY 0070 | node=N13 | lane=L16 | metric=661 | state=stable\nENTRY 0071 | node=N20 | lane=L27 | metric=698 | state=stable\nENTRY 0072 | node=N27 | lane=L09 | metric=735 | state=stable\nENTRY 0073 | node=N34 | lane=L20 | metric=772 | state=stable\nENTRY 0074 | node=N41 | lane=L02 | metric=809 | state=stable\nENTRY 0075 | node=N48 | lane=L13 | metric=846 | state=stable\nENTRY 0076 | node=N02 | lane=L24 | metric=883 | state=stable\nENTRY 0077 | node=N09 | lane=L06 | metric=920 | state=stable\nENTRY 0078 | node=N16 | lane=L17 | metric=957 | state=stable\nENTRY 0079 | node=N23 | lane=L28 | metric=994 | state=stable\nENTRY 0080 | node=N30 | lane=L10 | metric=034 | state=stable\nENTRY 0081 | node=N37 | lane=L21 | metric=071 | state=stable\nENTRY 0082 | node=N44 | lane=L03 | metric=108 | state=stable\nENTRY 0083 | node=N51 | lane=L14 | metric=145 | state=stable\nENTRY 0084 | node=N05 | lane=L25 | metric=182 | state=stable\nENTRY 0085 | node=N12 | lane=L07 | metric=219 | state=stable\nENTRY 0086 | node=N19 | lane=L18 | metric=256 | state=stable\nENTRY 0087 | node=N26 | lane=L00 | metric=293 | state=stable\nENTRY 0088 | node=N33 | lane=L11 | metric=330 | state=stable\nENTRY 0089 | node=N40 | lane=L22 | metric=367 | state=stable\nENTRY 0090 | node=N47 | lane=L04 | metric=404 | state=stable\nENTRY 0091 | node=N01 | lane=L15 | metric=441 | state=stable\nENTRY 0092 | node=N08 | lane=L26 | metric=478 | state=stable\nENTRY 0093 | node=N15 | lane=L08 | metric=515 | state=stable\nENTRY 0094 | node=N22 | lane=L19 | metric=552 | state=stable\nENTRY 0095 | node=N29 | lane=L01 | metric=589 | state=stable\nENTRY 0096 | node=N36 | lane=L12 | metric=626 | state=stable\nENTRY 0097 | node=N43 | lane=L23 | metric=663 | state=stable\nENTRY 0098 | node=N50 | lane=L05 | metric=700 | state=stable\nENTRY 0099 | node=N04 | lane=L16 | metric=737 | state=stable\nENTRY 0100 | node=N11 | lane=L27 | metric=774 | state=stable\nENTRY 0101 | node=N18 | lane=L09 | metric=811 | state=stable\nENTRY 0102 | node=N25 | lane=L20 | metric=848 | state=stable\nENTRY 0103 | node=N32 | lane=L02 | metric=885 | state=stable\nENTRY 0104 | node=N39 | lane=L13 | metric=922 | state=stable\nENTRY 0105 | node=N46 | lane=L24 | metric=959 | state=stable\nENTRY 0106 | node=N00 | lane=L06 | metric=996 | state=stable\nENTRY 0107 | node=N07 | lane=L17 | metric=036 | state=stable\nENTRY 0108 | node=N14 | lane=L28 | metric=073 | state=stable\nENTRY 0109 | node=N21 | lane=L10 | metric=110 | state=stable\nENTRY 0110 | node=N28 | lane=L21 | metric=147 | state=stable\nENTRY 0111 | node=N35 | lane=L03 | metric=184 | state=stable\nENTRY 0112 | node=N42 | lane=L14 | metric=221 | state=stable\nENTRY 0113 | node=N49 | lane=L25 | metric=258 | state=stable\nENTRY 0114 | node=N03 | lane=L07 | metric=295 | state=stable\nENTRY 0115 | node=N10 | lane=L18 | metric=332 | state=stable\nENTRY 0116 | node=N17 | lane=L00 | metric=369 | state=stable\nENTRY 0117 | node=N24 | lane=L11 | metric=406 | state=stable\nENTRY 0118 | node=N31 | lane=L22 | metric=443 | state=stable\nENTRY 0119 | node=N38 | lane=L04 | metric=480 | state=stable\nENTRY 0120 | node=N45 | lane=L15 | metric=517 | state=stable\nENTRY 0121 | node=N52 | lane=L26 | metric=554 | state=stable\nCALIBRATION RECORD | station=meridian | calibration_token=CAL-6042 | valid=yes\nENTRY 0122 | node=N06 | lane=L08 | metric=591 | state=stable\nENTRY 0123 | node=N13 | lane=L19 | metric=628 | state=stable\nENTRY 0124 | node=N20 | lane=L01 | metric=665 | state=stable\nENTRY 0125 | node=N27 | lane=L12 | metric=702 | state=stable\nENTRY 0126 | node=N34 | lane=L23 | metric=739 | state=stable\nENTRY 0127 | node=N41 | lane=L05 | metric=776 | state=stable\nENTRY 0128 | node=N48 | lane=L16 | metric=813 | state=stable\nENTRY 0129 | node=N02 | lane=L27 | metric=850 | state=stable\nENTRY 0130 | node=N09 | lane=L09 | metric=887 | state=stable\nENTRY 0131 | node=N16 | lane=L20 | metric=924 | state=stable\nENTRY 0132 | node=N23 | lane=L02 | metric=961 | state=stable\nENTRY 0133 | node=N30 | lane=L13 | metric=001 | state=stable\nENTRY 0134 | node=N37 | lane=L24 | metric=038 | state=stable\nENTRY 0135 | node=N44 | lane=L06 | metric=075 | state=stable\nENTRY 0136 | node=N51 | lane=L17 | metric=112 | state=stable\nENTRY 0137 | node=N05 | lane=L28 | metric=149 | state=stable\nENTRY 0138 | node=N12 | lane=L10 | metric=186 | state=stable\nENTRY 0139 | node=N19 | lane=L21 | metric=223 | state=stable\nENTRY 0140 | node=N26 | lane=L03 | metric=260 | state=stable\nENTRY 0141 | node=N33 | lane=L14 | metric=297 | state=stable\nENTRY 0142 | node=N40 | lane=L25 | metric=334 | state=stable\nENTRY 0143 | node=N47 | lane=L07 | metric=371 | state=stable\nENTRY 0144 | node=N01 | lane=L18 | metric=408 | state=stable\nENTRY 0145 | node=N08 | lane=L00 | metric=445 | state=stable\nENTRY 0146 | node=N15 | lane=L11 | metric=482 | state=stable\nENTRY 0147 | node=N22 | lane=L22 | metric=519 | state=stable\nENTRY 0148 | node=N29 | lane=L04 | metric=556 | state=stable\nENTRY 0149 | node=N36 | lane=L15 | metric=593 | state=stable\nENTRY 0150 | node=N43 | lane=L26 | metric=630 | state=stable\nENTRY 0151 | node=N50 | lane=L08 | metric=667 | state=stable\nENTRY 0152 | node=N04 | lane=L19 | metric=704 | state=stable\nENTRY 0153 | node=N11 | lane=L01 | metric=741 | state=stable\nENTRY 0154 | node=N18 | lane=L12 | metric=778 | state=stable\nENTRY 0155 | node=N25 | lane=L23 | metric=815 | state=stable\nENTRY 0156 | node=N32 | lane=L05 | metric=852 | state=stable\nENTRY 0157 | node=N39 | lane=L16 | metric=889 | state=stable\nENTRY 0158 | node=N46 | lane=L27 | metric=926 | state=stable\nENTRY 0159 | node=N00 | lane=L09 | metric=963 | state=stable\nENTRY 0160 | node=N07 | lane=L20 | metric=003 | state=stable\nENTRY 0161 | node=N14 | lane=L02 | metric=040 | state=stable\nENTRY 0162 | node=N21 | lane=L13 | metric=077 | state=stable\nENTRY 0163 | node=N28 | lane=L24 | metric=114 | state=stable\nENTRY 0164 | node=N35 | lane=L06 | metric=151 | state=stable\nENTRY 0165 | node=N42 | lane=L17 | metric=188 | state=stable\nENTRY 0166 | node=N49 | lane=L28 | metric=225 | state=stable\nENTRY 0167 | node=N03 | lane=L10 | metric=262 | state=stable\nENTRY 0168 | node=N10 | lane=L21 | metric=299 | state=stable\nENTRY 0169 | node=N17 | lane=L03 | metric=336 | state=stable\n\nQuestion: What is the calibration token for station meridian? Output only the calibration token with no punctuation.",
+      "grader": "exact_token",
+      "expected": "CAL-6042",
+      "verify_note": "Single needle embedded at 71 percent of about 10000-character deterministic structured filler; expected token is the fact value."
+    },
+    {
+      "id": "niah_06",
+      "category": "long_context",
+      "ctx_tier": "long_16k",
+      "max_tokens": 96,
+      "stop_sequences": [
+        "\n\n"
+      ],
+      "prompt": "Read the long haystack below carefully.\n\nENTRY 0007 | node=N49 | lane=L19 | metric=337 | state=stable\nENTRY 0008 | node=N03 | lane=L01 | metric=374 | state=stable\nENTRY 0009 | node=N10 | lane=L12 | metric=411 | state=stable\nENTRY 0010 | node=N17 | lane=L23 | metric=448 | state=stable\nENTRY 0011 | node=N24 | lane=L05 | metric=485 | state=stable\nENTRY 0012 | node=N31 | lane=L16 | metric=522 | state=stable\nENTRY 0013 | node=N38 | lane=L27 | metric=559 | state=stable\nENTRY 0014 | node=N45 | lane=L09 | metric=596 | state=stable\nENTRY 0015 | node=N52 | lane=L20 | metric=633 | state=stable\nENTRY 0016 | node=N06 | lane=L02 | metric=670 | state=stable\nENTRY 0017 | node=N13 | lane=L13 | metric=707 | state=stable\nENTRY 0018 | node=N20 | lane=L24 | metric=744 | state=stable\nENTRY 0019 | node=N27 | lane=L06 | metric=781 | state=stable\nENTRY 0020 | node=N34 | lane=L17 | metric=818 | state=stable\nENTRY 0021 | node=N41 | lane=L28 | metric=855 | state=stable\nENTRY 0022 | node=N48 | lane=L10 | metric=892 | state=stable\nENTRY 0023 | node=N02 | lane=L21 | metric=929 | state=stable\nENTRY 0024 | node=N09 | lane=L03 | metric=966 | state=stable\nENTRY 0025 | node=N16 | lane=L14 | metric=006 | state=stable\nENTRY 0026 | node=N23 | lane=L25 | metric=043 | state=stable\nENTRY 0027 | node=N30 | lane=L07 | metric=080 | state=stable\nENTRY 0028 | node=N37 | lane=L18 | metric=117 | state=stable\nENTRY 0029 | node=N44 | lane=L00 | metric=154 | state=stable\nENTRY 0030 | node=N51 | lane=L11 | metric=191 | state=stable\nENTRY 0031 | node=N05 | lane=L22 | metric=228 | state=stable\nENTRY 0032 | node=N12 | lane=L04 | metric=265 | state=stable\nENTRY 0033 | node=N19 | lane=L15 | metric=302 | state=stable\nENTRY 0034 | node=N26 | lane=L26 | metric=339 | state=stable\nENTRY 0035 | node=N33 | lane=L08 | metric=376 | state=stable\nENTRY 0036 | node=N40 | lane=L19 | metric=413 | state=stable\nENTRY 0037 | node=N47 | lane=L01 | metric=450 | state=stable\nENTRY 0038 | node=N01 | lane=L12 | metric=487 | state=stable\nENTRY 0039 | node=N08 | lane=L23 | metric=524 | state=stable\nENTRY 0040 | node=N15 | lane=L05 | metric=561 | state=stable\nENTRY 0041 | node=N22 | lane=L16 | metric=598 | state=stable\nENTRY 0042 | node=N29 | lane=L27 | metric=635 | state=stable\nENTRY 0043 | node=N36 | lane=L09 | metric=672 | state=stable\nENTRY 0044 | node=N43 | lane=L20 | metric=709 | state=stable\nENTRY 0045 | node=N50 | lane=L02 | metric=746 | state=stable\nENTRY 0046 | node=N04 | lane=L13 | metric=783 | state=stable\nENTRY 0047 | node=N11 | lane=L24 | metric=820 | state=stable\nENTRY 0048 | node=N18 | lane=L06 | metric=857 | state=stable\nENTRY 0049 | node=N25 | lane=L17 | metric=894 | state=stable\nENTRY 0050 | node=N32 | lane=L28 | metric=931 | state=stable\nENTRY 0051 | node=N39 | lane=L10 | metric=968 | state=stable\nENTRY 0052 | node=N46 | lane=L21 | metric=008 | state=stable\nASSIGNMENT | project=larkspur | channel=C-42 | owner=team_a\nENTRY 0053 | node=N00 | lane=L03 | metric=045 | state=stable\nENTRY 0054 | node=N07 | lane=L14 | metric=082 | state=stable\nENTRY 0055 | node=N14 | lane=L25 | metric=119 | state=stable\nENTRY 0056 | node=N21 | lane=L07 | metric=156 | state=stable\nENTRY 0057 | node=N28 | lane=L18 | metric=193 | state=stable\nENTRY 0058 | node=N35 | lane=L00 | metric=230 | state=stable\nENTRY 0059 | node=N42 | lane=L11 | metric=267 | state=stable\nENTRY 0060 | node=N49 | lane=L22 | metric=304 | state=stable\nENTRY 0061 | node=N03 | lane=L04 | metric=341 | state=stable\nENTRY 0062 | node=N10 | lane=L15 | metric=378 | state=stable\nENTRY 0063 | node=N17 | lane=L26 | metric=415 | state=stable\nENTRY 0064 | node=N24 | lane=L08 | metric=452 | state=stable\nENTRY 0065 | node=N31 | lane=L19 | metric=489 | state=stable\nENTRY 0066 | node=N38 | lane=L01 | metric=526 | state=stable\nENTRY 0067 | node=N45 | lane=L12 | metric=563 | state=stable\nENTRY 0068 | node=N52 | lane=L23 | metric=600 | state=stable\nENTRY 0069 | node=N06 | lane=L05 | metric=637 | state=stable\nENTRY 0070 | node=N13 | lane=L16 | metric=674 | state=stable\nENTRY 0071 | node=N20 | lane=L27 | metric=711 | state=stable\nENTRY 0072 | node=N27 | lane=L09 | metric=748 | state=stable\nENTRY 0073 | node=N34 | lane=L20 | metric=785 | state=stable\nENTRY 0074 | node=N41 | lane=L02 | metric=822 | state=stable\nENTRY 0075 | node=N48 | lane=L13 | metric=859 | state=stable\nENTRY 0076 | node=N02 | lane=L24 | metric=896 | state=stable\nENTRY 0077 | node=N09 | lane=L06 | metric=933 | state=stable\nENTRY 0078 | node=N16 | lane=L17 | metric=970 | state=stable\nENTRY 0079 | node=N23 | lane=L28 | metric=010 | state=stable\nENTRY 0080 | node=N30 | lane=L10 | metric=047 | state=stable\nENTRY 0081 | node=N37 | lane=L21 | metric=084 | state=stable\nENTRY 0082 | node=N44 | lane=L03 | metric=121 | state=stable\nENTRY 0083 | node=N51 | lane=L14 | metric=158 | state=stable\nENTRY 0084 | node=N05 | lane=L25 | metric=195 | state=stable\nENTRY 0085 | node=N12 | lane=L07 | metric=232 | state=stable\nENTRY 0086 | node=N19 | lane=L18 | metric=269 | state=stable\nENTRY 0087 | node=N26 | lane=L00 | metric=306 | state=stable\nENTRY 0088 | node=N33 | lane=L11 | metric=343 | state=stable\nENTRY 0089 | node=N40 | lane=L22 | metric=380 | state=stable\nENTRY 0090 | node=N47 | lane=L04 | metric=417 | state=stable\nENTRY 0091 | node=N01 | lane=L15 | metric=454 | state=stable\nENTRY 0092 | node=N08 | lane=L26 | metric=491 | state=stable\nENTRY 0093 | node=N15 | lane=L08 | metric=528 | state=stable\nENTRY 0094 | node=N22 | lane=L19 | metric=565 | state=stable\nENTRY 0095 | node=N29 | lane=L01 | metric=602 | state=stable\nENTRY 0096 | node=N36 | lane=L12 | metric=639 | state=stable\nENTRY 0097 | node=N43 | lane=L23 | metric=676 | state=stable\nENTRY 0098 | node=N50 | lane=L05 | metric=713 | state=stable\nENTRY 0099 | node=N04 | lane=L16 | metric=750 | state=stable\nENTRY 0100 | node=N11 | lane=L27 | metric=787 | state=stable\nENTRY 0101 | node=N18 | lane=L09 | metric=824 | state=stable\nENTRY 0102 | node=N25 | lane=L20 | metric=861 | state=stable\nENTRY 0103 | node=N32 | lane=L02 | metric=898 | state=stable\nENTRY 0104 | node=N39 | lane=L13 | metric=935 | state=stable\nENTRY 0105 | node=N46 | lane=L24 | metric=972 | state=stable\nENTRY 0106 | node=N00 | lane=L06 | metric=012 | state=stable\nENTRY 0107 | node=N07 | lane=L17 | metric=049 | state=stable\nENTRY 0108 | node=N14 | lane=L28 | metric=086 | state=stable\nENTRY 0109 | node=N21 | lane=L10 | metric=123 | state=stable\nENTRY 0110 | node=N28 | lane=L21 | metric=160 | state=stable\nENTRY 0111 | node=N35 | lane=L03 | metric=197 | state=stable\nENTRY 0112 | node=N42 | lane=L14 | metric=234 | state=stable\nENTRY 0113 | node=N49 | lane=L25 | metric=271 | state=stable\nENTRY 0114 | node=N03 | lane=L07 | metric=308 | state=stable\nENTRY 0115 | node=N10 | lane=L18 | metric=345 | state=stable\nENTRY 0116 | node=N17 | lane=L00 | metric=382 | state=stable\nENTRY 0117 | node=N24 | lane=L11 | metric=419 | state=stable\nENTRY 0118 | node=N31 | lane=L22 | metric=456 | state=stable\nENTRY 0119 | node=N38 | lane=L04 | metric=493 | state=stable\nENTRY 0120 | node=N45 | lane=L15 | metric=530 | state=stable\nENTRY 0121 | node=N52 | lane=L26 | metric=567 | state=stable\nENTRY 0122 | node=N06 | lane=L08 | metric=604 | state=stable\nENTRY 0123 | node=N13 | lane=L19 | metric=641 | state=stable\nENTRY 0124 | node=N20 | lane=L01 | metric=678 | state=stable\nENTRY 0125 | node=N27 | lane=L12 | metric=715 | state=stable\nENTRY 0126 | node=N34 | lane=L23 | metric=752 | state=stable\nENTRY 0127 | node=N41 | lane=L05 | metric=789 | state=stable\nCHANNEL SPEC | channel=C-42 | cipher=VELVET-9 | mode=strict\nENTRY 0128 | node=N48 | lane=L16 | metric=826 | state=stable\nENTRY 0129 | node=N02 | lane=L27 | metric=863 | state=stable\nENTRY 0130 | node=N09 | lane=L09 | metric=900 | state=stable\nENTRY 0131 | node=N16 | lane=L20 | metric=937 | state=stable\nENTRY 0132 | node=N23 | lane=L02 | metric=974 | state=stable\nENTRY 0133 | node=N30 | lane=L13 | metric=014 | state=stable\nENTRY 0134 | node=N37 | lane=L24 | metric=051 | state=stable\nENTRY 0135 | node=N44 | lane=L06 | metric=088 | state=stable\nENTRY 0136 | node=N51 | lane=L17 | metric=125 | state=stable\nENTRY 0137 | node=N05 | lane=L28 | metric=162 | state=stable\nENTRY 0138 | node=N12 | lane=L10 | metric=199 | state=stable\nENTRY 0139 | node=N19 | lane=L21 | metric=236 | state=stable\nENTRY 0140 | node=N26 | lane=L03 | metric=273 | state=stable\nENTRY 0141 | node=N33 | lane=L14 | metric=310 | state=stable\nENTRY 0142 | node=N40 | lane=L25 | metric=347 | state=stable\nENTRY 0143 | node=N47 | lane=L07 | metric=384 | state=stable\nENTRY 0144 | node=N01 | lane=L18 | metric=421 | state=stable\nENTRY 0145 | node=N08 | lane=L00 | metric=458 | state=stable\nENTRY 0146 | node=N15 | lane=L11 | metric=495 | state=stable\nENTRY 0147 | node=N22 | lane=L22 | metric=532 | state=stable\nENTRY 0148 | node=N29 | lane=L04 | metric=569 | state=stable\nENTRY 0149 | node=N36 | lane=L15 | metric=606 | state=stable\nENTRY 0150 | node=N43 | lane=L26 | metric=643 | state=stable\nENTRY 0151 | node=N50 | lane=L08 | metric=680 | state=stable\nENTRY 0152 | node=N04 | lane=L19 | metric=717 | state=stable\nENTRY 0153 | node=N11 | lane=L01 | metric=754 | state=stable\nENTRY 0154 | node=N18 | lane=L12 | metric=791 | state=stable\nENTRY 0155 | node=N25 | lane=L23 | metric=828 | state=stable\nENTRY 0156 | node=N32 | lane=L05 | metric=865 | state=stable\nENTRY 0157 | node=N39 | lane=L16 | metric=902 | state=stable\nENTRY 0158 | node=N46 | lane=L27 | metric=939 | state=stable\nENTRY 0159 | node=N00 | lane=L09 | metric=976 | state=stable\nENTRY 0160 | node=N07 | lane=L20 | metric=016 | state=stable\nENTRY 0161 | node=N14 | lane=L02 | metric=053 | state=stable\nENTRY 0162 | node=N21 | lane=L13 | metric=090 | state=stable\nENTRY 0163 | node=N28 | lane=L24 | metric=127 | state=stable\nENTRY 0164 | node=N35 | lane=L06 | metric=164 | state=stable\nENTRY 0165 | node=N42 | lane=L17 | metric=201 | state=stable\nENTRY 0166 | node=N49 | lane=L28 | metric=238 | state=stable\nENTRY 0167 | node=N03 | lane=L10 | metric=275 | state=stable\nENTRY 0168 | node=N10 | lane=L21 | metric=312 | state=stable\nENTRY 0169 | node=N17 | lane=L03 | metric=349 | state=stable\nENTRY 0170 | node=N24 | lane=L14 | metric=386 | state=stable\n\nQuestion: For project larkspur, which channel is assigned, and which cipher does that channel use? Reply in the exact form 'CIPHER: <cipher>' and nothing else.",
+      "grader": "regex_group",
+      "expected": {
+        "pattern": "CIPHER:\\s*([A-Z0-9-]+)",
+        "group": 1,
+        "value": "VELVET-9"
+      },
+      "verify_note": "Two-hop facts at 28 and 74 percent of about 10000-character deterministic filler; expected cipher was resolved via the channel mapping in Python.",
+      "sample_match": "CIPHER: VELVET-9"
+    },
+    {
+      "id": "quant_01",
+      "category": "quant_reasoning",
+      "ctx_tier": "standard_4k",
+      "max_tokens": 96,
+      "stop_sequences": [
+        "\n\n"
+      ],
+      "prompt": "A quantized tensor format stores 256 weights per block and uses 144 bytes per block. A model has 28 layers, and each layer has two weight matrices of shape 4096 x 4096 stored in this format. Compute the total stored bytes for all 56 matrices. Output only the integer number of bytes with no separators or units.",
+      "grader": "exact_int",
+      "expected": 528482304,
+      "verify_note": "Computed as layers * 2 * ((4096*4096)//256) * 144 in Python."
+    },
+    {
+      "id": "quant_02",
+      "category": "quant_reasoning",
+      "ctx_tier": "standard_4k",
+      "max_tokens": 96,
+      "stop_sequences": [
+        "\n\n"
+      ],
+      "prompt": "A KV cache stores both K and V tensors for 32 layers. It uses 8 KV heads, head dimension 128, context length 8192 tokens, and 2 bytes per cached element (fp16). Compute total KV cache bytes using: 2 (K and V) * layers * kv_heads * head_dim * context * bytes_per_element. Output only the integer number of bytes with no separators or units.",
+      "grader": "exact_int",
+      "expected": 1073741824,
+      "verify_note": "Computed with the stated exact KV cache formula in Python."
+    },
+    {
+      "id": "quant_03",
+      "category": "quant_reasoning",
+      "ctx_tier": "standard_4k",
+      "max_tokens": 64,
+      "stop_sequences": [
+        "\n\n"
+      ],
+      "prompt": "Moving 8 GiB of model weights over a link at a sustained 64 GiB per second takes how many milliseconds? Use time_ms = (size_GiB / bandwidth_GiB_per_s) * 1000 and assume 1 GiB = 1024^3 bytes. Output only the integer number of milliseconds with no units.",
+      "grader": "exact_int",
+      "expected": 125,
+      "verify_note": "Computed as (8 / 64) * 1000 = 125 milliseconds in Python."
+    },
+    {
+      "id": "quant_04",
+      "category": "quant_reasoning",
+      "ctx_tier": "standard_4k",
+      "max_tokens": 64,
+      "stop_sequences": [
+        "\n\n"
+      ],
+      "prompt": "A packed record stores 12 unsigned 3-bit integers followed by a 4-byte header. Each record uses ceil(12 * 3 / 8) bytes of packed payload plus the 4-byte header. How many total bytes are needed for 250 records? Output only the integer number of bytes with no units.",
+      "grader": "exact_int",
+      "expected": 2250,
+      "verify_note": "Computed as 250 * (ceil(36/8) + 4) = 250 * 9 in Python."
+    },
+    {
+      "id": "quant_05",
+      "category": "quant_reasoning",
+      "ctx_tier": "standard_4k",
+      "max_tokens": 64,
+      "stop_sequences": [
+        "\n\n"
+      ],
+      "prompt": "An inference run generates 1250 output tokens in 25 seconds. Convert this to generation throughput in tokens per minute using tokens_per_minute = tokens / seconds * 60. Output only the integer number of tokens per minute with no units.",
+      "grader": "exact_int",
+      "expected": 3000,
+      "verify_note": "Computed as 1250 / 25 * 60 = 3000 tokens per minute in Python."
+    },
+    {
+      "id": "quant_06",
+      "category": "quant_reasoning",
+      "ctx_tier": "standard_4k",
+      "max_tokens": 96,
+      "stop_sequences": [
+        "\n\n"
+      ],
+      "prompt": "An attention KV cache has 40 layers, 4 KV heads, head dimension 64, fp16 values (2 bytes), and context length 16384 tokens. Both K and V are cached in blocks of 16 tokens. Compute total KV cache bytes as: (context / 16) * (2 * layers * kv_heads * head_dim * 16 * 2). Output only the integer number of bytes with no separators or units.",
+      "grader": "exact_int",
+      "expected": 671088640,
+      "verify_note": "Computed from the stated block formula with exact integer division and assertion in Python."
+    }
+  ]
+}

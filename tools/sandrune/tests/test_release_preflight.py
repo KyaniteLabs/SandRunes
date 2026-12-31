@@ -56,6 +56,7 @@ def _add_fixture_evidence(cell, *, cell_index: int = 0):
                         "compute_s": sec * 0.5,
                         "out_tokens": tok,
                         "gen_tps": tps,
+                        "output_sha256": "a" * 64,
                     })
         cell["raw_task_observations"] = raw_tasks
         return
@@ -328,6 +329,26 @@ class TestReleasePreflight(unittest.TestCase):
         self.assertIn("approved pre-run release plan", str(errors(data)))
         self.assertIn("unauthorized post-hoc waived_surfaces", str(errors(data, plan=base_plan)))
 
+        # Pre-run waiver missing approved_by fails closed.
+        bad_plan = json.loads(json.dumps(base_plan))
+        bad_plan["waived_surfaces"] = [{"tag": "cuda", "reason": "No CUDA hardware available for test"}]
+        self.assertIn("approved_by", str(errors(suite(), plan=bad_plan)))
+
+        # Diff-derived runtime surface without verified counters or approved waiver fails closed.
+        spoof = suite()
+        spoof["touched_paths"] = ["ggml/src/ggml-cuda/ggml-cuda.cu"]
+        self.assertIn("unverified diff surfaces", str(errors(spoof, plan=base_plan)))
+        ok_plan = json.loads(json.dumps(base_plan))
+        ok_plan["waived_surfaces"] = [{"tag": "cuda", "reason": "Verified separately on CUDA host", "approved_by": "operator"}]
+        self.assertNotIn("unverified diff surfaces", str(errors(spoof, plan=ok_plan)))
+
+        # Dict planned_holm_family_m drop/reduction vs pre-run plan fails closed.
+        dict_plan = json.loads(json.dumps(base_plan))
+        dict_plan["planned_holm_family_m"] = {"apple_m1:prior_release": 6, "rtx_2060:prior_release": 2}
+        dict_suite = suite()
+        dict_suite["planned_holm_family_m"] = {"apple_m1:prior_release": 6}
+        self.assertIn("planned_holm_family_m['rtx_2060:prior_release']", str(errors(dict_suite, plan=dict_plan)))
+
         # Missing/mismatched verified_build_commit, missing binary_sha256, duplicate binary_sha256 fail.
         data = suite()
         data["cells"][0]["arms"]["candidate"]["verified_build_commit"] = "deadbeef"
@@ -338,6 +359,45 @@ class TestReleasePreflight(unittest.TestCase):
         data = suite()
         data["cells"][0]["arms"]["prior_release"]["binary_sha256"] = data["cells"][0]["arms"]["candidate"]["binary_sha256"]
         self.assertIn("distinct across all 3 arms", str(errors(data, plan=base_plan)))
+
+    def test_non_circular_receipt_provenance_helper(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "T"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "t@example.invalid"], cwd=repo, check=True, capture_output=True)
+            (repo / "src").mkdir()
+            (repo / "src" / "a.cpp").write_text("int x = 1;\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "c_rel"], cwd=repo, check=True, capture_output=True)
+            c_rel = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+
+            (repo / "docs" / "sandrune" / "receipts").mkdir(parents=True)
+            (repo / "docs" / "sandrune" / "receipts" / "r.json").write_text("{}\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "c_rec"], cwd=repo, check=True, capture_output=True)
+            c_rec = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+
+            ok, _ = release_preflight._verify_receipt_provenance(repo, c_rec, c_rel, {})
+            self.assertTrue(ok)
+            tree_sha = release_preflight._tree_sha_excluding_receipts(repo, c_rel)
+            ok_tree, _ = release_preflight._verify_receipt_provenance(repo, c_rec, c_rel, {"candidate_source_tree_sha": tree_sha})
+            self.assertTrue(ok_tree)
+
+            (repo / "src" / "a.cpp").write_text("int x = 2;\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "dirty_src"], cwd=repo, check=True, capture_output=True)
+            c_bad = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+            bad_ok, bad_msg = release_preflight._verify_receipt_provenance(repo, c_bad, c_rel, {})
+            self.assertFalse(bad_ok)
+            self.assertIn("non-receipt paths", bad_msg)
+            bad_tree_ok, _ = release_preflight._verify_receipt_provenance(repo, c_bad, c_rel, {"candidate_source_tree_sha": tree_sha})
+            self.assertFalse(bad_tree_ok)
+            # Spoofed candidate_source_tree_sha matching HEAD (not candidate_sha) must fail.
+            bad_head_tree = release_preflight._tree_sha_excluding_receipts(repo, c_bad)
+            spoof_ok, spoof_msg = release_preflight._verify_receipt_provenance(repo, c_bad, c_rel, {"candidate_source_tree_sha": bad_head_tree})
+            self.assertFalse(spoof_ok)
+            self.assertIn("candidate", spoof_msg)
 
     def test_previous_stable_release_skips_draft_prerelease_and_retry_tag(self):
         rows = [dict(tag_name=tag, draft=draft, prerelease=pre, published_at=date)
@@ -489,6 +549,7 @@ class TestReleasePreflight(unittest.TestCase):
                 root = Path(td)
                 bare, clone, editor = root / "bare.git", root / "clone", root / "editor"
                 subprocess.run(["git", "init", "--bare", "-b", "main", str(bare)], check=True, capture_output=True)
+                subprocess.run(["git", "config", "receive.shallowUpdate", "true"], cwd=bare, check=True, capture_output=True)
                 subprocess.run(["git", "clone", "--shared", "--quiet", str(REPO_ROOT), str(clone)], check=True, capture_output=True)
 
                 def git(cwd, *args):
@@ -628,6 +689,27 @@ class TestReleasePreflight(unittest.TestCase):
                 checks = {c["name"]: c for c in json.loads(proc.stdout)["checks"]}
                 self.assertEqual(checks["release_evidence"]["status"], "FAIL")
                 self.assertIn("PR-503", checks["release_evidence"]["detail"])
+
+                # Bidirectional plan-to-suite binding rejects extra cells, claims, and Holm families.
+                base_suite = make_suite()
+                extra_cell_suite = json.loads(json.dumps(base_suite))
+                cloned_cell = json.loads(json.dumps(extra_cell_suite["cells"][0]))
+                cloned_cell["cell_id"] = "unexpected_post_hoc_cell"
+                extra_cell_suite["cells"].append(cloned_cell)
+                extra_cell_errs = release_preflight._publication_errors(extra_cell_suite, cand_sha, prior_sha, plan=initial_plan)
+                self.assertTrue(any("unexpected post-hoc suite cell" in e for e in extra_cell_errs), extra_cell_errs)
+
+                extra_claim_suite = json.loads(json.dumps(base_suite))
+                extra_claim_suite["claimed_changes"].append({"id": "post-hoc-claim", "required_tags": ["decode"]})
+                extra_claim_errs = release_preflight._publication_errors(extra_claim_suite, cand_sha, prior_sha, plan=initial_plan)
+                self.assertTrue(any("unexpected post-hoc claimed_changes" in e for e in extra_claim_errs), extra_claim_errs)
+
+                dict_plan = json.loads(json.dumps(initial_plan))
+                dict_plan["planned_holm_family_m"] = {"apple_m1:prior_release": 1}
+                extra_fam_suite = json.loads(json.dumps(base_suite))
+                extra_fam_suite["planned_holm_family_m"] = {"apple_m1:prior_release": 1, "extra_host:prior_release": 2}
+                extra_fam_errs = release_preflight._publication_errors(extra_fam_suite, cand_sha, prior_sha, plan=dict_plan)
+                self.assertTrue(any("unexpected post-hoc Holm family" in e for e in extra_fam_errs), extra_fam_errs)
         finally:
             httpd.shutdown()
             httpd.server_close()
