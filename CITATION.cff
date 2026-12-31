@@ -1,7 +1,7 @@
 cff-version: 1.2.0
 message: "If you use SandRunes in research, benchmarks, or derivative software, please cite it using this metadata."
 title: "SandRunes"
-version: "1.1.0"
+version: "1.0.1"
 type: software
 license: MIT
 repository-code: "https://github.com/KyaniteLabs/SandRunes"

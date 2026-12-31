@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 import json
 import math
+import os
 import platform
 from pathlib import Path
 import re
@@ -42,7 +44,10 @@ PERF_EVAL_RE = re.compile(
 PERF_TOTAL_RE = re.compile(
     r"(?:common_perf_print|llama_perf_context_print):\s+total time\s*=\s*([\d.]+)\s*ms\s*/\s*(\d+)\s*tokens"
 )
+BUILD_COMMIT_RE = re.compile(r"\bcommit\s+([0-9a-fA-F]{7,40})\b")
+TASK_SUITE_ID_DEFAULT = "builtin-arithmetic-smoke-v1"
 
+# Minimal deterministic solvability fallback only; does not establish general task quality.
 TASK_SPECS: list[tuple[str, int]] = [
     ('Compute 17 + 25.', 42),
     ('Compute 43 + 58.', 101),
@@ -145,14 +150,81 @@ def gguf_active_weight_bytes(path: Path) -> int:
     return total
 
 
+def append_jsonl(path: Path, record: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record, sort_keys=True) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+
+
+def write_json_atomic(path: Path, payload: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f".{path.name}.tmp.{os.getpid()}"
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+        raise
+
+
+def verify_binary_commit(binary: Path, expected_sha: str, cwd: Path) -> dict[str, str]:
+    if not binary.is_file():
+        raise RuntimeError(f"Missing binary: {binary}")
+    if not brg._is_sha(expected_sha):
+        raise RuntimeError(f"Invalid expected commit SHA: {expected_sha!r}")
+    proc = subprocess.run(
+        [str(binary), "--version"], cwd=cwd, input=b"", capture_output=True, timeout=30, check=False
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"{binary} --version failed rc={proc.returncode}")
+    combined = proc.stdout.decode(errors="replace") + "\n" + proc.stderr.decode(errors="replace")
+    match = BUILD_COMMIT_RE.search(combined)
+    if not match:
+        raise RuntimeError(f"{binary} --version did not report a build commit: {combined[-240:]!r}")
+    reported = match.group(1).lower()
+    if reported == "unknown" or not brg._shas_match(reported, expected_sha):
+        raise RuntimeError(f"{binary} build commit {reported!r} does not match expected {expected_sha!r}")
+    return {"verified_build_commit": reported, "binary_sha256": sha256_file(binary)}
+
+
+def load_tasks_file(path: Path) -> tuple[str, str, list[tuple[str, str]]]:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("tasks file must be a JSON object")
+    suite_id = str(data.get("task_suite_id") or "").strip()
+    if not suite_id:
+        raise ValueError("tasks file requires non-empty task_suite_id")
+    raw_tasks = data.get("tasks")
+    if not isinstance(raw_tasks, list) or not raw_tasks:
+        raise ValueError("tasks file requires a non-empty tasks list")
+    tasks: list[tuple[str, str]] = []
+    for idx, entry in enumerate(raw_tasks):
+        if not isinstance(entry, dict):
+            raise ValueError(f"tasks[{idx}] must be an object")
+        prompt = entry.get("prompt")
+        expected = entry.get("expected")
+        if not isinstance(prompt, str) or not prompt:
+            raise ValueError(f"tasks[{idx}].prompt must be a non-empty string")
+        if expected is None or not str(expected).strip():
+            raise ValueError(f"tasks[{idx}].expected must be non-empty")
+        tasks.append((prompt, str(expected).strip()))
+    return suite_id, sha256_file(path), tasks
+
+
 def task_prompt(expr: str, ans: int) -> tuple[str, int]:
     return (f"{FEWSHOT_PREFIX}Q: {expr} Give only the integer.\nA:", ans)
 
 
-def grade_output(stdout: str, prompt: str, expected: int) -> bool:
+def grade_output(stdout: str, prompt: str, expected: int | str) -> bool:
     tail = stdout.split(prompt, 1)[1] if prompt in stdout else stdout
     answer = tail.partition("Q:")[0].strip().removesuffix("[end of text]").strip()
-    return answer == str(expected)
+    return answer == str(expected).strip()
 
 
 def parse_perf(stderr: str) -> tuple[int, float, float]:
@@ -182,8 +254,21 @@ def external_load_clean() -> bool:
     proc = subprocess.run(["pgrep", "-fl", "llama-"], capture_output=True, text=True, check=False)
     if proc.returncode not in (0, 1):
         raise RuntimeError("Cannot verify competing llama processes")
-    lines = [ln for ln in proc.stdout.splitlines() if "pgrep" not in ln]
-    return len(lines) == 0
+    my_pid = str(os.getpid())
+    competing: list[str] = []
+    for raw_ln in proc.stdout.splitlines():
+        ln = raw_ln.strip()
+        if not ln:
+            continue
+        parts = ln.split(None, 1)
+        if parts[0] == my_pid:
+            continue
+        cmd = parts[1] if len(parts) > 1 else ""
+        exe = Path(cmd.split(None, 1)[0]).name if cmd else ""
+        if exe == "pgrep":
+            continue
+        competing.append(ln)
+    return len(competing) == 0
 
 
 def make_roofline(median_tps: float, active_bytes: float, pin_peak: float, stream_roof: float) -> dict[str, float]:
@@ -226,6 +311,8 @@ def build_suite(
     model_path_q4: str,
     model_path_q2: str,
     shas: dict[str, str],
+    claimed_changes: list[dict[str, Any]] | None = None,
+    waived_surfaces: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     cells: list[dict[str, Any]] = []
     for spec in cell_specs:
@@ -236,6 +323,15 @@ def build_suite(
             roof = {arm: make_roofline(statistics.median(pairs[arm][metric]), active, pin_peak_gbs, stream_roof_gbs) for arm in ARMS}
         else:
             roof = None
+        arm_meta_map = spec.get("arm_meta") or {}
+        arms_entry = {
+            arm: {
+                "sha": shas[arm],
+                "binary": f"bin/{arm}/{spec['binary_name']}",
+                **(arm_meta_map.get(arm) or {}),
+            }
+            for arm in ARMS
+        }
         cell: dict[str, Any] = {
             "cell_id": spec["cell_id"],
             "kind": "throughput",
@@ -250,7 +346,7 @@ def build_suite(
             "cli_flags": spec["tail_flags"],
             "iso_config": True,
             "args_by_arm": {arm: [f"bin/{arm}/{spec['binary_name']}", *spec["tail_flags"]] for arm in ARMS},
-            "arms": {arm: {"sha": shas[arm], "binary": f"bin/{arm}/{spec['binary_name']}"} for arm in ARMS},
+            "arms": arms_entry,
             "n_pairs": len(spec["pairs"]["candidate"]),
             "cold_launch_r1": True,
             "schedule": "ABCCBA",
@@ -270,6 +366,15 @@ def build_suite(
         ("tg_tps", True), ("sec_per_solved_task", False),
         ("solved_tasks_per_sec", True), ("tokens_per_solved_task", False),
     ]
+    t_arm_meta = tspec.get("arm_meta") or {}
+    t_arms_entry = {
+        arm: {
+            "sha": shas[arm],
+            "binary": f"bin/{arm}/llama-completion",
+            **(t_arm_meta.get(arm) or {}),
+        }
+        for arm in ARMS
+    }
     tcell: dict[str, Any] = {
         "cell_id": tspec["cell_id"],
         "kind": "task_arena",
@@ -284,7 +389,7 @@ def build_suite(
         "cli_flags": tspec["tail_flags_no_prompt"],
         "iso_config": True,
         "args_by_arm": {arm: [f"bin/{arm}/llama-completion", *tspec["tail_flags_no_prompt"], "-p", tspec["first_prompt"]] for arm in ARMS},
-        "arms": {arm: {"sha": shas[arm], "binary": f"bin/{arm}/llama-completion"} for arm in ARMS},
+        "arms": t_arms_entry,
         "n_pairs": len(tspec["pairs"]["candidate"]["tg_tps"]),
         "n_tasks": tspec["n_tasks"],
         "usable_ctx_tokens": tspec["usable_ctx_tokens"],
@@ -295,7 +400,7 @@ def build_suite(
         "schedule": "ABCCBA",
         "exercised_tags": tspec["exercised_tags"],
         "host_unconfounded": bool(tspec["host_unconfounded"]),
-        "task_prompts": [task_prompt(*row)[0] for row in TASK_SPECS],
+        "task_prompts": tspec.get("task_prompts", [task_prompt(*row)[0] for row in TASK_SPECS]),
         "pairs": tspec["pairs"],
         "raw_task_observations": tspec["raw_tasks"],
         "metric_definition": tspec["metric_definition"],
@@ -305,6 +410,10 @@ def build_suite(
             for m, hib in tmetric_names
         ],
     }
+    if tspec.get("task_suite_id"):
+        tcell["task_suite_id"] = tspec["task_suite_id"]
+    if tspec.get("task_suite_sha256"):
+        tcell["task_suite_sha256"] = tspec["task_suite_sha256"]
     tcell["roofline"] = {
         arm: make_roofline(statistics.median(tcell["pairs"][arm]["tg_tps"]), active_bytes_q4, pin_peak_gbs, stream_roof_gbs)
         for arm in ARMS
@@ -341,23 +450,18 @@ def build_suite(
         else:
             comp["verdict"] = "WIN" if better else "REGRESSION"
 
+    effective_claims = (
+        list(claimed_changes)
+        if claimed_changes is not None
+        else [{"id": "w8-q2k-arm-repack", "required_tags": ["q2_k_arm_repack"]}]
+    )
+    effective_waivers = list(waived_surfaces) if waived_surfaces is not None else []
     return {
         "schema": brg.SCHEMA,
         "suite_id": f"release-{shas['prior_release'][:12]}-to-{shas['candidate'][:12]}",
         "planned_holm_family_m": len(hyps),
-        "claimed_changes": [
-            {"id": "w8-q2k-arm-repack", "required_tags": ["q2_k_arm_repack"]},
-        ],
-        "waived_surfaces": [
-            {"tag": "vulkan", "reason": "Not measured on Apple Metal host; requires separate Vulkan receipt"},
-            {"tag": "cuda", "reason": "Not measured on Apple Metal host; requires separate CUDA receipt"},
-            {"tag": "cpu_x86", "reason": "Not measured on ARM64 host; requires x86 CPU receipt"},
-            {"tag": "moe_cache_fit", "reason": "Dense Qwen3.5-4B benchmark does not exercise MoE cache fit"},
-            {"tag": "speculative", "reason": "Speculative decoding disabled in iso-config flags for this suite"},
-            {"tag": "fitq2", "reason": "FITQ2 kernels not exercised by Q4_K_M or Q2_K benchmark cells"},
-            {"tag": "grammar_schema", "reason": "Unconstrained greedy tasks do not exercise grammar schema paths"},
-            {"tag": "geom_kv", "reason": "M3 geometric KV simulation modules not used in inference run"},
-        ],
+        "claimed_changes": effective_claims,
+        "waived_surfaces": effective_waivers,
         "summary": {
             "iso_passing_speedup": {"cell_ids": [c["cell_id"] for c in cells if c.get("stratum") != "correctness_rescue"]},
         },
@@ -368,7 +472,9 @@ def build_suite(
 def run_bench_cell(
     *, cell_id: str, task: str, metric: str, model: Path, model_rel: str, quant: str,
     ngl: int, n_prompt: int, n_gen: int, extra_tags: list[str], binary_name: str,
-    bins: dict[str, Path], cwd: Path,
+    bins: dict[str, Path], cwd: Path, n_pairs: int = 12,
+    runs_log: Path | None = None, arm_shas: dict[str, str] | None = None,
+    arm_meta: dict[str, dict[str, str]] | None = None,
 ) -> dict[str, Any]:
     tail = ["-m", model_rel, "-ngl", str(ngl), "-fa", "1", "-r", "1", "-p", str(n_prompt), "-n", str(n_gen), "-o", "json"]
     measure_repack = quant == "Q2_K" and ngl == 0
@@ -381,12 +487,14 @@ def run_bench_cell(
     pairs = {arm: [] for arm in ARMS}
     raw_obs: list[dict[str, Any]] = []
     repacked: list[int] = []
+    observed_ctx: int | None = None
     clean = True
-    for pair_idx in range(12):
+    for pair_idx in range(n_pairs):
         pair_vals: dict[str, list[float]] = {arm: [] for arm in ARMS}
         candidate_counts: list[int] = []
         for arm in ABCCBA:
-            if not external_load_clean():
+            obs_clean = external_load_clean()
+            if not obs_clean:
                 clean = False
             argv = [str(bins[arm] / "llama-bench"), *argv_tail]
             out, err, wall = run_proc(argv, cwd, timeout_s=600)
@@ -394,13 +502,38 @@ def run_bench_cell(
             matched = [r for r in rows if int(r["n_gen"]) == n_gen and int(r["n_prompt"]) == n_prompt and float(r["avg_ts"]) > 0]
             if not matched:
                 raise RuntimeError(f"llama-bench produced no matching rows in {cell_id} pair {pair_idx}: {out[:300]}")
+            row_commits: set[str] = set()
+            row_records: list[dict[str, Any]] = []
             for r in matched:
                 if int(r.get("n_gpu_layers", -1)) != ngl:
                     raise RuntimeError(f"n_gpu_layers {r.get('n_gpu_layers')} != expected {ngl} in {cell_id}")
+                n_depth = int(r.get("n_depth", 0))
+                row_ctx = int(r["n_prompt"]) + int(r["n_gen"]) + n_depth
+                if row_ctx <= 0:
+                    raise RuntimeError(f"Non-positive observed ctx {row_ctx} in {cell_id}")
+                if observed_ctx is None:
+                    observed_ctx = row_ctx
+                elif row_ctx != observed_ctx:
+                    raise RuntimeError(f"Inconsistent observed ctx {row_ctx} != {observed_ctx} in {cell_id}")
+                if "build_commit" in r and r["build_commit"] is not None:
+                    rc = str(r["build_commit"]).strip().lower()
+                    if not brg._is_sha(rc):
+                        raise RuntimeError(f"Invalid build_commit {r['build_commit']!r} in {cell_id} {arm}")
+                    if arm_shas and arm in arm_shas and not brg._shas_match(rc, arm_shas[arm]):
+                        raise RuntimeError(f"build_commit {rc!r} != expected {arm_shas[arm]!r} in {cell_id} {arm}")
+                    row_commits.add(rc)
+                row_records.append({
+                    "avg_ts": r["avg_ts"],
+                    "n_gen": r["n_gen"],
+                    "n_prompt": r["n_prompt"],
+                    "n_depth": n_depth,
+                })
+            if len(row_commits) > 1:
+                raise RuntimeError(f"Conflicting build_commit values {sorted(row_commits)} in {cell_id} {arm}")
             pair_vals[arm].extend(float(r["avg_ts"]) for r in matched)
-            obs = {"pair": pair_idx, "arm": arm, "wall_s": wall, "rows": [
-                {"avg_ts": r["avg_ts"], "n_gen": r["n_gen"], "n_prompt": r["n_prompt"]} for r in matched
-            ]}
+            obs: dict[str, Any] = {"pair": pair_idx, "arm": arm, "wall_s": wall, "rows": row_records}
+            if row_commits:
+                obs["build_commit"] = next(iter(row_commits))
             if measure_repack:
                 count = len(re.findall(r"\brepack: repack tensor \S+ with q2_K_8x[48]\s*$", err, re.M))
                 obs["runtime_counters"] = {"q2_k_arm_repack": count}
@@ -409,67 +542,103 @@ def run_bench_cell(
                         raise RuntimeError(f"{cell_id} pair {pair_idx}: no ARM Q2_K tensor repack observed")
                     candidate_counts.append(count)
             raw_obs.append(obs)
+            if runs_log is not None:
+                append_jsonl(runs_log, {
+                    "ts_utc": datetime.now(timezone.utc).isoformat(),
+                    "cell_id": cell_id,
+                    "host_clean": obs_clean,
+                    **obs,
+                })
         for arm in ARMS:
             pairs[arm].append(statistics.median(pair_vals[arm]))
         if measure_repack:
             repacked.append(min(candidate_counts))
-    return {
+    if observed_ctx is None:
+        raise RuntimeError(f"No observed context recorded for {cell_id}")
+    result: dict[str, Any] = {
         "cell_id": cell_id, "task": task, "metric": metric, "pairs": pairs,
         "exercised_tags": extra_tags + (["metal"] if ngl > 0 else ["cpu_arm"]) + (["q2_k_arm_repack"] if repacked else []),
         "platform": "apple_m1", "backend": "Metal" if ngl > 0 else "CPU",
-        "model_path": model_rel, "quant": quant, "ctx": 8192,
+        "model_path": model_rel, "quant": quant, "ctx": observed_ctx,
         "tail_flags": tail, "binary_name": binary_name,
         "host_unconfounded": clean, "raw_observations": raw_obs,
         "runtime_counter_proof": {"q2_k_arm_repack": repacked} if repacked else {},
     }
+    if arm_meta is not None:
+        result["arm_meta"] = arm_meta
+    return result
 
 
 def run_task_cell(
     *, model: Path, bins: dict[str, Path], cwd: Path, ngl: int = 0,
+    tasks: list[tuple[str, str]] | None = None,
+    runs_log: Path | None = None,
+    arm_meta: dict[str, dict[str, str]] | None = None,
+    task_suite_id: str = TASK_SUITE_ID_DEFAULT,
+    task_suite_sha256: str = "",
 ) -> dict[str, Any]:
+    active_tasks: list[tuple[str, str]] = (
+        tasks
+        if tasks is not None
+        else [(task_prompt(expr, ans)[0], str(ans)) for expr, ans in TASK_SPECS]
+    )
     rest = task_rest_flags(ngl)
     base_tail = ["-m", str(model), *rest]
-    for spec_row in TASK_SPECS:
-        prompt, expected = task_prompt(*spec_row)
+    for prompt, expected in active_tasks:
         for arm in ARMS:
             out, err, _wall = run_proc([str(bins[arm] / "llama-completion"), *base_tail, "-p", prompt], cwd, timeout_s=300)
             parse_perf(err)
             if not grade_output(out, prompt, expected):
                 raise RuntimeError(f"Untimed symmetric pilot failed on {arm} for task {expected}: tail={out[-120:]!r}")
 
+    backend = "Metal" if ngl > 0 else "CPU"
+    cell_id = f"apple_m1_{backend.lower()}_task_arena"
     pairs: dict[str, dict[str, list[float]]] = {arm: {m: [] for m in ("tg_tps", "sec_per_solved_task", "solved_tasks_per_sec", "tokens_per_solved_task")} for arm in ARMS}
     clean = True
     raw_tasks: list[dict[str, Any]] = []
     pass_counts = {arm: 0 for arm in ARMS}
-    for pair_idx, spec_row in enumerate(TASK_SPECS):
-        prompt, expected = task_prompt(*spec_row)
+    for pair_idx, (prompt, expected) in enumerate(active_tasks):
         runs_by_arm: dict[str, list[dict[str, Any]]] = {arm: [] for arm in ARMS}
         for arm in ABCCBA:
-            if not external_load_clean():
+            obs_clean = external_load_clean()
+            if not obs_clean:
                 clean = False
             out, err, wall = run_proc([str(bins[arm] / "llama-completion"), *base_tail, "-p", prompt], cwd, timeout_s=300)
             ntok, gen_tps, compute_s = parse_perf(err)
             ok = grade_output(out, prompt, expected)
             rec = {"ok": ok, "wall_s": wall, "compute_s": compute_s, "out_tokens": ntok, "gen_tps": gen_tps}
             runs_by_arm[arm].append(rec)
-            raw_tasks.append({"pair": pair_idx, "arm": arm, **rec})
+            task_obs = {"pair": pair_idx, "arm": arm, **rec}
+            raw_tasks.append(task_obs)
+            if runs_log is not None:
+                append_jsonl(runs_log, {
+                    "ts_utc": datetime.now(timezone.utc).isoformat(),
+                    "cell_id": cell_id,
+                    "host_clean": obs_clean,
+                    **task_obs,
+                })
         for arm in ARMS:
             summary = summarize_task_pair(runs_by_arm[arm])
             for m, v in summary.items():
                 pairs[arm][m].append(v)
             if all(r["ok"] for r in runs_by_arm[arm]):
                 pass_counts[arm] += 1
-    tail_with_model = ["-m", "models/qwen35-4b-q4_k_m.gguf", *rest]
-    backend = "Metal" if ngl > 0 else "CPU"
-    return {
-        "cell_id": f"apple_m1_{backend.lower()}_task_arena", "platform": "apple_m1", "backend": backend,
-        "ctx": 4096, "usable_ctx_tokens": 4096, "n_tasks": len(TASK_SPECS),
+    tail_with_model = ["-m", f"models/{model.name}", *rest]
+    result: dict[str, Any] = {
+        "cell_id": cell_id, "platform": "apple_m1", "backend": backend,
+        "ctx": 4096, "usable_ctx_tokens": 4096, "n_tasks": len(active_tasks),
         "baseline_passed": pass_counts["prior_release"], "candidate_passed": pass_counts["candidate"],
         "exercised_tags": (["metal"] if ngl > 0 else ["cpu_arm"]) + ["task_arena"], "host_unconfounded": clean,
         "pairs": pairs, "raw_tasks": raw_tasks,
+        "task_prompts": [p for p, _ in active_tasks],
+        "task_suite_id": task_suite_id,
+        "task_suite_sha256": task_suite_sha256,
         "metric_definition": "sec_per_solved_task = total elapsed wall time of both attempts divided by successful attempts",
-        "tail_flags_no_prompt": tail_with_model, "first_prompt": task_prompt(*TASK_SPECS[0])[0],
+        "tail_flags_no_prompt": tail_with_model, "first_prompt": active_tasks[0][0],
     }
+    if arm_meta is not None:
+        result["arm_meta"] = arm_meta
+    return result
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -484,6 +653,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--candidate-sha", required=True)
     ap.add_argument("--task-ngl", type=int, default=0)
     ap.add_argument("--git-repo", type=Path, default=None, help="Git repo with prior and candidate commits for diff-surface check")
+    ap.add_argument("--plan", type=Path, default=None, help="Approved pre-run release plan JSON (validated before running)")
+    ap.add_argument("--tasks-file", type=Path, default=None, help="JSON file with task_suite_id and tasks [{prompt, expected}]")
+    ap.add_argument("--smoke", action="store_true", help="Run 1 pair per cell and 1 task to verify pipeline persistence end-to-end")
     ap.add_argument("--pin-peak-gbs", type=float, default=68.25)
     ap.add_argument("--stream-roof-gbs", type=float, default=52.0)
     ap.add_argument("--out", type=Path, required=True)
@@ -501,12 +673,42 @@ def main(argv: list[str] | None = None) -> int:
             ap.error(f"Missing model file: {p}")
     args.raw_dir.mkdir(parents=True, exist_ok=True)
 
+    plan: dict[str, Any] | None = None
+    if args.plan is not None:
+        plan = json.loads(args.plan.read_text(encoding="utf-8"))
+        plan_res = brg.validate_suite(plan, mode="release", plan_only=True, git_repo=args.git_repo)
+        if not plan_res["ok"]:
+            raise RuntimeError(f"Pre-run plan failed validation: {plan_res['errors']}")
+
+    task_suite_id = TASK_SUITE_ID_DEFAULT
+    task_suite_sha256 = ""
+    tasks_override: list[tuple[str, str]] | None = None
+    if args.tasks_file is not None:
+        task_suite_id, task_suite_sha256, tasks_override = load_tasks_file(args.tasks_file)
+
+    # Verify every binary reports the expected commit and has a distinct digest before spending run time.
+    metal_meta: dict[str, dict[str, str]] = {}
+    cpu_meta: dict[str, dict[str, str]] = {}
+    cli_meta: dict[str, dict[str, str]] = {}
+    for label, bin_map, bname, target_meta in (
+        ("bench-bin-dir", bench_bins, "llama-bench", metal_meta),
+        ("cpu-bench-bin-dir", cpu_bench_bins, "llama-bench", cpu_meta),
+        ("cli-bin-dir", cli_bins, "llama-completion", cli_meta),
+    ):
+        for arm in ARMS:
+            target_meta[arm] = verify_binary_commit(bin_map[arm] / bname, shas[arm], args.raw_dir)
+        digests = [target_meta[arm]["binary_sha256"] for arm in ARMS]
+        if len(set(digests)) != len(ARMS):
+            raise RuntimeError(f"{label}: expected 3 distinct binary_sha256 digests across arms")
+
     active_q4 = float(gguf_active_weight_bytes(args.model_q4))
     active_q2 = float(gguf_active_weight_bytes(args.model_q2))
     sha_q4 = sha256_file(args.model_q4)
     sha_q2 = sha256_file(args.model_q2)
     q4_rel = f"models/{args.model_q4.name}"
     q2_rel = f"models/{args.model_q2.name}"
+    runs_log = args.raw_dir / "runs.jsonl"
+    n_pairs = 1 if args.smoke else 12
 
     cell_defs = [
         ("apple_m1_metal_q4km_tg64", "tg64", "tg64_tps", args.model_q4, q4_rel, "Q4_K_M", 99, 0, 64, ["decode"], "llama-bench"),
@@ -515,14 +717,34 @@ def main(argv: list[str] | None = None) -> int:
     ]
     cell_specs = []
     for cell_id, task, metric, mp, mrel, quant, ngl, npr, ngen, tags, bname in cell_defs:
-        print(f"[release-rigor] running {cell_id} (12 ABCCBA pairs = 72 cold runs)", flush=True)
-        spec = run_bench_cell(cell_id=cell_id, task=task, metric=metric, model=mp, model_rel=mrel, quant=quant,
-                              ngl=ngl, n_prompt=npr, n_gen=ngen, extra_tags=tags, binary_name=bname,
-                              bins=(bench_bins if ngl > 0 else cpu_bench_bins), cwd=args.raw_dir)
+        print(f"[release-rigor] running {cell_id} ({n_pairs} ABCCBA pair(s) = {n_pairs * 6} cold runs)", flush=True)
+        spec = run_bench_cell(
+            cell_id=cell_id, task=task, metric=metric, model=mp, model_rel=mrel, quant=quant,
+            ngl=ngl, n_prompt=npr, n_gen=ngen, extra_tags=tags, binary_name=bname,
+            bins=(bench_bins if ngl > 0 else cpu_bench_bins), cwd=args.raw_dir,
+            n_pairs=n_pairs, runs_log=runs_log, arm_shas=shas,
+            arm_meta=(metal_meta if ngl > 0 else cpu_meta),
+        )
+        write_json_atomic(args.raw_dir / f"{spec['cell_id']}.cell.json", spec)
         cell_specs.append(spec)
 
-    print("[release-rigor] running symmetric untimed pilot + 12-pair task arena", flush=True)
-    tcell = run_task_cell(model=args.model_q4, bins=cli_bins, cwd=args.raw_dir, ngl=args.task_ngl)
+    if args.smoke:
+        source_tasks = (
+            tasks_override
+            if tasks_override is not None
+            else [(task_prompt(expr, ans)[0], str(ans)) for expr, ans in TASK_SPECS]
+        )
+        selected_tasks: list[tuple[str, str]] | None = source_tasks[:1]
+    else:
+        selected_tasks = tasks_override
+
+    print(f"[release-rigor] running symmetric untimed pilot + {'1-pair smoke' if args.smoke else '12-pair'} task arena", flush=True)
+    tcell = run_task_cell(
+        model=args.model_q4, bins=cli_bins, cwd=args.raw_dir, ngl=args.task_ngl,
+        tasks=selected_tasks, runs_log=runs_log, arm_meta=cli_meta,
+        task_suite_id=task_suite_id, task_suite_sha256=task_suite_sha256,
+    )
+    write_json_atomic(args.raw_dir / f"{tcell['cell_id']}.cell.json", tcell)
 
     suite = build_suite(
         cell_specs=cell_specs, task_cell_spec=tcell,
@@ -530,7 +752,11 @@ def main(argv: list[str] | None = None) -> int:
         pin_peak_gbs=args.pin_peak_gbs, stream_roof_gbs=args.stream_roof_gbs,
         model_sha_q4=sha_q4, model_sha_q2=sha_q2,
         model_path_q4=q4_rel, model_path_q2=q2_rel, shas=shas,
+        claimed_changes=plan.get("claimed_changes") if plan is not None else None,
+        waived_surfaces=plan.get("waived_surfaces") if plan is not None else None,
     )
+    if args.smoke:
+        suite["smoke_run"] = True
     if args.git_repo is not None:
         diff_out = subprocess.check_output(
             ["git", "diff", "--name-only", f"{args.prior_sha}..{args.candidate_sha}"],
@@ -538,17 +764,32 @@ def main(argv: list[str] | None = None) -> int:
         )
         suite["touched_paths"] = [p for p in diff_out.splitlines() if p.strip()]
     res = brg.validate_suite(suite, mode="release", git_repo=args.git_repo)
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text(json.dumps(suite, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    summary = {
-        "rigor_ok": res["ok"], "n_cells": res["n_cells"], "codes": res["codes"], "errors": res["errors"],
+    pub_errors: list[str] = []
+    if plan is not None and not args.smoke and res["ok"]:
+        pkg_dir = str(_THIS_DIR / "packaging")
+        if pkg_dir not in sys.path:
+            sys.path.insert(0, pkg_dir)
+        import release_preflight as rp  # noqa: E402
+        pub_errors = rp._publication_errors(suite, args.candidate_sha, args.prior_sha, plan=plan)
+    write_json_atomic(args.out, suite)
+    summary: dict[str, Any] = {
+        "rigor_ok": res["ok"],
+        "pub_ok": not pub_errors,
+        "pub_errors": pub_errors,
+        "n_cells": res["n_cells"],
+        "codes": res["codes"],
+        "errors": res["errors"],
         "task_pass": {c["cell_id"]: (c.get("baseline_passed"), c.get("candidate_passed")) for c in suite["cells"] if c["kind"] == "task_arena"},
         "host_unconfounded": {c["cell_id"]: c["host_unconfounded"] for c in suite["cells"]},
         "verdicts": [f"{c['cell_id']}:{cmp['metric']}:{cmp['verdict']}" for c in suite["cells"] for cmp in c["comparisons"] if cmp["baseline_arm"] == "prior_release"],
     }
-    args.out.with_suffix(".report.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    if args.smoke:
+        summary["smoke_ok"] = True
+    write_json_atomic(args.out.with_suffix(".report.json"), summary)
     print(json.dumps(summary, indent=2), flush=True)
-    return 0 if res["ok"] else 1
+    if args.smoke:
+        return 0
+    return 0 if (res["ok"] and not pub_errors) else 1
 
 
 if __name__ == "__main__":

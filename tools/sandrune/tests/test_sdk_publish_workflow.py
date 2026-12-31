@@ -114,12 +114,22 @@ class TestSdkPublishWorkflow(unittest.TestCase):
 
     @unittest.skipIf(yaml is None, "PyYAML not installed")
     def test_oidc_provenance_and_unconfigured_warnings(self) -> None:
-        _raw, wf = _load_workflow()
+        raw, wf = _load_workflow()
+        self.assertNotIn("SANDRUNES_PYPI_ENABLED", raw)
 
         npm_steps = wf["jobs"]["publish-npm"]["steps"]
-        npm_pub_steps = [s for s in npm_steps if "publish --provenance" in str(s.get("run", ""))]
-        self.assertEqual(len(npm_pub_steps), 1)
-        npm_pub = npm_pub_steps[0]
+        npm_gate_idx = [
+            i for i, s in enumerate(npm_steps)
+            if "release_preflight.py --tag \"$TAG\" --publish" in str(s.get("run", ""))
+        ]
+        self.assertEqual(len(npm_gate_idx), 1)
+        npm_gate = npm_steps[npm_gate_idx[0]]
+        self.assertIn("steps.identity.outputs.publish == 'true'", str(npm_gate.get("if", "")))
+        self.assertIn("vars.SANDRUNES_NPM_ENABLED == 'true'", str(npm_gate.get("if", "")))
+        npm_pub_idx = [i for i, s in enumerate(npm_steps) if "publish --provenance" in str(s.get("run", ""))]
+        self.assertEqual(len(npm_pub_idx), 1)
+        self.assertLess(npm_gate_idx[0], npm_pub_idx[0])
+        npm_pub = npm_steps[npm_pub_idx[0]]
         self.assertIn("vars.SANDRUNES_NPM_ENABLED == 'true'", str(npm_pub.get("if", "")))
         self.assertIn("--access public", str(npm_pub.get("run", "")))
         self.assertNotIn("NPM_TOKEN", json.dumps(wf))
@@ -131,11 +141,23 @@ class TestSdkPublishWorkflow(unittest.TestCase):
         self.assertIn("GITHUB_STEP_SUMMARY", str(npm_warn[0].get("run", "")))
 
         pypi_steps = wf["jobs"]["publish-pypi"]["steps"]
-        pypi_pub = [s for s in pypi_steps if str(s.get("uses", "")).startswith("pypa/gh-action-pypi-publish@")]
-        self.assertEqual(len(pypi_pub), 1)
-        self.assertIn("vars.SANDRUNES_PYPI_ENABLED == 'true'", str(pypi_pub[0].get("if", "")))
+        pypi_gate_idx = [
+            i for i, s in enumerate(pypi_steps)
+            if "release_preflight.py --tag \"$TAG\" --publish" in str(s.get("run", ""))
+        ]
+        self.assertEqual(len(pypi_gate_idx), 1)
+        pypi_gate = pypi_steps[pypi_gate_idx[0]]
+        self.assertIn("steps.identity.outputs.publish == 'true'", str(pypi_gate.get("if", "")))
+        self.assertIn("vars.SANDRUNES_SDK_PYPI_ENABLED == 'true'", str(pypi_gate.get("if", "")))
+        pypi_pub_idx = [
+            i for i, s in enumerate(pypi_steps)
+            if str(s.get("uses", "")).startswith("pypa/gh-action-pypi-publish@")
+        ]
+        self.assertEqual(len(pypi_pub_idx), 1)
+        self.assertLess(pypi_gate_idx[0], pypi_pub_idx[0])
+        self.assertIn("vars.SANDRUNES_SDK_PYPI_ENABLED == 'true'", str(pypi_steps[pypi_pub_idx[0]].get("if", "")))
 
-        pypi_warn = [s for s in pypi_steps if "SANDRUNES_PYPI_ENABLED != 'true'" in str(s.get("if", ""))]
+        pypi_warn = [s for s in pypi_steps if "SANDRUNES_SDK_PYPI_ENABLED != 'true'" in str(s.get("if", ""))]
         self.assertEqual(len(pypi_warn), 1)
         self.assertIn("::warning::", str(pypi_warn[0].get("run", "")))
         self.assertIn("GITHUB_STEP_SUMMARY", str(pypi_warn[0].get("run", "")))

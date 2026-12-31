@@ -1,6 +1,6 @@
 # SandRunes Engineering Docs Hub: Cross-Vendor Vulkan, Evolve & Bare-Metal AI Inference
 
-Canonical documentation, driver RFC patches, `SandRunes-Evolve` kernel search, multi-platform & bare-metal guides, formal verification suites, and CLI/TUI control-plane references for **SandRunes** (`KyaniteLabs/SandRunes`, `v1.1.0`) across Apple Silicon (`M1`-`M4` Linux Honeykrisp & macOS Metal/MoltenVK/KosmicKrisp), NVIDIA Turing+ & Jetson Orin `sm_87`, AMD RDNA2 (`RADV`), Intel UHD Gen9 (`ANV`), Windows, Android NDK, iOS/iPadOS, and OS-less Bare-Metal UEFI (`x86-64` & `ARM64` SMP).
+Canonical documentation, driver RFC patches, `SandRunes-Evolve` kernel search, multi-platform & bare-metal guides, formal verification suites, and CLI/TUI control-plane references for **SandRunes** (`KyaniteLabs/SandRunes`, `v1.0.1`) across Apple Silicon (`M1`-`M4` Linux Honeykrisp & macOS Metal/MoltenVK/KosmicKrisp), NVIDIA Turing+ & Jetson Orin `sm_87`, AMD RDNA2 (`RADV`), Intel UHD Gen9 (`ANV`), Windows, Android NDK, iOS/iPadOS, and OS-less Bare-Metal UEFI (`x86-64` & `ARM64` SMP).
 
 > **Agent-First Manifest:** See [`docs/sandrune/llms.txt`](llms.txt) or the repo-root [`llms.txt`](../../llms.txt) for an `llmstxt.org`-formatted map of SandRunes documents, patches, verifiers, and recipes.
 

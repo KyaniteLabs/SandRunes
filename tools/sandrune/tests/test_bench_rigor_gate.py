@@ -892,6 +892,64 @@ class TestBenchRigorGate(unittest.TestCase):
             self.assertEqual(rc_bad, 1)
             self.assertIn("UNDERPOWERED_PAIRS", buf.getvalue())
 
+    def test_release_requires_both_baseline_comparisons_per_metric(self) -> None:
+        for drop_arm in ("prior_release", "upstream_stock"):
+            with self.subTest(drop_arm=drop_arm):
+                s = _make_clean_suite()
+                cell = _cell(s, TG_CELL)
+                cell["comparisons"] = [c for c in cell["comparisons"] if c["baseline_arm"] != drop_arm]
+                _finalize(s)
+                res = self._assert_fails(s, "STAT_MISMATCH_OR_OVERCLAIM", mode="release")
+                self.assertTrue(any(f"missing baseline_arm {drop_arm}" in e for e in res["errors"]), res["errors"])
+
+    def test_raw_task_and_throughput_observations_reconcile(self) -> None:
+        s = _make_clean_suite()
+        task = _cell(s, TASK_CELL)
+        raw_tasks = []
+        for arm in ALL_ARMS:
+            ap = task["pairs"][arm]
+            for p in range(N_PAIRS):
+                sec = float(ap["sec_per_solved_task"][p])
+                tok = int(round(float(ap["tokens_per_solved_task"][p])))
+                ap["tokens_per_solved_task"][p] = float(tok)
+                for _attempt in range(2):
+                    raw_tasks.append({
+                        "arm": arm, "pair": p, "ok": True,
+                        "wall_s": sec, "compute_s": sec * 0.5,
+                        "out_tokens": tok, "gen_tps": float(ap["tg_tps"][p]),
+                    })
+        task["raw_task_observations"] = raw_tasks
+
+        tg = _cell(s, TG_CELL)
+        tg["raw_pair_observations"] = [
+            {
+                "arm": arm, "pair": p, "wall_s": 1.0,
+                "build_commit": tg["arms"][arm]["sha"],
+                "rows": [{"avg_ts": tg["pairs"][arm]["tg64_tps"][p], "n_gen": 64, "n_prompt": 0, "n_depth": 0}],
+            }
+            for arm in ALL_ARMS for p in range(N_PAIRS) for _run in range(2)
+        ]
+        _finalize(s)
+        ok_res = brg.validate_suite(s, mode="release")
+        self.assertTrue(ok_res["ok"], ok_res["errors"])
+
+        # Contradictory task summary fails TASK_ARENA_CONTRACT.
+        bad_pass = copy.deepcopy(s)
+        for rec in _cell(bad_pass, TASK_CELL)["raw_task_observations"]:
+            if rec["arm"] == "candidate":
+                rec["ok"] = False
+        self._assert_fails(bad_pass, "TASK_ARENA_CONTRACT", mode="release")
+
+        # Tampered task latency vs raw_task_observations fails STAT_MISMATCH_OR_OVERCLAIM.
+        bad_lat = copy.deepcopy(s)
+        _cell(bad_lat, TASK_CELL)["pairs"]["candidate"]["sec_per_solved_task"][0] += 10.0
+        self._assert_fails(bad_lat, "STAT_MISMATCH_OR_OVERCLAIM", mode="release")
+
+        # Tampered throughput raw_pair_observations fails STAT_MISMATCH_OR_OVERCLAIM.
+        bad_tp = copy.deepcopy(s)
+        _cell(bad_tp, TG_CELL)["raw_pair_observations"][0]["rows"][0]["avg_ts"] += 5.0
+        self._assert_fails(bad_tp, "STAT_MISMATCH_OR_OVERCLAIM", mode="release")
+
 
 class TestBenchRigorGateHelpers(unittest.TestCase):
     def test_paired_bootstrap_ci_is_deterministic_and_seed_sensitive(self) -> None:

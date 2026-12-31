@@ -25,4 +25,4 @@ sandrunes-bootstrap --backend cuda
 sandrunes-bootstrap manifest --version v1.0.0
 ```
 
-`sandrunes-bootstrap` defaults to `v1.0.0`, verifies downloaded archives against a pinned SHA-256 digest when available, an explicit 64-hex `--sha256` override, or the release `SHA256SUMS.txt` fail-closed for unpinned tags, rejects path traversal and escaping symlinks/hardlinks, and installs atomically into `~/.cache/sandrunes/runtime/<version>/<target>/`.
+`sandrunes-bootstrap` defaults to the newest stable runtime with pinned checksums for every supported platform, verifies downloaded archives against a pinned SHA-256 digest when available, an explicit 64-hex `--sha256` override, or the release `SHA256SUMS.txt` fail-closed for unpinned tags, rejects path traversal and escaping symlinks/hardlinks, and installs atomically into `~/.cache/sandrunes/runtime/<version>/<target>/`.

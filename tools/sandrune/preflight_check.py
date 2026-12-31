@@ -1518,6 +1518,10 @@ DIFF_SCOPED_TEST_RULES: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
         ),
         ("tools.sandrune.tests.test_shift_left_gates",),
     ),
+    (
+        (".github/workflows/sandrune-sdk-publish.yml", "sdk/"),
+        ("tools.sandrune.tests.test_sdk_publish_workflow",),
+    ),
 )
 
 _POSIX_ONLY_INCLUDE_RE = re.compile(

@@ -20,14 +20,105 @@ import prepare_release_notes  # noqa: E402
 import release_preflight  # noqa: E402
 
 
-def _add_fixture_evidence(cell):
+def _add_fixture_evidence(cell, *, cell_index: int = 0):
+    import hashlib
     cell["host_unconfounded"] = True
+    n_pairs = cell["n_pairs"]
+    for aidx, arm in enumerate(("upstream_stock", "prior_release", "candidate")):
+        cell["arms"][arm]["verified_build_commit"] = cell["arms"][arm]["sha"]
+        cell["arms"][arm]["binary_sha256"] = hashlib.sha256(
+            f"{cell.get('cell_id', cell_index)}:{arm}".encode("utf-8")
+        ).hexdigest()
+    if cell.get("kind") == "task_arena":
+        raw_tasks = []
+        for arm in ("upstream_stock", "prior_release", "candidate"):
+            arm_pairs = cell["pairs"][arm]
+            passed_target = (
+                cell["baseline_passed"] if arm == "prior_release"
+                else cell["candidate_passed"] if arm == "candidate"
+                else n_pairs
+            )
+            for p in range(n_pairs):
+                sec = float(arm_pairs["sec_per_solved_task"][p]) if "sec_per_solved_task" in arm_pairs else 2.0
+                if "tokens_per_solved_task" in arm_pairs:
+                    tok = int(round(float(arm_pairs["tokens_per_solved_task"][p])))
+                    arm_pairs["tokens_per_solved_task"][p] = float(tok)
+                else:
+                    tok = 10
+                tps = float(arm_pairs["tg_tps"][p])
+                ok = p < passed_target
+                for _attempt in range(2):
+                    raw_tasks.append({
+                        "arm": arm,
+                        "pair": p,
+                        "ok": ok,
+                        "wall_s": sec,
+                        "compute_s": sec * 0.5,
+                        "out_tokens": tok,
+                        "gen_tps": tps,
+                    })
+        cell["raw_task_observations"] = raw_tasks
+        return
     counters = {t: 1 for t in cell["exercised_tags"]}
-    cell["runtime_counter_proof"] = {t: [1] * cell["n_pairs"] for t in counters}
-    cell["raw_pair_observations"] = [
-        {"arm": "candidate", "pair": pair, "runtime_counters": counters.copy()}
-        for pair in range(cell["n_pairs"]) for _ in range(2)
-    ]
+    cell["runtime_counter_proof"] = {t: [1] * n_pairs for t in counters}
+    metric = next(iter(cell["pairs"]["candidate"]))
+    raw_obs = []
+    # Keep candidate entries at the front for targeted negative-control mutations.
+    for arm in ("candidate", "upstream_stock", "prior_release"):
+        arm_sha = cell["arms"][arm]["sha"]
+        for pair in range(n_pairs):
+            avg_ts = cell["pairs"][arm][metric][pair]
+            for _run in range(2):
+                entry = {
+                    "arm": arm,
+                    "pair": pair,
+                    "wall_s": 1.0,
+                    "build_commit": arm_sha,
+                    "rows": [{"avg_ts": avg_ts, "n_gen": 64, "n_prompt": 0, "n_depth": 0}],
+                }
+                if arm == "candidate":
+                    entry["runtime_counters"] = counters.copy()
+                raw_obs.append(entry)
+    cell["raw_pair_observations"] = raw_obs
+
+
+def _make_plan_from_suite(suite: dict) -> dict:
+    import copy
+    plan = {
+        "schema": suite["schema"],
+        "suite_id": f"{suite.get('suite_id', 'suite')}-plan",
+        "planned_holm_family_m": sum(len(c["comparisons"]) for c in suite["cells"]),
+        "claimed_changes": copy.deepcopy(suite["claimed_changes"]),
+        "waived_surfaces": copy.deepcopy(suite.get("waived_surfaces") or []),
+        "cells": [],
+    }
+    for cell in suite["cells"]:
+        pcell = {
+            "cell_id": cell["cell_id"],
+            "kind": cell["kind"],
+            "task": cell["task"],
+            "platform": cell["platform"],
+            "backend": cell["backend"],
+            "model_path": cell["model_path"],
+            "model_sha256": cell["model_sha256"],
+            "quant": cell["quant"],
+            "kv_type": cell["kv_type"],
+            "n_ctx": cell["ctx"],
+            "cli_flags": list(cell["cli_flags"]),
+            "iso_config": cell["iso_config"],
+            "args_by_arm": copy.deepcopy(cell["args_by_arm"]),
+            "arms": {a: {"sha": cell["arms"][a]["sha"], "binary": cell["arms"][a]["binary"]} for a in cell["arms"]},
+            "planned_pairs": cell["n_pairs"],
+            "cold_launch_r1": cell["cold_launch_r1"],
+            "schedule": cell["schedule"],
+            "exercised_tags": list(cell["exercised_tags"]),
+        }
+        if cell["kind"] == "task_arena":
+            pcell["n_tasks"] = cell["n_tasks"]
+            pcell["usable_ctx_tokens"] = cell["usable_ctx_tokens"]
+            pcell["planned_metrics"] = ["sec_per_solved_task", "solved_tasks_per_sec", "tokens_per_solved_task"]
+        plan["cells"].append(pcell)
+    return plan
 
 
 class TestPrepareReleaseNotes(unittest.TestCase):
@@ -124,14 +215,18 @@ class TestReleasePreflight(unittest.TestCase):
 
         def suite():
             data = fixtures._make_clean_suite()
-            for cell in data["cells"]:
-                _add_fixture_evidence(cell)
+            for idx, cell in enumerate(data["cells"]):
+                _add_fixture_evidence(cell, cell_index=idx)
+            data["planned_holm_family_m"] = sum(len(c["comparisons"]) for c in data["cells"])
+            fixtures._finalize(data)
             return data
 
-        def errors(data):
-            return release_preflight._publication_errors(data, fixtures.CAND_SHA, fixtures.PRIOR_SHA)
+        def errors(data, *, plan=None):
+            return release_preflight._publication_errors(data, fixtures.CAND_SHA, fixtures.PRIOR_SHA, plan=plan)
 
-        self.assertEqual(errors(suite()), [])
+        base_suite = suite()
+        base_plan = _make_plan_from_suite(base_suite)
+        self.assertEqual(errors(base_suite, plan=base_plan), [])
         for arm in ("candidate", "prior_release"):
             data = suite()
             data["cells"][0]["arms"][arm]["sha"] = "f" * 40
@@ -143,7 +238,8 @@ class TestReleasePreflight(unittest.TestCase):
         for change in ({"runtime_counters": {"turing": 0}}, {"runtime_counters": {"turing": True}},
                        {"arm": "prior_release"}, {"pair": 1}, {"runtime_counters": {}}):
             data = suite()
-            data["cells"][1]["raw_pair_observations"][0].update(change)
+            cand_row = next(r for r in data["cells"][1]["raw_pair_observations"] if r["arm"] == "candidate")
+            cand_row.update(change)
             self.assertIn("PR-503", str(errors(data)))
         data = suite()
         data["cells"][1]["runtime_counter_proof"]["turing"] = [384] * 12
@@ -153,6 +249,7 @@ class TestReleasePreflight(unittest.TestCase):
         self.assertIn("PR-503", str(errors(data)))
         data = suite()
         data["cells"][1]["host_unconfounded"] = False
+        self.assertIn("host_unconfounded", str(errors(data)))
         self.assertIn("PR-503", str(errors(data)))
         data = suite()
         task = data["cells"][-1]
@@ -174,8 +271,73 @@ class TestReleasePreflight(unittest.TestCase):
         data = suite()
         task = data["cells"][-1]
         task.update(baseline_passed=0, candidate_passed=4, stratum="correctness_rescue")
-        task["comparisons"] = [c for c in task["comparisons"] if c["baseline_arm"] != "prior_release"]
+        task["comparisons"] = [c for c in task["comparisons"] if c["metric"] == "tg_tps"]
+        for arm in ("upstream_stock", "prior_release", "candidate"):
+            for eff in ("sec_per_solved_task", "solved_tasks_per_sec", "tokens_per_solved_task"):
+                task["pairs"][arm].pop(eff, None)
+        _add_fixture_evidence(task, cell_index=2)
         self.assertEqual(errors(data), [])
+
+        # Contradictory task summary (candidate_passed=12 while all attempts ok=False) fails.
+        data = suite()
+        for rec in data["cells"][-1]["raw_task_observations"]:
+            if rec["arm"] == "candidate":
+                rec["ok"] = False
+        self.assertIn("candidate_passed", str(errors(data, plan=base_plan)))
+
+        # Missing raw_task_observations fails.
+        data = suite()
+        del data["cells"][-1]["raw_task_observations"]
+        self.assertIn("raw_task_observations", str(errors(data, plan=base_plan)))
+
+        # Tampered sec_per_solved_task vs raw_task_observations fails.
+        data = suite()
+        data["cells"][-1]["pairs"]["candidate"]["sec_per_solved_task"][0] += 5.0
+        self.assertIn("sec_per_solved_task", str(errors(data, plan=base_plan)))
+
+        # Confounded task_arena cell fails even when throughput cells carry counters.
+        data = suite()
+        data["cells"][-1]["host_unconfounded"] = False
+        self.assertIn("host_unconfounded", str(errors(data, plan=base_plan)))
+
+        # Confounded non-counter throughput cell fails.
+        data = suite()
+        data["cells"][0]["host_unconfounded"] = False
+        self.assertIn("host_unconfounded", str(errors(data, plan=base_plan)))
+
+        # Omitted prior_release comparison on throughput cell fails.
+        data = suite()
+        data["cells"][0]["comparisons"] = [
+            c for c in data["cells"][0]["comparisons"] if c["baseline_arm"] != "prior_release"
+        ]
+        self.assertIn("missing prior_release comparisons", str(errors(data, plan=base_plan)))
+
+        # Reduced claimed_changes vs pre-run plan fails.
+        data = suite()
+        data["claimed_changes"] = data["claimed_changes"][:1]
+        self.assertIn("plan:claim:", str(errors(data, plan=base_plan)))
+
+        # Dropped cell vs pre-run plan fails.
+        data = suite()
+        data["cells"] = data["cells"][1:]
+        self.assertIn("planned cell missing", str(errors(data, plan=base_plan)))
+
+        # Unauthorized post-hoc waived_surfaces fails both with plan=None and with plan.
+        data = suite()
+        data["waived_surfaces"] = [{"tag": "vulkan", "reason": "Skipped post-hoc without approval"}]
+        self.assertIn("approved pre-run release plan", str(errors(data)))
+        self.assertIn("unauthorized post-hoc waived_surfaces", str(errors(data, plan=base_plan)))
+
+        # Missing/mismatched verified_build_commit, missing binary_sha256, duplicate binary_sha256 fail.
+        data = suite()
+        data["cells"][0]["arms"]["candidate"]["verified_build_commit"] = "deadbeef"
+        self.assertIn("verified_build_commit", str(errors(data, plan=base_plan)))
+        data = suite()
+        del data["cells"][0]["arms"]["candidate"]["binary_sha256"]
+        self.assertIn("binary_sha256", str(errors(data, plan=base_plan)))
+        data = suite()
+        data["cells"][0]["arms"]["prior_release"]["binary_sha256"] = data["cells"][0]["arms"]["candidate"]["binary_sha256"]
+        self.assertIn("distinct across all 3 arms", str(errors(data, plan=base_plan)))
 
     def test_previous_stable_release_skips_draft_prerelease_and_retry_tag(self):
         rows = [dict(tag_name=tag, draft=draft, prerelease=pre, published_at=date)
@@ -349,19 +511,28 @@ class TestReleasePreflight(unittest.TestCase):
                 run_git(clone, "commit", "--allow-empty", "-m", "candidate commit")
                 cand_sha = git(clone, "rev-parse", "HEAD")
 
+                ledger_rel = f"docs/sandrune/receipts/release_{tag}_rigor.json"
+                plan_rel = f"docs/sandrune/receipts/release_{tag}_plan.json"
+
                 def make_suite():
                     data = fixtures._make_clean_suite()
-                    for cell in data["cells"]:
+                    for idx, cell in enumerate(data["cells"]):
                         cell["arms"]["candidate"]["sha"] = cand_sha
                         cell["arms"]["prior_release"]["sha"] = prior_sha
-                        _add_fixture_evidence(cell)
+                        _add_fixture_evidence(cell, cell_index=idx)
+                    data["planned_holm_family_m"] = sum(len(c["comparisons"]) for c in data["cells"])
+                    fixtures._finalize(data)
                     return data
 
                 rel_path = clone / ledger_rel
+                plan_path = clone / plan_rel
                 rel_path.parent.mkdir(parents=True, exist_ok=True)
-                rel_path.write_text(json.dumps(make_suite()), encoding="utf-8")
-                run_git(clone, "add", ledger_rel)
-                run_git(clone, "commit", "-m", "reviewed evidence")
+                initial_suite = make_suite()
+                initial_plan = _make_plan_from_suite(initial_suite)
+                rel_path.write_text(json.dumps(initial_suite), encoding="utf-8")
+                plan_path.write_text(json.dumps(initial_plan), encoding="utf-8")
+                run_git(clone, "add", ledger_rel, plan_rel)
+                run_git(clone, "commit", "-m", "reviewed evidence and plan")
                 run_git(clone, "push", "origin", "main", "refs/tags/v0.0.0")
                 run_git(clone, "checkout", "--detach", cand_sha)
                 run_git(clone, "update-ref", "refs/remotes/origin/main", prior_sha)
@@ -381,6 +552,7 @@ class TestReleasePreflight(unittest.TestCase):
                 self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
                 checks = {c["name"]: c for c in json.loads(proc.stdout)["checks"]}
                 self.assertEqual(checks["bench_rigor_gate"]["status"], "PASS")
+                self.assertEqual(checks["bench_plan"]["status"], "PASS")
                 self.assertEqual(checks["release_evidence"]["status"], "PASS")
                 self.assertIn(cand_sha, checks["release_evidence"]["detail"])
 
@@ -388,11 +560,51 @@ class TestReleasePreflight(unittest.TestCase):
                 run_git(editor, "config", "user.name", "E2E")
                 run_git(editor, "config", "user.email", "e2e@example.invalid")
                 ep = editor / ledger_rel
+                epp = editor / plan_rel
+
+                # Missing plan fails closed.
+                run_git(editor, "rm", plan_rel)
+                run_git(editor, "commit", "-m", "drop plan")
+                run_git(editor, "push", "origin", "main")
+                proc = run_cli()
+                self.assertEqual(proc.returncode, 1, proc.stdout[-500:])
+                checks = {c["name"]: c for c in json.loads(proc.stdout)["checks"]}
+                self.assertEqual(checks["bench_plan"]["status"], "FAIL")
+                self.assertIn("MISSING_BENCH_PLAN", checks["bench_plan"]["detail"])
+
+                # Restore plan, then test reduced claimed_changes vs plan.
+                epp.write_text(json.dumps(initial_plan), encoding="utf-8")
+                run_git(editor, "add", plan_rel)
+                reduced = make_suite()
+                reduced["claimed_changes"] = reduced["claimed_changes"][:1]
+                ep.write_text(json.dumps(reduced), encoding="utf-8")
+                run_git(editor, "commit", "-am", "reduced claims")
+                run_git(editor, "push", "origin", "main")
+                proc = run_cli()
+                self.assertEqual(proc.returncode, 1, proc.stdout[-500:])
+                checks = {c["name"]: c for c in json.loads(proc.stdout)["checks"]}
+                self.assertEqual(checks["release_evidence"]["status"], "FAIL")
+                self.assertIn("plan:claim:", checks["release_evidence"]["detail"])
+
+                # Unauthorized post-hoc waiver fails closed.
+                waived = make_suite()
+                waived["waived_surfaces"] = [{"tag": "vulkan", "reason": "Post-hoc waiver attempt"}]
+                ep.write_text(json.dumps(waived), encoding="utf-8")
+                run_git(editor, "commit", "-am", "unauthorized waiver")
+                run_git(editor, "push", "origin", "main")
+                proc = run_cli()
+                self.assertEqual(proc.returncode, 1, proc.stdout[-500:])
+                checks = {c["name"]: c for c in json.loads(proc.stdout)["checks"]}
+                self.assertEqual(checks["release_evidence"]["status"], "FAIL")
+                self.assertIn("unauthorized post-hoc waived_surfaces", checks["release_evidence"]["detail"])
 
                 reg = make_suite()
                 c0 = reg["cells"][0]
                 c0["pairs"]["candidate"]["tg64_tps"] = [v * 0.74 for v in c0["pairs"]["candidate"]["tg64_tps"]]
                 c0["roofline"]["candidate"] = fixtures._roofline(c0["pairs"]["candidate"]["tg64_tps"])
+                for obs in c0["raw_pair_observations"]:
+                    if obs["arm"] == "candidate":
+                        obs["rows"][0]["avg_ts"] = c0["pairs"]["candidate"]["tg64_tps"][obs["pair"]]
                 fixtures._finalize(reg)
                 ep.write_text(json.dumps(reg), encoding="utf-8")
                 run_git(editor, "commit", "-am", "regression evidence")
@@ -406,7 +618,8 @@ class TestReleasePreflight(unittest.TestCase):
 
                 bad = make_suite()
                 for cell in bad["cells"]:
-                    cell["runtime_counter_proof"].pop("turing", None)
+                    if "runtime_counter_proof" in cell:
+                        cell["runtime_counter_proof"].pop("turing", None)
                 ep.write_text(json.dumps(bad), encoding="utf-8")
                 run_git(editor, "commit", "-am", "missing counters evidence")
                 run_git(editor, "push", "origin", "main")

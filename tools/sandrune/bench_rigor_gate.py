@@ -250,6 +250,12 @@ def _is_sha(val: Any) -> bool:
     return isinstance(val, str) and _SHA_RE.fullmatch(val.strip().lower()) is not None
 
 
+def _shas_match(sha_a: Any, sha_b: Any) -> bool:
+    return _is_sha(sha_a) and _is_sha(sha_b) and len(
+        _sha_groups([str(sha_a).strip().lower(), str(sha_b).strip().lower()])
+    ) == 1
+
+
 def _sha_groups(shas: list[str]) -> list[list[str]]:
     """Group SHAs so abbreviated and full forms of one commit share a group."""
     groups: list[list[str]] = []
@@ -433,6 +439,185 @@ def _check_quant(cell: dict[str, Any], cid: str, rep: _Report, allow_diagnostic_
         rep.add("IMPRACTICAL_WEIGHT_QUANT", cid, f"weight quant {quant} exceeds Q8_0; --allow-diagnostic-fp is for diagnostic runs only")
 
 
+def validate_raw_task_observations(cell: dict[str, Any], *, require_present: bool) -> list[tuple[str, str]]:
+    """Recompute task pass counts and per-pair metrics from individual attempt logs."""
+    raw = cell.get("raw_task_observations")
+    if raw is None:
+        return [("TASK_ARENA_CONTRACT", "raw_task_observations: missing per-attempt task observations")] if require_present else []
+    if not isinstance(raw, list) or not raw:
+        return [("TASK_ARENA_CONTRACT", "raw_task_observations: must be a non-empty list")]
+    n_pairs = _positive_int(cell.get("n_pairs"))
+    n_tasks = _positive_int(cell.get("n_tasks"))
+    if n_pairs is None or n_tasks is None or n_pairs != n_tasks:
+        return [("TASK_ARENA_CONTRACT", f"raw_task_observations: require positive n_pairs == n_tasks, got {cell.get('n_pairs')!r}/{cell.get('n_tasks')!r}")]
+    arms_raw = cell.get("arms")
+    expected_arms = (
+        list(ARMS)
+        if require_present
+        else ([arm for arm in ARMS if isinstance(arms_raw, dict) and arm in arms_raw] or list(ARMS))
+    )
+    errors: list[tuple[str, str]] = []
+    buckets: dict[tuple[str, int], list[dict[str, Any]]] = {(arm, p): [] for arm in expected_arms for p in range(n_pairs)}
+    for idx, rec in enumerate(raw):
+        if not isinstance(rec, dict):
+            errors.append(("TASK_ARENA_CONTRACT", f"raw_task_observations[{idx}]: must be an object"))
+            continue
+        arm = rec.get("arm")
+        pair = rec.get("pair")
+        ok = rec.get("ok")
+        wall_s = rec.get("wall_s")
+        out_tokens = rec.get("out_tokens")
+        gen_tps = rec.get("gen_tps")
+        if arm not in expected_arms:
+            errors.append(("TASK_ARENA_CONTRACT", f"raw_task_observations[{idx}].arm: unexpected arm {arm!r}"))
+            continue
+        if not _is_int(pair) or pair < 0 or pair >= n_pairs:
+            errors.append(("TASK_ARENA_CONTRACT", f"raw_task_observations[{idx}].pair: expected int in [0, {n_pairs}), got {pair!r}"))
+            continue
+        if not isinstance(ok, bool):
+            errors.append(("TASK_ARENA_CONTRACT", f"raw_task_observations[{idx}].ok: must be a bool, got {ok!r}"))
+            continue
+        if not _is_finite_num(wall_s) or float(wall_s) <= 0.0:
+            errors.append(("TASK_ARENA_CONTRACT", f"raw_task_observations[{idx}].wall_s: must be finite > 0, got {wall_s!r}"))
+            continue
+        if not _is_int(out_tokens) or out_tokens <= 0:
+            errors.append(("TASK_ARENA_CONTRACT", f"raw_task_observations[{idx}].out_tokens: must be int > 0, got {out_tokens!r}"))
+            continue
+        if not _is_finite_num(gen_tps) or float(gen_tps) <= 0.0:
+            errors.append(("TASK_ARENA_CONTRACT", f"raw_task_observations[{idx}].gen_tps: must be finite > 0, got {gen_tps!r}"))
+            continue
+        buckets[(arm, pair)].append(rec)
+    if errors:
+        return errors
+
+    for arm in expected_arms:
+        for p in range(n_pairs):
+            if len(buckets[(arm, p)]) != 2:
+                errors.append(("TASK_ARENA_CONTRACT", f"raw_task_observations: expected 2 attempts for ({arm}, pair={p}), got {len(buckets[(arm, p)])}"))
+    if errors:
+        return errors
+
+    passed = {
+        arm: sum(1 for p in range(n_pairs) if all(r["ok"] for r in buckets[(arm, p)]))
+        for arm in expected_arms
+    }
+    if "prior_release" in passed and (not _is_int(cell.get("baseline_passed")) or cell.get("baseline_passed") != passed["prior_release"]):
+        errors.append(("TASK_ARENA_CONTRACT", f"baseline_passed {cell.get('baseline_passed')!r} != recomputed {passed['prior_release']}"))
+    if "candidate" in passed and (not _is_int(cell.get("candidate_passed")) or cell.get("candidate_passed") != passed["candidate"]):
+        errors.append(("TASK_ARENA_CONTRACT", f"candidate_passed {cell.get('candidate_passed')!r} != recomputed {passed['candidate']}"))
+
+    pairs_obj = cell.get("pairs") if isinstance(cell.get("pairs"), dict) else {}
+    for arm in expected_arms:
+        arm_pairs = pairs_obj.get(arm)
+        if not isinstance(arm_pairs, dict):
+            continue
+        tg_arr = arm_pairs.get("tg_tps")
+        present_eff = [m for m in TASK_EFFICIENCY_METRICS if isinstance(arm_pairs.get(m), list) and len(arm_pairs[m]) == n_pairs]
+        for p in range(n_pairs):
+            runs = buckets[(arm, p)]
+            if isinstance(tg_arr, list) and len(tg_arr) == n_pairs:
+                exp_tps = statistics.median(float(r["gen_tps"]) for r in runs)
+                stored = tg_arr[p]
+                if not _is_finite_num(stored) or abs(float(stored) - exp_tps) > STAT_TOL * max(1.0, abs(exp_tps)):
+                    errors.append(("STAT_MISMATCH_OR_OVERCLAIM", f"pairs.{arm}.tg_tps[{p}]: stored {stored!r} != recomputed {exp_tps:.6f}"))
+            if not present_eff:
+                continue
+            solved = [r for r in runs if r["ok"]]
+            if not solved:
+                errors.append(("STAT_MISMATCH_OR_OVERCLAIM", f"pairs.{arm}: zero solved attempts in pair {p} cannot support task-efficiency metrics"))
+                continue
+            exp_sec = sum(float(r["wall_s"]) for r in runs) / len(solved)
+            expected_map = {
+                "sec_per_solved_task": exp_sec,
+                "solved_tasks_per_sec": 1.0 / exp_sec,
+                "tokens_per_solved_task": sum(int(r["out_tokens"]) for r in runs) / len(solved),
+            }
+            for metric in present_eff:
+                stored = arm_pairs[metric][p]
+                exp = expected_map[metric]
+                if not _is_finite_num(stored) or abs(float(stored) - exp) > STAT_TOL * max(1.0, abs(exp)):
+                    errors.append(("STAT_MISMATCH_OR_OVERCLAIM", f"pairs.{arm}.{metric}[{p}]: stored {stored!r} != recomputed {exp:.6f}"))
+    return errors
+
+
+def validate_raw_throughput_observations(cell: dict[str, Any], *, require_present: bool) -> list[tuple[str, str]]:
+    """Recompute per-pair throughput medians from individual llama-bench observations."""
+    raw = cell.get("raw_pair_observations")
+    if raw is None:
+        return [("STAT_MISMATCH_OR_OVERCLAIM", "raw_pair_observations: missing per-run throughput observations")] if require_present else []
+    if not isinstance(raw, list) or not raw:
+        return [("STAT_MISMATCH_OR_OVERCLAIM", "raw_pair_observations: must be a non-empty list")]
+    has_rows = any(isinstance(obs, dict) and "rows" in obs for obs in raw)
+    if not require_present and not has_rows:
+        return []
+    n_pairs = _positive_int(cell.get("n_pairs"))
+    if n_pairs is None:
+        return [("STAT_MISMATCH_OR_OVERCLAIM", f"raw_pair_observations: invalid n_pairs {cell.get('n_pairs')!r}")]
+    arms_raw = cell.get("arms") if isinstance(cell.get("arms"), dict) else {}
+    expected_arms = (
+        list(ARMS)
+        if require_present
+        else ([arm for arm in ARMS if arm in arms_raw] or list(ARMS))
+    )
+    errors: list[tuple[str, str]] = []
+    buckets: dict[tuple[str, int], list[dict[str, Any]]] = {(arm, p): [] for arm in expected_arms for p in range(n_pairs)}
+    for idx, obs in enumerate(raw):
+        if not isinstance(obs, dict):
+            errors.append(("STAT_MISMATCH_OR_OVERCLAIM", f"raw_pair_observations[{idx}]: must be an object"))
+            continue
+        arm = obs.get("arm")
+        pair = obs.get("pair")
+        rows = obs.get("rows")
+        if arm not in expected_arms:
+            errors.append(("STAT_MISMATCH_OR_OVERCLAIM", f"raw_pair_observations[{idx}].arm: unexpected arm {arm!r}"))
+            continue
+        if not _is_int(pair) or pair < 0 or pair >= n_pairs:
+            errors.append(("STAT_MISMATCH_OR_OVERCLAIM", f"raw_pair_observations[{idx}].pair: expected int in [0, {n_pairs}), got {pair!r}"))
+            continue
+        if not isinstance(rows, list) or not rows:
+            errors.append(("STAT_MISMATCH_OR_OVERCLAIM", f"raw_pair_observations[{idx}].rows: must be a non-empty list"))
+            continue
+        bad_row = False
+        for ridx, row in enumerate(rows):
+            if not isinstance(row, dict) or not _is_finite_num(row.get("avg_ts")) or float(row["avg_ts"]) <= 0.0:
+                errors.append(("STAT_MISMATCH_OR_OVERCLAIM", f"raw_pair_observations[{idx}].rows[{ridx}].avg_ts: must be finite > 0"))
+                bad_row = True
+        if bad_row:
+            continue
+        if "build_commit" in obs:
+            obs_sha = obs.get("build_commit")
+            arm_sha = arms_raw[arm].get("sha") if isinstance(arms_raw.get(arm), dict) else None
+            if not _is_sha(obs_sha) or (_is_sha(arm_sha) and not _shas_match(obs_sha, arm_sha)):
+                errors.append(("MIXED_BASELINE_SHAS", f"raw_pair_observations[{idx}].build_commit: {obs_sha!r} does not match arms.{arm}.sha {arm_sha!r}"))
+                continue
+        buckets[(arm, pair)].append(obs)
+    if errors:
+        return errors
+
+    for arm in expected_arms:
+        for p in range(n_pairs):
+            if len(buckets[(arm, p)]) != 2:
+                errors.append(("STAT_MISMATCH_OR_OVERCLAIM", f"raw_pair_observations: expected 2 runs for ({arm}, pair={p}), got {len(buckets[(arm, p)])}"))
+    if errors:
+        return errors
+
+    pairs_obj = cell.get("pairs") if isinstance(cell.get("pairs"), dict) else {}
+    for arm in expected_arms:
+        arm_pairs = pairs_obj.get(arm)
+        if not isinstance(arm_pairs, dict):
+            continue
+        for metric, arr in arm_pairs.items():
+            if not isinstance(arr, list) or len(arr) != n_pairs:
+                continue
+            for p in range(n_pairs):
+                vals = [float(row["avg_ts"]) for obs in buckets[(arm, p)] for row in obs["rows"]]
+                exp = statistics.median(vals)
+                stored = arr[p]
+                if not _is_finite_num(stored) or abs(float(stored) - exp) > STAT_TOL * max(1.0, abs(exp)):
+                    errors.append(("STAT_MISMATCH_OR_OVERCLAIM", f"pairs.{arm}.{metric}[{p}]: stored {stored!r} != recomputed {exp:.6f}"))
+    return errors
+
+
 def _check_task_arena(cell: dict[str, Any], cid: str, rep: _Report, *, plan_only: bool = False) -> bool:
     """Task-arena contract; returns True when the cell is a 0 -> N pass rescue."""
     n_tasks = cell.get("n_tasks")
@@ -466,6 +651,8 @@ def _check_task_arena(cell: dict[str, Any], cid: str, rep: _Report, *, plan_only
         for metric in TASK_EFFICIENCY_METRICS:
             if metric not in metrics:
                 rep.add("TASK_ARENA_CONTRACT", cid, f"comparisons: missing primary task-efficiency endpoint {metric!r}")
+    for code, msg in validate_raw_task_observations(cell, require_present=False):
+        rep.add(code, cid, msg)
     return rescue
 
 
@@ -502,6 +689,7 @@ def _check_stats(
     hyps: list[_Hypothesis],
     *,
     waive_comparisons: bool,
+    require_both_baselines: bool = False,
 ) -> None:
     n_pairs = _positive_int(cell.get("n_pairs"))
     comparisons = cell.get("comparisons")
@@ -519,6 +707,7 @@ def _check_stats(
         seed = BOOTSTRAP_SEED
     if n_pairs is None:
         return
+    seen_baselines_by_metric: dict[str, set[str]] = {}
     for cidx, comp in enumerate(comparisons):
         label = f"{cid}#c{cidx}"
         if not isinstance(comp, dict):
@@ -529,6 +718,7 @@ def _check_stats(
         if not metric or baseline_arm not in BASELINE_ARMS:
             rep.add("SCHEMA_MISMATCH", label, f"comparison needs metric and baseline_arm in {BASELINE_ARMS}, got {metric!r}/{baseline_arm!r}")
             continue
+        seen_baselines_by_metric.setdefault(metric, set()).add(baseline_arm)
         label = f"{label} ({metric} vs {baseline_arm})"
         if baseline_arm not in arms or "candidate" not in arms:
             continue
@@ -562,6 +752,11 @@ def _check_stats(
         _require_close(comp.get("ci_lo"), ci_lo, "ci_lo", label, rep)
         _require_close(comp.get("ci_hi"), ci_hi, "ci_hi", label, rep)
         hyps.append(_Hypothesis(label, comp, p_wil, median_ratio, ci_lo, ci_hi))
+    if require_both_baselines and not waive_comparisons:
+        for metric, seen in sorted(seen_baselines_by_metric.items()):
+            missing = sorted(set(BASELINE_ARMS) - seen)
+            if missing:
+                rep.add("STAT_MISMATCH_OR_OVERCLAIM", cid, f"comparisons for {metric}: missing baseline_arm {', '.join(missing)}")
 
 
 def _check_holm(hyps: list[_Hypothesis], rep: _Report, planned_m: int | None) -> None:
@@ -838,8 +1033,19 @@ def validate_suite(
             if not plan_only:
                 _check_stratum(cell, cid, rescue, summary, rep)
         if not plan_only:
-            _check_stats(cell, cid, arms, rep, hyps, waive_comparisons=rescue and cell.get("stratum") == RESCUE_STRATUM)
+            _check_stats(
+                cell,
+                cid,
+                arms,
+                rep,
+                hyps,
+                waive_comparisons=rescue and cell.get("stratum") == RESCUE_STRATUM,
+                require_both_baselines=require_three_arms,
+            )
             _check_roofline(cell, cid, arms, rep)
+            if str(cell.get("kind") or "") != TASK_ARENA_KIND:
+                for code, msg in validate_raw_throughput_observations(cell, require_present=False):
+                    rep.add(code, cid, msg)
         arms_raw = cell.get("arms")
         for arm in ARMS:
             entry = arms_raw.get(arm) if isinstance(arms_raw, dict) else None

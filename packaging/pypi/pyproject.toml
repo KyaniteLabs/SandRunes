@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sandrunes"
-version = "1.1.0"
+version = "1.0.1"
 description = "Cross-vendor local LLM inference CLI, TUI, and SHA-256-pinned runtime bootstrapper"
 readme = "README.md"
 license = "MIT"

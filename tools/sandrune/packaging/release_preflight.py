@@ -92,25 +92,67 @@ def _verified_counter_tags(cell: dict[str, Any]) -> set[str]:
     return verified
 
 
-def _publication_errors(suite: dict[str, Any], candidate: str, prior: str) -> list[str]:
+def _publication_errors(
+    suite: dict[str, Any],
+    candidate: str,
+    prior: str,
+    *,
+    plan: dict[str, Any] | None = None,
+) -> list[str]:
     """Additional requirements for a statistically valid suite used for publication."""
     errors: list[str] = []
     observed = []
+    expected_eff_dir = {
+        "sec_per_solved_task": False,
+        "solved_tasks_per_sec": True,
+        "tokens_per_solved_task": False,
+    }
     for cell in suite["cells"]:
         cid = cell.get("cell_id", "unnamed")
+        if cell.get("host_unconfounded") is not True:
+            errors.append(f"{cid}: host_unconfounded must be true")
         for arm, expected in (("candidate", candidate), ("prior_release", prior)):
             if str(cell["arms"][arm]["sha"]).lower() != expected.lower():
                 errors.append(f"{cid}: {arm} must match {expected}")
+        bin_digests: list[str] = []
+        for arm in bench_rigor_gate.ARMS:
+            arm_meta = cell["arms"].get(arm) if isinstance(cell.get("arms"), dict) else None
+            if not isinstance(arm_meta, dict):
+                errors.append(f"{cid}: missing arm metadata for {arm}")
+                continue
+            vcommit = arm_meta.get("verified_build_commit")
+            if not bench_rigor_gate._shas_match(vcommit, arm_meta.get("sha")):
+                errors.append(f"{cid}: {arm} verified_build_commit {vcommit!r} does not match {arm_meta.get('sha')!r}")
+            bsha = arm_meta.get("binary_sha256")
+            if not isinstance(bsha, str) or bench_rigor_gate._HEX64_RE.fullmatch(bsha) is None:
+                errors.append(f"{cid}: {arm} binary_sha256 must be a 64-hex lowercase digest")
+            else:
+                bin_digests.append(bsha)
+        if len(bin_digests) == len(bench_rigor_gate.ARMS) and len(set(bin_digests)) != len(bench_rigor_gate.ARMS):
+            errors.append(f"{cid}: binary_sha256 must be distinct across all 3 arms")
         prior_comps = [c for c in cell["comparisons"] if c.get("baseline_arm") == "prior_release"]
+        if cell.get("stratum") != "correctness_rescue":
+            all_metrics = {c.get("metric") for c in cell["comparisons"]}
+            prior_metrics = {c.get("metric") for c in prior_comps}
+            missing_prior = sorted(str(m) for m in (all_metrics - prior_metrics))
+            if not prior_comps or missing_prior:
+                errors.append(f"{cid}: missing prior_release comparisons for {', '.join(missing_prior) or 'all metrics'}")
         if cell["kind"] == "task_arena":
             if cell["candidate_passed"] < cell["baseline_passed"]:
                 errors.append(f"{cid}: fewer tasks solved")
             elif cell["candidate_passed"] == 0:
                 errors.append(f"{cid}: no solved tasks")
             elif cell.get("stratum") != "correctness_rescue":
-                latency = [c for c in prior_comps if c["metric"] == "sec_per_solved_task"]
-                if len(latency) != 1 or latency[0].get("higher_is_better") is not False:
-                    errors.append(f"{cid}: require lower-is-better task latency vs prior release")
+                for metric, hib in expected_eff_dir.items():
+                    matches = [c for c in prior_comps if c.get("metric") == metric]
+                    if len(matches) != 1 or (matches[0].get("higher_is_better", True) is not False) is not hib:
+                        dir_lbl = "higher-is-better" if hib else "lower-is-better"
+                        errors.append(f"{cid}: require {dir_lbl} {metric} vs prior release")
+            for code, msg in bench_rigor_gate.validate_raw_task_observations(cell, require_present=True):
+                errors.append(f"{cid}: {code}: {msg}")
+        else:
+            for code, msg in bench_rigor_gate.validate_raw_throughput_observations(cell, require_present=True):
+                errors.append(f"{cid}: {code}: {msg}")
         for comp in prior_comps:
             p_holm, lo, hi = comp.get("p_holm"), comp.get("ci_lo"), comp.get("ci_hi")
             if (isinstance(p_holm, (int, float)) and not isinstance(p_holm, bool)
@@ -123,6 +165,66 @@ def _publication_errors(suite: dict[str, Any], candidate: str, prior: str) -> li
     for claim in suite["claimed_changes"]:
         if not any(set(claim["required_tags"]) <= seen for seen in observed):
             errors.append(f"{claim.get('id')}: missing positive per-pair runtime counters on an unconfounded host")
+    suite_waived = {
+        str(w.get("tag") or "").strip()
+        for w in (suite.get("waived_surfaces") or [])
+        if isinstance(w, dict) and str(w.get("tag") or "").strip()
+    }
+    if plan is None:
+        if suite.get("waived_surfaces"):
+            errors.append("waived_surfaces requires an approved pre-run release plan")
+    else:
+        plan_cells = plan.get("cells") or []
+        suite_cells = {c.get("cell_id"): c for c in suite["cells"]}
+        for pcell in plan_cells:
+            pcid = pcell.get("cell_id", "unnamed")
+            for arm, expected in (("candidate", candidate), ("prior_release", prior)):
+                actual = str(((pcell.get("arms") or {}).get(arm) or {}).get("sha") or "")
+                if actual.lower() != expected.lower():
+                    errors.append(f"plan:{pcid}: {arm} must match {expected}")
+            scell = suite_cells.get(pcid)
+            if scell is None:
+                errors.append(f"plan:{pcid}: planned cell missing from suite")
+                continue
+            for field in ("kind", "platform", "backend", "quant", "model_path"):
+                if scell.get(field) != pcell.get(field):
+                    errors.append(f"plan:{pcid}: {field} {scell.get(field)!r} != planned {pcell.get(field)!r}")
+            min_pairs = pcell.get("planned_pairs") if pcell.get("planned_pairs") is not None else pcell.get("n_pairs")
+            if not bench_rigor_gate._is_int(min_pairs) or scell.get("n_pairs", 0) < min_pairs:
+                errors.append(f"plan:{pcid}: n_pairs {scell.get('n_pairs')!r} < planned {min_pairs!r}")
+            planned_tags = {str(t) for t in (pcell.get("exercised_tags") or [])}
+            suite_tags = {str(t) for t in (scell.get("exercised_tags") or [])}
+            if not (planned_tags <= suite_tags):
+                errors.append(f"plan:{pcid}: missing planned exercised_tags {sorted(planned_tags - suite_tags)}")
+            if pcell.get("kind") == "task_arena":
+                if not bench_rigor_gate._is_int(pcell.get("n_tasks")) or scell.get("n_tasks", 0) < pcell["n_tasks"]:
+                    errors.append(f"plan:{pcid}: n_tasks {scell.get('n_tasks')!r} < planned {pcell.get('n_tasks')!r}")
+                if not bench_rigor_gate._is_int(pcell.get("usable_ctx_tokens")) or scell.get("usable_ctx_tokens", 0) < pcell["usable_ctx_tokens"]:
+                    errors.append(f"plan:{pcid}: usable_ctx_tokens {scell.get('usable_ctx_tokens')!r} < planned {pcell.get('usable_ctx_tokens')!r}")
+        suite_claims = {
+            (str(c.get("id") or ""), frozenset(str(t) for t in (c.get("required_tags") or [])))
+            for c in (suite.get("claimed_changes") or [])
+            if isinstance(c, dict)
+        }
+        for claim in (plan.get("claimed_changes") or []):
+            if not isinstance(claim, dict):
+                continue
+            key = (str(claim.get("id") or ""), frozenset(str(t) for t in (claim.get("required_tags") or [])))
+            if key not in suite_claims:
+                errors.append(f"plan:claim:{key[0]}: missing or altered required_tags vs pre-run plan")
+        plan_waived = {
+            str(w.get("tag") or "").strip()
+            for w in (plan.get("waived_surfaces") or [])
+            if isinstance(w, dict) and str(w.get("tag") or "").strip()
+        }
+        extra_waived = sorted(suite_waived - plan_waived)
+        if extra_waived:
+            errors.append(f"unauthorized post-hoc waived_surfaces not in pre-run plan: {', '.join(extra_waived)}")
+        plan_m = plan.get("planned_holm_family_m")
+        if bench_rigor_gate._is_int(plan_m):
+            suite_m = suite.get("planned_holm_family_m")
+            if not bench_rigor_gate._is_int(suite_m) or suite_m < plan_m:
+                errors.append(f"planned_holm_family_m {suite_m!r} < pre-run plan {plan_m}")
     return errors
 
 
@@ -135,6 +237,7 @@ def run_release_preflight(
     check_secrets: bool = False,
     site_url: str | None = None,
     bench_ledger: Path | None = None,
+    bench_plan: Path | None = None,
     require_bench_rigor: bool = False,
     publish: bool = False,
 ) -> dict[str, Any]:
@@ -368,14 +471,44 @@ def run_release_preflight(
             res = bench_rigor_gate.validate_suite(suite, mode="release", git_repo=repo_root)
             detail = f"{ledger_path.name} ({res['n_cells']} cells)" if res["ok"] else ", ".join(res["codes"])
             _record(checks, "bench_rigor_gate", res["ok"], detail)
-            if publish and res["ok"]:
+            if publish:
+                plan_path = (
+                    Path(bench_plan)
+                    if bench_plan is not None
+                    else repo_root / "docs" / "sandrune" / "receipts" / f"release_{tag}_plan.json"
+                )
+                plan: dict[str, Any] | None = None
+                plan_ok = False
                 try:
-                    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo_root, text=True).strip()
-                    prior = _published_baseline(repo_root, repo_slug, tag)
-                    errors = _publication_errors(suite, head, prior)
-                    _record(checks, "release_evidence", not errors, "; ".join(errors) or f"{prior} -> {head}")
-                except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as exc:
-                    _record(checks, "release_evidence", False, f"Cannot verify release evidence: {exc}")
+                    if bench_plan is None and bench_ledger is None:
+                        plan_ref = f"origin/main:{plan_path.relative_to(repo_root).as_posix()}"
+                        plan_raw = subprocess.check_output(["git", "show", plan_ref], cwd=repo_root, text=True)
+                    else:
+                        plan_raw = plan_path.read_text(encoding="utf-8")
+                    plan = json.loads(plan_raw)
+                except (FileNotFoundError, subprocess.CalledProcessError):
+                    _record(checks, "bench_plan", False, f"MISSING_BENCH_PLAN: {plan_path.name}")
+                except (OSError, ValueError) as exc:
+                    _record(checks, "bench_plan", False, f"INVALID_BENCH_PLAN_JSON: {exc}")
+                else:
+                    plan_res = bench_rigor_gate.validate_suite(
+                        plan, mode="release", plan_only=True, git_repo=repo_root
+                    )
+                    plan_ok = bool(plan_res["ok"])
+                    pdetail = (
+                        f"{plan_path.name} ({plan_res['n_cells']} cells)"
+                        if plan_ok
+                        else ", ".join(plan_res["codes"])
+                    )
+                    _record(checks, "bench_plan", plan_ok, pdetail)
+                if res["ok"] and plan_ok:
+                    try:
+                        head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo_root, text=True).strip()
+                        prior = _published_baseline(repo_root, repo_slug, tag)
+                        errors = _publication_errors(suite, head, prior, plan=plan)
+                        _record(checks, "release_evidence", not errors, "; ".join(errors) or f"{prior} -> {head}")
+                    except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as exc:
+                        _record(checks, "release_evidence", False, f"Cannot verify release evidence: {exc}")
 
     failed = [c for c in checks if c["status"] == "FAIL"]
     warnings = [c for c in checks if c["status"] == "WARN"]
@@ -400,6 +533,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--check-secrets", action="store_true", help="Check HOMEBREW_TAP_TOKEN secret presence via gh")
     parser.add_argument("--publish", action="store_true", help="Verify reviewed evidence against HEAD and the prior published release")
     parser.add_argument("--bench-ledger", type=Path, default=None, help="Path to release sandrunes.rigor_suite.v1 JSON to validate via bench_rigor_gate")
+    parser.add_argument("--bench-plan", type=Path, default=None, help="Path to approved pre-run release plan JSON for --publish")
     parser.add_argument("--require-bench-rigor", action="store_true", help="Require release bench_rigor_gate PASS (defaults to docs/sandrune/receipts/release_<tag>_rigor.json)")
     parser.add_argument("--json", action="store_true", help="Emit JSON report")
     args = parser.parse_args(argv)
@@ -412,6 +546,7 @@ def main(argv: list[str] | None = None) -> int:
         check_secrets=args.check_secrets,
         site_url=args.site_url,
         bench_ledger=args.bench_ledger,
+        bench_plan=args.bench_plan,
         require_bench_rigor=args.require_bench_rigor,
         publish=args.publish,
     )
