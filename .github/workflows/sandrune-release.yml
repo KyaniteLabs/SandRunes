@@ -697,33 +697,65 @@ jobs:
             "${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.1" "build-tools;36.0.0" "cmake;3.22.1"
           fi
 
-          # 1. Build standalone arm64-v8a native Vulkan libs & probes
+          # 1. Build standalone universal arm64-v8a multi-variant native libs, probes & CLI
           mobile/android/build_android.sh \
             --ndk "${NDK_ROOT}" \
             --abi arm64-v8a \
             --platform android-28 \
+            --arch auto \
+            --with-cli \
             --build-type Release \
             --build-dir mobile/android/build-arm64-v8a \
             --jobs "$(nproc)"
 
           STAGE="dist/sandrunes-${TAG}-android-arm64-native"
           mkdir -p "${STAGE}/lib/arm64-v8a" "${STAGE}/bin"
-          find mobile/android/build-arm64-v8a -name '*.so' -exec cp -a {} "${STAGE}/lib/arm64-v8a/" \;
-          cp -a mobile/android/build-arm64-v8a/bin/vk_runner mobile/android/build-arm64-v8a/bin/vk_roof_probe "${STAGE}/bin/"
-          for elf in "${STAGE}/lib/arm64-v8a/libsandrune_jni.so" "${STAGE}/bin/vk_runner" "${STAGE}/bin/vk_roof_probe"; do
+          find mobile/android/build-arm64-v8a -type f \( -name '*.so' -o -name '*.so.*' \) -exec cp -a {} "${STAGE}/lib/arm64-v8a/" \;
+          CXX_SHARED="$(find "${NDK_ROOT}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android" -maxdepth 1 -name "libc++_shared.so" | head -n 1 || true)"
+          if [[ -n "${CXX_SHARED}" && -f "${CXX_SHARED}" ]]; then
+            cp -n "${CXX_SHARED}" "${STAGE}/lib/arm64-v8a/"
+          fi
+          cp -a \
+            mobile/android/build-arm64-v8a/bin/vk_runner \
+            mobile/android/build-arm64-v8a/bin/vk_roof_probe \
+            mobile/android/build-arm64-v8a/bin/llama-completion \
+            mobile/android/build-arm64-v8a/bin/llama-bench \
+            mobile/android/build-arm64-v8a/bin/test-backend-ops \
+            "${STAGE}/bin/"
+          cp -a mobile/android/sandrune-android-verify.sh "${STAGE}/"
+          chmod +x "${STAGE}/sandrune-android-verify.sh"
+          for elf in \
+            "${STAGE}/lib/arm64-v8a/libsandrune_jni.so" \
+            "${STAGE}/bin/vk_runner" \
+            "${STAGE}/bin/vk_roof_probe" \
+            "${STAGE}/bin/llama-completion" \
+            "${STAGE}/bin/llama-bench" \
+            "${STAGE}/bin/test-backend-ops"; do
             test -f "${elf}"
             HDR="$(readelf -h "${elf}")"
             grep -F "ELF64" <<< "${HDR}" >/dev/null
             grep -F "AArch64" <<< "${HDR}" >/dev/null
           done
+          for req_so in \
+            "${STAGE}/lib/arm64-v8a/libggml-cpu-android_armv8.6_1.so" \
+            "${STAGE}/lib/arm64-v8a/libggml-cpu-android_armv8.2_2.so" \
+            "${STAGE}/lib/arm64-v8a/libggml-vulkan.so"; do
+            test -f "${req_so}" || { echo "ERROR: missing required backend module: ${req_so}" >&2; exit 1; }
+          done
           tar -czf "dist/sandrunes-${TAG}-android-arm64-native.tar.gz" -C dist "sandrunes-${TAG}-android-arm64-native"
           (cd dist && sha256sum "sandrunes-${TAG}-android-arm64-native.tar.gz" > "sandrunes-${TAG}-android-arm64-native.tar.gz.sha256")
 
-          # 2. Build installable Android arm64 APK bundling native Vulkan libraries
+          # 2. Build installable Android arm64 APK bundling universal native backend libraries
           gradle -p mobile/android --no-daemon --stacktrace :app:assembleDebug
           APK_SRC="mobile/android/app/build/outputs/apk/debug/app-debug.apk"
           test -f "${APK_SRC}"
-          unzip -l "${APK_SRC}" | grep -F "lib/arm64-v8a/libsandrune_jni.so" >/dev/null
+          APK_LIST="$(unzip -l "${APK_SRC}")"
+          for req_apk_so in \
+            "lib/arm64-v8a/libsandrune_jni.so" \
+            "lib/arm64-v8a/libggml-cpu-android_armv8.6_1.so" \
+            "lib/arm64-v8a/libggml-vulkan.so"; do
+            grep -F "${req_apk_so}" <<< "${APK_LIST}" >/dev/null || { echo "ERROR: APK missing ${req_apk_so}" >&2; exit 1; }
+          done
           cp -a "${APK_SRC}" "dist/sandrunes-${TAG}-android-arm64.apk"
           (cd dist && sha256sum "sandrunes-${TAG}-android-arm64.apk" > "sandrunes-${TAG}-android-arm64.apk.sha256")
           ls -lh dist/
