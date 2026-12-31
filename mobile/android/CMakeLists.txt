@@ -10,7 +10,7 @@ get_filename_component(SANDRUNE_ROOT "${CMAKE_CURRENT_LIST_DIR}/../.." ABSOLUTE)
 option(SANDRUNE_ANDROID_BUILD_JNI "Build libsandrune_jni.so Android JNI bridge" ON)
 option(SANDRUNE_ANDROID_BUILD_PROBES "Build standalone Android arm64-v8a Vulkan probes" ON)
 option(SANDRUNE_ANDROID_VULKAN "Enable Vulkan backend for Android" ON)
-option(SANDRUNE_ANDROID_BUILD_CLI "Build standalone Android CLI tools (llama-completion, llama-bench, test-backend-ops)" OFF)
+option(SANDRUNE_ANDROID_BUILD_CLI "Build standalone Android CLI tools (llama-completion, llama-bench, llama-speculative-simple, test-backend-ops, test-dory2-cond-hoist, test-dory2-loop-draft)" OFF)
 option(SANDRUNE_ANDROID_OPENCL "Enable Adreno OpenCL backend alongside Vulkan on Android" OFF)
 option(SANDRUNE_ANDROID_HEXAGON "Enable Qualcomm Hexagon HTP NPU backend on Android (requires QNN SDK)" OFF)
 option(SANDRUNE_ANDROID_ALL_CPU_VARIANTS "Build dynamic ARM64 CPU backend variants (armv8.0..armv9.2 i8mm/sve2) selected at runtime" ON)
@@ -112,6 +112,17 @@ if (SANDRUNE_ANDROID_BUILD_JNI OR SANDRUNE_ANDROID_BUILD_CLI)
     endif()
 
     add_subdirectory("${SANDRUNE_ROOT}" "${CMAKE_BINARY_DIR}/sandrune-core" EXCLUDE_FROM_ALL)
+
+    if (SANDRUNE_ANDROID_BUILD_CLI)
+        add_executable(llama-speculative-simple
+            "${SANDRUNE_ROOT}/examples/speculative-simple/speculative-simple.cpp"
+        )
+        target_compile_features(llama-speculative-simple PRIVATE cxx_std_17)
+        target_link_libraries(llama-speculative-simple PRIVATE llama-common llama ggml)
+        if (TARGET test-dory2-cond-hoist)
+            target_link_libraries(test-dory2-cond-hoist PRIVATE ggml)
+        endif()
+    endif()
 
     if (SANDRUNE_ANDROID_BUILD_JNI)
         add_library(sandrune_jni SHARED

@@ -468,8 +468,17 @@ void load_android_backends_from_self_dir(const void* sym) {
             }
         }
     }
-    if (ggml_backend_reg_count() > 0) {
-        set_selected_cpu_variant("path-scan");
+    if (ggml_backend_reg_t cpu_reg = ggml_backend_reg_by_name("CPU")) {
+        std::string cpu_name = "path-scan";
+        void* feat_sym = ggml_backend_reg_get_proc_address(cpu_reg, "ggml_backend_cpu_get_features");
+        const void* probe_addr = feat_sym ? feat_sym : reinterpret_cast<const void*>(cpu_reg);
+        Dl_info cpu_info{};
+        if (dladdr(probe_addr, &cpu_info) != 0 && cpu_info.dli_fname && cpu_info.dli_fname[0] != '\0') {
+            std::string p(cpu_info.dli_fname);
+            const size_t sl = p.find_last_of('/');
+            cpu_name = (sl != std::string::npos) ? p.substr(sl + 1) : p;
+        }
+        set_selected_cpu_variant(cpu_name);
         return;
     }
 

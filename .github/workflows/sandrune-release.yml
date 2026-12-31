@@ -720,8 +720,14 @@ jobs:
             mobile/android/build-arm64-v8a/bin/vk_roof_probe \
             mobile/android/build-arm64-v8a/bin/llama-completion \
             mobile/android/build-arm64-v8a/bin/llama-bench \
+            mobile/android/build-arm64-v8a/bin/llama-speculative-simple \
             mobile/android/build-arm64-v8a/bin/test-backend-ops \
+            mobile/android/build-arm64-v8a/bin/test-dory2-cond-hoist \
+            mobile/android/build-arm64-v8a/bin/test-dory2-loop-draft \
             "${STAGE}/bin/"
+          for so in "${STAGE}/lib/arm64-v8a"/libggml-*.so; do
+            ln -sf "../lib/arm64-v8a/$(basename "${so}")" "${STAGE}/bin/$(basename "${so}")"
+          done
           cp -a mobile/android/sandrune-android-verify.sh "${STAGE}/"
           chmod +x "${STAGE}/sandrune-android-verify.sh"
           for elf in \
@@ -730,7 +736,10 @@ jobs:
             "${STAGE}/bin/vk_roof_probe" \
             "${STAGE}/bin/llama-completion" \
             "${STAGE}/bin/llama-bench" \
-            "${STAGE}/bin/test-backend-ops"; do
+            "${STAGE}/bin/llama-speculative-simple" \
+            "${STAGE}/bin/test-backend-ops" \
+            "${STAGE}/bin/test-dory2-cond-hoist" \
+            "${STAGE}/bin/test-dory2-loop-draft"; do
             test -f "${elf}"
             HDR="$(readelf -h "${elf}")"
             grep -F "ELF64" <<< "${HDR}" >/dev/null

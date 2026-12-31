@@ -34,7 +34,7 @@ Options:
   --arch <preset>      ARM64 arch preset: auto, default, or armv9 (default: auto)
   --arm-arch <march>   Explicit arm64-v8a -march / GGML_CPU_ARM_ARCH value (disables auto multi-variant)
   --vulkan <on|off>    Enable or disable Vulkan backend (default: on)
-  --with-cli           Also build llama-completion, llama-bench, and test-backend-ops
+  --with-cli           Also build llama-completion, llama-bench, llama-speculative-simple, test-backend-ops, test-dory2-cond-hoist, and test-dory2-loop-draft
   --probes-only        Build standalone vk_runner and vk_roof_probe only
   --dry-run            Print resolved CMake configure/build commands without executing
   -h, --help           Show this help message
@@ -239,7 +239,7 @@ if (( PROBES_ONLY == 1 )); then
     TARGETS=("vk_runner" "vk_roof_probe")
 elif (( WITH_CLI == 1 )); then
     BUILD_CLI_FLAG="ON"
-    TARGETS=("sandrune_jni" "vk_runner" "vk_roof_probe" "llama-completion" "llama-bench" "test-backend-ops")
+    TARGETS=("sandrune_jni" "vk_runner" "vk_roof_probe" "llama-completion" "llama-bench" "llama-speculative-simple" "test-backend-ops" "test-dory2-cond-hoist" "test-dory2-loop-draft")
 fi
 
 CONFIGURE_CMD=(
