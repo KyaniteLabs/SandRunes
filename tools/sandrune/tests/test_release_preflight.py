@@ -109,6 +109,70 @@ class TestReleasePreflight(unittest.TestCase):
         self.assertIn("pyproject_version", failed_names)
         self.assertIn("bootstrap_default_version", failed_names)
 
+    def test_publishing_binds_receipt_to_commits_counters_and_outcomes(self):
+        from tools.sandrune.tests import test_bench_rigor_gate as fixtures
+
+        def suite():
+            data = fixtures._make_clean_suite()
+            for cell in data["cells"]:
+                cell["host_unconfounded"] = True
+                cell["runtime_counter_proof"] = {t: [1] * cell["n_pairs"] for t in cell["exercised_tags"]}
+            return data
+
+        def errors(data):
+            return release_preflight._publication_errors(data, fixtures.CAND_SHA, fixtures.PRIOR_SHA)
+
+        self.assertEqual(errors(suite()), [])
+        for arm in ("candidate", "prior_release"):
+            data = suite()
+            data["cells"][0]["arms"][arm]["sha"] = "f" * 40
+            self.assertIn(arm, str(errors(data)))
+        for invalid in ([], [1], [1] * 11 + [0], [True] * 12, "bypassed"):
+            data = suite()
+            data["cells"][1]["runtime_counter_proof"]["turing"] = invalid
+            self.assertIn("PR-503", str(errors(data)))
+        data = suite()
+        data["cells"][1]["host_unconfounded"] = False
+        self.assertIn("PR-503", str(errors(data)))
+        data = suite()
+        task = data["cells"][-1]
+        task["candidate_passed"] = task["baseline_passed"] - 1
+        self.assertIn("fewer tasks", str(errors(data)))
+        task["candidate_passed"] = task["baseline_passed"]
+        latency = next(c for c in task["comparisons"] if c["baseline_arm"] == "prior_release"
+                       and c["metric"] == "sec_per_solved_task")
+        latency.update(p_holm=0.01, ci_lo=1.05, verdict="INCONCLUSIVE")
+        self.assertIn("regression", str(errors(data)))
+        # Non-task regressions (for example decode throughput) also block release.
+        data = suite()
+        tg = next(c for c in data["cells"][0]["comparisons"] if c["baseline_arm"] == "prior_release")
+        tg.update(p_holm=0.01, ci_lo=0.90, ci_hi=0.96)
+        self.assertIn("prior-release regression", str(errors(data)))
+        tg.update(p_holm=0.30)
+        self.assertNotIn("prior-release regression", str(errors(data)))
+        # Rescue cells without baseline passes need not report sec_per_solved_task.
+        data = suite()
+        task = data["cells"][-1]
+        task.update(baseline_passed=0, candidate_passed=4, stratum="correctness_rescue")
+        task["comparisons"] = [c for c in task["comparisons"] if c["baseline_arm"] != "prior_release"]
+        self.assertEqual(errors(data), [])
+
+    def test_previous_stable_release_skips_draft_prerelease_and_retry_tag(self):
+        rows = [dict(tag_name=tag, draft=draft, prerelease=pre, published_at=date)
+                for tag, draft, pre, date in [
+                    ("v2.0.0", True, False, "5"), ("v1.3.0", False, True, "4"),
+                    ("v1.2.0", False, False, "3"), ("v1.0.0", False, False, "1"),
+                    ("v1.0.1", False, False, "2")]]
+        with mock.patch.object(release_preflight.urllib.request, "urlopen") as fetch, \
+                mock.patch.object(subprocess, "run") as run_git, \
+                mock.patch.object(subprocess, "check_output", return_value="a" * 40) as git, \
+                mock.patch.dict("os.environ", {"GH_TOKEN": "test-token"}):
+            fetch.return_value.__enter__.return_value.read.return_value = json.dumps(rows)
+            self.assertEqual(release_preflight._published_baseline(REPO_ROOT, "owner/repo", "v1.2.0"), "a" * 40)
+            self.assertIn("refs/tags/v1.0.1", run_git.call_args.args[0])
+            self.assertEqual(git.call_args.args[0][-1], "FETCH_HEAD^{commit}")
+            self.assertEqual(fetch.call_args.args[0].get_header("Authorization"), "Bearer test-token")
+
     def test_release_preflight_bench_ledger_pass_and_fail(self) -> None:
         import tomllib
         ver = tomllib.loads((REPO_ROOT / "packaging/pypi/pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
@@ -206,6 +270,132 @@ class TestReleasePreflight(unittest.TestCase):
             check_cli = next(c for c in report["checks"] if c["name"] == "bench_rigor_gate")
             self.assertEqual(check_cli["status"], "FAIL")
             self.assertIn("MISSING_UPSTREAM_STOCK_ARM", check_cli["detail"])
+
+    def test_publish_cli_end_to_end_against_local_git_origin_and_http_api(self):
+        import http.server
+        import os
+        import threading
+        import tomllib
+        from tools.sandrune.tests import test_bench_rigor_gate as fixtures
+
+        ver = tomllib.loads((REPO_ROOT / "packaging/pypi/pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+        tag = f"v{ver}"
+        ledger_rel = f"docs/sandrune/receipts/release_{tag}_rigor.json"
+
+        releases = [
+            {"tag_name": "v9.0.0", "draft": True, "prerelease": False, "published_at": "2026-12-30T00:00:00Z"},
+            {"tag_name": "v0.0.0", "draft": False, "prerelease": False, "published_at": "2026-12-01T00:00:00Z"},
+        ]
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = json.dumps(releases).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                bare, clone, editor = root / "bare.git", root / "clone", root / "editor"
+                subprocess.run(["git", "init", "--bare", "-b", "main", str(bare)], check=True, capture_output=True)
+                subprocess.run(["git", "clone", "--shared", "--quiet", str(REPO_ROOT), str(clone)], check=True, capture_output=True)
+
+                def git(cwd, *args):
+                    return subprocess.check_output(["git", *args], cwd=cwd, text=True).strip()
+
+                def run_git(cwd, *args):
+                    subprocess.run(["git", "-c", "core.hooksPath=/dev/null", *args], cwd=cwd, check=True, capture_output=True)
+
+                run_git(clone, "checkout", "-B", "main")
+                for repo in (clone,):
+                    run_git(repo, "config", "user.name", "E2E")
+                    run_git(repo, "config", "user.email", "e2e@example.invalid")
+                run_git(clone, "remote", "set-url", "origin", str(bare))
+                prior_sha = git(clone, "rev-parse", "HEAD")
+                run_git(clone, "tag", "v0.0.0", prior_sha)
+                run_git(clone, "commit", "--allow-empty", "-m", "candidate commit")
+                cand_sha = git(clone, "rev-parse", "HEAD")
+
+                def make_suite():
+                    data = fixtures._make_clean_suite()
+                    for cell in data["cells"]:
+                        cell["arms"]["candidate"]["sha"] = cand_sha
+                        cell["arms"]["prior_release"]["sha"] = prior_sha
+                        cell["host_unconfounded"] = True
+                        cell["runtime_counter_proof"] = {t: [1] * cell["n_pairs"] for t in cell["exercised_tags"]}
+                    return data
+
+                rel_path = clone / ledger_rel
+                rel_path.parent.mkdir(parents=True, exist_ok=True)
+                rel_path.write_text(json.dumps(make_suite()), encoding="utf-8")
+                run_git(clone, "add", ledger_rel)
+                run_git(clone, "commit", "-m", "reviewed evidence")
+                run_git(clone, "push", "origin", "main", "refs/tags/v0.0.0")
+                run_git(clone, "checkout", "--detach", cand_sha)
+                run_git(clone, "update-ref", "refs/remotes/origin/main", prior_sha)
+
+                script = PACKAGING_DIR / "release_preflight.py"
+                env = {k: v for k, v in os.environ.items() if k not in ("GH_TOKEN", "GITHUB_TOKEN")}
+                env.update(GITHUB_API_URL=f"http://127.0.0.1:{httpd.server_address[1]}",
+                           NO_PROXY="127.0.0.1,localhost", no_proxy="127.0.0.1,localhost")
+
+                def run_cli():
+                    return subprocess.run(
+                        [sys.executable, str(script), "--tag", tag, "--publish", "--repo-root", str(clone), "--json"],
+                        cwd=str(clone), env=env, capture_output=True, text=True, timeout=120,
+                    )
+
+                proc = run_cli()
+                self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+                checks = {c["name"]: c for c in json.loads(proc.stdout)["checks"]}
+                self.assertEqual(checks["bench_rigor_gate"]["status"], "PASS")
+                self.assertEqual(checks["release_evidence"]["status"], "PASS")
+                self.assertIn(cand_sha, checks["release_evidence"]["detail"])
+
+                run_git(root, "clone", "--shared", "--quiet", str(bare), str(editor))
+                run_git(editor, "config", "user.name", "E2E")
+                run_git(editor, "config", "user.email", "e2e@example.invalid")
+                ep = editor / ledger_rel
+
+                reg = make_suite()
+                c0 = reg["cells"][0]
+                c0["pairs"]["candidate"]["tg64_tps"] = [v * 0.74 for v in c0["pairs"]["candidate"]["tg64_tps"]]
+                c0["roofline"]["candidate"] = fixtures._roofline(c0["pairs"]["candidate"]["tg64_tps"])
+                fixtures._finalize(reg)
+                ep.write_text(json.dumps(reg), encoding="utf-8")
+                run_git(editor, "commit", "-am", "regression evidence")
+                run_git(editor, "push", "origin", "main")
+                proc = run_cli()
+                self.assertEqual(proc.returncode, 1, proc.stdout[-500:])
+                checks = {c["name"]: c for c in json.loads(proc.stdout)["checks"]}
+                self.assertEqual(checks["bench_rigor_gate"]["status"], "PASS")
+                self.assertEqual(checks["release_evidence"]["status"], "FAIL")
+                self.assertIn("prior-release regression", checks["release_evidence"]["detail"])
+
+                bad = make_suite()
+                for cell in bad["cells"]:
+                    cell["runtime_counter_proof"].pop("turing", None)
+                ep.write_text(json.dumps(bad), encoding="utf-8")
+                run_git(editor, "commit", "-am", "missing counters evidence")
+                run_git(editor, "push", "origin", "main")
+                proc = run_cli()
+                self.assertEqual(proc.returncode, 1, proc.stdout[-500:])
+                checks = {c["name"]: c for c in json.loads(proc.stdout)["checks"]}
+                self.assertEqual(checks["release_evidence"]["status"], "FAIL")
+                self.assertIn("PR-503", checks["release_evidence"]["detail"])
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            thread.join(timeout=5)
 
 
 if __name__ == "__main__":

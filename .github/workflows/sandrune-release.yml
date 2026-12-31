@@ -15,6 +15,11 @@ on:
         required: false
         type: boolean
         default: false
+      audit_only:
+        description: "Only verify public doors for an existing tag (no builds or publishes)"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -26,6 +31,7 @@ concurrency:
 jobs:
   resolve-release:
     name: Resolve immutable release identity
+    if: ${{ !inputs.audit_only }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
@@ -43,6 +49,65 @@ jobs:
           RELEASE_INPUT_TAG: ${{ inputs.tag }}
           RELEASE_ATTACH: ${{ inputs.attach_release }}
         run: bash tools/sandrune/packaging/resolve_release_identity.sh resolve
+
+      - name: Require release evidence and door credentials before publication
+        if: steps.identity.outputs.publish == 'true'
+        env:
+          TAG: ${{ steps.identity.outputs.tag }}
+          PYPI_ENABLED: ${{ vars.SANDRUNES_PYPI_ENABLED }}
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          python3 tools/sandrune/packaging/release_preflight.py --tag "$TAG" --publish
+          if [[ "$PYPI_ENABLED" != true ]]; then
+            echo "::error::Configure PyPI Trusted Publishing and set SANDRUNES_PYPI_ENABLED=true before releasing."
+            exit 1
+          fi
+          if [[ -z "$HOMEBREW_TAP_TOKEN" ]]; then
+            echo "::error::Set HOMEBREW_TAP_TOKEN before releasing; Homebrew sync may not be skipped."
+            exit 1
+          fi
+          {
+            echo "## Release pre-publication gates passed"
+            echo "- Candidate benchmark evidence, positive runtime counters, and unconfounded hosts verified."
+            echo "- PyPI Trusted Publishing and Homebrew tap push credentials configured."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  audit-public-release:
+    name: Audit existing public release doors
+    if: github.event_name == 'workflow_dispatch' && inputs.audit_only
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Verify all public doors without rebuilding
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$ ]]
+          python3 tools/sandrune/packaging/verify_release_doors.py --tag "$TAG" --all-doors --require-tag-parity
+
+  publish-images:
+    needs: [resolve-release, build-artifacts, build-linux-cuda, build-linux-rocm, build-android-arm64, build-ios-xcframework, build-baremetal-uefi]
+    if: >-
+      !cancelled() && needs.resolve-release.outputs.publish == 'true' &&
+      !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'skipped') &&
+      !contains(needs.*.result, 'cancelled')
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/sandrune-oci.yml
+    with:
+      target: all
+      tag: ${{ needs.resolve-release.outputs.tag }}
+      push_images: true
 
   build-artifacts:
     needs: resolve-release
@@ -792,8 +857,13 @@ jobs:
 
   publish-release:
     name: Publish atomic GitHub Release (all 12 targets)
-    needs: [resolve-release, build-artifacts, build-linux-cuda, build-linux-rocm, build-android-arm64, build-ios-xcframework, build-baremetal-uefi]
-    if: needs.resolve-release.outputs.publish == 'true'
+    needs: [resolve-release, publish-images, build-artifacts, build-linux-cuda, build-linux-rocm, build-android-arm64, build-ios-xcframework, build-baremetal-uefi]
+    if: >-
+      !cancelled() && needs.resolve-release.outputs.publish == 'true' &&
+      needs.publish-images.result == 'success' &&
+      needs.build-artifacts.result == 'success' && needs.build-linux-cuda.result == 'success' &&
+      needs.build-linux-rocm.result == 'success' && needs.build-android-arm64.result == 'success' &&
+      needs.build-ios-xcframework.result == 'success' && needs.build-baremetal-uefi.result == 'success'
     concurrency:
       group: release-publish-${{ needs.resolve-release.outputs.tag }}
       cancel-in-progress: false
@@ -832,9 +902,15 @@ jobs:
           cd release-assets
           ARCHIVE_COUNT="$(find . -maxdepth 1 -type f \( -name '*.tar.gz' -o -name '*.zip' -o -name '*.apk' \) | wc -l)"
           echo "Downloaded ${ARCHIVE_COUNT} release archives"
-          test "${ARCHIVE_COUNT}" -ge 12
+          test "${ARCHIVE_COUNT}" -eq 13
+          for suffix in android-arm64-native.tar.gz android-arm64.apk baremetal-uefi.tar.gz ios-xcframework.zip \
+            linux-arm64-cpu.tar.gz linux-arm64-vulkan.tar.gz linux-x86_64-cpu.tar.gz linux-x86_64-cuda.tar.gz \
+            linux-x86_64-rocm.tar.gz linux-x86_64-vulkan.tar.gz macos-arm64-metal.tar.gz \
+            windows-arm64-cpu.zip windows-x64-vulkan.zip; do
+            test -s "sandrunes-${TAG}-${suffix}" || { echo "Missing expected asset sandrunes-${TAG}-${suffix}" >&2; exit 1; }
+          done
           find . -maxdepth 1 -type f -name '*.sha256' | sort | xargs cat > SHA256SUMS.txt
-          cat SHA256SUMS.txt
+          sha256sum --check --strict SHA256SUMS.txt
           (cd ../release-source && bash tools/sandrune/packaging/resolve_release_identity.sh verify)
           if ! gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             (cd ../release-source && bash tools/sandrune/packaging/resolve_release_identity.sh verify)
@@ -879,7 +955,7 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      - name: Push updated Formula/sandrunes.rb to KyaniteLabs/homebrew-tap (optional)
+      - name: Push updated Formula/sandrunes.rb to KyaniteLabs/homebrew-tap
         id: homebrew_tap
         shell: bash
         env:
@@ -887,9 +963,8 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "${HOMEBREW_TAP_TOKEN}" ]; then
-            echo "::warning::HOMEBREW_TAP_TOKEN not set; KyaniteLabs/homebrew-tap was NOT updated for ${RELEASE_TAG} (sync from homebrew-tap-formula artifact or set HOMEBREW_TAP_TOKEN)."
-            echo "status=SKIPPED_UNCONFIGURED" >> "$GITHUB_OUTPUT"
-            exit 0
+            echo "::error::HOMEBREW_TAP_TOKEN is required; refusing to leave Homebrew stale." >&2
+            exit 1
           fi
           TAP_DIR="$(mktemp -d)"
           trap 'rm -rf "${TAP_DIR}"' EXIT
@@ -918,25 +993,22 @@ jobs:
           HOMEBREW_TAP_STATUS: ${{ steps.homebrew_tap.outputs.status }}
         run: |
           set -euo pipefail
-          DOOR_ARGS=(--tag "${RELEASE_TAG}" --require-github-release)
-          if [ "${HOMEBREW_TAP_STATUS}" = "PUBLISHED" ]; then
-            DOOR_ARGS+=(--require-homebrew)
-          fi
+          DOOR_ARGS=(--tag "${RELEASE_TAG}" --require-github-release --require-homebrew)
           python3 release-source/tools/sandrune/packaging/verify_release_doors.py "${DOOR_ARGS[@]}"
           {
-            echo "## SandRunes ${RELEASE_TAG} Release Door Status"
+            echo "## SandRunes ${RELEASE_TAG} Release Door Status (NOT complete until verify-public-release passes)"
             echo ""
             echo "| Door | Status | Notes |"
             echo "| :--- | :--- | :--- |"
-            echo "| GitHub Release (12 targets + SHA256SUMS) | PUBLISHED | Verified via verify_release_doors.py |"
-            echo "| Homebrew Tap (KyaniteLabs/homebrew-tap) | ${HOMEBREW_TAP_STATUS:-UNKNOWN} | Set secret HOMEBREW_TAP_TOKEN for zero-touch sync |"
-            echo "| GHCR OCI (cpu/vulkan/cuda/rocm) | SEPARATE_WORKFLOW | See SandRunes OCI Multi-Target Build & Publish |"
+            echo "| GitHub Release (13 archives + SHA256SUMS) | PUBLISHED | Verified via verify_release_doors.py |"
+            echo "| Homebrew Tap (KyaniteLabs/homebrew-tap) | ${HOMEBREW_TAP_STATUS:-UNKNOWN} | Formula version + SHA-256 verified |"
+            echo "| GHCR OCI (cpu/vulkan/cuda/rocm) | PUBLISHED BY publish-images | Final anonymous pull re-check in verify-public-release |"
             echo ""
             echo "Closeout audit command: \`python3 tools/sandrune/packaging/verify_release_doors.py --tag ${RELEASE_TAG} --all-doors\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
   build-and-publish-pypi:
-    name: Build & publish PyPI package (optional)
+    name: Build and publish PyPI package
     needs: [resolve-release, publish-release]
     if: needs.resolve-release.outputs.publish == 'true'
     runs-on: ubuntu-24.04
@@ -971,6 +1043,13 @@ jobs:
           print(f"Verified wheel {wheels[0]} ({len(names)} entries, 0 test_*.py)")
           '
           ls -lh dist-pypi/
+      - name: Smoke-test built wheel before publishing to PyPI
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/pre-pypi-smoke"
+          "$RUNNER_TEMP/pre-pypi-smoke/bin/pip" install --no-deps dist-pypi/*.whl
+          "$RUNNER_TEMP/pre-pypi-smoke/bin/sandrunes" --help >/dev/null
       - name: Upload PyPI dist artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -983,9 +1062,40 @@ jobs:
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
         with:
           packages-dir: dist-pypi/
-      - name: Report unconfigured PyPI publish door
-        if: needs.resolve-release.outputs.publish == 'true' && vars.SANDRUNES_PYPI_ENABLED != 'true'
-        shell: bash
+
+  verify-public-release:
+    name: Verify public release and install paths
+    needs: [resolve-release, publish-release, build-and-publish-pypi]
+    if: "!cancelled() && needs.resolve-release.outputs.publish == 'true'"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      RELEASE_TAG: ${{ needs.resolve-release.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Check all publication jobs
+        env:
+          RESULTS: ${{ toJSON(needs.*.result) }}
         run: |
-          echo "::warning::SANDRUNES_PYPI_ENABLED is not 'true'; PyPI sdist/wheel uploaded as artifact only (not published to PyPI)."
-          echo "- **PyPI (`sandrunes`)**: \`SKIPPED_UNCONFIGURED\` (set repo variable \`SANDRUNES_PYPI_ENABLED=true\` + PyPI Trusted Publisher to publish automatically)." >> "$GITHUB_STEP_SUMMARY"
+          python3 -c 'import json, os, sys; sys.exit(set(json.loads(os.environ["RESULTS"])) != {"success"})'
+      - name: Verify the live tag, packages, images and website
+        run: |
+          set -euo pipefail
+          python3 tools/sandrune/packaging/verify_release_doors.py --tag "$RELEASE_TAG" --all-doors --require-tag-parity | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Install the public wheel and run the CLI
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/release-smoke"
+          for attempt in 1 2 3 4 5; do
+            if "$RUNNER_TEMP/release-smoke/bin/pip" install --no-cache-dir --only-binary=:all: "sandrunes==${RELEASE_TAG#v}"; then
+              break
+            fi
+            if [ "$attempt" -eq 5 ]; then
+              echo "PyPI wheel did not become installable for ${RELEASE_TAG}" >&2
+              exit 1
+            fi
+            sleep 15
+          done
+          "$RUNNER_TEMP/release-smoke/bin/sandrunes" --help

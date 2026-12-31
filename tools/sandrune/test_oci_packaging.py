@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import pathlib
 import re
@@ -42,6 +43,8 @@ class TestOciPackaging(unittest.TestCase):
                 self.assertNotIn("/opt/sandrunes/cuda-stubs", line)
         build_sh = (REPO / "packaging/oci/build_image.sh").read_text(encoding="utf-8")
         self.assertIn("/opt/sandrunes/cuda-stubs", build_sh)
+        self.assertIn('docker run "${fast_run_args[@]}" "$image" --version', build_sh)
+        self.assertIn('fast_run_args+=(-e "LD_LIBRARY_PATH=/opt/sandrunes/bin:/usr/local/cuda/lib64:/opt/sandrunes/cuda-stubs")', build_sh)
 
     def test_oci_workflow_is_dry_run_by_default_and_least_privilege(self) -> None:
         wf_text = (REPO / ".github/workflows/sandrune-oci.yml").read_text(encoding="utf-8")
@@ -54,18 +57,18 @@ class TestOciPackaging(unittest.TestCase):
         self.assertEqual(build["permissions"], {"contents": "read"})
         self.assertNotIn("permissions", resolve)  # inherits workflow-wide read-only contents
         for job in (build, publish):
-            self.assertEqual(job["strategy"]["matrix"]["target"], ["cpu", "vulkan", "cuda", "rocm"])
+            self.assertEqual(job["strategy"]["matrix"]["target"], "${{ fromJSON(needs.plan-oci.outputs.targets) }}")
         self.assertEqual(" ".join(build["if"].split()),
-                         "github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && !inputs.push_images)")
+                         "github.event_name == 'pull_request' || ((github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call') && !inputs.push_images)")
         self.assertIn("blacksmith-8vcpu-ubuntu-2404", build["runs-on"])
         self.assertIn("ubuntu-24.04", build["runs-on"])
-        gpu_trigger = next((s for s in build["steps"] if s.get("id") == "gpu_trigger"), None)
-        self.assertIsNotNone(gpu_trigger, "build-oci must include gpu_trigger step for Dockerfile/packaging/oci PRs")
-        self.assertIn("Dockerfile packaging/oci/", gpu_trigger["run"])
-        dry_run_build = next(s for s in build["steps"] if "packaging/oci/build_image.sh" in s.get("run", ""))
-        self.assertIn("steps.gpu_trigger.outputs.should_build == 'true'", dry_run_build["if"])
+        for job in (build, publish):
+            self.assertIn("plan-oci", job["needs"])
+            step = next(s for s in job["steps"] if "packaging/oci/build_image.sh" in s.get("run", ""))
+            self.assertNotIn("if", step, "A named target cannot pass without building")
+        self.assertNotIn("::warning::", wf_text)
         self.assertEqual(" ".join(resolve["if"].split()),
-                         "(github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.push_images)")
+                         "(github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || ((github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call') && inputs.push_images)")
         for job in (build, resolve):
             for step in job["steps"]:
                 command = step.get("run", "")
@@ -77,7 +80,7 @@ class TestOciPackaging(unittest.TestCase):
         identity = next(step for step in resolve["steps"] if step.get("id") == "identity")
         self.assertEqual(identity["env"], {"RELEASE_INPUT_TAG": "${{ inputs.tag }}", "RELEASE_ATTACH": "${{ inputs.push_images }}"})
         self.assertEqual(identity["run"], "bash tools/sandrune/packaging/resolve_release_identity.sh resolve")
-        self.assertEqual(publish["needs"], "resolve-oci-publish")
+        self.assertIn("resolve-oci-publish", publish["needs"])
         self.assertEqual(publish["if"], "needs.resolve-oci-publish.outputs.publish == 'true'")
         self.assertEqual(publish["permissions"], {"contents": "read", "packages": "write", "id-token": "write", "attestations": "write"})
         self.assertTrue(any("actions/attest-build-provenance@" in step.get("uses", "") for step in publish["steps"]))
@@ -97,6 +100,60 @@ class TestOciPackaging(unittest.TestCase):
         self.assertLess(commands.index(verify), build_index)
         self.assertLess(build_index, login_index)
         self.assertTrue(any("docker logout ghcr.io" in step.get("run", "") for step in publish["steps"]))
+
+    def test_real_matrix_selection(self):
+        wf = yaml.load((REPO / ".github/workflows/sandrune-oci.yml").read_text(), Loader=yaml.BaseLoader)
+        plan = next(step for step in wf["jobs"]["plan-oci"]["steps"] if step.get("id") == "plan")
+        all_targets = ["cpu", "vulkan", "cuda", "rocm"]
+        with tempfile.TemporaryDirectory() as td:
+            output = pathlib.Path(td) / "outputs"
+            def select(event, target="", trusted="true", base="HEAD"):
+                output.write_text("")
+                env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+                env.update(GITHUB_EVENT_NAME=event, BASE_SHA=base, TRUSTED_PR=trusted, REQUESTED=target,
+                           GITHUB_OUTPUT=str(output), GITHUB_STEP_SUMMARY=str(output.with_suffix(".md")))
+                subprocess.run(["bash", "-c", plan["run"]], env=env, cwd=REPO, check=True, capture_output=True)
+                return json.loads(output.read_text().removeprefix("targets="))
+            self.assertEqual(select("push"), all_targets)
+            self.assertEqual(select("workflow_dispatch", "all"), all_targets)
+            self.assertEqual(select("workflow_call"), all_targets)
+            for target in all_targets:
+                self.assertEqual(select("workflow_dispatch", target), [target])
+                self.assertEqual(select("workflow_call", target), [target])
+            self.assertEqual(select("pull_request"), ["cpu", "vulkan"])
+            empty = subprocess.check_output(["git", "hash-object", "-t", "tree", "/dev/null"], text=True).strip()
+            self.assertEqual(select("pull_request", base=empty), all_targets)
+            self.assertEqual(select("pull_request", base=empty, trusted="false"), ["cpu", "vulkan"])
+            with self.assertRaises(subprocess.CalledProcessError):
+                select("pull_request", base="unknown-base")
+            with self.assertRaises(subprocess.CalledProcessError):
+                select("workflow_dispatch", "invalid")
+
+    def test_release_depends_on_real_jobs_and_live_verification(self):
+        wf = yaml.load((REPO / ".github/workflows/sandrune-release.yml").read_text(), Loader=yaml.BaseLoader)
+        jobs = wf["jobs"]
+        self.assertIn('--publish', str(jobs["resolve-release"]["steps"]))
+        self.assertIn("HOMEBREW_TAP_TOKEN", str(jobs["resolve-release"]["steps"]))
+        self.assertEqual(jobs["publish-images"]["uses"], "./.github/workflows/sandrune-oci.yml")
+        self.assertEqual(jobs["publish-images"]["with"],
+                         {"target": "all", "tag": "${{ needs.resolve-release.outputs.tag }}", "push_images": "true"})
+        for build_job in ("build-artifacts", "build-linux-cuda", "build-linux-rocm", "build-android-arm64", "build-ios-xcframework", "build-baremetal-uefi"):
+            self.assertIn(build_job, jobs["publish-images"]["needs"])
+        self.assertIn("needs.publish-images.result == 'success'", jobs["publish-release"]["if"])
+        self.assertNotIn("workflow_dispatch')", jobs["publish-release"]["if"])
+        self.assertIn("publish-images", jobs["publish-release"]["needs"])
+        verify = jobs["verify-public-release"]
+        self.assertIn("build-and-publish-pypi", verify["needs"])
+        self.assertIn("--all-doors --require-tag-parity", str(verify["steps"]))
+        self.assertIn("audit-public-release", jobs)
+        self.assertNotIn("needs", jobs["audit-public-release"])
+        for job_name in ("build-artifacts", "publish-images", "publish-release", "build-and-publish-pypi", "verify-public-release"):
+            self.assertNotEqual(jobs[job_name].get("if", ""), "always()")
+        check = next(s for s in verify["steps"] if "RESULTS" in s.get("env", {}))
+        for status in ("success", "failure", "skipped", "cancelled"):
+            rc = subprocess.run(["bash", "-c", check["run"]],
+                                env={**os.environ, "RESULTS": json.dumps(["success", status, "success"])}).returncode
+            self.assertEqual(rc == 0, status == "success")
 
     @unittest.skipUnless(shutil.which("bash") and shutil.which("git"), "bash/git unavailable")
     def test_oci_publish_resolver_fails_closed_on_real_local_git_fixture(self) -> None:

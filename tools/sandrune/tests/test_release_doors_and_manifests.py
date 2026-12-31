@@ -138,6 +138,10 @@ class VerifyReleaseDoorsTests(unittest.TestCase):
             f"{'2' * 64}  sandrunes-{tag}-linux-arm64-vulkan.tar.gz\n"
             f"{'3' * 64}  sandrunes-{tag}-linux-x86_64-vulkan.tar.gz\n"
         ).encode("utf-8")
+        sums_body += "".join(
+            f"{'4' * 64}  sandrunes-{tag}-{suffix}\n" for suffix in vrd.RELEASE_ARCHIVES
+            if suffix.encode() not in sums_body
+        ).encode()
         tap_body = (
             'version "1.0.0"\n'
             'url "https://example/sandrunes-v#{version}-macos-arm64-metal.tar.gz"\n'
@@ -202,6 +206,54 @@ class VerifyReleaseDoorsTests(unittest.TestCase):
         self.assertEqual(res.status, "HTTP 404")
         self.assertIn("Trusted Publishing", res.hint)
 
+    def test_stale_site_cannot_pass_with_matching_history_or_script(self):
+        for body in (
+            b"Current release is <code>v1.0.0</code>. History v1.0.1",
+            b"<script>Current release is v1.0.1</script>",
+            b"Current release is v1.0.1-rc1",
+            b"Current release is v1.0.10",
+            b"Current release is v1.0.1. Current release is v1.0.0.",
+            b"",
+        ):
+            with self.subTest(body=body):
+                opener = mock.Mock(return_value=vrd.HttpResult(200, body, {}))
+                self.assertFalse(vrd.check_website(tag="v1.0.1", opener=opener).ok)
+                self.assertEqual(opener.call_args.args[1], "GET")
+
+    def test_truncated_checksums_do_not_define_the_required_assets(self):
+        body = f"{'a' * 64}  sandrunes-v1.0.1-linux-x86_64-cpu.tar.gz\n".encode()
+        results, _ = vrd.check_github_release(repo="example/project", tag="v1.0.1",
+                                             opener=mock.Mock(return_value=vrd.HttpResult(200, body, {})))
+        self.assertIn("android-arm64.apk", next(r.detail for r in results if not r.ok))
+
+    def test_unexpected_extra_checksum_asset_fails_exact_set(self):
+        body = "".join(f"{'a' * 64}  sandrunes-v1.0.1-{s}\n" for s in vrd.RELEASE_ARCHIVES).encode()
+        body += f"{'a' * 64}  sandrunes-v1.0.1-stale-extra.tar.gz\n".encode()
+        opener = mock.Mock(return_value=vrd.HttpResult(200, body, {}))
+        results, _ = vrd.check_github_release(repo="example/project", tag="v1.0.1", opener=opener, install_sh=None)
+        failed = [r for r in results if r.door == "github_release_archives"][0]
+        self.assertFalse(failed.ok)
+        self.assertIn("unexpected sandrunes-v1.0.1-stale-extra.tar.gz", failed.detail)
+
+    def test_tag_parity_fetches_tag_when_missing_from_local_checkout(self):
+        remote_sha = "3" * 40
+        calls = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append(cmd)
+            if "rev-parse" in cmd and "refs/tags/" in cmd[-1]:
+                return mock.Mock(returncode=128, stdout="", stderr="not found")
+            if "rev-parse" in cmd:
+                return mock.Mock(returncode=0, stdout=remote_sha + "\n", stderr="")
+            if "ls-remote" in cmd:
+                return mock.Mock(returncode=0, stdout=f"{remote_sha}\trefs/tags/v1.0.1^{{}}\n", stderr="")
+            return mock.Mock(returncode=0, stdout="", stderr="")
+
+        with mock.patch.object(vrd.subprocess, "run", side_effect=fake_run):
+            res = vrd.check_tag_parity(tag="v1.0.1")
+        self.assertTrue(res.ok, res)
+        self.assertTrue(any(c[:2] == ["git", "fetch"] for c in calls))
+
     def test_website_and_all_doors_cli_expand_all_four_oci_targets(self):
         seen_urls: list[str] = []
         sha_mac = "a" * 64
@@ -209,13 +261,22 @@ class VerifyReleaseDoorsTests(unittest.TestCase):
         def fake_open(url: str, method: str, headers: dict[str, str], timeout: float) -> vrd.HttpResult:
             seen_urls.append(url)
             if url.endswith("SHA256SUMS.txt"):
-                return vrd.HttpResult(200, f"{sha_mac}  sandrunes-v1.0.0-macos-arm64-metal.tar.gz\n".encode(), {})
+                body = "".join(f"{sha_mac}  sandrunes-v1.0.0-{s}\n" for s in vrd.RELEASE_ARCHIVES)
+                return vrd.HttpResult(200, body.encode(), {})
+            if url == vrd.DEFAULT_SITE_URL:
+                return vrd.HttpResult(200, b"Current release is <code>v1.0.0</code>.", {})
+            if url == "https://pypi.org/pypi/sandrunes/json":
+                return vrd.HttpResult(200, b'{"info":{"version":"1.0.0"}}', {})
             if "Formula/sandrunes.rb" in url:
                 return vrd.HttpResult(
                     200,
                     (
                         'version "1.0.0"\n'
                         'url "https://example.invalid/sandrunes-v#{version}-macos-arm64-metal.tar.gz"\n'
+                        f'sha256 "{sha_mac}"\n'
+                        'url "https://example.invalid/linux-arm64-vulkan.tar.gz"\n'
+                        f'sha256 "{sha_mac}"\n'
+                        'url "https://example.invalid/linux-x86_64-vulkan.tar.gz"\n'
                         f'sha256 "{sha_mac}"\n'
                     ).encode(),
                     {},
@@ -232,6 +293,7 @@ class VerifyReleaseDoorsTests(unittest.TestCase):
         for target in ("cpu", "vulkan", "cuda", "rocm"):
             expected_suffix = "manifests/v1.0.0" if target == "vulkan" else f"manifests/v1.0.0-{target}"
             self.assertTrue(any(u.endswith(expected_suffix) for u in seen_urls), (target, seen_urls))
+        self.assertIn("https://pypi.org/pypi/sandrunes/json", seen_urls)
         self.assertTrue(any(u == vrd.DEFAULT_SITE_URL for u in seen_urls))
 
     def test_tag_parity_detects_local_drift(self):

@@ -18,6 +18,7 @@ import os
 import re
 import subprocess
 import sys
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -42,6 +43,66 @@ def _record(checks: list[dict[str, Any]], name: str, ok: bool, detail: str, *, s
     })
 
 
+def _published_baseline(repo_root: Path, repo_slug: str, tag: str) -> str:
+    api_base = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
+    url = f"{api_base}/repos/{repo_slug}/releases?per_page=100"
+    headers = {"User-Agent": "sandrunes-release-preflight"}
+    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=20) as response:
+        releases = json.load(response)
+    stable = [r for r in releases if not r["draft"] and not r["prerelease"] and r.get("published_at")
+              and r["tag_name"] != tag and re.fullmatch(r"v\d+\.\d+\.\d+", r["tag_name"])]
+    if not stable:
+        raise ValueError("No prior public stable release found")
+    prior = max(stable, key=lambda r: r["published_at"])["tag_name"]
+    subprocess.run(["git", "fetch", "--no-tags", "origin", f"refs/tags/{prior}"],
+                   cwd=repo_root, check=True, capture_output=True, text=True, timeout=60)
+    return subprocess.check_output(
+        ["git", "rev-parse", "--verify", "FETCH_HEAD^{commit}"], cwd=repo_root, text=True,
+    ).strip()
+
+
+def _publication_errors(suite: dict[str, Any], candidate: str, prior: str) -> list[str]:
+    """Additional requirements for a statistically valid suite used for publication."""
+    errors: list[str] = []
+    observed = []
+    for cell in suite["cells"]:
+        cid = cell.get("cell_id", "unnamed")
+        for arm, expected in (("candidate", candidate), ("prior_release", prior)):
+            if str(cell["arms"][arm]["sha"]).lower() != expected.lower():
+                errors.append(f"{cid}: {arm} must match {expected}")
+        prior_comps = [c for c in cell["comparisons"] if c.get("baseline_arm") == "prior_release"]
+        if cell["kind"] == "task_arena":
+            if cell["candidate_passed"] < cell["baseline_passed"]:
+                errors.append(f"{cid}: fewer tasks solved")
+            elif cell["candidate_passed"] == 0:
+                errors.append(f"{cid}: no solved tasks")
+            elif cell.get("stratum") != "correctness_rescue":
+                latency = [c for c in prior_comps if c["metric"] == "sec_per_solved_task"]
+                if len(latency) != 1 or latency[0].get("higher_is_better") is not False:
+                    errors.append(f"{cid}: require lower-is-better task latency vs prior release")
+        for comp in prior_comps:
+            p_holm, lo, hi = comp.get("p_holm"), comp.get("ci_lo"), comp.get("ci_hi")
+            if (isinstance(p_holm, (int, float)) and not isinstance(p_holm, bool)
+                    and p_holm < bench_rigor_gate.ALPHA
+                    and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in (lo, hi))):
+                higher_better = comp.get("higher_is_better", True) is not False
+                if (hi < 1.0) if higher_better else (lo > 1.0):
+                    errors.append(f"{cid}: significant prior-release regression in {comp.get('metric')}")
+        proof = cell.get("runtime_counter_proof")
+        if cell.get("host_unconfounded") is True and isinstance(proof, dict):
+            observed.append({key for key in cell.get("exercised_tags", []) if isinstance(key, str)
+                             and isinstance(proof.get(key), list) and len(proof[key]) == cell["n_pairs"]
+                             and all(type(v) is int and v > 0 for v in proof[key])})
+    for claim in suite["claimed_changes"]:
+        if not any(set(claim["required_tags"]) <= seen for seen in observed):
+            errors.append(f"{claim.get('id')}: missing positive per-pair runtime counters on an unconfounded host")
+    return errors
+
+
 def run_release_preflight(
     repo_root: Path,
     tag: str,
@@ -52,6 +113,7 @@ def run_release_preflight(
     site_url: str | None = None,
     bench_ledger: Path | None = None,
     require_bench_rigor: bool = False,
+    publish: bool = False,
 ) -> dict[str, Any]:
     m = _TAG_RE.match(tag)
     if not m:
@@ -254,37 +316,39 @@ def run_release_preflight(
         _record(checks, "public_claims_gate", proc.returncode == 0, out_line)
 
     # 9. Optional release benchmark rigor gate
-    if bench_ledger is not None or require_bench_rigor:
+    if publish or bench_ledger is not None or require_bench_rigor:
         ledger_path = (
             Path(bench_ledger)
             if bench_ledger is not None
             else repo_root / "docs" / "sandrune" / "receipts" / f"release_{tag}_rigor.json"
         )
-        if not ledger_path.is_file():
-            _record(
-                checks,
-                "bench_rigor_gate",
-                False,
-                f"MISSING_BENCH_LEDGER: {ledger_path} does not exist",
-            )
-        else:
-            try:
-                suite_data = json.loads(ledger_path.read_text(encoding="utf-8"))
-            except (OSError, ValueError) as exc:
-                _record(
-                    checks,
-                    "bench_rigor_gate",
-                    False,
-                    f"INVALID_BENCH_LEDGER_JSON: could not load {ledger_path}: {exc}",
+        try:
+            if publish and bench_ledger is None:
+                subprocess.run(
+                    ["git", "fetch", "--no-tags", "origin", "+refs/heads/main:refs/remotes/origin/main"],
+                    cwd=repo_root, check=True, capture_output=True, text=True, timeout=60,
                 )
+                ref = f"origin/main:{ledger_path.relative_to(repo_root).as_posix()}"
+                raw = subprocess.check_output(["git", "show", ref], cwd=repo_root, text=True)
             else:
-                res = bench_rigor_gate.validate_suite(suite_data, mode="release", git_repo=repo_root)
-                if res["ok"]:
-                    detail = f"PASS {ledger_path.name} ({res['n_cells']} cells, 0 violations)"
-                else:
-                    codes = ", ".join(res["codes"]) if res["codes"] else "UNKNOWN"
-                    detail = f"FAIL {ledger_path.name}: {codes} ({res['n_violations']} violation(s))"
-                _record(checks, "bench_rigor_gate", bool(res["ok"]), detail)
+                raw = ledger_path.read_text(encoding="utf-8")
+            suite = json.loads(raw)
+        except (FileNotFoundError, subprocess.CalledProcessError):
+            _record(checks, "bench_rigor_gate", False, f"MISSING_BENCH_LEDGER: {ledger_path.name}")
+        except (OSError, ValueError) as exc:
+            _record(checks, "bench_rigor_gate", False, f"INVALID_BENCH_LEDGER_JSON: {exc}")
+        else:
+            res = bench_rigor_gate.validate_suite(suite, mode="release", git_repo=repo_root)
+            detail = f"{ledger_path.name} ({res['n_cells']} cells)" if res["ok"] else ", ".join(res["codes"])
+            _record(checks, "bench_rigor_gate", res["ok"], detail)
+            if publish and res["ok"]:
+                try:
+                    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo_root, text=True).strip()
+                    prior = _published_baseline(repo_root, repo_slug, tag)
+                    errors = _publication_errors(suite, head, prior)
+                    _record(checks, "release_evidence", not errors, "; ".join(errors) or f"{prior} -> {head}")
+                except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as exc:
+                    _record(checks, "release_evidence", False, f"Cannot verify release evidence: {exc}")
 
     failed = [c for c in checks if c["status"] == "FAIL"]
     warnings = [c for c in checks if c["status"] == "WARN"]
@@ -307,6 +371,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--site-url", default=None, help="Optional live website URL for public-claims-gate")
     parser.add_argument("--check-org-runners", action="store_true", help="Query GitHub org runner groups via gh api")
     parser.add_argument("--check-secrets", action="store_true", help="Check HOMEBREW_TAP_TOKEN secret presence via gh")
+    parser.add_argument("--publish", action="store_true", help="Verify reviewed evidence against HEAD and the prior published release")
     parser.add_argument("--bench-ledger", type=Path, default=None, help="Path to release sandrunes.rigor_suite.v1 JSON to validate via bench_rigor_gate")
     parser.add_argument("--require-bench-rigor", action="store_true", help="Require release bench_rigor_gate PASS (defaults to docs/sandrune/receipts/release_<tag>_rigor.json)")
     parser.add_argument("--json", action="store_true", help="Emit JSON report")
@@ -321,6 +386,7 @@ def main(argv: list[str] | None = None) -> int:
         site_url=args.site_url,
         bench_ledger=args.bench_ledger,
         require_bench_rigor=args.require_bench_rigor,
+        publish=args.publish,
     )
     if args.json:
         print(json.dumps(report, indent=2, sort_keys=True))

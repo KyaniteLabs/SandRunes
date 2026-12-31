@@ -1,21 +1,45 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [ "${SANDRUNE_SKIP_PREPUSH:-0}" = "1" ]; then
-    echo "[WARN] SANDRUNE_SKIP_PREPUSH=1 set; skipping pre-push verification gates." >&2
-    exit 0
-fi
-
 REPO_ROOT="$(git rev-parse --show-toplevel)"
 ZERO_SHA="0000000000000000000000000000000000000000"
 
-# Capture pushed ref tuples from stdin without failing if stdin is empty.
 PUSH_REFS=()
 if [ ! -t 0 ]; then
     while read -r local_ref local_sha remote_ref remote_sha; do
         [ -n "${local_ref:-}" ] || continue
         PUSH_REFS+=("${local_ref} ${local_sha} ${remote_ref} ${remote_sha}")
     done
+fi
+
+RELEASE_PREFLIGHT="${REPO_ROOT}/tools/sandrune/packaging/release_preflight.py"
+TAG_PUSH=0
+for entry in "${PUSH_REFS[@]}"; do
+    read -r _local_ref local_sha remote_ref _remote_sha <<< "${entry}"
+    case "${remote_ref}" in
+        refs/tags/v*)
+            if [ "${local_sha}" = "${ZERO_SHA}" ]; then
+                echo "Refusing to delete remote release tag ${remote_ref#refs/tags/}." >&2
+                exit 1
+            fi
+            TAG_PUSH=1
+            TAG="${remote_ref#refs/tags/}"
+            if [ "$(git rev-parse --verify "${local_sha}^{commit}")" != "$(git rev-parse HEAD)" ]; then
+                echo "Check out the exact release candidate before pushing its tag." >&2
+                exit 1
+            fi
+            python3 "${RELEASE_PREFLIGHT}" --tag "${TAG}" --publish
+            ;;
+    esac
+done
+
+if [ "${SANDRUNE_SKIP_PREPUSH:-0}" = "1" ]; then
+    if [ "${TAG_PUSH}" = "1" ]; then
+        echo "[pre-push] SANDRUNE_SKIP_PREPUSH=1 ignored for release tag pushes; running all pre-push checks." >&2
+    else
+        echo "[WARN] SANDRUNE_SKIP_PREPUSH=1 set; skipping pre-push verification gates." >&2
+        exit 0
+    fi
 fi
 
 BASE_REF="HEAD"
@@ -42,21 +66,3 @@ if [ "${SANDRUNE_SKIP_CLAIMS_GATE:-0}" != "1" ] && [ -f "${CLAIMS_GATE}" ]; then
     echo "[pre-push] Running offline public-claims gate..."
     python3 "${CLAIMS_GATE}" --repo "${REPO_ROOT}" --offline
 fi
-
-# Block any v* release tag push unless release_preflight.py passes for that exact tag.
-RELEASE_PREFLIGHT="${REPO_ROOT}/tools/sandrune/packaging/release_preflight.py"
-for entry in "${PUSH_REFS[@]}"; do
-    read -r _local_ref local_sha remote_ref _remote_sha <<< "${entry}"
-    if [ "${local_sha}" = "${ZERO_SHA}" ]; then
-        continue
-    fi
-    case "${remote_ref}" in
-        refs/tags/v*)
-            TAG="${remote_ref#refs/tags/}"
-            if [ -f "${RELEASE_PREFLIGHT}" ]; then
-                echo "[pre-push] Release tag detected (${TAG}); running release_preflight.py..."
-                python3 "${RELEASE_PREFLIGHT}" --tag "${TAG}"
-            fi
-            ;;
-    esac
-done

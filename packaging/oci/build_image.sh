@@ -27,7 +27,11 @@ docker build "${args[@]}" .
 if [[ -n "$version" ]]; then
     [[ "$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.version" }}' "$image")" == "$version" ]] ||
         fail "OCI image engine-version label mismatch"
-    [[ "$(docker run --rm --entrypoint /opt/sandrunes/bin/sandrunes-fast "$image" --version)" == "sandrunes $version" ]] ||
+    fast_run_args=(--rm --entrypoint /opt/sandrunes/bin/sandrunes-fast)
+    if [[ "$target" == "cuda" ]]; then
+        fast_run_args+=(-e "LD_LIBRARY_PATH=/opt/sandrunes/bin:/usr/local/cuda/lib64:/opt/sandrunes/cuda-stubs")
+    fi
+    [[ "$(docker run "${fast_run_args[@]}" "$image" --version)" == "sandrunes $version" ]] ||
         fail "OCI native executable product version mismatch"
 fi
 docker run --rm --entrypoint python3 "$image" /opt/sandrunes/tools/sandrune/sandrune --help >/dev/null

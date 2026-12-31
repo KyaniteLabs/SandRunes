@@ -10,14 +10,30 @@ on:
       - "packaging/oci/**"
       - "tools/sandrune/packaging/resolve_release_identity.sh"
       - ".github/workflows/sandrune-oci.yml"
-  push:
-    tags:
-      - "v*"
+  workflow_call:
+    inputs:
+      target:
+        description: "OCI target(s) to build: all or one of cpu/vulkan/cuda/rocm"
+        required: false
+        type: string
+        default: "all"
+      tag:
+        description: "Release tag for publishing"
+        required: false
+        type: string
+        default: ""
+      push_images:
+        description: "Publish images to GHCR (release workflow passes true)"
+        required: false
+        type: boolean
+        default: false
   workflow_dispatch:
     inputs:
       target:
         description: "OCI target to build (all, cpu, vulkan, cuda, rocm)"
         required: false
+        type: choice
+        options: [cpu, vulkan, cuda, rocm, all]
         default: "cpu"
       tag:
         description: "Dry-run label, or existing matching release tag for publishing"
@@ -37,11 +53,48 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  plan-oci:
+    runs-on: ubuntu-24.04
+    outputs:
+      targets: ${{ steps.plan.outputs.targets }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - id: plan
+        env:
+          TRUSTED_PR: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          REQUESTED: ${{ inputs.target }}
+        run: |
+          set -euo pipefail
+          # Only create jobs for targets we will actually build.
+          all='["cpu","vulkan","cuda","rocm"]'
+          case "$GITHUB_EVENT_NAME" in
+            pull_request)
+              targets='["cpu","vulkan"]'
+              if [[ "$TRUSTED_PR" == true ]]; then
+                changed="$(git diff --name-only "$BASE_SHA" HEAD -- Dockerfile CMakeLists.txt src/sandrune-build.h.in packaging/oci/ tools/sandrune/tests/test_oci_identity.py tools/sandrune/packaging/resolve_release_identity.sh .github/workflows/sandrune-oci.yml)"
+                if [[ -n "$changed" ]]; then targets="$all"; fi
+              fi ;;
+            push) targets="$all" ;;
+            workflow_dispatch|workflow_call)
+              case "${REQUESTED:-all}" in
+                all|"") targets="$all" ;;
+                cpu|vulkan|cuda|rocm) targets="$(printf '["%s"]' "$REQUESTED")" ;;
+                *) echo "Invalid OCI target" >&2; exit 1 ;;
+              esac ;;
+            *) exit 1 ;;
+          esac
+          echo "targets=$targets" >> "$GITHUB_OUTPUT"
+          echo "Selected OCI builds: $targets" >> "$GITHUB_STEP_SUMMARY"
+
   build-oci:
     name: Build OCI (${{ matrix.target }})
+    needs: plan-oci
     if: |
       github.event_name == 'pull_request' ||
-      (github.event_name == 'workflow_dispatch' && !inputs.push_images)
+      ((github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call') && !inputs.push_images)
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && ((matrix.target == 'cuda' || matrix.target == 'rocm') && 'blacksmith-8vcpu-ubuntu-2404' || 'ubuntu-24.04') || 'ubuntu-24.04' }}
     timeout-minutes: 120
     permissions:
@@ -49,40 +102,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [cpu, vulkan, cuda, rocm]
+        target: ${{ fromJSON(needs.plan-oci.outputs.targets) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
-      - name: Check OCI GPU dry-run trigger
-        id: gpu_trigger
-        if: >-
-          github.event_name == 'pull_request' &&
-          (matrix.target == 'cuda' || matrix.target == 'rocm') &&
-          github.event.pull_request.head.repo.full_name == github.repository
-        env:
-          BASE_REF: ${{ github.base_ref }}
-        run: |
-          set -euo pipefail
-          DIFF_RANGE="origin/${BASE_REF}...HEAD"
-          if ! git rev-parse --verify --quiet "origin/${BASE_REF}^{commit}" >/dev/null 2>&1; then
-            DIFF_RANGE="HEAD~1..HEAD"
-          fi
-          CHANGED="$(git diff --name-only "${DIFF_RANGE}" -- Dockerfile packaging/oci/ || true)"
-          if [ -n "${CHANGED}" ]; then
-            echo "should_build=true" >> "${GITHUB_OUTPUT}"
-            echo "OCI GPU dry-run triggered by:"
-            printf '%s\n' "${CHANGED}"
-          else
-            echo "should_build=false" >> "${GITHUB_OUTPUT}"
-            echo "Skipping GPU OCI dry-run (Dockerfile and packaging/oci/ unchanged)."
-          fi
-
       - name: Build target (dry-run; no GHCR push)
-        if: |
-          github.event_name == 'pull_request' && (matrix.target == 'cpu' || matrix.target == 'vulkan' || steps.gpu_trigger.outputs.should_build == 'true') ||
-          (github.event_name == 'workflow_dispatch' && (inputs.target == 'all' || inputs.target == matrix.target))
         env:
           INPUT_TAG: ${{ inputs.tag }}
           MATRIX_TARGET: ${{ matrix.target }}
@@ -108,7 +134,7 @@ jobs:
     name: Verify OCI release tag and immutable source
     if: |
       (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
-      (github.event_name == 'workflow_dispatch' && inputs.push_images)
+      ((github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call') && inputs.push_images)
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
@@ -126,10 +152,15 @@ jobs:
           RELEASE_INPUT_TAG: ${{ inputs.tag }}
           RELEASE_ATTACH: ${{ inputs.push_images }}
         run: bash tools/sandrune/packaging/resolve_release_identity.sh resolve
+      - name: Verify candidate evidence for non-tag-event publishing
+        if: github.event_name != 'push'
+        env:
+          TAG: ${{ steps.identity.outputs.tag }}
+        run: python3 tools/sandrune/packaging/release_preflight.py --tag "$TAG" --publish
 
   publish-oci:
     name: Publish OCI (${{ matrix.target }})
-    needs: resolve-oci-publish
+    needs: [resolve-oci-publish, plan-oci]
     if: needs.resolve-oci-publish.outputs.publish == 'true'
     concurrency:
       group: oci-publish-${{ matrix.target }}
@@ -147,7 +178,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [cpu, vulkan, cuda, rocm]
+        target: ${{ fromJSON(needs.plan-oci.outputs.targets) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -155,10 +186,6 @@ jobs:
 
       - name: Build, smoke-test, and push target to GHCR
         id: push_oci
-        if: |
-          startsWith(github.ref, 'refs/tags/v') ||
-          inputs.target == 'all' ||
-          inputs.target == matrix.target
         env:
           MATRIX_TARGET: ${{ matrix.target }}
           GITHUB_ACTOR: ${{ github.actor }}
@@ -202,32 +229,19 @@ jobs:
           echo "OCI_PUBLISH_OK=${IMAGE}@${DIGEST}"
 
       - name: Attest OCI image build provenance
-        if: steps.push_oci.outputs.digest != ''
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with:
           subject-name: ghcr.io/kyanitelabs/sandrunes
           subject-digest: ${{ steps.push_oci.outputs.digest }}
 
       - name: Verify anonymous GHCR pull access
-        if: steps.push_oci.outputs.digest != ''
         shell: bash
         env:
           MATRIX_TARGET: ${{ matrix.target }}
           CHECK_TAG: ${{ steps.push_oci.outputs.image_tag }}
         run: |
           set -euo pipefail
-          set +e
-          OUT="$(python3 tools/sandrune/packaging/verify_release_doors.py --tag "${CHECK_TAG}" --require-oci-target "${MATRIX_TARGET}" 2>&1)"
-          RC=$?
-          set -e
-          printf '%s\n' "${OUT}"
-          if [ "${RC}" -ne 0 ]; then
-            if grep -qE "HTTP 40[13]|Private|private" <<< "${OUT}"; then
-              echo "::warning::GHCR anonymous pull returned 401/403; flip package visibility to Public in GitHub Org settings."
-            else
-              exit "${RC}"
-            fi
-          fi
+          python3 tools/sandrune/packaging/verify_release_doors.py --tag "$CHECK_TAG" --require-oci-target "$MATRIX_TARGET"
 
       - name: Logout from GHCR
         if: always()

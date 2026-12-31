@@ -75,6 +75,35 @@ class TestShiftLeftGates(unittest.TestCase):
         self.assertIn("release_preflight.py", txt)
 
     @unittest.skipUnless(shutil.which("bash") and shutil.which("git"), "bash/git unavailable")
+    def test_pre_push_tag_gate_cannot_be_skipped_or_push_deletion(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            hook = root / ".githooks/pre-push"
+            hook.parent.mkdir(parents=True)
+            shutil.copy2(REPO / ".githooks/pre-push", hook)
+            hook.chmod(0o755)
+            stub = root / "tools/sandrune/packaging/release_preflight.py"
+            stub.parent.mkdir(parents=True)
+            marker = root / "tag-preflight-ran"
+            stub.write_text(f"#!/usr/bin/env python3\nimport pathlib, sys\npathlib.Path({str(marker)!r}).touch()\nsys.exit(42)\n")
+            env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+            env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null", SANDRUNE_SKIP_PREPUSH="1")
+            subprocess.run(["git", "init", "-b", "main"], cwd=root, env=env, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=root, env=env, check=True)
+            subprocess.run(["git", "config", "user.name", "T"], cwd=root, env=env, check=True)
+            subprocess.run(["git", "add", ".githooks/pre-push", "tools"], cwd=root, env=env, check=True)
+            subprocess.run(["git", "commit", "-m", "fixture"], cwd=root, env=env, check=True, capture_output=True)
+            sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+            zero = "0" * 40
+            push = subprocess.run(["bash", str(hook)], cwd=root, env=env, text=True, capture_output=True,
+                                  input=f"refs/tags/v1.2.3 {sha} refs/tags/v1.2.3 {zero}\n")
+            self.assertEqual(push.returncode, 42, push.stdout + push.stderr)
+            self.assertTrue(marker.exists())
+            deletion = subprocess.run(["bash", str(hook)], cwd=root, env=env, text=True, capture_output=True,
+                                      input=f"refs/tags/v1.2.3 {zero} refs/tags/v1.2.3 {sha}\n")
+            self.assertNotEqual(deletion.returncode, 0)
+
+    @unittest.skipUnless(shutil.which("bash") and shutil.which("git"), "bash/git unavailable")
     def test_install_git_hooks_script_sets_and_checks_hookspath(self) -> None:
         installer = REPO / "tools/sandrune/install_git_hooks.sh"
         with tempfile.TemporaryDirectory() as tmp:
