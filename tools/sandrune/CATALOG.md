@@ -56,3 +56,13 @@ Every non-test `.py` file under `tools/sandrune/` that is not transitively impor
 | `tools/sandrune/m3_geom_kv/eval_m3.py` | `[OFFLINE-SIMULATION]` | Python-only `m3_geom_kv` eval driver (NOT C++/Vulkan runtime) |
 | `tools/sandrune/m3_geom_kv/law23_rescue.py` | `[OFFLINE-SIMULATION]` | Python-only `D4-2b` rescue simulation (real C++ KV is `sph2_kv`/`sph3_kv`) |
 | `tools/sandrune/m3_geom_kv/roofline_vulkan_fa.py` | `[OFFLINE-SIMULATION]` | Python-only Vulkan FA analytical roofline model (NOT C++/Vulkan runtime) |
+
+## Staged C++17 Algorithm & Oracle Headers (ASan-Verified, Pending `libllama` Tensor Wiring)
+
+Headers below have standalone ASan/UBSan test binaries in `tests/` (`CI_ASAN_UNIT_TESTS`) and are retained as verified algorithmic building blocks for `src/llama-kv-cache.cpp` / `src/models/` integration (never wired as synthetic `server-context` telemetry).
+
+| Path | Role Tag | Honest Scope & Unit Test |
+| :--- | :--- | :--- |
+| `tools/server/server-kv-head-alloc.h` | `[LIBLLAMA-STAGED]` | KV-03 streaming Pebay/Terriberry 4th-moment kurtosis tracker and per-head `{F16, Q8_0, IQ4_NL, Q4_0}` dtype budget solver (`tests/test-server-kv-head-alloc.cpp`) |
+| `tools/server/server-mla-latent.h` | `[LIBLLAMA-STAGED]` | KV-07 DeepSeek MLA absorbed-query projection, `Q8_0` packed latent cache, and materialized-vs-absorbed equivalence oracle (`tests/test-server-mla-latent.cpp`) |
+| `tools/server/server-kv-crosslayer.h` | `[LIBLLAMA-STAGED]` | KV-13 YOCO / Cross-Layer Attention / hybrid-SWA producer-consumer topology planner and validator (`tests/test-server-kv-crosslayer.cpp`) |

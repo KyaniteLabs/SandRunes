@@ -1882,11 +1882,6 @@ private:
             SRV_ERR("sandrune wiring env validation failed: %s\n", err.c_str());
             return false;
         }
-        // Enabling block-sparse attention performs real KV seq_rm compaction by default
-        // unless SANDRUNE_BLOCK_SPARSE_PRUNE=0 explicitly opts out.
-        if (sandrune_opt_block_sparse && std::getenv("SANDRUNE_BLOCK_SPARSE_PRUNE") == nullptr) {
-            sandrune_opt_block_sparse_prune = true;
-        }
 
         const bool any_enabled =
             sandrune_opt_radix_prefix ||
@@ -2241,7 +2236,7 @@ private:
             { "last_saved_ratio",    sandrune_block_sparse_last_saved_ratio },
             { "scoring_basis",       "token_feature_envelope" },
             { "dual_channel_dc_box", sandrune_block_sparse_cfg.dual_channel_midpoint },
-            { "execution_scope",     "kv_seq_rm_compaction" },
+            { "execution_scope",     sandrune_opt_block_sparse_prune ? "kv_seq_rm_compaction" : "dry_run_page_selector" },
             { "kv_buffer_resized",   false },
         } : json { { "active", false }, { "status", "disabled" } };
 

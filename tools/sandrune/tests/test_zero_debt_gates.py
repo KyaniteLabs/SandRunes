@@ -70,6 +70,27 @@ class TestZeroDebtPreflightGuards(unittest.TestCase):
             preflight_check.check_no_unwired_or_fake_multipliers(errs, repo_root=root)
             self.assertTrue(any("server-orphan.h" in e for e in errs), errs)
 
+    def test_allows_libllama_staged_header_only_when_backed_by_unit_test(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._make_repo(root)
+            (root / "tools/server/server-staged.h").write_text("int staged();\n", encoding="utf-8")
+            (root / "tools/sandrune/CATALOG.md").write_text(
+                "| `tools/sandrune/lab_tool.py` | `[OFFLINE-LAB]` | Offline tool |\n"
+                "| `tools/server/server-staged.h` | `[LIBLLAMA-STAGED]` | Staged header |\n",
+                encoding="utf-8",
+            )
+            # Without tests/test-*.cpp referencing server-staged.h -> still fails closed
+            errs_untested: list[str] = []
+            preflight_check.check_no_unwired_or_fake_multipliers(errs_untested, repo_root=root)
+            self.assertTrue(any("server-staged.h" in e for e in errs_untested), errs_untested)
+            # With tests/test-server-staged.cpp referencing server-staged.h -> passes
+            (root / "tests").mkdir(parents=True)
+            (root / "tests/test-server-staged.cpp").write_text('#include "../tools/server/server-staged.h"\n', encoding="utf-8")
+            errs_tested: list[str] = []
+            preflight_check.check_no_unwired_or_fake_multipliers(errs_tested, repo_root=root)
+            self.assertEqual(errs_tested, [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -5800,9 +5800,61 @@ void common_speculative_draft(common_speculative * spec) {
             winner->n_gen_drafts++;
             winner->n_gen_tokens += result.size();
 
-            if (winner->type == COMMON_SPECULATIVE_TYPE_DRAFT_LOOP) {
+            if (spec->tier23_cfg.spec_tree) {
+                (void) common_speculative_record_draft_tree(spec, seq_id, dp, result);
+            }
+
+            if (spec->tier23_cfg.self_spec) {
+                (void) common_speculative_record_self_spec_draft(spec, seq_id, dp, result);
+            } else if (winner->type == COMMON_SPECULATIVE_TYPE_DRAFT_LOOP) {
                 std::lock_guard<std::mutex> lock(spec->tier23_stats_mu);
                 common_speculative_sat_add_u64(spec->tier23_stats.self_spec_draft_plans, 1);
+            }
+
+            if (spec->tier23_cfg.dense_early_exit) {
+                (void) common_speculative_eval_draft_dense_early_exit(spec, dp, result);
+            }
+
+            if (spec->tier23_cfg.vocab_shortlist &&
+                spec->vocab_planner != nullptr &&
+                spec->vocab_planner->valid() &&
+                common_speculative_type_is_model(winner->type)) {
+                constexpr size_t k_max_shortlist_ctx = 256;
+                const int32_t full_vocab = spec->vocab_planner->full_vocab_size();
+                std::vector<int32_t> ctx_tokens;
+                ctx_tokens.reserve(k_max_shortlist_ctx + result.size());
+                if (dp.prompt != nullptr && !dp.prompt->empty()) {
+                    const size_t start = dp.prompt->size() > k_max_shortlist_ctx
+                        ? dp.prompt->size() - k_max_shortlist_ctx
+                        : 0;
+                    for (size_t k = start; k < dp.prompt->size(); ++k) {
+                        const int32_t tok = (*dp.prompt)[k];
+                        if (tok >= 0 && tok < full_vocab) {
+                            ctx_tokens.push_back(tok);
+                        }
+                    }
+                }
+                if (dp.id_last >= 0 && dp.id_last < full_vocab) {
+                    ctx_tokens.push_back(dp.id_last);
+                    if (ctx_tokens.size() > k_max_shortlist_ctx) {
+                        ctx_tokens.erase(ctx_tokens.begin());
+                    }
+                }
+                for (size_t i = 0; i < result.size(); ++i) {
+                    const std::vector<llama_token_data> * cands =
+                        (dp.result_q != nullptr && i < dp.result_q->size())
+                        ? &(*dp.result_q)[i]
+                        : nullptr;
+                    (void) common_speculative_draft_check_vocab_shortlist(
+                            spec, ctx_tokens, result[i], cands, nullptr);
+                    const int32_t drafted_tok = result[i];
+                    if (drafted_tok >= 0 && drafted_tok < full_vocab) {
+                        ctx_tokens.push_back(drafted_tok);
+                        if (ctx_tokens.size() > k_max_shortlist_ctx) {
+                            ctx_tokens.erase(ctx_tokens.begin());
+                        }
+                    }
+                }
             }
         }
     };

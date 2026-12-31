@@ -74,11 +74,11 @@ class TestServerWave4KvRuntime(unittest.TestCase):
                 self.assertNotIn(removed, sm["enabled_flags"])
                 self.assertNotIn(removed, sm["plans"])
 
-    def test_block_sparse_attn_prunes_by_default_and_respects_opt_out(self) -> None:
+    def test_block_sparse_attn_selector_and_explicit_prune_opt_in(self) -> None:
         if self.server_bin is None:
             self.fail("server binary not initialized")
-        for prune, env_extra in ((True, {"SANDRUNE_BLOCK_SPARSE_ATTN": "1"}),
-                                 (False, {"SANDRUNE_BLOCK_SPARSE_ATTN": "1", "SANDRUNE_BLOCK_SPARSE_PRUNE": "0"})):
+        for prune, env_extra in ((False, {"SANDRUNE_BLOCK_SPARSE_ATTN": "1"}),
+                                 (True, {"SANDRUNE_BLOCK_SPARSE_ATTN": "1", "SANDRUNE_BLOCK_SPARSE_PRUNE": "1"})):
             with self.subTest(prune=prune):
                 port = _ts.pick_free_port()
                 with _srv.LiveServer(self.server_bin, self._base_args(), self._clean_env(env_extra), port):
@@ -92,13 +92,14 @@ class TestServerWave4KvRuntime(unittest.TestCase):
                     self.assertGreaterEqual(sm["counters"]["block_sparse_pages_skipped"], 1)
                     self.assertTrue(sm["enabled_flags"]["block_sparse_attn"])
                     self.assertTrue(sm["plans"]["block_sparse_attn"]["active"])
-                    self.assertEqual(sm["plans"]["block_sparse_attn"]["execution_scope"], "kv_seq_rm_compaction")
                     if not prune:
                         self.assertFalse(sm["plans"]["block_sparse_attn"]["prune_enabled"])
+                        self.assertEqual(sm["plans"]["block_sparse_attn"]["execution_scope"], "dry_run_page_selector")
                         self.assertGreaterEqual(sm["counters"]["block_sparse_pages_selected"], 1)
                         self.assertEqual(sm["counters"]["block_sparse_pages_pruned"], 0)
                     else:
                         self.assertTrue(sm["plans"]["block_sparse_attn"]["prune_enabled"])
+                        self.assertEqual(sm["plans"]["block_sparse_attn"]["execution_scope"], "kv_seq_rm_compaction")
                         self.assertGreaterEqual(sm["counters"]["block_sparse_pages_pruned"], 1)
 
     def test_block_sparse_prune_requires_attn_flag(self) -> None:
