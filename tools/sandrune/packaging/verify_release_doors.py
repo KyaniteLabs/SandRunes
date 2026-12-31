@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import asdict, dataclass
+from html.parser import HTMLParser
 import json
 import os
 from pathlib import Path
@@ -29,6 +30,15 @@ DEFAULT_OCI_REPO = "kyanitelabs/sandrunes"
 DEFAULT_SITE_URL = "https://sandrunes.dev"
 ALL_OCI_TARGETS: tuple[str, ...] = ("cpu", "vulkan", "cuda", "rocm")
 DEFAULT_INSTALL_SH = Path(__file__).resolve().parent / "install.sh"
+
+# Android ships both a native archive and an APK.
+RELEASE_ARCHIVES = (
+    "android-arm64-native.tar.gz", "android-arm64.apk", "baremetal-uefi.tar.gz",
+    "ios-xcframework.zip", "linux-arm64-cpu.tar.gz", "linux-arm64-vulkan.tar.gz",
+    "linux-x86_64-cpu.tar.gz", "linux-x86_64-cuda.tar.gz", "linux-x86_64-rocm.tar.gz",
+    "linux-x86_64-vulkan.tar.gz", "macos-arm64-metal.tar.gz",
+    "windows-arm64-cpu.zip", "windows-x64-vulkan.zip",
+)
 
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _OCI_ACCEPT = (
@@ -151,20 +161,22 @@ def check_github_release(
         )
     )
 
-    missing: list[str] = []
+    expected = {f"sandrunes-{tag}-{suffix}" for suffix in RELEASE_ARCHIVES}
+    problems = [f"missing {name}" for name in sorted(expected.difference(checksums))]
+    problems += [f"unexpected {name}" for name in sorted(set(checksums).difference(expected))]
     for fname in sorted(checksums):
         arch_url = f"{base}/{urllib.parse.quote(fname, safe='')}"
         arch_res = _check_archive_reachable(arch_url, opener, timeout)
         if arch_res.status not in (200, 206):
-            missing.append(f"{fname} (HTTP {arch_res.status or 'ERR'})")
-    if missing:
+            problems.append(f"{fname} unreachable (HTTP {arch_res.status or 'ERR'})")
+    if problems:
         results.append(
             DoorResult(
                 door="github_release_archives",
                 ok=False,
                 status="MISSING_ASSETS",
-                detail=f"{len(missing)}/{len(checksums)} archives unreachable: {', '.join(missing[:5])}",
-                hint=f"Re-upload missing assets to release {tag}.",
+                detail="Release asset set mismatch: " + "; ".join(problems[:8]),
+                hint=f"Re-upload the exact 13 release assets for {tag} and regenerate SHA256SUMS.txt.",
             )
         )
     else:
@@ -177,7 +189,9 @@ def check_github_release(
             )
         )
 
-    if install_sh is not None and install_sh.is_file():
+    if install_sh is not None and not install_sh.is_file():
+        results.append(DoorResult("install_sh_dry_run", False, "MISSING", "Installer script is missing"))
+    elif install_sh is not None:
         env = os.environ.copy()
         env["SANDRUNES_VERSION"] = tag
         proc = subprocess.run(
@@ -420,28 +434,49 @@ def check_pypi(
     )
 
 
+class _ReleaseText(HTMLParser):
+    """Read the release announcement, ignoring scripts and old milestone tags."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.parts: list[str] = []
+        self.hidden = 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ("script", "style", "template", "noscript"):
+            self.hidden += 1
+
+    def handle_endtag(self, tag):
+        if tag in ("script", "style", "template", "noscript"):
+            self.hidden = max(0, self.hidden - 1)
+
+    def handle_data(self, data):
+        if not self.hidden:
+            self.parts.append(data)
+
+
 def check_website(
     *,
+    tag: str,
     site_url: str = DEFAULT_SITE_URL,
     opener: HttpOpener = default_http_open,
     timeout: float = 20.0,
 ) -> DoorResult:
-    """Verify the public SandRunes website returns HTTP 200."""
-    res = _check_archive_reachable(site_url, opener, timeout)
-    if res.status in (200, 206):
-        return DoorResult(
-            door="public_website",
-            ok=True,
-            status=f"HTTP {res.status}",
-            detail=f"{site_url} reachable",
-        )
-    return DoorResult(
-        door="public_website",
-        ok=False,
-        status=f"HTTP {res.status}" if res.status else "NETWORK_ERROR",
-        detail=f"{site_url} failed ({res.error or 'unexpected status'})",
-        hint="Check site deployment status and DNS/TLS configuration.",
-    )
+    """Require the visible current-release announcement to match the target."""
+    res = opener(site_url, "GET", {"User-Agent": "Mozilla/5.0 (compatible; SandRunesReleaseVerifier/1.0)"}, timeout)
+    if res.status != 200:
+        return DoorResult("public_website", False, f"HTTP {res.status}" if res.status else "NETWORK_ERROR",
+                          f"{site_url} failed ({res.error or 'unexpected status'})")
+    page = _ReleaseText()
+    page.feed(res.body.decode("utf-8", errors="replace"))
+    page.close()
+    versions = re.findall(r"(?i)\bcurrent\s+release\s+is\s+(v\d+\.\d+\.\d+(?:-[\w.]*\w)?)(?![\w+-]|\.\d)",
+                          " ".join(page.parts))
+    if set(versions) != {tag}:
+        return DoorResult("public_website", False, "VERSION_MISMATCH",
+                          f"{site_url} announces {versions or 'no current release'}, expected {tag}",
+                          hint=f"Deploy sandrunes.dev with 'Current release is {tag}', then re-run verify_release_doors.py --tag {tag} --all-doors.")
+    return DoorResult("public_website", True, "HTTP 200", f"{site_url} announces {tag}")
 
 
 def check_tag_parity(
@@ -460,11 +495,21 @@ def check_tag_parity(
         timeout=15,
     )
     if local_proc.returncode != 0:
+        fetched = subprocess.run(
+            ["git", "fetch", "--no-tags", remote, f"refs/tags/{tag}"],
+            cwd=cwd, capture_output=True, text=True, timeout=30,
+        )
+        if fetched.returncode == 0:
+            local_proc = subprocess.run(
+                ["git", "rev-parse", "--verify", "FETCH_HEAD^{commit}"],
+                cwd=cwd, capture_output=True, text=True, timeout=15,
+            )
+    if local_proc.returncode != 0:
         return DoorResult(
             door="git_tag_parity",
             ok=False,
             status="LOCAL_MISSING",
-            detail=f"Local tag {tag} not found",
+            detail=f"Tag {tag} not found locally or on {remote}",
             hint=f"Run: git fetch {remote} --tags --force",
         )
     local_sha = local_proc.stdout.strip()
@@ -569,7 +614,7 @@ def verify_doors(
     if require_pypi:
         results.append(check_pypi(tag=tag, opener=http_open, timeout=timeout))
     if require_site:
-        results.append(check_website(site_url=site_url, opener=http_open, timeout=timeout))
+        results.append(check_website(tag=tag, site_url=site_url, opener=http_open, timeout=timeout))
     if require_tag_parity:
         results.append(check_tag_parity(tag=tag))
     return results
@@ -585,7 +630,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--all-doors",
         action="store_true",
-        help="Verify GitHub Release, Homebrew tap, all 4 GHCR OCI targets (cpu/vulkan/cuda/rocm), and public website",
+        help="Verify GitHub Release, Homebrew tap, all 4 GHCR OCI targets (cpu/vulkan/cuda/rocm), PyPI and the website release version",
     )
     parser.add_argument("--require-github-release", action="store_true", help="Check Release SHA256SUMS.txt + assets")
     parser.add_argument(
@@ -597,7 +642,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--require-homebrew", action="store_true", help="Check Homebrew tap formula version/SHA parity")
     parser.add_argument("--require-pypi", action="store_true", help="Check PyPI project version parity")
-    parser.add_argument("--require-site", action="store_true", help="Check public website HTTP 200")
+    parser.add_argument("--require-site", action="store_true", help="Check public website release version")
     parser.add_argument("--require-tag-parity", action="store_true", help="Check local git tag matches origin")
     parser.add_argument("--install-sh", type=Path, default=DEFAULT_INSTALL_SH, help="Path to install.sh for --dry-run")
     parser.add_argument("--timeout", type=float, default=20.0, help="Per-request timeout in seconds")
@@ -626,7 +671,7 @@ def main(argv: list[str] | None = None) -> int:
         require_github_release=req_gh,
         require_oci_targets=req_oci,
         require_homebrew=req_hb,
-        require_pypi=args.require_pypi,
+        require_pypi=args.require_pypi or args.all_doors,
         require_site=req_site,
         require_tag_parity=args.require_tag_parity,
         install_sh=args.install_sh,

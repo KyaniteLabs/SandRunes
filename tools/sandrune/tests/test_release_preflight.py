@@ -109,6 +109,70 @@ class TestReleasePreflight(unittest.TestCase):
         self.assertIn("pyproject_version", failed_names)
         self.assertIn("bootstrap_default_version", failed_names)
 
+    def test_publishing_binds_receipt_to_commits_counters_and_outcomes(self):
+        from tools.sandrune.tests import test_bench_rigor_gate as fixtures
+
+        def suite():
+            data = fixtures._make_clean_suite()
+            for cell in data["cells"]:
+                cell["host_unconfounded"] = True
+                cell["runtime_counter_proof"] = {t: [1] * cell["n_pairs"] for t in cell["exercised_tags"]}
+            return data
+
+        def errors(data):
+            return release_preflight._publication_errors(data, fixtures.CAND_SHA, fixtures.PRIOR_SHA)
+
+        self.assertEqual(errors(suite()), [])
+        for arm in ("candidate", "prior_release"):
+            data = suite()
+            data["cells"][0]["arms"][arm]["sha"] = "f" * 40
+            self.assertIn(arm, str(errors(data)))
+        for invalid in ([], [1], [1] * 11 + [0], [True] * 12, "bypassed"):
+            data = suite()
+            data["cells"][1]["runtime_counter_proof"]["turing"] = invalid
+            self.assertIn("PR-503", str(errors(data)))
+        data = suite()
+        data["cells"][1]["host_unconfounded"] = False
+        self.assertIn("PR-503", str(errors(data)))
+        data = suite()
+        task = data["cells"][-1]
+        task["candidate_passed"] = task["baseline_passed"] - 1
+        self.assertIn("fewer tasks", str(errors(data)))
+        task["candidate_passed"] = task["baseline_passed"]
+        latency = next(c for c in task["comparisons"] if c["baseline_arm"] == "prior_release"
+                       and c["metric"] == "sec_per_solved_task")
+        latency.update(p_holm=0.01, ci_lo=1.05, verdict="INCONCLUSIVE")
+        self.assertIn("regression", str(errors(data)))
+        # Non-task regressions (for example decode throughput) also block release.
+        data = suite()
+        tg = next(c for c in data["cells"][0]["comparisons"] if c["baseline_arm"] == "prior_release")
+        tg.update(p_holm=0.01, ci_lo=0.90, ci_hi=0.96)
+        self.assertIn("prior-release regression", str(errors(data)))
+        tg.update(p_holm=0.30)
+        self.assertNotIn("prior-release regression", str(errors(data)))
+        # Rescue cells without baseline passes need not report sec_per_solved_task.
+        data = suite()
+        task = data["cells"][-1]
+        task.update(baseline_passed=0, candidate_passed=4, stratum="correctness_rescue")
+        task["comparisons"] = [c for c in task["comparisons"] if c["baseline_arm"] != "prior_release"]
+        self.assertEqual(errors(data), [])
+
+    def test_previous_stable_release_skips_draft_prerelease_and_retry_tag(self):
+        rows = [dict(tag_name=tag, draft=draft, prerelease=pre, published_at=date)
+                for tag, draft, pre, date in [
+                    ("v2.0.0", True, False, "5"), ("v1.3.0", False, True, "4"),
+                    ("v1.2.0", False, False, "3"), ("v1.0.0", False, False, "1"),
+                    ("v1.0.1", False, False, "2")]]
+        with mock.patch.object(release_preflight.urllib.request, "urlopen") as fetch, \
+                mock.patch.object(subprocess, "run") as run_git, \
+                mock.patch.object(subprocess, "check_output", return_value="a" * 40) as git, \
+                mock.patch.dict("os.environ", {"GH_TOKEN": "test-token"}):
+            fetch.return_value.__enter__.return_value.read.return_value = json.dumps(rows)
+            self.assertEqual(release_preflight._published_baseline(REPO_ROOT, "owner/repo", "v1.2.0"), "a" * 40)
+            self.assertIn("refs/tags/v1.0.1", run_git.call_args.args[0])
+            self.assertEqual(git.call_args.args[0][-1], "FETCH_HEAD^{commit}")
+            self.assertEqual(fetch.call_args.args[0].get_header("Authorization"), "Bearer test-token")
+
     def test_release_preflight_bench_ledger_pass_and_fail(self) -> None:
         import tomllib
         ver = tomllib.loads((REPO_ROOT / "packaging/pypi/pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]

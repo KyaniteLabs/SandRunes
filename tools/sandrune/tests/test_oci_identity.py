@@ -134,7 +134,7 @@ elif args[0] not in ("build", "run"):
 
     def test_publish_uses_shared_tag_resolver_and_immutable_source(self):
         workflow = (REPO / ".github/workflows/sandrune-oci.yml").read_text()
-        self.assertIn("needs: resolve-oci-publish", workflow)
+        self.assertIn("needs: [resolve-oci-publish, plan-oci]", workflow)
         self.assertNotIn("ref: ${{ needs.resolve-oci-publish.outputs.source_sha }}", workflow)
         self.assertIn("resolve_release_identity.sh resolve", workflow)
         self.assertIn("resolve_release_identity.sh verify", workflow)

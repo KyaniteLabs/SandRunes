@@ -495,13 +495,19 @@ def check_doc_sync(errors: list[str], pkg_ver: str | None, formal_count: int | N
             fail(errors, f"sandrune-oci.yml publish-oci timeout-minutes ({found}) must be >= 120 for CUDA/ROCm builds")
         else:
             ok(f"sandrune-oci.yml publish-oci timeout-minutes={m_pub.group(1)} (>= 120)")
+        if "::warning::" in otxt or "gpu_trigger" in otxt or "should_build" in otxt:
+            fail(errors, "sandrune-oci.yml must not warn-and-pass or skip selected matrix targets behind step conditions")
+        else:
+            ok("sandrune-oci.yml cannot pass a selected target without building and pushing it")
     rel_wf = REPO / ".github/workflows/sandrune-release.yml"
     if rel_wf.is_file():
         rtxt = rel_wf.read_text(encoding="utf-8")
-        if "::warning::" not in rtxt or "GITHUB_STEP_SUMMARY" not in rtxt:
-            fail(errors, "sandrune-release.yml must emit ::warning:: and GITHUB_STEP_SUMMARY for unconfigured release doors")
+        if ("release_preflight.py --tag" not in rtxt or "--publish" not in rtxt
+                or "GITHUB_STEP_SUMMARY" not in rtxt or "SKIPPED_UNCONFIGURED" in rtxt
+                or "::warning::" in rtxt):
+            fail(errors, "sandrune-release.yml must run release_preflight --publish and fail closed (no skipped release doors or warnings)")
         else:
-            ok("sandrune-release.yml emits explicit warnings and step summary for release doors")
+            ok("sandrune-release.yml gates publication on release evidence and fails closed on unconfigured doors")
 
     # Formal check count sync
     if formal_count is not None:
