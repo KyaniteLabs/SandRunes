@@ -549,6 +549,7 @@ class TestReleasePreflight(unittest.TestCase):
                 root = Path(td)
                 bare, clone, editor = root / "bare.git", root / "clone", root / "editor"
                 subprocess.run(["git", "init", "--bare", "-b", "main", str(bare)], check=True, capture_output=True)
+                subprocess.run(["git", "config", "receive.shallowUpdate", "true"], cwd=bare, check=True, capture_output=True)
                 subprocess.run(["git", "clone", "--shared", "--quiet", str(REPO_ROOT), str(clone)], check=True, capture_output=True)
 
                 def git(cwd, *args):
