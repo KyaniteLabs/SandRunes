@@ -44,7 +44,8 @@ def _record(checks: list[dict[str, Any]], name: str, ok: bool, detail: str, *, s
 
 
 def _published_baseline(repo_root: Path, repo_slug: str, tag: str) -> str:
-    url = f"https://api.github.com/repos/{repo_slug}/releases?per_page=100"
+    api_base = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
+    url = f"{api_base}/repos/{repo_slug}/releases?per_page=100"
     headers = {"User-Agent": "sandrunes-release-preflight"}
     token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
     if token:

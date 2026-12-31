@@ -265,7 +265,7 @@ class VerifyReleaseDoorsTests(unittest.TestCase):
                 return vrd.HttpResult(200, body.encode(), {})
             if url == vrd.DEFAULT_SITE_URL:
                 return vrd.HttpResult(200, b"Current release is <code>v1.0.0</code>.", {})
-            if "pypi.org" in url:
+            if url == "https://pypi.org/pypi/sandrunes/json":
                 return vrd.HttpResult(200, b'{"info":{"version":"1.0.0"}}', {})
             if "Formula/sandrunes.rb" in url:
                 return vrd.HttpResult(
