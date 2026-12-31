@@ -4167,6 +4167,48 @@ int32_t llama_model_n_head_kv(const llama_model * model) {
     return model->hparams.n_head_kv();
 }
 
+static uint64_t llama_model_kv_elems_per_tok_impl(const llama_model * model, bool swa_only) {
+    if (!model || llm_arch_is_recurrent(model->arch)) {
+        return 0;
+    }
+    const auto & hparams = model->hparams;
+    const auto arch = model->arch;
+    uint64_t total = 0;
+    for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+        if (!hparams.has_kv(il)) {
+            continue;
+        }
+        if (swa_only && !hparams.is_swa(il)) {
+            continue;
+        }
+        bool has_attn = true;
+        if (arch == LLM_ARCH_FALCON_H1 || arch == LLM_ARCH_INKLING2 ||
+            arch == LLM_ARCH_INKLING2_LOOP || arch == LLM_ARCH_ZAYA1) {
+            has_attn = true;
+        } else if (arch == LLM_ARCH_DORY2) {
+            const auto & d2 = static_cast<const llama_model_dory2 &>(*model);
+            has_attn = (d2.cache_layer[il] == il) && !hparams.is_recr(il) && hparams.n_ff(il) == 0;
+        } else if (arch == LLM_ARCH_NEMOTRON_H || arch == LLM_ARCH_NEMOTRON_H_MOE) {
+            has_attn = !hparams.is_recr(il) && hparams.n_ff(il) == 0;
+        } else if (llm_arch_is_hybrid(arch)) {
+            has_attn = !hparams.is_recr(il);
+        }
+        if (has_attn) {
+            total += static_cast<uint64_t>(hparams.n_embd_k_gqa(il)) +
+                     static_cast<uint64_t>(hparams.n_embd_v_gqa(il));
+        }
+    }
+    return total;
+}
+
+uint64_t llama_model_kv_elems_per_tok(const llama_model * model) {
+    return llama_model_kv_elems_per_tok_impl(model, false);
+}
+
+uint64_t llama_model_kv_elems_per_tok_swa(const llama_model * model) {
+    return llama_model_kv_elems_per_tok_impl(model, true);
+}
+
 int32_t llama_model_n_swa(const llama_model * model) {
     // dsv4 kv-cache has SWA but it cannot be used as a rollback because of
     // other compression ratios, so we return 0 here

@@ -161,5 +161,54 @@ class SandruneModelImportTest {
 
         val dedupState = SandruneUiState().withPersistedModels(listOf(imported, imported.copy(name = "DuplicateCase")))
         assertEquals(expectedCount, dedupState.models.size)
+
+        val refreshed = imported.copy(sizeGiB = 3.25f)
+        val refreshedState = restoredState.withPersistedModels(listOf(refreshed))
+        assertEquals(3.25f, refreshedState.models.first { it.id == imported.id }.sizeGiB, 0.001f)
+    }
+
+    @Test
+    fun backendInfoExactKvAndTargetCatalogDefaults() {
+        val ids = ModelCatalogEntry.sampleCatalog.map { it.id }.toSet()
+        assertTrue(ids.contains("dory2-4b-q4_k_m"))
+        assertTrue(ids.contains("lfm3-1.7b-qad-q4_0"))
+        assertTrue(ids.contains("qwen35-4b-q4_k_m"))
+        assertTrue(ids.contains("gemma4-e2b-q4_k_m"))
+
+        // Host JVM unit tests use Android's stub org.json.JSONObject, so test the blank
+        // guard and exact-KV envelope wiring directly here (JSONObject runs on device/ART).
+        assertEquals(-1L, AndroidBackendInfo.parse("").estimatedKvMiB)
+        assertEquals(-1L, AndroidBackendInfo().estimatedKvMiB)
+
+        val info = AndroidBackendInfo(
+            cpuVariant = "libggml-cpu-android_armv8.6_1.so",
+            vulkanDevice = "PowerVR",
+            gpuLayers = 99,
+            isDory2 = true,
+            dory2MaxLoops = 4,
+            dory2ActiveLoops = 2,
+            dory2KvMode = "last_loop",
+            kvType = "q8_0",
+            nCtx = 8192,
+            nThreads = 4,
+            estimatedKvMiB = 135L,
+            estimatedTotalMiB = 3282L,
+            effectiveLimitMiB = 7168L,
+            tuneSummary = "ctx=8192"
+        )
+        assertEquals("libggml-cpu-android_armv8.6_1.so", info.cpuVariant)
+        assertTrue(info.isDory2)
+        assertEquals(2, info.dory2ActiveLoops)
+        assertEquals(135L, info.estimatedKvMiB)
+
+        val entry = ModelCatalogEntry("dory-local", "Dory 2.0", "4B", "Q4_K_M", 2.6f, "/tmp/dory.gguf")
+        val state = SandruneUiState(
+            models = listOf(entry),
+            selectedModelId = entry.id,
+            loadedModelId = entry.id,
+            contextSize = 8192,
+            backendInfo = info
+        )
+        assertEquals(135f / 1024f, state.zeroSwapEnvelope.kvGiB, 0.001f)
     }
 }

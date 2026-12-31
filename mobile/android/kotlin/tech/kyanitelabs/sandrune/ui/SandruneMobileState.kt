@@ -75,6 +75,10 @@ data class ModelCatalogEntry(
 ) {
     companion object {
         val sampleCatalog: List<ModelCatalogEntry> = listOf(
+            ModelCatalogEntry("dory2-4b-q4_k_m", "Dory 2.0", "4B looped", "Q4_K_M", 2.6f),
+            ModelCatalogEntry("lfm3-1.7b-qad-q4_0", "LFM3", "1.7B hybrid", "Q4_0", 1.0f),
+            ModelCatalogEntry("qwen35-4b-q4_k_m", "Qwen3.5", "4B hybrid", "Q4_K_M", 2.5f),
+            ModelCatalogEntry("gemma4-e2b-q4_k_m", "Gemma-4", "E2B SWA", "Q4_K_M", 1.8f),
             ModelCatalogEntry("qwen3-4b-q4_k", "Qwen3", "4B", "Q4_K", 2.3f),
             ModelCatalogEntry("bonsai-27b-q1_0", "Bonsai", "27B", "Q1_0", 3.5f),
             ModelCatalogEntry("qwen4-35b-a3b-q3_k", "Qwen4", "35B-A3B", "Q3_K", 15.0f)
@@ -112,7 +116,57 @@ data class FailoverDrillSummary(
 enum class ChatRole { USER, ASSISTANT, SYSTEM }
 
 @Immutable
-data class ChatMessage(val id: Long, val role: ChatRole, val content: String, val tokensPerSecond: Float? = null, val reasoningContent: String? = null)
+data class AndroidBackendInfo(
+    val cpuVariant: String = "",
+    val vulkanDevice: String = "",
+    val gpuLayers: Int = 0,
+    val isDory2: Boolean = false,
+    val dory2MaxLoops: Int = 0,
+    val dory2ActiveLoops: Int = 0,
+    val dory2KvMode: String = "",
+    val kvType: String = "",
+    val nCtx: Int = 0,
+    val nThreads: Int = 0,
+    val estimatedKvMiB: Long = -1L,
+    val estimatedTotalMiB: Long = 0L,
+    val effectiveLimitMiB: Long = 0L,
+    val tuneSummary: String = ""
+) {
+    companion object {
+        fun parse(rawJson: String): AndroidBackendInfo {
+            if (rawJson.isBlank()) return AndroidBackendInfo()
+            return runCatching {
+                val obj = JSONObject(rawJson)
+                AndroidBackendInfo(
+                    cpuVariant = obj.optString("cpu_variant", ""),
+                    vulkanDevice = obj.optString("vulkan_device", ""),
+                    gpuLayers = obj.optInt("gpu_layers", 0),
+                    isDory2 = obj.optBoolean("is_dory2", false),
+                    dory2MaxLoops = obj.optInt("dory2_max_loops", 0),
+                    dory2ActiveLoops = obj.optInt("dory2_active_loops", 0),
+                    dory2KvMode = obj.optString("dory2_kv_mode", ""),
+                    kvType = obj.optString("kv_type", ""),
+                    nCtx = obj.optInt("n_ctx", 0),
+                    nThreads = obj.optInt("n_threads", 0),
+                    estimatedKvMiB = obj.optLong("estimated_kv_mib", -1L),
+                    estimatedTotalMiB = obj.optLong("estimated_total_mib", 0L),
+                    effectiveLimitMiB = obj.optLong("effective_limit_mib", 0L),
+                    tuneSummary = obj.optString("tune_summary", "")
+                )
+            }.getOrDefault(AndroidBackendInfo())
+        }
+    }
+}
+
+@Immutable
+data class ChatMessage(
+    val id: Long,
+    val role: ChatRole,
+    val content: String,
+    val tokensPerSecond: Float? = null,
+    val reasoningContent: String? = null,
+    val sourceLabel: String? = null
+)
 
 @Immutable
 data class SiliconKernelRecord(
@@ -142,7 +196,12 @@ data class SandruneUiState(
     val maxTokens: Int = 2048,
     val temperature: Float = 0.7f,
     val topP: Float = 0.9f,
-    val kvQuant: String = "q4_0",
+    val kvQuant: String = "auto",
+    val doryActiveLoops: Int = 0,
+    val doryKvMode: String = "",
+    val backendInfo: AndroidBackendInfo = AndroidBackendInfo(),
+    val tuneSummary: String = "",
+    val nativeLoadError: String? = null,
     val lastTokensPerSecond: Float? = null,
     val memorySnapshot: AndroidMemorySnapshot = AndroidMemorySnapshot(),
     val statusError: String? = null,
@@ -168,11 +227,17 @@ data class SandruneUiState(
         get() {
             val model = models.firstOrNull { it.id == selectedModelId } ?: models.firstOrNull()
             val weights = (model?.sizeGiB ?: 0f).coerceAtLeast(0f)
-            val kvGiB = (contextSize / 8192f) * 0.44f
+            val useExactKv = loadedModelId != null && loadedModelId == model?.id &&
+                backendInfo.estimatedKvMiB >= 0L && backendInfo.nCtx > 0
+            val kvGiB = if (useExactKv) backendInfo.estimatedKvMiB / 1024f else (contextSize / 8192f) * 0.44f
             val totalGiB = weights + kvGiB + 0.40f
-            val safeBudgetGiB = if (memorySnapshot.ok && memorySnapshot.memAvailableMiB > 0L) {
-                (memorySnapshot.memAvailableMiB - memorySnapshot.minHeadroomMiB).coerceAtLeast(512L) / 1024f
-            } else 4.0f
+            val safeBudgetGiB = when {
+                useExactKv && backendInfo.effectiveLimitMiB > 0L ->
+                    (backendInfo.effectiveLimitMiB - memorySnapshot.minHeadroomMiB).coerceAtLeast(512L) / 1024f
+                memorySnapshot.ok && memorySnapshot.memAvailableMiB > 0L ->
+                    (memorySnapshot.memAvailableMiB - memorySnapshot.minHeadroomMiB).coerceAtLeast(512L) / 1024f
+                else -> 4.0f
+            }
             val verdict = when {
                 totalGiB <= safeBudgetGiB -> ZeroSwapVerdict.FITS_IN_VRAM_ZERO_SWAP
                 totalGiB <= safeBudgetGiB * 1.15f -> ZeroSwapVerdict.REJECTED_SWAP_THRASH_RISK
@@ -188,10 +253,12 @@ data class SandruneUiState(
     )
 
     fun withPersistedModels(persisted: List<ModelCatalogEntry>): SandruneUiState {
-        val byId = persisted.associateBy { it.id }
-        val kept = models.mapNotNull { cur -> byId[cur.id] ?: if (cur.id.startsWith("local-") && cur.id != loadedModelId) null else cur }
-        val keptIds = kept.mapTo(HashSet()) { it.id }
-        return copy(models = persisted.filter { keptIds.add(it.id) } + kept)
+        val uniquePersisted = persisted.distinctBy { it.id }
+        val persistedIds = uniquePersisted.mapTo(HashSet()) { it.id }
+        val kept = models.filter { cur ->
+            !persistedIds.contains(cur.id) && (!cur.id.startsWith("local-") || cur.id == loadedModelId)
+        }
+        return copy(models = uniquePersisted + kept)
     }
 }
 
@@ -309,31 +376,6 @@ fun deleteImportedModelFile(entry: ModelCatalogEntry, modelsDir: File, loadedMod
     val target = File(entry.filePath ?: return false).canonicalFile
     if (!target.path.startsWith(canonicalDirPrefix(modelsDir))) throw IllegalArgumentException("Refused to delete file outside app models directory.")
     return target.exists() && target.delete()
-}
-
-suspend fun importLocalEngram(context: Context, uri: Uri): Result<File> = withContext(Dispatchers.IO) {
-    runCatching {
-        sanitizeImportedEngramFilename(resolveDocumentDisplayName(context, uri))
-        val modelDir = File(context.filesDir, IMPORTED_MODELS_DIR_NAME).apply { mkdirs() }.canonicalFile
-        // A newly selected sidecar must never replace a pre-existing or loaded file.
-        val destFile = File.createTempFile("engram-", ".keng", modelDir)
-        try {
-            (context.contentResolver.openInputStream(uri) ?: throw IllegalStateException("Unable to open selected .keng file.")).use { input ->
-                val header = readExactHeader(input)
-                require(header.contentEquals(byteArrayOf(0x4b, 0x45, 0x4e, 0x47))) { "Selected file is not KENG." }
-                FileOutputStream(destFile).use { fos ->
-                    fos.write(header)
-                    input.copyTo(fos, IMPORT_COPY_BUFFER_BYTES)
-                    fos.flush()
-                    fos.fd.sync()
-                }
-            }
-            destFile
-        } catch (t: Throwable) {
-            destFile.delete()
-            throw t
-        }
-    }
 }
 
 fun parsePairingUri(raw: String): Triple<MeshPeer, String?, String> {
@@ -623,10 +665,60 @@ class SandruneEngineController : Closeable {
         )
     }
 
-    suspend fun loadModel(modelPath: String, nCtx: Int = 2048, nGpuLayers: Int = 99, engramPath: String? = null): Result<AndroidMemorySnapshot> =
-        loadModel(modelPath, nCtx, nGpuLayers, engramPath, null, null, null)
+    suspend fun queryBackendInfo(): AndroidBackendInfo = withContext(Dispatchers.IO) {
+        val raw = runCatching {
+            val existing = synchronized(lock) { activeEngine }
+            if (existing != null && existing.isOpen) existing.getBackendInfo() else SandruneEngine.queryBackendInfo()
+        }.getOrDefault("")
+        AndroidBackendInfo.parse(raw)
+    }
 
-    private suspend fun loadModel(modelPath: String, nCtx: Int, nGpuLayers: Int, engramPath: String?, files: ExplicitEngramFiles?, original: File?, expected: LocalFileIdentity?): Result<AndroidMemorySnapshot> = lifecycleMutex.withLock {
+    fun getTuneSummary(): String = synchronized(lock) {
+        runCatching { activeEngine?.getTuneSummary().orEmpty() }.getOrDefault("")
+    }
+
+    suspend fun formatChatHistory(roles: Array<String>, contents: Array<String>): String = withContext(Dispatchers.IO) {
+        runCatching {
+            val engine = synchronized(lock) { activeEngine } ?: return@runCatching ""
+            engine.formatChatHistory(roles, contents)
+        }.getOrDefault("")
+    }
+
+    suspend fun resetHistory() = withContext(Dispatchers.IO) {
+        runCatching { synchronized(lock) { activeEngine }?.resetHistory() }
+    }
+
+    fun requestStop() {
+        runCatching { synchronized(lock) { activeEngine }?.requestCancel() }
+    }
+
+    fun lastGeneratedTokenCount(): Int = synchronized(lock) {
+        runCatching { activeEngine?.getLastTokenCount() ?: 0 }.getOrDefault(0)
+    }
+
+    suspend fun loadModel(
+        modelPath: String,
+        nCtx: Int = 2048,
+        nGpuLayers: Int = 99,
+        engramPath: String? = null,
+        kvQuant: String = "auto",
+        doryActiveLoops: Int = 0,
+        doryKvMode: String = ""
+    ): Result<AndroidMemorySnapshot> =
+        loadModel(modelPath, nCtx, nGpuLayers, engramPath, null, null, null, kvQuant, doryActiveLoops, doryKvMode)
+
+    private suspend fun loadModel(
+        modelPath: String,
+        nCtx: Int,
+        nGpuLayers: Int,
+        engramPath: String?,
+        files: ExplicitEngramFiles?,
+        original: File?,
+        expected: LocalFileIdentity?,
+        kvQuant: String = "auto",
+        doryActiveLoops: Int = 0,
+        doryKvMode: String = ""
+    ): Result<AndroidMemorySnapshot> = lifecycleMutex.withLock {
         withContext(Dispatchers.IO) {
             runCatching {
                 if (synchronized(lock) { disposed }) throw IllegalStateException("SandruneEngineController has been closed")
@@ -635,6 +727,14 @@ class SandruneEngineController : Closeable {
                     files.verify()
                 }
                 closeModelSync()
+                val kvCode = when (kvQuant.lowercase(Locale.ROOT)) {
+                    "f16" -> 1
+                    "q8_0" -> 2
+                    "q4_0" -> 3
+                    else -> 0
+                }
+                SandruneEngine.setRuntimeTuneOverrides(kvMode = kvCode, requestedCtx = nCtx)
+                SandruneEngine.setDory2Config(activeLoops = doryActiveLoops, kvMode = doryKvMode.ifEmpty { null })
                 val opened = SandruneEngine.open(modelPath = modelPath, nCtx = nCtx, nGpuLayers = nGpuLayers, engramPath = engramPath)
                 val memory = try { AndroidMemorySnapshot.parse(opened.getMemoryInfo()) } catch (t: Throwable) { opened.close(); throw t }
                 val toClose = synchronized(lock) {
@@ -654,6 +754,20 @@ class SandruneEngineController : Closeable {
         }
     }
 
+    suspend fun generateStreaming(
+        prompt: String,
+        maxTokens: Int = 256,
+        temperature: Float = 0.7f,
+        topP: Float = 0.90f,
+        onToken: (String) -> Unit
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val engine = synchronized(lock) { activeEngine } ?: throw IllegalStateException("No GGUF model is currently loaded")
+            SandruneEngine.setSamplerConfig(temperature = temperature, topP = topP)
+            engine.generateStreaming(prompt = prompt, maxTokens = maxTokens) { piece -> onToken(piece) }
+        }
+    }
+
     suspend fun unloadModel() = lifecycleMutex.withLock { withContext(Dispatchers.IO) { closeModelSync() } }
     override fun close() = closeModelSync(markDisposed = true)
 
@@ -663,7 +777,10 @@ class SandruneEngineController : Closeable {
             if (markDisposed) disposed = true
             Pair(activeEngine, explicitFiles).also { activeEngine = null; explicitFiles = null }
         }
-        try { prev?.close() } catch (t: Throwable) {
+        try {
+            prev?.requestCancel()
+            prev?.close()
+        } catch (t: Throwable) {
             if (staged != null) failedCloseLeases.add(staged)
             throw t
         }

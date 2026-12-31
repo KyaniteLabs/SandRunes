@@ -299,6 +299,11 @@ class SandruneMeshClient(context: Context? = null) {
         allowCoreThreadTimeOut(true)
     }
 
+    fun shutdown() {
+        runCatching { stopLanDiscovery() }
+        probeExecutor.shutdownNow()
+    }
+
     private fun openPinnedConnection(pinned: PinnedMeshEndpoint, path: String, method: String, accept: String, connectTimeoutMs: Int, readTimeoutMs: Int, token: String? = null, doOutput: Boolean = false): HttpURLConnection {
         val ipUrlHost = if (pinned.pinnedIp.contains(':')) "[${pinned.pinnedIp}]" else pinned.pinnedIp
         val url = URL("${pinned.scheme}://$ipUrlHost:${pinned.port}$path")
@@ -576,7 +581,7 @@ class SandruneMeshClient(context: Context? = null) {
             check(code == 200) { "Mesh peer returned HTTP $code" }
             val bounded = BoundedInputStream(conn.inputStream, SandruneMeshValidator.MAX_SSE_TOTAL_BYTES.toLong())
             InputStreamReader(BufferedInputStream(bounded, 8192), StandardCharsets.UTF_8).use { reader ->
-                while (true) {
+                while (!Thread.currentThread().isInterrupted) {
                     val line = readBoundedLine(reader, SandruneMeshValidator.MAX_SSE_LINE_CHARS) ?: break
                     if (!line.startsWith("data:")) continue
                     val data = line.substring(5).trim()
@@ -594,7 +599,7 @@ class SandruneMeshClient(context: Context? = null) {
                     delta.optString("reasoning_content", "").takeIf { it.isNotEmpty() }?.let { fullReasoning.append(it) }
                     delta.optString("content", "").takeIf { it.isNotEmpty() }?.let {
                         visible.append(it)
-                        onDelta(it)
+                        onDelta(visible.toString())
                     }
                 }
             }

@@ -346,12 +346,143 @@ def test_build_android_script_syntax_and_dry_run() -> None:
     check(script.is_file() and subprocess.run(["bash", "-n", str(script)], text=True, capture_output=True).returncode == 0, "bash -n failed")
     dr = subprocess.run([str(script), "--dry-run"], text=True, capture_output=True)
     check(dr.returncode == 0, f"dry-run failed: {dr.stderr}")
-    for tok in ("-DANDROID_ABI=arm64-v8a", "-DANDROID_PLATFORM=android-28", "-DGGML_VULKAN=ON", "-DBUILD_SHARED_LIBS=ON", "sandrune_jni", "vk_runner", "vk_roof_probe"):
+    for tok in ("-DANDROID_ABI=arm64-v8a", "-DANDROID_PLATFORM=android-28", "-DGGML_VULKAN=ON", "-DBUILD_SHARED_LIBS=ON", "-DSANDRUNE_ANDROID_ALL_CPU_VARIANTS=ON", "-DSANDRUNE_ANDROID_ARM_ARCH=", "sandrune_jni", "vk_runner", "vk_roof_probe"):
         check(tok in dr.stdout, f"Missing {tok!r} in dry-run")
     po = subprocess.run([str(script), "--dry-run", "--probes-only"], text=True, capture_output=True)
     check(po.returncode == 0 and "-DSANDRUNE_ANDROID_BUILD_JNI=OFF" in po.stdout, "--probes-only guard failed")
-    for bad in (["--dry-run", "--abi", "mips64"], ["--dry-run", "--platform", "android-21"], ["--dry-run", "--platform", "android-28;id"], ["--dry-run", "--jobs", "0"]):
+    dflt = subprocess.run([str(script), "--dry-run", "--arch", "default"], text=True, capture_output=True)
+    check(dflt.returncode == 0 and "-DSANDRUNE_ANDROID_ALL_CPU_VARIANTS=OFF" in dflt.stdout and "-DSANDRUNE_ANDROID_ARM_ARCH=armv8.2-a+fp16+dotprod" in dflt.stdout, "--arch default guard failed")
+    auto_cli = subprocess.run([str(script), "--dry-run", "--arch", "auto", "--with-cli"], text=True, capture_output=True)
+    check(auto_cli.returncode == 0, f"--arch auto --with-cli failed: {auto_cli.stderr}")
+    for tok in (
+        "-DSANDRUNE_ANDROID_ALL_CPU_VARIANTS=ON",
+        "-DSANDRUNE_ANDROID_BUILD_CLI=ON",
+        "llama-completion",
+        "llama-bench",
+        "llama-speculative-simple",
+        "test-backend-ops",
+        "test-dory2-cond-hoist",
+        "test-dory2-loop-draft",
+    ):
+        check(tok in auto_cli.stdout, f"Missing {tok!r} in auto cli dry-run")
+    armv9 = subprocess.run([str(script), "--dry-run", "--arch", "armv9", "--with-cli"], text=True, capture_output=True)
+    check(armv9.returncode == 0, f"--arch armv9 --with-cli failed: {armv9.stderr}")
+    for tok in (
+        "-DSANDRUNE_ANDROID_ALL_CPU_VARIANTS=OFF",
+        "-DSANDRUNE_ANDROID_ARM_ARCH=armv8.6-a+fp16+dotprod+i8mm",
+        "-DSANDRUNE_ANDROID_VULKAN=ON",
+        "-DSANDRUNE_ANDROID_BUILD_CLI=ON",
+        "llama-completion",
+        "llama-bench",
+        "llama-speculative-simple",
+        "test-backend-ops",
+        "test-dory2-cond-hoist",
+        "test-dory2-loop-draft",
+    ):
+        check(tok in armv9.stdout, f"Missing {tok!r} in armv9 dry-run")
+    cpu_only = subprocess.run([str(script), "--dry-run", "--arch", "armv9", "--vulkan", "off", "--with-cli"], text=True, capture_output=True)
+    check(cpu_only.returncode == 0 and "-DGGML_VULKAN=OFF" in cpu_only.stdout and "-DSANDRUNE_ANDROID_VULKAN=OFF" in cpu_only.stdout, "--vulkan off guard failed")
+    for bad in (
+        ["--dry-run", "--abi", "mips64"],
+        ["--dry-run", "--platform", "android-21"],
+        ["--dry-run", "--platform", "android-28;id"],
+        ["--dry-run", "--jobs", "0"],
+        ["--dry-run", "--with-cli", "--probes-only"],
+        ["--dry-run", "--vulkan", "maybe"],
+        ["--dry-run", "--arch", "sparc"],
+        ["--dry-run", "--arm-arch", "armv9;id"],
+    ):
         check(subprocess.run([str(script), *bad], text=True, capture_output=True).returncode != 0, f"should reject {bad}")
+    verify_script = REPO_ROOT / "mobile/android/sandrune-android-verify.sh"
+    check(verify_script.is_file() and subprocess.run(["bash", "-n", str(verify_script)], text=True, capture_output=True).returncode == 0, "sandrune-android-verify.sh bash -n failed")
+    edr = subprocess.run([str(verify_script), "--dry-run", "--profile", "edge", "--model", "/tmp/dummy.gguf"], text=True, capture_output=True)
+    check(edr.returncode == 0 and "GATED_DELTA_NET" in edr.stdout and "RMS_NORM" in edr.stdout and "--dory2-loops" not in edr.stdout, f"sandrune-android-verify.sh edge dry-run failed: {edr.stderr}")
+    ddr = subprocess.run([str(verify_script), "--dry-run", "--profile", "dory2", "--model", "/tmp/dummy.gguf"], text=True, capture_output=True)
+    for tok in (
+        "GATED_DELTA_NET",
+        "-r 2",
+        "test-dory2-cond-hoist",
+        "test-dory2-loop-draft",
+        "llama-speculative-simple",
+        "--spec-type loop_draft",
+        "SANDRUNE_LOOP_DRAFT=1",
+        "-c 2048",
+        "-fit off",
+    ):
+        check(ddr.returncode == 0 and tok in ddr.stdout, f"sandrune-android-verify.sh dory2 dry-run missing {tok!r}: {ddr.stderr}")
+
+    def _make_mock_bin(path: Path, body: str) -> None:
+        path.write_text("#!/usr/bin/env bash\n" + body + "\n", encoding="utf-8")
+        path.chmod(0o755)
+
+    with tempfile.TemporaryDirectory(prefix="sr_verify_mock_") as td:
+        td_path = Path(td)
+        bin_dir = td_path / "bin"
+        bin_dir.mkdir()
+        _make_mock_bin(bin_dir / "test-backend-ops", "echo 'ok'")
+        _make_mock_bin(bin_dir / "test-dory2-cond-hoist", "echo 'test-dory2-cond-hoist: 1 passed, 0 failed'")
+        _make_mock_bin(bin_dir / "test-dory2-loop-draft", "echo 'test-dory2-loop-draft: 1 passed, 0 failed'")
+        _make_mock_bin(
+            bin_dir / "llama-completion",
+            "echo 'system_info: n_threads = 4 / 8 | CPU : DOTPROD = 1 | MATMUL_INT8 = 1 |' >&2\necho 'answer text'",
+        )
+        _make_mock_bin(
+            bin_dir / "llama-bench",
+            "printf '[{\"n_prompt\":128,\"n_gen\":0,\"avg_ts\":45.2},{\"n_prompt\":0,\"n_gen\":32,\"avg_ts\":12.5}]\\n'",
+        )
+        spec_script = bin_dir / "llama-speculative-simple"
+        _make_mock_bin(
+            spec_script,
+            "echo 'n_drafted = 6' >&2\necho 'n_accept  = 5' >&2\necho 'accept    = 83.333%' >&2\necho 'drafted answer'",
+        )
+        receipt_ok = td_path / "ok.json"
+        res_ok = subprocess.run(
+            [str(verify_script), "--profile", "dory2", "--cpu-only", "--model", "m.gguf", "--bin-dir", str(bin_dir), "--out", str(receipt_ok)],
+            text=True, capture_output=True,
+        )
+        check(res_ok.returncode == 0, f"mock verify positive rc={res_ok.returncode}: {res_ok.stdout} {res_ok.stderr}")
+        doc_ok = json.loads(receipt_ok.read_text(encoding="utf-8"))
+        check(doc_ok["overall_ok"] is True, f"expected overall_ok=True: {doc_ok}")
+        check(doc_ok["parity"]["loop_draft_cpu_per_loop_active"] is True, "expected per_loop active True")
+        check(doc_ok["parity"]["loop_draft_cpu_last_loop_active"] is True, "expected last_loop active True")
+        check("MATMUL_INT8 = 1" in doc_ok["runtime"]["cpu_system_info"], f"missing cpu_system_info: {doc_ok['runtime']}")
+        check("pp128=45.20 t/s" in doc_ok["runtime"]["bench_cpu_summary"], f"missing bench summary: {doc_ok['runtime']}")
+        check(doc_ok["runtime"]["loop_draft"]["loop_draft_cpu_l4_per_loop"]["n_drafted"] == 6, "bad n_drafted")
+
+        # Negative fail-closed case: n_drafted = 0 must fail closed even on rc=0.
+        _make_mock_bin(
+            spec_script,
+            "echo 'n_drafted = 0' >&2\necho 'n_accept  = 0' >&2\necho 'accept    = 0.000%' >&2\necho 'drafted answer'",
+        )
+        receipt_bad = td_path / "bad.json"
+        res_bad = subprocess.run(
+            [str(verify_script), "--profile", "dory2", "--cpu-only", "--model", "m.gguf", "--bin-dir", str(bin_dir), "--out", str(receipt_bad)],
+            text=True, capture_output=True,
+        )
+        check(res_bad.returncode == 1, f"mock verify zero-draft must exit 1, got {res_bad.returncode}")
+        doc_bad = json.loads(receipt_bad.read_text(encoding="utf-8"))
+        check(doc_bad["overall_ok"] is False, "expected overall_ok=False when n_drafted=0")
+        check(doc_bad["parity"]["loop_draft_cpu_per_loop_active"] is False, "expected per_loop active False")
+
+        # Fallback no-Python JSON writer must produce valid JSON matching the schema.
+        _make_mock_bin(
+            spec_script,
+            "echo 'n_drafted = 6' >&2\necho 'n_accept  = 5' >&2\necho 'accept    = 83.333%' >&2\necho 'drafted answer'",
+        )
+        fake_py_dir = td_path / "nopy"
+        fake_py_dir.mkdir()
+        _make_mock_bin(fake_py_dir / "python3", "exit 1")
+        receipt_fb = td_path / "fb.json"
+        env_fb = dict(os.environ)
+        env_fb["PATH"] = f"{fake_py_dir}:{env_fb.get('PATH', '')}"
+        res_fb = subprocess.run(
+            [str(verify_script), "--profile", "dory2", "--cpu-only", "--model", "m.gguf", "--bin-dir", str(bin_dir), "--out", str(receipt_fb)],
+            text=True, capture_output=True, env=env_fb,
+        )
+        check(res_fb.returncode == 0, f"fallback json writer rc={res_fb.returncode}: {res_fb.stderr}")
+        doc_fb = json.loads(receipt_fb.read_text(encoding="utf-8"))
+        check(doc_fb["overall_ok"] is True and doc_fb["parity"]["loop_draft_cpu_per_loop_active"] is True, f"bad fallback doc: {doc_fb}")
+        check(doc_fb["runtime"]["loop_draft"]["loop_draft_cpu_l4_last_loop"]["accept_pct"] == "83.333%", "bad fallback accept_pct")
 
 
 def test_jni_kotlin_gradle_and_ci_contracts() -> None:
@@ -367,14 +498,17 @@ def test_jni_kotlin_gradle_and_ci_contracts() -> None:
         "/proc/meminfo", "MemAvailable:", "mparams.engram_path", "LlamaModelDeleter", "LlamaContextDeleter",
         "ScopedJniUtfChars", "utf8_to_utf16", "env->NewString(", "0xFFFD", "0xD800", "0xDC00",
         "-static_cast<int64_t>", "std::isdigit(static_cast<unsigned char>(env_val[0]))", "llama_batch_ext_init",
-        "llama_process", "handle <= 0",
+        "llama_process", "handle <= 0", "dladdr", "ggml_backend_load_all_from_path", "nativeSetDory2Config",
+        "nativeSetCacheDir", "libggml-cpu-android_armv8.6_1.so", "ggml_backend_vk_set_pipeline_cache_dir",
     ):
         check(tok in jni, f"Missing JNI token {tok!r}")
     check("NewStringUTF" not in jni and jni.count("catch (const std::exception") >= 4 and jni.count("catch (...)") >= 4, "JNI guard failed")
-    for tok in ("package tech.kyanitelabs.sandrune", 'System.loadLibrary("sandrune_jni")', "external fun nativeInit", "external fun nativeGenerate", "external fun nativeGetMemoryInfo", "external fun nativeFree"):
+    for tok in ("package tech.kyanitelabs.sandrune", 'System.loadLibrary("sandrune_jni")', "external fun nativeInit", "external fun nativeGenerate", "external fun nativeGetMemoryInfo", "external fun nativeFree", "fun setDory2Config(", "external fun nativeSetDory2Config", "fun setCacheDir(", "external fun nativeSetCacheDir"):
         check(tok in kt, f"Missing Kotlin token {tok!r}")
     for hay, tok in ((cmake, "add_library(sandrune_jni SHARED"), (cmake, "add_executable(vk_runner"), (cmake, "add_executable(vk_roof_probe"),
-                     (gradle, 'namespace = "tech.kyanitelabs.sandrune"'), (gradle, "minSdk = 28"), (gradle, '"arm64-v8a"'), (gradle, "-DGGML_VULKAN=ON"),
+                     (cmake, "SANDRUNE_ANDROID_ALL_CPU_VARIANTS"), (cmake, "GGML_CPU_ALL_VARIANTS"),
+                     (cmake, "GGML_OPENMP OFF"), (cmake, "max-page-size=16384"),
+                     (gradle, 'namespace = "tech.kyanitelabs.sandrune"'), (gradle, "minSdk = 28"), (gradle, '"arm64-v8a"'), (gradle, "-DGGML_VULKAN=ON"), (gradle, "-DSANDRUNE_ANDROID_ALL_CPU_VARIANTS=ON"),
                      (settings, 'rootProject.name = "sandrune-android"'), (manifest, "android.hardware.vulkan.version")):
         check(tok in hay, f"Missing build token {tok!r}")
 
@@ -385,7 +519,27 @@ def test_android_ci_workflow_pins_and_permissions() -> None:
     check(re.search(r"(?m)^\s*runs-on:.*ubuntu-24\.04\b", wf) is not None and re.search(r"(?m)^permissions:\s*\n\s+contents:\s*read\s*$", wf) is not None and ": write" not in wf and has_path_gate, "Workflow policy check failed")
     uses = re.findall(r"^\s*-\s*uses:\s*([^\s#]+)", wf, re.M)
     check(len(uses) >= 2 and all(re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}", r) for r in uses), f"Unpinned actions: {uses}")
-    for tok in ("ANDROID_NDK_LATEST_HOME", "ANDROID_NDK_HOME", "aarch64-linux-android28-clang++", "vk_runner", "vk_roof_probe", "test-kyanite-engram-v2", "sandrune_jni.cpp", "build_android.sh", "libsandrune_jni.so", "-fsyntax-only", "readelf -h", "AArch64", "python3 tools/sandrune/test_android_portability.py", "python3 -O tools/sandrune/test_android_portability.py"):
+    for tok in (
+        "ANDROID_NDK_LATEST_HOME",
+        "ANDROID_NDK_HOME",
+        "aarch64-linux-android28-clang++",
+        "vk_runner",
+        "vk_roof_probe",
+        "test-kyanite-engram-v2",
+        "sandrune_jni.cpp",
+        "build_android.sh",
+        "libsandrune_jni.so",
+        "llama-speculative-simple",
+        "test-dory2-cond-hoist",
+        "test-dory2-loop-draft",
+        "sandrune-android-arm64-apk",
+        "-fsyntax-only",
+        "readelf -h",
+        "AArch64",
+        "libomp",
+        "python3 tools/sandrune/test_android_portability.py",
+        "python3 -O tools/sandrune/test_android_portability.py",
+    ):
         check(tok in wf, f"Workflow missing {tok!r}")
 
 
@@ -398,9 +552,10 @@ def test_ssh_non_regression_and_hygiene() -> None:
         p = REPO_ROOT / rel
         check(not [n.lineno for n in ast.walk(ast.parse(p.read_text(encoding="utf-8"), filename=str(p))) if isinstance(n, ast.Assert)], f"Disallowed bare assert in {rel}")
     for rel in (
-        "mobile/android/CMakeLists.txt", "mobile/android/build_android.sh", "mobile/android/jni/sandrune_jni.cpp",
+        "mobile/android/CMakeLists.txt", "mobile/android/build_android.sh", "mobile/android/sandrune-android-verify.sh", "mobile/android/jni/sandrune_jni.cpp",
         "mobile/android/kotlin/tech/kyanitelabs/sandrune/SandruneEngine.kt", "mobile/android/build.gradle.kts",
         "mobile/android/settings.gradle.kts", "mobile/android/src/main/AndroidManifest.xml",
+        "mobile/common/sandrune_mobile_autotune.h", "mobile/tests/test_mobile_autotune.cpp",
         ".github/workflows/sandrune-android.yml", "tools/sandrune/evolve/hardware_eval.py",
         "tools/sandrune/bench_memory_roof.py", "tools/sandrune/test_android_portability.py",
     ):

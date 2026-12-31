@@ -1,10 +1,12 @@
 // Sandrune Android JNI bridge (C++17, RAII lifetime safety, bounds-checked, low-memory guarded).
 #include <jni.h>
 #include "llama.h"
+#include "ggml-backend.h"
 #include "../../common/sandrune_mobile_autotune.h"
 #include "../../common/sandrune_mobile_sampler.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cerrno>
 #include <chrono>
@@ -28,6 +30,10 @@
 
 #ifdef __ANDROID__
 #include <android/log.h>
+#endif
+
+#if defined(__ANDROID__) && defined(GGML_BACKEND_DL)
+#include <dlfcn.h>
 #endif
 
 namespace {
@@ -310,7 +316,76 @@ struct SandruneSession {
     bool reuse_history = true;
     int32_t n_ctx = 0;
     int32_t n_batch = 0;
+    int32_t n_gpu_layers = 0;
+    bool is_dory2 = false;
+    uint32_t dory2_max_loops = 0U;
+    uint32_t dory2_active_loops = 0U;
+    std::string dory2_kv_mode;
+    std::string vulkan_device;
+    std::atomic<bool> cancel_requested{false};
+    std::atomic<int32_t> last_generated_tokens{0};
 };
+
+bool sandrune_abort_callback(void* data) {
+    return data != nullptr && static_cast<std::atomic<bool>*>(data)->load(std::memory_order_relaxed);
+}
+
+std::string json_escape(const std::string& input) {
+    std::string out;
+    out.reserve(input.size() + 8U);
+    for (unsigned char c : input) {
+        switch (c) {
+            case '\"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20U) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
+                    out += buf;
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+        }
+    }
+    return out;
+}
+
+std::mutex g_cpu_variant_mu;
+std::string g_selected_cpu_variant = "static";
+
+#if defined(__ANDROID__) && defined(GGML_BACKEND_DL)
+void set_selected_cpu_variant(const std::string& name) {
+    std::lock_guard<std::mutex> lock(g_cpu_variant_mu);
+    g_selected_cpu_variant = name;
+}
+#endif
+
+std::string get_selected_cpu_variant() {
+    std::lock_guard<std::mutex> lock(g_cpu_variant_mu);
+    return g_selected_cpu_variant;
+}
+
+std::string query_vulkan_device_desc() {
+    ggml_backend_reg_t vk_reg = ggml_backend_reg_by_name("Vulkan");
+    if (!vk_reg || ggml_backend_reg_dev_count(vk_reg) == 0) {
+        return std::string();
+    }
+    ggml_backend_dev_t dev = ggml_backend_reg_dev_get(vk_reg, 0);
+    if (!dev) return std::string();
+    const char* desc = ggml_backend_dev_description(dev);
+    return desc ? std::string(desc) : std::string();
+}
+
+const char* kv_mode_label(int32_t kv_mode) {
+    if (kv_mode == SANDRUNE_MOBILE_KV_Q4_0) return "q4_0";
+    if (kv_mode == SANDRUNE_MOBILE_KV_Q8_0) return "q8_0";
+    return "f16";
+}
 
 bool sampler_params_equal(
     const sandrune_mobile_sampler_params_t& a,
@@ -331,6 +406,9 @@ struct RuntimeConfig {
     std::recursive_mutex init_mu;
     sandrune_mobile_tune_overrides_t overrides{};
     sandrune_mobile_sampler_params_t sampler = sandrune_mobile_default_sampler_params();
+    uint32_t dory2_active_loops = 0U;
+    std::string dory2_kv_mode;
+    std::string cache_dir;
 };
 
 RuntimeConfig& runtime_cfg() {
@@ -362,6 +440,86 @@ std::shared_ptr<SandruneSession> find_session(jlong handle) {
 }
 
 std::once_flag g_backend_init_once;
+
+void apply_vk_pipeline_cache_dir(const std::string& dir) {
+    if (dir.empty()) return;
+    ggml_backend_reg_t vk_reg = ggml_backend_reg_by_name("Vulkan");
+    if (!vk_reg) return;
+    void* sym_ptr = ggml_backend_reg_get_proc_address(vk_reg, "ggml_backend_vk_set_pipeline_cache_dir");
+    if (!sym_ptr) return;
+    using SetCacheDirFn = void (*)(const char*);
+    SetCacheDirFn fn = nullptr;
+    std::memcpy(&fn, &sym_ptr, sizeof(fn));
+    if (fn) fn(dir.c_str());
+}
+
+#if defined(__ANDROID__) && defined(GGML_BACKEND_DL)
+void load_android_backends_from_self_dir(const void* sym) {
+    Dl_info info{};
+    if (dladdr(sym, &info) != 0 && info.dli_fname && info.dli_fname[0] != '\0') {
+        std::string path(info.dli_fname);
+        // Uncompressed APK native libs report ".../base.apk!/lib/arm64-v8a/...";
+        // std::filesystem::directory_iterator cannot scan inside a zip pseudo-path.
+        if (path.find("!/") == std::string::npos) {
+            const size_t slash = path.find_last_of('/');
+            if (slash != std::string::npos && slash > 0) {
+                path.resize(slash);
+                ggml_backend_load_all_from_path(path.c_str());
+            }
+        }
+    }
+    if (ggml_backend_reg_t cpu_reg = ggml_backend_reg_by_name("CPU")) {
+        std::string cpu_name = "path-scan";
+        void* feat_sym = ggml_backend_reg_get_proc_address(cpu_reg, "ggml_backend_cpu_get_features");
+        const void* probe_addr = feat_sym ? feat_sym : reinterpret_cast<const void*>(cpu_reg);
+        Dl_info cpu_info{};
+        if (dladdr(probe_addr, &cpu_info) != 0 && cpu_info.dli_fname && cpu_info.dli_fname[0] != '\0') {
+            std::string p(cpu_info.dli_fname);
+            const size_t sl = p.find_last_of('/');
+            cpu_name = (sl != std::string::npos) ? p.substr(sl + 1) : p;
+        }
+        set_selected_cpu_variant(cpu_name);
+        return;
+    }
+
+    // Fallback for extractNativeLibs=false APKs: load by bare soname via bionic namespace.
+    ggml_backend_load("libggml-vulkan.so");
+    static const char* const kAndroidCpuSonames[] = {
+        "libggml-cpu-android_armv8.0_1.so",
+        "libggml-cpu-android_armv8.2_1.so",
+        "libggml-cpu-android_armv8.2_2.so",
+        "libggml-cpu-android_armv8.6_1.so",
+        "libggml-cpu-android_armv9.0_1.so",
+        "libggml-cpu-android_armv9.2_1.so",
+        "libggml-cpu-android_armv9.2_2.so",
+    };
+    int best_score = 0;
+    const char* best_name = nullptr;
+    for (const char* soname : kAndroidCpuSonames) {
+        void* handle = dlopen(soname, RTLD_NOW | RTLD_LOCAL);
+        if (!handle) continue;
+        void* sym_ptr = dlsym(handle, "ggml_backend_score");
+        if (sym_ptr) {
+            using ScoreFn = int (*)();
+            ScoreFn score_fn = nullptr;
+            std::memcpy(&score_fn, &sym_ptr, sizeof(score_fn));
+            const int score = score_fn ? score_fn() : 0;
+            if (score > best_score) {
+                best_score = score;
+                best_name = soname;
+            }
+        }
+        dlclose(handle);
+    }
+    if (best_name) {
+        ggml_backend_load(best_name);
+        set_selected_cpu_variant(best_name);
+    } else {
+        ggml_backend_load("libggml-cpu.so");
+        set_selected_cpu_variant("libggml-cpu.so");
+    }
+}
+#endif
 
 ggml_type map_kv_type(int32_t kv_mode) {
     if (kv_mode == SANDRUNE_MOBILE_KV_Q4_0) return GGML_TYPE_Q4_0;
@@ -439,14 +597,34 @@ Java_tech_kyanitelabs_sandrune_SandruneEngine_nativeInit(
         const uint64_t min_headroom = get_min_headroom_mib();
         if (!check_headroom(env, mem, min_headroom, "at init")) return 0;
 
-        std::call_once(g_backend_init_once, []() { llama_backend_init(); });
+        std::string init_cache_dir;
+        {
+            std::lock_guard<std::mutex> lock(runtime_cfg().mu);
+            init_cache_dir = runtime_cfg().cache_dir;
+        }
+        std::call_once(g_backend_init_once, [&init_cache_dir]() {
+#if defined(__ANDROID__) && defined(GGML_BACKEND_DL)
+            static const int kDsoAnchor = 0;
+            load_android_backends_from_self_dir(&kDsoAnchor);
+#endif
+            apply_vk_pipeline_cache_dir(init_cache_dir);
+            llama_backend_init();
+        });
         auto session = std::make_shared<SandruneSession>();
         sandrune_mobile_sampler_params_t init_sparams{};
         {
             std::lock_guard<std::recursive_mutex> init_lock(env_init_mutex());
+            uint32_t init_dory2_loops = 0U;
+            std::string init_dory2_kv_mode;
+            {
+                std::lock_guard<std::mutex> lock(runtime_cfg().mu);
+                init_dory2_loops = runtime_cfg().dory2_active_loops;
+                init_dory2_kv_mode = runtime_cfg().dory2_kv_mode;
+            }
             llama_model_params mparams = llama_model_default_params();
             mparams.n_gpu_layers = static_cast<int32_t>(nGpuLayers);
             if (!engram_path.empty()) mparams.engram_path = engram_path.c_str();
+            if (!init_dory2_kv_mode.empty()) mparams.dory2_kv_mode = init_dory2_kv_mode.c_str();
             session->model.reset(llama_model_load_from_file(model_path.c_str(), mparams));
             if (!session->model) {
                 log_error("nativeInit: llama_model_load_from_file failed for %s", model_path.c_str());
@@ -474,6 +652,9 @@ Java_tech_kyanitelabs_sandrune_SandruneEngine_nativeInit(
             probe.model_n_ctx_train = std::max(0, llama_model_n_ctx_train(session->model.get()));
             probe.model_n_swa = std::max(0, llama_model_n_swa(session->model.get()));
             probe.is_recurrent_or_hybrid = llama_model_is_recurrent(session->model.get()) || llama_model_is_hybrid(session->model.get());
+            probe.has_exact_kv_elems = true;
+            probe.model_kv_elems_per_tok = llama_model_kv_elems_per_tok(session->model.get());
+            probe.model_kv_elems_per_tok_swa = llama_model_kv_elems_per_tok_swa(session->model.get());
 
             sandrune_mobile_tune_overrides_t ov{};
             {
@@ -502,6 +683,30 @@ Java_tech_kyanitelabs_sandrune_SandruneEngine_nativeInit(
             cparams.swa_full = plan.swa_full;
             cparams.n_outputs_max = plan.n_outputs_max;
             cparams.no_perf = true;
+            cparams.abort_callback = sandrune_abort_callback;
+            cparams.abort_callback_data = &session->cancel_requested;
+            uint32_t dory_n_loops = 0U;
+            bool dory_last_loop_kv = false;
+            const bool is_dory2 = llama_model_dory2_params(
+                session->model.get(), nullptr, nullptr, nullptr, &dory_n_loops, &dory_last_loop_kv);
+            if (is_dory2 && init_dory2_loops > 0U && dory_n_loops > 0U && init_dory2_loops > dory_n_loops) {
+                std::ostringstream doss;
+                doss << "Requested Dory 2.0 activeLoops=" << init_dory2_loops
+                     << " exceeds model n_loops=" << dory_n_loops;
+                throw_java(env, "java/lang/IllegalArgumentException", doss.str());
+                return 0;
+            }
+            if (is_dory2 && init_dory2_loops > 0U) {
+                cparams.dory2_active_loops = init_dory2_loops;
+            }
+            session->n_gpu_layers = static_cast<int32_t>(mparams.n_gpu_layers);
+            session->is_dory2 = is_dory2;
+            session->dory2_max_loops = dory_n_loops;
+            session->dory2_active_loops = is_dory2 ? ((init_dory2_loops > 0U) ? init_dory2_loops : dory_n_loops) : 0U;
+            session->dory2_kv_mode = is_dory2
+                ? (!init_dory2_kv_mode.empty() ? init_dory2_kv_mode : (dory_last_loop_kv ? "last_loop" : "per_loop"))
+                : std::string();
+            session->vulkan_device = query_vulkan_device_desc();
             session->ctx.reset(llama_init_from_model(session->model.get(), cparams));
             if (!session->ctx) {
                 log_error("nativeInit: llama_init_from_model failed");
@@ -543,9 +748,8 @@ Java_tech_kyanitelabs_sandrune_SandruneEngine_nativeInit(
     }
 }
 
-JNIEXPORT jstring JNICALL
-Java_tech_kyanitelabs_sandrune_SandruneEngine_nativeGenerate(
-    JNIEnv* env, jobject, jlong handle, jstring jPrompt, jint maxTokens) {
+jstring generate_impl(
+    JNIEnv* env, jlong handle, jstring jPrompt, jint maxTokens, jobject jCallback) {
     if (!env) return nullptr;
     try {
         if (handle <= 0) return fail_str(env, "java/lang/IllegalArgumentException", "Invalid null or non-positive handle");
@@ -561,9 +765,25 @@ Java_tech_kyanitelabs_sandrune_SandruneEngine_nativeGenerate(
             prompt = u.str();
         }
         if (prompt.size() > kMaxPromptBytes) return fail_str(env, "java/lang/IllegalArgumentException", "Prompt exceeds maximum 1 MiB byte limit");
-        if (!check_headroom(env, read_proc_meminfo(), get_min_headroom_mib(), "before generate")) return nullptr;
+        const uint64_t gen_floor_mib = std::min<uint64_t>(get_min_headroom_mib(), 128ULL);
+        if (!check_headroom(env, read_proc_meminfo(), gen_floor_mib, "before generate")) return nullptr;
+
+        jmethodID on_token_mid = nullptr;
+        if (jCallback) {
+            jclass cb_cls = env->GetObjectClass(jCallback);
+            if (cb_cls) {
+                on_token_mid = env->GetMethodID(cb_cls, "onToken", "(Ljava/lang/String;)V");
+                env->DeleteLocalRef(cb_cls);
+                if (env->ExceptionCheck()) {
+                    return nullptr;
+                }
+            }
+        }
 
         std::lock_guard<std::mutex> session_lock(session->mu);
+        session->cancel_requested.store(false, std::memory_order_release);
+        session->last_generated_tokens.store(0, std::memory_order_release);
+
         llama_context* ctx = session->ctx.get();
         const llama_vocab* vocab = llama_model_get_vocab(session->model.get());
         if (!ctx || !vocab || !session->batch || !session->sampler) {
@@ -604,12 +824,20 @@ Java_tech_kyanitelabs_sandrune_SandruneEngine_nativeGenerate(
             }
         }
         while (n_pos < total_prompt) {
+            if (session->cancel_requested.load(std::memory_order_acquire)) {
+                if (kv_mem) llama_memory_clear(kv_mem, true);
+                return make_jstring(env, std::string());
+            }
             const int32_t chunk = std::min<int32_t>(session->n_batch, total_prompt - n_pos);
             if (!batch_fill(session->batch.get(), prompt_tokens.data() + n_pos, chunk, n_pos, n_pos + chunk == total_prompt)) {
                 throw_java(env, "java/lang/RuntimeException", "Failed populating prompt batch");
                 return nullptr;
             }
             if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, session->batch.get()) != 0) {
+                if (session->cancel_requested.load(std::memory_order_acquire)) {
+                    if (kv_mem) llama_memory_clear(kv_mem, true);
+                    return make_jstring(env, std::string());
+                }
                 throw_java(env, "java/lang/RuntimeException", "Prompt decode failed");
                 return nullptr;
             }
@@ -633,31 +861,60 @@ Java_tech_kyanitelabs_sandrune_SandruneEngine_nativeGenerate(
         }
         sandrune_mobile_accept_prompt_tokens(session->sampler.get(), prompt_tokens.data(), total_prompt, sparams.penalty_last_n);
 
-        std::string generated;
         const int32_t max_steps = std::min<int32_t>(static_cast<int32_t>(maxTokens), session->n_ctx - n_pos);
+        if (max_steps <= 0) {
+            return fail_str(env, "java/lang/IllegalArgumentException", "Prompt fills context window; increase Context Window or clear chat");
+        }
+        std::string generated;
         generated.reserve(std::min<size_t>(static_cast<size_t>(max_steps) * 4U, 65536U));
+        int32_t n_generated = 0;
         for (int32_t step = 0; step < max_steps; ++step) {
+            if (session->cancel_requested.load(std::memory_order_acquire)) break;
             const llama_token tok = llama_sampler_sample(session->sampler.get(), ctx, -1);
             if (llama_vocab_is_eog(vocab, tok)) break;
+            ++n_generated;
+            std::string piece;
             char buf[256];
             const int32_t n = llama_token_to_piece(vocab, tok, buf, static_cast<int32_t>(sizeof(buf)), 0, true);
             if (n >= 0) {
-                generated.append(buf, static_cast<size_t>(n));
+                piece.assign(buf, static_cast<size_t>(n));
             } else {
                 const int64_t need = -static_cast<int64_t>(n);
                 if (need > 0 && need <= 4096) {
                     std::string big(static_cast<size_t>(need), '\0');
                     const int32_t got = llama_token_to_piece(vocab, tok, big.data(), static_cast<int32_t>(need), 0, true);
-                    if (got > 0) generated.append(big.data(), static_cast<size_t>(got));
+                    if (got > 0) piece.assign(big.data(), static_cast<size_t>(got));
+                }
+            }
+            if (!piece.empty()) {
+                generated.append(piece);
+                if (jCallback && on_token_mid) {
+                    jstring jPiece = make_jstring(env, piece);
+                    if (jPiece) {
+                        env->CallVoidMethod(jCallback, on_token_mid, jPiece);
+                        env->DeleteLocalRef(jPiece);
+                        if (env->ExceptionCheck()) {
+                            env->ExceptionClear();
+                            session->cancel_requested.store(true, std::memory_order_release);
+                            break;
+                        }
+                    }
                 }
             }
             if (step + 1 >= max_steps) break;
+            if (session->cancel_requested.load(std::memory_order_acquire)) break;
             if (!batch_fill(session->batch.get(), &tok, 1, n_pos, true)) return fail_str(env, "java/lang/RuntimeException", "Failed populating decode batch");
-            if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, session->batch.get()) != 0) return fail_str(env, "java/lang/RuntimeException", "Token decode failed");
+            if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, session->batch.get()) != 0) {
+                if (session->cancel_requested.load(std::memory_order_acquire)) break;
+                return fail_str(env, "java/lang/RuntimeException", "Token decode failed");
+            }
             if (reuse) prompt_tokens.push_back(tok);
             ++n_pos;
         }
-        if (reuse) session->committed.swap(prompt_tokens);
+        session->last_generated_tokens.store(n_generated, std::memory_order_release);
+        if (reuse && !session->cancel_requested.load(std::memory_order_acquire)) {
+            session->committed.swap(prompt_tokens);
+        }
         return make_jstring(env, generated);
     } catch (const std::exception& e) {
         log_error("nativeGenerate: C++ exception: %s", e.what());
@@ -666,6 +923,75 @@ Java_tech_kyanitelabs_sandrune_SandruneEngine_nativeGenerate(
     } catch (...) {
         log_and_throw_unknown(env, "nativeGenerate");
         return nullptr;
+    }
+}
+
+JNIEXPORT jstring JNICALL
+Java_tech_kyanitelabs_sandrune_SandruneEngine_nativeGenerate(
+    JNIEnv* env, jobject, jlong handle, jstring jPrompt, jint maxTokens) {
+    return generate_impl(env, handle, jPrompt, maxTokens, nullptr);
+}
+
+JNIEXPORT jstring JNICALL
+Java_tech_kyanitelabs_sandrune_SandruneEngine_nativeGenerateStream(
+    JNIEnv* env, jobject, jlong handle, jstring jPrompt, jint maxTokens, jobject jCallback) {
+    return generate_impl(env, handle, jPrompt, maxTokens, jCallback);
+}
+
+JNIEXPORT void JNICALL
+Java_tech_kyanitelabs_sandrune_SandruneEngine_nativeRequestCancel(
+    JNIEnv*, jobject, jlong handle) {
+    try {
+        if (auto session = find_session(handle)) {
+            session->cancel_requested.store(true, std::memory_order_release);
+        }
+    } catch (...) {}
+}
+
+JNIEXPORT jint JNICALL
+Java_tech_kyanitelabs_sandrune_SandruneEngine_nativeGetLastTokenCount(
+    JNIEnv*, jobject, jlong handle) {
+    try {
+        auto session = find_session(handle);
+        return session ? static_cast<jint>(session->last_generated_tokens.load(std::memory_order_acquire)) : 0;
+    } catch (...) {
+        return 0;
+    }
+}
+
+JNIEXPORT jstring JNICALL
+Java_tech_kyanitelabs_sandrune_SandruneEngine_nativeGetBackendInfo(
+    JNIEnv* env, jobject, jlong handle) {
+    if (!env) return nullptr;
+    try {
+        auto session = find_session(handle);
+        const std::string cpu_var = get_selected_cpu_variant();
+        const std::string vk_dev = session ? session->vulkan_device : query_vulkan_device_desc();
+        std::ostringstream oss;
+        oss << "{\"cpu_variant\":\"" << json_escape(cpu_var) << "\""
+            << ",\"vulkan_device\":\"" << json_escape(vk_dev) << "\"";
+        if (session) {
+            const auto& p = session->tune_plan;
+            oss << ",\"gpu_layers\":" << session->n_gpu_layers
+                << ",\"is_dory2\":" << (session->is_dory2 ? "true" : "false")
+                << ",\"dory2_max_loops\":" << session->dory2_max_loops
+                << ",\"dory2_active_loops\":" << session->dory2_active_loops
+                << ",\"dory2_kv_mode\":\"" << json_escape(session->dory2_kv_mode) << "\""
+                << ",\"kv_type\":\"" << kv_mode_label(p.kv_type_k) << "\""
+                << ",\"n_ctx\":" << session->n_ctx
+                << ",\"n_threads\":" << p.n_threads
+                << ",\"estimated_kv_mib\":" << (p.estimated_kv_bytes / (1024ULL * 1024ULL))
+                << ",\"estimated_total_mib\":" << (p.estimated_total_bytes / (1024ULL * 1024ULL))
+                << ",\"effective_limit_mib\":" << (p.effective_limit_bytes / (1024ULL * 1024ULL))
+                << ",\"tune_summary\":\"" << json_escape(session->tune_summary) << "\"}";
+        } else {
+            oss << ",\"gpu_layers\":0,\"is_dory2\":false,\"dory2_max_loops\":0,\"dory2_active_loops\":0"
+                << ",\"dory2_kv_mode\":\"\",\"kv_type\":\"\",\"n_ctx\":0,\"n_threads\":0"
+                << ",\"estimated_kv_mib\":-1,\"estimated_total_mib\":0,\"effective_limit_mib\":0,\"tune_summary\":\"\"}";
+        }
+        return make_jstring(env, oss.str());
+    } catch (...) {
+        return make_jstring(env, std::string("{}"));
     }
 }
 
@@ -712,6 +1038,70 @@ Java_tech_kyanitelabs_sandrune_SandruneEngine_nativeSetTuneOverrides(
             static_cast<int32_t>(reuseHistoryMode)
         };
     } catch (...) {}
+}
+
+JNIEXPORT void JNICALL
+Java_tech_kyanitelabs_sandrune_SandruneEngine_nativeSetCacheDir(
+    JNIEnv* env, jobject, jstring jCacheDir) {
+    try {
+        std::string cache_dir;
+        if (jCacheDir) {
+            ScopedJniUtfChars u(env, jCacheDir);
+            if (!u.valid()) {
+                throw_java(env, "java/lang/RuntimeException", "Failed to read cacheDir UTF-8 bytes");
+                return;
+            }
+            cache_dir = u.str();
+            if (cache_dir.size() > kMaxPathBytes || has_control_chars(cache_dir)) {
+                throw_java(env, "java/lang/IllegalArgumentException", "Invalid cacheDir");
+                return;
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lock(runtime_cfg().mu);
+            runtime_cfg().cache_dir = cache_dir;
+        }
+        if (ggml_backend_reg_count() > 0 && !cache_dir.empty()) {
+            apply_vk_pipeline_cache_dir(cache_dir);
+        }
+    } catch (const std::exception& e) {
+        log_error("nativeSetCacheDir: C++ exception: %s", e.what());
+        throw_java(env, "java/lang/RuntimeException", e.what());
+    } catch (...) {
+        log_and_throw_unknown(env, "nativeSetCacheDir");
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_tech_kyanitelabs_sandrune_SandruneEngine_nativeSetDory2Config(
+    JNIEnv* env, jobject, jint activeLoops, jstring jKvMode) {
+    try {
+        if (activeLoops < 0 || activeLoops > 4) {
+            throw_java(env, "java/lang/IllegalArgumentException", "activeLoops out of supported bounds [0, 4]");
+            return;
+        }
+        std::string kv_mode;
+        if (jKvMode) {
+            ScopedJniUtfChars u(env, jKvMode);
+            if (!u.valid()) {
+                throw_java(env, "java/lang/RuntimeException", "Failed to read kvMode UTF-8 bytes");
+                return;
+            }
+            kv_mode = u.str();
+            if (!kv_mode.empty() && kv_mode != "last_loop" && kv_mode != "per_loop") {
+                throw_java(env, "java/lang/IllegalArgumentException", "kvMode must be empty, last_loop, or per_loop");
+                return;
+            }
+        }
+        std::lock_guard<std::mutex> lock(runtime_cfg().mu);
+        runtime_cfg().dory2_active_loops = static_cast<uint32_t>(activeLoops);
+        runtime_cfg().dory2_kv_mode = std::move(kv_mode);
+    } catch (const std::exception& e) {
+        log_error("nativeSetDory2Config: C++ exception: %s", e.what());
+        throw_java(env, "java/lang/RuntimeException", e.what());
+    } catch (...) {
+        log_and_throw_unknown(env, "nativeSetDory2Config");
+    }
 }
 
 JNIEXPORT void JNICALL
@@ -768,6 +1158,70 @@ Java_tech_kyanitelabs_sandrune_SandruneEngine_nativeFormatChat(JNIEnv* env, jobj
     }
 }
 
+JNIEXPORT jstring JNICALL
+Java_tech_kyanitelabs_sandrune_SandruneEngine_nativeFormatChatHistory(
+    JNIEnv* env, jobject, jlong handle, jobjectArray jRoles, jobjectArray jContents) {
+    if (!env) return nullptr;
+    try {
+        auto session = find_session(handle);
+        if (!session || !session->model || !jRoles || !jContents) return make_jstring(env, std::string());
+        const jsize n_roles = env->GetArrayLength(jRoles);
+        const jsize n_contents = env->GetArrayLength(jContents);
+        if (n_roles <= 0 || n_roles != n_contents || n_roles > 256) return make_jstring(env, std::string());
+
+        std::vector<std::string> roles;
+        std::vector<std::string> contents;
+        roles.reserve(static_cast<size_t>(n_roles));
+        contents.reserve(static_cast<size_t>(n_roles));
+        for (jsize i = 0; i < n_roles; ++i) {
+            auto jr = static_cast<jstring>(env->GetObjectArrayElement(jRoles, i));
+            auto jc = static_cast<jstring>(env->GetObjectArrayElement(jContents, i));
+            if (!jr || !jc) {
+                if (jr) env->DeleteLocalRef(jr);
+                if (jc) env->DeleteLocalRef(jc);
+                continue;
+            }
+            ScopedJniUtfChars ur(env, jr);
+            ScopedJniUtfChars uc(env, jc);
+            if (ur.valid() && uc.valid() && !ur.str().empty()) {
+                roles.push_back(ur.str());
+                contents.push_back(uc.str());
+            }
+            env->DeleteLocalRef(jr);
+            env->DeleteLocalRef(jc);
+        }
+        if (roles.empty()) return make_jstring(env, std::string());
+
+        std::vector<llama_chat_message> msgs;
+        msgs.reserve(roles.size());
+        for (size_t i = 0; i < roles.size(); ++i) {
+            msgs.push_back(llama_chat_message{roles[i].c_str(), contents[i].c_str()});
+        }
+        std::string formatted;
+        if (const char* tmpl = llama_model_chat_template(session->model.get(), nullptr); tmpl && *tmpl) {
+            const int32_t need = llama_chat_apply_template(tmpl, msgs.data(), msgs.size(), true, nullptr, 0);
+            if (need > 0 && need < 4 * 1024 * 1024) {
+                std::vector<char> buf(static_cast<size_t>(need) + 1U, '\0');
+                const int32_t got = llama_chat_apply_template(tmpl, msgs.data(), msgs.size(), true, buf.data(), static_cast<int32_t>(buf.size()));
+                if (got > 0 && static_cast<size_t>(got) <= buf.size()) {
+                    formatted.assign(buf.data(), static_cast<size_t>(got));
+                }
+            }
+        }
+        if (formatted.empty()) {
+            std::ostringstream oss;
+            for (size_t i = 0; i < roles.size(); ++i) {
+                oss << "<|im_start|>" << roles[i] << "\n" << contents[i] << "<|im_end|>\n";
+            }
+            oss << "<|im_start|>assistant\n";
+            formatted = oss.str();
+        }
+        return make_jstring(env, formatted);
+    } catch (...) {
+        return make_jstring(env, std::string());
+    }
+}
+
 JNIEXPORT void JNICALL
 Java_tech_kyanitelabs_sandrune_SandruneEngine_nativeResetHistory(JNIEnv*, jobject, jlong handle) {
     try {
@@ -790,6 +1244,9 @@ Java_tech_kyanitelabs_sandrune_SandruneEngine_nativeFree(JNIEnv* env, jobject, j
                 removed = std::move(it->second);
                 reg.sessions.erase(it);
             }
+        }
+        if (removed) {
+            removed->cancel_requested.store(true, std::memory_order_release);
         }
         removed.reset();
     } catch (const std::exception& e) {

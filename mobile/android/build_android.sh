@@ -10,6 +10,11 @@ BUILD_DIR=""
 NDK_DIR=""
 DRY_RUN=0
 PROBES_ONLY=0
+WITH_CLI=0
+VULKAN_OPT="on"
+ARCH_PRESET="auto"
+ARM_ARCH=""
+ALL_CPU_VARIANTS_FLAG="ON"
 JOBS=""
 
 usage() {
@@ -26,6 +31,10 @@ Options:
   --build-dir <path>   CMake build directory (default: mobile/android/build-<abi>)
   --build-type <type>  CMake build type (default: Release)
   --jobs <N>           Parallel build jobs (default: nproc)
+  --arch <preset>      ARM64 arch preset: auto, default, or armv9 (default: auto)
+  --arm-arch <march>   Explicit arm64-v8a -march / GGML_CPU_ARM_ARCH value (disables auto multi-variant)
+  --vulkan <on|off>    Enable or disable Vulkan backend (default: on)
+  --with-cli           Also build llama-completion, llama-bench, llama-speculative-simple, test-backend-ops, test-dory2-cond-hoist, and test-dory2-loop-draft
   --probes-only        Build standalone vk_runner and vk_roof_probe only
   --dry-run            Print resolved CMake configure/build commands without executing
   -h, --help           Show this help message
@@ -76,6 +85,25 @@ while [[ $# -gt 0 ]]; do
             [[ $# -ge 2 ]] || { echo "ERROR: --jobs requires a value" >&2; exit 2; }
             JOBS="$2"
             shift 2
+            ;;
+        --arch)
+            [[ $# -ge 2 ]] || { echo "ERROR: --arch requires a value" >&2; exit 2; }
+            ARCH_PRESET="$2"
+            shift 2
+            ;;
+        --arm-arch)
+            [[ $# -ge 2 ]] || { echo "ERROR: --arm-arch requires a value" >&2; exit 2; }
+            ARM_ARCH="$2"
+            shift 2
+            ;;
+        --vulkan)
+            [[ $# -ge 2 ]] || { echo "ERROR: --vulkan requires a value" >&2; exit 2; }
+            VULKAN_OPT="$2"
+            shift 2
+            ;;
+        --with-cli)
+            WITH_CLI=1
+            shift
             ;;
         --probes-only)
             PROBES_ONLY=1
@@ -136,6 +164,48 @@ if [[ ! "${JOBS}" =~ ^[1-9][0-9]*$ ]]; then
     exit 2
 fi
 
+case "${VULKAN_OPT}" in
+    on|ON) VULKAN_FLAG="ON" ;;
+    off|OFF) VULKAN_FLAG="OFF" ;;
+    *)
+        echo "ERROR: invalid --vulkan value '${VULKAN_OPT}' (expected on or off)" >&2
+        exit 2
+        ;;
+esac
+
+if [[ -n "${ARM_ARCH}" ]]; then
+    reject_unsafe_value "ARM_ARCH" "${ARM_ARCH}"
+    if [[ ! "${ARM_ARCH}" =~ ^[a-zA-Z0-9.+_-]+$ ]]; then
+        echo "ERROR: invalid --arm-arch value '${ARM_ARCH}' (expected [a-zA-Z0-9.+_-]+)" >&2
+        exit 2
+    fi
+    ALL_CPU_VARIANTS_FLAG="OFF"
+else
+    case "${ARCH_PRESET}" in
+        auto)
+            ALL_CPU_VARIANTS_FLAG="ON"
+            ARM_ARCH=""
+            ;;
+        default)
+            ALL_CPU_VARIANTS_FLAG="OFF"
+            ARM_ARCH="armv8.2-a+fp16+dotprod"
+            ;;
+        armv9)
+            ALL_CPU_VARIANTS_FLAG="OFF"
+            ARM_ARCH="armv8.6-a+fp16+dotprod+i8mm"
+            ;;
+        *)
+            echo "ERROR: invalid --arch preset '${ARCH_PRESET}' (expected auto, default, or armv9)" >&2
+            exit 2
+            ;;
+    esac
+fi
+
+if (( PROBES_ONLY == 1 && WITH_CLI == 1 )); then
+    echo "ERROR: --with-cli cannot be combined with --probes-only" >&2
+    exit 2
+fi
+
 if [[ -z "${NDK_DIR}" ]]; then
     NDK_DIR="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-${NDK_HOME:-}}}}"
 fi
@@ -162,10 +232,14 @@ if (( DRY_RUN == 0 )) && [[ ! -f "${TOOLCHAIN_FILE}" ]]; then
 fi
 
 BUILD_JNI_FLAG="ON"
+BUILD_CLI_FLAG="OFF"
 TARGETS=("sandrune_jni" "vk_runner" "vk_roof_probe")
 if (( PROBES_ONLY == 1 )); then
     BUILD_JNI_FLAG="OFF"
     TARGETS=("vk_runner" "vk_roof_probe")
+elif (( WITH_CLI == 1 )); then
+    BUILD_CLI_FLAG="ON"
+    TARGETS=("sandrune_jni" "vk_runner" "vk_roof_probe" "llama-completion" "llama-bench" "llama-speculative-simple" "test-backend-ops" "test-dory2-cond-hoist" "test-dory2-loop-draft")
 fi
 
 CONFIGURE_CMD=(
@@ -177,9 +251,13 @@ CONFIGURE_CMD=(
     "-DANDROID_PLATFORM=${ANDROID_PLATFORM}"
     "-DANDROID_STL=c++_shared"
     "-DCMAKE_BUILD_TYPE=${BUILD_TYPE}"
-    "-DGGML_VULKAN=ON"
+    "-DGGML_VULKAN=${VULKAN_FLAG}"
+    "-DSANDRUNE_ANDROID_VULKAN=${VULKAN_FLAG}"
+    "-DSANDRUNE_ANDROID_ALL_CPU_VARIANTS=${ALL_CPU_VARIANTS_FLAG}"
+    "-DSANDRUNE_ANDROID_ARM_ARCH=${ARM_ARCH}"
     "-DBUILD_SHARED_LIBS=ON"
     "-DSANDRUNE_ANDROID_BUILD_JNI=${BUILD_JNI_FLAG}"
+    "-DSANDRUNE_ANDROID_BUILD_CLI=${BUILD_CLI_FLAG}"
     "-DSANDRUNE_ANDROID_BUILD_PROBES=ON"
 )
 

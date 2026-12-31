@@ -118,6 +118,13 @@ class TestPhase1ProbesReplayIsaMetamorphic(unittest.TestCase):
         )
         self.assertFalse(planning_probe.inspect_vulkan_source_text(m4)["ok"])
 
+        # M5 mutation 5: disable mobile/PowerVR GATED_DELTA_NET supports_op guard.
+        m5 = orig_src.replace(
+            "if (!ggml_vk_gated_delta_net_device_supported(device))",
+            "if (false)",
+        )
+        self.assertFalse(planning_probe.inspect_vulkan_source_text(m5)["ok"])
+
         # M5 exact submit ratio: 1 -> 2 (2.0x) MUST fail 1.15x limit.
         self.assertFalse(planning_probe.diff_execution_traces({"submit_count": 1}, {"submit_count": 2})["ok"])
 

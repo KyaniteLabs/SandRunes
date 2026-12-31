@@ -240,6 +240,19 @@ def inspect_vulkan_source_text(src: str, *, source_path: str = "<memory>") -> di
         if "std::filesystem::rename(tmp_path, dev->pipeline_cache_path" not in save_body:
             violations.append("POSIX atomic std::filesystem::rename(tmp_path, dev->pipeline_cache_path, ...) missing from save path")
 
+    # 4. Mobile/PowerVR GATED_DELTA_NET device-support guard must remain defined and enforced
+    #    at both GDN pipeline creation and ggml_vk_supports_op(GGML_OP_GATED_DELTA_NET).
+    if not re.search(r"bool\s+ggml_vk_gated_delta_net_device_supported\s*\(", clean):
+        violations.append("ggml_vk_gated_delta_net_device_supported definition missing")
+    if "for (uint32_t si = 0; ggml_vk_gated_delta_net_device_supported(device)" not in clean:
+        violations.append("GDN pipeline creation loop is not gated by ggml_vk_gated_delta_net_device_supported(device)")
+    if not re.search(
+        r"case\s+GGML_OP_GATED_DELTA_NET\s*:\s*\{[^}]{0,400}?if\s*\(\s*!\s*ggml_vk_gated_delta_net_device_supported\s*\(\s*device\s*\)\s*\)",
+        clean,
+        re.DOTALL,
+    ):
+        violations.append("GGML_OP_GATED_DELTA_NET supports_op is not gated by ggml_vk_gated_delta_net_device_supported(device)")
+
     return {
         "ok": len(violations) == 0,
         "status": "OBSERVED",

@@ -129,6 +129,10 @@ jobs:
           VK_ICD_FILENAMES="${ICD}" GGML_VK_VISIBLE_DEVICES=0 ./build-vk/bin/test-backend-ops test -b Vulkan0 -o MUL_MAT -p "type_a=f16,type_b=f32,m=16,n=1,k=256" 2>&1 | tee "${LOG_MM}"
           check_min_passed "${LOG_MM}" 1 "Vulkan0:MUL_MAT(f16)"
           rm -f "${LOG_MM}"
+          LOG_GDN="$(mktemp)"
+          VK_ICD_FILENAMES="${ICD}" GGML_VK_VISIBLE_DEVICES=0 ./build-vk/bin/test-backend-ops test -b Vulkan0 -o GATED_DELTA_NET 2>&1 | tee "${LOG_GDN}"
+          check_min_passed "${LOG_GDN}" 1 "Vulkan0:GATED_DELTA_NET"
+          rm -f "${LOG_GDN}"
 
   qemu-aarch64-cpu-verify:
     name: ARM64 CPU Kernels (native ubuntu-24.04-arm)
@@ -179,6 +183,32 @@ jobs:
           if [ "${PASSED}" -ne "${TOTAL}" ] || [ "${PASSED}" -lt 4 ]; then
             echo "ERROR: ARM64 CPU:RMS_NORM passed=${PASSED}/${TOTAL} (expected passed==total and >= 4)" >&2
             exit 1
+          fi
+          LOG_GDN="$(mktemp)"
+          trap 'rm -f "${LOG_FILE}" "${LOG_GDN}"' EXIT
+          ./build-arm64/bin/test-backend-ops test -b CPU -o GATED_DELTA_NET 2>&1 | tee "${LOG_GDN}"
+          LINE_GDN="$(grep -Eo "[0-9]+/[0-9]+ tests passed" "${LOG_GDN}" | tail -n 1 || true)"
+          if [ -z "${LINE_GDN}" ]; then
+            echo "ERROR: ARM64 CPU:GATED_DELTA_NET emitted no 'X/Y tests passed' summary" >&2
+            exit 1
+          fi
+          P_GDN="${LINE_GDN%%/*}"; T_GDN="${LINE_GDN#*/}"; T_GDN="${T_GDN%% *}"
+          if [ "${P_GDN}" -ne "${T_GDN}" ] || [ "${P_GDN}" -lt 1 ]; then
+            echo "ERROR: ARM64 CPU:GATED_DELTA_NET passed=${P_GDN}/${T_GDN} (expected passed==total and >= 1)" >&2
+            exit 1
+          fi
+          if grep -qw i8mm /proc/cpuinfo; then
+            echo "Native runner advertises i8mm; verifying ARMv9 armv8.6-a+fp16+dotprod+i8mm build"
+            cmake -B build-arm64-armv9 -G Ninja -DCMAKE_BUILD_TYPE=Release \
+              -DGGML_CPU_ARM_ARCH="armv8.6-a+fp16+dotprod+i8mm" \
+              -DGGML_NATIVE=OFF -DBUILD_SHARED_LIBS=OFF \
+              -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=OFF \
+              -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+            cmake --build build-arm64-armv9 -j "$(nproc)" --target test-backend-ops
+            ./build-arm64-armv9/bin/test-backend-ops test -b CPU -o GATED_DELTA_NET
+            ./build-arm64-armv9/bin/test-backend-ops test -b CPU -o MUL_MAT -p "type_a=q4_0,type_b=f32,m=16,n=16,k=256"
+          else
+            echo "Native runner does not advertise i8mm; skipping native ARMv9 execution check"
           fi
 
   qemu-riscv64-rvv-verify:

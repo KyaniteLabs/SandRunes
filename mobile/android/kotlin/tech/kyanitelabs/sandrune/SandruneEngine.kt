@@ -7,6 +7,10 @@ import java.util.concurrent.atomic.AtomicLong
  * Kotlin wrapper around Sandrune's native Android arm64-v8a Vulkan JNI bridge.
  */
 class SandruneEngine private constructor(handle: Long) : Closeable {
+    fun interface TokenCallback {
+        fun onToken(piece: String)
+    }
+
     private val handleRef = AtomicLong(handle)
 
     val isOpen: Boolean
@@ -17,6 +21,30 @@ class SandruneEngine private constructor(handle: Long) : Closeable {
         val h = handleRef.get()
         check(h > 0L) { "SandruneEngine handle is closed" }
         return nativeGenerate(h, prompt, maxTokens)
+    }
+
+    fun generateStreaming(prompt: String, maxTokens: Int = 128, callback: TokenCallback): String {
+        require(maxTokens in 1..16384) { "maxTokens must be in [1, 16384], got $maxTokens" }
+        val h = handleRef.get()
+        check(h > 0L) { "SandruneEngine handle is closed" }
+        return nativeGenerateStream(h, prompt, maxTokens, callback)
+    }
+
+    fun requestCancel() {
+        val h = handleRef.get()
+        if (h > 0L) {
+            nativeRequestCancel(h)
+        }
+    }
+
+    fun getLastTokenCount(): Int {
+        val h = handleRef.get()
+        return if (h > 0L) nativeGetLastTokenCount(h) else 0
+    }
+
+    fun getBackendInfo(): String {
+        val h = handleRef.get()
+        return if (h > 0L) nativeGetBackendInfo(h) else ""
     }
 
     fun getMemoryInfo(): String = nativeGetMemoryInfo()
@@ -32,6 +60,13 @@ class SandruneEngine private constructor(handle: Long) : Closeable {
         return nativeFormatChat(h, userMessage)
     }
 
+    fun formatChatHistory(roles: Array<String>, contents: Array<String>): String {
+        require(roles.size == contents.size) { "roles and contents length mismatch" }
+        val h = handleRef.get()
+        check(h > 0L) { "SandruneEngine handle is closed" }
+        return nativeFormatChatHistory(h, roles, contents)
+    }
+
     fun resetHistory() {
         val h = handleRef.get()
         if (h > 0L) {
@@ -42,6 +77,7 @@ class SandruneEngine private constructor(handle: Long) : Closeable {
     override fun close() {
         val h = handleRef.getAndSet(0L)
         if (h > 0L) {
+            nativeRequestCancel(h)
             nativeFree(h)
         }
     }
@@ -59,6 +95,19 @@ class SandruneEngine private constructor(handle: Long) : Closeable {
         maxTokens: Int
     ): String
 
+    private external fun nativeGenerateStream(
+        handle: Long,
+        prompt: String,
+        maxTokens: Int,
+        callback: TokenCallback
+    ): String
+
+    private external fun nativeRequestCancel(handle: Long)
+
+    private external fun nativeGetLastTokenCount(handle: Long): Int
+
+    private external fun nativeGetBackendInfo(handle: Long): String
+
     private external fun nativeGetMemoryInfo(): String
 
     private external fun nativeSetTuneOverrides(
@@ -67,6 +116,15 @@ class SandruneEngine private constructor(handle: Long) : Closeable {
         requestedBatch: Int,
         requestedThreads: Int,
         reuseHistoryMode: Int
+    )
+
+    private external fun nativeSetCacheDir(
+        cacheDir: String?
+    )
+
+    private external fun nativeSetDory2Config(
+        activeLoops: Int,
+        kvMode: String?
     )
 
     private external fun nativeSetSamplerConfig(
@@ -83,13 +141,23 @@ class SandruneEngine private constructor(handle: Long) : Closeable {
 
     private external fun nativeFormatChat(handle: Long, userMessage: String): String
 
+    private external fun nativeFormatChatHistory(handle: Long, roles: Array<String>, contents: Array<String>): String
+
     private external fun nativeResetHistory(handle: Long)
 
     private external fun nativeFree(handle: Long)
 
     companion object {
-        init {
+        val nativeLoadError: String? = try {
             System.loadLibrary("sandrune_jni")
+            null
+        } catch (t: UnsatisfiedLinkError) {
+            t.message ?: "Failed to load native library libsandrune_jni.so"
+        }
+
+        private fun requireNativeLoaded() {
+            val err = nativeLoadError
+            check(err == null) { err ?: "Native library unavailable" }
         }
 
         fun setRuntimeTuneOverrides(
@@ -99,6 +167,7 @@ class SandruneEngine private constructor(handle: Long) : Closeable {
             requestedThreads: Int = 0,
             reuseHistoryMode: Int = -1
         ) {
+            requireNativeLoaded()
             SandruneEngine(0L).nativeSetTuneOverrides(
                 kvMode,
                 requestedCtx,
@@ -106,6 +175,25 @@ class SandruneEngine private constructor(handle: Long) : Closeable {
                 requestedThreads,
                 reuseHistoryMode
             )
+        }
+
+        fun setCacheDir(cacheDir: String?) {
+            requireNativeLoaded()
+            SandruneEngine(0L).nativeSetCacheDir(cacheDir)
+        }
+
+        fun setDory2Config(
+            activeLoops: Int = 0,
+            kvMode: String? = null
+        ) {
+            requireNativeLoaded()
+            require(activeLoops in 0..4) { "activeLoops must be in [0, 4], got $activeLoops" }
+            if (kvMode != null && kvMode.isNotEmpty()) {
+                require(kvMode == "last_loop" || kvMode == "per_loop") {
+                    "kvMode must be last_loop or per_loop, got $kvMode"
+                }
+            }
+            SandruneEngine(0L).nativeSetDory2Config(activeLoops, kvMode)
         }
 
         fun setSamplerConfig(
@@ -117,6 +205,7 @@ class SandruneEngine private constructor(handle: Long) : Closeable {
             repeatPenalty: Float = 1.10f,
             presencePenalty: Float = 0.15f
         ) {
+            requireNativeLoaded()
             SandruneEngine(0L).nativeSetSamplerConfig(
                 temperature,
                 topK,
@@ -134,6 +223,7 @@ class SandruneEngine private constructor(handle: Long) : Closeable {
             nGpuLayers: Int = 99,
             engramPath: String? = null
         ): SandruneEngine {
+            requireNativeLoaded()
             require(modelPath.isNotBlank()) { "modelPath must not be blank" }
             require(nCtx in 64..131072) { "nCtx must be in [64, 131072], got $nCtx" }
             require(nGpuLayers in 0..1024) { "nGpuLayers must be in [0, 1024], got $nGpuLayers" }
@@ -143,6 +233,14 @@ class SandruneEngine private constructor(handle: Long) : Closeable {
             return SandruneEngine(handle)
         }
 
-        fun queryMemoryInfo(): String = SandruneEngine(0L).nativeGetMemoryInfo()
+        fun queryMemoryInfo(): String {
+            requireNativeLoaded()
+            return SandruneEngine(0L).nativeGetMemoryInfo()
+        }
+
+        fun queryBackendInfo(): String {
+            if (nativeLoadError != null) return ""
+            return SandruneEngine(0L).nativeGetBackendInfo(0L)
+        }
     }
 }
