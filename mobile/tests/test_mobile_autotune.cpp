@@ -92,6 +92,46 @@ int main() {
         check(ok, c.label);
     }
 
-    std::cout << "10/10 mobile autotune cases passed\n";
+    auto falcon_hyb = make_probe(6, 4.25, 3.0, 44, 8, 8, false, true, 8192, 0, 0, true);
+    auto falcon_dns = make_probe(6, 4.25, 3.0, 44, 8, 8, false, true, 8192, 0, 0, false);
+    const auto falcon_h = sandrune_mobile_autotune(falcon_hyb);
+    const auto falcon_d = sandrune_mobile_autotune(falcon_dns);
+    falcon_hyb.has_exact_kv_elems = true;
+    falcon_hyb.model_kv_elems_per_tok = 44ULL * 8ULL * 256ULL;
+    const auto falcon_exact = sandrune_mobile_autotune(falcon_hyb);
+    check(falcon_h.kv_bytes_per_token == falcon_d.kv_bytes_per_token &&
+          falcon_exact.kv_bytes_per_token == falcon_d.kv_bytes_per_token,
+          "Falcon-H1 full-layer hybrid no underestimation");
+
+    auto hybrid52_probe = make_probe(6, 4.25, 3.5, 52, 8, 8, false, true, 8192, 0, 0, true);
+    hybrid52_probe.has_exact_kv_elems = true;
+    hybrid52_probe.model_kv_elems_per_tok = 18ULL * 8ULL * 256ULL;
+    const auto dense52_probe  = make_probe(6, 4.25, 3.5, 52, 8, 8, false, true, 8192, 0, 0, false);
+    const auto hybrid52 = sandrune_mobile_autotune(hybrid52_probe);
+    const auto dense52  = sandrune_mobile_autotune(dense52_probe);
+    check(hybrid52.kv_bytes_per_token * 2ULL < dense52.kv_bytes_per_token &&
+          hybrid52.fits_in_budget && hybrid52.n_ctx == 8192 && dense52.n_ctx < 8192,
+          "Dory2/Qwen3.5 exact sparse hybrid 52L");
+
+    auto recr_probe = make_probe(6, 4.25, 3.0, 48, 0, 8, false, true, 8192, 0, 0, true);
+    recr_probe.has_exact_kv_elems = true;
+    recr_probe.model_kv_elems_per_tok = 0ULL;
+    const auto recr = sandrune_mobile_autotune(recr_probe);
+    check(recr.kv_bytes_per_token == 0ULL && recr.estimated_kv_bytes == 0ULL && recr.fits_in_budget,
+          "pure recurrent exact zero KV");
+
+    auto swa_probe = make_probe(12, 6.0, 3.0, 35, 8, 8, false, true, 8192, 0, 512, false);
+    swa_probe.has_exact_kv_elems = true;
+    swa_probe.model_kv_elems_per_tok = 35ULL * 8ULL * 256ULL;
+    swa_probe.model_kv_elems_per_tok_swa = 30ULL * 8ULL * 256ULL;
+    auto swa_unbounded_probe = swa_probe;
+    swa_unbounded_probe.model_kv_elems_per_tok_swa = 0ULL;
+    const auto swa_bounded = sandrune_mobile_autotune(swa_probe);
+    const auto swa_unbounded = sandrune_mobile_autotune(swa_unbounded_probe);
+    check(swa_bounded.fits_in_budget && swa_bounded.n_ctx == 8192 &&
+          swa_bounded.estimated_kv_bytes * 3ULL < swa_unbounded.estimated_kv_bytes,
+          "Gemma4/LFM3 SWA bounded KV");
+
+    std::cout << "14/14 mobile autotune cases passed\n";
     return 0;
 }

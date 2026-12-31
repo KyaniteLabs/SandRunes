@@ -2784,6 +2784,35 @@ static uint32_t ggml_vk_mul_mat_vec_max_cols(const vk_device & device,
     return mul_mat_vec_max_cols;
 }
 
+static bool ggml_vk_gated_delta_net_device_supported(const vk_device & device) {
+    // gated_delta_net.comp reads gl_SubgroupInvocationID even on the shmem fallback path
+    // and binds 12 storage buffers (0..11) for scalar/replay/state_out descriptors.
+    if (!device->subgroup_basic) {
+        return false;
+    }
+    const uint32_t sg = device->subgroup_size;
+    if (sg == 0u || !is_pow2(sg) || sg > 256u) {
+        return false;
+    }
+    const uint32_t max_invoc = std::min(device->properties.limits.maxComputeWorkGroupInvocations,
+                                        device->properties.limits.maxComputeWorkGroupSize[0]);
+    if (sg > max_invoc) {
+        return false;
+    }
+    if (device->properties.limits.maxPerStageDescriptorStorageBuffers < 12u ||
+        device->properties.limits.maxDescriptorSetStorageBuffers < 12u) {
+        return false;
+    }
+    // Bound shared vec3 temp[SUBGROUP_SIZE] with std140/vec4 alignment headroom.
+    // Check unconditionally because devices with subgroup_arithmetic=true and
+    // subgroup_clustered=false also fall back to the shmem shader when S_V < sg.
+    const size_t min_shmem = (size_t) sg * 4u * sizeof(float);
+    if (min_shmem > device->properties.limits.maxComputeSharedMemorySize) {
+        return false;
+    }
+    return true;
+}
+
 static uint32_t ggml_vk_gated_delta_net_shmem_size(uint32_t v, bool coopmat2, bool replay = false) {
     const uint32_t C = 16;
     const uint32_t LDP = GGML_VK_GDN_CM_LDP;
@@ -9180,7 +9209,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             {"gated_delta_net_f32_d64",     "gated_delta_net_f32_d64_kda"},
             {"gated_delta_net_f32_d128",    "gated_delta_net_f32_d128_kda"},
         };
-        for (uint32_t si = 0; si < 4; si++) {
+        for (uint32_t si = 0; ggml_vk_gated_delta_net_device_supported(device) && si < 4; si++) {
             const uint32_t S_V = gdn_sizes[si];
             GGML_ASSERT(is_pow2(S_V));
 
@@ -10548,6 +10577,14 @@ static ggml_vk_autotune::fa_dispatch_override ggml_vk_tier13_query_fa_override(
     return out;
 }
 
+static std::mutex g_vk_pipeline_cache_dir_mutex;
+static std::string g_vk_pipeline_cache_dir_override;
+
+static void ggml_backend_vk_set_pipeline_cache_dir(const char * dir) {
+    std::lock_guard<std::mutex> lock(g_vk_pipeline_cache_dir_mutex);
+    g_vk_pipeline_cache_dir_override = (dir && dir[0] != '\0') ? std::string(dir) : std::string();
+}
+
 vk_device ggml_vk_get_device(size_t idx) {
     VK_LOG_DEBUG("ggml_vk_get_device(" << idx << ")");
 
@@ -11603,10 +11640,18 @@ vk_device ggml_vk_get_device(size_t idx) {
                     cache_path = env_path;
                 } else {
                     std::string base_dir;
-                    if (const char * xdg = getenv("XDG_CACHE_HOME"); xdg && xdg[0] != 0) {
-                        base_dir = std::string(xdg) + "/sandrune";
-                    } else if (const char * home = getenv("HOME"); home && home[0] != 0) {
-                        base_dir = std::string(home) + "/.cache/sandrune";
+                    {
+                        std::lock_guard<std::mutex> lock(g_vk_pipeline_cache_dir_mutex);
+                        if (!g_vk_pipeline_cache_dir_override.empty()) {
+                            base_dir = g_vk_pipeline_cache_dir_override + "/sandrune";
+                        }
+                    }
+                    if (base_dir.empty()) {
+                        if (const char * xdg = getenv("XDG_CACHE_HOME"); xdg && xdg[0] != 0) {
+                            base_dir = std::string(xdg) + "/sandrune";
+                        } else if (const char * home = getenv("HOME"); home && home[0] != 0) {
+                            base_dir = std::string(home) + "/.cache/sandrune";
+                        }
                     }
 #ifdef __ANDROID__
                     if (base_dir.empty()) {
@@ -31628,6 +31673,9 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
             }
         case GGML_OP_GATED_DELTA_NET:
             {
+                if (!ggml_vk_gated_delta_net_device_supported(device)) {
+                    return false;
+                }
                 const int64_t S_k = op->src[0]->ne[0];
                 const int64_t S_v = op->src[2]->ne[0];
                 if ((S_k != 16 && S_k != 32 && S_k != 64 && S_k != 128) || S_v < 1 || S_v > 256 ||
@@ -31639,7 +31687,23 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                         return false;
                     }
                 }
-                return op->type == GGML_TYPE_F32;
+                if (op->type != GGML_TYPE_F32) {
+                    return false;
+                }
+                uint32_t si = 0u;
+                switch (S_k) {
+                    case 16:  si = 0u; break;
+                    case 32:  si = 1u; break;
+                    case 64:  si = 2u; break;
+                    case 128: si = 3u; break;
+                    default:  return false;
+                }
+                const uint32_t kda = (op->src[3]->ne[0] == S_k) ? 1u : 0u;
+                const uint32_t rep = (op->src[6] != nullptr) ? 1u : 0u;
+                if (device->pipeline_gated_delta_net[si][kda][rep] == nullptr) {
+                    return false;
+                }
+                return true;
             }
         case GGML_OP_SSM_SCAN:
             {
@@ -31924,6 +31988,9 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     UNUSED(reg);
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *) ggml_backend_vk_get_features;
+    }
+    if (strcmp(name, "ggml_backend_vk_set_pipeline_cache_dir") == 0) {
+        return (void *) ggml_backend_vk_set_pipeline_cache_dir;
     }
 #if !defined(_WIN32)
     if (strcmp(name, "ggml_backend_comm_init") == 0) {

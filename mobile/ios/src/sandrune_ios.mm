@@ -409,6 +409,9 @@ SANDRUNE_IOS_API sandrune_ios_status_t sandrune_ios_init(
         probe.model_n_ctx_train = std::max(0, llama_model_n_ctx_train(model));
         probe.model_n_swa = std::max(0, llama_model_n_swa(model));
         probe.is_recurrent_or_hybrid = llama_model_is_recurrent(model) || llama_model_is_hybrid(model);
+        probe.has_exact_kv_elems = true;
+        probe.model_kv_elems_per_tok = llama_model_kv_elems_per_tok(model);
+        probe.model_kv_elems_per_tok_swa = llama_model_kv_elems_per_tok_swa(model);
 
         if (!rt_ov.requested_ctx && config->context_size) rt_ov.requested_ctx = eff_ctx;
         if (!rt_ov.requested_batch && config->n_batch) rt_ov.requested_batch = eff_batch;

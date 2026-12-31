@@ -35,6 +35,9 @@ struct sandrune_mobile_hw_probe_t {
     uint32_t model_n_ctx_train         = 0;
     uint32_t model_n_swa               = 0;
     bool     is_recurrent_or_hybrid    = false;
+    bool     has_exact_kv_elems        = false;
+    uint64_t model_kv_elems_per_tok    = 0;
+    uint64_t model_kv_elems_per_tok_swa = 0;
 };
 
 struct sandrune_mobile_tune_overrides_t {
@@ -116,14 +119,41 @@ inline sandrune_mobile_tune_plan_t sandrune_mobile_autotune(
 
     const uint64_t head_dims = static_cast<uint64_t>(h.model_head_dim_k) + static_cast<uint64_t>(h.model_head_dim_v);
     uint64_t kv_elems_per_tok = 0ULL;
-    if (h.model_n_layer > 0U && h.model_n_head_kv > 0U && head_dims > 0ULL) {
+    if (h.has_exact_kv_elems) {
+        kv_elems_per_tok = h.model_kv_elems_per_tok;
+    } else if (h.model_n_layer > 0U && h.model_n_head_kv > 0U && head_dims > 0ULL) {
         kv_elems_per_tok = sandrune_mobile_sat_mul(
             sandrune_mobile_sat_mul(static_cast<uint64_t>(h.model_n_layer), static_cast<uint64_t>(h.model_n_head_kv)),
             head_dims);
     }
 
+    auto calc_kv_bytes = [&](int32_t m) -> uint64_t {
+        if (h.has_exact_kv_elems && kv_elems_per_tok == 0ULL) {
+            return 0ULL;
+        }
+        return sandrune_mobile_kv_bytes_for_mode(m, kv_elems_per_tok);
+    };
+
     const uint64_t fixed_floor = sandrune_mobile_sat_add(h.model_file_bytes, headroom);
     const uint64_t spare_for_kv = (limit > fixed_floor) ? (limit - fixed_floor) : 0ULL;
+    const uint32_t desired_batch = (o.requested_batch > 0U) ? o.requested_batch : 512U;
+    const bool has_swa_split = h.has_exact_kv_elems && h.model_n_swa > 0U && h.model_kv_elems_per_tok_swa > 0ULL;
+    const uint64_t swa_elems = has_swa_split ? std::min(h.model_kv_elems_per_tok_swa, kv_elems_per_tok) : 0ULL;
+    const uint64_t full_elems = has_swa_split ? (kv_elems_per_tok - swa_elems) : kv_elems_per_tok;
+
+    auto calc_total_kv_bytes = [&](int32_t m, uint32_t ctx_val) -> uint64_t {
+        if (has_swa_split) {
+            const uint64_t full_b = (full_elems > 0ULL) ? sandrune_mobile_kv_bytes_for_mode(m, full_elems) : 0ULL;
+            const uint64_t swa_b = sandrune_mobile_kv_bytes_for_mode(m, swa_elems);
+            const uint64_t swa_cells = std::min<uint64_t>(
+                static_cast<uint64_t>(ctx_val),
+                sandrune_mobile_sat_add(static_cast<uint64_t>(h.model_n_swa), static_cast<uint64_t>(desired_batch)));
+            return sandrune_mobile_sat_add(
+                sandrune_mobile_sat_mul(static_cast<uint64_t>(ctx_val), full_b),
+                sandrune_mobile_sat_mul(swa_cells, swa_b));
+        }
+        return sandrune_mobile_sat_mul(static_cast<uint64_t>(ctx_val), calc_kv_bytes(m));
+    };
 
     /*
      * Memory-first KV precision policy:
@@ -133,8 +163,7 @@ inline sandrune_mobile_tune_plan_t sandrune_mobile_autotune(
      */
     int32_t mode = o.kv_mode;
     if (mode < SANDRUNE_MOBILE_KV_F16 || mode > SANDRUNE_MOBILE_KV_Q4_0) {
-        const uint64_t q8_per_tok = sandrune_mobile_kv_bytes_for_mode(SANDRUNE_MOBILE_KV_Q8_0, kv_elems_per_tok);
-        const uint64_t q8_8k = sandrune_mobile_sat_mul(8192ULL, q8_per_tok);
+        const uint64_t q8_8k = calc_total_kv_bytes(SANDRUNE_MOBILE_KV_Q8_0, 8192U);
         const uint64_t generous_margin = 2560ULL * 1024ULL * 1024ULL; /* 2.5 GiB spare above 8K Q8 KV */
         const uint64_t generous_q8_need = sandrune_mobile_sat_add(q8_8k, generous_margin);
         const bool high_ram_tier = (h.physical_mem_bytes > (8ULL << 30)) || (limit > (8ULL << 30));
@@ -147,8 +176,8 @@ inline sandrune_mobile_tune_plan_t sandrune_mobile_autotune(
         p.kv_type_k = m;
         p.kv_type_v = m;
         p.n_ctx = ctx_val;
-        p.kv_bytes_per_token = sandrune_mobile_kv_bytes_for_mode(m, kv_elems_per_tok);
-        p.estimated_kv_bytes = sandrune_mobile_sat_mul(static_cast<uint64_t>(ctx_val), p.kv_bytes_per_token);
+        p.kv_bytes_per_token = calc_kv_bytes(m);
+        p.estimated_kv_bytes = calc_total_kv_bytes(m, ctx_val);
         p.estimated_total_bytes = sandrune_mobile_sat_add(fixed_floor, p.estimated_kv_bytes);
     };
 
@@ -167,7 +196,7 @@ inline sandrune_mobile_tune_plan_t sandrune_mobile_autotune(
             for (uint32_t step : ladder) {
                 if (step > target_ctx) continue;
                 const uint64_t cand = sandrune_mobile_sat_add(
-                    fixed_floor, sandrune_mobile_sat_mul(static_cast<uint64_t>(step), p.kv_bytes_per_token));
+                    fixed_floor, calc_total_kv_bytes(mode, step));
                 if (cand <= limit) {
                     apply_kv_mode(mode, step);
                     break;
@@ -177,7 +206,6 @@ inline sandrune_mobile_tune_plan_t sandrune_mobile_autotune(
     }
 
     p.fits_in_budget = (limit > 0ULL && p.estimated_total_bytes <= limit);
-    const uint32_t desired_batch = (o.requested_batch > 0U) ? o.requested_batch : 512U;
     p.n_batch = std::max<uint32_t>(1U, std::min<uint32_t>(p.n_ctx, desired_batch));
     p.n_ubatch = p.n_batch;
 

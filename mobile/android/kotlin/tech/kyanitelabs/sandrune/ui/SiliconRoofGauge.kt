@@ -100,13 +100,14 @@ data class SiliconRoofMetrics(
 
 @Composable
 fun SiliconRoofGauge(
-    metrics: SiliconRoofMetrics, waveMode: ChladniMode, modifier: Modifier = Modifier, stageHeight: Dp = 216.dp
+    metrics: SiliconRoofMetrics, waveMode: ChladniMode, modifier: Modifier = Modifier, stageHeight: Dp = 216.dp, animateActive: Boolean = false
 ) {
     val colors = LocalSilicaColors.current
     val reduceMotion = systemReduceMotion()
+    val animateWave = !reduceMotion && animateActive
     var clockPhase by remember { mutableFloatStateOf(ChladniFieldMath.STATIC_PHASE) }
-    LaunchedEffect(reduceMotion) {
-        if (reduceMotion) {
+    LaunchedEffect(animateWave) {
+        if (!animateWave) {
             clockPhase = ChladniFieldMath.STATIC_PHASE
             return@LaunchedEffect
         }
@@ -117,18 +118,23 @@ fun SiliconRoofGauge(
     }
     val resolvedStageHeight = (if (stageHeight.value.isFinite()) stageHeight.value else 216f).coerceIn(184f, 360f).dp
     val power = LocalContext.current.getSystemService(PowerManager::class.java)
-    val thermal = if (Build.VERSION.SDK_INT >= 29 && power != null) {
-        when (power.currentThermalStatus) {
-            PowerManager.THERMAL_STATUS_NONE -> "Nominal"
-            PowerManager.THERMAL_STATUS_LIGHT -> "Fair"
-            PowerManager.THERMAL_STATUS_MODERATE -> "Warm"
-            else -> "Thermal limit"
+    var thermal by remember(power) { mutableStateOf("unavailable") }
+    LaunchedEffect(power) {
+        if (Build.VERSION.SDK_INT >= 29 && power != null) {
+            while (true) {
+                thermal = when (power.currentThermalStatus) {
+                    PowerManager.THERMAL_STATUS_NONE -> "Nominal"
+                    PowerManager.THERMAL_STATUS_LIGHT -> "Fair"
+                    PowerManager.THERMAL_STATUS_MODERATE -> "Warm"
+                    else -> "Thermal limit"
+                }
+                delay(1000L)
+            }
         }
-    } else "unavailable"
+    }
     val spec = if (reduceMotion) snap() else spring<Float>(dampingRatio = 0.82f, stiffness = Spring.StiffnessMediumLow)
     val animatedFullFraction by animateFloatAsState(metrics.clampedFullFraction, spec, label = "roofArcFraction")
     val animatedVernierFraction by animateFloatAsState(metrics.vernierFraction, spec, label = "roofVernierFraction")
-    val activePhase = if (reduceMotion) ChladniFieldMath.STATIC_PHASE else clockPhase
     val shape = RoundedCornerShape(12.dp)
 
     Column(modifier.fillMaxWidth().clip(shape).background(colors.dieBackground).border(1.dp, colors.borderHairline, shape)) {
@@ -145,7 +151,7 @@ fun SiliconRoofGauge(
                 val w = max(1f, size.width)
                 val h = max(1f, size.height)
                 drawRect(Brush.verticalGradient(listOf(colors.diePanelTop, colors.dieBackground, colors.diePanelBottom)))
-                val drift = activePhase * 0.14f
+                val drift = (if (reduceMotion) ChladniFieldMath.STATIC_PHASE else clockPhase) * 0.14f
                 fun drawDune(baseFrac: Float, amp: Float, freq: Float, ph: Float, fill: Color, crest: Color) {
                     val baseY = h * baseFrac
                     val path = Path().apply {
@@ -195,7 +201,7 @@ fun SiliconRoofGauge(
                     }, tint.copy(alpha = if (colors.isDark) 0.34f else 0.36f), style = Stroke(1.05.dp.toPx()))
                     drawCircle(tint.copy(alpha = 0.65f), 1.8.dp.toPx(), Offset(busStartX, py))
                     drawCircle(tint.copy(alpha = 0.65f), 1.8.dp.toPx(), Offset(busEndX, py + dyOff))
-                    val u = ((activePhase * 0.22f + i * 0.17f) % 1f).let { if (it < 0f) it + 1f else it }
+                    val u = (((if (reduceMotion) ChladniFieldMath.STATIC_PHASE else clockPhase) * 0.22f + i * 0.17f) % 1f).let { if (it < 0f) it + 1f else it }
                     drawRect(pulseColor.copy(alpha = sin(u * PI).toFloat() * 0.85f), Offset(busStartX + (elbow - busStartX) * u - 4.dp.toPx(), py - 1.2.dp.toPx()), Size(8.dp.toPx(), 2.4.dp.toPx()))
                 }
             }

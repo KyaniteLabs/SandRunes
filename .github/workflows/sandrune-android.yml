@@ -74,6 +74,12 @@ jobs:
         run: |
           bash -n mobile/android/build_android.sh
           mobile/android/build_android.sh --dry-run
+          mobile/android/build_android.sh --dry-run --arch default
+          mobile/android/build_android.sh --dry-run --arch auto --with-cli
+          mobile/android/build_android.sh --dry-run --arch armv9 --vulkan off --with-cli
+          bash -n mobile/android/sandrune-android-verify.sh
+          mobile/android/sandrune-android-verify.sh --dry-run --profile edge --model /tmp/dummy.gguf
+          mobile/android/sandrune-android-verify.sh --dry-run --profile dory2 --model /tmp/dummy.gguf
 
       - name: Install host Vulkan shader tools and ccache
         run: |
@@ -116,6 +122,9 @@ jobs:
           "${CXX}" -fsyntax-only -Wall -Wextra -Wpedantic -Wshadow -std=c++17 \
             -Iinclude -Iggml/include mobile/android/jni/sandrune_jni.cpp
 
+          "${CXX}" -fsyntax-only -Wall -Wextra -Wpedantic -Wshadow -std=c++17 \
+            -DGGML_BACKEND_DL=1 -Iinclude -Iggml/include mobile/android/jni/sandrune_jni.cpp
+
           mobile/android/build_android.sh \
             --ndk "${NDK_ROOT}" \
             --abi arm64-v8a \
@@ -136,6 +145,81 @@ jobs:
             grep -F "ELF64" <<< "${HDR}" >/dev/null
             grep -F "AArch64" <<< "${HDR}" >/dev/null
           done
+
+      - name: Cross-compile universal arm64-v8a multi-variant native and CLI bundle
+        env:
+          CMAKE_C_COMPILER_LAUNCHER: ccache
+          CMAKE_CXX_COMPILER_LAUNCHER: ccache
+        run: |
+          set -euo pipefail
+          NDK_ROOT="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          CLI_BUILD="${RUNNER_TEMP}/android-auto-cli-build"
+          STAGE_DIR="${RUNNER_TEMP}/sandrune-android-arm64-native"
+          BUNDLE_PATH="${RUNNER_TEMP}/sandrune-android-arm64-native.tar.gz"
+          mobile/android/build_android.sh \
+            --ndk "${NDK_ROOT}" \
+            --abi arm64-v8a \
+            --platform android-28 \
+            --arch auto \
+            --with-cli \
+            --build-type Release \
+            --build-dir "${CLI_BUILD}" \
+            --jobs "$(nproc)"
+
+          rm -rf "${STAGE_DIR}"
+          mkdir -p "${STAGE_DIR}"
+          for elf in \
+            "${CLI_BUILD}/lib/libsandrune_jni.so" \
+            "${CLI_BUILD}/bin/vk_runner" \
+            "${CLI_BUILD}/bin/vk_roof_probe" \
+            "${CLI_BUILD}/bin/llama-completion" \
+            "${CLI_BUILD}/bin/llama-bench" \
+            "${CLI_BUILD}/bin/test-backend-ops"; do
+            test -f "${elf}"
+            HDR="$(readelf -h "${elf}")"
+            echo "=== ${elf} ==="
+            grep -E "Class:|Machine:" <<< "${HDR}"
+            grep -F "ELF64" <<< "${HDR}" >/dev/null
+            grep -F "AArch64" <<< "${HDR}" >/dev/null
+            cp -a "${elf}" "${STAGE_DIR}/"
+          done
+          find "${CLI_BUILD}" -type f \( -name "lib*.so" -o -name "lib*.so.*" \) -exec cp -n {} "${STAGE_DIR}/" \;
+          for req_so in \
+            "${STAGE_DIR}/libggml-cpu-android_armv8.6_1.so" \
+            "${STAGE_DIR}/libggml-cpu-android_armv8.2_2.so" \
+            "${STAGE_DIR}/libggml-vulkan.so"; do
+            test -f "${req_so}" || { echo "ERROR: missing required backend module: ${req_so}" >&2; exit 1; }
+          done
+          OBJDUMP="${NDK_ROOT}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-objdump"
+          if [[ ! -x "${OBJDUMP}" ]]; then
+            echo "ERROR: llvm-objdump not found at ${OBJDUMP}" >&2
+            exit 1
+          fi
+          I8MM_HITS="$("${OBJDUMP}" -d "${STAGE_DIR}/libggml-cpu-android_armv8.6_1.so" 2>/dev/null | grep -cE '\b(smmla|ummla|usmmla)\b' || true)"
+          echo "ARMv9/v8.6 i8mm instruction hits in libggml-cpu-android_armv8.6_1.so: ${I8MM_HITS}"
+          test "${I8MM_HITS}" -gt 0 || { echo "ERROR: expected i8mm instructions (smmla/ummla/usmmla) in libggml-cpu-android_armv8.6_1.so" >&2; exit 1; }
+          for so in "${STAGE_DIR}"/lib*.so; do
+            if readelf -d "${so}" | grep -qE 'NEEDED.*libomp\.so'; then
+              echo "ERROR: ${so} unexpectedly links libomp.so" >&2
+              exit 1
+            fi
+          done
+          CXX_SHARED="$(find "${NDK_ROOT}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android" -maxdepth 1 -name "libc++_shared.so" | head -n 1)"
+          if [[ -n "${CXX_SHARED}" && -f "${CXX_SHARED}" ]]; then
+            cp -n "${CXX_SHARED}" "${STAGE_DIR}/"
+          fi
+          cp -a mobile/android/sandrune-android-verify.sh "${STAGE_DIR}/"
+          chmod +x "${STAGE_DIR}/sandrune-android-verify.sh"
+          tar -C "${RUNNER_TEMP}" -czf "${BUNDLE_PATH}" "sandrune-android-arm64-native"
+          ls -lh "${BUNDLE_PATH}"
+
+      - name: Upload universal Android arm64 native bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sandrune-android-arm64-native
+          path: ${{ runner.temp }}/sandrune-android-arm64-native.tar.gz
+          retention-days: 14
+          if-no-files-found: error
 
       - name: Run shared mobile common C++ unit tests (host)
         run: |
@@ -174,7 +258,14 @@ jobs:
           export ANDROID_SDK_ROOT="${ANDROID_HOME}"
           gradle -p mobile/android --no-daemon --stacktrace :app:assembleDebug
           test -f mobile/android/app/build/outputs/apk/debug/app-debug.apk
-          unzip -l mobile/android/app/build/outputs/apk/debug/app-debug.apk | grep "lib/arm64-v8a/libsandrune_jni.so"
+          APK_LIST="$(unzip -l mobile/android/app/build/outputs/apk/debug/app-debug.apk)"
+          for so_entry in \
+            "lib/arm64-v8a/libsandrune_jni.so" \
+            "lib/arm64-v8a/libggml-cpu-android_armv8.6_1.so" \
+            "lib/arm64-v8a/libggml-cpu-android_armv8.2_2.so" \
+            "lib/arm64-v8a/libggml-vulkan.so"; do
+            grep -F "${so_entry}" <<< "${APK_LIST}" >/dev/null || { echo "ERROR: APK missing ${so_entry}" >&2; exit 1; }
+          done
 
       - name: Run Android portability tests under python3 and python3 -O
         env:

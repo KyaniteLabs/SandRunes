@@ -676,6 +676,8 @@ extern "C" {
     LLAMA_API int32_t llama_model_n_layer_swa  (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_head       (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_head_kv    (const struct llama_model * model);
+    LLAMA_API uint64_t llama_model_kv_elems_per_tok(const struct llama_model * model);
+    LLAMA_API uint64_t llama_model_kv_elems_per_tok_swa(const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_swa        (const struct llama_model * model);
 
     // Get the model's RoPE frequency scaling factor

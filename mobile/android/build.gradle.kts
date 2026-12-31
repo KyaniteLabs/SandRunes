@@ -34,6 +34,7 @@ android {
                         "-DANDROID_STL=c++_shared",
                         "-DGGML_VULKAN=ON",
                         "-DBUILD_SHARED_LIBS=ON",
+                        "-DSANDRUNE_ANDROID_ALL_CPU_VARIANTS=ON",
                         "-DSANDRUNE_ANDROID_BUILD_JNI=ON",
                         "-DSANDRUNE_ANDROID_BUILD_PROBES=OFF"
                     )
