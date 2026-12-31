@@ -2,14 +2,9 @@ name: SandRunes OCI Multi-Target Build & Publish
 
 on:
   pull_request:
-    paths:
-      - "Dockerfile"
-      - "CMakeLists.txt"
-      - "src/sandrune-build.h.in"
-      - "tools/sandrune/tests/test_oci_identity.py"
-      - "packaging/oci/**"
-      - "tools/sandrune/packaging/resolve_release_identity.sh"
-      - ".github/workflows/sandrune-oci.yml"
+    branches: [main]
+  merge_group:
+    types: [checks_requested]
   workflow_call:
     inputs:
       target:
@@ -55,8 +50,10 @@ concurrency:
 jobs:
   plan-oci:
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     outputs:
       targets: ${{ steps.plan.outputs.targets }}
+      run: ${{ steps.plan.outputs.run }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -64,18 +61,23 @@ jobs:
       - id: plan
         env:
           TRUSTED_PR: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
           REQUESTED: ${{ inputs.target }}
         run: |
           set -euo pipefail
           # Only create jobs for targets we will actually build.
           all='["cpu","vulkan","cuda","rocm"]'
+          run_build=true
           case "$GITHUB_EVENT_NAME" in
-            pull_request)
-              targets='["cpu","vulkan"]'
-              if [[ "$TRUSTED_PR" == true ]]; then
-                changed="$(git diff --name-only "$BASE_SHA" HEAD -- Dockerfile CMakeLists.txt src/sandrune-build.h.in packaging/oci/ tools/sandrune/tests/test_oci_identity.py tools/sandrune/packaging/resolve_release_identity.sh .github/workflows/sandrune-oci.yml)"
-                if [[ -n "$changed" ]]; then targets="$all"; fi
+            pull_request|merge_group)
+              changed="$(git diff --name-only "$BASE_SHA" HEAD -- Dockerfile CMakeLists.txt src/sandrune-build.h.in packaging/oci/ tools/sandrune/tests/test_oci_identity.py tools/sandrune/packaging/resolve_release_identity.sh .github/workflows/sandrune-oci.yml)"
+              if [[ -z "$changed" ]]; then
+                run_build=false
+                targets='["cpu","vulkan"]'
+              elif [[ "$GITHUB_EVENT_NAME" == merge_group || "$TRUSTED_PR" == true ]]; then
+                targets="$all"
+              else
+                targets='["cpu","vulkan"]'
               fi ;;
             push) targets="$all" ;;
             workflow_dispatch|workflow_call)
@@ -87,13 +89,14 @@ jobs:
             *) exit 1 ;;
           esac
           echo "targets=$targets" >> "$GITHUB_OUTPUT"
-          echo "Selected OCI builds: $targets" >> "$GITHUB_STEP_SUMMARY"
+          echo "run=$run_build" >> "$GITHUB_OUTPUT"
+          echo "Selected OCI builds: $targets (run=$run_build)" >> "$GITHUB_STEP_SUMMARY"
 
   build-oci:
     name: Build OCI (${{ matrix.target }})
     needs: plan-oci
     if: |
-      github.event_name == 'pull_request' ||
+      ((github.event_name == 'pull_request' || github.event_name == 'merge_group') && needs.plan-oci.outputs.run == 'true') ||
       ((github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call') && !inputs.push_images)
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && ((matrix.target == 'cuda' || matrix.target == 'rocm') && 'blacksmith-8vcpu-ubuntu-2404' || 'ubuntu-24.04') || 'ubuntu-24.04' }}
     timeout-minutes: 120
@@ -246,3 +249,37 @@ jobs:
       - name: Logout from GHCR
         if: always()
         run: docker logout ghcr.io || true
+
+  oci-gate:
+    name: oci-gate
+    needs: [plan-oci, build-oci]
+    if: always() && (github.event_name == 'pull_request' || github.event_name == 'merge_group')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Verify OCI dry-run builds passed or skipped cleanly
+        env:
+          RES_PLAN: ${{ needs.plan-oci.result }}
+          PLAN_RUN: ${{ needs.plan-oci.outputs.run }}
+          RES_BUILD: ${{ needs.build-oci.result }}
+        run: |
+          set -euo pipefail
+          if [[ "$RES_PLAN" != "success" ]]; then
+            echo "ERROR: plan-oci did not succeed (result=$RES_PLAN)" >&2
+            exit 1
+          fi
+          if [[ "$PLAN_RUN" == "true" ]]; then
+            if [[ "$RES_BUILD" != "success" ]]; then
+              echo "ERROR: build-oci did not succeed (result=$RES_BUILD)" >&2
+              exit 1
+            fi
+          elif [[ "$PLAN_RUN" == "false" ]]; then
+            if [[ "$RES_BUILD" != "skipped" && "$RES_BUILD" != "success" ]]; then
+              echo "ERROR: build-oci ended with unexpected status (result=$RES_BUILD)" >&2
+              exit 1
+            fi
+          else
+            echo "ERROR: invalid plan-oci run output ($PLAN_RUN)" >&2
+            exit 1
+          fi
+          echo "oci-gate OK (run=$PLAN_RUN, build-oci=$RES_BUILD)"

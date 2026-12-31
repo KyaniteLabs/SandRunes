@@ -51,15 +51,40 @@ class TestOciPackaging(unittest.TestCase):
         workflow = yaml.load(wf_text, Loader=yaml.BaseLoader)
         self.assertEqual(workflow["permissions"], {"contents": "read"})
         self.assertIn("concurrency", workflow)
+        self.assertEqual(workflow["on"]["pull_request"], {"branches": ["main"]})
+        self.assertNotIn("paths", workflow["on"]["pull_request"])
+        self.assertIn("merge_group", workflow["on"])
         self.assertEqual(workflow["on"]["workflow_dispatch"]["inputs"]["push_images"]["default"], "false")
         jobs = workflow["jobs"]
-        build, resolve, publish = (jobs[name] for name in ("build-oci", "resolve-oci-publish", "publish-oci"))
+        build, resolve, publish, gate = (jobs[name] for name in ("build-oci", "resolve-oci-publish", "publish-oci", "oci-gate"))
         self.assertEqual(build["permissions"], {"contents": "read"})
         self.assertNotIn("permissions", resolve)  # inherits workflow-wide read-only contents
         for job in (build, publish):
             self.assertEqual(job["strategy"]["matrix"]["target"], "${{ fromJSON(needs.plan-oci.outputs.targets) }}")
         self.assertEqual(" ".join(build["if"].split()),
-                         "github.event_name == 'pull_request' || ((github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call') && !inputs.push_images)")
+                         "((github.event_name == 'pull_request' || github.event_name == 'merge_group') && needs.plan-oci.outputs.run == 'true') || ((github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call') && !inputs.push_images)")
+        self.assertEqual(gate["needs"], ["plan-oci", "build-oci"])
+        self.assertEqual(" ".join(gate["if"].split()),
+                         "always() && (github.event_name == 'pull_request' || github.event_name == 'merge_group')")
+        gate_step = gate["steps"][0]
+        for res_plan, plan_run, res_build, expect_ok in (
+            ("success", "false", "skipped", True),
+            ("success", "false", "success", True),
+            ("success", "true", "success", True),
+            ("success", "true", "skipped", False),
+            ("success", "true", "failure", False),
+            ("success", "true", "cancelled", False),
+            ("success", "false", "failure", False),
+            ("failure", "false", "skipped", False),
+            ("success", "", "skipped", False),
+        ):
+            rc = subprocess.run(
+                ["bash", "-c", gate_step["run"]],
+                env={**os.environ, "RES_PLAN": res_plan, "PLAN_RUN": plan_run, "RES_BUILD": res_build},
+                capture_output=True,
+                text=True,
+            ).returncode
+            self.assertEqual(rc == 0, expect_ok, (res_plan, plan_run, res_build, rc))
         self.assertIn("blacksmith-8vcpu-ubuntu-2404", build["runs-on"])
         self.assertIn("ubuntu-24.04", build["runs-on"])
         for job in (build, publish):
@@ -114,17 +139,20 @@ class TestOciPackaging(unittest.TestCase):
                 env.update(GITHUB_EVENT_NAME=event, BASE_SHA=base, TRUSTED_PR=trusted, REQUESTED=target,
                            GITHUB_OUTPUT=str(output), GITHUB_STEP_SUMMARY=str(output.with_suffix(".md")))
                 subprocess.run(["bash", "-c", plan["run"]], env=env, cwd=REPO, check=True, capture_output=True)
-                return json.loads(output.read_text().removeprefix("targets="))
-            self.assertEqual(select("push"), all_targets)
-            self.assertEqual(select("workflow_dispatch", "all"), all_targets)
-            self.assertEqual(select("workflow_call"), all_targets)
+                kv = dict(line.split("=", 1) for line in output.read_text().splitlines() if "=" in line)
+                return json.loads(kv["targets"]), kv["run"] == "true"
+            self.assertEqual(select("push"), (all_targets, True))
+            self.assertEqual(select("workflow_dispatch", "all"), (all_targets, True))
+            self.assertEqual(select("workflow_call"), (all_targets, True))
             for target in all_targets:
-                self.assertEqual(select("workflow_dispatch", target), [target])
-                self.assertEqual(select("workflow_call", target), [target])
-            self.assertEqual(select("pull_request"), ["cpu", "vulkan"])
+                self.assertEqual(select("workflow_dispatch", target), ([target], True))
+                self.assertEqual(select("workflow_call", target), ([target], True))
+            self.assertEqual(select("pull_request"), (["cpu", "vulkan"], False))
+            self.assertEqual(select("merge_group"), (["cpu", "vulkan"], False))
             empty = subprocess.check_output(["git", "hash-object", "-t", "tree", "/dev/null"], text=True).strip()
-            self.assertEqual(select("pull_request", base=empty), all_targets)
-            self.assertEqual(select("pull_request", base=empty, trusted="false"), ["cpu", "vulkan"])
+            self.assertEqual(select("pull_request", base=empty), (all_targets, True))
+            self.assertEqual(select("pull_request", base=empty, trusted="false"), (["cpu", "vulkan"], True))
+            self.assertEqual(select("merge_group", base=empty), (all_targets, True))
             with self.assertRaises(subprocess.CalledProcessError):
                 select("pull_request", base="unknown-base")
             with self.assertRaises(subprocess.CalledProcessError):
