@@ -554,7 +554,7 @@ jobs:
             test-server-mla-latent test-ple-cache test-lazy-cpu-mmap \
             test-qwen4-1m-remediation test-speculative-tree test-common-spec-wiring test-grammar-mask \
             test-vocab-shortlist test-target-vocab-limit test-self-spec-draft \
-            test-dory2-cond-hoist test-dory2-loop-draft test-kloop-v4-loader test-keng-batch-lookup \
+            test-dory2-cond-hoist test-dory2-loop-draft test-lwsp-backend-parity test-kloop-v4-loader test-keng-batch-lookup \
             test-dense-early-exit test-layer-skip-runtime test-vk-fp8-guard \
             test-fp8-guard-runtime test-vk-tensor-core-select test-vk-tier13-wiring \
             test-fitq2-conformance test-neuralsplice-oecp \
@@ -595,6 +595,7 @@ jobs:
               "./build-asan/bin/test-self-spec-draft",
               "./build-asan/bin/test-dory2-cond-hoist",
               "./build-asan/bin/test-dory2-loop-draft",
+              "./build-asan/bin/test-lwsp-backend-parity",
               "./build-asan/bin/test-kloop-v4-loader",
               "./build-asan/bin/test-keng-batch-lookup",
               "./build-asan/bin/test-dense-early-exit",

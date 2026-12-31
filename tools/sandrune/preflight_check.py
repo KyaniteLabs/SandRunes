@@ -140,6 +140,7 @@ CI_ASAN_UNIT_TESTS: tuple[str, ...] = (
     "test-target-vocab-limit",
     "test-self-spec-draft",
     "test-dory2-cond-hoist",
+    "test-lwsp-backend-parity",
     "test-kloop-v4-loader",
     "test-dense-early-exit",
     "test-layer-skip-runtime",
