@@ -9,7 +9,7 @@
   <a href="#benchmarks">Benchmarks</a> ·
   <a href="docs/sandrune/INDEX.md">Docs</a> ·
   <a href="docs/sandrune/RELEASE-NOTES.md">Release notes</a> ·
-  <a href="https://github.com/KyaniteLabs/SandRunes/releases">v1.0.1</a> ·
+  <a href="https://github.com/KyaniteLabs/SandRunes/releases">v1.1.0</a> ·
   <a href="LICENSE">MIT</a>
 </p>
 

@@ -316,12 +316,16 @@ class TestReleasePreflight(unittest.TestCase):
                     subprocess.run(["git", "-c", "core.hooksPath=/dev/null", *args], cwd=cwd, check=True, capture_output=True)
 
                 run_git(clone, "checkout", "-B", "main")
+                dirty = subprocess.check_output(["git", "diff", "--binary", "HEAD"], cwd=REPO_ROOT)
+                if dirty.strip():
+                    subprocess.run(["git", "apply", "--whitespace=nowarn", "-"], cwd=clone, input=dirty, check=True)
                 for repo in (clone,):
                     run_git(repo, "config", "user.name", "E2E")
                     run_git(repo, "config", "user.email", "e2e@example.invalid")
                 run_git(clone, "remote", "set-url", "origin", str(bare))
                 prior_sha = git(clone, "rev-parse", "HEAD")
                 run_git(clone, "tag", "v0.0.0", prior_sha)
+                run_git(clone, "add", "-A")
                 run_git(clone, "commit", "--allow-empty", "-m", "candidate commit")
                 cand_sha = git(clone, "rev-parse", "HEAD")
 

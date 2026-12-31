@@ -1,4 +1,4 @@
-# SandRunes Release Notes & Performance Guide (`v1.0.1`)
+# SandRunes Release Notes & Performance Guide (`v1.1.0`)
 
 **SandRunes runs local GGUF language, vision, and audio models faster and inside tighter memory budgets across Apple Silicon, AMD RDNA2, NVIDIA, Intel, and AVX-512 CPUs.**
 

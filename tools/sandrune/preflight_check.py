@@ -448,6 +448,15 @@ def check_doc_sync(errors: list[str], pkg_ver: str | None, formal_count: int | N
                 fail(errors, f"packaging/pypi/pyproject.toml version out of sync with PKGBUILD ({pkg_ver})")
             else:
                 ok(f"packaging/pypi/pyproject.toml version {pkg_ver} synced with PKGBUILD")
+        for sdk_rel, marker in (
+            ("sdk/typescript/package.json", f'"version": "{pkg_ver}"'),
+            ("sdk/python/pyproject.toml", f'version = "{pkg_ver}"'),
+            ("sdk/python/sandrunes_sdk/__init__.py", f'__version__ = "{pkg_ver}"'),
+        ):
+            sdk_f = REPO / sdk_rel
+            if not sdk_f.is_file() or marker not in sdk_f.read_text(encoding="utf-8"):
+                fail(errors, f"{sdk_rel} version out of sync with PKGBUILD ({pkg_ver})")
+        ok(f"SDK TypeScript/Python versions {pkg_ver} synced with PKGBUILD")
         rb_py = REPO / "tools/sandrune/runtime_bootstrap.py"
         if rb_py.is_file():
             rtxt = rb_py.read_text(encoding="utf-8")
