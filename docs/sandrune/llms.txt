@@ -1,6 +1,6 @@
 # SandRunes
 
-> Cross-vendor Vulkan, Metal, CUDA, and bare-metal LLM inference engine (`KyaniteLabs/SandRunes`, `v1.1.0`) built on `llama.cpp` + `SandRunes-Evolve`, covering Apple Silicon (`M1`-`M4` Linux Honeykrisp `0x6f` & macOS Metal/MoltenVK/KosmicKrisp), NVIDIA Turing+, `L40S`, `GTX 1060`, & Jetson Orin `sm_87`, AMD RDNA2 (`RADV`), Intel UHD Gen9 (`ANV`), Windows, Android NDK, iOS/iPadOS, and OS-less Bare-Metal UEFI (`x86-64` & `ARM64` SMP). Includes `FITQ 2.0` Container v2 trellis/FWHT/A8 GEMM, `OECP-1.0` (`NeuralSplice`) HTTP L0 + UDS L1 KV-state splicing, `Dory 2.0` Elastic Latent Recurrence (`k=1..4`, `last_loop`/`per_loop`, `--loop-draft`), `Qwen4`/`Inkling-2` `--ple-memory` and native `8x8` GDN coopmat, and the `sandrunes-fast` C11 front-door.
+> Cross-vendor Vulkan, Metal, CUDA, and bare-metal LLM inference engine (`KyaniteLabs/SandRunes`, `v1.0.1`) built on `llama.cpp` + `SandRunes-Evolve`, covering Apple Silicon (`M1`-`M4` Linux Honeykrisp `0x6f` & macOS Metal/MoltenVK/KosmicKrisp), NVIDIA Turing+, `L40S`, `GTX 1060`, & Jetson Orin `sm_87`, AMD RDNA2 (`RADV`), Intel UHD Gen9 (`ANV`), Windows, Android NDK, iOS/iPadOS, and OS-less Bare-Metal UEFI (`x86-64` & `ARM64` SMP). Includes `FITQ 2.0` Container v2 trellis/FWHT/A8 GEMM, `OECP-1.0` (`NeuralSplice`) HTTP L0 + UDS L1 KV-state splicing, `Dory 2.0` Elastic Latent Recurrence (`k=1..4`, `last_loop`/`per_loop`, `--loop-draft`), `Qwen4`/`Inkling-2` `--ple-memory` and native `8x8` GDN coopmat, and the `sandrunes-fast` C11 front-door.
 
 ## Documentation
 
