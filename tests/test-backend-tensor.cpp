@@ -1097,8 +1097,97 @@ static bool test_async_copy(ggml_backend_dev_t dev) {
             }
         }
     }
+
     return true;
 }
+
+#ifdef TEST_METAL_ASYNC_COPY
+extern "C" bool test_metal_async_copy(ggml_backend_t backend, ggml_tensor * base, ggml_tensor * low,
+                                      ggml_tensor * high, ggml_tensor * dst);
+
+static bool test_metal_transfers(ggml_backend_dev_t dev) {
+    ggml_backend_ptr backend(ggml_backend_dev_init(dev, nullptr));
+    ggml_context_ptr ctx(ggml_init({ggml_tensor_overhead() * 8, nullptr, true}));
+    if (!backend || !ctx) {
+        return false;
+    }
+
+    constexpr size_t count = 4096;
+    constexpr size_t shift = count / 4;
+    ggml_tensor * base = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, count);
+    ggml_tensor * dst  = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, count);
+    ggml_tensor * low  = ggml_view_1d(ctx.get(), base, count - shift, 0);
+    ggml_tensor * high = ggml_view_1d(ctx.get(), base, count - shift, shift * sizeof(float));
+    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx.get(), backend.get()));
+    if (!buf || !test_metal_async_copy(backend.get(), base, low, high, dst)) {
+        return false;
+    }
+
+    const size_t bytes = ggml_nbytes(base);
+    std::vector<float> input(count), got(count);
+    for (size_t i = 0; i < count; ++i) {
+        input[i] = float(i + 1);
+    }
+    ggml_backend_tensor_set_async(backend.get(), base, input.data(), bytes, 0);
+    ggml_backend_tensor_get_async(backend.get(), base, got.data(), bytes, 0);
+    ggml_backend_buffer_clear(buf.get(), 0);
+    ggml_backend_tensor_set_async(backend.get(), base, input.data(), sizeof(float), bytes - sizeof(float));
+    ggml_backend_tensor_get_async(backend.get(), base, got.data(), 0, bytes);
+    ggml_backend_synchronize(backend.get());
+    if (got[0] != 0 || memcmp(got.data() + 1, input.data(), bytes - sizeof(float)) != 0) {
+        fprintf(stderr, "Metal partial upload overwrote guard or payload\n");
+        return false;
+    }
+
+    // An unbound view can still resolve its storage through the underlying tensor.
+    ggml_tensor view = *low;
+    view.buffer = nullptr;
+    if (!buf->iface.cpy_tensor(buf.get(), &view, high)) {
+        fprintf(stderr, "Metal copy failed to resolve view source\n");
+        return false;
+    }
+    ggml_tensor unbound = view;
+    unbound.view_src = nullptr;
+    const ggml_tensor * bad_srcs[] = {high, &unbound};
+    ggml_tensor * bad_dsts[] = {low, high};
+    ggml_backend_tensor_set(base, input.data(), 0, bytes);
+    if (buf->iface.cpy_tensor(buf.get(), &unbound, high) || buf->iface.cpy_tensor_n(buf.get(), bad_srcs, bad_dsts, 2)) {
+        fprintf(stderr, "Metal accepted an unbound source\n");
+        return false;
+    }
+    ggml_backend_tensor_get(base, got.data(), 0, bytes);
+    if (got != input) {
+        fprintf(stderr, "Metal partially applied a rejected batch\n");
+        return false;
+    }
+
+    for (bool reverse : {false, true}) {
+        ggml_tensor * from = reverse ? high : low;
+        ggml_tensor * to   = reverse ? low : high;
+        auto expected = input;
+        memmove(expected.data() + (reverse ? 0 : shift), expected.data() + (reverse ? shift : 0), ggml_nbytes(low));
+        for (int mode = 0; mode < 3; ++mode) {
+            ggml_backend_tensor_set(base, input.data(), 0, bytes);
+            if (mode == 0) {
+                ggml_backend_tensor_copy_async(backend.get(), backend.get(), from, to);
+                ggml_backend_synchronize(backend.get());
+            } else if (mode == 1) {
+                ggml_backend_tensor_copy(from, to);
+            } else {
+                const ggml_tensor * srcs[] = {from, base};
+                ggml_tensor * dsts[] = {to, dst};
+                ggml_backend_tensor_copy_n(srcs, dsts, 2);
+            }
+            ggml_backend_tensor_get(mode == 2 ? dst : base, got.data(), 0, bytes);
+            if (got != expected) {
+                fprintf(stderr, "Metal overlapping views failed: reverse=%d mode=%d\n", reverse, mode);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+#endif
 
 int main() {
     ggml_backend_load_all();
@@ -1112,7 +1201,12 @@ int main() {
         const char * name = ggml_backend_dev_name(dev);
         ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(dev);
 
-        const bool ok = test_buft(buft) && test_async_copy(dev);
+        bool ok = test_buft(buft) && test_async_copy(dev);
+#ifdef TEST_METAL_ASYNC_COPY
+        if (ok && strncmp(name, "MTL", 3) == 0) {
+            ok = test_metal_transfers(dev);
+        }
+#endif
         printf("%s %s\n", name, ok ? "PASSED" : "FAILED");
         if (ok) {
             n_ok++;

@@ -405,6 +405,11 @@ if (GGML_VULKAN)
 endif()
 
 llama_build_and_test(test-backend-tensor.cpp LINK ggml)
+if (GGML_METAL AND NOT GGML_BACKEND_DL)
+    target_sources(test-backend-tensor PRIVATE test-metal-async-copy.m)
+    target_compile_definitions(test-backend-tensor PRIVATE TEST_METAL_ASYNC_COPY)
+    target_link_libraries(test-backend-tensor PRIVATE ggml-metal "-framework Metal" "-framework Foundation")
+endif()
 llama_build_and_test(test-sleep.cpp LINK ggml)
 llama_build_and_test(test-backend-sched.cpp LINK ggml)
 

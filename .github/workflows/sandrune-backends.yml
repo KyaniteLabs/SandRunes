@@ -127,7 +127,7 @@ jobs:
             -DGGML_METAL=ON -DGGML_VULKAN=OFF -DGGML_RPC=OFF -DBUILD_SHARED_LIBS=ON \
             -DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_EXAMPLES=OFF \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-          cmake --build build-metal -j "$(sysctl -n hw.ncpu)" --target test-backend-ops
+          cmake --build build-metal -j "$(sysctl -n hw.ncpu)" --target test-backend-ops test-backend-tensor
 
       - name: Run the op tests the runner's Metal device supports
         run: |
@@ -189,6 +189,16 @@ jobs:
             grep -E "[0-9]+/[0-9]+ tests passed" "${log}"
             [ "${MISSING}" -eq 0 ]
           done
+
+      - name: Run async tensor copy tests on Metal (shared and private buffers)
+        run: |
+          set -euo pipefail
+          for mode in ENABLE DISABLE; do
+            env "GGML_METAL_SHARED_BUFFERS_${mode}=1" ./build-metal/bin/test-backend-tensor 2>&1 | tee "tensor-$mode.log"
+            grep -q '^MTL0 PASSED' "tensor-$mode.log"
+          done
+          grep -q 'Metal shared queue ordering: .*result=PASS' tensor-ENABLE.log
+          grep -q 'Metal private queue ordering: .*result=PASS' tensor-DISABLE.log
 
   cuda-compile:
     name: CUDA compile guard (sm_75, compile only)

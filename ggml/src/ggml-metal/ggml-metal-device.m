@@ -2593,7 +2593,7 @@ void ggml_metal_buffer_memset_tensor(ggml_metal_buffer_t buf, struct ggml_tensor
 void ggml_metal_buffer_set_tensor(ggml_metal_buffer_t buf, struct ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     buf->is_clean_zero = false;
     if (buf->is_shared) {
-        memcpy((char *) tensor->data + offset, data, size);
+        memmove((char *) tensor->data + offset, data, size);
         return;
     }
 
@@ -2649,7 +2649,7 @@ void ggml_metal_buffer_set_tensor(ggml_metal_buffer_t buf, struct ggml_tensor * 
 
 void ggml_metal_buffer_get_tensor(ggml_metal_buffer_t buf, const struct ggml_tensor * tensor, void * data, size_t offset, size_t size) {
     if (buf->is_shared) {
-        memcpy(data, (const char *) tensor->data + offset, size);
+        memmove(data, (const char *) tensor->data + offset, size);
         return;
     }
 
@@ -2834,15 +2834,37 @@ void ggml_metal_buffer_get_tensor_n(ggml_metal_buffer_t buf, const struct ggml_t
     }
 }
 
+bool ggml_metal_encode_copy(void * encoder_raw, struct ggml_metal_buffer_id src, struct ggml_metal_buffer_id dst, size_t size) {
+    id<MTLBlitCommandEncoder> encoder = encoder_raw;
+    if (size == 0 || (src.metal == dst.metal && src.offs == dst.offs)) {
+        return true;
+    }
+
+    // Metal blits cannot overlap. Snapshot the source on the same queue, after earlier writes.
+    id<MTLBuffer> scratch = nil;
+    const size_t distance = src.offs > dst.offs ? src.offs - dst.offs : dst.offs - src.offs;
+    if (src.metal == dst.metal && distance < size) {
+        scratch = [encoder.device newBufferWithLength:size options:MTLResourceStorageModePrivate];
+        if (!scratch) {
+            return false;
+        }
+        [encoder copyFromBuffer:src.metal sourceOffset:src.offs toBuffer:scratch destinationOffset:0 size:size];
+        src.metal = scratch;
+        src.offs = 0;
+    }
+    [encoder copyFromBuffer:src.metal sourceOffset:src.offs toBuffer:dst.metal destinationOffset:dst.offs size:size];
+    [scratch release];
+    return true;
+}
+
 bool ggml_metal_buffer_cpy_tensor(ggml_metal_buffer_t buf_dst, const struct ggml_tensor * src, struct ggml_tensor * dst) {
-    ggml_metal_buffer_t buf_src = (ggml_metal_buffer_t)src->buffer->context;
-    buf_dst->is_clean_zero = false;
-
+    ggml_metal_buffer_t buf_src = ggml_metal_get_buffer(src);
+    if (!buf_src) {
+        return false;
+    }
     const size_t size = ggml_nbytes(src);
-
-    // if both buffers are shared, we can use memcpy directly
     if (buf_dst->is_shared && buf_src->is_shared) {
-        memcpy(dst->data, src->data, size);
+        ggml_metal_buffer_set_tensor(buf_dst, dst, src->data, 0, size);
         return true;
     }
 
@@ -2855,20 +2877,13 @@ bool ggml_metal_buffer_cpy_tensor(ggml_metal_buffer_t buf_dst, const struct ggml
             return false;
         }
 
-        id<MTLCommandBuffer> cmd_buf = [buf_dst->dev->mtl_queue commandBufferWithUnretainedReferences];
-
-        {
-            id<MTLBlitCommandEncoder> encoder = [cmd_buf blitCommandEncoder];
-
-            [encoder copyFromBuffer:bid_src.metal
-                       sourceOffset:bid_src.offs
-                           toBuffer:bid_dst.metal
-                  destinationOffset:bid_dst.offs
-                               size:size];
-
-            [encoder endEncoding];
+        id<MTLCommandBuffer> cmd_buf = [buf_dst->dev->mtl_queue commandBuffer];
+        id<MTLBlitCommandEncoder> encoder = [cmd_buf blitCommandEncoder];
+        const bool ok = ggml_metal_encode_copy(encoder, bid_src, bid_dst, size);
+        [encoder endEncoding];
+        if (!ok) {
+            return false;
         }
-
         [cmd_buf commit];
         [cmd_buf waitUntilCompleted];
     }
@@ -2880,70 +2895,40 @@ bool ggml_metal_buffer_cpy_tensor_n(ggml_metal_buffer_t buf_dst, const struct gg
     if (n_tensors == 0) {
         return true;
     }
-    buf_dst->is_clean_zero = false;
 
+    // Validate the whole batch before writing anything: false triggers replay of every pair.
     bool all_shared = true;
     for (size_t i = 0; i < n_tensors; ++i) {
-        ggml_backend_buffer_t src_buf = srcs[i]->view_src ? srcs[i]->view_src->buffer : srcs[i]->buffer;
-        ggml_metal_buffer_t buf_src = (ggml_metal_buffer_t) src_buf->context;
-        if (!buf_dst->is_shared || !buf_src->is_shared) {
-            all_shared = false;
-            break;
+        ggml_metal_buffer_t from = ggml_metal_get_buffer(srcs[i]);
+        ggml_metal_buffer_t to   = ggml_metal_get_buffer(dsts[i]);
+        if (!from || !to) {
+            return false;
         }
+        all_shared &= from->is_shared && to->is_shared;
     }
 
     if (all_shared) {
         for (size_t i = 0; i < n_tensors; ++i) {
-            ggml_backend_buffer_t d_buf = dsts[i]->view_src ? dsts[i]->view_src->buffer : dsts[i]->buffer;
-            if (d_buf != NULL && d_buf->context != NULL) {
-                ((ggml_metal_buffer_t) d_buf->context)->is_clean_zero = false;
-            }
-            memcpy(dsts[i]->data, srcs[i]->data, ggml_nbytes(srcs[i]));
+            ggml_metal_buffer_set_tensor(ggml_metal_get_buffer(dsts[i]), dsts[i], srcs[i]->data, 0, ggml_nbytes(srcs[i]));
         }
         return true;
     }
 
     // for private buffers, we need to use Metal blit commands
     @autoreleasepool {
-        struct ggml_metal_buffer_id * bid_srcs = malloc(n_tensors * sizeof(struct ggml_metal_buffer_id));
-        struct ggml_metal_buffer_id * bid_dsts = malloc(n_tensors * sizeof(struct ggml_metal_buffer_id));
-
+        id<MTLCommandBuffer> cmd_buf = [buf_dst->dev->mtl_queue commandBuffer];
+        id<MTLBlitCommandEncoder> encoder = [cmd_buf blitCommandEncoder];
         for (size_t i = 0; i < n_tensors; ++i) {
-            ggml_backend_buffer_t src_buf = srcs[i]->view_src ? srcs[i]->view_src->buffer : srcs[i]->buffer;
-            ggml_backend_buffer_t dst_buf = dsts[i]->view_src ? dsts[i]->view_src->buffer : dsts[i]->buffer;
-            ggml_metal_buffer_t buf_src = (ggml_metal_buffer_t) src_buf->context;
-            ggml_metal_buffer_t buf_dst_i = (ggml_metal_buffer_t) dst_buf->context;
-            bid_srcs[i] = ggml_metal_buffer_get_id(buf_src, srcs[i]);
-            bid_dsts[i] = ggml_metal_buffer_get_id(buf_dst_i, dsts[i]);
-
-            if (bid_srcs[i].metal == nil || bid_dsts[i].metal == nil) {
-                free(bid_srcs);
-                free(bid_dsts);
+            struct ggml_metal_buffer_id from = ggml_metal_buffer_get_id(ggml_metal_get_buffer(srcs[i]), srcs[i]);
+            struct ggml_metal_buffer_id to   = ggml_metal_buffer_get_id(ggml_metal_get_buffer(dsts[i]), dsts[i]);
+            if (!from.metal || !to.metal || !ggml_metal_encode_copy(encoder, from, to, ggml_nbytes(srcs[i]))) {
+                [encoder endEncoding];
                 return false;
             }
         }
-
-        id<MTLCommandBuffer> cmd_buf = [buf_dst->dev->mtl_queue commandBufferWithUnretainedReferences];
-
-        {
-            id<MTLBlitCommandEncoder> encoder = [cmd_buf blitCommandEncoder];
-
-            for (size_t i = 0; i < n_tensors; ++i) {
-                [encoder copyFromBuffer:bid_srcs[i].metal
-                           sourceOffset:bid_srcs[i].offs
-                               toBuffer:bid_dsts[i].metal
-                      destinationOffset:bid_dsts[i].offs
-                                   size:ggml_nbytes(srcs[i])];
-            }
-
-            [encoder endEncoding];
-        }
-
+        [encoder endEncoding];
         [cmd_buf commit];
         [cmd_buf waitUntilCompleted];
-
-        free(bid_srcs);
-        free(bid_dsts);
     }
 
     return true;
