@@ -118,16 +118,10 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
                     sumi = ggml_cuda_dp4a(vi1, tmp1[l], sumi);
                 }
 
-#ifdef FAST_FP16_AVAILABLE
-                const float2 tmp = __half22float2(__hmul2(dm4, ds8));
-                const float d4d8 = tmp.x;
-                const float m4s8 = tmp.y;
-#else
                 const float2 dm4f = __half22float2(dm4);
                 const float2 ds8f = __half22float2(ds8);
                 const float d4d8 = dm4f.x * ds8f.x;
                 const float m4s8 = dm4f.y * ds8f.y;
-#endif // FAST_FP16_AVAILABLE
 
                 sum[j0/nwarps*I/warp_size + i0/warp_size] += sumi * d4d8 + m4s8;
             }
@@ -510,16 +504,10 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
                 const int k0 = k00 + k01;
                 const half2 dm = x_dm[i*sram_stride  + k0/QI8_1];
                 const half2 ds = y_ds[j*MMQ_TILE_Y_K + k01/QI8_1];
-#ifdef FAST_FP16_AVAILABLE
-                const float2 tmp = __half22float2(__hmul2(dm, ds));
-                const float d8d8 = tmp.x;
-                const float m8s8 = tmp.y;
-#else
                 const float2 dmf = __half22float2(dm);
                 const float2 dsf = __half22float2(ds);
                 const float d8d8 = dmf.x * dsf.x;
                 const float m8s8 = dmf.y * dsf.y;
-#endif // FAST_FP16_AVAILABLE
                 sum[j0/nwarps*I/warp_size + i0/warp_size] += sumi*d8d8 + m8s8;
             }
         }

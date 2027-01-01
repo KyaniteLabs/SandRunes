@@ -7606,6 +7606,21 @@ struct test_mul_mat_prec_src1_f32 : public test_mul_mat {
     }
 };
 
+// Small inputs test that quantized MMQ paths do not underflow FP16 dm*ds scale products.
+struct test_mul_mat_small_values : public test_mul_mat {
+    test_mul_mat_small_values(ggml_type type_a = GGML_TYPE_Q4_K, int64_t m = 64, int64_t n = 32, int64_t k = 256)
+        : test_mul_mat(type_a, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}) {}
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            init_tensor_uniform(t, -1e-2f, 1e-2f);
+        }
+    }
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_SMALL_VALUES";
+    }
+};
+
 // src1 GGML_PREC_BF16 with src0 values outside the F16 range: the F32 src0 tiles must not be downcast to F16
 struct test_mul_mat_prec_src1_bf16_src0 : public test_mul_mat_prec_src1_bf16 {
     test_mul_mat_prec_src1_bf16_src0(ggml_type type_a = GGML_TYPE_F32, int64_t m = 64, int64_t n = 32, int64_t k = 256,
@@ -15582,6 +15597,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_prec_src1_f32(type_a, 128, 512, 512));
         test_cases.emplace_back(new test_mul_mat_prec_src1_f32(type_a,  67,  33, 100));
         test_cases.emplace_back(new test_mul_mat_prec_src1_f32(type_a,  64,  32, 256, {2, 3}, {2, 1}));
+    }
+
+    // small values: guard non-MMA MMQ FP32 scale products against FP16 dm*ds underflow
+    for (ggml_type type_a : {GGML_TYPE_Q4_1, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
+        for (int64_t n : {1, 32, 512}) {
+            test_cases.emplace_back(new test_mul_mat_small_values(type_a, 64, n, 256));
+        }
     }
 
     // src0 range: an F32 src0 must not be downcast to F16 when src1 requests BF16
