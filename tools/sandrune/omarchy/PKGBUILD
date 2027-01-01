@@ -152,11 +152,8 @@ EOF
     [[ "$(basename "$dataf")" == test_* ]] && continue
     install -Dm644 "$dataf" "${pkgdir}/usr/share/sandrune/python/${dataf}"
   done
-  for dataf in tools/sandrune/m3_geom_kv/*.py tools/sandrune/m3_geom_kv/*.json; do
-    [[ -f "$dataf" ]] || continue
-    [[ "$(basename "$dataf")" == test_* ]] && continue
-    install -Dm644 "$dataf" "${pkgdir}/usr/share/sandrune/python/${dataf}"
-  done
+  install -Dm644 tools/sandrune/m3_geom_kv/__init__.py "${pkgdir}/usr/share/sandrune/python/tools/sandrune/m3_geom_kv/__init__.py"
+  install -Dm644 tools/sandrune/m3_geom_kv/export_skv.py "${pkgdir}/usr/share/sandrune/python/tools/sandrune/m3_geom_kv/export_skv.py"
   for dataf in tools/sandrune/verify_spirv/*.py tools/sandrune/verify_spirv/*.json; do
     [[ -f "$dataf" ]] || continue
     [[ "$(basename "$dataf")" == test_* ]] && continue
