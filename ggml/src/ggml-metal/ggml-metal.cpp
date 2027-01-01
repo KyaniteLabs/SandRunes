@@ -19,9 +19,6 @@
 // note: can be overridden with GGML_METAL_DEVICES env to simulate virtual devices
 static int g_devices = 1;
 
-// forward declaration
-static bool ggml_backend_buffer_is_metal(ggml_backend_buffer_t buffer);
-
 ////////////////////////////////////////////////////////////////////////////////
 // backend interface
 ////////////////////////////////////////////////////////////////////////////////
@@ -89,10 +86,6 @@ static bool ggml_backend_metal_buffer_shared_cpy_tensor(ggml_backend_buffer_t bu
 
     GGML_ASSERT(ggml_metal_buffer_is_shared(ctx));
 
-    if (!ggml_backend_buffer_is_metal(src->buffer)) {
-        return false;
-    }
-
     return ggml_metal_buffer_cpy_tensor(ctx, src, dst);
 }
 
@@ -100,12 +93,6 @@ static bool ggml_backend_metal_buffer_shared_cpy_tensor_n(ggml_backend_buffer_t 
     ggml_metal_buffer_t ctx = (ggml_metal_buffer_t)buffer->context;
 
     GGML_ASSERT(ggml_metal_buffer_is_shared(ctx));
-
-    for (size_t i = 0; i < n_tensors; ++i) {
-        if (!ggml_backend_buffer_is_metal(srcs[i]->buffer)) {
-            return false;
-        }
-    }
 
     return ggml_metal_buffer_cpy_tensor_n(ctx, srcs, dsts, n_tensors);
 }
@@ -198,10 +185,6 @@ static bool ggml_backend_metal_buffer_private_cpy_tensor(ggml_backend_buffer_t b
 
     GGML_ASSERT(!ggml_metal_buffer_is_shared(ctx));
 
-    if (!ggml_backend_buffer_is_metal(src->buffer)) {
-        return false;
-    }
-
     return ggml_metal_buffer_cpy_tensor(ctx, src, dst);
 }
 
@@ -209,12 +192,6 @@ static bool ggml_backend_metal_buffer_private_cpy_tensor_n(ggml_backend_buffer_t
     ggml_metal_buffer_t ctx = (ggml_metal_buffer_t)buffer->context;
 
     GGML_ASSERT(!ggml_metal_buffer_is_shared(ctx));
-
-    for (size_t i = 0; i < n_tensors; ++i) {
-        if (!ggml_backend_buffer_is_metal(srcs[i]->buffer)) {
-            return false;
-        }
-    }
 
     return ggml_metal_buffer_cpy_tensor_n(ctx, srcs, dsts, n_tensors);
 }
@@ -244,9 +221,16 @@ static ggml_backend_buffer_i ggml_backend_metal_buffer_private_i = {
     /* .cpy_tensor_n  = */ ggml_backend_metal_buffer_private_cpy_tensor_n,
 };
 
-static bool ggml_backend_buffer_is_metal(ggml_backend_buffer_t buffer) {
-    return buffer->iface.free_buffer == ggml_backend_metal_buffer_shared_free_buffer ||
-           buffer->iface.free_buffer == ggml_backend_metal_buffer_private_free_buffer;
+ggml_metal_buffer_t ggml_metal_get_buffer(const ggml_tensor * tensor) {
+    if (!tensor || !tensor->data) {
+        return nullptr;
+    }
+    ggml_backend_buffer_t buffer = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
+    if (!buffer || (buffer->iface.free_buffer != ggml_backend_metal_buffer_shared_free_buffer &&
+                    buffer->iface.free_buffer != ggml_backend_metal_buffer_private_free_buffer)) {
+        return nullptr;
+    }
+    return (ggml_metal_buffer_t) buffer->context;
 }
 
 //
@@ -605,18 +589,8 @@ static bool ggml_backend_metal_cpy_tensor_async(ggml_backend_t backend_src, ggml
         return false;
     }
 
-    if (!ggml_backend_buffer_is_metal(src->buffer) || !ggml_backend_buffer_is_metal(dst->buffer)) {
-        return false;
-    }
-
     ggml_metal_t ctx_src = (ggml_metal_t)backend_src->context;
     ggml_metal_t ctx_dst = (ggml_metal_t)backend_dst->context;
-
-    //ggml_backend_buffer_t buf_src = src->view_src ? src->view_src->buffer : src->buffer;
-    //ggml_backend_buffer_t buf_dst = dst->view_src ? dst->view_src->buffer : dst->buffer;
-
-    //ggml_metal_buffer_t buf_ctx_src = (ggml_metal_buffer_t)buf_src->context;
-    //ggml_metal_buffer_t buf_ctx_dst = (ggml_metal_buffer_t)buf_dst->context;
 
     return ggml_metal_cpy_tensor_async(ctx_src, ctx_dst, src, dst);
 }

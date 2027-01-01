@@ -314,17 +314,25 @@ void ggml_metal_synchronize(ggml_metal_t ctx) {
     }
 }
 
-static struct ggml_metal_buffer_id ggml_metal_get_buffer_id(const struct ggml_tensor * t) {
-    if (!t) {
-        return (struct ggml_metal_buffer_id) { nil, 0 };
-    }
-
-    ggml_backend_buffer_t buffer = t->view_src ? t->view_src->buffer : t->buffer;
-
-    return ggml_metal_buffer_get_id(buffer->context, t);
+static bool ggml_metal_is_idle(ggml_metal_t ctx) {
+    // Graph, event and transfer submissions share one FIFO queue and update cmd_buf_last.
+    // Like synchronize(), revisit this fence if [TAG_QUEUE_PER_BACKEND] splits the queue.
+    return !ctx->has_error && (ctx->cmd_buf_last == nil || ctx->cmd_buf_last.status == MTLCommandBufferStatusCompleted);
 }
 
 void ggml_metal_set_tensor_async(ggml_metal_t ctx, struct ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+    if (size == 0) {
+        return;
+    }
+
+    ggml_metal_buffer_t buf = ggml_metal_get_buffer(tensor);
+    const size_t bytes = ggml_nbytes(tensor);
+    GGML_ASSERT(buf && data && offset <= bytes && size <= bytes - offset);
+    if (ggml_metal_buffer_is_shared(buf) && ggml_metal_is_idle(ctx)) {
+        ggml_metal_buffer_set_tensor(buf, tensor, data, offset, size);
+        return;
+    }
+
     @autoreleasepool {
         // wrap the source data into a Metal buffer
         id<MTLDevice> device = ggml_metal_device_get_obj(ctx->dev);
@@ -334,7 +342,7 @@ void ggml_metal_set_tensor_async(ggml_metal_t ctx, struct ggml_tensor * tensor, 
 
         GGML_ASSERT(buf_src);
 
-        struct ggml_metal_buffer_id bid_dst = ggml_metal_get_buffer_id(tensor);
+        struct ggml_metal_buffer_id bid_dst = ggml_metal_buffer_get_id(buf, tensor);
         if (bid_dst.metal == nil) {
             GGML_ABORT("%s: failed to find buffer for tensor '%s'\n", __func__, tensor->name);
         }
@@ -371,6 +379,18 @@ void ggml_metal_set_tensor_async(ggml_metal_t ctx, struct ggml_tensor * tensor, 
 }
 
 void ggml_metal_get_tensor_async(ggml_metal_t ctx, const struct ggml_tensor * tensor, void * data, size_t offset, size_t size) {
+    if (size == 0) {
+        return;
+    }
+
+    ggml_metal_buffer_t buf = ggml_metal_get_buffer(tensor);
+    const size_t bytes = ggml_nbytes(tensor);
+    GGML_ASSERT(buf && data && offset <= bytes && size <= bytes - offset);
+    if (ggml_metal_buffer_is_shared(buf) && ggml_metal_is_idle(ctx)) {
+        ggml_metal_buffer_get_tensor(buf, tensor, data, offset, size);
+        return;
+    }
+
     @autoreleasepool {
         id<MTLDevice> device = ggml_metal_device_get_obj(ctx->dev);
         id<MTLBuffer> buf_dst = [device newBufferWithBytesNoCopy:data
@@ -380,7 +400,7 @@ void ggml_metal_get_tensor_async(ggml_metal_t ctx, const struct ggml_tensor * te
 
         GGML_ASSERT(buf_dst);
 
-        struct ggml_metal_buffer_id bid_src = ggml_metal_get_buffer_id(tensor);
+        struct ggml_metal_buffer_id bid_src = ggml_metal_buffer_get_id(buf, tensor);
         if (bid_src.metal == nil) {
             GGML_ABORT("%s: failed to find buffer for tensor '%s'\n", __func__, tensor->name);
         }
@@ -417,57 +437,55 @@ void ggml_metal_get_tensor_async(ggml_metal_t ctx, const struct ggml_tensor * te
 }
 
 bool ggml_metal_cpy_tensor_async(ggml_metal_t ctx_src, ggml_metal_t ctx_dst, const struct ggml_tensor * src, struct ggml_tensor * dst) {
-    @autoreleasepool {
-        struct ggml_metal_buffer_id bid_src = ggml_metal_get_buffer_id(src);
-        struct ggml_metal_buffer_id bid_dst = ggml_metal_get_buffer_id(dst);
+    const size_t size = ggml_nbytes(src);
+    if (size == 0) {
+        return true;
+    }
+    ggml_metal_buffer_t from = ggml_metal_get_buffer(src);
+    ggml_metal_buffer_t to   = ggml_metal_get_buffer(dst);
+    if (!from || !to) {
+        return false;
+    }
 
-        if (bid_src.metal == nil || bid_dst.metal == nil) {
+    const bool same_ctx = ctx_src == ctx_dst;
+    if (same_ctx && ggml_metal_buffer_is_shared(from) && ggml_metal_buffer_is_shared(to) && ggml_metal_is_idle(ctx_src)) {
+        ggml_metal_buffer_set_tensor(to, dst, src->data, 0, size);
+        return true;
+    }
+
+    @autoreleasepool {
+        struct ggml_metal_buffer_id bid_src = ggml_metal_buffer_get_id(from, src);
+        struct ggml_metal_buffer_id bid_dst = ggml_metal_buffer_get_id(to, dst);
+        if (!bid_src.metal || !bid_dst.metal) {
             return false;
         }
 
-        id<MTLCommandQueue> dst_queue = ggml_metal_device_get_queue(ctx_dst->dev);
-        id<MTLCommandBuffer> sync_cmd_buf = [dst_queue commandBuffer];
-
-        ggml_metal_event_encode_signal(ctx_dst->ev_sync, sync_cmd_buf);
-
-        [sync_cmd_buf commit];
-
-        [ctx_dst->cmd_bufs_ext addObject:sync_cmd_buf];
-        ctx_dst->cmd_buf_last = sync_cmd_buf;
-
-        [sync_cmd_buf retain];
-
-        // queue the copy operation into the Metal context
-        // this will be queued at the end, after any currently ongoing GPU operations
+        // Only distinct contexts need a destination fence and a return signal.
+        if (!same_ctx) {
+            ggml_metal_event_record(ctx_dst, ctx_dst->ev_sync);
+        }
         id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx_src->dev);
         id<MTLCommandBuffer> cmd_buf = [queue commandBuffer];
-        ggml_metal_event_encode_wait(ctx_dst->ev_sync, cmd_buf);
+        if (!same_ctx) {
+            ggml_metal_event_encode_wait(ctx_dst->ev_sync, cmd_buf);
+        }
         id<MTLBlitCommandEncoder> encoder = [cmd_buf blitCommandEncoder];
-
-        [encoder copyFromBuffer:bid_src.metal
-                   sourceOffset:bid_src.offs
-                       toBuffer:bid_dst.metal
-              destinationOffset:bid_dst.offs
-                           size:ggml_nbytes(src)];
-
+        const bool ok = ggml_metal_encode_copy(encoder, bid_src, bid_dst, size);
         [encoder endEncoding];
-
-        ggml_metal_event_t ev_cpy = ggml_metal_get_ev_cpy(ctx_src);
-        ggml_metal_event_encode_signal(ev_cpy, cmd_buf);
-
+        if (!ok) {
+            return false;
+        }
+        if (!same_ctx) {
+            ggml_metal_event_encode_signal(ctx_src->ev_cpy, cmd_buf);
+        }
         [cmd_buf commit];
-
-        // do not wait here for completion
-        //[cmd_buf waitUntilCompleted];
-
-        // instead, remember a reference to the command buffer and wait for it later if needed
         [ctx_src->cmd_bufs_ext addObject:cmd_buf];
         ctx_src->cmd_buf_last = cmd_buf;
-
         [cmd_buf retain];
 
-        ggml_metal_event_wait(ctx_dst, ev_cpy);
-
+        if (!same_ctx) {
+            ggml_metal_event_wait(ctx_dst, ctx_src->ev_cpy);
+        }
         return true;
     }
 }
