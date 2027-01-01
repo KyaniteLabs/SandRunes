@@ -75,7 +75,7 @@ jobs:
           if [ ! -s /tmp/changed.txt ]; then
             GGML_CHANGED=true
             echo "ggml=true" >> "$GITHUB_OUTPUT"
-          elif grep -E '^(CMakeLists\.txt$|cmake/|ggml/|include/|tests/test-backend-ops\.cpp$|\.github/workflows/sandrune-backends\.yml$)' /tmp/changed.txt >/dev/null; then
+          elif grep -E '^(CMakeLists\.txt$|cmake/|ggml/|include/|tests/test-backend-ops\.cpp$|tests/test-backend-tensor\.cpp$|tests/test-metal-async-copy\.m$|tests/test-metal-graph-optimize\.cpp$|tests/test-lwsp-backend-parity\.cpp$|\.github/workflows/sandrune-backends\.yml$)' /tmp/changed.txt >/dev/null; then
             GGML_CHANGED=true
             echo "ggml=true" >> "$GITHUB_OUTPUT"
           else
@@ -127,7 +127,7 @@ jobs:
             -DGGML_METAL=ON -DGGML_VULKAN=OFF -DGGML_RPC=OFF -DBUILD_SHARED_LIBS=ON \
             -DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_EXAMPLES=OFF \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-          cmake --build build-metal -j "$(sysctl -n hw.ncpu)" --target test-backend-ops test-backend-tensor
+          cmake --build build-metal -j "$(sysctl -n hw.ncpu)" --target test-backend-ops test-backend-tensor test-metal-graph-optimize test-lwsp-backend-parity
 
       - name: Run the op tests the runner's Metal device supports
         run: |
@@ -199,6 +199,12 @@ jobs:
           done
           grep -q 'Metal shared queue ordering: .*result=PASS' tensor-ENABLE.log
           grep -q 'Metal private queue ordering: .*result=PASS' tensor-DISABLE.log
+
+      - name: Run Metal graph optimization and LWSP parity tests
+        run: |
+          set -euo pipefail
+          ./build-metal/bin/test-metal-graph-optimize
+          ./build-metal/bin/test-lwsp-backend-parity
 
   cuda-compile:
     name: CUDA compile guard (sm_75, compile only)

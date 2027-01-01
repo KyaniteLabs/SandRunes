@@ -1,14 +1,18 @@
-// Cross-backend LWSP numerical parity oracle for SandRunes ggml (CPU vs Vulkan).
+// Cross-backend LWSP numerical parity oracle for SandRunes ggml (CPU vs GPU).
 //
-// Guards three real hardware findings from LWSP-3 (2026-12-26):
-//   1. F32 x F32 looped residual block with GGML_PREC_F32 on MUL_MAT nodes must
-//      stay accurate (< 1e-4) and match early-stop fixed-point loop count on
-//      RADV dot2 GPUs (regression guard for matmul_f32_f32_dot2 FP16 truncation).
+// Guards four real hardware findings:
+//   1. F32 x F32 looped residual block with GGML_PREC_F32 accumulator (and
+//      src[1] GGML_PREC_F32 where the GPU backend supports it) must stay
+//      accurate (< 1e-4) and match early-stop fixed-point loop count (regression
+//      guard for RADV dot2 and Metal half-input truncation).
 //   2. F16-weight bounded bipolar looped block (LWSP-1 contract) must match
 //      CPU vs GPU argmax exactly with zero NaN/Inf.
 //   3. Q8_0 matmul with mixed-scale activations (18.0 + 0.5 in one 32-block)
 //      must preserve FP32 accuracy (< 0.05) on int-dot GPUs when src1 precision
 //      is pinned via ggml_prec_set_src(node, GGML_PREC_F16, 1).
+//   4. Single F32 x F32 matmul with src[1] pinned to GGML_PREC_F32 must preserve
+//      full FP32 precision (< 1e-5) on backends that support it (e.g. Metal
+//      _prec_f32 kernels).
 
 #include "ggml.h"
 #include "ggml-alloc.h"
@@ -47,6 +51,21 @@ struct BackendPair {
     std::string    gpu_name;
 };
 
+static bool dev_supports_f32_mul_mat(ggml_backend_dev_t dev) {
+    const size_t meta_mem = ggml_tensor_overhead() * 8u + 4096u;
+    ggml_context * ctx = ggml_init({ meta_mem, nullptr, /*no_alloc=*/true });
+    if (!ctx) {
+        return false;
+    }
+    ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 32, 32);
+    ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 32, 32);
+    ggml_tensor * mm = ggml_mul_mat(ctx, a, b);
+    ggml_prec_set_acc(mm, GGML_PREC_F32);
+    const bool ok = ggml_backend_dev_supports_op(dev, mm);
+    ggml_free(ctx);
+    return ok;
+}
+
 BackendPair open_backends() {
     BackendPair bp;
     bp.cpu = ggml_backend_cpu_init();
@@ -60,6 +79,11 @@ BackendPair open_backends() {
         ggml_backend_dev_t dev = ggml_backend_dev_get(i);
         const enum ggml_backend_dev_type dtype = ggml_backend_dev_type(dev);
         if (dtype == GGML_BACKEND_DEVICE_TYPE_GPU || dtype == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+            if (!dev_supports_f32_mul_mat(dev)) {
+                std::cout << "[open_backends] skipping GPU without F32 MUL_MAT support: "
+                          << ggml_backend_dev_description(dev) << "\n";
+                continue;
+            }
             ggml_backend_t b = ggml_backend_dev_init(dev, nullptr);
             if (b) {
                 bp.gpu = b;
@@ -186,10 +210,17 @@ LoopRunResult run_looped_block(
     ggml_build_forward_expand(g, h_out);
 
     if (pin_f32_prec) {
+        ggml_backend_dev_t dev = ggml_backend_get_device(backend);
         for (int i = 0; i < ggml_graph_n_nodes(g); ++i) {
             ggml_tensor * node = ggml_graph_node(g, i);
             if (node->op == GGML_OP_MUL_MAT) {
-                ggml_prec_set_acc(node, GGML_PREC_F32);
+                CHECK_MSG(ggml_prec_set_acc(node, GGML_PREC_F32), "pin F32 accumulator");
+                // Metal checks src[1] precision to select _prec_f32 kernels instead of half inputs;
+                // Vulkan, Ampere+ CUDA, and HIP decline src[1]=F32, so revert if unsupported.
+                if (ggml_prec_set_src(node, GGML_PREC_F32, 1) && dev &&
+                        !ggml_backend_dev_supports_op(dev, node)) {
+                    CHECK_MSG(ggml_prec_set_src(node, GGML_PREC_UNDEFINED, 1), "revert unsupported src1 F32 pin");
+                }
             }
         }
     }
@@ -461,6 +492,90 @@ void test_lwsp_q8_0_src1_prec_f32_guard(const BackendPair & bp) {
     ggml_free(wctx);
 }
 
+void test_lwsp_f32_mul_mat_src1_prec_guard(const BackendPair & bp) {
+    // Single 32x32 F32 x F32 matmul with 18.001234f (FP16 ULP at 18.0 is 0.015625).
+    // Guards Metal kernel_mul_mm_f32_f32_prec_f32 dispatch when src[1] is pinned to F32.
+    const int d_model = 32;
+    const int n_out = 32;
+    const int n_tok = 32;
+    std::vector<float> w_f32(static_cast<size_t>(d_model) * n_out, 0.0f);
+    std::vector<float> x_f32(static_cast<size_t>(d_model) * n_tok, 0.0f);
+    for (int r = 0; r < n_out; ++r) {
+        w_f32[r * d_model + r] = 1.0f;
+        w_f32[r * d_model + ((r + 1) % d_model)] = 0.250617f;
+        w_f32[r * d_model + 0] = (r == 0) ? 1.000123f : 0.125f;
+    }
+    for (int t = 0; t < n_tok; ++t) {
+        for (int k = 0; k < d_model; ++k) {
+            x_f32[t * d_model + k] = (k == 0)
+                ? 18.001234f
+                : (0.125f + 0.00137f * static_cast<float>((t + k) % 7));
+        }
+    }
+
+    std::vector<float> ref(static_cast<size_t>(n_out) * n_tok, 0.0f);
+    for (int t = 0; t < n_tok; ++t) {
+        for (int r = 0; r < n_out; ++r) {
+            double acc = 0.0;
+            for (int k = 0; k < d_model; ++k) {
+                acc += static_cast<double>(w_f32[r * d_model + k]) * static_cast<double>(x_f32[t * d_model + k]);
+            }
+            ref[t * n_out + r] = static_cast<float>(acc);
+        }
+    }
+
+    if (!bp.gpu) {
+        std::cout << "[test_lwsp_f32_mul_mat_src1_prec_guard] no capable GPU backend; skipped\n";
+        return;
+    }
+
+    size_t meta_mem = ggml_tensor_overhead() * 16u + 65536u;
+    ggml_context * wctx = ggml_init({ meta_mem, nullptr, /*no_alloc=*/true });
+    ggml_tensor * W = ggml_new_tensor_2d(wctx, GGML_TYPE_F32, d_model, n_out);
+    ggml_context * gctx = ggml_init({ ggml_tensor_overhead() * 16u + ggml_graph_overhead_custom(64, false), nullptr, true });
+    ggml_cgraph * g = ggml_new_graph_custom(gctx, 64, false);
+    ggml_tensor * X = ggml_new_tensor_2d(gctx, GGML_TYPE_F32, d_model, n_tok);
+    ggml_set_input(X);
+    ggml_tensor * Y = ggml_mul_mat(gctx, W, X);
+    CHECK_MSG(ggml_prec_set_acc(Y, GGML_PREC_F32), "pin F32 accumulator on guard");
+    CHECK_MSG(ggml_prec_set_src(Y, GGML_PREC_F32, 1), "pin F32 src1 on guard");
+
+    ggml_backend_dev_t gpu_dev = ggml_backend_get_device(bp.gpu);
+    if (!gpu_dev || !ggml_backend_dev_supports_op(gpu_dev, Y)) {
+        std::cout << "[test_lwsp_f32_mul_mat_src1_prec_guard] gpu=" << bp.gpu_name
+                  << " declines src1=GGML_PREC_F32; skipped\n";
+        ggml_free(gctx);
+        ggml_free(wctx);
+        return;
+    }
+
+    ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(wctx, bp.gpu);
+    ggml_backend_tensor_set(W, w_f32.data(), 0, w_f32.size() * sizeof(float));
+
+    std::vector<ggml_backend_t> backends{ bp.gpu, bp.cpu };
+    ggml_backend_sched_t sched = ggml_backend_sched_new(backends.data(), nullptr, 2, 64, false, true);
+    ggml_set_output(Y);
+    ggml_build_forward_expand(g, Y);
+
+    CHECK_MSG(ggml_backend_sched_alloc_graph(sched, g), "F32 src1 prec F32 alloc ok");
+    CHECK_MSG(ggml_backend_sched_get_tensor_backend(sched, Y) == bp.gpu,
+              "F32 src1 GGML_PREC_F32 must stay on GPU with 0 CPU fallback");
+    ggml_backend_tensor_set(X, x_f32.data(), 0, x_f32.size() * sizeof(float));
+    CHECK_MSG(ggml_backend_sched_graph_compute(sched, g) == GGML_STATUS_SUCCESS, "F32 src1 prec F32 compute ok");
+    std::vector<float> got(ref.size(), 0.0f);
+    ggml_backend_tensor_get(Y, got.data(), 0, got.size() * sizeof(float));
+
+    const float diff = max_abs_diff(ref, got);
+    std::cout << "[test_lwsp_f32_mul_mat_src1_prec_guard] gpu=" << bp.gpu_name << " max_abs_diff=" << diff << "\n";
+    CHECK_MSG(!has_non_finite(got), "F32 src1 prec F32 GPU output finite");
+    CHECK_MSG(diff < 1e-5f, "F32 + src1 GGML_PREC_F32 max_abs_diff < 1e-5 vs FP64 ref");
+
+    ggml_backend_sched_free(sched);
+    ggml_free(gctx);
+    ggml_backend_buffer_free(wbuf);
+    ggml_free(wctx);
+}
+
 } // namespace
 
 int main() {
@@ -480,6 +595,7 @@ int main() {
     test_lwsp_f32_prec_f32_loop_fixed_point(bp);
     test_lwsp_f16_weights_bipolar_loop_parity(bp);
     test_lwsp_q8_0_src1_prec_f32_guard(bp);
+    test_lwsp_f32_mul_mat_src1_prec_guard(bp);
 
     close_backends(bp);
     if (g_failed != 0) {
