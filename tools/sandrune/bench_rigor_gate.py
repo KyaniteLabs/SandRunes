@@ -54,16 +54,23 @@ Violation codes (each fails closed with rc=1):
     a ``claimed_changes[].required_tags`` set is not covered by any executed
     cell's ``exercised_tags`` (or ``claimed_changes`` is empty in release mode).
 ``MISSING_TASK_ARENA_CELLS``
-    a ``--mode release`` suite contains zero ``kind == "task_arena"`` cells
-    (pure ``llama-bench`` ``tok/s`` proxy suites cannot pass release verification).
+    a PR or release suite contains zero ``kind == "task_arena"`` cells
+    (pure ``llama-bench`` ``tok/s`` proxy suites cannot pass PR or release verification).
+``CONFOUNDED_HOST``
+    a PR or release cell lacks ``host_unconfounded: true`` or carries dirty /
+    malformed per-run ``host_samples`` telemetry.
+``COMPUTE_LATENCY_REGRESSION``
+    a non-rescue task-arena cell shows a statistically significant
+    ``prior_release`` regression in ``compute_s_per_solved_task``
+    (``p_holm < 0.05`` and 95% CI lower bound ``> 1.0``).
 ``UNEXERCISED_GIT_DIFF_SURFACE``
     runtime files modified in ``prior_release..candidate`` (from ``touched_paths``
     or ``--git-repo``) map to a subsystem tag that zero executed cells exercise
     and no explicit ``waived_surfaces`` entry documents.
 ``TASK_ARENA_CONTRACT``
     a task-arena cell lacks ``usable_ctx_tokens >= 4096``, pass counts, or the
-    ``sec_per_solved_task`` / ``solved_tasks_per_sec`` / ``tokens_per_solved_task``
-    endpoints.
+    ``sec_per_solved_task`` / ``compute_s_per_solved_task`` /
+    ``solved_tasks_per_sec`` / ``tokens_per_solved_task`` endpoints.
 ``SCHEMA_MISMATCH``
     the document is not a ``sandrunes.rigor_suite.v1`` suite (legacy inspection).
 ``LEAK_DETECTED``
@@ -86,7 +93,9 @@ Zero third-party dependencies (Python 3.10+ stdlib).
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 from dataclasses import dataclass
+import hashlib
 import json
 import math
 import random
@@ -127,7 +136,12 @@ STRATA = ("iso_passing_speedup", "correctness_rescue")
 RESCUE_STRATUM = "correctness_rescue"
 SPEEDUP_STRATUM = "iso_passing_speedup"
 TASK_ARENA_KIND = "task_arena"
-TASK_EFFICIENCY_METRICS = ("sec_per_solved_task", "solved_tasks_per_sec", "tokens_per_solved_task")
+TASK_EFFICIENCY_METRICS = (
+    "sec_per_solved_task",
+    "compute_s_per_solved_task",
+    "solved_tasks_per_sec",
+    "tokens_per_solved_task",
+)
 OVERCLAIM_VERDICTS = ("WIN", "REGRESSION")
 
 GIT_DIFF_SURFACE_RULES: tuple[tuple[re.Pattern[str], str, str], ...] = (
@@ -135,7 +149,6 @@ GIT_DIFF_SURFACE_RULES: tuple[tuple[re.Pattern[str], str, str], ...] = (
     (re.compile(r"^src/llama-grammar"), "grammar_schema", "constrained grammar / VocabTrie / GramMaskCache"),
     (re.compile(r"^(src/llama-moe-cache|common/fit)"), "moe_cache_fit", "MoE host/VRAM cache and fitter"),
     (re.compile(r"^ggml/.*fitq2"), "fitq2", "FITQ 2.0 quantized decode"),
-    (re.compile(r"^tools/sandrune/m3_geom_kv/"), "geom_kv", "M3 geometric KV compression"),
     (re.compile(r"^ggml/src/ggml-vulkan/"), "vulkan", "Vulkan backend"),
     (re.compile(r"^ggml/src/ggml-metal/"), "metal", "Metal backend"),
     (re.compile(r"^ggml/src/ggml-cuda/"), "cuda", "CUDA backend"),
@@ -558,6 +571,11 @@ def validate_raw_task_observations(cell: dict[str, Any], *, require_present: boo
                 errors.append(("TASK_ARENA_CONTRACT", f"raw_task_observations: expected 2 attempts for ({arm}, pair={p}), got {cnt}"))
         if has_task_id and len(task_ids_by_arm[arm]) != n_tasks:
             errors.append(("TASK_ARENA_CONTRACT", f"raw_task_observations: arm {arm} covered {len(task_ids_by_arm[arm])} unique task_id(s), expected {n_tasks}"))
+    if has_task_id and not errors:
+        for p in range(n_pairs):
+            counts = [Counter(str(rec["task_id"]).strip() for rec in buckets[(arm, p)]) for arm in expected_arms]
+            if any(c != counts[0] for c in counts) or any(n != 2 for n in counts[0].values()):
+                errors.append(("TASK_ARENA_CONTRACT", f"pair={p} requires the same tasks twice per arm"))
     if errors:
         return errors
 
@@ -576,7 +594,7 @@ def validate_raw_task_observations(cell: dict[str, Any], *, require_present: boo
         for pair_k, tid_k in sorted(all_keys):
             p_shas = sha_by_key.get(("prior_release", pair_k, tid_k), [])
             c_shas = sha_by_key.get(("candidate", pair_k, tid_k), [])
-            if not p_shas or not c_shas or set(p_shas) != set(c_shas):
+            if not p_shas or not c_shas or len(set(p_shas + c_shas)) != 1:
                 label = f"pair={pair_k}" + (f", task_id={tid_k}" if tid_k else "")
                 errors.append(("TASK_ARENA_CONTRACT", f"lossless quality_delta=false greedy output_sha256 mismatch at {label}"))
     else:
@@ -634,11 +652,22 @@ def validate_raw_task_observations(cell: dict[str, Any], *, require_present: boo
                 errors.append(("STAT_MISMATCH_OR_OVERCLAIM", f"pairs.{arm}: zero solved attempts in pair {p} cannot support task-efficiency metrics"))
                 continue
             exp_sec = sum(float(r["wall_s"]) for r in runs) / len(solved)
-            expected_map = {
+            expected_map: dict[str, float] = {
                 "sec_per_solved_task": exp_sec,
                 "solved_tasks_per_sec": 1.0 / exp_sec,
                 "tokens_per_solved_task": sum(int(r["out_tokens"]) for r in runs) / len(solved),
             }
+            if "compute_s_per_solved_task" in present_eff:
+                bad_cs = False
+                for r in runs:
+                    cs = r.get("compute_s")
+                    if not _is_finite_num(cs) or float(cs) <= 0.0 or float(cs) > float(r["wall_s"]) + 1e-6:
+                        errors.append(("TASK_ARENA_CONTRACT", f"pairs.{arm}.compute_s_per_solved_task[{p}]: missing or invalid per-attempt compute_s ({cs!r})"))
+                        bad_cs = True
+                        break
+                if bad_cs:
+                    continue
+                expected_map["compute_s_per_solved_task"] = sum(float(r["compute_s"]) for r in runs) / len(solved)
             for metric in present_eff:
                 stored = arm_pairs[metric][p]
                 exp = expected_map[metric]
@@ -723,6 +752,51 @@ def validate_raw_throughput_observations(cell: dict[str, Any], *, require_presen
                 if not _is_finite_num(stored) or abs(float(stored) - exp) > STAT_TOL * max(1.0, abs(exp)):
                     errors.append(("STAT_MISMATCH_OR_OVERCLAIM", f"pairs.{arm}.{metric}[{p}]: stored {stored!r} != recomputed {exp:.6f}"))
     return errors
+
+
+def _check_host_samples(raw: Any, field_name: str, cid: str, rep: _Report) -> None:
+    if not isinstance(raw, list):
+        return
+    for idx, rec in enumerate(raw):
+        if not isinstance(rec, dict) or "host_samples" not in rec:
+            continue
+        samples = rec.get("host_samples")
+        if not isinstance(samples, list) or not samples:
+            rep.add("CONFOUNDED_HOST", cid, f"{field_name}[{idx}].host_samples: must be a non-empty list")
+            continue
+        for sidx, sample in enumerate(samples):
+            if not isinstance(sample, dict):
+                rep.add("CONFOUNDED_HOST", cid, f"{field_name}[{idx}].host_samples[{sidx}]: must be an object")
+                continue
+            if sample.get("clean") is not True:
+                rep.add("CONFOUNDED_HOST", cid, f"{field_name}[{idx}].host_samples[{sidx}].clean: expected true, got {sample.get('clean')!r}")
+            if sample.get("ac_online") is False:
+                rep.add("CONFOUNDED_HOST", cid, f"{field_name}[{idx}].host_samples[{sidx}].ac_online: host running on battery")
+            lr = sample.get("load_ratio")
+            if lr is not None and (not _is_finite_num(lr) or float(lr) < 0.0 or float(lr) > 1.5):
+                rep.add("CONFOUNDED_HOST", cid, f"{field_name}[{idx}].host_samples[{sidx}].load_ratio: expected in [0, 1.5], got {lr!r}")
+
+
+def _check_pr_arena(cell: dict[str, Any], cid: str, rep: _Report) -> None:
+    arena_path = Path(__file__).resolve().parents[2] / "docs/sandrune/evals/sandrunes_arena_v1.json"
+    try:
+        content = arena_path.read_bytes()
+        arena = json.loads(content)
+        task_ids = {str(task["id"]).strip() for task in arena["tasks"]}
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        rep.add("TASK_ARENA_CONTRACT", cid, f"cannot read frozen arena: {exc}")
+        return
+    expected_sha = hashlib.sha256(content).hexdigest()
+    if cell.get("task_suite_sha256") != expected_sha:
+        rep.add("TASK_ARENA_CONTRACT", cid, "task_suite_sha256 must match the frozen arena")
+    raw = cell.get("raw_task_observations")
+    if not isinstance(raw, list) or not raw:
+        rep.add("TASK_ARENA_CONTRACT", cid, "missing raw_task_observations for PR")
+        return
+    for idx, rec in enumerate(raw):
+        tid = rec.get("task_id") if isinstance(rec, dict) else None
+        if not isinstance(tid, str) or tid.strip() not in task_ids:
+            rep.add("TASK_ARENA_CONTRACT", cid, f"raw_task_observations[{idx}].task_id {tid!r} is not in the frozen arena")
 
 
 def _check_task_arena(cell: dict[str, Any], cid: str, rep: _Report, *, plan_only: bool = False) -> bool:
@@ -1239,7 +1313,17 @@ def validate_suite(
             rescue = _check_task_arena(cell, cid, rep, plan_only=plan_only)
             if not plan_only:
                 _check_stratum(cell, cid, rescue, summary, rep)
+                if mode == "pr":
+                    _check_pr_arena(cell, cid, rep)
         if not plan_only:
+            if require_three_arms and cell.get("host_unconfounded") is not True:
+                rep.add("CONFOUNDED_HOST", cid, f"host_unconfounded must be true, got {cell.get('host_unconfounded')!r}")
+            _check_host_samples(
+                cell.get("raw_task_observations") if str(cell.get("kind") or "") == TASK_ARENA_KIND else cell.get("raw_pair_observations"),
+                "raw_task_observations" if str(cell.get("kind") or "") == TASK_ARENA_KIND else "raw_pair_observations",
+                cid,
+                rep,
+            )
             _check_stats(
                 cell,
                 cid,
@@ -1254,6 +1338,17 @@ def validate_suite(
             if str(cell.get("kind") or "") != TASK_ARENA_KIND:
                 for code, msg in validate_raw_throughput_observations(cell, require_present=False):
                     rep.add(code, cid, msg)
+            elif require_three_arms and cell.get("stratum") != RESCUE_STRATUM:
+                for comp in _comparisons(cell):
+                    if comp.get("baseline_arm") == "prior_release" and comp.get("metric") == "compute_s_per_solved_task":
+                        p_holm = comp.get("p_holm")
+                        ci_lo = comp.get("ci_lo")
+                        if _is_finite_num(p_holm) and float(p_holm) < ALPHA and _is_finite_num(ci_lo) and float(ci_lo) > 1.0:
+                            rep.add(
+                                "COMPUTE_LATENCY_REGRESSION",
+                                cid,
+                                f"significant prior_release regression in compute_s_per_solved_task (p_holm={float(p_holm):.6g}, ci_lo={float(ci_lo):.4f})",
+                            )
         arms_raw = cell.get("arms")
         for arm in ARMS:
             entry = arms_raw.get(arm) if isinstance(arms_raw, dict) else None
@@ -1271,13 +1366,13 @@ def validate_suite(
         )
         _check_holm(hyps, rep, planned_m)
     _check_claimed_changes(data, cells, rep, release)
-    if release and cells and data.get("schema") == SCHEMA:
+    if require_three_arms and cells and data.get("schema") == SCHEMA:
         if not any(isinstance(c, dict) and str(c.get("kind") or "") == TASK_ARENA_KIND for c in cells):
             rep.add(
                 "MISSING_TASK_ARENA_CELLS",
                 "suite",
-                "release suites must include at least one kind='task_arena' cell measuring sec_per_solved_task, "
-                "solved_tasks_per_sec, and tokens_per_solved_task; pure tok/s llama-bench suites are rejected",
+                "PR and release suites must include at least one kind='task_arena' cell measuring sec_per_solved_task, "
+                "compute_s_per_solved_task, solved_tasks_per_sec, and tokens_per_solved_task; pure tok/s llama-bench suites are rejected",
             )
     _check_git_diff_surfaces(data, cells, shas, rep, release, git_repo=git_repo)
     return _summary(rep, mode, len(cells), allow_diagnostic_fp, plan_only=plan_only)
@@ -1300,7 +1395,7 @@ def _summary(rep: _Report, mode: str, n_cells: int, allow_diagnostic_fp: bool, *
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Fail-closed SandRunes release benchmark rigor gate")
     ap.add_argument("suite_path", help="Path to a sandrunes.rigor_suite.v1 JSON or a legacy ledger JSON")
-    ap.add_argument("--mode", choices=MODES, default="release", help="release (default, 3-arm ABCCBA), pr (3-arm ABCCBA, >=6 pairs), or micro-ablation (ABBA allowed)")
+    ap.add_argument("--mode", choices=MODES, default="release", help="release (default, 3-arm ABCCBA), pr (3-arm ABCCBA, >=10 pairs), or micro-ablation (ABBA allowed)")
     ap.add_argument("--plan-only", action="store_true", help="Pre-run manifest check: enforce structural, arm, schedule, iso-config, task_arena, and git-diff gates while skipping post-run stats")
     ap.add_argument("--allow-diagnostic-fp", action="store_true", help="Allow F16/BF16/F32 weight quants for diagnostic runs")
     ap.add_argument("--git-repo", type=Path, default=None, help="Repository path to mechanically verify git diff prior_release..candidate surface coverage")

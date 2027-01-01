@@ -214,6 +214,7 @@ class TestRunReleaseRigorBench(unittest.TestCase):
         tpairs = {
             arm: {"tg_tps": [(20.0 + (0.5 if arm == "candidate" else 0.0)) + 0.05 * i for i in range(12)],
                   "sec_per_solved_task": [s for s in sec],
+                  "compute_s_per_solved_task": [s * 0.5 for s in sec],
                   "solved_tasks_per_sec": [1.0 / s for s in sec],
                   "tokens_per_solved_task": [(30.0 - (0.5 if arm == "candidate" else 0.0)) + 0.02 * i for i in range(12)]}
             for arm in prod.ARMS
@@ -474,6 +475,38 @@ sys.stderr.write("common_perf_print: total time = 120.0 ms / 1 tokens\\n")
             claimed_changes=[{"id": "rescue", "required_tags": ["cpu_arm"]}],
         )
         self.assertEqual(suite["cells"][0]["comparisons"], [])
+
+    def test_long_16k_ctx_auto_bump_and_multi_task_per_pair(self) -> None:
+        arena_tasks = [
+            {"id": "t_std", "category": "code_trace", "ctx_tier": "standard_4k", "max_tokens": 64, "stop_sequences": [], "prompt": "Q1?", "grader": "exact_int", "expected": 7},
+            {"id": "t_16k", "category": "long_context", "ctx_tier": "long_16k", "max_tokens": 64, "stop_sequences": [], "prompt": "Q2?", "grader": "exact_int", "expected": 9},
+        ]
+        seen_ctx: dict[str, str] = {}
+
+        def comp_fn(argv, cwd, timeout_s):
+            prompt = argv[argv.index("-p") + 1]
+            seen_ctx[prompt] = argv[argv.index("-c") + 1]
+            # Partial solve: t_std passes on all arms, t_16k fails identically on all arms.
+            ans = "7" if prompt == "Q1?" else "wrong"
+            return f"{prompt}\n{ans}\n", "", 2.0
+
+        with mock.patch.object(prod, "external_load_clean", return_value=True), \
+                mock.patch.object(prod, "sample_host_state", return_value=_CLEAN_HOST_STATE), \
+                mock.patch.object(prod, "parse_perf", return_value=(4, 20.0, 0.5)), \
+                mock.patch.object(prod, "run_proc", side_effect=comp_fn):
+            cell = prod.run_task_cell(
+                model=Path("q4.gguf"), bins={arm: Path(arm) for arm in prod.ARMS}, cwd=REPO,
+                arena_tasks=arena_tasks, ctx=4096, n_pairs=2,
+            )
+        self.assertEqual(seen_ctx["Q1?"], "4096")
+        self.assertEqual(seen_ctx["Q2?"], "16384")
+        self.assertEqual(cell["ctx"], 16384)
+        self.assertEqual(cell["usable_ctx_tokens"], 16384)
+        self.assertEqual(cell["baseline_passed"], 1)
+        self.assertEqual(cell["candidate_passed"], 1)
+        self.assertEqual(cell["pilot_parity_exact"], 2)
+        self.assertEqual(len(cell["pairs"]["candidate"]["compute_s_per_solved_task"]), 2)
+        self.assertAlmostEqual(cell["pairs"]["candidate"]["compute_s_per_solved_task"][0], 1.0, places=6)
 
     def test_parse_perf_immediate_eos_inf_rate(self) -> None:
         stderr = (

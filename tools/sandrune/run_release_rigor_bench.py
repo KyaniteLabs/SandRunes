@@ -272,8 +272,16 @@ def load_arena_tasks_file(path: Path) -> tuple[str, str, list[dict[str, Any]]]:
 
 
 def extract_response_text(stdout: str, prompt: str, stop_sequences: list[str] | None = None) -> str:
-    tail = stdout.split(prompt, 1)[1] if prompt in stdout else stdout
+    tail = stdout.split(prompt, 1)[1] if (prompt and prompt in stdout) else stdout
     answer = tail.removesuffix("[end of text]")
+    # Strip closed reasoning blocks before stop-sequence splitting so blank lines
+    # inside <think>...</think> do not truncate the final answer. Leave an unclosed
+    # <think> intact so strict grading fails it.
+    answer = re.sub(r"<think>.*?</think>", "", answer, flags=re.DOTALL)
+    stripped_lead = answer.lstrip()
+    if stripped_lead.startswith("</think>"):
+        stripped_lead = stripped_lead[len("</think>"):].lstrip()
+    answer = stripped_lead
     for seq in stop_sequences or []:
         if seq and seq in answer:
             answer = answer.split(seq, 1)[0]
@@ -281,15 +289,14 @@ def extract_response_text(stdout: str, prompt: str, stop_sequences: list[str] | 
 
 
 def _extract_json_object(text: str) -> dict[str, Any] | None:
-    stripped = text.strip()
-    if stripped.startswith("```"):
-        stripped = re.sub(r"^```(?:json)?\s*|\s*```$", "", stripped, flags=re.IGNORECASE | re.DOTALL).strip()
-    start = stripped.find("{")
-    end = stripped.rfind("}")
-    if start < 0 or end <= start:
-        return None
+    def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("duplicate JSON key")
+        return obj
+
     try:
-        obj = json.loads(stripped[start:end + 1])
+        obj = json.loads(text, object_pairs_hook=unique_object)
     except ValueError:
         return None
     return obj if isinstance(obj, dict) else None
@@ -300,13 +307,15 @@ def grade_arena_task(stdout: str, prompt: str, task_spec: dict[str, Any]) -> boo
     expected = task_spec.get("expected")
     text = extract_response_text(stdout, prompt, task_spec.get("stop_sequences"))
     if grader == "exact_int":
-        m = re.search(r"-?\d+", text)
-        if m is None or isinstance(expected, bool) or not isinstance(expected, (int, str)):
+        if isinstance(expected, bool) or not isinstance(expected, (int, str)):
             return False
-        return m.group(0) == str(int(expected))
+        try:
+            exp_int = str(int(expected))
+        except ValueError:
+            return False
+        return re.fullmatch(r"-?[0-9]+", text) is not None and text == exp_int
     if grader == "exact_token":
-        tok = text.split()[0].strip(".,:;\"'`") if text.split() else ""
-        return text == str(expected).strip() or tok == str(expected).strip()
+        return isinstance(expected, str) and text == expected.strip()
     if grader == "json_schema_match":
         if not isinstance(expected, dict):
             return False
@@ -314,25 +323,21 @@ def grade_arena_task(stdout: str, prompt: str, task_spec: dict[str, Any]) -> boo
         if obj is None:
             return False
         req_keys = expected.get("required_keys") or []
-        if not all(k in obj for k in req_keys):
-            return False
         exact_vals = expected.get("exact_values") or {}
-        for k, v in exact_vals.items():
-            if k not in obj:
-                return False
-            if type(v) is bool or type(obj[k]) is bool:
-                if type(obj[k]) is not type(v) or obj[k] != v:
-                    return False
-            elif obj[k] != v:
-                return False
-        return True
+        if set(obj) != set(req_keys) | set(exact_vals):
+            return False
+        # Python equates True with 1 and 1.0 with 1, including inside nested lists.
+        return all(
+            json.dumps(obj[k], sort_keys=True) == json.dumps(v, sort_keys=True)
+            for k, v in exact_vals.items()
+        )
     if grader == "regex_group":
         if not isinstance(expected, dict):
             return False
         pattern = str(expected.get("pattern") or "")
         grp = int(expected.get("group", 1))
         val = str(expected.get("value") or "")
-        m = re.search(pattern, text)
+        m = re.fullmatch(pattern, text)
         if m is None:
             return False
         try:
@@ -498,10 +503,12 @@ def summarize_task_pair(runs: list[dict[str, Any]]) -> dict[str, float]:
         raise ValueError("Arm solved zero of two cold runs on a task pair; refusing to fabricate positive metrics")
     # Failed attempts and process startup still cost time and tokens.
     mean_sec = sum(r["wall_s"] for r in runs) / len(solved)
+    mean_compute = sum(r["compute_s"] for r in runs) / len(solved)
     mean_tok = sum(r["out_tokens"] for r in runs) / len(solved)
     mean_tps = statistics.median(r["gen_tps"] for r in runs)
     return {
         "sec_per_solved_task": mean_sec,
+        "compute_s_per_solved_task": mean_compute,
         "solved_tasks_per_sec": 1.0 / mean_sec,
         "tokens_per_solved_task": mean_tok,
         "tg_tps": mean_tps,
@@ -576,8 +583,11 @@ def build_suite(
 
     tspec = task_cell_spec
     tmetric_names = [
-        ("tg_tps", True), ("sec_per_solved_task", False),
-        ("solved_tasks_per_sec", True), ("tokens_per_solved_task", False),
+        ("tg_tps", True),
+        ("sec_per_solved_task", False),
+        ("compute_s_per_solved_task", False),
+        ("solved_tasks_per_sec", True),
+        ("tokens_per_solved_task", False),
     ]
     t_arm_meta = tspec.get("arm_meta") or {}
     t_arms_entry = {
@@ -829,7 +839,10 @@ def run_task_cell(
     max_pilot_retries: int = 2,
     platform_name: str = "apple_m1",
     ctx: int = 4096,
+    n_pairs: int | None = None,
 ) -> dict[str, Any]:
+    if n_pairs is not None and (not isinstance(n_pairs, int) or isinstance(n_pairs, bool) or n_pairs < 1):
+        raise ValueError(f"n_pairs must be a positive int or None, got {n_pairs!r}")
     use_arena = arena_tasks is not None
     if use_arena:
         work_items: list[dict[str, Any]] = list(arena_tasks or [])
@@ -844,11 +857,17 @@ def run_task_cell(
             for i, (p, e) in enumerate(raw_pairs, 1)
         ]
 
+    has_long_16k = any(item.get("ctx_tier") == "long_16k" for item in work_items)
+    effective_ctx = max(ctx, 16384) if has_long_16k else ctx
+
+    def _ctx_for(item: dict[str, Any]) -> int:
+        return max(ctx, 16384) if item.get("ctx_tier") == "long_16k" else ctx
+
     def _flags_for(item: dict[str, Any]) -> list[str]:
         if not use_arena:
             return ["-m", str(model), *task_rest_flags(ngl)]
         flags = [
-            "-m", str(model), "-ngl", str(ngl), "-fa", "1", "-c", str(ctx),
+            "-m", str(model), "-ngl", str(ngl), "-fa", "1", "-c", str(_ctx_for(item)),
             "-n", str(item["max_tokens"]), "--temp", "0", "--seed", "1234", "-no-cnv",
         ]
         for seq in item.get("stop_sequences") or []:
@@ -862,64 +881,88 @@ def run_task_cell(
         return grade_arena_task(stdout, item["prompt"], item)
 
     rest = task_rest_flags(ngl)
+    pilot_passed_by_arm: dict[str, int] = {arm: 0 for arm in ARMS}
+    pilot_resp_by_task: dict[str, dict[str, str]] = {}
     for item in work_items:
         base_tail = _flags_for(item)
+        pilot_resp_by_task[item["id"]] = {}
         for arm in ARMS:
             last_tail = ""
             passed_pilot = False
+            resp_sha = ""
             for _attempt in range(max(1, max_pilot_retries)):
                 out, err, _wall = run_proc([str(bins[arm] / "llama-completion"), *base_tail, "-p", item["prompt"]], cwd, timeout_s=300)
                 parse_perf(err, allow_zero_eval=quality_delta)
                 last_tail = out[-120:]
+                resp_sha = sha256_text(extract_response_text(out, item["prompt"], item.get("stop_sequences")))
                 if _grade(out, item):
                     passed_pilot = True
                     break
-            if not passed_pilot and not quality_delta:
+            pilot_resp_by_task[item["id"]][arm] = resp_sha
+            if passed_pilot:
+                pilot_passed_by_arm[arm] += 1
+            elif not quality_delta and n_pairs is None:
                 raise RuntimeError(
                     f"Untimed symmetric pilot failed on {arm} for task {item['id']} ({item['expected']}): tail={last_tail!r}"
                 )
+    if not quality_delta and n_pairs is not None:
+        zero_arms = [arm for arm in ARMS if pilot_passed_by_arm[arm] == 0]
+        if zero_arms:
+            raise RuntimeError(f"Untimed symmetric pilot solved 0/{len(work_items)} tasks on arm(s): {zero_arms}")
+    pilot_parity_exact = sum(
+        1 for shas in pilot_resp_by_task.values() if len(set(shas.values())) == 1
+    )
 
     backend = "Metal" if ngl > 0 else "CPU"
     cell_id = f"{platform_name}_{backend.lower()}_task_arena"
-    pairs: dict[str, dict[str, list[float]]] = {arm: {m: [] for m in ("tg_tps", "sec_per_solved_task", "solved_tasks_per_sec", "tokens_per_solved_task")} for arm in ARMS}
+    eff_metric_names = ("tg_tps", "sec_per_solved_task", "compute_s_per_solved_task", "solved_tasks_per_sec", "tokens_per_solved_task")
+    pairs: dict[str, dict[str, list[float]]] = {arm: {m: [] for m in eff_metric_names} for arm in ARMS}
     clean = True
     raw_tasks: list[dict[str, Any]] = []
     pass_counts = {arm: 0 for arm in ARMS}
-    for pair_idx, item in enumerate(work_items):
-        base_tail = _flags_for(item)
+    pair_schedule = (
+        [(pair_idx, list(work_items)) for pair_idx in range(n_pairs)]
+        if n_pairs is not None
+        else [(pair_idx, [item]) for pair_idx, item in enumerate(work_items)]
+    )
+    ok_by_arm_task: dict[tuple[str, str], list[bool]] = {}
+    for pair_idx, pair_items in pair_schedule:
         runs_by_arm: dict[str, list[dict[str, Any]]] = {arm: [] for arm in ARMS}
-        for arm in ABCCBA:
-            out, err, wall, obs_clean, host_samples = _run_proc_with_mid_sampling(
-                [str(bins[arm] / "llama-completion"), *base_tail, "-p", item["prompt"]], cwd, timeout_s=300
-            )
-            if not obs_clean:
-                clean = False
-            ntok, gen_tps, compute_s = parse_perf(err, allow_zero_eval=quality_delta)
-            load_s = max(0.0, wall - compute_s)
-            resp_text = extract_response_text(out, item["prompt"], item.get("stop_sequences"))
-            ok = _grade(out, item)
-            rec: dict[str, Any] = {
-                "ok": ok,
-                "wall_s": wall,
-                "compute_s": compute_s,
-                "load_s": load_s,
-                "out_tokens": ntok,
-                "gen_tps": gen_tps,
-                "output_sha256": sha256_text(resp_text),
-                "host_samples": host_samples,
-            }
-            if use_arena:
-                rec["task_id"] = item["id"]
-            runs_by_arm[arm].append(rec)
-            task_obs = {"pair": pair_idx, "arm": arm, **rec}
-            raw_tasks.append(task_obs)
-            if runs_log is not None:
-                append_jsonl(runs_log, {
-                    "ts_utc": datetime.now(timezone.utc).isoformat(),
-                    "cell_id": cell_id,
-                    "host_clean": obs_clean,
-                    **task_obs,
-                })
+        for item in pair_items:
+            base_tail = _flags_for(item)
+            for arm in ABCCBA:
+                out, err, wall, obs_clean, host_samples = _run_proc_with_mid_sampling(
+                    [str(bins[arm] / "llama-completion"), *base_tail, "-p", item["prompt"]], cwd, timeout_s=300
+                )
+                if not obs_clean:
+                    clean = False
+                ntok, gen_tps, compute_s = parse_perf(err, allow_zero_eval=quality_delta)
+                load_s = max(0.0, wall - compute_s)
+                resp_text = extract_response_text(out, item["prompt"], item.get("stop_sequences"))
+                ok = _grade(out, item)
+                rec: dict[str, Any] = {
+                    "ok": ok,
+                    "wall_s": wall,
+                    "compute_s": compute_s,
+                    "load_s": load_s,
+                    "out_tokens": ntok,
+                    "gen_tps": gen_tps,
+                    "output_sha256": sha256_text(resp_text),
+                    "host_samples": host_samples,
+                }
+                if use_arena or n_pairs is not None:
+                    rec["task_id"] = item["id"]
+                ok_by_arm_task.setdefault((arm, item["id"]), []).append(ok)
+                runs_by_arm[arm].append(rec)
+                task_obs = {"pair": pair_idx, "arm": arm, **rec}
+                raw_tasks.append(task_obs)
+                if runs_log is not None:
+                    append_jsonl(runs_log, {
+                        "ts_utc": datetime.now(timezone.utc).isoformat(),
+                        "cell_id": cell_id,
+                        "host_clean": obs_clean,
+                        **task_obs,
+                    })
         for arm in ARMS:
             if quality_delta and not any(r["ok"] for r in runs_by_arm[arm]):
                 pos_tps = [r["gen_tps"] for r in runs_by_arm[arm] if r["gen_tps"] > 0.0]
@@ -929,16 +972,20 @@ def run_task_cell(
             summary = summarize_task_pair(runs_by_arm[arm])
             for m, v in summary.items():
                 pairs[arm][m].append(v)
-            if all(r["ok"] for r in runs_by_arm[arm]):
-                pass_counts[arm] += 1
+    for arm in ARMS:
+        pass_counts[arm] = sum(
+            1 for item in work_items
+            if ok_by_arm_task.get((arm, item["id"])) and all(ok_by_arm_task[(arm, item["id"])])
+        )
     tail_with_model = ["-m", f"models/{model.name}", *rest]
     stratum = "correctness_rescue" if (pass_counts["prior_release"] == 0 and pass_counts["candidate"] > 0) else "iso_passing_speedup"
     result: dict[str, Any] = {
         "cell_id": cell_id, "platform": platform_name, "backend": backend,
-        "ctx": ctx, "usable_ctx_tokens": ctx, "n_tasks": len(work_items),
+        "ctx": effective_ctx, "usable_ctx_tokens": effective_ctx, "n_tasks": len(work_items),
         "baseline_passed": pass_counts["prior_release"], "candidate_passed": pass_counts["candidate"],
         "stratum": stratum,
         "quality_delta": bool(quality_delta),
+        "pilot_parity_exact": pilot_parity_exact,
         "exercised_tags": (["metal"] if ngl > 0 else ["cpu_arm"]) + ["task_arena"], "host_unconfounded": clean,
         "pairs": pairs, "raw_tasks": raw_tasks,
         "task_prompts": [item["prompt"] for item in work_items],
