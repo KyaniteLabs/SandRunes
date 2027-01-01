@@ -117,7 +117,7 @@ def _make_plan_from_suite(suite: dict) -> dict:
         if cell["kind"] == "task_arena":
             pcell["n_tasks"] = cell["n_tasks"]
             pcell["usable_ctx_tokens"] = cell["usable_ctx_tokens"]
-            pcell["planned_metrics"] = ["sec_per_solved_task", "solved_tasks_per_sec", "tokens_per_solved_task"]
+            pcell["planned_metrics"] = ["sec_per_solved_task", "compute_s_per_solved_task", "solved_tasks_per_sec", "tokens_per_solved_task"]
         plan["cells"].append(pcell)
     return plan
 
@@ -274,7 +274,7 @@ class TestReleasePreflight(unittest.TestCase):
         task.update(baseline_passed=0, candidate_passed=4, stratum="correctness_rescue")
         task["comparisons"] = [c for c in task["comparisons"] if c["metric"] == "tg_tps"]
         for arm in ("upstream_stock", "prior_release", "candidate"):
-            for eff in ("sec_per_solved_task", "solved_tasks_per_sec", "tokens_per_solved_task"):
+            for eff in ("sec_per_solved_task", "compute_s_per_solved_task", "solved_tasks_per_sec", "tokens_per_solved_task"):
                 task["pairs"][arm].pop(eff, None)
         _add_fixture_evidence(task, cell_index=2)
         self.assertEqual(errors(data), [])

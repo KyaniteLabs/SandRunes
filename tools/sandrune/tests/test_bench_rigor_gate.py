@@ -95,6 +95,7 @@ def _base_cell(cell_id: str, *, kind: str, task: str, platform: str, backend: st
         "cold_launch_r1": True,
         "schedule": "ABCCBA",
         "exercised_tags": tags,
+        "host_unconfounded": True,
     }
 
 
@@ -144,18 +145,21 @@ def _make_task_cell(
         "upstream_stock": {
             "tg_tps": up_tps,
             "sec_per_solved_task": up_sec,
+            "compute_s_per_solved_task": [s * 0.5 for s in up_sec],
             "solved_tasks_per_sec": up_rate,
             "tokens_per_solved_task": up_tok,
         },
         "prior_release": {
             "tg_tps": prior_tps,
             "sec_per_solved_task": prior_sec,
+            "compute_s_per_solved_task": [s * 0.5 for s in prior_sec],
             "solved_tasks_per_sec": prior_rate,
             "tokens_per_solved_task": prior_tok,
         },
         "candidate": {
             "tg_tps": [u * 1.08 for u in up_tps],
             "sec_per_solved_task": cand_sec,
+            "compute_s_per_solved_task": [s * 0.5 for s in cand_sec],
             "solved_tasks_per_sec": cand_rate,
             "tokens_per_solved_task": [u * r for u, r in zip(up_tok, alternating)],
         },
@@ -165,6 +169,8 @@ def _make_task_cell(
         _comparison("prior_release", "tg_tps"),
         _comparison("upstream_stock", "sec_per_solved_task", higher_is_better=False),
         _comparison("prior_release", "sec_per_solved_task", higher_is_better=False),
+        _comparison("upstream_stock", "compute_s_per_solved_task", higher_is_better=False),
+        _comparison("prior_release", "compute_s_per_solved_task", higher_is_better=False),
         _comparison("upstream_stock", "solved_tasks_per_sec", higher_is_better=True),
         _comparison("prior_release", "solved_tasks_per_sec", higher_is_better=True),
         _comparison("upstream_stock", "tokens_per_solved_task", higher_is_better=False),
@@ -470,6 +476,43 @@ class TestBenchRigorGate(unittest.TestCase):
         res = brg.validate_suite(s)
         self.assertTrue(res["ok"], res["errors"])
 
+    def _make_pr_task_cell(self, n_pairs: int) -> dict:
+        import hashlib
+        arena_path = Path(__file__).resolve().parents[3] / "docs/sandrune/evals/sandrunes_arena_v1.json"
+        arena_bytes = arena_path.read_bytes()
+        arena_ids = [t["id"] for t in json.loads(arena_bytes)["tasks"]]
+        task = _make_task_cell()
+        task["n_pairs"] = n_pairs
+        task["n_tasks"] = n_pairs * 2
+        task["baseline_passed"] = n_pairs * 2
+        task["candidate_passed"] = n_pairs * 2
+        task["quality_delta"] = False
+        task["task_suite_sha256"] = hashlib.sha256(arena_bytes).hexdigest()
+        for arm in ALL_ARMS:
+            ap = task["pairs"][arm]
+            for k in list(ap):
+                ap[k] = ap[k][:n_pairs]
+            ap["tokens_per_solved_task"] = [float(int(round(v))) for v in ap["tokens_per_solved_task"]]
+            task["roofline"][arm] = _roofline(ap["tg_tps"])
+        raw = []
+        for arm in ALL_ARMS:
+            ap = task["pairs"][arm]
+            for p in range(n_pairs):
+                sec = float(ap["sec_per_solved_task"][p])
+                cs = float(ap["compute_s_per_solved_task"][p])
+                tok = int(ap["tokens_per_solved_task"][p])
+                tps = float(ap["tg_tps"][p])
+                for offset in (0, 1):
+                    tid = arena_ids[p * 2 + offset]
+                    for _attempt in range(2):
+                        raw.append({
+                            "arm": arm, "pair": p, "task_id": tid, "ok": True,
+                            "wall_s": sec, "compute_s": cs, "out_tokens": tok, "gen_tps": tps,
+                            "output_sha256": "a" * 64,
+                        })
+        task["raw_task_observations"] = raw
+        return task
+
     def test_pr_mode_requires_10_pairs_and_blocks_6(self) -> None:
         self.assertEqual(brg.MIN_PAIRS_PR, 10)
         s = _make_clean_suite()
@@ -478,7 +521,8 @@ class TestBenchRigorGate(unittest.TestCase):
         for arm in ALL_ARMS:
             cell["pairs"][arm]["tg64_tps"] = cell["pairs"][arm]["tg64_tps"][:6]
             cell["roofline"][arm] = _roofline(cell["pairs"][arm]["tg64_tps"])
-        s["cells"] = [cell]
+        s["cells"] = [cell, self._make_pr_task_cell(6)]
+        s["claimed_changes"] = [{"id": "PR-504", "required_tags": ["vulkan", "honeykrisp"]}]
         _finalize_with_stat_bench(s)
         res = brg.validate_suite(s, mode="pr")
         self.assertFalse(res["ok"])
@@ -490,11 +534,34 @@ class TestBenchRigorGate(unittest.TestCase):
         for arm in ALL_ARMS:
             c10["pairs"][arm]["tg64_tps"] = c10["pairs"][arm]["tg64_tps"][:10]
             c10["roofline"][arm] = _roofline(c10["pairs"][arm]["tg64_tps"])
-        s10["cells"] = [c10]
+        s10["cells"] = [c10, self._make_pr_task_cell(10)]
         s10["claimed_changes"] = [{"id": "PR-504", "required_tags": ["vulkan", "honeykrisp"]}]
         _finalize_with_stat_bench(s10)
         res10 = brg.validate_suite(s10, mode="pr")
         self.assertTrue(res10["ok"], res10["errors"])
+
+        # PR mode rejects suites without task_arena, summary-only arenas, bad suite SHA, invented task_id, and imbalanced pairs.
+        no_arena = copy.deepcopy(s10)
+        no_arena["cells"] = [c10]
+        _finalize_with_stat_bench(no_arena)
+        self._assert_fails(no_arena, "MISSING_TASK_ARENA_CELLS", mode="pr")
+
+        summary_only = copy.deepcopy(s10)
+        summary_only["cells"][1].pop("raw_task_observations", None)
+        self._assert_fails(summary_only, "TASK_ARENA_CONTRACT", mode="pr")
+
+        bad_sha = copy.deepcopy(s10)
+        bad_sha["cells"][1]["task_suite_sha256"] = "0" * 64
+        self._assert_fails(bad_sha, "TASK_ARENA_CONTRACT", mode="pr")
+
+        bad_tid = copy.deepcopy(s10)
+        bad_tid["cells"][1]["raw_task_observations"][0]["task_id"] = "invented_99"
+        self._assert_fails(bad_tid, "TASK_ARENA_CONTRACT", mode="pr")
+
+        imbalanced = copy.deepcopy(s10)
+        cand_p0 = [r for r in imbalanced["cells"][1]["raw_task_observations"] if r["arm"] == "candidate" and r["pair"] == 0]
+        cand_p0[0]["task_id"] = cand_p0[2]["task_id"]
+        self._assert_fails(imbalanced, "TASK_ARENA_CONTRACT", mode="pr")
 
     def test_decoupled_pairs_tasks_latency_and_quality_delta_sha(self) -> None:
         s = _make_clean_suite()
@@ -534,6 +601,16 @@ class TestBenchRigorGate(unittest.TestCase):
             if rec["arm"] == "candidate" and rec["pair"] == 0:
                 rec["output_sha256"] = "b" * 64
         self.assertTrue(any("output_sha256 mismatch" in m for _, m in brg.validate_raw_task_observations(sha_mismatch, require_present=True)))
+
+        # Swapped lossless SHAs ([A, B] vs [B, A]) must fail single-digest parity.
+        sha_swapped = copy.deepcopy(tcell)
+        seen_p0: dict[str, int] = {}
+        for rec in sha_swapped["raw_task_observations"]:
+            if rec["pair"] == 0 and rec["task_id"] == "t_00" and rec["arm"] in ("prior_release", "candidate"):
+                idx = seen_p0.get(rec["arm"], 0)
+                seen_p0[rec["arm"]] = idx + 1
+                rec["output_sha256"] = ("a" if (idx == 0) == (rec["arm"] == "prior_release") else "b") * 64
+        self.assertTrue(any("output_sha256 mismatch" in m for _, m in brg.validate_raw_task_observations(sha_swapped, require_present=True)))
 
         sha_mismatch["quality_delta"] = True
         self.assertFalse(any("output_sha256 mismatch" in m for _, m in brg.validate_raw_task_observations(sha_mismatch, require_present=True)))
@@ -732,7 +809,7 @@ class TestBenchRigorGate(unittest.TestCase):
         overclaims = [v for v in res["violations"] if v["code"] == "STAT_OVERCLAIM"]
         self.assertEqual(
             {v["scope"] for v in overclaims},
-            {f"{TASK_CELL}#c{i} (tokens_per_solved_task vs {arm})" for i, arm in ((6, "upstream_stock"), (7, "prior_release"))},
+            {f"{TASK_CELL}#c{i} (tokens_per_solved_task vs {arm})" for i, arm in ((8, "upstream_stock"), (9, "prior_release"))},
         )
         for scope in {v["scope"] for v in overclaims}:
             messages = [v["message"] for v in overclaims if v["scope"] == scope]
@@ -1200,6 +1277,37 @@ class TestBenchRigorGate(unittest.TestCase):
         bad_tp = copy.deepcopy(s)
         _cell(bad_tp, TG_CELL)["raw_pair_observations"][0]["rows"][0]["avg_ts"] += 5.0
         self._assert_fails(bad_tp, "STAT_MISMATCH_OR_OVERCLAIM", mode="release")
+
+        # Tampered compute_s_per_solved_task fails STAT_MISMATCH_OR_OVERCLAIM.
+        bad_cs = copy.deepcopy(s)
+        _cell(bad_cs, TASK_CELL)["pairs"]["candidate"]["compute_s_per_solved_task"][0] += 5.0
+        self._assert_fails(bad_cs, "STAT_MISMATCH_OR_OVERCLAIM", mode="release")
+
+        # Confounded host flag and dirty host_samples both fail CONFOUNDED_HOST.
+        bad_host = copy.deepcopy(s)
+        _cell(bad_host, TG_CELL)["host_unconfounded"] = False
+        self._assert_fails(bad_host, "CONFOUNDED_HOST", mode="release")
+
+        dirty_sample = copy.deepcopy(s)
+        _cell(dirty_sample, TASK_CELL)["raw_task_observations"][0]["host_samples"] = [
+            {"phase": "mid", "clean": False, "load_ratio": 2.4, "ac_online": False}
+        ]
+        self._assert_fails(dirty_sample, "CONFOUNDED_HOST", mode="release")
+
+        # Significant compute_s_per_solved_task regression fires COMPUTE_LATENCY_REGRESSION even with INCONCLUSIVE label.
+        reg = copy.deepcopy(s)
+        rcell = _cell(reg, TASK_CELL)
+        rcell["pairs"]["candidate"]["compute_s_per_solved_task"] = [
+            v * 1.25 for v in rcell["pairs"]["prior_release"]["compute_s_per_solved_task"]
+        ]
+        for rec in rcell["raw_task_observations"]:
+            if rec["arm"] == "candidate":
+                rec["compute_s"] = rcell["pairs"]["candidate"]["compute_s_per_solved_task"][rec["pair"]]
+        _finalize(reg)
+        for comp in rcell["comparisons"]:
+            if comp["baseline_arm"] == "prior_release" and comp["metric"] == "compute_s_per_solved_task":
+                comp["verdict"] = "INCONCLUSIVE"
+        self._assert_fails(reg, "COMPUTE_LATENCY_REGRESSION", mode="release")
 
 
 class TestBenchRigorGateHelpers(unittest.TestCase):

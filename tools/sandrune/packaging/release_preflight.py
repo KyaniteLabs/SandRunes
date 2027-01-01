@@ -177,6 +177,7 @@ def _publication_errors(
     observed = []
     expected_eff_dir = {
         "sec_per_solved_task": False,
+        "compute_s_per_solved_task": False,
         "solved_tasks_per_sec": True,
         "tokens_per_solved_task": False,
     }
