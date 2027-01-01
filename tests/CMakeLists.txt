@@ -397,6 +397,41 @@ endif()
 
 llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
 
+if (TARGET ggml-ane AND GGML_CPU)
+    llama_build(test-ane.cpp LINK ggml)
+    add_library(ane-libane-stub MODULE ane-libane-stub.c)
+    add_dependencies(test-ane ane-libane-stub)
+    set(ane_program_key "MUL_MAT-3x2x1x1-3x2x1x1")
+    set(ane_fixture "${CMAKE_CURRENT_BINARY_DIR}/ane-fixture")
+    foreach(dir IN ITEMS "${ane_fixture}" "${ane_fixture}-bad")
+        file(GENERATE OUTPUT "${dir}/${ane_program_key}.program" CONTENT "test fixture (not an ANE program)\n")
+    endforeach()
+    file(GENERATE OUTPUT "${ane_fixture}/${ane_program_key}.layout" CONTENT "8 10 8\n")
+    file(GENERATE OUTPUT "${ane_fixture}-bad/${ane_program_key}.layout" CONTENT "8 10 2\n")
+    file(GENERATE OUTPUT "${ane_fixture}-baked/${ane_program_key}-w-test.weight.program" CONTENT "baked test fixture\n")
+    file(GENERATE OUTPUT "${ane_fixture}-baked/${ane_program_key}-w-test.weight.layout" CONTENT "0 10 8 1\n")
+
+    llama_test(test-ane NAME ane-mock LABEL backend ARGS mock)
+    llama_test(test-ane NAME ane-disabled LABEL backend ARGS absent)
+    llama_test(test-ane NAME ane-no-library LABEL backend ARGS absent)
+    llama_test(test-ane NAME ane-shim LABEL backend ARGS shim)
+    llama_test(test-ane NAME ane-bad-layout LABEL backend ARGS bad-layout)
+    llama_test(test-ane NAME ane-exec-error LABEL backend ARGS shim-fail)
+    llama_test(test-ane NAME ane-baked LABEL backend ARGS baked)
+    set_tests_properties(ane-mock PROPERTIES ENVIRONMENT "GGML_ANE_MOCK=1")
+    set_tests_properties(ane-disabled PROPERTIES ENVIRONMENT
+        "GGML_ANE_MOCK=0;GGML_ANE_LIBRARY=;GGML_ANE_PROGRAM_DIR=")
+    set_tests_properties(ane-no-library PROPERTIES ENVIRONMENT
+        "GGML_ANE_MOCK=0;GGML_ANE_LIBRARY=${ane_fixture}/missing.so;GGML_ANE_PROGRAM_DIR=${ane_fixture}")
+    set_tests_properties(ane-shim ane-exec-error PROPERTIES ENVIRONMENT
+        "GGML_ANE_MOCK=0;GGML_ANE_LIBRARY=$<TARGET_FILE:ane-libane-stub>;GGML_ANE_PROGRAM_DIR=${ane_fixture};GGML_ANE_TEST_EXEC_FAIL=")
+    set_property(TEST ane-exec-error APPEND PROPERTY ENVIRONMENT "GGML_ANE_TEST_EXEC_FAIL=1")
+    set_tests_properties(ane-bad-layout PROPERTIES ENVIRONMENT
+        "GGML_ANE_MOCK=0;GGML_ANE_LIBRARY=$<TARGET_FILE:ane-libane-stub>;GGML_ANE_PROGRAM_DIR=${ane_fixture}-bad")
+    set_tests_properties(ane-baked PROPERTIES ENVIRONMENT
+        "GGML_ANE_MOCK=0;GGML_ANE_LIBRARY=$<TARGET_FILE:ane-libane-stub>;GGML_ANE_PROGRAM_DIR=${ane_fixture}-baked;GGML_ANE_TEST_EXEC_FAIL=")
+endif()
+
 if (GGML_VULKAN)
     llama_build_and_test(test-vk-soa-integrity.cpp LABEL "behavior backend" LINK ggml)
     llama_build_and_test(test-vk-fusion.cpp        LABEL "behavior backend" LINK ggml)
