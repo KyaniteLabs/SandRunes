@@ -15599,8 +15599,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_prec_src1_f32(type_a,  64,  32, 256, {2, 3}, {2, 1}));
     }
 
-    // small values: guard non-MMA MMQ FP32 scale products against FP16 dm*ds underflow
-    for (ggml_type type_a : {GGML_TYPE_Q4_1, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
+    // small values: guard MMQ and MMVQ FP32 scale products against FP16 dm*ds underflow
+    for (ggml_type type_a : {GGML_TYPE_Q4_1, GGML_TYPE_Q5_1, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
         for (int64_t n : {1, 32, 512}) {
             test_cases.emplace_back(new test_mul_mat_small_values(type_a, 64, n, 256));
         }
