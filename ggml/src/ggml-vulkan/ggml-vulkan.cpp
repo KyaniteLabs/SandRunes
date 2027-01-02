@@ -5418,6 +5418,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 vk_matmul_pipeline_pair pair{};
                 pair.align = tc.align;
                 pair.narrow_n_max = tc.narrow_n_max;
+                if (tc.warptile.size() > WARP_SIZE_IDX && tc.warptile[WARP_SIZE_IDX] != 0) {
+                    pair.subgroup_count = tc.warptile[0] / tc.warptile[WARP_SIZE_IDX];
+                }
                 if (!key.stream_k) {
                     pair.unaligned = std::make_shared<vk_pipeline_struct>();
                 }
@@ -13225,7 +13228,15 @@ void deferred_memset(void * dst, uint32_t val, size_t size, std::vector<vk_stagi
     }
 }
 
-static uint32_t ggml_vk_guess_split_k(ggml_backend_vk_context * ctx, uint32_t m, uint32_t n, uint32_t k, bool disable_split_k, const vk_pipeline& pipeline, bool narrow_n, ggml_type src0_type = GGML_TYPE_COUNT) {
+// Intel prefers more workgroups in flight
+static uint32_t ggml_vk_core_count_multiplier(const vk_device& device) {
+    if (device->vendor_id != VK_VENDOR_ID_INTEL) {
+        return 1;
+    }
+    return device->architecture == INTEL_XE2 ? 4 : 2;
+}
+
+static uint32_t ggml_vk_guess_split_k(ggml_backend_vk_context * ctx, uint32_t m, uint32_t n, uint32_t k, bool disable_split_k, const vk_pipeline& pipeline, uint32_t subgroup_count, bool narrow_n, ggml_type src0_type = GGML_TYPE_COUNT) {
     VK_LOG_DEBUG("ggml_vk_guess_split_k(" << m << ", " << n << ", " << k << ", " << disable_split_k << ")");
 
     if (disable_split_k) {
@@ -13267,10 +13278,16 @@ static uint32_t ggml_vk_guess_split_k(ggml_backend_vk_context * ctx, uint32_t m,
         uint32_t m_tiles = CEIL_DIV(m, pipeline->wg_denoms[0]);
         uint32_t n_tiles = CEIL_DIV(n, pipeline->wg_denoms[1]);
 
+        uint32_t core_count = ctx->device->shader_core_count;
+        if (ctx->device->vendor_id == VK_VENDOR_ID_INTEL && ctx->device->coopmat_support && subgroup_count != 0) {
+            // The multiplier is for workgroups with 16 subgroups
+            core_count *= std::max(1u, ggml_vk_core_count_multiplier(ctx->device) * 16 / subgroup_count);
+        }
+
         if (k >= 2048) {
-            if (m_tiles * n_tiles <= ctx->device->shader_core_count / 2) {
-                split_k = ctx->device->shader_core_count / (m_tiles * n_tiles);
-            } else if (m_tiles * n_tiles <= ctx->device->shader_core_count * 2 / 3) {
+            if (m_tiles * n_tiles <= core_count / 2) {
+                split_k = core_count / (m_tiles * n_tiles);
+            } else if (m_tiles * n_tiles <= core_count * 2 / 3) {
                 split_k = 3;
             } else if ((ctx->device->architecture == AMD_RDNA3 || ctx->device->architecture == AMD_RDNA4) &&
                        m_tiles * n_tiles > ctx->device->shader_core_count &&
@@ -13594,7 +13611,7 @@ static vk_pipeline ggml_vk_guess_matmul_pipeline_map(ggml_backend_vk_context * c
     return (aligned && configs[idx].aligned) ? configs[idx].aligned : configs[idx].unaligned;
 }
 
-static uint32_t ggml_vk_guess_matmul_pipeline_align_map(ggml_backend_vk_context * ctx,
+static const vk_matmul_pipeline_pair & ggml_vk_guess_matmul_pipeline_pair(ggml_backend_vk_context * ctx,
         const std::vector<vk_matmul_pipeline_pair>& configs,
         uint32_t m, uint32_t n, bool mul_mat_id, uint32_t k = 0,
         ggml_type src0_type = GGML_TYPE_COUNT,
@@ -13605,7 +13622,7 @@ static uint32_t ggml_vk_guess_matmul_pipeline_align_map(ggml_backend_vk_context 
         uint32_t rows_per_expert = 0) {
     const uint32_t idx = ggml_vk_select_matmul_cfg_idx(
         ctx, configs, m, n, mul_mat_id, k, src0_type, b_type, f16acc, count_stats, raw_n, rows_per_expert);
-    return configs[idx].align;
+    return configs[idx];
 }
 
 static uint64_t ggml_vk_mul_mat_id_max_tiles(uint64_t n_experts, uint64_t n_rows, uint32_t bn) {
@@ -14263,7 +14280,8 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     }
 
     const bool mmp_f16acc = ggml_vk_get_mul_mat_mat_f16acc(ctx, mmp_type_a, mmp_type_b, ggml_prec_get_acc(dst));
-    const uint32_t kpad = quantize_y ? 0 : ggml_vk_align_size(ne10, ggml_vk_guess_matmul_pipeline_align_map(ctx, *mmp_map, ne01, ne11, false, ne10, mmp_type_a, mmp_type_b, mmp_f16acc, false));
+    const vk_matmul_pipeline_pair & mmp_pair = ggml_vk_guess_matmul_pipeline_pair(ctx, *mmp_map, ne01, ne11, false, ne10, mmp_type_a, mmp_type_b, mmp_f16acc, false);
+    const uint32_t kpad = quantize_y ? 0 : ggml_vk_align_size(ne10, mmp_pair.align);
     const bool batch_aligned_a = qx_needs_dequant || (ne02 * ne03 <= 1) || (ggml_vk_batch_stride(src0) % 8) == 0;
     const bool batch_aligned_b = qy_needs_dequant || (ne12 * ne13 <= 1) || (ggml_vk_batch_stride(src1) % 8) == 0;
     const bool aligned = !quantize_y && ne10 == kpad && ne01 > 8 && ne11 > 8 && batch_aligned_a && batch_aligned_b;
@@ -14276,7 +14294,7 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     vk_pipeline pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, *mmp_map, ne01, ne11, aligned, false, ne10, mmp_type_a, mmp_type_b, mmp_f16acc, true);
 
     const bool narrow_n = mmp_map->back().narrow_n_max != 0 && ne11 <= mmp_map->back().narrow_n_max;
-    uint32_t split_k = ggml_vk_guess_split_k(ctx, ne01, ne11, ne10, disable_split_k, pipeline, narrow_n, src0->type);
+    uint32_t split_k = ggml_vk_guess_split_k(ctx, ne01, ne11, ne10, disable_split_k, pipeline, mmp_pair.subgroup_count, narrow_n, src0->type);
     const uint64_t d_ne_for_sk = ggml_nelements(dst);
     const uint64_t d_sz_for_sk = sizeof(float) * d_ne_for_sk;
     const bool can_split_k = !disable_split_k &&
@@ -16452,7 +16470,7 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
             mmp_f16acc, true, false);
     }
     const uint32_t rows_per_expert = n_as > 0 ? uint32_t(CEIL_DIV(nei0 * nei1, n_as)) : 0u;
-    const uint32_t kpad = quantize_y ? 0 : ggml_vk_align_size(ne10, ggml_vk_guess_matmul_pipeline_align_map(ctx, *mmp_map, ne01, tile_n_eff, true, (uint32_t)ne10, mmp_type_a, y_kernel_type, mmp_f16acc, false, (uint32_t)nei1, rows_per_expert));
+    const uint32_t kpad = quantize_y ? 0 : ggml_vk_align_size(ne10, ggml_vk_guess_matmul_pipeline_pair(ctx, *mmp_map, ne01, tile_n_eff, true, (uint32_t)ne10, mmp_type_a, y_kernel_type, mmp_f16acc, false, (uint32_t)nei1, rows_per_expert).align);
     const bool batch_aligned_a = qx_needs_dequant || (n_as <= 1) || (ggml_vk_batch_stride(src0) % 8) == 0;
     const bool batch_aligned_b = qy_needs_dequant || (ne12 * ne13 <= 1) || (ggml_vk_batch_stride(src1) % 8) == 0;
     const bool aligned = !quantize_y && ne10 == kpad && ne01 > 8 && nei1 > 8 && batch_aligned_a && batch_aligned_b;
