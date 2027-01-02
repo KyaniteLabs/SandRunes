@@ -54,12 +54,23 @@ if (SANDRUNE_ANDROID_BUILD_JNI OR SANDRUNE_ANDROID_BUILD_CLI)
         # Re-resolve on every configure so a changed hint is honored across incremental builds.
         unset(SANDRUNE_OPENCL_INCLUDE_DIR CACHE)
         unset(SANDRUNE_OPENCL_LIBRARY CACHE)
+        set(_sandrune_ndk_triple "aarch64-linux-android")
+        if (DEFINED CMAKE_ANDROID_ARCH_TRIPLE AND CMAKE_ANDROID_ARCH_TRIPLE)
+            set(_sandrune_ndk_triple "${CMAKE_ANDROID_ARCH_TRIPLE}")
+        elseif (DEFINED ANDROID_ABI AND ANDROID_ABI STREQUAL "x86_64")
+            set(_sandrune_ndk_triple "x86_64-linux-android")
+        endif()
         if (SANDRUNE_ANDROID_OPENCL_INCLUDE_DIR)
             find_path(SANDRUNE_OPENCL_INCLUDE_DIR NAMES CL/cl.h
                 HINTS "${SANDRUNE_ANDROID_OPENCL_INCLUDE_DIR}"
                 NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
         else()
             find_path(SANDRUNE_OPENCL_INCLUDE_DIR NAMES CL/cl.h)
+            if (NOT SANDRUNE_OPENCL_INCLUDE_DIR AND CMAKE_SYSROOT)
+                find_path(SANDRUNE_OPENCL_INCLUDE_DIR NAMES CL/cl.h
+                    HINTS "${CMAKE_SYSROOT}/usr/include"
+                    NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
+            endif()
         endif()
         if (SANDRUNE_ANDROID_OPENCL_LIBRARY_DIR)
             find_library(SANDRUNE_OPENCL_LIBRARY NAMES OpenCL
@@ -67,6 +78,13 @@ if (SANDRUNE_ANDROID_BUILD_JNI OR SANDRUNE_ANDROID_BUILD_CLI)
                 NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
         else()
             find_library(SANDRUNE_OPENCL_LIBRARY NAMES OpenCL)
+            if (NOT SANDRUNE_OPENCL_LIBRARY AND CMAKE_SYSROOT)
+                find_library(SANDRUNE_OPENCL_LIBRARY NAMES OpenCL
+                    HINTS
+                        "${CMAKE_SYSROOT}/usr/lib/${_sandrune_ndk_triple}"
+                        "${CMAKE_SYSROOT}/usr/lib/${_sandrune_ndk_triple}/${ANDROID_PLATFORM_LEVEL}"
+                    NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
+            endif()
         endif()
         if (NOT SANDRUNE_OPENCL_INCLUDE_DIR OR NOT SANDRUNE_OPENCL_LIBRARY)
             if (SANDRUNE_ANDROID_REQUIRE_OPENCL)

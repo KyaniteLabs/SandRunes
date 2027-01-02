@@ -21,6 +21,9 @@ val androidRequireOpencl = providers.gradleProperty("sandrune.androidRequireOpen
     .map { it.equals("true", ignoreCase = true) }
     .orElse(false)
     .get()
+val androidNdkPath = providers.gradleProperty("sandrune.ndkPath").orNull
+val androidOpenclIncludeDir = providers.gradleProperty("sandrune.androidOpenclIncludeDir").orNull
+val androidOpenclLibraryDir = providers.gradleProperty("sandrune.androidOpenclLibraryDir").orNull
 
 val cmakeArguments = mutableListOf(
     "-DANDROID_STL=c++_shared",
@@ -35,10 +38,19 @@ if (androidOpencl) {
     if (androidRequireOpencl) {
         cmakeArguments += "-DSANDRUNE_ANDROID_REQUIRE_OPENCL=ON"
     }
+    if (!androidOpenclIncludeDir.isNullOrBlank()) {
+        cmakeArguments += "-DSANDRUNE_ANDROID_OPENCL_INCLUDE_DIR=$androidOpenclIncludeDir"
+    }
+    if (!androidOpenclLibraryDir.isNullOrBlank()) {
+        cmakeArguments += "-DSANDRUNE_ANDROID_OPENCL_LIBRARY_DIR=$androidOpenclLibraryDir"
+    }
 }
 
 android {
     namespace = "tech.kyanitelabs.sandrune"
+    if (!androidNdkPath.isNullOrBlank()) {
+        ndkPath = androidNdkPath
+    }
     compileSdk {
         version = release(37) {
             minorApiLevel = 1
