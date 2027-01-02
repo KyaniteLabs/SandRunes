@@ -53,7 +53,8 @@ from .corpora import CorpusBundle, LongBenchMCQSample, NIAHSample, TokenWindowSa
 
 
 MODEL_SPECS: dict[str, dict[str, Any]] = {
-    "lfm3": {"hf_id": "LiquidAI/LFM3-1.7B", "trust_remote_code": True, "seq_lens_diag": (4096,), "seq_lens_wide": (4096, 8192, 16384)},
+    # Pin self-contained remote-code revision before HF HEAD 7cc1515f stripped auto_map.
+    "lfm3": {"hf_id": "LiquidAI/LFM3-1.7B", "revision": "f382538cba9c99c6706a608e91c567c7b530b751", "trust_remote_code": True, "seq_lens_diag": (4096,), "seq_lens_wide": (4096, 8192, 16384)},
     # Dory 2.0-4B looped hybrid decoder: 14 input + 24 recurrent x L + 14 output = 52/76/100/124 effective layers for L = 1..4.
     # `num_loops` makes the runner sweep every loop count (one report / sensitivity map per `dory2_4b_loops<L>` run key).
     "dory2_4b": {"hf_id": "nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16", "trust_remote_code": True, "seq_lens_diag": (4096,), "seq_lens_wide": (4096, 8192), "num_loops": (1, 2, 3, 4), "n_input_layers": 14, "n_recurrent_layers": 24, "n_output_layers": 14},
@@ -89,9 +90,10 @@ def expand_model_runs(model_keys: list[str]) -> list[tuple[str, str, int | None]
     return runs
 
 
-def loop_overridden_config(hf_id: str, *, trust_remote_code: bool, num_loops: int) -> Any:
+def loop_overridden_config(hf_id: str, *, trust_remote_code: bool, num_loops: int, revision: str | None = None) -> Any:
     """HF config with `n_recurrent_loops=num_loops` (Dory 2.0 loop depth); fails closed above the trained loop-conditioning maximum."""
-    cfg = AutoConfig.from_pretrained(hf_id, trust_remote_code=trust_remote_code, n_recurrent_loops=int(num_loops))
+    extra = {"revision": revision} if revision else {}
+    cfg = AutoConfig.from_pretrained(hf_id, trust_remote_code=trust_remote_code, n_recurrent_loops=int(num_loops), **extra)
     max_loops = int(getattr(cfg, "loop_conditioning_max_loops", 0) or 0)
     if max_loops and int(num_loops) > max_loops:
         raise ValueError(f"{hf_id}: num_loops={int(num_loops)} exceeds loop_conditioning_max_loops={max_loops}")
@@ -511,6 +513,19 @@ def _build_selective_schedules(
     return schedules
 
 
+_LAW23_GATE_TASK_ARMS: tuple[str, ...] = (
+    "identity",
+    "equil_sandrune_rot_iq4_nl",
+    "sandrune_rot_ll2_qk32",
+    "equil_sandrune_rot_ll2_qk32",
+    "geom_equil_rht_sph_2b",
+    "geom_equil_d4_2b",
+    "selective_sens_safe_iq4_d4_2b",
+    "selective_sens_safe_iq4_sph3_d4_2b",
+    "selective_surgical_top_le3.5b",
+    "lfm3_sliding_lossless_full_eq3b",
+)
+
 _ARM_LISTS: dict[str, list[str]] = {
     "diagnostic": [
         "norot_q4_0", "norot_iq4_nl", "sandrune_rot_q4_0", "sandrune_rot_iq4_nl",
@@ -522,6 +537,10 @@ _ARM_LISTS: dict[str, list[str]] = {
         "geom_d4_lattice_4b", "geom_d4_lattice_3b", "geom_d4_lattice_2b",
         "geom_equil_rht_sph_4b", "geom_equil_rht_sph_3b", "geom_equil_rht_sph_2b",
         "geom_equil_turbo_prod_3b", "geom_equil_turbo_prod_2b", "geom_equil_turbo_fwht_2b", "geom_equil_turbo_fwht_3b",
+    ],
+    "law23_gate": [
+        "equil_sandrune_rot_iq4_nl", "sandrune_rot_ll2_qk32", "equil_sandrune_rot_ll2_qk32",
+        "geom_equil_rht_sph_2b", "geom_equil_d4_2b",
     ],
     "task_gate_2b": ["sandrune_rot_ll2_qk32", "equil_sandrune_rot_ll2_qk32", "geom_equil_rht_sph_2b", "geom_equil_d4_2b"],
     "wide": [
@@ -607,6 +626,8 @@ def audit_run_completion(
 def _select_task_arms(mode: str, arm_maps: dict[str, Any]) -> list[str]:
     if mode == "task_gate_2b":
         return ["identity", "sandrune_rot_ll2_qk32", "equil_sandrune_rot_ll2_qk32", "geom_equil_rht_sph_2b", "geom_equil_d4_2b"]
+    if mode == "law23_gate":
+        return [c for c in _LAW23_GATE_TASK_ARMS if c == "identity" or c in arm_maps]
     base = ["identity", "sandrune_rot_q4_0", "sandrune_rot_iq4_nl", "sandrune_rot_ll3_qk32", "sandrune_rot_ll2_qk32"]
     cands = (
         ("geom_rht_spherical_4b", "geom_rht_spherical_3b", "geom_rht_turbo_prod_4b", "geom_rht_turbo_prod_3b", "geom_rht_turbo_fwht_2b", "geom_equil_rht_sph_3b", "geom_split_rope_nope_3b")
@@ -627,7 +648,7 @@ def _build_arm_maps(
     for aname in get_arm_list(mode, model_key):
         c = build_codec(aname, **codec_kw)
         arm_maps[aname] = (c.spec.description, {il: (c, c) for il in attn_layers}, {"family": c.spec.family, "tier_bpb": c.spec.tier_bpb, "bpb_k": c.spec.bpb_k, "bpb_v": c.spec.bpb_v, "bpb_avg": c.spec.bpb_avg, "bytes_k": c.spec.bytes_k_per_vec, "bytes_v": c.spec.bytes_v_per_vec})
-    if mode != "task_gate_2b":
+    if mode not in ("task_gate_2b", "law23_gate"):
         rc_kw = dict(calib_scales_k=scales_k_rope, calib_scales_v=scales_v, partial_rope_layers=partial_rope_layers)
         for aname, cname, desc, fam, tier, bpb, bvec in (
             ("geom_equil_rc_sph_3b", "geom_equil_rht_sph_3b", "Paired RoPE-commuting runtime equilibrated RHT + 3b Spherical (runtime Q scale)", "G5a_equil_rope_commute", 3.5, 3.125, 50.0),
@@ -635,25 +656,104 @@ def _build_arm_maps(
         ):
             c = build_codec(cname, **rc_kw)
             arm_maps[aname] = (desc, {il: (c, c) for il in attn_layers}, {"family": fam, "tier_bpb": tier, "bpb_k": bpb, "bpb_v": bpb, "bpb_avg": bpb, "bytes_k": bvec, "bytes_v": bvec})
-    if mode == "wide":
+    if mode in ("wide", "law23_gate"):
         for sname, (sdesc, smap_layers, smeta) in _build_selective_schedules(model_key, attn_layers, sliding_layers, smap, seq_lens=seq_lens, sliding_window=sliding_window, **codec_kw).items():
+            if mode == "law23_gate" and sname not in _LAW23_GATE_TASK_ARMS:
+                continue
             arm_maps[sname] = (sdesc, smap_layers, {"family": "Axis2_selective", **smeta})
     return arm_maps
 
 
+def _ensure_transformers_kernel_fallback_compat(ti_mod: Any = None) -> bool:
+    """Install a compatibility shim when transformers lacks use_kernel_func_from_hub_with_fallback.
+
+    Remote-code models such as LiquidAI/LFM3-1.7B import this decorator from
+    transformers.integrations (introduced after transformers 5.14.0). On older
+    5.x releases, delegate to use_kernel_forward_from_hub when present (else
+    identity) so the model uses its reference PyTorch implementation.
+    Returns True if the shim was installed, False if already present.
+    """
+    if ti_mod is None:
+        import transformers.integrations as ti_mod
+
+    if hasattr(ti_mod, "use_kernel_func_from_hub_with_fallback"):
+        return False
+
+    def _use_kernel_func_from_hub_with_fallback(
+        func_name: str,
+        package: str = "",
+        internal_path: str | None = None,
+    ):
+        del package, internal_path
+        wrap = getattr(ti_mod, "use_kernel_forward_from_hub", None)
+        if wrap is None:
+            return lambda fn: fn
+        return lambda fn: wrap(func_name)(fn)
+
+    ti_mod.use_kernel_func_from_hub_with_fallback = _use_kernel_func_from_hub_with_fallback
+    return True
+
+
+def _select_model_dtype(device: torch.device) -> torch.dtype:
+    """Use float32 on CPU (avoids 8-11x pre-AVX512 BF16 software emulation) and bfloat16 on accelerators."""
+    return torch.float32 if device.type == "cpu" else torch.bfloat16
+
+
+def _select_default_device(requested: str = "auto") -> torch.device:
+    if requested == "auto":
+        if torch.cuda.is_available():
+            return torch.device("cuda")
+        mps = getattr(torch.backends, "mps", None)
+        if mps is not None and mps.is_available():
+            return torch.device("mps")
+        return torch.device("cpu")
+    if requested == "cuda" and not torch.cuda.is_available():
+        raise ValueError("CUDA device requested (--device cuda) but torch.cuda.is_available() is False")
+    if requested == "mps":
+        mps = getattr(torch.backends, "mps", None)
+        if mps is None or not mps.is_available():
+            raise ValueError("MPS device requested (--device mps) but torch.backends.mps.is_available() is False")
+    return torch.device(requested)
+
+
+def _empty_accelerator_cache(device: torch.device) -> None:
+    if device.type == "cuda" and torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    elif device.type == "mps" and hasattr(torch, "mps") and hasattr(torch.mps, "empty_cache"):
+        torch.mps.empty_cache()
+
+
 @torch.inference_mode()
-def evaluate_model(model_key: str, mode: str, brake: WallBrake, device: torch.device, *, num_loops: int | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
+def evaluate_model(
+    model_key: str,
+    mode: str,
+    brake: WallBrake,
+    device: torch.device,
+    *,
+    num_loops: int | None = None,
+    n_longbench: int | None = None,
+    n_niah_repeats: int | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    if n_longbench is not None and int(n_longbench) < 1:
+        raise ValueError(f"n_longbench must be >= 1, got {n_longbench}")
+    if n_niah_repeats is not None and int(n_niah_repeats) < 1:
+        raise ValueError(f"n_niah_repeats must be >= 1, got {n_niah_repeats}")
     spec = MODEL_SPECS[model_key]
     hf_id = spec["hf_id"]
     run_key = model_key if num_loops is None else loop_run_key(model_key, num_loops)
     loop_tag = "" if num_loops is None else f", num_loops={int(num_loops)} ({effective_layer_count(spec, num_loops)} effective layers)"
     print(f"[m3] Loading {hf_id} (mode={mode}{loop_tag})...", flush=True)
     t_load0 = time.monotonic()
-    tok = AutoTokenizer.from_pretrained(hf_id, trust_remote_code=spec["trust_remote_code"])
+    if _ensure_transformers_kernel_fallback_compat():
+        print("[m3] Installed transformers.integrations kernel-fallback compatibility shim", flush=True)
+    rev_kw: dict[str, Any] = {"revision": spec["revision"]} if spec.get("revision") else {}
+    tok = AutoTokenizer.from_pretrained(hf_id, trust_remote_code=spec["trust_remote_code"], **rev_kw)
     cfg_kw: dict[str, Any] = {}
     if num_loops is not None:
-        cfg_kw["config"] = loop_overridden_config(hf_id, trust_remote_code=spec["trust_remote_code"], num_loops=num_loops)
-    model = AutoModelForCausalLM.from_pretrained(hf_id, torch_dtype=torch.bfloat16, attn_implementation="sdpa", trust_remote_code=spec["trust_remote_code"], **cfg_kw).to(device)
+        cfg_kw["config"] = loop_overridden_config(hf_id, trust_remote_code=spec["trust_remote_code"], num_loops=num_loops, revision=spec.get("revision"))
+    model_dtype = _select_model_dtype(device)
+    dtype_name = str(model_dtype).replace("torch.", "")
+    model = AutoModelForCausalLM.from_pretrained(hf_id, torch_dtype=model_dtype, attn_implementation="sdpa", trust_remote_code=spec["trust_remote_code"], **rev_kw, **cfg_kw).to(device)
     model.eval()
     load_s = time.monotonic() - t_load0
     print(f"[m3] Loaded {hf_id} in {load_s:.1f}s", flush=True)
@@ -665,22 +765,34 @@ def evaluate_model(model_key: str, mode: str, brake: WallBrake, device: torch.de
 
     if mode == "task_gate_2b":
         seq_lens, eval_w, calib_w, n_lb, n_niah_rep, split = (4096, 8192), 0, 6, 12, 2, "wide_confirm"
+    elif mode == "law23_gate":
+        seq_lens, eval_w, calib_w, n_lb, n_niah_rep, split = (4096, 8192), 0, 4, 12, 2, "wide_confirm"
     else:
         seq_lens = spec["seq_lens_diag"] if mode == "diagnostic" else spec["seq_lens_wide"]
-        if mode == "wide" and model_key == "lfm3" and torch.cuda.is_available() and (torch.cuda.get_device_properties(0).total_memory / (1024**3)) < 20.0:
+        if mode == "wide" and model_key == "lfm3" and ((device.type != "cuda") or (torch.cuda.get_device_properties(0).total_memory / (1024**3)) < 20.0):
             seq_lens = (4096, 8192)
         eval_w, calib_w, n_lb, n_niah_rep, split = (2, 4, 6, 1, "diagnostic") if mode == "diagnostic" else (3, 6, 12, 2, "wide_confirm")
 
+    if n_longbench is not None:
+        n_lb = int(n_longbench)
+    if n_niah_repeats is not None:
+        n_niah_rep = int(n_niah_repeats)
     corpus: CorpusBundle = load_corpus_bundle(tok, seq_lens=seq_lens, calib_windows=calib_w, calib_seq_len=2048, eval_windows_per_stratum=eval_w, n_longbench=n_lb, n_niah_repeats=n_niah_rep, eval_split=split)
     scales_k, scales_v, scales_k_rope, calib_summary, stopped_early = run_calibration(model, corpus.calib_windows, partial_rope_layers, device, brake=brake)
+    _empty_accelerator_cache(device)
     print(f"[m3] Calibrated {run_key}: {len(scales_k)} K / {len(scales_v)} V layers (stopped={stopped_early})", flush=True)
 
     if mode == "task_gate_2b":
         smap, head_probe = {"model": hf_id, "skipped": True, "reason": "task_gate_2b"}, {}
     else:
         smap, head_probe, sens_stopped = run_sensitivity_sweep(model, corpus.calib_windows, attn_layers, "geom_rht_spherical_2b", device, calib_scales_k=scales_k, calib_scales_v=scales_v, partial_rope_layers=partial_rope_layers, sliding_layers=sliding_layers, brake=brake)
+        _empty_accelerator_cache(device)
         stopped_early = stopped_early or sens_stopped
         smap["model"] = hf_id
+    smap["model_dtype"] = dtype_name
+    smap["device"] = device.type
+    if spec.get("revision"):
+        smap["revision"] = spec["revision"]
     if num_loops is not None:
         smap["num_loops"] = int(num_loops)
 
@@ -719,8 +831,7 @@ def evaluate_model(model_key: str, mode: str, brake: WallBrake, device: torch.de
                     mon.record(win.stratum, m["kld_mean"])
                     del cand_logits
                 del ref_logits
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
+                _empty_accelerator_cache(device)
 
     task_arms = _select_task_arms(mode, arm_maps)
     task_evals: dict[int, dict[str, Any]] = {}
@@ -746,6 +857,7 @@ def evaluate_model(model_key: str, mode: str, brake: WallBrake, device: torch.de
                 stopped_early = True
                 break
             niah_res, niah_s = evaluate_niah_samples(model, tok, niahs, cmap, device, brake=brake)
+            _empty_accelerator_cache(device)
             if niah_s:
                 stopped_early = True
                 break
@@ -777,7 +889,7 @@ def evaluate_model(model_key: str, mode: str, brake: WallBrake, device: torch.de
         "expected_seq_lens": list(seq_lens), "expected_windows_per_stratum": eval_w,
         "expected_task_arms": list(task_arms), "expected_mcq_n": len(corpus.longbench_mcqs.get(first_task_seq, [])),
         "expected_niah_n": len(corpus.niah_samples.get(first_task_seq, [])),
-        "identity_parity_max_diff": parity_diff, "load_s": round(load_s, 2), "active_compute_s": round(active_compute_s, 2),
+        "identity_parity_max_diff": parity_diff, "model_dtype": dtype_name, "device": device.type, "revision": spec.get("revision"), "load_s": round(load_s, 2), "active_compute_s": round(active_compute_s, 2),
         "stopped_early_wall_brake": stopped_early, "calibration_summary": calib_summary,
         "head_probe_summary": head_probe, "corpus_fingerprints": corpus.fingerprints, "seq_len_results": results_summary,
     }
@@ -786,8 +898,7 @@ def evaluate_model(model_key: str, mode: str, brake: WallBrake, device: torch.de
         model_report["n_effective_layers"] = effective_layer_count(spec, num_loops)
     del model
     gc.collect()
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
+    _empty_accelerator_cache(device)
     return model_report, smap
 
 
@@ -795,9 +906,12 @@ DEFAULT_MODELS = "dory2_4b,gemma4_e4b,selfforge_12b,lfm3"
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(description="Moonshot M3 Colab GPU evaluation runner.")
-    ap.add_argument("--mode", choices=("diagnostic", "wide", "task_gate_2b"), default="diagnostic")
+    ap = argparse.ArgumentParser(description="Moonshot M3 GPU/MPS/CPU evaluation runner.")
+    ap.add_argument("--mode", choices=("diagnostic", "wide", "task_gate_2b", "law23_gate"), default="diagnostic")
     ap.add_argument("--models", type=str, default=DEFAULT_MODELS, help="Comma-separated MODEL_SPECS keys (2026 frontier default: Dory 2.0-4B num_loops=1..4, Gemma-4-E4B, SelfForge-12B-Dense, LFM3; looped specs sweep every num_loops; legacy fixture: qwen3)")
+    ap.add_argument("--device", choices=("auto", "cuda", "mps", "cpu"), default="auto", help="Execution device (default: auto -> cuda, else mps, else cpu)")
+    ap.add_argument("--n-longbench", type=int, default=None, help="Override LongBench-v2 MCQ count per seq_len (>= 1)")
+    ap.add_argument("--n-niah-repeats", type=int, default=None, help="Override NIAH repeats per depth (>= 1)")
     ap.add_argument("--max-wall-s", type=float, default=1400.0, help="Hard in-code wall-clock cap (seconds)")
     return ap
 
@@ -807,7 +921,7 @@ def main(argv: list[str] | None = None) -> int:
 
     t0 = time.monotonic()
     brake = WallBrake(start_monotonic=t0, max_wall_s=float(args.max_wall_s))
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device = _select_default_device(args.device)
     model_keys = [m.strip().lower() for m in args.models.split(",") if m.strip()]
     for mk in model_keys:
         if mk not in MODEL_SPECS:
@@ -824,22 +938,43 @@ def main(argv: list[str] | None = None) -> int:
             wall_brake_triggered = True
             print(f"[m3] Wall-clock brake triggered before {run_key} ({brake.remaining_s():.1f}s remaining)", flush=True)
             break
-        rep, smap = evaluate_model(mk, args.mode, brake, device, num_loops=num_loops)
+        rep, smap = evaluate_model(
+            mk,
+            args.mode,
+            brake,
+            device,
+            num_loops=num_loops,
+            n_longbench=args.n_longbench,
+            n_niah_repeats=args.n_niah_repeats,
+        )
         out_models[run_key], smaps[run_key] = rep, smap
         total_active += float(rep["active_compute_s"])
 
     total_wall = time.monotonic() - t0
-    peak_vram = float(torch.cuda.max_memory_allocated(0) / (1024**3)) if torch.cuda.is_available() else 0.0
+    if device.type == "cuda" and torch.cuda.is_available():
+        peak_vram = float(torch.cuda.max_memory_allocated(0) / (1024**3))
+        gpu_name = torch.cuda.get_device_name(0)
+    elif device.type == "mps":
+        drv_mem = getattr(getattr(torch, "mps", None), "driver_allocated_memory", None)
+        peak_vram = float(drv_mem() / (1024**3)) if callable(drv_mem) else 0.0
+        gpu_name = "apple_mps"
+    else:
+        peak_vram = 0.0
+        gpu_name = "cpu"
     util_pct = min(100.0, max(0.0, 100.0 * total_active / max(1.0, total_wall)))
-    expected_w = 0 if args.mode == "task_gate_2b" else (2 if args.mode == "diagnostic" else 3)
+    expected_w = 0 if args.mode in ("task_gate_2b", "law23_gate") else (2 if args.mode == "diagnostic" else 3)
     passed, completion_audit = audit_run_completion(out_models, run_keys, expected_windows_per_stratum=expected_w, wall_brake_triggered_before_model=wall_brake_triggered)
     if args.mode != "task_gate_2b":
         for rk, smap in smaps.items():
             emit_json_artifact(f"sensitivity_map_{rk}.json", smap)
-    results_name = "task_gate_2b_results.json" if args.mode == "task_gate_2b" else ("pilot_results.json" if args.mode == "diagnostic" else "wide_results.json")
+    results_name = (
+        "law23_gate_results.json" if args.mode == "law23_gate"
+        else ("task_gate_2b_results.json" if args.mode == "task_gate_2b"
+              else ("pilot_results.json" if args.mode == "diagnostic" else "wide_results.json"))
+    )
     emit_json_artifact(results_name, {
         "mode": args.mode, "passed": passed, "completion_audit": completion_audit,
-        "gpu_name": torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu",
+        "gpu_name": gpu_name,
         "peak_vram_gib": round(peak_vram, 3), "total_wall_s": round(total_wall, 2),
         "active_compute_s": round(total_active, 2), "paid_resource_pct": round(util_pct, 2), "models": out_models,
     })
