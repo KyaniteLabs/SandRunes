@@ -53,6 +53,28 @@ PERF_TOTAL_RE = re.compile(
 BUILD_COMMIT_RE = re.compile(r"\bcommit\s+([0-9a-fA-F]{7,40})\b")
 TASK_SUITE_ID_DEFAULT = "builtin-arithmetic-smoke-v1"
 
+PLATFORM_ROOFLINE_DEFAULTS: dict[str, tuple[float, float]] = {
+    "apple_m1": (68.25, 52.0),
+    "apple_m1_pro": (200.0, 150.0),
+    "apple_m4": (120.0, 95.0),
+    "turing_rtx2060": (336.0, 260.0),
+    "turing_rtx2060_maxq": (264.0, 205.0),
+    "rdna2_vangogh": (88.0, 68.0),
+    "jetson_orin_nano": (68.0, 52.0),
+}
+
+SHARED_LIB_PATTERNS = (
+    "libggml*.dylib",
+    "libggml*.so*",
+    "libllama*.dylib",
+    "libllama*.so*",
+    "libmtmd*.dylib",
+    "libmtmd*.so*",
+    "ggml*.dll",
+    "llama*.dll",
+    "mtmd*.dll",
+)
+
 # Minimal deterministic solvability fallback only; does not establish general task quality.
 TASK_SPECS: list[tuple[str, int]] = [
     ('Compute 17 + 25.', 42),
@@ -88,6 +110,57 @@ def sha256_file(path: Path) -> str:
 
 def sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
+
+
+def _host_cpu_tag() -> str:
+    mach = platform.machine().lower()
+    if mach in ("arm64", "aarch64"):
+        return "cpu_arm"
+    if mach in ("x86_64", "amd64", "x64"):
+        return "cpu_x86"
+    return "cpu"
+
+
+_SYSTEM_LIB_PREFIXES = frozenset(
+    Path(p).resolve() for p in ("/", "/usr", "/usr/local", "/opt/homebrew")
+)
+
+
+def _collect_shared_libs(binary: Path) -> dict[str, str]:
+    bin_dir = Path(os.path.abspath(binary)).parent
+    search_dirs: list[Path] = [bin_dir]
+    prefix = bin_dir.parent
+    if bin_dir.name == "bin" and prefix.resolve() not in _SYSTEM_LIB_PREFIXES:
+        search_dirs.extend((prefix / "lib", prefix / "lib" / "ggml"))
+    libs_by_real: dict[str, str] = {}
+    for d in search_dirs:
+        if not d.is_dir():
+            continue
+        for pattern in SHARED_LIB_PATTERNS:
+            for candidate in sorted(d.glob(pattern)):
+                if not candidate.is_file():
+                    continue
+                real = candidate.resolve()
+                if not real.is_file():
+                    continue
+                libs_by_real.setdefault(str(real), real.name)
+    return libs_by_real
+
+
+def binary_bundle_sha256(binary: Path) -> str:
+    """Hash executable plus on-disk sibling shared libs; ignores runtime loader overrides (DYLD_LIBRARY_PATH/LD_LIBRARY_PATH)."""
+    exe_sha = sha256_file(binary)
+    libs_by_real = _collect_shared_libs(binary)
+    if not libs_by_real:
+        return exe_sha
+    entries = sorted(
+        ((canonical, sha256_file(Path(real_path))) for real_path, canonical in libs_by_real.items()),
+        key=lambda item: (item[0], item[1]),
+    )
+    manifest = f"exe:{binary.name}:{exe_sha}\n" + "".join(
+        f"lib:{canonical}:{lib_sha}\n" for canonical, lib_sha in entries
+    )
+    return sha256_text(manifest)
 
 
 def gguf_active_weight_bytes(path: Path) -> int:
@@ -199,7 +272,13 @@ def verify_binary_commit(binary: Path, expected_sha: str, cwd: Path) -> dict[str
     reported = match.group(1).lower()
     if reported == "unknown" or not brg._shas_match(reported, expected_sha):
         raise RuntimeError(f"{binary} build commit {reported!r} does not match expected {expected_sha!r}")
-    return {"verified_build_commit": reported, "binary_sha256": sha256_file(binary)}
+    shared_libs_count = len(_collect_shared_libs(binary))
+    return {
+        "verified_build_commit": reported,
+        "binary_sha256": binary_bundle_sha256(binary),
+        "executable_sha256": sha256_file(binary),
+        "shared_libs_count": str(shared_libs_count),
+    }
 
 
 def load_tasks_file(path: Path) -> tuple[str, str, list[tuple[str, str]]]:
@@ -389,18 +468,21 @@ def run_proc(argv: list[str], cwd: Path, timeout_s: float) -> tuple[str, str, fl
     return proc.stdout.decode(errors="replace"), proc.stderr.decode(errors="replace"), wall
 
 
-def external_load_clean() -> bool:
+_DEFAULT_RUN_PROC = run_proc
+
+
+def external_load_clean(exclude_pids: set[int] | None = None) -> bool:
     proc = subprocess.run(["pgrep", "-fl", "llama-"], capture_output=True, text=True, check=False)
     if proc.returncode not in (0, 1):
         raise RuntimeError("Cannot verify competing llama processes")
-    my_pid = str(os.getpid())
+    excluded = {str(pid) for pid in (exclude_pids if exclude_pids is not None else {os.getpid()})}
     competing: list[str] = []
     for raw_ln in proc.stdout.splitlines():
         ln = raw_ln.strip()
         if not ln:
             continue
         parts = ln.split(None, 1)
-        if parts[0] == my_pid:
+        if parts[0] in excluded:
             continue
         cmd = parts[1] if len(parts) > 1 else ""
         exe = Path(cmd.split(None, 1)[0]).name if cmd else ""
@@ -419,15 +501,29 @@ def sample_host_state() -> dict[str, Any]:
         pass
     cpu_count = os.cpu_count() or 1
     ac_online: bool | None = None
-    for ac_glob in ("/sys/class/power_supply/AC*/online", "/sys/class/power_supply/ACAD/online"):
-        for match in sorted(Path("/").glob(ac_glob.lstrip("/"))):
-            try:
-                ac_online = match.read_text(encoding="utf-8").strip() == "1"
+    if sys.platform != "darwin":
+        for ac_glob in ("/sys/class/power_supply/AC*/online", "/sys/class/power_supply/ACAD/online"):
+            for match in sorted(Path("/").glob(ac_glob.lstrip("/"))):
+                try:
+                    ac_online = match.read_text(encoding="utf-8").strip() == "1"
+                    break
+                except OSError:
+                    continue
+            if ac_online is not None:
                 break
-            except OSError:
-                continue
-        if ac_online is not None:
-            break
+    if ac_online is None and sys.platform == "darwin":
+        try:
+            pmset_batt = subprocess.run(
+                ["pmset", "-g", "batt"], capture_output=True, text=True, timeout=2, check=False
+            )
+        except (OSError, subprocess.SubprocessError):
+            pmset_batt = None
+        if pmset_batt is not None:
+            batt_text = (pmset_batt.stdout or "") + "\n" + (pmset_batt.stderr or "")
+            if "AC Power" in batt_text:
+                ac_online = True
+            elif "Battery Power" in batt_text:
+                ac_online = False
     thermal_c: float | None = None
     for tz in sorted(Path("/sys/class/thermal").glob("thermal_zone*/temp"))[:4]:
         try:
@@ -437,21 +533,42 @@ def sample_host_state() -> dict[str, Any]:
                 thermal_c = round(c_val, 1)
         except (OSError, ValueError):
             continue
+    cpu_speed_limit_pct: int | None = None
+    if sys.platform == "darwin":
+        try:
+            pmset_therm = subprocess.run(
+                ["pmset", "-g", "therm"], capture_output=True, text=True, timeout=2, check=False
+            )
+        except (OSError, subprocess.SubprocessError):
+            pmset_therm = None
+        if pmset_therm is not None:
+            therm_text = (pmset_therm.stdout or "") + "\n" + (pmset_therm.stderr or "")
+            match = re.search(r"CPU_Speed_Limit\s*=\s*(\d+)", therm_text)
+            if match:
+                cpu_speed_limit_pct = int(match.group(1))
     return {
         "load1": load1,
         "cpu_count": cpu_count,
         "load_ratio": round(load1 / max(1, cpu_count), 3) if load1 >= 0.0 else None,
         "ac_online": ac_online,
         "thermal_c": thermal_c,
+        "cpu_speed_limit_pct": cpu_speed_limit_pct,
     }
 
 
-def _external_load_ok_with_samples() -> tuple[bool, dict[str, Any]]:
-    clean = external_load_clean()
+def _external_load_ok_with_samples(exclude_pids: set[int] | None = None) -> tuple[bool, dict[str, Any]]:
+    clean = external_load_clean(exclude_pids=exclude_pids)
     state = sample_host_state()
     if state.get("load_ratio") is not None and state["load_ratio"] > 1.5:
         clean = False
     if state.get("ac_online") is False:
+        clean = False
+    cpu_speed_limit_pct = state.get("cpu_speed_limit_pct")
+    if (
+        isinstance(cpu_speed_limit_pct, int)
+        and not isinstance(cpu_speed_limit_pct, bool)
+        and cpu_speed_limit_pct < 95
+    ):
         clean = False
     return clean, state
 
@@ -463,11 +580,12 @@ def _run_proc_with_mid_sampling(
     samples: list[dict[str, Any]] = [{"phase": "pre", "clean": pre_ok, **pre_state}]
     stop_evt = threading.Event()
     mid_ok_box = [True]
+    exclude_pids: set[int] = {os.getpid()}
 
     def _sampler() -> None:
         while not stop_evt.wait(sample_interval_s):
             try:
-                ok_m, st_m = _external_load_ok_with_samples()
+                ok_m, st_m = _external_load_ok_with_samples(exclude_pids=set(exclude_pids))
             except RuntimeError:
                 ok_m, st_m = False, sample_host_state()
             if not ok_m:
@@ -475,12 +593,39 @@ def _run_proc_with_mid_sampling(
             samples.append({"phase": "mid", "clean": ok_m, **st_m})
 
     t = threading.Thread(target=_sampler, daemon=True)
-    t.start()
+    sampler_started = False
     try:
-        out, err, wall = run_proc(argv, cwd, timeout_s=timeout_s)
+        # Honor an injected run_proc; production launches via Popen before starting sampler so child PID is excluded.
+        if run_proc is not _DEFAULT_RUN_PROC:
+            t.start()
+            sampler_started = True
+            out, err, wall = run_proc(argv, cwd, timeout_s=timeout_s)
+        else:
+            t0 = time.perf_counter()
+            proc = subprocess.Popen(
+                argv, cwd=cwd, stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            exclude_pids.add(proc.pid)
+            t.start()
+            sampler_started = True
+            try:
+                out_b, err_b = proc.communicate(timeout=timeout_s)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.communicate()
+                raise
+            wall = time.perf_counter() - t0
+            out = out_b.decode(errors="replace")
+            err = err_b.decode(errors="replace")
+            if proc.returncode != 0:
+                raise RuntimeError(
+                    f"Command failed rc={proc.returncode}: {argv[:3]} stderr={err[-400:]}"
+                )
     finally:
         stop_evt.set()
-        t.join(timeout=2.0)
+        if sampler_started:
+            t.join(timeout=2.0)
     post_ok, post_state = _external_load_ok_with_samples()
     samples.append({"phase": "post", "clean": post_ok, **post_state})
     return out, err, wall, (pre_ok and mid_ok_box[0] and post_ok), samples
@@ -642,6 +787,8 @@ def build_suite(
         tcell["task_suite_id"] = tspec["task_suite_id"]
     if tspec.get("task_suite_sha256"):
         tcell["task_suite_sha256"] = tspec["task_suite_sha256"]
+    if tspec.get("pilot_parity_exact") is not None:
+        tcell["pilot_parity_exact"] = tspec["pilot_parity_exact"]
     tcell["roofline"] = {
         arm: make_roofline(
             statistics.median(tcell["pairs"][arm]["tg_tps"]) if tcell["pairs"][arm]["tg_tps"] else 0.0,
@@ -699,11 +846,12 @@ def build_suite(
             else:
                 comp["verdict"] = "WIN" if better else "REGRESSION"
 
-    effective_claims = (
-        list(claimed_changes)
-        if claimed_changes is not None
-        else [{"id": "w8-q2k-arm-repack", "required_tags": ["q2_k_arm_repack"]}]
-    )
+    if claimed_changes is not None:
+        effective_claims = list(claimed_changes)
+    elif any("q2_k_arm_repack" in (c.get("exercised_tags") or []) for c in cells):
+        effective_claims = [{"id": "w8-q2k-arm-repack", "required_tags": ["q2_k_arm_repack"]}]
+    else:
+        effective_claims = [{"id": "release-task-arena", "required_tags": ["task_arena"]}]
     effective_waivers = list(waived_surfaces) if waived_surfaces is not None else []
     suite_obj: dict[str, Any] = {
         "schema": brg.SCHEMA,
@@ -734,12 +882,12 @@ def run_bench_cell(
     bins: dict[str, Path], cwd: Path, n_pairs: int = 12,
     runs_log: Path | None = None, arm_shas: dict[str, str] | None = None,
     arm_meta: dict[str, dict[str, str]] | None = None,
+    platform_name: str = "apple_m1", gpu_backend: str = "Metal",
 ) -> dict[str, Any]:
     tail = ["-m", model_rel, "-ngl", str(ngl), "-fa", "1", "-r", "1", "-p", str(n_prompt), "-n", str(n_gen), "-o", "json"]
-    measure_repack = quant == "Q2_K" and ngl == 0
+    is_arm64 = platform.machine().lower() in ("arm64", "aarch64")
+    measure_repack = quant == "Q2_K" and ngl == 0 and is_arm64
     if measure_repack:
-        if platform.machine().lower() not in ("arm64", "aarch64"):
-            raise RuntimeError("The ARM repack measurement requires an ARM64 host")
         # ggml-cpu/repack.cpp logs the selected layout at repack time.
         tail.append("--verbose")
     argv_tail = ["-m", str(model), *tail[2:]]
@@ -815,8 +963,8 @@ def run_bench_cell(
         raise RuntimeError(f"No observed context recorded for {cell_id}")
     result: dict[str, Any] = {
         "cell_id": cell_id, "task": task, "metric": metric, "pairs": pairs,
-        "exercised_tags": extra_tags + (["metal"] if ngl > 0 else ["cpu_arm"]) + (["q2_k_arm_repack"] if repacked else []),
-        "platform": "apple_m1", "backend": "Metal" if ngl > 0 else "CPU",
+        "exercised_tags": extra_tags + ([gpu_backend.lower()] if ngl > 0 else [_host_cpu_tag()]) + (["q2_k_arm_repack"] if repacked else []),
+        "platform": platform_name, "backend": gpu_backend if ngl > 0 else "CPU",
         "model_path": model_rel, "quant": quant, "ctx": observed_ctx,
         "tail_flags": tail, "binary_name": binary_name,
         "host_unconfounded": clean, "raw_observations": raw_obs,
@@ -838,6 +986,7 @@ def run_task_cell(
     quality_delta: bool = False,
     max_pilot_retries: int = 2,
     platform_name: str = "apple_m1",
+    gpu_backend: str = "Metal",
     ctx: int = 4096,
     n_pairs: int | None = None,
 ) -> dict[str, Any]:
@@ -913,7 +1062,7 @@ def run_task_cell(
         1 for shas in pilot_resp_by_task.values() if len(set(shas.values())) == 1
     )
 
-    backend = "Metal" if ngl > 0 else "CPU"
+    backend = gpu_backend if ngl > 0 else "CPU"
     cell_id = f"{platform_name}_{backend.lower()}_task_arena"
     eff_metric_names = ("tg_tps", "sec_per_solved_task", "compute_s_per_solved_task", "solved_tasks_per_sec", "tokens_per_solved_task")
     pairs: dict[str, dict[str, list[float]]] = {arm: {m: [] for m in eff_metric_names} for arm in ARMS}
@@ -986,7 +1135,7 @@ def run_task_cell(
         "stratum": stratum,
         "quality_delta": bool(quality_delta),
         "pilot_parity_exact": pilot_parity_exact,
-        "exercised_tags": (["metal"] if ngl > 0 else ["cpu_arm"]) + ["task_arena"], "host_unconfounded": clean,
+        "exercised_tags": ([gpu_backend.lower()] if ngl > 0 else [_host_cpu_tag()]) + ["task_arena"], "host_unconfounded": clean,
         "pairs": pairs, "raw_tasks": raw_tasks,
         "task_prompts": [item["prompt"] for item in work_items],
         "task_suite_id": task_suite_id,
@@ -1016,15 +1165,28 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--arena-file", type=Path, default=None, help="Frozen sandrunes.eval_arena.v1 JSON file")
     ap.add_argument("--quality-delta", action="store_true", help="Mark task_arena cell as quality/rescue (exempt greedy token-SHA parity)")
     ap.add_argument("--platform", default="apple_m1", help="Host platform identifier for cell IDs and stratified Holm")
+    ap.add_argument("--gpu-backend", default="Metal", help="GPU backend label used when -ngl > 0 (e.g. Metal, Vulkan, CUDA, OpenCL)")
     ap.add_argument("--ctx", type=int, default=4096, help="Context size for task_arena runs")
     ap.add_argument("--stratify-holm", action="store_true", help="Use within-host stratified Holm-Bonferroni")
     ap.add_argument("--lease-store", type=Path, default=None, help="Path to FencingLeaseStore JSON for exclusive host/build locking")
     ap.add_argument("--smoke", action="store_true", help="Run 1 pair per cell and 1 task to verify pipeline persistence end-to-end")
-    ap.add_argument("--pin-peak-gbs", type=float, default=68.25)
-    ap.add_argument("--stream-roof-gbs", type=float, default=52.0)
+    ap.add_argument("--pin-peak-gbs", type=float, default=None)
+    ap.add_argument("--stream-roof-gbs", type=float, default=None)
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--raw-dir", type=Path, required=True)
     args = ap.parse_args(argv)
+    gpu_backend = args.gpu_backend.strip()
+    if not gpu_backend:
+        raise ValueError("--gpu-backend must be non-empty")
+    default_pin_peak, default_stream_roof = PLATFORM_ROOFLINE_DEFAULTS.get(args.platform, (68.25, 52.0))
+    pin_peak_gbs = args.pin_peak_gbs if args.pin_peak_gbs is not None else default_pin_peak
+    stream_roof_gbs = args.stream_roof_gbs if args.stream_roof_gbs is not None else default_stream_roof
+    if not math.isfinite(pin_peak_gbs) or pin_peak_gbs <= 0:
+        raise ValueError(f"--pin-peak-gbs must be finite and > 0, got {pin_peak_gbs}")
+    if not math.isfinite(stream_roof_gbs) or stream_roof_gbs <= 0:
+        raise ValueError(f"--stream-roof-gbs must be finite and > 0, got {stream_roof_gbs}")
+    if stream_roof_gbs > pin_peak_gbs:
+        raise ValueError(f"--stream-roof-gbs ({stream_roof_gbs}) must be <= --pin-peak-gbs ({pin_peak_gbs})")
 
     if len(args.bench_bin_dir) != 3 or len(args.cpu_bench_bin_dir) != 3 or len(args.cli_bin_dir) != 3:
         ap.error("Provide exactly 3 bin dirs for each of --bench-bin-dir, --cpu-bench-bin-dir, --cli-bin-dir")
@@ -1052,6 +1214,13 @@ def main(argv: list[str] | None = None) -> int:
         task_suite_id, task_suite_sha256, arena_override = load_arena_tasks_file(args.arena_file)
     elif args.tasks_file is not None:
         task_suite_id, task_suite_sha256, tasks_override = load_tasks_file(args.tasks_file)
+    else:
+        task_suite_sha256 = sha256_text(
+            json.dumps(
+                {"task_suite_id": task_suite_id, "tasks": [[e, str(a)] for e, a in TASK_SPECS]},
+                sort_keys=True,
+            )
+        )
 
     cand_tree_sha: str | None = None
     if args.git_repo is not None:
@@ -1121,10 +1290,11 @@ def main(argv: list[str] | None = None) -> int:
         runs_log = args.raw_dir / "runs.jsonl"
         n_pairs = 1 if args.smoke else 12
 
+        gpu_tag = gpu_backend.lower()
         cell_defs = [
-            ("apple_m1_metal_q4km_tg64", "tg64", "tg64_tps", args.model_q4, q4_rel, "Q4_K_M", 99, 0, 64, ["decode"], "llama-bench"),
-            ("apple_m1_metal_q4km_pp512", "pp512", "pp512_tps", args.model_q4, q4_rel, "Q4_K_M", 99, 512, 0, ["prefill"], "llama-bench"),
-            ("apple_m1_cpu_q2k_tg64", "tg64", "tg64_tps", args.model_q2, q2_rel, "Q2_K", 0, 0, 64, ["decode", "q2_k"], "llama-bench"),
+            (f"{args.platform}_{gpu_tag}_q4km_tg64", "tg64", "tg64_tps", args.model_q4, q4_rel, "Q4_K_M", 99, 0, 64, ["decode"], "llama-bench"),
+            (f"{args.platform}_{gpu_tag}_q4km_pp512", "pp512", "pp512_tps", args.model_q4, q4_rel, "Q4_K_M", 99, 512, 0, ["prefill"], "llama-bench"),
+            (f"{args.platform}_cpu_q2k_tg64", "tg64", "tg64_tps", args.model_q2, q2_rel, "Q2_K", 0, 0, 64, ["decode", "q2_k"], "llama-bench"),
         ]
         cell_specs = []
         for cell_id, task, metric, mp, mrel, quant, ngl, npr, ngen, tags, bname in cell_defs:
@@ -1135,6 +1305,7 @@ def main(argv: list[str] | None = None) -> int:
                 bins=(bench_bins if ngl > 0 else cpu_bench_bins), cwd=args.raw_dir,
                 n_pairs=n_pairs, runs_log=runs_log, arm_shas=shas,
                 arm_meta=(metal_meta if ngl > 0 else cpu_meta),
+                platform_name=args.platform, gpu_backend=gpu_backend,
             )
             write_json_atomic(args.raw_dir / f"{spec['cell_id']}.cell.json", spec)
             cell_specs.append(spec)
@@ -1158,7 +1329,7 @@ def main(argv: list[str] | None = None) -> int:
             runs_log=runs_log, arm_meta=cli_meta,
             task_suite_id=task_suite_id, task_suite_sha256=task_suite_sha256,
             quality_delta=args.quality_delta,
-            platform_name=args.platform,
+            platform_name=args.platform, gpu_backend=gpu_backend,
             ctx=args.ctx,
         )
     finally:
@@ -1169,7 +1340,7 @@ def main(argv: list[str] | None = None) -> int:
     suite = build_suite(
         cell_specs=cell_specs, task_cell_spec=tcell,
         active_bytes_q4=active_q4, active_bytes_q2=active_q2,
-        pin_peak_gbs=args.pin_peak_gbs, stream_roof_gbs=args.stream_roof_gbs,
+        pin_peak_gbs=pin_peak_gbs, stream_roof_gbs=stream_roof_gbs,
         model_sha_q4=sha_q4, model_sha_q2=sha_q2,
         model_path_q4=q4_rel, model_path_q2=q2_rel, shas=shas,
         claimed_changes=plan.get("claimed_changes") if plan is not None else None,

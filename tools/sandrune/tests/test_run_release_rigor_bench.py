@@ -9,6 +9,8 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -472,7 +474,7 @@ sys.stderr.write("common_perf_print: total time = 120.0 ms / 1 tokens\\n")
             model_path_q4="models/q4.gguf",
             model_path_q2="models/q2.gguf",
             shas={"upstream_stock": "1" * 40, "prior_release": "2" * 40, "candidate": "3" * 40},
-            claimed_changes=[{"id": "rescue", "required_tags": ["cpu_arm"]}],
+            claimed_changes=[{"id": "rescue", "required_tags": [prod._host_cpu_tag()]}],
         )
         self.assertEqual(suite["cells"][0]["comparisons"], [])
 
@@ -520,6 +522,612 @@ sys.stderr.write("common_perf_print: total time = 120.0 ms / 1 tokens\\n")
         self.assertEqual(n, 1)
         self.assertEqual(rate, 0.0)
         self.assertAlmostEqual(compute_s, 5.05882, places=5)
+
+    def test_binary_bundle_sha256_static_fallback_and_symlink_manifest(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            exe = root / "llama-bench"
+            exe.write_bytes(b"thin-exe")
+            self.assertEqual(prod.binary_bundle_sha256(exe), prod.sha256_file(exe))
+
+            lib_real = root / "libggml.1.2.0.dylib"
+            lib_real.write_bytes(b"ggml-v1")
+            (root / "libggml.dylib").symlink_to(lib_real.name)
+            (root / "libggml.0.dylib").symlink_to(lib_real.name)
+            lib_other = root / "libllama.0.so.1"
+            lib_other.write_bytes(b"llama-v1")
+            (root / "libllama.so").symlink_to(lib_other.name)
+            (root / "libunrelated.dylib").write_bytes(b"ignored")
+            (root / "ggml-notes.dll.bak").write_bytes(b"ignored")
+
+            expected = prod.sha256_text(
+                f"exe:llama-bench:{prod.sha256_file(exe)}\n"
+                f"lib:libggml.1.2.0.dylib:{prod.sha256_file(lib_real)}\n"
+                f"lib:libllama.0.so.1:{prod.sha256_file(lib_other)}\n"
+            )
+            self.assertEqual(prod.binary_bundle_sha256(exe), expected)
+
+    def test_binary_bundle_digest_distinguishes_shared_libs_and_detects_identical_bundles(self):
+        sha = "b" * 40
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            metas = {}
+            for idx, lib_bytes in enumerate((b"old-lib", b"new-lib", b"new-lib")):
+                d = root / f"arm{idx}"
+                d.mkdir()
+                exe = d / "llama-bench"
+                exe.write_text(
+                    "#!/usr/bin/env python3\nimport sys\n"
+                    f"sys.stderr.write('version: 1.0 (build 1, commit {sha})\\n')\n",
+                    encoding="utf-8",
+                )
+                exe.chmod(exe.stat().st_mode | stat.S_IXUSR)
+                (d / "libggml.0.dylib").write_bytes(lib_bytes)
+                metas[idx] = prod.verify_binary_commit(exe, sha, d)
+            self.assertNotEqual(metas[0]["binary_sha256"], metas[1]["binary_sha256"])
+            self.assertEqual(metas[1]["binary_sha256"], metas[2]["binary_sha256"])
+            self.assertEqual(metas[0]["executable_sha256"], metas[1]["executable_sha256"])
+            self.assertEqual(metas[0]["executable_sha256"], prod.sha256_file(root / "arm0" / "llama-bench"))
+            self.assertEqual(len({metas[1]["binary_sha256"], metas[2]["binary_sha256"]}), 1)
+
+    def test_external_load_clean_excludes_selected_pids_but_detects_llama_server(self):
+        my_pid = os.getpid()
+        child_pid = 424242
+        pg_out = (
+            f"{my_pid} python3 run_release_rigor_bench.py\n"
+            f"{child_pid} /opt/sr/bin/llama-bench -m models/q4.gguf\n"
+            "515151 /opt/sr/bin/llama-server -m models/q4.gguf\n"
+            "616161 pgrep -fl llama-\n"
+        )
+        with mock.patch.object(prod.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=pg_out)):
+            self.assertFalse(prod.external_load_clean())
+            self.assertFalse(prod.external_load_clean(exclude_pids={my_pid}))
+            self.assertFalse(prod.external_load_clean(exclude_pids={my_pid, child_pid}))
+        pg_clean = f"{my_pid} python3 run_release_rigor_bench.py\n{child_pid} /opt/sr/bin/llama-bench\n"
+        with mock.patch.object(prod.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=pg_clean)):
+            self.assertFalse(prod.external_load_clean())
+            self.assertTrue(prod.external_load_clean(exclude_pids={my_pid, child_pid}))
+
+    def test_run_proc_with_mid_sampling_excludes_confirmed_child_pid(self):
+        with tempfile.TemporaryDirectory() as td:
+            pid_file = Path(td) / "child.pid"
+            code = (
+                "import os, pathlib, time; "
+                f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid())); "
+                "time.sleep(0.35)"
+            )
+            seen_excludes: list[set[int] | None] = []
+
+            def fake_load(exclude_pids=None):
+                seen_excludes.append(None if exclude_pids is None else set(exclude_pids))
+                return True
+
+            with mock.patch.object(prod, "external_load_clean", side_effect=fake_load), \
+                    mock.patch.object(prod, "sample_host_state", return_value=_CLEAN_HOST_STATE):
+                out, err, wall, clean, samples = prod._run_proc_with_mid_sampling(
+                    [sys.executable, "-c", code], Path(td), timeout_s=10.0, sample_interval_s=0.05
+                )
+            child_pid = int(pid_file.read_text(encoding="utf-8"))
+            self.assertTrue(clean)
+            self.assertEqual(out, "")
+            self.assertEqual(err, "")
+            self.assertGreaterEqual(wall, 0.2)
+            self.assertEqual(samples[0]["phase"], "pre")
+            self.assertEqual(samples[-1]["phase"], "post")
+            self.assertTrue(any(s["phase"] == "mid" for s in samples))
+            self.assertTrue(
+                any(pid_set is not None and child_pid in pid_set and os.getpid() in pid_set for pid_set in seen_excludes)
+            )
+
+    def test_run_proc_with_mid_sampling_popen_error_paths(self):
+        with mock.patch.object(prod, "external_load_clean", return_value=True), \
+                mock.patch.object(prod, "sample_host_state", return_value=_CLEAN_HOST_STATE):
+            with self.assertRaisesRegex(RuntimeError, "Command failed rc=3"):
+                prod._run_proc_with_mid_sampling(
+                    [sys.executable, "-c", "raise SystemExit(3)"], REPO,
+                    timeout_s=10.0, sample_interval_s=5.0,
+                )
+            with self.assertRaises(subprocess.TimeoutExpired):
+                prod._run_proc_with_mid_sampling(
+                    [sys.executable, "-c", "import time; time.sleep(5)"], REPO,
+                    timeout_s=0.1, sample_interval_s=5.0,
+                )
+
+    def test_run_bench_cell_propagates_platform_and_gpu_backend(self):
+        def bench(argv, cwd, timeout_s):
+            return json.dumps([{
+                "n_prompt": 0, "n_gen": 64, "n_depth": 0, "n_gpu_layers": 99, "avg_ts": 30.0,
+            }]), "", 1.0
+
+        with mock.patch.object(prod, "external_load_clean", return_value=True), \
+                mock.patch.object(prod, "sample_host_state", return_value=_CLEAN_HOST_STATE), \
+                mock.patch.object(prod, "run_proc", side_effect=bench):
+            metal = prod.run_bench_cell(
+                cell_id="apple_m4_metal_q4km_tg64", task="tg64", metric="tg64_tps",
+                model=Path("q4.gguf"), model_rel="models/q4.gguf", quant="Q4_K_M",
+                ngl=99, n_prompt=0, n_gen=64, extra_tags=["decode"], binary_name="llama-bench",
+                bins={arm: Path(arm) for arm in prod.ARMS}, cwd=REPO, n_pairs=1,
+                platform_name="apple_m4", gpu_backend="Metal",
+            )
+            vulkan = prod.run_bench_cell(
+                cell_id="turing_rtx2060_vulkan_q4km_tg64", task="tg64", metric="tg64_tps",
+                model=Path("q4.gguf"), model_rel="models/q4.gguf", quant="Q4_K_M",
+                ngl=99, n_prompt=0, n_gen=64, extra_tags=["decode"], binary_name="llama-bench",
+                bins={arm: Path(arm) for arm in prod.ARMS}, cwd=REPO, n_pairs=1,
+                platform_name="turing_rtx2060", gpu_backend="Vulkan",
+            )
+        self.assertEqual(metal["platform"], "apple_m4")
+        self.assertEqual(metal["backend"], "Metal")
+        self.assertIn("metal", metal["exercised_tags"])
+        self.assertEqual(vulkan["platform"], "turing_rtx2060")
+        self.assertEqual(vulkan["backend"], "Vulkan")
+        self.assertIn("vulkan", vulkan["exercised_tags"])
+
+    def test_build_suite_preserves_pilot_parity_exact_and_task_suite_digest(self):
+        def comp_fn(argv, cwd, timeout_s):
+            return "Q? 7", "", 2.0
+
+        arena_tasks = [{
+            "id": "t1", "category": "code_trace", "ctx_tier": "standard_4k", "max_tokens": 64,
+            "stop_sequences": [], "prompt": "Q?", "grader": "exact_int", "expected": 7,
+        }]
+        with mock.patch.object(prod, "external_load_clean", return_value=True), \
+                mock.patch.object(prod, "sample_host_state", return_value=_CLEAN_HOST_STATE), \
+                mock.patch.object(prod, "parse_perf", return_value=(1, 10.0, 0.5)), \
+                mock.patch.object(prod, "run_proc", side_effect=comp_fn):
+            cell = prod.run_task_cell(
+                model=Path("q4.gguf"), bins={arm: Path(arm) for arm in prod.ARMS}, cwd=REPO,
+                arena_tasks=arena_tasks, n_pairs=1,
+                task_suite_id="builtin-arithmetic-smoke-v1", task_suite_sha256="c" * 64,
+            )
+        self.assertEqual(cell["pilot_parity_exact"], 1)
+        suite = prod.build_suite(
+            cell_specs=[], task_cell_spec=cell, active_bytes_q4=1e9, active_bytes_q2=0.5e9,
+            pin_peak_gbs=120.0, stream_roof_gbs=95.0,
+            model_sha_q4="a" * 64, model_sha_q2="b" * 64,
+            model_path_q4="models/q4.gguf", model_path_q2="models/q2.gguf",
+            shas={"upstream_stock": "1" * 40, "prior_release": "2" * 40, "candidate": "3" * 40},
+        )
+        tcell = suite["cells"][0]
+        self.assertEqual(tcell["pilot_parity_exact"], 1)
+        self.assertEqual(tcell["task_suite_sha256"], "c" * 64)
+
+    def test_macos_pmset_ac_battery_and_thermal_probes(self):
+        def fake_run(argv, **kwargs):
+            self.assertEqual(kwargs.get("timeout"), 2)
+            if argv[:3] == ["pmset", "-g", "batt"]:
+                return mock.Mock(
+                    returncode=0,
+                    stdout="Now drawing from 'AC Power'\n -InternalBattery-0 (id=1)\t100%; charged; 0:00 remaining present: true\n",
+                    stderr="",
+                )
+            if argv[:3] == ["pmset", "-g", "therm"]:
+                return mock.Mock(
+                    returncode=0,
+                    stdout="Note: No thermal warning level has been recorded\n"
+                           "Note: No performance warning level has been recorded\n"
+                           "Note: No CPU power status has been recorded\n"
+                           "CPU_Speed_Limit            = 100\n",
+                    stderr="",
+                )
+            raise AssertionError(f"unexpected argv: {argv}")
+
+        with mock.patch.object(prod.sys, "platform", "darwin"), \
+                mock.patch.object(prod.subprocess, "run", side_effect=fake_run):
+            state = prod.sample_host_state()
+        self.assertTrue(state["ac_online"])
+        self.assertEqual(state["cpu_speed_limit_pct"], 100)
+
+        def fake_battery(argv, **kwargs):
+            if argv[:3] == ["pmset", "-g", "batt"]:
+                return mock.Mock(returncode=0, stdout="Now drawing from 'Battery Power'\n", stderr="")
+            return mock.Mock(returncode=0, stdout="", stderr="")
+
+        with mock.patch.object(prod.sys, "platform", "darwin"), \
+                mock.patch.object(prod.subprocess, "run", side_effect=fake_battery):
+            batt_state = prod.sample_host_state()
+        self.assertFalse(batt_state["ac_online"])
+        self.assertIsNone(batt_state["cpu_speed_limit_pct"])
+
+        with mock.patch.object(prod.sys, "platform", "darwin"), \
+                mock.patch.object(prod.subprocess, "run", side_effect=OSError("pmset unavailable")):
+            fail_state = prod.sample_host_state()
+        self.assertIsNone(fail_state["ac_online"])
+        self.assertIsNone(fail_state["cpu_speed_limit_pct"])
+
+    def test_thermal_speed_limit_marks_host_unclean_and_gate_accepts_key(self):
+        base = dict(_CLEAN_HOST_STATE)
+        with mock.patch.object(prod, "external_load_clean", return_value=True):
+            with mock.patch.object(prod, "sample_host_state", return_value={**base, "cpu_speed_limit_pct": 100}):
+                clean, state = prod._external_load_ok_with_samples()
+            self.assertTrue(clean)
+            self.assertEqual(state["cpu_speed_limit_pct"], 100)
+            with mock.patch.object(prod, "sample_host_state", return_value={**base, "cpu_speed_limit_pct": 94}):
+                throttled, _ = prod._external_load_ok_with_samples()
+            self.assertFalse(throttled)
+        rep = brg._Report()
+        brg._check_host_samples(
+            [{"host_samples": [{
+                "phase": "mid", "clean": True, "ac_online": True,
+                "load_ratio": 0.1, "cpu_speed_limit_pct": 100,
+            }]}],
+            "raw_pair_observations", "cid", rep,
+        )
+        self.assertEqual(rep.errors(), [])
+
+    def test_platform_m4_main_cell_ids_roofline_builtin_digest_and_parity(self):
+        self.assertEqual(prod.PLATFORM_ROOFLINE_DEFAULTS["apple_m4"], (120.0, 95.0))
+        self.assertEqual(prod.PLATFORM_ROOFLINE_DEFAULTS["turing_rtx2060"], (336.0, 260.0))
+        self.assertEqual(prod.PLATFORM_ROOFLINE_DEFAULTS["rdna2_vangogh"], (88.0, 68.0))
+        self.assertEqual(prod.PLATFORM_ROOFLINE_DEFAULTS["jetson_orin_nano"], (68.0, 52.0))
+        self.assertEqual(prod.PLATFORM_ROOFLINE_DEFAULTS["apple_m1_pro"], (200.0, 150.0))
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            repo.mkdir()
+            env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+            env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null")
+            subprocess.run(["git", "init", "-b", "main"], cwd=repo, env=env, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "M4"], cwd=repo, env=env, check=True)
+            subprocess.run(["git", "config", "user.email", "m4@example.invalid"], cwd=repo, env=env, check=True)
+
+            def commit(msg, touch=None):
+                if touch is not None:
+                    (repo / touch).write_text("m4\n", encoding="utf-8")
+                    subprocess.run(["git", "add", touch], cwd=repo, env=env, check=True)
+                subprocess.run(
+                    ["git", "commit", "--allow-empty", "-m", msg], cwd=repo, env=env, check=True, capture_output=True
+                )
+                return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, env=env, text=True).strip()
+
+            up_sha = commit("upstream")
+            prior_sha = commit("prior")
+            cand_sha = commit("candidate", touch="README.md")
+
+            def make_gguf(path: Path) -> None:
+                header = b"GGUF" + struct.pack("<IQQ", 3, 2, 0)
+                header += _gguf_str("blk.0.ffn.weight") + struct.pack("<I2QIQ", 2, 256, 4, 12, 0)
+                header += _gguf_str("output.weight") + struct.pack("<I2QIQ", 2, 256, 4, 12, 0)
+                path.write_bytes(header + b"\x00" * (144 * 8))
+
+            q4 = root / "q4.gguf"
+            q2 = root / "q2.gguf"
+            make_gguf(q4)
+            make_gguf(q2)
+
+            def make_shim(dirpath: Path, name: str, sha: str, salt: str, kind: str) -> None:
+                dirpath.mkdir(parents=True, exist_ok=True)
+                if kind == "bench":
+                    code = f"""#!/usr/bin/env python3
+import json, sys
+# salt={salt}
+if "--version" in sys.argv:
+    sys.stderr.write("version: 1.0 (build 1, commit {sha})\\n")
+    raise SystemExit(0)
+def arg(flag, default=0):
+    return int(sys.argv[sys.argv.index(flag) + 1]) if flag in sys.argv else default
+if "--verbose" in sys.argv:
+    sys.stderr.write("repack: repack tensor blk.0.weight with q2_K_8x8\\n")
+print(json.dumps([{{"n_prompt": arg("-p"), "n_gen": arg("-n"), "n_depth": 0, "n_gpu_layers": arg("-ngl"), "avg_ts": 90.0, "build_commit": "{sha}"}}]))
+"""
+                else:
+                    code = f"""#!/usr/bin/env python3
+import sys
+# salt={salt}
+if "--version" in sys.argv:
+    sys.stderr.write("version: 1.0 (build 1, commit {sha})\\n")
+    raise SystemExit(0)
+prompt = sys.argv[sys.argv.index("-p") + 1]
+sys.stdout.write(prompt + " 42 [end of text]\\n")
+sys.stderr.write("common_perf_print: eval time = 100.0 ms / 1 tokens (10.0 tokens per second)\\n")
+sys.stderr.write("common_perf_print: total time = 120.0 ms / 1 tokens\\n")
+"""
+                exe = dirpath / name
+                exe.write_text(code, encoding="utf-8")
+                exe.chmod(exe.stat().st_mode | stat.S_IXUSR)
+
+            shas = {"upstream_stock": up_sha, "prior_release": prior_sha, "candidate": cand_sha}
+            metal_dirs, cpu_dirs, cli_dirs = [], [], []
+            for arm in prod.ARMS:
+                md, cd, xd = root / "m" / arm, root / "c" / arm, root / "x" / arm
+                make_shim(md, "llama-bench", shas[arm], f"m-{arm}", "bench")
+                make_shim(cd, "llama-bench", shas[arm], f"c-{arm}", "bench")
+                make_shim(xd, "llama-completion", shas[arm], f"x-{arm}", "cli")
+                metal_dirs.append(md)
+                cpu_dirs.append(cd)
+                cli_dirs.append(xd)
+
+            out_json = root / "out" / "suite.json"
+            raw_dir = root / "raw"
+            argv = [
+                "--model-q4", str(q4), "--model-q2", str(q2),
+                *[x for d in metal_dirs for x in ("--bench-bin-dir", str(d))],
+                *[x for d in cpu_dirs for x in ("--cpu-bench-bin-dir", str(d))],
+                *[x for d in cli_dirs for x in ("--cli-bin-dir", str(d))],
+                "--upstream-sha", up_sha, "--prior-sha", prior_sha, "--candidate-sha", cand_sha,
+                "--platform", "apple_m4", "--gpu-backend", "Metal",
+                "--smoke",
+                "--out", str(out_json), "--raw-dir", str(raw_dir),
+            ]
+            with mock.patch.object(prod.platform, "machine", return_value="arm64"), \
+                    mock.patch.object(prod, "external_load_clean", return_value=True), \
+                    mock.patch.object(prod, "sample_host_state", return_value=_CLEAN_HOST_STATE):
+                rc = prod.main(argv)
+            self.assertEqual(rc, 0)
+            for cid in (
+                "apple_m4_metal_q4km_tg64", "apple_m4_metal_q4km_pp512",
+                "apple_m4_cpu_q2k_tg64", "apple_m4_cpu_task_arena",
+            ):
+                self.assertTrue((raw_dir / f"{cid}.cell.json").is_file())
+            suite_text = out_json.read_text(encoding="utf-8")
+            self.assertNotIn("/Users/", suite_text)
+            self.assertNotIn(str(root), suite_text)
+            suite = json.loads(suite_text)
+            expected_task_sha = prod.sha256_text(
+                json.dumps(
+                    {
+                        "task_suite_id": prod.TASK_SUITE_ID_DEFAULT,
+                        "tasks": [[e, str(a)] for e, a in prod.TASK_SPECS],
+                    },
+                    sort_keys=True,
+                )
+            )
+            task_cell = suite["cells"][-1]
+            self.assertEqual(suite["claimed_changes"], [{"id": "w8-q2k-arm-repack", "required_tags": ["q2_k_arm_repack"]}])
+            self.assertEqual(task_cell["cell_id"], "apple_m4_cpu_task_arena")
+            self.assertEqual(task_cell["task_suite_id"], prod.TASK_SUITE_ID_DEFAULT)
+            self.assertEqual(task_cell["task_suite_sha256"], expected_task_sha)
+            self.assertEqual(task_cell["pilot_parity_exact"], 1)
+            by_id = {cell["cell_id"]: cell for cell in suite["cells"]}
+            self.assertEqual(by_id["apple_m4_metal_q4km_tg64"]["backend"], "Metal")
+            self.assertEqual(by_id["apple_m4_cpu_q2k_tg64"]["backend"], "CPU")
+            for cell in suite["cells"]:
+                self.assertEqual(cell["platform"], "apple_m4")
+                if "roofline" in cell:
+                    for roof in cell["roofline"].values():
+                        self.assertEqual(roof["pin_peak_gbs"], 120.0)
+                        self.assertEqual(roof["stream_copy_roof_gbs"], 95.0)
+            for meta in by_id["apple_m4_metal_q4km_tg64"]["arms"].values():
+                self.assertIn("executable_sha256", meta)
+                self.assertIn("shared_libs_count", meta)
+                self.assertEqual(len(meta["binary_sha256"]), 64)
+                self.assertEqual(len(meta["executable_sha256"]), 64)
+
+    def test_x86_64_multi_platform_e2e_uses_cpu_x86_and_maxq_roofline(self):
+        self.assertEqual(prod.PLATFORM_ROOFLINE_DEFAULTS["turing_rtx2060_maxq"], (264.0, 205.0))
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            def make_gguf(path: Path) -> None:
+                header = b"GGUF" + struct.pack("<IQQ", 3, 2, 0)
+                header += _gguf_str("blk.0.ffn.weight") + struct.pack("<I2QIQ", 2, 256, 4, 12, 0)
+                header += _gguf_str("output.weight") + struct.pack("<I2QIQ", 2, 256, 4, 12, 0)
+                path.write_bytes(header + b"\x00" * (144 * 8))
+
+            q4 = root / "q4.gguf"
+            q2 = root / "q2.gguf"
+            make_gguf(q4)
+            make_gguf(q2)
+
+            def make_shim(dirpath: Path, name: str, sha: str, salt: str, kind: str) -> None:
+                dirpath.mkdir(parents=True, exist_ok=True)
+                if kind == "bench":
+                    code = f"""#!/usr/bin/env python3
+import json, sys
+# salt={salt}
+if "--version" in sys.argv:
+    sys.stderr.write("version: 1.0 (build 1, commit {sha})\\n")
+    raise SystemExit(0)
+def arg(flag, default=0):
+    return int(sys.argv[sys.argv.index(flag) + 1]) if flag in sys.argv else default
+if "--verbose" in sys.argv:
+    raise AssertionError("--verbose ARM repack must not run on x86_64")
+print(json.dumps([{{"n_prompt": arg("-p"), "n_gen": arg("-n"), "n_depth": 0, "n_gpu_layers": arg("-ngl"), "avg_ts": 90.0, "build_commit": "{sha}"}}]))
+"""
+                else:
+                    code = f"""#!/usr/bin/env python3
+import sys
+# salt={salt}
+if "--version" in sys.argv:
+    sys.stderr.write("version: 1.0 (build 1, commit {sha})\\n")
+    raise SystemExit(0)
+prompt = sys.argv[sys.argv.index("-p") + 1]
+sys.stdout.write(prompt + " 42 [end of text]\\n")
+sys.stderr.write("common_perf_print: eval time = 100.0 ms / 1 tokens (10.0 tokens per second)\\n")
+sys.stderr.write("common_perf_print: total time = 120.0 ms / 1 tokens\\n")
+"""
+                exe = dirpath / name
+                exe.write_text(code, encoding="utf-8")
+                exe.chmod(exe.stat().st_mode | stat.S_IXUSR)
+
+            shas = {"upstream_stock": "a" * 40, "prior_release": "b" * 40, "candidate": "c" * 40}
+            gpu_dirs, cpu_dirs, cli_dirs = [], [], []
+            for arm in prod.ARMS:
+                gd, cd, xd = root / "g" / arm, root / "c" / arm, root / "x" / arm
+                make_shim(gd, "llama-bench", shas[arm], f"g-{arm}", "bench")
+                make_shim(cd, "llama-bench", shas[arm], f"c-{arm}", "bench")
+                make_shim(xd, "llama-completion", shas[arm], f"x-{arm}", "cli")
+                gpu_dirs.append(gd)
+                cpu_dirs.append(cd)
+                cli_dirs.append(xd)
+
+            out_json = root / "out" / "suite.json"
+            raw_dir = root / "raw"
+            argv = [
+                "--model-q4", str(q4), "--model-q2", str(q2),
+                *[x for d in gpu_dirs for x in ("--bench-bin-dir", str(d))],
+                *[x for d in cpu_dirs for x in ("--cpu-bench-bin-dir", str(d))],
+                *[x for d in cli_dirs for x in ("--cli-bin-dir", str(d))],
+                "--upstream-sha", shas["upstream_stock"],
+                "--prior-sha", shas["prior_release"],
+                "--candidate-sha", shas["candidate"],
+                "--platform", "turing_rtx2060_maxq", "--gpu-backend", "CUDA",
+                "--smoke",
+                "--out", str(out_json), "--raw-dir", str(raw_dir),
+            ]
+            with mock.patch.object(prod.platform, "machine", return_value="x86_64"), \
+                    mock.patch.object(prod, "external_load_clean", return_value=True), \
+                    mock.patch.object(prod, "sample_host_state", return_value=_CLEAN_HOST_STATE):
+                rc = prod.main(argv)
+            self.assertEqual(rc, 0)
+            report = json.loads(out_json.with_suffix(".report.json").read_text(encoding="utf-8"))
+            self.assertNotIn("UNEXERCISED_CLAIMED_CHANGE", report["codes"])
+            suite = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertEqual(suite["claimed_changes"], [{"id": "release-task-arena", "required_tags": ["task_arena"]}])
+            by_id = {cell["cell_id"]: cell for cell in suite["cells"]}
+            self.assertIn("cuda", by_id["turing_rtx2060_maxq_cuda_q4km_tg64"]["exercised_tags"])
+            self.assertEqual(by_id["turing_rtx2060_maxq_cuda_q4km_tg64"]["backend"], "CUDA")
+            cpu_tags = by_id["turing_rtx2060_maxq_cpu_q2k_tg64"]["exercised_tags"]
+            self.assertIn("cpu_x86", cpu_tags)
+            self.assertNotIn("cpu_arm", cpu_tags)
+            self.assertNotIn("q2_k_arm_repack", cpu_tags)
+            task_tags = by_id["turing_rtx2060_maxq_cpu_task_arena"]["exercised_tags"]
+            self.assertIn("cpu_x86", task_tags)
+            self.assertNotIn("cpu_arm", task_tags)
+            for roof in by_id["turing_rtx2060_maxq_cuda_q4km_tg64"]["roofline"].values():
+                self.assertEqual(roof["pin_peak_gbs"], 264.0)
+                self.assertEqual(roof["stream_copy_roof_gbs"], 205.0)
+
+    def test_binary_bundle_sha256_covers_parent_lib_and_ggml_subdir(self):
+        self.assertIn("mtmd*.dll", prod.SHARED_LIB_PATTERNS)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bin_dir = root / "bin"
+            lib_dir = root / "lib"
+            ggml_dir = lib_dir / "ggml"
+            ggml_dir.mkdir(parents=True)
+            bin_dir.mkdir()
+            exe = bin_dir / "llama-bench"
+            sha = "d" * 40
+            exe.write_text(
+                f'#!/usr/bin/env python3\nimport sys\nsys.stderr.write("version: 1.0 (build 1, commit {sha})\\n")\n',
+                encoding="utf-8",
+            )
+            exe.chmod(exe.stat().st_mode | stat.S_IXUSR)
+            lib_ggml = lib_dir / "libggml.so.1"
+            lib_vk = ggml_dir / "libggml-vulkan.so"
+            lib_ggml.write_bytes(b"ggml-v1")
+            lib_vk.write_bytes(b"vk-v1")
+            h1 = prod.binary_bundle_sha256(exe)
+            meta1 = prod.verify_binary_commit(exe, sha, root)
+            self.assertEqual(meta1["binary_sha256"], h1)
+            self.assertEqual(meta1["shared_libs_count"], "2")
+            self.assertNotEqual(h1, meta1["executable_sha256"])
+
+            lib_ggml.write_bytes(b"ggml-v2")
+            h2 = prod.binary_bundle_sha256(exe)
+            self.assertNotEqual(h1, h2)
+
+            lib_vk.write_bytes(b"vk-v2")
+            h3 = prod.binary_bundle_sha256(exe)
+            self.assertNotEqual(h2, h3)
+
+            orig_cwd = os.getcwd()
+            try:
+                os.chdir(bin_dir)
+                h_rel = prod.binary_bundle_sha256(Path("llama-bench"))
+                self.assertEqual(h_rel, h3)
+            finally:
+                os.chdir(orig_cwd)
+
+            non_bin_dir = root / "arm0"
+            non_bin_dir.mkdir()
+            isolated_exe = non_bin_dir / "llama-bench"
+            isolated_exe.write_text(exe.read_text(encoding="utf-8"), encoding="utf-8")
+            isolated_exe.chmod(isolated_exe.stat().st_mode | stat.S_IXUSR)
+            iso_meta = prod.verify_binary_commit(isolated_exe, sha, root)
+            self.assertEqual(iso_meta["shared_libs_count"], "0")
+            self.assertEqual(prod.binary_bundle_sha256(isolated_exe), prod.sha256_file(isolated_exe))
+
+    def test_run_task_cell_propagates_gpu_backend_when_ngl_positive(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bins = {}
+            for arm in prod.ARMS:
+                d = root / arm
+                d.mkdir()
+                exe = d / "llama-completion"
+                exe.write_text(
+                    "#!/usr/bin/env python3\n"
+                    "import sys\n"
+                    "prompt = sys.argv[sys.argv.index('-p') + 1]\n"
+                    "sys.stdout.write(prompt + ' 42 [end of text]\\n')\n"
+                    "sys.stderr.write('common_perf_print: eval time = 100.0 ms / 1 tokens (10.0 tokens per second)\\n')\n"
+                    "sys.stderr.write('common_perf_print: total time = 120.0 ms / 1 tokens\\n')\n",
+                    encoding="utf-8",
+                )
+                exe.chmod(exe.stat().st_mode | stat.S_IXUSR)
+                bins[arm] = d
+            with mock.patch.object(prod, "external_load_clean", return_value=True), \
+                    mock.patch.object(prod, "sample_host_state", return_value=_CLEAN_HOST_STATE):
+                cell = prod.run_task_cell(
+                    model=root / "q4.gguf", bins=bins, cwd=root, ngl=99,
+                    tasks=[("Q: Compute 17 + 25. Give only the integer.\nA:", "42")],
+                    platform_name="rdna2_vangogh", gpu_backend="Vulkan",
+                )
+            self.assertEqual(cell["backend"], "Vulkan")
+            self.assertEqual(cell["cell_id"], "rdna2_vangogh_vulkan_task_arena")
+            self.assertIn("vulkan", cell["exercised_tags"])
+            self.assertNotIn("metal", cell["exercised_tags"])
+
+    def test_main_validates_roofline_and_gpu_backend_before_running(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            q4 = root / "q4.gguf"
+            q2 = root / "q2.gguf"
+            q4.write_bytes(b"x")
+            q2.write_bytes(b"x")
+            base_argv = [
+                "--model-q4", str(q4), "--model-q2", str(q2),
+                "--bench-bin-dir", str(root), "--bench-bin-dir", str(root), "--bench-bin-dir", str(root),
+                "--cpu-bench-bin-dir", str(root), "--cpu-bench-bin-dir", str(root), "--cpu-bench-bin-dir", str(root),
+                "--cli-bin-dir", str(root), "--cli-bin-dir", str(root), "--cli-bin-dir", str(root),
+                "--upstream-sha", "a" * 40, "--prior-sha", "b" * 40, "--candidate-sha", "c" * 40,
+                "--out", str(root / "suite.json"), "--raw-dir", str(root / "raw"),
+            ]
+            with self.assertRaisesRegex(ValueError, "pin-peak-gbs"):
+                prod.main([*base_argv, "--pin-peak-gbs", "0"])
+            with self.assertRaisesRegex(ValueError, "pin-peak-gbs"):
+                prod.main([*base_argv, "--pin-peak-gbs", "nan"])
+            with self.assertRaisesRegex(ValueError, "pin-peak-gbs"):
+                prod.main([*base_argv, "--pin-peak-gbs", "inf"])
+            with self.assertRaisesRegex(ValueError, "stream-roof-gbs"):
+                prod.main([*base_argv, "--stream-roof-gbs", "nan"])
+            with self.assertRaisesRegex(ValueError, "stream-roof-gbs"):
+                prod.main([*base_argv, "--stream-roof-gbs", "999"])
+            with self.assertRaisesRegex(ValueError, "gpu-backend"):
+                prod.main([*base_argv, "--gpu-backend", "   "])
+
+    def test_sampler_starts_after_popen_registers_child_pid(self):
+        seen_excludes: list[set[int]] = []
+        popen_started = threading.Event()
+        real_popen = prod.subprocess.Popen
+
+        def slow_popen(*args, **kwargs):
+            time.sleep(0.08)
+            proc = real_popen(*args, **kwargs)
+            popen_started.set()
+            return proc
+
+        def fake_check(*, exclude_pids=None):
+            if seen_excludes:
+                self.assertTrue(popen_started.is_set(), "sampler ran before Popen registered child PID")
+            seen_excludes.append(set(exclude_pids or ()))
+            return True, dict(_CLEAN_HOST_STATE)
+
+        with mock.patch.object(prod.subprocess, "Popen", side_effect=slow_popen), \
+                mock.patch.object(prod, "_external_load_ok_with_samples", side_effect=fake_check):
+            out, _err, _wall, clean, samples = prod._run_proc_with_mid_sampling(
+                [sys.executable, "-c", "import time; time.sleep(0.06); print('ok')"],
+                Path("."), timeout_s=10, sample_interval_s=0.01,
+            )
+        self.assertTrue(clean)
+        self.assertEqual(out.strip(), "ok")
+        self.assertTrue(any(s["phase"] == "mid" for s in samples))
+        self.assertGreaterEqual(len(seen_excludes), 3)
+        for ex in seen_excludes[1:-1]:
+            self.assertIn(os.getpid(), ex)
+            self.assertGreaterEqual(len(ex), 2)
 
 
 if __name__ == "__main__":
