@@ -322,10 +322,10 @@ jobs:
         with:
           gradle-version: "9.6.0"
 
-      - name: Install ccache
+      - name: Install host Vulkan shader tools and ccache
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ccache
+          sudo apt-get install -y --no-install-recommends glslc glslang-tools spirv-headers libvulkan-dev ccache
           ccache --set-config cache_dir="$HOME/.cache/ccache"
           ccache --set-config max_size=1G
 
