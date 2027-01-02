@@ -8,6 +8,7 @@ Checked automatically by `tools/sandrune/preflight_check.py` (`Closes #291`).
 
 | Variable | Owning File | Purpose |
 | :--- | :--- | :--- |
+| `SANDRUNE_ANDROID_GPU_BACKEND` | `mobile/android/jni/sandrune_jni.cpp` | Pin the Android single-GPU routing policy to `vulkan`, `opencl`, or `cpu` (unset or unrecognized = automatic: Adreno/Qualcomm GPUs prefer OpenCL then Vulkan, every other GPU prefers Vulkan then OpenCL, no backend = CPU with `n_gpu_layers=0`; an override naming an absent backend falls back to the automatic policy). At most one GPU device is ever bound into `llama_model_params.devices`, so `LLAMA_SPLIT_MODE_LAYER` never splits across the Vulkan and OpenCL views of one SoC |
 | `SANDRUNE_ANDROID_MIN_MEM_MIB` | `mobile/android/jni/sandrune_jni.cpp` | Minimum free RAM headroom floor (MiB, clamped 128..4096) before Android JNI load/generate |
 | `SANDRUNE_AUTOTUNE_DB` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Path to KE-05 `autotune_db.json` (defaults to user cache or shipped seeded DB) |
 | `SANDRUNE_BLOCK_SPARSE_PRUNE` | `tools/server/server-context.cpp` | Enable real KV `seq_rm` page compaction when `SANDRUNE_BLOCK_SPARSE_ATTN=1` (`0` or `1`; defaults to `0` dry-run selector unless explicitly set to `1`) |

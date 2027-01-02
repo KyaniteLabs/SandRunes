@@ -11,6 +11,10 @@ NDK_DIR=""
 DRY_RUN=0
 PROBES_ONLY=0
 WITH_CLI=0
+WITH_OPENCL=0
+OPENCL_REQUIRE=0
+OPENCL_INCLUDE_DIR=""
+OPENCL_LIB_DIR=""
 VULKAN_OPT="on"
 ARCH_PRESET="auto"
 ARM_ARCH=""
@@ -34,6 +38,12 @@ Options:
   --arch <preset>      ARM64 arch preset: auto, default, or armv9 (default: auto)
   --arm-arch <march>   Explicit arm64-v8a -march / GGML_CPU_ARM_ARCH value (disables auto multi-variant)
   --vulkan <on|off>    Enable or disable Vulkan backend (default: on)
+  --opencl             Also build the Adreno OpenCL backend (libggml-opencl.so) alongside Vulkan.
+                       Requires OpenCL headers (CL/cl.h) and a link-time libOpenCL.so in the NDK
+                       sysroot (see docs/backend/OPENCL.md, Android) or the explicit hints below.
+  --opencl-require     With --opencl: fail the CMake configure if OpenCL headers/loader are missing
+  --opencl-include <dir>  With --opencl: directory containing CL/cl.h (forwarded to CMake)
+  --opencl-lib <dir>      With --opencl: directory containing libOpenCL.so (forwarded to CMake)
   --with-cli           Also build llama-completion, llama-bench, llama-speculative-simple, test-backend-ops, test-dory2-cond-hoist, and test-dory2-loop-draft
   --probes-only        Build standalone vk_runner and vk_roof_probe only
   --dry-run            Print resolved CMake configure/build commands without executing
@@ -99,6 +109,24 @@ while [[ $# -gt 0 ]]; do
         --vulkan)
             [[ $# -ge 2 ]] || { echo "ERROR: --vulkan requires a value" >&2; exit 2; }
             VULKAN_OPT="$2"
+            shift 2
+            ;;
+        --opencl)
+            WITH_OPENCL=1
+            shift
+            ;;
+        --opencl-require)
+            OPENCL_REQUIRE=1
+            shift
+            ;;
+        --opencl-include)
+            [[ $# -ge 2 ]] || { echo "ERROR: --opencl-include requires a value" >&2; exit 2; }
+            OPENCL_INCLUDE_DIR="$2"
+            shift 2
+            ;;
+        --opencl-lib)
+            [[ $# -ge 2 ]] || { echo "ERROR: --opencl-lib requires a value" >&2; exit 2; }
+            OPENCL_LIB_DIR="$2"
             shift 2
             ;;
         --with-cli)
@@ -206,6 +234,34 @@ if (( PROBES_ONLY == 1 && WITH_CLI == 1 )); then
     exit 2
 fi
 
+if (( PROBES_ONLY == 1 && WITH_OPENCL == 1 )); then
+    echo "ERROR: --opencl cannot be combined with --probes-only (probes do not build the OpenCL backend)" >&2
+    exit 2
+fi
+
+if (( WITH_OPENCL == 0 )); then
+    if (( OPENCL_REQUIRE == 1 )) || [[ -n "${OPENCL_INCLUDE_DIR}" ]] || [[ -n "${OPENCL_LIB_DIR}" ]]; then
+        echo "ERROR: --opencl-require, --opencl-include, and --opencl-lib require --opencl" >&2
+        exit 2
+    fi
+fi
+
+if [[ -n "${OPENCL_INCLUDE_DIR}" ]]; then
+    reject_unsafe_value "OPENCL_INCLUDE_DIR" "${OPENCL_INCLUDE_DIR}"
+    if (( DRY_RUN == 0 )) && [[ ! -f "${OPENCL_INCLUDE_DIR}/CL/cl.h" ]]; then
+        echo "ERROR: --opencl-include '${OPENCL_INCLUDE_DIR}' does not contain CL/cl.h" >&2
+        exit 1
+    fi
+fi
+
+if [[ -n "${OPENCL_LIB_DIR}" ]]; then
+    reject_unsafe_value "OPENCL_LIB_DIR" "${OPENCL_LIB_DIR}"
+    if (( DRY_RUN == 0 )) && [[ ! -f "${OPENCL_LIB_DIR}/libOpenCL.so" ]]; then
+        echo "ERROR: --opencl-lib '${OPENCL_LIB_DIR}' does not contain libOpenCL.so" >&2
+        exit 1
+    fi
+fi
+
 if [[ -z "${NDK_DIR}" ]]; then
     NDK_DIR="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-${NDK_HOME:-}}}}"
 fi
@@ -260,6 +316,19 @@ CONFIGURE_CMD=(
     "-DSANDRUNE_ANDROID_BUILD_CLI=${BUILD_CLI_FLAG}"
     "-DSANDRUNE_ANDROID_BUILD_PROBES=ON"
 )
+
+if (( WITH_OPENCL == 1 )); then
+    CONFIGURE_CMD+=("-DSANDRUNE_ANDROID_OPENCL=ON")
+    if (( OPENCL_REQUIRE == 1 )); then
+        CONFIGURE_CMD+=("-DSANDRUNE_ANDROID_REQUIRE_OPENCL=ON")
+    fi
+    if [[ -n "${OPENCL_INCLUDE_DIR}" ]]; then
+        CONFIGURE_CMD+=("-DSANDRUNE_ANDROID_OPENCL_INCLUDE_DIR=${OPENCL_INCLUDE_DIR}")
+    fi
+    if [[ -n "${OPENCL_LIB_DIR}" ]]; then
+        CONFIGURE_CMD+=("-DSANDRUNE_ANDROID_OPENCL_LIBRARY_DIR=${OPENCL_LIB_DIR}")
+    fi
+fi
 
 BUILD_CMD=(
     cmake

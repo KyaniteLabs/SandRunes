@@ -11,6 +11,32 @@ val skipNativeBuild = providers.gradleProperty("sandrune.skipNativeBuild")
     .orElse(false)
     .get()
 
+// Opt-in Adreno OpenCL backend (libggml-opencl.so). Requires Khronos OpenCL headers + a
+// link-time libOpenCL.so staged into the NDK sysroot (docs/backend/OPENCL.md, Android).
+val androidOpencl = providers.gradleProperty("sandrune.androidOpencl")
+    .map { it.equals("true", ignoreCase = true) }
+    .orElse(false)
+    .get()
+val androidRequireOpencl = providers.gradleProperty("sandrune.androidRequireOpencl")
+    .map { it.equals("true", ignoreCase = true) }
+    .orElse(false)
+    .get()
+
+val cmakeArguments = mutableListOf(
+    "-DANDROID_STL=c++_shared",
+    "-DGGML_VULKAN=ON",
+    "-DBUILD_SHARED_LIBS=ON",
+    "-DSANDRUNE_ANDROID_ALL_CPU_VARIANTS=ON",
+    "-DSANDRUNE_ANDROID_BUILD_JNI=ON",
+    "-DSANDRUNE_ANDROID_BUILD_PROBES=OFF"
+)
+if (androidOpencl) {
+    cmakeArguments += "-DSANDRUNE_ANDROID_OPENCL=ON"
+    if (androidRequireOpencl) {
+        cmakeArguments += "-DSANDRUNE_ANDROID_REQUIRE_OPENCL=ON"
+    }
+}
+
 android {
     namespace = "tech.kyanitelabs.sandrune"
     compileSdk {
@@ -30,16 +56,17 @@ android {
         if (!skipNativeBuild) {
             externalNativeBuild {
                 cmake {
-                    arguments(
-                        "-DANDROID_STL=c++_shared",
-                        "-DGGML_VULKAN=ON",
-                        "-DBUILD_SHARED_LIBS=ON",
-                        "-DSANDRUNE_ANDROID_ALL_CPU_VARIANTS=ON",
-                        "-DSANDRUNE_ANDROID_BUILD_JNI=ON",
-                        "-DSANDRUNE_ANDROID_BUILD_PROBES=OFF"
-                    )
+                    arguments(*cmakeArguments.toTypedArray())
                 }
             }
+        }
+    }
+
+    // The link-time Khronos OpenCL ICD loader must never ship: on device the Adreno backend
+    // dlopens the vendor libOpenCL.so granted by <uses-native-library> in the app manifest.
+    packaging {
+        jniLibs {
+            excludes += "**/libOpenCL.so"
         }
     }
 

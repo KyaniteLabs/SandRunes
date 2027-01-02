@@ -37,6 +37,15 @@ android {
     buildFeatures {
         compose = true
     }
+
+    // Defense in depth alongside the library module: the vendor/Khronos libOpenCL.so is never
+    // bundled; the Adreno OpenCL backend resolves the vendor runtime through
+    // <uses-native-library android:name="libOpenCL.so" android:required="false" />.
+    packaging {
+        jniLibs {
+            excludes += "**/libOpenCL.so"
+        }
+    }
 }
 
 dependencies {
