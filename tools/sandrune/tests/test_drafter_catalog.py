@@ -446,5 +446,68 @@ class TestTreeNodesExampleGuard(unittest.TestCase):
             self.assertNotIn("--spec-draft-tree-nodes", fit["recommended_flags"])
 
 
+class TestMoeOffloadDraftCap(unittest.TestCase):
+    """arxiv:2612.47734: offload-aware DFlash2 tree/draft caps for partially offloaded MoE experts."""
+
+    _MOE_KW = {"spec_type": "draft-dflash2", "target_example": "llama-speculative-simple"}
+
+    def test_backward_compat_omitting_new_kwargs(self) -> None:
+        base = dc.plan_speculative_draft("Qwen4-35B-A3B", host_bw_gbs=166.9, is_uma=True, **self._MOE_KW)
+        self.assertEqual(base, dc.plan_speculative_draft("Qwen4-35B-A3B", host_bw_gbs=166.9, is_uma=True, experts_offloaded=False, n_cpu_moe=0, **self._MOE_KW))
+        self.assertEqual((base["tree_nodes"], base["tree_nodes_planned"], base["n_max"], base["verify_tokens_bound"]), (4, 4, 3, 5))
+        self.assertFalse(any("moe_offload_draft_cap" in a for a in base["advisories"]))
+        self.assertEqual(dc.plan_dflash2_tree_nodes("qwen4exp", host_bw_gbs=166.9, target_example="llama-speculative-simple"), dc.DFLASH2_TREE_NODES_MOE)
+        self.assertEqual(dc.plan_dflash2_tree_nodes("qwen3", host_bw_gbs=166.9, target_example="llama-speculative-simple"), dc.DFLASH2_TREE_NODES_DENSE)
+
+    def test_gpu_resident_moe_keeps_full_tree_and_draft(self) -> None:
+        p = dc.plan_speculative_draft("Qwen4-35B-A3B", host_bw_gbs=166.9, is_uma=True, **self._MOE_KW)
+        self.assertEqual((p["tree_nodes"], p["n_max"], p["verify_tokens_bound"]), (dc.DFLASH2_TREE_NODES_MOE, 3, 1 + dc.DFLASH2_TREE_NODES_MOE))
+        self.assertEqual(p["flags"][p["flags"].index("--spec-draft-tree-nodes") + 1], str(dc.DFLASH2_TREE_NODES_MOE))
+        self.assertFalse(any("moe_offload_draft_cap" in a for a in p["advisories"]))
+
+    def test_offloaded_moe_caps_tree_nodes_and_draft(self) -> None:
+        for kw in ({"experts_offloaded": True}, {"n_cpu_moe": 12}):
+            with self.subTest(**kw):
+                p = dc.plan_speculative_draft("Qwen4-35B-A3B", host_bw_gbs=166.9, is_uma=True, **self._MOE_KW, **kw)
+                self.assertEqual((p["tree_nodes"], p["tree_nodes_planned"]), (dc.DFLASH2_TREE_NODES_MOE_OFFLOAD, dc.DFLASH2_TREE_NODES_MOE_OFFLOAD))
+                self.assertEqual(p["verify_tokens_bound"], 1 + dc.DFLASH2_TREE_NODES_MOE_OFFLOAD)
+                self.assertEqual(p["flags"][p["flags"].index("--spec-draft-tree-nodes") + 1], str(dc.DFLASH2_TREE_NODES_MOE_OFFLOAD))
+                self.assertLessEqual(p["n_max"], dc.DFLASH2_DRAFT_MAX_MOE_OFFLOAD)
+                adv = [a for a in p["advisories"] if "moe_offload_draft_cap" in a]
+                self.assertEqual(len(adv), 1)
+                self.assertIn("arxiv:2612.47734", adv[0])
+        self.assertEqual(dc._plan_dflash2_tree_nodes("qwen4exp", host_bw_gbs=166.9, is_moe=True, spec_type="draft-dflash2", explicit_request=False), dc.DFLASH2_TREE_NODES_MOE)
+        self.assertEqual(dc._plan_dflash2_tree_nodes("qwen4exp", host_bw_gbs=166.9, is_moe=True, spec_type="draft-dflash2", explicit_request=False, n_cpu_moe=1), dc.DFLASH2_TREE_NODES_MOE_OFFLOAD)
+        self.assertEqual(dc._plan_dflash2_tree_nodes("llama", host_bw_gbs=166.9, is_moe=True, spec_type="draft-dflash2", explicit_request=False, experts_offloaded=True), dc.DFLASH2_TREE_NODES_MOE_OFFLOAD)
+        self.assertEqual(dc._plan_dflash2_tree_nodes("qwen4exp", host_bw_gbs=60.0, is_moe=True, spec_type="draft-dflash2", explicit_request=False, experts_offloaded=True), 0)
+        self.assertEqual(dc.plan_dflash2_tree_nodes("qwen4exp", host_bw_gbs=60.0, explicit_request=True, target_example="llama-speculative-simple", experts_offloaded=True), dc.DFLASH2_TREE_NODES_MOE_OFFLOAD)
+
+    def test_draft_cap_respects_draft_min_above_cap(self) -> None:
+        self.assertEqual(dc.cap_draft_max_for_moe_offload(1, 8), dc.DFLASH2_DRAFT_MAX_MOE_OFFLOAD)
+        self.assertEqual(dc.cap_draft_max_for_moe_offload(3, 3), 3)
+        self.assertEqual(dc.cap_draft_max_for_moe_offload(4, 4), 4)
+        self.assertEqual(dc.cap_draft_max_for_moe_offload(5, 8), 5)
+        for bad in ((0, 4), (-2, 4), (4, 0), (4, -1), (True, 4), (4, True), (2.5, 4), (4, 6.0), ("2", 4), (4, "6"), (None, 4)):
+            with self.subTest(bad=bad), self.assertRaises(dc.DrafterCatalogError):
+                dc.cap_draft_max_for_moe_offload(*bad)  # type: ignore[arg-type]
+
+    def test_dense_and_gated_plans_unaffected_by_offload_kwargs(self) -> None:
+        self.assertEqual(dc.plan_dflash2_tree_nodes("qwen3", host_bw_gbs=166.9, target_example="llama-speculative-simple", experts_offloaded=True, n_cpu_moe=8), dc.DFLASH2_TREE_NODES_DENSE)
+        base = dc.plan_speculative_draft("Qwen3-8B", host_bw_gbs=166.9, is_uma=True, **self._MOE_KW)
+        self.assertEqual(dc.plan_speculative_draft("Qwen3-8B", host_bw_gbs=166.9, is_uma=True, experts_offloaded=True, n_cpu_moe=8, **self._MOE_KW), base)
+        self.assertFalse(base["is_moe"] and any("moe_offload_draft_cap" in a for a in base["advisories"]))
+        gated = dc.plan_speculative_draft("Qwen4-35B-A3B", host_bw_gbs=60.0, is_uma=True, experts_offloaded=True, **self._MOE_KW)
+        self.assertEqual(gated, dc.plan_speculative_draft("Qwen4-35B-A3B", host_bw_gbs=60.0, is_uma=True, **self._MOE_KW))
+        self.assertFalse(gated["enabled"])
+        self.assertEqual((gated["tree_nodes"], gated["flags"]), (0, []))
+        self.assertFalse(any("moe_offload_draft_cap" in a for a in gated["advisories"]))
+        with self.assertRaises(dc.DrafterCatalogError):
+            dc.plan_dflash2_tree_nodes("qwen4exp", host_bw_gbs=166.9, experts_offloaded="yes")  # type: ignore[arg-type]
+        with self.assertRaises(dc.DrafterCatalogError):
+            dc.plan_dflash2_tree_nodes("qwen4exp", host_bw_gbs=166.9, n_cpu_moe=-1)
+        with self.assertRaises(dc.DrafterCatalogError):
+            dc.plan_speculative_draft("Qwen4-35B-A3B", host_bw_gbs=166.9, n_cpu_moe=True)  # type: ignore[arg-type]
+
+
 if __name__ == "__main__":
     unittest.main()

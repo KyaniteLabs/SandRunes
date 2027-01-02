@@ -40,6 +40,34 @@ def _gini(values: Sequence[int]) -> float:
     return sum((2 * i - n - 1) * v for i, v in enumerate(sorted(values), start=1)) / (n * total)
 
 
+def _distinct_density(distinct_experts: float, expert_bytes: int) -> float:
+    return distinct_experts / expert_bytes if expert_bytes > 0 else 0.0
+
+
+def _normalize_distinct_experts_per_block(value: Mapping[Any, Any] | None) -> dict[int, float]:
+    if value is None:
+        return {}
+    if not isinstance(value, Mapping):
+        raise ValueError(f"distinct_experts_per_block must be a mapping of layer index to distinct-expert count (got {type(value).__name__})")
+    out: dict[int, float] = {}
+    for raw_k, raw_v in value.items():
+        if isinstance(raw_k, bool):
+            raise ValueError(f"distinct_experts_per_block key {raw_k!r} must be a layer index")
+        if isinstance(raw_k, int):
+            layer = _pb.require_int(raw_k, "distinct_experts_per_block key", min_value=0)
+        elif isinstance(raw_k, str):
+            ks = _pb.require_str(raw_k, "distinct_experts_per_block key")
+            if not ks.isdecimal():
+                raise ValueError(f"distinct_experts_per_block key {raw_k!r} must be a non-negative layer index")
+            layer = int(ks)
+        else:
+            raise ValueError(f"distinct_experts_per_block key {raw_k!r} must be a layer index")
+        if layer in out:
+            raise ValueError(f"duplicate layer index {layer} in distinct_experts_per_block")
+        out[layer] = _pb.require_finite_float(raw_v, f"distinct_experts_per_block[{layer}]", min_value=0.0)
+    return out
+
+
 @dataclass(frozen=True)
 class LayerStats:
     layer: int
@@ -48,6 +76,8 @@ class LayerStats:
     gini: float
     top_expert_share: float
     density: float
+    distinct_experts: float = 0.0
+    distinct_density: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -116,8 +146,33 @@ def plan_from_trace(
     trace: object, *, vram_budget_bytes: int, shared_non_moe_bytes: int,
     ram_budget_bytes: int | None = None, gpu_bw_gbps: float = DEFAULT_GPU_BW_GBPS, cpu_bw_gbps: float = DEFAULT_CPU_BW_GBPS,
     allow_disk_backed_host_cache: bool = False, host_reserve_bytes: int = 0,
+    distinct_experts_per_block: Mapping[Any, Any] | None = None, prioritize_distinct_experts: bool = True,
 ) -> PlacementPlan:
+    """Plan GPU/CPU expert placement from a trace-driven per-layer expert histogram (MO-04).
+
+    distinct_experts_per_block optionally maps layer index -> distinct experts activated per
+    verify block (arxiv:2612.47734). Under partial offload, layers touching more distinct experts
+    per block win GPU residency first (distinct_density = distinct_experts / expert_bytes) unless
+    prioritize_distinct_experts is False, which keeps the pure hits-per-byte density ordering.
+    """
+    _pb.require_bool(prioritize_distinct_experts, "prioritize_distinct_experts")
+    distinct_map = _normalize_distinct_experts_per_block(distinct_experts_per_block)
     stats = _validate_trace(trace)
+    if distinct_map:
+        unknown = sorted(set(distinct_map) - {s.layer for s in stats})
+        if unknown:
+            raise ValueError(f"distinct_experts_per_block references layers absent from trace.layers: {unknown}")
+        missing = sorted({s.layer for s in stats} - set(distinct_map))
+        if missing:
+            raise ValueError(f"distinct_experts_per_block is missing trace layers: {missing}")
+        rebuilt: list[LayerStats] = []
+        for s in stats:
+            de, dd = distinct_map[s.layer], _distinct_density(distinct_map[s.layer], s.expert_bytes)
+            if not math.isfinite(dd):
+                raise ValueError(f"trace.layers[{s.layer}]: non-finite distinct_density")
+            rebuilt.append(LayerStats(s.layer, s.hits, s.expert_bytes, s.gini, s.top_expert_share, s.density, de, dd))
+        stats = rebuilt
+    order_key = (lambda s: (-s.distinct_density, -s.density, s.layer)) if (prioritize_distinct_experts and distinct_map) else (lambda s: (-s.density, s.layer))
     vram = _pb.require_int(vram_budget_bytes, "vram_budget_bytes", min_value=1)
     shared = _pb.require_int(shared_non_moe_bytes, "shared_non_moe_bytes", min_value=0)
     if shared >= vram:
@@ -130,7 +185,7 @@ def plan_from_trace(
 
     gpu_budget = vram - shared
     gpu_layers, cpu_layers, gpu_b = [], [], 0
-    for entry in sorted(stats, key=lambda s: (-s.density, s.layer)):
+    for entry in sorted(stats, key=order_key):
         if gpu_b + entry.expert_bytes <= gpu_budget:
             gpu_layers.append(entry.layer)
             gpu_b += entry.expert_bytes
@@ -339,7 +394,7 @@ def plan_to_dict(plan: PlacementPlan) -> dict[str, Any]:
     return {
         "schema": plan.schema,
         "budgets": {"vram_budget_bytes": plan.vram_budget_bytes, "shared_non_moe_bytes": plan.shared_non_moe_bytes, "gpu_expert_budget_bytes": plan.gpu_expert_budget_bytes, "ram_budget_bytes": plan.ram_budget_bytes, "gpu_bw_gbps": plan.gpu_bw_gbps, "cpu_bw_gbps": plan.cpu_bw_gbps},
-        "layers": [{"layer": s.layer, "hits": s.hits, "expert_bytes": s.expert_bytes, "gini": round(s.gini, 6), "top_expert_share": round(s.top_expert_share, 6), "density": round(s.density, 9), "placement": pmap[s.layer]} for s in plan.layer_stats],
+        "layers": [{"layer": s.layer, "hits": s.hits, "expert_bytes": s.expert_bytes, "gini": round(s.gini, 6), "top_expert_share": round(s.top_expert_share, 6), "density": round(s.density, 9), "distinct_experts": round(s.distinct_experts, 6), "distinct_density": round(s.distinct_density, 9), "placement": pmap[s.layer]} for s in plan.layer_stats],
         "placement": {"gpu_layers": list(plan.gpu_layers), "cpu_layers": list(plan.cpu_layers), "total_hits": plan.total_hits, "total_expert_bytes": plan.total_expert_bytes, "gpu_hits": plan.gpu_hits, "cpu_hits": plan.cpu_hits, "gpu_expert_bytes": plan.gpu_expert_bytes, "cpu_expert_bytes": plan.cpu_expert_bytes, "gpu_hit_rate": round(plan.gpu_hit_rate, 6), "moe_cache_bytes": plan.moe_cache_bytes, "moe_cache_mib": plan.moe_cache_mib, "moe_cache_cpu_share": round(plan.moe_cache_cpu_share, 6), "moe_cache_fit": plan.moe_cache_fit, "moe_cache_host_mib": plan.moe_cache_host_mib},
         "estimate": {"uniform_offload_time_ms": round(plan.uniform_offload_time_ms, 6), "placed_time_ms": round(plan.placed_time_ms, 6), "predicted_speedup_vs_uniform_cmoe": round(plan.predicted_speedup, 6)},
         "cli_flags": {"offload_overrides": offload_overrides(plan.cpu_layers), "moe_cache_mib": plan.moe_cache_mib, "moe_cache_cpu_share": round(plan.moe_cache_cpu_share, 6), "moe_cache_fit": plan.moe_cache_fit, "moe_cache_host_mib": plan.moe_cache_host_mib, "argv": build_cli_argv(plan)},
@@ -360,6 +415,8 @@ def _build_parser() -> argparse.ArgumentParser:
         ("--trace", {"required": True}), ("--vram-gib", {"type": float, "required": True}),
         ("--shared-gib", {"type": float, "required": True}), ("--ram-gib", {"type": float, "default": None}),
         ("--gpu-bw-gbps", {"type": float, "default": DEFAULT_GPU_BW_GBPS}), ("--cpu-bw-gbps", {"type": float, "default": DEFAULT_CPU_BW_GBPS}),
+        ("--distinct-experts-per-block", {"default": None, "help": "JSON object mapping layer index to distinct experts activated per verify block (arxiv:2612.47734)"}),
+        ("--no-prioritize-distinct-experts", {"action": "store_true", "help": "keep pure hits-per-byte density ordering even when distinct-expert data is supplied"}),
         ("--json", {"action": "store_true"}),
     ):
         ap.add_argument(flag, **kw)
@@ -368,13 +425,20 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def _dispatch(args: argparse.Namespace) -> Any:
     with open(args.trace, "r", encoding="utf-8") as fh:
-        trace = json.load(fh)
+        trace = _pb.loads_strict_json(fh.read(), error_cls=ValueError)
+    distinct_map = None
+    if args.distinct_experts_per_block is not None:
+        distinct_map = _pb.loads_strict_json(
+            _pb.require_str(args.distinct_experts_per_block, "--distinct-experts-per-block"),
+            error_cls=ValueError,
+        )
     plan = plan_from_trace(
         trace, vram_budget_bytes=_gib_to_bytes(args.vram_gib, "--vram-gib", min_value=1e-9),
         shared_non_moe_bytes=_gib_to_bytes(args.shared_gib, "--shared-gib", min_value=0.0),
         ram_budget_bytes=None if args.ram_gib is None else _gib_to_bytes(args.ram_gib, "--ram-gib", min_value=1e-9),
         gpu_bw_gbps=_pb.require_finite_float(args.gpu_bw_gbps, "--gpu-bw-gbps"),
         cpu_bw_gbps=_pb.require_finite_float(args.cpu_bw_gbps, "--cpu-bw-gbps"),
+        distinct_experts_per_block=distinct_map, prioritize_distinct_experts=not args.no_prioritize_distinct_experts,
     )
     doc = plan_to_dict(plan)
     if args.json:

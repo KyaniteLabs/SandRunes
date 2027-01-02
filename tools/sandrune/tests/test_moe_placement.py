@@ -34,11 +34,11 @@ def _plan(trace: object, **kw: object) -> mop.PlacementPlan:
     return mop.plan_from_trace(trace, **{"vram_budget_bytes": 256 * MIB, "shared_non_moe_bytes": 32 * MIB, **kw})  # type: ignore[arg-type]
 
 
-def _cli(trace_obj: object, vram_gib: str, shared_gib: str) -> subprocess.CompletedProcess[str]:
+def _cli(trace_obj: object, vram_gib: str, shared_gib: str, *extra: str) -> subprocess.CompletedProcess[str]:
     with tempfile.TemporaryDirectory() as td:
         p = Path(td) / "trace.json"
         p.write_text(json.dumps(trace_obj), encoding="ascii")
-        return subprocess.run([sys.executable, "-m", "tools.sandrune.moe_placement", "--trace", str(p), "--vram-gib", vram_gib, "--shared-gib", shared_gib, "--json"], cwd=str(_ts.REPO_ROOT), capture_output=True, text=True, timeout=120)
+        return subprocess.run([sys.executable, "-m", "tools.sandrune.moe_placement", "--trace", str(p), "--vram-gib", vram_gib, "--shared-gib", shared_gib, *extra, "--json"], cwd=str(_ts.REPO_ROOT), capture_output=True, text=True, timeout=120)
 
 
 class TestMoEPlacement(unittest.TestCase):
@@ -183,6 +183,96 @@ class TestMoEPlacement(unittest.TestCase):
 
         refused = mop.plan_moe_cache_fit(19.71, 0.35, vram_budget_gib=1.2, host_ram_gib=16.0, is_uma=False, active_gib=1.8)
         self.assertFalse(refused["fits"] or refused["moe_cache_fit"])
+
+
+class TestDistinctExpertPlacement(unittest.TestCase):
+    """arxiv:2612.47734: layers touching more distinct experts per verify block win GPU residency under partial offload."""
+
+    def _pair_trace(self) -> dict[str, list[dict[str, object]]]:
+        return {"layers": [
+            {"layer": 0, "expert_hits": {"0": 150, "1": 150}, "expert_bytes": 100 * MIB},
+            {"layer": 1, "expert_hits": {"0": 200, "1": 100}, "expert_bytes": 100 * MIB},
+        ]}
+
+    def _pair_plan(self, **kw: object) -> mop.PlacementPlan:
+        return _plan(self._pair_trace(), vram_budget_bytes=160 * MIB, shared_non_moe_bytes=32 * MIB, **kw)  # type: ignore[arg-type]
+
+    def test_backward_compat_defaults_unchanged(self) -> None:
+        omitted = self._pair_plan()
+        self.assertEqual(omitted, self._pair_plan(distinct_experts_per_block=None, prioritize_distinct_experts=True))
+        self.assertEqual((omitted.gpu_layers, omitted.cpu_layers), ((0,), (1,)))
+        self.assertTrue(all(s.distinct_experts == 0.0 and s.distinct_density == 0.0 for s in omitted.layer_stats))
+        skewed = _plan(_skewed_trace())
+        self.assertEqual(skewed, _plan(_skewed_trace(), distinct_experts_per_block=None))
+        doc = mop.plan_to_dict(skewed)
+        self.assertEqual([l["distinct_experts"] for l in doc["layers"]], [0.0, 0.0, 0.0, 0.0])
+        self.assertEqual([l["distinct_density"] for l in doc["layers"]], [0.0, 0.0, 0.0, 0.0])
+        self.assertIn("density", doc["layers"][0])
+        self.assertIn("placement", doc["layers"][0])
+
+    def test_distinct_experts_beat_equal_density_layers(self) -> None:
+        base = self._pair_plan()
+        self.assertEqual((base.gpu_layers, base.cpu_layers), ((0,), (1,)))
+        boosted = self._pair_plan(distinct_experts_per_block={1: 4, 0: 1})
+        self.assertEqual((boosted.gpu_layers, boosted.cpu_layers), ((1,), (0,)))
+        stats = {s.layer: s for s in boosted.layer_stats}
+        self.assertEqual(stats[1].distinct_experts, 4.0)
+        self.assertAlmostEqual(stats[1].distinct_density, 4.0 / (100 * MIB))
+        self.assertEqual(stats[0].distinct_experts, 1.0)
+        self.assertAlmostEqual(stats[0].distinct_density, 1.0 / (100 * MIB))
+        self.assertEqual(self._pair_plan(distinct_experts_per_block={"1": 4, "0": 1.0}), boosted)
+        equal = self._pair_plan(distinct_experts_per_block={0: 2, 1: 2})
+        self.assertEqual((equal.gpu_layers, equal.cpu_layers), ((0,), (1,)))
+
+    def test_prioritize_false_restores_pure_density_ordering(self) -> None:
+        flag_off = self._pair_plan(distinct_experts_per_block={1: 4, 0: 1}, prioritize_distinct_experts=False)
+        self.assertEqual((flag_off.gpu_layers, flag_off.cpu_layers), ((0,), (1,)))
+        stats = {s.layer: s for s in flag_off.layer_stats}
+        self.assertEqual(stats[1].distinct_experts, 4.0)
+        doc = mop.plan_to_dict(flag_off)
+        self.assertEqual((doc["layers"][1]["distinct_experts"], doc["layers"][1]["distinct_density"]), (4.0, round(4.0 / (100 * MIB), 9)))
+        self.assertEqual(doc["placement"]["gpu_layers"], [0])
+
+    def test_zero_expert_bytes_never_divides_by_zero(self) -> None:
+        self.assertEqual(mop._distinct_density(3.0, 0), 0.0)
+        self.assertEqual(mop._distinct_density(0.0, 0), 0.0)
+        self.assertEqual(mop._distinct_density(4.0, 100 * MIB), 4.0 / (100 * MIB))
+        s = mop.LayerStats(9, 10, 0, 0.5, 0.9, 0.0, distinct_experts=3.0)
+        self.assertEqual((s.distinct_experts, s.distinct_density), (3.0, 0.0))
+
+    def test_distinct_map_fail_closed(self) -> None:
+        for bad in (
+            {9: 2}, {0: -1.0}, {0: float("nan")}, {0: float("inf")}, {0: True}, {0: "2"}, {0: None},
+            {-3: 1}, {"-3": 1}, {"0 ": 1}, {"0x10": 2}, {True: 1}, {1.5: 1}, {None: 1}, "3", 7,
+            {"0": 1, 0: 2},
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                _plan(_skewed_trace(), distinct_experts_per_block=bad)  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            _plan(_skewed_trace(), prioritize_distinct_experts=1)  # type: ignore[arg-type]
+
+    def test_cli_distinct_expert_flags(self) -> None:
+        args = (str(160 * MIB / mop.GIB_BYTES), str(32 * MIB / mop.GIB_BYTES))
+        ok = _cli(self._pair_trace(), *args, "--distinct-experts-per-block", json.dumps({"1": 4, "0": 1}))
+        self.assertEqual(ok.returncode, 0, msg=ok.stderr)
+        doc = json.loads(ok.stdout)
+        self.assertEqual((doc["placement"]["gpu_layers"], doc["placement"]["cpu_layers"]), ([1], [0]))
+        self.assertEqual(doc["layers"][1]["distinct_experts"], 4.0)
+        self.assertEqual(doc["layers"][1]["distinct_density"], round(4.0 / (100 * MIB), 9))
+        off = _cli(self._pair_trace(), *args, "--distinct-experts-per-block", json.dumps({"1": 4, "0": 1}), "--no-prioritize-distinct-experts")
+        self.assertEqual(json.loads(off.stdout)["placement"]["gpu_layers"], [0])
+        bad = _cli(self._pair_trace(), *args, "--distinct-experts-per-block", "{not json")
+        self.assertTrue(bad.returncode != 0 and "ERROR" in bad.stderr and "Traceback" not in bad.stderr)
+        notmap = _cli(self._pair_trace(), *args, "--distinct-experts-per-block", "[1, 2]")
+        self.assertTrue(notmap.returncode != 0 and "ERROR" in notmap.stderr)
+        with self.assertRaisesRegex(ValueError, "missing trace layers"):
+            _plan(self._pair_trace(), distinct_experts_per_block={0: 1})
+        partial = _cli(self._pair_trace(), *args, "--distinct-experts-per-block", json.dumps({"0": 1}))
+        self.assertEqual(partial.returncode, 2, msg=partial.stderr)
+        self.assertTrue("ERROR" in partial.stderr and "Traceback" not in partial.stderr)
+        dup = _cli(self._pair_trace(), *args, "--distinct-experts-per-block", '{"0": 1, "0": 999, "1": 2}')
+        self.assertEqual(dup.returncode, 2, msg=dup.stderr)
+        self.assertTrue("ERROR" in dup.stderr and "duplicate" in dup.stderr)
 
 
 if __name__ == "__main__":

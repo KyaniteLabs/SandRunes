@@ -62,6 +62,8 @@ QUANTIZE_BIN = "./build-sandrune/bin/llama-quantize"
 SPEC_BW_TYPE1_WALL_GBS = 100.0
 SPEC_BW_AUTO_RECOMMEND_GBS = 120.0
 DFLASH2_TREE_NODES_MOE = 4
+DFLASH2_TREE_NODES_MOE_OFFLOAD = 2
+DFLASH2_DRAFT_MAX_MOE_OFFLOAD = 4
 DFLASH2_TREE_NODES_DENSE = 8
 LARGE_VOCAB_SP09_THRESHOLD = 128_000
 DEFAULT_SP09_DRAFT_VOCAB_LIMIT = 32_768
@@ -175,6 +177,18 @@ def tree_nodes_supported(target_example: str = DEFAULT_TARGET_EXAMPLE) -> bool:
     return _normalize_target_example(target_example) in TREE_NODES_EXAMPLES
 
 
+def cap_draft_max_for_moe_offload(draft_min: int, draft_max: int) -> int:
+    """arxiv:2612.47734 draft-length cap for partially offloaded MoE experts.
+
+    Verification cost is dominated by per-draft-token expert reload from host RAM, so drafts
+    beyond DFLASH2_DRAFT_MAX_MOE_OFFLOAD tokens stop paying for themselves; the result never
+    drops below draft_min (which matters when draft_min > 4, keeping draft_min <= draft_max).
+    """
+    lo = _pb.require_int(draft_min, "draft_min", min_value=1, error_cls=DrafterCatalogError)
+    hi = _pb.require_int(draft_max, "draft_max", min_value=1, error_cls=DrafterCatalogError)
+    return max(lo, min(hi, DFLASH2_DRAFT_MAX_MOE_OFFLOAD))
+
+
 def _plan_dflash2_tree_nodes(
     target_arch: str,
     *,
@@ -182,9 +196,13 @@ def _plan_dflash2_tree_nodes(
     is_moe: bool | None,
     spec_type: str,
     explicit_request: bool,
+    experts_offloaded: bool = False,
+    n_cpu_moe: int = 0,
 ) -> int:
     """Calibrated DFlash2 lattice tree node cap before the #505 target-binary gate."""
     bw = _pb.require_finite_float(host_bw_gbs, "host_bw_gbs", min_value=0.0, error_cls=DrafterCatalogError)
+    _pb.require_bool(experts_offloaded, "experts_offloaded", error_cls=DrafterCatalogError)
+    cpu_moe = _pb.require_int(n_cpu_moe, "n_cpu_moe", min_value=0, error_cls=DrafterCatalogError)
     raw_st = str(spec_type or "").strip().lower()
     norm_st = _DRAFTER_ALIASES.get(raw_st.removeprefix("draft-"), raw_st)
     if norm_st != "draft-dflash2":
@@ -193,7 +211,7 @@ def _plan_dflash2_tree_nodes(
     if moe:
         if 0.0 < bw < SPEC_BW_TYPE1_WALL_GBS and not explicit_request:
             return 0
-        return DFLASH2_TREE_NODES_MOE
+        return DFLASH2_TREE_NODES_MOE_OFFLOAD if (experts_offloaded or cpu_moe > 0) else DFLASH2_TREE_NODES_MOE
     if bw >= SPEC_BW_AUTO_RECOMMEND_GBS:
         return DFLASH2_TREE_NODES_DENSE
     return DFLASH2_TREE_NODES_MOE if explicit_request else 0
@@ -207,15 +225,21 @@ def plan_dflash2_tree_nodes(
     spec_type: str = "draft-dflash2",
     explicit_request: bool = False,
     target_example: str = DEFAULT_TARGET_EXAMPLE,
+    experts_offloaded: bool = False,
+    n_cpu_moe: int = 0,
 ) -> int:
     """Plan calibrated DFlash2 lattice tree node cap (#490 --spec-draft-tree-nodes).
 
     Returns 0 unless target_example consumes the flag: only llama-speculative-simple builds a
     tree, so plans for the other binaries omit it and avoid the linear-verification warning (#505).
+    With offloaded MoE experts (experts_offloaded or n_cpu_moe > 0, arxiv:2612.47734) the MoE cap
+    shrinks from DFLASH2_TREE_NODES_MOE to DFLASH2_TREE_NODES_MOE_OFFLOAD nodes to amortize
+    per-verify expert reload latency.
     """
     supported = tree_nodes_supported(target_example)
     nodes = _plan_dflash2_tree_nodes(
         target_arch, host_bw_gbs=host_bw_gbs, is_moe=is_moe, spec_type=spec_type, explicit_request=explicit_request,
+        experts_offloaded=experts_offloaded, n_cpu_moe=n_cpu_moe,
     )
     return nodes if supported else 0
 
@@ -673,16 +697,25 @@ def plan_speculative_draft(
     vocab_size: int | None = None,
     draft_vocab_limit: int | None = None,
     target_example: str = DEFAULT_TARGET_EXAMPLE,
+    experts_offloaded: bool = False,
+    n_cpu_moe: int = 0,
 ) -> dict[str, Any]:
     """Bandwidth-aware speculative auto-gate, LoRA-mismatch guard, DFlash2 tree planner, and SP-09 guidance.
 
     target_example gates --spec-draft-tree-nodes (#505): the default llama-server never receives it.
+    experts_offloaded / n_cpu_moe (arxiv:2612.47734) mark partially offloaded MoE experts: the
+    DFlash2 tree shrinks to DFLASH2_TREE_NODES_MOE_OFFLOAD nodes and draft length is capped at
+    DFLASH2_DRAFT_MAX_MOE_OFFLOAD tokens (GPU-resident experts keep the full 4-node tree, where
+    shortening measurably hurt throughput).
     """
     bw = _pb.require_finite_float(host_bw_gbs, "host_bw_gbs", min_value=0.0, error_cls=DrafterCatalogError)
     _pb.require_bool(is_uma, "is_uma", error_cls=DrafterCatalogError)
     _pb.require_bool(lora_active, "lora_active", error_cls=DrafterCatalogError)
     _pb.require_bool(lora_adapted_drafter, "lora_adapted_drafter", error_cls=DrafterCatalogError)
     _pb.require_bool(explicit_request, "explicit_request", error_cls=DrafterCatalogError)
+    _pb.require_bool(experts_offloaded, "experts_offloaded", error_cls=DrafterCatalogError)
+    cpu_moe = _pb.require_int(n_cpu_moe, "n_cpu_moe", min_value=0, error_cls=DrafterCatalogError)
+    offloaded = experts_offloaded or cpu_moe > 0
     norm_example = _normalize_target_example(target_example)
     if task_class not in TASK_CLASSES:
         raise DrafterCatalogError(f"task_class must be one of {TASK_CLASSES}, got {task_class!r}")
@@ -822,9 +855,12 @@ def plan_speculative_draft(
         }
 
     n_max = 3 if moe else (matched_entry.recommended_n_max if (matched_entry is not None and matched_entry.drafter_id == resolved_spec) else 6)
+    if moe and offloaded:
+        n_max = cap_draft_max_for_moe_offload(1, n_max)
     p_min: float | None = 0.55 if moe else (0.35 if resolved_spec in ("draft-dflash2", "draft-dspark", "draft-lilicorr") else None)
     planned_tree_nodes = _plan_dflash2_tree_nodes(
         inferred_arch, host_bw_gbs=bw, is_moe=moe, spec_type=resolved_spec, explicit_request=explicit_request,
+        experts_offloaded=experts_offloaded, n_cpu_moe=n_cpu_moe,
     )
     tree_supported = tree_nodes_supported(target_example)
     tree_nodes = planned_tree_nodes if tree_supported else 0
@@ -833,6 +869,14 @@ def plan_speculative_draft(
             f"tree_nodes_server_unsupported: {TREE_NODES_FLAG} {planned_tree_nodes} (#490) is consumed only by "
             f"llama-speculative-simple; {norm_example} accepts it but warns and falls back to linear draft "
             f"verification; suppressed. Use llama-speculative-simple for DFlash2 tree drafting."
+        )
+    if moe and offloaded and planned_tree_nodes > 0:
+        src = "experts_offloaded" if experts_offloaded else f"n_cpu_moe={cpu_moe}"
+        advisories.append(
+            f"moe_offload_draft_cap: MoE experts are offloaded ({src}); per arxiv:2612.47734 the DFlash2 tree is "
+            f"capped to {DFLASH2_TREE_NODES_MOE_OFFLOAD} nodes (GPU-resident: {DFLASH2_TREE_NODES_MOE}) and draft "
+            f"length bounded by {DFLASH2_DRAFT_MAX_MOE_OFFLOAD} tokens, because each verified draft token pays an expert "
+            "reload from host RAM; full-length drafting only pays off once every expert is GPU-resident."
         )
     verify_bound = (1 + tree_nodes) if tree_nodes > 0 else (1 + n_max)
 
