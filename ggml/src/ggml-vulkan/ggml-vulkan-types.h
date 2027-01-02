@@ -204,6 +204,8 @@ static bool is_pow2(uint32_t x) { return x > 1 && (x & (x-1)) == 0; }
 
 #define VK_VENDOR_ID_INTEL 0x8086
 
+#define VK_VENDOR_ID_IMAGINATION 0x1010
+
 #define VK_VENDOR_ID_NVIDIA 0x10de
 
 #define VK_VENDOR_ID_QUALCOMM 0x5143
@@ -213,8 +215,6 @@ static bool is_pow2(uint32_t x) { return x > 1 && (x & (x-1)) == 0; }
 #define VK_VENDOR_ID_ARM 0x13b5
 
 #define VK_VENDOR_ID_BROADCOM 0x14e4
-
-#define VK_VENDOR_ID_IMGTEC 0x1010
 
 #define VK_VENDOR_ID_MESA 0x10005
 
