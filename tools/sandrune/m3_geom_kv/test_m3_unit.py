@@ -487,10 +487,13 @@ def test_hook_and_quantized_cache_integration_qwen3() -> None:
 
 def test_hook_and_quantized_cache_integration_lfm3_hybrid() -> None:
     """Exercise hybrid conv + partial-RoPE full + sliding_window Lfm3ForCausalLM hook & cache."""
-    from transformers import AutoConfig, AutoModelForCausalLM
+    from transformers import AutoConfig
+    from transformers.dynamic_module_utils import get_class_from_dynamic_module
 
     from m3_geom_kv.corpora import NIAHSample, TokenWindowSample
     from m3_geom_kv.eval_m3 import (
+        MODEL_SPECS,
+        _ensure_transformers_kernel_fallback_compat,
         _get_attention_layers,
         evaluate_niah_samples,
         run_calibration,
@@ -498,7 +501,9 @@ def test_hook_and_quantized_cache_integration_lfm3_hybrid() -> None:
         verify_identity_parity,
     )
 
-    cfg = AutoConfig.from_pretrained("LiquidAI/LFM3-1.7B", trust_remote_code=True)
+    _ensure_transformers_kernel_fallback_compat()
+    rev = MODEL_SPECS["lfm3"]["revision"]
+    cfg = AutoConfig.from_pretrained("LiquidAI/LFM3-1.7B", revision=rev, trust_remote_code=True)
     cfg.num_hidden_layers = 4
     cfg.layer_types = ["conv", "full_attention", "sliding_attention", "conv"]
     cfg.hidden_size = 512
@@ -511,7 +516,9 @@ def test_hook_and_quantized_cache_integration_lfm3_hybrid() -> None:
     cfg.bos_token_id = 1
     cfg.eos_token_id = 2
     cfg.sliding_window = 16
-    model = AutoModelForCausalLM.from_config(cfg, trust_remote_code=True, attn_implementation="sdpa").eval()
+    cfg._attn_implementation = "sdpa"
+    cls = get_class_from_dynamic_module("modeling_lfm3.Lfm3ForCausalLM", "LiquidAI/LFM3-1.7B", revision=rev)
+    model = cls(cfg).eval()
 
     class _DummyTok:
         def encode(self, txt: str, return_tensors: str | None = None, add_special_tokens: bool = True):
@@ -1571,6 +1578,8 @@ class TestModelSpecs2026FrontierAnchors(unittest.TestCase):
             cfg = eval_m3.loop_overridden_config(hf_id, trust_remote_code=True, num_loops=4)
             self.assertEqual(cfg.n_recurrent_loops, 4)
             self.assertEqual(calls, [(hf_id, True, {"n_recurrent_loops": 4})])
+            eval_m3.loop_overridden_config(hf_id, trust_remote_code=True, num_loops=2, revision="rev123")
+            self.assertEqual(calls[-1], (hf_id, True, {"n_recurrent_loops": 2, "revision": "rev123"}))
             with self.assertRaises(ValueError):
                 eval_m3.loop_overridden_config(hf_id, trust_remote_code=True, num_loops=5)
 
@@ -1586,3 +1595,157 @@ class TestModelSpecs2026FrontierAnchors(unittest.TestCase):
         # An unregistered key still fails closed before any weights are loaded.
         with self.assertRaises(ValueError):
             main(["--models", "qwen3_4b_retired"])
+
+    def test_law23_gate_mode_arms_cpu_cap_and_completion_audit(self) -> None:
+        from unittest.mock import patch
+
+        import m3_geom_kv.eval_m3 as eval_m3
+
+        # Parser accepts law23_gate and --device.
+        parsed = eval_m3._build_parser().parse_args(["--mode", "law23_gate", "--models", "lfm3"])
+        self.assertEqual(parsed.mode, "law23_gate")
+        self.assertEqual(parsed.device, "auto")
+
+        # Base arm list matches focused Law-23 rescue/frontier comparison (including production 2-bit baseline).
+        arms = eval_m3.get_arm_list("law23_gate", "lfm3")
+        for req in (
+            "equil_sandrune_rot_iq4_nl",
+            "sandrune_rot_ll2_qk32",
+            "equil_sandrune_rot_ll2_qk32",
+            "geom_equil_rht_sph_2b",
+            "geom_equil_d4_2b",
+        ):
+            self.assertIn(req, arms)
+        self.assertNotIn("geom_equil_turbo_fwht_2b", arms)
+
+        # _build_arm_maps keeps only evaluated task arms (zero empty arms in law23_gate_results.json).
+        attn_layers = [0, 1, 2, 3]
+        sliding_layers = {0, 2}
+        smap = {
+            "components": {
+                f"layer_{il:02d}_{r}": {"delta_metric": 0.01 * (il + 1), "safe": il in (1, 3)}
+                for il in attn_layers
+                for r in ("k", "v")
+            }
+        }
+        sk = {il: torch.ones(128) for il in attn_layers}
+        sv = {il: torch.ones(128) for il in attn_layers}
+        arm_maps = eval_m3._build_arm_maps(
+            "lfm3", "law23_gate", attn_layers, sliding_layers, smap,
+            (4096, 8192), 256, sk, sv, sk, set(),
+        )
+        self.assertIn("selective_sens_safe_iq4_d4_2b", arm_maps)
+        self.assertIn("selective_sens_safe_iq4_sph3_d4_2b", arm_maps)
+        self.assertIn("lfm3_sliding_lossless_full_eq3b", arm_maps)
+        task_arms = eval_m3._select_task_arms("law23_gate", arm_maps)
+        self.assertEqual(task_arms[0], "identity")
+        self.assertIn("sandrune_rot_ll2_qk32", task_arms)
+        self.assertIn("selective_sens_safe_iq4_d4_2b", task_arms)
+        self.assertIn("lfm3_sliding_lossless_full_eq3b", task_arms)
+        self.assertEqual(set(arm_maps.keys()) | {"identity"}, set(task_arms))
+
+        # evaluate_model caps lfm3 wide seq_lens to (4096, 8192) on CPU too, and law23_gate runs sensitivity sweep.
+        captured: dict[str, object] = {}
+
+        class _FakeTok:
+            pass
+
+        class _FakeCfg:
+            sliding_window = 256
+
+        class _FakeModel:
+            config = _FakeCfg()
+
+            def to(self, _dev: object) -> "_FakeModel":
+                return self
+
+            def eval(self) -> "_FakeModel":
+                return self
+
+        class _FakeCorpus:
+            calib_windows: list = []
+            eval_windows: dict = {4096: {}, 8192: {}}
+            longbench_mcqs: dict = {4096: [], 8192: []}
+            niah_samples: dict = {4096: [], 8192: []}
+            fingerprints: dict = {}
+
+        def _fake_load_corpus(_tok: object, **kw: object) -> _FakeCorpus:
+            captured["seq_lens"] = kw["seq_lens"]
+            captured["eval_w"] = kw["eval_windows_per_stratum"]
+            captured["calib_w"] = kw["calib_windows"]
+            captured["n_longbench"] = kw["n_longbench"]
+            captured["n_niah_repeats"] = kw["n_niah_repeats"]
+            return _FakeCorpus()
+
+        def _fake_sens(*_args: object, **_kw: object) -> tuple[dict, dict, bool]:
+            captured["sens_called"] = True
+            return smap, {}, False
+
+        self.assertEqual(eval_m3._select_model_dtype(torch.device("cpu")), torch.float32)
+        self.assertEqual(eval_m3._select_model_dtype(torch.device("cuda")), torch.bfloat16)
+
+        with (
+            patch.object(eval_m3.AutoTokenizer, "from_pretrained", return_value=_FakeTok()) as tok_mock,
+            patch.object(eval_m3.AutoModelForCausalLM, "from_pretrained", return_value=_FakeModel()) as mdl_mock,
+            patch.object(eval_m3, "verify_identity_parity", return_value=0.0),
+            patch.object(eval_m3, "_get_attention_layers", return_value=(attn_layers, set(), sliding_layers)),
+            patch.object(eval_m3, "load_corpus_bundle", side_effect=_fake_load_corpus),
+            patch.object(eval_m3, "run_calibration", return_value=(sk, sv, sk, {}, False)),
+            patch.object(eval_m3, "run_sensitivity_sweep", side_effect=_fake_sens),
+            patch.object(eval_m3.torch.cuda, "is_available", return_value=False),
+            patch.object(eval_m3, "evaluate_longbench_mcqs", return_value=({"n": 0, "hits": 0, "accuracy": None}, False)),
+            patch.object(eval_m3, "evaluate_niah_samples", return_value=({"n": 0, "hits": 0, "accuracy": None}, False)),
+        ):
+            self.assertEqual(eval_m3.MODEL_SPECS["lfm3"]["revision"], "f382538cba9c99c6706a608e91c567c7b530b751")
+            rep, out_smap = eval_m3.evaluate_model("lfm3", "law23_gate", eval_m3.WallBrake(time.monotonic(), 600.0), torch.device("cpu"))
+            self.assertEqual(tok_mock.call_args.kwargs.get("revision"), "f382538cba9c99c6706a608e91c567c7b530b751")
+            self.assertEqual(mdl_mock.call_args.kwargs.get("revision"), "f382538cba9c99c6706a608e91c567c7b530b751")
+            self.assertEqual(mdl_mock.call_args.kwargs.get("torch_dtype"), torch.float32)
+            self.assertEqual(rep["model_dtype"], "float32")
+            self.assertEqual(captured["seq_lens"], (4096, 8192))
+            self.assertEqual(captured["eval_w"], 0)
+            self.assertEqual(captured["calib_w"], 4)
+            self.assertTrue(captured.get("sens_called"))
+            self.assertFalse(out_smap.get("skipped", False))
+            self.assertEqual(rep["expected_seq_lens"], [4096, 8192])
+
+            with self.assertRaises(ValueError):
+                eval_m3.evaluate_model("lfm3", "law23_gate", eval_m3.WallBrake(time.monotonic(), 600.0), torch.device("cpu"), n_longbench=0)
+            with self.assertRaises(ValueError):
+                eval_m3.evaluate_model("lfm3", "law23_gate", eval_m3.WallBrake(time.monotonic(), 600.0), torch.device("cpu"), n_niah_repeats=0)
+
+            captured.clear()
+            emitted: dict[str, dict] = {}
+            with patch.object(eval_m3, "emit_json_artifact", side_effect=lambda name, payload: emitted.__setitem__(name, payload)):
+                rc = eval_m3.main(["--mode", "law23_gate", "--models", "lfm3", "--device", "cpu", "--n-longbench", "4", "--n-niah-repeats", "1"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(captured["n_longbench"], 4)
+            self.assertEqual(captured["n_niah_repeats"], 1)
+            self.assertTrue(emitted["law23_gate_results.json"]["passed"])
+            self.assertTrue(emitted["law23_gate_results.json"]["completion_audit"]["ok"])
+            self.assertEqual(emitted["sensitivity_map_lfm3.json"]["model_dtype"], "float32")
+            self.assertEqual(emitted["sensitivity_map_lfm3.json"]["device"], "cpu")
+            self.assertEqual(emitted["sensitivity_map_lfm3.json"]["revision"], "f382538cba9c99c6706a608e91c567c7b530b751")
+
+            captured.clear()
+            rep_wide, _ = eval_m3.evaluate_model("lfm3", "wide", eval_m3.WallBrake(time.monotonic(), 600.0), torch.device("cpu"))
+            self.assertEqual(captured["seq_lens"], (4096, 8192))
+            self.assertEqual(rep_wide["expected_seq_lens"], [4096, 8192])
+
+        # Verify device selection picks MPS when CUDA is absent and MPS is available.
+        import types
+        fake_mps = types.SimpleNamespace(is_available=lambda: True)
+        with (
+            patch.object(eval_m3.torch.cuda, "is_available", return_value=False),
+            patch.object(eval_m3.torch.backends, "mps", fake_mps),
+        ):
+            self.assertEqual(eval_m3._select_default_device("auto"), torch.device("mps"))
+
+        # Verify transformers kernel-fallback compat shim installs when missing and preserves existing attr.
+        fake_ti = types.SimpleNamespace(use_kernel_forward_from_hub=lambda _n: (lambda fn: fn))
+        self.assertTrue(eval_m3._ensure_transformers_kernel_fallback_compat(fake_ti))
+        self.assertTrue(hasattr(fake_ti, "use_kernel_func_from_hub_with_fallback"))
+        sentinel = object()
+        fake_ti.use_kernel_func_from_hub_with_fallback = sentinel
+        self.assertFalse(eval_m3._ensure_transformers_kernel_fallback_compat(fake_ti))
+        self.assertIs(fake_ti.use_kernel_func_from_hub_with_fallback, sentinel)
