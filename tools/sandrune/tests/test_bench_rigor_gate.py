@@ -653,6 +653,27 @@ class TestBenchRigorGate(unittest.TestCase):
         self.assertIn("mobile/android/jni/sandrune_jni.cpp", required["android_mobile"][1])
         self.assertIn("src/models/dory2.cpp", required["dory2_loop"][1])
 
+    def test_git_diff_surface_rule_covers_opencl_backend(self) -> None:
+        required = brg._required_surfaces_from_paths([
+            "ggml/src/ggml-opencl/ops/mul_mat.cpp",
+            "ggml/src/ggml-opencl/kernels/mul_mat_q4_0.cl",
+        ])
+        self.assertIn("opencl", required)
+        self.assertEqual(required["opencl"][0], "OpenCL backend")
+        self.assertEqual(
+            required["opencl"][1],
+            ["ggml/src/ggml-opencl/ops/mul_mat.cpp", "ggml/src/ggml-opencl/kernels/mul_mat_q4_0.cl"],
+        )
+
+        s = _make_clean_suite()
+        s["touched_paths"] = ["ggml/src/ggml-opencl/ops/mul_mat.cpp"]
+        res = self._assert_fails(s, "UNEXERCISED_GIT_DIFF_SURFACE")
+        self._assert_code_count(res, "UNEXERCISED_GIT_DIFF_SURFACE", 1)
+        self.assertIn("opencl", res["violations"][0]["message"])
+
+        _cell(s, TASK_CELL)["exercised_tags"].append("opencl")
+        self.assertTrue(brg.validate_suite(s)["ok"])
+
     def test_rescue_suite_with_empty_comparisons_passes_dual_roofline(self) -> None:
         s = _make_clean_suite()
         tcell = _cell(s, TASK_CELL)

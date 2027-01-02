@@ -150,6 +150,7 @@ GIT_DIFF_SURFACE_RULES: tuple[tuple[re.Pattern[str], str, str], ...] = (
     (re.compile(r"^(src/llama-moe-cache|common/fit)"), "moe_cache_fit", "MoE host/VRAM cache and fitter"),
     (re.compile(r"^ggml/.*fitq2"), "fitq2", "FITQ 2.0 quantized decode"),
     (re.compile(r"^ggml/src/ggml-vulkan/"), "vulkan", "Vulkan backend"),
+    (re.compile(r"^ggml/src/ggml-opencl/"), "opencl", "OpenCL backend"),
     (re.compile(r"^ggml/src/ggml-metal/"), "metal", "Metal backend"),
     (re.compile(r"^ggml/src/ggml-cuda/"), "cuda", "CUDA backend"),
     (re.compile(r"^ggml/src/ggml-cpu/arch/x86/"), "cpu_x86", "x86 AVX2/AVX-512 CPU kernels"),
