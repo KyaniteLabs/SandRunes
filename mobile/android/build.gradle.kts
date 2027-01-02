@@ -50,6 +50,16 @@ android {
     namespace = "tech.kyanitelabs.sandrune"
     if (!androidNdkPath.isNullOrBlank()) {
         ndkPath = androidNdkPath
+        val srcProps = file("$androidNdkPath/source.properties")
+        val rev = if (srcProps.isFile) {
+            srcProps.readLines()
+                .firstOrNull { it.trim().startsWith("Pkg.Revision") }
+                ?.substringAfter("=")
+                ?.trim()
+        } else {
+            null
+        }
+        ndkVersion = if (!rev.isNullOrEmpty()) rev else file(androidNdkPath).name
     }
     compileSdk {
         version = release(37) {

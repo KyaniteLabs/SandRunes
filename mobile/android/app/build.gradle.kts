@@ -3,8 +3,23 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+val androidNdkPath = providers.gradleProperty("sandrune.ndkPath").orNull
+
 android {
     namespace = "tech.kyanitelabs.sandrune.app"
+    if (!androidNdkPath.isNullOrBlank()) {
+        ndkPath = androidNdkPath
+        val srcProps = file("$androidNdkPath/source.properties")
+        val rev = if (srcProps.isFile) {
+            srcProps.readLines()
+                .firstOrNull { it.trim().startsWith("Pkg.Revision") }
+                ?.substringAfter("=")
+                ?.trim()
+        } else {
+            null
+        }
+        ndkVersion = if (!rev.isNullOrEmpty()) rev else file(androidNdkPath).name
+    }
     compileSdk {
         version = release(37) {
             minorApiLevel = 1
