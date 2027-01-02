@@ -385,6 +385,7 @@ struct vk_matmul_pipeline_pair {
     vk_pipeline aligned;
     uint32_t align;
     uint32_t narrow_n_max = 0;
+    uint32_t subgroup_count = 0;
 };
 
 struct vk_tile_config {
