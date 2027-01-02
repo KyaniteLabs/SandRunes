@@ -259,11 +259,13 @@ fun SandruneMobileApp(
             prefs.edit().putString("theme_mode", mode.name).apply()
         }
         val resolveDisplayDevice: (AndroidBackendInfo, Int) -> String = { info, gpuL ->
+            val activeGpu = info.gpuDevice.ifBlank { info.vulkanDevice }
             when {
                 gpuL == 0 && info.cpuVariant.isNotBlank() -> "CPU (${info.cpuVariant})"
-                info.vulkanDevice.isNotBlank() -> info.vulkanDevice
+                activeGpu.isNotBlank() -> activeGpu
                 info.cpuVariant.isNotBlank() -> info.cpuVariant
                 gpuL == 0 -> "Android CPU"
+                info.gpuBackend.equals("opencl", ignoreCase = true) -> "Android OpenCL"
                 else -> "Android Vulkan"
             }
         }
@@ -1793,11 +1795,17 @@ private fun ModelsSettingsScreen(
                 }
             }
             Text("Applied on model load. Self-speculative loop_draft is available in the Android CLI bundle.", style = SilicaTextStyles.microMono, color = colors.textMuted)
-            if (state.backendInfo.cpuVariant.isNotBlank() || state.backendInfo.vulkanDevice.isNotBlank() || state.tuneSummary.isNotBlank()) {
+            val activeGpu = state.backendInfo.gpuDevice.ifBlank { state.backendInfo.vulkanDevice }
+            val activeGpuLabel = when {
+                state.backendInfo.gpuBackend.equals("opencl", ignoreCase = true) -> "OpenCL"
+                state.backendInfo.gpuBackend.equals("vulkan", ignoreCase = true) || state.backendInfo.vulkanDevice.isNotBlank() -> "Vulkan"
+                else -> "GPU"
+            }
+            if (state.backendInfo.cpuVariant.isNotBlank() || activeGpu.isNotBlank() || state.tuneSummary.isNotBlank()) {
                 HorizontalDivider(color = colors.borderHairline, thickness = 1.dp)
                 Text("ACTIVE BACKEND", style = SilicaTextStyles.microMono, color = colors.textMuted)
                 if (state.backendInfo.cpuVariant.isNotBlank()) Text("CPU variant: ${state.backendInfo.cpuVariant}", style = SilicaTextStyles.captionMono, color = colors.textSecondary)
-                if (state.backendInfo.vulkanDevice.isNotBlank()) Text("Vulkan: ${state.backendInfo.vulkanDevice}", style = SilicaTextStyles.captionMono, color = colors.textSecondary)
+                if (activeGpu.isNotBlank()) Text("$activeGpuLabel: $activeGpu", style = SilicaTextStyles.captionMono, color = colors.textSecondary)
                 if (state.backendInfo.isDory2) Text("Dory 2.0: ${state.backendInfo.dory2ActiveLoops}/${state.backendInfo.dory2MaxLoops} loops (${state.backendInfo.dory2KvMode})", style = SilicaTextStyles.captionMono, color = colors.euvCyan)
                 if (state.tuneSummary.isNotBlank()) Text(state.tuneSummary, style = SilicaTextStyles.microMono, color = colors.textMuted)
             }

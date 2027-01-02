@@ -119,6 +119,8 @@ enum class ChatRole { USER, ASSISTANT, SYSTEM }
 data class AndroidBackendInfo(
     val cpuVariant: String = "",
     val vulkanDevice: String = "",
+    val gpuBackend: String = "",
+    val gpuDevice: String = "",
     val gpuLayers: Int = 0,
     val isDory2: Boolean = false,
     val dory2MaxLoops: Int = 0,
@@ -140,6 +142,8 @@ data class AndroidBackendInfo(
                 AndroidBackendInfo(
                     cpuVariant = obj.optString("cpu_variant", ""),
                     vulkanDevice = obj.optString("vulkan_device", ""),
+                    gpuBackend = obj.optString("gpu_backend", ""),
+                    gpuDevice = obj.optString("gpu_device", ""),
                     gpuLayers = obj.optInt("gpu_layers", 0),
                     isDory2 = obj.optBoolean("is_dory2", false),
                     dory2MaxLoops = obj.optInt("dory2_max_loops", 0),

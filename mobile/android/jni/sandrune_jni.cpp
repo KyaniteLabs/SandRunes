@@ -3,6 +3,7 @@
 #include "llama.h"
 #include "ggml-backend.h"
 #include "../../common/sandrune_mobile_autotune.h"
+#include "../../common/sandrune_mobile_gpu_select.h"
 #include "../../common/sandrune_mobile_sampler.h"
 
 #include <algorithm>
@@ -36,6 +37,12 @@
 #include <dlfcn.h>
 #endif
 
+// Set by mobile/android/CMakeLists.txt from option(SANDRUNE_ANDROID_OPENCL); defaults OFF so
+// non-OpenCL builds never touch libggml-opencl.so.
+#if !defined(SANDRUNE_ANDROID_OPENCL)
+#define SANDRUNE_ANDROID_OPENCL 0
+#endif
+
 namespace {
 
 constexpr int32_t kMinCtxSize = 64;
@@ -55,6 +62,18 @@ void log_error(const char* fmt, ...) {
     va_start(args, fmt);
 #ifdef __ANDROID__
     __android_log_vprint(ANDROID_LOG_ERROR, "SandruneJNI", fmt, args);
+#else
+    std::vfprintf(stderr, fmt, args);
+    std::fputc('\n', stderr);
+#endif
+    va_end(args);
+}
+
+void log_info(const char* fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+#ifdef __ANDROID__
+    __android_log_vprint(ANDROID_LOG_INFO, "SandruneJNI", fmt, args);
 #else
     std::vfprintf(stderr, fmt, args);
     std::fputc('\n', stderr);
@@ -321,6 +340,13 @@ struct SandruneSession {
     uint32_t dory2_max_loops = 0U;
     uint32_t dory2_active_loops = 0U;
     std::string dory2_kv_mode;
+    // GPU routing (sandrune_mobile_gpu_select): at most one of the Vulkan/OpenCL views of
+    // the SoC GPU is bound into llama_model_params.devices. gpu_backend is "Vulkan",
+    // "OpenCL", or "cpu"; gpu_device is the bound device description (empty on CPU).
+    std::string gpu_backend;
+    std::string gpu_device;
+    // Legacy JSON alias: the Vulkan device description, populated ONLY when the routing
+    // policy selected the Vulkan backend. Never filled from an OpenCL device.
     std::string vulkan_device;
     std::atomic<bool> cancel_requested{false};
     std::atomic<int32_t> last_generated_tokens{0};
@@ -370,15 +396,56 @@ std::string get_selected_cpu_variant() {
     return g_selected_cpu_variant;
 }
 
-std::string query_vulkan_device_desc() {
-    ggml_backend_reg_t vk_reg = ggml_backend_reg_by_name("Vulkan");
-    if (!vk_reg || ggml_backend_reg_dev_count(vk_reg) == 0) {
-        return std::string();
+// Enumerates the live Vulkan/OpenCL GPU views (GGML_BACKEND_DEVICE_TYPE_GPU/IGPU) from the
+// loaded backend registry. Descriptions come from ggml_backend_dev_description(), e.g.
+// "Adreno (TM) 740" for both the Vulkan and the OpenCL view of the same SoC GPU.
+std::vector<sandrune_mobile_gpu_candidate_t> enumerate_gpu_candidates() {
+    std::vector<sandrune_mobile_gpu_candidate_t> out;
+    const size_t n_devs = ggml_backend_dev_count();
+    for (size_t i = 0; i < n_devs; ++i) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        if (!dev) continue;
+        const auto type = ggml_backend_dev_type(dev);  // enum ggml_backend_dev_type (function hides the tag in C++)
+        if (type != GGML_BACKEND_DEVICE_TYPE_GPU && type != GGML_BACKEND_DEVICE_TYPE_IGPU) continue;
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+        const char* reg_name = reg ? ggml_backend_reg_name(reg) : nullptr;
+        sandrune_mobile_gpu_backend_kind kind;
+        if (reg_name && std::strcmp(reg_name, "Vulkan") == 0) {
+            kind = SANDRUNE_MOBILE_GPU_BACKEND_VULKAN;
+        } else if (reg_name && std::strcmp(reg_name, "OpenCL") == 0) {
+            kind = SANDRUNE_MOBILE_GPU_BACKEND_OPENCL;
+        } else {
+            continue;  // Other GPU backends are not routed by this policy.
+        }
+        const char* desc = ggml_backend_dev_description(dev);
+        const char* name = ggml_backend_dev_name(dev);
+        sandrune_mobile_gpu_candidate_t cand{};
+        cand.vendor_renderer = (desc && desc[0]) ? std::string(desc) : std::string(name ? name : "");
+        cand.backend = kind;
+        cand.device = dev;
+        cand.index = static_cast<int>(i);
+        out.push_back(std::move(cand));
     }
-    ggml_backend_dev_t dev = ggml_backend_reg_dev_get(vk_reg, 0);
-    if (!dev) return std::string();
-    const char* desc = ggml_backend_dev_description(dev);
-    return desc ? std::string(desc) : std::string();
+    return out;
+}
+
+// SANDRUNE_ANDROID_GPU_BACKEND=vulkan|opencl|cpu pins the backend; unset/auto follows the
+// Adreno->OpenCL / everything-else->Vulkan policy. Read once per process.
+sandrune_mobile_gpu_override_kind gpu_override_from_env() {
+    static const sandrune_mobile_gpu_override_kind cached = []() {
+        const char* env_val = std::getenv("SANDRUNE_ANDROID_GPU_BACKEND");
+        if (!env_val || env_val[0] == '\0') return SANDRUNE_MOBILE_GPU_OVERRIDE_AUTO;
+        const sandrune_mobile_gpu_override_kind parsed = sandrune_mobile_gpu_parse_override(env_val);
+        if (parsed == SANDRUNE_MOBILE_GPU_OVERRIDE_AUTO) {
+            log_error("gpu_override_from_env: ignoring invalid SANDRUNE_ANDROID_GPU_BACKEND='%s' (expected vulkan, opencl, or cpu)", env_val);
+        }
+        return parsed;
+    }();
+    return cached;
+}
+
+sandrune_mobile_gpu_selection_t select_gpu_device() {
+    return sandrune_mobile_gpu_select(enumerate_gpu_candidates(), gpu_override_from_env());
 }
 
 const char* kv_mode_label(int32_t kv_mode) {
@@ -484,6 +551,12 @@ void load_android_backends_from_self_dir(const void* sym) {
 
     // Fallback for extractNativeLibs=false APKs: load by bare soname via bionic namespace.
     ggml_backend_load("libggml-vulkan.so");
+#if SANDRUNE_ANDROID_OPENCL
+    // Optional by design: libggml-opencl.so is only packaged when SANDRUNE_ANDROID_OPENCL=ON,
+    // and a missing backend must never fail init. The vendor libOpenCL.so it dlopens is
+    // granted through <uses-native-library android:name="libOpenCL.so" android:required="false" />.
+    ggml_backend_load("libggml-opencl.so");
+#endif
     static const char* const kAndroidCpuSonames[] = {
         "libggml-cpu-android_armv8.0_1.so",
         "libggml-cpu-android_armv8.2_1.so",
@@ -622,7 +695,32 @@ Java_tech_kyanitelabs_sandrune_SandruneEngine_nativeInit(
                 init_dory2_kv_mode = runtime_cfg().dory2_kv_mode;
             }
             llama_model_params mparams = llama_model_default_params();
-            mparams.n_gpu_layers = static_cast<int32_t>(nGpuLayers);
+            // mparams.devices contract (src/llama.cpp llama_prepare_model_devices): a NULL-terminated
+            // ggml_backend_dev_t array whose entries are copied into model->devices during
+            // llama_model_load_from_file, so this vector only needs to outlive that call. Passing a
+            // non-NULL list that holds only the terminator binds NO GPU device, so llama.cpp never
+            // initializes Vulkan/OpenCL contexts for a CPU-only session. Passing exactly one device
+            // keeps LLAMA_SPLIT_MODE_LAYER from splitting across the Vulkan+OpenCL views of one SoC.
+            std::vector<ggml_backend_dev_t> device_list;
+            device_list.reserve(2U);
+            int32_t n_gpu_layers = static_cast<int32_t>(nGpuLayers);
+            sandrune_mobile_gpu_selection_t gpu_sel{};
+            std::string gpu_backend = sandrune_mobile_gpu_backend_label(SANDRUNE_MOBILE_GPU_BACKEND_NONE);
+            if (n_gpu_layers > 0) {
+                const std::vector<sandrune_mobile_gpu_candidate_t> gpu_candidates = enumerate_gpu_candidates();
+                gpu_sel = sandrune_mobile_gpu_select(gpu_candidates, gpu_override_from_env());
+                if (gpu_sel.backend != SANDRUNE_MOBILE_GPU_BACKEND_NONE && gpu_sel.device != nullptr) {
+                    device_list.push_back(static_cast<ggml_backend_dev_t>(gpu_sel.device));
+                    gpu_backend = sandrune_mobile_gpu_backend_label(gpu_sel.backend);
+                } else {
+                    n_gpu_layers = 0;
+                }
+                log_info("nativeInit: gpu routing: %zu candidate(s), policy='%s', selected=%s device='%s'",
+                         gpu_candidates.size(), gpu_sel.reason, gpu_backend.c_str(), gpu_sel.vendor_renderer.c_str());
+            }
+            device_list.push_back(nullptr);
+            mparams.devices = device_list.data();
+            mparams.n_gpu_layers = n_gpu_layers;
             if (!engram_path.empty()) mparams.engram_path = engram_path.c_str();
             if (!init_dory2_kv_mode.empty()) mparams.dory2_kv_mode = init_dory2_kv_mode.c_str();
             session->model.reset(llama_model_load_from_file(model_path.c_str(), mparams));
@@ -706,7 +804,9 @@ Java_tech_kyanitelabs_sandrune_SandruneEngine_nativeInit(
             session->dory2_kv_mode = is_dory2
                 ? (!init_dory2_kv_mode.empty() ? init_dory2_kv_mode : (dory_last_loop_kv ? "last_loop" : "per_loop"))
                 : std::string();
-            session->vulkan_device = query_vulkan_device_desc();
+            session->gpu_backend = gpu_backend;
+            session->gpu_device = gpu_sel.vendor_renderer;
+            session->vulkan_device = (gpu_sel.backend == SANDRUNE_MOBILE_GPU_BACKEND_VULKAN) ? gpu_sel.vendor_renderer : std::string();
             session->ctx.reset(llama_init_from_model(session->model.get(), cparams));
             if (!session->ctx) {
                 log_error("nativeInit: llama_init_from_model failed");
@@ -966,10 +1066,25 @@ Java_tech_kyanitelabs_sandrune_SandruneEngine_nativeGetBackendInfo(
     try {
         auto session = find_session(handle);
         const std::string cpu_var = get_selected_cpu_variant();
-        const std::string vk_dev = session ? session->vulkan_device : query_vulkan_device_desc();
+        std::string gpu_backend = sandrune_mobile_gpu_backend_label(SANDRUNE_MOBILE_GPU_BACKEND_NONE);
+        std::string gpu_device;
+        std::string vk_dev;
+        if (session) {
+            gpu_backend = session->gpu_backend;
+            gpu_device = session->gpu_device;
+            vk_dev = session->vulkan_device;
+        } else {
+            // Pre-init preview: report what the policy would bind from the live registry.
+            const sandrune_mobile_gpu_selection_t preview = select_gpu_device();
+            gpu_backend = sandrune_mobile_gpu_backend_label(preview.backend);
+            gpu_device = preview.vendor_renderer;
+            vk_dev = (preview.backend == SANDRUNE_MOBILE_GPU_BACKEND_VULKAN) ? preview.vendor_renderer : std::string();
+        }
         std::ostringstream oss;
         oss << "{\"cpu_variant\":\"" << json_escape(cpu_var) << "\""
-            << ",\"vulkan_device\":\"" << json_escape(vk_dev) << "\"";
+            << ",\"vulkan_device\":\"" << json_escape(vk_dev) << "\""
+            << ",\"gpu_backend\":\"" << json_escape(gpu_backend) << "\""
+            << ",\"gpu_device\":\"" << json_escape(gpu_device) << "\"";
         if (session) {
             const auto& p = session->tune_plan;
             oss << ",\"gpu_layers\":" << session->n_gpu_layers

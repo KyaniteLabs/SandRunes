@@ -12,6 +12,9 @@ option(SANDRUNE_ANDROID_BUILD_PROBES "Build standalone Android arm64-v8a Vulkan 
 option(SANDRUNE_ANDROID_VULKAN "Enable Vulkan backend for Android" ON)
 option(SANDRUNE_ANDROID_BUILD_CLI "Build standalone Android CLI tools (llama-completion, llama-bench, llama-speculative-simple, test-backend-ops, test-dory2-cond-hoist, test-dory2-loop-draft)" OFF)
 option(SANDRUNE_ANDROID_OPENCL "Enable Adreno OpenCL backend alongside Vulkan on Android" OFF)
+option(SANDRUNE_ANDROID_REQUIRE_OPENCL "Fail configure if OpenCL headers/loader missing when SANDRUNE_ANDROID_OPENCL=ON" OFF)
+set(SANDRUNE_ANDROID_OPENCL_INCLUDE_DIR "" CACHE PATH "Optional directory containing CL/cl.h (Khronos OpenCL-Headers); empty = discover via the NDK sysroot")
+set(SANDRUNE_ANDROID_OPENCL_LIBRARY_DIR "" CACHE PATH "Optional directory containing libOpenCL.so (Khronos OpenCL-ICD-Loader); empty = discover via the NDK sysroot")
 option(SANDRUNE_ANDROID_HEXAGON "Enable Qualcomm Hexagon HTP NPU backend on Android (requires QNN SDK)" OFF)
 option(SANDRUNE_ANDROID_ALL_CPU_VARIANTS "Build dynamic ARM64 CPU backend variants (armv8.0..armv9.2 i8mm/sve2) selected at runtime" ON)
 set(SANDRUNE_ANDROID_ARM_ARCH "" CACHE STRING "Optional explicit ARM64 -march / GGML_CPU_ARM_ARCH override (disables multi-variant dispatch)")
@@ -41,6 +44,68 @@ if (SANDRUNE_ANDROID_BUILD_JNI OR SANDRUNE_ANDROID_BUILD_CLI)
         set(GGML_VULKAN OFF CACHE BOOL "Disable Vulkan backend for Android" FORCE)
     endif()
     if (SANDRUNE_ANDROID_OPENCL)
+        # Mirror docs/backend/OPENCL.md (Android): stage Khronos OpenCL-Headers (CL/) into the NDK
+        # sysroot usr/include and a cross-compiled OpenCL-ICD-Loader libOpenCL.so into the sysroot
+        # usr/lib/<abi>. Explicit hints below are searched exclusively (never re-rooted into the
+        # sysroot); otherwise the NDK sysroot is searched. The resolved paths are seeded into the
+        # FindOpenCL cache variables so ggml/src/ggml-opencl/CMakeLists.txt (find_package(OpenCL
+        # REQUIRED)) consumes exactly what was validated here. The loader is a link-time stub
+        # only: the vendor libOpenCL.so is resolved on-device and must never be packaged.
+        # Re-resolve on every configure so a changed hint is honored across incremental builds.
+        unset(SANDRUNE_OPENCL_INCLUDE_DIR CACHE)
+        unset(SANDRUNE_OPENCL_LIBRARY CACHE)
+        set(_sandrune_ndk_triple "aarch64-linux-android")
+        if (DEFINED CMAKE_ANDROID_ARCH_TRIPLE AND CMAKE_ANDROID_ARCH_TRIPLE)
+            set(_sandrune_ndk_triple "${CMAKE_ANDROID_ARCH_TRIPLE}")
+        elseif (DEFINED ANDROID_ABI AND ANDROID_ABI STREQUAL "x86_64")
+            set(_sandrune_ndk_triple "x86_64-linux-android")
+        endif()
+        if (SANDRUNE_ANDROID_OPENCL_INCLUDE_DIR)
+            find_path(SANDRUNE_OPENCL_INCLUDE_DIR NAMES CL/cl.h
+                HINTS "${SANDRUNE_ANDROID_OPENCL_INCLUDE_DIR}"
+                NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
+        else()
+            find_path(SANDRUNE_OPENCL_INCLUDE_DIR NAMES CL/cl.h)
+            if (NOT SANDRUNE_OPENCL_INCLUDE_DIR AND CMAKE_SYSROOT)
+                find_path(SANDRUNE_OPENCL_INCLUDE_DIR NAMES CL/cl.h
+                    HINTS "${CMAKE_SYSROOT}/usr/include"
+                    NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
+            endif()
+        endif()
+        if (SANDRUNE_ANDROID_OPENCL_LIBRARY_DIR)
+            find_library(SANDRUNE_OPENCL_LIBRARY NAMES OpenCL
+                HINTS "${SANDRUNE_ANDROID_OPENCL_LIBRARY_DIR}"
+                NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
+        else()
+            find_library(SANDRUNE_OPENCL_LIBRARY NAMES OpenCL)
+            if (NOT SANDRUNE_OPENCL_LIBRARY AND CMAKE_SYSROOT)
+                find_library(SANDRUNE_OPENCL_LIBRARY NAMES OpenCL
+                    HINTS
+                        "${CMAKE_SYSROOT}/usr/lib/${_sandrune_ndk_triple}"
+                        "${CMAKE_SYSROOT}/usr/lib/${_sandrune_ndk_triple}/${ANDROID_PLATFORM_LEVEL}"
+                    NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
+            endif()
+        endif()
+        if (NOT SANDRUNE_OPENCL_INCLUDE_DIR OR NOT SANDRUNE_OPENCL_LIBRARY)
+            if (SANDRUNE_ANDROID_REQUIRE_OPENCL)
+                message(FATAL_ERROR
+                    "SANDRUNE_ANDROID_REQUIRE_OPENCL=ON but the Android OpenCL toolchain is incomplete:\n"
+                    "  OpenCL headers (CL/cl.h)     : ${SANDRUNE_OPENCL_INCLUDE_DIR}\n"
+                    "  OpenCL loader (libOpenCL.so) : ${SANDRUNE_OPENCL_LIBRARY}\n"
+                    "Stage pinned Khronos OpenCL-Headers + OpenCL-ICD-Loader into the NDK sysroot per "
+                    "docs/backend/OPENCL.md (Android), or pass "
+                    "-DSANDRUNE_ANDROID_OPENCL_INCLUDE_DIR=<dir with CL/cl.h> "
+                    "-DSANDRUNE_ANDROID_OPENCL_LIBRARY_DIR=<dir with libOpenCL.so>.")
+            endif()
+            message(WARNING
+                "SANDRUNE_ANDROID_OPENCL=ON but OpenCL headers/loader were not found "
+                "(CL/cl.h: ${SANDRUNE_OPENCL_INCLUDE_DIR}, libOpenCL.so: ${SANDRUNE_OPENCL_LIBRARY}); "
+                "the ggml-opencl backend will fail to configure. See docs/backend/OPENCL.md (Android).")
+        else()
+            set(OpenCL_INCLUDE_DIR "${SANDRUNE_OPENCL_INCLUDE_DIR}" CACHE PATH "OpenCL include dir resolved by SandRunes Android" FORCE)
+            set(OpenCL_LIBRARY "${SANDRUNE_OPENCL_LIBRARY}" CACHE FILEPATH "OpenCL library resolved by SandRunes Android" FORCE)
+            message(STATUS "Android OpenCL: headers=${SANDRUNE_OPENCL_INCLUDE_DIR} loader=${SANDRUNE_OPENCL_LIBRARY}")
+        endif()
         set(GGML_OPENCL ON CACHE BOOL "Enable OpenCL backend for Android Adreno GPUs" FORCE)
         set(GGML_OPENCL_USE_ADRENO_KERNELS ON CACHE BOOL "Enable Adreno OpenCL kernels" FORCE)
     endif()
@@ -136,6 +201,13 @@ if (SANDRUNE_ANDROID_BUILD_JNI OR SANDRUNE_ANDROID_BUILD_CLI)
         )
         target_compile_features(sandrune_jni PRIVATE cxx_std_17)
         target_compile_options(sandrune_jni PRIVATE -Wall -Wextra -Wpedantic -Wshadow)
+        if (SANDRUNE_ANDROID_OPENCL)
+            # Gates the extractNativeLibs=false bare-soname load of libggml-opencl.so so
+            # non-OpenCL builds never probe for it.
+            target_compile_definitions(sandrune_jni PRIVATE SANDRUNE_ANDROID_OPENCL=1)
+        else()
+            target_compile_definitions(sandrune_jni PRIVATE SANDRUNE_ANDROID_OPENCL=0)
+        endif()
         if (NOT _sandrune_use_all_variants AND ANDROID AND ANDROID_ABI STREQUAL "arm64-v8a" AND SANDRUNE_ANDROID_ARM_ARCH)
             target_compile_options(sandrune_jni PRIVATE "-march=${SANDRUNE_ANDROID_ARM_ARCH}")
         endif()

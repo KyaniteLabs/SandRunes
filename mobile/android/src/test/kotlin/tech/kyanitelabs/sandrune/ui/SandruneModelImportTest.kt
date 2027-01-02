@@ -200,6 +200,19 @@ class SandruneModelImportTest {
         assertTrue(info.isDory2)
         assertEquals(2, info.dory2ActiveLoops)
         assertEquals(135L, info.estimatedKvMiB)
+        assertEquals("", info.gpuBackend)
+        assertEquals("", info.gpuDevice)
+
+        val openclInfo = AndroidBackendInfo(
+            cpuVariant = "libggml-cpu-android_armv8.6_1.so",
+            vulkanDevice = "",
+            gpuBackend = "opencl",
+            gpuDevice = "Adreno 740",
+            gpuLayers = 99
+        )
+        assertEquals("opencl", openclInfo.gpuBackend)
+        assertEquals("Adreno 740", openclInfo.gpuDevice)
+        assertEquals("", openclInfo.vulkanDevice)
 
         val entry = ModelCatalogEntry("dory-local", "Dory 2.0", "4B", "Q4_K_M", 2.6f, "/tmp/dory.gguf")
         val state = SandruneUiState(

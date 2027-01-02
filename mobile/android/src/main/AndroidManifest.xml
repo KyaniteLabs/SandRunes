@@ -16,4 +16,13 @@
     <uses-feature
         android:name="android.hardware.vulkan.compute"
         android:required="false" />
+
+    <!-- Merged into every consuming APK so AAR consumers inherit the declaration. The vendor
+         OpenCL runtime backs the Adreno OpenCL backend; required=false keeps installs working on
+         GPUs without a vendor libOpenCL.so (those route to Vulkan or CPU). -->
+    <application>
+        <uses-native-library
+            android:name="libOpenCL.so"
+            android:required="false" />
+    </application>
 </manifest>

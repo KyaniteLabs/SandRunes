@@ -8,6 +8,13 @@
         android:allowBackup="false"
         android:label="SandRunes"
         android:supportsRtl="true">
+        <!-- Vendor OpenCL runtime for the Adreno OpenCL backend (public library on Adreno SoCs).
+             required=false keeps the APK installable on GPUs without a vendor libOpenCL.so; the
+             SandRunes runtime routes those devices to Vulkan or CPU. The Khronos ICD loader used
+             at link time is never bundled (packaging.jniLibs.excludes in build.gradle.kts). -->
+        <uses-native-library
+            android:name="libOpenCL.so"
+            android:required="false" />
         <activity
             android:name=".MainActivity"
             android:exported="true"

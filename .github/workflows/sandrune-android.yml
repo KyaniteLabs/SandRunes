@@ -77,6 +77,8 @@ jobs:
           mobile/android/build_android.sh --dry-run --arch default
           mobile/android/build_android.sh --dry-run --arch auto --with-cli
           mobile/android/build_android.sh --dry-run --arch armv9 --vulkan off --with-cli
+          mobile/android/build_android.sh --dry-run --opencl
+          mobile/android/build_android.sh --dry-run --opencl --opencl-require --opencl-include /opt/opencl/include --opencl-lib /opt/opencl/lib
           bash -n mobile/android/sandrune-android-verify.sh
           mobile/android/sandrune-android-verify.sh --dry-run --profile edge --model /tmp/dummy.gguf
           mobile/android/sandrune-android-verify.sh --dry-run --profile dory2 --model /tmp/dummy.gguf
@@ -124,6 +126,9 @@ jobs:
 
           "${CXX}" -fsyntax-only -Wall -Wextra -Wpedantic -Wshadow -std=c++17 \
             -DGGML_BACKEND_DL=1 -Iinclude -Iggml/include mobile/android/jni/sandrune_jni.cpp
+
+          "${CXX}" -fsyntax-only -Wall -Wextra -Wpedantic -Wshadow -std=c++17 \
+            -DGGML_BACKEND_DL=1 -DSANDRUNE_ANDROID_OPENCL=1 -Iinclude -Iggml/include mobile/android/jni/sandrune_jni.cpp
 
           mobile/android/build_android.sh \
             --ndk "${NDK_ROOT}" \
@@ -230,7 +235,9 @@ jobs:
           /tmp/test_mobile_autotune
           c++ -O2 -Wall -Wextra -Werror -std=c++17 -Imobile/common mobile/tests/test_mobile_sampler.cpp -o /tmp/test_mobile_sampler
           /tmp/test_mobile_sampler
-          rm -f /tmp/test_mobile_autotune /tmp/test_mobile_sampler
+          c++ -O2 -Wall -Wextra -Werror -std=c++17 -Imobile/common mobile/tests/test_mobile_gpu_select.cpp -o /tmp/test_mobile_gpu_select
+          /tmp/test_mobile_gpu_select
+          rm -f /tmp/test_mobile_autotune /tmp/test_mobile_sampler /tmp/test_mobile_gpu_select
 
       - name: Compile Android Kotlin/Compose sources and run JVM unit tests
         run: |
@@ -286,3 +293,186 @@ jobs:
           python3 tools/sandrune/test_android_portability.py
           python3 -O tools/sandrune/test_android_portability.py
           python3 -m unittest -v mobile/tests/test_mobile_v41_ui.py
+
+  android-opencl-verify:
+    name: Android OpenCL (Adreno) NDK build + APK packaging guard
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      # KhronosGroup/OpenCL-Headers v2026.12.21 (annotated tag peeled to its commit via git ls-remote)
+      OPENCL_HEADERS_SHA: 7bb4d0f409b4f8087e1a978f67f508d6fe9f2e7f
+      # KhronosGroup/OpenCL-ICD-Loader v2026.12.21 (annotated tag peeled to its commit via git ls-remote)
+      OPENCL_ICD_LOADER_SHA: 0681b9e7c4dca4ce378cf09dbf299de28ff545ac
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle 9.6.0
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+        with:
+          gradle-version: "9.6.0"
+
+      - name: Install host Vulkan shader tools and ccache
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends glslc glslang-tools spirv-headers libvulkan-dev ccache
+          ccache --set-config cache_dir="$HOME/.cache/ccache"
+          ccache --set-config max_size=1G
+
+      - name: Restore ccache (android-ndk-opencl)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ccache
+          key: ccache-android-opencl-${{ runner.os }}-v1-${{ hashFiles('CMakeLists.txt', 'mobile/android/CMakeLists.txt', 'ggml/src/ggml-opencl/CMakeLists.txt', 'ggml/src/ggml-opencl/**/*.cpp', 'ggml/src/ggml-opencl/**/*.h', 'mobile/android/jni/**/*.cpp', 'mobile/common/**/*.h', 'ggml/src/ggml-vulkan/**/*.cpp', 'ggml/src/ggml-vulkan/**/*.comp') }}
+          restore-keys: ccache-android-opencl-${{ runner.os }}-v1-
+
+      - name: Stage pinned Khronos OpenCL headers and cross-compile the ICD loader into the NDK sysroot
+        run: |
+          set -euo pipefail
+          NDK_ROOT="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [[ -z "${NDK_ROOT}" || ! -d "${NDK_ROOT}" ]]; then
+            echo "ERROR: Android NDK not found in ANDROID_NDK_LATEST_HOME or ANDROID_NDK_HOME" >&2
+            exit 1
+          fi
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          if [[ -z "${SDK_ROOT}" || ! -d "${SDK_ROOT}" ]]; then
+            echo "ERROR: Android SDK not found in ANDROID_HOME or ANDROID_SDK_ROOT" >&2
+            exit 1
+          fi
+          SRC_DIR="${RUNNER_TEMP}/opencl-src"
+          rm -rf "${SRC_DIR}"
+          mkdir -p "${SRC_DIR}"
+          # Pinned Khronos sources per docs/backend/OPENCL.md (Android): clone at the release tag,
+          # then assert the commit SHA so a moved tag can never silently change what CI builds.
+          git clone --quiet --depth 1 --branch v2026.12.21 https://github.com/KhronosGroup/OpenCL-Headers.git "${SRC_DIR}/OpenCL-Headers"
+          test "$(git -C "${SRC_DIR}/OpenCL-Headers" rev-parse HEAD)" = "${OPENCL_HEADERS_SHA}"
+          git clone --quiet --depth 1 --branch v2026.12.21 https://github.com/KhronosGroup/OpenCL-ICD-Loader.git "${SRC_DIR}/OpenCL-ICD-Loader"
+          test "$(git -C "${SRC_DIR}/OpenCL-ICD-Loader" rev-parse HEAD)" = "${OPENCL_ICD_LOADER_SHA}"
+
+          # Link-time loader only: an arm64 libOpenCL.so so ggml-opencl can link against the
+          # NDK. The vendor runtime is dlopened on-device (uses-native-library) and never packaged.
+          ICD_BUILD="${RUNNER_TEMP}/opencl-icd-build"
+          cmake -S "${SRC_DIR}/OpenCL-ICD-Loader" -B "${ICD_BUILD}" \
+            -DCMAKE_TOOLCHAIN_FILE="${NDK_ROOT}/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-24 \
+            -DANDROID_STL=c++_shared \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DOPENCL_ICD_LOADER_HEADERS_DIR="${SRC_DIR}/OpenCL-Headers"
+          cmake --build "${ICD_BUILD}" --config Release -j "$(nproc)"
+          test -f "${ICD_BUILD}/libOpenCL.so"
+          ICD_HDR="$(readelf -h "${ICD_BUILD}/libOpenCL.so")"
+          echo "=== libOpenCL.so (link-time ICD loader) ==="
+          grep -E "Class:|Machine:" <<< "${ICD_HDR}"
+          grep -F "ELF64" <<< "${ICD_HDR}" >/dev/null
+          grep -F "AArch64" <<< "${ICD_HDR}" >/dev/null
+
+          # Stage into every installed NDK sysroot so both build_android.sh (ANDROID_NDK_LATEST_HOME)
+          # and AGP externalNativeBuild (its own default NDK) resolve find_package(OpenCL).
+          stage_opencl() {
+            local sysroot="$1"
+            if [[ ! -d "${sysroot}/usr/include" || ! -d "${sysroot}/usr/lib/aarch64-linux-android" ]]; then
+              return 0
+            fi
+            rm -rf "${sysroot}/usr/include/CL"
+            cp -r "${SRC_DIR}/OpenCL-Headers/CL" "${sysroot}/usr/include/"
+            cp -L "${ICD_BUILD}/libOpenCL.so" "${sysroot}/usr/lib/aarch64-linux-android/libOpenCL.so"
+            echo "staged OpenCL headers + libOpenCL.so into ${sysroot}"
+          }
+          stage_opencl "${NDK_ROOT}/toolchains/llvm/prebuilt/linux-x86_64/sysroot"
+          for ndk_dir in "${SDK_ROOT}"/ndk/*/; do
+            [[ -d "${ndk_dir}" ]] || continue
+            stage_opencl "${ndk_dir}toolchains/llvm/prebuilt/linux-x86_64/sysroot"
+          done
+
+      - name: Cross-compile SandRunes with the Adreno OpenCL backend via build_android.sh
+        env:
+          CMAKE_C_COMPILER_LAUNCHER: ccache
+          CMAKE_CXX_COMPILER_LAUNCHER: ccache
+        run: |
+          set -euo pipefail
+          NDK_ROOT="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          SYSROOT="${NDK_ROOT}/toolchains/llvm/prebuilt/linux-x86_64/sysroot"
+          BUILD_DIR="${RUNNER_TEMP}/android-opencl-build"
+          # Explicit hints exercise the --opencl-include/--opencl-lib plumbing; REQUIRE_OPENCL turns a
+          # missing header/loader into a configure failure instead of a silently CPU-only build.
+          mobile/android/build_android.sh \
+            --ndk "${NDK_ROOT}" \
+            --opencl --opencl-require \
+            --opencl-include "${SYSROOT}/usr/include" \
+            --opencl-lib "${SYSROOT}/usr/lib/aarch64-linux-android" \
+            --build-dir "${BUILD_DIR}" \
+            --jobs "$(nproc)"
+
+          OCL_SO="$(find "${BUILD_DIR}" -type f -name libggml-opencl.so -print -quit)"
+          test -n "${OCL_SO}" && test -f "${OCL_SO}" || { echo "ERROR: libggml-opencl.so was not staged by the OpenCL build" >&2; exit 1; }
+          OCL_HDR="$(readelf -h "${OCL_SO}")"
+          echo "=== ${OCL_SO} ==="
+          grep -E "Class:|Machine:" <<< "${OCL_HDR}"
+          grep -F "ELF64" <<< "${OCL_HDR}" >/dev/null
+          grep -F "AArch64" <<< "${OCL_HDR}" >/dev/null
+          OCL_DYNAMIC="$(readelf -d "${OCL_SO}")"
+          grep -E 'NEEDED.*libOpenCL\.so' <<< "${OCL_DYNAMIC}" >/dev/null || { echo "ERROR: libggml-opencl.so must link the OpenCL ICD loader" >&2; exit 1; }
+          JNI_SO="$(find "${BUILD_DIR}" -type f -name libsandrune_jni.so -print -quit)"
+          test -n "${JNI_SO}" && test -f "${JNI_SO}"
+          # The link-time loader stays in the sysroot: it must never leak into a build output
+          # directory that AGP would package into the APK.
+          STRAY_LOADER="$(find "${BUILD_DIR}" -name 'libOpenCL.so*' -print -quit)"
+          test -z "${STRAY_LOADER}" || { echo "ERROR: libOpenCL.so leaked into the build output: ${STRAY_LOADER}" >&2; exit 1; }
+
+      - name: Package the debug APK with OpenCL enabled and verify libOpenCL.so is never bundled
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          if [[ -z "${SDK_ROOT}" || ! -d "${SDK_ROOT}" ]]; then
+            echo "ERROR: Android SDK not found in ANDROID_HOME or ANDROID_SDK_ROOT" >&2
+            exit 1
+          fi
+          export ANDROID_HOME="${SDK_ROOT}"
+          export ANDROID_SDK_ROOT="${SDK_ROOT}"
+          if [[ ! -d "${SDK_ROOT}/platforms/android-37.1" ]] && [[ -x "${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" ]]; then
+            yes | "${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+            "${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.1" "build-tools;36.0.0" "cmake;3.22.1"
+          fi
+          # No OpenCL include/lib hints here on purpose: REQUIRE_OPENCL proves AGP's cmake resolves
+          # the staged sysroot headers/loader via find_path/find_library. Bind AGP to the staged
+          # NDK so it does not download an unstaged default NDK after stage_opencl ran.
+          NDK_ROOT="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          gradle -p mobile/android --no-daemon --stacktrace \
+            -Psandrune.ndkPath="${NDK_ROOT}" \
+            -Psandrune.androidOpencl=true \
+            -Psandrune.androidRequireOpencl=true \
+            :app:assembleDebug
+          test -f mobile/android/app/build/outputs/apk/debug/app-debug.apk
+          APK_LIST="$(unzip -l mobile/android/app/build/outputs/apk/debug/app-debug.apk)"
+          for so_entry in \
+            "lib/arm64-v8a/libsandrune_jni.so" \
+            "lib/arm64-v8a/libggml-opencl.so" \
+            "lib/arm64-v8a/libggml-vulkan.so"; do
+            grep -F "${so_entry}" <<< "${APK_LIST}" >/dev/null || { echo "ERROR: APK missing ${so_entry}" >&2; exit 1; }
+          done
+          if grep -F "libOpenCL.so" <<< "${APK_LIST}" >/dev/null; then
+            echo "ERROR: APK must never bundle libOpenCL.so (packaging.jniLibs.excludes); the vendor runtime is granted on-device via <uses-native-library>" >&2
+            exit 1
+          fi
+          MERGED_MANIFEST="$(grep -rl --include=AndroidManifest.xml 'android:name="libOpenCL.so"' mobile/android/app/build/intermediates | head -n 1 || true)"
+          test -n "${MERGED_MANIFEST}" || { echo "ERROR: merged manifest lost <uses-native-library android:name=\"libOpenCL.so\" android:required=\"false\" />" >&2; exit 1; }
+          echo "merged manifest declares libOpenCL.so: ${MERGED_MANIFEST}"
+
+      - name: Upload Android arm64 OpenCL debug APK
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sandrune-android-arm64-opencl-apk
+          path: mobile/android/app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 14
+          if-no-files-found: error
