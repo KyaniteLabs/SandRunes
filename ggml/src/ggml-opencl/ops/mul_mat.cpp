@@ -6147,6 +6147,30 @@ void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, const ggm
         return;
     }
 
+    // The Q4_0 kernel below reads src1 as contiguous; copy a permuted/non-contiguous
+    // src1 first. Other quantized types already require contiguous src1 in supports_op.
+    if (src1t == GGML_TYPE_F32 && !ggml_is_contiguous(src1) && src0t == GGML_TYPE_Q4_0) {
+        ggml_tensor          fake_src1 = *src1;
+        ggml_tensor_extra_cl fake_extra = {};
+        cl_ulong nb[4];
+        backend_ctx->prealloc_src1.allocate(
+            backend_ctx->context, (size_t)ggml_nelements(src1) * ggml_type_size(src1->type));
+        ggml_cl_copy_to_contiguous(backend, src1, backend_ctx->prealloc_src1.buffer,
+            nb[0], nb[1], nb[2], nb[3]);
+        fake_extra.data_device = backend_ctx->prealloc_src1.buffer;
+        fake_extra.offset      = 0;
+        fake_src1.extra     = &fake_extra;
+        fake_src1.view_src  = nullptr;
+        fake_src1.view_offs = 0;
+        for (int i = 0; i < 4; i++) {
+            fake_src1.nb[i] = nb[i];
+        }
+        ggml_tensor d = *dst;
+        d.src[1] = &fake_src1;
+        ggml_cl_mul_mat(backend, src0, &fake_src1, &d);
+        return;
+    }
+
     ggml_tensor_extra_cl * extra0 = (ggml_tensor_extra_cl *)src0->extra;
     ggml_tensor_extra_cl * extra1 = (ggml_tensor_extra_cl *)src1->extra;
     ggml_tensor_extra_cl * extrad = (ggml_tensor_extra_cl *)dst->extra;
